@@ -22,8 +22,10 @@
 pub mod chained;
 pub mod feistel;
 pub mod flattened;
+pub mod growing;
 #[cfg(test)]
 mod measure;
+pub mod store;
 
 /// The number of home slots in a bucket header: `occupied_mask` uses bits
 /// `0..15` and a home tiny pointer is `1..=16`.
@@ -77,6 +79,10 @@ pub enum TphtError {
     HomeFull,
     /// The dereference banks have no free node (plan 03-07).
     BanksFull,
+    /// A table's storage could not be had: the store ran out of what it is
+    /// built from (a frame-backed store out of frames).  The heap-backed
+    /// store never reports it, since a failed heap allocation aborts.
+    NoMemory,
 }
 
 /// An 8-bit displacement into the flat value arena: `1..=255`, where 0 means

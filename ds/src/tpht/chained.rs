@@ -27,12 +27,19 @@
 //! no node is written through a pointer cast from a shared reference, and the
 //! listing's 7-bit `unpack_tiny_ptr` is not used.  Every field is an atomic,
 //! and this module holds no `unsafe`.
+//!
+//! The words live in a [`TphtStore`](super::store::TphtStore): the heap by
+//! default ([`BoxedStore`](super::store::BoxedStore)), or frames a consumer
+//! supplies.  This module only asks the store for the chain head of a block
+//! and for a bank's nodes, counters and cursors.
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
+#[cfg(test)]
+use core::sync::atomic::{AtomicU8, AtomicUsize};
 
-use super::{TphtError, feistel};
+use super::feistel;
+use super::store::{BoxedStore, TphtStore};
+use super::TphtError;
 
 /// The number of overflow nodes in one bank: indices are `0..=254`, so a node
 /// index always fits in one byte and `0xFF` is never an index.
@@ -50,52 +57,6 @@ const LIVE: u8 = 0x01;
 
 /// The chain-end marker: no node is named by this link.
 const END: u16 = 0xFFFF;
-
-/// One overflow node: a state byte, the 16-bit fingerprint filter, the full
-/// 64-bit key (verified after a fingerprint match), the value words and the
-/// link to the next node of its chain.
-struct Node<const WORDS: usize> {
-    state: AtomicU8,
-    fingerprint: AtomicU16,
-    key: AtomicU64,
-    value: [AtomicU64; WORDS],
-    next: AtomicU16,
-}
-
-impl<const WORDS: usize> Node<WORDS> {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(FREE),
-            fingerprint: AtomicU16::new(0),
-            key: AtomicU64::new(0),
-            value: [const { AtomicU64::new(0) }; WORDS],
-            next: AtomicU16::new(END),
-        }
-    }
-}
-
-/// One bank: exactly [`BANK_NODES`] nodes, a counter of nodes in use and a
-/// rotating claim cursor so filling a bank does not rescan from zero.
-struct Bank<const WORDS: usize> {
-    nodes: [Node<WORDS>; BANK_NODES],
-    used: AtomicUsize,
-    cursor: AtomicUsize,
-}
-
-impl<const WORDS: usize> Bank<WORDS> {
-    const fn new() -> Self {
-        Self {
-            nodes: [const { Node::new() }; BANK_NODES],
-            used: AtomicUsize::new(0),
-            cursor: AtomicUsize::new(0),
-        }
-    }
-
-    /// The nodes not yet claimed (`BANK_NODES` minus the used counter).
-    fn free_count(&self) -> usize {
-        BANK_NODES - self.used.load(Ordering::Relaxed)
-    }
-}
 
 /// A test-only counter of nodes currently in the [`WRITING`] state, raised at
 /// the claim and lowered at publication.  The concurrency pins use it to show
@@ -134,31 +95,28 @@ impl WritingHook {
 }
 
 /// The overflow structure entries spill into: 255-node banks with two-choice
-/// placement and the two-phase [`WRITING`] publication.
-pub struct ChainedTphtOverflow<const WORDS: usize> {
-    /// One chain head per home block, `END` when the chain is empty.
-    heads: Box<[AtomicU16]>,
-    banks: Box<[Bank<WORDS>]>,
+/// placement and the two-phase [`WRITING`] publication.  The words live in
+/// `S`, a [`TphtStore`]: the heap for every shard on the page cache, frames
+/// for a consumer whose tables must not come from the heap.
+pub struct ChainedTphtOverflow<const WORDS: usize, S: TphtStore<WORDS> = BoxedStore<WORDS>> {
+    store: S,
     #[cfg(test)]
     hook: WritingHook,
 }
 
-impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
+impl<const WORDS: usize, S: TphtStore<WORDS>> ChainedTphtOverflow<WORDS, S> {
     /// Build an overflow with `num_blocks` home blocks and `num_banks` banks.
     ///
     /// The block count follows [`super::index_bits`] (a power of two from 1
-    /// to `1 << 32`); zero banks is [`TphtError::BadBlockCount`].
+    /// to `1 << 32`); zero banks is [`TphtError::BadBlockCount`], and a store
+    /// that cannot be had is [`TphtError::NoMemory`].
     pub fn new(num_blocks: usize, num_banks: usize) -> Result<Self, TphtError> {
         super::index_bits(num_blocks)?;
         if num_banks == 0 {
             return Err(TphtError::BadBlockCount);
         }
-        let heads =
-            (0..num_blocks).map(|_| AtomicU16::new(END)).collect::<Vec<_>>().into_boxed_slice();
-        let banks = (0..num_banks).map(|_| Bank::new()).collect::<Vec<_>>().into_boxed_slice();
         Ok(Self {
-            heads,
-            banks,
+            store: S::empty_overflow(num_blocks, num_banks)?,
             #[cfg(test)]
             hook: WritingHook::default(),
         })
@@ -168,7 +126,7 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
     /// and `mix32(block ^ 0x9E37_79B9) % num_banks`; when they are equal and
     /// there is more than one bank, the second is the next bank.
     pub fn candidate_banks(&self, block: usize) -> (usize, usize) {
-        let num_banks = self.banks.len();
+        let num_banks = self.store.banks();
         let mixed = block as u32;
         let first = (feistel::mix32(mixed) as usize) % num_banks;
         let mut second = (feistel::mix32(mixed ^ 0x9E37_79B9) as usize) % num_banks;
@@ -189,7 +147,7 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
             return Err(TphtError::Exists);
         }
         let (first, second) = self.candidate_banks(block);
-        let chosen = if self.banks[second].free_count() > self.banks[first].free_count() {
+        let chosen = if self.free_count(second) > self.free_count(first) {
             second
         } else {
             first
@@ -205,20 +163,20 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
             }
         };
         let choice = if bank == first { 0u16 } else { 1u16 };
-        let node = &self.banks[bank].nodes[index];
+        let node = self.store.node(bank, index);
         node.fingerprint.store(fingerprint, Ordering::Relaxed);
         node.key.store(key, Ordering::Relaxed);
         for (word, stored) in node.value.iter().zip(value.iter()) {
             word.store(*stored, Ordering::Relaxed);
         }
-        let head = self.heads[block].load(Ordering::Acquire);
+        let head = self.store.chain_head(block).load(Ordering::Acquire);
         node.next.store(head, Ordering::Relaxed);
         // Publish: the Release store makes the payload and the chain link
         // visible to a reader that observes `LIVE`.
         node.state.store(LIVE, Ordering::Release);
         #[cfg(test)]
         self.hook.published();
-        self.heads[block].store((choice << 8) | index as u16, Ordering::Release);
+        self.store.chain_head(block).store((choice << 8) | index as u16, Ordering::Release);
         Ok(())
     }
 
@@ -234,11 +192,11 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
         let fingerprint = Self::fingerprint_of(key);
         let (first, second) = self.candidate_banks(block);
         let mut previous: Option<u16> = None;
-        let mut link = self.heads[block].load(Ordering::Acquire);
+        let mut link = self.store.chain_head(block).load(Ordering::Acquire);
         while link != END {
             let (choice, index) = decode(link);
             let bank = if choice == 0 { first } else { second };
-            let node = &self.banks[bank].nodes[index];
+            let node = self.store.node(bank, index);
             if node.state.load(Ordering::Acquire) != LIVE {
                 return false;
             }
@@ -247,19 +205,17 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
             {
                 let next = node.next.load(Ordering::Acquire);
                 match previous {
-                    None => self.heads[block].store(next, Ordering::Release),
+                    None => self.store.chain_head(block).store(next, Ordering::Release),
                     Some(previous_link) => {
                         let (previous_choice, previous_index) = decode(previous_link);
                         let previous_bank = if previous_choice == 0 { first } else { second };
-                        self.banks[previous_bank].nodes[previous_index]
-                            .next
-                            .store(next, Ordering::Release);
+                        self.store.node(previous_bank, previous_index).next.store(next, Ordering::Release);
                     }
                 }
                 // Unlink first, free second: a reader still holding the old
                 // link sees a free node and treats it as absent.
                 node.state.store(FREE, Ordering::Release);
-                self.banks[bank].used.fetch_sub(1, Ordering::Release);
+                self.store.bank_used(bank).fetch_sub(1, Ordering::Release);
                 return true;
             }
             previous = Some(link);
@@ -271,19 +227,19 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
     /// The nodes in use and the capacity: `(sum of the banks' used counters,
     /// num_banks * 255)`.
     pub fn fill(&self) -> (usize, usize) {
-        let used = self.banks.iter().map(|bank| bank.used.load(Ordering::Relaxed)).sum();
-        (used, self.banks.len() * BANK_NODES)
+        let used = (0..self.store.banks()).map(|bank| self.store.bank_used(bank).load(Ordering::Relaxed)).sum();
+        (used, self.store.banks() * BANK_NODES)
     }
 
     /// Walk one block's chain for `key`; returns the value and the node link
     /// that names it.
     fn find(&self, block: usize, key: u64, fingerprint: u16) -> Option<([u64; WORDS], u16)> {
         let (first, second) = self.candidate_banks(block);
-        let mut link = self.heads[block].load(Ordering::Acquire);
+        let mut link = self.store.chain_head(block).load(Ordering::Acquire);
         while link != END {
             let (choice, index) = decode(link);
             let bank = if choice == 0 { first } else { second };
-            let node = &self.banks[bank].nodes[index];
+            let node = self.store.node(bank, index);
             // A node in WRITING or free is not published; treat it as absent.
             if node.state.load(Ordering::Acquire) != LIVE {
                 return None;
@@ -306,17 +262,16 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
     /// [`WRITING`].  A failed exchange means another claimer took that node,
     /// so the scan moves on; a bank with no free node yields `None`.
     fn claim(&self, bank: usize) -> Option<usize> {
-        let bank = &self.banks[bank];
-        let start = bank.cursor.fetch_add(1, Ordering::Relaxed) % BANK_NODES;
+        let start = self.store.bank_cursor(bank).fetch_add(1, Ordering::Relaxed) % BANK_NODES;
         for offset in 0..BANK_NODES {
             let index = (start + offset) % BANK_NODES;
-            let node = &bank.nodes[index];
+            let node = self.store.node(bank, index);
             if node
                 .state
                 .compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                bank.used.fetch_add(1, Ordering::Relaxed);
+                self.store.bank_used(bank).fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
                 self.hook.claimed(index);
                 return Some(index);
@@ -347,7 +302,46 @@ impl<const WORDS: usize> ChainedTphtOverflow<WORDS> {
     /// The raw chain-head link of a test block.
     #[cfg(test)]
     fn head_link_for_test(&self, block: usize) -> u16 {
-        self.heads[block].load(Ordering::Relaxed)
+        self.store.chain_head(block).load(Ordering::Relaxed)
+    }
+
+    /// The store the chain heads and banks live in.
+    pub(crate) fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The nodes of `bank` not yet claimed ([`BANK_NODES`] minus its used
+    /// counter).
+    fn free_count(&self, bank: usize) -> usize {
+        BANK_NODES - self.store.bank_used(bank).load(Ordering::Relaxed)
+    }
+
+    /// Yield `(key, value)` of every published node of `block`'s chain,
+    /// oldest link first.  A node in [`WRITING`] or free ends the walk, as
+    /// it does a lookup.
+    ///
+    /// A chain is only mutated under the home block's seqlock (the
+    /// serialisation contract above), and this walk does not take it: the
+    /// shard's `for_each_spilled_in_block` does, and validates the block's
+    /// generation once the walk is done.
+    pub fn for_each_in_block(&self, block: usize, f: &mut impl FnMut(u64, [u64; WORDS])) {
+        let (first, second) = self.candidate_banks(block);
+        let mut link = self.store.chain_head(block).load(Ordering::Acquire);
+        while link != END {
+            let (choice, index) = decode(link);
+            let bank = if choice == 0 { first } else { second };
+            let node = self.store.node(bank, index);
+            if node.state.load(Ordering::Acquire) != LIVE {
+                return;
+            }
+            let key = node.key.load(Ordering::Relaxed);
+            let mut value = [0u64; WORDS];
+            for (word, out) in node.value.iter().zip(value.iter_mut()) {
+                *out = word.load(Ordering::Relaxed);
+            }
+            f(key, value);
+            link = node.next.load(Ordering::Acquire);
+        }
     }
 }
 
@@ -770,11 +764,12 @@ mod tests {
             overflow.hook.max_index() < BANK_NODES as u8,
             "a claimed index is a node index, never 0xFF"
         );
-        for head in overflow.heads.iter() {
-            assert_link_is_a_node_index(head.load(Ordering::Relaxed));
+        for block in 0..overflow.store.blocks() {
+            assert_link_is_a_node_index(overflow.store.chain_head(block).load(Ordering::Relaxed));
         }
-        for bank in overflow.banks.iter() {
-            for node in bank.nodes.iter() {
+        for bank in 0..overflow.store.banks() {
+            for index in 0..BANK_NODES {
+                let node = overflow.store.node(bank, index);
                 assert_link_is_a_node_index(node.next.load(Ordering::Relaxed));
                 let state = node.state.load(Ordering::Relaxed);
                 assert!(

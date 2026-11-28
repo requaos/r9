@@ -37,10 +37,14 @@
 //! under that block's seqlock, which is the serialisation contract
 //! `ChainedTphtOverflow` documents.
 //!
-//! `deref_tiny` is this module's one `unsafe` site: the unchecked arena read
-//! (`get_unchecked`), sound because the slot is masked by `slot_mask` and the
-//! arena holds exactly `slot_mask + 1` slots, both fixed in the constructor
-//! (D-13; plan 03-10 audits the site).
+//! The words live in a [`TphtStore`](super::store::TphtStore) — the heap
+//! ([`BoxedStore`](super::store::BoxedStore)) unless a consumer supplies
+//! frames: one 64-byte header per home block and `16 * blocks` value slots
+//! for the home blocks, chain heads and banks for the overflow.  `deref_tiny`
+//! used to be this module's one `unsafe` site, the unchecked arena read,
+//! sound because the slot is masked by `slot_mask` (D-13; plan 03-10 audited
+//! it).  Since 2026-11-28 it is the store's checked slot read — which the
+//! same masking keeps in range — and `ds` holds no `unsafe`.
 //!
 //! **Removal clears the slot.**  `remove` zeroes the removed entry's arena
 //! words inside the block's seqlock section, before the occupied bit is
@@ -55,11 +59,10 @@
 //! the remainder, and `same` is the caller's full-key verification of a
 //! fingerprint match (RESEARCH Open Question 3).
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
 use super::chained::{BANK_NODES, ChainedTphtOverflow};
+use super::store::{BoxedStore, TphtStore};
 use super::{HOME_SLOTS, NoProbe, Probe, SPILL_THRESHOLD, TinyPtr, TphtError, feistel, index_bits};
 
 /// Where [`FlattenedTphtShard::lookup`] resolved an entry: `home` is
@@ -118,7 +121,7 @@ const _: () = {
 };
 
 impl TphtBucketHeader {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             seq_lock: AtomicU32::new(0),
             occupied_mask: AtomicU16::new(0),
@@ -135,11 +138,13 @@ impl TphtBucketHeader {
 /// `((block << 4) + (tiny_ptr - 1)) & slot_mask`.  A shard with banks spills
 /// a block's entries past `SPILL_THRESHOLD` into its `ChainedTphtOverflow`;
 /// a home-only shard holds no overflow.
-pub struct FlattenedTphtShard<const WORDS: usize, P: Probe = NoProbe> {
-    headers: Box<[TphtBucketHeader]>,
-    arena: Box<[[AtomicU64; WORDS]]>,
+///
+/// `S` is where the words live ([`TphtStore`]): the heap
+/// ([`BoxedStore`]) unless a consumer supplies frames.
+pub struct FlattenedTphtShard<const WORDS: usize, P: Probe = NoProbe, S: TphtStore<WORDS> = BoxedStore<WORDS>> {
+    home: S,
     /// The spill destination; `None` on a home-only shard (`with_banks(n, 0)`).
-    overflow: Option<ChainedTphtOverflow<WORDS>>,
+    overflow: Option<ChainedTphtOverflow<WORDS, S>>,
     probe: P,
     bits: u32,
     slot_mask: usize,
@@ -227,7 +232,7 @@ impl<const WORDS: usize> FlattenedTphtShard<WORDS, NoProbe> {
     }
 }
 
-impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
+impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS, P, S> {
     /// Build a shard with an injected [`Probe`] (a test seam for DS-03) and
     /// the default overflow size.
     pub fn with_probe(num_blocks: usize, probe: P) -> Result<Self, TphtError> {
@@ -247,15 +252,9 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
         } else {
             Some(ChainedTphtOverflow::new(num_blocks, num_banks)?)
         };
-        let headers =
-            (0..num_blocks).map(|_| TphtBucketHeader::new()).collect::<Vec<_>>().into_boxed_slice();
-        let arena = (0..slots)
-            .map(|_| core::array::from_fn(|_| AtomicU64::new(0)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let home = S::empty_home(num_blocks)?;
         Ok(Self {
-            headers,
-            arena,
+            home,
             overflow,
             probe,
             bits,
@@ -299,7 +298,7 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
     ) -> Result<Option<TinyPtr>, TphtError> {
         let (block, remainder) = self.split_key(key);
         let fingerprint = feistel::fingerprint(remainder);
-        let header = &self.headers[block];
+        let header = self.home.header(block);
         let generation = Self::lock(header);
         let occupied = header.occupied_mask.load(Ordering::Relaxed);
         let mut free = None;
@@ -370,7 +369,7 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
     pub fn lookup(&self, key: u64, same: impl Fn(&[u64; WORDS]) -> bool) -> Option<Found<WORDS>> {
         let (block, remainder) = self.split_key(key);
         let fingerprint = feistel::fingerprint(remainder);
-        let header = &self.headers[block];
+        let header = self.home.header(block);
         'attempt: loop {
             self.probe.header_read();
             let first = header.seq_lock.load(Ordering::Acquire);
@@ -432,7 +431,7 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
     pub fn remove(&self, key: u64, same: impl Fn(&[u64; WORDS]) -> bool) -> bool {
         let (block, remainder) = self.split_key(key);
         let fingerprint = feistel::fingerprint(remainder);
-        let header = &self.headers[block];
+        let header = self.home.header(block);
         let generation = Self::lock(header);
         let occupied = header.occupied_mask.load(Ordering::Relaxed);
         let mut removed = false;
@@ -499,13 +498,11 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
         let (block, _remainder) = self.split_key(key);
         self.probe.arena_read();
         let slot = self.slot_index(block, ptr);
-        // SAFETY: `slot_index` masks the slot with `self.slot_mask`, and
-        // `with_probe` allocates the arena with exactly `slot_mask + 1` slots
-        // (`HOME_SLOTS * num_blocks`).  Both quantities are fixed in the
-        // constructor and never mutated, so `slot < self.arena.len()` for every
-        // block index and every tiny pointer, including a pointer that runs
-        // past the arena end.
-        let words = unsafe { self.arena.get_unchecked(slot) };
+        // The slot index is masked by `slot_mask`, which is `16 * blocks - 1`
+        // for a table built with exactly `16 * blocks` slots (both fixed in
+        // the constructor), so the store's checked read is always in range
+        // and is still the one arena access.
+        let words = self.home.slot(slot);
         let mut value = [0u64; WORDS];
         for (word, out) in value.iter_mut().enumerate() {
             *out = words[word].load(Ordering::Relaxed);
@@ -536,7 +533,7 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
     /// never index past the arena.  It is **not** the single-read fast path.
     pub fn read_slot(&self, slot_id: u32) -> Option<[u64; WORDS]> {
         let slot = slot_id as usize;
-        if slot >= self.arena.len() {
+        if slot >= HOME_SLOTS * self.home.blocks() {
             return None;
         }
         self.probe.arena_read();
@@ -553,7 +550,7 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
     fn read_value(&self, slot: usize) -> [u64; WORDS] {
         let mut value = [0u64; WORDS];
         for (word, out) in value.iter_mut().enumerate() {
-            *out = self.arena[slot][word].load(Ordering::Relaxed);
+            *out = self.home.slot(slot)[word].load(Ordering::Relaxed);
         }
         value
     }
@@ -562,7 +559,112 @@ impl<const WORDS: usize, P: Probe> FlattenedTphtShard<WORDS, P> {
     /// block, so the reader's generation check discards a torn read).
     fn write_value(&self, slot: usize, value: &[u64; WORDS]) {
         for (word, out) in value.iter().enumerate() {
-            self.arena[slot][word].store(*out, Ordering::Release);
+            self.home.slot(slot)[word].store(*out, Ordering::Release);
+        }
+    }
+
+    /// The home block count the shard was built with.
+    pub fn block_count(&self) -> usize {
+        self.home.blocks()
+    }
+
+    /// The store the home blocks' words live in.
+    pub fn home_store(&self) -> &S {
+        &self.home
+    }
+
+    /// The store the chain heads and banks live in, for a shard with banks.
+    pub fn overflow_store(&self) -> Option<&S> {
+        self.overflow.as_ref().map(ChainedTphtOverflow::store)
+    }
+
+    /// The entries in the overflow chains (0 for a home-only shard).
+    pub fn spilled(&self) -> usize {
+        self.overflow.as_ref().map_or(0, |overflow| overflow.fill().0)
+    }
+
+    /// Yield the value of every home entry of home block `block`.
+    ///
+    /// The block is read under its seqlock, the way `lookup` reads it: the
+    /// attempt restarts while a writer holds the block and again if one
+    /// touched it meanwhile, so `f` sees each entry once, as it was at some
+    /// instant when no writer held the block.
+    pub fn for_each_home_in_block(&self, block: usize, mut f: impl FnMut([u64; WORDS])) {
+        let header = self.home.header(block);
+        'attempt: loop {
+            let first = header.seq_lock.load(Ordering::Acquire);
+            if first & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let occupied = header.occupied_mask.load(Ordering::Relaxed);
+            let mut values = [[0u64; WORDS]; HOME_SLOTS];
+            let mut live = [false; HOME_SLOTS];
+            for slot in 0..HOME_SLOTS {
+                if occupied & (1u16 << slot) == 0 {
+                    continue;
+                }
+                let Some(ptr) = TinyPtr::new(header.tiny_ptrs[slot].load(Ordering::Relaxed)) else {
+                    continue;
+                };
+                values[slot] = self.read_value(self.slot_index(block, ptr));
+                live[slot] = true;
+            }
+            fence(Ordering::Acquire);
+            if header.seq_lock.load(Ordering::Relaxed) != first {
+                continue 'attempt;
+            }
+            for slot in 0..HOME_SLOTS {
+                if live[slot] {
+                    f(values[slot]);
+                }
+            }
+            return;
+        }
+    }
+
+    /// Yield the value of every home entry, block by block.
+    pub fn for_each_home(&self, mut f: impl FnMut([u64; WORDS])) {
+        for block in 0..self.home.blocks() {
+            self.for_each_home_in_block(block, &mut f);
+        }
+    }
+
+    /// Yield `(key, value)` of every entry of home block `block`'s overflow
+    /// chain.  The chain is walked inside one seqlock read of the block, as
+    /// `lookup` walks it, so `f` sees the chain as it was at some instant
+    /// when no writer held the block.  Nothing for a home-only shard.
+    pub fn for_each_spilled_in_block(&self, block: usize, f: &mut impl FnMut(u64, [u64; WORDS])) {
+        let Some(overflow) = &self.overflow else {
+            return;
+        };
+        let header = self.home.header(block);
+        'attempt: loop {
+            let first = header.seq_lock.load(Ordering::Acquire);
+            if first & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            // The chain is read into a buffer first: `f` must not be called
+            // for an attempt the generation check is about to discard.
+            let mut entries = alloc::vec::Vec::new();
+            overflow.for_each_in_block(block, &mut |key, value| entries.push((key, value)));
+            fence(Ordering::Acquire);
+            if header.seq_lock.load(Ordering::Relaxed) != first {
+                continue 'attempt;
+            }
+            for (key, value) in entries {
+                f(key, value);
+            }
+            return;
+        }
+    }
+
+    /// Yield `(key, value)` of every entry in the overflow chains, block by
+    /// block.  Nothing for a home-only shard.
+    pub fn for_each_spilled(&self, mut f: impl FnMut(u64, [u64; WORDS])) {
+        for block in 0..self.home.blocks() {
+            self.for_each_spilled_in_block(block, &mut f);
         }
     }
 
