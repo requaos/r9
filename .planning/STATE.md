@@ -126,7 +126,72 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
 
 ### Pending Todos
 
-None yet.
+- **Frame allocator interleaving — an open question from the owner, 2026-11-28.** "See if we can make the page frame
+  allocator use some interleaving pattern to ensure that page frames allocated for a process are not contiguous."
+  The owner's purpose, stated the same day: non-contiguity is primarily to spread a process's pages over cache sets,
+  "consecutive hand-outs are not adjacent" is the property, and a per-boot salt on top of it is wanted as a guard
+  against predictive overflow exploitation.  Nothing is built; this is what a session that picks it up needs.
+  - *Today* (`port/src/palloc.rs`, MEM-07, both architectures): the pools hand out single 4 KiB frames, always the
+    lowest-numbered clean one (`alloc_clean` ends in `pop_first`), and the High-Water Pager refills the clean pool
+    from the lowest dirty frames (`refill_clean_batch`). Frames a process takes in one burst — demand page-ins,
+    `brk` growth, a fork's copies — are consecutive physical frames, and freed frames are reused in address order.
+  - *The order is free to choose.* Nothing takes a contiguous run from the pools: every contiguous reservation (on
+    x86_64 the kernel-stack arena, its guard and table pages through `LowRam::reserve`) is carved out before
+    `init_ranges`, and the direct map's 1 GiB and 2 MiB pages are built over raw RAM at boot.
+  - *What can be guaranteed.* The allocator does not know which process is allocating (`alloc_clean` has no owner),
+    so the reachable property is about hand-outs: consecutive hand-outs are not adjacent, and over a long
+    allocation a process's pages are spread over the managed range. "A process never owns two adjacent frames" is
+    not reachable that way — it would need an owner on every allocation, or every other frame left idle.
+  - *Measured, 2026-11-28, on this host (i7-1260P, the KVM host for x86_64 guests: L1d 48 KiB 12-way, which has no
+    page colour bits; L2 1.25 MiB 10-way; L3 18 MiB 12-way).* A transparent huge page stands in for contiguous
+    frames, so the pages of each pattern are known frames. (1) *Cache sets do not depend on the order.* One fixed
+    line of every page — the worst case for set sharing — costs 1.1 ns a step (L1) up to 12 pages, 3.3 ns (L2)
+    from 16 to 320 pages, and 13–15 ns (L3) from 512 pages on, for EVERY stride tried (1, 2, 3, 4, 5, 7, 8, 9, 16,
+    17, 32, 33, 64, 65, 1023, 1025, 40503), power-of-two strides included: all step at the same page count. With a
+    different line in each page every stride is 3.2–3.3 ns at 1024 and 4096 pages. (2) *Nor does streaming.* 64 MiB
+    read line by line from memory, each strided set paired against the contiguous set: every strided set (strides
+    3, 7, 65, 40503, in hand-out order, in ascending physical order and in random page order) lies inside the band
+    of a second CONTIGUOUS set read the same way (median ratio 1.17, quartiles 0.79 to 1.37), which is this host's
+    noise. So today's ascending order already spreads pages over cache sets as far as the caches allow, and no
+    stride adds to that: the L2's 32 colours times its 10 ways is the 320-page ceiling for same-offset lines,
+    whatever the order. Bench: `target/ap-debug/colour-bench` (scratch, gitignored).
+  - *The rule the purpose gives.* The stride must be odd, so that on a cache whose set index is not hashed the
+    hand-outs still cycle through every colour (an even stride keeps some colours unused and crowds the rest);
+    and at least 3, to keep consecutive hand-outs apart. Beyond that nothing measured prefers one stride, so its
+    size is free for the security objective and the implementation's cost. What the guard covers, to keep exact:
+    frame order changes only what lies at the next PHYSICAL address, which matters where memory is addressed
+    physically — the kernel's `KZERO` and direct-map aliases of user pages, DMA, and a hardware fault or an
+    attacker that depends on physical neighbours. A user-space overflow walks virtual addresses, and the next
+    virtual page is still that process's next page.
+  - *Shapes.* (a) *A salted strided cursor over the pools as they are* — the owner's preference, asked for on
+    2026-11-28: the pools stay bitmaps over FRAMES, not over sequence positions. Each hand-out takes the first free
+    frame at or after the previous hand-out plus the stride `a`, wrapping to the lowest free frame when nothing is
+    left above; `a` is odd and at least 3, and `a` and the first cursor position both come from the boot salt.
+    Over a full pool that is exactly the strided order; over a ragged one it keeps the spacing (within a sweep,
+    consecutive hand-outs are at least `a` frames apart). It needs one operation the hand-written Roaring bitmap
+    (`ds/src/roaring.rs`) does not have yet, `first_at_or_after(x)`: a binary search among the sorted chunks (keyed
+    by the high 16 bits), then the first element of that container from `x` on, else the first element of the next
+    chunk — plus two words of state. `managed`, the boot reservations, pins, frees and the counters stay keyed by
+    frame numbers; nothing is relabelled. The guard: right after a wrap the lowest free frame can be next to the
+    previous hand-out, so it is skipped when the pool holds another frame; when the pool is down to a few frames
+    any order degenerates. What was first written here instead — pools re-keyed by sequence position so that the
+    order is one `pop_first` — needs the permutation and its inverse at every boundary and gives up the spacing
+    over a ragged pool. (b) *A low-discrepancy cursor*, `(a . j + b) mod S` with `a` near `S / phi`: the same
+    operation, the most even spread of every burst, but consecutive hand-outs are not guaranteed a spacing after
+    the sequence wraps. (c) *Colour classes*: the sets split by frame number modulo N — a coarse stride inside
+    blocks of N frames, and 16 times the memory when the pools are dense (each class falls below the array
+    container's threshold).
+  - *Still to decide before code.* (a), (b) or (c) — (a) unless the owner says otherwise; how far apart consecutive
+    hand-outs should be (the security parameter: how many pages of other owners lie between a process's consecutive
+    pages — this host's measurements put no performance cost on making it large); where the boot salt comes from on
+    each architecture, and what the order is when there is none; and the rule for a future consumer that needs contiguous frames from the pools (large user pages, DMA without
+    scatter-gather, storage ring buffers): a reserved range outside the pools, as the kernel stacks are.
+  - *Where and how to verify.* The change is in `port/src` (the owner reviews that diff). A host test that a burst of
+    N hand-outs has no two adjacent frames and spans the range; a `#c/sysstat` line naming the stride in force; the
+    mem-pressure gates, whose criteria are counts and not addresses; the large-memory legs, whose "first frame above
+    1 GiB / 4 GiB handed out" markers would fire in a different order. The cache-set measurement should be repeated
+    on a machine whose caches do not hash the set index before the stride is fixed, because this one cannot tell
+    strides apart.
 
 ### Blockers/Concerns
 
