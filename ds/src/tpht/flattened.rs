@@ -37,14 +37,15 @@
 //! under that block's seqlock, which is the serialisation contract
 //! `ChainedTphtOverflow` documents.
 //!
-//! The words live in a [`TphtStore`](super::store::TphtStore) — the heap
-//! ([`BoxedStore`](super::store::BoxedStore)) unless a consumer supplies
-//! frames: one 64-byte header per home block and `16 * blocks` value slots
-//! for the home blocks, chain heads and banks for the overflow.  `deref_tiny`
-//! used to be this module's one `unsafe` site, the unchecked arena read,
-//! sound because the slot is masked by `slot_mask` (D-13; plan 03-10 audited
-//! it).  Since 2026-11-28 it is the store's checked slot read — which the
-//! same masking keeps in range — and `ds` holds no `unsafe`.
+//! The words live in a [`TphtStore`](super::store::TphtStore) the consumer
+//! names — the heap ([`BoxedStore`](super::store::BoxedStore)) or frames;
+//! there is no default.  A store holds one 64-byte header per home block and
+//! `16 * blocks` value slots for the home blocks, chain heads and banks for
+//! the overflow.  `deref_tiny` used to be this module's one `unsafe` site,
+//! the unchecked arena read, sound because the slot is masked by `slot_mask`
+//! (D-13; plan 03-10 audited it).  Since 2026-11-28 it is the store's
+//! checked slot read, which the same masking keeps in range; the `unsafe`
+//! left under `tpht` is the growing table's.
 //!
 //! **Removal clears the slot.**  `remove` zeroes the removed entry's arena
 //! words inside the block's seqlock section, before the occupied bit is
@@ -62,7 +63,9 @@
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
 
 use super::chained::{BANK_NODES, ChainedTphtOverflow};
-use super::store::{BoxedStore, TphtStore};
+use super::store::TphtStore;
+#[cfg(test)]
+use super::store::BoxedStore;
 use super::{HOME_SLOTS, NoProbe, Probe, SPILL_THRESHOLD, TinyPtr, TphtError, feistel, index_bits};
 
 /// Where [`FlattenedTphtShard::lookup`] resolved an entry: `home` is
@@ -139,9 +142,12 @@ impl TphtBucketHeader {
 /// a block's entries past `SPILL_THRESHOLD` into its `ChainedTphtOverflow`;
 /// a home-only shard holds no overflow.
 ///
-/// `S` is where the words live ([`TphtStore`]): the heap
-/// ([`BoxedStore`]) unless a consumer supplies frames.
-pub struct FlattenedTphtShard<const WORDS: usize, P: Probe = NoProbe, S: TphtStore<WORDS> = BoxedStore<WORDS>> {
+/// `S` is where the words live ([`TphtStore`]), and every use names it: the
+/// heap ([`BoxedStore`](super::store::BoxedStore)) or frames a consumer
+/// supplies.  There is no default (nor one for `P`, which would then not be
+/// last).  A kernel's heap is a fixed arena, and a table that drifts onto
+/// it without saying so is a cap waiting to be met.
+pub struct FlattenedTphtShard<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> {
     home: S,
     /// The spill destination; `None` on a home-only shard (`with_banks(n, 0)`).
     overflow: Option<ChainedTphtOverflow<WORDS, S>>,
@@ -198,7 +204,7 @@ pub fn banks_for_occupancy(num_blocks: usize, max_occ_pct: u8) -> usize {
     entries.div_ceil(BANK_NODES * 5).max(2)
 }
 
-impl<const WORDS: usize> FlattenedTphtShard<WORDS, NoProbe> {
+impl<const WORDS: usize, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS, NoProbe, S> {
     /// Build a shard with the zero-sized [`NoProbe`] and the default overflow
     /// size ([`default_banks`]).
     pub fn new(num_blocks: usize) -> Result<Self, TphtError> {
@@ -722,6 +728,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// The shard on the heap, named: no shard has a default store.
+    type Shard = FlattenedTphtShard<2, NoProbe, BoxedStore<2>>;
     use crate::tpht::measure::{Distribution, GRID_BLOCKS, GRID_SEEDS};
     use crate::tpht::miri_scaled;
 
@@ -752,7 +761,7 @@ mod tests {
                         let mut full_at: Vec<String> = Vec::new();
                         let mut hit_runs: Vec<(usize, usize)> = Vec::new();
                         for &seed in &seeds {
-                            let shard = FlattenedTphtShard::<2>::with_banks(blocks, banks)
+                            let shard = Shard::with_banks(blocks, banks)
                                 .expect("valid block and bank counts");
                             let mut inserted = 0usize;
                             let mut full = None;
@@ -840,7 +849,7 @@ mod tests {
         ] {
             for &distribution in Distribution::ALL.iter().take(dist_count) {
                 for &seed in GRID_SEEDS.iter().take(seed_count) {
-                    let shard = FlattenedTphtShard::<2>::with_banks(blocks, banks)
+                    let shard = Shard::with_banks(blocks, banks)
                         .expect("the pin's block and bank counts are valid");
                     for (i, key) in keys(distribution, seed, 0).take(entries).enumerate() {
                         let result = shard.insert(key, [key, !key], |v| v[0] == key);
@@ -966,12 +975,12 @@ mod tests {
     fn rejects_bad_block_counts() {
         for bad in [0usize, 3, 6, usize::MAX] {
             assert_eq!(
-                FlattenedTphtShard::<2>::new(bad).err(),
+                Shard::new(bad).err(),
                 Some(TphtError::BadBlockCount),
                 "a block count of {bad} must be rejected"
             );
         }
-        let shard = FlattenedTphtShard::<2>::new(1).expect("one block is a valid block count");
+        let shard = Shard::new(1).expect("one block is a valid block count");
         assert_eq!(shard.lookup(0, |v| v[0] == 0), None, "an empty shard resolves nothing");
     }
 
@@ -990,7 +999,7 @@ mod tests {
             // Task 1): `insert` reports where the entry went and `lookup`
             // returns `Found`; a home-only shard always answers "at home".
             let shard =
-                FlattenedTphtShard::<2>::with_banks(blocks, 0).expect("a power-of-two block count");
+                Shard::with_banks(blocks, 0).expect("a power-of-two block count");
             let lookup = |key: u64| {
                 shard.lookup(key, |v| v[0] == key).map(|found| {
                     assert!(
@@ -1067,7 +1076,7 @@ mod tests {
 
         // A full header: the seventeenth key for one block is refused.  A
         // home-only shard has nowhere to spill, whatever SPILL_THRESHOLD is.
-        let shard = FlattenedTphtShard::<2>::with_banks(1, 0).expect("one block");
+        let shard = Shard::with_banks(1, 0).expect("one block");
         for key in 0..HOME_SLOTS as u64 {
             shard
                 .insert(key, [key, !key], |v| v[0] == key)
@@ -1100,7 +1109,7 @@ mod tests {
         // Re-pinned from plan 03-06 on a home-only shard (plan 03-08 Task 1):
         // the constructor and the `insert`/`lookup` unwrapping change; what
         // the test asserts does not.
-        let shard = FlattenedTphtShard::<2>::with_banks(1, 0).expect("one block");
+        let shard = Shard::with_banks(1, 0).expect("one block");
         let ptr_a = shard
             .insert(a, [a, !a], |v| v[0] == a)
             .expect("the first key stores")
@@ -1130,7 +1139,7 @@ mod tests {
         // Re-pinned from plan 03-06 on a home-only shard (plan 03-08 Task 1);
         // the value returned by `insert` is now `Option<TinyPtr>` and `lookup`
         // returns `Found`, but nothing the test asserts is loosened.
-        let shard = Arc::new(FlattenedTphtShard::<2>::with_banks(1, 0).expect("one block"));
+        let shard = Arc::new(Shard::with_banks(1, 0).expect("one block"));
         let keys: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
         // Key 0 stays present for the whole run, so every reader has a
         // guaranteed hit whose value must never be torn.
@@ -1186,7 +1195,7 @@ mod tests {
     fn spill_past_threshold_goes_to_a_bank() {
         // One block, two banks, test threshold 2: the first two entries land
         // at home, the third spills and is found again through `lookup`.
-        let shard = FlattenedTphtShard::<2>::with_test_config(1, 2, 2, IndexChoice::MixedHalf)
+        let shard = Shard::with_test_config(1, 2, 2, IndexChoice::MixedHalf)
             .expect("one block and two banks");
         let keys = [0xA1u64, 0xB2, 0xC3];
         let first = shard
@@ -1229,7 +1238,7 @@ mod tests {
     fn home_only_shard_never_spills() {
         // A home-only shard applies no threshold: sixteen keys fill its slots
         // and the seventeenth is HomeFull, whatever SPILL_THRESHOLD is.
-        let shard = FlattenedTphtShard::<2>::with_banks(1, 0).expect("a home-only shard");
+        let shard = Shard::with_banks(1, 0).expect("a home-only shard");
         for key in 0..HOME_SLOTS as u64 {
             let ptr = shard
                 .insert(key, [key, !key], |v| v[0] == key)
@@ -1248,7 +1257,7 @@ mod tests {
             "the seventeenth key must report HomeFull"
         );
         // A shard with banks never returns HomeFull: entries spill instead.
-        let shard = FlattenedTphtShard::<2>::new(1).expect("a shard with banks");
+        let shard = Shard::new(1).expect("a shard with banks");
         for key in 0..(HOME_SLOTS as u64 * 2) {
             assert!(
                 shard.insert(key, [key, !key], |v| v[0] == key).is_ok(),
@@ -1269,7 +1278,7 @@ mod tests {
         let keys: Vec<u64> =
             (0..64u64).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1)).collect();
         let shard =
-            FlattenedTphtShard::<2>::with_test_config(blocks, banks, 2, IndexChoice::MixedHalf)
+            Shard::with_test_config(blocks, banks, 2, IndexChoice::MixedHalf)
                 .expect("a valid block and bank count");
         let mut model: BTreeMap<u64, [u64; 2]> = BTreeMap::new();
         let mut rng = SplitMix64::new(0x0000_0000_0000_0508);
@@ -1337,7 +1346,7 @@ mod tests {
 
         // Deterministic tail: a duplicate insert reports Exists whether the
         // first copy is at home or in a bank, and removing either works.
-        let shard = FlattenedTphtShard::<2>::with_test_config(1, 2, 2, IndexChoice::MixedHalf)
+        let shard = Shard::with_test_config(1, 2, 2, IndexChoice::MixedHalf)
             .expect("one block and two banks");
         let (k1, k2, k3) = (0x11u64, 0x22, 0x33);
         assert!(
@@ -1384,7 +1393,7 @@ mod tests {
         let blocks = miri_scaled(64, 64);
         let spill_count = miri_scaled(BANK_NODES, BANK_NODES);
         let bits = index_bits(blocks).expect("64 blocks");
-        let shard = FlattenedTphtShard::<2>::with_test_config(blocks, 1, 2, IndexChoice::MixedHalf)
+        let shard = Shard::with_test_config(blocks, 1, 2, IndexChoice::MixedHalf)
             .expect("64 blocks and one bank");
         // Find two home keys for every block; every block must hold its two
         // home entries before the spill loop, so the failing insert spills.
@@ -1455,7 +1464,7 @@ mod tests {
         let blocks = miri_scaled(1, 1);
         let banks = miri_scaled(2, 1);
         let shard = Arc::new(
-            FlattenedTphtShard::<2>::with_test_config(blocks, banks, 2, IndexChoice::MixedHalf)
+            Shard::with_test_config(blocks, banks, 2, IndexChoice::MixedHalf)
                 .expect("one block and a valid bank count"),
         );
         let keys: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -1529,7 +1538,7 @@ mod tests {
         let blocks = miri_scaled(1, 1);
         let probe = CountingProbe::new();
         let shard =
-            FlattenedTphtShard::<2, CountingProbe>::with_banks_and_probe(blocks, 0, probe.clone())
+            FlattenedTphtShard::<2, CountingProbe, BoxedStore<2>>::with_banks_and_probe(blocks, 0, probe.clone())
                 .expect("one block is a valid block count");
         let ptr = shard
             .insert(0x5EED, [0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444], |v| {
@@ -1566,7 +1575,7 @@ mod tests {
         let keys: Vec<u64> =
             (0..32u64).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1)).collect();
         let shard =
-            FlattenedTphtShard::<2>::with_banks(blocks, 0).expect("a power-of-two block count");
+            Shard::with_banks(blocks, 0).expect("a power-of-two block count");
         let mut model: BTreeMap<u64, ([u64; 2], TinyPtr)> = BTreeMap::new();
         let mut rng = SplitMix64::new(0x0000_0000_0000_013d);
         for step in 0..ops {
@@ -1636,7 +1645,7 @@ mod tests {
 
         // A stale pair is not undefined behaviour: it returns whatever the
         // slot now holds.  A one-block shard reuses slot 0 after a removal.
-        let shard = FlattenedTphtShard::<2>::with_banks(1, 0).expect("one block");
+        let shard = Shard::with_banks(1, 0).expect("one block");
         let stale = shard
             .insert(7, [7, !7], |v| v[0] == 7)
             .expect("the first key fits")
@@ -1677,7 +1686,7 @@ mod tests {
             }
             key += 1;
         }
-        let shard = FlattenedTphtShard::<2>::with_banks(blocks, 0).expect("two blocks");
+        let shard = Shard::with_banks(blocks, 0).expect("two blocks");
         let mut stored = vec![[0u64; 2]; HOME_SLOTS * blocks];
         for &key in first.iter().chain(last.iter()) {
             let (block, _) = feistel::split(key, bits);
@@ -1724,7 +1733,7 @@ mod tests {
         let mut failures: Vec<String> = Vec::new();
         for distribution in Distribution::ALL.iter().take(dist_count) {
             for &seed in GRID_SEEDS.iter().take(seed_count) {
-                let shard = FlattenedTphtShard::<2>::with_banks(blocks, banks)
+                let shard = Shard::with_banks(blocks, banks)
                     .expect("the grid's block and bank counts are valid");
                 for (i, key) in
                     crate::tpht::measure::keys(*distribution, seed, 0).take(entries).enumerate()
@@ -1789,7 +1798,7 @@ mod tests {
         // resolve (RESEARCH Pitfall 2, T-04-29).
         let blocks = miri_scaled(16, 4);
         let shard =
-            FlattenedTphtShard::<2>::with_banks(blocks, 0).expect("a power-of-two block count");
+            Shard::with_banks(blocks, 0).expect("a power-of-two block count");
         let key = 0x5EED_1234u64;
         let value = [0xAAAA_BBBB_CCCC_DDDDu64, 0x1111_2222_3333_4444];
         let ptr = shard
@@ -1836,7 +1845,7 @@ mod tests {
         // entries, and `read_slot` of it returns the entry's words.
         let blocks = miri_scaled(16, 4);
         let shard =
-            FlattenedTphtShard::<2>::with_banks(blocks, 0).expect("a power-of-two block count");
+            Shard::with_banks(blocks, 0).expect("a power-of-two block count");
         let bits = index_bits(blocks).expect("a power-of-two block count");
         let keys: Vec<u64> =
             (0..8u64).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1)).collect();
@@ -1877,7 +1886,7 @@ mod tests {
         // sweep may rebuild an id from a stale bitmap (T-04-31).
         let blocks = miri_scaled(16, 4);
         let shard =
-            FlattenedTphtShard::<2>::with_banks(blocks, 0).expect("a power-of-two block count");
+            Shard::with_banks(blocks, 0).expect("a power-of-two block count");
         let end = (HOME_SLOTS * blocks) as u32;
         assert_eq!(shard.read_slot(end), None, "one past the last slot is None");
         assert_eq!(shard.read_slot(u32::MAX), None, "u32::MAX is None");
@@ -1896,7 +1905,7 @@ mod tests {
         let blocks = miri_scaled(1, 1);
         let probe = CountingProbe::new();
         let shard =
-            FlattenedTphtShard::<2, CountingProbe>::with_banks_and_probe(blocks, 0, probe.clone())
+            FlattenedTphtShard::<2, CountingProbe, BoxedStore<2>>::with_banks_and_probe(blocks, 0, probe.clone())
                 .expect("one block is a valid block count");
         let value = [0xAAAA_BBBB_CCCC_DDDDu64, 0x1111_2222_3333_4444];
         let ptr = shard

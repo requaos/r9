@@ -428,7 +428,8 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
     page table first). The fork's copy walk keeps its guard against a record met twice, which
     can no longer happen: no block moves under a walk.
   - *Where the code is.* `ds/src/tpht/store.rs` (the `TphtStore` trait: where a shard's words
-    live; the heap-backed store every shard used to be, as the default; the overflow node type
+    live; the heap-backed store every shard used to be — no store is a default since the
+    owner's decision of 2026-11-28, and each use names its own; the overflow node type
     and the layout facts), `ds/src/tpht/growing.rs` (the growing table), enumeration in
     `flattened.rs`, `port/src/lib.rs` (a `tpht` re-export module, since the lint contract lets
     only `port` depend on `ds`, R4), `x86_64/src/maplog.rs` (the frame-backed store and the
@@ -530,9 +531,26 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
 - The reverse-map evictor is committed on `fix/evictor-reverse-map` and not pushed. Its `port/src/pagecache.rs`
   diff is the owner's to review under the Phase 5 waiver before any push; then how it lands is the owner's call.
 - The per-process TPHT mapping log is committed on `feat/tpht-mapping-log` in two commits (the
-  `ds` table, then the x86_64 log with the re-export and the records) and not pushed: its
-  `port/src/lib.rs` diff (the re-export) is the owner's to review before any push, with the
-  evictor's. aarch64's `Vec` log (a linear scan per fault) takes the same table after.
+  `ds` table, then the x86_64 log with the re-export and records), and so is the change that
+  followed it at the owner's word ("go for step 1"): no store is a default, the page cache's
+  shard names `BoxedStore` in so many words, and the kernels' code is byte for byte unchanged.
+  Not pushed: the `port/src` diffs on the branch (`lib.rs`'s re-export, `pagecache.rs` naming
+  the store) are the owner's to review before any push, with the evictor's.
+- **No default store, and what follows it (owner's decision, 2026-11-28).** Asked why the
+  heap-backed store stayed the default, the answer was that it kept the page cache's shard out
+  of the mapping-log change — inertia, not a verdict: that shard is the M10 cap (1,024 home
+  blocks, about 19,000 pages) on the fixed 32 MiB heap, and a default that quietly puts a new
+  table on a fixed heap is a cap waiting to be met. The owner took the recommendation: the
+  default is gone (committed), and on its word the rest follows on `feat/frame-backed-tpht`,
+  with each cumulative `port/src` diff shown before its commit: a frame-backed store in `port`
+  (a `Frames` source — take a zeroed frame, give it back, the kernel's address of a frame —
+  with the one `unsafe` block), the two-CPU log on it so that aarch64 shares the protocol
+  instead of a copy, the page cache's table growing on it under `PAGE_CACHE` (the next table
+  built before the lock and swapped inside; no reader tickets, since every page-cache
+  operation holds that lock), a lint-contract rule that keeps `BoxedStore` out of the kernel
+  crates, and at the end aarch64's `Vec` log (a linear scan per fault) on the same store. A
+  store carved from RAM at boot was set aside for metadata that really is per frame (the pin
+  counts, M5), and a heap that grows from the frame allocator as its own piece of work.
 - Plan Phase 5 with /gsd-plan-phase 5
 - When Phase 13 is planned (`/gsd-plan-phase 13`): its plan carries `SCALE-03` and `STOR-08` to `STOR-13`
   (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and

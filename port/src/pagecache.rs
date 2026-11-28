@@ -52,8 +52,9 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use ds::tpht::TphtError;
 use ds::tpht::flattened::{FlattenedTphtShard, banks_for_occupancy};
+use ds::tpht::store::BoxedStore;
+use ds::tpht::{NoProbe, TphtError};
 
 use crate::mcslock::{Lock, LockNode};
 use crate::mem::PhysAddr;
@@ -203,7 +204,10 @@ type Droppable = (PageKey, PhysAddr, PageKind);
 
 /// The mutable cache state, always taken under `PAGE_CACHE` (Rank 20).
 struct CacheState {
-    shard: FlattenedTphtShard<2>,
+    /// On the kernel heap, said here in so many words: no store is a
+    /// default, and nothing that names one can drift onto a fixed heap
+    /// without saying so.
+    shard: FlattenedTphtShard<2, NoProbe, BoxedStore<2>>,
     /// `key -> [(proc_slot, page_va)]` for shared frames.
     rmap: BTreeMap<u64, Vec<RmapEntry>>,
     /// FIFO of cacheable, currently droppable pages.
@@ -222,7 +226,7 @@ impl PageCache {
     /// production bank sizing for 85% occupancy.
     pub fn new(num_blocks: usize) -> Result<Self, PageCacheError> {
         let banks = banks_for_occupancy(num_blocks, 85);
-        let shard = FlattenedTphtShard::<2>::with_banks(num_blocks, banks)?;
+        let shard = FlattenedTphtShard::<2, NoProbe, BoxedStore<2>>::with_banks(num_blocks, banks)?;
         Ok(Self {
             state: Lock::new_ranked(
                 "palloc_hash",

@@ -28,9 +28,10 @@
 //! listing's 7-bit `unpack_tiny_ptr` is not used.  Every field is an atomic,
 //! and this module holds no `unsafe`.
 //!
-//! The words live in a [`TphtStore`](super::store::TphtStore): the heap by
-//! default ([`BoxedStore`](super::store::BoxedStore)), or frames a consumer
-//! supplies.  This module only asks the store for the chain head of a block
+//! The words live in a [`TphtStore`](super::store::TphtStore) the consumer
+//! names — the heap ([`BoxedStore`](super::store::BoxedStore)) or frames;
+//! there is no default.  This module only asks the store for the chain head
+//! of a block
 //! and for a bank's nodes, counters and cursors.
 
 use core::sync::atomic::Ordering;
@@ -38,7 +39,9 @@ use core::sync::atomic::Ordering;
 use core::sync::atomic::{AtomicU8, AtomicUsize};
 
 use super::feistel;
-use super::store::{BoxedStore, TphtStore};
+use super::store::TphtStore;
+#[cfg(test)]
+use super::store::BoxedStore;
 use super::TphtError;
 
 /// The number of overflow nodes in one bank: indices are `0..=254`, so a node
@@ -96,9 +99,9 @@ impl WritingHook {
 
 /// The overflow structure entries spill into: 255-node banks with two-choice
 /// placement and the two-phase [`WRITING`] publication.  The words live in
-/// `S`, a [`TphtStore`]: the heap for every shard on the page cache, frames
-/// for a consumer whose tables must not come from the heap.
-pub struct ChainedTphtOverflow<const WORDS: usize, S: TphtStore<WORDS> = BoxedStore<WORDS>> {
+/// `S`, a [`TphtStore`] the consumer names: the heap, or frames for a
+/// consumer whose tables must not come from it.
+pub struct ChainedTphtOverflow<const WORDS: usize, S: TphtStore<WORDS>> {
     store: S,
     #[cfg(test)]
     hook: WritingHook,
@@ -361,6 +364,9 @@ mod tests {
     use super::*;
     use crate::tpht::miri_scaled;
 
+    /// The overflow on the heap, named: no shard has a default store.
+    type Overflow = ChainedTphtOverflow<2, BoxedStore<2>>;
+
     /// SplitMix64: a tiny seeded PRNG so every randomized test reproduces
     /// from its literal seed (no `rand`, no `proptest`).
     struct SplitMix64(u64);
@@ -415,7 +421,7 @@ mod tests {
         let keys: Vec<u64> =
             (0..32u64).map(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1)).collect();
         let overflow =
-            ChainedTphtOverflow::<2>::new(blocks, banks).expect("a power-of-two block count");
+            Overflow::new(blocks, banks).expect("a power-of-two block count");
         let mut model: BTreeMap<(usize, u64), [u64; 2]> = BTreeMap::new();
         let mut rng = SplitMix64::new(0x0000_0000_0000_0307);
         for step in 0..ops {
@@ -494,7 +500,7 @@ mod tests {
             feistel::fingerprint(b),
             "the pair must share a 16-bit fingerprint"
         );
-        let overflow = ChainedTphtOverflow::<2>::new(1, 1).expect("one block and one bank");
+        let overflow = Overflow::new(1, 1).expect("one block and one bank");
         overflow.insert(0, a, [a, !a]).expect("the first key stores");
         overflow
             .insert(0, b, [b, !b])
@@ -516,7 +522,7 @@ mod tests {
         // Spread the 255 inserts over many blocks so each chain scan is short:
         // the capacity is a property of the bank, not of one block's chain.
         let blocks = miri_scaled(64, 64);
-        let overflow = ChainedTphtOverflow::<2>::new(blocks, 1).expect("one bank");
+        let overflow = Overflow::new(blocks, 1).expect("one bank");
         for key in 0..BANK_NODES as u64 {
             overflow
                 .insert(key as usize % blocks, key, [key, !key])
@@ -533,7 +539,7 @@ mod tests {
 
     #[test]
     fn two_choice_fails_over_to_second_bank() {
-        let overflow = ChainedTphtOverflow::<2>::new(2, 2).expect("two blocks and two banks");
+        let overflow = Overflow::new(2, 2).expect("two blocks and two banks");
         let (first, second) = overflow.candidate_banks(0);
         assert_ne!(first, second, "two banks give a block two distinct candidates");
         assert_eq!(
@@ -562,7 +568,7 @@ mod tests {
         // The empty answers (`None`, `false`) are right for an empty
         // structure; this test is a regression guard from the RED skeleton on.
         let overflow =
-            ChainedTphtOverflow::<2>::new(miri_scaled(1, 1), 1).expect("one block and one bank");
+            Overflow::new(miri_scaled(1, 1), 1).expect("one block and one bank");
         assert_eq!(overflow.lookup(0, 0xDEAD_BEEF), None, "an empty overflow resolves nothing");
         assert!(!overflow.remove(0, 0xDEAD_BEEF), "an empty overflow removes nothing");
     }
@@ -586,7 +592,7 @@ mod tests {
         let mut min_fraction = 1.0f64;
         for &seed in &FILL_SEEDS[..seed_count] {
             let overflow =
-                ChainedTphtOverflow::<2>::new(blocks, banks).expect("a power-of-two block count");
+                Overflow::new(blocks, banks).expect("a power-of-two block count");
             let mut rng = SplitMix64::new(seed);
             let mut used = 0;
             let mut steps = 0;
@@ -640,7 +646,7 @@ mod tests {
         // one bank under Miri makes them share the single bank.
         let banks = miri_scaled(2, 1);
         let overflow =
-            Arc::new(ChainedTphtOverflow::<2>::new(blocks, banks).expect("a valid bank count"));
+            Arc::new(Overflow::new(blocks, banks).expect("a valid bank count"));
         let barrier = Arc::new(Barrier::new(threads));
         let mut handles = Vec::new();
         for thread_index in 0..threads {
@@ -687,7 +693,7 @@ mod tests {
         // bank under Miri still holds the 30-operation floor.
         let banks = miri_scaled(2, 1);
         let overflow = Arc::new(
-            ChainedTphtOverflow::<2>::new(1, banks).expect("one block and a valid bank count"),
+            Overflow::new(1, banks).expect("one block and a valid bank count"),
         );
         let barrier = Arc::new(Barrier::new(readers + 1));
         let mut handles = Vec::new();
@@ -736,7 +742,7 @@ mod tests {
         let ops = miri_scaled(50, 30);
         let banks = miri_scaled(2, 1);
         let overflow =
-            Arc::new(ChainedTphtOverflow::<2>::new(threads, banks).expect("a valid bank count"));
+            Arc::new(Overflow::new(threads, banks).expect("a valid bank count"));
         let barrier = Arc::new(Barrier::new(threads));
         let mut handles = Vec::new();
         for thread_index in 0..threads {

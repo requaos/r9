@@ -18,13 +18,15 @@
 //! store is in use.  The `unsafe` left under `tpht` is the growing table's
 //! (`super::growing`): the atomic pointer to the table it owns.
 //!
-//! [`BoxedStore`] is the default: the kernel heap, which is where the shard
-//! has always allocated and where the page cache's one shard still lives.  A
-//! consumer whose tables must not come from the heap — the per-process
-//! mapping log, whose size grows with what a process maps — supplies its
-//! own implementation over frames; [`home_layout`] and [`bank_layout`] are
-//! the sizes such an implementation lays out, and [`OverflowNode`] is the
-//! type its memory must be able to hold.
+//! No store is the default: every shard names the one it is built on.  The
+//! heap-backed [`BoxedStore`] is where every shard's words lived until
+//! 2026-11-28; a use that wants the heap names it (the page cache's shard
+//! for now, and the tests and benches).  A consumer whose tables must not
+//! come from a fixed heap — the per-process mapping log, whose size grows
+//! with what a process maps — supplies its own implementation over frames;
+//! [`home_layout`] and [`bank_layout`] are the sizes such an implementation
+//! lays out, and [`OverflowNode`] is the type its memory must be able to
+//! hold.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -156,8 +158,8 @@ struct Bank<const WORDS: usize> {
     cursor: AtomicUsize,
 }
 
-/// A store on the heap, in `Box`ed slices: the shard's own storage, and the
-/// default of every shard type parameter.
+/// A store on the heap, in `Box`ed slices.  Never a default: a use that
+/// wants it names it.
 pub struct BoxedStore<const WORDS: usize> {
     headers: Box<[TphtBucketHeader]>,
     arena: Box<[[AtomicU64; WORDS]]>,

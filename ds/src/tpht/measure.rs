@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 
 use super::chained::BANK_NODES;
 use super::flattened::{FlattenedTphtShard, IndexChoice};
-use super::{HOME_SLOTS, index_bits};
+use super::store::BoxedStore;
+use super::{HOME_SLOTS, NoProbe, index_bits};
 
 /// The grid's block count (2^14), fixed before the measurement.
 pub(crate) const GRID_BLOCKS: usize = 16_384;
@@ -140,7 +141,7 @@ pub(crate) fn home_hit_fraction(
 ) -> (usize, usize) {
     let entries = entries_at(blocks, percent);
     let shard =
-        FlattenedTphtShard::<2>::with_test_config(blocks, banks, threshold, IndexChoice::MixedHalf)
+        FlattenedTphtShard::<2, NoProbe, BoxedStore<2>>::with_test_config(blocks, banks, threshold, IndexChoice::MixedHalf)
             .expect("the measurement's block and bank counts are valid");
     for (i, key) in keys(distribution, seed, 0).take(entries).enumerate() {
         let result = shard.insert(key, [key, !key], |v| v[0] == key);
