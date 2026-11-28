@@ -244,23 +244,25 @@ Plans:
 
 ### v3.4 Storage and Graphics (Planned)
 
-**Milestone Goal:** Content-addressed storage with snapshots and garbage collection runs on the cluster and passes the permission suites, and rio renders hardware-accelerated 3D.
+**Milestone Goal:** Content-addressed storage with snapshots and garbage collection, sized for hundreds of terabytes and for names longer than 2048 characters, runs on the cluster and passes the permission suites, and rio renders hardware-accelerated 3D.
 
-- [ ] **Phase 13: Guide Phase 6 - Storage Engine and Cluster Permission Suites** - BLAKE3 Venti, Chained-TPHT score index, Fossil snapshots, GC with TRIM, permission suites on minimega
+- [ ] **Phase 13: Guide Phase 6 - Storage Engine and Cluster Permission Suites** - BLAKE3 Venti, Chained-TPHT score index, Fossil snapshots, GC with TRIM, permission suites on minimega; the storage engine sized for the owner's target (SCALE-03, STOR-08 to STOR-13)
 - [ ] **Phase 14: Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit)** - native `devdraw`, VirtIO-GPU Venus, host blit, hardware triangle in rio
 
 #### Phase 13: Guide Phase 6 - Storage Engine and Cluster Permission Suites
-**Goal**: Storage is content-addressed by BLAKE3 with deduplication, snapshots and garbage collection, and the cluster's permission, lease and federation behaviour is verified on a 12-node testbed.
+**Goal**: Storage is content-addressed by BLAKE3 with deduplication, snapshots and garbage collection, the cluster's permission, lease and federation behaviour is verified on a 12-node testbed, and the engine is sized for the owner's target: hundreds of terabytes, names longer than 2048 characters.
 **Depends on**: Phase 5, Phase 6, Phase 12
-**Requirements**: STOR-01, STOR-02, STOR-03, STOR-04, STOR-05, STOR-06, STOR-07, PERM-01, PERM-02, PERM-03, PERM-04, PERM-05
+**Requirements**: STOR-01, STOR-02, STOR-03, STOR-04, STOR-05, STOR-06, STOR-07, STOR-08, STOR-09, STOR-10, STOR-11, STOR-12, STOR-13, SCALE-03, PERM-01, PERM-02, PERM-03, PERM-04, PERM-05
 **Success Criteria** (what must be TRUE):
   1. Writing identical content twice stores one block and reads back by score, the score is the same before and after compression, and round trips across compression tiers return identical bytes.
   2. A score lookup verifies the full 32-byte score, so a collision on the folded 64-bit hint never returns the wrong data.
   3. A Fossil snapshot sends its surviving roots to Venti, mark-and-sweep reclaims unreferenced blocks, and TRIM is issued for contiguous purged runs.
   4. PT Suites 1, 2 and 3 pass on the minimega testbed: pair and team file sharing with group leadership, lease coherence with anti-splicing, and two-domain federation with unregistered users mapped to UID 9999.
   5. PT Suite 5 (mail and chat visibility) passes, or has been explicitly deferred.
+  6. The engine is sized for the owner's target (SCALE-03): every block, arena, offset and size field is 64 bits wide and host tests round-trip values past 32 bits through the on-disk format (STOR-08); a file past 4 GiB is written across a 300 TiB sparse device, read back whole and removed (STOR-09); the engine's structures take their size from the store and the machine, outside the fixed kernel heap, and a line names each size and what set it (STOR-10).
+  7. On the same store a path and an element name of 2100 characters are created, found, renamed and removed (STOR-11) and a directory of at least 10,000 entries is listed, looked up and pruned without loss (STOR-12); device memory is mapped above 4 GiB and DMA reaches frames above 4 GiB, or the plan records why a leg could not be run and what replaced it (STOR-13).
 **Plans**: TBD
-**Open questions**: W8 (UID 0 `adm` versus `glenda`), W9 (`alice` present but test needs her absent), W10 (Suite 3 mounts `venti03` across VLANs with no route; `archive.r9` server unnamed). Note N6 (`chat-rs` is defined in no document, so Suite 5 needs a definition or deferral). PT Suite 4 (crypto sibling isolation) is retired with software cryptographic memory. Snapshot GC is verified under SMP. The `TagEntry` nonce field (AC superset) is decided at planning. Landing site `venti/` does not exist at HEAD.
+**Open questions**: W8 (UID 0 `adm` versus `glenda`), W9 (`alice` present but test needs her absent), W10 (Suite 3 mounts `venti03` across VLANs with no route; `archive.r9` server unnamed). Note N6 (`chat-rs` is defined in no document, so Suite 5 needs a definition or deferral). PT Suite 4 (crypto sibling isolation) is retired with software cryptographic memory. Snapshot GC is verified under SMP. The `TagEntry` nonce field (AC superset) is decided at planning. Landing site `venti/` does not exist at HEAD. Scale, to decide at planning against SCALE-03 and STOR-08 to STOR-13 (`.planning/SCALE-AUDIT.md` section 9 has the evidence): the `TagEntry` sizes (`u16` in the guide, one short of a full 64 KiB block) and the engine's block size; the rule that sizes the score index and caches from the store and the machine, with the guide's 16 MB head array as the floor; how device memory above 4 GiB is mapped; and how a disk-backed root boots on a UEFI machine, which is untested today.
 
 #### Phase 14: Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit)
 **Goal**: rio draws natively on q35 and a Vulkan program renders on the host GPU into a rio window without CPU copies.

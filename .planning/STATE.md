@@ -244,11 +244,11 @@ None yet.
   multi-page seed was not mirrored), and the userland shell builds a command name in a
   1024-byte buffer and reports no reason when it does not fit. SCALE-02 is ticked; SCALE-03
   (storage) is open. Record: `.planning/SCALE-AUDIT.md` section 8.
-- **Defect (4) and CI on `main` — fixed 2026-11-28, awaiting the owner's review.** The five branches above are on
-  `main` and `origin` (`9daa0d5`); CI on that commit has the xtask tests job red and 7 of 13 gate jobs red. The fixes are
-  ten commits on a stack over `main` (branches `fix/rfork-bss-sweep-data-tail`, `fix/x86_64-kstack-32k-guard`,
-  `fix/x86_64-tsc-rate-pit-crosscheck`, `test/port-steal-pin-host-scheduling`, the records on
-  `docs/ci-gates-2026-11-28` at the tip; local, nothing pushed),
+- **Defect (4) and CI on `main` — fixed 2026-11-28, on `main` with the owner's approval.** The five branches above were on
+  `main` and `origin` (`9daa0d5`); CI on that commit had the xtask tests job red and 7 of 13 gate jobs red. The fixes are
+  ten commits on a stack over `main` plus this record (`582c65b`, fast-forwarded and pushed: `main` = `origin/main`,
+  and GitHub CI on it is green, xtask 10 of 10 jobs and gates 13 of 13; the stack's own branches are local and
+  contained in `main`),
   each its own cause: `d63c2a4` defect (4) itself — the shared-memory fork's sweep zero-filled the page the data
   segment ends in whenever the parent had not touched it, so a program's statically initialised data was destroyed at
   its first such fork (the C library's heap pool lost its lock hook; every 9P server the boot chain forks that way
@@ -285,6 +285,21 @@ None yet.
   before and after the server's announce picked its port. Why, is not found (sixty further runs with every network
   read's offset traced did not reproduce it). Records: `.planning/debug/x86_64-rfork-sweep-data-tail.md`,
   `.planning/debug/x86_64-ci-gates-2026-11-28.md`.
+- **Storage scale target — recorded with Phase 13, 2026-11-28, at the owner's request.** The owner has storage on the
+  roadmap and asked that the scaling requirements be recorded in the storage section of the planning documents, so
+  that following the plan there satisfies them. `SCALE-03` had stood under "scale targets" as "verification to be
+  planned with the storage engine", outside every phase's requirement list. It is now a requirement of ROADMAP
+  Phase 13: `SCALE-03` in the Storage Engine section of `.planning/REQUIREMENTS.md`, met when `STOR-08` to
+  `STOR-13` are — 64-bit addresses, offsets and sizes end to end, with host tests through the on-disk format past
+  32 bits; a file past 4 GiB written across a 300 TiB sparse device and read back whole; the engine's structures
+  sized from the store and the machine, outside the fixed kernel heap; names and paths past 2048 characters and
+  directories past one block on a writable filesystem; device memory above 4 GiB mapped and DMA reaching frames
+  above 4 GiB. Each names its leg. ROADMAP Phase 13 lists them in its requirements and its success criteria, the
+  traceability table carries them, and `.planning/SCALE-AUDIT.md` section 9 holds the evidence, among it two facts
+  for the planning: the guide's `TagEntry` sizes are `u16`, one short of a full 64 KiB block, and its 16 MB index
+  head array holds at most 16 million heads against about 1.7 billion blocks in a 100 TiB store. A correction of
+  the same date: the audit had named the executed-image page cache's 32-bit page index as a storage bound; it is
+  one on a program's virtual size, not on stored files.
 - **Pre-existing and carried:** repo-wide `cargo fmt --all -- --check` is red; the docs still pin r9 at `c787ce9`
   while `crypto/`, `ds/` and the wire foundation now exist — re-verify every landing-site path when its phase is
   planned. (`cargo xtask clippy --arch aarch64 --config virtshell` passes at `9daa0d5` and on the stack: exit 0,
@@ -333,3 +348,7 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
 ## Operator Next Steps
 
 - Plan Phase 5 with /gsd-plan-phase 5
+- When Phase 13 is planned (`/gsd-plan-phase 13`): its plan carries `SCALE-03` and `STOR-08` to `STOR-13`
+  (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and
+  decides the four points the roadmap lists under the phase's open questions against `.planning/SCALE-AUDIT.md`
+  section 9.

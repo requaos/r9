@@ -55,7 +55,7 @@ The OS boots to rio on QEMU q35 at every commit. This golden invariant outranks 
 - [ ] SMP scale-out past two CPUs, the full arm64 HVF series and the WINDOWS items (SMP-05/06/10, Phase 8)
 - [ ] `libstd_r9` native Rust `std` (STD, Phase 9)
 - [ ] Track P: Harvey kernel devices, base CLI and complex userland in idiomatic Rust; no compiler port (KDEV, CLI, USER, Phases 10-12)
-- [ ] Venti/Fossil BLAKE3 storage engine and cluster permission suites (STOR, PERM, Phase 13)
+- [ ] Venti/Fossil BLAKE3 storage engine and cluster permission suites (STOR, PERM, Phase 13); the engine is sized for the owner's target, hundreds of terabytes and names past 2048 characters (SCALE-03, STOR-08 to STOR-13; `.planning/SCALE-AUDIT.md` section 9)
 - [ ] `#G` Venus 3D acceleration and `draw(3)` host blit (GFX, Phase 14)
 - [ ] Self-hosting toolchain: rustc, rust-lld, vendored APEX, elf2aout; Harvey's C compilers and classic APE carried as bootstrap binaries (SELF, Phase 15)
 - [ ] Harvey retired: archived read-only after the amended deprecation checklist passes (RETIRE, Phase 16)

@@ -24,8 +24,9 @@ branch tip's kernel (`481a330`); "read" means taken from the source;
    fails silently: 2 GiB and 4 GiB boot to the prompt; 8 GiB hangs before its
    first line of output (measured).
 3. The kernel rejects every path argument longer than 127 bytes (read).
-4. No storage stack exists yet; the page cache's page index is 32-bit, a
-   16 TiB ceiling per image (read).
+4. No storage stack exists yet; its wire already carries 64-bit offsets, and
+   the engine's own records are where the width has to be kept (read;
+   corrected 2026-11-28, section 9).
 
 ## 1. Memory
 
@@ -60,7 +61,7 @@ qemu-system-x86_64 ... -m 4096M  # reaches the "% " prompt
 |---|---|---|---|
 | S1 | No block device driver exists (no NVMe, AHCI or virtio-blk); the storage engine is unplanned work (ROADMAP Phase 13). | | read |
 | S2 | The 9P2000.aead wire carries file offsets and cursors as `u64` and Qid paths as `u64`; `iounit` is `u32`; bodies are 4 KiB pages. | `rfc-9p2000-aead.md:277-280,14` | read |
-| S3 | The page cache key's page index is `u32`: 16 TiB per image. | `port/src/pagecache.rs:55-57` | read |
+| S3 | The executed-image page cache is keyed by `(image_id, page_idx)` with a 32-bit page index taken from the page's *virtual address* (`text_page_key`: `va >> 12`): it bounds a program's virtual size at 16 TiB, and is not the path a disk-backed file's pages take (the storage engine's cache does not exist yet). Corrected 2026-11-28: this row first named the 32-bit index as a storage bound; it is none. | `port/src/pagecache.rs:55-57`, `x86_64/src/proc.rs:298-299` | read |
 | S4 | The boot RAM-disk filesystem uses `u32` block offsets. Boot-only; not the path a disk-backed root takes. | `port/src/paqfs.rs:69,170` | read |
 
 ## 3. Paths
@@ -106,9 +107,12 @@ qemu-system-x86_64 ... -m 4096M  # reaches the "% " prompt
    variable-length process name (P3); every kernel device server's element
    bound checked (P4); an element-name maximum and length-counted names
    required in the storage design (P5).
-6. **Storage.** 64-bit block addresses, offsets and sizes end to end; the page
-   cache key's page index to `u64` (S3); page-cache and index structures
-   sized for RAM rather than the boot image.
+6. **Storage.** 64-bit block addresses, offsets and sizes end to end;
+   the engine's cache and index keyed 64 bits wide (the executed-image
+   page cache's 32-bit index (S3) is not on a stored file's path —
+   corrected 2026-11-28, section 9); the engine's structures sized for the
+   machine rather than the boot image.  Recorded 2026-11-28 as `SCALE-03`
+   and `STOR-08` to `STOR-13`, requirements of ROADMAP Phase 13.
 7. **Verification.** A large-memory boot leg (cheap: QEMU only backs guest
    memory the guest writes — today's 32 GiB run cost nothing) and long-path
    and large-file cases in the test harness, whose VMs are 2 GiB today.
@@ -262,7 +266,11 @@ Limits that are not the kernel's, recorded for the owner:
 
 The third target is hundreds of terabytes of storage.  There is no block
 device driver and no storage engine yet (S1; ROADMAP Phase 13), so this is
-what that phase has to carry, not a change made now.
+what that phase has to carry, not a change made now.  Since 2026-11-28 it
+is carried as requirements of Phase 13 itself: `SCALE-03`, met when
+`STOR-08` to `STOR-13` are (`.planning/REQUIREMENTS.md`, Storage Engine;
+`.planning/ROADMAP.md`, Phase 13).  Each requirement names the leg that
+verifies it; this section is the evidence behind them.
 
 Holds today, and must keep holding end to end:
 
@@ -273,37 +281,83 @@ Holds today, and must keep holding end to end:
 
 Does not hold, and belongs to the engine:
 
-- **The page cache's key is `(image_id: u32, page_idx: u32)`**
-  (`port/src/pagecache.rs`): 16 TiB of 4 KiB pages per image (S3).  The
-  page index wants `u64`, in the key and in the TPHT's packed word; a
-  contained change, and the first to make.
-- **The page cache is sized for the boot image, not the machine**: 1024
-  TPHT home blocks (`PAGE_CACHE_BLOCKS`, `x86_64/src/pagealloc.rs`), for
-  the image's text pages.  It wants a size set at boot from the machine's
-  RAM, an absolute one as the frame pools' targets now are.
+- **The storage engine's cache and index need 64-bit keys of their
+  own.**  The page cache that exists (`port/src/pagecache.rs`) caches the
+  pages of *executed images*, keyed by `(image_id, page_idx)` where the
+  page index is the page's virtual address (`x86_64/src/proc.rs`,
+  `text_page_key`): it bounds a program's virtual size at 16 TiB and is
+  not on the path of a file's stored pages.  (An earlier version of this
+  section named its 32-bit index as the first thing to widen; that was
+  wrong, it is no bound on stored files.)  STOR-02 already keys the
+  Venti index by the full 32-byte score, and its `arena_offset` is `u64`;
+  the Fossil cache's key (score, or arena and block) is a Phase 13
+  decision, and the wire's `u64` offsets are what bound file sizes until
+  then (STOR-08).
+- **The guide's tag record cannot name a full super-block.**  The
+  implementation guide's `TagEntry` carries `compressed_size: u16` and
+  `original_size: u16` (IG 7.2 in
+  `r9-implementation-guide-amended-v3.md`; compendium 6.2 in
+  `r9-architecture-and-code-v4.md`), which cap a block at 65535 bytes:
+  one short of the 64 KiB data super-block the same section defines.
+  Whether a block may fill a super-block or the engine's block size stays
+  below it is a Phase 13 decision; either way the sizes must hold the
+  engine's largest block, and block and arena numbers past 2^32 must
+  survive the real encode and decode (STOR-08).
+- **A store of hundreds of terabytes can be tested here without the
+  hardware.**  The development host's filesystem (btrfs) accepts a sparse
+  file truncated to 1 PiB and keeps no blocks on disk for it (measured
+  2026-11-28: 16 TiB, 300 TiB, 256 TiB and 1 PiB, 0 blocks each).  A
+  300 TiB sparse image as the guest's block device exercises block
+  numbers past 2^32 at 64 KiB blocks (2^32 of them make 256 TiB) and
+  offsets in the last terabyte; only the blocks a leg writes reach disk
+  (STOR-09).
+- **Sized for the machine, not the boot image.**  The executed-image
+  cache is 1024 TPHT home blocks (`PAGE_CACHE_BLOCKS`,
+  `x86_64/src/pagealloc.rs`), sized for the boot image's text pages: a cap
+  of M10, and a model of what the engine must not do.  The guide's
+  16 MB index head array (IG 7.1) holds at most 16 million heads, against
+  about 1.7 billion 64 KiB blocks in a 100 TiB store; and the engine's
+  per-block structures (the mark-and-sweep `ArenaPresence` and
+  `ReferencedBlocks` of STOR-06) are one per block of the store.  Their
+  sizes follow the store and the machine by a stated rule with a stated
+  floor, and they come from the frame allocator, not the fixed 32 MiB
+  kernel heap (M6): the memory model's rule applied to the engine
+  (STOR-10).
 - **Element names on disk**: 9P strings and directory entries carry a
   `u16` length, and the kernel takes paths to `PATHMAX` (16 KiB, section
-  8); the on-disk format must store a name at least that long (P5).
+  8); the on-disk format must store a name at least that long (P5), and a
+  directory must work with more entries than one block holds (STOR-11,
+  STOR-12).
 - The boot RAM-disk filesystem's `u32` fields (S4) are boot-only; a
   disk-backed root does not go through them.
 
-What a large machine adds (from section 1):
+What a large machine adds (from section 1), all STOR-13:
 
 - **Device memory above 4 GiB (M8).**  On this QEMU venue the whole PCI
   hole stays below 4 GiB at every RAM size measured, so nothing exercised
   it and `kaddr` still panics there.  A real server's firmware may place
   NVMe BARs high, and the storage phase then needs a mapping facility for
   device memory; the direct map's table helpers (`x86_64/src/directmap.rs`)
-  are the place to build it.
+  are the place to build it.  Whether a QEMU device can be given a BAR
+  above 4 GiB, to test it, is not yet known.
 - **64-bit DMA (M12)**: there is no IOMMU, and whether every DMA path is
-  64-bit was not checked.
+  64-bit was not checked.  The target machine has RAM far above 4 GiB, so
+  a driver that addresses 32 bits would fail there.
 - **Booting from disk (M13)**: today's boot is BIOS + GRUB from an ISO;
-  large machines boot via UEFI, untested.
+  large machines boot via UEFI, untested.  A disk-backed root needs the
+  boot path decided, and the decision recorded.
 - The frame number is `u32` (M11): 16 TiB of RAM; not a storage bound, but
-  the page cache's backing on a machine that large.
+  the memory model's ceiling to keep in view on a machine that large.
 
-Verification to plan with the engine: a file past 4 GiB read and written
-back whole; a path and an element name beyond 2048 characters created,
-found and removed on a writable filesystem (none exists today: the boot
+The legs to plan with the engine are the requirements' own: host tests
+through the on-disk encode and decode past 32 bits (STOR-08); a file past
+4 GiB written across a 300 TiB sparse device and read back whole
+(STOR-09); sizes named at mount and read at two machine sizes (STOR-10); a
+path and an element name of 2100 characters created, found, renamed and
+removed on a writable filesystem, which does not exist today (the boot
 filesystem is read-only, which is why the paths leg of section 8 stops at
-a lookup); a directory with more entries than fit one block.
+a lookup) (STOR-11); a directory of at least 10,000 entries (STOR-12); a
+BAR above 4 GiB mapped and DMA through buffers above 4 GiB (STOR-13).
+What this section may not do is grow a requirement: the numbers a leg
+uses are in the requirements, and changing one is an owner decision
+recorded there.
