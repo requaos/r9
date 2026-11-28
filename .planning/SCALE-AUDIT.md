@@ -161,10 +161,18 @@ sleep fix; local, nothing pushed):
   fault asked "is this page mapped?" by scanning it. A process mapping 1 GiB
   needed an 8 MiB heap vector, then a 16 MiB one, where the heap ran out
   (`oom: Layout { size: 16777216 }`), after a quarter of a million linear
-  scans. It is now a radix tree keyed by address (`x86_64/src/maplog.rs`):
-  four levels of 512-entry nodes, each one page from the frame allocator;
-  insert, lookup and removal take a few table reads; about one page per 512
-  mapped pages; no `unsafe` of its own.
+  scans. It was first made a radix tree keyed by address (four levels of
+  512-entry nodes, each one page from the frame allocator), and on
+  2026-11-28, at the owner's direction, a growing Flattened TPHT on frames
+  (`x86_64/src/maplog.rs`, on `ds/src/tpht`): 16 home blocks without overflow
+  banks to start (two frames), banks and doubling at 85% from 256 blocks,
+  one old block moved at a time when the table doubles. Nothing that grows
+  with what a process maps comes from the heap; the one heap object is a
+  table's descriptor (about 350 bytes, one or two per process). Measured on
+  the host, a record being one 4 KiB page: a process with 65,536 pages
+  scattered over the user half holds 3.2 MiB of table where the tree held
+  458 MiB, and a process mapping 1 GiB contiguous holds 12.8 MiB where the
+  tree held 2 MiB. aarch64's log is still the `Vec`.
 - **Found on the way, M15: a console line per fault.** Every demand page-in
   printed a line (a console lock and thirty-odd UART bytes a page). The lines
   are now behind the `faulttrace` boot token.

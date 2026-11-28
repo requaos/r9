@@ -497,7 +497,19 @@ fn zero_page(pa: u64) {
 
 /// The host-test page arena: leaked-on-free pages would accumulate
 /// across the module's tests — track and actually free so test counts
-/// stay honest.  Layout is the constant 4096/4096.
+/// stay honest.  Layout is the constant 4096/4096.  What this thread has
+/// out is counted, so a test can prove a structure gave every frame back.
+#[cfg(test)]
+thread_local! {
+    static FRAMES_OUT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Frames this thread's seam has allocated and not got back (tests).
+#[cfg(test)]
+pub(crate) fn frames_outstanding() -> usize {
+    FRAMES_OUT.with(|out| out.get())
+}
+
 #[cfg(test)]
 pub(crate) fn alloc_phys_page() -> Result<u64> {
     use alloc::alloc::{Layout, alloc};
@@ -507,6 +519,7 @@ pub(crate) fn alloc_phys_page() -> Result<u64> {
     if p == 0 {
         return Err("page alloc failed");
     }
+    FRAMES_OUT.with(|out| out.set(out.get() + 1));
     zero_page(p);
     Ok(p)
 }
@@ -517,6 +530,7 @@ pub(crate) fn free_phys_page(pa: u64) {
     let layout = Layout::from_size_align(PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap();
     // SAFETY: pa was produced by this seam's alloc with this layout.
     unsafe { dealloc(pa as *mut u8, layout) };
+    FRAMES_OUT.with(|out| out.set(out.get() - 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -1812,16 +1826,16 @@ impl Proc {
     /// evictor is the only path that frees it.  The proc's reverse-map
     /// entries are removed.
     pub fn free_user_mappings(&mut self) {
-        // The log leaves the proc first (the old Vec was taken the same
-        // way): the evictor on another CPU reads procs' logs under
-        // PROC_TABLE, and it must find this one empty while its index
-        // pages go back.  The taken log drops, and frees them, at the
-        // end of the walk.
-        let records = core::mem::take(&mut self.mapping_log);
+        // The log leaves the proc first, under PROC_TABLE: the evictor and
+        // brk's sibling arm on another CPU reach a log through the table,
+        // so once this returns nobody else can be in the old one, and they
+        // must find this one empty while its frames go back.  The taken
+        // log drops, and frees them, at the end of the walk.
+        let records = self.mapping_log.take();
         let slot = self.rmap_slot();
         let cache = crate::pagealloc::page_cache();
         let image_id = self.text_source.as_ref().map(|source| source.image_id);
-        for rec in records {
+        records.for_each(|rec| {
             pml4_unmap_user(self.pml4_pa, rec.va);
             let cached = match (cache, image_id) {
                 (Some(cache), Some(image_id)) => {
@@ -1838,7 +1852,8 @@ impl Proc {
             if !cached && release_user_page(rec.phys as u64) {
                 free_phys_page(rec.phys as u64);
             }
-        }
+        });
+        drop(records);
         // The entries go AFTER the walk, and that order is the evictor's:
         // while a record of this proc's is gone but its entry remains, the
         // evictor keeps the frame (an entry without a record is never read
@@ -3466,11 +3481,15 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64) -> Result<u64> {
     // PML4 and kstack by their recorded PAs.
     if let Err(msg) = rfork_copy(parent, &mut child, frame, flag) {
         child.state = ProcState::Moribund;
-        for rec in core::mem::take(&mut child.mapping_log) {
+        // The child is mid-construction and was never enqueued, so nobody
+        // else can be in its log: taken and dropped on this CPU.
+        let log = child.mapping_log.take();
+        log.for_each(|rec| {
             if release_user_page(rec.phys as u64) {
                 free_phys_page(rec.phys as u64);
             }
-        }
+        });
+        drop(log);
         for pa in core::mem::take(&mut child.mapping_tables) {
             free_phys_page(pa);
         }
@@ -3524,6 +3543,40 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
         .map_err(|_| "rfork: child mapping record failed")
 }
 
+/// The copy arm of the fork, for one parent mapping (always for
+/// Text/Stack/Tos; for Data/Bss without RFMEM): the parent's bytes copy
+/// through the two pages' kernel aliases into the child's fresh page, which
+/// maps into the child's table at the same VA with the same segment kind.
+fn rfork_copy_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+    let pa = alloc_phys_page().map_err(|_| "rfork: page alloc failed")?;
+    // (The fresh page is pre-zeroed by the seam; the full-page copy
+    // overwrites every byte.)
+    // SAFETY: both "PAs" name owned pages; exactly one
+    // non-overlapping page is copied.
+    unsafe {
+        let src = phys_ptr_mut(rec.phys as u64);
+        let dst = phys_ptr_mut(pa);
+        ptr::copy_nonoverlapping(src, dst, PAGE_SIZE_4K);
+    }
+    let created = match pml4_map_user(child.pml4_pa, rec.va, pa, rec.kind.pte()) {
+        Ok(created) => created,
+        Err(_) => {
+            // The copied page was never recorded — free it (the
+            // sweep arms' record-or-unwind hygiene, 17-01/WR-03
+            // family; the walk freed its own intermediates).
+            free_phys_page(pa);
+            return Err("rfork: child user map failed");
+        }
+    };
+    for c in created.into_iter().flatten() {
+        child.mapping_tables.push(c);
+    }
+    child
+        .mapping_log
+        .insert(rec.va, pa as usize, rec.kind)
+        .map_err(|_| "rfork: child mapping record failed")
+}
+
 /// The fallible body of rfork_clone after the child exists: an EAGER
 /// page-for-page copy of every user mapping, a dup'd fd table, mirrored
 /// segment records + byte source, and a copy of the parent's live Ureg
@@ -3536,43 +3589,30 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
     // machinery write the proc's OWN stack pages); SG_BSS/SG_DATA
     // SHARE under RFMEM — the same PA mapped in both procs' tables,
     // refcounted in SHARED_PAGES against the exit/exec frees.
-    for rec in parent.mapping_log.iter() {
-        if rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss) {
-            rfork_share_mapping(child, &rec)?;
-            continue;
+    // The walk of the parent's log.  It reads the structure under
+    // PROC_TABLE and then runs without the lock, and no step can run under
+    // it (maplog.rs): every record comes once, whatever `brk` on another
+    // CPU does in this log meanwhile.  The guard against a record met
+    // twice stays: a second copy of a page would be recorded over the
+    // first, and the first would never be freed.
+    let mut copied = Ok(());
+    parent.mapping_log.for_each(|rec| {
+        if copied.is_err() {
+            return;
         }
-        // The copy arm (always for Text/Stack/Tos; for Data/Bss without
-        // RFMEM): the parent's bytes copy through the two pages' kernel
-        // aliases into the child's fresh page, which maps into the
-        // child's table at the same VA with the same segment kind.
-        let pa = alloc_phys_page().map_err(|_| "rfork: page alloc failed")?;
-        // (The fresh page is pre-zeroed by the seam; the full-page copy
-        // overwrites every byte.)
-        // SAFETY: both "PAs" name owned pages; exactly one
-        // non-overlapping page is copied.
-        unsafe {
-            let src = phys_ptr_mut(rec.phys as u64);
-            let dst = phys_ptr_mut(pa);
-            ptr::copy_nonoverlapping(src, dst, PAGE_SIZE_4K);
+        if child.mapping_log.get(rec.va).is_some() {
+            return;
         }
-        let created = match pml4_map_user(child.pml4_pa, rec.va, pa, rec.kind.pte()) {
-            Ok(created) => created,
-            Err(_) => {
-                // The copied page was never recorded — free it (the
-                // sweep arms' record-or-unwind hygiene, 17-01/WR-03
-                // family; the walk freed its own intermediates).
-                free_phys_page(pa);
-                return Err("rfork: child user map failed");
-            }
+        let result = if rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss) {
+            rfork_share_mapping(child, &rec)
+        } else {
+            rfork_copy_mapping(child, &rec)
         };
-        for c in created.into_iter().flatten() {
-            child.mapping_tables.push(c);
+        if let Err(msg) = result {
+            copied = Err(msg);
         }
-        child
-            .mapping_log
-            .insert(rec.va, pa as usize, rec.kind)
-            .map_err(|_| "rfork: child mapping record failed")?;
-    }
+    });
+    copied?;
     // No icache maintenance on the copy: x86_64 has coherent
     // instruction caches — the aarch64 port's per-page CTR_EL0 flush
     // step is deliberately absent here (the re-key the plan records).

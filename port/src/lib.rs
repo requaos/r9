@@ -165,6 +165,21 @@ pub mod setops {
 // mcslock floor module.
 #[forbid(unsafe_code)]
 pub mod smp;
+// tpht (2026-11-28, the per-process mapping log): the growing Flattened
+// TPHT and its storage seam re-exported across the R4 crate boundary, as
+// `setops` is.  A log's table is built on the page cache's structure
+// (`ds::tpht`); the arch crates reach the growing table, the store trait
+// and the layout facts strictly through `port::tpht` without depending on
+// `ds` (lintcontract R4).  Safe code only here.
+#[forbid(unsafe_code)]
+pub mod tpht {
+    pub use ds::tpht::flattened::TphtBucketHeader;
+    pub use ds::tpht::growing::{Growth, GrowingTpht, Handback, Insert, Snapshot, Table};
+    pub use ds::tpht::store::{
+        CHAIN_END, OverflowNode, TphtStore, bank_layout, home_layout, overflow_layout,
+    };
+    pub use ds::tpht::{HOME_SLOTS, TphtError};
+}
 #[forbid(unsafe_code)]
 pub mod virtio;
 

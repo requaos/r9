@@ -658,6 +658,25 @@ evictor tests' read of a leaf through `pml4_leaf_slot`, and their store of `PTE_
 `x86_64/src` SAFETY comments 208 → 210.  `port/src/pagecache.rs` holds no `unsafe` and adds
 none.
 
+**TPHT mapping log delta (2026-11-28):** x86_64's per-process mapping log leaves its radix tree
+for a growing Flattened TPHT built on frames (`x86_64/src/maplog.rs`; `ds/src/tpht/store.rs` and
+`growing.rs`).  `ds` keeps TWO lint-visible blocks, neither of them the one it had:
+`flattened.rs`'s `deref_tiny` no longer reads its arena slot unchecked — the words live behind
+the `TphtStore` trait and the read is the store's checked slot read, which the same `slot_mask`
+keeps in range — so that site is gone; `growing.rs` adds two in `Slot`, the atomic pointer to a
+table the log owns: `get` dereferences it (sound because the box is released only by `take`,
+which takes `&mut self`, as `set` does, so the borrow checker keeps every `get` reference from
+outliving it) and `take` releases it (`Box::from_raw` of the pointer the swap took).  Each
+carries its SAFETY comment: `ds/src/tpht` SAFETY comments 1 → 2.  `store.rs` and `chained.rs`
+hold none.  x86_64 adds one lint-visible block in `maplog.rs` (189 → 190): `frame_ref`, the
+reference to a `T` at an offset in a frame the log holds, the one place the frame-backed store
+turns a frame address into a reference; every other line of the store reaches its words through
+it and the trait's accessors.  The radix tree's `maplog.rs` held none (it read its nodes through
+the audited `table_entry`/`set_table_entry`), and the fork's page copy keeps its block, moved
+into `rfork_copy_mapping` unchanged.  Test-only blocks are unchanged: the log's tests reach
+frames through the seam.  `x86_64/src` SAFETY comments 210 → 211.  `port/src/lib.rs` gains the
+`tpht` re-export module under `#[forbid(unsafe_code)]` and no `unsafe`.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

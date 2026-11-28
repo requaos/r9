@@ -394,6 +394,92 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
   Phase 5 waiver. aarch64's own log is still a heap `Vec`, which its evictor now reads by address instead of
   scanning; the per-process TPHT log that would replace both logs is measured and designed, and waits for the
   owner's decision.
+- **The per-process mapping log on a TPHT, 2026-11-28, at the owner's go-ahead** (branch
+  `feat/tpht-mapping-log`, on the evictor branch; two commits there, not pushed). x86_64's
+  radix tree (`x86_64/src/maplog.rs`, four levels of 4 KiB nodes) is gone: a proc's mappings are
+  a growing Flattened TPHT, the page cache's structure, built on frames.
+  - *What it is.* Key: the VA's page number. Value: two words, the page number then the frame
+    with the segment kind above it (the page number rides in the value because the table keeps
+    only a 16-bit fingerprint, and the log needs the key back to walk and to move a block). 16
+    home blocks with no overflow banks to start, two frames; from 256 blocks the banks of
+    `banks_for_occupancy(blocks, 85)` and doubling at 85%; one old block moved at a time behind a
+    watermark when the table doubles. Every table is frames through a directory that starts
+    inside the log and goes on in frames (up to 1,048,576 frames a store). The log needs only
+    what its callers use: lookup, insert, removal by address, a walk, a take; `len` and `clear`
+    are test-only and `retain` is gone. Records come in the table's order, not address order.
+  - *Memory, measured on the host.* 65,536 pages scattered over the user half: 3.2 MiB of table
+    where the tree held 458 MiB; 1 GiB contiguous: 12.8 MiB where the tree held 2 MiB. A host
+    test pins the sparse case: 2,000 scattered records in under 64 frames, against over 6,000
+    for the tree. The one heap object is a table's descriptor (about 350 bytes, one or two per
+    proc); nothing that grows with what a proc maps comes from the heap.
+  - *How two CPUs share a log.* Reads are lock-free (a lookup on every fault, a removal) and
+    hold a reader ticket. The fork's walk takes `PROC_TABLE` for one moment, to put its flag up
+    and read the structure together, and holds no lock while it runs. Inserts and every
+    structural step run under `PROC_TABLE`, with the next table built before the lock (no
+    frame is taken under it). `brk`'s inserts into an RFMEM sibling's log go through the same
+    insert, so they are safe from any CPU (they were an unsynchronised write through a raw
+    pointer into the tree). A replaced table is handed back by the step that empties it and
+    freed after the critical section, once no reader ticket is out. A structural step on
+    another CPU looks for a walk's flag under the same lock and, finding it up, lets go of the
+    lock and tries again when the walk is over. The structure (which table holds which blocks)
+    has its own seqlock in the growing table: a lookup that saw a step run while it read starts
+    again, so a block moved under a lookup is never taken for an absent page — which would have
+    paged the page in again over live data. A record is published last (the leaf goes into the
+    page table first). The fork's copy walk keeps its guard against a record met twice, which
+    can no longer happen: no block moves under a walk.
+  - *Where the code is.* `ds/src/tpht/store.rs` (the `TphtStore` trait: where a shard's words
+    live; the heap-backed store every shard used to be, as the default; the overflow node type
+    and the layout facts), `ds/src/tpht/growing.rs` (the growing table), enumeration in
+    `flattened.rs`, `port/src/lib.rs` (a `tpht` re-export module, since the lint contract lets
+    only `port` depend on `ds`, R4), `x86_64/src/maplog.rs` (the frame-backed store and the
+    log). `ds` keeps two unsafe sites, neither the one it had: `deref_tiny`'s unchecked arena
+    read became the store's checked read, and the growing table's `Slot` dereferences and
+    releases the atomic pointer to an owned table. x86_64 adds one (`frame_ref`). UNSAFE-AUDIT
+    carries the delta.
+  - *Found on the way.* Doubling the block count maps old block `b` onto new blocks `b` and
+    `b + B` (B the old count), not `2b` and `2b + 1`: the index is the LOW bits of the mixed half
+    and doubling adds a bit above them. An overflow node of two-word values was 40 bytes and
+    would have straddled two frames; its two short fields now sit together (32 bytes, a frame
+    tiles) and each bank starts on a frame of its own. The flake gates build from git-tracked
+    files only: the two new `ds` files had to be staged before any gate would build.
+  - *Found on a last read before the commit: four windows no gate can show.* They were about a
+    hundred nanoseconds wide, so seconds of gates never met them; all four are closed, and a
+    host test pins each where one can.
+    - A step looked for a walk's flag outside `PROC_TABLE`, then took the lock and stepped. A
+      step could pass the check, the walk put its flag up and read the structure, and the step
+      then move or free a table under the walk: the fork's copy walk would have read frames
+      already back in the pool (a garbage record names a frame and a virtual address to map
+      it at), or missed the parent's mappings. The flag and the reading now go up together
+      under the lock, and a step looks for the flag under the same lock; held off, it lets go
+      of the lock (a walk's callback takes frames, and the frame allocator runs the evictor,
+      which takes it) and tries again. The walk holds the lock for that one moment only.
+    - The count of reader tickets before a replaced table is freed was not ordered after the
+      table left the structure: a reader could take its ticket a moment late and still read
+      the structure as it was, table attached. Each side now has a sequentially consistent
+      fence, so a reader is either counted or reads a structure without the table.
+    - A log taken (exit, exec) between `brk`'s look for the log's table and its place under
+      the lock would have had the first table built under the lock, where no frame may be
+      taken. The place now refuses a log without a table, and the insert goes back to the
+      top, where the table is built outside.
+    - The growing table's writer published its odd value with a release store, which orders
+      what precedes it and not what follows: a step's writes could be met by a reader that
+      then read the old even value. x86_64 keeps store order anyway; aarch64 would not have.
+      A release fence now follows the odd store. The counter a consumer reads without the
+      lock to ask whether a block move is due is an atomic.
+  - *Verified on the committed code.* Check and clippy clean (no file has a warning site more
+    than the evictor branch); 1337 host tests, 24 more than it: 20 in `ds` (18 for the growing
+    table, 2 for the store) and 4 in x86_64, the log's own tests (15 now, written for the frame
+    store, the directory and the handshake); the evictor tests run unchanged against the new
+    log. Miri over `ds/src/tpht`, 8 seeds, 54 tests each, clean. Gates — x86_64 under KVM:
+    mem-pressure 14 stages, smp-stress 19, churn 8, smoke 38, services 15; x86_64 under TCG:
+    mem-pressure 14, smp-stress 19, smoke 38 with the AVX2 model, net-smoke 47, auth 33;
+    aarch64 under TCG unchanged: mem-pressure 13, smp-stress 17, smoke 26, tier-1 12, net-smoke
+    41. The mem-pressure gate's evictor line with the new log: `dropped_text=38 dropped_data=10
+    pinned_skipped=0 evict_calls=3 reclaimed=48 free_failures=0`.
+  - *Costs, stated.* A dense mapping holds more (4–6x the tree at 50–75% of a power-of-two
+    table). An insert takes `PROC_TABLE` once per page-in, and a fork's walk takes it once, to
+    begin; the read path stays lock-free. Walks are in hash order. aarch64's log is still the
+    `Vec` with a linear scan per fault: it takes the same table next.
 - **Pre-existing and carried:** repo-wide `cargo fmt --all -- --check` is red; the docs still pin r9 at `c787ce9`
   while `crypto/`, `ds/` and the wire foundation now exist — re-verify every landing-site path when its phase is
   planned. (`cargo xtask clippy --arch aarch64 --config virtshell` passes at `9daa0d5` and on the stack: exit 0,
@@ -443,10 +529,10 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
 
 - The reverse-map evictor is committed on `fix/evictor-reverse-map` and not pushed. Its `port/src/pagecache.rs`
   diff is the owner's to review under the Phase 5 waiver before any push; then how it lands is the owner's call.
-- The per-process TPHT mapping log: the owner gave the go-ahead on 2026-11-28, on the evictor branch. Its scope is
-  x86_64's radix tree first (lookup, insert, removal by address, and the exit, exec and fork walks; the host bench
-  showed scattered and small mappings much better and large dense ones worse: 4–6x the memory, slower lookup);
-  aarch64's `Vec` log follows.
+- The per-process TPHT mapping log is committed on `feat/tpht-mapping-log` in two commits (the
+  `ds` table, then the x86_64 log with the re-export and the records) and not pushed: its
+  `port/src/lib.rs` diff (the re-export) is the owner's to review before any push, with the
+  evictor's. aarch64's `Vec` log (a linear scan per fault) takes the same table after.
 - Plan Phase 5 with /gsd-plan-phase 5
 - When Phase 13 is planned (`/gsd-plan-phase 13`): its plan carries `SCALE-03` and `STOR-08` to `STOR-13`
   (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and
