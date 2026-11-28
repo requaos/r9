@@ -647,6 +647,17 @@ the mock parent's data page).  `port/src/devpipe.rs` (the piecewise oversized wr
 `port/src/sched.rs` (the steal pin) add none, and aarch64's sweep mirror adds none (216
 blocks, as at `9daa0d5`).  `x86_64/src` SAFETY comments 204 → 208, one per new block.
 
+**Evictor delta (2026-11-28):** the live evictors stop walking process logs and act on the
+page cache's reverse map instead (`PageCache::evict_one`, `claim` and `insert_or_claim` in
+`port/src/pagecache.rs`).  No lint-visible block is added or removed.  `x86_64/src/proc.rs`'s
+`evict_user_frame` works through the existing `pml4_leaf_slot`, `pte_swap_zero` and
+`pte_restore` helpers (189 blocks, as at `b2d3527`).  `aarch64/src/proc.rs` keeps its one block
+in `evict_user_frame` and its one in rfork's shared-text arm, each SAFETY comment re-worded in
+place (216 blocks).  Two test-only blocks are added in `x86_64/src/proc.rs` (12 → 14): the
+evictor tests' read of a leaf through `pml4_leaf_slot`, and their store of `PTE_D` on that leaf.
+`x86_64/src` SAFETY comments 208 → 210.  `port/src/pagecache.rs` holds no `unsafe` and adds
+none.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

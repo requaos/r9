@@ -300,6 +300,35 @@ None yet.
   head array holds at most 16 million heads against about 1.7 billion blocks in a 100 TiB store. A correction of
   the same date: the audit had named the executed-image page cache's 32-bit page index as a storage bound; it is
   one on a program's virtual size, not on stored files.
+- **Evictors on the page cache's reverse map, 2026-11-28, at the owner's request** (committed on branch
+  `fix/evictor-reverse-map` at the owner's word, not pushed). Neither architecture's live evictor walks process
+  logs any more. `PageCache::evict_one`
+  chooses a victim, calls the arch evictor with the victim's reverse-map entries, and removes the frame from the
+  hash, the queue and the map only when the arch reports `Dropped`. Three things had to become true first, and
+  none was on main. (1) *An entry before the frame can be evicted:* a fault joining a cached frame goes through
+  `PageCache::claim` (`insert_or_claim` once a miss's frame is filled), the lookup and the entry in one critical
+  section; the leaf is installed and the process's record published last, and until the record names the frame the
+  evictor leaves the frame alone. (2) *A frame leaves the cache only when evicted:* the victim used to leave the
+  hash first, so every abort stranded it. (3) *A unique slot per process:* the reverse-map slot was the pid's low
+  16 bits, which wrap after 65,536 forks; it is the process's index in the table. Found on the way and fixed:
+  x86_64 leaked every unmapped victim (chosen first because nobody mapped it, then skipped after it had left the
+  cache: 80 taken for 32 returned in the KVM run recorded above, 93 for 48 under TCG; now 32 for 32); aarch64's
+  loser of the insert race mapped the winner's frame with no entry at all; aarch64's eviction asked the other CPU
+  to flush the frame's physical address as though it were a virtual one, so the cleared pages' stale entries
+  stayed in that TLB (now a full flush); aarch64's dirty promotion made the leaf writable before it took the
+  frame off the droppable queue, so a promotion between an evictor's clearing of the leaf and its dropping of the
+  record re-mapped a frame the evictor then freed (the mark comes first now, and a record that has vanished means
+  there is nothing left to promote); aarch64's fork unwind left the child's entries behind. aarch64's evictor also
+  ran outside the cache lock, against a page-in that did not: it runs inside `evict_one` now. Measured: check,
+  clippy (no new warning), 1313 host tests (13 new: 8 in the cache, 5 for the x86_64 evictor). Gates — x86_64
+  under KVM: mem-pressure 14 stages, smp-stress 19, churn 8, smoke 38, services 15; x86_64 under TCG as CI runs
+  them: mem-pressure 14, smp-stress 19, smoke 38 with the AVX2 model, net-smoke 47, auth 33; aarch64 under TCG:
+  mem-pressure 13, smp-stress 17, smoke 26, tier-1 12, net-smoke 41. The mem-pressure gate's evictor line reads
+  `dropped_text=26 dropped_data=6 evict_calls=2 reclaimed=32 free_failures=0` on x86_64 (KVM and TCG) and
+  `20 28 3 48 0` on aarch64. `port/src/pagecache.rs` is `port/src`: its diff is the owner's to review under the
+  Phase 5 waiver. aarch64's own log is still a heap `Vec`, which its evictor now reads by address instead of
+  scanning; the per-process TPHT log that would replace both logs is measured and designed, and waits for the
+  owner's decision.
 - **Pre-existing and carried:** repo-wide `cargo fmt --all -- --check` is red; the docs still pin r9 at `c787ce9`
   while `crypto/`, `ds/` and the wire foundation now exist — re-verify every landing-site path when its phase is
   planned. (`cargo xtask clippy --arch aarch64 --config virtshell` passes at `9daa0d5` and on the stack: exit 0,
@@ -347,6 +376,12 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
 
 ## Operator Next Steps
 
+- The reverse-map evictor is committed on `fix/evictor-reverse-map` and not pushed. Its `port/src/pagecache.rs`
+  diff is the owner's to review under the Phase 5 waiver before any push; then how it lands is the owner's call.
+- The per-process TPHT mapping log: the owner gave the go-ahead on 2026-11-28, on the evictor branch. Its scope is
+  x86_64's radix tree first (lookup, insert, removal by address, and the exit, exec and fork walks; the host bench
+  showed scattered and small mappings much better and large dense ones worse: 4–6x the memory, slower lookup);
+  aarch64's `Vec` log follows.
 - Plan Phase 5 with /gsd-plan-phase 5
 - When Phase 13 is planned (`/gsd-plan-phase 13`): its plan carries `SCALE-03` and `STOR-08` to `STOR-13`
   (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and

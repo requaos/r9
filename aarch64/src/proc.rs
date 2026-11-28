@@ -74,7 +74,7 @@ use port::fdgrp::FdGroup;
 use port::mcslock::{IrqSpinLock, Lock, LockNode};
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
 use port::paqfs::PaqDir;
-use port::pagecache::PageKey;
+use port::pagecache::{EvictOutcome, EvictionCandidate, PageKey, RmapEntry, rmap_entries_live};
 use port::pgrp::Pgrp;
 use port::println;
 use port::rendez::RendezGroup;
@@ -396,49 +396,71 @@ fn release_user_page(pa: u64) -> bool {
     SHARED_PAGES.lock(&node).release(pa)
 }
 
-/// Unmap every mapping of `pa` from every proc's user table and drop the
-/// mapping-log records, returning how many leaves were cleared (MEM-15/D-14
-/// live evictor).  The caller must follow with a TLB shootdown before the
-/// frame is returned to `PAGE_ALLOC`.
+/// Unmap an eviction candidate's frame wherever the page cache's reverse
+/// map says a process maps it, and drop those records (MEM-15/D-14).
 ///
-/// Runs under `PROC_TABLE` (Rank 50); `map_to`'s User walk takes no higher
-/// lock unless a level table is missing (they are not: the page is mapped).
-pub(crate) fn evict_user_frame(pa: PhysAddr) -> usize {
+/// `candidate.rmaps` is the whole truth about who maps the frame; no log is
+/// walked (until 2026-11-28 every process's log was scanned for the frame).
+/// An entry is acted on only while the process's log records that page FOR
+/// THIS FRAME.  An entry without such a record is a mapping the process's
+/// own CPU (or a forking CPU) is still installing — the cache records the
+/// entry before the leaf goes in and the record is published last — or a
+/// process between taking its records and dropping its entries on exit:
+/// neither is an absence, so the frame is left alone (`Skipped`) and stays
+/// cached.
+///
+/// The caller is `PageCache::evict_one`, which holds `PAGE_CACHE` (Rank 20)
+/// from the choice of the victim to its removal: a concurrent page-in
+/// cannot look the frame up, a concurrent dirty promotion cannot race the
+/// clearing, and the frame leaves the cache only when this returns
+/// `Dropped`.  `PROC_TABLE` (Rank 50) is taken here; `map_to`'s User walk
+/// takes no higher lock unless a level table is missing (they are not: the
+/// page is mapped).  The caller must follow with a TLB shootdown before the
+/// frame is returned to `PAGE_ALLOC`.
+pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
+    let pa = candidate.pa.addr();
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
-    let mut cleared = 0;
-    for proc in table.procs.iter_mut().flatten() {
-        if !proc.mapping_log.iter().any(|rec| rec.phys as u64 == pa.addr()) {
+
+    let live = |entry: &RmapEntry| {
+        table.procs.get(usize::from(entry.proc_slot)).is_some_and(|slot| {
+            slot.as_ref().is_some_and(|proc| {
+                proc.mapping_log.iter().any(|rec| rec.va == entry.page_va && rec.phys as u64 == pa)
+            })
+        })
+    };
+    if !rmap_entries_live(&candidate.rmaps, live) {
+        return EvictOutcome::Skipped;
+    }
+    for entry in &candidate.rmaps {
+        let Some(proc) = table.procs.get_mut(usize::from(entry.proc_slot)).and_then(|slot| slot.as_mut()) else {
             continue;
+        };
+        // SAFETY: `proc.root_table` names this proc's pagealloc'd root
+        // table (the construction invariant).  PROC_TABLE (50) is held,
+        // so the proc cannot be started or swapped on another CPU; if
+        // it is the current proc on this CPU, its TTBR0 is the table map_to
+        // edits.  Clearing a leaf is the unmap; the evictor shoots the
+        // TLB down before freeing the frame.
+        unsafe {
+            let mut physalloc = PhysPageAllocator {};
+            let mut vmt = VmTraitImpl {};
+            let _ = (*proc.root_table).map_to(
+                &mut physalloc,
+                &mut vmt,
+                Entry::empty(),
+                entry.page_va,
+                PageSize::Page4K,
+                RootPageTableType::User,
+            );
         }
-        let records = core::mem::take(&mut proc.mapping_log);
-        for rec in records {
-            if rec.phys as u64 != pa.addr() {
-                proc.mapping_log.push(rec);
-                continue;
-            }
-            // SAFETY: `proc.root_table` names this proc's pagealloc'd root
-            // table (the construction invariant).  PROC_TABLE (50) is held,
-            // so the proc cannot be started or swapped on another CPU; if it
-            // is the current proc on this CPU, its TTBR0 is the table map_to
-            // edits.  Clearing a leaf is the unmap; the evictor shoots the
-            // TLB down before freeing the frame.
-            unsafe {
-                let mut physalloc = PhysPageAllocator {};
-                let mut vmt = VmTraitImpl {};
-                let _ = (*proc.root_table).map_to(
-                    &mut physalloc,
-                    &mut vmt,
-                    Entry::empty(),
-                    rec.va,
-                    PageSize::Page4K,
-                    RootPageTableType::User,
-                );
-            }
-            cleared += 1;
+        // The record was published after its leaf; it goes now that the
+        // leaf is gone.
+        if let Some(at) = proc.mapping_log.iter().position(|rec| rec.va == entry.page_va && rec.phys as u64 == pa) {
+            proc.mapping_log.remove(at);
         }
     }
-    cleared
+    EvictOutcome::Dropped(None)
 }
 
 /// An RFMEM family — the donor's shared-segment GROUP.  rfork under
@@ -860,6 +882,10 @@ pub enum ProcState {
 /// they stay valid for the proc's lifetime.
 pub struct Proc {
     pub pid: u64,
+    /// This proc's index in `PROC_TABLE`: its page-cache reverse-map slot
+    /// (`rmap_slot`).  A table slot is one process for as long as the table
+    /// lives; pids wrap, it does not.
+    pub table_slot: u16,
     pub name: [u8; KNAMELEN],
     pub state: ProcState,
     /// The cross-CPU wake flag (SMP-03, D-22, Pitfall 4): a waker
@@ -1088,6 +1114,7 @@ pub struct Proc {
 impl Proc {
     fn new(
         pid: u64,
+        table_slot: u16,
         name: &str,
         kstack_top: usize,
         kstack_pas: [u64; KSTACK_PAGES],
@@ -1095,6 +1122,7 @@ impl Proc {
     ) -> Proc {
         let mut proc = Proc {
             pid,
+            table_slot,
             name: [0; KNAMELEN],
             state: ProcState::Ready,
             wake_pending: AtomicBool::new(false),
@@ -1370,10 +1398,13 @@ impl Proc {
         if contained { Ok(()) } else { Err("bad user address") }
     }
 
-    /// The page-cache reverse-map slot for this proc (the low 16 bits of the
-    /// pid — pids are monotonic and the proc table caps at `MAX_PROCS`).
+    /// The page-cache reverse-map slot for this proc: its index in
+    /// `PROC_TABLE`.  The evictor resolves an entry by indexing the table,
+    /// so a slot must name exactly one process — the pid's low 16 bits wrap
+    /// after 65,536 forks (they were the slot until 2026-11-28), a table
+    /// slot never does.
     pub fn rmap_slot(&self) -> u16 {
-        self.pid as u16
+        self.table_slot
     }
 
     /// EXEC/EXITS: unmap and free every user mapping (the
@@ -1435,6 +1466,11 @@ impl Proc {
                 }
             }
         }
+        // The entries go AFTER the walk, and that order is the evictor's:
+        // while a record of this proc's is gone but its entry remains, the
+        // evictor keeps the frame; with the last entry gone the frame is
+        // reclaimed as unmapped.  A frame still cached above was NOT freed
+        // here, so exactly one of this path and the evictor frees a frame.
         if let Some(cache) = cache {
             cache.remove_proc_rmaps(slot);
         }
@@ -1765,7 +1801,7 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
     let mut table = PROC_TABLE.lock(&node);
     let pid = table.next_pid;
     table.next_pid += 1;
-    let Some(slot) = table.procs.iter_mut().find(|s| s.is_none()) else {
+    let Some(at) = table.procs.iter().position(|slot| slot.is_none()) else {
         // The table-full path must free the already-allocated
         // root-table page and kstack pages — they are otherwise leaked
         // (reachable once real init spawns
@@ -1778,15 +1814,15 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
         unwind_new_proc(root_pa, &kstack_pas, "table-full");
         return Err("proc: table full");
     };
-    let mut proc = Proc::new(pid, name, kstack_top, kstack_pas, root_ptr);
+    let mut proc = Proc::new(pid, at as u16, name, kstack_top, kstack_pas, root_ptr);
     proc.preopen_cons_fds();
-    *slot = Some(proc);
+    table.procs[at] = Some(proc);
     // The table is a fixed static and slots are never freed this era, so the
     // handle stays valid after the guard drops (the module header's locking
     // discipline; the proc is NOT yet enqueued — construction-Ready with a
     // null frame is not schedulable until exec_into/rfork_clone seeds the
     // frame and calls enqueue_ready, SMP-11).
-    Ok(ProcGuard(ptr::from_mut(slot.as_mut().unwrap())))
+    Ok(ProcGuard(ptr::from_mut(table.procs[at].as_mut().unwrap())))
 }
 
 /// A guard handle to a PROC_TABLE-resident Proc
@@ -3110,6 +3146,12 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
     // page and kstack by their recorded PAs.
     if let Err(msg) = rfork_copy(parent, &mut child, frame, flag) {
         child.state = ProcState::Moribund;
+        // The child never exits through the exit tail, so its reverse-map
+        // entries go here: an entry whose record is gone makes the evictor
+        // keep that frame until the end of the boot.
+        if let Some(cache) = crate::pagealloc::page_cache() {
+            cache.remove_proc_rmaps(child.rmap_slot());
+        }
         // The copied pages' child-table entries die with the root-table
         // page below; the kernel-side KZERO+PA aliases stay mapped, per
         // the free_root_table_and_kstack convention.  The release pivot
@@ -3238,33 +3280,36 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
                 (crate::pagealloc::page_cache(), parent.text_source.as_ref())
             {
                 let key = text_page_key(source.image_id, rec.va);
-                if let Some(page) = cache.lookup(key) {
-                    let entry = Entry::ro_user_text().with_phys_addr(page.pa);
+                // The lookup and the child's reverse-map entry are ONE
+                // critical section (`claim`): no eviction that begins after
+                // it can miss the child's mapping, however long the map
+                // below takes.  The record is published last.
+                let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
+                if let Some(page) = cache.claim(key, rmap) {
+                    let leaf = Entry::ro_user_text().with_phys_addr(page.pa);
                     // SAFETY: child.root_table names the child's pagealloc'd
                     // root table (the construction invariant); the child is
                     // mid-construction and not enqueued, and map_to's temp-
                     // recursive dance edits inactive tables.
-                    unsafe {
+                    let mapped = unsafe {
                         let mut physalloc = PhysPageAllocator {};
                         let mut vmt = VmTraitImpl {};
                         (*child.root_table)
                             .map_to(
                                 &mut physalloc,
                                 &mut vmt,
-                                entry,
+                                leaf,
                                 rec.va,
                                 PageSize::Page4K,
                                 RootPageTableType::User,
                             )
-                            .map_err(|_| "rfork: child shared text map failed")?;
+                    };
+                    if mapped.is_err() {
+                        // Not installed: the entry must not outlive it, or
+                        // the evictor would keep the frame for good.
+                        cache.remove_rmap(key, rmap);
+                        return Err("rfork: child shared text map failed");
                     }
-                    cache.add_rmap(
-                        key,
-                        port::pagecache::RmapEntry {
-                            proc_slot: child.rmap_slot(),
-                            page_va: rec.va,
-                        },
-                    );
                     child.mapping_log.push(MappingRecord {
                         va: rec.va,
                         phys: page.pa.addr() as usize,
@@ -3352,30 +3397,33 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         });
         // Register the child's fresh copy when it is re-readable: shared text
         // joins `palloc.hash` for future sharers; an untouched data copy is
-        // droppable under pressure.
+        // droppable under pressure.  The entry goes in BEFORE the frame:
+        // once the frame is cached it is droppable, and an evictor finding
+        // no entry would treat it as unmapped and free it under the child
+        // (the mapping and its record are already in place above).
         if let (Some(cache), Some(source)) =
             (crate::pagealloc::page_cache(), parent.text_source.as_ref())
         {
-            let inserted = match rec.kind {
-                SegKind::Text => cache.insert_text(text_page_key(source.image_id, rec.va), pa),
-                SegKind::Data if parent_untouched_data => cache.register_untouched_data(
-                    data_page_key(source.image_id, child.pid, child.exec_gen, rec.va),
-                    pa,
-                ),
-                _ => Err(port::pagecache::PageCacheError::Exists),
+            let cacheable = match rec.kind {
+                SegKind::Text => Some(text_page_key(source.image_id, rec.va)),
+                SegKind::Data if parent_untouched_data => {
+                    Some(data_page_key(source.image_id, child.pid, child.exec_gen, rec.va))
+                }
+                _ => None,
             };
-            if inserted.is_ok() {
-                let key = match rec.kind {
-                    SegKind::Text => text_page_key(source.image_id, rec.va),
-                    _ => data_page_key(source.image_id, child.pid, child.exec_gen, rec.va),
+            if let Some(key) = cacheable {
+                let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
+                cache.add_rmap(key, rmap);
+                let inserted = match rec.kind {
+                    SegKind::Text => cache.insert_text(key, pa),
+                    _ => cache.register_untouched_data(key, pa),
                 };
-                cache.add_rmap(
-                    key,
-                    port::pagecache::RmapEntry {
-                        proc_slot: child.rmap_slot(),
-                        page_va: rec.va,
-                    },
-                );
+                if inserted.is_err() {
+                    // Not cached after all (the table is full, or another
+                    // CPU inserted the key first): a private copy, with no
+                    // entry left behind.
+                    cache.remove_rmap(key, rmap);
+                }
             }
         }
     }

@@ -341,14 +341,17 @@ fn map_data_bss_eager(proc: &mut Proc, source: &ByteSource, aout: &AoutHeader) -
             source.read_at(file_off, dst).map_err(|_| "exec: data page-in read failed")?;
         }
         // MEM-16: register the untouched page as droppable (evictable under
-        // pressure until the first write).
+        // pressure until the first write).  The reverse-map entry goes in
+        // BEFORE the frame: once the frame is cached it is droppable, and
+        // an evictor finding no entry would treat it as unmapped and free
+        // it under this proc (the mapping and its record are already in
+        // place above).
         if let Some(cache) = crate::pagealloc::page_cache() {
             let key = crate::proc::data_page_key(source.image_id, proc.pid, proc.exec_gen, page_va);
-            if cache.register_untouched_data(key, pa).is_ok() {
-                cache.add_rmap(
-                    key,
-                    port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va },
-                );
+            let entry = port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va };
+            cache.add_rmap(key, entry);
+            if cache.register_untouched_data(key, pa).is_err() {
+                cache.remove_rmap(key, entry);
             }
         }
         page_va += PAGE_SIZE_4K;

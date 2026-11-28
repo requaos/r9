@@ -79,10 +79,9 @@ use port::devenv::EnvGroup;
 use port::fdgrp::FdGroup;
 use port::mcslock::{IrqSpinLock, Lock, LockNode};
 use port::mem::{PAGE_SIZE_4K, VirtRange};
-// Not cfg(test)-gated: evict_user_frame names it in every build.
 use port::mem::PhysAddr;
 use port::paqfs::PaqDir;
-use port::pagecache::PageKey;
+use port::pagecache::{EvictOutcome, EvictionCandidate, PageKey, PageKind, RmapEntry, rmap_entries_live};
 use port::pgrp::Pgrp;
 use port::println;
 use port::rendez::RendezGroup;
@@ -203,6 +202,9 @@ const PTE_US: u64 = 1 << 2;
 /// Hardware dirty bit: the CPU sets it on the first store to a present,
 /// writable user page (MEM-15, D-15).
 pub(crate) const PTE_D: u64 = 1 << 6;
+/// The frame address inside a page-table entry (the flags are its low 12
+/// bits).
+const PTE_FRAME: u64 = 0x000f_ffff_ffff_f000;
 const PTE_NX: u64 = 1 << 63;
 /// A user leaf entry: present, user-accessible, READ-ONLY, EXECUTABLE
 /// (MEM-15/D-15's W^X text: no `PTE_RW`, so a ring-3 store faults and the
@@ -663,17 +665,6 @@ fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
     true
 }
 
-/// The live evictor's result for one candidate frame.
-pub(crate) enum EvictOutcome {
-    /// Every mapping was cleared; the caller shoots the TLB down and frees.
-    Dropped(Option<usize>),
-    /// A concurrent write set `PTE_D`; the PTE was restored, the frame
-    /// stays mapped and is marked dirty (no shootdown, never freed).
-    DirtyRestored,
-    /// The frame could not be evicted safely (multiple owners / no leaf).
-    Skipped,
-}
-
 /// The 8-byte leaf PTE slot for `va`, or `None` when a level is absent.
 fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
     let mut table_pa = pml4_pa;
@@ -710,55 +701,79 @@ fn pte_restore(slot: *mut u64, old: u64) {
     unsafe { (&*(slot as *const AtomicU64)).store(old, Ordering::Release) };
 }
 
-/// Unmap every mapping of `pa` from every proc's user table (MEM-15/D-14).
+/// Unmap an eviction candidate's frame wherever the page cache's reverse
+/// map says a process maps it, and drop those records (MEM-15, D-14).
 ///
-/// The caller holds `PAGE_CACHE` (Rank 20) through `with_lock`, so a
-/// concurrent page-in on the other CPU serializes behind this swap; the
-/// candidate's key was already removed from the hash by
-/// `select_eviction_victim`.
+/// `candidate.rmaps` is the whole truth about who maps the frame; no log is
+/// walked (until 2026-11-28 every process's log was scanned three times per
+/// victim).  An entry is acted on only while the process's log records that
+/// page FOR THIS FRAME.  An entry without such a record is a mapping the
+/// process's own CPU is still installing — the cache records the entry
+/// before the leaf goes in and the record is published last — or a process
+/// between taking its records and dropping its entries on exit: neither is
+/// an absence, so the frame is left alone (`Skipped`) and stays cached.
+///
+/// The caller is `PageCache::evict_one`, which holds `PAGE_CACHE` (Rank 20)
+/// from the choice of the victim to its removal: a concurrent page-in
+/// cannot look the frame up, and the frame leaves the cache only when this
+/// returns `Dropped`.  `PROC_TABLE` (Rank 50) is taken here.
 ///
 /// For `PageKind::UntouchedData` the leaf is cleared with
 /// `AtomicU64::swap(0, AcqRel)` and the old entry inspected for `PTE_D`
-/// while `PROC_TABLE` (Rank 50) is held: a concurrent store that the CPU
-/// recorded as dirty is RESTORED immediately and the frame is never freed
-/// (Pitfall 3 / T-05-34).  `PageKind::SharedText` pages are read-only, so
-/// they can never be dirty.  The caller shoots the TLB down before the
-/// frame returns to `PAGE_ALLOC`.
-pub(crate) fn evict_user_frame(pa: PhysAddr, kind: port::pagecache::PageKind) -> EvictOutcome {
-    let page = pa.addr();
+/// while `PROC_TABLE` is held: a concurrent store that the CPU recorded as
+/// dirty is RESTORED immediately and the frame is never freed (Pitfall 3 /
+/// T-05-34).  `PageKind::SharedText` pages are read-only, so they can never
+/// be dirty.  The caller shoots the TLB down before the frame returns to
+/// `PAGE_ALLOC`.
+pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
+    let page = candidate.pa.addr();
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
 
-    // A private untouched-data frame must have exactly one owner; a shared
-    // RFMEM page must have been marked dirty and is never a candidate.
-    if kind == port::pagecache::PageKind::UntouchedData {
-        let owners: usize = table
+    let live = |entry: &RmapEntry| {
+        table
             .procs
-            .iter()
-            .flatten()
-            .map(|p| p.mapping_log.iter().filter(|r| r.phys as u64 == page).count())
-            .sum();
-        if owners != 1 {
-            return EvictOutcome::Skipped;
-        }
-    }
-
-    // Phase 1: atomically clear every matching leaf, collecting the old
-    // entries so a dirty abort can restore them all.
-    let mut cleared: Vec<(*mut u64, u64, usize)> = Vec::new();
-    for proc in table.procs.iter().flatten() {
-        for rec in proc.mapping_log.iter().filter(|r| r.phys as u64 == page) {
-            if let Some(slot) = pml4_leaf_slot(proc.pml4_pa, rec.va) {
-                let old = pte_swap_zero(slot);
-                cleared.push((slot, old, rec.va));
-            }
-        }
-    }
-    if cleared.is_empty() {
+            .get(usize::from(entry.proc_slot))
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|proc| proc.mapping_log.get(entry.page_va).is_some_and(|rec| rec.phys as u64 == page))
+    };
+    if !rmap_entries_live(&candidate.rmaps, live) {
         return EvictOutcome::Skipped;
     }
-    if cleared.iter().any(|&(_, old, _)| old & PTE_D != 0) {
-        for &(slot, old, _) in &cleared {
+    // A private untouched-data frame has exactly one owner; a shared RFMEM
+    // page is marked dirty when it is shared and is never a candidate.  More
+    // owners than that is not a frame this path may clear (the remote flush
+    // reaches one address).
+    if candidate.kind == PageKind::UntouchedData && candidate.rmaps.len() != 1 {
+        return EvictOutcome::Skipped;
+    }
+
+    // Phase 1: atomically clear every leaf, collecting the old entries so
+    // a dirty abort can restore them all.  `(slot, old, va, table index)`.
+    let mut cleared: Vec<(*mut u64, u64, usize, usize)> = Vec::new();
+    for entry in &candidate.rmaps {
+        let Some(proc) = table.procs.get(usize::from(entry.proc_slot)).and_then(|slot| slot.as_ref()) else {
+            continue;
+        };
+        let Some(slot) = pml4_leaf_slot(proc.pml4_pa, entry.page_va) else {
+            continue;
+        };
+        let old = pte_swap_zero(slot);
+        cleared.push((slot, old, entry.page_va, usize::from(entry.proc_slot)));
+    }
+    // Every record is published after its leaf, so a live record without a
+    // leaf that maps this frame is not a state to evict from: put back what
+    // was cleared and leave the frame cached.
+    if cleared.len() != candidate.rmaps.len()
+        || cleared.iter().any(|&(_, old, _, _)| old & PTE_P == 0 || old & PTE_FRAME != page)
+    {
+        for &(slot, old, _, _) in &cleared {
+            pte_restore(slot, old);
+        }
+        return EvictOutcome::Skipped;
+    }
+    if cleared.iter().any(|&(_, old, _, _)| old & PTE_D != 0) {
+        for &(slot, old, _, _) in &cleared {
             pte_restore(slot, old);
         }
         return EvictOutcome::DirtyRestored;
@@ -766,57 +781,50 @@ pub(crate) fn evict_user_frame(pa: PhysAddr, kind: port::pagecache::PageKind) ->
 
     // Phase 2: no CPU could have dirtied the frame — drop the mapping
     // records and invalidate this CPU's TLB for each cleared VA.
-    for proc in table.procs.iter_mut().flatten() {
-        proc.mapping_log.retain(|rec| rec.phys as u64 != page);
-    }
-    for &(_, _, va) in &cleared {
+    for &(_, _, va, at) in &cleared {
+        if let Some(proc) = table.procs.get_mut(at).and_then(|slot| slot.as_mut()) {
+            proc.mapping_log.remove(va);
+        }
         invlpg(va);
     }
-    EvictOutcome::Dropped(cleared.first().map(|&(_, _, va)| va))
+    EvictOutcome::Dropped(cleared.first().map(|&(_, _, va, _)| va))
 }
 
 /// Live evictor: drop up to `target` unpinned re-readable pages (MEM-15,
 /// MEM-14, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the caller is
 /// `PageAlloc::alloc_clean`), so the lock order is
-/// `PAGE_CACHE (20) -> PROC_TABLE (50)` -> release -> `request_shootdown`
-/// (LAPIC 0xF0) -> `PAGE_ALLOC (70)`.  Pinned frames are skipped and counted
-/// by `PageCache::select_eviction_victim` (`pinned_skipped`).
+/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (one `PageCache::evict_one`: the
+/// choice of a victim and its removal, `evict_user_frame` inside) ->
+/// release -> `request_shootdown` (LAPIC 0xF0) -> `PAGE_ALLOC (70)`.
+/// Pinned frames are skipped and counted by `PageCache::evict_one`
+/// (`pinned_skipped`).  A frame no process maps any more (its last entry
+/// went with an exit) is handed back without the arch evictor and freed:
+/// until 2026-11-28 it was taken out of the cache and then skipped, which
+/// leaked it.
 pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     port::palloc::record_evict_call();
     let Some(cache) = crate::pagealloc::page_cache() else { return 0 };
     let mut freed = 0;
     while freed < target {
-        let Some(candidate) = cache.select_eviction_victim(crate::pagealloc::is_pinned) else {
+        let Some((candidate, va)) = cache.evict_one(crate::pagealloc::is_pinned, evict_user_frame) else {
             break;
         };
-        // Re-check after the candidate's key left the hash: a fault on the
-        // other CPU may have pinned it in the window.
-        if crate::pagealloc::is_pinned(candidate.pa) {
-            port::palloc::record_pinned_skipped();
-            continue;
+        // A frame nobody mapped (`rmaps` empty) never reached
+        // `evict_user_frame`: no leaf was cleared, so no translation needs
+        // flushing.  Text is RO and never dirty; data passes the cleared VA
+        // so the remote flush targets it.  Text flushes everything.
+        if !candidate.rmaps.is_empty() {
+            let target_va = match candidate.kind {
+                PageKind::SharedText => None,
+                PageKind::UntouchedData => va,
+            };
+            port::smp::request_shootdown(target_va);
         }
-        match cache.with_lock(|| evict_user_frame(candidate.pa, candidate.kind)) {
-            EvictOutcome::Dropped(va) => {
-                // Text is RO and never dirty; data passes the cleared VA so
-                // the remote flush targets it.  Text flushes everything.
-                let target_va = match candidate.kind {
-                    port::pagecache::PageKind::SharedText => None,
-                    port::pagecache::PageKind::UntouchedData => va,
-                };
-                port::smp::request_shootdown(target_va);
-                match crate::pagealloc::deallocate_physpage(candidate.pa) {
-                    Ok(()) => port::palloc::record_evict_reclaimed(),
-                    Err(_) => port::palloc::record_evict_free_failure(),
-                }
-                freed += 1;
-            }
-            EvictOutcome::DirtyRestored => {
-                // The page was written concurrently: keep it mapped and
-                // mark it permanently non-droppable (no shootdown).
-                let _ = cache.mark_data_dirty(candidate.pa);
-            }
-            EvictOutcome::Skipped => {}
+        match crate::pagealloc::deallocate_physpage(candidate.pa) {
+            Ok(()) => port::palloc::record_evict_reclaimed(),
+            Err(_) => port::palloc::record_evict_free_failure(),
         }
+        freed += 1;
     }
     freed
 }
@@ -1344,6 +1352,10 @@ pub fn sem_wake(pa: u64, delta: u64) {
 /// with the kernel higher half shared by construction.
 pub struct Proc {
     pub pid: u64,
+    /// This proc's index in `PROC_TABLE`: its page-cache reverse-map slot
+    /// (`rmap_slot`).  A table slot is one process for as long as the table
+    /// lives; pids wrap, it does not.
+    pub table_slot: u16,
     pub name: Vec<u8>,
     pub state: ProcState,
     /// Top of this proc's kernel stack — the KZERO alias of its
@@ -1508,9 +1520,10 @@ pub struct Proc {
 }
 
 impl Proc {
-    fn new(pid: u64, name: &str, kstack_top: usize, kstack_pas: [u64; KSTACK_PAGES], pml4_pa: u64) -> Proc {
+    fn new(pid: u64, table_slot: u16, name: &str, kstack_top: usize, kstack_pas: [u64; KSTACK_PAGES], pml4_pa: u64) -> Proc {
         let mut proc = Proc {
             pid,
+            table_slot,
             name: Vec::new(),
             state: ProcState::Ready,
             kstack_top,
@@ -1744,10 +1757,13 @@ impl Proc {
         if contained { Ok(()) } else { Err("bad user address") }
     }
 
-    /// The page-cache reverse-map slot for this proc (the low 16 bits of
-    /// the pid — pids are monotonic and the proc table is bounded).
+    /// The page-cache reverse-map slot for this proc: its index in
+    /// `PROC_TABLE`.  The evictor resolves an entry by indexing the table,
+    /// so a slot must name exactly one process — the pid's low 16 bits wrap
+    /// after 65,536 forks (they were the slot until 2026-11-28), a table
+    /// slot never does.
     pub fn rmap_slot(&self) -> u16 {
-        self.pid as u16
+        self.table_slot
     }
 
     /// The note-delivery path's stack window must be RESIDENT before the
@@ -1797,7 +1813,7 @@ impl Proc {
     /// entries are removed.
     pub fn free_user_mappings(&mut self) {
         // The log leaves the proc first (the old Vec was taken the same
-        // way): the evictor on another CPU walks procs' logs under
+        // way): the evictor on another CPU reads procs' logs under
         // PROC_TABLE, and it must find this one empty while its index
         // pages go back.  The taken log drops, and frees them, at the
         // end of the walk.
@@ -1823,6 +1839,12 @@ impl Proc {
                 free_phys_page(rec.phys as u64);
             }
         }
+        // The entries go AFTER the walk, and that order is the evictor's:
+        // while a record of this proc's is gone but its entry remains, the
+        // evictor keeps the frame (an entry without a record is never read
+        // as "unmapped"); with the last entry gone the frame is reclaimed
+        // as unmapped.  A frame still cached above was NOT freed here, so
+        // exactly one of this path and the evictor frees each frame.
         if let Some(cache) = cache {
             cache.remove_proc_rmaps(slot);
         }
@@ -2133,7 +2155,7 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
     let mut table = PROC_TABLE.lock(&node);
     let pid = table.next_pid;
     table.next_pid += 1;
-    let Some(slot) = table.procs.iter_mut().find(|s| s.is_none()) else {
+    let Some(at) = table.procs.iter().position(|slot| slot.is_none()) else {
         // The table-full path must free the already-allocated page and
         // return the stack slot.  Drop the PROC_TABLE guard BEFORE the
         // frees (the module locking discipline); the burned pid is
@@ -2142,12 +2164,12 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
         unwind_new_proc(pml4_pa, kstack_pas[0]);
         return Err("proc: table full");
     };
-    let mut proc = Proc::new(pid, name, kstack_top, kstack_pas, pml4_pa);
+    let mut proc = Proc::new(pid, at as u16, name, kstack_top, kstack_pas, pml4_pa);
     proc.preopen_cons_fds();
-    *slot = Some(proc);
+    table.procs[at] = Some(proc);
     // The table is a fixed static and slots are never freed this era,
     // so the handle stays valid after the guard drops.
-    Ok(ProcGuard(ptr::from_mut(slot.as_mut().unwrap())))
+    Ok(ProcGuard(ptr::from_mut(table.procs[at].as_mut().unwrap())))
 }
 
 /// A guard handle to a PROC_TABLE-resident Proc.  Deref/DerefMut reach
@@ -3755,6 +3777,7 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use port::pagecache::{EvictOutcome, EvictionCandidate, PageKey, PageKind, RmapEntry};
     use port::rfork::RFPROC;
 
     /// A segments map over REAL host memory — the 14-03 mock doctrine:
@@ -3778,7 +3801,7 @@ mod tests {
     /// validate_user_range and the bookkeeping methods never touch
     /// them (the mapping bodies get their own tests below).
     fn mock_proc() -> Proc {
-        Proc::new(1, "mock", 0, [0; KSTACK_PAGES], 0)
+        Proc::new(1, 0, "mock", 0, [0; KSTACK_PAGES], 0)
     }
 
     /// The kstack-ownership token (05-24, the aarch64 339036f port):
@@ -4360,6 +4383,227 @@ mod tests {
         guard.free_user_mappings();
         guard.state = ProcState::Moribund;
     }
+
+    // ---------------------------------------------------------------
+    // The evictor on the page cache's reverse map (MEM-15, D-14)
+    // ---------------------------------------------------------------
+
+    /// A candidate for `frame` with these reverse-map entries.
+    fn candidate(frame: u64, kind: PageKind, rmaps: Vec<RmapEntry>) -> EvictionCandidate {
+        EvictionCandidate {
+            key: PageKey::new(0x7e, (frame / PAGE_SIZE_4K as u64) as u32),
+            pa: PhysAddr::new(frame),
+            kind,
+            rmaps,
+        }
+    }
+
+    /// Map `frame` at `va` in `proc` as `kind` — the leaf, then the record,
+    /// the order a page-in publishes — with no page cache involved.
+    fn map_frame(proc: &mut Proc, va: usize, frame: u64, kind: SegKind) {
+        let created = pml4_map_user(proc.pml4_pa, va, frame, kind.pte()).expect("the user map succeeds");
+        for page in created.into_iter().flatten() {
+            proc.mapping_tables.push(page);
+        }
+        proc.mapping_log.insert(va, frame as usize, kind).expect("the record");
+    }
+
+    /// The reverse-map entry of `va` in `proc`.
+    fn entry(proc: &Proc, va: usize) -> RmapEntry {
+        RmapEntry { proc_slot: proc.rmap_slot(), page_va: va }
+    }
+
+    /// The leaf entry at `va` (`Some(0)` once cleared), or `None` when a
+    /// level of the table is absent.
+    fn leaf(proc: &Proc, va: usize) -> Option<u64> {
+        pml4_leaf_slot(proc.pml4_pa, va).map(|slot| {
+            // SAFETY: `pml4_leaf_slot` names the leaf slot of a table page
+            // the seam allocated for this proc; the read is 8 bytes inside it.
+            unsafe { slot.read() }
+        })
+    }
+
+    /// The first table index with no process in it.
+    fn empty_table_slot() -> u16 {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let Some(at) = table.procs.iter().position(|slot| slot.is_none()) else {
+            panic!("the host table is full");
+        };
+        at as u16
+    }
+
+    /// The reverse map is the whole truth: the mappings it names are
+    /// cleared and their records dropped, and nothing else is touched —
+    /// until 2026-11-28 this scanned every process's log for the frame.
+    #[test]
+    fn evictor_clears_exactly_the_mappings_the_reverse_map_names() {
+        let mut a = new_user_proc("evict-a").expect("construction succeeds");
+        let mut b = new_user_proc("evict-b").expect("construction succeeds");
+        let mut c = new_user_proc("evict-c").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let (va_a, va_b, va_c) = (0x0040_0000usize, 0x0040_1000, 0x0040_2000);
+        map_frame(&mut a, va_a, frame, SegKind::Text);
+        map_frame(&mut b, va_b, frame, SegKind::Text);
+        map_frame(&mut c, va_c, frame, SegKind::Text);
+
+        let outcome = evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va_a), entry(&b, va_b)]));
+        assert_eq!(outcome, EvictOutcome::Dropped(Some(va_a)), "the first cleared address comes back for the flush");
+        assert_eq!(leaf(&a, va_a), Some(0), "a's leaf is cleared");
+        assert_eq!(leaf(&b, va_b), Some(0), "b's leaf is cleared");
+        assert!(a.mapping_log.get(va_a).is_none(), "a's record is dropped");
+        assert!(b.mapping_log.get(va_b).is_none(), "b's record is dropped");
+        assert_eq!(leaf(&c, va_c).map(|pte| pte & PTE_FRAME), Some(frame), "c is not in the map: its leaf stays");
+        assert_eq!(c.mapping_log.get(va_c).map(|rec| rec.phys as u64), Some(frame), "and its record");
+
+        // c still owns the frame; a and b no longer name it.
+        c.free_user_mappings();
+        a.free_user_mappings();
+        b.free_user_mappings();
+    }
+
+    /// An untouched-data frame is private: one owner is evicted, two are
+    /// not (the remote flush of a data page reaches one address, and a
+    /// frame shared without being marked dirty is no candidate of this
+    /// path's).
+    #[test]
+    fn evictor_takes_a_private_data_page_and_keeps_a_shared_one() {
+        let mut a = new_user_proc("evict-data-a").expect("construction succeeds");
+        let mut b = new_user_proc("evict-data-b").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let (va_a, va_b) = (0x0040_0000usize, 0x0040_1000);
+        map_frame(&mut a, va_a, frame, SegKind::Data);
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::UntouchedData, vec![entry(&a, va_a)])),
+            EvictOutcome::Dropped(Some(va_a))
+        );
+        assert_eq!(leaf(&a, va_a), Some(0));
+        assert!(a.mapping_log.get(va_a).is_none());
+
+        map_frame(&mut a, va_a, frame, SegKind::Data);
+        map_frame(&mut b, va_b, frame, SegKind::Data);
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::UntouchedData, vec![entry(&a, va_a), entry(&b, va_b)])),
+            EvictOutcome::Skipped
+        );
+        assert_eq!(leaf(&a, va_a).map(|pte| pte & PTE_FRAME), Some(frame));
+        assert_eq!(leaf(&b, va_b).map(|pte| pte & PTE_FRAME), Some(frame));
+        assert!(a.mapping_log.get(va_a).is_some() && b.mapping_log.get(va_b).is_some());
+
+        // With no page cache in this build each record would free the
+        // frame: b's goes first, so a's walk frees it exactly once.
+        b.mapping_log.remove(va_b);
+        pml4_unmap_user(b.pml4_pa, va_b);
+        a.free_user_mappings();
+        b.free_user_mappings();
+    }
+
+    /// An entry is a mapping only once the process's record names the
+    /// frame at that address.  Until then it is a fault on the process's
+    /// own CPU still installing the mapping (or a process on its way out):
+    /// never an absence, so the frame stays — with every other mapping of
+    /// it intact.
+    #[test]
+    fn evictor_keeps_a_frame_with_an_entry_whose_mapping_is_not_installed() {
+        let mut a = new_user_proc("evict-pending-a").expect("construction succeeds");
+        let mut b = new_user_proc("evict-pending-b").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let other = alloc_phys_page().expect("another frame");
+        let (va_a, va_b) = (0x0040_0000usize, 0x0040_1000);
+        map_frame(&mut a, va_a, frame, SegKind::Text);
+
+        // b's entry, but no record of b's names the frame yet.
+        let pending = vec![entry(&a, va_a), entry(&b, va_b)];
+        assert_eq!(evict_user_frame(&candidate(frame, PageKind::SharedText, pending)), EvictOutcome::Skipped);
+        assert_eq!(leaf(&a, va_a).map(|pte| pte & PTE_FRAME), Some(frame), "the installed mapping is untouched");
+        assert!(a.mapping_log.get(va_a).is_some());
+
+        // b's record names another frame at that address.
+        map_frame(&mut b, va_b, other, SegKind::Text);
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va_a), entry(&b, va_b)])),
+            EvictOutcome::Skipped
+        );
+        assert_eq!(leaf(&b, va_b).map(|pte| pte & PTE_FRAME), Some(other));
+
+        // An entry for a table slot with no process in it.
+        let orphan = empty_table_slot();
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va_a), RmapEntry { proc_slot: orphan, page_va: va_b }])),
+            EvictOutcome::Skipped
+        );
+
+        // Only entries without records: a process that has taken its log
+        // to exit and not dropped its entries yet.
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![RmapEntry { proc_slot: orphan, page_va: va_b }])),
+            EvictOutcome::Skipped
+        );
+        assert_eq!(leaf(&a, va_a).map(|pte| pte & PTE_FRAME), Some(frame));
+
+        // a frees `frame`, b's own walk frees `other`.
+        a.free_user_mappings();
+        b.free_user_mappings();
+    }
+
+    /// A record is published after its leaf, so a record without a leaf of
+    /// its own is not a state to evict from: what was cleared goes back.
+    #[test]
+    fn evictor_keeps_a_frame_whose_record_has_no_leaf_of_its_own() {
+        let mut a = new_user_proc("evict-leafless").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let other = alloc_phys_page().expect("another frame");
+        let va = 0x0040_0000usize;
+
+        // A record, no leaf.
+        a.mapping_log.insert(va, frame as usize, SegKind::Text).expect("the record");
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va)])),
+            EvictOutcome::Skipped
+        );
+        assert!(a.mapping_log.get(va).is_some(), "the record stays");
+
+        // A record for this frame, a leaf that maps another.
+        map_frame(&mut a, va, other, SegKind::Text);
+        a.mapping_log.insert(va, frame as usize, SegKind::Text).expect("the record");
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va)])),
+            EvictOutcome::Skipped
+        );
+        assert_eq!(leaf(&a, va).map(|pte| pte & PTE_FRAME), Some(other), "the other frame's leaf is put back");
+
+        // Put the record right; c's exit frees `other`, `frame` was never mapped.
+        a.mapping_log.insert(va, other as usize, SegKind::Text).expect("the record");
+        a.free_user_mappings();
+        free_phys_page(frame);
+    }
+
+    /// A leaf the CPU has already marked dirty is restored where it was,
+    /// record and all: the frame is written memory now, never droppable.
+    #[test]
+    fn evictor_restores_a_frame_a_concurrent_write_dirtied() {
+        let mut a = new_user_proc("evict-dirty").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let va = 0x0040_0000usize;
+        map_frame(&mut a, va, frame, SegKind::Data);
+        let slot = pml4_leaf_slot(a.pml4_pa, va).expect("the leaf slot");
+        // SAFETY: `pml4_leaf_slot` names the 8-byte-aligned leaf slot in a
+        // table page the seam allocated for this proc; `AtomicU64` has the
+        // same layout as the entry (pte_swap_zero's own contract).
+        unsafe { (&*(slot as *const AtomicU64)).fetch_or(PTE_D, Ordering::SeqCst) };
+
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::UntouchedData, vec![entry(&a, va)])),
+            EvictOutcome::DirtyRestored
+        );
+        let pte = leaf(&a, va).expect("the table level is there");
+        assert_eq!(pte & PTE_FRAME, frame, "the leaf is back");
+        assert_ne!(pte & PTE_D, 0, "dirty as the CPU left it");
+        assert!(a.mapping_log.get(va).is_some(), "the record stays");
+
+        a.free_user_mappings();
+    }
+
 }
 
 /// The fd-group release and the bare-rfork split (release_fd_group,

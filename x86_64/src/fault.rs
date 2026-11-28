@@ -33,6 +33,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use port::mem::{PhysAddr, PAGE_SIZE_4K};
+use port::pagecache::{PageCache, PageKey, PageKind, RmapEntry};
 use port::println;
 
 use crate::dat::Ureg;
@@ -192,10 +193,17 @@ fn image_key(image_id: u32, proc: &Proc, page_va: usize, kind: SegKind) -> port:
 
 /// Demand-page text/data from the proc's byte source (MEM-15/MEM-16).
 ///
+/// A cached frame is never merely looked up.  The mapping's reverse-map
+/// entry is recorded in the SAME critical section as the lookup
+/// (`PageCache::claim`; `insert_or_claim` once a miss's frame is filled),
+/// so no eviction that begins afterwards can miss the mapping.  The leaf
+/// then goes in and the process's record is published LAST: until the log
+/// names the frame, the evictor leaves the frame alone.  A mapping that is
+/// not installed after all drops its entry again.
+///
 /// On a cache miss the page is allocated and filled OUTSIDE `PAGE_CACHE`
 /// (the allocator may run the evictor, which re-acquires Rank 20); the
-/// cache is re-checked afterwards so a concurrent insert on the other CPU
-/// is deduplicated (the losing frame is freed back to `PAGE_ALLOC`).
+/// re-check, the insert and the entry are then one critical section.
 fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
     let image_id = proc
         .text_source
@@ -203,18 +211,13 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
         .ok_or("fault: page-in with no byte source")?
         .image_id;
     let key = image_key(image_id, proc, page_va, kind);
+    let entry = RmapEntry { proc_slot: proc.rmap_slot(), page_va };
 
+    // Hit: join the frame.
     if let Some(cache) = crate::pagealloc::page_cache()
-        && let Some(page) = cache.lookup(key)
+        && let Some(page) = cache.claim(key, entry)
     {
-        // Record before mapping: a failure here leaves nothing mapped.
-        record_mapping(proc, page_va, page.pa.addr(), kind)?;
-        map_user_leaf(proc, page_va, page.pa.addr(), leaf_for(kind))?;
-        cache.add_rmap(
-            key,
-            port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va },
-        );
-        return Ok(());
+        return map_cached_frame(proc, cache, key, entry, page_va, page.pa.addr(), kind);
     }
 
     let mut pa = alloc_phys_page().map_err(|_| "fault: phys page alloc failed")?;
@@ -223,32 +226,72 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
         return Err(reason);
     }
 
-    // Re-check + deduplicate a concurrent insert.
-    if let Some(cache) = crate::pagealloc::page_cache() {
-        if let Some(page) = cache.lookup(key) {
-            free_phys_page(pa);
-            pa = page.pa.addr();
-            cache.add_rmap(
-                key,
-                port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va },
-            );
-        } else {
-            let inserted = match kind {
-                SegKind::Text => cache.insert_text(key, PhysAddr::new(pa)),
-                _ => cache.register_untouched_data(key, PhysAddr::new(pa)),
-            };
-            if inserted.is_ok() {
-                cache.add_rmap(
-                    key,
-                    port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va },
-                );
+    // Re-check + deduplicate a concurrent insert on the other CPU: in one
+    // critical section this frame either becomes the cached one, or gives
+    // way to the frame the other CPU inserted (ours is freed then), and the
+    // entry is recorded with it.  A page the cache cannot take is private.
+    let page_kind = match kind {
+        SegKind::Text => PageKind::SharedText,
+        _ => PageKind::UntouchedData,
+    };
+    let claimed = crate::pagealloc::page_cache().and_then(|cache| {
+        cache
+            .insert_or_claim(key, PhysAddr::new(pa), page_kind, entry)
+            .ok()
+            .flatten()
+            .map(|page| (cache, page))
+    });
+    match claimed {
+        Some((cache, page)) => {
+            if page.pa.addr() != pa {
+                free_phys_page(pa);
+                pa = page.pa.addr();
             }
+            map_cached_frame(proc, cache, key, entry, page_va, pa, kind)
+        }
+        None => {
+            record_mapping(proc, page_va, pa, kind)?;
+            if let Err(reason) = map_user_leaf(proc, page_va, pa, leaf_for(kind)) {
+                proc.mapping_log.remove(page_va);
+                return Err(reason);
+            }
+            match kind {
+                SegKind::Text => trace(format_args!("fault: text page-in va={page_va:#x}")),
+                SegKind::Data => trace(format_args!("fault: data page-in va={page_va:#x}")),
+                _ => {}
+            }
+            Ok(())
         }
     }
+}
 
-    record_mapping(proc, page_va, pa, kind)?;
-    if let Err(reason) = map_user_leaf(proc, page_va, pa, leaf_for(kind)) {
-        proc.mapping_log.remove(page_va);
+/// Install a mapping of a cached frame whose reverse-map entry `claim` has
+/// already recorded: the leaf first, the record last, and neither left
+/// behind when the other fails.
+fn map_cached_frame(
+    proc: &mut Proc,
+    cache: &PageCache,
+    key: PageKey,
+    entry: RmapEntry,
+    page_va: usize,
+    pa: u64,
+    kind: SegKind,
+) -> Result<(), &'static str> {
+    let installed = match map_user_leaf(proc, page_va, pa, leaf_for(kind)) {
+        Err(reason) => Err(reason),
+        Ok(()) => match record_mapping(proc, page_va, pa, kind) {
+            Err(reason) => {
+                // Mapped but unrecorded: undo the map or the page leaks.
+                super::pml4_unmap_user(proc.pml4_pa, page_va);
+                Err(reason)
+            }
+            Ok(()) => Ok(()),
+        },
+    };
+    if let Err(reason) = installed {
+        // The mapping is not installed, so its entry must not outlive it:
+        // the evictor would keep the frame for a mapping that never was.
+        cache.remove_rmap(key, entry);
         return Err(reason);
     }
     match kind {

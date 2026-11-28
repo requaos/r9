@@ -21,6 +21,7 @@
 //!   and never while holding another lock.
 
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
+use port::pagecache::{PageCache, PageKind, PageKey, RmapEntry};
 use port::println;
 
 use crate::param::KZERO;
@@ -128,6 +129,16 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
 /// the frame is filled through the kernel `KZERO + pa` alias before the RO
 /// PTE is installed.  Untouched initialised data is mapped read-only and
 /// registered in the cache as droppable until its first write.
+///
+/// A cached frame is never merely looked up.  The mapping's reverse-map
+/// entry is recorded in the SAME critical section as the lookup
+/// (`PageCache::claim`; `insert_or_claim` once a miss's frame is filled),
+/// so no eviction that begins afterwards can miss the mapping — until
+/// 2026-11-28 the entry was a separate step, and a caller that lost the
+/// insert race to the other CPU mapped the winner's frame with no entry at
+/// all.  The leaf then goes in and the record is published LAST; a mapping
+/// that is not installed after all drops its entry again.
+///
 /// Returns an error when the allocator cannot satisfy the fault (the caller
 /// kills the process rather than panicking the kernel).
 fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
@@ -137,18 +148,13 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
         .ok_or("fault: page-in with no byte source")?
         .image_id;
     let key = page_image_key(image_id, proc, page_va, kind);
+    let entry = RmapEntry { proc_slot: proc.rmap_slot(), page_va };
 
-    // Cache hit: map the shared/cached frame read-only and join the rmap.
-    if let Some(cache) = pagealloc::page_cache() {
-        if let Some(page) = cache.lookup(key) {
-            map_active_user(page_va, page_entry(kind).with_phys_addr(page.pa))?;
-            cache.add_rmap(
-                key,
-                port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va },
-            );
-            record_mapping(proc, page_va, page.pa, kind);
-            return Ok(());
-        }
+    // Hit: join the frame.
+    if let Some(cache) = pagealloc::page_cache()
+        && let Some(page) = cache.claim(key, entry)
+    {
+        return map_cached_frame(proc, cache, key, entry, page_va, page.pa, kind);
     }
 
     // Miss: allocate + fill OUTSIDE `PAGE_CACHE` (a miss must never hold the
@@ -159,26 +165,64 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
         return Err(reason);
     }
 
-    // Re-check + deduplicate a concurrent insert on the other CPU.
-    if let Some(cache) = pagealloc::page_cache() {
-        if let Some(page) = cache.lookup(key) {
-            let _ = pagealloc::deallocate_physpage(pa);
-            pa = page.pa;
-        } else {
-            let inserted = match kind {
-                SegKind::Text => cache.insert_text(key, pa),
-                _ => cache.register_untouched_data(key, pa),
-            };
-            if inserted.is_ok() {
-                cache.add_rmap(
-                    key,
-                    port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va },
-                );
+    // Re-check + deduplicate a concurrent insert on the other CPU: in ONE
+    // critical section this frame either becomes the cached one, or gives
+    // way to the frame the other CPU inserted (ours is freed then), and the
+    // entry is recorded with it.  A page the cache cannot take is private.
+    let page_kind = match kind {
+        SegKind::Text => PageKind::SharedText,
+        _ => PageKind::UntouchedData,
+    };
+    let claimed = pagealloc::page_cache().and_then(|cache| {
+        cache
+            .insert_or_claim(key, pa, page_kind, entry)
+            .ok()
+            .flatten()
+            .map(|page| (cache, page))
+    });
+    match claimed {
+        Some((cache, page)) => {
+            if page.pa != pa {
+                let _ = pagealloc::deallocate_physpage(pa);
+                pa = page.pa;
             }
+            map_cached_frame(proc, cache, key, entry, page_va, pa, kind)
+        }
+        None => {
+            map_active_user(page_va, page_entry(kind).with_phys_addr(pa))?;
+            if kind == SegKind::Text {
+                flush_icache_user_range(page_va, page_va + PAGE_SIZE_4K);
+            }
+            // Evidence markers (exec-profile proof of demand paging).
+            match kind {
+                SegKind::Text => println!("fault: text page-in va={page_va:#x}"),
+                SegKind::Data => println!("fault: data page-in va={page_va:#x}"),
+                _ => {}
+            }
+            record_mapping(proc, page_va, pa, kind);
+            Ok(())
         }
     }
+}
 
-    map_active_user(page_va, page_entry(kind).with_phys_addr(pa))?;
+/// Install a mapping of a cached frame whose reverse-map entry `claim` has
+/// already recorded: the leaf first (and the I-cache sync for text), the
+/// record last.  A map that fails drops the entry: it must not outlive the
+/// mapping, or the evictor would keep the frame for a mapping that never
+/// was.
+fn map_cached_frame(
+    proc: &mut Proc,
+    cache: &PageCache,
+    key: PageKey,
+    entry: RmapEntry,
+    page_va: usize,
+    pa: PhysAddr,
+    kind: SegKind,
+) -> Result<(), &'static str> {
+    if let Err(reason) = map_active_user(page_va, page_entry(kind).with_phys_addr(pa)) {
+        cache.remove_rmap(key, entry);
+        return Err(reason);
+    }
     if kind == SegKind::Text {
         flush_icache_user_range(page_va, page_va + PAGE_SIZE_4K);
     }
@@ -284,18 +328,40 @@ fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind: SegKind) 
 /// dirty, and invalidate its VA (MEM-15, Pitfall 2).  Used by the EL0 write
 /// fault and by `ensure_user_resident(..., writable: true)` before a kernel
 /// write through `UserSliceMut`.
+///
+/// The frame leaves the droppable queue BEFORE its leaf changes, and the
+/// record is read again in between.  `mark_data_dirty` and the whole of an
+/// eviction (`PageCache::evict_one`) each hold `PAGE_CACHE`, so the two
+/// cannot overlap: either this runs first and the evictor never sees the
+/// frame, or the eviction is complete when `mark_data_dirty` returns — the
+/// record gone, the leaf cleared — and there is nothing left to promote:
+/// `Ok`, and the store retries into a fresh fault.  Until 2026-11-28 the
+/// leaf was made writable first, so a promotion that ran between an
+/// evictor's clearing of the leaf and its dropping of the record re-mapped
+/// a frame the evictor then freed.
 fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str> {
-    let record = proc
-        .mapping_log
-        .iter()
-        .find(|rec| rec.va == page_va && rec.kind == SegKind::Data)
-        .ok_or("usermem: data page is not resident")?;
-    let pa = PhysAddr::new(record.phys as u64);
-    if !vm::set_user_leaf(page_va, Entry::rw_user_data().with_phys_addr(pa)) {
-        return Err("usermem: data page has no leaf PTE");
-    }
+    let pa = {
+        let record = proc
+            .mapping_log
+            .iter()
+            .find(|rec| rec.va == page_va && rec.kind == SegKind::Data)
+            .ok_or("usermem: data page is not resident")?;
+        PhysAddr::new(record.phys as u64)
+    };
     if let Some(cache) = pagealloc::page_cache() {
         cache.mark_data_dirty(pa);
+    }
+    // An eviction may have taken the page while that mark waited for the
+    // cache lock (or, with no cache, cannot have happened at all).
+    let still_mapped = proc
+        .mapping_log
+        .iter()
+        .any(|rec| rec.va == page_va && rec.phys as u64 == pa.addr());
+    if !still_mapped {
+        return Ok(());
+    }
+    if !vm::set_user_leaf(page_va, Entry::rw_user_data().with_phys_addr(pa)) {
+        return Err("usermem: data page has no leaf PTE");
     }
     Ok(())
 }
@@ -429,9 +495,11 @@ fn flush_icache_user_range(start: usize, end: usize) {
 /// Live evictor: drop up to `target` unpinned re-readable pages (MEM-15,
 /// MEM-14, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the caller is
 /// `PageAlloc::alloc_clean`), so the lock order is
-/// `PAGE_CACHE (20) -> PROC_TABLE (50)` -> release -> `request_shootdown`
-/// (SGI 1) -> `PAGE_ALLOC (70)`.  Pinned frames are skipped and counted by
-/// `PageCache::select_eviction_victim` (`pinned_skipped`).
+/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (one `PageCache::evict_one`: the
+/// choice of a victim and its removal, `proc::evict_user_frame` inside) ->
+/// release -> `request_shootdown` (SGI 1) -> `PAGE_ALLOC (70)`.  Pinned
+/// frames are skipped and counted by `PageCache::evict_one`
+/// (`pinned_skipped`).
 pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     port::palloc::record_evict_call();
     let Some(cache) = pagealloc::page_cache() else {
@@ -473,19 +541,19 @@ pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     }
     let mut freed = 0;
     while freed < target {
-        let Some(candidate) = cache.select_eviction_victim(pagealloc::is_pinned) else {
+        let Some((candidate, _)) = cache.evict_one(pagealloc::is_pinned, proc::evict_user_frame) else {
             break;
         };
-        // Re-check after the candidate's key left the hash: a fault on the
-        // other CPU may have pinned it in the window.  Abort that victim
-        // (the frame stays mapped and uncached; nothing is freed).
-        if pagealloc::is_pinned(candidate.pa) {
-            continue;
+        // The cleared leaves sit at as many addresses as the frame had
+        // mappings, so every CPU's TLB is flushed before the frame returns
+        // to the allocator.  (Until 2026-11-28 the request named the
+        // frame's PHYSICAL address as the address to flush: an address no
+        // CPU translates, so the cleared pages' entries stayed in the other
+        // CPU's TLB.)  A frame nobody mapped (`rmaps` empty) never reached
+        // `evict_user_frame`: no leaf was cleared, nothing to flush.
+        if !candidate.rmaps.is_empty() {
+            port::smp::request_shootdown(None);
         }
-        let _unmapped = proc::evict_user_frame(candidate.pa);
-        // The VAs are cleared on every CPU's tables; invalidate the TLB
-        // before returning the frame to the allocator.
-        port::smp::request_shootdown(Some(candidate.pa.addr() as usize));
         // A failed free cannot be retried usefully (the cache key is gone);
         // count the attempt so the loop terminates.
         match pagealloc::deallocate_physpage(candidate.pa) {
