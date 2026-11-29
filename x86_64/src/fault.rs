@@ -38,7 +38,8 @@ use port::println;
 
 use crate::dat::Ureg;
 use crate::proc::{
-    self, alloc_phys_page, data_page_key, free_phys_page, phys_ptr_mut, text_page_key, Proc, SegKind,
+    self, alloc_phys_page, data_page_key, free_phys_page, phys_ptr_mut, text_page_key, MappingRecord, Proc,
+    SegKind,
 };
 
 // Test-only: kernel_address_rejection pins the bound against KZERO.
@@ -348,7 +349,7 @@ fn fill_page_from_source(
 /// Fails only when the log cannot get an index page; the caller then
 /// unmaps and frees the page it just mapped.
 fn record_mapping(proc: &mut Proc, page_va: usize, pa: u64, kind: SegKind) -> Result<(), &'static str> {
-    proc.mapping_log.insert(page_va, pa as usize, kind)
+    proc.mapping_log.insert(MappingRecord::at(page_va, pa as usize, kind))
 }
 
 /// Page-in a zeroed bss/stack/tos page.  `alloc_phys_page` already zeroes

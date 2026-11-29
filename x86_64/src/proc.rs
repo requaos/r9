@@ -251,6 +251,13 @@ pub struct MappingRecord {
     pub kind: SegKind,
 }
 
+impl MappingRecord {
+    /// The record of one user page: `va` is the page's address.
+    pub const fn at(va: usize, phys: usize, kind: SegKind) -> Self {
+        Self { va, phys, size: PAGE_SIZE_4K, kind }
+    }
+}
+
 /// A proc's user VA map (r9 owns stack-top/growth policy; text/data
 /// VAs come from the a.out header — exec.rs records them here).
 #[derive(Clone, Debug)]
@@ -1145,7 +1152,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
                             return Err("brk: growth page map failed");
                         }
                     }
-                    if let Err(msg) = p.mapping_log.insert(va, pa as usize, SegKind::Bss) {
+                    if let Err(msg) = p.mapping_log.insert(MappingRecord::at(va, pa as usize, SegKind::Bss)) {
                         // Mapped but unrecorded: undo the map and free
                         // the page (the record-or-unwind hygiene).
                         pml4_unmap_user(p.pml4_pa, va);
@@ -1193,7 +1200,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
                         break;
                     }
                 }
-                if p.mapping_log.insert(va, pa as usize, SegKind::Bss).is_err() {
+                if p.mapping_log.insert(MappingRecord::at(va, pa as usize, SegKind::Bss)).is_err() {
                     // Mapped but unrecorded: undo this member's map;
                     // the unwind below handles the members before it.
                     pml4_unmap_user(p.pml4_pa, va);
@@ -1804,7 +1811,7 @@ impl Proc {
         for c in created.into_iter().flatten() {
             self.mapping_tables.push(c);
         }
-        if let Err(msg) = self.mapping_log.insert(va, pa as usize, kind) {
+        if let Err(msg) = self.mapping_log.insert(MappingRecord::at(va, pa as usize, kind)) {
             // The page is mapped but unrecorded — undo both, or it leaks
             // (17-01, the WR-03 OOM-release family).
             pml4_unmap_user(self.pml4_pa, va);
@@ -3539,7 +3546,7 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     }
     child
         .mapping_log
-        .insert(rec.va, rec.phys, rec.kind)
+        .insert(MappingRecord::at(rec.va, rec.phys, rec.kind))
         .map_err(|_| "rfork: child mapping record failed")
 }
 
@@ -3573,7 +3580,7 @@ fn rfork_copy_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     }
     child
         .mapping_log
-        .insert(rec.va, pa as usize, rec.kind)
+        .insert(MappingRecord::at(rec.va, pa as usize, rec.kind))
         .map_err(|_| "rfork: child mapping record failed")
 }
 
@@ -3691,8 +3698,8 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
                         for c in created.into_iter().flatten() {
                             child.mapping_tables.push(c);
                         }
-                        let recorded = parent.mapping_log.insert(va, pa as usize, SegKind::Bss).and_then(
-                            |()| child.mapping_log.insert(va, pa as usize, SegKind::Bss),
+                        let recorded = parent.mapping_log.insert(MappingRecord::at(va, pa as usize, SegKind::Bss)).and_then(
+                            |()| child.mapping_log.insert(MappingRecord::at(va, pa as usize, SegKind::Bss)),
                         );
                         if let Err(msg) = recorded {
                             // Drop whichever half was recorded, unmap both,
@@ -4445,7 +4452,7 @@ mod tests {
         for page in created.into_iter().flatten() {
             proc.mapping_tables.push(page);
         }
-        proc.mapping_log.insert(va, frame as usize, kind).expect("the record");
+        proc.mapping_log.insert(MappingRecord::at(va, frame as usize, kind)).expect("the record");
     }
 
     /// The reverse-map entry of `va` in `proc`.
@@ -4596,7 +4603,7 @@ mod tests {
         let va = 0x0040_0000usize;
 
         // A record, no leaf.
-        a.mapping_log.insert(va, frame as usize, SegKind::Text).expect("the record");
+        a.mapping_log.insert(MappingRecord::at(va, frame as usize, SegKind::Text)).expect("the record");
         assert_eq!(
             evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va)])),
             EvictOutcome::Skipped
@@ -4605,7 +4612,7 @@ mod tests {
 
         // A record for this frame, a leaf that maps another.
         map_frame(&mut a, va, other, SegKind::Text);
-        a.mapping_log.insert(va, frame as usize, SegKind::Text).expect("the record");
+        a.mapping_log.insert(MappingRecord::at(va, frame as usize, SegKind::Text)).expect("the record");
         assert_eq!(
             evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va)])),
             EvictOutcome::Skipped
@@ -4613,7 +4620,7 @@ mod tests {
         assert_eq!(leaf(&a, va).map(|pte| pte & PTE_FRAME), Some(other), "the other frame's leaf is put back");
 
         // Put the record right; c's exit frees `other`, `frame` was never mapped.
-        a.mapping_log.insert(va, other as usize, SegKind::Text).expect("the record");
+        a.mapping_log.insert(MappingRecord::at(va, other as usize, SegKind::Text)).expect("the record");
         a.free_user_mappings();
         free_phys_page(frame);
     }

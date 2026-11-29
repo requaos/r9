@@ -2406,7 +2406,7 @@ mod tests {
         });
         let mut page = base & !(PAGE_SIZE_4K - 1);
         while page < base + len {
-            guard.mapping_log.insert(page, page, SegKind::Stack).expect("a mock stack record");
+            guard.mapping_log.insert(crate::proc::MappingRecord::at(page, page, SegKind::Stack)).expect("a mock stack record");
             page += PAGE_SIZE_4K;
         }
         fn bytes(m: &mut [u64; 256]) -> &mut [u8] {
@@ -2491,7 +2491,7 @@ mod tests {
             });
             guard
                 .mapping_log
-                .insert(base & !(PAGE_SIZE_4K - 1), base, SegKind::Stack)
+                .insert(crate::proc::MappingRecord::at(base & !(PAGE_SIZE_4K - 1), base, SegKind::Stack))
                 .expect("a mock stack record");
             MockStack { guard, buf }
         }
