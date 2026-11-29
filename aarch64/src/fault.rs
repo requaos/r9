@@ -12,14 +12,15 @@
 //!   the unresolvable kill.  A handler-SIDE kernel-context touch
 //!   arrives as a current-EL abort (EC 0x21/0x25) and hits trap()'s
 //!   dump-and-halt — the real kernel-side guard.
-//! - No locks are held on entry and PROC_TABLE is never taken; the Console
-//!   MCS lock (println!) is safe pre-syscall-era — nothing else holds it in
-//!   trap context (the tick print is
-//!   gone before EL0 exists).
+//! - No lock is held on entry.  PROC_TABLE is taken only in `user_fault`,
+//!   to wait an eviction out.  The Console MCS lock (println!) is safe
+//!   here: nothing else holds it in trap context (the tick print is gone
+//!   before EL0 exists).
 //! - The paqfs reader is stateless-per-call — reentrant here.
 //! - pagealloc's MCS lock is taken only briefly (single page allocations)
 //!   and never while holding another lock.
 
+use port::mcslock::LockNode;
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange};
 use port::pagecache::{PageCache, PageKind, PageKey, RmapEntry};
 use port::println;
@@ -93,7 +94,19 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     // except the ONE sanctioned case: MEM-15's write-protect dirty
     // promotion for an untouched initialised-data page.  A write to text
     // (or a fetch from data) kills the offending process.
-    let already_mapped = proc.mapping_log.iter().any(|m| m.va == page_va);
+    // A record whose leaf is gone is neither.  The evictor on the other CPU
+    // clears the leaf and takes the record next, both under PROC_TABLE, and
+    // its clear is at once everywhere (map_to invalidates; on x86_64 the
+    // page stays reachable until the shootdown after the record is gone).
+    // Until 2026-11-28 a process that touched the page in that gap was
+    // killed as if it had written its text.  Wait the eviction out, then
+    // look again: the record is gone, and the page comes back in below.
+    let mut already_mapped = proc.mapping_log.iter().any(|m| m.va == page_va);
+    if already_mapped && !leaf_present(page_va) {
+        let node = LockNode::new();
+        drop(proc::PROC_TABLE.lock(&node));
+        already_mapped = proc.mapping_log.iter().any(|m| m.va == page_va);
+    }
 
     if already_mapped {
         if access == "write" && segments.classify(va) == Some(SegKind::Data) {
@@ -121,6 +134,14 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         println!("user fault: {reason}");
         unresolvable(frame, class, far, access);
     }
+}
+
+/// Whether the CURRENT proc's table holds a valid leaf for `page_va`.  The
+/// faulting proc's TTBR0 is live, which is what the walk relies on.
+fn leaf_present(page_va: usize) -> bool {
+    vm::root_page_table(RootPageTableType::User)
+        .leaf_entry_mut(RootPageTableType::User, page_va)
+        .is_some_and(|leaf| leaf.valid())
 }
 
 /// Demand-page text/data from the proc's image byte source (MEM-15/MEM-16).
