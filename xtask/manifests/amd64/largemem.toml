@@ -1,0 +1,256 @@
+# The amd64 LARGE-MEMORY image: the mem-pressure image (the chain image
+# plus seq(1) and sort(1)) plus awk(1), for the x86_64 large-memory gate
+# (gates/x86_64/large-memory.expect; SCALE-01).
+#
+# The gate boots the kernel with the guest's RAM set by R9_MEM (8G by
+# default; the series is 8G, 32G, 100G and 128G on a KVM host) and the
+# load is one awk program that doubles a string thirty times to 1 GiB and
+# compares its halves: about 2 GiB is mapped, so frames above the first
+# gibibyte and above 4 GiB are handed out (the kernel prints the first of
+# each), and the bytes read back intact.  The sweep the scale audit ran on
+# 2026-11-27 was this program in the tier image's sweep script; here it is
+# typed at the prompt, so no image script is replaced.
+
+schema = 1
+arch = "amd64"
+image = "largemem"
+
+[[file]]
+path = "/README.md"
+source = "harvey"
+from = "build/x86_64/root-tree/README.md"
+mode = "0644"
+
+[[dir]]
+path = "/adm"
+
+[[dir]]
+path = "/adm/timezone"
+
+[[file]]
+path = "/adm/timezone/local"
+source = "harvey"
+from = "adm/timezone/local"
+mode = "0644"
+
+[[dir]]
+path = "/amd64"
+
+[[dir]]
+path = "/amd64/bin"
+
+[[file]]
+path = "/amd64/bin/cat"
+source = "harvey"
+from = "amd64/bin/cat"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/echo"
+source = "harvey"
+from = "amd64/bin/echo"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/awk"
+source = "harvey"
+from = "amd64/bin/awk"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/hseq"
+source = "harvey"
+from = "amd64/bin/seq"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/hsort"
+source = "harvey"
+from = "amd64/bin/sort"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/ls"
+source = "harvey"
+from = "amd64/bin/ls"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/ps"
+source = "harvey"
+from = "amd64/bin/ps"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/rc"
+source = "harvey"
+from = "amd64/bin/rc"
+mode = "0755"
+
+[[file]]
+path = "/amd64/init"
+source = "harvey"
+from = "amd64/init"
+mode = "0755"
+
+[[dir]]
+path = "/bin"
+
+[[dir]]
+path = "/bin/service"
+
+[[file]]
+path = "/bin/service/tcp17010"
+source = "harvey"
+from = "build/x86_64/root-tree/bin/service/tcp17010"
+mode = "0755"
+
+[[dir]]
+path = "/boot"
+
+[[file]]
+path = "/boot/boot"
+source = "harvey"
+from = "build/x86_64/out/boot"
+mode = "0755"
+
+[[file]]
+path = "/boot/paqfs"
+source = "harvey"
+from = "amd64/bin/paqfs"
+mode = "0755"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/env"
+
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/lib"
+
+[[file]]
+path = "/lib/churn-cats.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/churn-cats.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/namespace"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/namespace"
+mode = "0644"
+
+[[dir]]
+path = "/lib/ndb"
+
+[[file]]
+path = "/lib/ndb/local.template"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/ndb/local.template"
+mode = "0644"
+
+[[file]]
+path = "/lib/netaddr.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netaddr.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-dhcp.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-dhcp.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-loopback.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-loopback.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-static.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-static.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-tap.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-tap.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-tcp.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-tcp.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netstress.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netstress.rc"
+mode = "0644"
+
+[[dir]]
+path = "/mnt"
+
+[[dir]]
+path = "/net"
+
+[[dir]]
+path = "/proc"
+
+[[dir]]
+path = "/rc"
+
+[[dir]]
+path = "/rc/bin"
+
+[[file]]
+path = "/rc/bin/cpurc"
+source = "harvey"
+from = "build/x86_64/root-tree/rc/bin/cpurc"
+mode = "0755"
+
+[[file]]
+path = "/rc/bin/termrc"
+source = "harvey"
+from = "build/x86_64/root-tree/rc/bin/termrc"
+mode = "0644"
+
+[[dir]]
+path = "/rc/lib"
+
+[[file]]
+path = "/rc/lib/rcmain"
+source = "harvey"
+from = "rc/lib/rcmain"
+mode = "0644"
+
+[[dir]]
+path = "/root"
+
+[[dir]]
+path = "/srv"
+
+[[dir]]
+path = "/tmp"
+
+[[dir]]
+path = "/usr"
+
+[[dir]]
+path = "/usr/glenda"
+
+[[dir]]
+path = "/usr/glenda/lib"
+
+[[file]]
+path = "/usr/glenda/lib/profile"
+source = "harvey"
+from = "build/x86_64/root-tree/usr/glenda/lib/profile"
+mode = "0644"

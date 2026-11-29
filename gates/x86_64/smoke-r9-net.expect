@@ -146,6 +146,9 @@
 #                pair included)
 #   R9_MACHINE/R9_CPU/R9_ACCEL — the caller-selected q35 shape
 #                (defaults q35/host/kvm; TCG selects qemu64)
+#   R9_MEM       guest RAM (default 1024M; a large-memory leg sets it)
+#   R9_MEM_PATH  optional — a sparse file backing the guest's RAM, for
+#                hosts that refuse a large anonymous mapping
 #   R9_RUN_TAG   the per-run unique tag in qemu's argv (-name); the
 #                caller's survivor sweep keys on it
 #
@@ -200,8 +203,19 @@ if {[llength $netdev_argv] == 0} {
     exit 2
 }
 
-spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m 1024M \
+# The guest's RAM (R9_MEM, default 1024M — the gate's shape).  A
+# large-memory leg sets it higher; on hosts whose overcommit heuristic
+# refuses a 100 GiB anonymous mapping, R9_MEM_PATH names a sparse file to
+# back the guest instead (QEMU creates it; it stays empty until written).
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set mem_argv {}
+if {[info exists env(R9_MEM_PATH)]} {
+    set mem_argv [list -object "memory-backend-file,id=mem,size=$r9_mem,mem-path=$env(R9_MEM_PATH),share=on" -machine memory-backend=mem]
+}
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
     -accel $R9_ACCEL \
+    {*}$mem_argv \
     -cdrom $env(R9_ISO) \
     {*}$netdev_argv \
     -nographic \

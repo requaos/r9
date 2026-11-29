@@ -1076,6 +1076,19 @@ WRAP
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mem-pressure-x64";
           };
+          # SCALE-01: the large-memory gate — the kernel manages and uses a
+          # machine's RAM at R9_MEM_SIZES (8G by default; the scale audit's
+          # series is the KVM host's: 8G 32G 100G 128G).  Not in the full
+          # tier: the sizes above 8G need a host that can back them.
+          boot-r9-large-memory-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-large-memory-x64" ./nix/gates/large-memory-r9-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-large-memory-x64";
+          };
         }
         # 01-24 (D-07/D-09/HARN-08): the net-doctor preflight app —
         # read-only host-state checks (qemu on PATH, ip/ss link+addr+port

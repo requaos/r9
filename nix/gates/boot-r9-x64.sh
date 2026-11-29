@@ -107,6 +107,12 @@
 #                       qemu64 under tcg).
 #   R9_SMP              the -smp CPU count (default 2; SMP-01/SMP-09,
 #                       D-24).  =1 keeps the retained single-CPU smoke leg.
+#   R9_MEM              the guest's RAM (default 1024M).  The smoke and
+#                       net-smoke drivers take it too, for a large-memory
+#                       leg.
+#   R9_MEM_PATH         drivers only: a sparse file backing the guest's
+#                       RAM, for a host that refuses a large anonymous
+#                       mapping.
 #   R9_NET              default net mode when no --net flag:
 #                       slirp|tap|vmnet (default slirp).  The flag wins
 #                       over the env; venue-validated at parse.
@@ -356,7 +362,7 @@ ISO="$TMPD/boot.iso"
 # tokens containing no spaces; NO netdev literal lives in this script.
 # shellcheck disable=SC2086  # the word-split IS the argv
 set -- qemu-system-x86_64 \
-	-M q35 -cpu "$R9_CPU" -smp "${R9_SMP:-2}" -m 1024M -accel "$R9_ACCEL" \
+	-M q35 -cpu "$R9_CPU" -smp "${R9_SMP:-2}" -m "${R9_MEM:-1024M}" -accel "$R9_ACCEL" \
 	-cdrom "$ISO" \
 	$NETDEV_ARGV \
 	-nographic

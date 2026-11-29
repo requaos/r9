@@ -1,0 +1,261 @@
+#!/usr/bin/expect -f
+# large-memory.expect — the x86_64 large-memory driver (SCALE-01; the
+# scale audit's section 5 item 7, `.planning/SCALE-AUDIT.md`).
+#
+# Boots the composed large-memory ISO (the chain image plus seq(1), sort(1)
+# and awk(1): xtask/manifests/amd64/largemem.toml) with the guest's RAM set
+# by R9_MEM (8G by default; the series is 8G, 32G, 100G and 128G, run by
+# nix/gates/large-memory-r9-x64.sh on a KVM host), on `-cdrom`, `-smp 2`,
+# and proves the memory model uses a machine's RAM whatever its size:
+#
+#   * `palloc: managed_frames=<N>`: N is at least nine tenths of the
+#     guest's RAM in 4 KiB frames (the kernel manages the whole machine);
+#   * `directmap: spans=`: the direct map of the RAM above the first
+#     gibibyte was built at boot;
+#   * the load, typed at the prompt: one awk program doubles a string
+#     thirty times to 1 GiB and compares its halves.  Every doubling copies
+#     the whole string, so about 2 GiB of heap is mapped, the bytes are
+#     written and read back through frames above the first gibibyte and
+#     above 4 GiB, and the program prints `MEM-OK 1073741824` (or
+#     `MEM-BAD`).  The markers are built by two string literals in the
+#     program, so the console's echo of the typed line cannot be mistaken
+#     for output.  (The user library's malloc caps one process's heap near
+#     3.8 GiB and one allocation below 2 GiB, which bounds this.)
+#   * `palloc: first frame above 1 GiB handed out` and `palloc: first
+#     frame above 4 GiB handed out` somewhere in the capture: the kernel
+#     prints each once, when it happens (QEMU keeps 2 GiB of RAM below
+#     4 GiB at every size from 8 GiB up and puts the rest above, so the
+#     frames above 4 GiB are the machine's own high RAM);
+#   * `cat '#c/sysstat'`: the pool's cardinalities, for the record;
+#   * the kernel heap's cursor at the load's exit (`churngate: heap exit
+#     <used> <total>`): below three quarters of the arena, and written to
+#     the result file so the wrapper can compare it across sizes — it must
+#     not grow with the machine's RAM.
+#
+# The whole capture must be free of WATCHDOG, panic, lock-rank and
+# unresolvable-fault markers and of allocation failures.
+#
+# exit 0 only when EVERY stage passed; exit 1 names the failed stage on
+# stderr; exit 2 on a contract violation (missing env).
+#
+# Markers: PRESENCE assertions, never interleaving order.  The console
+# echoes typed input in cooked mode, so typed-text markers are staged
+# two-occurrence, and the typed line is kept under the console receive
+# ring's 256 bytes.
+#
+# Env (exported by nix/gates/large-memory-r9-x64.sh — the flake app):
+#   R9_QEMU            default qemu-system-x86_64
+#   R9_ISO             REQUIRED — the composed large-memory ISO
+#   R9_LARGEMEM_LOG    REQUIRED — the serial capture (fresh per run)
+#   R9_MEM             guest RAM (default 8G; a number with K, M, G or T)
+#   R9_MEM_PATH        optional — a sparse file backing the guest's RAM, for
+#                      a host that refuses a large anonymous mapping
+#   R9_LARGEMEM_RESULT optional — a file this driver writes one summary
+#                      line to (the wrapper reads it across sizes)
+#   R9_MACHINE/R9_CPU/R9_ACCEL — q35, and the caller's cpu model and
+#                      accelerator
+#   R9_RUN_TAG         the per-run tag in qemu's argv (-name)
+#
+# usage: env R9_ISO=… R9_LARGEMEM_LOG=… expect gates/x86_64/large-memory.expect
+
+set timeout 900                    ;# per stage, TCG-sized
+# NOTE: log_user stays ON — expect 5.45 writes NOTHING to log_file when
+# log_user is 0 (measured: the capture file would be empty).
+
+# --- required env (loud, before any spawn) -------------------------------
+foreach v {R9_ISO R9_LARGEMEM_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "large-memory-r9-x64: \$$v unset — run via the flake app (nix run .#boot-r9-large-memory-x64)"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64largemem-[pid]-[clock seconds]"}]
+set mem_size [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "8G"}]
+
+# A RAM size to bytes: a number and an optional binary unit.
+proc mem_bytes {size} {
+    if {![regexp {^\s*([0-9]+)\s*([KkMmGgTt]?)[Bb]?\s*$} $size -> n unit]} {
+        puts stderr "large-memory-r9-x64: R9_MEM=$size is not a size (a number with K, M, G or T)"
+        exit 2
+    }
+    switch -- [string toupper $unit] {
+        ""  { set mult 1 }
+        K   { set mult 1024 }
+        M   { set mult [expr {1024 * 1024}] }
+        G   { set mult [expr {1024 * 1024 * 1024}] }
+        T   { set mult [expr {1024 * 1024 * 1024 * 1024}] }
+    }
+    return [expr {$n * $mult}]
+}
+set mem_bytes [mem_bytes $mem_size]
+if {$mem_bytes < [expr {6 * 1024 * 1024 * 1024}]} {
+    # Below this a guest has no RAM above 4 GiB (QEMU keeps 2 GiB low), and
+    # the load cannot reach it: the gate's smaller sizes are other gates'.
+    puts stderr "large-memory-r9-x64: R9_MEM=$mem_size is below 6G — this gate proves a machine's RAM above 4 GiB; run the mem-pressure gate for a small pool"
+    exit 2
+}
+set frames_min [expr {$mem_bytes / 4096 * 9 / 10}]
+
+# --- Hygiene: a fresh capture per run -----------------------------------
+exec rm -f $env(R9_LARGEMEM_LOG)
+
+# --- spawn qemu: -smp 2, the guest's RAM, the composed ISO on -cdrom ----
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+# A large anonymous mapping is refused by some hosts' overcommit heuristic;
+# R9_MEM_PATH names a sparse file backing the guest instead (QEMU creates
+# it; it stays as small as what the guest writes).
+set mem_argv {}
+if {[info exists env(R9_MEM_PATH)]} {
+    set mem_argv [list -object "memory-backend-file,id=mem,size=$mem_size,mem-path=$env(R9_MEM_PATH),share=on" -machine memory-backend=mem]
+}
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $mem_size \
+    -accel $R9_ACCEL \
+    {*}$mem_argv \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+# match_max is set AFTER the spawn: set before it, the value does not
+# reach the spawned process (expect 5.45: every spawn starts at the 2000
+# default — measured 2026-11-28 on the smp-stress gate).
+match_max 262144
+log_file $env(R9_LARGEMEM_LOG)
+
+# --- teardown: kill qemu's process group ------------------------------
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+# --- one stage: its marker on the wire, and what matched ----------------
+proc stage_capture {name re} {
+    global expect_out
+    expect {
+        -re $re { puts stderr "large-memory-r9-x64: stage ok — $name"; return $expect_out(0,string) }
+        timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: $name"; cleanup; exit 1 }
+        eof { puts stderr "large-memory-r9-x64: qemu exited (EOF) at stage: $name"; cleanup; exit 1 }
+    }
+}
+
+proc stage {name re} {
+    stage_capture $name $re
+}
+
+proc fail {message} {
+    puts stderr "large-memory-r9-x64: FAILED — $message"
+    cleanup
+    exit 1
+}
+
+# fast-fail on any deadlock/panic/rank vocabulary anywhere on the wire.
+expect_before {
+    -re {WATCHDOG:|panic|lock rank|unresolvable fault} {
+        puts stderr "large-memory-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault) — aborting"
+        cleanup
+        exit 1
+    }
+}
+
+# --- 1. the boot, and the whole machine managed ------------------------
+stage banner      {r9 from the Internet}
+set cap [stage_capture palloc {palloc: managed_frames=\d+ low_water=\d+}]
+if {![regexp {managed_frames=(\d+) low_water=(\d+)} $cap -> frames low_water]} {
+    fail "the palloc line did not parse (got: $cap)"
+}
+if {$frames < $frames_min} {
+    fail "the kernel manages $frames frames of a $mem_size guest — fewer than the $frames_min that are nine tenths of its RAM"
+}
+puts stderr "large-memory-r9-x64: palloc — managed_frames=$frames low_water=$low_water ($mem_size guest, at least $frames_min expected)"
+stage directmap {directmap: spans=\d+ mapped=0x[0-9a-f]+}
+stage smp-online {smp: cpu 1 online}
+stage paqfs     {paqfs\.\.\.}
+stage version   {version\.\.\.}
+stage prompt    {% }
+
+# --- 2. the load: one process doubles a string to 1 GiB and compares ---
+send {awk 'BEGIN{s="x";for(i=0;i<30;i++)s=s s;n=length(s);if(substr(s,1,n/2)==substr(s,n/2+1))print"MEM-" "OK",n;else print"MEM-" "BAD"}'}
+send "\r"
+expect {
+    -re {MEM-OK 1073741824} {
+        puts stderr "large-memory-r9-x64: stage ok — a process owns 1 GiB and reads it back intact"
+    }
+    -re {MEM-BAD \d+} {
+        fail "the 1 GiB string's halves differ (MEM-BAD): bytes were not read back intact"
+    }
+    timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: the 1 GiB load"; cleanup; exit 1 }
+    eof { puts stderr "large-memory-r9-x64: qemu exited (EOF) at stage: the 1 GiB load"; cleanup; exit 1 }
+}
+stage load-prompt {% }
+
+# --- 3. the pool's cardinalities, for the record -------------------------
+# (The kernel's "first frame above 1 GiB / 4 GiB handed out" lines are
+# checked in the whole-capture pass below: the kernel prints each once,
+# when it first happens, and on a machine whose boot already reaches past
+# the first gibibyte the line is on the wire before the prompt.)
+send "cat '#c/sysstat'\r"
+stage sysstat-prompt {% }
+send "echo LARGE_MEMORY_OK\r"
+stage done-echoed   {LARGE_MEMORY_OK}   ;# occurrence 1: the typed echo
+stage done-response {LARGE_MEMORY_OK}   ;# occurrence 2: the OUTPUT
+stage done-prompt   {% }
+
+# --- 5. the whole capture: forbidden markers, and the heap's cursor ---
+log_file                           ;# stop + flush before the whole-file scan
+set fh [open $env(R9_LARGEMEM_LOG) r]
+set whole [read $fh]
+close $fh
+foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault" "phys page alloc failed" "kernel heap"} {
+    if {[string first $bad $whole] >= 0} {
+        fail "forbidden marker '$bad' in the capture"
+    }
+}
+puts stderr "large-memory-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault/alloc-failure in the capture"
+
+# The kernel prints each of these once, when it first hands out such a
+# frame: the load took the machine's RAM past the first gibibyte and past
+# 4 GiB.
+foreach marker {"palloc: first frame above 1 GiB handed out" "palloc: first frame above 4 GiB handed out"} {
+    if {[string first $marker $whole] < 0} {
+        fail "no '$marker' line in the capture — frames above that boundary were never handed out"
+    }
+}
+puts stderr "large-memory-r9-x64: stage ok — frames above 1 GiB and above 4 GiB were handed out"
+
+# The cursor the last exit reported: bytes carved from the arena's front
+# (freed blocks are recycled from the lists, so it is a high-water mark).
+set heap_used -1
+set heap_total 0
+foreach line [split $whole "\n"] {
+    if {[regexp {churngate: heap exit (\d+) (\d+)} $line -> used total]} {
+        set heap_used $used
+        set heap_total $total
+    }
+}
+if {$heap_used < 0} {
+    fail "no 'churngate: heap exit' line in the capture — the kernel heap's cursor was not reported"
+}
+if {$heap_used > $heap_total * 3 / 4} {
+    fail "the kernel heap's cursor is $heap_used of $heap_total bytes — past three quarters of the arena"
+}
+puts stderr "large-memory-r9-x64: heap — cursor $heap_used of $heap_total bytes at the load's exit"
+
+if {[info exists env(R9_LARGEMEM_RESULT)]} {
+    set rf [open $env(R9_LARGEMEM_RESULT) w]
+    # One name=value a line (the wrapper reads the file a line at a time).
+    puts $rf "mem=$mem_size"
+    puts $rf "frames=$frames"
+    puts $rf "low_water=$low_water"
+    puts $rf "heap_cursor=$heap_used"
+    puts $rf "heap_total=$heap_total"
+    close $rf
+}
+
+puts stderr "large-memory-r9-x64: ALL STAGES PASS — $mem_size guest: $frames frames managed, a process owns 1 GiB intact, frames above 1 GiB and 4 GiB handed out, kernel heap cursor $heap_used of $heap_total"
+cleanup
+exit 0

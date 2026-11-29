@@ -141,8 +141,19 @@ exec rm -f $env(R9_SMOKE_LOG)
 set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
 set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
 set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
-spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m 1024M \
+# The guest's RAM (R9_MEM, default 1024M — the gate's shape).  A
+# large-memory leg sets it higher; on hosts whose overcommit heuristic
+# refuses a 100 GiB anonymous mapping, R9_MEM_PATH names a sparse file to
+# back the guest instead (QEMU creates it; it stays empty until written).
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set mem_argv {}
+if {[info exists env(R9_MEM_PATH)]} {
+    set mem_argv [list -object "memory-backend-file,id=mem,size=$r9_mem,mem-path=$env(R9_MEM_PATH),share=on" -machine memory-backend=mem]
+}
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m $r9_mem \
     -accel $R9_ACCEL \
+    {*}$mem_argv \
     -cdrom $env(R9_ISO) \
     -netdev user,id=n0 \
     -device virtio-net-pci-non-transitional,netdev=n0 \
@@ -425,8 +436,9 @@ if {[llength $netdev_argv] == 0} {
 # fresh capture for THIS leg (rm -f + log_file; the chain leg's capture
 # is closed and already post-passed above)
 exec rm -f $env(R9_CPU_LOG)
-spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m 1024M \
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m $r9_mem \
     -accel $R9_ACCEL \
+    {*}$mem_argv \
     -cdrom $env(R9_CPU_ISO) \
     {*}$netdev_argv \
     -nographic \

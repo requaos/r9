@@ -231,6 +231,22 @@ jobs:
       - name: x64 -smp 2 small-memory pressure gate (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-mem-pressure-x64
 
+  # SCALE-01: the memory model at a large memory size.  8G is the size a
+  # runner can back (the guest is a sparse file: QEMU writes only what the
+  # guest writes); the audit's series up to 128 GiB is the owner's KVM host
+  # leg (R9_MEM_SIZES="8G 32G 100G 128G").
+  boot-r9-large-memory-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x64 -smp 2 large-memory gate, 8G guest (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-large-memory-x64
+
   # D-13's best-effort second witness for the quick gate: the same
   # assembler + q35cpu kernel + rio assertion developers run locally,
   # under explicit TCG because the runner is KVM-less.  120 min bounds the
