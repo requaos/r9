@@ -24,6 +24,13 @@
 //! - R6 (D-11, D-19; Phase 5 CORR-05): `crypto/`, `ds/` and both compiled
 //!   arch crates (`aarch64`, `x86_64`) opt into the workspace lints; `roaring`
 //!   lives only under `ds`'s `[dev-dependencies]` and never in `crypto`.
+//! - R7 (the owner's decision of 2026-11-28): `BoxedStore`, the TPHT's
+//!   heap-backed store, is named outside test code in no kernel crate
+//!   (`port`, `aarch64`, `x86_64`, `riscv64`) and nowhere under `ds/src`
+//!   but its own module, `ds/src/tpht/store.rs`.  A kernel's heap is a
+//!   fixed arena: a table that grows with what a machine caches or a
+//!   process maps takes its words from the frame allocator, and no store
+//!   is ever taken by default.
 //!
 //! One failure lists every problem with its file and line, prefixed
 //! `lint-contract:`.  The tests build any forbidden token they write into
@@ -45,13 +52,14 @@ pub fn check(workspace: &Path) -> Result<()> {
     check_kernel_dependencies(workspace, &mut problems);
     check_toolchain_and_cargo_config(workspace, &mut problems);
     check_lints_and_roaring(workspace, &mut problems);
+    check_boxed_store(workspace, &mut problems);
 
     if problems.is_empty() {
         return Ok(());
     }
     Err(format!(
         "lint-contract: {} problem(s) — the rules are Phase 3 CONTEXT D-09, D-10, D-11, D-16, D-19 \
-         and D-21, and Phase 4 CONTEXT D-22 and D-25:\n{}",
+         and D-21, Phase 4 CONTEXT D-22 and D-25, and R7 (the owner's decision of 2026-11-28):\n{}",
         problems.len(),
         problems.join("\n")
     )
@@ -504,6 +512,86 @@ fn check_lints_and_roaring(workspace: &Path, problems: &mut Vec<String>) {
                 ));
             }
         }
+    }
+}
+
+/// Whether a line's code is test-only by the file's shape: the item
+/// carries `#[cfg(test)]` on the line above, or the file is past the line
+/// that opens a `#[cfg(test)] mod` (a file's tests module, at its end).
+fn line_is_test_only(cfg_test_above: bool, in_test_module: bool) -> bool {
+    cfg_test_above || in_test_module
+}
+
+/// R7 (the owner's decision of 2026-11-28): `BoxedStore`, the TPHT's
+/// heap-backed store, is named outside test code in no kernel crate and
+/// nowhere under `ds/src` but its own module.  Test code is the file's
+/// shape: an item with `#[cfg(test)]` on the line above, or anything from
+/// the line that opens a `#[cfg(test)] mod` to the end of the file.
+/// `ds/src/tpht/measure.rs` is allowed throughout:
+/// `ds/src/tpht/mod.rs` declares it under `#[cfg(test)]`, and the rule
+/// checks that it still does.
+fn check_boxed_store(workspace: &Path, problems: &mut Vec<String>) {
+    const RULE: &str = "the heap-backed store belongs to test code and to its own module, never to a \
+                        kernel table or to production code under ds/ (the owner's decision, \
+                        2026-11-28)";
+    const NAME: &str = "BoxedStore";
+
+    let scan = |display: &str, text: &str, problems: &mut Vec<String>| {
+        let mut cfg_test_above = false;
+        let mut in_test_module = false;
+        for (n, line) in text.lines().enumerate() {
+            let code = strip_line_comment(line);
+            let test_only = line_is_test_only(cfg_test_above, in_test_module);
+            if cfg_test_above && code.trim_start().starts_with("mod ") && code.trim_end().ends_with('{') {
+                in_test_module = true;
+            }
+            if !test_only && find_whole_word(code, NAME).is_some() {
+                problems.push(format!("{display}:{}: `{NAME}` outside test code — {RULE}", n + 1));
+            }
+            cfg_test_above = code.trim() == "#[cfg(test)]";
+        }
+    };
+
+    for kernel in ["port", "aarch64", "x86_64", "riscv64"] {
+        let src = workspace.join(kernel).join("src");
+        for path in sorted_files(&src) {
+            let display = rel(workspace, &path);
+            if display.ends_with(".rs")
+                && let Some(text) = read_file(&path, &display, problems)
+            {
+                scan(&display, &text, problems);
+            }
+        }
+    }
+
+    let ds_src = workspace.join("ds/src");
+    for path in sorted_files(&ds_src) {
+        let display = rel(workspace, &path);
+        if !display.ends_with(".rs") || display == "ds/src/tpht/store.rs" || display == "ds/src/tpht/measure.rs" {
+            continue;
+        }
+        if let Some(text) = read_file(&path, &display, problems) {
+            scan(&display, &text, problems);
+        }
+    }
+
+    // `measure.rs` is allowed throughout only while `mod.rs` declares it
+    // under `#[cfg(test)]`.
+    let module = "ds/src/tpht/mod.rs";
+    let Some(text) = read_file(&workspace.join(module), module, problems) else {
+        return;
+    };
+    let mut cfg_test_above = false;
+    for (n, line) in text.lines().enumerate() {
+        let code = strip_line_comment(line);
+        if declared_module_name(code).as_deref() == Some("measure") && !cfg_test_above {
+            problems.push(format!(
+                "{module}:{}: `mod measure` is not under `#[cfg(test)]`; R7 allows \
+                 `ds/src/tpht/measure.rs` to name the heap-backed store only as test code",
+                n + 1
+            ));
+        }
+        cfg_test_above = code.trim() == "#[cfg(test)]";
     }
 }
 
@@ -966,5 +1054,77 @@ mod tests {
             assert!(text.contains("lints"), "names the missing table: {text}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn lintcontract_rejects_the_heap_store_outside_test_code_in_a_kernel_crate() {
+        for kernel in ["port", "aarch64", "x86_64", "riscv64"] {
+            let dir = fixture("boxed-kernel");
+            write(&dir, &format!("{kernel}/src/x.rs"), "use ds::tpht::store::BoxedStore;\nfn f() {}\n");
+            let text = check(&dir)
+                .expect_err("the heap-backed store belongs to no kernel table")
+                .to_string();
+            assert!(text.contains(&format!("{kernel}/src/x.rs:1")), "names the file and line: {text}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // A comment may say its name; test code may use it.
+        let dir = fixture("boxed-test-code");
+        write(
+            &dir,
+            "port/src/x.rs",
+            "// BoxedStore is the heap one.\n\n#[cfg(test)]\nuse ds::tpht::store::BoxedStore;\n\n#[cfg(test)]\nmod tests {\n    fn f(_: BoxedStore<2>) {}\n}\n",
+        );
+        check(&dir).expect("a comment and test code are not a kernel table");
+        let _ = fs::remove_dir_all(&dir);
+
+        // The attribute covers the next item only.
+        let dir = fixture("boxed-uncovered");
+        write(&dir, "port/src/x.rs", "#[cfg(test)]\nuse x::y;\nuse ds::tpht::store::BoxedStore;\n");
+        let text = check(&dir)
+            .expect_err("an item the cfg(test) attribute does not cover is production code")
+            .to_string();
+        assert!(text.contains("port/src/x.rs:3"), "names the file and line: {text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lintcontract_allows_the_heap_store_only_in_ds_tests_and_its_own_module() {
+        let dir = fixture("boxed-ds");
+        write(&dir, "ds/src/tpht/store.rs", "pub struct BoxedStore<const W: usize>;\n");
+        write(
+            &dir,
+            "ds/src/tpht/mod.rs",
+            "//! tpht\n#[cfg(test)]\nmod measure;\n#[cfg(test)]\nmod tests {\n    type S = BoxedStore<2>;\n}\n",
+        );
+        write(&dir, "ds/src/tpht/measure.rs", "use super::store::BoxedStore;\n");
+        write(
+            &dir,
+            "ds/src/tpht/growing.rs",
+            "#[cfg(test)]\nmod tests {\n    type S = BoxedStore<2>;\n}\n",
+        );
+        check(&dir).expect("its own module, the measurement and test code may name it");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = fixture("boxed-ds-production");
+        write(&dir, "ds/src/tpht/store.rs", "pub struct BoxedStore<const W: usize>;\n");
+        write(&dir, "ds/src/tpht/growing.rs", "use super::store::BoxedStore;\n");
+        write(&dir, "ds/src/slab.rs", "type S = BoxedStore<2>;\n");
+        let text = check(&dir)
+            .expect_err("production code under ds/src must not name it")
+            .to_string();
+        assert!(text.contains("ds/src/tpht/growing.rs:1"), "names the file and line: {text}");
+        assert!(text.contains("ds/src/slab.rs:1"), "names the file and line: {text}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // measure.rs's allowance is tied to its declaration staying test-only.
+        let dir = fixture("boxed-measure-production");
+        write(&dir, "ds/src/tpht/store.rs", "pub struct BoxedStore<const W: usize>;\n");
+        write(&dir, "ds/src/tpht/mod.rs", "//! tpht\nmod measure;\n");
+        let text = check(&dir)
+            .expect_err("mod measure must stay under #[cfg(test)]")
+            .to_string();
+        assert!(text.contains("ds/src/tpht/mod.rs:2"), "names the file and line: {text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
