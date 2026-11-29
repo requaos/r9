@@ -180,7 +180,24 @@ pub mod tpht {
         CHAIN_END, OverflowNode, TphtStore, bank_layout, home_layout, overflow_layout,
     };
     pub use ds::tpht::{HOME_SLOTS, TphtError};
+    pub use crate::framestore::{FrameStore, Frames, NoFrame};
+    pub use crate::proclog::{LogLock, ProcLog, Record};
 }
+// framestore (2026-11-28, the TPHT on frames): a TPHT's words in whole page
+// frames, over a `Frames` source an arch supplies (take a zeroed frame, give
+// it back, the kernel's address of a frame).  It holds the one `unsafe`
+// block that turns a frame address into a reference, and `Frames` is an
+// unsafe trait (a store's soundness rests on its contract), so it carries
+// no forbid, as `globalalloc` and `mcslock` do not.
+pub mod framestore;
+// proclog (2026-11-28, the per-process mapping log): a process's per-page
+// records on a growing TPHT in frames, safe between two CPUs (reader
+// tickets, a walking flag, inserts and steps under the process table's
+// lock with the next table built before it).  Generic over the record, the
+// frames and the lock, so both arches run the one protocol.  The unsafe
+// trait impls live in the arch crates; nothing here is `unsafe`.
+#[forbid(unsafe_code)]
+pub mod proclog;
 #[forbid(unsafe_code)]
 pub mod virtio;
 
