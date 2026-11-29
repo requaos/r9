@@ -254,6 +254,22 @@ pub(crate) fn mapping_page_key(
     }
 }
 
+/// Whether `palloc.hash` owns the frame of `rec` for the proc: a shared
+/// text page, or an untouched data copy the proc registered.  Such a frame
+/// is not the proc's to free — the evictor is the only path that frees it.
+/// A data page the proc has written is not in the cache any more
+/// (`PageCache::mark_data_dirty`), so this is false for it.
+fn frame_is_cached(image_id: Option<u32>, pid: u64, exec_gen: u32, rec: &MappingRecord) -> bool {
+    match (crate::pagealloc::page_cache(), image_id) {
+        (Some(cache), Some(image_id)) => {
+            mapping_page_key(image_id, pid, exec_gen, rec)
+                .and_then(|key| cache.lookup(key))
+                .is_some_and(|page| page.pa.addr() == rec.phys as u64)
+        }
+        _ => false,
+    }
+}
+
 /// The demand-page byte source's backing.
 #[derive(Clone)]
 pub enum ByteBacking {
@@ -1428,12 +1444,7 @@ impl Proc {
         let cache = crate::pagealloc::page_cache();
         let image_id = self.text_source.as_ref().map(|source| source.image_id);
         for rec in records {
-            let cached = match (cache, image_id) {
-                (Some(cache), Some(image_id)) => mapping_page_key(image_id, self.pid, self.exec_gen, &rec)
-                    .and_then(|key| cache.lookup(key))
-                    .is_some_and(|page| page.pa.addr() == rec.phys as u64),
-                _ => false,
-            };
+            let cached = frame_is_cached(image_id, self.pid, self.exec_gen, &rec);
             // SAFETY: self.root_table names this proc's pagealloc'd root
             // table (the construction invariant) — written through its
             // KZERO+PA alias.  The table is the CURRENT proc's, active on
@@ -3146,6 +3157,7 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
     // abort from an ordinary OOM) — and leak its pages.  Unwind instead:
     // mark Moribund, free the pages already copied, then the root-table
     // page and kstack by their recorded PAs.
+    let image_id = parent.text_source.as_ref().map(|source| source.image_id);
     if let Err(msg) = rfork_copy(parent, &mut child, frame, flag) {
         child.state = ProcState::Moribund;
         // The child never exits through the exit tail, so its reverse-map
@@ -3160,6 +3172,16 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
         // keeps RFMEM-shared pages alive (the parent still holds its
         // share) while the fresh copies free as before.
         for rec in core::mem::take(&mut child.mapping_log) {
+            // A frame the cache owns — the parent's text page the child
+            // joined, an untouched copy the child registered — is not the
+            // child's to free, here any more than at exit.  Until
+            // 2026-11-28 this walk freed both: the first went back to the
+            // allocator under the parent, the second under its cache
+            // entry.  With the child's entries gone above, the evictor
+            // reclaims such a frame as unmapped in its own course.
+            if frame_is_cached(image_id, child.pid, child.exec_gen, &rec) {
+                continue;
+            }
             if release_user_page(rec.phys as u64) {
                 if let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64)) {
                     println!("rfork: unwind deallocate user page {:#x}: {err:?}", rec.phys);
