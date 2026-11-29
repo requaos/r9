@@ -1420,6 +1420,8 @@ impl Proc {
     /// untouched data page) is NOT returned to the allocator — the cache may
     /// hand the same frame to another process, and the live evictor is the
     /// only path that frees it.  The proc's reverse-map entries are removed.
+    /// A written data page left the cache at its first write, so it is the
+    /// proc's, and is freed here like any private page.
     pub fn free_user_mappings(&mut self) {
         let records = core::mem::take(&mut self.mapping_log);
         let slot = self.rmap_slot();
@@ -3336,6 +3338,12 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         // Whether the parent's data page is still an untouched (cacheable,
         // droppable) page: a written page takes a private RW copy, an
         // untouched one keeps the RO/write-protect state and joins the cache.
+        // The lookup is that test only because a written page has left the
+        // cache (`PageCache::mark_data_dirty`).  Until 2026-11-28 its entry
+        // stayed: the copy of a WRITTEN page joined the cache as untouched,
+        // with the parent's bytes in it, and under pressure was dropped and
+        // re-read from the image — the file server's state, in the memory-
+        // pressure gate.
         let parent_untouched_data = rec.kind == SegKind::Data
             && match (crate::pagealloc::page_cache(), parent.text_source.as_ref()) {
                 (Some(cache), Some(source)) => cache

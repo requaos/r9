@@ -13,8 +13,12 @@
 //! - `UntouchedData` — initialised-data pages no process has written.
 //!
 //! Dirty anonymous memory (bss, stack, heap, written data) is never
-//! inserted; `mark_data_dirty` removes an untouched page from the
-//! droppable queue permanently.
+//! inserted, and the moment an untouched page is written it leaves:
+//! [`PageCache::mark_data_dirty`] takes it out of the queue, the hash and
+//! the reverse map.  So what the cache holds is exactly what it may drop,
+//! and "still in the cache" is one answer for every reader of it: the
+//! evictor, a fork asking whether a parent's data page is still untouched,
+//! and exit's ownership test.
 //!
 //! Every writer, rmap mutation and queue mutation runs under `Lock` at
 //! `LockRank::PageCache` (Rank 20), strictly below `PROC_TABLE` (50) and
@@ -32,13 +36,16 @@
 //!   the frame, the entry is one the evictor cannot act on, and it leaves
 //!   the frame alone.  A mapping that is not installed after all drops its
 //!   entry again ([`PageCache::remove_rmap`]).
-//! - *A frame leaves the cache only when the arch has evicted it.*
-//!   [`PageCache::evict_one`] chooses a victim, calls the arch evictor, and
-//!   removes the frame from the hash, the queue and the reverse map only on
-//!   `Dropped`.  Anything else — a mapping still being installed, a
-//!   process between taking its records and dropping its entries on exit,
-//!   a concurrent write — leaves the frame cached exactly as it was, so
-//!   "still in the cache" stays the ownership test exit relies on.
+//! - *A frame leaves the cache only when the arch has evicted it, or the
+//!   page has been written.*  [`PageCache::evict_one`] chooses a victim,
+//!   calls the arch evictor, and removes the frame from the hash, the
+//!   queue and the reverse map only on `Dropped`.  Anything else — a
+//!   mapping still being installed, a process between taking its records
+//!   and dropping its entries on exit — leaves the frame cached exactly
+//!   as it was, so "still in the cache" stays the ownership test exit
+//!   relies on.  A written page is nobody's to drop, and leaves the same
+//!   way: by [`PageCache::mark_data_dirty`], or here when the arch
+//!   answers `DirtyRestored`.
 //! - *A unique slot per process.*  `RmapEntry::proc_slot` is the process's
 //!   index in the arch process table, which no second process occupies.
 //!
@@ -138,7 +145,7 @@ pub enum EvictOutcome {
     /// flush must reach (`None`: flush everything).
     Dropped(Option<usize>),
     /// A concurrent write dirtied the frame: its leaves are restored and it
-    /// stays cached and mapped, and is never droppable again.
+    /// stays mapped, and it leaves the cache like any written page.
     DirtyRestored,
     /// The frame cannot be evicted now and stays cached exactly as it was:
     /// a mapping is still being installed, or the frame has more owners
@@ -331,18 +338,46 @@ impl PageCache {
         insert_entry_locked(&mut state, key, pa, kind)
     }
 
-    /// Mark a cached data frame as written: it leaves the droppable queue
-    /// permanently and is never selected for eviction.  Returns whether a
-    /// queue entry was removed.
+    /// Mark a cached data frame as written: the page LEAVES the cache —
+    /// its queue entry, its hash entry and its reverse-map entries.
+    ///
+    /// A written page is nobody's to drop: its bytes are no longer the
+    /// image's, so it is not re-readable; no fork may copy it as an
+    /// untouched page; and its frame is its owner's to free at exit.
+    /// Until 2026-11-28 only the queue entry went.  The hash entry that
+    /// stayed still answered "cached" to the fork's test of the parent's
+    /// page — the child's copy of a WRITTEN page was mapped read-only and
+    /// queued as droppable, and under pressure was dropped and re-read
+    /// from the image — and to exit's, which left the frame for an evictor
+    /// that no longer had it.
+    ///
+    /// Returns whether a page left: false for a frame the cache does not
+    /// hold as untouched data (never cached, already written, or text).
     pub fn mark_data_dirty(&self, pa: PhysAddr) -> bool {
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
-        let before = state.droppable.len();
-        state.droppable.retain(|entry| entry.1 != pa);
+        let mut left = false;
+        let mut at = 0;
+        while at < state.droppable.len() {
+            let (key, frame, kind) = state.droppable[at];
+            if frame != pa || kind != PageKind::UntouchedData {
+                at += 1;
+                continue;
+            }
+            state.droppable.remove(at);
+            let packed = key.packed();
+            if let Some(found) = state.shard.lookup(packed, |value| value[1] == packed)
+                && decode(&found.value).is_some_and(|(cached, _)| cached == pa)
+                && state.shard.remove(packed, |value| value[1] == packed)
+            {
+                record_cache_remove();
+            }
+            state.rmap.remove(&packed);
+            left = true;
+        }
         record_cache_droppable(state.droppable.len());
-        state.droppable.len() != before
+        left
     }
-
     /// Record that `proc_slot` maps `key` at `page_va`, for a mapping that
     /// is already installed (its leaf is in place and the process's record
     /// names the frame) and whose frame is not in the cache yet.
@@ -577,7 +612,8 @@ fn take_droppable(state: &mut CacheState, (key, pa, kind): Droppable) -> Option<
 enum Tried {
     /// The arch evictor cleared the mappings; the frame left the cache.
     Reclaimed(EvictionCandidate, Option<usize>),
-    /// The frame stays cached and mapped, and is no longer droppable.
+    /// A concurrent write dirtied the frame under the evictor: it stays
+    /// mapped and leaves the cache.
     Undroppable,
     /// The frame stays cached, droppable and in place, as it was.
     Kept,
@@ -606,13 +642,17 @@ fn try_evict(
             record_evict(kind);
             Tried::Reclaimed(candidate, va)
         }
-        outcome => {
+        EvictOutcome::Skipped => {
             state.rmap.insert(packed, core::mem::take(&mut candidate.rmaps));
-            if outcome == EvictOutcome::DirtyRestored {
-                Tried::Undroppable
-            } else {
-                Tried::Kept
+            Tried::Kept
+        }
+        // Written under the evictor: like any written page, the frame is
+        // its owner's now, and the entries with it are gone.
+        EvictOutcome::DirtyRestored => {
+            if state.shard.remove(packed, |value| value[1] == packed) {
+                record_cache_remove();
             }
+            Tried::Undroppable
         }
     }
 }
@@ -658,7 +698,9 @@ mod tests {
         assert_eq!(cache.lookup(key), None, "key removed before the arch unmaps");
     }
 
-    /// Test 2 (MEM-16): written data is never a victim.
+    /// Test 2 (MEM-16): written data is never a victim — it leaves the
+    /// cache, with its reverse-map entries, so no reader mistakes it for a
+    /// page the cache owns.
     #[test]
     fn mark_data_dirty_removes_the_page_permanently() {
         let _stats = crate::palloc::stats_test_guard();
@@ -666,18 +708,24 @@ mod tests {
         let cache = cache();
         let text = PageKey::new(1, 1);
         let data = PageKey::new(1, 2);
+        let entry = RmapEntry { proc_slot: 1, page_va: 0x2000 };
         cache.insert_text(text, pa(20)).unwrap();
         cache.register_untouched_data(data, pa(21)).unwrap();
+        cache.add_rmap(data, entry);
         assert_eq!(cache.droppable_len(), 2);
 
         assert!(cache.mark_data_dirty(pa(21)));
         assert_eq!(cache.droppable_len(), 1);
         assert!(!cache.mark_data_dirty(pa(21)), "already removed");
+        assert!(!cache.mark_data_dirty(pa(99)), "a frame the cache does not hold");
+        assert!(!cache.mark_data_dirty(pa(20)), "text is not written");
+        assert_eq!(cache.lookup(text).map(|page| page.pa), Some(pa(20)), "and the text page stays");
 
         let victim = take_victim(&cache, |_| false).expect("victim");
         assert_eq!(victim.key, text, "only the text page is droppable");
         assert_eq!(victim.kind, PageKind::SharedText);
-        assert!(cache.lookup(data).is_some(), "written data stays cached and mapped");
+        assert_eq!(cache.lookup(data), None, "written data leaves the cache");
+        assert!(cache.rmap_of(data).is_empty(), "with its entry");
         assert!(evictor_stats().dropped_text >= 1);
         assert_eq!(evictor_stats().dropped_data, 0);
     }
@@ -1035,10 +1083,10 @@ mod tests {
         assert_eq!(cache.lookup(b), None, "the taken one is gone");
     }
 
-    /// A frame a concurrent write dirtied stays cached and mapped, with its
-    /// entries, and leaves the droppable queue for good.
+    /// A frame a concurrent write dirtied under the evictor stays mapped,
+    /// leaves the queue and the cache with its entries.
     #[test]
-    fn a_dirtied_frame_stays_cached_and_leaves_the_queue() {
+    fn a_dirtied_frame_leaves_the_cache_and_the_queue() {
         let cache = cache();
         let key = PageKey::new(12, 4);
         let entry = RmapEntry { proc_slot: 1, page_va: 0x1000 };
@@ -1046,9 +1094,10 @@ mod tests {
         cache.add_rmap(key, entry);
         assert_eq!(cache.evict_one(|_| false, |_| EvictOutcome::DirtyRestored), None);
         assert_eq!(cache.droppable_len(), 0, "never droppable again");
-        assert_eq!(cache.lookup(key).expect("still cached").pa, pa(4));
-        assert_eq!(cache.rmap_of(key), vec![entry]);
+        assert_eq!(cache.lookup(key), None, "and not cached: the page is its owner's");
+        assert!(cache.rmap_of(key).is_empty(), "with no entry left behind");
         assert_eq!(take_victim(&cache, |_| false), None);
+        assert!(!cache.mark_data_dirty(pa(4)), "a page already gone");
     }
 
     /// The evictor acts only when every entry names an installed mapping:
