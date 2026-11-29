@@ -41,7 +41,12 @@ places may hold `unsafe` — `ds/src/tpht/` and one reserved Roaring SIMD
 module (no code until MEM-17); a third needs owner approval (Phase 3 D-09).
 `port/` is per-module forbidden with the three named floor modules
 `globalalloc`, `mcslock` and `devip_waker`; no fourth without owner approval
-(IG-D07 amended, D-02).  The workspace lint `clippy::undocumented_unsafe_blocks
+(IG-D07 amended, D-02) — **and the fourth, `framestore`, by the owner's decision of
+2026-11-28**: the frame-backed TPHT store, one block (`frame_ref`, the reference to a
+`T` at an offset in a frame the store holds), granted with the plan that moves that
+block out of `x86_64/src/maplog.rs` so that one store serves both architectures and
+the page cache's table; any fifth still needs the owner's approval.  The workspace lint
+`clippy::undocumented_unsafe_blocks
 = deny` applies in all five opted-in crates, so every unsafe block in
 `ds/src/tpht/`, `aarch64/src` and `x86_64/src` (and everywhere else in those
 crates) must carry a concrete `// SAFETY:` comment — enforced mechanically on
@@ -677,6 +682,58 @@ into `rfork_copy_mapping` unchanged.  Test-only blocks are unchanged: the log's 
 frames through the seam.  `x86_64/src` SAFETY comments 210 → 211.  `port/src/lib.rs` gains the
 `tpht` re-export module under `#[forbid(unsafe_code)]` and no `unsafe`.
 
+**Frame-backed TPHT delta (2026-11-28):** the store and the two-CPU log move out of
+`x86_64/src` into `port`, so that aarch64's mapping log and the page cache's table are
+built on them; the page cache's table becomes a growing TPHT on frames.  Measured by
+the counting rule above — a comment-stripping static scan of each crate, before and
+after: the deltas are exact, and where a test item's extent is read from its braces
+the scan is the scanner's.
+
+- `port/src/framestore.rs`, the fourth floor module (the uniform policy above):
+  **+1** lint-visible block, `frame_ref`, with its SAFETY comment.  The module also
+  declares `pub unsafe trait Frames`, the contract an architecture's three functions
+  answer (a trait is not a site by the rule; the impls carry the SAFETY comments).
+  Its tests add **4** test-only sites (the heap `Frames`: one impl, three blocks).
+  Port lint-visible **32 → 33**, test-only +4; `port/src` SAFETY comments 36 → 41.
+  `port/src/proclog.rs`, the log over the store, is `#[forbid(unsafe_code)]` and
+  holds none: the protocol's danger was never an `unsafe` of its own.
+- `x86_64/src/maplog.rs`: `frame_ref` is gone (−1) and `unsafe impl Frames for
+  ArchFrames` takes its place (+1); `x86_64/src/pagealloc.rs` loses the page cache
+  accessor's `Box::into_raw` deref (−1), the cache being a static now.  x86_64
+  lint-visible **190 → 189**; `x86_64/src` SAFETY comments 212 → 211; test-only
+  unchanged (the log's tests moved to `port` and hold no `unsafe`).
+- `aarch64/src/maplog.rs` (new): `unsafe impl Frames for ArchFrames` (+1) — aarch64
+  has no permanent mapping of RAM, so `take` maps the page's `KZERO + pa` alias in
+  the kernel table before the address is handed out, `give` tears it down before
+  the page goes back (the owner's requirement: back in the allocator it may be
+  anyone's page), and `at` is mapped for exactly as long as the frame is held.
+  `maplog::selftest`, run once at boot, writes one byte pattern through a taken
+  frame's alias (**+1** block, production code under `#[cfg(not(test))]`, with its
+  SAFETY comment) and asserts the alias is gone once the frame is given back.
+  `aarch64/src/proc.rs` adds `unmap_user` (+1), the fork's
+  unwinds; `aarch64/src/exec.rs` adds the unwind of a page whose record could not
+  be had (+1); `aarch64/src/pagealloc.rs` loses the accessor's deref (−1).
+  aarch64 lint-visible **196 → 199**; test-only +4 (the host seam's three blocks
+  and one in a test); `aarch64/src` SAFETY comments 216 → 223.
+- `ds/src/tpht` is unchanged in its sites: the two of the growing table's `Slot`
+  (the mapping-log delta above), none elsewhere.
+- The three fixes that precede the series (a written data page leaves the page
+  cache; aarch64's fault handler waits an eviction out; the fork's unwind frees
+  no frame the cache owns) add no site: `leaf_present` walks the live table
+  through `leaf_entry_mut`, and `frame_is_cached` is an ordinary lookup.  The
+  counts above are those of the tree with them.
+
+The lint contract's R7 (its module documentation) keeps the heap-backed store out
+of every kernel crate's production code.
+
+aarch64's host tests are compiled and run by CI's arm runner (`test-aarch64-host`)
+and by nothing on this x86_64 host: the devshell's toolchain carries no
+`aarch64-unknown-linux-gnu` standard library, and `cargo xtask test` picks the
+architecture crate's leg by the host.  They were run here all the same, under
+`qemu-aarch64` with the pinned nightly and a cross linker (the method is in the
+debug knowledge base, `frame-backed-tpht`): 74 and 90 tests at the two cfg legs, 72
+and 88 at the commit before.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so
@@ -804,6 +861,7 @@ entry global_asm! only).  fault.rs/proc.rs/syscall.rs/exec.rs carry no asm!.
 | `globalalloc` | the named floor (the GlobalAlloc shim) — 8 blocks + 7 fns, all SAFETY/doc'd |
 | `mcslock` | the named floor (Lock + BusyCell + OnceStatic + IrqSpinLock primitives + the MntCore proof) — 22 blocks |
 | `devip_waker` (`devip/waker.rs`) | the named 08-02 bridge (the smoltcp waker RawWaker vtable) — 2 blocks + 4 fns, all SAFETY/doc'd; mounted via `#[path]` so the `devip` parent's forbid cannot reach it |
+| `framestore` | the fourth floor module (the owner's decision, 2026-11-28) — the frame-backed TPHT store: 1 block (`frame_ref`, the reference into a frame the store holds), SAFETY'd, and the declaration `pub unsafe trait Frames`, whose contract each architecture's impl answers with its own SAFETY comment (x86_64: the direct map's alias; aarch64: the `KZERO + pa` alias, mapped when the frame is taken) |
 | every other port module | unsafe-free, `#[forbid(unsafe_code)]` (the devip subtree carries per-module forbids: `devip.rs` shell + `stack`/`phyadapt`; Phase 4 adds the wire modules `chan` and its submodules, and `fid`, all forbidden) |
 
 The `#[forbid(unsafe_code)]` attributes are the regression locks: a new

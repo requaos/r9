@@ -41,7 +41,7 @@ branch tip's kernel (`481a330`); "read" means taken from the source;
 | M7 | Pool targets are percentages of RAM: 15% of frames kept pre-zeroed and 5% low water — 15 GiB held and zeroed at boot on a 100 GiB machine. | `palloc.rs:51,362-363` | read |
 | M8 | Device memory at or above 4 GiB panics, all PCI and virtio MMIO goes through that path, and firmware-assigned BAR addresses are kept as assigned. | `proc.rs:121-127`, `x86_64/src/platform/q35/pci.rs:227-689,828-839` | read |
 | M9 | The whole firmware memory map is capped at 32 entries. | `x86_64/src/platform/q35/mb2.rs:181,220,252` | read |
-| M10 | Static caps: process table 512 (2048 under the churn profile), never reaped; 32 descriptors per process; 64 CPUs; 64 MiB boot-module stash in `.bss`; image page cache of 1024 blocks, sized "for the boot image". | `proc.rs:151-163`, `port/src/smp.rs:57`, `l.S:85`, `pagealloc.rs:32-35` | read |
+| M10 | Static caps: process table 512 (2048 under the churn profile), never reaped; 32 descriptors per process; 64 CPUs; 64 MiB boot-module stash in `.bss`; image page cache of 1024 blocks, sized "for the boot image" (closed 2026-11-28: a table that grows, on frames — section 7). | `proc.rs:151-163`, `port/src/smp.rs:57`, `l.S:85`, `pagealloc.rs:32-35` | read |
 | M11 | Frame numbers are `u32`: fine to 16 TiB, a ceiling to record. | `palloc.rs:68,79` | read |
 | M12 | No IOMMU; DMA uses physical addresses directly. Whether every DMA path is 64-bit was not checked. | | unverified |
 | M13 | Boot today is BIOS + GRUB. Large machines boot via UEFI; GRUB provides multiboot2 there too. Not tested. | | unverified |
@@ -172,7 +172,8 @@ sleep fix; local, nothing pushed):
   the host, a record being one 4 KiB page: a process with 65,536 pages
   scattered over the user half holds 3.2 MiB of table where the tree held
   458 MiB, and a process mapping 1 GiB contiguous holds 12.8 MiB where the
-  tree held 2 MiB. aarch64's log is still the `Vec`.
+  tree held 2 MiB. aarch64's log took the same table the same day (next
+  bullet).
 - **Found on the way, M15: a console line per fault.** Every demand page-in
   printed a line (a console lock and thirty-odd UART bytes a page). The lines
   are now behind the `faulttrace` boot token.
@@ -182,6 +183,51 @@ sleep fix; local, nothing pushed):
   4 GiB into the low window. Device memory at or above 4 GiB stays unsupported
   on a host whose firmware places BARs high: recorded, not built, since it
   cannot be exercised here.
+- **M10's page-cache cap, and aarch64's log; closed 2026-11-28 (the owner's
+  decision after asking why the heap-backed store was the default).** The
+  executed-image cache's table was 1,024 TPHT home blocks on the 32 MiB kernel
+  heap: about 19,000 pages however much RAM the machine had, then `Full`. It is
+  now the growing Flattened TPHT the mapping logs use, on frames
+  (`port/src/pagecache.rs` over `port/src/framestore.rs`: 64 blocks to start,
+  banks and doubling at 85% from 256), so boot takes nothing for it and it is
+  as large as what it caches. The store and the two-CPU log moved into `port`
+  (`framestore.rs`, `proclog.rs`): one implementation, and each architecture
+  gives it three things in its `maplog.rs` — the frames, the process table's
+  lock and the record. On x86_64 a frame is reached through the direct map;
+  aarch64 has no permanent mapping of RAM, so each frame's `KZERO + pa` alias
+  is mapped in the kernel table when it is taken and torn down when the frame
+  goes back (the owner's requirement: back in the allocator the page may be
+  anyone's); one frame proves both halves at boot (`maplog::selftest`). The
+  cache holds `PAGE_CACHE`
+  for every operation, so it needs none of the log's reader tickets: the next
+  table is built before the lock and swapped inside it, and a replaced table's
+  frames go back after it. aarch64's mapping log, a heap `Vec` that every
+  fault scanned ("is this page mapped?"), is on the same table: found by
+  address, two frames for a small process. No TPHT store is a default any
+  more, and lint-contract rule R7 keeps the heap-backed one out of every
+  kernel crate's production code. Running the aarch64 memory-pressure gate
+  many times over then found three defects older than this work, which the
+  new tables' frames had brought within the gate's reach (STATE.md, the
+  frame-backed TPHT bullet); they are fixed, each as its own commit.
+  - *Measured on the host* (`pagecache::tests::measure_the_table_s_doublings`,
+    run on demand on one P-core; ±30% run to run). 300,000 pages take 32,768
+    blocks and 3,285 frames: 44 bytes a page at 57% occupancy (31 at 85%, up
+    to twice that between doublings). An insert of a fresh page costs
+    0.22–0.47 µs (it was 0.37–0.61 before the first-table check was folded
+    into the insert's own critical section) and a lookup 0.18–0.27 µs, the
+    same at 19,000 pages. The slow insert of each phase is the next table's
+    build: 0.5 ms at 2,048 blocks, 4.4 ms at 8,192, 33 ms at 32,768, where
+    every host page is faulted in and zeroed. The kernel takes its frames
+    pre-zeroed from the pool; that cost is not measured in the kernel.
+  - *Not done here.* The kernel heap is still one fixed arena (above); a
+    store carved from RAM at boot was set aside for metadata that really is
+    per frame (the pin counts, M5). On aarch64 a table frame's `KZERO + pa`
+    alias is torn down with the frame, but a page-table frame that alias
+    needed is not reclaimed (an emptied last-level table stays). And a
+    process's log now takes frames — two for a small process, both tables
+    while it doubles — where its `Vec` took heap: on a 100 GiB machine that
+    is nothing, and on the gate's 8 MiB pool it is pressure the gate did
+    not exert before.
 
 Measured on the KVM host (a 100 GiB anonymous guest is refused by the host's
 overcommit heuristic; a sparse file-backed one is not):
@@ -320,9 +366,10 @@ Does not hold, and belongs to the engine:
   offsets in the last terabyte; only the blocks a leg writes reach disk
   (STOR-09).
 - **Sized for the machine, not the boot image.**  The executed-image
-  cache is 1024 TPHT home blocks (`PAGE_CACHE_BLOCKS`,
+  cache was 1024 TPHT home blocks (`PAGE_CACHE_BLOCKS`,
   `x86_64/src/pagealloc.rs`), sized for the boot image's text pages: a cap
-  of M10, and a model of what the engine must not do.  The guide's
+  of M10, closed on 2026-11-28 by a table that grows on frames (section 7),
+  and until then a model of what the engine must not do.  The guide's
   16 MB index head array (IG 7.1) holds at most 16 million heads, against
   about 1.7 billion 64 KiB blocks in a 100 TiB store; and the engine's
   per-block structures (the mark-and-sweep `ArenaPresence` and

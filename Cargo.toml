@@ -17,8 +17,9 @@ members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "crypto", "ds"]
 # own code (not the pinned crates it wraps); `ds/` is per-module forbid with
 # exactly two places that may hold unsafe — `ds/src/tpht/` and one reserved
 # Roaring SIMD module — and a third needs owner approval; `port/` is
-# per-module forbid with the three named floor modules `globalalloc`,
-# `mcslock` and `devip_waker`, and no fourth without owner approval;
+# per-module forbid with the floor modules `globalalloc`, `mcslock`,
+# `devip_waker` and (the owner's approval of 2026-11-28) `framestore`, the
+# frame-backed TPHT store; a fifth needs owner approval;
 # `undocumented_unsafe_blocks = deny` applies on `ds/src/tpht/`, `aarch64`
 # and `x86_64` (and vacuously on the forbid-held modules of port/crypto/ds).
 [workspace.lints.clippy]

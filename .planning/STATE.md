@@ -391,9 +391,9 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
   mem-pressure 13, smp-stress 17, smoke 26, tier-1 12, net-smoke 41. The mem-pressure gate's evictor line reads
   `dropped_text=26 dropped_data=6 evict_calls=2 reclaimed=32 free_failures=0` on x86_64 (KVM and TCG) and
   `20 28 3 48 0` on aarch64. `port/src/pagecache.rs` is `port/src`: its diff is the owner's to review under the
-  Phase 5 waiver. aarch64's own log is still a heap `Vec`, which its evictor now reads by address instead of
-  scanning; the per-process TPHT log that would replace both logs is measured and designed, and waits for the
-  owner's decision.
+  Phase 5 waiver. aarch64's own log was still a heap `Vec`, which its evictor read by address instead of
+  scanning; the per-process TPHT log that would replace both logs was then measured and designed (next two
+  bullets: x86_64's, then aarch64's on the same table).
 - **The per-process mapping log on a TPHT, 2026-11-28, at the owner's go-ahead** (branch
   `feat/tpht-mapping-log`, on the evictor branch; two commits there, not pushed). x86_64's
   radix tree (`x86_64/src/maplog.rs`, four levels of 4 KiB nodes) is gone: a proc's mappings are
@@ -433,10 +433,11 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
     and the layout facts), `ds/src/tpht/growing.rs` (the growing table), enumeration in
     `flattened.rs`, `port/src/lib.rs` (a `tpht` re-export module, since the lint contract lets
     only `port` depend on `ds`, R4), `x86_64/src/maplog.rs` (the frame-backed store and the
-    log). `ds` keeps two unsafe sites, neither the one it had: `deref_tiny`'s unchecked arena
-    read became the store's checked read, and the growing table's `Slot` dereferences and
-    releases the atomic pointer to an owned table. x86_64 adds one (`frame_ref`). UNSAFE-AUDIT
-    carries the delta.
+    log; since the frame-backed TPHT bullet below, only the architecture's three pieces of
+    them, the store and the log being `port/src/{framestore,proclog}.rs`). `ds` keeps two
+    unsafe sites, neither the one it had: `deref_tiny`'s unchecked arena read became the
+    store's checked read, and the growing table's `Slot` dereferences and releases the atomic
+    pointer to an owned table. x86_64 adds one (`frame_ref`). UNSAFE-AUDIT carries the delta.
   - *Found on the way.* Doubling the block count maps old block `b` onto new blocks `b` and
     `b + B` (B the old count), not `2b` and `2b + 1`: the index is the LOW bits of the mixed half
     and doubling adds a bit above them. An overflow node of two-word values was 40 bytes and
@@ -479,8 +480,9 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
     pinned_skipped=0 evict_calls=3 reclaimed=48 free_failures=0`.
   - *Costs, stated.* A dense mapping holds more (4–6x the tree at 50–75% of a power-of-two
     table). An insert takes `PROC_TABLE` once per page-in, and a fork's walk takes it once, to
-    begin; the read path stays lock-free. Walks are in hash order. aarch64's log is still the
-    `Vec` with a linear scan per fault: it takes the same table next.
+    begin; the read path stays lock-free. Walks are in hash order. aarch64's log was still the
+    `Vec` with a linear scan per fault at this commit; it took the same table the same day
+    (the frame-backed TPHT bullet below).
 - **Pre-existing and carried:** repo-wide `cargo fmt --all -- --check` is red; the docs still pin r9 at `c787ce9`
   while `crypto/`, `ds/` and the wire foundation now exist — re-verify every landing-site path when its phase is
   planned. (`cargo xtask clippy --arch aarch64 --config virtshell` passes at `9daa0d5` and on the stack: exit 0,
@@ -536,21 +538,114 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   shard names `BoxedStore` in so many words, and the kernels' code is byte for byte unchanged.
   Not pushed: the `port/src` diffs on the branch (`lib.rs`'s re-export, `pagecache.rs` naming
   the store) are the owner's to review before any push, with the evictor's.
+- The frame-backed TPHT (the store and the log in `port`, the page cache's table growing on
+  frames, aarch64's log, lint rule R7, the records) and three fixes older than it are built
+  and verified in the working tree of `feat/frame-backed-tpht` and NOT committed: nine
+  commits' worth, in order — three fixes in the committed code's own form (a written data
+  page leaves the page cache; aarch64's fault handler waits an eviction out; aarch64's fork
+  unwind frees no frame the cache owns), then the `port` store and log; x86_64's three
+  pieces; the page cache's table; aarch64's log; the lint rule; the records — each of the
+  eight code commits building alone. The `port/src` diffs (`framestore.rs`, `proclog.rs`,
+  `pagecache.rs`, `lib.rs`) are the owner's to see before any of it is committed.
+  `framestore` as `port`'s fourth module allowed to hold `unsafe` the owner approved in
+  writing. aarch64's mapping log is no longer a `Vec`.
 - **No default store, and what follows it (owner's decision, 2026-11-28).** Asked why the
   heap-backed store stayed the default, the answer was that it kept the page cache's shard out
   of the mapping-log change — inertia, not a verdict: that shard is the M10 cap (1,024 home
   blocks, about 19,000 pages) on the fixed 32 MiB heap, and a default that quietly puts a new
-  table on a fixed heap is a cap waiting to be met. The owner took the recommendation: the
-  default is gone (committed), and on its word the rest follows on `feat/frame-backed-tpht`,
-  with each cumulative `port/src` diff shown before its commit: a frame-backed store in `port`
-  (a `Frames` source — take a zeroed frame, give it back, the kernel's address of a frame —
-  with the one `unsafe` block), the two-CPU log on it so that aarch64 shares the protocol
-  instead of a copy, the page cache's table growing on it under `PAGE_CACHE` (the next table
-  built before the lock and swapped inside; no reader tickets, since every page-cache
-  operation holds that lock), a lint-contract rule that keeps `BoxedStore` out of the kernel
-  crates, and at the end aarch64's `Vec` log (a linear scan per fault) on the same store. A
-  store carved from RAM at boot was set aside for metadata that really is per frame (the pin
-  counts, M5), and a heap that grows from the frame allocator as its own piece of work.
+  table on a fixed heap is a cap waiting to be met. The owner took the recommendation, then
+  said "go for step 1 and follow up with step 2 right away. Were going to bring aarch64's log
+  onto the same store at the end too". A store carved from RAM at boot was set aside for
+  metadata that really is per frame (the pin counts, M5), and a heap that grows from the
+  frame allocator as its own piece of work. What was built is the next bullet.
+- **Frame-backed TPHT: one store and one two-CPU log in `port`, the page cache's table and
+  aarch64's log on them; and three fixes found by running the gates many times
+  (2026-11-28, on `feat/frame-backed-tpht`, on the mapping-log branch; nine commits' worth
+  of change in the working tree when this was written, none committed: the owner sees each
+  cumulative `port/src` diff first).**
+  - *What it is.* `port/src/framestore.rs`: `FrameStore<F>`, a TPHT's words in page frames,
+    over `Frames` — three functions an architecture gives it (take a zeroed frame, give it
+    back, the kernel's address of a frame). `port/src/proclog.rs`: `ProcLog`, the mapping
+    log's two-CPU protocol lifted out of x86_64 whole, over any record, frame source and
+    lock. Each architecture's `maplog.rs` is now three small things: the frames, `PROC_TABLE`,
+    and its record. The page cache (`port/src/pagecache.rs`) is `PageCache<F>` on a growing
+    table: 64 blocks to start, banks and doubling at 85% from 256, built by the first insert
+    (boot takes nothing for it); it holds `PAGE_CACHE` for every operation, so it needs no
+    reader ticket — the next table is built before the lock and swapped inside, a replaced
+    table's frames go back after it. aarch64's log is the same `ProcLog` (its `Vec` scanned
+    once per fault). Lint-contract rule R7 keeps `BoxedStore` out of every kernel crate's
+    production code.
+  - *What the owner should know.*
+    - `framestore` is `port`'s FOURTH module allowed to hold `unsafe`. The owner approved it
+      in writing ("I approve the fourth unsafe in port"); UNSAFE-AUDIT and the workspace
+      manifest record the decision. Its one block is `frame_ref`.
+    - aarch64 has no permanent mapping of RAM: a table frame's `KZERO + pa` alias is mapped
+      in the kernel table when the frame is taken and torn down when the frame goes back
+      (`vm::clear_kernel_leaf`) — the owner's requirement, "aarch64 needs to tear down alias
+      mappings when appropriate". One frame proves both halves at boot
+      (`maplog::selftest`). A page-table frame an alias needed is not reclaimed when its
+      last alias goes.
+    - The slow insert of a growing cache is the next table's build (up to 33 ms on the host
+      at 32,768 blocks, where every page is faulted in and zeroed; the kernel takes frames
+      pre-zeroed from the pool, and that cost is not measured in the kernel).
+    - A fault that records a mapping takes `PROC_TABLE` (as on x86_64 since the mapping log),
+      and once more when it finds a record whose leaf an eviction on the other CPU has just
+      cleared (below); a brk that needs a table step waits for a fork's walk of the same log
+      to end.
+    - A process's log takes frames now — two for a small process, both tables while it
+      doubles — where its `Vec` took heap.
+  - *What running the gate many times found.* The first verification of this tree ran each
+    gate once and found fifteen green; that was reported three times, and it was wrong.
+    Run ten times, the aarch64 memory-pressure gate failed four times before the alias
+    teardown and eight after ("re-fault FAILED": `cat /lib/namespace` answered `file does
+    not exist`), and the runs that passed had killed the workload's producer instead (`user
+    fault: unresolvable class=7 … fetch`). A bisect of the series put the change of
+    behaviour at aarch64's log commit (0 of 4 at the x86_64 commit, 0 of 8 at the
+    page-cache commit, 5 of 8 at the log commit); the cause was older than any of it:
+    - `PageCache::mark_data_dirty` took a written page out of the evictor's queue and left
+      its entry in the hash. The fork's test of a parent's data page read that entry as
+      "untouched", so the child's copy of a WRITTEN page was mapped read-only and queued as
+      droppable with the parent's bytes in it; under pressure the evictor dropped it and
+      the page came back from the image. The file server is a fork child that lives for
+      the boot: its data pages were such copies, and the gate's 8 MiB pool, with two frames
+      more per process for the logs, now reached one. Exit read the same entry as "the
+      cache still owns this frame" and never freed a written data page (86 frames by the
+      end of the gate).
+    - aarch64's evictor clears a leaf and then drops its record, and its clear is a TLB
+      invalidation on every CPU at once: a process touching the page in that gap was
+      killed as a protection violation (x86_64 has the same two steps and no gap: the stale
+      translation lives until the shootdown after the record is gone).
+    - aarch64's fork unwind freed every frame in the child's log, the parent's shared text
+      frame and the child's registered copies included (not reached by the gate; read on
+      the way).
+    The evidence: a sleep audit of the file server's pages (checksummed as it blocks,
+    compared as it is picked) printed `SLEEP GONE va=0x32000 kind=Data written=true` in
+    every failing run, and a line at the fork's registration showed the written copies
+    joining the droppable queue. The fixes are three commits ahead of the series, each in
+    the committed code's own form and each valid on `main` as it stands: a written page
+    leaves the cache (queue, hash and reverse map, and on `DirtyRestored`); the fault
+    handler treats a record without its leaf as an eviction in flight, waits for
+    `PROC_TABLE` and pages the page in; and `frame_is_cached` is the one ownership test,
+    asked by exit and by the fork's unwind.
+  - *Verified on the finished tree.* Check and clippy clean (CI's two clippy legs at 150
+    and 129 warnings, as before: no file has a warning site it did not have); 1345 host
+    tests, 8 more than at `097cde4` (the log's 15 tests moved from
+    x86_64 to `port` as 14, with 3 for the store, 2 for the page cache and 2 for the lint rule;
+    x86_64 keeps 2 for its glue); aarch64's host tests under `qemu-aarch64` 74 and
+    90 at the two cfg legs (72 and 88 before) — CI's arm runner compiles and runs them, and
+    nothing on this host does otherwise; Miri over `ds/src/tpht`, 8 seeds, 54 tests each,
+    clean. Gates — x86_64 under KVM: mem-pressure 14 stages, smp-stress 19, churn 8, smoke 38,
+    services 15; x86_64 under TCG: mem-pressure 14, smp-stress 19, smoke 38 with the AVX2
+    model, net-smoke 47, auth 33; aarch64 under TCG: mem-pressure 13, smp-stress 17, smoke 26,
+    tier-1 12, net-smoke 41, and no killed process or halt in any capture. The mem-pressure
+    evictor lines: x86_64 under KVM `dropped_text=54 dropped_data=10 evict_calls=4
+    reclaimed=64 free_failures=0`; aarch64 `dropped_text=61 dropped_data=35 evict_calls=6
+    reclaimed=96 free_failures=0`. The aarch64 memory-pressure gate run 22 times after the
+    fixes: 22 passes, and the same evictor and pool lines every time, where no two runs had
+    agreed before. On the tree of the three fixes alone (the committed code without the
+    series) it ran 10 times: 10 passes, no kill, `dropped_text=16 dropped_data=16
+    evict_calls=2 reclaimed=32`. Each of the eight code commits builds alone, and the page
+    cache's tests pass in the first fix's commit, on the committed cache.
 - Plan Phase 5 with /gsd-plan-phase 5
 - When Phase 13 is planned (`/gsd-plan-phase 13`): its plan carries `SCALE-03` and `STOR-08` to `STOR-13`
   (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and
