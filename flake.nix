@@ -1266,6 +1266,24 @@ EARLY
               export R9_REQUIRE="q35: boot: efi system table"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-uefi-x64";
           };
+          # SCALE-AUDIT M6: the kernel heap grows from the frame allocator.
+          # The net gate with the heapselftest=1 boot token: more blocks
+          # live at once than the 32 MiB arena holds, every one freed at
+          # once (more headers than the side table used to have), as many
+          # taken back; the driver requires the line that says so.
+          boot-r9-net-smoke-heap-growth-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-net-smoke-heap-growth-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+              export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-heap-growth-x64"
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_ISO_APPEND="heapselftest=1"
+              export R9_REQUIRE="heap: selftest ok"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-heap-growth-x64";
+          };
           boot-r9-net-soak-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-soak-x64" ./nix/gates/soak-r9-net-x64.sh ''

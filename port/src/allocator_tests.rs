@@ -147,27 +147,158 @@ fn free_list_cycle_tripwire_panics_loudly() {
 /// Header-table exhaustion fails LOUDLY (the named
 /// panic), never wraps, never corrupts.  More frees than slots (main +
 /// reserve) trip it — each free of a fresh tail block consumes a slot.
+/// The header table is not fixed any more: it grows in chunks carved
+/// from the tail.  What stays pinned is the loud end: a free that needs
+/// a slot when no chunk has room to be carved — here the tail is spent
+/// on the blocks themselves — is the named panic, never a wrap.
 #[test]
 #[should_panic(expected = "allocator: header table exhausted")]
 fn header_table_exhaustion_panics_loudly() {
-    // The arena must hold (HEADER_CAP + RESERVE_CAP + 1) min-size blocks:
-    // 5121 × 64 B = 328 KiB < 1 MiB.
-    let mut arena = alloc::vec![0u8; 1024 * 1024];
+    // 4000 min-size blocks are 250 KiB of a 256 KiB arena: the 6 KiB
+    // left cannot hold a chunk (256 slots × 32 B = 8 KiB).
+    let mut arena = alloc::vec![0u8; 256 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     let layout = Layout::from_size_align(64, 64).unwrap();
     let mut ptrs = alloc::vec::Vec::new();
-    for _ in 0..5200 {
+    for _ in 0..4000 {
         let p = qf.malloc(layout);
         assert!(!p.is_null());
         ptrs.push(p);
     }
-    // The (4096 + 1024 + 1)th free exhausts both regions and panics.
+    // The first free needs a slot, and there is nothing to carve one from.
     for p in ptrs {
         qf.free(p, layout);
     }
+}
+
+/// The table grows with what is freed of it: more blocks freed at once
+/// than the old fixed table ever held (4096 + 1024 slots), each freed
+/// block parked on a quick list by its header, and every one of them
+/// handed back by a later allocation.  The chunks come off the same
+/// tail, so the count is bounded by the arena: with room for 20 chunks
+/// (5120 slots) exactly 5120 blocks can be pooled at once, and the
+/// 5121st free, with the tail spent, is the loud end.
+#[test]
+fn the_side_table_grows_in_chunks_carved_from_the_tail() {
+    // 5000 blocks × 64 B = 312.5 KiB; 20 chunks × 8 KiB = 160 KiB.
+    let mut arena = alloc::vec![0u8; 600 * 1024];
+    let start = arena.as_mut_ptr();
+    let len = arena.len();
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
+    let mut qf = QuickFit::new(tail);
+    let layout = Layout::from_size_align(64, 64).unwrap();
+    let mut ptrs = alloc::vec::Vec::new();
+    for i in 0..5000u32 {
+        let p = qf.malloc(layout);
+        assert!(!p.is_null(), "block {i}");
+        unsafe { p.cast::<u32>().write(i) };
+        ptrs.push(p);
+    }
+    for p in &ptrs {
+        qf.free(*p, layout);
+    }
+    // Every one comes back, with its header's address right: the tag
+    // written before the free is what the block reads as afterwards only
+    // if the same bytes are handed out again (the lists are LIFO, so
+    // walk them in reverse).
+    let mut back = alloc::vec::Vec::new();
+    for i in 0..5000u32 {
+        let p = qf.malloc(layout);
+        assert!(!p.is_null(), "block {i} again");
+        back.push(p);
+    }
+    let mut seen = [false; 5000];
+    for p in &back {
+        let i = unsafe { p.cast::<u32>().read() };
+        assert!(i < 5000 && !seen[i as usize], "each pooled block once, its contents kept");
+        seen[i as usize] = true;
+    }
+    for p in &back {
+        qf.free(*p, layout);
+    }
+    let (live, pooled) = qf.split_census();
+    assert!(live.is_empty(), "nothing is allocated: {live:?}");
+    assert_eq!(pooled, alloc::vec![(64, 5000)]);
+}
+
+/// The heap is more than its first arena: a block too large for the tail
+/// is served from an extent added since, frees find the extent a block
+/// is in, the lists recycle across extents, and the stats cover them all.
+#[test]
+fn an_added_extent_serves_what_the_first_cannot_and_frees_find_it() {
+    let mut first = alloc::vec![0u8; 128 * 1024];
+    let start = first.as_mut_ptr();
+    let len = first.len();
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
+    let mut qf = QuickFit::new(tail);
+    let big = Layout::from_size_align(100 * 1024, 8).unwrap();
+    let other = Layout::from_size_align(64 * 1024, 8).unwrap();
+    let a = qf.malloc(big);
+    assert!(!a.is_null());
+    assert!(qf.malloc(other).is_null(), "64 KiB do not fit the 28 KiB left in the first extent");
+    // The cursor counts the 100 KiB and the bytes skipped to align the
+    // block: the arena may start unaligned (a host allocator aligns a
+    // byte vector to one byte).
+    let align_to_8 = |at: usize| (8 - at % 8) % 8;
+    assert_eq!(qf.arena_stats(), (100 * 1024 + align_to_8(start.addr()), 128 * 1024), "the first extent alone: its cursor and its size");
+
+    let mut second = alloc::vec![0u8; 256 * 1024];
+    let block = unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), second.len()) };
+    assert!(qf.add_extent(block));
+    assert!(qf.can_grow());
+    let b = qf.malloc(other);
+    let (second_start, second_len) = (second.as_mut_ptr().addr(), second.len());
+    let in_second = |p: *mut u8| (second_start..second_start + second_len).contains(&p.addr());
+    assert!(in_second(b), "the new extent serves what the first could not");
+    unsafe { b.write_bytes(0x5A, 64 * 1024) };
+    assert_eq!(qf.arena_stats().1, 384 * 1024, "both extents");
+    // What the 64 KiB block took with its alignment: the tail may start
+    // unaligned (a host allocator aligns a byte vector to one byte).
+    let prefix = align_to_8(second.as_ptr() as usize);
+    assert_eq!(qf.tail_room(), 256 * 1024 - 64 * 1024 - prefix);
+
+    // Frees land on the lists whatever extent the block is in, and the
+    // recycled blocks are the same bytes.  The misc list is first-fit
+    // from its head: the 100 KiB block, freed last, serves the first
+    // 64 KiB request; the second gets the second extent's own.
+    qf.free(b, other);
+    qf.free(a, big);
+    let a2 = qf.malloc(other);
+    assert_eq!(a2, a, "the first extent's block, the head of the misc list");
+    let b2 = qf.malloc(other);
+    assert_eq!(b2, b, "a freed block of the second extent is handed back from it");
+    assert!(unsafe { b2.cast::<u8>().read() } == 0x5A, "and it is the same bytes: what was written before the free is still there");
+    qf.free(a2, other);
+    qf.free(b2, other);
+
+    // What cannot be an extent: nothing, more than its address space, or
+    // a 65th.
+    assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), 0) }));
+    assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), crate::allocator::EXTENT_SPACE + 8) }));
+    let mut more = alloc::vec![0u8; 64 * 1024];
+    for _ in 0..crate::allocator::MAX_EXTENTS - 2 {
+        assert!(qf.add_extent(unsafe { Block::new_from_raw_parts(more.as_mut_ptr(), more.len()) }));
+    }
+    assert!(!qf.can_grow());
+    assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(more.as_mut_ptr(), more.len()) }));
+    assert_eq!(qf.arena_stats().1, 128 * 1024 + 256 * 1024 + 62 * 64 * 1024);
+}
+
+/// A pointer in no extent is refused loudly, on either side of them.
+#[test]
+#[should_panic(expected = "allocator: free outside the heap")]
+fn a_free_outside_every_extent_is_a_loud_panic() {
+    let mut arena = alloc::vec![0u8; 64 * 1024];
+    let start = arena.as_mut_ptr();
+    let len = arena.len();
+    let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
+    let mut qf = QuickFit::new(tail);
+    let layout = Layout::from_size_align(64, 64).unwrap();
+    let mut elsewhere = alloc::vec![0u8; 4096];
+    qf.free(unsafe { elsewhere.as_mut_ptr().add(64) }, layout);
 }
 
 /// The side-table model's stress proof: the Vec-doubling

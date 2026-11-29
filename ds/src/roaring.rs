@@ -120,9 +120,72 @@ impl RoaringBitmap {
     /// Whether `v` is present.
     pub fn contains(&self, v: u32) -> bool {
         let key = (v >> CHUNK_BITS) as u16;
-        let low = (v & CHUNK_LOW_MASK) as u16;
+        self.contains_chunk_value(key, (v & CHUNK_LOW_MASK) as u16)
+    }
+
+    /// Whether the chunk `key` holds `low`.
+    fn contains_chunk_value(&self, key: u16, low: u16) -> bool {
         let at = self.chunks.partition_point(|chunk| chunk.key < key);
         at < self.chunks.len() && self.chunks[at].key == key && self.chunks[at].container.contains_low(low)
+    }
+
+    /// Whether the bitmap has any value in the chunk `key`.
+    fn has_chunk(&self, key: u16) -> bool {
+        let at = self.chunks.partition_point(|chunk| chunk.key < key);
+        at < self.chunks.len() && self.chunks[at].key == key
+    }
+
+    /// The first run of `len` consecutive values of the bitmap, none of
+    /// them in `a` or in `b`: its first value, or `None` when there is
+    /// none (and for `len` 0).  The page allocator finds the frames it
+    /// hands the kernel heap this way.  Each chunk is walked once; a
+    /// chunk with nothing of `a` or `b` in it that is one run container
+    /// is answered from its pairs, which is the shape of a machine's
+    /// free memory at boot.
+    pub fn find_run_excluding(&self, len: usize, a: &Self, b: &Self) -> Option<u32> {
+        if len == 0 {
+            return None;
+        }
+        // The run being counted: its first value and how long it is so
+        // far; a gap or an excluded value starts it over.
+        let (mut start, mut run) = (0u32, 0usize);
+        for chunk in &self.chunks {
+            let high = (u32::from(chunk.key)) << CHUNK_BITS;
+            if !a.has_chunk(chunk.key) && !b.has_chunk(chunk.key) && let Container::Run(runs) = &chunk.container {
+                for &(low, length) in runs {
+                    let (first, last) = (high | u32::from(low), high | u32::from(low + length));
+                    if run > 0 && first == start + run as u32 {
+                        run += length as usize + 1;
+                    } else {
+                        (start, run) = (first, length as usize + 1);
+                    }
+                    if run >= len {
+                        return Some(start);
+                    }
+                    // Only a pair ending at the chunk's top can carry the
+                    // run into the next chunk.
+                    run = if last == high | CHUNK_LOW_MASK { run } else { 0 };
+                }
+                continue;
+            }
+            let values = ContainerValues::new(chunk);
+            for low in values {
+                if a.contains_chunk_value(chunk.key, low) || b.contains_chunk_value(chunk.key, low) {
+                    run = 0;
+                    continue;
+                }
+                let value = high | u32::from(low);
+                if run > 0 && value == start + run as u32 {
+                    run += 1;
+                } else {
+                    (start, run) = (value, 1);
+                }
+                if run == len {
+                    return Some(start);
+                }
+            }
+        }
+        None
     }
 
     /// The number of distinct values.
@@ -1098,6 +1161,81 @@ mod tests {
         assert_eq!(small.pop_last(), Some(5));
         assert_eq!(small.pop_last(), None);
         assert!(small.is_empty());
+    }
+
+    /// The first run of a given length with nothing of two other sets in
+    /// it, against a model: over the seeds and value distributions, in
+    /// every container form the walk meets, across chunk boundaries, and
+    /// at the ends of the range.
+    #[test]
+    fn the_first_run_clear_of_two_sets_matches_the_model() {
+        fn model(hay: &BTreeSet<u32>, a: &BTreeSet<u32>, b: &BTreeSet<u32>, len: usize) -> Option<u32> {
+            if len == 0 {
+                return None;
+            }
+            let (mut start, mut run) = (0u32, 0usize);
+            for &v in hay {
+                if a.contains(&v) || b.contains(&v) {
+                    run = 0;
+                    continue;
+                }
+                if run > 0 && v == start + run as u32 {
+                    run += 1;
+                } else {
+                    (start, run) = (v, 1);
+                }
+                if run == len {
+                    return Some(start);
+                }
+            }
+            None
+        }
+        for seed in SEEDS {
+            for which in 0..5usize {
+                let mut rng = SplitMix64::new(seed ^ (0x9E37_79B9_7F4A_7C15u64.wrapping_mul(which as u64 + 77)));
+                let mut hay = RoaringBitmap::new();
+                let mut a = RoaringBitmap::new();
+                let mut b = RoaringBitmap::new();
+                let (mut m_hay, mut m_a, mut m_b) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+                // Values near a few chunk boundaries, in every form: a whole
+                // chunk through insert_run, singles, then removals that
+                // fragment the runs into bitmaps and arrays.
+                let bases = [0u32, 0xFFFF - 300, 0x1_0000, 7 << 16, 0x13_ABC0, (0x1FF << 16) + 0xF000];
+                for _ in 0..1400 {
+                    let value = bases[(rng.next_u64() as usize) % bases.len()] + (rng.next_u64() % 1500) as u32;
+                    match rng.next_u64() % 7 {
+                        0..=3 => {
+                            hay.insert(value);
+                            m_hay.insert(value);
+                        }
+                        4 if m_hay.contains(&value) => {
+                            a.insert(value);
+                            m_a.insert(value);
+                        }
+                        5 if m_hay.contains(&value) => {
+                            b.insert(value);
+                            m_b.insert(value);
+                        }
+                        _ => {
+                            hay.remove(value);
+                            m_hay.remove(&value);
+                        }
+                    }
+                }
+                hay.insert_run(0x3_0000..0x3_8000);
+                (0x3_0000u32..0x3_8000).for_each(|v| {
+                    m_hay.insert(v);
+                });
+                for len in [1usize, 2, 5, 40, 700, 0x800, 0x2000, 0x10000] {
+                    assert_eq!(
+                        hay.find_run_excluding(len, &a, &b),
+                        model(&m_hay, &m_a, &m_b, len),
+                        "(seed {seed:#018x}, distribution {which}, len {len})"
+                    );
+                }
+                assert_eq!(hay.find_run_excluding(0, &a, &b), None);
+            }
+        }
     }
 
     #[test]

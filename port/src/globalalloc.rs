@@ -9,14 +9,35 @@
 //! - `unsafe impl Sync for QuickFit` — the SyncUnsafeCell static's proof.
 //! - `GlobalHeap` / `GlobalQuickAlloc` / the `GlobalAlloc` impl — the
 //!   trait's unsafe fn surface + the IrqSpinLock guard discipline.
+//! - `carve_chunk` — the side table's storage, and `GlobalQuickAlloc`'s
+//!   extent supplier's publication (a function pointer in an atomic).
 //!
 //! `port::allocator` itself is unsafe-free and carries
 //! `#[forbid(unsafe_code)]` (lib.rs's regression lock).
 
 use alloc::alloc::Layout;
 use core::ptr::NonNull;
+use crate::allocator::{Block, BumpAlloc, QuickFit, CHUNK_SLOTS, Slot, EMPTY_SLOT};
 
-use crate::allocator::{Block, BumpAlloc, QuickFit};
+/// Turn a block of the heap's tail into a zeroed side-table chunk (the
+/// one place the table's storage is materialized: `port::allocator` is
+/// unsafe-free, and its chunks are `&'static mut` slices it only
+/// indexes).
+pub(crate) fn carve_chunk(block: Block) -> &'static mut [Slot; CHUNK_SLOTS] {
+    let mut chunk = block.as_nonnull().cast::<[Slot; CHUNK_SLOTS]>();
+    assert_eq!(chunk.as_ptr() as usize % core::mem::align_of::<Slot>(), 0, "a table chunk is aligned");
+    assert!(block.len() >= core::mem::size_of::<[Slot; CHUNK_SLOTS]>(), "a table chunk's block is whole");
+    // SAFETY: the block was just carved from the tail by the table's
+    // own request (BumpAlloc hands out fresh, non-overlapping regions),
+    // so the chunk is exclusively ours and unaliased; it belongs to the
+    // heap's arena, which lives as long as the kernel (host tests keep
+    // their arenas alive beside the QuickFit), and every later access
+    // is through the side table under the heap's one lock.
+    unsafe {
+        core::ptr::write(chunk.as_ptr(), [EMPTY_SLOT; CHUNK_SLOTS]);
+        chunk.as_mut()
+    }
+}
 
 impl Block {
     /// Creates a new block from raw parts.  This is analogous
@@ -34,10 +55,15 @@ impl Block {
     }
 }
 
-// SAFETY: QuickFit's internals are now plain data (the index/arena model —
-// no raw-pointer fields); the only sharing path is GlobalQuickAlloc's
-// IrqSpinLock, which serializes every access across all cpus with IRQs
-// masked (SMP-03).
+// SAFETY: QuickFit's internals are the index model's plain data — the lists,
+// the watermarks, the chunk count — and, since the heap grows (2026-11-29),
+// two kinds of memory it owns and reaches only through `&mut self`: each
+// extent's base as a `NonNull<u8>` (turned into the pointer malloc returns,
+// never dereferenced by QuickFit itself) and the side table's chunks as
+// `&'static mut [Slot; N]` (indexed only through the table's own `Index`,
+// under `&mut self`).  Nothing is read or written through `&self` except
+// plain data, and the only sharing path is GlobalQuickAlloc's IrqSpinLock,
+// which serializes every access across all cpus with IRQs masked (SMP-03).
 // (The impl lives here so port::allocator stays forbid(unsafe_code)-clean;
 // the SyncUnsafeCell<QuickFit> statics in the arch allocator.rs modules
 // need it.)
@@ -136,10 +162,11 @@ unsafe impl alloc::alloc::Allocator for BumpAlloc {
 
 #[cfg(not(test))]
 mod global {
-    use crate::allocator::QuickFit;
+    use crate::allocator::{Block, QuickFit, EXTENT_SPACE};
     use crate::mcslock::{IrqSpinLock, LockNode};
     use crate::smp::LockRank;
     use alloc::alloc::{GlobalAlloc, Layout};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     // 32 MiB (15-03's services-venue raise, measured): the 4 MiB
     // era-sized for the 36 KB leg-1 image + a handful of procs; the
@@ -168,6 +195,24 @@ mod global {
         }
     }
 
+    /// What gives the heap another extent: `bytes` of kernel-addressable,
+    /// zeroed memory, or None when the machine has no such run to give.
+    pub type ExtentSupplier = fn(bytes: usize) -> Option<Block>;
+
+    /// The extent supplier, published once at boot by the architecture
+    /// (x86_64: a run of frames from the page allocator, reached through
+    /// the direct map); none, and the heap stays its first extent.
+    static EXTENT_SUPPLIER: AtomicUsize = AtomicUsize::new(0);
+
+    fn extent_supplier() -> Option<ExtentSupplier> {
+        let raw = EXTENT_SUPPLIER.load(Ordering::Acquire);
+        (raw != 0).then(|| {
+            // SAFETY: `raw` is a function pointer stored by
+            // `set_extent_supplier` (the only writer), never a data pointer.
+            unsafe { core::mem::transmute::<usize, ExtentSupplier>(raw) }
+        })
+    }
+
     /// GlobalQuickAlloc is a wrapper around a QuickFit over a GlobalHeap
     /// guarded by an IRQ-safe ranked spin lock (SMP-03, D-22): the
     /// single-CPU `AtomicPtr::swap` trick it replaces panicked on a
@@ -187,6 +232,80 @@ mod global {
         /// the global-allocator static needs no runtime init.
         pub const fn new(ptr: *mut QuickFit) -> GlobalQuickAlloc {
             GlobalQuickAlloc { inner: IrqSpinLock::new("heap_alloc", LockRank::HeapAlloc, ptr) }
+        }
+
+        /// Publish the extent supplier: from now on, an allocation the
+        /// heap cannot satisfy grows it instead of failing.  The heap
+        /// keeps room ahead of exhaustion for the page allocator's own
+        /// bookkeeping (it allocates from the heap, with its lock held:
+        /// the rank order's PageAlloc-then-HeapAlloc), and the heap
+        /// never takes the page allocator's lock with its own held —
+        /// the supplier runs with the heap lock RELEASED, and never
+        /// from inside the page allocator's critical section, where
+        /// taking that lock again would not return.
+        pub fn set_extent_supplier(supplier: ExtentSupplier) {
+            EXTENT_SUPPLIER.store(supplier as usize, Ordering::Release);
+        }
+
+        /// The bytes one extent asks for, and the room the heap keeps in
+        /// its tail: an allocation that leaves less than that grows the
+        /// heap while there is still room for the page allocator's
+        /// bookkeeping (which the supplier's own run of frames makes
+        /// use of).  A block larger than the room is served by an
+        /// on-demand extent all the same.
+        pub const EXTENT_BYTES: usize = 32 * 1024 * 1024;
+        pub const TAIL_ROOM: usize = 256 * 1024;
+
+        /// The growth of an allocation that found no block: an extent
+        /// asked for with the heap lock RELEASED, then the block again.
+        /// Null, and nothing asked for, when the machine has no extent
+        /// left to give, when the block could not fit one (past
+        /// [`EXTENT_SPACE`]), or from inside the page
+        /// allocator's own critical section (its bookkeeping,
+        /// allocating): the supplier would take that lock again, on the
+        /// cpu that holds it.
+        fn allocate(&self, layout: Layout) -> *mut u8 {
+            let (size, _) = QuickFit::adjust(layout);
+            if size > EXTENT_SPACE || crate::palloc::held_on_this_cpu() {
+                return core::ptr::null_mut();
+            }
+            if !self.with_allocator(|quick| quick.can_grow()) {
+                return core::ptr::null_mut();
+            }
+            // An extent is EXTENT_BYTES, or the block's own size rounded
+            // up to pages when that is larger.
+            self.grow(Self::EXTENT_BYTES.max(size.next_multiple_of(64 * 1024)));
+            self.with_allocator(|quick| quick.malloc(layout))
+        }
+
+        /// Ask for an extent of `bytes` and make it the tail.  The heap
+        /// lock is released around the supplier (the rank order: the
+        /// page allocator may take the heap's lock, never the reverse),
+        /// and this is called only from outside that allocator's
+        /// critical section.
+        fn grow(&self, bytes: usize) {
+            let Some(block) = extent_supplier().and_then(|supplier| supplier(bytes)) else {
+                return;
+            };
+            self.with_allocator(|quick| {
+                if !quick.add_extent(block) {
+                    // No extent left to take: the frames stay the heap's,
+                    // unused (the heap is then at its 64 extents).
+                }
+            });
+        }
+
+        /// Grow the heap ahead of its exhaustion: after an allocation
+        /// left less than [`Self::TAIL_ROOM`] in the tail, while the page
+        /// allocator's bookkeeping still has that room to allocate in
+        /// (it allocates from the heap, with its own lock held, when the
+        /// supplier's run of frames is taken).  One compare under the
+        /// lock each allocation already holds, and nothing else when the
+        /// tail is not low.
+        fn keep_room(&self, low: bool) {
+            if low && !crate::palloc::held_on_this_cpu() && self.with_allocator(|quick| quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM) {
+                self.grow(Self::EXTENT_BYTES);
+            }
         }
 
         fn with_allocator<F, R>(&self, thunk: F) -> R
@@ -211,6 +330,12 @@ mod global {
         /// serialized under the heap lock; allocates nothing (SMP-03).
         pub fn arena_stats(&self) -> (usize, usize) {
             self.with_allocator(|quick| quick.arena_stats())
+        }
+
+        /// The side table's size — (chunks carved, slots in them) — under
+        /// the same lock; allocates nothing.
+        pub fn table_stats(&self) -> (usize, usize) {
+            self.with_allocator(|quick| quick.table_stats())
         }
 
         /// The live/pooled block census.  The tally runs under the lock
@@ -246,15 +371,41 @@ mod global {
     // allocation protocol.
     unsafe impl GlobalAlloc for GlobalQuickAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            self.with_allocator(|quick| quick.malloc(layout))
+            let (p, low) = self.with_allocator(|quick| {
+                let p = quick.malloc(layout);
+                (p, !p.is_null() && quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM)
+            });
+            if !p.is_null() {
+                self.keep_room(low);
+                return p;
+            }
+            self.allocate(layout)
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             self.with_allocator(|quick| quick.free(ptr, layout));
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            // SAFETY: QuickFit::realloc's caller contract is met (ptr is a
-            // live allocation of layout, per the trait protocol).
-            self.with_allocator(|quick| unsafe { quick.realloc(ptr, layout, new_size) })
+            let (grown, low) = self.with_allocator(|quick| {
+                // SAFETY: QuickFit::realloc's caller contract is met
+                // (ptr is a live allocation of layout, per the trait
+                // protocol).
+                let p = unsafe { quick.realloc(ptr, layout, new_size) };
+                (p, !p.is_null() && quick.can_grow() && quick.tail_room() < Self::TAIL_ROOM)
+            });
+            if !grown.is_null() {
+                self.keep_room(low);
+                return grown;
+            }
+            // The bigger block did not fit: the growth an allocation
+            // gets, then the copy and the free of the old block.
+            let p = self.allocate(Layout::from_size_align(new_size, layout.align()).expect("realloc: new_size overflows"));
+            if !p.is_null() {
+                // SAFETY: the new block is `new_size` bytes and the old
+                // `layout.size()`, distinct and live (the trait protocol).
+                unsafe { core::ptr::copy_nonoverlapping(ptr, p, layout.size()) };
+                self.with_allocator(|quick| quick.free(ptr, layout));
+            }
+            p
         }
     }
 }

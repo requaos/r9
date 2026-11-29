@@ -242,6 +242,18 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         }
     };
 
+    // The kernel heap grows from here on (SCALE-AUDIT M6): the first
+    // extent is the static arena, the next ones are runs of frames from
+    // the page allocator.  Before anything that could need it; the page
+    // allocator is seeded.  The `heapselftest=1` boot token runs the
+    // growth leg in place and prints its line.
+    #[cfg(not(test))]
+    allocator::heap_grows_from_the_page_allocator();
+    if boot_token(facts.cmdline(), b"heapselftest=1") {
+        #[cfg(not(test))]
+        allocator::heap_selftest();
+    }
+
     // The "what machine am I on" slot: one q35: line per mb2 fact.
     platform::print_machine_info(facts);
     print_memory_info();

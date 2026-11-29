@@ -367,6 +367,22 @@ fn zero_frame(pa: PhysAddr) {
     unsafe { core::ptr::write_bytes(crate::proc::phys_ptr_mut(pa.addr()), 0, FRAME_SIZE) };
 }
 
+/// Take `bytes` of consecutive frames for the kernel heap's next extent
+/// (SCALE-AUDIT M6) and return the kernel address of their first byte
+/// (the KZERO alias below the first gibibyte, the direct map above it);
+/// `None` when no such run is free.  The frames are zeroed — a frame
+/// may carry a freed page's bytes, and the heap hands its memory out
+/// uninitialized — and counted as allocated.
+pub(crate) fn heap_extent(bytes: usize) -> Option<usize> {
+    let frames = bytes.div_ceil(FRAME_SIZE);
+    let first = page_alloc().take_run(frames)?;
+    for frame in 0..frames as u64 {
+        zero_frame(PhysAddr::new(first.addr() + frame * FRAME_SIZE as u64));
+    }
+    ALLOCATED_FRAMES.fetch_add(frames, Ordering::Relaxed);
+    Some(crate::proc::phys_ptr_mut(first.addr()) as usize)
+}
+
 /// Return a tuple of (bytes used, total bytes available) based on the page
 /// allocator, and emit the one-shot `palloc:` boot marker after the console
 /// is live.

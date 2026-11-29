@@ -44,14 +44,60 @@
 use alloc::collections::btree_map::Entry;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ds::roaring::RoaringBitmap;
 
-use crate::mcslock::{IrqSpinLock, LockNode};
+use crate::mcslock::{IrqLockGuard, IrqSpinLock, LockNode};
 use crate::mem::{PhysAddr, PhysRange};
 use crate::pagealloc::PageAllocError;
-use crate::smp::LockRank;
+use crate::smp::{current_cpu_id, LockRank, MAX_CPUS};
+
+/// How deep the calling cpu is inside the page allocator's critical
+/// sections, one count a cpu.  The kernel heap's growth reads it: the
+/// heap may take this allocator's lock only with its own released (the
+/// rank order: a Roaring container's upgrade takes the heap's lock with
+/// PAGE_ALLOC held, so the reverse nesting would be a cycle), and from
+/// inside that lock the growth would take it again.
+static INSIDE: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+/// Whether the calling cpu is inside the page allocator's critical
+/// section (it holds PAGE_ALLOC).
+pub fn held_on_this_cpu() -> bool {
+    INSIDE[current_cpu_id()].load(Ordering::Relaxed) != 0
+}
+
+/// The page allocator's critical section: the pool state under
+/// PAGE_ALLOC, with the calling cpu counted in [`INSIDE`] for as long
+/// as the lock is held.  Fields and methods reach the state through
+/// `Deref`/`DerefMut`.
+struct Section<'a> {
+    state: IrqLockGuard<'a, PoolState>,
+    cpu: usize,
+}
+
+impl Deref for Section<'_> {
+    type Target = PoolState;
+
+    fn deref(&self) -> &PoolState {
+        &self.state
+    }
+}
+
+impl DerefMut for Section<'_> {
+    fn deref_mut(&mut self) -> &mut PoolState {
+        &mut self.state
+    }
+}
+
+impl Drop for Section<'_> {
+    fn drop(&mut self) {
+        // Still under the lock: nothing can run between this and the
+        // guard's own drop.
+        INSIDE[self.cpu].fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Frames per 256 MiB chunk (`1 << 16`).
 pub const FRAMES_PER_CHUNK: u32 = 1 << 16;
@@ -355,6 +401,44 @@ impl PageAlloc {
         }
     }
 
+    /// Enter the critical section: PAGE_ALLOC taken, the calling cpu
+    /// counted.  The count is taken after the lock and dropped before
+    /// it, so nothing runs in between either way.
+    fn enter<'a>(&'a self, node: &'a LockNode) -> Section<'a> {
+        let state = self.state.lock(node);
+        let cpu = current_cpu_id();
+        INSIDE[cpu].fetch_add(1, Ordering::Relaxed);
+        Section { state, cpu }
+    }
+
+    /// Whether the calling cpu counts as inside the critical section
+    /// (tests: the count is what the heap's growth reads).
+    #[cfg(test)]
+    fn probe_inside(&self) -> bool {
+        let node = LockNode::new();
+        let _section = self.enter(&node);
+        held_on_this_cpu()
+    }
+
+    /// Take `frames` consecutive managed frames for one owner (the kernel
+    /// heap's next extent).  They come from the dirty pool, never from the
+    /// clean one: those are the ready zeroed frames every allocation draws
+    /// on.  The frames are marked active; the caller zeroes them.  `None`
+    /// when no such run is free.
+    pub fn take_run(&self, frames: usize) -> Option<PhysAddr> {
+        if frames == 0 {
+            return None;
+        }
+        let node = LockNode::new();
+        let mut state = self.enter(&node);
+        let first = state.dirty.find_run_excluding(frames, &state.pinned, &state.active)?;
+        for pfn in first..first + frames as u32 {
+            state.dirty.remove(pfn);
+            state.active.insert(pfn);
+        }
+        Some(pfn_to_phys(first))
+}
+
     /// Seed the managed frames from `available_mem` minus `used_ranges`,
     /// optionally capped to `max_frames`.
     ///
@@ -459,7 +543,7 @@ impl PageAlloc {
         };
 
         let node = LockNode::new();
-        let mut state = self.state.lock(&node);
+        let mut state = self.enter(&node);
         state.clean = RoaringBitmap::new();
         state.dirty = dirty;
         state.active = RoaringBitmap::new();
@@ -477,46 +561,46 @@ impl PageAlloc {
     /// the pools are not re-ordered, the two ends they pop from change.
     pub fn set_high_first(&self) {
         let node = LockNode::new();
-        self.state.lock(&node).high_first = true;
+        self.enter(&node).high_first = true;
     }
 
     /// Whether the highest frames are handed out first ([`Self::set_high_first`]).
     pub fn high_first(&self) -> bool {
         let node = LockNode::new();
-        self.state.lock(&node).high_first
+        self.enter(&node).high_first
     }
 
     /// The number of managed frames.
     pub fn total_managed(&self) -> usize {
         let node = LockNode::new();
-        self.state.lock(&node).total_managed
+        self.enter(&node).total_managed
     }
 
     /// The low-water mark: `alloc_clean` tops the clean pool up to the
     /// target when `clean.len()` is below this.
     pub fn low_water_mark(&self) -> usize {
         let node = LockNode::new();
-        self.state.lock(&node).low_water
+        self.enter(&node).low_water
     }
 
     /// The High-Water Pager's clean target (~15% of managed frames).
     pub fn target_clean(&self) -> usize {
         let node = LockNode::new();
-        self.state.lock(&node).target_clean
+        self.enter(&node).target_clean
     }
 
     /// Pool cardinalities `(clean, dirty, active, pinned)` — host tests and
     /// live diagnostics.
     pub fn pool_lens(&self) -> (u64, u64, u64, u64) {
         let node = LockNode::new();
-        let state = self.state.lock(&node);
+        let state = self.enter(&node);
         (state.clean.len(), state.dirty.len(), state.active.len(), state.pinned.len())
     }
 
     /// The exact evictable set: `dirty \ (pinned ∪ active)`.
     pub fn evictable_dirty(&self) -> RoaringBitmap {
         let node = LockNode::new();
-        let state = self.state.lock(&node);
+        let state = self.enter(&node);
         state.dirty.difference(&state.pinned.union(&state.active))
     }
 
@@ -524,7 +608,7 @@ impl PageAlloc {
     /// Roaring pool on the `0 -> 1` transition.
     pub fn pin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
         let node = LockNode::new();
-        let mut guard = self.state.lock(&node);
+        let mut guard = self.enter(&node);
         let state = &mut *guard;
         if !state.managed.contains(pfn) {
             return Err(PageAllocError::OutOfBounds);
@@ -543,7 +627,7 @@ impl PageAlloc {
     /// pool only on the `1 -> 0` transition.
     pub fn unpin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
         let node = LockNode::new();
-        let mut guard = self.state.lock(&node);
+        let mut guard = self.enter(&node);
         let state = &mut *guard;
         if !state.managed.contains(pfn) {
             return Err(PageAllocError::OutOfBounds);
@@ -565,7 +649,7 @@ impl PageAlloc {
     /// while taking `PAGE_CACHE`.
     pub fn is_pinned(&self, pfn: u32) -> bool {
         let node = LockNode::new();
-        let state = self.state.lock(&node);
+        let state = self.enter(&node);
         state.pin_counts.contains_key(&pfn)
     }
 
@@ -574,7 +658,7 @@ impl PageAlloc {
     pub fn free_frame(&self, pa: PhysAddr) -> Result<(), PageAllocError> {
         let pfn = phys_to_pfn(pa)?;
         let node = LockNode::new();
-        let mut state = self.state.lock(&node);
+        let mut state = self.enter(&node);
         if !state.managed.contains(pfn) {
             return Err(PageAllocError::OutOfBounds);
         }
@@ -602,7 +686,7 @@ impl PageAlloc {
         }
         let batch: Vec<u32> = {
             let node = LockNode::new();
-            let mut state = self.state.lock(&node);
+            let mut state = self.enter(&node);
             let mut rest = state.dirty.difference(&state.pinned.union(&state.active));
             let high_first = state.high_first;
             let mut batch = Vec::new();
@@ -624,7 +708,7 @@ impl PageAlloc {
             zero_frame(pfn_to_phys(*pfn));
         }
         let node = LockNode::new();
-        let mut state = self.state.lock(&node);
+        let mut state = self.enter(&node);
         for pfn in &batch {
             state.clean.insert(*pfn);
         }
@@ -638,7 +722,7 @@ impl PageAlloc {
         F: Fn(PhysAddr),
     {
         let node = LockNode::new();
-        let state = self.state.lock(&node);
+        let state = self.enter(&node);
         let want = state.target_clean.saturating_sub(state.clean.len() as usize);
         drop(state);
         self.refill_clean_batch(want, zero_frame)
@@ -660,7 +744,7 @@ impl PageAlloc {
         for attempt in 0..=MAX_EVICT_ATTEMPTS {
             let need = {
                 let node = LockNode::new();
-                let state = self.state.lock(&node);
+                let state = self.enter(&node);
                 if (state.clean.len() as usize) < state.low_water {
                     state.target_clean.saturating_sub(state.clean.len() as usize)
                 } else {
@@ -673,7 +757,7 @@ impl PageAlloc {
 
             {
                 let node = LockNode::new();
-                let mut state = self.state.lock(&node);
+                let mut state = self.enter(&node);
                 let popped = if state.high_first { state.clean.pop_last() } else { pop_first(&mut state.clean) };
                 if let Some(pfn) = popped {
                     state.active.insert(pfn);
@@ -873,6 +957,38 @@ mod tests {
         assert!(!high_first_bootarg("xpalloc_high_first=1"));
         assert!(high_first_bootarg("palloc_high_first=1"));
         assert!(high_first_bootarg("a=1\tpalloc_high_first=1 b=2"));
+    }
+
+    /// A run of consecutive frames comes off the dirty pool whole, from
+    /// the lowest run clear of the pinned and active frames, and is
+    /// active from then on: not dirty, not evictable, freeable.
+    #[test]
+    fn a_run_of_frames_is_taken_clear_of_pinned_and_active_ones() {
+        let alloc = allocator(100);
+        // Inside the critical section the cpu counts as holding it.
+        assert!(alloc.probe_inside(), "inside: held");
+
+        let frame = |n: u64| PhysAddr::new(n * FRAME_SIZE as u64);
+        assert_eq!(alloc.take_run(0), None, "no frames is no run");
+        assert_eq!(alloc.take_run(60), Some(frame(0)), "the lowest run: frames 0..60");
+        assert_eq!(alloc.evictable_dirty().len(), 40, "the run is not evictable any more");
+        // Two frames freed out of the middle of what was taken leave
+        // runs of 1, 1 and 40 frames.
+        alloc.free_frame(frame(50)).unwrap();
+        alloc.free_frame(frame(52)).unwrap();
+        assert_eq!(alloc.take_run(41), None, "no run reaches past the holes");
+        assert_eq!(alloc.take_run(40), Some(frame(60)), "frames 60..100 are one run");
+        assert_eq!(alloc.take_run(1), Some(frame(50)), "then the lone frames, lowest first");
+        assert_eq!(alloc.take_run(1), Some(frame(52)));
+        assert_eq!(alloc.take_run(1), None, "and nothing is left");
+
+        // A pinned frame is passed over the same way.
+        let alloc = allocator(100);
+        alloc.pin_frame(5).unwrap();
+        assert_eq!(alloc.take_run(6).unwrap().addr(), 6 * FRAME_SIZE as u64);
+        assert_eq!(alloc.take_run(94), None, "frames 0..5 are too few, 6..100 was taken");
+        alloc.unpin_frame(5).unwrap();
+        assert_eq!(alloc.take_run(5).unwrap().addr(), 0);
     }
 
     /// The managed frames are the available range minus the used ranges,

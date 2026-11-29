@@ -10,7 +10,8 @@
 use alloc::alloc::Layout;
 use core::ptr::NonNull;
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering as AtomicOrdering;
 
 /// The allocator works in terms of an owned region of memory
 /// that is represented by a Block, which describes the region
@@ -104,7 +105,7 @@ impl BumpAlloc {
         let mut first = ptr::null_mut();
         let mut adjust = 0;
         self.cursor
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |current| {
                 first = base.wrapping_add(current);
                 adjust = first.align_offset(align);
                 let offset = current.checked_add(adjust).expect("alignment overflow");
@@ -143,16 +144,51 @@ const MAX_QUICK_SIZE: usize = 1 << MAX_QUICK_SHIFT;
 const NUM_QLISTS: usize = 14 - ALLOC_UNIT_SHIFT + 1;
 const NUM_HASH_BUCKETS: usize = 31; // Prime.
 
-// The header side table's fixed capacity.  The// main region serves every taker; the RESERVE region serves only frees
-// (the index-model equivalent of free_misc's carve-from-the-freed-block
-// emergency header) so a full main table never wedges a free.  Both
-// empty -> the loud named panic (never a wrap, never a corruption).
-const HEADER_CAP: usize = 4096;
-const RESERVE_CAP: usize = 1024;
-const HEADER_TOTAL: usize = HEADER_CAP + RESERVE_CAP;
+// The header side table grows with the heap (2026-11-29; until then it
+// was one fixed table of 4096 main and 1024 reserve slots inside this
+// struct, exhausted for good at that many freed blocks).  It is made of
+// chunks of CHUNK_SLOTS slots, each carved from the heap's own tail the
+// first time a slot in it is taken.  The main region (every chunk but
+// the last RESERVE_CHUNKS) serves every taker; the RESERVE region serves
+// only frees (the index-model equivalent of free_misc's
+// carve-from-the-freed-block emergency header), so a full main table
+// never wedges a free.  Every chunk carved, or no room left to carve
+// one, and nothing free -> the loud named panic (never a wrap, never a
+// corruption).
+pub const CHUNK_SLOTS: usize = 256;
+/// The most chunks: the slot index is a u16, so 65536 slots.
+pub const MAX_CHUNKS: usize = 256;
+const RESERVE_CHUNKS: usize = 4;
+const RESERVE_FROM: usize = MAX_CHUNKS - RESERVE_CHUNKS;
+const HEADER_TOTAL: usize = MAX_CHUNKS * CHUNK_SLOTS;
+
+// The heap is one QuickFit over as many as MAX_EXTENTS extents, each no
+// larger than EXTENT_SPACE.  A block's address in a slot carries both:
+// the extent's index above EXTENT_SHIFT bits, the offset inside the
+// extent below them.  The first extent is the tail QuickFit is built
+// on (the kernel's static arena); [`QuickFit::add_extent`] adds the
+// rest, each a run of frames the owner takes from the page allocator
+// when the tail is spent (2026-11-29: until then the heap was the one
+// fixed arena, and exhaustion was a panic).
+const EXTENT_SHIFT: u32 = 26;
+/// The address space one extent gets: 64 MiB.
+pub const EXTENT_SPACE: usize = 1 << EXTENT_SHIFT;
+pub const MAX_EXTENTS: usize = (u32::MAX as usize >> EXTENT_SHIFT) + 1;
 
 /// A header slot index into the side table (u16: HEADER_TOTAL << 65536).
 type Idx = u16;
+
+/// One extent: where its memory is and how much of it there is.  The
+/// base is carried as a `NonNull`, never dereferenced here: the extent
+/// is a live region the owner gave the heap, and the public API edge is
+/// where it becomes a pointer.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+const NO_EXTENT: Extent = Extent { base: NonNull::dangling(), len: 0 };
 
 /// A block's metadata — a SIDE-TABLE entry (headers never
 /// live inside blocks anymore; the intrusive-pointer era's `repr(C,
@@ -166,29 +202,93 @@ type Idx = u16;
 /// hash chain of allocated blocks.  The side table preserves the
 /// allocation size without adding complexity to allocation.
 #[derive(Debug, Clone, Copy)]
-struct Slot {
+pub(crate) struct Slot {
     next: Option<Idx>,
-    addr: u32, // the block's offset from the arena base
+    /// The block's address: its extent's index and its offset inside it.
+    addr: u32,
     size: usize,
     align: usize,
     used: bool,
 }
 
-const EMPTY_SLOT: Slot = Slot { next: None, addr: 0, size: 0, align: 0, used: false };
+pub(crate) const EMPTY_SLOT: Slot = Slot { next: None, addr: 0, size: 0, align: 0, used: false };
+
+/// The bytes one table chunk takes from the tail.
+pub(crate) const CHUNK_BYTES: usize = CHUNK_SLOTS * core::mem::size_of::<Slot>();
+
+/// Turns a block of tail into a zeroed table chunk.  The function lives
+/// in `globalalloc` (the allocator pair's unsafe floor): it is the one
+/// place the side table's storage is materialized, so this module stays
+/// unsafe-free.
+const CARVE_CHUNK: fn(Block) -> &'static mut [Slot; CHUNK_SLOTS] = crate::globalalloc::carve_chunk;
+
+/// The side table: the chunks carved so far, in slot order.
+struct SlotTable {
+    chunks: [Option<&'static mut [Slot; CHUNK_SLOTS]>; MAX_CHUNKS],
+    /// How many chunks are carved: `chunks[..carved]` are Some.
+    carved: usize,
+}
+
+impl SlotTable {
+    const fn new() -> SlotTable {
+        SlotTable { chunks: [const { None }; MAX_CHUNKS], carved: 0 }
+    }
+
+    /// Carve the next chunk from `tail`.  False when every chunk is
+    /// carved or the tail has no room for one.
+    fn carve(&mut self, tail: &mut BumpAlloc) -> bool {
+        if self.carved == MAX_CHUNKS {
+            return false;
+        }
+        let Some((_, block)) = tail.try_alloc(CHUNK_BYTES, core::mem::align_of::<Slot>()) else {
+            return false;
+        };
+        self.chunks[self.carved] = Some(CARVE_CHUNK(block));
+        self.carved += 1;
+        true
+    }
+
+    /// Every slot of every carved chunk.
+    fn carved_slots(&self) -> impl Iterator<Item = &Slot> {
+        self.chunks[..self.carved].iter().flat_map(|chunk| chunk.as_ref().expect("a carved chunk").iter())
+    }
+}
+
+impl core::ops::Index<usize> for SlotTable {
+    type Output = Slot;
+
+    fn index(&self, i: usize) -> &Slot {
+        &self.chunks[i / CHUNK_SLOTS].as_ref().expect("a carved chunk")[i % CHUNK_SLOTS]
+    }
+}
+
+impl core::ops::IndexMut<usize> for SlotTable {
+    fn index_mut(&mut self, i: usize) -> &mut Slot {
+        &mut self.chunks[i / CHUNK_SLOTS].as_mut().expect("a carved chunk")[i % CHUNK_SLOTS]
+    }
+}
 
 /// The QuickFit allocator itself — the index/arena model:
 /// the bump tail plus the free lists and hash chains as Option<Idx>
-/// chains over the fixed side table.  Blocks are referenced by arena
-/// OFFSET (u32 from the arena base); the only pointer materialization is
-/// base+offset at the public API edge (malloc's `*mut u8` return).
-/// Internals carry no raw-pointer free-list surgery.
+/// chains over the growing side table.  Blocks are referenced by their
+/// ADDRESS (the extent's index and the offset inside it, u32); the only
+/// pointer materialization is base+offset at the public API edge
+/// (malloc's `*mut u8` return).  Internals carry no raw-pointer
+/// free-list surgery.
 #[repr(C)]
 pub struct QuickFit {
+    /// The extent allocations are carved from now: always the last one added.
     tail: BumpAlloc,
-    slots: [Slot; HEADER_TOTAL],
+    /// The extents, the first `nextent` of them live.
+    extents: [Extent; MAX_EXTENTS],
+    nextent: usize,
+    /// What the tails before the current one had carved when they were
+    /// left (for the stats).
+    left_behind: usize,
+    slots: SlotTable,
     /// Free-slot chains (through Slot.next of unused slots) + the
-    /// never-linked watermarks.  The reserve chain covers slots
-    /// [HEADER_CAP, HEADER_TOTAL).
+    /// never-linked watermarks.  The reserve chain covers the slots of
+    /// the reserve chunks.
     free_main: Option<Idx>,
     free_reserve: Option<Idx>,
     high_main: Idx,
@@ -199,24 +299,61 @@ pub struct QuickFit {
 }
 
 impl QuickFit {
-    /// Constructs a QuickFit from the given tail.
+    /// Constructs a QuickFit from the given tail, which is its first extent.
     pub const fn new(tail: BumpAlloc) -> QuickFit {
-        // The offset model requires the arena to be u32-sized.
-        assert!(tail.arena.len() <= u32::MAX as usize, "arena exceeds the u32 offset model");
+        let len = tail.arena.len();
+        assert!(len <= EXTENT_SPACE, "the first extent exceeds its address space");
         let qlists = [None; NUM_QLISTS];
         let misc = None;
         let allocated_misc = [None; NUM_HASH_BUCKETS];
+        let mut extents = [const { NO_EXTENT }; MAX_EXTENTS];
+        extents[0] = Extent { base: tail.arena.as_nonnull(), len };
         QuickFit {
             tail,
-            slots: [EMPTY_SLOT; HEADER_TOTAL],
+            extents,
+            nextent: 1,
+            left_behind: 0,
+            slots: SlotTable::new(),
             free_main: None,
             free_reserve: None,
             high_main: 0,
-            high_reserve: HEADER_CAP as Idx,
+            high_reserve: (RESERVE_FROM * CHUNK_SLOTS) as Idx,
             qlists,
             misc,
             allocated_misc,
         }
+    }
+
+    /// Give the heap another extent: `block` becomes the tail the next
+    /// allocations are carved from, and its freed blocks come back
+    /// through the same lists as every other extent's.  False, and
+    /// nothing changed, when every extent is taken or the block does
+    /// not fit an extent's address space.
+    pub fn add_extent(&mut self, block: Block) -> bool {
+        if self.nextent == MAX_EXTENTS || block.len() == 0 || block.len() > EXTENT_SPACE {
+            return false;
+        }
+        self.left_behind += self.tail.cursor.load(AtomicOrdering::Relaxed);
+        self.extents[self.nextent] = Extent { base: block.as_nonnull(), len: block.len() };
+        self.nextent += 1;
+        self.tail = BumpAlloc::new(block);
+        true
+    }
+
+    /// Whether another extent can be added.
+    pub fn can_grow(&self) -> bool {
+        self.nextent < MAX_EXTENTS
+    }
+
+    /// The side table's size: the chunks carved and the slots in them.
+    pub fn table_stats(&self) -> (usize, usize) {
+        (self.slots.carved, self.slots.carved * CHUNK_SLOTS)
+    }
+
+    /// The bytes left in the tail, for the owner to grow the heap ahead
+    /// of its exhaustion.
+    pub fn tail_room(&self) -> usize {
+        self.tail.arena.len() - self.tail.cursor.load(AtomicOrdering::Relaxed)
     }
 
     /// Allocates a block of memory of the requested size and
@@ -243,33 +380,42 @@ impl QuickFit {
         (size, align)
     }
 
-    /// Materialize the block pointer for an arena offset — the ONLY
-    /// offset→pointer step, and it is pure arithmetic (the arena base is
+    /// Materialize the block pointer for a block's address — the ONLY
+    /// address-to-pointer step, and it is pure arithmetic (the extent is
     /// a live region; the offset was bounds-proven at its carving).
-    fn block_at(&self, offset: u32) -> *mut u8 {
-        self.tail.arena.as_ptr().wrapping_add(offset as usize)
+    fn block_at(&self, addr: u32) -> *mut u8 {
+        let extent = &self.extents[(addr >> EXTENT_SHIFT) as usize];
+        let at = (addr as usize & (EXTENT_SPACE - 1)) as u64;
+        debug_assert!((at as usize) < extent.len, "allocator: an address past its extent");
+        extent.base.as_ptr().wrapping_add(at as usize)
     }
 
-    /// The block's arena offset.  A bogus free (below the base / past the
-    /// end) is a LOUD panic, never silent corruption — hardening on an
-    /// invalid input (valid inputs are unchanged).
+    /// The block's address: its extent's index and its offset inside
+    /// it.  A bogus free (in no extent) is a LOUD panic, never silent
+    /// corruption — hardening on an invalid input (valid inputs are
+    /// unchanged).
     fn offset_of(&self, block: *mut u8) -> Option<u32> {
         if block.is_null() {
             return None;
         }
-        let base = self.tail.arena.as_ptr().addr();
-        let off = block
-            .addr()
-            .checked_sub(base)
-            .expect("allocator: free outside the arena (below base)");
-        assert!(off < self.tail.arena.len(), "allocator: free outside the arena (past end)");
-        Some(off as u32)
+        let at = block.addr();
+        let (k, extent) = self.extents[..self.nextent]
+            .iter()
+            .enumerate()
+            .find(|(_, extent)| {
+                let base = extent.base.as_ptr().addr();
+                base <= at && at - base < extent.len
+            })
+            .expect("allocator: free outside the heap");
+        Some(((k as u32) << EXTENT_SHIFT) | ((at - extent.base.as_ptr().addr()) as u32))
     }
 
-    /// Take a header slot: the main free chain, then the main watermark,
-    /// then (frees only — the emergency-header fallback's index
-    /// equivalent) the reserve.  Both exhausted -> the loud named panic
-    /// (never a wrap, never a corruption).
+    /// Take a header slot: the main free chain, then a slot no one has
+    /// used (carving its chunk from the tail when it is the chunk's
+    /// first), then — frees only, the emergency-header fallback's index
+    /// equivalent — the reserve.  Nothing free, nothing left to carve,
+    /// and no room to carve it: the loud named panic (never a wrap,
+    /// never a corruption).
     fn take_slot(&mut self, for_free: bool) -> Idx {
         if let Some(i) = self.free_main {
             self.free_main = self.slots[i as usize].next;
@@ -277,7 +423,7 @@ impl QuickFit {
             self.slots[i as usize].used = true;
             return i;
         }
-        if self.high_main < HEADER_CAP as Idx {
+        if (self.high_main as usize) < RESERVE_FROM * CHUNK_SLOTS && self.fresh_slot(false) {
             let i = self.high_main;
             self.high_main += 1;
             self.slots[i as usize].used = true;
@@ -290,7 +436,7 @@ impl QuickFit {
                 self.slots[i as usize].used = true;
                 return i;
             }
-            if self.high_reserve < HEADER_TOTAL as Idx {
+            if (self.high_reserve as usize) < HEADER_TOTAL && self.fresh_slot(true) {
                 let i = self.high_reserve;
                 self.high_reserve += 1;
                 self.slots[i as usize].used = true;
@@ -300,13 +446,32 @@ impl QuickFit {
         panic!("allocator: header table exhausted");
     }
 
-    /// Return a slot to its region's free chain (main below HEADER_CAP,
-    /// reserve at/above it — a slot never changes regions).
+    /// Whether the slot a watermark points at is in a carved chunk,
+    /// carving that chunk from the tail if it is not yet.  Carving
+    /// takes the tail's front, so the chunk that holds the reserve's
+    /// first slot is carved only by a free.
+    fn fresh_slot(&mut self, reserve: bool) -> bool {
+        let next = if reserve { self.high_reserve } else { self.high_main } as usize;
+        let want = next / CHUNK_SLOTS;
+        while self.slots.carved <= want {
+            if !self.slots.carve(&mut self.tail) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return a slot to its region's free chain (the main region below
+    /// the reserve's first slot, the reserve at or above it — a slot
+    /// never changes regions).
     fn release_slot(&mut self, i: Idx) {
         let s = &mut self.slots[i as usize];
         s.used = false;
-        s.next =
-            if (i as usize) < HEADER_CAP { self.free_main.replace(i) } else { self.free_reserve.replace(i) };
+        s.next = if (i as usize) < RESERVE_FROM * CHUNK_SLOTS {
+            self.free_main.replace(i)
+        } else {
+            self.free_reserve.replace(i)
+        };
     }
 
     /// Attempts to allocate from an existing list: for requests
@@ -482,7 +647,7 @@ impl QuickFit {
     /// None, and the list head.  The list head will be None if
     /// the list is empty.
     fn unlink<F>(
-        slots: &mut [Slot; HEADER_TOTAL],
+        slots: &mut SlotTable,
         list: Option<Idx>,
         predicate: F,
     ) -> (Option<Idx>, Option<Idx>)
@@ -647,12 +812,24 @@ impl CensusSnapshot {
 }
 
 impl QuickFit {
+    /// Count every slot of a free list as pooled and un-mark it.
+    fn census_list(&mut self, head: Option<Idx>, snap: &mut CensusSnapshot) {
+        let mut cur = head;
+        while let Some(i) = cur {
+            let s = &mut self.slots[i as usize];
+            cur = s.next;
+            snap.add_pooled(s.size);
+            s.used = false;
+        }
+    }
+
     /// The bump cursor (bytes carved from the arena front so far) and
     /// the arena size.  The cursor read is a single atomic load
     /// (Relaxed); the caller's diagnostic context holds the heap's
     /// IrqSpinLock (05-07, HeapAlloc 80).
     pub fn arena_stats(&self) -> (usize, usize) {
-        (self.tail.cursor.load(core::sync::atomic::Ordering::Relaxed), self.tail.arena.len())
+        let total = self.extents[..self.nextent].iter().map(|extent| extent.len).sum();
+        (self.left_behind + self.tail.cursor.load(AtomicOrdering::Relaxed), total)
     }
 
     /// A read-only census of blocks by size class (17-02, the churn
@@ -669,7 +846,7 @@ impl QuickFit {
     /// (05-07, HeapAlloc 80 — the globalalloc caller holds it across the
     /// snapshot), so the header walk sees no concurrent alloc/free.
     pub fn split_census(
-        &self,
+        &mut self,
     ) -> (alloc::vec::Vec<(usize, usize)>, alloc::vec::Vec<(usize, usize)>) {
         let snap = self.split_census_snapshot();
         let mut live = alloc::vec::Vec::with_capacity(snap.live_len);
@@ -686,34 +863,21 @@ impl QuickFit {
     /// snapshot's overflow counters (the cap is generous against the
     /// kernel's real class count — 9 quick classes plus the misc block
     /// sizes actually in play).
-    pub fn split_census_snapshot(&self) -> CensusSnapshot {
-        // Mark every slot on a free list (quick lists, the misc list)
-        // or a free-slot chain as pooled/uninteresting.
-        let mut pooled_bits = [0u64; (HEADER_TOTAL + 63) / 64];
-        let mut mark = |i: Idx| pooled_bits[(i as usize) / 64] |= 1u64 << ((i as usize) % 64);
-        let mut walk = |head: Option<Idx>, mark: &mut dyn FnMut(Idx)| {
-            let mut cur = head;
-            while let Some(i) = cur {
-                mark(i);
-                cur = self.slots[i as usize].next;
-            }
-        };
-        for q in self.qlists {
-            walk(q, &mut mark);
-        }
-        walk(self.misc, &mut mark);
-        walk(self.free_main, &mut mark);
-        walk(self.free_reserve, &mut mark);
+    pub fn split_census_snapshot(&mut self) -> CensusSnapshot {
         let mut snap = CensusSnapshot::new();
-        let high = core::cmp::max(self.high_main, self.high_reserve) as usize;
-        for (i, s) in self.slots[..core::cmp::min(high, self.slots.len())].iter().enumerate() {
-            if !s.used {
-                continue;
-            }
-            let on_free_list = pooled_bits[i / 64] & (1u64 << (i % 64)) != 0;
-            if on_free_list {
-                snap.add_pooled(s.size);
-            } else {
+        // Two passes over the carved slots, and no bitmap of them: the
+        // table grows to 65536 slots, which would not fit the kernel's
+        // stack beside the snapshot.  The first walks the free lists and
+        // the misc list (free() parks freed blocks there via their
+        // header) and un-marks each slot it finds; the second counts
+        // what is still marked.  `used` is read nowhere else, so leaving
+        // the list slots un-marked is the census's own bookkeeping.
+        for q in self.qlists {
+            self.census_list(q, &mut snap);
+        }
+        self.census_list(self.misc, &mut snap);
+        for s in self.slots.carved_slots() {
+            if s.used {
                 snap.add_live(s.size);
             }
         }
