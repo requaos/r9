@@ -157,6 +157,10 @@
 #                SCALE-AUDIT M8) or "palloc: first frame above 4 GiB
 #                handed out" (every frame the kernel uses above 4 GiB,
 #                the palloc_high_first=1 token, M12).
+#   R9_QEMU_ARGV optional — extra qemu arguments, whitespace-separated
+#                (the shape a machine perturbation takes): e.g. "-machine
+#                kernel-irqchip=split -device intel-iommu", an IOMMU
+#                between the devices and the memory (SCALE-AUDIT M12).
 #   R9_RUN_TAG   the per-run unique tag in qemu's argv (-name); the
 #                caller's survivor sweep keys on it
 #
@@ -221,8 +225,18 @@ if {[info exists env(R9_MEM_PATH)]} {
     set mem_argv [list -object "memory-backend-file,id=mem,size=$r9_mem,mem-path=$env(R9_MEM_PATH),share=on" -machine memory-backend=mem]
 }
 
+# Extra qemu arguments (R9_QEMU_ARGV), split like the netdev argv.
+set extra_argv {}
+if {[info exists env(R9_QEMU_ARGV)] && $env(R9_QEMU_ARGV) ne ""} {
+    foreach tok [split $env(R9_QEMU_ARGV)] {
+        lappend extra_argv $tok
+    }
+    puts stderr "smoke-r9-net-x64: extra qemu arguments: $env(R9_QEMU_ARGV)"
+}
+
 spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
     -accel $R9_ACCEL \
+    {*}$extra_argv \
     {*}$mem_argv \
     -cdrom $env(R9_ISO) \
     {*}$netdev_argv \

@@ -6,6 +6,8 @@
 
 pub mod acpi;
 pub mod devcons;
+/// The IOMMU the firmware reports (SCALE-AUDIT M12).
+pub mod dmar;
 pub mod ioapic;
 pub mod lapic;
 pub mod mb2;
@@ -110,6 +112,9 @@ pub fn print_machine_info(facts: &mb2::Facts) {
         Some(h) => println!("q35: hpet {:#x}", h),
         None => println!("q35: no hpet table (timer calibrates without it)"),
     }
+    // The IOMMU the firmware reports, and whether it is translating
+    // (SCALE-AUDIT M12): the kernel programs none, and says so.
+    dmar::report(&acpi_facts);
     for (label, err) in &acpi_facts.errors[..acpi_facts.nerrors] {
         println!("q35: acpi {label} error: {err:?}");
     }

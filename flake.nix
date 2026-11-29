@@ -1162,6 +1162,23 @@ WRAP
               export R9_REQUIRE="palloc: first frame above 4 GiB handed out"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-frames-x64";
           };
+          # SCALE-AUDIT M12, the IOMMU check: the net gate with qemu's
+          # emulated Intel IOMMU between the devices and the memory.  The
+          # kernel reads the DMAR table and each unit's status, says
+          # whether it is translating, and its physical DMA addresses
+          # reach their frames through the untranslated unit.
+          boot-r9-net-smoke-iommu-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-net-smoke-iommu-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_QEMU_ARGV="-machine kernel-irqchip=split -device intel-iommu"
+              export R9_REQUIRE="q35: iommu: DMAR"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-iommu-x64";
+          };
           boot-r9-net-soak-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-soak-x64" ./nix/gates/soak-r9-net-x64.sh ''

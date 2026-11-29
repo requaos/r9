@@ -61,6 +61,9 @@ pub const MAX_CPUS: usize = port::smp::MAX_CPUS;
 /// How many named walk errors the facts struct carries; further ones are
 /// dropped (the first failures are the loud ones).
 pub const MAX_WALK_ERRORS: usize = 8;
+/// The most DMA-remapping units (the DMAR table's DRHD structures) the
+/// facts carry.
+pub const MAX_DMAR_UNITS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -186,6 +189,30 @@ pub struct RootInfo {
     pub via: &'static str,
 }
 
+/// One DMA-remapping unit: a DRHD structure of the DMAR table (Intel
+/// VT-d).  The unit's registers are 4 KiB of MMIO at `base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmarUnit {
+    /// The unit covers every function of its segment that no other unit
+    /// names (the INCLUDE_PCI_ALL flag).
+    pub includes_all: bool,
+    pub segment: u16,
+    pub base: u64,
+}
+
+impl DmarUnit {
+    const NONE: DmarUnit = DmarUnit { includes_all: false, segment: 0, base: 0 };
+}
+
+/// The DMAR table: the width of the addresses devices on this machine
+/// can form, and the units that translate them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dmar {
+    pub host_address_width: u8,
+    pub units: [DmarUnit; MAX_DMAR_UNITS],
+    pub nunits: usize,
+}
+
 /// The parsed ACPI facts, published by value.  Every Option absent is a
 /// fact the firmware did not provide or a table that failed its gate —
 /// the caller prints each absence loudly (loud-by-absence; the gates,
@@ -194,6 +221,11 @@ pub struct RootInfo {
 pub struct Acpi {
     pub root: Option<RootInfo>,
     pub mcfg: Option<McfgEntry>,
+    /// The IOMMU the firmware reports (SCALE-AUDIT M12): the Intel DMAR
+    /// table's units, present only when the whole table passed its gates;
+    /// and whether an AMD IVRS table is there (not parsed).
+    pub dmar: Option<Dmar>,
+    pub ivrs: bool,
     /// MADT facts (present only when the whole MADT passed its gates —
     /// no partial table ever).
     pub madt: Option<Madt>,
@@ -211,6 +243,8 @@ impl Acpi {
         Acpi {
             root: None,
             mcfg: None,
+            dmar: None,
+            ivrs: false,
             madt: None,
             hpet: None,
             errors: [( "", ParseError::NotFound); MAX_WALK_ERRORS],
@@ -291,6 +325,51 @@ pub fn parse_mcfg(bytes: &[u8]) -> Result<McfgEntry, ParseError> {
         start_bus: bytes[54],
         end_bus: bytes[55],
     })
+}
+
+/// Parse a fully-validated DMAR table (header included): the host
+/// address width and every DRHD structure.  Other structures (reserved
+/// memory ranges, ATSR, ...) are stepped over by their length.  A length
+/// that undercuts a structure's head or overruns the table is BadEntry,
+/// and more units than the facts carry is TooManyEntries — never a
+/// panic, never a partial Dmar.
+pub fn parse_dmar(bytes: &[u8]) -> Result<Dmar, ParseError> {
+    const DMAR_WIDTH_OFF: usize = SDT_HEADER_SIZE; // 1 byte width, 1 flags, 10 reserved
+    const DMAR_STRUCTURES_OFF: usize = SDT_HEADER_SIZE + 12;
+    const DMAR_DRHD: u16 = 0;
+    const DMAR_HEAD_SIZE: usize = 4; // {u16 type, u16 length}
+    const DMAR_DRHD_SIZE: usize = 16; // {u8 flags, u8 rsvd, u16 segment, u64 base}
+    const DMAR_INCLUDE_PCI_ALL: u8 = 1;
+    let len = bytes.len();
+    if len < DMAR_STRUCTURES_OFF {
+        return Err(ParseError::BadLength);
+    }
+    let mut dmar = Dmar {
+        host_address_width: bytes[DMAR_WIDTH_OFF],
+        units: [DmarUnit::NONE; MAX_DMAR_UNITS],
+        nunits: 0,
+    };
+    let mut at = DMAR_STRUCTURES_OFF;
+    while at < len {
+        let kind = le_u16(bytes, at).ok_or(ParseError::BadLength)?;
+        let size = usize::from(le_u16(bytes, at + 2).ok_or(ParseError::BadLength)?);
+        if size < DMAR_HEAD_SIZE || at.checked_add(size).is_none_or(|end| end > len) {
+            return Err(ParseError::BadEntry);
+        }
+        if kind == DMAR_DRHD {
+            if size < DMAR_DRHD_SIZE || dmar.nunits == MAX_DMAR_UNITS {
+                return Err(if size < DMAR_DRHD_SIZE { ParseError::BadEntry } else { ParseError::TooManyEntries });
+            }
+            dmar.units[dmar.nunits] = DmarUnit {
+                includes_all: bytes[at + 4] & DMAR_INCLUDE_PCI_ALL != 0,
+                segment: le_u16(bytes, at + 6).ok_or(ParseError::BadEntry)?,
+                base: le_u64(bytes, at + 8).ok_or(ParseError::BadEntry)?,
+            };
+            dmar.nunits += 1;
+        }
+        at += size;
+    }
+    Ok(dmar)
 }
 
 /// Parse a fully-validated MADT (header included): the local-intc
@@ -542,6 +621,19 @@ fn walk_root_table(mem: &impl PhysMem, root: AcpiRoot, via: &'static str, acpi: 
             if let Ok(Some(tlen)) = fetch_table(mem, pa, Some(b"HPET"), &mut tbl) {
                 acpi.hpet = parse_hpet(&tbl[..tlen]);
             }
+        } else if sig == *b"DMAR" {
+            // The reported IOMMU: a failure is a named error (the boot
+            // says the table is there and unreadable), never a panic.
+            match fetch_table(mem, pa, Some(b"DMAR"), &mut tbl) {
+                Ok(Some(tlen)) => match parse_dmar(&tbl[..tlen]) {
+                    Ok(dmar) => acpi.dmar = Some(dmar),
+                    Err(e) => acpi.push_error("dmar table", e),
+                },
+                Ok(None) => {}
+                Err(e) => acpi.push_error("dmar table", e),
+            }
+        } else if sig == *b"IVRS" {
+            acpi.ivrs = true;
         }
     }
 }
@@ -766,6 +858,109 @@ mod tests {
             body.extend_from_slice(&e.to_le_bytes());
         }
         sdt(b"RSDT", &body)
+    }
+
+    /// A DMAR table: the width, no flags, the reserved bytes, then each
+    /// unit as a DRHD structure (type 0) — and, between them, an RMRR
+    /// structure (type 1) to step over.
+    fn dmar_table(width: u8, units: &[(bool, u16, u64)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(width);
+        body.push(0);
+        body.extend_from_slice(&[0u8; 10]);
+        for (i, &(all, segment, base)) in units.iter().enumerate() {
+            if i == 1 {
+                body.extend_from_slice(&1u16.to_le_bytes()); // RMRR
+                body.extend_from_slice(&24u16.to_le_bytes());
+                body.extend_from_slice(&[0u8; 20]);
+            }
+            body.extend_from_slice(&0u16.to_le_bytes()); // DRHD
+            body.extend_from_slice(&16u16.to_le_bytes());
+            body.push(u8::from(all));
+            body.push(0);
+            body.extend_from_slice(&segment.to_le_bytes());
+            body.extend_from_slice(&base.to_le_bytes());
+        }
+        sdt(b"DMAR", &body)
+    }
+
+    /// The golden DMAR parses its width and its units —INCLUDE_PCI_ALL
+    /// and all — with the reserved-memory range between them stepped
+    /// over; a missing table is no units and no IVRS.
+    #[test]
+    fn golden_dmar_parses_the_units_and_the_walk_finds_it() {
+        let units = [(true, 0u16, 0xFED9_0000u64), (false, 1, 0x1_8000_0000)];
+        let dmar = parse_dmar(&dmar_table(39, &units)).expect("the golden DMAR parses");
+        assert_eq!(dmar.host_address_width, 39);
+        assert_eq!(dmar.nunits, 2);
+        assert_eq!(dmar.units[0], DmarUnit { includes_all: true, segment: 0, base: 0xFED9_0000 });
+        assert_eq!(dmar.units[1], DmarUnit { includes_all: false, segment: 1, base: 0x1_8000_0000 });
+
+        // Through the walk, by signature.
+        let mut img = Image::new(0x100_1000);
+        img.put(MCFG_PA, &dmar_table(48, &units[..1]));
+        img.put(XSDT_PA, &xsdt_table(&[MCFG_PA]));
+        img.put(0xE_0000, &rsdp_v2(XSDT_PA));
+        let acpi = discover(&img, Some(AcpiRoot { table: XSDT_PA, xsdt: true }));
+        assert_eq!(acpi.dmar.expect("the walk found the DMAR").nunits, 1);
+        assert!(!acpi.ivrs);
+        assert_eq!(acpi.nerrors, 0, "no MCFG or MADT is an absence, not an error here");
+
+        let mut img = Image::new(0x100_1000);
+        img.put(MCFG_PA, &sdt(b"IVRS", &[0u8; 8]));
+        img.put(XSDT_PA, &xsdt_table(&[MCFG_PA]));
+        img.put(0xE_0000, &rsdp_v2(XSDT_PA));
+        let acpi = discover(&img, Some(AcpiRoot { table: XSDT_PA, xsdt: true }));
+        assert!(acpi.dmar.is_none());
+        assert!(acpi.ivrs, "an AMD IVRS table is noted, not parsed");
+
+        let mut img = Image::new(0x100_1000);
+        img.put(XSDT_PA, &xsdt_table(&[]));
+        img.put(0xE_0000, &rsdp_v2(XSDT_PA));
+        let acpi = discover(&img, Some(AcpiRoot { table: XSDT_PA, xsdt: true }));
+        assert!(acpi.dmar.is_none() && !acpi.ivrs);
+    }
+
+    /// A structure that undercuts its head, a DRHD shorter than its
+    /// body, a length running past the table, a table with no room for
+    /// the width, and more units than the facts carry: each is a loud
+    /// named error — and the walk records it, never panicking.
+    #[test]
+    fn bad_dmar_structures_are_loud_and_never_panic() {
+        assert_eq!(parse_dmar(&sdt(b"DMAR", &[0u8; 4])), Err(ParseError::BadLength));
+        assert_eq!(parse_dmar(&dmar_table(39, &[(true, 0, 0xFED9_0000); MAX_DMAR_UNITS + 1])), Err(ParseError::TooManyEntries));
+        let mut run = Image::new(0x100_1000);
+
+        // A DRHD whose length is 3: under the head.
+        let mut body = vec![39u8, 0];
+        body.extend_from_slice(&[0u8; 10]);
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&3u16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 13]);
+        assert_eq!(parse_dmar(&sdt(b"DMAR", &body)), Err(ParseError::BadEntry));
+        // Through the walk: a named error.
+        run.put(MCFG_PA, &sdt(b"DMAR", &body));
+        run.put(XSDT_PA, &xsdt_table(&[MCFG_PA]));
+        run.put(0xE_0000, &rsdp_v2(XSDT_PA));
+        let acpi = discover(&run, Some(AcpiRoot { table: XSDT_PA, xsdt: true }));
+        assert!(acpi.dmar.is_none());
+        assert_eq!(acpi.errors[..acpi.nerrors], [("dmar table", ParseError::BadEntry)]);
+
+        // A DRHD of 8 bytes: under its body's.
+        let mut body = vec![39u8, 0];
+        body.extend_from_slice(&[0u8; 10]);
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&8u16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 4]);
+        assert_eq!(parse_dmar(&sdt(b"DMAR", &body)), Err(ParseError::BadEntry));
+
+        // A length past the table's end.
+        let mut body = vec![39u8, 0];
+        body.extend_from_slice(&[0u8; 10]);
+        body.extend_from_slice(&4u16.to_le_bytes());
+        body.extend_from_slice(&64u16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 8]);
+        assert_eq!(parse_dmar(&sdt(b"DMAR", &body)), Err(ParseError::BadEntry));
     }
 
     fn mcfg_table(entry: &McfgEntry) -> Vec<u8> {
