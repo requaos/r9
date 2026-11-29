@@ -416,3 +416,216 @@ BAR above 4 GiB mapped and DMA through buffers above 4 GiB (STOR-13).
 What this section may not do is grow a requirement: the numbers a leg
 uses are in the requirements, and changing one is an owner decision
 recorded there.
+
+## 10. The four leftovers (2026-11-29)
+
+After the large-memory legs landed the owner named what the summary still
+carried: "The kernel heap is one fixed 32 MiB arena, and device memory at or
+above 4 GiB is unsupported when firmware places it high. There is no IOMMU
+check, and boot is BIOS only."  All four are built and verified, each as its
+own commit on `main` (local; the push is the owner's word).  Nothing here
+grows a requirement; the gates are named in `.planning/REQUIREMENTS.md`.
+
+### The large-memory legs (SCALE-01's gate; `1c4dca0`, `fc6c9c3`)
+
+`nix run .#boot-r9-large-memory-x64` boots the composed image for each size
+in `R9_MEM_SIZES` (8G by default; the series is 8G 32G 100G 128G, in 123 s on
+the KVM host) and proves what SCALE-01 asks: the whole RAM managed, the direct
+map built, a process owning 1 GiB intact, frames above 1 GiB and 4 GiB handed
+out, and the kernel heap's cursor the same across the sizes (within 8 MiB).
+CI runs the 8G boot leg under TCG (`R9_LARGEMEM_LOAD=0`).  With the load,
+the job failed twice on a GitHub runner (2026-11-29, on `5246d5a` and on
+`7017245`), about 17 and 24 minutes into the leg.  The job's log was not
+readable from the host that wrote this, and a guess from the timing — a
+longer limit for the load's stage — changed nothing.  What the leg asks of
+a host is known: about 3.7 GiB of memory at the load's end, and, where the
+guest is backed by a sparse file, as much again written to the host's
+disk; a GitHub runner's memory and disk are not known.  So the gate reads
+its host now and backs each size's guest by a rule — memory when the
+available memory holds the whole guest (2 GiB left for the host), a sparse
+file when it does not but holds what the leg touches (4 GiB asked for the
+load, 1 GiB for the boot) and so does the disk, and a refusal before any
+boot, with the numbers, when neither holds (`R9_LARGEMEM_BACKING=auto`;
+`mem` or `file` forces one).  On the KVM host the series is 8G on memory
+and the rest on sparse files, in 73 s; the 1 GiB load is that host's.  The
+x64 smoke and net-smoke drivers take `R9_MEM` and `R9_MEM_PATH` too.
+
+Run across the sizes, the gate found what one size could not: the pools were
+seeded a frame at a time, and the kernel heap's cursor followed the RAM —
+2.5 MiB at 8G, 14.4 MiB at 128G, for as long as the kernel ran.  The free
+stretches of the available range go in as runs now (`RoaringBitmap::insert_run`,
+a run container bounded by a bitmap's size), and the cursor is 2.0 to 2.1 MiB
+from 8G to 128G.
+
+### M8 — device memory wherever the firmware places it (`b36d555`)
+
+A BAR or an ECAM window above the alias is a device window now: mapped by the
+direct map's tables at its linear address, `DIRECT_BASE + pa`, in 4 KiB pages,
+the table pages from the frame allocator; `proc::kaddr` gives the alias below
+the fourth gibibyte and the direct map above it, so one physical address has
+one kernel address whatever it is.  The PCI bind keeps a firmware-assigned BAR
+where it is and maps it; discovery does the same for an MCFG window above the
+alias.  A window past the CPU's physical address width is refused by name.
+
+Legs (`boot-r9-net-smoke-high-bar-x64`, and what the other legs met on their
+own):
+
+| Boot | Where the NIC's BAR was placed | Result |
+|---|---|---|
+| 1 GiB, SeaBIOS, `nicbar=0x180000000` | 6 GiB, by the boot token | all 48 stages, KVM and TCG |
+| 1 GiB, SeaBIOS, `nicbar=0x7fc0000000` | 511 GiB, by the token | all 48, KVM (one run) |
+| 8G, SeaBIOS, no token | 448 GiB, by the firmware | all 48, KVM |
+| 1 GiB, OVMF, no token | 448 GiB (KVM), 768 GiB (TCG), by the firmware | all 48 |
+
+Section 7's M8 bullet above said this venue keeps the whole hole below 4 GiB;
+that held for the 1 GiB guest it measured, and not for a larger one: at 8G
+SeaBIOS places the NIC's BAR at 448 GiB, and at 32G the old kernel's
+"kernel-assigned" line shows it moving a firmware address down.  OVMF places
+it high on the 1 GiB guest too.  The old kernel moved it down; this one maps
+it.
+
+### M12 — DMA and the IOMMU (`b18cbef`, `9fe4454`)
+
+*Every DMA address is 64 bits.*  The NIC driver writes each queue's three
+addresses as two 32-bit halves and each descriptor's address as a u64; every
+buffer address is a u64.  What was 32 bits was the kernel's own reach: `kaddr`
+panicked above the alias, so a ring page or a buffer taken from above 4 GiB
+once the low frames were used would have stopped the kernel in its interrupt
+handler.  The `palloc_high_first=1` boot token hands the machine's highest
+frames out first; on an 8 GiB guest every frame the kernel hands out lies
+above 4 GiB — the first is the top of the machine — the NIC's rings and
+buffers, the page tables, the user pages, the page cache's frames among them.
+`boot-r9-net-smoke-high-frames-x64` runs the net gate on that guest and
+requires the line that says the first frame above 4 GiB was handed out; all 48
+stages pass.
+
+*The IOMMU check.*  The kernel had no IOMMU driver and did not know whether
+the machine had one.  `acpi.rs` parses the DMAR table (the width of the
+addresses devices form, each unit's register base and whether it covers every
+function; an AMD IVRS table is noted, not parsed), `platform/q35/dmar.rs`
+reads each unit's Global Status Register, and the boot line says what it found
+— none; or each unit with translation on or off.  A unit found translating
+gets a second line: the kernel programs no IOMMU and writes physical
+addresses, which may not reach their frames on such a machine.
+`boot-r9-net-smoke-iommu-x64` boots with qemu's emulated Intel IOMMU between
+the devices and the memory: the kernel finds one unit at 0xfed90000, reads
+translation off (devices form 47-bit addresses there), and all 48 stages pass
+— an untranslated unit passes physical addresses through, as the hardware does
+until software sets Translation Enable.
+
+**The decision recorded (the owner's, before any driver relies on DMA through
+an IOMMU a firmware left translating):** program identity contexts, or switch
+translation off.  The kernel today changes nothing it finds.
+
+### M13 — boot by EFI (`1403c60`)
+
+Nothing in the kernel needed EFI: EFI hands a Multiboot 2 kernel the
+structure a BIOS boot does, with two tags more.  `mb2.rs` reads the EFI system
+table's address and, through it, the UEFI revision and the firmware's name;
+the boot line says which boot it was.  The ISO carries the EFI boot entry when
+the iso-builder is asked (`--efi`; the wrapper's `R9_UEFI`); the BIOS ISO is
+byte-identical to before.
+`boot-r9-net-smoke-uefi-x64` boots it under OVMF (`q35: boot: efi system table
+0x3fcd1018, uefi 2.70, firmware "EDK II"`): all 48 stages pass, KVM and TCG.
+On that boot OVMF places the NIC's BAR above 4 GiB by itself, and the device
+window carries it.
+
+**The decision recorded:** the ISO boots by BIOS and by EFI (GRUB, under
+OVMF); how a disk-backed root boots is Phase 13's to decide (section 9), with
+the EFI path now in the gate.
+
+What getting there found, on this venue's GRUB 2.14 and OVMF 202608 (all three
+are the gate's now):
+
+- `grub-mkrescue -e` lets the EFI image REPLACE the BIOS entry unless
+  `-eltorito-alt-boot` precedes it, and the new entry is floppy emulation
+  unless `-no-emul-boot` follows: OVMF found nothing to load ("failed to load
+  Boot0002 … Not Found").  The builder stages the image inside the ISO and the
+  pinned xorriso wrapper adds the two options.
+- `mtools`' `mcopy -s` copied the directories and not the binary, and said
+  nothing.  The builder makes the directories, copies the file, reads it back.
+- GRUB marks each module's text read-only through the firmware's memory
+  attribute protocol, then writes into it: the relocator patches its own code
+  template before booting a Multiboot 2 kernel.  On OVMF 202608 that is a
+  page fault before the kernel starts.  The page tables of the halted guest
+  (dumped through qemu's monitor) showed the relocator's text page read-only
+  and executable, and the store that faulted went to a field inside it.  The
+  gate's GRUB is built with one patch,
+  `nix/grub2-efi-leave-module-pages-alone.patch`, that leaves the pages as the
+  firmware mapped them.
+
+### M6 — the heap grows (`23b863f`)
+
+One QuickFit over as many as 64 extents: the static 32 MiB arena first, then
+runs of frames from the page allocator, 32 MiB at a time (or a large block's
+own size), reached through the kernel's map.  The side table grows in chunks
+of 256 slots carved from the heap's own tail: 65536 slots at the most.  The
+page allocator may take the heap's lock (a Roaring container's upgrade), so
+the heap never takes the page allocator's with its own held: the shim asks for
+an extent with the heap lock released, and never from inside the page
+allocator's critical section (a per-cpu count in its sections); it also keeps
+256 KiB in the tail ahead of exhaustion, so that bookkeeping has room to
+allocate in when the run is taken.
+
+`boot-r9-net-smoke-heap-growth-x64` boots with the `heapselftest=1` token and
+requires its line: "49152 blocks of 2048 bytes live at once (96 MiB): the heap
+grew from 32 MiB to 128 MiB, every block freed at once and as many taken back;
+the side table grew from 256 to 49408 slots (193 chunks of the tail, 1544
+KiB)".  All 48 stages pass, KVM and TCG; every other gate boots with growth
+armed and behaves as before (their heaps never reach the end of the first
+extent).
+
+Found by the leg's first runs: a precedence slip that hid the published
+supplier (`!raw == 0` is `(!raw) == 0`), and the extent's address taken from
+the direct map, which does not reach the first gibibyte — on the gate's 1 GiB
+guest that is where the run came from.
+
+### What this venue taught (the method to reuse)
+
+- **The KVM host's CPU forms 39 bits of physical address** (`/proc/cpuinfo`:
+  "address sizes: 39 bits physical").  With `-cpu host` a BAR at 512 GiB is no
+  address at all: its pages fault with the reserved-bit code.  511 GiB is the
+  top of what can be tested here.
+- **Firmware places BARs high here**: SeaBIOS from 8G of RAM up, OVMF on the
+  1 GiB guest (448 GiB under KVM, 768 GiB under TCG).  The `nicbar=` token is
+  for the 1 GiB BIOS guest, where SeaBIOS keeps the BAR low.
+- **A kernel boot token is `key=value`, never a bare word.**  The boot line's
+  pairs parser takes a word without `=` as a continuation of the pair before
+  it, and a first word without one is a boot panic at `main.rs`'s bootconf
+  parse.  (`faulttrace` as the first word panics the boot — not fixed here; it
+  is not on any gate's command line.)
+- **Miri aligns a byte vector to one byte.**  Tests that give the allocator a
+  `vec![0u8]` arena and count the cursor must allow the alignment prefix.
+- **A gate that asks its host for more than a boot measures it.**  The 1 GiB
+  load touches about 3.7 GiB of the guest's memory, and on a guest backed by
+  a sparse file as much again goes to the host's disk; a GitHub runner's
+  limits are not known.  The large-memory gate reads the host and backs each
+  guest by rule, refusing before any boot, by name, when the host cannot back
+  the leg; CI runs its boot leg, and the load is the KVM host's.
+- **Read CI status without `gh`**: the jobs API URL through WebFetch, with a
+  fresh query parameter each time (15-minute cache).
+- **Never type an action's commit pin.**  A misspelled checkout pin reached a
+  commit (found before the push, folded into its commit); take it from a
+  committed file programmatically.
+- **Verify a commit that carries cut-down files from a clean worktree**
+  (`git worktree add`, `nix develop <repo> -c cargo xtask check`): a split
+  once cut a function's closing brace and only the next commit compiled.
+
+### Limits that remain (recorded, not requirements)
+
+- aarch64 publishes no heap supplier: its heap stays its first extent.  Its
+  IOMMU (a SMMUv3 under `-machine iommu=smmuv3`) is neither read nor reported.
+- The heap: 64 extents, 65536 table slots, and a first growth after the tail
+  is exactly spent may still fail in the page allocator's own bookkeeping (the
+  256 KiB of room makes that rare, not impossible).
+- `find_run_excluding` walks a chunk's values under PAGE_ALLOC with IRQs
+  masked; on a fragmented 128 GiB machine with no long run that is tens of
+  milliseconds, once per growth.  The new extent's 32 MiB are then zeroed in
+  the allocating context (not measured; milliseconds native, more under TCG),
+  and the allocating path waits for it — an allocation that triggers a growth
+  is not a constant-time operation.
+- The side table's u16 index; the frame number's u32 (16 TiB, M11); a 1 TiB
+  guest does not start on this host.
+- STOR-13 stays Phase 13's: the storage device's own BAR and DMA.
+- Outside the kernel, as in section 7: the user library's malloc caps; brk
+  maps eagerly.

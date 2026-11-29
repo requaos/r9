@@ -58,7 +58,7 @@ Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
 **Milestone Goal:** `main` is green and aligned with the v3.0 documents, the kernel schedules on two CPUs on both architectures with its shared structures proven under real concurrency, the cluster can share leased state and discover its own services, and note delivery is stack-safe with riscv64 brought back in step.
 
-- [ ] **Phase 5: Guide Phase 3 - Early SMP, Course Correction and Memory Pools** - five course-correction tasks and the audit follow-ups first, then two-CPU bring-up on virt and q35 with fine-grained locking, per-CPU run queues and TLB shootdown, then demand loading, the Roaring page pools with a page-dropping evictor, the TPHT page cache, SIMD set kernels, and the 2-CPU stress gate
+- [ ] **Phase 5: Guide Phase 3 - Early SMP, Course Correction and Memory Pools** *(27 of 27 plans executed; owner stop 4 held 2026-11-29 — awaiting the owner's review and approval, `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md`)* - five course-correction tasks and the audit follow-ups first, then two-CPU bring-up on virt and q35 with fine-grained locking, per-CPU run queues and TLB shootdown, then demand loading, the Roaring page pools with a page-dropping evictor, the TPHT page cache, SIMD set kernels, and the 2-CPU stress gate
 - [ ] **Phase 6: Guide Phase 4 - Distributed 9P Extensions and Service Discovery** - compound, streams, leases, union mounts, legacy gateway, beacon and discover with 30s/5m lifecycle
 - [ ] **Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync** - checked stack-bound note delivery, riscv64 at parity with `port::rfork` and the SMP traits
 
@@ -143,12 +143,13 @@ Plans:
 - [x] 05-27-PLAN.md — Author `-smp 2` stress (`SMP-08`) & small-memory pressure (`MEM-15`) expect scripts + `nix/gates/*.sh` wrappers (`fdtput` `R9_BOOTARGS` on `aarch64`, `r9-iso-builder --append` on `x86_64`) (`SMP-08`, `SMP-09`, `MEM-10`, `MEM-15`, `MEM-16`, `MEM-17`)
 
 **Wave 21** *(blocked on Wave 20 completion)*
-- [ ] 05-21-PLAN.md — Wire stress & pressure Nix apps, `xtask`, and CI jobs on both arches, run `aarch64` HVF+TCG twice consecutively, and **Owner Stop 4** (`SMP-08`, `SMP-09`, `MEM-10`, `MEM-15`, `MEM-16`, `MEM-17`)
+- [x] 05-21-PLAN.md — Wire stress & pressure Nix apps, `xtask`, and CI jobs on both arches, run `aarch64` HVF+TCG twice consecutively, and **Owner Stop 4** (`SMP-08`, `SMP-09`, `MEM-10`, `MEM-15`, `MEM-16`, `MEM-17`)
+  *Executed (its blockers resolved 2026-11-27; ticked 2026-11-29): the stress and pressure apps, their xtask plumbing and the CI jobs are wired on both architectures (`boot-r9-smp-stress`, `boot-r9-mem-pressure`, `boot-r9-smp-stress-x64`, `boot-r9-mem-pressure-x64`), green on CI and under KVM on the Linux host; the aarch64 TCG legs pass there (six gates, 2026-11-29).  What the plan leaves to the owner at the stop: the aarch64 HVF runs on the Mac, the review of the cumulative `port/src` diff, and the approval.  The stop's package is `05-OWNER-STOP-4.md` in the phase's directory.  Closed beside the stop, at the owner's word: the lock fix for Miri, the x86_64 large-memory legs, and the four scale leftovers (`.planning/SCALE-AUDIT.md` section 10).
 **Open questions**: Settled at the phase discussion on 2026-11-25; the decisions are D-01 to D-35 in `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-CONTEXT.md`. Order: course correction and audit follow-ups, then SMP on aarch64 and x86_64, then the memory work. The phase is planned in one pass with four owner stops (after the course correction; after SMP; after the AVX/XSAVE change; at phase end); the `port/src` diff-first rule is waived for this phase with the cumulative diff reviewed at each stop. CI is the per-commit check for x86_64 and the SMP and stress gates also run under KVM on the owner's x86_64 Linux host at stops 2 to 4. Still to verify before planning: what is actually red at `900f58b`. `boot-iso` becoming a pure derivation changes the owner's byte-change rule: once it lands, green CI on the commit is the check for an x86_64 kernel byte change and no hash is committed; the old rule holds until then. An aarch64 kernel byte change gets the quick pass. For research to confirm: that the fence-paired seqlock is sound in safe Rust on all three architectures; how a dropped shared text page is unmapped from every address space; which `port/` paths sleep while holding user memory; whether CI can run an AVX2 CPU model under TCG in acceptable time. From the superseded Phase 5 research, to re-verify: `x86_64/` has 32 undocumented `unsafe` blocks in 9 files and aarch64 has 7; the x86_64 table in `UNSAFE-AUDIT.md` names files that no longer exist; `xtask/src/test9p.rs` pins the leg count; neither architecture tracks dirty pages; the page-in paths panic on allocation failure; `UserSlice` holds nothing that could release a pin. More than two CPUs, the full arm64 HVF series and the WINDOWS items are Phase 8. Deferred: the geometric chunk spine for slab shards (owner design, Phase 6 or later).
 
 #### Phase 6: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
 **Goal**: Cluster nodes can run atomic compound operations, stream data with flow control, cache shared files under leases, mount unions in parallel, interoperate with legacy 9P peers, and find each other's services dynamically.
-**Depends on**: Phase 5
+**Depends on**: Phase 5; and Phase 9, which runs first (owner, 2026-11-29: the Rust std is built before this phase and factotum is its first consumer)
 **Requirements**: DIST-01, DIST-02, DIST-03, DIST-04, DIST-05, DIST-06, DIST-07, DIST-08, DIST-09, DIST-10, DIST-11, DIST-12
 **Success Criteria** (what must be TRUE):
   1. A `Tcompound` script (walk, open, read) runs atomically and stops at the first error with the correct completed count; a `Tstream` sender never exceeds its granted credit.
@@ -158,6 +159,7 @@ Plans:
   5. After 30 seconds of silence the peer's `.status` reads `unhealthy`, its `healthy_replicas` bit clears and its socket stays open; a heartbeat restores it; beyond 330 seconds its `/srv` entries are removed.
 **Plans**: TBD
 **Open questions**: W7 (`DiscoveryBeaconV2` stated 192 bytes, fields sum to 202). Discovery stays in this phase although the v3.0 guide's row does not name it (owner, 2026-11-25). Note N5 (`cmd/discover` authenticates via Factotum). Ring bypass (DIST-08) is placed here by the roadmapper. The v3.0 compendium says received `9P2000.aead` frames are verified and decrypted on receive into ordinary page-cache frames or `#M` ring buffers; there is no fault-time decrypt. Landing sites `sys/src/cmd/beacon/`, `sys/src/cmd/discover/`, `port/src/union.rs`, `port/src/legacy_9p.rs` do not exist at HEAD. Edits under `port/src` need owner approval.
+*Settled 2026-11-29 by the owner (the fifteen decisions in the phase's `06-CONTEXT.md`, D-01 to D-15):* three waves with an owner stop after each, **the network leg first** (the listener, the gateway, interop), then the kernel-side semantics, then discovery (D-01); W7 is 208 bytes (D-02); factotum is pulled forward and the std is built first (D-03); the ring is designed and built here, `segattach` joining the syscall table by the owner's decision (D-12); the re-key afid is renumbered (D-06); the geometric chunk spine is taken (D-14); the `port/src` diff-first rule is waived again for this phase, the cumulative diff reviewed at each stop and before any push (D-15).  The requirements carry the amendments (DIST-04, 05, 06, 08, 09, 10).
 
 #### Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync
 **Goal**: Notes are delivered only onto a genuine stack, and the riscv64 kernel is back in step with the portable layer.
@@ -190,7 +192,7 @@ Plans:
 
 #### Phase 9: Milestone STD - libstd_r9 Native Standard Library
 **Goal**: A Rust program using ordinary `std` builds for r9, runs as an `a.out` without `#![no_std]`, and uses files, networking, threads, processes, time and environment through Plan 9 primitives.
-**Depends on**: Phase 5
+**Depends on**: Phase 5.  It runs before Phase 6 (owner, 2026-11-29): factotum, pulled forward from Phase 12, is the std's first consumer and Phase 6's first work
 **Requirements**: STD-01, STD-02, STD-03, STD-04, STD-05, STD-06, STD-07
 **Success Criteria** (what must be TRUE):
   1. A Rust binary written with `std` builds for an r9 userland target, is converted to `a.out` by `xtask/src/elf2aout.rs`, and runs on r9 under q35.
@@ -240,7 +242,7 @@ Plans:
   2. The fallback manifest holds no C userland binary and no library object except the named bootstrap set (Harvey's `6c`, `6a`, `6l` and classic APE), and the root image boots to rio.
   3. Every Harvey command or library that was not ported has a recorded retirement reason.
 **Plans**: TBD
-**Open questions**: The Rust port of `6c`/`6a`/`6l` (old USER-04) is out of scope by the v3.0 documents; Harvey's C compilers and classic APE stay as bootstrap and compatibility binaries. The exact contents of the bootstrap set are fixed at planning. Stage P3 is large and is likely to need subdividing when planned. If `factotum` is pulled forward for Phase 6 (note N5), this phase inherits its completion.
+**Open questions**: The Rust port of `6c`/`6a`/`6l` (old USER-04) is out of scope by the v3.0 documents; Harvey's C compilers and classic APE stay as bootstrap and compatibility binaries. The exact contents of the bootstrap set are fixed at planning. Stage P3 is large and is likely to need subdividing when planned. `factotum` was pulled forward into Phase 6 on 2026-11-29 (Phase 6's D-03), so this phase inherits its completion.
 
 ### v3.4 Storage and Graphics (Planned)
 
@@ -319,7 +321,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 2. Guide Phase 0 - Design Lock and rfork Flag Reservation | v3.0 | 6/6 | Complete | 2026-11-24 |
 | 3. Guide Phase 1 - crypto/ and ds/ Foundations | v3.0 | 13/13 | Complete | 2026-11-24 |
 | 4. Guide Phase 2 - 9P2000.aead Transport and FidTable | v3.0 | 25/25 | Complete | 2026-11-25 |
-| 5. Guide Phase 3 - Early SMP, Course Correction and Memory Pools | v3.1 | 26/27 | In Progress | - |
+| 5. Guide Phase 3 - Early SMP, Course Correction and Memory Pools | v3.1 | 27/27 | At owner stop 4 (held 2026-11-29, approval pending) | - |
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |

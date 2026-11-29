@@ -2,7 +2,7 @@
 phase: 05-guide-phase-3-early-smp-course-correction-and-memory-pools
 plan: 21
 subsystem: testing
-tags: [flake-nix, github-actions, xtask, smp-stress, mem-pressure, aeadloop, palloc-evictor, kernel-stack, aarch64, halted]
+tags: [flake-nix, github-actions, xtask, smp-stress, mem-pressure, aeadloop, palloc-evictor, kernel-stack, aarch64]
 
 # Dependency graph
 requires:
@@ -94,8 +94,8 @@ coverage:
     human_judgment: false
 
 duration: ~3 h 40 min (two full local passes + kernel root-cause debug session)
-completed: 2026-11-27
-status: halted
+completed: 2026-11-29
+status: complete
 ---
 
 # Phase 05 Plan 21: Two-CPU Stress & Pressure Gate Wiring Summary
@@ -314,3 +314,16 @@ The owner approved fixing BLOCKER items (a)/(b) in place.  Debug session
   this aarch64 host (Linux-only venue, WINDOWS #21); its driver drops the
   same unreachable `pinned_skipped > 0` assertion but keeps its original
   exec-churn workload, so it is not yet known green.
+
+## Post-script (2026-11-29): the last "still open" closed, the plan ticked
+
+The x86_64 mem-pressure live leg is validated: it is CI's `boot-r9-mem-pressure-x64`
+(explicit TCG) and, under KVM on the Linux host on the scale-closure tree
+(`.planning/SCALE-AUDIT.md` section 10), all stages pass with `#c/sysstat`
+reporting `dropped_text=54 dropped_data=10 pinned_skipped=0 evict_calls=4
+reclaimed=64 free_failures=0`; aarch64's under TCG reports
+`dropped_text=61 dropped_data=35 pinned_skipped=0 evict_calls=6 reclaimed=96
+free_failures=0`.  The status above was left `halted` by the 2026-11-27
+post-script; it is `complete` now.  What the plan leaves to the owner — the
+aarch64 HVF runs twice consecutively, the review, the approval — is the fourth
+stop's package, `05-OWNER-STOP-4.md` beside this file.

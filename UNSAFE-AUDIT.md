@@ -726,6 +726,43 @@ the scan is the scanner's.
 The lint contract's R7 (its module documentation) keeps the heap-backed store out
 of every kernel crate's production code.
 
+**Scale-closure delta (2026-11-29; the lock fix, the large-memory legs and the four leftovers
+of `.planning/SCALE-AUDIT.md` section 10).** Measured with the counting rule above on each
+file before and after (comment-stripped lines carrying `unsafe {` or `unsafe impl`); every
+new site carries its SAFETY comment, and the clippy legs that compile them exit 0.
+
+- `port/src/mcslock.rs` **22 → 26**.  The lock fix for Miri changes the form of six sites
+  (`&mut *self.lock.get()` → `&*self.lock.get()` at `Lock::lock`, `Lock::try_lock`, the
+  guards' `Drop`, `IrqSpinLock::lock`, `IrqSpinLock::try_lock`: the protocol needs a shared
+  reference, and a `&mut` there was a race of references on a cpu that might not be alone)
+  and the four places a guard was built (`&mut *self.data.get()` → `NonNull::new_unchecked`).
+  The four new blocks are `LockGuard`'s and `IrqLockGuard`'s `Deref` and `DerefMut`: a guard
+  holds the data as a pointer and makes the reference on each deref, because a stored
+  `&'a mut T` was still live in the guard's `Drop` after the `Drop` released the lock.
+  Miri is clean over every port module that takes these locks (mcslock, proclog, pagecache,
+  sched, smp, palloc).
+- `port/src/globalalloc.rs` **8 → 11**: `carve_chunk` (the side table's storage — a block of
+  the heap's tail written as a zeroed `[Slot; 256]` and returned as `&'static mut`; the one
+  place the table's memory is materialized, so `port::allocator` stays `forbid(unsafe_code)`),
+  the extent supplier's publication (a `transmute` of the function pointer an atomic
+  carries), and `GlobalAlloc::realloc`'s two explicit blocks where it had one.  The `unsafe
+  impl Sync for QuickFit` proof is re-worded for what QuickFit holds since the heap grows
+  (each extent's base as a `NonNull<u8>`, the chunks as `&'static mut` slices, both reached
+  only through `&mut self`).  `port/src/allocator.rs` stays UNSAFE-FREE: its side table is
+  indexed through `Index`/`IndexMut`, and its extents carry `NonNull`s they never
+  dereference.  Port lint-visible **33 → 40**; `port/src` adds no module that may hold
+  `unsafe` — no IG-D07 approval is involved.
+- `x86_64/src/allocator.rs` **1 → 2**: the extent supplier's `Block::new_from_raw_parts`
+  over the run of frames the page allocator gave, at the address it resolved.
+  `x86_64/src/platform/q35/dmar.rs` (new) holds **1**: the volatile read of a unit's Global
+  Status Register.  `directmap.rs` keeps its 4 (the device windows go through the `Tables`
+  trait and the audited `table_entry`/`set_table_entry`), `platform/q35/pci.rs` keeps its 25
+  (the BAR and ECAM accesses are the same sites, reached through `kaddr` wherever the window
+  is), and `cpu.rs`, `proc.rs`, `pagealloc.rs`, `acpi.rs`, `mb2.rs`, `main.rs` add none.
+  x86_64 lint-visible **189 → 191**; test-only unchanged.  The network clock fix of the same
+  day (`timer::millis`, a plain function, and its registration in `main.rs`) adds none.
+- `ds/src/roaring.rs` (a `forbid(unsafe_code)` module) and `port/src/palloc.rs` add none.
+
 aarch64's host tests are compiled and run by CI's arm runner (`test-aarch64-host`)
 and by nothing on this x86_64 host: the devshell's toolchain carries no
 `aarch64-unknown-linux-gnu` standard library, and `cargo xtask test` picks the
@@ -858,8 +895,8 @@ entry global_asm! only).  fault.rs/proc.rs/syscall.rs/exec.rs carry no asm!.
 | Module | State |
 |---|---|
 | `allocator` | **UNSAFE-FREE, `#[forbid(unsafe_code)]`** (the index/arena model) |
-| `globalalloc` | the named floor (the GlobalAlloc shim) — 8 blocks + 7 fns, all SAFETY/doc'd |
-| `mcslock` | the named floor (Lock + BusyCell + OnceStatic + IrqSpinLock primitives + the MntCore proof) — 22 blocks |
+| `globalalloc` | the named floor (the GlobalAlloc shim) — 11 blocks + impls + 7 fns, all SAFETY/doc'd (8 → 11 on 2026-11-29: the side table's chunk storage, the extent supplier's publication, and `realloc`'s explicit blocks; the scale-closure delta below) |
+| `mcslock` | the named floor (Lock + BusyCell + OnceStatic + IrqSpinLock primitives + the MntCore proof) — 26 blocks (22 → 26 on 2026-11-29: the two guards' `Deref`/`DerefMut` make the data's reference on each deref, since the lock fix; the scale-closure delta below) |
 | `devip_waker` (`devip/waker.rs`) | the named 08-02 bridge (the smoltcp waker RawWaker vtable) — 2 blocks + 4 fns, all SAFETY/doc'd; mounted via `#[path]` so the `devip` parent's forbid cannot reach it |
 | `framestore` | the fourth floor module (the owner's decision, 2026-11-28) — the frame-backed TPHT store: 1 block (`frame_ref`, the reference into a frame the store holds), SAFETY'd, and the declaration `pub unsafe trait Frames`, whose contract each architecture's impl answers with its own SAFETY comment (x86_64: the direct map's alias; aarch64: the `KZERO + pa` alias, mapped when the frame is taken) |
 | every other port module | unsafe-free, `#[forbid(unsafe_code)]` (the devip subtree carries per-module forbids: `devip.rs` shell + `stack`/`phyadapt`; Phase 4 adds the wire modules `chan` and its submodules, and `fid`, all forbidden) |

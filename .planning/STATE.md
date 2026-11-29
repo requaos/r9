@@ -5,17 +5,17 @@ milestone_name: Early SMP and Cluster Fabric
 current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
-stopped_at: Phase 5 context gathered
-last_updated: "2026-11-26T04:17:55.589Z"
-last_activity: 2026-11-25
-last_activity_desc: Phase 05 execution started
+stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
+last_updated: "2026-11-29T23:05:00.000Z"
+last_activity: 2026-11-29
+last_activity_desc: Scale closure, the clock fix and the host-aware large-memory gate pushed (origin/main = 307f63e); gate evidence rerun on the pushed tip; records refreshed; stop 4 package; Phase 6's fifteen decisions
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
   completed_phases: 0
   total_plans: 27
-  completed_plans: 0
-  percent: 0
+  completed_plans: 27
+  percent: 100
 ---
 
 # Project State
@@ -29,10 +29,27 @@ See: .planning/PROJECT.md (updated 2026-11-25)
 
 ## Current Position
 
-Phase: 05 (Guide Phase 3 - Early SMP, Course Correction and Memory Pools) — EXECUTING
-Plan: 1 of 27
-Status: Executing Phase 05
-Last activity: 2026-11-25 — Phase 05 execution started
+Phase: 05 (Guide Phase 3 - Early SMP, Course Correction and Memory Pools) — at the owner's fourth stop
+Plans: 27 of 27 executed
+Status: Owner stop 4 held 2026-11-29; the phase is complete when the owner approves it
+Last activity: 2026-11-29 — the scale closure and the network clock fix on the remote
+(`5246d5a`, pushed 15:10 from this clone by no command of mine; the owner's
+instruction that followed: "make sure all this work is merged into main and pushed"); the gate
+evidence rerun on that tip with the machine to itself (the table is in the stop's package,
+`.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md`);
+CI on `5246d5a`: `xtask` 10 of 10, `gates` 18 of 19 — the large-memory job failed on a GitHub
+runner with its 1 GiB load, and failed again on `7017245` (a longer limit, guessed from the
+timing: wrong).  The owner's question — the runner's limits are unknown, so when is a sparse
+file the right backing? — named the defect: the gate never looked at its host.  It does now
+(`307f63e`, pushed): memory when the host's
+available memory holds the whole guest, a sparse file when it holds only what the leg touches,
+a refusal by name otherwise; and CI runs the 8G boot leg only, the load being the KVM host's.
+**CI on `307f63e` is green end to end: `xtask` 10 of 10, `gates` 19 of 19**
+(section 4 of the package); `origin/main` is `307f63e`.  The records commit follows.
+Phase 6's fifteen questions are answered (2026-11-29;
+`.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`,
+D-01 to D-15): three waves with a stop after each, the network leg first; and, before Phase 6,
+the Rust std for r9 (Phase 9) with factotum as its first consumer.  No plan is written yet.
 
 
 ## Performance Metrics
@@ -185,7 +202,10 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
     hand-outs should be (the security parameter: how many pages of other owners lie between a process's consecutive
     pages — this host's measurements put no performance cost on making it large); where the boot salt comes from on
     each architecture, and what the order is when there is none; and the rule for a future consumer that needs contiguous frames from the pools (large user pages, DMA without
-    scatter-gather, storage ring buffers): a reserved range outside the pools, as the kernel stacks are.
+    scatter-gather, storage ring buffers): a reserved range outside the pools, as the kernel stacks are.  (Since
+    2026-11-29 one consumer exists: the kernel heap's extents take a run through `PageAlloc::take_run`
+    (`RoaringBitmap::find_run_excluding`, the lowest run clear of the pinned and active frames), and
+    they must stay contiguous in physical memory whatever the hand-out order becomes.)
   - *Where and how to verify.* The change is in `port/src` (the owner reviews that diff). A host test that a burst of
     N hand-outs has no two adjacent frames and spans the range; a `#c/sysstat` line naming the stride in force; the
     mem-pressure gates, whose criteria are counts and not addresses; the large-memory legs, whose "first frame above
@@ -210,6 +230,70 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
   >90% home-hit property is measured with fixture-sized banks and the Phase 4 FidShard uses 0
   banks (INT-05); `04-VALIDATION.md` is `draft` (run `/gsd-validate-phase 4`);
   `docs/threat-model.md:181` still frames rfork bits 18-20 as unreserved (WR-04).
+- **Scale closure, and the fourth stop (2026-11-29).** At the owner's word ("Close Phase 5. Fix the
+  lock for Miri, land the large-memory legs, refresh the records, and hold Stop 4. Then prepare to
+  run Phase 6", and "when you land the large-memory legs, finish up the scale leftovers too"):
+  nine commits on `main`, on `origin/main` since 2026-11-29 (`5246d5a`):
+  - `1c4dca0` the x86_64 large-memory legs (the gate `boot-r9-large-memory-x64`; `R9_MEM` in the
+    smoke and net-smoke drivers), and `fc6c9c3` what running it across the sizes found — the frame
+    pools were seeded a frame at a time and the kernel heap's cursor followed the RAM (2.5 MiB at
+    8G, 14.4 MiB at 128G; 2.0 to 2.1 MiB now).
+  - `b36d555` device memory is mapped wherever the firmware places it: a BAR or ECAM window above
+    the alias is a device window in the direct map's tables at its linear address, `kaddr` covers
+    every mapped physical address (RAM above 4 GiB included), and the `nicbar=` token places the
+    NIC's BAR for the 1 GiB BIOS guest.  Firmware does it by itself from 8G of RAM up and under OVMF.
+  - `b18cbef` the highest frames can be handed out first (`palloc_high_first=1`): the leg where
+    every frame the kernel hands out is above 4 GiB, the NIC's DMA rings among them — the DMA
+    addresses were 64 bits end to end, the kernel's own reach was not.  `9fe4454` the IOMMU check:
+    the kernel parses the DMAR table, reads each unit's status and says whether it is translating;
+    the decision of what to do on a machine whose firmware left it translating is the owner's,
+    recorded in the scale audit.
+  - `1403c60` the ISO boots by EFI (OVMF; GRUB built with one patch — its text-protection faults
+    on its own relocator under OVMF 202608 — `nix/grub2-efi-leave-module-pages-alone.patch`);
+    the BIOS ISO is byte-identical to before; the kernel reads the EFI tags and says how it
+    was booted.
+  - `912a420` the lock for Miri: two memory-model defects in `mcslock.rs`, Miri clean over every
+    port module that takes the locks.
+  - `23b863f` the kernel heap grows from the frame allocator: one QuickFit over as many as 64
+    extents, the side table in chunks from the heap's own tail, the page allocator's lock never
+    taken with the heap's held.  aarch64 publishes no supplier yet.
+  Verified on the final code: the host suite (1375), clippy, the aarch64 crate's host tests under
+  qemu (74 and 90), Miri on the allocator tests (4 seeds), the frame allocator's (2) and the
+  closure's bitmap tests (`last` and `pop_last` on three seeds each, the run-and-fragmentation test
+  on one; the `find_run_excluding` model test is not under Miri — its first seed ran 83 minutes
+  without finishing); under KVM on this host every x86_64 gate, and under TCG the new CI jobs and
+  the six aarch64 gates, rerun on the pushed tip with the machine to itself (the table is in the
+  stop's package); and CI on `5246d5a` (`xtask` 10 of 10; `gates` 18 of 19 — the large-memory job
+  with its load failed on a runner twice; it is the boot leg in CI now, `307f63e`).  Records: `.planning/SCALE-AUDIT.md` section 10,
+  `UNSAFE-AUDIT.md`'s scale-closure delta, the requirements (the gates named), the roadmap (05-21
+  ticked), the debug knowledge base.  Found on the way and recorded there: this host's CPU forms
+  39 bits of physical address; firmware places BARs high here from 8G up; a boot token must be
+  `key=value` (a bare `faulttrace` as the first word panics the boot — not on any gate's line).
+- **The network stack's clock, fixed (2026-11-29, found by Phase 6's research).** The port side's
+  stack reads its clock as milliseconds (`Instant::from_millis`, `devip/stack.rs`), true of
+  aarch64's 1000 Hz tick; x86_64 registered its 100 Hz tick count there, so every smoltcp
+  timer on x86_64 — retransmission, keepalive, TIME_WAIT, the connect deadline — counted a
+  second as ten, in the gate kernel since the stack landed.  `timer::millis` is registered now
+  (`5246d5a`, `fix(x86_64): the network stack's clock ran ten times slow`).  Nothing saw it: the stack's
+  host tests use a stub clock, and the net gates assert order, never timings.  The port side's
+  comment on `set_clock` still names aarch64's ticks.
+- **Phase 6's preparation (2026-11-29) — research and a draft context, for the owner's
+  discussion.** `06-RESEARCH.md`: the wire codecs for all ten new opcodes exist and are pinned,
+  their semantics are nothing; no 9P server in a default boot and no dispatch outside a test
+  fixture; fourteen things the requirements assume are absent (a server-push path in `devmnt`,
+  a fid lookup by number, an epoch in `Rversion`, a free TLV bit, a timer in the 9P layer, a
+  kernel listener, a TCP `fversion`, multicast receive, UDP over IPv6, a wall clock on x86_64,
+  `segattach`, a live `RFNOLEGACY`, an untrusted-wire mark, any `sys/src/cmd`); no two-guest
+  venue; three premises against locked decisions; the design text lives in
+  `.planning/intel/constraints.md` and the superseded documents it points at, not `docs/`.
+  `06-CONTEXT.md` holds fifteen decisions with recommendations — the shape (three waves with a
+  stop each), W7 (the beacon: 192 stated, 202 by its fields; 208 recommended), N5 (discovery's
+  authentication through the same seam; the threat-model rows stay open), the venue, the epoch
+  in `Rversion`, `NOFID_CURRENT` against the re-key afid, DIST-04's wording, where the server
+  lives, the language of `beacon`/`discover`, `RFNOLEGACY`'s life, the union policy and its
+  filters, `segattach` and the ring (deferral recommended), a wall clock, lease records on
+  frames, and the review rule for `port/src`.  No plan is written: the owner's answers come
+  first.
 - **Phase 5 open defects (2026-11-27, owner chose fix-now):** (1) aarch64 live evictor reclaims nothing under pressure — `fault: phys page alloc failed` kills the caller and the mem-pressure counters stay 0/0/0 (debug session `aarch64-palloc-evictor` active; locally reproducible); (2) the mem-pressure gate's `pinned_skipped > 0` criterion is structurally unreachable from this image and is being replaced; (3) x86_64 `-smp 2` under real KVM resets right after ring-3 entry with no `smp: cpu 1 online` (pre-dates 05-19; SIPI-retry fix did not cure it — needs the QEMU exception-vector log); (4) x86_64 `-smp 1` cpu-chain hangs at `cpu-keyfs-ok` (new since 5a3d5e4). Evidence: `kvm-evidence-20261127T015715Z`. Phase 5 stays at 26/27 until these are green or the owner waives them. **Dedicated debug task prepared (not yet run):** `.planning/debug/x86_64-ap-bringup.md` carries the marker legend, eliminated hypotheses and the experiment plan; `scripts/kvm-ap-debug.sh` runs one AP cycle on an x86_64 Linux KVM host (`--push` sends the capture on an `ap-debug-<ts>` branch). Run it on that host; Owner Stop 4 waits on the result.
 - **x86_64 AP bring-up debug task — run 2026-11-27, awaiting the owner's verify.** Defect (3) is
   root-caused and fixed on branch `debug/x86_64-ap-bringup` (seven local commits `b4ec82f..4342436`,
@@ -366,7 +450,7 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
   the same date: the audit had named the executed-image page cache's 32-bit page index as a storage bound; it is
   one on a program's virtual size, not on stored files.
 - **Evictors on the page cache's reverse map, 2026-11-28, at the owner's request** (committed on branch
-  `fix/evictor-reverse-map` at the owner's word, not pushed). Neither architecture's live evictor walks process
+  `fix/evictor-reverse-map` at the owner's word; on `main` and the remote since 2026-11-29). Neither architecture's live evictor walks process
   logs any more. `PageCache::evict_one`
   chooses a victim, calls the arch evictor with the victim's reverse-map entries, and removes the frame from the
   hash, the queue and the map only when the arch reports `Dropped`. Three things had to become true first, and
@@ -395,7 +479,8 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
   scanning; the per-process TPHT log that would replace both logs was then measured and designed (next two
   bullets: x86_64's, then aarch64's on the same table).
 - **The per-process mapping log on a TPHT, 2026-11-28, at the owner's go-ahead** (branch
-  `feat/tpht-mapping-log`, on the evictor branch; two commits there, not pushed). x86_64's
+  `feat/tpht-mapping-log`, on the evictor branch; two commits there, on `main` and the remote since
+  2026-11-29). x86_64's
   radix tree (`x86_64/src/maplog.rs`, four levels of 4 KiB nodes) is gone: a proc's mappings are
   a growing Flattened TPHT, the page cache's structure, built on frames.
   - *What it is.* Key: the VA's page number. Value: two words, the page number then the frame
@@ -524,20 +609,45 @@ The WINDOWS ledger (51 open, 4 waived, 17 fixed, 72 total) is frozen at `.planni
 
 ## Session Continuity
 
-Last session: 2026-11-26T00:56:30.804Z
-Stopped at: Phase 5 context gathered
-Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-CONTEXT.md
+Last session: 2026-11-29
+Stopped at: Phase 5 owner stop 4 held — the package awaits the owner
+Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md
+(the phase's context: 05-CONTEXT.md beside it)
 
 ## Operator Next Steps
 
-- The reverse-map evictor is committed on `fix/evictor-reverse-map` and not pushed. Its `port/src/pagecache.rs`
-  diff is the owner's to review under the Phase 5 waiver before any push; then how it lands is the owner's call.
-- The per-process TPHT mapping log is committed on `feat/tpht-mapping-log` in two commits (the
-  `ds` table, then the x86_64 log with the re-export and records), and so is the change that
-  followed it at the owner's word ("go for step 1"): no store is a default, the page cache's
-  shard names `BoxedStore` in so many words, and the kernels' code is byte for byte unchanged.
-  Not pushed: the `port/src` diffs on the branch (`lib.rs`'s re-export, `pagecache.rs` naming
-  the store) are the owner's to review before any push, with the evictor's.
+- **The fourth stop (2026-11-29) — the owner's.** The package is
+  `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md`:
+  what the stop presents (D-32), where each part stands, and the review guide to the cumulative
+  `port/src` diff.  The owner's: the review; the aarch64 HVF runs on the Mac (the TCG legs pass
+  here); and the approval that closes Phase 5.  The nine commits (`1c4dca0` to the network clock
+  fix, `5246d5a`) are pushed (2026-11-29).  CI on `5246d5a`: `xtask` 10 of 10, `gates` 18 of 19
+  — the large-memory job failed on a GitHub runner with its 1 GiB load, and again on `7017245`.
+  The gate reads its host now and CI runs the 8G boot leg (`307f63e`, pushed); **CI on `307f63e`
+  is green end to end (`xtask` 10 of 10, `gates` 19 of 19)**.  Three decisions the audit records but does not take —
+  what a kernel without an IOMMU driver does on a machine whose firmware left it translating,
+  whether a GRUB built with one patch may stay the UEFI gate's loader, and when aarch64's heap
+  should grow.
+- **Next, by the owner's decision of 2026-11-29 (Phase 6's D-03): the Rust std for r9 (Phase 9,
+  `libstd_r9`) comes before Phase 6**, and factotum — pulled forward from Phase 12 — is its first
+  consumer.  The owner's words: "We really need to pull factotum forward, but I don't want to start
+  that without having a rust std lib for r9.  Let's make sure the first thing we do, before starting
+  Phase 6 with factotum pulled forward, is take care of the rust std lib for r9 so that factotum can
+  be built once against that std lib as its first consumer."  So the next phase to prepare is
+  Phase 9's; Phase 6's plans follow it.
+- **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
+  Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
+  interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);
+  `Rversion` gains `epoch[2]` (D-05); the re-key afid is renumbered, `NOFID_CURRENT` keeps
+  `0xFFFFFFFE` (D-06); the loopback grows into a real `#M` (D-08); `beacon` and `discover` are Rust
+  on the std (D-09); among union layers of one priority the earliest answer wins (D-11); the ring is
+  designed and built in Phase 6, `segattach` joining the syscall table by the owner's decision (D-12);
+  the geometric chunk spine is taken (D-14); the `port/src` diff-first rule is waived again for this
+  phase (D-15).  Five were decided against the research's recommendation (D-01, D-03, D-06, D-12,
+  D-14).  The requirements and the roadmap carry the amendments; no plan is written yet.
+- The reverse-map evictor and the per-process TPHT mapping log are on `main` and the remote since
+  2026-11-29 (pushed at the owner's word with the frame-backed TPHT); their `port/src` diffs are
+  part of the cumulative diff the fourth stop presents.
 - The frame-backed TPHT (the store and the log in `port`, the page cache's table growing on
   frames, aarch64's log, lint rule R7, the records) and three fixes older than it are
   COMMITTED (2026-11-29, at the owner's word) as nine commits on `feat/frame-backed-tpht`:

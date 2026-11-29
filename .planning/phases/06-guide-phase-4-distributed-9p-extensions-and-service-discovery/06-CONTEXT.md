@@ -1,0 +1,291 @@
+# Phase 6: Guide Phase 4 - Distributed 9P Extensions and Service Discovery - Context
+
+**Gathered:** 2026-11-29
+**Decided:** 2026-11-29 — the owner answered all fifteen questions below
+(D-01 to D-15); the plans come next.  One decision reaches beyond this
+phase: the Rust std for r9 (Phase 9's `libstd_r9`) is built FIRST, and
+factotum is its first consumer (D-03).
+
+Research: `06-RESEARCH.md` beside this file (five read-only passes over
+`main` at `23b863f` plus the records commit).
+
+## Phase Boundary
+
+The roadmap's goal: "Cluster nodes can run atomic compound operations,
+stream data with flow control, cache shared files under leases, mount
+unions in parallel, interoperate with legacy 9P peers, and find each
+other's services dynamically."  Twelve requirements, DIST-01 to DIST-12
+(`.planning/REQUIREMENTS.md:84-95`); the exit gate, "Atomic compound
+scripts pass; multi-client lease revocation green under 2-CPU SMP; 9front
+interop verified".  Depends on Phase 5 — and, since D-03, on Phase 9,
+which runs first.
+
+**In, by requirement:** `Tcompound`/`Rcompound` (01); `Tstream`/`Rstream`
+with credit and P0–P2 scheduling (02); server `LeaseRecord`s,
+`Tlease_revoke`/`Rlease_ack` with the 5 s timeout (03); the three
+volatility classes honoured by clients (04); `Treclaim`/`Rreclaim` with
+the epoch and the 30 s grace (05); union mounts in `port/src/union.rs` (06);
+the legacy gateway, `CHAN_UNTRUSTED_WIRE` and `RFNOLEGACY` (07); the
+ring-bypass nodes and `segattach(SG_SHARED, …)` (08); `cmd/beacon` and
+`DiscoveryBeaconV2` (09); `cmd/discover` and `/srv/{hostname}_{class}_{instance}`
+(10); the 30 s / 330 s lifecycle (11); `#M`'s `healthy_replicas` (12).
+By D-03, factotum (USER-05, Phase 12's) is built here as the std's first
+consumer.
+
+**Pushed in by earlier records** (no DIST names them): a real
+`9P2000.aead` server end (Phase 5 D-28's boundary: the loopback is
+gate-only); the authenticated source of `client_id`; a driver for
+`Session::poll(now)`; the `StatelessCap` domain secret's provisioning;
+`ClientSet`'s cost against a large cohort; the gateway's bounce frames in
+the threat model; the geometric chunk spine for slab shards (owner
+design — taken for leases by D-14).
+
+**What the research adds that no requirement names** — the work that
+makes the rest verifiable: a server-push path in the mount client; a
+kernel 9P listener and a TCP-capable `fversion`; multicast receive and UDP
+over IPv6 in the stack; a wall clock on x86_64; a two-guest venue; a way
+to stage r9-built user programs in an image.
+
+**Out of this phase** (as today): the storage engine that would be the
+server behind leases and union layers (Phase 13); more than two CPUs
+(Phase 8); zero-copy receive and any cryptographic memory (void since
+2026-11-25).  Two things moved by D-03: `libstd_r9` (Phase 9) is the
+phase before this one, and factotum (Phase 12) is its first consumer and
+this phase's first work.
+
+## What Phase 5's closure left for this phase
+
+- The wire: all ten new opcodes encoded, decoded and pinned; **no
+  semantics** (`port/src/chan/msg.rs:145-146`).
+- One in-kernel 9P server, boot-gated (`aeadloop=1`), synchronous,
+  single-client, without a clock or push — usable as the first host of
+  compound and reclaim arms, not of leases or streams.
+- A mount client that answers one reply per tag over pipe and ssl fds, and
+  a network stack that can send a multicast beacon but not receive one,
+  and rejects UDP and TCP over IPv6.
+- Built to be reused: `VolatilityClass`, `FidEntry.lease_gen` and
+  `.volatility`, the `EXT_QID_VOLATILITY` and `EXT_STREAM_PRIO` records,
+  `ClientSet`, the reclaim sweep (`mark_reclaimed`, `sweep_unreclaimed`),
+  a `u16` epoch in the table, the handle and the entry; an ordered union
+  chain per mount point in `pgrp.rs`; the 52-byte UDP `headers` prefix;
+  `/srv` create/post/open/remove; `PageAlloc::take_run` and a kernel heap
+  that grows (so a bounded lease or route table is no longer capped by 32
+  MiB — though R7 still keeps growing tables on frames).
+- Fixed the day this was gathered: the x86_64 network stack's clock ran
+  ten times slow (`5246d5a`).
+
+## Decisions (the owner's, 2026-11-29)
+
+Each was put as a question with a recommendation; the owner's answer is
+the decision.  Five went against the recommendation and say so: D-01,
+D-03, D-06, D-12 and D-14.  The numbers are this phase's own, as Phase 4's
+and Phase 5's contexts number theirs; another phase's decision is named
+with its phase.
+
+**D-01 — Shape: three waves with an owner stop after each, the network leg
+first.**  *(Against the recommendation of semantics first.)*
+- *Wave 1, the network:* the loopback grown into a real `#M` (D-08), a
+  kernel 9P listener, a TCP-capable `fversion` (`fversion` takes pipe and
+  ssl fds only today), the epoch in `Rversion` (D-05), the legacy gateway
+  with `RFNOLEGACY` (D-10), interop against plan9port's `9p` through a
+  hostfwd rule and, after it, a 9front image (D-04).
+- *Wave 2, the semantics:* the server-push path in the mount client first,
+  then compound, stream credit, leases with revoke and timeout, reclaim,
+  the ring (D-12) and union mounts (D-11), each proved in the loopback and
+  the host harness, all of it in CI.
+- *Wave 3, discovery:* multicast receive, UDP over IPv6, `beacon` and
+  `discover`, the lifecycle — which needs the two-guest venue (D-04) and a
+  wall clock (D-13).
+- *Before anything else is built on the std:* factotum, pulled forward by
+  D-03 — the std's first consumer.
+
+**D-02 — W7: the beacon is 208 bytes.**  Every field of the listing kept,
+`_reserved` grown to 13, `#[repr(C, align(8))]`, not packed.  DIST-09 said
+"at the size settled by W7"; it says 208 now.  IG-D13 ("not locked;
+deferred to Phase 6 (W7)") is settled by this.
+
+**D-03 — N5: factotum is pulled forward, and the std comes first.**
+*(Against the recommendation: the seam's secret, the exchange left to
+Phase 12.)*  The owner's words: "We really need to pull factotum forward,
+but I don't want to start that without having a rust std lib for r9.
+Let's make sure the first thing we do, before starting Phase 6 with
+factotum pulled forward, is take care of the rust std lib for r9 so that
+factotum can be built once against that std lib as its first consumer."
+So:
+1. Phase 9 (`libstd_r9`, STD-01 to STD-07) runs before this phase.
+2. factotum — Track P's, USER-05, Phase 12's — is built in this phase as
+   the std's first consumer, once, against that std; Phase 12 inherits
+   its completion (the roadmap said so if it were pulled forward).
+3. Discovery authenticates through it, as DIST-10 says.  The threat-model
+   rows for an authenticated discovery (TM:148, TM:182) stay open until
+   that work is planned.  Phase 4's D-16 (the session secret behind a
+   seam) stands until factotum supplies the exchange.
+
+**D-04 — The venue.**  The gateway's interop leg against plan9port from the
+host through a hostfwd rule for port 564 (CI-able); the two-guest leg on
+`-netdev socket`/`hubport` once probed ("Research must confirm" 1), else
+the owner's tap bridge as a KVM-only gate; a 9front ISO packaged in nix as
+a later, owner's-host leg.
+
+**D-05 — The epoch in `Rversion`.**  The body becomes
+`msize[4] version[] epoch[2]`, a deliberate wire change (the pinned
+vectors move on purpose); an `Rversion` without the field reads as epoch
+0.  DIST-05 carries it.
+
+**D-06 — `NOFID_CURRENT` against the re-key afid: the re-key afid is
+renumbered.**  *(Against the recommendation to keep `0xFFFFFFFE` for both
+and restrict the RFC value to compound sub-operations.)*  `NOFID_CURRENT`
+keeps `0xFFFFFFFE` everywhere the RFC names it.  The re-key exchange's
+afid (`transport.rs:70`, `REKEY_AFID`) takes a private value of its own.
+It is a change to the Phase 4 wire: its record
+(`04-WIRE-DECISIONS.md`), its pinned vectors and the RFC document are
+amended by the plan that makes the change, which chooses the value.
+
+**D-07 — DIST-04's wording is amended**: "the volatility classes of the
+`EXT_QID_VOLATILITY` record".  No wire change.  The class lives in its own
+byte and never in the Qid type byte (Phase 4's D-27, one-way), and a test
+pins it.
+
+**D-08 — The server: the loopback grows into a real `#M`**, present on
+every boot.  Its listener is the first wave's (D-01); the new semantics
+come behind it; the storage server (Phase 13) replaces its backing then.
+
+**D-09 — `cmd/beacon` and `cmd/discover` are Rust on the new std**
+(`libstd_r9`, not a separate `r9_libc` as the design listings have it):
+factotum is the std's first consumer (D-03), these follow.  The image
+manifest learns to stage an r9-built program — Phase 9's STD-01 (`a.out`).
+
+**D-10 — `RFNOLEGACY`**: a `Proc` flag inherited across `rfork` and kept
+across `exec`, like `privatemem`; `Chan` gains `untrusted_wire: bool`, set
+by the gateway's device at attach and walk and threaded through `dup` and
+`op_clone`; `bind`, `mount` and `open` refuse it for a flagged process.
+
+**D-11 — Union mounts: the highest priority that matched; among equals,
+the earliest answer.**  The owner's words: "Highest priority that matched,
+but where multiple of the same priority (like mounting multiple fossil
+instances having the same folder to the same mount-point at the same
+priority, all backed by a single venti instance) the earliest answer
+should win."  So: commit the highest-priority layer whose filter matched
+once it answers (lower probes issued at once, ignored after); where
+layers share a priority — several Fossil instances serving one directory
+at one mount point, over one Venti — the earliest answer among them wins.
+The filters are skip-hints and the walk's result is the truth.  The route
+cache and the parallel probes are built now; a layer's published
+`entry_hashes` wait for the layer that can publish them (Phase 13).
+DIST-06 carries it.
+
+**D-12 — The ring is designed and built in this phase.**  *(Against the
+recommendation to defer DIST-08.)*  Its layout and protocol are written
+first, then built.  And by this decision `segattach` joins the closed
+syscall table: IG-D03 is amended by the owner, 2026-11-29.  DIST-08
+carries it.
+
+**D-13 — A wall clock on x86_64**: read the RTC for an epoch at boot (an
+`x86_64/` change), and a boot token that scales the beacon period and the
+two thresholds for the gates.
+
+**D-14 — Lease records: the geometric chunk spine is taken now.**
+*(Against "a home-only shard now, the spine later".)*  The owner design
+deferred from Phase 5 lands for leases and union routes.  It touches
+`framestore`, a floor module, under D-15's waiver with a stop after each
+wave; a 64-byte `LeaseRecord` or a 32-byte `UnionRouteEntry` then sits in
+a TPHT entry inline, and `ClientSet`'s Roaring variant a pointer.
+
+**D-15 — The `port/src` diff-first rule is waived again for this phase**,
+as in Phase 5 (its D-30, D-32): an owner stop after each wave and before
+any push, where the owner reviews the cumulative `port/src` diff.
+
+**Carried, not re-asked:** Phase 4's D-27 (the class in its own byte;
+D-07 names it) and its D-16 (behind the seam until D-03's factotum);
+IG-D09, IG-D10 (locked); IG-D13 is settled by D-02; IG-D03 is amended by
+D-12.
+
+## Specific Ideas (in the decided order)
+
+- **Factotum first, on the std.**  Harvey's C `hfactotum` over `p9sk1` runs
+  today in the auth image; the Rust factotum replaces it, built once
+  against `libstd_r9` (D-03).  What it needs of the std is the phase
+  before's research to establish: the authentication protocol the image
+  uses today (`p9sk1`), a factotum's RPC and its `proc` devices.
+- **A real `#M`, then its listener, then interop from the host** (D-01,
+  D-08, D-04).  plan9port's `9p` dials a hostfwd port; the kernel's
+  gateway answers plain `9P2000` and the gate asserts a mount through it.
+  `fversion` takes pipe and ssl fds only (`devmnt.rs:1113`): a TCP-capable
+  one is the listener's other half.
+- **Server push before streams or leases.**  `devmnt`'s reader gains a
+  queue for unsolicited messages by type (`Tlease_revoke`, `Rstream`
+  updates), with a tag space of its own and a wake through the pipe
+  machinery; the lock stays below `DevTop`'s allocations.
+- **One clock for the 9P layer.**  A `poll(now)` consumer hung off each
+  arch's tick (no allocation from IRQ context), as `devip::stack::tick_check`
+  is, with `now` in milliseconds from `timer::millis`/aarch64's ticks.
+- **A lease is a record plus a set plus a timer, on the spine.**
+  `LeaseRecord` in a TPHT shard keyed by inode, on the geometric chunk
+  spine (D-14); `ClientSet` inline up to four; the revoke list is
+  `sharers \ {writer}`; the 5 s timeout rides the clock above.
+- **Compound and reclaim through the loopback.**  The executor is a small
+  interpreter over `op_stream` with a current-fid register and a
+  stop-on-first-error count; the `E2eServer` fixture and the loopback's
+  `match` take one arm each; the leg is a kernel self-test token on the
+  `heapselftest=1` pattern, required by the smp-stress gate (CI, TCG,
+  `-smp 2`).  It needs the fid-number map (gap 2) and nothing from the
+  network.
+- **The ring, written before it is built** (D-12): its layout and
+  protocol are a design the first plan that touches it reviews;
+  `segattach(SG_SHARED, …)` is its syscall, in the table by the owner's
+  decision.
+- **Discovery as two Rust programs and one file** (D-09).  `beacon` sends;
+  `discover` receives in `headers` mode on two conversations with explicit
+  addresses (a wildcard announce lands on one core: `devip/stack.rs:515-523`),
+  and tells `#M` of transitions through a ctl file.
+
+## Deferred Ideas
+
+- A layer's published `entry_hashes` (D-11), 9P2000.e and 9P2000.L
+  (undefined in every document), the IPv6 site-local group (SITE-01),
+  hedged reads.
+- A 9front image as a CI leg (the owner's host first: D-04).
+
+## Canonical References
+
+- Phase definition: `.planning/ROADMAP.md` (Phase 6; the settled note of
+  2026-11-29), `.planning/REQUIREMENTS.md` (DIST-01 to DIST-12, amended
+  2026-11-29; STD-01 to STD-07; USER-05).
+- Authoritative: the two v3.0 documents in `docs/` (they outrank
+  everything below where they differ).
+- The design text: `.planning/intel/constraints.md` (every cited id:
+  RFC-P04, P07 to P10; AC-P01 to P05; IG-P03, P04; IG-D09, D10, D13;
+  IG-V01), pointing into `.planning/rfc-9p2000-aead.md` (§4.4, §6.2, §7,
+  §8, §10 to §12), `.planning/r9-architecture-and-code-v4.md` (§5.5 to
+  §5.9, listings 9.8, 9.14, 9.15) and `.planning/r9-implementation-guide-amended-v3.md`
+  (§2, §6.3, §6.4, §11).  Superseded: mine for facts, not decisions.
+- Policy and audit: `UNSAFE-AUDIT.md`, `.planning/SCALE-AUDIT.md` §10,
+  `.planning/PROJECT.md` (the locked decisions, the open notes N5, N10,
+  W7), `docs/threat-model.md` (rows 72, 73, 112 to 116, 144 to 148, 179 to
+  184).
+- What earlier phases decided and pushed forward:
+  `.planning/milestones/v3.0-phases/04-guide-phase-2-9p2000-aead-transport-and-fidtable/`
+  (`04-CONTEXT.md` D-16, D-27; `04-WIRE-DECISIONS.md`, which D-05 and
+  D-06 amend when their plans are written),
+  `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/`
+  (`05-CONTEXT.md` D-28, D-30, D-32; `05-OWNER-STOP-4.md`).
+
+## Research must confirm (before the plans)
+
+1. Whether `-netdev socket` (multicast mode) or `hubport` joins two q35
+   guests on one host without root, and whether the NIC then delivers
+   multicast frames without `CTRL_VQ` (the netif gate drops them first).
+2. Whether slirp forwards a UDP hostfwd (for a host-side discovery peer).
+3. The x86_64 RTC: whether QEMU's `mc146818` is readable on this venue
+   and what the kernel's boot time base should be (D-13).
+4. What plan9port's `9p` needs of a `9P2000` server beyond the base
+   messages, and whether the kernel's gateway can answer from a kernel
+   tree (it needs a server end: D-08).
+5. The cost of `ClientSet`'s per-insert rewrite against a 10,000-reader
+   cohort (T-03-21), and how a lease shard and its overflow nodes sit on
+   the geometric chunk spine (D-14).
+6. How deep a compound script of N operations runs on the client's kernel
+   stack through the loopback (32 KiB today).
+7. For the phase before this one: what factotum needs of `std` first
+   (D-03), and how `std` is built for the r9 target — Phase 9's open
+   question.
