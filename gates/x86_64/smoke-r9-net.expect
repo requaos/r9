@@ -149,6 +149,14 @@
 #   R9_MEM       guest RAM (default 1024M; a large-memory leg sets it)
 #   R9_MEM_PATH  optional — a sparse file backing the guest's RAM, for
 #                hosts that refuse a large anonymous mapping
+#   R9_REQUIRE   optional — `|`-separated exact strings, each of which
+#                must appear in the capture (post-pass 13): the shape a
+#                perturbation leg takes, as in "pci: bar4
+#                0x180000000+0x4000 above the 4 GiB alias: mapped" (the
+#                NIC's BAR placed above the alias by the nicbar= token,
+#                SCALE-AUDIT M8) or "palloc: first frame above 4 GiB
+#                handed out" (every frame the kernel uses above 4 GiB,
+#                the palloc_high_first=1 token, M12).
 #   R9_RUN_TAG   the per-run unique tag in qemu's argv (-name); the
 #                caller's survivor sweep keys on it
 #
@@ -512,6 +520,21 @@ if {![string match "*#l0: virtio: 1000Mbps: *" $whole]} {
     exit 1
 }
 puts stderr "smoke-r9-net-x64: stage ok — nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)"
+
+# 13. the caller's requirements: every R9_REQUIRE string is in the
+#     capture.  A perturbation leg's own marker is an EARNED line the
+#     kernel prints only when it did the thing (the bind mapped a BAR
+#     above the alias; the allocator handed out a frame above 4 GiB).
+if {[info exists env(R9_REQUIRE)]} {
+    foreach need [split $env(R9_REQUIRE) "|"] {
+        if {[string first $need $whole] < 0} {
+            puts stderr "smoke-r9-net-x64: R9_REQUIRE FAILED — '$need' is not in the capture"
+            cleanup
+            exit 1
+        }
+    }
+    puts stderr "smoke-r9-net-x64: stage ok — every R9_REQUIRE string is in the capture"
+}
 
 puts stderr "smoke-r9-net-x64: ALL STAGES PASS — chain boot, hostfwd loopback listeners observed host-side (emitter argv), ipconfig static (NOT-L2-TRUTH labeled), duplicate-binding rejected visibly, ipconfig dhcp (NOT-L2-TRUTH labeled), loopback ping + udp echo, no-address rejected loudly, tcp/7 echo inline, completion marker, pid-warning-absent, nic-bind"
 cleanup

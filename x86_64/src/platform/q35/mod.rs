@@ -114,7 +114,18 @@ pub fn print_machine_info(facts: &mb2::Facts) {
         println!("q35: acpi {label} error: {err:?}");
     }
 
+    // The `nicbar=<address>` boot token (the leg that places the NIC's
+    // BAR above the alias): malformed is loud, and firmware's placement
+    // stands.
+    let nic_bar = match pci::nic_bar_token(facts.cmdline()) {
+        Ok(placed) => placed,
+        Err(why) => {
+            println!("q35: {why} — the NIC's BAR stays where firmware placed it");
+            None
+        }
+    };
+
     // The PCI/ECAM discovery slot: PCIEXBAR programming + the recursive
     // bridge walk + the virtio-net find, all from the MCFG facts above.
-    pci::discover_and_print(&acpi_facts);
+    pci::discover_and_print(&acpi_facts, nic_bar);
 }

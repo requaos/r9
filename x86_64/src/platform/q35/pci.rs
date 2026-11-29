@@ -42,6 +42,8 @@ use super::acpi::{Acpi, McfgEntry};
 #[cfg(not(test))]
 use port::println;
 
+#[cfg(any(test, dev_ether))]
+use crate::directmap::check_device_window;
 use crate::pio;
 
 /// virtio's PCI vendor ID (1af4).
@@ -69,10 +71,6 @@ const PCIEXBAR_ENABLE: u64 = 1;
 /// lives between exactly these two.
 const PORT_CF8: u16 = 0xCF8;
 const PORT_CFC: u16 = 0xCFC;
-
-/// The boot identity window's coverage (lapic.rs's bound): every ECAM
-/// address is checked against it before the volatile read.
-const BOOT_IDENTITY_LIMIT: u64 = 1 << 32;
 
 /// PCI config-space offsets the walk reads.
 const CFG_ID: u8 = 0x00; // vendor lo16 / device hi16
@@ -132,8 +130,55 @@ pub struct Discovery {
     pub bridges: [BridgeFact; MAX_BRIDGES],
     pub nbridges: usize,
     pub nic: Option<VirtioNetDiscovery>,
+    /// The `nicbar=<address>` boot token ([`nic_bar_token`]): the address
+    /// the bind assigns the NIC's BAR at instead of keeping firmware's.
+    pub nic_bar: Option<u64>,
 }
 
+/// The `nicbar=<address>` boot token: the NIC's modern BAR is assigned at
+/// `<address>` instead of kept where the firmware placed it — the leg
+/// that exercises a BAR above the alias on a machine whose firmware
+/// keeps every BAR low (.planning/SCALE-AUDIT.md, M8).  The address is
+/// decimal or `0x` hexadecimal.  Absent: `Ok(None)`; malformed: `Err`,
+/// which the boot prints before it keeps firmware's placement.
+pub fn nic_bar_token(cmdline: &[u8]) -> Result<Option<u64>, &'static str> {
+    let Some(value) = cmdline
+        .split(|&b| b == b' ' || b == b'\t')
+        .find_map(|word| word.strip_prefix(b"nicbar="))
+    else {
+        return Ok(None);
+    };
+    let text = core::str::from_utf8(value).map_err(|_| "nicbar= is not a number")?;
+    let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(rest) => (rest, 16),
+        None => (text, 10),
+    };
+    if digits.is_empty() {
+        return Err("nicbar= has no digits");
+    }
+    u64::from_str_radix(digits, radix)
+        .map_err(|_| "nicbar= is not a number")
+        .map(Some)
+}
+
+/// The part of the device range `[base, base + span)` the alias does not
+/// reach: `[pa, pa + len)` to map, `None` when all of it is below the
+/// alias's fourth gibibyte.  `Err` when the part is not whole 4 KiB pages
+/// (no page table maps less): a firmware table nobody can follow.
+pub(crate) fn above_alias(base: u64, span: u64) -> Result<Option<(u64, u64)>, &'static str> {
+    let Some(end) = base.checked_add(span) else {
+        return Err("a device range wraps");
+    };
+    let limit = crate::proc::MMIO_ALIAS_LIMIT;
+    if end <= limit {
+        return Ok(None);
+    }
+    let pa = base.max(limit);
+    if !pa.is_multiple_of(4096) || !(end - pa).is_multiple_of(4096) {
+        return Err("a device range above the alias is not whole 4 KiB pages");
+    }
+    Ok(Some((pa, end - pa)))
+}
 /// The publish-once cell: discovery runs once from print_machine_info
 /// (boot context, long before sti — discovery is NOT IRQ-driven), and
 /// 13-05's bind reads it later in the same boot context.
@@ -198,8 +243,9 @@ fn mch_cfg32(offset: u8, write: Option<u32>) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// ECAM access: identity-mapped volatile reads over the window MCFG named
-// (the lapic.rs read family re-keyed over the ECAM span).
+// ECAM access: volatile reads over the window MCFG named, reached
+// through `kaddr` wherever firmware placed it (the lapic.rs read family
+// re-keyed over the ECAM span).
 // ---------------------------------------------------------------------------
 
 /// The function's config-space byte address inside the ECAM window:
@@ -219,17 +265,16 @@ fn ecam_addr(base: u64, bus: u8, dev: u8, fun: u8, off: u8) -> u64 {
 
 fn ecam_read32(base: u64, bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
     let addr = ecam_addr(base, bus, dev, fun, off);
-    debug_assert!(addr + 4 <= BOOT_IDENTITY_LIMIT);
-    // SAFETY: the walk only runs with bus inside the MCFG range and the
-    // window inside the boot identity map (both checked in
-    // discover_and_print before the walk); a 32-bit read at the computed
-    // address stays inside the function's 4 KiB config page.
+    // SAFETY: the walk only runs with bus inside the MCFG range, and the
+    // window wherever firmware placed it is mapped (discover_and_print
+    // maps the part above the alias before the walk): kaddr reaches it.
+    // A 32-bit read at the computed address stays inside the function's
+    // 4 KiB config page.
     unsafe { read_volatile(kaddr(addr) as *const u32) }
 }
 
 fn ecam_read16(base: u64, bus: u8, dev: u8, fun: u8, off: u8) -> u16 {
     let addr = ecam_addr(base, bus, dev, fun, off);
-    debug_assert!(addr + 2 <= BOOT_IDENTITY_LIMIT);
     // SAFETY: as ecam_read32; the 16-bit read is width-matched to the
     // vendor/device field.
     unsafe { read_volatile(kaddr(addr) as *const u16) }
@@ -237,18 +282,16 @@ fn ecam_read16(base: u64, bus: u8, dev: u8, fun: u8, off: u8) -> u16 {
 
 fn ecam_read8(base: u64, bus: u8, dev: u8, fun: u8, off: u8) -> u8 {
     let addr = ecam_addr(base, bus, dev, fun, off);
-    debug_assert!(addr < BOOT_IDENTITY_LIMIT);
     // SAFETY: as ecam_read32; the byte read is width-matched to the
     // revision/pin fields.
     unsafe { read_volatile(kaddr(addr) as *const u8) }
 }
 
-/// A plain identity-window MMIO read outside ECAM (the RCBA IRR
+/// A plain MMIO read outside ECAM (the RCBA IRR
 /// registers live in the ICH9's fixed window, not config space).
 fn mmio_read16(addr: u64) -> u16 {
-    debug_assert!(addr + 2 <= BOOT_IDENTITY_LIMIT);
-    // SAFETY: callers pass addresses inside the boot identity map (the
-    // RCBA base is read from the LPC's config space and masked); the
+    // SAFETY: callers pass the RCBA's fixed window, below the alias
+    // (the base is read from the LPC's config space and masked); the
     // volatile read is the MMIO floor.
     unsafe { read_volatile(kaddr(addr) as *const u16) }
 }
@@ -431,12 +474,14 @@ fn scan_bus(d: &mut Discovery, bus: u8, chain: &[u8], depth: usize) {
 
 /// Discover the ECAM window, the bridge topology, and the virtio-net
 /// device from the ACPI MCFG facts, printing one `pci: ` line per fact
-/// (the aarch64 discover_and_print arc): program PCIEXBAR from the
+/// (the aarch64 discover_and_print arc): map the window's part above the
+/// alias (firmware may place it anywhere), program PCIEXBAR from the
 /// parsed base with the old->new audit print, walk recursively from bus
 /// 0, derive the INTx->GSI route with its provenance print, and publish
-/// the discovery once for 13-05's bind.  Absence is loud and means no
-/// discovery (the gates assert presence).
-pub fn discover_and_print(acpi: &Acpi) {
+/// the discovery once for 13-05's bind — with `nic_bar`, the `nicbar=`
+/// boot token's address.  Absence is loud and means no discovery (the
+/// gates assert presence).
+pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>) {
     let Some(mcfg) = acpi.mcfg else {
         println!("pci: no MCFG table — no ecam window (no fallback)");
         return;
@@ -446,12 +491,25 @@ pub fn discover_and_print(acpi: &Acpi) {
         return;
     }
     let span = ((mcfg.end_bus - mcfg.start_bus) as u64 + 1) << 20;
-    if mcfg.base.checked_add(span).is_none_or(|end| end > BOOT_IDENTITY_LIMIT) {
-        println!(
-            "pci: MCFG window {:#x}+{span:#x} outside the boot identity map",
-            mcfg.base
-        );
-        return;
+    // The window wherever firmware placed it.  Until 2026-11-29 one
+    // above the alias ended discovery here ("outside the boot identity
+    // map"); its part above the alias is a device window now.
+    match above_alias(mcfg.base, span) {
+        Ok(None) => {}
+        Ok(Some((pa, len))) => match crate::directmap::map_device(pa, len) {
+            Ok(pages) => println!(
+                "pci: MCFG window {:#x}+{span:#x}: {pa:#x}+{len:#x} above the 4 GiB alias, mapped ({pages} table pages)",
+                mcfg.base
+            ),
+            Err(why) => {
+                println!("pci: MCFG window {:#x}+{span:#x} cannot be mapped: {why}", mcfg.base);
+                return;
+            }
+        },
+        Err(why) => {
+            println!("pci: MCFG window {:#x}+{span:#x}: {why}", mcfg.base);
+            return;
+        }
     }
 
     // Program the MCH PCIEXBAR from the parsed base — the SeaBIOS
@@ -472,6 +530,7 @@ pub fn discover_and_print(acpi: &Acpi) {
         bridges: [BridgeFact { bus: 0, dev: 0, secondary: 0, subordinate: 0 }; MAX_BRIDGES],
         nbridges: 0,
         nic: None,
+        nic_bar,
     };
     scan_bus(&mut d, mcfg.start_bus, &[], 0);
     if d.nic.is_none() {
@@ -489,7 +548,7 @@ pub fn discover_and_print(acpi: &Acpi) {
 
 // ---------------------------------------------------------------------------
 // The virtio-net bind (13-05 Task 2, X64-04) — the aarch64 platform/virt
-// bind arc re-keyed over the identity map: the four port seams (PciCfg
+// bind arc re-keyed over `kaddr`: the four port seams (PciCfg
 // over ECAM, CommonCfg over the assigned BAR, RingMem over the ring
 // pages, Uart already done at devcons), BAR sizing + assignment from the
 // q35 MMIO window derived from live config, the modern-only negotiation
@@ -577,10 +636,10 @@ const RX_INGRESS_CAP: usize = 2048;
 /// (D-22).
 #[cfg(dev_ether)]
 struct VirtioNetState {
-    /// The ISR byte's identity address (the isr cap's BAR window) — the
+    /// The ISR byte's physical address (the isr cap's BAR window) — the
     /// handler's FIRST read (read-to-ack, §4.1.4.5).
     isr: u64,
-    /// The device-config region's identity address: the MAC at offset 0,
+    /// The device-config region's physical address: the MAC at offset 0,
     /// the link status le16 at offset 6 (§5.1.4).
     devcfg: u64,
     /// The notify window.
@@ -592,7 +651,7 @@ struct VirtioNetState {
     /// retire half never notifies.
     tx_notify_off: usize,
     /// Slot → its RX buffer page's physical address (one page per chain;
-    /// PA doubles as VA under the identity map).
+    /// reached through `kaddr`, wherever the allocator took it).
     rx_buf_pa: [u64; MAX_RX_SLOTS],
     /// The free stack of RX buffer pages (popped by replenish, pushed by
     /// retire).  Ring/buffer pages are exclusively driver-owned.
@@ -625,47 +684,44 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
     IrqSpinLock::new("virtio_net", LockRank::NetIrq, None);
 
 // ---------------------------------------------------------------------------
-// The seams.  x86_64 runs on l.S's identity map of the first 4 GiB
-// (PA==VA), so every "mapping" is an address inside the window that
-// new()/discover_and_print already bounds-checked — the aarch64
-// VirtRange plumbing collapses to raw addresses and the volatile floor.
+// The seams.  Every device register and every DMA buffer is a physical
+// address the seams hand to `kaddr` (proc.rs): the alias below the
+// fourth gibibyte, the direct map's linear address above it — a BAR or
+// an ECAM window there is mapped by the bind or by discover_and_print
+// first (directmap.rs's device windows).  The aarch64 VirtRange plumbing
+// collapses to that one function and the volatile floor.
 // ---------------------------------------------------------------------------
 
-/// Width-matched identity-window MMIO reads/writes (the lapic.rs family,
-/// pci.rs edition).
+/// Width-matched MMIO reads/writes (the lapic.rs family, pci.rs edition).
 #[cfg(dev_ether)]
 fn mmio_read8(addr: u64) -> u8 {
-    debug_assert!(addr < BOOT_IDENTITY_LIMIT);
     // SAFETY: callers pass BAR-derived addresses bounds-checked against
-    // the BAR extent inside the identity window; volatile is the MMIO
-    // floor.
+    // the BAR extent, which is mapped wherever firmware placed it (the
+    // bind maps the part above the alias before the first access);
+    // volatile is the MMIO floor.
     unsafe { read_volatile(kaddr(addr) as *const u8) }
 }
 
 #[cfg(dev_ether)]
 fn mmio_read32(addr: u64) -> u32 {
-    debug_assert!(addr + 4 <= BOOT_IDENTITY_LIMIT);
     // SAFETY: as mmio_read8; width-matched.
     unsafe { read_volatile(kaddr(addr) as *const u32) }
 }
 
 #[cfg(dev_ether)]
 fn mmio_write8(addr: u64, v: u8) {
-    debug_assert!(addr < BOOT_IDENTITY_LIMIT);
     // SAFETY: as mmio_read8; the volatile write is the MMIO floor.
     unsafe { write_volatile(kaddr(addr) as *mut u8, v) }
 }
 
 #[cfg(dev_ether)]
 fn mmio_write16(addr: u64, v: u16) {
-    debug_assert!(addr + 2 <= BOOT_IDENTITY_LIMIT);
     // SAFETY: as mmio_read8; width-matched.
     unsafe { write_volatile(kaddr(addr) as *mut u16, v) }
 }
 
 #[cfg(dev_ether)]
 fn mmio_write32(addr: u64, v: u32) {
-    debug_assert!(addr + 4 <= BOOT_IDENTITY_LIMIT);
     // SAFETY: as mmio_read8; width-matched.
     unsafe { write_volatile(kaddr(addr) as *mut u32, v) }
 }
@@ -675,16 +731,14 @@ fn mmio_write32(addr: u64, v: u32) {
 #[cfg(dev_ether)]
 fn ecam_write32(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u32) {
     let addr = ecam_addr(base, bus, dev, fun, off);
-    debug_assert!(addr + 4 <= BOOT_IDENTITY_LIMIT);
-    // SAFETY: as ecam_read32 — bus inside the MCFG range, window inside
-    // the boot identity map (both checked in discover_and_print).
+    // SAFETY: as ecam_read32 — bus inside the MCFG range, the window
+    // mapped wherever firmware placed it (discover_and_print).
     unsafe { write_volatile(kaddr(addr) as *mut u32, v) }
 }
 
 #[cfg(dev_ether)]
 fn ecam_write16(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u16) {
     let addr = ecam_addr(base, bus, dev, fun, off);
-    debug_assert!(addr + 2 <= BOOT_IDENTITY_LIMIT);
     // SAFETY: as ecam_write32; width-matched to the COMMAND field.
     unsafe { write_volatile(kaddr(addr) as *mut u16, v) }
 }
@@ -713,7 +767,7 @@ impl PciCfg for EcamDev {
     }
 }
 
-/// The CommonCfg seam over the assigned BAR's identity window — the
+/// The CommonCfg seam over the assigned BAR — the
 /// §4.1.3.1 width-matched access discipline (64-bit fields as two
 /// 32-bit halves live inside port::virtio).
 #[cfg(dev_ether)]
@@ -743,8 +797,9 @@ impl CommonCfg for Regs {
     }
 }
 
-/// The RingMem seam over an identity-mapped page — the Normal ring pages
-/// (pagealloc PA==VA) or the BAR's notify window.  fence() KEEPS the
+/// The RingMem seam over the ring pages and the buffers (frames the page
+/// allocator gave, wherever in the machine) or over the BAR's notify
+/// window — both reached through `kaddr`.  fence() KEEPS the
 /// trait's default: the Pitfall-6 verdict — core's fences lower to
 /// compiler-only barriers on x86 TSO, correct because EVENT_IDX is never
 /// negotiated and the notify-skip decision never rides the sandwich's
@@ -759,54 +814,49 @@ struct VolatileMem {
 impl RingMem for VolatileMem {
     fn read_u16(&self, off: usize) -> u16 {
         let addr = self.base + off;
-        debug_assert!(addr + 2 <= BOOT_IDENTITY_LIMIT as usize);
-        // SAFETY: ring pages are pagealloc pages (PA==VA inside the
-        // identity map) or the bounds-checked notify window; volatile is
-        // the DMA-memory floor.
+        // SAFETY: ring pages and buffers are pagealloc pages the driver
+        // owns, and the notify window is bounds-checked against the BAR;
+        // kaddr reaches all three; volatile is the DMA-memory floor.
         unsafe { read_volatile(kaddr(addr as u64) as *const u16) }
     }
     fn read_u32(&self, off: usize) -> u32 {
         let addr = self.base + off;
-        debug_assert!(addr + 4 <= BOOT_IDENTITY_LIMIT as usize);
         // SAFETY: as read_u16; width-matched.
         unsafe { read_volatile(kaddr(addr as u64) as *const u32) }
     }
     fn read_u64(&self, off: usize) -> u64 {
         let addr = self.base + off;
-        debug_assert!(addr as u64 + 8 <= BOOT_IDENTITY_LIMIT);
         // SAFETY: as read_u16; width-matched.
         unsafe { read_volatile(kaddr(addr as u64) as *const u64) }
     }
     fn write_u16(&self, off: usize, v: u16) {
         let addr = self.base + off;
-        debug_assert!(addr + 2 <= BOOT_IDENTITY_LIMIT as usize);
         // SAFETY: as read_u16; the volatile write is the DMA floor.
         unsafe { write_volatile(kaddr(addr as u64) as *mut u16, v) }
     }
     fn write_u32(&self, off: usize, v: u32) {
         let addr = self.base + off;
-        debug_assert!(addr + 4 <= BOOT_IDENTITY_LIMIT as usize);
         // SAFETY: as read_u16; width-matched.
         unsafe { write_volatile(kaddr(addr as u64) as *mut u32, v) }
     }
     fn write_u64(&self, off: usize, v: u64) {
         let addr = self.base + off;
-        debug_assert!(addr as u64 + 8 <= BOOT_IDENTITY_LIMIT);
         // SAFETY: as read_u16; width-matched.
         unsafe { write_volatile(kaddr(addr as u64) as *mut u64, v) }
     }
 }
 
-/// One zeroed 4 KiB pagealloc page — the identity-map shape of the
-/// aarch64 alloc_ring_page: no vm mapping needed, the boot PML4s already
-/// cover the page (PA doubles as VA).  Returns the physical address.
+/// One zeroed 4 KiB pagealloc page for a queue — the boot tables or the
+/// direct map already reach every frame (no vm mapping of its own; the
+/// aarch64 alloc_ring_page's shape).  Returns the physical address.
 #[cfg(dev_ether)]
 fn alloc_ring_page() -> port::Result<u64> {
     let pa = crate::pagealloc::allocate_physpage().map_err(|_| "virtio: pagealloc exhausted")?;
     let va = pa.addr() as usize;
-    // SAFETY: the page is freshly allocated (exclusively ours) inside
-    // the identity-mapped first 4 GiB; the zero fill writes exactly the
-    // one page (T-07-08 hygiene: no stale data in DMA buffers).
+    // SAFETY: the page is freshly allocated (exclusively ours) and
+    // kaddr reaches it wherever the allocator took it; the zero fill
+    // writes exactly the one page (T-07-08 hygiene: no stale data in
+    // DMA buffers).
     unsafe { core::ptr::write_bytes(kaddr(va as u64) as *mut u8, 0, 4096) };
     Ok(pa.addr())
 }
@@ -825,26 +875,36 @@ fn mmio_window(mcfg: &McfgEntry, ioapic_base: u64) -> Option<(u64, u64)> {
     Some((start, ioapic_base))
 }
 
-/// Decide the BAR's assignment: a firmware-assigned (nonzero) address
-/// inside the identity map is KEPT — SeaBIOS already ran PCI resource
-/// allocation on this channel, and rewriting its choice could collide
-/// with another device's; an unassigned BAR takes the derived window's
-/// 4 KiB-aligned base.  Returns (address, firmware_assigned); None when
-/// neither fits (a loud bind failure, never a silent dead zone).
-/// WR-03 (17-04): the derived base must also be NATURALLY ALIGNED to the
-/// BAR size — a base the device's decoded mask cannot address is a dead
-/// assignment.  checked_rem: a zero size is a loud None, never a
+/// Decide the BAR's assignment.  A firmware-assigned (nonzero) address
+/// the kernel's map reaches is KEPT — firmware already ran PCI resource
+/// allocation on this machine, and rewriting its choice could collide
+/// with another device's; the part of it above the alias is mapped
+/// instead of moved (until 2026-11-29 such a BAR was moved into the low
+/// window).  `placed`, the `nicbar=` boot token, comes first when the
+/// BAR can take it.  Otherwise an unassigned BAR takes the derived
+/// window's 4 KiB-aligned base; `win` is `None` when there is no window
+/// (an ECAM window above the alias leaves none below), and a firmware
+/// BAR needs none.  Returns (address, firmware_assigned); None when
+/// nothing fits (a loud bind failure, never a silent dead zone).
+/// WR-03 (17-04): an assigned base must also be NATURALLY ALIGNED to
+/// the BAR size — a base the device's decoded mask cannot address is a
+/// dead assignment.  checked_rem: a zero size is a loud None, never a
 /// divide-by-zero.
 #[cfg(any(test, dev_ether))]
-fn bar_assignment(orig: u64, size: u64, win: (u64, u64)) -> Option<(u64, bool)> {
+fn bar_assignment(orig: u64, size: u64, win: Option<(u64, u64)>, placed: Option<u64>) -> Option<(u64, bool)> {
+    if let Some(at) = placed {
+        let takes = at != 0 && at.checked_rem(size) == Some(0) && check_device_window(at, size).is_ok();
+        return takes.then_some((at, false));
+    }
     let fw = orig & !0xF;
-    if fw != 0 && fw.checked_add(size).is_some_and(|end| end <= BOOT_IDENTITY_LIMIT) {
+    if fw != 0 && check_device_window(fw, size).is_ok() {
         return Some((fw, true));
     }
-    let base = win.0 & !0xFFF;
+    let (lo, hi) = win?;
+    let base = lo & !0xFFF;
     if base != 0
         && base.checked_rem(size) == Some(0)
-        && base.checked_add(size).is_some_and(|end| end <= win.1)
+        && base.checked_add(size).is_some_and(|end| end <= hi)
     {
         return Some((base, false));
     }
@@ -1063,10 +1123,14 @@ fn bind_inner() -> port::Result<()> {
     if bar_size == 0 || bar_size > (16 << 20) {
         return Err("bar size implausible (device fault)");
     }
-    let win = mmio_window(&disc.mcfg, ioapic_base)
-        .ok_or("no q35 mmio window between the ecam end and the ioapic")?;
-    let Some((bar_pa, fw_assigned)) = bar_assignment(orig, bar_size, win) else {
-        return Err("bar assignment outside the mmio window");
+    let win = mmio_window(&disc.mcfg, ioapic_base);
+    let placed = disc.nic_bar;
+    let Some((bar_pa, fw_assigned)) = bar_assignment(orig, bar_size, win, placed) else {
+        return Err(if placed.is_some() {
+            "nicbar= names an address the BAR cannot take (its alignment, RAM, or the map's reach)"
+        } else {
+            "bar assignment outside the mmio window"
+        });
     };
     if !fw_assigned {
         ecam_write32(nic.ecam_base, nic.bus, nic.dev, nic.fun, bar_off, bar_pa as u32);
@@ -1097,6 +1161,19 @@ fn bind_inner() -> port::Result<()> {
     );
     if rb != bar_pa {
         return Err("bar readback mismatch");
+    }
+    // A BAR above the alias is mapped before its first access: its
+    // registers are then reached at the linear address like any device's.
+    if let Ok(Some((pa, len))) = above_alias(bar_pa, bar_size) {
+        match crate::directmap::map_device(pa, len) {
+            Ok(pages) => println!(
+                "pci: bar{bar} {pa:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)"
+            ),
+            Err(why) => {
+                println!("virtio-net: bar{bar} at {bar_pa:#x} cannot be mapped: {why}");
+                return Err("bar above the 4 GiB alias cannot be mapped");
+            }
+        }
     }
     // Each cap's (bar, offset, length) bounds-checked against the BAR
     // size BEFORE the region is trusted (T-07-11 — a lying cap aborts
@@ -1267,8 +1344,8 @@ fn virtnet_tx_post(frame: &[u8]) -> port::Result<bool> {
     let Some(state) = guard.as_mut() else { return Err("devether: virtio-net not bound") };
     let Some(slot) = state.tx.tx_next_slot() else { return Ok(false) };
     let pa = state.tx_buf_pa[slot as usize];
-    // SAFETY: the page was allocated (identity-mapped, PA==VA) at bind
-    // and stays driver-owned; frame.len() ≤ 1514 < 4096 (the write path
+    // SAFETY: the page was allocated at bind (kaddr reaches it) and
+    // stays driver-owned; frame.len() ≤ 1514 < 4096 (the write path
     // bounds-checked it); the slot is free (tx_next_slot), so the page
     // carries no live frame.
     unsafe {
@@ -1433,8 +1510,8 @@ pub fn virtio_net_irq() {
                                 println!("virtio-net: device fault: rx frame {frame_len} over cap");
                             }
                         } else {
-                            // SAFETY: the page is identity-mapped (PA==VA),
-                            // driver-owned, and the device finished with it
+                            // SAFETY: the page is driver-owned (kaddr
+                            // reaches it), and the device finished with it
                             // (the acquire fence inside next_used orders the
                             // read); the base is the page's offset 0 and
                             // frame_len ≤ RX_INGRESS_CAP ≤ 4096 (next_used's
@@ -1608,19 +1685,76 @@ mod tests {
     // nowhere is a loud None.
     #[test]
     fn bar_assignment_keeps_firmware_and_falls_back_to_the_window() {
-        let win = (0xC000_0000, 0xFEC0_0000);
+        let win = Some((0xC000_0000, 0xFEC0_0000));
         // firmware assignments kept (the flags nibble masked off)
-        assert_eq!(bar_assignment(0xFD00_0000 | 0x4, 0x4000, win), Some((0xFD00_0000, true)));
-        assert_eq!(bar_assignment(0xC000_0000, 0x4000, win), Some((0xC000_0000, true)));
+        assert_eq!(bar_assignment(0xFD00_0000 | 0x4, 0x4000, win, None), Some((0xFD00_0000, true)));
+        assert_eq!(bar_assignment(0xC000_0000, 0x4000, win, None), Some((0xC000_0000, true)));
         // unassigned (zero BAR) -> the window base, kernel-assigned
-        assert_eq!(bar_assignment(0x0, 0x4000, win), Some((0xC000_0000, false)));
-        // a firmware address outside the identity map -> the window
+        assert_eq!(bar_assignment(0x0, 0x4000, win, None), Some((0xC000_0000, false)));
+        // a firmware address beyond the kernel's map (127 TiB) -> the window
         assert_eq!(
-            bar_assignment(0xFFF0_0000_0000_0000 | 0x4, 0x4000, win),
+            bar_assignment(0xFFF0_0000_0000_0000 | 0x4, 0x4000, win, None),
             Some((0xC000_0000, false))
         );
         // a size that fits neither branch -> None (the loud bind error)
-        assert_eq!(bar_assignment(0x0, 0x1000_0000, (0xF000_0000, 0xFEC0_0000)), None);
+        assert_eq!(bar_assignment(0x0, 0x1000_0000, Some((0xF000_0000, 0xFEC0_0000)), None), None);
+        // No window at all (an ECAM window above the alias leaves none
+        // below): a firmware BAR still binds, an unassigned one cannot.
+        assert_eq!(bar_assignment(0xFD00_0000, 0x4000, None, None), Some((0xFD00_0000, true)));
+        assert_eq!(bar_assignment(0x0, 0x4000, None, None), None);
+    }
+
+    // A BAR firmware placed above the alias is kept where it is — the
+    // bind maps it — wherever the kernel's map reaches; the token's
+    // address comes first, and only when the BAR can take it.
+    #[test]
+    fn a_firmware_bar_above_the_alias_is_kept_and_the_token_places_the_bar() {
+        let win = Some((0xC000_0000, 0xFEC0_0000));
+        for fw in [0x1_8000_0000u64, 0x10_0000_0000, 0x40_0000_0000] {
+            assert_eq!(bar_assignment(fw | 0x4, 0x4000, win, None), Some((fw, true)), "{fw:#x}");
+        }
+        // 0x10_0000_0000 + 0x4000 is inside the map's reach; the last
+        // 4 KiB page is DIRECT_LIMIT - 0x1000.
+        let top = crate::directmap::DIRECT_LIMIT - 0x4000;
+        assert_eq!(bar_assignment(top, 0x4000, win, None), Some((top, true)));
+        assert_eq!(bar_assignment(0, 0x4000, win, Some(top)), Some((top, false)));
+        // Beyond the reach, not aligned to the BAR's size, or zero: the
+        // token is refused whole — never a silent fallback.
+        assert_eq!(bar_assignment(0xFD00_0000, 0x4000, win, Some(crate::directmap::DIRECT_LIMIT)), None);
+        assert_eq!(bar_assignment(0xFD00_0000, 0x4000, win, Some(0x1_8000_1000)), None);
+        assert_eq!(bar_assignment(0, 0, win, Some(0)), None);
+    }
+
+    #[test]
+    fn the_nicbar_token_is_a_number_in_decimal_or_hexadecimal() {
+        assert_eq!(nic_bar_token(b""), Ok(None));
+        assert_eq!(nic_bar_token(b"faulttrace palloc_max_frames=16"), Ok(None));
+        assert_eq!(nic_bar_token(b"nicbar=0x180000000"), Ok(Some(0x1_8000_0000)));
+        assert_eq!(nic_bar_token(b"nicbar=0X180000000"), Ok(Some(0x1_8000_0000)));
+        assert_eq!(nic_bar_token(b"a=1 nicbar=6442450944 b=2"), Ok(Some(0x1_8000_0000)));
+        assert_eq!(nic_bar_token(b"nicbar=0"), Ok(Some(0)));
+        assert_eq!(nic_bar_token(b"nicbar="), Err("nicbar= has no digits"));
+        assert_eq!(nic_bar_token(b"nicbar=0x"), Err("nicbar= has no digits"));
+        assert_eq!(nic_bar_token(b"nicbar=abc"), Err("nicbar= is not a number"));
+        assert_eq!(nic_bar_token(b"nicbar=99999999999999999999"), Err("nicbar= is not a number"));
+    }
+
+    // The part of a device range the alias does not reach: none below
+    // the fourth gibibyte, the whole of it above, and the tail of one
+    // that straddles — always whole 4 KiB pages, or refused.
+    #[test]
+    fn the_part_of_a_range_above_the_alias_is_whole_pages() {
+        let gib = 1 << 30;
+        assert_eq!(above_alias(0xB000_0000, 256 << 20), Ok(None));
+        assert_eq!(above_alias(0, 4 * gib), Ok(None));
+        assert_eq!(above_alias(8 * gib, 256 << 20), Ok(Some((8 * gib, 256 << 20))));
+        assert_eq!(above_alias(0x1_8000_1000, 0x4000), Ok(Some((0x1_8000_1000, 0x4000))));
+        // Straddling: only the tail, from the alias's end.
+        assert_eq!(above_alias(3 * gib + (1 << 20), 2 * gib), Ok(Some((4 * gib, gib + (1 << 20)))));
+        // Not whole pages, or wrapping.
+        assert!(above_alias(8 * gib + 1, 0x4000).is_err());
+        assert!(above_alias(8 * gib, 0x4001).is_err());
+        assert!(above_alias(u64::MAX - 0xfff, 0x4000).is_err());
     }
 
     // ------------------------------------------------------------------
@@ -1728,14 +1862,14 @@ mod tests {
         // window base 0xC000_1000 against a 0x4000 BAR: fits the window
         // END but is not 0x4000-aligned — the device decodes only
         // 0x4000-aligned addresses inside its BAR.
-        assert_eq!(bar_assignment(0x0, 0x4000, (0xC000_1000, 0xFEC0_0000)), None);
+        assert_eq!(bar_assignment(0x0, 0x4000, Some((0xC000_1000, 0xFEC0_0000)), None), None);
         // aligned base still assigned (kernel-assigned arm)
         assert_eq!(
-            bar_assignment(0x0, 0x4000, (0xC000_0000, 0xFEC0_0000)),
+            bar_assignment(0x0, 0x4000, Some((0xC000_0000, 0xFEC0_0000)), None),
             Some((0xC000_0000, false))
         );
         // size 0: no modulo, a loud None — never a divide-by-zero panic
-        assert_eq!(bar_assignment(0x0, 0, (0xC000_0000, 0xFEC0_0000)), None);
+        assert_eq!(bar_assignment(0x0, 0, Some((0xC000_0000, 0xFEC0_0000)), None), None);
     }
 
     // WR-03(a): only a 64-bit MEMORY BAR's type nibble may be trusted

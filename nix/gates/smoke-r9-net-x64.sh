@@ -69,6 +69,13 @@
 #                       dir and the capture live under it.
 #   R9_NET_LOG          default $R9_GATE_OUT/smoke-r9-net.log.
 #   R9_SMOKE_DRIVER     default $R9_ROOT/gates/x86_64/smoke-r9-net.expect.
+#   R9_ISO_APPEND       optional — the kernel cmdline's append on the
+#                       ISO's multiboot2 line (the iso-builder's
+#                       --append=): a perturbation leg's boot token, as
+#                       in nicbar=0x180000000 (the NIC's BAR placed above
+#                       the alias, SCALE-AUDIT M8) or
+#                       palloc_high_first=1 (every frame the kernel hands
+#                       out from the top of the machine, M12).
 #   R9_QEMU             default qemu-system-x86_64.
 #   R9_ACCEL            kvm (default) | tcg — no auto, no silent
 #                       downgrade (the Phase-13 discipline).
@@ -216,7 +223,12 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== step 2/3: composing the ISO (r9's iso-builder: kernel + net.paq as /boot/bootfs.paq)"
-"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" "$NET_PAQ" bootfs.paq \
+append_arg=()
+if [ -n "${R9_ISO_APPEND:-}" ]; then
+	append_arg=(--append="$R9_ISO_APPEND")
+	echo "   kernel append:  $R9_ISO_APPEND"
+fi
+"$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" "${append_arg[@]}" "$NET_PAQ" bootfs.paq \
 	|| err "iso-builder failed (the kernel/builder contract is r9's; R9_KERNEL_X64_PKG/R9_ISO_BUILDER name this run's inputs)"
 R9_ISO="$TMPD/boot.iso"
 [ -s "$R9_ISO" ] || err "$R9_ISO missing/empty after the iso-builder"

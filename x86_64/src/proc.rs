@@ -123,12 +123,32 @@ pub(crate) const KZERO: u64 = 0xffff_ffff_8000_0000;
 /// at the ECAM base 0xB0000000).
 pub(crate) const MMIO_ALIAS: usize = 0xFFFF_FF00_8000_0000;
 
+/// One past the alias's last byte: the four low gibibytes.  Above it a
+/// device register — or a frame — is reached through the direct map.
+pub(crate) const MMIO_ALIAS_LIMIT: u64 = 1 << 32;
+
+/// The kernel address of physical address `pa`: a device's register, or
+/// memory a device reads or writes (a ring page, a frame buffer).
+///
+/// Below the alias's fourth gibibyte, the alias.  Above it, the direct
+/// map's linear address, `DIRECT_BASE + pa` (directmap.rs): every frame
+/// of RAM is there, because boot mapped it, and so is every device
+/// window the kernel mapped since (`directmap::map_device`) — RAM and
+/// device memory never share an address, so a physical address has one
+/// kernel address whatever it is.  Until 2026-11-29 every PA above the
+/// alias panicked here: a BAR firmware placed high, and a ring page or
+/// buffer the frame allocator took from above 4 GiB once the low frames
+/// were used.  A PA in neither map is a loud panic, as silence would be
+/// a wild access.
 #[track_caller]
 pub(crate) fn kaddr(pa: u64) -> usize {
-    if pa >> 32 >= 4 {
-        panic!("kaddr: PA {pa:#x} outside the 4 GiB device window");
+    if pa < MMIO_ALIAS_LIMIT {
+        return MMIO_ALIAS + pa as usize;
     }
-    MMIO_ALIAS + pa as usize
+    if !directmap::covers(pa) && !directmap::covers_device(pa) {
+        panic!("kaddr: PA {pa:#x} is neither RAM nor a mapped device window");
+    }
+    (directmap::DIRECT_BASE + pa) as usize
 }
 
 /// The KZERO window's ceiling: the boot tables map exactly the first

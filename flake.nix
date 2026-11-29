@@ -1126,6 +1126,24 @@ WRAP
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-x64";
           };
+          # SCALE-AUDIT M8, the first leg: device memory above the 4 GiB
+          # alias.  The net gate with the nicbar= token placing the NIC's
+          # BAR at 6 GiB; the kernel maps it there and the driver requires
+          # the line that says so.  (A second leg needs no app: at 8G and
+          # above SeaBIOS itself places the BAR high — 448 GiB on the KVM
+          # host — and the high-frames app below runs on that.)
+          boot-r9-net-smoke-high-bar-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-net-smoke-high-bar-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_ISO_APPEND="nicbar=0x180000000"
+              export R9_REQUIRE="pci: bar4 0x180000000+0x4000 above the 4 GiB alias: mapped"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-bar-x64";
+          };
           boot-r9-net-soak-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-soak-x64" ./nix/gates/soak-r9-net-x64.sh ''

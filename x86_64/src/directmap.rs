@@ -18,12 +18,25 @@
 //! the map is live on the BSP at once (that table is in CR3), the APs
 //! inherit it (the trampoline loads that table), and every per-process
 //! PML4 copies the kernel slots from it (proc.rs's `copy_kernel_half`).
-//! Nothing changes it afterwards: no shootdown, no per-process pages.
+//! Nothing changes the RAM map afterwards: no shootdown, no per-process
+//! pages.
 //!
 //! Granularity: an aligned gibibyte is one 1 GiB page; the head and
 //! tail of a RAM span are 2 MiB pages; whatever is left at a span's
 //! edges below 2 MiB is NOT mapped and is reported back, so the frame
 //! allocator never manages a frame the kernel cannot reach.
+//!
+//! Device memory is mapped by the same table (2026-11-29).  l.S maps the
+//! four low gibibytes at a fixed alias, through which every device
+//! register was reached (`proc::kaddr`); a BAR or an ECAM window above
+//! it had no kernel address and `kaddr` panicked.  [`map_device`] maps a
+//! device window at its linear address too, `DIRECT_BASE + pa`, in 4 KiB
+//! pages (a BAR is 4 KiB-aligned and usually far smaller than 2 MiB),
+//! taking the table pages from the frame allocator.  RAM and device
+//! memory never share a physical address, so one linear map serves both
+//! and a physical address has one kernel address whatever it is.  The
+//! window is published when it is mapped; [`covers_device`] is what
+//! `kaddr` checks.
 //!
 //! Nothing executes through this map: its leaves are no-execute.
 //!
@@ -31,6 +44,8 @@
 //! the first GiB keep their KZERO addresses unchanged, so a 1 GiB guest
 //! builds no map at all and runs exactly as before.
 
+#[cfg(not(test))]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use alloc::vec::Vec;
@@ -80,6 +95,32 @@ static SPAN_START: [AtomicU64; MAX_SPANS] = [const { AtomicU64::new(0) }; MAX_SP
 static SPAN_END: [AtomicU64; MAX_SPANS] = [const { AtomicU64::new(0) }; MAX_SPANS];
 static SPANS: AtomicUsize = AtomicUsize::new(0);
 
+/// The most device windows mapped since boot: a NIC's BAR, an ECAM
+/// window, and room for a storage phase's devices.
+pub const MAX_DEV_WINDOWS: usize = 16;
+
+/// The device windows mapped since boot, `[start, end)` in physical
+/// addresses, ascending and disjoint.  Written by [`map_device`] (boot
+/// context, before any AP starts) and read-only afterwards.
+static DEV_START: [AtomicU64; MAX_DEV_WINDOWS] = [const { AtomicU64::new(0) }; MAX_DEV_WINDOWS];
+static DEV_END: [AtomicU64; MAX_DEV_WINDOWS] = [const { AtomicU64::new(0) }; MAX_DEV_WINDOWS];
+static DEV_WINDOWS: AtomicUsize = AtomicUsize::new(0);
+/// Set while a device window is being mapped: its walk reads, counts and
+/// writes the tables with no lock, so one window at a time.
+#[cfg(not(test))]
+static MAPPING: AtomicBool = AtomicBool::new(false);
+
+/// One past the highest physical address the map reaches: the end of
+/// its last PML4 slot (127 TiB).
+pub const DIRECT_LIMIT: u64 = SLOTS as u64 * 512 * GIB;
+
+/// One past the highest physical address this CPU can form
+/// (`cpu::physical_address_limit`), as [`init`] reads it; the map's own
+/// limit until then.  Measured 2026-11-29: the KVM host's CPU forms 39
+/// bits, so with `-cpu host` a BAR at 512 GiB is no address at all —
+/// its pages faulted with the reserved-bit code.
+static PHYS_LIMIT: AtomicU64 = AtomicU64::new(DIRECT_LIMIT);
+
 /// What the boot built, for the `directmap:` boot line.
 static MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 static TABLE_PAGES: AtomicUsize = AtomicUsize::new(0);
@@ -109,18 +150,32 @@ pub fn covers(pa: u64) -> bool {
     if pa < KZERO_MAP_LIMIT {
         return false;
     }
-    // Binary search for the last span that starts at or below `pa`.
+    let spans = SPANS.load(Ordering::Acquire);
+    in_windows(&SPAN_START, &SPAN_END, spans, pa)
+}
+
+/// Whether `pa` lies in a device window mapped since boot
+/// ([`map_device`]).
+pub fn covers_device(pa: u64) -> bool {
+    let windows = DEV_WINDOWS.load(Ordering::Acquire);
+    in_windows(&DEV_START, &DEV_END, windows, pa)
+}
+
+/// Whether `pa` lies in one of the first `count` of the windows
+/// `starts` and `ends` publish, ascending and disjoint: a binary search
+/// for the last window that starts at or below `pa`.
+fn in_windows(starts: &[AtomicU64], ends: &[AtomicU64], count: usize, pa: u64) -> bool {
     let mut lo = 0;
-    let mut hi = SPANS.load(Ordering::Acquire);
+    let mut hi = count;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if SPAN_START[mid].load(Ordering::Relaxed) <= pa {
+        if starts[mid].load(Ordering::Relaxed) <= pa {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    lo > 0 && pa < SPAN_END[lo - 1].load(Ordering::Relaxed)
+    lo > 0 && pa < ends[lo - 1].load(Ordering::Relaxed)
 }
 
 /// Publish the mapped spans: ascending, disjoint, at most [`MAX_SPANS`].
@@ -273,6 +328,199 @@ fn pd_for<T: Tables>(
     Ok(page)
 }
 
+// ---------------------------------------------------------------------------
+// Device windows.  A window is mapped at its linear address like RAM, in
+// 4 KiB pages, and published once it is mapped.
+// ---------------------------------------------------------------------------
+
+/// A 4 KiB page of device memory: supervisor, writable, no-execute — a
+/// RAM leaf's bits without the page-size one.  Write-back, like every
+/// leaf here: a UC split of a device page broke MMIO under both
+/// accelerators (l.S's 13-03 note), and under virtualization the host
+/// handles the device's caching.
+const DEV_LEAF: u64 = PTE_P | PTE_RW | PTE_NX;
+
+/// Whether the device window `[pa, pa + len)` may be mapped at all: not
+/// empty, whole 4 KiB pages (a BAR is 4 KiB-aligned; a page table cannot
+/// map less), and inside the map's reach.  RAM and windows mapped
+/// already are what the tables say, checked by the survey below; the
+/// first gibibyte is not examined for RAM, since l.S's alias reaches
+/// everything below the fourth and callers map only what it does not.
+pub fn check_device_window(pa: u64, len: u64) -> Result<(), &'static str> {
+    if len == 0 {
+        return Err("directmap: a device window is empty");
+    }
+    let page = PAGE_SIZE_4K as u64;
+    if !pa.is_multiple_of(page) || !len.is_multiple_of(page) {
+        return Err("directmap: a device window is not whole 4 KiB pages");
+    }
+    let end = pa.checked_add(len).ok_or("directmap: a device window wraps")?;
+    if end > DIRECT_LIMIT {
+        return Err("directmap: a device window lies beyond the kernel's map slots");
+    }
+    if end > PHYS_LIMIT.load(Ordering::Relaxed) {
+        return Err("directmap: a device window lies beyond the CPU's physical address width");
+    }
+    Ok(())
+}
+
+/// Publish the device window `[start, end)` as mapped, in address
+/// order.  A refusal leaves the windows published so far as they are.
+fn publish_device(start: u64, end: u64) -> Result<(), &'static str> {
+    let windows = DEV_WINDOWS.load(Ordering::Relaxed);
+    if windows == MAX_DEV_WINDOWS {
+        return Err("directmap: too many device windows for the kernel's map");
+    }
+    let at = (0..windows).find(|&i| DEV_START[i].load(Ordering::Relaxed) > start).unwrap_or(windows);
+    for i in (at..windows).rev() {
+        DEV_START[i + 1].store(DEV_START[i].load(Ordering::Relaxed), Ordering::Relaxed);
+        DEV_END[i + 1].store(DEV_END[i].load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    DEV_START[at].store(start, Ordering::Relaxed);
+    DEV_END[at].store(end, Ordering::Relaxed);
+    DEV_WINDOWS.store(windows + 1, Ordering::Release);
+    Ok(())
+}
+
+/// Why a device window was not mapped.
+#[derive(Debug, PartialEq)]
+pub enum MapDeviceError {
+    /// The window cannot be mapped where and as it is: the reason.
+    Refused(&'static str),
+    /// The page source ran dry while the window's table pages were
+    /// being taken.  The tables are as they were; the pages it did give
+    /// come back here, for the caller to return.
+    NoPages(Vec<u64>),
+}
+
+/// Map the device window `[pa, pa + len)` at `DIRECT_BASE + pa` into the
+/// PML4 at `pml4_pa`, in 4 KiB pages; `new_page` hands out zeroed
+/// page-table pages by PA.  Returns the table pages taken.
+///
+/// The tables are read once, to check the window and count the pages it
+/// needs, before anything is written; the pages are then all taken
+/// before the first entry is — so a refusal (RAM or another window in
+/// the way, no page left) leaves the tables as they were.  A new page
+/// table is filled before it is linked, and a page that was never
+/// mapped needs no invalidation once it is, so the window is live on
+/// every CPU and in every process table at once: the kernel half of
+/// each is the boot table's own entries.
+fn map_device_window<T: Tables>(
+    pml4_pa: u64,
+    pa: u64,
+    len: u64,
+    tables: &mut T,
+    mut new_page: impl FnMut() -> Option<u64>,
+) -> Result<usize, MapDeviceError> {
+    check_device_window(pa, len).map_err(MapDeviceError::Refused)?;
+    let need = survey_device_window(pml4_pa, pa, len, tables).map_err(MapDeviceError::Refused)?;
+    let mut pages = Vec::with_capacity(need);
+    for _ in 0..need {
+        match new_page() {
+            Some(page) => pages.push(page),
+            None => return Err(MapDeviceError::NoPages(pages)),
+        }
+    }
+    apply_device_window(pml4_pa, pa, len, tables, &pages).map_err(MapDeviceError::Refused)?;
+    Ok(need)
+}
+
+/// The table an entry names, `None` when the entry is absent.  A large
+/// page is an error: it is the RAM map's, and is not undone.
+fn table_below<T: Tables>(tables: &T, table: u64, idx: usize, overlap: &'static str) -> Result<Option<u64>, &'static str> {
+    let e = tables.get(table, idx);
+    if e & PTE_P == 0 {
+        return Ok(None);
+    }
+    if e & PTE_PS != 0 {
+        return Err(overlap);
+    }
+    Ok(Some(e & PA_MASK))
+}
+
+/// The table pages the window lacks, reading only.  The walk remembers
+/// what it resolved for the PML4 slot and the gibibyte it is in, so a
+/// missing table is counted once however many 2 MiB steps share it.
+fn survey_device_window<T: Tables>(pml4_pa: u64, pa: u64, len: u64, tables: &T) -> Result<usize, &'static str> {
+    const RAM: &str = "directmap: a device window overlaps RAM";
+    let end = pa + len;
+    let mut need = 0usize;
+    let (mut slot, mut pdpt) = (usize::MAX, None);
+    let (mut gib, mut pd) = (u64::MAX, None);
+    let mut at = pa;
+    while at < end {
+        let s = FIRST_SLOT + (at / GIB / 512) as usize;
+        if s != slot {
+            slot = s;
+            pdpt = table_below(tables, pml4_pa, s, RAM)?;
+            need += pdpt.is_none() as usize;
+        }
+        let g = at / GIB;
+        if g != gib {
+            gib = g;
+            pd = match pdpt {
+                Some(p) => table_below(tables, p, (g & 0x1ff) as usize, RAM)?,
+                None => None,
+            };
+            need += pd.is_none() as usize;
+        }
+        let stop = (at | (MIB2 - 1)) + 1;
+        let pt = match pd {
+            Some(p) => table_below(tables, p, ((at >> 21) & 0x1ff) as usize, RAM)?,
+            None => None,
+        };
+        need += pt.is_none() as usize;
+        if let Some(pt) = pt {
+            for q in (at..stop.min(end)).step_by(PAGE_SIZE_4K) {
+                if tables.get(pt, ((q >> 12) & 0x1ff) as usize) & PTE_P != 0 {
+                    return Err("directmap: a device window overlaps one mapped already");
+                }
+            }
+        }
+        at = stop;
+    }
+    Ok(need)
+}
+
+/// Write the window with the survey's `pages`, every one: the walk is
+/// the survey's again, with the missing tables created as it goes.
+fn apply_device_window<T: Tables>(
+    pml4_pa: u64,
+    pa: u64,
+    len: u64,
+    tables: &mut T,
+    pages: &[u64],
+) -> Result<(), &'static str> {
+    let mut pages = pages.iter().copied();
+    let mut take = || pages.next();
+    let mut built = Built::default();
+    let end = pa + len;
+    let mut at = pa;
+    while at < end {
+        let pdpt = pdpt_for(pml4_pa, at, tables, &mut take, &mut built)?;
+        let pd = pd_for(pdpt, at, tables, &mut take, &mut built)?;
+        let idx = ((at >> 21) & 0x1ff) as usize;
+        let stop = (at | (MIB2 - 1)) + 1;
+        let e = tables.get(pd, idx);
+        let mut fill = |pt: u64| {
+            for q in (at..stop.min(end)).step_by(PAGE_SIZE_4K) {
+                tables.set(pt, ((q >> 12) & 0x1ff) as usize, q | DEV_LEAF);
+            }
+        };
+        if e & PTE_P == 0 {
+            // The page table is filled, then linked.
+            let page = take().ok_or("directmap: out of page-table pages")?;
+            fill(page);
+            tables.set(pd, idx, page | INTER);
+        } else {
+            fill(e & PA_MASK);
+        }
+        at = stop;
+    }
+    debug_assert!(pages.next().is_none(), "the survey counted more table pages than the walk took");
+    Ok(())
+}
+
 /// The kernel alias's place in the boot tables (l.S): PML4 slot 511 names
 /// a PDPT whose entry 510 is ONE 1 GiB page — the first GiB of RAM at
 /// KZERO.
@@ -383,6 +631,10 @@ mod live {
         ram: &[(u64, u64)],
         pages: (u64, u64),
     ) -> Result<(Vec<PhysRange>, usize), &'static str> {
+        // Before any device window is asked for.
+        if let Some(limit) = crate::cpu::cpu_physical_address_limit() {
+            PHYS_LIMIT.store(limit, Ordering::Relaxed);
+        }
         let (mut next, limit) = pages;
         let mut tables = AliasTables;
         let built = build(pml4_pa, ram, &mut tables, || {
@@ -415,6 +667,42 @@ mod live {
             }
         }
         Ok((built.unmapped, built.table_pages))
+    }
+
+    /// Map the device window `[pa, pa + len)` at its linear address in
+    /// the kernel's tables ([`super::map_device_window`]), its table
+    /// pages from the frame allocator, and publish it.  Boot context,
+    /// before the first AP starts: one window at a time ([`MAPPING`]
+    /// refuses a second), and the allocator hands out zeroed frames.
+    /// Returns the table pages taken.
+    pub fn map_device(pa: u64, len: u64) -> Result<usize, &'static str> {
+        if MAPPING.swap(true, Ordering::AcqRel) {
+            return Err("directmap: another device window is being mapped");
+        }
+        let taken = map_device_one(pa, len);
+        MAPPING.store(false, Ordering::Release);
+        taken
+    }
+
+    fn map_device_one(pa: u64, len: u64) -> Result<usize, &'static str> {
+        let mut tables = AliasTables;
+        let taken = match map_device_window(crate::proc::boot_pml4_pa(), pa, len, &mut tables, || {
+            crate::pagealloc::allocate_physpage().ok().map(|page| page.addr())
+        }) {
+            Ok(taken) => taken,
+            Err(MapDeviceError::Refused(why)) => return Err(why),
+            Err(MapDeviceError::NoPages(pages)) => {
+                // The frames the allocator gave go back to it.
+                for page in &pages {
+                    let _ = crate::pagealloc::deallocate_physpage(port::mem::PhysAddr::new(*page));
+                }
+                return Err("directmap: out of page-table pages");
+            }
+        };
+        // The window is published only once it is mapped: a published
+        // window always has its pages.
+        publish_device(pa, pa + len)?;
+        Ok(taken)
     }
 
     /// Split the kernel alias around the kernel-stack arena
@@ -460,7 +748,14 @@ mod live {
 }
 
 #[cfg(not(test))]
-pub(crate) use live::{arm_guards, init};
+pub(crate) use live::{arm_guards, init, map_device};
+
+/// The host has no page tables: the callers' refusal paths are all a
+/// host test can reach ([`super::map_device_window`] is what runs there).
+#[cfg(test)]
+pub(crate) fn map_device(_pa: u64, _len: u64) -> Result<usize, &'static str> {
+    Err("directmap: no page tables on the host")
+}
 
 #[cfg(test)]
 mod tests {
@@ -827,5 +1122,206 @@ mod tests {
         assert!(publish(&[(0u64, 0u64); MAX_SPANS + 1]).is_err());
         assert_eq!(SPANS.load(Ordering::Acquire), MAX_SPANS);
         assert!(!covers(4 * G), "the empty spans replaced the old table");
+    }
+
+    // --- device windows -----------------------------------------------
+
+    /// The physical address a 4 KiB page of the map translates to, or
+    /// None when an entry on the way is absent.  A large page names its
+    /// own base.
+    fn translate(f: &Fake, pa: u64) -> Option<u64> {
+        let mut e = f.entry(PML4, 256 + (pa / G / 512) as usize);
+        for shift in [30, 21, 12] {
+            if e & PTE_P == 0 {
+                return None;
+            }
+            if e & PTE_PS != 0 {
+                return Some(e & PA_MASK);
+            }
+            e = f.entry(e & PA_MASK, (pa >> shift) as usize & 0x1ff);
+        }
+        (e & PTE_P != 0).then_some(e & PA_MASK)
+    }
+
+    /// The tables with a RAM map like a machine's: 8 GiB of RAM.
+    fn machine() -> (Fake, Source) {
+        let (mut f, mut src) = Fake::with(1 << 20);
+        build(PML4, &[(0, 8 * G)], &mut f, || src.page()).expect("build");
+        (f, src)
+    }
+
+    /// Every entry of every table that exists now, for before/after.
+    fn entries(pages: &Pages) -> Vec<(u64, Vec<u64>)> {
+        pages.borrow().iter().map(|(pa, v)| (*pa, v.clone())).collect()
+    }
+
+    #[test]
+    fn a_device_window_above_the_alias_is_mapped_page_by_page_at_its_linear_address() {
+        let (mut f, mut src) = machine();
+        // 64 GiB and one page: a gibibyte no RAM is in.
+        let pa = 64 * G + K;
+        let taken = map_device_window(PML4, pa, 3 * K, &mut f, || src.page()).expect("mapped");
+        // The RAM map's PDPT serves the slot; the gibibyte takes a PD
+        // and the 2 MiB a page table.
+        assert_eq!(taken, 2, "a PD and one page table");
+        for i in 0..3 {
+            assert_eq!(translate(&f, pa + i * K), Some(pa + i * K), "page {i}");
+        }
+        assert_eq!(translate(&f, pa - K), None, "the page below the window");
+        assert_eq!(translate(&f, pa + 3 * K), None, "the page above it");
+        // The leaf: supervisor, writable, no-execute, a 4 KiB page — and
+        // its neighbours in the page table absent.
+        let pdpt = f.entry(PML4, 256) & PA_MASK;
+        let pd = f.entry(pdpt, 64) & PA_MASK;
+        let pt = f.entry(pd, (pa / (2 * M)) as usize & 0x1ff) & PA_MASK;
+        assert_eq!(f.entry(pt, 1), pa | PTE_P | PTE_RW | PTE_NX);
+        assert_eq!(f.entry(pt, 0), 0);
+        assert_eq!(f.entry(pt, 4), 0);
+        // The RAM map is as it was.
+        assert_eq!(translate(&f, 4 * G), Some(4 * G));
+        assert_eq!(translate(&f, 8 * G), None);
+    }
+
+    #[test]
+    fn a_device_window_takes_only_the_tables_it_lacks() {
+        let (mut f, mut src) = machine();
+        let pa = 64 * G + 0x2_0000;
+        let map = |f: &mut Fake, src: &mut Source, at: u64, len: u64| {
+            map_device_window(PML4, at, len, f, || src.page()).expect("mapped")
+        };
+        assert_eq!(map(&mut f, &mut src, pa, 2 * K), 2);
+        let before = src.budget;
+        // Beside it, in the same 2 MiB: no table at all.
+        assert_eq!(map(&mut f, &mut src, pa + 0x1_0000, K), 0);
+        assert_eq!(src.budget, before);
+        // The next 2 MiB of the same gibibyte: one page table.
+        assert_eq!(map(&mut f, &mut src, pa + 2 * M, 4 * K), 1);
+        // The next gibibyte: a PD and a page table.
+        assert_eq!(map(&mut f, &mut src, 65 * G + 2 * M, 4 * K), 2);
+        // Another PML4 slot: a PDPT, a PD and a page table.
+        assert_eq!(map(&mut f, &mut src, 600 * G, K), 3);
+        for q in [pa, pa + K, pa + 0x1_0000, pa + 2 * M + 3 * K, 65 * G + 2 * M + 3 * K, 600 * G] {
+            assert_eq!(translate(&f, q), Some(q), "PA {q:#x}");
+        }
+        assert_eq!(translate(&f, pa + 2 * K), None, "the page between the two windows");
+        assert_eq!(translate(&f, 600 * G + K), None);
+    }
+
+    #[test]
+    fn a_window_ending_on_a_2_mib_a_gibibyte_or_a_pml4_slot_boundary_maps_its_last_page() {
+        let (mut f, mut src) = machine();
+        // On a 2 MiB boundary: the page table's last page, then nothing.
+        let at = 64 * G + 2 * M - 3 * K;
+        assert_eq!(map_device_window(PML4, at, 3 * K, &mut f, || src.page()).expect("mapped"), 2);
+        assert_eq!(translate(&f, at + 2 * K), Some(at + 2 * K));
+        assert_eq!(translate(&f, at + 3 * K), None);
+        // On a gibibyte boundary, from the gibibyte's last 2 MiB: the
+        // next gibibyte is another PD's, and has nothing.
+        let at = 65 * G + 511 * 2 * M;
+        assert_eq!(map_device_window(PML4, at, 2 * M, &mut f, || src.page()).expect("mapped"), 2);
+        assert_eq!(translate(&f, at), Some(at));
+        assert_eq!(translate(&f, 66 * G - K), Some(66 * G - K));
+        assert_eq!(translate(&f, 66 * G), None);
+        // Across a PML4 slot's boundary (512 GiB): the lower side has
+        // the RAM map's PDPT, the upper side a new one; two PDs and two
+        // page tables.
+        let at = 512 * G - K;
+        assert_eq!(map_device_window(PML4, at, 2 * K, &mut f, || src.page()).expect("mapped"), 5);
+        assert_eq!(translate(&f, at), Some(at));
+        assert_eq!(translate(&f, at + K), Some(at + K));
+        assert_eq!(translate(&f, at - K), None);
+        assert_eq!(translate(&f, at + 2 * K), None);
+        assert_eq!(f.entry(PML4, 257) & INTER, INTER, "the next slot names a PDPT too");
+    }
+
+    /// Map a window that must be refused: the tables keep every entry
+    /// they had, no page is taken, and the error is the caller's to check.
+    fn refused(f: &mut Fake, src: &mut Source, pa: u64, len: u64) -> MapDeviceError {
+        let before = entries(&src.pages);
+        let budget = src.budget;
+        let err = map_device_window(PML4, pa, len, f, || src.page()).expect_err("refused");
+        let after: Vec<_> = entries(&src.pages)
+            .into_iter()
+            .filter(|(table, _)| before.iter().any(|(had, _)| had == table))
+            .collect();
+        assert_eq!(after, before, "nothing written for PA {pa:#x}");
+        assert_eq!(src.budget, budget, "no page taken for PA {pa:#x}");
+        err
+    }
+
+    #[test]
+    fn a_device_window_is_refused_whole() {
+        let (mut f, mut src) = machine();
+        let ram = 2 * G + 3 * M;
+        // Inside the RAM map: a 2 MiB page of it, a 1 GiB page, ending in it.
+        for (pa, len) in [(ram, 2 * K), (ram + M, K), (8 * G - 2 * M, 4 * M)] {
+            assert_eq!(refused(&mut f, &mut src, pa, len), MapDeviceError::Refused("directmap: a device window overlaps RAM"));
+        }
+        assert_eq!(refused(&mut f, &mut src, 4 * G, K), MapDeviceError::Refused("directmap: a device window overlaps RAM"));
+        let not_pages = "directmap: a device window is not whole 4 KiB pages";
+        assert_eq!(refused(&mut f, &mut src, K, 0), MapDeviceError::Refused("directmap: a device window is empty"));
+        assert_eq!(refused(&mut f, &mut src, 64 * G + 1, K), MapDeviceError::Refused(not_pages));
+        assert_eq!(refused(&mut f, &mut src, 64 * G, 3 * K + 1), MapDeviceError::Refused(not_pages));
+        let beyond = "directmap: a device window lies beyond the kernel's map slots";
+        assert_eq!(refused(&mut f, &mut src, DIRECT_LIMIT - K, 2 * K), MapDeviceError::Refused(beyond));
+        assert_eq!(refused(&mut f, &mut src, DIRECT_LIMIT, K), MapDeviceError::Refused(beyond));
+        assert_eq!(refused(&mut f, &mut src, u64::MAX - 0xfff, 2 * K), MapDeviceError::Refused("directmap: a device window wraps"));
+        assert_eq!(translate(&f, 8 * G), None, "nothing above the RAM");
+
+        // Over one mapped already, whichever way they overlap.
+        let at = 64 * G + K;
+        map_device_window(PML4, at, 2 * K, &mut f, || src.page()).expect("mapped");
+        let again = "directmap: a device window overlaps one mapped already";
+        for (pa, len) in [(at - K, 2 * K), (at, K), (at + K, 2 * K), (at - K, 4 * K)] {
+            assert_eq!(refused(&mut f, &mut src, pa, len), MapDeviceError::Refused(again));
+        }
+
+        // Not enough pages: the tables keep every entry, and the pages it
+        // was given come back.  This window needs three (a PD and two page
+        // tables); the source has two left.
+        src.budget = 2;
+        let first_given = src.next_pa;
+        let before = entries(&src.pages);
+        let err = map_device_window(PML4, 70 * G, 3 * M, &mut f, || src.page()).expect_err("refused");
+        assert_eq!(err, MapDeviceError::NoPages(vec![first_given, first_given + K]));
+        let after: Vec<_> = entries(&src.pages)
+            .into_iter()
+            .filter(|(table, _)| before.iter().any(|(had, _)| had == table))
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(translate(&f, 70 * G), None);
+    }
+
+    #[test]
+    fn a_published_device_window_is_found_by_address_and_the_gaps_are_not() {
+        // Published out of order, kept in address order.
+        let (a, b) = (70 * G, 60 * G + 0x3000);
+        publish_device(a, a + 0x1000).expect("published");
+        publish_device(b, b + 0x2000).expect("published");
+        assert_eq!(DEV_WINDOWS.load(Ordering::Acquire), 2);
+        assert_eq!(DEV_START[0].load(Ordering::Relaxed), b, "the lower window first");
+        assert!(covers_device(a));
+        assert!(covers_device(a + 0xfff));
+        assert!(covers_device(b));
+        assert!(covers_device(b + 0x1fff));
+        assert!(!covers_device(a + 0x1000));
+        assert!(!covers_device(a - 1));
+        assert!(!covers_device(b - 1));
+        assert!(!covers_device(b + 0x2000));
+        assert!(!covers_device(0));
+        assert!(!covers_device(u64::MAX));
+        // And so `kaddr` reaches the windows at their linear address,
+        // below the alias at the alias.
+        assert_eq!(crate::proc::kaddr(a), (DIRECT_BASE + a) as usize);
+        assert_eq!(crate::proc::kaddr(b + 0x1fff), (DIRECT_BASE + b + 0x1fff) as usize);
+        assert_eq!(crate::proc::kaddr(0xFEE0_0000), crate::proc::MMIO_ALIAS + 0xFEE0_0000);
+        assert_eq!(crate::proc::kaddr(crate::proc::MMIO_ALIAS_LIMIT - 1), crate::proc::MMIO_ALIAS + 0xFFFF_FFFF);
+    }
+
+    // A physical address in neither map is refused loudly.
+    #[test]
+    #[should_panic(expected = "kaddr: PA 0x1ec0000000 is neither RAM nor a mapped device window")]
+    fn kaddr_refuses_a_physical_address_in_neither_map() {
+        crate::proc::kaddr(123 * G);
     }
 }

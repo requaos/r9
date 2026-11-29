@@ -235,6 +235,23 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     (a, rbx_val as u32, c, d)
 }
 
+/// `2^MAXPHYADDR`: one past the highest physical address a CPU forms,
+/// from CPUID leaf 0x80000008's EAX[7:0] (a paging-structure entry's
+/// address bits above it are reserved).  The width is capped at 52, the
+/// architecture's most, so no value shifts past the type.
+pub(crate) fn physical_address_limit(leaf_8000_0008_eax: u32) -> u64 {
+    1u64 << (leaf_8000_0008_eax & 0xff).min(52)
+}
+
+/// [`physical_address_limit`] for this CPU; `None` when there is no
+/// extended leaf 0x80000008 (every x86-64 CPU has it).  Its one caller
+/// is the direct map's boot init, which has no host-test build.
+#[cfg(not(test))]
+pub(crate) fn cpu_physical_address_limit() -> Option<u64> {
+    let (max_extended, ..) = cpuid(0x8000_0000, 0);
+    (max_extended >= 0x8000_0008).then(|| physical_address_limit(cpuid(0x8000_0008, 0).0))
+}
+
 /// CR4 bit 18 — OSXSAVE: enables XGETBV/XSETBV and the XSAVE instruction
 /// family (XSAVE/XSAVEOPT/XRSTOR).  Gated on CPUID reporting both XSAVE
 /// (leaf 1 ECX[26]) and AVX (leaf 1 ECX[28]) — an ungated write is a
@@ -468,5 +485,15 @@ mod tests {
     #[test]
     fn fmask_is_exactly_if_tf_df_nt_ac() {
         assert_eq!(fmask(), IF | TF | DF | NT | AC);
+    }
+
+    /// A laptop core's 39, a server's 46, and a value too large to be
+    /// one: the architecture's 52.
+    #[test]
+    fn the_physical_address_limit_is_two_to_the_width() {
+        assert_eq!(physical_address_limit(39), 1 << 39);
+        assert_eq!(physical_address_limit(46), 1 << 46);
+        assert_eq!(physical_address_limit(0x27ff), 1 << 52, "the high bits of EAX are not the width");
+        assert_eq!(physical_address_limit(0xff), 1 << 52);
     }
 }
