@@ -1143,8 +1143,11 @@ EARLY
           };
           # SCALE-01: the large-memory gate — the kernel manages and uses a
           # machine's RAM at R9_MEM_SIZES (8G by default; the scale audit's
-          # series is the KVM host's: 8G 32G 100G 128G).  Not in the full
-          # tier: the sizes above 8G need a host that can back them.
+          # series is the KVM host's: 8G 32G 100G 128G).  The wrapper reads
+          # the host's memory and disk and backs each guest with memory or
+          # a sparse file, or refuses before any boot; CI runs the boot leg
+          # (R9_LARGEMEM_LOAD=0).  Not in the full tier: the sizes above 8G
+          # and the 1 GiB load need a host that can back them.
           boot-r9-large-memory-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-large-memory-x64" ./nix/gates/large-memory-r9-x64.sh ''

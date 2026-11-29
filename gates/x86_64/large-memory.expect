@@ -12,7 +12,8 @@
 #     guest's RAM in 4 KiB frames (the kernel manages the whole machine);
 #   * `directmap: spans=`: the direct map of the RAM above the first
 #     gibibyte was built at boot;
-#   * the load, typed at the prompt: one awk program doubles a string
+#   * with the load (R9_LARGEMEM_LOAD=1, the default), typed at the
+#     prompt: one awk program doubles a string
 #     thirty times to 1 GiB and compares its halves.  Every doubling copies
 #     the whole string, so about 2 GiB of heap is mapped, the bytes are
 #     written and read back through frames above the first gibibyte and
@@ -21,16 +22,19 @@
 #     program, so the console's echo of the typed line cannot be mistaken
 #     for output.  (The user library's malloc caps one process's heap near
 #     3.8 GiB and one allocation below 2 GiB, which bounds this.)
-#   * `palloc: first frame above 1 GiB handed out` and `palloc: first
-#     frame above 4 GiB handed out` somewhere in the capture: the kernel
-#     prints each once, when it happens (QEMU keeps 2 GiB of RAM below
-#     4 GiB at every size from 8 GiB up and puts the rest above, so the
-#     frames above 4 GiB are the machine's own high RAM);
+#   * with the load: `palloc: first frame above 1 GiB handed out` and
+#     `palloc: first frame above 4 GiB handed out` somewhere in the capture:
+#     the kernel prints each once, when it happens (QEMU keeps 2 GiB of RAM
+#     below 4 GiB at every size from 8 GiB up and puts the rest above, so
+#     the frames above 4 GiB are the machine's own high RAM);
 #   * `cat '#c/sysstat'`: the pool's cardinalities, for the record;
-#   * the kernel heap's cursor at the load's exit (`churngate: heap exit
+#   * the kernel heap's cursor at the last exit (`churngate: heap exit
 #     <used> <total>`): below three quarters of the arena, and written to
 #     the result file so the wrapper can compare it across sizes — it must
 #     not grow with the machine's RAM.
+#
+# The boot leg (R9_LARGEMEM_LOAD=0; what CI runs) is everything but the
+# two "with the load" bullets: a leg a host can back whatever its limits.
 #
 # The whole capture must be free of WATCHDOG, panic, lock-rank and
 # unresolvable-fault markers and of allocation failures.
@@ -49,7 +53,15 @@
 #   R9_LARGEMEM_LOG    REQUIRED — the serial capture (fresh per run)
 #   R9_MEM             guest RAM (default 8G; a number with K, M, G or T)
 #   R9_MEM_PATH        optional — a sparse file backing the guest's RAM, for
-#                      a host that refuses a large anonymous mapping
+#                      a host that refuses a large anonymous mapping (the
+#                      wrapper sets it when the host's memory does not hold
+#                      the whole guest; nix/gates/large-memory-r9-x64.sh)
+#   R9_LARGEMEM_LOAD    1 (default): with the 1 GiB load; 0: the boot leg
+#                      only — the machine managed and mapped, the pool read,
+#                      the heap's cursor taken at a process's exit.  CI runs
+#                      the boot leg: the load touches about 3.7 GiB of host
+#                      memory and, on a host that backs the guest with a
+#                      file, writes as much to disk.
 #   R9_LARGEMEM_RESULT optional — a file this driver writes one summary
 #                      line to (the wrapper reads it across sizes)
 #   R9_MACHINE/R9_CPU/R9_ACCEL — q35, and the caller's cpu model and
@@ -107,6 +119,15 @@ if {$mem_bytes < [expr {6 * 1024 * 1024 * 1024}]} {
     exit 2
 }
 set frames_min [expr {$mem_bytes / 4096 * 9 / 10}]
+# The 1 GiB load: with it, or the boot leg only.
+set load 1
+if {[info exists env(R9_LARGEMEM_LOAD)]} {
+    set load $env(R9_LARGEMEM_LOAD)
+}
+if {$load ni {0 1}} {
+    puts stderr "large-memory-r9-x64: R9_LARGEMEM_LOAD=$load — want 0 (the boot leg only) or 1 (with the 1 GiB load)"
+    exit 2
+}
 
 # --- Hygiene: a fresh capture per run -----------------------------------
 exec rm -f $env(R9_LARGEMEM_LOG)
@@ -190,21 +211,25 @@ stage version   {version\.\.\.}
 stage prompt    {% }
 
 # --- 2. the load: one process doubles a string to 1 GiB and compares ---
-send {awk 'BEGIN{s="x";for(i=0;i<30;i++)s=s s;n=length(s);if(substr(s,1,n/2)==substr(s,n/2+1))print"MEM-" "OK",n;else print"MEM-" "BAD"}'}
-send "\r"
-set timeout $load_timeout
-expect {
-    -re {MEM-OK 1073741824} {
-        puts stderr "large-memory-r9-x64: stage ok — a process owns 1 GiB and reads it back intact"
+if {$load} {
+    send {awk 'BEGIN{s="x";for(i=0;i<30;i++)s=s s;n=length(s);if(substr(s,1,n/2)==substr(s,n/2+1))print"MEM-" "OK",n;else print"MEM-" "BAD"}'}
+    send "\r"
+    set timeout $load_timeout
+    expect {
+        -re {MEM-OK 1073741824} {
+            puts stderr "large-memory-r9-x64: stage ok — a process owns 1 GiB and reads it back intact"
+        }
+        -re {MEM-BAD \d+} {
+            fail "the 1 GiB string's halves differ (MEM-BAD): bytes were not read back intact"
+        }
+        timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: the 1 GiB load (after ${load_timeout}s)"; cleanup; exit 1 }
+        eof { puts stderr "large-memory-r9-x64: qemu exited (EOF) at stage: the 1 GiB load"; cleanup; exit 1 }
     }
-    -re {MEM-BAD \d+} {
-        fail "the 1 GiB string's halves differ (MEM-BAD): bytes were not read back intact"
-    }
-    timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: the 1 GiB load (after ${load_timeout}s)"; cleanup; exit 1 }
-    eof { puts stderr "large-memory-r9-x64: qemu exited (EOF) at stage: the 1 GiB load"; cleanup; exit 1 }
+    set timeout 900
+    stage load-prompt {% }
+} else {
+    puts stderr "large-memory-r9-x64: the boot leg only (R9_LARGEMEM_LOAD=0) — the 1 GiB load and the frames-above-1-GiB/4-GiB lines are not required of it"
 }
-set timeout 900
-stage load-prompt {% }
 
 # --- 3. the pool's cardinalities, for the record -------------------------
 # (The kernel's "first frame above 1 GiB / 4 GiB handed out" lines are
@@ -232,13 +257,24 @@ puts stderr "large-memory-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/u
 
 # The kernel prints each of these once, when it first hands out such a
 # frame: the load took the machine's RAM past the first gibibyte and past
-# 4 GiB.
-foreach marker {"palloc: first frame above 1 GiB handed out" "palloc: first frame above 4 GiB handed out"} {
-    if {[string first $marker $whole] < 0} {
-        fail "no '$marker' line in the capture — frames above that boundary were never handed out"
+# 4 GiB.  (The boot alone is not asked for them: `boot-r9-net-smoke-high-frames-x64`
+# is the leg where every frame the kernel hands out is above 4 GiB.)
+if {$load} {
+    foreach marker {"palloc: first frame above 1 GiB handed out" "palloc: first frame above 4 GiB handed out"} {
+        if {[string first $marker $whole] < 0} {
+            fail "no '$marker' line in the capture — frames above that boundary were never handed out"
+        }
     }
+    puts stderr "large-memory-r9-x64: stage ok — frames above 1 GiB and above 4 GiB were handed out"
+} else {
+    set above ""
+    foreach marker {"palloc: first frame above 1 GiB handed out" "palloc: first frame above 4 GiB handed out"} {
+        if {[string first $marker $whole] >= 0} {
+            lappend above $marker
+        }
+    }
+    puts stderr "large-memory-r9-x64: boot leg — 'frames above' lines seen in the capture: [llength $above] of 2 (not required of it)"
 }
-puts stderr "large-memory-r9-x64: stage ok — frames above 1 GiB and above 4 GiB were handed out"
 
 # The cursor the last exit reported: bytes carved from the arena's front
 # (freed blocks are recycled from the lists, so it is a high-water mark).
@@ -256,7 +292,7 @@ if {$heap_used < 0} {
 if {$heap_used > $heap_total * 3 / 4} {
     fail "the kernel heap's cursor is $heap_used of $heap_total bytes — past three quarters of the arena"
 }
-puts stderr "large-memory-r9-x64: heap — cursor $heap_used of $heap_total bytes at the load's exit"
+puts stderr "large-memory-r9-x64: heap — cursor $heap_used of $heap_total bytes at the last exit"
 
 if {[info exists env(R9_LARGEMEM_RESULT)]} {
     set rf [open $env(R9_LARGEMEM_RESULT) w]
@@ -269,6 +305,10 @@ if {[info exists env(R9_LARGEMEM_RESULT)]} {
     close $rf
 }
 
-puts stderr "large-memory-r9-x64: ALL STAGES PASS — $mem_size guest: $frames frames managed, a process owns 1 GiB intact, frames above 1 GiB and 4 GiB handed out, kernel heap cursor $heap_used of $heap_total"
+if {$load} {
+    puts stderr "large-memory-r9-x64: ALL STAGES PASS — $mem_size guest: $frames frames managed, a process owns 1 GiB intact, frames above 1 GiB and 4 GiB handed out, kernel heap cursor $heap_used of $heap_total"
+} else {
+    puts stderr "large-memory-r9-x64: ALL STAGES PASS — $mem_size guest, the boot leg: $frames frames managed, the machine mapped, kernel heap cursor $heap_used of $heap_total at the last exit (the 1 GiB load not run: R9_LARGEMEM_LOAD=0)"
+}
 cleanup
 exit 0

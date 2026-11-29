@@ -4,9 +4,8 @@
 #
 # nix/gates/mem-pressure-r9-x64.sh's pipeline with the guest's RAM set
 # high: for each size in R9_MEM_SIZES the composed ISO boots under QEMU
-# with `-m <size> -smp 2`, backed by a sparse file (a host's overcommit
-# heuristic refuses a 100 GiB anonymous mapping; a sparse file is not, and
-# QEMU only backs what the guest writes), and
+# with `-m <size> -smp 2`, the RAM backed by memory or by a sparse file as
+# the host allows (the rule is below), and
 # gates/x86_64/large-memory.expect proves:
 #
 #   * the kernel manages the whole machine: `palloc: managed_frames=<N>`
@@ -24,11 +23,28 @@
 # The image is `largemem` (xtask/manifests/amd64/largemem.toml): the
 # mem-pressure image plus awk(1).
 #
-# Sizes: R9_MEM_SIZES defaults to 8G — the size a CI runner can back.  The
-# series the scale audit ran is the KVM host's:
+# The guest's backing is chosen per size from what the host has
+# (2026-11-29; until then every size was backed by a sparse file, and CI's
+# 8G leg with the load failed twice on a GitHub runner, 17 and 24 minutes
+# into the leg — an outcome the host's limits decide):
+#   * plain memory, when the host's available memory holds the whole guest
+#     (2 GiB left for the host): no file, nothing written to disk;
+#   * a sparse file, when it does not but holds what the leg touches — the
+#     load takes about 3.7 GiB of host memory at its end (4 GiB asked) — and
+#     so does the disk where the file would live.  A host's overcommit
+#     heuristic refuses a 100 GiB anonymous mapping; a sparse file is not
+#     refused, and QEMU only backs what the guest writes;
+#   * a refusal before any boot, naming the numbers, when neither holds.
+# R9_LARGEMEM_BACKING=mem|file forces one; auto (the default) is the rule.
+#
+# Sizes: R9_MEM_SIZES defaults to 8G.  The series the scale audit ran is the
+# KVM host's:
 #   env R9_MEM_SIZES="8G 32G 100G 128G" nix run .#boot-r9-large-memory-x64
-# The x64 smoke and net-smoke drivers take R9_MEM (and R9_MEM_PATH) too,
-# so any of them can be run at a chosen memory size.
+# CI runs the boot leg only (R9_LARGEMEM_LOAD=0): the machine managed and
+# mapped, the pool read, the heap's cursor taken — a leg any runner can
+# back.  The 1 GiB load is the KVM host's.  The x64 smoke and net-smoke
+# drivers take R9_MEM (and R9_MEM_PATH) too, so any of them can be run at a
+# chosen memory size.
 #
 # Env contract:
 #   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree (harvey-tree-amd64).
@@ -44,6 +60,13 @@
 #   R9_CPU              override the cpu model (default host/kvm, qemu64/tcg).
 #   R9_MEM_SIZES        the guest sizes, in order (default "8G"; a number
 #                      with K, M, G or T; each at least 6G).
+#   R9_LARGEMEM_LOAD    1 (default): the 1 GiB load runs; 0: the boot leg
+#                      only (what CI runs).
+#   R9_LARGEMEM_BACKING auto (default) | mem | file — how each size's guest
+#                      is backed: the rule in the header, or one forced.
+#   R9_LARGEMEM_HOST_MEM  the available memory the rule reads, as a size,
+#                      instead of /proc/meminfo's (a host that knows better,
+#                      or a test of the rule).
 #   R9_HEAP_CURSOR_SPREAD  the most the kernel heap's cursor may differ
 #                      between the smallest and the largest size, in bytes
 #                      (default 8 MiB).
@@ -98,7 +121,58 @@ fi
 
 R9_MEM_SIZES="${R9_MEM_SIZES:-8G}"
 R9_HEAP_CURSOR_SPREAD="${R9_HEAP_CURSOR_SPREAD:-$((8 * 1024 * 1024))}"
-export R9_MEM_SIZES R9_HEAP_CURSOR_SPREAD
+R9_LARGEMEM_LOAD="${R9_LARGEMEM_LOAD:-1}"
+R9_LARGEMEM_BACKING="${R9_LARGEMEM_BACKING:-auto}"
+export R9_MEM_SIZES R9_HEAP_CURSOR_SPREAD R9_LARGEMEM_LOAD R9_LARGEMEM_BACKING
+case "$R9_LARGEMEM_LOAD" in
+	0|1) ;;
+	*) err "R9_LARGEMEM_LOAD=$R9_LARGEMEM_LOAD: want 0 (the boot leg) or 1 (with the 1 GiB load)" ;;
+esac
+case "$R9_LARGEMEM_BACKING" in
+	auto|mem|file) ;;
+	*) err "R9_LARGEMEM_BACKING=$R9_LARGEMEM_BACKING: want auto|mem|file" ;;
+esac
+
+# --- step 0: the host, and what each leg touches --------------------------
+# This wrapper decides the guest's backing, so a caller's R9_MEM_PATH is not
+# its input (the smoke and net-smoke drivers take one; this one makes its own).
+unset R9_MEM_PATH
+HOST_HEADROOM=$((2 * 1024 * 1024 * 1024))   ;# left to the host and QEMU itself
+BOOT_SET=$((1 * 1024 * 1024 * 1024))        ;# what the boot leg touches
+LOAD_SET=$((4 * 1024 * 1024 * 1024))        ;# the 1 GiB load: 3.7 GiB measured at its end
+if [ "$R9_LARGEMEM_LOAD" = 1 ]; then leg_set=$LOAD_SET; else leg_set=$BOOT_SET; fi
+
+# A size with K, M, G or T (as QEMU takes it) in bytes.
+size_bytes() {
+	local s=$1 n unit
+	case "$s" in
+		*[KkMmGgTt]) n=${s%?}; unit=$(printf '%s' "${s: -1}" | tr '[:lower:]' '[:upper:]') ;;
+		*) n=$s; unit="" ;;
+	esac
+	case "$n" in ''|*[!0-9]*) return 1 ;; esac
+	case "$unit" in
+		"") printf '%s' "$n" ;;
+		K) printf '%s' "$((n * 1024))" ;;
+		M) printf '%s' "$((n * 1024 * 1024))" ;;
+		G) printf '%s' "$((n * 1024 * 1024 * 1024))" ;;
+		T) printf '%s' "$((n * 1024 * 1024 * 1024 * 1024))" ;;
+		*) return 1 ;;
+	esac
+}
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
+
+host_avail() {
+	if [ -n "${R9_LARGEMEM_HOST_MEM:-}" ]; then
+		size_bytes "$R9_LARGEMEM_HOST_MEM" \
+			|| err "R9_LARGEMEM_HOST_MEM=$R9_LARGEMEM_HOST_MEM is not a size (a number with K, M, G or T)"
+	else
+		awk '/^MemAvailable:/ { print $2 * 1024; exit }' /proc/meminfo
+	fi
+}
+disk_free() { df -Pk "$R9_GATE_OUT" | awk 'NR == 2 { print $4 * 1024 }'; }
+for s in $R9_MEM_SIZES; do
+	size_bytes "$s" > /dev/null || err "R9_MEM_SIZES: $s is not a size (a number with K, M, G or T)"
+done
 
 # --- step 0b: accel selection (no silent downgrade) --------------------
 
@@ -123,6 +197,8 @@ echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU -smp 2"
 echo "== sizes:        $R9_MEM_SIZES"
+echo "== leg:          R9_LARGEMEM_LOAD=$R9_LARGEMEM_LOAD (1: with the 1 GiB load; 0: the boot leg only)"
+echo "== backing:      R9_LARGEMEM_BACKING=$R9_LARGEMEM_BACKING"
 
 # --- step 1: the large-memory image --------------------------------------
 
@@ -165,15 +241,37 @@ cursor_max=""
 for size in $R9_MEM_SIZES; do
 	log="$R9_GATE_OUT/large-memory-r9-x64-$size.log"
 	result="$TMPD/result-$size"
-	backing="$TMPD/guest-$size.img"
-	# The sparse file backing the guest's RAM: QEMU writes only what the
-	# guest writes, and the EXIT trap removes it.
-	truncate -s "$size" "$backing"
+	backing_file="$TMPD/guest-$size.img"
+	bytes=$(size_bytes "$size")
+
+	# --- what backs this size's guest: the host decides (the rule's at the top of this file) ---
+	avail=$(host_avail)
+	disk=$(disk_free)
+	backing="$R9_LARGEMEM_BACKING"
+	if [ "$backing" = auto ]; then
+		if [ "$bytes" -le $((avail - HOST_HEADROOM)) ]; then
+			backing="mem"
+		elif [ "$leg_set" -le $((avail - HOST_HEADROOM)) ] && [ "$leg_set" -le $((disk - HOST_HEADROOM)) ]; then
+			backing="file"
+		else
+			err "large-memory will not run at $size on this host, and refuses before any boot: $(gib "$avail") of memory available, of which the host keeps $(gib "$HOST_HEADROOM"); $(gib "$disk") of disk free under $R9_GATE_OUT.  The guest would be $(gib "$bytes") and the leg touches about $(gib "$leg_set") (R9_LARGEMEM_LOAD=$R9_LARGEMEM_LOAD).  Run the boot leg (R9_LARGEMEM_LOAD=0) or a smaller size, or — on a host that knows better — force one (R9_LARGEMEM_BACKING=file)"
+		fi
+	fi
 	rm -f "$log" "$result"
-	echo "== step 3/3: $size guest ($R9_LARGEMEM_DRIVER)"
+	if [ "$backing" = file ]; then
+		# The sparse file backing the guest's RAM: QEMU writes only what the
+		# guest writes, and the EXIT trap removes it.
+		truncate -s "$size" "$backing_file"
+		export R9_MEM_PATH="$backing_file"
+		backing_words="a sparse file"
+	else
+		unset R9_MEM_PATH
+		backing_words="memory"
+	fi
+	echo "== step 3/3: $size guest, backed by $backing_words — $(gib "$avail") of memory available, $(gib "$disk") of disk free ($R9_LARGEMEM_DRIVER)"
 	echo "== capture: $log"
 	set +e
-	env R9_MEM="$size" R9_MEM_PATH="$backing" R9_LARGEMEM_LOG="$log" R9_LARGEMEM_RESULT="$result" \
+	env R9_MEM="$size" R9_LARGEMEM_LOG="$log" R9_LARGEMEM_RESULT="$result" \
 		expect "$R9_LARGEMEM_DRIVER"
 	RC=$?
 	set -e
@@ -198,7 +296,7 @@ for size in $R9_MEM_SIZES; do
 	echo "== $size: mem=$mem frames=$frames low_water=$low_water heap_cursor=$heap_cursor heap_total=$heap_total"
 	if [ -z "$cursor_min" ] || [ "$heap_cursor" -lt "$cursor_min" ]; then cursor_min=$heap_cursor; fi
 	if [ -z "$cursor_max" ] || [ "$heap_cursor" -gt "$cursor_max" ]; then cursor_max=$heap_cursor; fi
-	rm -f "$backing"
+	rm -f "$backing_file"
 done
 
 # --- step 4: across the sizes, the kernel heap does not follow the RAM --
