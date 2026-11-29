@@ -569,6 +569,25 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
         }
     }
 
+    /// The entries a block holds: every used home slot, and its chain.
+    /// For the writer that serialises the block (never the lookup path).
+    pub fn block_load(&self, block: usize) -> usize {
+        let header = self.home.header(block);
+        let used = header.occupied_mask.load(Ordering::Relaxed).count_ones() as usize;
+        used + self.overflow.as_ref().map_or(0, |overflow| overflow.chain_len(block))
+    }
+
+    /// Whether a block holds two home blocks' worth of entries: every home
+    /// slot used, and a chain as long as a block.  A doubled table cannot
+    /// take such a block over at home, which is what the growing table's
+    /// writer asks before adding to a full block.
+    pub fn block_holds_two_blocks_worth(&self, block: usize) -> bool {
+        let header = self.home.header(block);
+        let used = header.occupied_mask.load(Ordering::Relaxed).count_ones() as usize;
+        used >= SPILL_THRESHOLD
+            && self.overflow.as_ref().is_some_and(|overflow| overflow.chain_len(block) >= HOME_SLOTS)
+    }
+
     /// The home block count the shard was built with.
     pub fn block_count(&self) -> usize {
         self.home.blocks()

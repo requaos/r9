@@ -539,16 +539,16 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   Not pushed: the `port/src` diffs on the branch (`lib.rs`'s re-export, `pagecache.rs` naming
   the store) are the owner's to review before any push, with the evictor's.
 - The frame-backed TPHT (the store and the log in `port`, the page cache's table growing on
-  frames, aarch64's log, lint rule R7, the records) and three fixes older than it are built
-  and verified in the working tree of `feat/frame-backed-tpht` and NOT committed: nine
-  commits' worth, in order — three fixes in the committed code's own form (a written data
-  page leaves the page cache; aarch64's fault handler waits an eviction out; aarch64's fork
-  unwind frees no frame the cache owns), then the `port` store and log; x86_64's three
-  pieces; the page cache's table; aarch64's log; the lint rule; the records — each of the
-  eight code commits building alone. The `port/src` diffs (`framestore.rs`, `proclog.rs`,
-  `pagecache.rs`, `lib.rs`) are the owner's to see before any of it is committed.
-  `framestore` as `port`'s fourth module allowed to hold `unsafe` the owner approved in
-  writing. aarch64's mapping log is no longer a `Vec`.
+  frames, aarch64's log, lint rule R7, the records) and three fixes older than it are
+  COMMITTED (2026-11-29, at the owner's word) as nine commits on `feat/frame-backed-tpht`:
+  three fixes in the committed code's own form (`9b44557` a written data page leaves the
+  page cache; `e6bb100` aarch64's fault handler waits an eviction out; `ae3b144` aarch64's
+  fork unwind frees no frame the cache owns), then the `port` store and log (`d0c8715`),
+  x86_64's three pieces (`75d0566`), the page cache's table (`2dcde79`), aarch64's log
+  (`501c4a4`), the lint rule (`95e4ef5`) and the records (`22c662d`). `main` was
+  fast-forwarded to `22c662d`, fourteen commits over the remote, and pushed with the
+  branches. aarch64's mapping log is no longer a `Vec`. What CI then found, and the fix
+  for it, is the bullet after the long one.
 - **No default store, and what follows it (owner's decision, 2026-11-28).** Asked why the
   heap-backed store stayed the default, the answer was that it kept the page cache's shard out
   of the mapping-log change — inertia, not a verdict: that shard is the M10 cap (1,024 home
@@ -560,9 +560,8 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   frame allocator as its own piece of work. What was built is the next bullet.
 - **Frame-backed TPHT: one store and one two-CPU log in `port`, the page cache's table and
   aarch64's log on them; and three fixes found by running the gates many times
-  (2026-11-28, on `feat/frame-backed-tpht`, on the mapping-log branch; nine commits' worth
-  of change in the working tree when this was written, none committed: the owner sees each
-  cumulative `port/src` diff first).**
+  (2026-11-28, on `feat/frame-backed-tpht`, on the mapping-log branch; committed the next
+  day as the nine commits the short bullet names, at the owner's word).**
   - *What it is.* `port/src/framestore.rs`: `FrameStore<F>`, a TPHT's words in page frames,
     over `Frames` — three functions an architecture gives it (take a zeroed frame, give it
     back, the kernel's address of a frame). `port/src/proclog.rs`: `ProcLog`, the mapping
@@ -646,6 +645,54 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
     series) it ran 10 times: 10 passes, no kill, `dropped_text=16 dropped_data=16
     evict_calls=2 reclaimed=32`. Each of the eight code commits builds alone, and the page
     cache's tests pass in the first fix's commit, on the committed cache.
+- **Committed and pushed (2026-11-29); what CI found.** At the owner's word ("commit all
+  nine, then get it all into main then push main and all the branches") the nine commits
+  were made from the trees that had been verified, each commit's tree compared with its
+  saved tree afterwards; `main` was fast-forwarded to `22c662d`; and `main` and the
+  branches went in one atomic push (`fix/evictor-reverse-map`, `feat/tpht-mapping-log`,
+  `feat/frame-backed-tpht`, and six older local branches whose tips were already on the
+  remote). `phase-02/design-lock` was not pushed: it has one old commit on a history that
+  has diverged from its remote.
+  - *CI on `22c662d`* — the first CI run of any of these fourteen commits. `gates`: 13 of
+    13 green, aarch64's memory pressure and the flaky net-smoke included. `xtask`: 9 of
+    10 — the host `tests` job failed. Its log could not be read from this machine (the
+    token stored in `gh` is invalid, and the Actions API rate-limits an anonymous caller;
+    statuses were read through the jobs URL, which needs no login), so the failure was
+    reproduced instead: the suite run forty times on four cores failed once, in
+    `pagecache::tests::inserts_across_many_doublings_from_four_threads_all_stay_findable`,
+    with `a doubled table has room for the block it takes over: BanksFull`.
+  - *The cause.* The growing table's protocol, as both consumers wrote it. The next table
+    is built outside the critical section (it takes page frames, and on aarch64 maps an
+    alias for each), and the table it was doubled from may be replaced whole in that
+    time: another CPU finishing a replacement is about a thousand inserts, and four
+    inserting threads manage that while one of them is taking frames. Installed all the
+    same, the stale table was the "double" of a table its own size, every block moved
+    into it found one block where the move counts on two, and the overflow banks filled.
+    This was a kernel bug, not a test's: two CPUs paging in one image at once could have
+    reached it. It had passed every earlier run because it needs that interleaving.
+  - *The fix.* `GrowingTpht::replace_with` takes a table only while it is the double of
+    the current one and hands anything else back unused; the page cache and the mapping
+    log build again from the table that is there. Each of the three has a test of that
+    exact interleaving, by a per-thread seam between the building and the installing, and
+    each of the three fails with the guard removed.
+  - *And the premise the move rests on, made true.* Reading the move again showed its
+    premise — a doubled table has room at home for the block it takes over — held for
+    spread keys only: a block that collected a long chain while it waited to be moved
+    would need the new table's banks, and those are sized by measurement. Probed: three
+    thousand keys that land in one block of a 256-block table panicked the table the
+    same way, and a binary crafted to fault such pages could have panicked the kernel.
+    Now a block never holds more than two blocks' worth.  An insert that finds its
+    block's home full and its chain as long as a block asks for the block's move, or
+    the table's doubling, instead of a place on the chain.  For spread keys that is
+    never reached (it takes a block of 33 where the mean is at most 18); for crafted
+    ones the table grows until they fit.
+  - *Found by the same loop, and fixed with it.* A second intermittent failure, in the
+    tests only: the evictor counters are process-wide, tests assert on them, and nine
+    page-cache tests that could change them did not hold the lock the others do. Every
+    test that can change them holds it now.
+  - *Lesson.* The verification before the push ran the suite about a dozen times. A
+    failure one in forty needs a hundred runs to show, and the first CI run of a stack is
+    a verification step of its own: "green" is said after it, not before.
 - Plan Phase 5 with /gsd-plan-phase 5
 - When Phase 13 is planned (`/gsd-plan-phase 13`): its plan carries `SCALE-03` and `STOR-08` to `STOR-13`
   (`.planning/REQUIREMENTS.md`, Storage Engine; `.planning/ROADMAP.md`, Phase 13), with the legs each names, and

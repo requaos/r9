@@ -28,6 +28,15 @@
 //! where they were, and a key lives in the old table exactly while its old
 //! home block is at or past the watermark.
 //!
+//! **A block never holds more than two blocks' worth.**  A block's move
+//! puts every entry at home in the two blocks it maps onto, so the move
+//! counts on the old block holding at most two home blocks' worth of
+//! entries.  Rather than assume it of the keys — a block that collected a
+//! long chain while it waited to be moved would need the new table's banks,
+//! and those are sized by measurement — [`GrowingTpht::insert`] asks for
+//! such a block's move, or the table's doubling, when its home is full and
+//! its chain is as long as a block, instead of adding to the chain.
+//!
 //! **Reads are lock-free; writes and steps are the consumer's to serialise.**
 //! [`GrowingTpht::lookup`], [`GrowingTpht::remove`] and
 //! [`GrowingTpht::for_each`] take `&self` and take no lock of their own
@@ -46,7 +55,11 @@
 //! - *A step builds no store.*  The next table is built by
 //!   [`GrowingTpht::build_next`] and handed to `replace_with`, so a consumer
 //!   takes a store's memory (frames, for a kernel) outside its critical
-//!   section and swaps inside it.  Moving a block buffers its entries, at
+//!   section and swaps inside it.  The table it doubled may be replaced
+//!   whole in that time, so `replace_with` takes the new table only while
+//!   it is still the double of the current one; one built for a table that
+//!   was replaced meanwhile comes back unused, and the consumer builds
+//!   again from the table that is there.  Moving a block buffers its entries, at
 //!   most one home block's worth, on the heap.
 //! - *A replaced table is handed back, never dropped here.*  The step that
 //!   empties it returns it, for the consumer to free once no reader can be
@@ -147,6 +160,12 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Table<WORDS, S> {
         self.shard.spilled()
     }
 
+    /// The entries one home block holds, at home and on its chain (tests).
+    #[cfg(test)]
+    pub(crate) fn block_load(&self, block: usize) -> usize {
+        self.shard.block_load(block)
+    }
+
     /// Call `f` with `(key, value)` for every entry, block by block.
     pub fn for_each(&self, mut f: impl FnMut(u64, [u64; WORDS])) {
         self.shard.for_each_home(&mut |value: [u64; WORDS]| f(value[0], value));
@@ -189,7 +208,8 @@ pub enum Insert {
 /// What a step hands back, for the consumer to free once no reader can be in
 /// it.
 pub struct Handback<const WORDS: usize, S: TphtStore<WORDS>> {
-    /// A table the step did not need (a replacement was already on).
+    /// A table the step did not need: a replacement was already on, or the
+    /// table is not the double of the one it would replace.
     pub unused: Option<Table<WORDS, S>>,
     /// The table a replacement has emptied.
     pub replaced: Option<Table<WORDS, S>>,
@@ -403,6 +423,15 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             (_, _, Some(current)) => (current, self.old.get().is_some()),
             _ => unreachable!("a table is built above"),
         };
+        let home = home_block(key, table.blocks());
+        // A block never holds more than a doubled table can take over at
+        // home, two blocks' worth: that is what makes `move_one`'s premise
+        // hold for every distribution of keys, not only for spread ones.
+        // The entry that would be past it asks for its block to be moved (or
+        // the table doubled) instead of a place at the end of the chain.
+        if table.shard.block_holds_two_blocks_worth(home) {
+            return Ok(Insert::Replace { block: home, in_new });
+        }
         match table.shard.insert(key, value, |candidate| candidate[0] == key) {
             Ok(_) => {
                 self.len.fetch_add(1, Ordering::Relaxed);
@@ -410,7 +439,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
                 Ok(Insert::Done)
             }
             Err(TphtError::HomeFull | TphtError::BanksFull) => {
-                Ok(Insert::Replace { block: home_block(key, table.blocks()), in_new })
+                Ok(Insert::Replace { block: home, in_new })
             }
             Err(error) => Err(error),
         }
@@ -447,13 +476,25 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
     /// Install `next` as the table to fill, making the current one the old
     /// table, and move the old blocks up to and including `block`.  Only
-    /// while no replacement is in progress; otherwise `next` comes back
-    /// unused and the blocks are moved all the same.
+    /// while no replacement is in progress, and only when `next` is the
+    /// double of the current table ([`Table::doubled`] of its blocks);
+    /// otherwise `next` comes back unused and the blocks are moved all the
+    /// same.
+    ///
+    /// The second rule is what keeps a consumer's two critical sections
+    /// one step.  A consumer builds `next` outside them (a step builds no
+    /// store), and the table it doubled may be replaced whole in that time:
+    /// another CPU may finish a replacement, and begin and finish the one
+    /// after it.  Installed all the same, such a table would be the
+    /// "double" of a table its own size, every block moved into it would
+    /// find one block where [`Self::move_one`] counts on two, and the
+    /// premise of that method would fail.  A consumer that gets `next` back
+    /// builds again, from the table that is there.
     pub fn replace_with(&mut self, next: Table<WORDS, S>, block: usize) -> Handback<WORDS, S> {
         self.stepped(|me| {
             let mut handback = Handback::default();
             match me.current.take() {
-                Some(previous) if me.old.get().is_none() => {
+                Some(previous) if me.old.get().is_none() && next.blocks() == previous.blocks() * 2 => {
                     me.old.set(previous);
                     me.current.set(next);
                     me.watermark.store(0, Ordering::Relaxed);
@@ -569,6 +610,13 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// Move the next old block into the new table: its entries go in
     /// first, then leave the old table.  The replaced table comes back when
     /// the last block has moved.
+    ///
+    /// Every entry goes in at home, so none can fail.  The old block holds
+    /// at most two blocks' worth of entries ([`Self::insert`] asks for a
+    /// full block's move rather than a longer chain), and the two new blocks
+    /// it maps onto are empty until it moves: a key of the old block lives in
+    /// the old table exactly while its block is at or past the watermark, so
+    /// no entry of the new table is one of its keys yet.
     fn move_one(&mut self) -> Option<Table<WORDS, S>> {
         let block = self.watermark.load(Ordering::Relaxed);
         let old = self.old.get()?;
@@ -947,6 +995,88 @@ mod tests {
         assert!(handback.replaced.is_none());
         assert_eq!(table.blocks(), 4, "the replacement in progress is untouched");
         assert!(table.replacing());
+    }
+
+    /// A consumer builds the next table outside its critical section, and
+    /// another of its CPUs may finish a whole replacement in that time.  A
+    /// table doubled from the one that was current then is not the double of
+    /// the one it finds, and is not installed: as the "double" of a table
+    /// its own size, it would give every moved block one block where the
+    /// move counts on two.
+    #[test]
+    fn a_next_table_doubled_from_a_table_replaced_since_comes_back_unused() {
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut model = BTreeMap::new();
+        for key in 1..=12u64 {
+            put(&mut table, key);
+            model.insert(key, value(key));
+        }
+        assert_eq!(table.blocks(), 2, "twelve keys fit the first table, home-only");
+
+        // What one CPU builds, and what another does before it is installed.
+        let next = table.build_next().expect("a boxed table is always had");
+        assert_eq!(next.blocks(), 4);
+        drop(table.replace_with(table.build_next().expect("a boxed table is always had"), 0));
+        drop(table.finish());
+        assert_eq!(table.blocks(), 4);
+        assert!(!table.replacing());
+
+        let handback = table.replace_with(next, 0);
+        let unused = handback.unused.expect("a table the size of the one it finds is not its double");
+        assert_eq!(unused.blocks(), 4, "and it is the one that was built");
+        assert!(handback.replaced.is_none());
+        assert_eq!(table.blocks(), 4, "nothing was installed");
+        assert!(!table.replacing(), "no replacement is on");
+        drop(unused);
+        check(&table, &model, &[13, 14]);
+
+        // Doubled from the table that is there, the next one is taken.
+        let next = table.build_next().expect("a boxed table is always had");
+        let handback = table.replace_with(next, 0);
+        assert!(handback.unused.is_none(), "the double of the current table");
+        assert_eq!(table.blocks(), 8);
+        assert!(table.replacing());
+        drop(table.finish());
+        check(&table, &model, &[13, 14]);
+    }
+
+    /// A block never holds more than two blocks' worth.  Keys that all land
+    /// in one block would otherwise give it a chain as long as the banks,
+    /// and the block's move would need the new table's.  The entry that
+    /// would be past two blocks' worth asks for the block's move instead,
+    /// and the table grows until the keys fit; every block of every table
+    /// along the way holds at most that much, so a move never needs a bank.
+    #[test]
+    fn a_block_never_holds_more_than_two_blocks_worth() {
+        // Banks from the first table, so that a chain can exist at all.
+        let mut table = Log::new(Growth { start_blocks: 4, banked_from: 4, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut rng = SplitMix64(0x0000_0000_0000_1c0f);
+        let mut model = BTreeMap::new();
+        let mut moves = 0;
+        while model.len() < miri_scaled(400, 40) {
+            let key = rng.next();
+            if feistel::split(key, 2).0 != 0 {
+                continue; // not a key of block 0 at four blocks
+            }
+            let before = table.blocks();
+            put(&mut table, key);
+            model.insert(key, value(key));
+            if table.blocks() != before {
+                moves += 1;
+            }
+            for (name, part) in [("the old table's", table.old.get()), ("the current table's", table.current.get())] {
+                if let Some(part) = part {
+                    for block in 0..part.blocks() {
+                        let load = part.block_load(block);
+                        assert!(load <= 2 * super::super::HOME_SLOTS, "{name} block {block} holds {load} entries");
+                    }
+                }
+            }
+        }
+        // Twice under Miri's forty keys, more with four hundred.
+        assert!(moves >= 2, "the keys of one block made the table grow ({moves} doublings)");
+        drop(table.finish());
+        check(&table, &model, &[1, 2, 3]);
     }
 
     #[test]

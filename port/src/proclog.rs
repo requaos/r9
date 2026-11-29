@@ -91,6 +91,16 @@ const TAKEN: &str = "mapping log: taken under the insert";
 #[cfg(test)]
 static STEPS_HELD_OFF: AtomicUsize = AtomicUsize::new(0);
 
+// Test seam, per thread: armed, the next table an insert builds on that
+// thread is preceded, between its building and its installing, by another
+// CPU's whole replacement (`ProcLog::another_cpu_replaces_in_the_gap`).
+// One-shot.  (A plain comment: rustdoc does not document a macro
+// invocation.)
+#[cfg(test)]
+thread_local! {
+    static ANOTHER_CPU_REPLACES_IN_THE_GAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What a process keeps for one page of its address space.
 pub trait Record: Copy {
     /// The page the record is for, page-aligned.
@@ -231,20 +241,37 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
                         let walking = &self.walking;
                         Self::release(&self.readers, Self::stepped(walking, || self.table.finish()));
                     }
-                    if self.table.replacing() {
-                        // The block is one of the old table's own.
-                        let walking = &self.walking;
-                        Self::release(&self.readers, Self::stepped(walking, || self.table.move_to(block)));
-                    } else {
+                    // The next table is built before the lock, and in that
+                    // time the table it was doubled from may be replaced
+                    // whole by another CPU.  It goes in only while it is
+                    // still the double of the one it finds; otherwise it
+                    // comes back unused and is built again, from the table
+                    // that is there.
+                    loop {
+                        if self.table.replacing() {
+                            // The block is one of the old table's own.
+                            let walking = &self.walking;
+                            Self::release(&self.readers, Self::stepped(walking, || self.table.move_to(block)));
+                            break;
+                        }
                         let mut next = Some(self.table.build_next().map_err(|_| NO_FRAME)?);
+                        #[cfg(test)]
+                        self.another_cpu_replaces_in_the_gap();
                         let walking = &self.walking;
-                        let back = Self::stepped(walking, || {
+                        let mut unused = None;
+                        let replaced = Self::stepped(walking, || {
                             // A step runs its closure once, on the round that is not held off.
                             let next = next.take().expect("the next table is still to be installed");
-                            self.table.replace_with(next, block)
+                            let back = self.table.replace_with(next, block);
+                            unused = back.unused;
+                            back.replaced
                         });
-                        Self::release(&self.readers, back.unused);
-                        Self::release(&self.readers, back.replaced);
+                        Self::release(&self.readers, replaced);
+                        let not_needed = unused.is_some();
+                        Self::release(&self.readers, unused);
+                        if !not_needed {
+                            break;
+                        }
                     }
                 }
                 Err(TAKEN) => continue,
@@ -298,6 +325,33 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
     #[cfg(test)]
     fn blocks(&self) -> usize {
         self.table.blocks()
+    }
+
+    /// Whether a replacement is on (tests).
+    #[cfg(test)]
+    fn is_replacing(&self) -> bool {
+        self.table.replacing()
+    }
+
+    /// Test seam: once, between the building of the next table and its
+    /// installing — where no lock is held, and another CPU may change the
+    /// structure — do what that CPU may do in the time: begin a replacement
+    /// of its own and finish it.
+    #[cfg(test)]
+    fn another_cpu_replaces_in_the_gap(&mut self) {
+        if !ANOTHER_CPU_REPLACES_IN_THE_GAP.with(|armed| armed.replace(false)) {
+            return;
+        }
+        let walking = &self.walking;
+        Self::stepped(walking, || {
+            if !self.table.replacing() {
+                let spare = self.table.build_next().expect("a heap frame is always had");
+                let back = self.table.replace_with(spare, 0);
+                drop(back.unused);
+                drop(back.replaced);
+            }
+            drop(self.table.finish());
+        });
     }
 
     /// Whether the current table has overflow banks (tests).
@@ -754,6 +808,53 @@ mod tests {
         log.walking.store(false, Ordering::SeqCst);
         assert_eq!(step.join().expect("the step's thread"), 42);
         assert_eq!(STEPS_HELD_OFF.load(Ordering::SeqCst), 1, "held off once, then through");
+    }
+
+    /// The next table is built before the lock, and another CPU may finish
+    /// a whole replacement in that time.  A table doubled from the one that
+    /// was current then is not the double of the one it finds: it is built
+    /// again, from the table that is there.
+    #[test]
+    fn a_table_doubled_from_one_replaced_in_the_gap_is_built_again() {
+        let before = outstanding();
+        let mut log = Log::new();
+        let mut rng = Rng(0x1d5);
+        let mut pages = Vec::new();
+        let record = |log: &mut Log, pages: &mut Vec<usize>, rng: &mut Rng| {
+            let va = loop {
+                let va = rng.page();
+                if log.get(va).is_none() {
+                    break va;
+                }
+            };
+            pages.push(va);
+            log.insert(Rec { va, phys: frame(pages.len()), kind: 1 }).expect("insert");
+        };
+        // Past the first doublings, with no replacement on.
+        while log.blocks() < 256 || log.is_replacing() {
+            record(&mut log, &mut pages, &mut rng);
+        }
+        let was = log.blocks();
+
+        // Inserts go on until one asks for room with no replacement on.
+        ANOTHER_CPU_REPLACES_IN_THE_GAP.with(|armed| armed.set(true));
+        let mut asked = 0;
+        while log.blocks() == was {
+            record(&mut log, &mut pages, &mut rng);
+            asked += 1;
+            assert!(asked < 1_000_000, "an insert asks for room");
+        }
+        assert_eq!(log.blocks(), was * 4, "doubled from the table that is there, the double of the one the first next table was built for");
+        // The replacement so begun is stepped to its end by the inserts.
+        while log.is_replacing() {
+            record(&mut log, &mut pages, &mut rng);
+        }
+        for (i, &va) in pages.iter().enumerate() {
+            assert_eq!(log.get(va).map(|rec| rec.phys), Some(frame(i + 1)), "page {va:#x}");
+        }
+        assert_eq!(log.len(), pages.len());
+        drop(log);
+        assert_eq!(outstanding(), before, "every frame comes back");
     }
 
     /// The place under the lock never builds a table: a log found empty

@@ -183,6 +183,26 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> ChainedTphtOverflow<WORDS, S> {
         Ok(())
     }
 
+    /// The entries on `block`'s chain: a walk of it, for the writer that
+    /// serialises the block and is about to add to it (never the lookup
+    /// path).  A node that is not published ends the count there.
+    pub fn chain_len(&self, block: usize) -> usize {
+        let (first, second) = self.candidate_banks(block);
+        let mut link = self.store.chain_head(block).load(Ordering::Acquire);
+        let mut len = 0;
+        while link != END {
+            let (choice, index) = decode(link);
+            let bank = if choice == 0 { first } else { second };
+            let node = self.store.node(bank, index);
+            if node.state.load(Ordering::Acquire) != LIVE {
+                break;
+            }
+            len += 1;
+            link = node.next.load(Ordering::Acquire);
+        }
+        len
+    }
+
     /// Look `key` up in `block`'s overflow chain: the 16-bit fingerprint is
     /// the first check, the full 64-bit key stored in the node is the second.
     pub fn lookup(&self, block: usize, key: u64) -> Option<[u64; WORDS]> {

@@ -71,8 +71,12 @@
 //! lets go of the lock, builds the next table outside it, takes the lock
 //! again to swap it in, and is tried once more; one old block moves every
 //! four inserts, inside the lock; a replaced table's frames go back after
-//! it.  `PageCacheError::Full` now means only that no frame could be had
-//! for the table a page needs: the cache then stays as it is.
+//! it.  In the time that build takes the table may be replaced whole by
+//! another CPU, so the next table goes in only while it is still the
+//! double of the one it finds, and is built again from that one otherwise
+//! (until 2026-11-29 it went in whatever it found).  `PageCacheError::Full`
+//! now means only that no frame could be had for the table a page needs:
+//! the cache then stays as it is.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -227,6 +231,16 @@ impl From<TphtError> for PageCacheError {
 
 /// A droppable queue entry: the key, its frame and its kind.
 type Droppable = (PageKey, PhysAddr, PageKind);
+
+// Test seam, per thread: armed, the next table an insert builds on that
+// thread is preceded, between its building and its installing, by another
+// CPU's whole replacement (`PageCache::another_cpu_replaces_in_the_gap`).
+// One-shot.  (A plain comment: rustdoc does not document a macro
+// invocation.)
+#[cfg(test)]
+thread_local! {
+    static ANOTHER_CPU_REPLACES_IN_THE_GAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Words in a record: the key, then the frame with its kind and generation.
 const WORDS: usize = 2;
@@ -440,24 +454,63 @@ impl<F: Frames> PageCache<F> {
     /// the old table's blocks, or in the new one's when `in_new`): finish a
     /// replacement the entry is headed into, move the old blocks up to its
     /// own, or — no replacement on — build the next table outside the lock
-    /// and swap it in inside.  A table built for a replacement another CPU
-    /// began meanwhile comes back unused.
+    /// and swap it in inside.
+    ///
+    /// Two critical sections with a build between them, and in that time
+    /// the structure is anyone's.  A replacement another CPU began makes
+    /// the table unneeded, and its blocks are the ones to move.  A
+    /// replacement another CPU finished makes the table wrong: no longer
+    /// the double of the one it finds.  Until 2026-11-29 it was installed
+    /// all the same, as the "double" of a table its own size, and the
+    /// blocks then moved into it had nowhere to go (`a doubled table has
+    /// room for the block it takes over`, the panic four inserting threads
+    /// met once in some forty runs).  So it is installed only if the table
+    /// it was doubled from is still the one there, and built again from
+    /// the one that is.
     fn make_room(&self, block: usize, in_new: bool) -> Result<(), PageCacheError> {
+        /// What the second critical section found.
+        enum Found {
+            /// Our table is in: the replacement is ours.
+            Installed,
+            /// Another's replacement is on: it takes this block too.
+            Replacing,
+            /// The table was replaced whole since ours was doubled from it.
+            MovedOn,
+        }
         if in_new {
             self.under(|state, freed| freed.extend(state.table.finish()));
         }
-        let (replacing, blocks) = self.under(|state, _| (state.table.replacing(), state.table.blocks()));
-        if replacing {
-            self.under(|state, freed| freed.extend(state.table.move_to(block)));
-        } else {
-            let next = Table::<WORDS, FrameStore<F>>::doubled(blocks, Growth::CACHE)?;
-            self.under(|state, freed| {
-                let back = state.table.replace_with(next, block);
-                freed.extend(back.unused);
-                freed.extend(back.replaced);
+        loop {
+            let (replacing, blocks) = self.under(|state, _| (state.table.replacing(), state.table.blocks()));
+            if replacing {
+                self.under(|state, freed| freed.extend(state.table.move_to(block)));
+                return Ok(());
+            }
+            let mut next = Some(Table::<WORDS, FrameStore<F>>::doubled(blocks, Growth::CACHE)?);
+            #[cfg(test)]
+            self.another_cpu_replaces_in_the_gap();
+            let found = self.under(|state, freed| {
+                if state.table.blocks() != blocks {
+                    Found::MovedOn
+                } else if state.table.replacing() {
+                    // Another's replacement of the same table: `block` is
+                    // one of its old table's own.
+                    freed.extend(state.table.move_to(block));
+                    Found::Replacing
+                } else {
+                    let next = next.take().expect("a table is installed once");
+                    let back = state.table.replace_with(next, block);
+                    freed.extend(back.unused);
+                    freed.extend(back.replaced);
+                    Found::Installed
+                }
             });
+            drop(next);
+            match found {
+                Found::Installed | Found::Replacing => return Ok(()),
+                Found::MovedOn => continue,
+            }
         }
-        Ok(())
     }
 
     /// Mark a cached data frame as written: the page LEAVES the cache —
@@ -673,6 +726,34 @@ impl<F: Frames> PageCache<F> {
         self.under(|state, _| state.table.blocks())
     }
 
+    /// Whether a replacement is on, and how many old blocks are left to
+    /// move (host tests).
+    #[cfg(test)]
+    pub(crate) fn replacing(&self) -> (bool, usize) {
+        self.under(|state, _| (state.table.replacing(), state.table.blocks_to_move()))
+    }
+
+    /// Test seam: once, between the building of the next table and its
+    /// installing — where nothing is held, and another CPU may change the
+    /// structure — do what that CPU may do in the time: begin a replacement
+    /// of its own and finish it.
+    #[cfg(test)]
+    fn another_cpu_replaces_in_the_gap(&self) {
+        if !ANOTHER_CPU_REPLACES_IN_THE_GAP.with(|armed| armed.replace(false)) {
+            return;
+        }
+        self.under(|state, freed| {
+            if !state.table.replacing() {
+                let spare = Table::<WORDS, FrameStore<F>>::doubled(state.table.blocks(), Growth::CACHE)
+                    .expect("a table for the test");
+                let back = state.table.replace_with(spare, 0);
+                freed.extend(back.unused);
+                freed.extend(back.replaced);
+            }
+            freed.extend(state.table.finish());
+        });
+    }
+
     /// Frames the table holds, the directory's own included (host tests).
     #[cfg(test)]
     pub(crate) fn frames_held(&self) -> usize {
@@ -836,6 +917,12 @@ mod tests {
 
     /// `evict_one` with an arch evictor that takes whatever it is offered
     /// and maps nothing: the cache's own choice.
+    ///
+    /// The evictor counters are process-wide, and other tests assert on
+    /// them: every test that may change them, this helper's callers
+    /// included, holds `stats_test_guard()` for its length, or it changes
+    /// them under a test that is reading them (seen once in 108 runs of the
+    /// binary on 2026-11-29).
     fn take_victim(cache: &Cache, is_pinned: impl Fn(PhysAddr) -> bool) -> Option<EvictionCandidate> {
         cache.evict_one(is_pinned, |_| EvictOutcome::Dropped(None)).map(|(candidate, _)| candidate)
     }
@@ -844,6 +931,7 @@ mod tests {
     /// both mappings are recorded.
     #[test]
     fn shared_text_maps_one_frame_into_two_processes() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(7, 3);
         cache.insert_text(key, pa(10)).unwrap();
@@ -986,6 +1074,7 @@ mod tests {
     /// cached for every other process.
     #[test]
     fn remove_proc_rmaps_keeps_shared_text_cached() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(3, 0);
         cache.insert_text(key, pa(40)).unwrap();
@@ -1003,6 +1092,7 @@ mod tests {
     /// ids pack to distinct keys; a cold lookup is `None`.
     #[test]
     fn adjacent_keys_are_distinct_and_cold_lookup_is_none() {
+        let _stats = crate::palloc::stats_test_guard();
         let keys = [PageKey::new(1, 1), PageKey::new(1, 2), PageKey::new(2, 1)];
         for (i, a) in keys.iter().enumerate() {
             for b in &keys[i + 1..] {
@@ -1080,6 +1170,7 @@ mod tests {
     /// nothing.
     #[test]
     fn claim_records_the_mapping_with_the_lookup() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(11, 1);
         let entry = RmapEntry { proc_slot: 4, page_va: 0x5000 };
@@ -1111,6 +1202,7 @@ mod tests {
     /// recorded no entry at all.
     #[test]
     fn insert_or_claim_joins_the_frame_another_cpu_inserted() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(11, 2);
         let mine = RmapEntry { proc_slot: 1, page_va: 0x1000 };
@@ -1223,11 +1315,45 @@ mod tests {
         assert_eq!(outstanding(), before, "every frame comes back");
     }
 
+    /// The next table is built outside the lock, and in that time another
+    /// CPU may finish a whole replacement.  A table doubled from the one
+    /// that was current then is not the double of the one it finds.  Until
+    /// 2026-11-29 it was installed all the same, as the "double" of a table
+    /// its own size: the blocks then moved into it had nowhere to go, which
+    /// is the panic `a doubled table has room for the block it takes over`
+    /// that four inserting threads met once in some forty runs.
+    #[test]
+    fn a_table_doubled_from_one_replaced_in_the_gap_is_built_again() {
+        let before = outstanding();
+        let cache = cache();
+        let pages = 2000u32;
+        for i in 0..pages {
+            cache.insert_text(PageKey::new(9, i), pa(0x20_0000 + u64::from(i))).unwrap();
+        }
+        cache.under(|state, freed| freed.extend(state.table.finish()));
+        let was = cache.blocks();
+
+        // An insert found its block full in the old table's own blocks.
+        ANOTHER_CPU_REPLACES_IN_THE_GAP.with(|armed| armed.set(true));
+        cache.make_room(0, false).unwrap();
+
+        let (replacing, to_move) = cache.replacing();
+        assert_eq!(cache.blocks(), was * 4, "doubled from the table that is there, the double of the one the first next table was built for");
+        assert!(replacing, "the replacement is on");
+        assert_eq!(to_move, was * 2 - 1, "and one block of that table has moved");
+        for i in [0u32, 1, 999, pages - 1] {
+            assert_eq!(cache.lookup(PageKey::new(9, i)).map(|page| page.pa), Some(pa(0x20_0000 + u64::from(i))), "page {i}");
+        }
+        drop(cache);
+        assert_eq!(outstanding(), before, "every frame comes back");
+    }
+
     /// A mapping that is not installed after all drops its entry again;
     /// the frame is then an unmapped one and is reclaimed without the arch
     /// evictor.
     #[test]
     fn an_uninstalled_mapping_drops_its_entry() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(11, 3);
         let entry = RmapEntry { proc_slot: 5, page_va: 0x7000 };
@@ -1255,6 +1381,7 @@ mod tests {
     /// must be first, so the frame is never droppable without it.
     #[test]
     fn add_rmap_records_an_installed_mapping_once() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(11, 4);
         let entry = RmapEntry { proc_slot: 6, page_va: 0x9000 };
@@ -1272,6 +1399,7 @@ mod tests {
     /// entries).
     #[test]
     fn a_frame_the_arch_keeps_stays_cached() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let a = PageKey::new(12, 1);
         let b = PageKey::new(12, 2);
@@ -1320,6 +1448,7 @@ mod tests {
     /// leaves the queue and the cache with its entries.
     #[test]
     fn a_dirtied_frame_leaves_the_cache_and_the_queue() {
+        let _stats = crate::palloc::stats_test_guard();
         let cache = cache();
         let key = PageKey::new(12, 4);
         let entry = RmapEntry { proc_slot: 1, page_va: 0x1000 };
