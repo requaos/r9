@@ -271,7 +271,7 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
 /// behind when the other fails.
 fn map_cached_frame(
     proc: &mut Proc,
-    cache: &PageCache,
+    cache: &PageCache<crate::maplog::ArchFrames>,
     key: PageKey,
     entry: RmapEntry,
     page_va: usize,

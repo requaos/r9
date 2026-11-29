@@ -10,9 +10,9 @@
 /// 2. supplies the frame-zeroing callback (through a reusable kernel alias)
 ///    and the live evictor callback (`crate::fault::evict_re_readable_pages`).
 ///
-/// The live `palloc.hash` image page cache (`port::pagecache`) is created
-/// here at boot and published through a `'static` handle the fault and proc
-/// paths share.
+/// The live `palloc.hash` image page cache (`port::pagecache`) is a static
+/// whose table is frames, built by the first insert: boot takes nothing for
+/// it.  Its frames come from `crate::maplog::ArchFrames`.
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::vm::Entry;
@@ -27,6 +27,7 @@ use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
 use port::palloc::{self as palloc, FRAME_SIZE, PageAlloc};
+use crate::maplog::ArchFrames;
 use port::pagecache::PageCache;
 use port::{
     mcslock::{Lock, LockNode},
@@ -35,11 +36,6 @@ use port::{
 
 #[cfg(not(test))]
 use port::println;
-
-/// TPHT home blocks backing `palloc.hash` (DEBT-04 bank sizing is applied by
-/// `PageCache::new`).  Enough for the boot image's text/untouched-data pages
-/// with headroom; the whole structure lives on the 4 MiB kernel heap.
-const PAGE_CACHE_BLOCKS: usize = 1024;
 
 /// The portable Roaring frame allocator (MEM-07).  Its internal pool state
 /// runs under an `IrqSpinLock` at `LockRank::PageAlloc` (70).  Constructed at
@@ -61,8 +57,11 @@ static ALLOCATED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 /// One-shot boot marker guard (the marker prints after the console exists).
 static PALLOC_INFO_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// The live `palloc.hash` image page cache (MEM-16), set once at boot.
-static PAGE_CACHE: AtomicPtr<PageCache> = AtomicPtr::new(core::ptr::null_mut());
+/// The live `palloc.hash` image page cache (MEM-16).  A static: its table
+/// is frames, taken as the cache fills and never from the kernel heap
+/// (until 2026-11-28 it was 1,024 home blocks on the heap, about 19,000
+/// pages however much RAM the machine had).
+static PAGE_CACHE: PageCache<ArchFrames> = PageCache::new();
 
 /// The reusable kernel VA used to zero/retarget one frame at a time.
 static ZERO_ALIAS_VA: AtomicUsize = AtomicUsize::new(0);
@@ -73,19 +72,17 @@ static ZERO_ALIAS_STATE: AtomicUsize = AtomicUsize::new(0);
 /// `PAGE_ALLOC` is never held across `zero_frame`.
 static ZERO_ALIAS_LOCK: Lock<()> = Lock::new("palloc_zero_alias", ());
 
-/// The live image page cache, if boot created it.
-pub fn page_cache() -> Option<&'static PageCache> {
-    let ptr = PAGE_CACHE.load(Ordering::Acquire);
-    if ptr.is_null() {
+/// The live image page cache.  Always there in the kernel; `None` in a
+/// host test, which has no page allocator to take the table's frames from
+/// (the cache is `port`'s to test, on heap pages).
+pub fn page_cache() -> Option<&'static PageCache<ArchFrames>> {
+    if cfg!(test) {
         return None;
     }
-    // SAFETY: the pointer was produced by `Box::into_raw` in
-    // `init_page_allocator` and is published only once, before any user
-    // process runs; it is never freed, so the `'static` borrow is valid.
-    Some(unsafe { &*ptr })
+    Some(&PAGE_CACHE)
 }
 
-/// Seed the Roaring pools from the DTB and create the image page cache.
+/// Seed the Roaring pools from the DTB.
 pub fn init_page_allocator(
     dt: &DeviceTree,
     used_ranges: impl Iterator<Item = PhysRange>,
@@ -107,15 +104,6 @@ pub fn init_page_allocator(
     // The High-Water Pager: seed ~15% clean before the first allocation.
     // `zero_frame` establishes the reusable alias on its first call.
     let _ = page_alloc().refill_clean_pool(zero_frame);
-
-    // The Flattened-TPHT image page cache (MEM-16).  A failure is loud at
-    // this point (the heap is live), but a 4 MiB arena could be tight on a
-    // heavily loaded profile: leave the cache absent rather than abort the
-    // boot, and the fault path degrades to private pages.
-    if let Ok(cache) = PageCache::new(PAGE_CACHE_BLOCKS) {
-        let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(cache));
-        PAGE_CACHE.store(raw, Ordering::Release);
-    }
 
     Ok(())
 }
@@ -312,6 +300,10 @@ pub fn usage_bytes() -> (usize, usize) {
         println!(
             "palloc: managed_frames={total_frames} low_water={low_water} page_cache={cache_state}"
         );
+        // The TPHT frames' contract on this machine, proven once now that
+        // the console exists: a frame taken is reached at its kernel alias,
+        // and given back the alias is gone.
+        crate::maplog::selftest();
     }
     (used_frames.saturating_mul(FRAME_SIZE), total_frames.saturating_mul(FRAME_SIZE))
 }

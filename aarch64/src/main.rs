@@ -11,6 +11,7 @@ mod allocator;
 mod deviceutil;
 mod io;
 mod kmem;
+mod maplog;
 mod pagealloc;
 mod param;
 mod platform;

@@ -676,6 +676,23 @@ pub fn clear_leaf_pte(
     Some(pa)
 }
 
+/// Tear one kernel leaf mapping down, allocating nothing: under `KERNEL_VM`
+/// (the walk must not meet another CPU's recursive dance), clear the level-3
+/// entry for `va` in the kernel root, then invalidate that VA across the
+/// Inner Shareable domain.  Whether a leaf was there.  For a frame whose
+/// `KZERO + pa` alias is no longer wanted — one going back to the
+/// allocator — and only with no other lock held.
+pub fn clear_kernel_leaf(va: usize) -> bool {
+    let node = LockNode::new();
+    let _kernel_vm = KERNEL_VM.lock(&node);
+    let mut root = kernel_pagetable();
+    let cleared = clear_leaf_pte(&mut root, RootPageTableType::Kernel, va).is_some();
+    if cleared {
+        tlbi_vae1is(va);
+    }
+    cleared
+}
+
 /// `TLBI VAE1IS`: invalidate the EL1&0 stage-1 translation for one VA across
 /// the Inner Shareable domain, ordered after the caller's PTE store.
 pub fn tlbi_vae1is(va: usize) {

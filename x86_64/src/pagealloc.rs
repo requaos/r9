@@ -16,8 +16,9 @@
 ///    once the map exists, so no per-frame mapping is needed),
 /// 4. wires the live evictor callback (`crate::proc::evict_re_readable_pages`),
 ///    and
-/// 5. creates the live `palloc.hash` image page cache (`port::pagecache`),
-///    published through a `'static` handle the fault and proc paths share.
+/// 5. publishes the live `palloc.hash` image page cache (`port::pagecache`)
+///    as a static: its table is page frames, built by the first insert, so
+///    boot takes nothing for it and it is never a fixed size.
 ///
 /// The prohibition the construction honors: the allocator is seeded ONLY
 /// from the map's type-1 (available) entries.  Type-3 ACPI-reclaimable
@@ -32,11 +33,6 @@ use port::palloc::{self as palloc, FRAME_SIZE, PageAlloc};
 use port::pagecache::PageCache;
 
 use crate::platform::q35::mb2::{self, Facts};
-
-/// TPHT home blocks backing `palloc.hash` (DEBT-04 bank sizing is applied
-/// by `PageCache::new`).  Enough for the boot image's text/untouched-data
-/// pages with headroom; the structure lives on the 32 MiB kernel heap.
-const PAGE_CACHE_BLOCKS: usize = 1024;
 
 /// The most type-1 ranges the seeding considers: the firmware map's own
 /// cap (mb2::MAX_RANGES).
@@ -62,19 +58,20 @@ static ALLOCATED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 /// One-shot boot marker guard (the marker prints after the console exists).
 static PALLOC_INFO_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// The live `palloc.hash` image page cache (MEM-16), set once at boot.
-static PAGE_CACHE: AtomicPtr<PageCache> = AtomicPtr::new(core::ptr::null_mut());
+/// The live `palloc.hash` image page cache (MEM-16).  A static: its table
+/// is frames, taken as the cache fills and never from the kernel heap
+/// (until 2026-11-28 it was 1,024 home blocks on the heap, about 19,000
+/// pages however much RAM the machine had).
+static PAGE_CACHE: PageCache<crate::maplog::ArchFrames> = PageCache::new();
 
-/// The live image page cache, if boot created it.
-pub fn page_cache() -> Option<&'static PageCache> {
-    let ptr = PAGE_CACHE.load(Ordering::Acquire);
-    if ptr.is_null() {
+/// The live image page cache.  Always there in the kernel; `None` in a
+/// host test, which has no page allocator to take the table's frames from
+/// (the cache is `port`'s to test, on heap pages).
+pub fn page_cache() -> Option<&'static PageCache<crate::maplog::ArchFrames>> {
+    if cfg!(test) {
         return None;
     }
-    // SAFETY: the pointer was produced by `Box::into_raw` in
-    // `init_page_allocator` and is published only once, before any user
-    // process runs; it is never freed, so the `'static` borrow is valid.
-    Some(unsafe { &*ptr })
+    Some(&PAGE_CACHE)
 }
 
 /// Why the seeding failed: the frame allocator's error, and — when the
@@ -272,14 +269,6 @@ pub fn init_page_allocator(facts: &Facts, kernel_phys_end: u64) -> Result<(), In
     // The High-Water Pager: seed the clean pool to its target before the
     // first allocation.
     let _ = page_alloc().refill_clean_pool(zero_frame);
-
-    // The Flattened-TPHT image page cache (MEM-16).  A failure leaves the
-    // cache absent rather than aborting the boot; the fault path then
-    // degrades to private pages.
-    if let Ok(cache) = PageCache::new(PAGE_CACHE_BLOCKS) {
-        let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(cache));
-        PAGE_CACHE.store(raw, Ordering::Release);
-    }
 
     Ok(())
 }

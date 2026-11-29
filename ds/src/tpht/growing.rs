@@ -93,6 +93,11 @@ impl Growth {
     /// start; banks and doubling at 85% from 256 blocks; one old block moved
     /// every four inserts during a replacement.
     pub const LOG: Growth = Growth { start_blocks: 16, banked_from: 256, grow_percent: 85, inserts_per_step: 4 };
+
+    /// The page cache's sizing: 64 blocks to start; banks and doubling at
+    /// 85% from 256 blocks, as the log's; one old block moved every four
+    /// inserts during a replacement.
+    pub const CACHE: Growth = Growth { start_blocks: 64, banked_from: 256, grow_percent: 85, inserts_per_step: 4 };
 }
 
 /// One table at one size.
@@ -107,6 +112,24 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Table<WORDS, S> {
         let banks = if banked { banks_for_occupancy(blocks, growth.grow_percent) } else { 0 };
         let shard = FlattenedTphtShard::<WORDS, NoProbe, S>::with_banks_and_probe(blocks, banks, NoProbe)?;
         Ok(Self { shard, banked })
+    }
+
+    /// The first table of a growing one sized by `growth`: what
+    /// [`GrowingTpht::build_first`] builds, without needing the table.
+    /// Takes a store; changes nothing.  A consumer whose table sits behind
+    /// a lock it may not take a store under builds this outside the lock
+    /// and hands it to [`GrowingTpht::install_first`].
+    pub fn first(growth: Growth) -> Result<Self, TphtError> {
+        Self::build(growth.start_blocks, &growth)
+    }
+
+    /// The table that replaces one of `blocks` home blocks in a growing
+    /// one sized by `growth`: what [`GrowingTpht::build_next`] builds, from
+    /// the block count alone.  Takes a store; changes nothing.  Built
+    /// outside the lock and handed to [`GrowingTpht::replace_with`]; a
+    /// table whose turn was taken by another comes back from there unused.
+    pub fn doubled(blocks: usize, growth: Growth) -> Result<Self, TphtError> {
+        Self::build(blocks.checked_mul(2).ok_or(TphtError::BadBlockCount)?, &growth)
     }
 
     /// The home blocks of the table.
@@ -146,8 +169,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Table<WORDS, S> {
 
     /// The table this one is replaced by: twice the blocks.
     fn double(&self, growth: &Growth) -> Result<Self, TphtError> {
-        let blocks = self.blocks().checked_mul(2).ok_or(TphtError::BadBlockCount)?;
-        Self::build(blocks, growth)
+        Table::doubled(self.blocks(), *growth)
     }
 }
 
@@ -396,7 +418,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
     /// Build the first table.  Allocates; changes nothing.
     pub fn build_first(&self) -> Result<Table<WORDS, S>, TphtError> {
-        Table::build(self.growth.start_blocks, &self.growth)
+        Table::first(self.growth)
     }
 
     /// Build the table that replaces the current one (the first table, when

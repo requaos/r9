@@ -3,9 +3,10 @@
 //!
 //! The cache maps `(image_id, page_idx)` to one physical frame that every
 //! process running the image can map.  Keys are the exact 64-bit packing
-//! `((image_id as u64) << 32) | (page_idx as u64)`; the full key is stored
-//! in the TPHT value so a fingerprint match is verified against the whole
-//! key (no collision aliasing).
+//! `((image_id as u64) << 32) | (page_idx as u64)`; the record is two
+//! words with the key first, then the frame with its kind and generation
+//! above it, and the full key in the record is what a fingerprint match is
+//! verified against (no collision aliasing).
 //!
 //! Only *re-readable* pages are cacheable and droppable (D-14, D-15):
 //!
@@ -20,9 +21,9 @@
 //! evictor, a fork asking whether a parent's data page is still untouched,
 //! and exit's ownership test.
 //!
-//! Every writer, rmap mutation and queue mutation runs under `Lock` at
-//! `LockRank::PageCache` (Rank 20), strictly below `PROC_TABLE` (50) and
-//! `PAGE_ALLOC` (70).
+//! Every operation runs under `Lock` at `LockRank::PageCache` (Rank 20),
+//! lookups included, strictly below `PROC_TABLE` (50) and `PAGE_ALLOC`
+//! (70).
 //!
 //! **The reverse map is the evictor's map from a frame to its mappings.**
 //! No arch walks process logs to find them.  That is sound only under three
@@ -52,17 +53,34 @@
 //! Unmapped frames (no entry left) cost nothing to reclaim: `evict_one`
 //! hands them back without calling the arch evictor.
 //!
-//! TPHT sizing follows DEBT-04's production rule:
-//! `banks_for_occupancy(num_blocks, 85)` (twice the measured worst-case
-//! spill at 85% occupancy).
+//! **The table grows, and lives in frames.**  It is a [`GrowingTpht`] over
+//! [`FrameStore`] (the structure and the frames of the per-process mapping
+//! log): 64 home blocks to start, banks and doubling at 85% from 256
+//! blocks on, the banks by DEBT-04's rule (`banks_for_occupancy`, twice
+//! the measured worst-case spill).  Until 2026-11-28 it was a fixed 1,024
+//! home blocks on the kernel heap — about 19,000 pages however much RAM
+//! the machine had (SCALE-AUDIT M10), and nothing that grows with the
+//! machine may come from that heap (SCALE-01).  Now the cache is as large
+//! as what it caches: boot takes nothing for it, and the first table is
+//! built by the first insert.
+//!
+//! *Growing under the lock.*  Every operation holds `PAGE_CACHE`, so the
+//! table has no lock-free reader and needs no reader ticket.  What a step
+//! may not do is take a frame under that lock: the frame allocator's
+//! reclaim runs the evictor, which takes it.  So an insert that needs room
+//! lets go of the lock, builds the next table outside it, takes the lock
+//! again to swap it in, and is tried once more; one old block moves every
+//! four inserts, inside the lock; a replaced table's frames go back after
+//! it.  `PageCacheError::Full` now means only that no frame could be had
+//! for the table a page needs: the cache then stays as it is.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use ds::tpht::flattened::{FlattenedTphtShard, banks_for_occupancy};
-use ds::tpht::store::BoxedStore;
-use ds::tpht::{NoProbe, TphtError};
+use ds::tpht::TphtError;
+use ds::tpht::growing::{Growth, GrowingTpht, Insert, Table};
 
+use crate::framestore::{FrameStore, Frames};
 use crate::mcslock::{Lock, LockNode};
 use crate::mem::PhysAddr;
 use crate::palloc::{
@@ -187,12 +205,13 @@ pub fn rmap_entries_live(rmaps: &[RmapEntry], is_live: impl FnMut(&RmapEntry) ->
 pub enum PageCacheError {
     /// The key is already cached.
     Exists,
-    /// The TPHT's overflow banks are full.
+    /// No frame could be had for the table the page needs: the cache stays
+    /// as it is, and the page is not cached.
     Full,
     /// The physical address is not page-aligned or does not fit the packed
     /// value word.
     BadValue,
-    /// The TPHT rejected the block count.
+    /// The table cannot double again.
     BadBlockCount,
 }
 
@@ -209,12 +228,21 @@ impl From<TphtError> for PageCacheError {
 /// A droppable queue entry: the key, its frame and its kind.
 type Droppable = (PageKey, PhysAddr, PageKind);
 
+/// Words in a record: the key, then the frame with its kind and generation.
+const WORDS: usize = 2;
+
+type CacheTable<F> = GrowingTpht<WORDS, FrameStore<F>>;
+
+/// What an insert under the lock came back with.
+enum Placed {
+    In,
+    Room { block: usize, in_new: bool },
+}
+
 /// The mutable cache state, always taken under `PAGE_CACHE` (Rank 20).
-struct CacheState {
-    /// On the kernel heap, said here in so many words: no store is a
-    /// default, and nothing that names one can drift onto a fixed heap
-    /// without saying so.
-    shard: FlattenedTphtShard<2, NoProbe, BoxedStore<2>>,
+struct CacheState<F: Frames> {
+    /// The table, on frames; it starts small and doubles as it fills.
+    table: CacheTable<F>,
     /// `key -> [(proc_slot, page_va)]` for shared frames.
     rmap: BTreeMap<u64, Vec<RmapEntry>>,
     /// FIFO of cacheable, currently droppable pages.
@@ -223,44 +251,52 @@ struct CacheState {
     generation: u64,
 }
 
-/// The `palloc.hash` image page cache.
-pub struct PageCache {
-    state: Lock<CacheState>,
+/// The `palloc.hash` image page cache, its table in frames from `F`.
+pub struct PageCache<F: Frames> {
+    state: Lock<CacheState<F>>,
 }
 
-impl PageCache {
-    /// Build a cache over `num_blocks` TPHT home blocks with DEBT-04's
-    /// production bank sizing for 85% occupancy.
-    pub fn new(num_blocks: usize) -> Result<Self, PageCacheError> {
-        let banks = banks_for_occupancy(num_blocks, 85);
-        let shard = FlattenedTphtShard::<2, NoProbe, BoxedStore<2>>::with_banks(num_blocks, banks)?;
-        Ok(Self {
+impl<F: Frames> PageCache<F> {
+    /// An empty cache.  Its table is frames and is built by the first
+    /// insert, so a cache can be a static and boot takes nothing for it.
+    pub const fn new() -> Self {
+        Self {
             state: Lock::new_ranked(
                 "palloc_hash",
                 LockRank::PageCache,
                 CacheState {
-                    shard,
+                    table: GrowingTpht::new(Growth::CACHE),
                     rmap: BTreeMap::new(),
                     droppable: VecDeque::new(),
                     generation: 0,
                 },
             ),
-        })
+        }
+    }
+
+    /// Run `f` under `PAGE_CACHE`.  Whatever `f` puts in `freed` — a table
+    /// the structure no longer reaches — is dropped once the lock is gone:
+    /// its frames go back outside `PAGE_CACHE`, by the hundred.
+    fn under<T>(&self, f: impl FnOnce(&mut CacheState<F>, &mut Vec<Table<WORDS, FrameStore<F>>>) -> T) -> T {
+        let mut freed = Vec::new();
+        let node = LockNode::new();
+        let mut state = self.state.lock(&node);
+        let value = f(&mut state, &mut freed);
+        drop(state);
+        drop(freed);
+        value
     }
 
     /// Look up a cached image page.  A cold or evicted page is `None`.
     pub fn lookup(&self, key: PageKey) -> Option<CachedPage> {
-        let node = LockNode::new();
-        let state = self.state.lock(&node);
-        let packed = key.packed();
-        let found = state.shard.lookup(packed, |value| value[1] == packed);
-        let Some(found) = found else {
-            record_cache_miss();
-            return None;
-        };
-        record_cache_hit();
-        let (pa, kind) = decode(&found.value)?;
-        Some(CachedPage { key, pa, kind })
+        self.under(|state, _| {
+            let Some(value) = state.table.lookup(key.packed()) else {
+                record_cache_miss();
+                return None;
+            };
+            record_cache_hit();
+            decode(value[1]).map(|(pa, kind)| CachedPage { key, pa, kind })
+        })
     }
 
     /// Look `key` up for a mapping that is about to be installed, and
@@ -273,20 +309,20 @@ impl PageCache {
     /// [`Self::remove_rmap`] if the mapping is not installed after all.
     /// A cold or evicted page is `None`.
     pub fn claim(&self, key: PageKey, entry: RmapEntry) -> Option<CachedPage> {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        let packed = key.packed();
-        let Some(found) = state.shard.lookup(packed, |value| value[1] == packed) else {
-            record_cache_miss();
-            return None;
-        };
-        let Some((pa, kind)) = decode(&found.value) else {
-            record_cache_miss();
-            return None;
-        };
-        push_rmap(&mut state, packed, entry);
-        record_cache_hit();
-        Some(CachedPage { key, pa, kind })
+        self.under(|state, _| {
+            let packed = key.packed();
+            let Some(value) = state.table.lookup(packed) else {
+                record_cache_miss();
+                return None;
+            };
+            let Some((pa, kind)) = decode(value[1]) else {
+                record_cache_miss();
+                return None;
+            };
+            push_rmap(state, packed, entry);
+            record_cache_hit();
+            Some(CachedPage { key, pa, kind })
+        })
     }
 
     /// The miss path's step, in ONE critical section: re-check the cache
@@ -295,9 +331,12 @@ impl PageCache {
     ///
     /// `Ok(Some(page))` names the frame to map, which is `pa` or the other
     /// CPU's frame (the caller frees its own then).  `Err` means the page
-    /// is not cached at all (the table is full, the value is bad): nothing
-    /// was recorded and the caller maps `pa` as a private page.  The
-    /// entry-before-eviction rule of [`Self::claim`] holds here too.
+    /// is not cached at all (no frame could be had for its table, the
+    /// value is bad): nothing was recorded and the caller maps `pa` as a
+    /// private page.  The entry-before-eviction rule of [`Self::claim`]
+    /// holds here too.  An insert that needs room lets go of the lock to
+    /// get it (see the module documentation) and begins the whole step
+    /// again: the re-check is what keeps it one step.
     pub fn insert_or_claim(
         &self,
         key: PageKey,
@@ -305,21 +344,44 @@ impl PageCache {
         kind: PageKind,
         entry: RmapEntry,
     ) -> Result<Option<CachedPage>, PageCacheError> {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        let packed = key.packed();
-        if let Some(found) = state.shard.lookup(packed, |value| value[1] == packed) {
-            let (found_pa, found_kind) = decode(&found.value).ok_or(PageCacheError::BadValue)?;
-            push_rmap(&mut state, packed, entry);
-            record_cache_hit();
-            return Ok(Some(CachedPage { key, pa: found_pa, kind: found_kind }));
+        enum Tried {
+            Done(Result<Option<CachedPage>, PageCacheError>),
+            Room { block: usize, in_new: bool },
+            First,
         }
-        // The re-check this replaces was a lookup of its own: its miss
-        // stays counted, as the join above counts its hit.
-        record_cache_miss();
-        insert_entry_locked(&mut state, key, pa, kind)?;
-        push_rmap(&mut state, packed, entry);
-        Ok(Some(CachedPage { key, pa, kind }))
+        loop {
+            let tried = self.under(|state, freed| {
+                if state.table.needs_table() {
+                    return Tried::First;
+                }
+                let packed = key.packed();
+                if let Some(value) = state.table.lookup(packed) {
+                    let Some((found_pa, found_kind)) = decode(value[1]) else {
+                        return Tried::Done(Err(PageCacheError::BadValue));
+                    };
+                    push_rmap(state, packed, entry);
+                    record_cache_hit();
+                    return Tried::Done(Ok(Some(CachedPage { key, pa: found_pa, kind: found_kind })));
+                }
+                // The re-check this replaces was a lookup of its own: its
+                // miss stays counted, as the join above counts its hit.
+                record_cache_miss();
+                match insert_entry_locked(state, key, pa, kind) {
+                    Err(error) => Tried::Done(Err(error)),
+                    Ok(Placed::In) => {
+                        push_rmap(state, packed, entry);
+                        entered(state, key, pa, kind, freed);
+                        Tried::Done(Ok(Some(CachedPage { key, pa, kind })))
+                    }
+                    Ok(Placed::Room { block, in_new }) => Tried::Room { block, in_new },
+                }
+            });
+            match tried {
+                Tried::Done(result) => return result,
+                Tried::Room { block, in_new } => self.make_room(block, in_new)?,
+                Tried::First => self.ensure_table()?,
+            }
+        }
     }
 
     /// Cache a shared text frame (mapped read-only by every process).
@@ -332,10 +394,70 @@ impl PageCache {
         self.insert_entry(key, pa, PageKind::UntouchedData)
     }
 
+    /// Put the page in the cache, making room outside the lock as often as
+    /// it takes.
     fn insert_entry(&self, key: PageKey, pa: PhysAddr, kind: PageKind) -> Result<(), PageCacheError> {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        insert_entry_locked(&mut state, key, pa, kind)
+        enum Tried {
+            Done(Result<(), PageCacheError>),
+            Room { block: usize, in_new: bool },
+            First,
+        }
+        loop {
+            let tried = self.under(|state, freed| {
+                if state.table.needs_table() {
+                    return Tried::First;
+                }
+                match insert_entry_locked(state, key, pa, kind) {
+                    Err(error) => Tried::Done(Err(error)),
+                    Ok(Placed::In) => {
+                        entered(state, key, pa, kind, freed);
+                        Tried::Done(Ok(()))
+                    }
+                    Ok(Placed::Room { block, in_new }) => Tried::Room { block, in_new },
+                }
+            });
+            match tried {
+                Tried::Done(result) => return result,
+                Tried::Room { block, in_new } => self.make_room(block, in_new)?,
+                Tried::First => self.ensure_table()?,
+            }
+        }
+    }
+
+    /// Build the first table, outside the lock, and install it inside: no
+    /// frame may be taken under `PAGE_CACHE`.  Only reached once the
+    /// insert's own critical section found no table, so it costs a second
+    /// lock round trip once in the cache's life; one built for a table
+    /// that another CPU installed meanwhile comes back unused, and is
+    /// freed after the lock.
+    fn ensure_table(&self) -> Result<(), PageCacheError> {
+        let first = Table::<WORDS, FrameStore<F>>::first(Growth::CACHE)?;
+        self.under(|state, freed| freed.extend(state.table.install_first(first)));
+        Ok(())
+    }
+
+    /// Make room for an insert whose home block is `block` (numbered in
+    /// the old table's blocks, or in the new one's when `in_new`): finish a
+    /// replacement the entry is headed into, move the old blocks up to its
+    /// own, or — no replacement on — build the next table outside the lock
+    /// and swap it in inside.  A table built for a replacement another CPU
+    /// began meanwhile comes back unused.
+    fn make_room(&self, block: usize, in_new: bool) -> Result<(), PageCacheError> {
+        if in_new {
+            self.under(|state, freed| freed.extend(state.table.finish()));
+        }
+        let (replacing, blocks) = self.under(|state, _| (state.table.replacing(), state.table.blocks()));
+        if replacing {
+            self.under(|state, freed| freed.extend(state.table.move_to(block)));
+        } else {
+            let next = Table::<WORDS, FrameStore<F>>::doubled(blocks, Growth::CACHE)?;
+            self.under(|state, freed| {
+                let back = state.table.replace_with(next, block);
+                freed.extend(back.unused);
+                freed.extend(back.replaced);
+            });
+        }
+        Ok(())
     }
 
     /// Mark a cached data frame as written: the page LEAVES the cache —
@@ -354,30 +476,30 @@ impl PageCache {
     /// Returns whether a page left: false for a frame the cache does not
     /// hold as untouched data (never cached, already written, or text).
     pub fn mark_data_dirty(&self, pa: PhysAddr) -> bool {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        let mut left = false;
-        let mut at = 0;
-        while at < state.droppable.len() {
-            let (key, frame, kind) = state.droppable[at];
-            if frame != pa || kind != PageKind::UntouchedData {
-                at += 1;
-                continue;
+        self.under(|state, _| {
+            let mut left = false;
+            let mut at = 0;
+            while at < state.droppable.len() {
+                let (key, frame, kind) = state.droppable[at];
+                if frame != pa || kind != PageKind::UntouchedData {
+                    at += 1;
+                    continue;
+                }
+                state.droppable.remove(at);
+                let packed = key.packed();
+                if state.table.lookup(packed).is_some_and(|value| value[1] & PA_MASK == pa.addr())
+                    && state.table.remove(packed)
+                {
+                    record_cache_remove();
+                }
+                state.rmap.remove(&packed);
+                left = true;
             }
-            state.droppable.remove(at);
-            let packed = key.packed();
-            if let Some(found) = state.shard.lookup(packed, |value| value[1] == packed)
-                && decode(&found.value).is_some_and(|(cached, _)| cached == pa)
-                && state.shard.remove(packed, |value| value[1] == packed)
-            {
-                record_cache_remove();
-            }
-            state.rmap.remove(&packed);
-            left = true;
-        }
-        record_cache_droppable(state.droppable.len());
-        left
+            record_cache_droppable(state.droppable.len());
+            left
+        })
     }
+
     /// Record that `proc_slot` maps `key` at `page_va`, for a mapping that
     /// is already installed (its leaf is in place and the process's record
     /// names the frame) and whose frame is not in the cache yet.
@@ -387,28 +509,26 @@ impl PageCache {
     /// it as unmapped and free it.  A fault installing a mapping uses
     /// [`Self::claim`] instead.
     pub fn add_rmap(&self, key: PageKey, entry: RmapEntry) {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        push_rmap(&mut state, key.packed(), entry);
+        self.under(|state, _| push_rmap(state, key.packed(), entry));
     }
 
     /// Forget an entry whose mapping was not installed after all (the
     /// arch unwound a failed page-in).  Returns whether it was there.
     pub fn remove_rmap(&self, key: PageKey, entry: RmapEntry) -> bool {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        let packed = key.packed();
-        let Some(entries) = state.rmap.get_mut(&packed) else {
-            return false;
-        };
-        let Some(at) = entries.iter().position(|stored| *stored == entry) else {
-            return false;
-        };
-        entries.remove(at);
-        if entries.is_empty() {
-            state.rmap.remove(&packed);
-        }
-        true
+        self.under(|state, _| {
+            let packed = key.packed();
+            let Some(entries) = state.rmap.get_mut(&packed) else {
+                return false;
+            };
+            let Some(at) = entries.iter().position(|stored| *stored == entry) else {
+                return false;
+            };
+            entries.remove(at);
+            if entries.is_empty() {
+                state.rmap.remove(&packed);
+            }
+            true
+        })
     }
 
     /// Drop every mapping owned by `proc_slot` (exit/exec).  Cached frames
@@ -420,22 +540,22 @@ impl PageCache {
     /// entry without a record always means "being installed or being
     /// dismantled": the evictor leaves such a frame alone until this runs.
     pub fn remove_proc_rmaps(&self, proc_slot: u16) -> usize {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-        let mut removed = 0;
-        let mut empty = Vec::new();
-        for (packed, entries) in state.rmap.iter_mut() {
-            let before = entries.len();
-            entries.retain(|entry| entry.proc_slot != proc_slot);
-            removed += before - entries.len();
-            if entries.is_empty() {
-                empty.push(*packed);
+        self.under(|state, _| {
+            let mut removed = 0;
+            let mut empty = Vec::new();
+            for (packed, entries) in state.rmap.iter_mut() {
+                let before = entries.len();
+                entries.retain(|entry| entry.proc_slot != proc_slot);
+                removed += before - entries.len();
+                if entries.is_empty() {
+                    empty.push(*packed);
+                }
             }
-        }
-        for packed in empty {
-            state.rmap.remove(&packed);
-        }
-        removed
+            for packed in empty {
+                state.rmap.remove(&packed);
+            }
+            removed
+        })
     }
 
     /// Reclaim one droppable frame: choose it, let the arch evictor try it,
@@ -470,104 +590,129 @@ impl PageCache {
         is_pinned: impl Fn(PhysAddr) -> bool,
         mut evict: impl FnMut(&EvictionCandidate) -> EvictOutcome,
     ) -> Option<(EvictionCandidate, Option<usize>)> {
-        let node = LockNode::new();
-        let mut state = self.state.lock(&node);
-
-        // Pass 1: an unmapped page.  Only the first mapped entry is held
-        // out of the queue (the oldest, tried first in pass 2); the rest
-        // keep their FIFO order.
-        let mut oldest_mapped: Option<Droppable> = None;
-        for _ in 0..state.droppable.len() {
-            let Some(entry) = state.droppable.pop_front() else {
-                break;
-            };
-            if is_pinned(entry.1) {
-                record_pinned_skipped();
-                state.droppable.push_back(entry);
-                continue;
-            }
-            if state.rmap.get(&entry.0.packed()).is_some_and(|entries| !entries.is_empty()) {
-                if oldest_mapped.is_none() {
-                    oldest_mapped = Some(entry);
-                } else {
+        self.under(|state, _| {
+            // Pass 1: an unmapped page.  Only the first mapped entry is held
+            // out of the queue (the oldest, tried first in pass 2); the rest
+            // keep their FIFO order.
+            let mut oldest_mapped: Option<Droppable> = None;
+            for _ in 0..state.droppable.len() {
+                let Some(entry) = state.droppable.pop_front() else {
+                    break;
+                };
+                if is_pinned(entry.1) {
+                    record_pinned_skipped();
                     state.droppable.push_back(entry);
+                    continue;
                 }
-                continue;
-            }
-            // A stale queue entry (its key left the hash already) is
-            // dropped here; an unmapped page is reclaimed as it is.
-            if let Some(candidate) = take_droppable(&mut state, entry) {
-                if let Some(held) = oldest_mapped.take() {
-                    state.droppable.push_front(held);
+                if state.rmap.get(&entry.0.packed()).is_some_and(|entries| !entries.is_empty()) {
+                    if oldest_mapped.is_none() {
+                        oldest_mapped = Some(entry);
+                    } else {
+                        state.droppable.push_back(entry);
+                    }
+                    continue;
                 }
-                record_cache_droppable(state.droppable.len());
-                return Some((candidate, None));
-            }
-        }
-
-        // Pass 2: every page left is mapped — the oldest first.
-        let mut next = oldest_mapped;
-        let passes = state.droppable.len() + usize::from(next.is_some());
-        for _ in 0..passes {
-            let entry = match next.take() {
-                Some(entry) => entry,
-                None => match state.droppable.pop_front() {
-                    Some(entry) => entry,
-                    None => break,
-                },
-            };
-            // The entries pinned in pass 1 came back round to the queue:
-            // they are not offered either.
-            if is_pinned(entry.1) {
-                record_pinned_skipped();
-                state.droppable.push_back(entry);
-                continue;
-            }
-            match try_evict(&mut state, entry, &mut evict) {
-                Tried::Reclaimed(candidate, va) => {
+                // A stale queue entry (its key left the hash already) is
+                // dropped here; an unmapped page is reclaimed as it is.
+                if let Some(candidate) = take_droppable(state, entry) {
+                    if let Some(held) = oldest_mapped.take() {
+                        state.droppable.push_front(held);
+                    }
                     record_cache_droppable(state.droppable.len());
-                    return Some((candidate, va));
+                    return Some((candidate, None));
                 }
-                Tried::Undroppable | Tried::Stale => {}
-                Tried::Kept => state.droppable.push_back(entry),
             }
-        }
-        record_cache_droppable(state.droppable.len());
-        None
+
+            // Pass 2: every page left is mapped — the oldest first.
+            let mut next = oldest_mapped;
+            let passes = state.droppable.len() + usize::from(next.is_some());
+            for _ in 0..passes {
+                let entry = match next.take() {
+                    Some(entry) => entry,
+                    None => match state.droppable.pop_front() {
+                        Some(entry) => entry,
+                        None => break,
+                    },
+                };
+                // The entries pinned in pass 1 came back round to the queue:
+                // they are not offered either.
+                if is_pinned(entry.1) {
+                    record_pinned_skipped();
+                    state.droppable.push_back(entry);
+                    continue;
+                }
+                match try_evict(state, entry, &mut evict) {
+                    Tried::Reclaimed(candidate, va) => {
+                        record_cache_droppable(state.droppable.len());
+                        return Some((candidate, va));
+                    }
+                    Tried::Undroppable | Tried::Stale => {}
+                    Tried::Kept => state.droppable.push_back(entry),
+                }
+            }
+            record_cache_droppable(state.droppable.len());
+            None
+        })
     }
 
     /// The number of droppable queue entries (host tests).
     #[cfg(test)]
     pub(crate) fn droppable_len(&self) -> usize {
-        let node = LockNode::new();
-        self.state.lock(&node).droppable.len()
+        self.under(|state, _| state.droppable.len())
     }
 
     /// The reverse-map entries of `key`, in order (host tests).
     #[cfg(test)]
     pub(crate) fn rmap_of(&self, key: PageKey) -> Vec<RmapEntry> {
-        let node = LockNode::new();
-        self.state.lock(&node).rmap.get(&key.packed()).cloned().unwrap_or_default()
+        self.under(|state, _| state.rmap.get(&key.packed()).cloned().unwrap_or_default())
+    }
+
+    /// Home blocks of the current table (host tests).
+    #[cfg(test)]
+    pub(crate) fn blocks(&self) -> usize {
+        self.under(|state, _| state.table.blocks())
+    }
+
+    /// Frames the table holds, the directory's own included (host tests).
+    #[cfg(test)]
+    pub(crate) fn frames_held(&self) -> usize {
+        self.under(|state, _| {
+            let mut held = 0;
+            state.table.each_store(&mut |store: &crate::framestore::FrameStore<F>| held += store.held());
+            held
+        })
     }
 }
 
-/// Decode `(pa, kind)` from a TPHT value word pair.
-fn decode(value: &[u64; 2]) -> Option<(PhysAddr, PageKind)> {
-    let meta = value[0] >> PA_BITS;
+impl<F: Frames> Default for PageCache<F> {
+    fn default() -> Self {
+        PageCache::new()
+    }
+}
+
+/// Decode `(pa, kind)` from a record's second word.
+fn decode(word: u64) -> Option<(PhysAddr, PageKind)> {
+    let meta = word >> PA_BITS;
     let kind = PageKind::from_bit(meta >> 1);
-    Some((PhysAddr::new(value[0] & PA_MASK), kind))
+    Some((PhysAddr::new(word & PA_MASK), kind))
 }
 
 /// Add an entry under the lock, once (the same entry twice is once).
-fn push_rmap(state: &mut CacheState, packed: u64, entry: RmapEntry) {
+fn push_rmap<F: Frames>(state: &mut CacheState<F>, packed: u64, entry: RmapEntry) {
     let entries = state.rmap.entry(packed).or_default();
     if !entries.contains(&entry) {
         entries.push(entry);
     }
 }
 
-/// [`PageCache::insert_entry`] with the lock held.
-fn insert_entry_locked(state: &mut CacheState, key: PageKey, pa: PhysAddr, kind: PageKind) -> Result<(), PageCacheError> {
+/// [`PageCache::insert_entry`] with the lock held: the table's part alone.
+/// Room being needed is not an error: the caller gets it outside the lock.
+fn insert_entry_locked<F: Frames>(
+    state: &mut CacheState<F>,
+    key: PageKey,
+    pa: PhysAddr,
+    kind: PageKind,
+) -> Result<Placed, PageCacheError> {
     if pa.addr() & (crate::palloc::FRAME_SIZE as u64 - 1) != 0 || pa.addr() > PA_MASK {
         return Err(PageCacheError::BadValue);
     }
@@ -575,16 +720,31 @@ fn insert_entry_locked(state: &mut CacheState, key: PageKey, pa: PhysAddr, kind:
     let generation = state.generation & ((1 << GENERATION_BITS) - 1);
     state.generation = (generation + 1) & ((1 << GENERATION_BITS) - 1);
     let meta = (generation << 1) | kind.bit();
-    let value = [pa.addr() | (meta << PA_BITS), packed];
-    let inserted = state.shard.insert(packed, value, |candidate| candidate[1] == packed);
-    if let Err(err) = inserted {
-        record_cache_insert_failure();
-        return Err(PageCacheError::from(err));
+    let value = [packed, pa.addr() | (meta << PA_BITS)];
+    match state.table.insert(packed, value) {
+        Ok(Insert::Done) => Ok(Placed::In),
+        Ok(Insert::Replace { block, in_new }) => Ok(Placed::Room { block, in_new }),
+        Err(error) => {
+            record_cache_insert_failure();
+            Err(PageCacheError::from(error))
+        }
     }
+}
+
+/// The page is in the table: it joins the droppable queue, and one old
+/// block moves when one is due.  A table the move empties goes to `freed`,
+/// to be dropped after the lock.
+fn entered<F: Frames>(
+    state: &mut CacheState<F>,
+    key: PageKey,
+    pa: PhysAddr,
+    kind: PageKind,
+    freed: &mut Vec<Table<WORDS, FrameStore<F>>>,
+) {
     state.droppable.push_back((key, pa, kind));
     record_cache_insert();
     record_cache_droppable(state.droppable.len());
-    Ok(())
+    freed.extend(state.table.step());
 }
 
 fn record_evict(kind: PageKind) {
@@ -596,9 +756,9 @@ fn record_evict(kind: PageKind) {
 
 /// Remove an unmapped queue entry from the hash and build the candidate.
 /// Returns `None` for a stale entry (its key was already gone).
-fn take_droppable(state: &mut CacheState, (key, pa, kind): Droppable) -> Option<EvictionCandidate> {
+fn take_droppable<F: Frames>(state: &mut CacheState<F>, (key, pa, kind): Droppable) -> Option<EvictionCandidate> {
     let packed = key.packed();
-    if !state.shard.remove(packed, |value| value[1] == packed) {
+    if !state.table.remove(packed) {
         return None;
     }
     record_cache_remove();
@@ -625,8 +785,8 @@ enum Tried {
 /// by its answer.  The entries leave the reverse map for the call, so
 /// nothing is cloned under the lock; they go back unless the frame is
 /// reclaimed.
-fn try_evict(
-    state: &mut CacheState,
+fn try_evict<F: Frames>(
+    state: &mut CacheState<F>,
     (key, pa, kind): Droppable,
     evict: &mut impl FnMut(&EvictionCandidate) -> EvictOutcome,
 ) -> Tried {
@@ -635,7 +795,7 @@ fn try_evict(
     let mut candidate = EvictionCandidate { key, pa, kind, rmaps };
     match evict(&candidate) {
         EvictOutcome::Dropped(va) => {
-            if !state.shard.remove(packed, |value| value[1] == packed) {
+            if !state.table.remove(packed) {
                 return Tried::Stale;
             }
             record_cache_remove();
@@ -649,7 +809,7 @@ fn try_evict(
         // Written under the evictor: like any written page, the frame is
         // its owner's now, and the entries with it are gone.
         EvictOutcome::DirtyRestored => {
-            if state.shard.remove(packed, |value| value[1] == packed) {
+            if state.table.remove(packed) {
                 record_cache_remove();
             }
             Tried::Undroppable
@@ -660,10 +820,14 @@ fn try_evict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framestore::test_frames::{HeapFrames, budget, outstanding};
     use crate::palloc::{evictor_stats, reset_evictor_stats};
 
-    fn cache() -> PageCache {
-        PageCache::new(16).expect("16 home blocks")
+    /// The cache on the tests' heap pages.
+    type Cache = PageCache<HeapFrames>;
+
+    fn cache() -> Cache {
+        Cache::new()
     }
 
     fn pa(frame: u64) -> PhysAddr {
@@ -672,7 +836,7 @@ mod tests {
 
     /// `evict_one` with an arch evictor that takes whatever it is offered
     /// and maps nothing: the cache's own choice.
-    fn take_victim(cache: &PageCache, is_pinned: impl Fn(PhysAddr) -> bool) -> Option<EvictionCandidate> {
+    fn take_victim(cache: &Cache, is_pinned: impl Fn(PhysAddr) -> bool) -> Option<EvictionCandidate> {
         cache.evict_one(is_pinned, |_| EvictOutcome::Dropped(None)).map(|(candidate, _)| candidate)
     }
 
@@ -971,23 +1135,92 @@ mod tests {
         assert_eq!(cache.lookup(key), None, "reclaimed");
     }
 
-    /// A page the cache cannot take is not claimed: the caller maps it as
-    /// a private page, and no entry is left behind for it.
+    /// A page whose table cannot be had is not cached: the caller maps it
+    /// as a private page, no entry is left behind for it, and every page
+    /// cached before it still is.
     #[test]
-    fn a_page_the_cache_refuses_is_not_claimed() {
-        // One home block: 16 slots and two banks of 255 nodes.
-        let cache = PageCache::new(1).expect("one home block");
-        for i in 0..526u32 {
+    fn a_page_the_cache_has_no_frame_for_is_not_claimed() {
+        let before = outstanding();
+        let cache = cache();
+        assert_eq!(outstanding(), before, "an empty cache holds no frame");
+        for i in 0..200u32 {
             cache.insert_text(PageKey::new(1, i), pa(1_000 + u64::from(i))).unwrap();
         }
-        let key = PageKey::new(1, 526);
+        assert_eq!(cache.blocks(), 64, "still the first table: 200 pages fill no block");
+        // No frame beyond what is held: the table cannot grow any further.
+        budget(outstanding());
+        let mut refused_key = None;
+        let mut cached = Vec::new();
+        for i in 200..3000u32 {
+            let key = PageKey::new(1, i);
+            match cache.insert_text(key, pa(1_000 + u64::from(i))) {
+                Ok(()) => cached.push(key),
+                Err(PageCacheError::Full) => refused_key = refused_key.or(Some(key)),
+                Err(error) => panic!("unexpected {error:?}"),
+            }
+        }
+        let key = refused_key.expect("the table ran out of frames");
         let entry = RmapEntry { proc_slot: 3, page_va: 0x3000 };
-        assert_eq!(
-            cache.insert_or_claim(key, pa(2_000), PageKind::SharedText, entry),
-            Err(PageCacheError::Full)
-        );
+        assert_eq!(cache.insert_or_claim(key, pa(2_000), PageKind::SharedText, entry), Err(PageCacheError::Full));
         assert_eq!(cache.claim(key, entry), None, "and it never got in");
         assert!(cache.rmap_of(key).is_empty(), "a refused page records no entry");
+        for i in 0..200u32 {
+            assert!(cache.lookup(PageKey::new(1, i)).is_some(), "page {i}, cached before, still is");
+        }
+        for key in cached {
+            assert!(cache.lookup(key).is_some(), "{key:?} went in while frames were to be had");
+        }
+        budget(usize::MAX);
+        drop(cache);
+        assert_eq!(outstanding(), before, "every frame comes back");
+    }
+
+    /// The cache is as large as what it caches: 50,000 pages, each found,
+    /// where the fixed table held about 19,000.  Nothing is built until the
+    /// first page, and every frame comes back with the cache.
+    #[test]
+    fn the_table_grows_with_what_is_cached_and_gives_its_frames_back() {
+        let before = outstanding();
+        let cache = cache();
+        assert_eq!(cache.blocks(), 0, "nothing is built until the first page");
+        assert_eq!(outstanding(), before);
+        let pages = 50_000u32;
+        for i in 0..pages {
+            cache.insert_text(PageKey::new(7, i), pa(0x10_0000 + u64::from(i))).unwrap();
+        }
+        // 4096 blocks hold 65,536 slots: the table stopped doubling at 76%.
+        assert!(cache.blocks() >= 4096, "{} blocks for {pages} pages", cache.blocks());
+        for i in [0u32, 1, 999, 19_000, 30_000, pages - 1] {
+            assert_eq!(cache.lookup(PageKey::new(7, i)).map(|page| page.pa), Some(pa(0x10_0000 + u64::from(i))));
+        }
+        drop(cache);
+        assert_eq!(outstanding(), before, "every frame comes back");
+    }
+
+    /// A doubling under way is no excuse for a lost page: inserts that
+    /// cross several doublings from four threads all stay findable.
+    #[test]
+    fn inserts_across_many_doublings_from_four_threads_all_stay_findable() {
+        let before = outstanding();
+        let cache = std::sync::Arc::new(cache());
+        std::thread::scope(|scope| {
+            for image in 0..4u32 {
+                let cache = std::sync::Arc::clone(&cache);
+                scope.spawn(move || {
+                    for i in 0..20_000u32 {
+                        cache.insert_text(PageKey::new(image, i), pa(0x100_0000 + u64::from(image) * 0x100_000 + u64::from(i))).unwrap();
+                    }
+                });
+            }
+        });
+        for image in 0..4u32 {
+            for i in [0u32, 1, 12_345, 19_999] {
+                assert!(cache.lookup(PageKey::new(image, i)).is_some(), "image {image} page {i}");
+            }
+        }
+        assert!(cache.blocks() >= 8192, "{} blocks", cache.blocks());
+        drop(cache);
+        assert_eq!(outstanding(), before, "every frame comes back");
     }
 
     /// A mapping that is not installed after all drops its entry again;
@@ -1110,5 +1343,108 @@ mod tests {
         assert!(rmap_entries_live(&[], |_| false), "no entry is no claim");
         assert!(!rmap_entries_live(&entries, |entry| entry.proc_slot == 1));
         assert!(!rmap_entries_live(&entries, |_| false));
+    }
+    /// The table's doublings on the page-in path, measured on demand (the
+    /// record of 2026-11-28, SCALE-AUDIT M10): each phase's cost, the
+    /// slowest insert in it (the next table being built), a dependent chain
+    /// of lookups, and the eviction of everything, for sequential and for
+    /// scattered keys.  Run it pinned to one core:
+    /// `taskset -c 2 cargo test -p port --lib measure_the_table_s_doublings -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement run on demand for the SCALE-AUDIT record; not part of the test suite"]
+    fn measure_the_table_s_doublings() {
+        use std::time::Instant;
+
+        const PAGES: usize = 300_000;
+        const BASE: u64 = 0x10_0000;
+
+        struct Phase {
+            blocks: usize,
+            inserts: usize,
+            ns: u128,
+            worst: u128,
+        }
+
+        /// Fill the cache with the keys in order and measure every insert.
+        /// The page-in path is `insert_text` on a fresh key; the page's
+        /// frame is `BASE + i`, so a lookup's answer names the next key.
+        fn fill(keys: &[PageKey]) -> (Cache, Vec<Phase>) {
+            let cache = cache();
+            let mut phases = Vec::new();
+            let mut phase = Phase { blocks: cache.blocks(), inserts: 0, ns: 0, worst: 0 };
+            for (i, key) in keys.iter().enumerate() {
+                let started = Instant::now();
+                cache.insert_text(*key, pa(BASE + i as u64)).unwrap();
+                let spent = started.elapsed().as_nanos();
+                let blocks = cache.blocks();
+                if blocks != phase.blocks {
+                    phases.push(phase);
+                    phase = Phase { blocks, inserts: 0, ns: 0, worst: 0 };
+                }
+                phase.inserts += 1;
+                phase.ns += spent;
+                phase.worst = phase.worst.max(spent);
+            }
+            phases.push(phase);
+            (cache, phases)
+        }
+
+        /// A dependent chain of lookups: each one's answer (the page's
+        /// frame) names the next key, so no lookup can start early.
+        fn lookups(cache: &Cache, keys: &[PageKey], rounds: usize) -> f64 {
+            let mut sink = 0u64;
+            let mut at = 0usize;
+            let mut best = f64::MAX;
+            for _ in 0..rounds {
+                let started = Instant::now();
+                for _ in 0..keys.len() {
+                    let page = cache.lookup(keys[at]).expect("cached");
+                    sink = sink.wrapping_add(page.pa.addr());
+                    at = (page.pa.addr() / 4096 - BASE + 1) as usize % keys.len();
+                }
+                best = best.min(started.elapsed().as_nanos() as f64 / keys.len() as f64);
+            }
+            assert_ne!(sink, 0);
+            best
+        }
+
+        fn report(name: &str, keys: &[PageKey]) {
+            let (cache, phases) = fill(keys);
+            let held = cache.frames_held();
+            eprintln!("== {name}: {} pages, {} home blocks, {} frames ({} bytes a page)", keys.len(), cache.blocks(), held, held * 4096 / keys.len());
+            eprintln!("   blocks   inserts   ns/insert   worst insert us");
+            for phase in phases.iter().filter(|phase| phase.inserts > 0) {
+                eprintln!("   {:>7}   {:>7}   {:>9.1}   {:>14.1}", phase.blocks, phase.inserts, phase.ns as f64 / phase.inserts as f64, phase.worst as f64 / 1000.0);
+            }
+            let best = lookups(&cache, keys, 5);
+            eprintln!("   lookup (dependent chain): {best:.1} ns");
+            let mut evicted = 0usize;
+            let started = Instant::now();
+            while cache.evict_one(|_| false, |_| EvictOutcome::Dropped(None)).is_some() {
+                evicted += 1;
+            }
+            eprintln!("   evict {evicted}: {:.1} ns a page", started.elapsed().as_nanos() as f64 / evicted.max(1) as f64);
+        }
+
+        // The size the fixed table held (about 19,000 pages), for
+        // comparison with what the cache used to be.
+        let small: Vec<PageKey> = (0..19_000u32).map(|i| PageKey::new(7, i)).collect();
+        report("sequential keys, 19000 pages (the fixed table's size)", &small);
+
+        let sequential: Vec<PageKey> = (0..PAGES as u32).map(|i| PageKey::new(7, i)).collect();
+        report("sequential keys (one image)", &sequential);
+
+        // Scattered keys: 64 images, each page index a permutation of its
+        // own range far apart in the key space.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut scattered = Vec::with_capacity(PAGES);
+        for i in 0..PAGES {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let page = ((state >> 20) as u32) % (1 << 22);
+            scattered.push(PageKey::new(i as u32 % 64 + 1, page));
+        }
+        scattered.sort_unstable();
+        scattered.dedup();
+        report("scattered keys (64 images)", &scattered);
     }
 }
