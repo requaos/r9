@@ -59,6 +59,17 @@
 # usage: env R9_ISO=… R9_LARGEMEM_LOG=… expect gates/x86_64/large-memory.expect
 
 set timeout 900                    ;# per stage, TCG-sized
+# The 1 GiB load is the one stage that is work rather than waiting.  Under
+# TCG it took 100 s on a sixteen-core host and 274 s on two of that host's
+# efficiency cores (2026-11-29).  On a GitHub runner's two vCPUs the job's
+# first run (2026-11-29) failed after about seventeen minutes in this leg,
+# which is where this stage's 900 s limit falls; the job's log was not
+# readable from the host that wrote this, so the limit is the inference.
+# The stage has a limit of its own; every other stage is unchanged.  (The
+# limit goes into the global `timeout` around the stage — the sibling
+# gates' mechanism; an `expect -timeout` option before a braced block
+# breaks its parsing, as netsoak-r9.expect records.)
+set load_timeout 2700
 # NOTE: log_user stays ON — expect 5.45 writes NOTHING to log_file when
 # log_user is 0 (measured: the capture file would be empty).
 
@@ -181,6 +192,7 @@ stage prompt    {% }
 # --- 2. the load: one process doubles a string to 1 GiB and compares ---
 send {awk 'BEGIN{s="x";for(i=0;i<30;i++)s=s s;n=length(s);if(substr(s,1,n/2)==substr(s,n/2+1))print"MEM-" "OK",n;else print"MEM-" "BAD"}'}
 send "\r"
+set timeout $load_timeout
 expect {
     -re {MEM-OK 1073741824} {
         puts stderr "large-memory-r9-x64: stage ok — a process owns 1 GiB and reads it back intact"
@@ -188,9 +200,10 @@ expect {
     -re {MEM-BAD \d+} {
         fail "the 1 GiB string's halves differ (MEM-BAD): bytes were not read back intact"
     }
-    timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: the 1 GiB load"; cleanup; exit 1 }
+    timeout { puts stderr "large-memory-r9-x64: TIMEOUT at stage: the 1 GiB load (after ${load_timeout}s)"; cleanup; exit 1 }
     eof { puts stderr "large-memory-r9-x64: qemu exited (EOF) at stage: the 1 GiB load"; cleanup; exit 1 }
 }
+set timeout 900
 stage load-prompt {% }
 
 # --- 3. the pool's cardinalities, for the record -------------------------
