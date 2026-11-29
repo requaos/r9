@@ -1144,6 +1144,24 @@ WRAP
               export R9_REQUIRE="pci: bar4 0x180000000+0x4000 above the 4 GiB alias: mapped"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-bar-x64";
           };
+          # SCALE-AUDIT M12: DMA reaches every frame the allocator manages.
+          # The net gate on an 8G guest with palloc_high_first=1 — every
+          # frame the kernel hands out lies above 4 GiB, the NIC's rings
+          # and buffers among them — and the driver requires the line that
+          # says the first such frame was handed out.
+          boot-r9-net-smoke-high-frames-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-net-smoke-high-frames-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MEM="8G"
+              export R9_ISO_APPEND="palloc_high_first=1"
+              export R9_REQUIRE="palloc: first frame above 4 GiB handed out"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-high-frames-x64";
+          };
           boot-r9-net-soak-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-soak-x64" ./nix/gates/soak-r9-net-x64.sh ''

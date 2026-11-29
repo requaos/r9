@@ -143,6 +143,22 @@ impl RoaringBitmap {
         }
     }
 
+    /// The largest value, or `None` when the bitmap is empty.  The last
+    /// chunk holds it (chunks are sorted and never empty) and each
+    /// container knows its own top: a lookup, not a walk.
+    pub fn last(&self) -> Option<u32> {
+        let chunk = self.chunks.last()?;
+        Some((u32::from(chunk.key) << CHUNK_BITS) | u32::from(chunk.container.last_low()?))
+    }
+
+    /// Remove and return the largest value, or `None` when the bitmap is
+    /// empty.
+    pub fn pop_last(&mut self) -> Option<u32> {
+        let value = self.last()?;
+        self.remove(value);
+        Some(value)
+    }
+
     /// Inserts every value in `range`.
     pub fn insert_range(&mut self, range: RangeInclusive<u32>) {
         for value in range {
@@ -555,6 +571,18 @@ impl Container {
 
     fn is_empty(&self) -> bool {
         self.cardinality() == 0
+    }
+
+    /// The largest low value, `None` when the container is empty.
+    fn last_low(&self) -> Option<u16> {
+        match self {
+            Self::Array(values) => values.last().copied(),
+            Self::Bitmap(words, _) => words.iter().rev().position(|&word| word != 0).map(|from_top| {
+                let word = words[words.len() - 1 - from_top];
+                ((words.len() - 1 - from_top) * 64) as u16 + (63 - word.leading_zeros()) as u16
+            }),
+            Self::Run(runs) => runs.last().map(|&(start, length)| start + length),
+        }
     }
 
     fn contains_low(&self, low: u16) -> bool {
@@ -1001,6 +1029,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The top of the bitmap is the model's top after every edit, in
+    /// every container form the five distributions reach.
+    #[test]
+    fn last_is_the_model_s_largest() {
+        for seed in SEEDS {
+            for which in 0..5usize {
+                let mut rng = SplitMix64::new(seed ^ (0x9E37_79B9_7F4A_7C15u64.wrapping_mul(which as u64 + 1)));
+                let mut bitmap = RoaringBitmap::new();
+                let mut model: BTreeSet<u32> = BTreeSet::new();
+                for step in 0..400 + which * 25 {
+                    let value = value_for(&mut rng, which);
+                    if !rng.next_u64().is_multiple_of(5) {
+                        bitmap.insert(value);
+                        model.insert(value);
+                    } else {
+                        bitmap.remove(value);
+                        model.remove(&value);
+                    }
+                    assert_eq!(
+                        bitmap.last(),
+                        model.iter().next_back().copied(),
+                        "last disagrees with the BTreeSet model (seed {seed:#018x}, distribution {which}, step {step})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The ends of the range in each container form: an array holding
+    /// the last value there is, a run container that is one whole chunk,
+    /// and a bitmap container with its top bit set.
+    #[test]
+    fn last_finds_the_top_in_each_container_form() {
+        let mut bitmap = RoaringBitmap::new();
+        assert_eq!(bitmap.last(), None);
+        assert_eq!(bitmap.pop_last(), None);
+
+        bitmap.insert(u32::MAX);
+        assert_eq!(bitmap.last(), Some(u32::MAX));
+
+        bitmap.insert_run(0x1_0000..0x2_0000);
+        assert_eq!(bitmap.last(), Some(u32::MAX));
+        bitmap.remove(u32::MAX);
+        assert_eq!(bitmap.last(), Some(0x1_FFFF));
+
+        // 7 << 16 ..= 7 << 16 | 4998 past ARRAY_MAX: a bitmap container,
+        // topped by its last bit.
+        for value in 0..5000u32 {
+            bitmap.insert((7 << 16) | value);
+        }
+        bitmap.insert((7 << 16) | 0xFFFF);
+        assert_eq!(bitmap.last(), Some((7 << 16) | 0xFFFF));
+        bitmap.remove((7 << 16) | 0xFFFF);
+        assert_eq!(bitmap.last(), Some((7 << 16) | 4999));
+
+        // Popping walks down from the top and empties the bitmap.
+        assert_eq!(bitmap.pop_last(), Some((7 << 16) | 4999));
+        assert_eq!(bitmap.last(), Some((7 << 16) | 4998));
+        bitmap.remove(0x1_FFFF);
+        assert_eq!(bitmap.last(), Some((7 << 16) | 4998), "a chunk emptied of its top value keeps its next");
+        let mut small = RoaringBitmap::new();
+        small.insert(5);
+        small.insert(9);
+        assert_eq!(small.pop_last(), Some(9));
+        assert_eq!(small.pop_last(), Some(5));
+        assert_eq!(small.pop_last(), None);
+        assert!(small.is_empty());
     }
 
     #[test]

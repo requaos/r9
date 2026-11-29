@@ -254,8 +254,12 @@ pub fn init_page_allocator(facts: &Facts, kernel_phys_end: u64) -> Result<(), In
     }
 
     let max_frames = max_frames_from_facts(facts);
+    let high_first = high_first_from_facts(facts);
     let alloc = alloc::boxed::Box::new(PageAlloc::new());
     alloc.init_ranges(span, used.iter().cloned(), max_frames).map_err(InitError::alloc)?;
+    if high_first {
+        alloc.set_high_first();
+    }
     PAGE_ALLOC.store(alloc::boxed::Box::into_raw(alloc), Ordering::Release);
     // The guard page below every kernel stack, then the arena itself
     // (its zeroing runs through the split alias: the proof every page
@@ -271,6 +275,12 @@ pub fn init_page_allocator(facts: &Facts, kernel_phys_end: u64) -> Result<(), In
     let _ = page_alloc().refill_clean_pool(zero_frame);
 
     Ok(())
+}
+
+/// The `palloc_high_first=1` token from the mb2 command line: the pools hand
+/// the machine's highest frames out first (SCALE-AUDIT M12's leg).
+fn high_first_from_facts(facts: &Facts) -> bool {
+    core::str::from_utf8(facts.cmdline()).map(palloc::high_first_bootarg).unwrap_or(false)
 }
 
 /// Parse `palloc_max_frames=<N>` from the mb2 command line (the small-memory
@@ -368,6 +378,9 @@ pub fn usage_bytes() -> (usize, usize) {
     // PAGE_ALLOC (Rank 70) before the UART write.
     if !PALLOC_INFO_LOGGED.swap(true, Ordering::AcqRel) {
         port::println!("palloc: managed_frames={total_frames} low_water={low_water}");
+        if page_alloc().high_first() {
+            port::println!("palloc: the machine's highest frames are handed out first (palloc_high_first=1)");
+        }
     }
     (used_frames.saturating_mul(FRAME_SIZE), total_frames.saturating_mul(FRAME_SIZE))
 }

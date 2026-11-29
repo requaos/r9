@@ -98,6 +98,22 @@ pub fn phys_to_pfn(pa: PhysAddr) -> Result<u32, PageAllocError> {
     u32::try_from(pa.addr() / FRAME_SIZE as u64).map_err(|_| PageAllocError::OutOfBounds)
 }
 
+/// Parse the `palloc_high_first=1` token: the pools hand out the
+/// machine's HIGHEST frames first (the lowest, as always, without it).
+/// A verification leg's knob (.planning/SCALE-AUDIT.md, M12): on an 8
+/// GiB guest every frame the kernel hands out lies above 4 GiB — page
+/// tables, user pages, the NIC's DMA rings — so a driver that addressed
+/// 32 bits, or a kernel path that could not reach such a frame, fails
+/// there instead of on a large machine.
+///
+/// A kernel knob is always `key=value`, never a bare word: the boot
+/// line's pairs parser takes a word without `=` as a continuation of
+/// the pair before it, and a first word without one is a boot panic
+/// (mb2.rs).  Any value but `1` is off.
+pub fn high_first_bootarg(cmdline: &str) -> bool {
+    cmdline.split_whitespace().find_map(|token| token.strip_prefix("palloc_high_first=")) == Some("1")
+}
+
 /// Parse an exact whitespace-delimited `palloc_max_frames=<N>` token.
 ///
 /// `N` must be greater than zero; an absent, malformed, or zero value is
@@ -284,6 +300,10 @@ struct PoolState {
     total_managed: usize,
     low_water: usize,
     target_clean: usize,
+    /// The hand-out order: the highest managed frame first when set (the
+    /// `palloc_high_first` boot token), the lowest otherwise.  Set once
+    /// at boot, before the first frame moves.
+    high_first: bool,
 }
 
 impl PoolState {
@@ -298,6 +318,7 @@ impl PoolState {
             total_managed: 0,
             low_water: LOW_WATER_MIN,
             target_clean: 0,
+            high_first: false,
         }
     }
 }
@@ -451,6 +472,20 @@ impl PageAlloc {
         Ok(())
     }
 
+    /// Hand the machine's highest frames out first ([`high_first_bootarg`]).
+    /// Boot only, after `init_ranges` and before the first frame moves:
+    /// the pools are not re-ordered, the two ends they pop from change.
+    pub fn set_high_first(&self) {
+        let node = LockNode::new();
+        self.state.lock(&node).high_first = true;
+    }
+
+    /// Whether the highest frames are handed out first ([`Self::set_high_first`]).
+    pub fn high_first(&self) -> bool {
+        let node = LockNode::new();
+        self.state.lock(&node).high_first
+    }
+
     /// The number of managed frames.
     pub fn total_managed(&self) -> usize {
         let node = LockNode::new();
@@ -568,9 +603,14 @@ impl PageAlloc {
         let batch: Vec<u32> = {
             let node = LockNode::new();
             let mut state = self.state.lock(&node);
-            let evictable = state.dirty.difference(&state.pinned.union(&state.active));
+            let mut rest = state.dirty.difference(&state.pinned.union(&state.active));
+            let high_first = state.high_first;
             let mut batch = Vec::new();
-            for pfn in evictable.iter().take(max_frames) {
+            // The same order the pools hand frames out in: the lowest
+            // frames of the dirty pool, or its highest when `high_first`.
+            while batch.len() < max_frames {
+                let next = if high_first { rest.pop_last() } else { pop_first(&mut rest) };
+                let Some(pfn) = next else { break };
                 if state.dirty.remove(pfn) {
                     batch.push(pfn);
                 }
@@ -634,7 +674,8 @@ impl PageAlloc {
             {
                 let node = LockNode::new();
                 let mut state = self.state.lock(&node);
-                if let Some(pfn) = pop_first(&mut state.clean) {
+                let popped = if state.high_first { state.clean.pop_last() } else { pop_first(&mut state.clean) };
+                if let Some(pfn) = popped {
                     state.active.insert(pfn);
                     return Ok(pfn_to_phys(pfn));
                 }
@@ -772,6 +813,66 @@ mod tests {
         alloc.init_ranges(frames_phys(64), core::iter::once(hole), None).unwrap();
         assert!(!alloc.is_pinned(30));
         assert_eq!(alloc.unpin_frame(30), Err(PageAllocError::NotAllocated));
+    }
+
+    /// With the high-first order every frame comes off the top: the
+    /// first frame is the last managed one, a frame freed above the
+    /// pool's top is taken before the rest, and the pool runs down to
+    /// the lowest frame.  Without it the first frame is the lowest.
+    #[test]
+    fn high_first_hands_out_the_highest_frames_first() {
+        const N: u64 = 1000;
+        let take = |alloc: &PageAlloc| {
+            alloc.alloc_clean(|_| {}, |_: usize| 0).expect("a frame").addr() / FRAME_SIZE as u64
+        };
+        // The order as ever: the lowest frame first.
+        assert_eq!(take(&allocator(N as usize)), 0);
+
+        let alloc = allocator(N as usize);
+        alloc.set_high_first();
+        assert_eq!(take(&alloc), N - 1, "the last managed frame");
+        let mut prev = take(&alloc);
+        assert_eq!(prev, N - 2);
+        let mut left = N - 2;
+        while left > 0 {
+            let got = take(&alloc);
+            assert_eq!(got, prev - 1, "every frame, descending, to the lowest");
+            prev = got;
+            left -= 1;
+        }
+        assert_eq!(prev, 0);
+        assert!(alloc.alloc_clean(|_| {}, |_: usize| 0).is_err(), "and then no frame");
+
+        // A frame freed above the pool's top comes back before the rest.
+        let alloc = allocator(N as usize);
+        alloc.set_high_first();
+        for _ in 0..N - 2 {
+            take(&alloc);
+        }
+        // The two left are 1 and 0; freeing 500 and 700 puts two higher
+        // frames into the dirty pool than either.
+        alloc.free_frame(PhysAddr::new(500 * FRAME_SIZE as u64)).unwrap();
+        alloc.free_frame(PhysAddr::new(700 * FRAME_SIZE as u64)).unwrap();
+        assert_eq!(take(&alloc), 700);
+        assert_eq!(take(&alloc), 500);
+        assert_eq!(take(&alloc), 1);
+        assert_eq!(take(&alloc), 0);
+    }
+
+    /// The token is a pair whose value is exactly `1`: absent, off, a
+    /// look-alike, and a bare word (which the boot line cannot carry)
+    /// are all off.
+    #[test]
+    fn the_high_first_token_is_a_pair_set_to_one() {
+        assert!(!high_first_bootarg(""));
+        assert!(!high_first_bootarg("init=/amd64/init -c"));
+        assert!(!high_first_bootarg("palloc_high_first"));
+        assert!(!high_first_bootarg("palloc_high_first=0"));
+        assert!(!high_first_bootarg("palloc_high_first=on"));
+        assert!(!high_first_bootarg("palloc_max_frames=16"));
+        assert!(!high_first_bootarg("xpalloc_high_first=1"));
+        assert!(high_first_bootarg("palloc_high_first=1"));
+        assert!(high_first_bootarg("a=1\tpalloc_high_first=1 b=2"));
     }
 
     /// The managed frames are the available range minus the used ranges,
