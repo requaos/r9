@@ -787,7 +787,9 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
             wake: proc::pipe_wake,
             note_pending: proc::note_pending,
         });
-        port::devip::stack::set_clock(platform::timer::ticks);
+        // In milliseconds (timer.rs's `millis`): the stack reads its clock
+        // as ms, and a q35 tick is ten of them.
+        port::devip::stack::set_clock(platform::timer::millis);
     }
     // devdup's resolver/listing hooks and devsrv's fd resolver — the
     // #d/#s devices resolve the OPERATING proc's fd table through

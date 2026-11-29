@@ -135,6 +135,19 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// The tick count in milliseconds: what a clock registered with the
+/// `port` side must count in.  The network stack's is
+/// `Instant::from_millis(value)` (devip/stack.rs), true of aarch64's
+/// tick, which is one millisecond; the q35 tick is ten.  Until
+/// 2026-11-29 the tick count itself was registered there, so every
+/// smoltcp timer on x86_64 — retransmission, keepalive, the connect
+/// deadline — ran ten times slow in wall-clock terms; the gates assert
+/// the order of events, never timings, so nothing saw it.
+#[allow(dead_code)] // read by the network stack's clock (the ip key)
+pub fn millis() -> u64 {
+    TICKS.load(Ordering::Relaxed) * TICK_MS
+}
+
 /// The armed state, published once at init (inside the arming window,
 /// before sti), read lock-free from tick context thereafter — the gic/
 /// publish-once discipline.
