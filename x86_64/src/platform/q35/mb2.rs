@@ -44,6 +44,84 @@ const TAG_MODULE: u32 = 3;
 const TAG_MMAP: u32 = 6;
 const TAG_ACPI_OLD_RSDP: u32 = 14;
 const TAG_ACPI_NEW_RSDP: u32 = 15;
+const TAG_EFI32_SYSTEM_TABLE: u32 = 12;
+const TAG_EFI64_SYSTEM_TABLE: u32 = 20;
+
+/// The EFI system table a loader booted by EFI hands over (spec 3.2.2,
+/// tags 12 and 20): where it is, and whether it is the 64-bit table.
+/// A BIOS boot carries neither (SCALE-AUDIT M13: the boot line says
+/// which one this was).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfiSystemTable {
+    Ia32(u64),
+    X64(u64),
+}
+
+impl EfiSystemTable {
+    /// The table's physical address.
+    pub fn address(self) -> u64 {
+        match self {
+            EfiSystemTable::Ia32(at) | EfiSystemTable::X64(at) => at,
+        }
+    }
+}
+
+/// What an EFI system table says of its firmware: the vendor's name
+/// (ASCII; a UCS-2 character above ASCII is dropped) and the UEFI
+/// specification revision the table conforms to (the major version in
+/// its upper 16 bits, the minor in the next 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EfiFirmware {
+    vendor: [u8; EFI_VENDOR_MAX],
+    vendor_len: usize,
+    pub uefi_revision: u32,
+}
+
+impl EfiFirmware {
+    /// The vendor's name, ASCII.
+    pub fn vendor(&self) -> &[u8] {
+        &self.vendor[..self.vendor_len]
+    }
+}
+
+/// The most UCS-2 units of the vendor's name read, and the most ASCII
+/// bytes kept of them.
+const EFI_VENDOR_MAX: usize = 64;
+/// An EFI system table's signature, "IBI SYST".
+const EFI_SIGNATURE: u64 = 0x5453_5953_2049_4249;
+
+/// Read the firmware's name and revision from the EFI system table
+/// through `read_phys` — the table, and the name it points to, are
+/// memory the loader left alone.  `None` when the signature is not
+/// EFI's or a read fails.  The table's head is read once: the revision
+/// at 8, and the vendor's pointer at 24 (64-bit, or 32-bit for the IA32
+/// table).
+pub fn efi_firmware(table: EfiSystemTable, read_phys: impl Fn(u64, &mut [u8]) -> bool) -> Option<EfiFirmware> {
+    let mut head = [0u8; 36];
+    read_phys(table.address(), &mut head).then_some(())?;
+    if le_u64(&head, 0)? != EFI_SIGNATURE {
+        return None;
+    }
+    let vendor_at = match table {
+        EfiSystemTable::X64(_) => le_u64(&head, 24)?,
+        EfiSystemTable::Ia32(_) => u64::from(le_u32(&head, 24)?),
+    };
+    let uefi_revision = le_u32(&head, 8)?;
+    let mut firmware = EfiFirmware { vendor: [0; EFI_VENDOR_MAX], vendor_len: 0, uefi_revision };
+    let mut unit = [0u8; 2];
+    for i in 0..EFI_VENDOR_MAX as u64 {
+        read_phys(vendor_at.checked_add(i * 2)?, &mut unit).then_some(())?;
+        let [lo, hi] = unit;
+        if lo == 0 && hi == 0 {
+            break;
+        }
+        if hi == 0 {
+            firmware.vendor[firmware.vendor_len] = lo;
+            firmware.vendor_len += 1;
+        }
+    }
+    Some(firmware)
+}
 
 /// The cmdline string's hard cap — a bootconf longer than 256 bytes is
 /// rejected LOUDLY at parse, never silently truncated (the cmdline is
@@ -228,6 +306,8 @@ pub struct Facts {
     cmdline: [u8; MAX_CMDLINE],
     ncmdline: usize,
     pub acpi_root: Option<AcpiRoot>,
+    /// The EFI system table, when a loader booted by EFI handed one over.
+    pub efi: Option<EfiSystemTable>,
 }
 
 impl Facts {
@@ -240,6 +320,7 @@ impl Facts {
             cmdline: [0; MAX_CMDLINE],
             ncmdline: 0,
             acpi_root: None,
+            efi: None,
         }
     }
 
@@ -367,6 +448,24 @@ pub fn parse(data: &[u8]) -> Result<Facts, ParseError> {
                 // tag 14 never displaces it.
                 if ty == TAG_ACPI_NEW_RSDP || facts.acpi_root.is_none() {
                     facts.acpi_root = Some(root);
+                }
+            }
+            TAG_EFI64_SYSTEM_TABLE => {
+                if size < 16 {
+                    return Err(ParseError::InvalidTagBody);
+                }
+                let at = le_u64(data, off + 8).ok_or(ParseError::InvalidTagBody)?;
+                facts.efi = Some(EfiSystemTable::X64(at));
+            }
+            TAG_EFI32_SYSTEM_TABLE => {
+                if size < 12 {
+                    return Err(ParseError::InvalidTagBody);
+                }
+                let at = u64::from(le_u32(data, off + 8).ok_or(ParseError::InvalidTagBody)?);
+                // The 64-bit table is the one a 64-bit firmware hands;
+                // a 32-bit one never displaces it.
+                if facts.efi.is_none() {
+                    facts.efi = Some(EfiSystemTable::Ia32(at));
                 }
             }
             // Unknown tag types walk past untouched — size and bounds
@@ -628,6 +727,85 @@ mod tests {
             body.extend_from_slice(&0u32.to_le_bytes());
         }
         body
+    }
+
+    /// The loader on EFI hands the system table over (tag 20, a u64;
+    /// tag 12, a u32 for the IA32 table), and a BIOS boot hands none.
+    /// The firmware's name is read from the table: its signature, the
+    /// vendor's pointer, the revision, and the name to its NUL.
+    #[test]
+    fn the_efi_system_table_tag_and_the_firmware_s_name() {
+        let mut b = Mb2Builder::new();
+        b.tag(TAG_EFI64_SYSTEM_TABLE, &0x3fe0_0000u64.to_le_bytes());
+        let facts = parse(&b.finish()).expect("parses");
+        assert_eq!(facts.efi, Some(EfiSystemTable::X64(0x3fe0_0000)));
+
+        let mut b = Mb2Builder::new();
+        b.tag(TAG_EFI32_SYSTEM_TABLE, &0x3fe0_1000u32.to_le_bytes());
+        let facts = parse(&b.finish()).expect("parses");
+        assert_eq!(facts.efi, Some(EfiSystemTable::Ia32(0x3fe0_1000)));
+
+        let mut b = Mb2Builder::new();
+        b.tag(TAG_EFI32_SYSTEM_TABLE, &0x3fe0_1000u32.to_le_bytes());
+        b.tag(TAG_EFI64_SYSTEM_TABLE, &0x3fe0_0000u64.to_le_bytes());
+        let facts = parse(&b.finish()).expect("parses");
+        assert_eq!(facts.efi, Some(EfiSystemTable::X64(0x3fe0_0000)), "the 64-bit table wins");
+
+        let mut b = Mb2Builder::new();
+        b.tag(TAG_EFI64_SYSTEM_TABLE, &[0u8; 4]);
+        assert_eq!(parse(&b.finish()), Err(ParseError::InvalidTagBody));
+
+        let facts = parse(&Mb2Builder::new().finish()).expect("parses");
+        assert_eq!(facts.efi, None, "no tag is a BIOS boot");
+
+        // The table: signature, UEFI revision 2.80 (0x0002_8000), the
+        // vendor's name in UCS-2 at another address, and a non-ASCII
+        // character and the NUL at its end.
+        const TABLE: u64 = 0x1000;
+        const NAME: u64 = 0x2000;
+        let mut mem = vec![0u8; 0x3000];
+        mem[0x1000..0x1008].copy_from_slice(&EFI_SIGNATURE.to_le_bytes());
+        mem[0x1008..0x100c].copy_from_slice(&0x0002_8000u32.to_le_bytes());
+        mem[0x1018..0x1020].copy_from_slice(&NAME.to_le_bytes());
+        let name: String = "EDK II".to_string();
+        let units: Vec<u16> = name.encode_utf16().chain([0x263A, 0]).collect();
+        for (i, unit) in units.into_iter().enumerate() {
+            mem[0x2000 + i * 2..0x2002 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        fn read(mem: &[u8], pa: u64, buf: &mut [u8]) -> bool {
+            let at = pa as usize;
+            match at.checked_add(buf.len()).filter(|&end| end <= mem.len()) {
+                Some(end) => {
+                    buf.copy_from_slice(&mem[at..end]);
+                    true
+                }
+                None => false,
+            }
+        }
+        let firmware_of = |mem: &[u8], table: EfiSystemTable| efi_firmware(table, |pa, buf| read(mem, pa, buf));
+        let firmware = firmware_of(&mem, EfiSystemTable::X64(TABLE)).expect("read");
+        assert_eq!(firmware.vendor(), b"EDK II");
+        assert_eq!(firmware.uefi_revision, 0x0002_8000);
+
+        // The IA32 table: a 32-bit vendor's pointer at the same place.
+        let firmware = firmware_of(&mem, EfiSystemTable::Ia32(TABLE)).expect("read");
+        assert_eq!(firmware.vendor(), b"EDK II");
+        assert_eq!(firmware.uefi_revision, 0x0002_8000);
+
+        // Not EFI's signature, or a pointer into nothing: None.
+        mem[0x1000] ^= 0xff;
+        assert!(firmware_of(&mem, EfiSystemTable::X64(TABLE)).is_none());
+        mem[0x1000] ^= 0xff;
+        mem[0x1018..0x1020].copy_from_slice(&0xffff_0000u64.to_le_bytes());
+        assert!(firmware_of(&mem, EfiSystemTable::X64(TABLE)).is_none());
+
+        // A name with no NUL inside the bound stops at the bound.
+        for i in 0..EFI_VENDOR_MAX * 2 {
+            mem[0x2000 + i] = if i % 2 == 0 { b'x' } else { 0 };
+        }
+        mem[0x1018..0x1020].copy_from_slice(&NAME.to_le_bytes());
+        let firmware = firmware_of(&mem, EfiSystemTable::X64(TABLE)).expect("read");
+        assert_eq!(firmware.vendor(), vec![b'x'; EFI_VENDOR_MAX].as_slice());
     }
 
     /// A module-tag body: {u32 mod_start, u32 mod_end, cmdline} — the

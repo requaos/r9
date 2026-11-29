@@ -1,0 +1,20 @@
+--- a/grub-core/kern/dl.c
++++ b/grub-core/kern/dl.c
+@@ -650,6 +650,17 @@
+ static grub_err_t
+ grub_dl_set_mem_attrs (grub_dl_t mod, void *ehdr)
+ {
++  /* r9 gate build: GRUB marks a module's text read-only through the
++     firmware's memory attribute protocol and then writes into it -- the
++     relocator patches its own code template before it boots a Multiboot 2
++     kernel.  With OVMF 202608 that is a page fault before the kernel
++     starts (measured 2026-11-29: the store to the relocator32 template's
++     eip field, on a page the protocol had made read-only and executable).
++     Leave every page as the firmware mapped it.  */
++  (void) mod;
++  (void) ehdr;
++  return GRUB_ERR_NONE;
++
+   unsigned i;
+   const Elf_Shdr *s;
+   const Elf_Ehdr *e = ehdr;

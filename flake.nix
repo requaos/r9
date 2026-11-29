@@ -108,13 +108,30 @@
           # evidence-fresh, never hashed.  Those two deltas are the ONLY
           # intentional differences from the xtask staging; the template,
           # the strip direction, and the module staging match it).
+          # SCALE-AUDIT M13: GRUB for the EFI leg, with one patch.
+          # grub-mkrescue alone cannot boot by EFI: its -e lets the EFI
+          # image REPLACE the BIOS entry (measured with 2.14: OVMF then
+          # finds nothing to load), so the builder stages the image
+          # itself and the pinned xorriso wrapper adds it as the
+          # alternate entry.  And GRUB 2.14 marks each module's text
+          # read-only through the firmware's memory attribute protocol,
+          # then writes into it: the relocator patches its own code
+          # template before booting a Multiboot 2 kernel.  On OVMF
+          # 202608 that is a page fault before the kernel starts
+          # (measured 2026-11-29: the page tables of the halted guest show
+          # the relocator's text page read-only and executable).  The
+          # patch leaves the pages as the firmware mapped them.  BIOS
+          # boots never run the EFI build, and the BIOS ISO is unchanged.
+          grubEfiR9 = pkgs.grub2_efi.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./nix/grub2-efi-leave-module-pages-alone.patch ];
+          });
           iso-builder = pkgs.writeShellApplication {
             name = "r9-iso-builder";
             # gawk: the module-bearing emission's awk program (kernel-only
             # builds never reach it, but Harvey's compose always stages
             # the bootfs module — the script must run standalone for BOTH
             # consumers).
-            runtimeInputs = [ pkgs.grub2 pkgs.xorriso pkgs.binutils pkgs.gnused pkgs.coreutils pkgs.gawk ];
+            runtimeInputs = [ pkgs.grub2 grubEfiR9 pkgs.mtools pkgs.xorriso pkgs.binutils pkgs.gnused pkgs.coreutils pkgs.gawk ];
             text = ''
               # r9-iso-builder — the D-05 parameterized ISO builder (the
               # 13-06 boot-iso FOD body factored out verbatim, argv-driven).
@@ -128,6 +145,9 @@
                 echo "               token on the multiboot2 line (the mb2 tag-1 kernel cmdline;" >&2
                 echo "               absent = token stripped, the no-append emission stays" >&2
                 echo "               byte-identical)" >&2
+                echo "  --efi       add the El Torito EFI boot entry (a GRUB built for x86_64-efi on a" >&2
+                echo "              FAT image, staged at /boot/efi.img) beside the BIOS one, so the" >&2
+                echo "              ISO boots by EFI too (SCALE-AUDIT M13); the BIOS image is unchanged" >&2
                 echo "  MODULE pairs  stage each module verbatim at /boot/<NAME> and emit" >&2
                 echo "               its grub.cfg module2 line (zero modules = kernel-only" >&2
                 echo "               ISO, the Phase-13-identical loader config)" >&2
@@ -140,8 +160,12 @@
               [ -f "$KERNEL" ] || err "kernel $KERNEL not found"
               modpaths=(); modnames=()
               append=""
+              efi=0
               while [ "$#" -gt 0 ]; do
                 case "$1" in
+                  --efi)
+                    efi=1
+                    shift ;;
                   --append=*)
                     append="''${1#--append=}"
                     [ -n "$append" ] || err "--append= requires a non-empty cmdline"
@@ -189,13 +213,26 @@ a1=$1; shift
 a2=$1; shift
 n=$#
 i=0
+# The EFI image is the ALTERNATE El Torito entry: without
+# -eltorito-alt-boot, xorriso's mkisofs emulation lets -e replace the
+# BIOS entry (and the new entry defaults to floppy emulation, which a
+# 4 MiB image fails: measured 2026-11-29).
+pending=0
 while [ "$i" -lt "$n" ]; do
   x=$1
   shift
   case "$x" in
     --modification-date=*) x="--modification-date=$R9_ISO_DATE" ;;
   esac
-  set -- "$@" "$x"
+  if [ "$pending" = 1 ]; then
+    set -- "$@" "$x" -no-emul-boot
+    pending=0
+  elif [ "$x" = "-e" ]; then
+    set -- "$@" -eltorito-alt-boot "$x"
+    pending=1
+  else
+    set -- "$@" "$x"
+  fi
   i=$((i+1))
 done
 exec xorriso "$a1" "$a2" \
@@ -295,9 +332,37 @@ WRAP
                 ' - "${grubCfg}" > "$stage/boot/grub/grub.cfg"
               fi
 
-              grub-mkrescue -d "$moddir" -o "$WORK/boot.iso" "$stage" --xorriso "$xorrisoPinned"
+              # The EFI image (--efi): a FAT filesystem holding
+              # EFI/boot/bootx64.efi, the name every EFI firmware loads from
+              # removable media, with GRUB built for x86_64-efi and an
+              # embedded early config that finds the ISO's own
+              # /boot/grub/grub.cfg (the image itself carries only the
+              # program).  Staged inside the ISO, where -e names it.
+              efi_args=()
+              efi_note=""
+              if [ "$efi" = 1 ]; then
+                mkdir -p "$WORK/efi-tree/EFI/boot"
+                cat > "$WORK/efi-early.cfg" <<'EARLY'
+search --set=root --file /boot/grub/grub.cfg
+set prefix=($root)/boot/grub
+EARLY
+                "${grubEfiR9}/bin/grub-mkimage" -O x86_64-efi -o "$WORK/efi-tree/EFI/boot/bootx64.efi" \
+                  -d "${grubEfiR9}/lib/grub/x86_64-efi" -p /boot/grub -c "$WORK/efi-early.cfg" \
+                  part_gpt part_msdos iso9660 fat search search_fs_file configfile normal echo ls sleep test boot serial terminal terminfo multiboot2
+                truncate -s 4M "$WORK/efi.img"
+                mformat -i "$WORK/efi.img" ::
+                mmd -i "$WORK/efi.img" ::/EFI ::/EFI/boot
+                mcopy -i "$WORK/efi.img" "$WORK/efi-tree/EFI/boot/bootx64.efi" ::/EFI/boot/
+                mtype -i "$WORK/efi.img" ::/EFI/BOOT/BOOTX64.EFI > /dev/null \
+                  || err "the EFI image does not hold EFI/boot/bootx64.efi"
+                cp "$WORK/efi.img" "$stage/boot/efi.img"
+                efi_args=(-e boot/efi.img)
+                efi_note=" +efi"
+              fi
+
+              grub-mkrescue -d "$moddir" "''${efi_args[@]}" -o "$WORK/boot.iso" "$stage" --xorriso "$xorrisoPinned"
               cp "$WORK/boot.iso" "$OUTDIR/boot.iso"
-              echo "r9-iso-builder: $OUTDIR/boot.iso $(sha256sum "$OUTDIR/boot.iso" | cut -d" " -f1) (modules: ''${modnames[*]:-none}''${append:+ append=$append})"
+              echo "r9-iso-builder: $OUTDIR/boot.iso $(sha256sum "$OUTDIR/boot.iso" | cut -d" " -f1) (modules: ''${modnames[*]:-none}''${append:+ append=$append}''${efi_note}"
             '';
           };
         in
@@ -1135,6 +1200,7 @@ WRAP
           boot-r9-net-smoke-high-bar-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-smoke-high-bar-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-high-bar-x64"
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
@@ -1152,6 +1218,7 @@ WRAP
           boot-r9-net-smoke-high-frames-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-smoke-high-frames-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-high-frames-x64"
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
@@ -1170,6 +1237,7 @@ WRAP
           boot-r9-net-smoke-iommu-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-net-smoke-iommu-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-iommu-x64"
               export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
               export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
               export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
@@ -1178,6 +1246,25 @@ WRAP
               export R9_QEMU_ARGV="-machine kernel-irqchip=split -device intel-iommu"
               export R9_REQUIRE="q35: iommu: DMAR"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-iommu-x64";
+          };
+          # SCALE-AUDIT M13: UEFI.  The net gate with an ISO that boots by
+          # EFI too, on OVMF: the kernel reads the EFI system table the
+          # loader hands over and the driver requires the line that says
+          # so.  (The BIOS ISO of every other gate is byte-identical to
+          # before: --efi adds the entry, it changes nothing else.)
+          boot-r9-net-smoke-uefi-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-net-smoke-uefi-x64" ./nix/gates/smoke-r9-net-x64.sh ''
+                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/net-smoke-uefi-x64"
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_UEFI="1"
+              export R9_QEMU_ARGV="-bios ${pkgs.OVMF.fd}/FV/OVMF.fd"
+              export R9_REQUIRE="q35: boot: efi system table"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-net-smoke-uefi-x64";
           };
           boot-r9-net-soak-x64 = {
             type = "app";

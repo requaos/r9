@@ -253,6 +253,19 @@ jobs:
       - name: x64 net gate, the NIC's BAR at 6 GiB (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-net-smoke-high-bar-x64
 
+  # SCALE-AUDIT M13: the net gate on OVMF, the ISO booting by EFI.
+  boot-r9-net-smoke-uefi-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the smoke's own per-stage 600 s timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x64 net gate under OVMF (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-net-smoke-uefi-x64
+
   boot-r9-net-smoke-high-frames-x64:
     runs-on: ubuntu-latest
     timeout-minutes: 90 # TCG scale; the smoke's own per-stage 600 s timeouts localize failures

@@ -51,6 +51,23 @@ pub fn acpi_facts() -> Option<&'static acpi::Acpi> {
 /// kernel) assert presence.
 pub fn print_machine_info(facts: &mb2::Facts) {
     println!("Machine information:");
+    // How the machine booted (SCALE-AUDIT M13): a loader run by EFI hands
+    // the kernel EFI's system table, a BIOS boot hands none.  The table
+    // and the name it points at are memory the loader left alone, read
+    // as the ACPI walk reads its tables.
+    match facts.efi {
+        Some(table) => match mb2::efi_firmware(table, |pa, buf| acpi::PhysMem::read_phys(&acpi::IdentityMem, pa, buf)) {
+            Some(firmware) => println!(
+                "q35: boot: efi system table {:#x}, uefi {}.{}, firmware \"{}\"",
+                table.address(),
+                firmware.uefi_revision >> 16,
+                firmware.uefi_revision & 0xff,
+                core::str::from_utf8(firmware.vendor()).unwrap_or("?")
+            ),
+            None => println!("q35: boot: efi system table {:#x}, unreadable", table.address()),
+        },
+        None => println!("q35: boot: no efi system table (a bios boot)"),
+    }
     for r in facts.ranges() {
         let kind = r.kind.name();
         println!(

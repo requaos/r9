@@ -69,6 +69,11 @@
 #                       dir and the capture live under it.
 #   R9_NET_LOG          default $R9_GATE_OUT/smoke-r9-net.log.
 #   R9_SMOKE_DRIVER     default $R9_ROOT/gates/x86_64/smoke-r9-net.expect.
+#   R9_UEFI             set (to any value but 0) and the ISO carries the
+#                       EFI boot entry beside the BIOS one (the
+#                       iso-builder's --efi), for a boot under OVMF
+#                       (SCALE-AUDIT M13): the driver's R9_QEMU_ARGV then
+#                       names the firmware.
 #   R9_ISO_APPEND       optional — the kernel cmdline's append on the
 #                       ISO's multiboot2 line (the iso-builder's
 #                       --append=): a perturbation leg's boot token, as
@@ -227,6 +232,10 @@ append_arg=()
 if [ -n "${R9_ISO_APPEND:-}" ]; then
 	append_arg=(--append="$R9_ISO_APPEND")
 	echo "   kernel append:  $R9_ISO_APPEND"
+fi
+if [ "${R9_UEFI:-0}" != 0 ]; then
+	append_arg+=(--efi)
+	echo "   efi boot entry: yes"
 fi
 "$R9_ISO_BUILDER" "$R9_KERNEL" "$TMPD" "${append_arg[@]}" "$NET_PAQ" bootfs.paq \
 	|| err "iso-builder failed (the kernel/builder contract is r9's; R9_KERNEL_X64_PKG/R9_ISO_BUILDER name this run's inputs)"
