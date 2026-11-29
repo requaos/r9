@@ -688,12 +688,30 @@ fn map_one_user_page(
     // SAFETY: pa's KZERO+PA alias was just mapped r/w in the kernel
     // table above; one full page is zeroed.
     unsafe { ptr::write_bytes(physaddr_as_ptr_mut_offset_from_kzero::<u8>(pa), 0, PAGE_SIZE_4K) };
-    proc.mapping_log.push(MappingRecord {
-        va,
-        phys: pa.addr() as usize,
-        size: PAGE_SIZE_4K,
-        kind,
-    });
+    if proc.mapping_log
+        .insert(MappingRecord::at(va, pa.addr() as usize, kind))
+        .is_err()
+    {
+        // A page without its record is one no exit walk ever frees: the
+        // mapping and the page go back here.  (The proc is under
+        // construction on this CPU, as above.)
+        let mut physalloc = PhysPageAllocator {};
+        let mut vmt = VmTraitImpl {};
+        // SAFETY: proc.root_table names the proc's own root table (the
+        // construction invariant), as in the map above.
+        unsafe {
+            let _ = (*proc.root_table).map_to(
+                &mut physalloc,
+                &mut vmt,
+                Entry::empty(),
+                va,
+                PageSize::Page4K,
+                RootPageTableType::User,
+            );
+        }
+        let _ = pagealloc::deallocate_physpage(pa);
+        return Err("exec: mapping record failed");
+    }
     Ok(pa)
 }
 

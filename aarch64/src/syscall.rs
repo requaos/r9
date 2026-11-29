@@ -1367,10 +1367,8 @@ fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
 /// meet.
 fn sem_word_pa(proc: &Proc, va: u64) -> Option<u64> {
     let va = va as usize;
-    proc.mapping_log
-        .iter()
-        .find(|m| m.va <= va && va < m.va + m.size)
-        .map(|m| m.phys as u64 + (va - m.va) as u64)
+    // A record is one page, and the log finds it by the page.
+    proc.mapping_log.get(va).map(|m| m.phys as u64 + (va - m.va) as u64)
 }
 
 /// SEMACQUIRE(37): addr, block.  The donor's syssemacquire (9k

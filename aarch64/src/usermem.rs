@@ -92,8 +92,7 @@ fn pin_user_span(proc: &Proc, va: u64, len: u64) -> Result<PinGuard, &'static st
     while page < end {
         let record = proc
             .mapping_log
-            .iter()
-            .find(|mapping| mapping.va == page)
+            .get(page)
             .ok_or("usermem: page not resident")?;
         let pfn = phys_to_pfn(PhysAddr::new(record.phys as u64))
             .map_err(|_| "usermem: bad page address")?;

@@ -12,10 +12,11 @@
 //!   the unresolvable kill.  A handler-SIDE kernel-context touch
 //!   arrives as a current-EL abort (EC 0x21/0x25) and hits trap()'s
 //!   dump-and-halt — the real kernel-side guard.
-//! - No lock is held on entry.  PROC_TABLE is taken only in `user_fault`,
-//!   to wait an eviction out.  The Console MCS lock (println!) is safe
-//!   here: nothing else holds it in trap context (the tick print is gone
-//!   before EL0 exists).
+//! - No lock is held on entry.  PROC_TABLE is taken only where the mapping
+//!   log's protocol takes it (an insert publishes a record under it) and
+//!   once in `user_fault`, to wait an eviction out.  The Console MCS lock
+//!   (println!) is safe here: nothing else holds it in trap context (the
+//!   tick print is gone before EL0 exists).
 //! - The paqfs reader is stateless-per-call — reentrant here.
 //! - pagealloc's MCS lock is taken only briefly (single page allocations)
 //!   and never while holding another lock.
@@ -94,6 +95,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     // except the ONE sanctioned case: MEM-15's write-protect dirty
     // promotion for an untouched initialised-data page.  A write to text
     // (or a fetch from data) kills the offending process.
+    //
     // A record whose leaf is gone is neither.  The evictor on the other CPU
     // clears the leaf and takes the record next, both under PROC_TABLE, and
     // its clear is at once everywhere (map_to invalidates; on x86_64 the
@@ -101,11 +103,11 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     // Until 2026-11-28 a process that touched the page in that gap was
     // killed as if it had written its text.  Wait the eviction out, then
     // look again: the record is gone, and the page comes back in below.
-    let mut already_mapped = proc.mapping_log.iter().any(|m| m.va == page_va);
+    let mut already_mapped = proc.mapping_log.get(page_va).is_some();
     if already_mapped && !leaf_present(page_va) {
         let node = LockNode::new();
         drop(proc::PROC_TABLE.lock(&node));
-        already_mapped = proc.mapping_log.iter().any(|m| m.va == page_va);
+        already_mapped = proc.mapping_log.get(page_va).is_some();
     }
 
     if already_mapped {
@@ -220,7 +222,13 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
                 SegKind::Data => println!("fault: data page-in va={page_va:#x}"),
                 _ => {}
             }
-            record_mapping(proc, page_va, pa, kind);
+            if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+                // A private page without its record is one no exit walk
+                // ever frees: the leaf goes, and the page with it.
+                let _ = map_active_user(page_va, Entry::empty());
+                let _ = pagealloc::deallocate_physpage(pa);
+                return Err(reason);
+            }
             Ok(())
         }
     }
@@ -253,7 +261,13 @@ fn map_cached_frame(
         SegKind::Data => println!("fault: data page-in va={page_va:#x}"),
         _ => {}
     }
-    record_mapping(proc, page_va, pa, kind);
+    if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+        // The frame is the cache's and stays there; the mapping, which no
+        // record names, goes with its entry.
+        let _ = map_active_user(page_va, Entry::empty());
+        cache.remove_rmap(key, entry);
+        return Err(reason);
+    }
     Ok(())
 }
 
@@ -335,14 +349,13 @@ fn map_kernel_alias(pa: PhysAddr) -> Result<*mut u8, &'static str> {
     Ok((KZERO + pa.addr() as usize) as *mut u8)
 }
 
-/// Append the mapping-log record (rfork copy + exit-free walk it by kind).
-fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind: SegKind) {
-    proc.mapping_log.push(MappingRecord {
-        va: page_va,
-        phys: pa.addr() as usize,
-        size: PAGE_SIZE_4K,
-        kind,
-    });
+/// Record the mapping in the proc's log (the fork's copy and the exit
+/// walk read it by kind).  Fails only when a frame for the log's table
+/// cannot be had; the callers then take the mapping out again.
+fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind: SegKind) -> Result<(), &'static str> {
+    proc.mapping_log
+        .insert(MappingRecord::at(page_va, pa.addr() as usize, kind))
+        .map_err(|_| "fault: mapping record failed")
 }
 
 /// Promote an already-mapped clean `SegKind::Data` page to `AllRw`, mark it
@@ -364,8 +377,8 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
     let pa = {
         let record = proc
             .mapping_log
-            .iter()
-            .find(|rec| rec.va == page_va && rec.kind == SegKind::Data)
+            .get(page_va)
+            .filter(|rec| rec.kind == SegKind::Data)
             .ok_or("usermem: data page is not resident")?;
         PhysAddr::new(record.phys as u64)
     };
@@ -376,8 +389,8 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
     // cache lock (or, with no cache, cannot have happened at all).
     let still_mapped = proc
         .mapping_log
-        .iter()
-        .any(|rec| rec.va == page_va && rec.phys as u64 == pa.addr());
+        .get(page_va)
+        .is_some_and(|rec| rec.phys as u64 == pa.addr());
     if !still_mapped {
         return Ok(());
     }
@@ -397,7 +410,7 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
 pub(crate) fn ensure_stack_resident(proc: &mut Proc, start: usize, end: usize) {
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        if !proc.mapping_log.iter().any(|m| m.va == page) {
+        if proc.mapping_log.get(page).is_none() {
             if page_in_zeroed(proc, page, SegKind::Stack).is_err() {
                 println!("fault: stack page-in failed during note delivery");
                 kill_current_process();
@@ -428,7 +441,7 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        let mapped = proc.mapping_log.iter().any(|m| m.va == page);
+        let mapped = proc.mapping_log.get(page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
             Some(SegKind::Text) => {
@@ -479,12 +492,13 @@ fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), 
         SegKind::Bss => println!("fault: bss page-in va={page_va:#x}"),
         _ => println!("fault: zero page-in va={page_va:#x}"),
     }
-    proc.mapping_log.push(MappingRecord {
-        va: page_va,
-        phys: pa.addr() as usize,
-        size: PAGE_SIZE_4K,
-        kind,
-    });
+    if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+        // The page without its record is one no exit walk ever frees: the
+        // leaf goes, and the page with it.
+        let _ = map_active_user(page_va, Entry::empty());
+        let _ = pagealloc::deallocate_physpage(pa);
+        return Err(reason);
+    }
     Ok(())
 }
 

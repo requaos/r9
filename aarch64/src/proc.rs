@@ -81,6 +81,7 @@ use port::rendez::RendezGroup;
 use port::smp::LockRank;
 
 use crate::kmem::{from_ptr_to_physaddr_offset_from_kzero, physaddr_as_ptr_mut_offset_from_kzero};
+use crate::maplog::MappingLog;
 use crate::pagealloc;
 use crate::param::KZERO;
 use crate::swtch;
@@ -166,14 +167,21 @@ pub enum SegKind {
     Tos,
 }
 
-/// One user mapping — appended by exec (seed pages) and the fault handler
-/// (demand pages).
-#[derive(Clone, Copy, Debug)]
+/// One user mapping — recorded by exec (seed pages), the fault handler
+/// (demand pages) and the fork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MappingRecord {
     pub va: usize,
     pub phys: usize,
     pub size: usize,
     pub kind: SegKind,
+}
+
+impl MappingRecord {
+    /// The record of one user page: `va` is the page's address.
+    pub const fn at(va: usize, phys: usize, kind: SegKind) -> Self {
+        Self { va, phys, size: PAGE_SIZE_4K, kind }
+    }
 }
 
 /// A proc's user VA map (r9 owns stack-top/growth policy; text/data
@@ -441,7 +449,7 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
     let live = |entry: &RmapEntry| {
         table.procs.get(usize::from(entry.proc_slot)).is_some_and(|slot| {
             slot.as_ref().is_some_and(|proc| {
-                proc.mapping_log.iter().any(|rec| rec.va == entry.page_va && rec.phys as u64 == pa)
+                proc.mapping_log.get(entry.page_va).is_some_and(|rec| rec.phys as u64 == pa)
             })
         })
     };
@@ -472,9 +480,7 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
         }
         // The record was published after its leaf; it goes now that the
         // leaf is gone.
-        if let Some(at) = proc.mapping_log.iter().position(|rec| rec.va == entry.page_va && rec.phys as u64 == pa) {
-            proc.mapping_log.remove(at);
-        }
+        proc.mapping_log.remove(entry.page_va);
     }
     EvictOutcome::Dropped(None)
 }
@@ -608,13 +614,16 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
                     failed = true;
                     break;
                 }
-                p.mapping_log.push(MappingRecord {
-                    va,
-                    phys: pa.addr() as usize,
-                    size: PAGE_SIZE_4K,
-                    kind: SegKind::Bss,
-                });
+                // In the unwind's reach before the record: a member whose
+                // record cannot be had has the mapping still.
                 mapped.push(m);
+                // Through the log's own insert, from any CPU: it takes
+                // the process table's lock and builds the member's next
+                // table outside it.
+                if p.mapping_log.insert(MappingRecord::at(va, pa.addr() as usize, SegKind::Bss)).is_err() {
+                    failed = true;
+                    break;
+                }
             }
         }
         if failed {
@@ -641,9 +650,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
                         PageSize::Page4K,
                         RootPageTableType::User,
                     );
-                    if let Some(pos) = p.mapping_log.iter().position(|r| r.va == va) {
-                        p.mapping_log.swap_remove(pos);
-                    }
+                    p.mapping_log.remove(va);
                 }
             }
             let _ = pagealloc::deallocate_physpage(pa);
@@ -681,9 +688,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
                         PageSize::Page4K,
                         RootPageTableType::User,
                     );
-                    if let Some(pos) = p.mapping_log.iter().position(|r| r.va == done_va) {
-                        p.mapping_log.swap_remove(pos);
-                    }
+                    p.mapping_log.remove(done_va);
                 }
                 // The LAST release (count → 0) frees: the return is the
                 // free verdict — ignoring it leaked every completed page
@@ -964,7 +969,9 @@ pub struct Proc {
     /// parked paqfs io child are never swept BY DESIGN).
     pub fd_group: Arc<Lock<FdGroup<MAX_FDS>>>,
     /// User mappings, exec/fault-appended — rfork-copy/exit-free walk this.
-    pub mapping_log: Vec<MappingRecord>,
+    /// The proc's user mappings, by page: a growing TPHT in frames
+    /// (`maplog.rs`), found by address.
+    pub mapping_log: MappingLog,
     /// The a.out-derived VA map; None until exec.
     pub segments: Option<Segments>,
     /// paqfs byte source for demand page-in; None until exec.
@@ -1147,7 +1154,7 @@ impl Proc {
             kstack_pas,
             root_table,
             fd_group: Arc::new(Lock::new("fdgrp", FdGroup::new())),
-            mapping_log: Vec::new(),
+            mapping_log: MappingLog::new(),
             segments: None,
             text_source: None,
             exec_gen: 0,
@@ -1439,11 +1446,16 @@ impl Proc {
     /// A written data page left the cache at its first write, so it is the
     /// proc's, and is freed here like any private page.
     pub fn free_user_mappings(&mut self) {
-        let records = core::mem::take(&mut self.mapping_log);
+        // The log leaves the proc first, under PROC_TABLE: brk's family
+        // arm and the evictor on another CPU reach a log through the
+        // table, so once this returns nobody else can be in the old one,
+        // and they must find this one empty while its frames go back.
+        // The taken log drops, and frees them, at the end of the walk.
+        let records = self.mapping_log.take();
         let slot = self.rmap_slot();
         let cache = crate::pagealloc::page_cache();
         let image_id = self.text_source.as_ref().map(|source| source.image_id);
-        for rec in records {
+        records.for_each(|rec| {
             let cached = frame_is_cached(image_id, self.pid, self.exec_gen, &rec);
             // SAFETY: self.root_table names this proc's pagealloc'd root
             // table (the construction invariant) — written through its
@@ -1478,7 +1490,8 @@ impl Proc {
                     println!("proc: deallocate user page {:#x}: {err:?}", rec.phys);
                 }
             }
-        }
+        });
+        drop(records);
         // The entries go AFTER the walk, and that order is the evictor's:
         // while a record of this proc's is gone but its entry remains, the
         // evictor keeps the frame; with the last entry gone the frame is
@@ -3171,7 +3184,10 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
         // the free_root_table_and_kstack convention.  The release pivot
         // keeps RFMEM-shared pages alive (the parent still holds its
         // share) while the fresh copies free as before.
-        for rec in core::mem::take(&mut child.mapping_log) {
+        // The child is mid-construction and was never enqueued, so nobody
+        // else can be in its log: taken and dropped on this CPU.
+        let log = child.mapping_log.take();
+        log.for_each(|rec| {
             // A frame the cache owns — the parent's text page the child
             // joined, an untouched copy the child registered — is not the
             // child's to free, here any more than at exit.  Until
@@ -3180,14 +3196,15 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
             // entry.  With the child's entries gone above, the evictor
             // reclaims such a frame as unmapped in its own course.
             if frame_is_cached(image_id, child.pid, child.exec_gen, &rec) {
-                continue;
+                return;
             }
             if release_user_page(rec.phys as u64) {
                 if let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64)) {
                     println!("rfork: unwind deallocate user page {:#x}: {err:?}", rec.phys);
                 }
             }
-        }
+        });
+        drop(log);
         child.free_root_table_and_kstack();
         return Err(msg);
     }
@@ -3258,12 +3275,186 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
             .map_err(|_| "rfork: child shared map failed")?;
     }
     share_user_page(rec.phys as u64);
-    child.mapping_log.push(MappingRecord {
-        va: rec.va,
-        phys: rec.phys,
-        size: rec.size,
-        kind: rec.kind,
-    });
+    if child.mapping_log.insert(*rec).is_err() {
+        // No record, no mapping and no share: the unwind walks records,
+        // so a page kept without one would never be released.
+        unmap_user(child.root_table, rec.va);
+        release_user_page(rec.phys as u64);
+        return Err("rfork: child mapping record failed");
+    }
+    Ok(())
+}
+
+/// Clear the 4 KiB user leaf at `va` in `root_table`, a proc's own root
+/// table (the construction invariant), as the fork's unwinds do.
+fn unmap_user(root_table: *mut RootPageTable, va: usize) {
+    let mut physalloc = PhysPageAllocator {};
+    let mut vmt = VmTraitImpl {};
+    // SAFETY: `root_table` names a proc's pagealloc'd root table (the
+    // construction invariant), written through its KZERO+PA alias; map_to
+    // takes whatever the edit needs itself.
+    unsafe {
+        let _ = (*root_table)
+            .map_to(&mut physalloc, &mut vmt, Entry::empty(), va, PageSize::Page4K, RootPageTableType::User);
+    }
+}
+
+/// The text arm of the fork, for one parent mapping.  MEM-16: user text is
+/// SHARED through `palloc.hash`, not copied: the child maps the parent's
+/// cached frame read-only and joins the reverse map, and a later fault by
+/// either process hits the same frame.  A page the cache does not hold —
+/// no cache, or evicted since — takes the copy arm.
+fn rfork_share_text(
+    parent: &Proc,
+    child: &mut Proc,
+    rec: &MappingRecord,
+    text_copy: &mut crate::textcopy::TextCopy,
+) -> Result<()> {
+    let (Some(cache), Some(source)) = (crate::pagealloc::page_cache(), parent.text_source.as_ref()) else {
+        return rfork_copy_mapping(parent, child, rec, text_copy);
+    };
+    let key = text_page_key(source.image_id, rec.va);
+    // The lookup and the child's reverse-map entry are ONE critical
+    // section (`claim`): no eviction that begins after it can miss the
+    // child's mapping, however long the map below takes.  The record is
+    // published last.
+    let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
+    let Some(page) = cache.claim(key, rmap) else {
+        return rfork_copy_mapping(parent, child, rec, text_copy);
+    };
+    let leaf = Entry::ro_user_text().with_phys_addr(page.pa);
+    // SAFETY: child.root_table names the child's pagealloc'd root table
+    // (the construction invariant); the child is mid-construction and not
+    // enqueued, and map_to's temp-recursive dance edits inactive tables.
+    let mapped = unsafe {
+        let mut physalloc = PhysPageAllocator {};
+        let mut vmt = VmTraitImpl {};
+        (*child.root_table)
+            .map_to(&mut physalloc, &mut vmt, leaf, rec.va, PageSize::Page4K, RootPageTableType::User)
+    };
+    if mapped.is_err() {
+        // Not installed: the entry must not outlive it, or the evictor
+        // would keep the frame for good.
+        cache.remove_rmap(key, rmap);
+        return Err("rfork: child shared text map failed");
+    }
+    if child.mapping_log.insert(MappingRecord::at(rec.va, page.pa.addr() as usize, rec.kind)).is_err() {
+        // A mapping without its record must not stand: the entry and the
+        // leaf go, or the evictor would keep the frame for a mapping no
+        // exit walk of the child's ever finds.
+        cache.remove_rmap(key, rmap);
+        unmap_user(child.root_table, rec.va);
+        return Err("rfork: child mapping record failed");
+    }
+    Ok(())
+}
+
+/// The copy arm of the fork, for one parent mapping (always for Stack and
+/// Tos, and for Text the cache does not hold; for Data/Bss without
+/// RFMEM): each parent page's bytes go through the pages' KZERO+PA kernel
+/// aliases (map_to REPLACES existing entries, so re-mapping the
+/// exec/fault-side alias is idempotent); the child's fresh page maps into
+/// its INACTIVE root table at the same VA with the same segment kind, and
+/// the record goes in last.  A failure after the page is taken gives the
+/// page back, and a mapping that gets no record is unmapped first.
+fn rfork_copy_mapping(
+    parent: &Proc,
+    child: &mut Proc,
+    rec: &MappingRecord,
+    text_copy: &mut crate::textcopy::TextCopy,
+) -> Result<()> {
+    // Whether the parent's data page is still an untouched (cacheable,
+    // droppable) page: a written page takes a private RW copy, an
+    // untouched one keeps the RO/write-protect state and joins the cache.
+    // The lookup is that test only because a written page has left the
+    // cache (`PageCache::mark_data_dirty`).  Until 2026-11-28 its entry
+    // stayed: the copy of a WRITTEN page joined the cache as untouched,
+    // with the parent's bytes in it, and under pressure was dropped and
+    // re-read from the image — the file server's state, in the memory-
+    // pressure gate.
+    let parent_untouched_data = rec.kind == SegKind::Data
+        && match (crate::pagealloc::page_cache(), parent.text_source.as_ref()) {
+            (Some(cache), Some(source)) => cache
+                .lookup(data_page_key(source.image_id, parent.pid, parent.exec_gen, rec.va))
+                .is_some_and(|page| page.pa.addr() == rec.phys as u64),
+            _ => false,
+        };
+    let pa = pagealloc::allocate_physpage().map_err(|_| "rfork: page alloc failed")?;
+    // From here a failure gives the fresh page back: nothing else holds it.
+    if let Err(msg) = map_kernel_alias(rec.phys as u64).and_then(|()| map_kernel_alias(pa.addr())) {
+        let _ = pagealloc::deallocate_physpage(pa);
+        return Err(msg);
+    }
+    // SAFETY: both pages' KZERO+PA aliases were just (re)mapped r/w in
+    // the kernel table above; src names the parent's live page, dst
+    // the child's fresh page — one full page copied, non-overlapping.
+    // A text page is new instructions written through a DATA alias:
+    // copy_page cleans it to PoU and arms the one I-cache sync.
+    unsafe {
+        let src = physaddr_as_ptr_mut_offset_from_kzero::<u8>(PhysAddr::new(rec.phys as u64));
+        let dst = physaddr_as_ptr_mut_offset_from_kzero::<u8>(pa);
+        text_copy.copy_page(src, dst, rec.kind == SegKind::Text);
+    }
+    // Text is UXN-clear/PXN-set and READ-ONLY (shared through
+    // `palloc.hash`); untouched data stays RO until its first write
+    // fault; every other kind is read-write.
+    let entry = match rec.kind {
+        SegKind::Text => Entry::ro_user_text(),
+        SegKind::Data if parent_untouched_data => Entry::ro_user_data(),
+        _ => Entry::rw_user_data(),
+    }
+    .with_phys_addr(pa);
+    // SAFETY: child.root_table names the child's pagealloc'd root
+    // table (the construction invariant) — an INACTIVE table edited
+    // through its KZERO+PA alias via map_to's temp-recursive dance.
+    // The child is mid-construction and not enqueued on any run
+    // queue, so no CPU's TLB can hold its entries.
+    let mapped = unsafe {
+        let mut physalloc = PhysPageAllocator {};
+        let mut vmt = VmTraitImpl {};
+        (*child.root_table)
+            .map_to(&mut physalloc, &mut vmt, entry, rec.va, PageSize::Page4K, RootPageTableType::User)
+    };
+    if mapped.is_err() {
+        let _ = pagealloc::deallocate_physpage(pa);
+        return Err("rfork: child user map failed");
+    }
+    if child.mapping_log.insert(MappingRecord::at(rec.va, pa.addr() as usize, rec.kind)).is_err() {
+        unmap_user(child.root_table, rec.va);
+        let _ = pagealloc::deallocate_physpage(pa);
+        return Err("rfork: child mapping record failed");
+    }
+    // Register the child's fresh copy when it is re-readable: shared text
+    // joins `palloc.hash` for future sharers; an untouched data copy is
+    // droppable under pressure.  The entry goes in BEFORE the frame:
+    // once the frame is cached it is droppable, and an evictor finding
+    // no entry would treat it as unmapped and free it under the child
+    // (the mapping and its record are already in place above).
+    if let (Some(cache), Some(source)) =
+        (crate::pagealloc::page_cache(), parent.text_source.as_ref())
+    {
+        let cacheable = match rec.kind {
+            SegKind::Text => Some(text_page_key(source.image_id, rec.va)),
+            SegKind::Data if parent_untouched_data => {
+                Some(data_page_key(source.image_id, child.pid, child.exec_gen, rec.va))
+            }
+            _ => None,
+        };
+        if let Some(key) = cacheable {
+            let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
+            cache.add_rmap(key, rmap);
+            let inserted = match rec.kind {
+                SegKind::Text => cache.insert_text(key, pa),
+                _ => cache.register_untouched_data(key, pa),
+            };
+            if inserted.is_err() {
+                // Not cached after all (no frame for its table, or another
+                // CPU inserted the key first): a private copy, with no
+                // entry left behind.
+                cache.remove_rmap(key, rmap);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3290,173 +3481,31 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
     // before the rfork), so the gate never crosses the limit; full
     // demand-page sharing (a shared page-map structure, the donor's
     // ptecpy-into-a-shared-segment shape) is a later refinement.
-    let records: Vec<MappingRecord> = parent.mapping_log.clone();
     // Every page copy below goes through the ONE copy path, which owes
     // the I-cache sync for copied text (textcopy.rs: WINDOWS #49's
     // residual — the boot-time selftest guards it on real hardware).
     let mut text_copy = crate::textcopy::TextCopy::new();
-    for rec in &records {
-        // MEM-16: user text is SHARED through `palloc.hash`, not copied.
-        // The child maps the parent's cached frame read-only and joins the
-        // reverse map; a later fault by either process hits the same frame.
-        if rec.kind == SegKind::Text {
-            if let (Some(cache), Some(source)) =
-                (crate::pagealloc::page_cache(), parent.text_source.as_ref())
-            {
-                let key = text_page_key(source.image_id, rec.va);
-                // The lookup and the child's reverse-map entry are ONE
-                // critical section (`claim`): no eviction that begins after
-                // it can miss the child's mapping, however long the map
-                // below takes.  The record is published last.
-                let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
-                if let Some(page) = cache.claim(key, rmap) {
-                    let leaf = Entry::ro_user_text().with_phys_addr(page.pa);
-                    // SAFETY: child.root_table names the child's pagealloc'd
-                    // root table (the construction invariant); the child is
-                    // mid-construction and not enqueued, and map_to's temp-
-                    // recursive dance edits inactive tables.
-                    let mapped = unsafe {
-                        let mut physalloc = PhysPageAllocator {};
-                        let mut vmt = VmTraitImpl {};
-                        (*child.root_table)
-                            .map_to(
-                                &mut physalloc,
-                                &mut vmt,
-                                leaf,
-                                rec.va,
-                                PageSize::Page4K,
-                                RootPageTableType::User,
-                            )
-                    };
-                    if mapped.is_err() {
-                        // Not installed: the entry must not outlive it, or
-                        // the evictor would keep the frame for good.
-                        cache.remove_rmap(key, rmap);
-                        return Err("rfork: child shared text map failed");
-                    }
-                    child.mapping_log.push(MappingRecord {
-                        va: rec.va,
-                        phys: page.pa.addr() as usize,
-                        size: rec.size,
-                        kind: rec.kind,
-                    });
-                    continue;
-                }
-            }
+    // The walk of the parent's log.  It reads the structure under
+    // PROC_TABLE and then runs without the lock, and no step can run under
+    // it (maplog.rs): every record comes once, whatever brk's family arm
+    // on another CPU records in this log meanwhile.
+    let mut copied = Ok(());
+    parent.mapping_log.for_each(|rec| {
+        if copied.is_err() {
+            return;
         }
-        if rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss) {
-            rfork_share_mapping(child, rec)?;
-            continue;
+        let result = if rec.kind == SegKind::Text {
+            rfork_share_text(parent, child, &rec, &mut text_copy)
+        } else if rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss) {
+            rfork_share_mapping(child, &rec)
+        } else {
+            rfork_copy_mapping(parent, child, &rec, &mut text_copy)
+        };
+        if let Err(msg) = result {
+            copied = Err(msg);
         }
-        // The copy arm (always for Text/Stack/Tos; for Data/Bss without
-        // RFMEM): each parent page's bytes go through the pages' KZERO+PA
-        // kernel aliases (map_to REPLACES existing entries, so re-mapping
-        // the exec/fault-side alias is idempotent); the child's fresh page
-        // maps into its INACTIVE root table at the same VA with the same
-        // entry kind.  The parent's mapping_log is stable through the loop:
-        // the parent is the CURRENT proc on this CPU, and its mapping_log
-        // is written only by its own contexts (syscall/fault) — which run
-        // on the CPU it is current on, serialized by IRQ-masking.
-        // Whether the parent's data page is still an untouched (cacheable,
-        // droppable) page: a written page takes a private RW copy, an
-        // untouched one keeps the RO/write-protect state and joins the cache.
-        // The lookup is that test only because a written page has left the
-        // cache (`PageCache::mark_data_dirty`).  Until 2026-11-28 its entry
-        // stayed: the copy of a WRITTEN page joined the cache as untouched,
-        // with the parent's bytes in it, and under pressure was dropped and
-        // re-read from the image — the file server's state, in the memory-
-        // pressure gate.
-        let parent_untouched_data = rec.kind == SegKind::Data
-            && match (crate::pagealloc::page_cache(), parent.text_source.as_ref()) {
-                (Some(cache), Some(source)) => cache
-                    .lookup(data_page_key(
-                        source.image_id,
-                        parent.pid,
-                        parent.exec_gen,
-                        rec.va,
-                    ))
-                    .is_some_and(|page| page.pa.addr() == rec.phys as u64),
-                _ => false,
-            };
-        let pa = pagealloc::allocate_physpage().map_err(|_| "rfork: page alloc failed")?;
-        map_kernel_alias(rec.phys as u64)?;
-        map_kernel_alias(pa.addr())?;
-        // SAFETY: both pages' KZERO+PA aliases were just (re)mapped r/w in
-        // the kernel table above; src names the parent's live page, dst
-        // the child's fresh page — one full page copied, non-overlapping.
-        // A text page is new instructions written through a DATA alias:
-        // copy_page cleans it to PoU and arms the one I-cache sync.
-        unsafe {
-            let src = physaddr_as_ptr_mut_offset_from_kzero::<u8>(PhysAddr::new(rec.phys as u64));
-            let dst = physaddr_as_ptr_mut_offset_from_kzero::<u8>(pa);
-            text_copy.copy_page(src, dst, rec.kind == SegKind::Text);
-        }
-        // Text is UXN-clear/PXN-set and READ-ONLY (shared through
-        // `palloc.hash`); untouched data stays RO until its first write
-        // fault; every other kind is read-write.
-        let entry = match rec.kind {
-            SegKind::Text => Entry::ro_user_text(),
-            SegKind::Data if parent_untouched_data => Entry::ro_user_data(),
-            _ => Entry::rw_user_data(),
-        }
-        .with_phys_addr(pa);
-        // SAFETY: child.root_table names the child's pagealloc'd root
-        // table (the construction invariant) — an INACTIVE table edited
-        // through its KZERO+PA alias via map_to's temp-recursive dance.
-        // The child is mid-construction and not enqueued on any run
-        // queue, so no CPU's TLB can hold its entries.
-        unsafe {
-            let mut physalloc = PhysPageAllocator {};
-            let mut vmt = VmTraitImpl {};
-            (*child.root_table)
-                .map_to(
-                    &mut physalloc,
-                    &mut vmt,
-                    entry,
-                    rec.va,
-                    PageSize::Page4K,
-                    RootPageTableType::User,
-                )
-                .map_err(|_| "rfork: child user map failed")?;
-        }
-        child.mapping_log.push(MappingRecord {
-            va: rec.va,
-            phys: pa.addr() as usize,
-            size: rec.size,
-            kind: rec.kind,
-        });
-        // Register the child's fresh copy when it is re-readable: shared text
-        // joins `palloc.hash` for future sharers; an untouched data copy is
-        // droppable under pressure.  The entry goes in BEFORE the frame:
-        // once the frame is cached it is droppable, and an evictor finding
-        // no entry would treat it as unmapped and free it under the child
-        // (the mapping and its record are already in place above).
-        if let (Some(cache), Some(source)) =
-            (crate::pagealloc::page_cache(), parent.text_source.as_ref())
-        {
-            let cacheable = match rec.kind {
-                SegKind::Text => Some(text_page_key(source.image_id, rec.va)),
-                SegKind::Data if parent_untouched_data => {
-                    Some(data_page_key(source.image_id, child.pid, child.exec_gen, rec.va))
-                }
-                _ => None,
-            };
-            if let Some(key) = cacheable {
-                let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
-                cache.add_rmap(key, rmap);
-                let inserted = match rec.kind {
-                    SegKind::Text => cache.insert_text(key, pa),
-                    _ => cache.register_untouched_data(key, pa),
-                };
-                if inserted.is_err() {
-                    // Not cached after all (the table is full, or another
-                    // CPU inserted the key first): a private copy, with no
-                    // entry left behind.
-                    cache.remove_rmap(key, rmap);
-                }
-            }
-        }
-    }
+    });
+    copied?;
     // Discharge the I-cache sync before the child can run any copied
     // text (textcopy.rs carries the why: a recycled page keeps the old
     // owner's instructions for the same VA on the HVF hosts).  An early
@@ -3500,7 +3549,7 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         if let Some((start, end)) = sweep {
             let mut va = start;
             while va < end {
-                if parent.mapping_log.iter().any(|m| m.va == va) {
+                if parent.mapping_log.get(va).is_some() {
                     // Shared by the log walk above.
                     va += PAGE_SIZE_4K;
                     continue;
@@ -3511,9 +3560,7 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
                         crate::fault::ensure_user_resident(parent, va, va + PAGE_SIZE_4K, false)?;
                         let rec = parent
                             .mapping_log
-                            .iter()
-                            .find(|m| m.va == va)
-                            .copied()
+                            .get(va)
                             .expect("the data page is now mapped");
                         rfork_share_mapping(child, &rec)?;
                     }
@@ -3589,14 +3636,19 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
                                 return Err("rfork: sweep child map failed");
                             }
                         }
-                        let rec = MappingRecord {
-                            va,
-                            phys: pa.addr() as usize,
-                            size: PAGE_SIZE_4K,
-                            kind: SegKind::Bss,
-                        };
-                        parent.mapping_log.push(rec);
-                        child.mapping_log.push(rec);
+                        // The parent's record, then the child's: one that
+                        // cannot be had takes both mappings and the page.
+                        let rec = MappingRecord::at(va, pa.addr() as usize, SegKind::Bss);
+                        let recorded =
+                            parent.mapping_log.insert(rec).and_then(|()| child.mapping_log.insert(rec));
+                        if recorded.is_err() {
+                            parent.mapping_log.remove(va);
+                            child.mapping_log.remove(va);
+                            unmap_user(parent.root_table, va);
+                            unmap_user(child.root_table, va);
+                            let _ = pagealloc::deallocate_physpage(pa);
+                            return Err("rfork: sweep mapping record failed");
+                        }
                         share_new_user_page(pa.addr(), 2);
                     }
                     // Nothing the sweep can hold: no segment covers the

@@ -1,19 +1,35 @@
-//! aarch64/src/maplog.rs — the frames the kernel's TPHT tables are built
-//! from (the page cache's, and the mapping log's when it follows).
+//! aarch64/src/maplog.rs — a proc's user mappings, keyed by virtual
+//! address, on the shared growing log; and the frames the kernel's TPHT
+//! tables are built from.
 //!
-//! The store is `port::framestore::FrameStore`: one implementation, shared
-//! with x86_64 and with the page cache's table.  An architecture gives it
-//! its frames ([`ArchFrames`]): one zeroed page from the allocator, with
-//! its `KZERO + pa` alias mapped in the kernel table.  aarch64 has no
-//! permanent mapping of RAM: a page is reached at `KZERO + pa` once its
-//! alias is mapped (as the fork's copy loop maps the pages it copies
-//! through).  A table frame's alias lasts exactly as long as the table
-//! holds the frame: `give` tears it down before the page goes back, since
-//! back in the allocator it may be anyone's page next.  On the host there
-//! is no allocator and no kernel table: the frames are heap pages.
+//! The log is `port::proclog::ProcLog`: a growing Flattened TPHT in page
+//! frames, safe between two CPUs (the protocol is documented there: reads
+//! lock-free behind a reader ticket, inserts and steps under the process
+//! table's lock with the next table built before it, no step under a
+//! walk).  The store is `port::framestore::FrameStore`, the one the page
+//! cache's table is built on too.  An architecture gives them three
+//! things, and they are this file:
+//!
+//! - the frames ([`ArchFrames`]): one zeroed page from the allocator, with
+//!   its `KZERO + pa` alias mapped in the kernel table.  aarch64 has no
+//!   permanent mapping of RAM: a page is reached at `KZERO + pa` once its
+//!   alias is mapped (as the fork's copy loop maps the pages it copies
+//!   through).  A table frame's alias lasts exactly as long as the table
+//!   holds the frame: `give` tears it down before the page goes back, since
+//!   back in the allocator it may be anyone's page next.  On the host there
+//!   is no allocator and no kernel table: the frames are heap pages;
+//! - the lock ([`Procs`]): `PROC_TABLE`;
+//! - the record ([`MappingRecord`]): a page's number, then its frame in
+//!   the low 48 bits of a word with the segment kind above them.
+//!
+//! Until 2026-11-28 a proc's mappings were a heap `Vec` that every fault
+//! scanned ("is this page mapped?"): a process with n pages paid n
+//! comparisons a fault, and 32 bytes of the fixed kernel heap a page.
 
 use port::framestore::{Frames, NoFrame};
+use port::mcslock::LockNode;
 use port::mem::PAGE_SIZE_4K;
+use port::proclog::{LogLock, ProcLog, Record};
 
 #[cfg(not(test))]
 use port::mem::{PhysAddr, PhysRange};
@@ -21,8 +37,14 @@ use port::mem::{PhysAddr, PhysRange};
 use crate::pagealloc::{allocate_physpage, deallocate_physpage};
 #[cfg(not(test))]
 use crate::param::KZERO;
+use crate::proc::{MappingRecord, SegKind, PROC_TABLE};
 #[cfg(not(test))]
 use crate::vm::{self, Entry, PageSize, PhysPageAllocator, RootPageTableType, VaMapping, VmTraitImpl};
+
+/// A record's frame is the low 48 bits of its word.
+const PA_MASK: u64 = 0x0000_ffff_ffff_ffff;
+/// The segment kind sits above the frame.
+const KIND_SHIFT: u64 = 48;
 
 /// The kernel's frames: one zeroed page from the allocator, its `KZERO + pa`
 /// alias mapped for exactly as long as the table holds it, then given back
@@ -175,6 +197,71 @@ unsafe impl Frames for ArchFrames {
     }
 }
 
+/// The process table's lock: every change to a log's structure runs under
+/// it, so the evictor, which reads and removes a record under the same
+/// lock, never meets a structure half changed.  Taken with nothing else
+/// held: the order is ascending to `PAGE_ALLOC`, and nothing that runs
+/// under it may take a frame.
+pub struct Procs;
+
+impl LogLock for Procs {
+    fn held<R>(f: impl FnOnce() -> R) -> R {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let value = f();
+        drop(table);
+        value
+    }
+}
+
+/// The segment kinds' codes inside a record.
+fn kind_code(kind: SegKind) -> u64 {
+    match kind {
+        SegKind::Text => 0,
+        SegKind::Data => 1,
+        SegKind::Bss => 2,
+        SegKind::Stack => 3,
+        SegKind::Tos => 4,
+    }
+}
+
+fn kind_of(code: u64) -> SegKind {
+    match code {
+        0 => SegKind::Text,
+        1 => SegKind::Data,
+        2 => SegKind::Bss,
+        3 => SegKind::Stack,
+        _ => SegKind::Tos,
+    }
+}
+
+impl Record for MappingRecord {
+    fn page(&self) -> usize {
+        self.va
+    }
+
+    fn words(&self) -> [u64; 2] {
+        debug_assert!(self.va & (PAGE_SIZE_4K - 1) == 0, "mapping log: {:#x} is not a page", self.va);
+        debug_assert!(self.phys < 1usize << 48, "mapping log: {:#x} does not fit a record", self.phys);
+        [
+            (self.va >> 12) as u64,
+            (self.phys as u64) & PA_MASK | (kind_code(self.kind) << KIND_SHIFT),
+        ]
+    }
+
+    fn from_words(key: u64, word: u64) -> Self {
+        MappingRecord {
+            va: (key << 12) as usize,
+            phys: (word & PA_MASK) as usize,
+            size: PAGE_SIZE_4K,
+            kind: kind_of((word >> KIND_SHIFT) & 7),
+        }
+    }
+}
+
+/// A proc's user mappings, by page.
+pub type MappingLog = ProcLog<MappingRecord, ArchFrames, Procs>;
+
 #[cfg(test)]
 mod tests {
     use super::seam::outstanding;
@@ -197,4 +284,22 @@ mod tests {
         assert_eq!(outstanding(), before, "given back once");
     }
 
+    /// The record through the log's two words and back, for every segment
+    /// kind, and a log's frames back through the seam when it drops.
+    #[test]
+    fn a_mapping_record_round_trips_through_the_log_for_every_kind() {
+        let before = outstanding();
+        let kinds = [SegKind::Text, SegKind::Data, SegKind::Bss, SegKind::Stack, SegKind::Tos];
+        let mut log = MappingLog::new();
+        for (i, kind) in kinds.iter().enumerate() {
+            let va = 0x7fff_ffff_f000 - i * 0x20_0000;
+            let frame = 0x1234_5000 + i * PAGE_SIZE_4K;
+            log.insert(MappingRecord::at(va, frame, *kind)).expect("insert");
+            assert_eq!(log.get(va), Some(MappingRecord { va, phys: frame, size: PAGE_SIZE_4K, kind: *kind }));
+            assert_eq!(log.get(va + 0x123).map(|rec| (rec.va, rec.kind)), Some((va, *kind)));
+        }
+        assert_eq!(log.len(), kinds.len());
+        drop(log);
+        assert_eq!(outstanding(), before, "every frame goes back through the seam");
+    }
 }
