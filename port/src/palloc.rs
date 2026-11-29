@@ -355,24 +355,46 @@ impl PageAlloc {
         let first = phys_to_pfn(PhysAddr::new(start))?;
         let last = phys_to_pfn(PhysAddr::new(end))?;
 
-        let mut used = RoaringBitmap::new();
+        // The used ranges as frame ranges, ascending and merged (one
+        // pass of a sort: a firmware memory map is a handful of entries).
+        let mut used: Vec<(u32, u32)> = Vec::new();
         for range in used_ranges {
             let rs = range.start().addr();
             let re = range.end().addr();
             let rf = phys_to_pfn(PhysAddr::new(rs))?;
             let rl = phys_to_pfn(PhysAddr::new(re))?;
-            for pfn in rf..rl {
-                used.insert(pfn);
+            if rf < rl {
+                used.push((rf, rl));
             }
         }
+        used.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(used.len());
+        for range in used {
+            match merged.last_mut() {
+                Some(last) if range.0 <= last.1 => last.1 = last.1.max(range.1),
+                _ => merged.push(range),
+            }
+        }
+        let used = merged;
 
+        // The managed frames as runs: each stretch of the available range
+        // between two used ones goes in whole, so a chunk of the machine
+        // costs a few bytes of the kernel heap, never a bitmap container.
+        // Until 2026-11-29 this inserted the frames one at a time, and every
+        // 256 MiB of RAM cost 16 KiB of the fixed heap (twice the 8 KiB a
+        // full chunk's container takes, for this set and the dirty pool's
+        // clone) on every boot, for as long as the kernel ran.
         let mut managed = RoaringBitmap::new();
-        for pfn in first..last {
-            if !used.contains(pfn) {
-                managed.insert(pfn);
+        let mut at = first;
+        for &(used_first, used_last) in &used {
+            if at < used_first {
+                managed.insert_run(at..used_first.min(last));
             }
+            at = at.max(used_last);
         }
-
+        if at < last {
+            managed.insert_run(at..last);
+        }
         let total = match max_frames {
             Some(cap) => managed.len().min(cap as u64),
             None => managed.len(),
@@ -386,9 +408,31 @@ impl PageAlloc {
         let (managed, dirty) = if total as u64 == managed.len() {
             (managed.clone(), managed)
         } else {
+            // The first `total` managed frames are the managed frames
+            // below the frame the count reaches: the walk stops at the
+            // `total`-th of them, so `cut` is the frame after it.
+            let mut seen = 0u64;
+            let mut cut = first;
+            for value in managed.iter() {
+                seen += 1;
+                cut = value + 1;
+                if seen == total as u64 {
+                    break;
+                }
+            }
             let mut kept = RoaringBitmap::new();
-            for pfn in managed.iter().take(total) {
-                kept.insert(pfn);
+            let mut at = first;
+            for &(used_first, used_last) in &used {
+                if at >= cut {
+                    break;
+                }
+                if at < used_first {
+                    kept.insert_run(at..used_first.min(cut));
+                }
+                at = at.max(used_last);
+            }
+            if at < cut {
+                kept.insert_run(at..cut);
             }
             (kept.clone(), kept)
         };
@@ -728,6 +772,55 @@ mod tests {
         alloc.init_ranges(frames_phys(64), core::iter::once(hole), None).unwrap();
         assert!(!alloc.is_pinned(30));
         assert_eq!(alloc.unpin_frame(30), Err(PageAllocError::NotAllocated));
+    }
+
+    /// The managed frames are the available range minus the used ranges,
+    /// whatever order the used ranges come in and however they overlap, sit
+    /// next to each other, cross a chunk boundary or run past the end; a
+    /// cap keeps the lowest of them.  The seeding builds each free stretch
+    /// as one run (2026-11-29: it inserted a frame at a time, and each
+    /// 256 MiB of the machine cost 16 KiB of the kernel heap).
+    #[test]
+    fn init_ranges_keeps_the_free_stretches_and_a_cap_the_lowest() {
+        let frames = (3 << 16) + 1000;
+        let range = |a: usize, b: usize| {
+            PhysRange::with_end((a * FRAME_SIZE) as u64, (b * FRAME_SIZE) as u64)
+        };
+        let used = [
+            range(10, 20),
+            range(15, 25), // overlapping the first
+            range(30, 40),
+            range(40, 50), // next to the one before
+            range(5, 8),   // out of order, and empty next
+            range(60, 60),
+            range(1 << 16, (1 << 16) + 7), // across nothing: inside the second chunk
+            range((1 << 16) - 3, (1 << 16) + 1), // across the chunk boundary
+            range(frames + 5, frames + 9), // past the end
+        ];
+        let holes = [(5u32, 8u32), (10, 25), (30, 50), ((1 << 16) - 3, (1 << 16) + 7)];
+        let model: Vec<u32> = (0..frames as u32)
+            .filter(|frame| !holes.iter().any(|&(a, b)| a <= *frame && *frame < b))
+            .collect();
+
+        let alloc = PageAlloc::new();
+        alloc.init_ranges(frames_phys(frames), used.iter().cloned(), None).unwrap();
+        assert_eq!(alloc.total_managed(), model.len());
+        let dirty: Vec<u32> = alloc.evictable_dirty().iter().collect();
+        assert_eq!(dirty, model, "every free frame, lowest first, and no other");
+
+        let capped = PageAlloc::new();
+        capped.init_ranges(frames_phys(frames), used.iter().cloned(), Some(20)).unwrap();
+        assert_eq!(capped.total_managed(), 20);
+        let dirty: Vec<u32> = capped.evictable_dirty().iter().collect();
+        assert_eq!(dirty, model[..20].to_vec(), "a cap keeps the lowest managed frames");
+
+        // A used range that covers the whole available range leaves nothing.
+        let none = PageAlloc::new();
+        none.init_ranges(frames_phys(16), core::iter::once(range(0, 16)), Some(0)).unwrap();
+        assert_eq!(none.total_managed(), 0);
+        let none = PageAlloc::new();
+        none.init_ranges(frames_phys(16), core::iter::once(range(0, 16)), None).unwrap();
+        assert_eq!(none.total_managed(), 0, "with no cap either");
     }
 
     /// Test 4 (MEM-07 ordering): the High-Water Pager zeroes outside

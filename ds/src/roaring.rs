@@ -14,9 +14,12 @@
 //! The conversion sites are fixed so results are deterministic: an array
 //! becomes a bitmap when an insert would take its cardinality past
 //! [`ARRAY_MAX`]; a bitmap becomes an array when a removal brings it down to
-//! [`ARRAY_MAX`]; [`RoaringBitmap::run_optimize`] rewrites each container in
-//! the smallest of the three forms; and the crate-visible `insert_compact`
-//! applies that same smallest-form rule to the one container it touched.
+//! [`ARRAY_MAX`]; a run container becomes a bitmap when an edit would leave
+//! it more pairs than a bitmap container's bytes (a fragmented run list
+//! never outgrows the bitmap it replaces); [`RoaringBitmap::run_optimize`]
+//! rewrites each container in the smallest of the three forms; and the
+//! crate-visible `insert_compact` applies that same smallest-form rule to
+//! the one container it touched.
 //! Set operations are not conversion sites: they build new containers (array
 //! at or below [`ARRAY_MAX`], else bitmap) and an empty result container is
 //! dropped with its chunk.
@@ -30,7 +33,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ops::RangeInclusive;
+use core::ops::{Range, RangeInclusive};
 
 use crate::setops;
 
@@ -144,6 +147,40 @@ impl RoaringBitmap {
     pub fn insert_range(&mut self, range: RangeInclusive<u32>) {
         for value in range {
             self.insert(value);
+        }
+    }
+
+    /// Inserts every value of the half-open `range`, building each chunk's
+    /// container whole: a chunk the range covers entirely and that holds
+    /// nothing yet takes ONE run pair, so a machine's frames cost a few
+    /// bytes of memory per chunk, never an 8 KiB bitmap container
+    /// (2026-11-29: the frame allocator seeded its pools a frame at a time,
+    /// and each 256 MiB of RAM cost 16 KiB of the kernel heap).  A chunk
+    /// the range only partly covers, or that already holds values, takes
+    /// the values one by one and is then rewritten in its smallest form.
+    pub fn insert_run(&mut self, range: Range<u32>) {
+        let (start, end) = (range.start, range.end);
+        if start >= end {
+            return;
+        }
+        let (first_chunk, last_chunk) = (start >> CHUNK_BITS, (end - 1) >> CHUNK_BITS);
+        for chunk in first_chunk..=last_chunk {
+            let key = chunk as u16;
+            // The range's own bounds on its first and last chunk, the
+            // chunk's on the ones between.
+            let low_start = if chunk == first_chunk { start & CHUNK_LOW_MASK } else { 0 };
+            let low_end = if ((chunk + 1) << CHUNK_BITS) <= end { 1 << CHUNK_BITS } else { end & CHUNK_LOW_MASK };
+            let at = self.chunks.partition_point(|chunk| chunk.key < key);
+            let whole = low_start == 0 && low_end == 1 << CHUNK_BITS;
+            if whole && (at == self.chunks.len() || self.chunks[at].key != key) {
+                self.chunks.insert(at, Chunk { key, container: Container::Run(vec![(0, u16::MAX)]) });
+            } else {
+                for low in low_start..low_end {
+                    self.insert_inner((chunk << CHUNK_BITS) | low);
+                }
+                let at = self.chunks.partition_point(|chunk| chunk.key < key);
+                self.chunks[at].container.compact();
+            }
         }
     }
 
@@ -555,7 +592,11 @@ impl Container {
                     true
                 }
             }
-            Self::Run(runs) => run_insert(runs, low),
+            Self::Run(runs) => {
+                let inserted = run_insert(runs, low);
+                self.outgrow_runs();
+                inserted
+            }
         }
     }
 
@@ -579,8 +620,26 @@ impl Container {
                     true
                 }
             }
-            Self::Run(runs) => run_remove(runs, low),
+            Self::Run(runs) => {
+                let removed = run_remove(runs, low);
+                self.outgrow_runs();
+                removed
+            }
         }
+    }
+
+    /// Conversion site (4): a run container left with more pairs than a
+    /// bitmap container has bytes becomes one, so a run list fragmented
+    /// one value at a time never takes more memory than the bitmap it
+    /// replaces (the frame allocator's pools are edited exactly so).
+    fn outgrow_runs(&mut self) {
+        let card = match self {
+            Self::Run(runs) if runs.len() * core::mem::size_of::<(u16, u16)>() > BITMAP_BYTES => {
+                runs.iter().map(|&(_, length)| length as u32 + 1).sum()
+            }
+            _ => return,
+        };
+        *self = Self::Bitmap(self.to_words(), card);
     }
 
     /// Conversion site (1): an array past [`ARRAY_MAX`] becomes a bitmap.
@@ -1002,6 +1061,90 @@ mod tests {
                 assert_eq!(bitmap.is_empty(), model.is_empty(), "is_empty (seed {seed:#018x}, distribution {which})");
             }
         }
+    }
+
+    /// `insert_run` holds exactly the values of its range, whatever it
+    /// crosses: chunk boundaries, a range inside one chunk, a chunk that
+    /// already holds values, and ranges that overlap.
+    #[test]
+    fn insert_run_matches_the_model() {
+        for seed in SEEDS {
+            let mut rng = SplitMix64::new(seed ^ 0x5EED_C0DE_1234_5678);
+            let mut bitmap = RoaringBitmap::new();
+            let mut model: BTreeSet<u32> = BTreeSet::new();
+            let mut oracle = ::roaring::RoaringBitmap::new();
+            for _ in 0..24 {
+                let start = match rng.next_u64() % 3 {
+                    0 => (rng.next_u64() as u32) & !CHUNK_LOW_MASK,
+                    1 => ((rng.next_u64() as u32) & !CHUNK_LOW_MASK) + (rng.next_u64() % 70_000) as u32,
+                    _ => rng.next_u64() as u32,
+                };
+                let end = start.saturating_add(1 + (rng.next_u64() % 150_000) as u32);
+                bitmap.insert_run(start..end);
+                oracle.insert_range(start..end);
+                model.extend(start..end);
+            }
+            let ours: Vec<u32> = bitmap.iter().collect();
+            let expected: Vec<u32> = model.iter().copied().collect();
+            assert_eq!(ours, expected, "insert_run's values disagree with the model (seed {seed:#018x})");
+            assert_eq!(bitmap.len(), oracle.len(), "len disagrees with the roaring oracle (seed {seed:#018x})");
+        }
+        // Ranges that end on a chunk boundary cover their last chunk
+        // whole; an empty range inserts nothing.
+        let mut bitmap = RoaringBitmap::new();
+        bitmap.insert_run(1 << 16..3 << 16);
+        assert_eq!(bitmap.iter().collect::<Vec<u32>>(), (1u32 << 16..3u32 << 16).collect::<Vec<u32>>());
+        bitmap.insert_run(5..5);
+        bitmap.insert_run(9..3);
+        assert_eq!(bitmap.iter().collect::<Vec<u32>>(), (1u32 << 16..3u32 << 16).collect::<Vec<u32>>());
+    }
+
+    /// A whole chunk takes one run pair, and removing values one at a time
+    /// from a run container turns it into a bitmap container once its pairs
+    /// would cost more than the bitmap: fragmentation never costs more than
+    /// the bitmap it replaces.
+    #[test]
+    fn a_whole_chunk_is_one_run_and_fragmentation_is_bounded() {
+        let mut bitmap = RoaringBitmap::new();
+        bitmap.insert_run(0..1 << 16);
+        bitmap.insert_run(1 << 16..2 << 16);
+        assert_eq!(bitmap.container_kinds(), vec![ContainerKind::Run, ContainerKind::Run]);
+        assert_eq!(bitmap.run_counts(), vec![1, 1], "a whole chunk is one run");
+        assert_eq!(bitmap.len(), 1 << 17);
+
+        // Every odd value of the first chunk goes: each removal splits a
+        // run, so the first chunk's pairs grow to the bitmap's byte count.
+        let mut value = 1u32;
+        while value < (1 << 16) {
+            assert!(bitmap.remove(value), "{value} was in the first chunk");
+            value += 2;
+        }
+        assert_eq!(bitmap.container_kinds(), vec![ContainerKind::Bitmap, ContainerKind::Run]);
+        for value in (0..1u32 << 16).step_by(2) {
+            assert!(bitmap.contains(value), "the even values stay (seed-free)");
+        }
+        for value in (1..1u32 << 16).step_by(2) {
+            assert!(!bitmap.contains(value), "the odd values are gone");
+        }
+        assert_eq!(bitmap.len(), (1 << 15) + (1 << 16));
+
+        // The same bound through inserts: a run container of 2048 pairs (the
+        // bitmap's byte count) takes one more pair and becomes a bitmap.
+        let base = 3u32 << 16;
+        let mut bitmap = RoaringBitmap::new();
+        for i in 0..2048u32 {
+            let start = base + i * 4;
+            bitmap.insert_run(start..start + 3);
+        }
+        bitmap.run_optimize();
+        assert_eq!(bitmap.container_kinds(), vec![ContainerKind::Run], "2048 pairs of three values are a run container at the bitmap's byte count");
+        assert_eq!(bitmap.run_counts(), vec![2048]);
+        assert!(bitmap.insert(base + 8192), "one more value on its own");
+        assert_eq!(bitmap.container_kinds(), vec![ContainerKind::Bitmap], "past the bitmap's bytes the run container is one");
+        assert_eq!(bitmap.len(), 2048 * 3 + 1);
+        assert!(bitmap.contains(base + 8192));
+        assert!(bitmap.contains(base + 2047 * 4 + 2));
+        assert!(!bitmap.contains(base + 3), "the gaps between the triples stay empty");
     }
 
     /// A base set from one of the five distributions, reused across pairings
