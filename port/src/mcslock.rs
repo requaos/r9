@@ -12,6 +12,7 @@ use core::hint;
 use core::marker::{Send, Sized, Sync};
 use core::ops::{Deref, DerefMut};
 use core::ptr;
+use core::ptr::NonNull;
 #[cfg(debug_assertions)]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -234,23 +235,30 @@ impl<T> Lock<T> {
             crate::smp::rank_before_acquire(rank, self.name);
             crate::smp::watchdog_begin_wait(self.name, self.owner_cpu.load(Ordering::Relaxed));
         }
-        // SAFETY: UnsafeCell::get on the lock is the protocol entry (the
-        // MCS queue is internally synchronized); the guard's &mut data is
-        // unique because the lock was just acquired.
-        let node = unsafe { &mut *self.lock.get() }.lock(node);
+        // SAFETY: UnsafeCell::get on the lock is the protocol entry.  A
+        // shared reference is all the protocol needs: its state is one
+        // atomic word, and everything else it touches is a node's atomics.
+        // A shared reference is also what several CPUs may hold at once;
+        // the `&mut` that stood here was a race of references (Miri,
+        // 2026-11-29).  The data is the guard's alone because the lock was
+        // just acquired.
+        let node = unsafe { &*self.lock.get() }.lock(node);
         #[cfg(debug_assertions)]
         if self.rank.is_some() {
             crate::smp::watchdog_end_wait();
             self.owner_cpu.store(crate::smp::current_cpu_id() as u32, Ordering::Relaxed);
         }
-        // SAFETY: the lock is held (above), so the data borrow is
-        // exclusive for the guard's lifetime; the guard's Drop releases.
+        // The guard keeps the data as a pointer, not as a reference: a
+        // reference stored in the guard would still be live in the guard's
+        // Drop, after the Drop released the lock, and the next holder's
+        // reference to the same data would then conflict with it (Miri,
+        // Stacked Borrows, 2026-11-29).  Each deref makes the reference.
         LockGuard {
             lock: &self.lock,
             node,
-            // SAFETY: as above — the lock is held, so the data borrow is
-            // exclusive for the guard's lifetime.
-            data: unsafe { &mut *self.data.get() },
+            // SAFETY: UnsafeCell::get never returns null, and the lock is
+            // held (above), so the data is this guard's until the Drop.
+            data: unsafe { NonNull::new_unchecked(self.data.get()) },
             #[cfg(debug_assertions)]
             rank: self.rank,
             #[cfg(debug_assertions)]
@@ -268,9 +276,9 @@ impl<T> Lock<T> {
         if let Some(rank) = self.rank {
             crate::smp::rank_before_acquire(rank, self.name);
         }
-        // SAFETY: UnsafeCell::get on the lock is the protocol entry (the
-        // MCS queue is internally synchronized).
-        if !unsafe { &mut *self.lock.get() }.try_lock(node) {
+        // SAFETY: UnsafeCell::get on the lock is the protocol entry; a
+        // shared reference is all it needs (`Lock::lock`).
+        if !unsafe { &*self.lock.get() }.try_lock(node) {
             #[cfg(debug_assertions)]
             if let Some(rank) = self.rank {
                 // Pop the rank pushed by rank_before_acquire above.
@@ -288,9 +296,10 @@ impl<T> Lock<T> {
         Some(LockGuard {
             lock: &self.lock,
             node,
-            // SAFETY: as above — the lock is held, so the data borrow is
-            // exclusive for the guard's lifetime.
-            data: unsafe { &mut *self.data.get() },
+            // SAFETY: UnsafeCell::get never returns null, and the lock is
+            // held (the CAS above claimed the empty queue), so the data is
+            // this guard's until the Drop.
+            data: unsafe { NonNull::new_unchecked(self.data.get()) },
             #[cfg(debug_assertions)]
             rank: self.rank,
             #[cfg(debug_assertions)]
@@ -304,7 +313,10 @@ impl<T> Lock<T> {
 pub struct LockGuard<'a, T: ?Sized + 'a> {
     lock: &'a UnsafeCell<MCSLock>,
     node: &'a LockNode,
-    data: &'a mut T,
+    /// The guarded data, reached through `Deref`/`DerefMut` while the
+    /// guard lives (a pointer: `Lock::lock` says why it is not a
+    /// reference).
+    data: NonNull<T>,
     #[cfg(debug_assertions)]
     rank: Option<LockRank>,
     #[cfg(debug_assertions)]
@@ -316,13 +328,18 @@ impl<T> Deref for LockGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.data
+        // SAFETY: the guard's existence proves this context holds the lock,
+        // so no other context reaches the data; the reference borrows the
+        // guard, and the guard's Drop releases the lock after it.
+        unsafe { self.data.as_ref() }
     }
 }
 
 impl<T> DerefMut for LockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.data
+        // SAFETY: as `Deref::deref`, and the borrow of the guard is
+        // exclusive, so the reference to the data is too.
+        unsafe { self.data.as_mut() }
     }
 }
 
@@ -335,8 +352,9 @@ impl<T: ?Sized> Drop for LockGuard<'_, T> {
         }
         // SAFETY: the guard's existence proves the lock is held by this
         // context; unlock publishes our node's release through the MCS
-        // queue.
-        unsafe { &mut *self.lock.get() }.unlock(self.node);
+        // queue.  A shared reference to the lock is all unlock needs
+        // (`Lock::lock`).
+        unsafe { &*self.lock.get() }.unlock(self.node);
     }
 }
 
@@ -402,11 +420,11 @@ impl<T: ?Sized> IrqSpinLock<T> {
             crate::smp::rank_before_acquire(self.rank, self.name);
             crate::smp::watchdog_begin_wait(self.name, self.owner_cpu.load(Ordering::Relaxed));
         }
-        // SAFETY: UnsafeCell::get on the lock is the protocol entry (the
-        // MCS queue is internally synchronized); the guard's &mut data is
-        // unique because the lock was just acquired.  IRQs are masked
-        // (above), so no IRQ on this cpu can re-enter the acquisition.
-        let node = unsafe { &mut *self.lock.get() }.lock(node);
+        // SAFETY: UnsafeCell::get on the lock is the protocol entry, and a
+        // shared reference is all it needs (`Lock::lock`); the guard's &mut
+        // data is unique because the lock was just acquired.  IRQs are
+        // masked (above), so no IRQ on this cpu can re-enter the acquisition.
+        let node = unsafe { &*self.lock.get() }.lock(node);
         #[cfg(debug_assertions)]
         {
             crate::smp::watchdog_end_wait();
@@ -417,9 +435,10 @@ impl<T: ?Sized> IrqSpinLock<T> {
         IrqLockGuard {
             lock: &self.lock,
             node,
-            // SAFETY: as above — the lock is held, so the data borrow is
-            // exclusive for the guard's lifetime.
-            data: unsafe { &mut *self.data.get() },
+            // SAFETY: UnsafeCell::get never returns null, and the lock is
+            // held (above), so the data is this guard's until the Drop.
+            // (A pointer, not a reference: `Lock::lock` says why.)
+            data: unsafe { NonNull::new_unchecked(self.data.get()) },
             saved_irq,
             #[cfg(debug_assertions)]
             name: self.name,
@@ -437,8 +456,9 @@ impl<T: ?Sized> IrqSpinLock<T> {
         let saved_irq = crate::smp::irq_save_disable();
         #[cfg(debug_assertions)]
         crate::smp::rank_before_acquire(self.rank, self.name);
-        // SAFETY: UnsafeCell::get on the lock is the protocol entry.
-        if !unsafe { &mut *self.lock.get() }.try_lock(node) {
+        // SAFETY: UnsafeCell::get on the lock is the protocol entry; a
+        // shared reference is all it needs (`Lock::lock`).
+        if !unsafe { &*self.lock.get() }.try_lock(node) {
             #[cfg(debug_assertions)]
             crate::smp::rank_after_release(self.rank, self.name);
             crate::smp::irq_restore(saved_irq);
@@ -451,9 +471,10 @@ impl<T: ?Sized> IrqSpinLock<T> {
         Some(IrqLockGuard {
             lock: &self.lock,
             node,
-            // SAFETY: as above — the lock is held, so the data borrow is
-            // exclusive for the guard's lifetime.
-            data: unsafe { &mut *self.data.get() },
+            // SAFETY: UnsafeCell::get never returns null, and the lock is
+            // held (the CAS claimed the empty queue), so the data is this
+            // guard's until the Drop.  (A pointer: `Lock::lock` says why.)
+            data: unsafe { NonNull::new_unchecked(self.data.get()) },
             saved_irq,
             #[cfg(debug_assertions)]
             name: self.name,
@@ -472,7 +493,10 @@ impl<T: ?Sized> IrqSpinLock<T> {
 pub struct IrqLockGuard<'a, T: ?Sized + 'a> {
     lock: &'a UnsafeCell<MCSLock>,
     node: &'a LockNode,
-    data: &'a mut T,
+    /// The guarded data, reached through `Deref`/`DerefMut` while the
+    /// guard lives (a pointer: `Lock::lock` says why it is not a
+    /// reference).
+    data: NonNull<T>,
     saved_irq: usize,
     #[cfg(debug_assertions)]
     name: &'static str,
@@ -486,13 +510,19 @@ impl<T> Deref for IrqLockGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.data
+        // SAFETY: the guard's existence proves this context holds the lock
+        // with IRQs masked, so no other context reaches the data; the
+        // reference borrows the guard, and the guard's Drop releases the
+        // lock after it.
+        unsafe { self.data.as_ref() }
     }
 }
 
 impl<T> DerefMut for IrqLockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.data
+        // SAFETY: as `Deref::deref`, and the borrow of the guard is
+        // exclusive, so the reference to the data is too.
+        unsafe { self.data.as_mut() }
     }
 }
 
@@ -505,8 +535,9 @@ impl<T: ?Sized> Drop for IrqLockGuard<'_, T> {
         }
         // SAFETY: the guard's existence proves the lock is held by this
         // context; unlock publishes our node's release through the MCS
-        // queue.
-        unsafe { &mut *self.lock.get() }.unlock(self.node);
+        // queue.  A shared reference to the lock is all unlock needs
+        // (`Lock::lock`).
+        unsafe { &*self.lock.get() }.unlock(self.node);
         crate::smp::irq_restore(self.saved_irq);
     }
 }

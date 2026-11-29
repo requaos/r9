@@ -1083,6 +1083,7 @@ mod tests {
     /// nested pins; zero duplicate frames, zero pinned frames handed to the
     /// evictor, zero rank violations, and `pinned_skipped > 0`.
     #[test]
+    #[cfg_attr(miri, ignore = "does not terminate under Miri's scheduler: one seed passed, a second spun for 40 minutes")]
     fn pin_guard_and_concurrent_alloc_evict() {
         use std::collections::HashSet;
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};

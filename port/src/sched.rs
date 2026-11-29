@@ -342,6 +342,7 @@ mod tests {
     // -- (zero lost, zero duplicated, zero stranded) --
 
     #[test]
+    #[cfg_attr(miri, ignore = "bounded by a 60 s wall clock: Miri cannot run 10k pids that fast")]
     fn runqueues_four_cpu_steal_conserves_10k_pids() {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
