@@ -71,7 +71,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use port::Result;
 use port::dat::Chan;
@@ -1130,12 +1130,50 @@ fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
 }
 
 /// Dissolve the proc's membership (exec/exit via free_user_mappings).
-fn rfmem_leave(proc: &mut Proc) {
-    let Some(family) = proc.rfmem_family.take() else { return };
+/// Returns whether the proc was in a family: the caller then waits out
+/// the arms in flight (`rfmem_wait_arms`) before it touches the address
+/// space the family shares.
+fn rfmem_leave(proc: &mut Proc) -> bool {
+    let Some(family) = proc.rfmem_family.take() else { return false };
     let node = LockNode::new();
     let mut families = RFMEM_FAMILIES.lock(&node);
     if let Some(pos) = families.iter().position(|&(f, pid)| f == family && pid == proc.pid) {
         families.swap_remove(pos);
+    }
+    true
+}
+
+/// The brk arms in flight through an RFMEM family, on any CPU.  An arm
+/// (`rfmem_family_members`, used by `rfmem_brk_set`) holds the members as
+/// pointers and works on them WITHOUT the process table's lock — a
+/// mapping step may take a frame, and a record goes into a member's log
+/// through the lock itself — so a member must not be left to exit or
+/// exec under an arm: its user half is unlinked first and its root page
+/// goes back at the reap, and the arm would write page-table entries into
+/// a page the allocator has handed out again (plan 09-02's audit,
+/// hazard 2; until 2026-11-30 nothing stopped it).
+///
+/// The order that closes it: the arm raises the count BEFORE it reads
+/// the family, and a leaving member leaves the family (so no arm started
+/// after that holds it) and THEN reads the count.  So every arm that can
+/// hold the member has raised the count by the time the member reads
+/// it, and has not lowered it: the member waits (`rfmem_wait_arms`)
+/// until the arm is done.  An arm never waits on the member — it runs on
+/// its own CPU through frame allocations and the table's lock, neither of
+/// which the waiting member holds — so the wait ends.
+static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait until no brk arm is in flight (a leaving RFMEM member, after
+/// `rfmem_leave`).  A spin, the way the kernel's locks wait: nothing an
+/// arm could wake the member on exists, and the arms are bounded.  The
+/// loop services a remote TLB shootdown (port/src/smp.rs, Pitfall 1):
+/// it runs with IRQs masked, and an arm's frame allocation runs the
+/// evictor, whose shootdown waits for every CPU's ack — a spinner that
+/// never acked would hold the arm it is waiting for (a cycle).
+fn rfmem_wait_arms() {
+    while FAMILY_ARMS.load(Ordering::Acquire) != 0 {
+        port::smp::poll_shootdown_if_pending();
+        core::hint::spin_loop();
     }
 }
 
@@ -1148,7 +1186,10 @@ fn rfmem_leave(proc: &mut Proc) {
 /// mapped and releases the published refcounts — the family is left
 /// exactly as at entry.
 pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> {
-    let members = rfmem_family_members(family);
+    // The arm: its members are this proc's to edit for as long as `arm`
+    // lives (FAMILY_ARMS), and no longer.
+    let arm = rfmem_family_members(family);
+    let members = arm.members();
     if members.len() < 2 {
         if let Some(&m) = members.first() {
             // 17-02 (the churn gate's contention-leg finding): a family
@@ -1166,15 +1207,16 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             let limit = round_up_page(new_end);
             while va < limit {
                 let pa = alloc_phys_page().map_err(|_| "brk: out of memory")?;
-                // SAFETY: table-resident pointer (rfmem_family_members;
-                // the PROC_TABLE slots are never freed this era, so the
-                // target is always a live Proc).  The freshly-mapped VA
-                // was invalid in the member's table before the call, so
-                // no CPU's TLB can hold a stale translation for it (a
-                // translation for an invalid entry is never installed);
-                // a member running on a sibling CPU faults the grown
-                // range in on demand or reads the old break — both valid
-                // break states.
+                // SAFETY: `m` is a member of a live arm (FAMILY_ARMS): a
+                // member leaves its family before it touches its own
+                // mappings and then waits every arm out, so the Proc `m`
+                // names is alive and in place for the arm's life.  The
+                // freshly-mapped VA was invalid in the member's table
+                // before the call, so no CPU's TLB can hold a stale
+                // translation for it (a translation for an invalid entry
+                // is never installed); a member running on a sibling CPU
+                // faults the grown range in on demand or reads the old
+                // break — both valid break states.
                 unsafe {
                     let p = &mut *m;
                     match pml4_map_user(p.pml4_pa, va, pa, SegKind::Bss.pte()) {
@@ -1218,14 +1260,15 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         // (The page is pre-zeroed by the seam.)
         let mut mapped: Vec<*mut Proc> = Vec::new();
         let mut failed = false;
-        for &m in &members {
-            // SAFETY: table-resident pointer (the PROC_TABLE slots are
-            // never freed this era).  pml4_map_user edits the member's
-            // table (ACTIVE for the caller, INACTIVE for its siblings —
-            // the kernel-half alias makes both identical operations);
-            // the VA was unmapped, so no CPU's TLB can hold a stale
-            // translation for it (a translation for an invalid entry is
-            // never installed, on any CPU).
+        for &m in members {
+            // SAFETY: a member of a live arm (FAMILY_ARMS — the lone
+            // member's argument above): alive and in place for the arm's
+            // life.  pml4_map_user edits the member's table (ACTIVE for
+            // the caller, INACTIVE for its siblings — the kernel-half
+            // alias makes both identical operations); the VA was
+            // unmapped, so no CPU's TLB can hold a stale translation for
+            // it (a translation for an invalid entry is never installed,
+            // on any CPU).
             unsafe {
                 let p = &mut *m;
                 match pml4_map_user(p.pml4_pa, va, pa, SegKind::Bss.pte()) {
@@ -1253,15 +1296,14 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             // This page never published a refcount: unmap it from the
             // members that took it, drop their records, free the page.
             for &m in &mapped {
-                // SAFETY: `m` is a PROC_TABLE-resident member pointer
-                // from the `mapped` list this growth just built (slots
-                // are never freed this era), and the unmap targets the
-                // VA this loop's own pml4_map_user installed (with its
-                // per-write TLB invalidate); the swap_remove drops
-                // exactly that mapping's log record.  The member is not
-                // running on this CPU (the caller's syscall holds it);
-                // a sibling-CPU member's TLB cannot hold the VA (it was
-                // unmapped at entry).
+                // SAFETY: `m` is a member of the live arm (FAMILY_ARMS),
+                // taken from `mapped`, the list this growth just built;
+                // the unmap targets the VA this loop's own pml4_map_user
+                // installed (with its per-write TLB invalidate); the
+                // removal drops exactly that mapping's log record.  The
+                // member is not running on this CPU (the caller's syscall
+                // holds it); a sibling-CPU member's TLB cannot hold the
+                // VA (it was unmapped at entry).
                 unsafe {
                     let p = &mut *m;
                     pml4_unmap_user(p.pml4_pa, va);
@@ -1280,13 +1322,12 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         // Unwind the completed pages: unmap from every member and
         // release per member — the last release frees.
         for &(done_va, done_pa) in &done {
-            for &m in &members {
-                // SAFETY: `m` is a PROC_TABLE-resident member pointer
-                // from `members` (rfmem_family_members; slots are never
-                // freed this era).  `done_va` was mapped into this
-                // member by this function's own pml4_map_user
-                // (per-write TLB invalidate inside the unmap), so the
-                // unmap and the swap_remove target exactly that record.
+            for &m in members {
+                // SAFETY: a member of the live arm (FAMILY_ARMS).
+                // `done_va` was mapped into this member by this
+                // function's own pml4_map_user (per-write TLB invalidate
+                // inside the unmap), so the unmap and the removal target
+                // exactly that record.
                 unsafe {
                     let p = &mut *m;
                     pml4_unmap_user(p.pml4_pa, done_va);
@@ -1300,7 +1341,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         return Err("brk: out of memory");
     }
     // Move every member's break (shrink included — ends only).
-    for &m in &members {
+    for &m in members {
         // SAFETY: as above.
         unsafe {
             if let Some(segs) = (*m).segments.as_mut() {
@@ -1311,23 +1352,45 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     Ok(())
 }
 
+/// A brk arm through an RFMEM family: the members as raw pointers, for
+/// the arm's life.  Dropping it lowers [`FAMILY_ARMS`], which it raised
+/// before the family was read.
+pub struct FamilyArm {
+    members: Vec<*mut Proc>,
+}
+
+impl FamilyArm {
+    /// The members: pointers to edit through until the arm drops.
+    pub fn members(&self) -> &[*mut Proc] {
+        &self.members
+    }
+}
+
+impl Drop for FamilyArm {
+    fn drop(&mut self) {
+        FAMILY_ARMS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The proc's family siblings as raw Proc pointers (sys_brk_'s growth
-/// arm edits every member).  PROC_TABLE-brief; the caller mutates
-/// through them AFTER the lock drops.
-pub fn rfmem_family_members(family: u64) -> Vec<*mut Proc> {
+/// arm edits every member), held for an arm's life.  The count goes up
+/// BEFORE the family is read — the order `rfmem_leave` depends on
+/// (FAMILY_ARMS).  PROC_TABLE-brief.
+pub fn rfmem_family_members(family: u64) -> FamilyArm {
+    FAMILY_ARMS.fetch_add(1, Ordering::AcqRel);
     let node = LockNode::new();
     let pids: Vec<u64> = {
         let families = RFMEM_FAMILIES.lock(&node);
         families.iter().filter(|&&(f, _)| f == family).map(|&(_, pid)| pid).collect()
     };
     let table = PROC_TABLE.lock(&node);
-    let mut out = Vec::new();
+    let mut members = Vec::new();
     for p in table.procs.iter().flatten() {
         if pids.contains(&p.pid) && p.state != ProcState::Moribund {
-            out.push(ptr::addr_of!(*p) as *mut Proc);
+            members.push(ptr::addr_of!(*p) as *mut Proc);
         }
     }
-    out
+    FamilyArm { members }
 }
 
 // ---------------------------------------------------------------------------
@@ -1873,6 +1936,15 @@ impl Proc {
     /// evictor is the only path that frees it.  The proc's reverse-map
     /// entries are removed.
     pub fn free_user_mappings(&mut self) {
+        // An RFMEM member leaves its family BEFORE anything of its
+        // address space goes, and waits the brk arms out (FAMILY_ARMS): a
+        // brk on a sibling CPU edits the members through pointers,
+        // without the process table's lock, and must find this one whole
+        // until it is done.  The pages themselves are released by the
+        // refcount pivot below.
+        if rfmem_leave(self) {
+            rfmem_wait_arms();
+        }
         // The log leaves the proc first, under PROC_TABLE: the evictor and
         // brk's sibling arm on another CPU reach a log through the table,
         // so once this returns nobody else can be in the old one, and they
@@ -1923,10 +1995,6 @@ impl Proc {
         }
         self.segments = None;
         self.text_source = None;
-        // The address space the RFMEM family co-owns is gone — dissolve
-        // the membership (the shared pages were released by the
-        // refcount pivot above).
-        rfmem_leave(self);
     }
 
     /// Free the PML4 page and return the kernel-stack slot IN PLACE.
@@ -4042,6 +4110,78 @@ mod tests {
         parent.state = ProcState::Moribund;
         post_wait_record(Some(id), 8, b"late");
         assert_eq!(parent.wait_records.len(), 1, "a dead parent takes no record");
+    }
+
+    /// A brk arm holds its family's members for its life and no longer:
+    /// the count is up while the arm lives; a member that leaves the
+    /// family UNDER an arm waits the arm out before its mappings go; one
+    /// that left before the arm read the family is not in it (plan
+    /// 09-02's audit, hazard 2).
+    #[test]
+    fn a_family_member_leaves_under_no_arm() {
+        let mut parent = new_user_proc("armparent").expect("construction succeeds");
+        let frame = crate::dat::Ureg::zeroed();
+        let child_pid =
+            rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT).expect("the fork makes a family");
+        let family = parent.rfmem_family.expect("the fork made a family");
+        {
+            let arm = rfmem_family_members(family);
+            assert_eq!(FAMILY_ARMS.load(Ordering::Acquire), 1, "the count is up while the arm lives");
+            // SAFETY: the test's own arm holds the members (FAMILY_ARMS);
+            // the read is of a field written once at construction.
+            let pids: Vec<u64> = arm.members().iter().map(|&m| unsafe { (*m).pid }).collect();
+            assert_eq!(pids.len(), 2, "both members");
+            assert!(pids.contains(&parent.pid) && pids.contains(&child_pid));
+        }
+        assert_eq!(FAMILY_ARMS.load(Ordering::Acquire), 0, "and down when it drops");
+
+        // A member leaves while an arm is up (the arm on this thread, the
+        // leaver on another): its mappings are touched only after the arm.
+        let arm = rfmem_family_members(family);
+        let leaver = std::thread::spawn(move || {
+            // The child's own CPU: reached under the lock, edited without
+            // it, as a member's exit does.
+            let child = {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                table
+                    .procs
+                    .iter()
+                    .flatten()
+                    .find(|p| p.pid == child_pid)
+                    .map(|p| ptr::addr_of!(*p) as *mut Proc)
+                    .expect("the child is in its slot")
+            };
+            // SAFETY: the child is this thread's alone — the test's arm
+            // holds it in its family until it drops, and no other thread
+            // touches it before the join.
+            unsafe { &mut *child }.free_user_mappings();
+        });
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!leaver.is_finished(), "a member under an arm does not get as far as its mappings");
+        drop(arm);
+        leaver.join().expect("the member goes on once the arm is gone");
+        {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            let child = table.procs.iter().flatten().find(|p| p.pid == child_pid).expect("the child is in its slot");
+            assert!(child.rfmem_family.is_none(), "the member left the family");
+            assert!(child.mapping_log.is_empty(), "and its mappings went after the arm");
+        }
+
+        // A member that left before the arm read the family is not in it.
+        let arm = rfmem_family_members(family);
+        assert_eq!(arm.members().len(), 1, "the parent alone remains");
+        drop(arm);
+        parent.free_user_mappings();
+        assert!(parent.rfmem_family.is_none(), "the last member leaves too");
+        assert_eq!(FAMILY_ARMS.load(Ordering::Acquire), 0);
+        // Retire the child so it never counts as a live proc.
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        if let Some(child) = table.procs.iter_mut().flatten().find(|p| p.pid == child_pid) {
+            child.state = ProcState::Moribund;
+        }
     }
 
     /// record_argv's truncation rule: args append NUL-joined while they
