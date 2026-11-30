@@ -96,7 +96,7 @@ pub struct PerCpu {
     /// and drained in sched_loop, both IRQ-masked contexts on the owning
     /// CPU.  Sized from proc.rs's KSTACK_PAGES (05-21: the guard-page
     /// widening — a literal here silently truncated the reap list).
-    pub moribund_reap: SyncUnsafeCell<Option<(u64, [u64; crate::proc::KSTACK_PAGES])>>,
+    pub moribund_reap: SyncUnsafeCell<Option<crate::proc::MoribundReap>>,
 }
 
 // The trap.S ABI contract: cur_frame is at offset 0 (T-05-16's mitigation

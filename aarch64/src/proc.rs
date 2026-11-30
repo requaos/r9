@@ -81,6 +81,7 @@ use port::rendez::RendezGroup;
 use port::smp::LockRank;
 
 use crate::kmem::{from_ptr_to_physaddr_offset_from_kzero, physaddr_as_ptr_mut_offset_from_kzero};
+use crate::kstack;
 use crate::maplog::MappingLog;
 use crate::pagealloc;
 use crate::param::KZERO;
@@ -1594,16 +1595,21 @@ impl Proc {
         self.text_source = None;
     }
 
-    /// EXITS: free the root-table page and the kernel-stack pages
-    /// (the PAs recorded at construction — the kstack's bump-allocator VAs
-    /// say nothing about their backing pages).  Runs LAST in the exit
-    /// path: the handler is still executing ON the kstack and TTBR0 still
-    /// names the root table when this runs — safe in the single-process
-    /// era because nothing allocates afterwards (the all-exited halt
-    /// follows) and the pages' contents stay intact until reuse.  The
-    /// kernel-side VA mappings (KZERO+PA root alias, kstack bump VAs) are
-    /// deliberately NOT torn down: nobody resolves them again.
+    /// Take the root-table page and the kernel-stack pages back (the PAs
+    /// recorded at construction).  Only rfork's mid-construction unwind
+    /// calls this now: a never-run child's pages are nobody's live state,
+    /// so the direct free is correct there, and the caller stands on the
+    /// parent's stack, never on the child's.  The stack's window in the
+    /// kernel table goes first (`kstack::unmap`): its seven leaves are
+    /// cleared and invalidated on every CPU before the frames go back, so
+    /// no kernel address keeps mapping a frame the allocator hands out
+    /// again.  The root table's `KZERO + PA` alias stays — one leaf of the
+    /// kernel's lazy direct map, a property of the frame (kstack.rs).
+    /// EXITS does not come here: its pages are deferred to the sched
+    /// loop's reap (`defer_root_kstack_reap`, `reap`), which does the same
+    /// from the scheduler stack after the hand-off.
     pub fn free_root_table_and_kstack(&mut self) {
+        kstack::unmap(self.table_slot);
         let root_pa = from_ptr_to_physaddr_offset_from_kzero(self.root_table);
         if let Err(err) = pagealloc::deallocate_physpage(root_pa) {
             println!("proc: deallocate root table {:#x}: {err:?}", root_pa.addr());
@@ -1616,31 +1622,58 @@ impl Proc {
         self.kstack_pas = [0; KSTACK_PAGES];
     }
 
-    /// Record the root-table + kstack PAs on this CPU's deferred reap
-    /// slot instead of freeing in place (SMP, 05-22): the exit path's
-    /// "nothing allocates until the hand-off" invariant was single-CPU —
-    /// with a sibling CPU allocating concurrently, a kstack page freed
-    /// at exit is re-handed-out and written while THIS CPU still runs on
-    /// it up to the hand-off swtch (and the root table stays in TTBR0
-    /// until the next pick's vm::switch).  The sched loop's reap runs
-    /// after the hand-off.  The rfork unwind's free_root_table_and_kstack
-    /// stays direct: a never-run child's pages are nobody's live state.
+    /// Record what the deferred reap will free on this CPU's slot instead
+    /// of freeing in place (SMP, 05-22): the exit path's "nothing
+    /// allocates until the hand-off" invariant was single-CPU — with a
+    /// sibling CPU allocating concurrently, a kstack frame freed at exit
+    /// is re-handed-out and written while THIS CPU still runs on it up to
+    /// the hand-off swtch (and the root table stays in TTBR0 until the
+    /// next pick's vm::switch).  The sched loop's reap runs after the
+    /// hand-off.  The frames' records are cleared here, so nothing frees
+    /// them twice.
     pub fn defer_root_kstack_reap(&mut self) {
-        let root_pa = from_ptr_to_physaddr_offset_from_kzero(self.root_table);
-        let kstack_pas = self.kstack_pas;
-        self.kstack_pas = [0; KSTACK_PAGES];
+        let entry = self.take_reap_record();
         let slot = crate::smp::this_cpu().moribund_reap.get();
         // SAFETY: per-CPU slot — written only on the owning CPU in
-        // IRQ-masked syscall context (here) and taken in this CPU's sched
-        // loop (reap_moribund), so no concurrent access is possible.
+        // IRQ-masked context (here) and taken in this CPU's sched loop
+        // (reap_moribund), so no concurrent access is possible.
         unsafe {
             debug_assert!(
                 (*slot).is_none(),
                 "proc: moribund reap slot occupied — the sched loop drains it between exits"
             );
-            *slot = Some((root_pa.addr(), kstack_pas));
+            *slot = Some(entry);
         }
     }
+
+    /// Take what the deferred reap will free: the root table's page, the
+    /// kernel stack's frames (cleared here, so nothing frees them twice),
+    /// the table slot and the pid.  The caller is on the proc's own CPU,
+    /// in its exit.
+    pub(crate) fn take_reap_record(&mut self) -> MoribundReap {
+        MoribundReap {
+            root_pa: from_ptr_to_physaddr_offset_from_kzero(self.root_table).addr(),
+            kstack_pas: self.kstack_pas,
+            slot: self.table_slot,
+            pid: self.pid,
+        }
+    }
+}
+
+/// The deferred moribund reap record (05-22): an exiting proc's
+/// root-table page and its kernel-stack frames, parked on the exiting
+/// CPU's `PerCpu::moribund_reap` slot from `exit_tail` until that CPU's
+/// sched loop frees them after the hand-off swtch (reap_moribund).
+/// Since 2026-11-30 (plan 09-03) the table slot and the pid ride along:
+/// the same step takes the slot's stack window down on the same CPU, and
+/// the pid is what tells that the slot still holds the proc that died in
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoribundReap {
+    pub(crate) root_pa: u64,
+    pub(crate) kstack_pas: [u64; KSTACK_PAGES],
+    pub(crate) slot: u16,
+    pub(crate) pid: u64,
 }
 
 /// Free this CPU's deferred moribund pages (05-22): runs from the sched
@@ -1654,11 +1687,21 @@ fn reap_moribund() {
     // SAFETY: per-CPU slot — taken only on the owning CPU's sched loop
     // (IRQ-masked); exit_tail's write is the owning CPU's too.
     let entry = unsafe { (*slot).take() };
-    let Some((root_pa, kstack_pas)) = entry else { return };
-    if let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(root_pa)) {
-        println!("proc: deallocate root table {root_pa:#x}: {err:?}");
+    if let Some(entry) = entry {
+        reap(entry);
     }
-    for pa in kstack_pas {
+}
+
+/// What the deferred reap does for one dead proc (`reap_moribund`, on
+/// the CPU that ran its exit): the stack's window goes first, while the
+/// slot is still taken and no other process can be mapping into it; then
+/// the root table's page and the stack's frames go back.
+fn reap(entry: MoribundReap) {
+    kstack::unmap(entry.slot);
+    if let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(entry.root_pa)) {
+        println!("proc: deallocate root table {:#x}: {err:?}", entry.root_pa);
+    }
+    for pa in entry.kstack_pas {
         if let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(pa)) {
             println!("proc: deallocate kstack page {pa:#x}: {err:?}");
         }
@@ -1848,32 +1891,17 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
         vm::init_empty_root_page_table(&mut *root_ptr);
     }
 
-    // Kernel stack: KSTACK_PAGES contiguous kernel VAs from the kernel-VA
-    // bump allocator, each backed by a fresh pagealloc page.  Nothing
-    // interleaves between the bump calls in the single-threaded boot/exec
-    // context; a gap would silently break the stack, so assert contiguity.
-    // The PAs are recorded (kstack_pas) — the bump-allocator VAs say nothing
-    // about backing pages, and the EXITS path frees by PA.
-    // The LOWEST VA (page 0) is deliberately left UNMAPPED: the overflow
-    // guard (KSTACK_PAGES's doc).  Its backing page is allocated and
-    // recorded with the rest (the PA bookkeeping stays one-for-one and the
-    // reap frees it), but no leaf maps it — an over-deep stack takes a
-    // named EL1 fault in the guard instead of silently writing into the
-    // neighbouring device-VA mapping.
-    // Every mid-construction failure funnels through unwind_new_proc
-    // (root-table page + the kstack pages allocated so far) — no kernel
-    // pages leak per failed rfork/exec attempt.
-    let mut kstack_base = 0usize;
+    // Kernel stack: KSTACK_PAGES frames of the process's own (the first is
+    // the guard's: owned and recorded with the rest, never mapped — the
+    // overflow guard, KSTACK_PAGES's doc), mapped into the process's
+    // TABLE SLOT's window of kernel addresses once the slot is known
+    // (kstack.rs).  The PAs are recorded (kstack_pas): the window says
+    // nothing about its backing pages, and the sweep frees by PA.  Every
+    // mid-construction failure funnels through unwind_new_proc (the
+    // root-table page + the frames taken so far) — no kernel pages leak
+    // per failed rfork/exec attempt.
     let mut kstack_pas = [0u64; KSTACK_PAGES];
     for i in 0..KSTACK_PAGES {
-        let va_mapping = vm::next_free_device_page4k();
-        let va = va_mapping.map(PhysAddr::new(0));
-        if i == 0 {
-            kstack_base = va;
-        } else if va != kstack_base + i * PAGE_SIZE_4K {
-            unwind_new_proc(root_pa, &kstack_pas[..i], "kstack-contiguity");
-            return Err("proc: kernel stack VAs not contiguous");
-        }
         let pa = match pagealloc::allocate_physpage() {
             Ok(pa) => pa,
             Err(_) => {
@@ -1881,58 +1909,76 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
                 return Err("proc: kernel stack page alloc failed");
             }
         };
-        // Record BEFORE the map so the map-failure unwind covers this page.
+        // Recorded before the map so the map-failure unwind covers it.
         kstack_pas[i] = pa.addr();
-        if i < KSTACK_PAGES - KSTACK_MAPPED_PAGES {
-            continue; // the guard page: VA + PA owned, never mapped
-        }
-        let mut physalloc = PhysPageAllocator {};
-        let mut vmt = VmTraitImpl {};
-        if vm::kernel_pagetable()
-            .map_phys_range(
-                &mut physalloc,
-                &mut vmt,
-                "prockstack",
-                &PhysRange::with_pa_len(pa, PAGE_SIZE_4K),
-                VaMapping::Addr(va),
-                Entry::rw_kernel_data(),
-                PageSize::Page4K,
-                RootPageTableType::Kernel,
-            )
-            .is_err()
-        {
-            unwind_new_proc(root_pa, &kstack_pas[..=i], "kstack-map");
-            return Err("proc: kernel stack map failed");
-        }
     }
-    let kstack_top = kstack_base + KSTACK_PAGES * PAGE_SIZE_4K;
+
+    // The table slot comes BEFORE the stack is mapped: the window is the
+    // slot's.  The slot is reserved (BUILDING) and the process installed
+    // in it once its stack stands — under two brief takes of the lock,
+    // never across the page-table work.
+    let Some(at) = reserve_slot() else {
+        // The table-full path must give the root-table page and the
+        // frames back — they are otherwise leaked.  The kernel-side VA
+        // mappings stay, per the free_root_table_and_kstack convention;
+        // the burned pid is harmless (none is taken before the install).
+        unwind_new_proc(root_pa, &kstack_pas, "table-full");
+        return Err("proc: table full");
+    };
+    if let Err(msg) = kstack::map(at as u16, &kstack_pas) {
+        // The window maps nothing again (kstack::map took its part down).
+        unwind_new_proc(root_pa, &kstack_pas, "kstack-map");
+        unreserve_slot(at);
+        return Err(msg);
+    }
 
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
     let pid = table.next_pid;
     table.next_pid += 1;
-    let Some(at) = table.procs.iter().position(|slot| slot.is_none()) else {
-        // The table-full path must free the already-allocated
-        // root-table page and kstack pages — they are otherwise leaked
-        // (reachable once real init spawns
-        // grandchildren).  Drop the PROC_TABLE guard BEFORE the frees: the
-        // module locking discipline never holds it across a pagealloc
-        // call.  The kernel-side VA mappings stay, per the
-        // free_root_table_and_kstack convention; the burned pid is
-        // harmless.
-        drop(table);
-        unwind_new_proc(root_pa, &kstack_pas, "table-full");
-        return Err("proc: table full");
-    };
-    let mut proc = Proc::new(pid, at as u16, name, kstack_top, kstack_pas, root_ptr);
+    let mut proc = Proc::new(pid, at as u16, name, kstack::top_va(at as u16), kstack_pas, root_ptr);
     proc.preopen_cons_fds();
     table.procs[at] = Some(proc);
-    // The table is a fixed static and slots are never freed this era, so the
-    // handle stays valid after the guard drops (the module header's locking
-    // discipline; the proc is NOT yet enqueued — construction-Ready with a
-    // null frame is not schedulable until exec_into/rfork_clone seeds the
-    // frame and calls enqueue_ready, SMP-11).
+    BUILDING[at].store(false, Ordering::Release);
+    // The table is a fixed static, and a slot is given back only by the
+    // sweep, on the CPU that ran the proc's exit or in the unwind of a
+    // child that never ran, so the handle stays valid after the guard
+    // drops (the module header's locking discipline; the proc is NOT yet
+    // enqueued — construction-Ready with a null frame is not schedulable
+    // until exec_into/rfork_clone seeds the frame and calls
+    // enqueue_ready, SMP-11).
     Ok(ProcGuard(ptr::from_mut(table.procs[at].as_mut().unwrap())))
+}
+
+/// The table slots being built.  `new_user_proc` reserves a slot
+/// (`reserve_slot`) before it maps the slot's kernel-stack window and
+/// installs the process when the stack stands (`BUILDING` cleared at the
+/// install, or at `unreserve_slot` on a failure) — so two CPUs never
+/// build into one slot, and never map one window twice.  Read and written
+/// under PROC_TABLE.  No other reader cares: every other reader looks
+/// for a process, and a slot being built holds none.
+static BUILDING: [AtomicBool; MAX_PROCS] = [const { AtomicBool::new(false) }; MAX_PROCS];
+
+/// The lowest table slot that is free and not being built, reserved.
+/// Under PROC_TABLE, briefly; the caller installs into it or unreserves
+/// it.  `None` when the table is full.
+fn reserve_slot() -> Option<usize> {
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    let at = table
+        .procs
+        .iter()
+        .enumerate()
+        .position(|(at, slot)| slot.is_none() && !BUILDING[at].load(Ordering::Relaxed))?;
+    BUILDING[at].store(true, Ordering::Release);
+    Some(at)
+}
+
+/// Give a reserved slot back when nothing was installed in it.
+fn unreserve_slot(at: usize) {
+    let node = LockNode::new();
+    let _table = PROC_TABLE.lock(&node);
+    BUILDING[at].store(false, Ordering::Release);
 }
 
 /// A guard handle to a PROC_TABLE-resident Proc

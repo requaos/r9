@@ -11,6 +11,7 @@ mod allocator;
 mod deviceutil;
 mod io;
 mod kmem;
+mod kstack;
 mod maplog;
 mod pagealloc;
 mod param;
@@ -157,6 +158,9 @@ pub extern "C" fn main9(dtb_va: usize) {
     // before; the first proc's activation repoints it.  Before any IRQ
     // can unmask.
     proc::init_trap_stacks();
+    // The kernel-stack windows: one span of kernel addresses per table
+    // slot, reserved before the first process is built into one (kstack.rs).
+    kstack::init();
     // Raspi has no interrupt handlers to arm, so unmask at the point the
     // combined trap::init always unmasked.  Virt deliberately does NOT unmask
     // here — it calls unmask_irq() after GIC + timer + UART RX are armed.
