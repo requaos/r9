@@ -815,9 +815,11 @@ exit 0 at their usual counts.
   it followed the pointer behind a range check.  The exit sweep itself holds no `unsafe`: the
   reap record carries the slot and the pid, and `free_dead_slot` takes the `Proc` out under
   the lock and drops it after.
-- The four blocks of brk's family arm (`rfmem_brk_set`) are the same sites with another
-  argument.  They said the slots are never freed; a slot is freed now, so they say what makes
-  a member the arm's: `FAMILY_ARMS` is raised before the family is read, and a member that
+- The six blocks of brk's family arm (`rfmem_brk_set`) are the same sites with another
+  argument (counted again with plan 09-03 on 2026-11-30: six, where this entry and
+  the commit's message first said four).  They said the slots are never freed; a slot
+  is freed now, so they say what makes a member the arm's: `FAMILY_ARMS` is raised
+  before the family is read, and a member that
   leaves (exit or exec) leaves the family first and waits the arms out before it touches its
   own mappings.  So do the three that named the never-freed slot for the owning CPU's current
   pointer (`release_left_proc`), the guard's dereference and `pick_next`'s context: a slot is
@@ -834,6 +836,29 @@ exit 0 at their usual counts.
   `debug_assert!` in `free_dead_slot` and adds none.  The `port/src` edit is the owner's
   approval of 2026-11-30 (`5517368`); port lint-visible stays 40.  aarch64 adds none: its
   sweep is plan 09-03.
+
+### Exit-sweep delta, aarch64 — and the kernel-stack windows (Phase 9, 2026-11-30; `09-03`)
+
+Measured with the comment-stripping scan on `328e0f9` and `e3a4b2e`, before and after.
+
+- `aarch64/src/proc.rs` loses two production blocks: the dereferences of the raw parent
+  pointer — `post_wait_record`'s and the wedge dump's — gone with the pointer
+  (`Proc.parent` is a `ParentRef`, found under the lock).  The sweep itself (`reap`,
+  `free_dead_slot`) holds no `unsafe`: the slot is taken out under the lock and the
+  `Proc` dropped after it.  The six blocks of brk's family arm (`rfmem_brk_set`) are
+  the same sites; five of their SAFETY comments say what makes a member the arm's
+  (`FAMILY_ARMS`), where they said the slots are never freed — the sixth, the zeroing
+  of a growth page through its kernel alias, is as it was; so do the four that named
+  the never-freed slot for the owning CPU's current pointer, `reschedule`'s saved
+  context, the guard's dereference and `pick_next`'s returned pointers.
+- `aarch64/src/kstack.rs` (new) holds **none**: the kernel table is edited through
+  `vm`'s wrappers (`map_phys_range`, `clear_kernel_leaf`), whose own blocks are
+  counted under `vm.rs`.
+- By the scan: aarch64 production blocks **207 → 205**, test-only **20 → 23** (the
+  arm test's read of a member's pid and its two dereferences of a member it alone
+  holds); `aarch64/src` SAFETY comments **222 → 223** (two fewer in production, three
+  more in tests).  Clippy on virtshell, virtcpu and virtchurn: 51, as before.
+- `port/src` and `x86_64` add none.
 
 ## ds/ and crypto/ (Phase 3)
 

@@ -1,0 +1,56 @@
+# Plan 09-03 — the RED of task 3 (kept).  The aarch64 smoke gate's new sweep leg on the
+# kernel WITHOUT the sweep: 8125326 (the two audit fixes and the stack windows, no
+# slot ever reused), the virtshell kernel (512 slots), virt at -smp 2, TCG, 2026-11-30.
+# The driver's own lines first, then the tail of the serial capture around the 512th
+# process.
+
+## the driver (gates/aarch64/smoke-r9.expect), rc=1 in 59 s
+
+smoke-r9: stage ok — banner
+smoke-r9: stage ok — smp-online
+smoke-r9: stage ok — smp-shootdown
+smoke-r9: stage ok — paqfs
+smoke-r9: stage ok — stacksmoke
+smoke-r9: stage ok — prompt
+smoke-r9: stage ok — echo-echoed
+smoke-r9: stage ok — echo-response
+smoke-r9: stage ok — echo-prompt
+smoke-r9: stage ok — ls-prompt
+smoke-r9: stage ok — ls /bin subset (rc ls cat echo ps present)
+smoke-r9: stage ok — ps-prompt
+smoke-r9: stage ok — ps (4 process lines, rc present)
+smoke-r9: stage ok — cat-prompt
+smoke-r9: stage ok — cat /lib/namespace (known line present)
+smoke-r9: stage ok — del-reprompt
+smoke-r9: stage ok — del-echoed
+smoke-r9: stage ok — del-answer
+smoke-r9: stage ok — del-prompt
+smoke-r9: stage ok — sweep-fn-def
+smoke-r9: FATAL marker on the wire (proc: table full) — the exit sweep did not reuse a slot
+
+## the capture, the last 24 lines; 503 spawn lines in all (512 pids born, 9 of them the boot's own)
+
+fault: text page-in va=0x16000
+fault: text page-in va=0x14000
+fault: text page-in va=0x11000
+fault: text page-in va=0x13000
+fault: text page-in va=0x12000
+fault: text page-in va=0x18000
+fault: bss page-in va=0x22000
+spawn
+process 511 exited: ""
+fault: bss page-in va=0x8d000
+fault: text page-in va=0x10000
+fault: text page-in va=0x15000
+fault: text page-in va=0x16000
+fault: text page-in va=0x14000
+fault: text page-in va=0x11000
+fault: text page-in va=0x13000
+fault: text page-in va=0x12000
+fault: text page-in va=0x18000
+fault: bss page-in va=0x22000
+spawn
+process 512 exited: ""
+rc: try again: proc: table full
+smoke-r9: FATAL marker on the wire (proc: table full) — the exit sweep did not reuse a slot
+error: smoke FAILED (the driver named the stage on stderr; capture: /home/req/code/r9/target/gates/smoke-r9/smoke-r9.log)
