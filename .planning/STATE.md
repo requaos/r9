@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-29T23:05:00.000Z"
+last_updated: "2026-11-30T00:40:00.000Z"
 last_activity: 2026-11-29
-last_activity_desc: Scale closure, the clock fix and the host-aware large-memory gate pushed (origin/main = 307f63e); gate evidence rerun on the pushed tip; records refreshed; stop 4 package; Phase 6's fifteen decisions
+last_activity_desc: Phase 9 started at the owner's word — research and a draft context (ten questions); a std program ran on r9 in scratch; before it, the scale closure, the clock fix and the host-aware large-memory gate pushed (origin/main = b557cad), CI green end to end
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -50,6 +50,10 @@ Phase 6's fifteen questions are answered (2026-11-29;
 `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`,
 D-01 to D-15): three waves with a stop after each, the network leg first; and, before Phase 6,
 the Rust std for r9 (Phase 9) with factotum as its first consumer.  No plan is written yet.
+Phase 9 started the same evening at the owner's word ("start the Rust `std` for r9"): its research
+and a draft context with ten questions are under
+`.planning/phases/09-milestone-std-libstd-r9-native-standard-library/`, and a `std` program has
+run on r9 in scratch (upstream `std` with an r9 overlay, a custom target, `elf2aout`).
 
 
 ## Performance Metrics
@@ -635,6 +639,23 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   Phase 6 with factotum pulled forward, is take care of the rust std lib for r9 so that factotum can
   be built once against that std lib as its first consumer."  So the next phase to prepare is
   Phase 9's; Phase 6's plans follow it.
+- **Phase 9 — started at the owner's word (2026-11-29: "start the Rust `std` for r9 and I'll work
+  on running the aarch64 HVF on the Mac").**  `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/`
+  holds `09-RESEARCH.md` (four read-only passes and a slice) and `09-CONTEXT.md` (a draft: ten
+  questions, each with a recommendation).  **The slice: a program written with ordinary `std`
+  ran on r9** — booted under KVM from the chain image, `println!`, `Vec`, `HashMap`, `env::args()`,
+  `process::id()`, `eprintln!`, a heap through `brk_`, and `exit(7)` reaching rc's `$status` —
+  upstream `std` with eight dispatch edits and ten new files (910 lines) overlaid on the pinned
+  sources, a custom target (`"os": "r9"`), `cargo -Zbuild-std`, a 109-line `elf2aout` and a
+  linker script; all in scratch (`target/ap-debug/research-09/`), none committed.  Three kernel
+  facts shape the plans, verified: process-table slots are never reused (the exit sweep is a
+  prerequisite: every thread is a process, and the test harness runs each test in one); the top
+  eight bytes of each process's private Tos page are free (thread-private storage with no
+  syscall); `exits(msg)` is the only exit and `await` the only wait.  **The owner's: the ten
+  questions of `09-CONTEXT.md` (the std mechanism; the kernel work the phase carries; TLS;
+  `segattach`; the clock and IPv6; the exit-status convention; the gate image; the unsafe
+  policy; the architecture order; what "the std test suite" is).  The plans follow the answers.**
+  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of the stop's package).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
   Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
   interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);
