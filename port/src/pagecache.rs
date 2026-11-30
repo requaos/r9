@@ -48,7 +48,10 @@
 //!   way: by [`PageCache::mark_data_dirty`], or here when the arch
 //!   answers `DirtyRestored`.
 //! - *A unique slot per process.*  `RmapEntry::proc_slot` is the process's
-//!   index in the arch process table, which no second process occupies.
+//!   index in the arch process table, which no second process occupies
+//!   while an entry of the first remains: exit removes a process's entries
+//!   ([`PageCache::remove_proc_rmaps`]) before the arch's exit sweep gives
+//!   its slot back, and the sweep asks ([`PageCache::rmap_count_for`]).
 //!
 //! Unmapped frames (no entry left) cost nothing to reclaim: `evict_one`
 //! hands them back without calling the arch evictor.
@@ -151,8 +154,10 @@ impl PageKind {
 /// One process mapping of a shared frame.
 ///
 /// `proc_slot` is the process's index in the arch process table, not its
-/// pid: pids wrap, a table index is one process for as long as the table
-/// lives, and the evictor resolves an entry by indexing the table.
+/// pid: pids wrap, and a table index is one process at a time — the arch
+/// gives a slot back only once its process's entries are gone (exit's
+/// [`PageCache::remove_proc_rmaps`]) — and the evictor resolves an entry
+/// by indexing the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmapEntry {
     pub proc_slot: u16,
@@ -608,6 +613,18 @@ impl<F: Frames> PageCache<F> {
                 state.rmap.remove(&packed);
             }
             removed
+        })
+    }
+
+    /// How many mappings `proc_slot` still has in the reverse map.  The
+    /// arch's exit sweep asks before it gives a slot back, where the
+    /// answer must be zero: exit's `remove_proc_rmaps` has run.  A read
+    /// under `PAGE_CACHE` alone — take it before the process table's
+    /// lock, never under it (the evictor holds this one on its way to
+    /// that one).
+    pub fn rmap_count_for(&self, proc_slot: u16) -> usize {
+        self.under(|state, _| {
+            state.rmap.values().map(|entries| entries.iter().filter(|entry| entry.proc_slot == proc_slot).count()).sum()
         })
     }
 
@@ -1086,6 +1103,27 @@ mod tests {
         let victim = take_victim(&cache, |_| false).expect("victim");
         assert_eq!(victim.rmaps, vec![RmapEntry { proc_slot: 1, page_va: 0x2000 }]);
         assert_eq!(cache.remove_proc_rmaps(42), 0);
+    }
+
+    /// The exit sweep's question (plan 09-02): a slot's entries are
+    /// counted until exit removes them, and not after.
+    #[test]
+    fn rmap_count_for_sees_a_slots_entries_until_exit_removes_them() {
+        let _stats = crate::palloc::stats_test_guard();
+        let cache = cache();
+        let a = PageKey::new(5, 0x10);
+        let b = PageKey::new(5, 0x20);
+        cache.insert_text(a, pa(60)).unwrap();
+        cache.insert_text(b, pa(61)).unwrap();
+        cache.add_rmap(a, RmapEntry { proc_slot: 9, page_va: 0x1000 });
+        cache.add_rmap(a, RmapEntry { proc_slot: 10, page_va: 0x2000 });
+        cache.add_rmap(b, RmapEntry { proc_slot: 9, page_va: 0x3000 });
+        assert_eq!(cache.rmap_count_for(9), 2);
+        assert_eq!(cache.rmap_count_for(10), 1);
+        assert_eq!(cache.rmap_count_for(11), 0);
+        assert_eq!(cache.remove_proc_rmaps(9), 2);
+        assert_eq!(cache.rmap_count_for(9), 0, "the sweep's answer once the process is gone");
+        assert_eq!(cache.rmap_count_for(10), 1, "and another slot's entries are not touched");
     }
 
     /// Test 5 (MEM-16 adjacency/encoding): adjacent page indices and image

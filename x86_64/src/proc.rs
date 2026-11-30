@@ -2153,7 +2153,8 @@ fn reap(entry: MoribundReap) {
 /// Everything else was let go before, in `exit_tail`: every user page
 /// and page-table page, every reverse-map entry of the slot
 /// (`PageCache::remove_proc_rmaps`), the log's records, the fd group,
-/// the groups and chans.  The log is asserted empty here.
+/// the groups and chans.  The log is asserted empty here, and so is the
+/// reverse map (`PageCache::rmap_count_for`).
 ///
 /// The pid is checked in every build: the record is the dead proc's
 /// own, and a slot found holding another process is never that one's
@@ -2161,6 +2162,13 @@ fn reap(entry: MoribundReap) {
 /// the slot is empty the moment the lock releases, nothing can reach
 /// the taken value, and its heap frees run with no lock held.
 fn free_dead_slot(slot: u16, pid: u64) {
+    // The reverse map is behind PAGE_CACHE (20): asked before the table's
+    // lock, never under it — the evictor holds that one on its way to this.
+    #[cfg(debug_assertions)]
+    if let Some(cache) = crate::pagealloc::page_cache() {
+        let left = cache.rmap_count_for(slot);
+        debug_assert!(left == 0, "proc: pid {pid} left {left} mappings in the reverse map");
+    }
     let at = usize::from(slot);
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
