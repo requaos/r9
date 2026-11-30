@@ -12,6 +12,7 @@ provides:
   - "the RFMEM arm count: a brk arm cannot outlive a member's exit or exec"
   - "a returned kernel-stack slot comes back zeroed, and is released in release builds"
   - "the std gate's sweep leg: 2,176 forks in one boot at the 2,048-slot table, each one counted"
+  - "PageCache::rmap_count_for — how many mappings a table slot still has; the sweep's question, answered before the slot is given back"
 affects: [09-03 (aarch64's sweep carries this audit), 09-08 (a thread is a process: the table bounds what exists, not a session), 09-11, 09-13 (libtest runs each test in a process of its own)]
 ---
 
@@ -19,18 +20,19 @@ affects: [09-03 (aarch64's sweep carries this audit), 09-08 (a thread is a proce
 
 ## Dependency graph
 
-STD-K01's x86_64 half.  Everything under `x86_64/src` and the gates;
-`port/src` is untouched (one query is proposed for the owner's approval,
-below).
+STD-K01's x86_64 half.  Everything under `x86_64/src` and the gates,
+and one read-only query in `port/src/pagecache.rs` — `port/src`, so its
+diff was shown first and it landed with the owner's approval of
+2026-11-30 (`5517368`).
 
 # Actuals
 
 actuals:
-  tokens: 16400                     # chars/4 over the realized code diff (fbed249..53dafea)
+  tokens: 17450                     # chars/4 over the realized code diff (fbed249..5517368)
   tasks: 6
-  commits: 4 (+ this records commit)
+  commits: 5 (+ two records commits)
   plan_head_before: fbed249
-  plan_head_after: 53dafea
+  plan_head_after: 5517368
 
 tech-stack:
   added: []
@@ -47,6 +49,7 @@ key-files:
     - x86_64/src/platform/q35/churngate.rs
     - gates/x86_64/std-r9.expect
     - nix/gates/std-r9-x64.sh
+    - port/src/pagecache.rs
 
 key-decisions:
   - "The sweep is the last step of the deferred reap, on the CPU that ran the exit: it is the one place where every reference to the process that can outlive the lock is known to be gone"
@@ -54,30 +57,31 @@ key-decisions:
   - "The pid is checked before the slot is freed in every build; a slot found holding another process is left alone and named on the console"
   - "The two hazards the audit found are fixed first, each its own commit (the plan's risk section)"
   - "The gate leg is an rc function typed at the prompt, not a shell loop: a loop needs `i=0`, and `=` typed at rc's prompt does not arrive (plan 09-01's finding)"
-  - "The reverse-map assertion is not in these commits: it needs a read-only query on the page cache, `port/src/pagecache.rs`, which is the owner's to approve.  The diff is drafted and proven (below)"
+  - "The reverse-map assertion rides on one read-only query on the page cache (`PageCache::rmap_count_for`); `port/src` is the owner's to approve, so the diff was shown first, proven in a scratch worktree, and landed as its own commit"
+  - "The question is asked BEFORE the process table's lock is taken and never under it: the reverse map is behind PAGE_CACHE (20), which the evictor holds on its way to PROC_TABLE (50)"
 
 patterns-established:
   - "`ParentRef { slot, pid }` for a child's parent; `FAMILY_ARMS` for an arm through a family"
   - "Gate drivers: a stage that relates a typed command to its answer lets kernel lines stand between them; a capture read back through Tcl has no CR in it"
 
-requirements-completed: [STD-K01 (x86_64; the reverse-map assertion awaits the page-cache query, and aarch64 is plan 09-03)]
+requirements-completed: [STD-K01 (x86_64, complete; aarch64 is plan 09-03)]
 
 coverage:
   - id: T1
     kind: unit
-    refs: "x86_64/src/proc.rs tests: a wait record reaches the parent it names and nobody else (before and after the slot is swept and used again); a family member leaves under no arm; slots are used again past the table size (512 + 100 births and deaths through `reap`, every frame back); a note to a dead process fails; an unwound fork child gives its slot back"
+    refs: "x86_64/src/proc.rs tests: a wait record reaches the parent it names and nobody else (before and after the slot is swept and used again); a family member leaves under no arm; slots are used again past the table size (512 + 100 births and deaths through `reap`, every frame back); a note to a dead process fails; an unwound fork child gives its slot back.  port/src/pagecache.rs: a slot's entries are counted until exit removes them, and not after"
   - id: T2
     kind: unit-red
     refs: "with the sweep's last step a no-op, three of those tests fail — the first at `the table never fills: \"proc: table full\"`; with the arm's wait skipped, its test fails at the member getting past it"
   - id: T3
     kind: gate
-    refs: "boot-r9-std-x64: RED once on 2f8a62b (09-02-RED-task5.log), GREEN four times under KVM and twice under TCG, 17 stages"
+    refs: "boot-r9-std-x64: RED once on 2f8a62b (09-02-RED-task5.log), GREEN four times under KVM and twice under TCG, 17 stages; with the reverse-map assertion in the kernel, twice more under KVM and once under TCG"
   - id: T4
     kind: gate-regression
     refs: "churn (8), smp-stress (19) under KVM and TCG; smoke (38), tier1 (11), services (15), net-smoke (47), auth (33), mem-pressure (14) under KVM — their usual counts"
   - id: T5
     kind: host-suite
-    refs: "cargo xtask check; four clippy legs at their usual counts (x86_64 32 on q35cpu, 55 on q35churnshell); cargo xtask test, 1,399 passed"
+    refs: "cargo xtask check; four clippy legs at their usual counts (x86_64 32 on q35cpu, 55 on q35churnshell); cargo xtask test, 1,399 passed, then 1,400 with the page cache's test"
 
 # Commits
 
@@ -87,6 +91,7 @@ coverage:
 | `2f8a62b` | fix(x86_64): a brk arm cannot outlive an RFMEM member's exit |
 | `0217c16` | fix(x86_64): a returned kernel-stack slot comes back zeroed, and is released in release builds |
 | `53dafea` | feat(x86_64,gates): the exit sweep — a dead process's table slot is used again |
+| `5517368` | feat(pagecache,x86_64): the exit sweep asks the reverse map, and the answer is nothing (the owner's approval of the `port/src` edit, 2026-11-30) |
 
 # Tasks
 
@@ -94,7 +99,7 @@ coverage:
 |---|---|---|---|
 | 1 | Read and record | done | the audit below, written before any edit |
 | 2 | Release what the husk still pins | done | nothing was pinned but its heap payloads (the sweep drops them); the audit made two fixes prerequisites instead (commits 1 and 2) |
-| 3 | The sweep | done | `reap` → `free_dead_slot`, the last step of `reap_moribund`; the reverse-map check awaits `port/src` |
+| 3 | The sweep | done | `reap` → `free_dead_slot`, the last step of `reap_moribund`; the reverse-map check landed with the owner's approval (`5517368`) |
 | 4 | Tests | done | five new or extended host tests, each with its RED |
 | 5 | The leg | done | the std gate's stage 5; RED kept, GREEN six times |
 | 6 | Records | done | UNSAFE-AUDIT, STATE.md, ROADMAP, REQUIREMENTS, this summary |
@@ -114,6 +119,12 @@ coverage:
 - **The other gates** on the same kernel: churn 8 stages (KVM, TCG),
   smp-stress 19 (KVM, TCG), smoke 38, tier1 11, services 15, net-smoke
   47, auth 33, mem-pressure 14 — every one its usual count.
+- **With the reverse-map assertion in the kernel** (`5517368`): the std
+  gate under KVM twice and TCG once, 17 stages, `sweep ok — 2,176` each;
+  churn 8 and smp-stress 19 under KVM and TCG; smoke 38, tier1 11,
+  services 15, net-smoke 47, auth 33, mem-pressure 14 under KVM; the
+  assertion never fired on any of them.  `cargo xtask test` 1,400
+  passed.
 - **The heap**: the kernel's per-exit marker line
   (`churngate: heap exit <used> <total>`) grew by 128 bytes at 2,026 of
   the 2,039 sweep exits in the RED capture — the husk's name and user;
@@ -157,24 +168,23 @@ coverage:
    one CHARACTER per level through `$1(2-)` and printed two leaves
    instead of sixteen: rc gives an empty word for that.  The argument
    LIST shrinks now.)
-5. **The reverse-map assertion is not in the commits.**  The plan asks
-   for "a debug check in the sweep" over the reverse map; the map is
-   behind the page cache's lock and private to `port/src/pagecache.rs`,
-   which is the owner's to approve.  The query is drafted as a patch,
-   `09-02-PORT-DIFF.patch`, and proven in a scratch worktree (below).
-   Until it lands the sweep asserts the mapping log, and STD-K01 stays
-   open.
+5. **The reverse-map assertion landed as its own commit, after the
+   first four.**  The plan asks for "a debug check in the sweep" over
+   the reverse map; the map is behind the page cache's lock and private
+   to `port/src/pagecache.rs`, which is the owner's to approve.  The
+   diff was shown in the first record of this plan
+   (`09-02-PORT-DIFF.patch`, since removed), proven in a scratch
+   worktree, and approved the same day.
 6. **A driver fragility of plan 09-01 fixed on the way**: the status
    stage required rc's answer to follow the echoed `echo $status`
    directly; under TCG a tick preempted rc in between and `pick_next`
    printed `sched: switch 3->8` there — a timeout in an old stage, not
    the new one.  The stage lets kernel lines stand between now.
 
-# For the owner: the `port/src` diff (not applied)
+# The reverse-map assertion (`5517368`, the owner's approval)
 
-`09-02-PORT-DIFF.patch` beside this summary (104 lines of diff, on
-`53dafea`) — one read-only query on the page cache, two doc comments
-brought up to date, a unit test, and the sweep's assertion:
+One read-only query on the page cache, two doc comments brought up to
+date, a unit test, and the sweep's assertion:
 
 ```rust
 // port/src/pagecache.rs
@@ -194,10 +204,9 @@ if let Some(cache) = crate::pagealloc::page_cache() {
 
 Asked BEFORE the process table's lock is taken, never under it (the
 reverse map is behind `PAGE_CACHE`, rank 20; the evictor holds it on its
-way to `PROC_TABLE`, rank 50).  In the worktree: the page cache's test
-passes, the x86_64 crate's 217 tests pass, clippy's counts are unchanged
-(port 43, x86_64 55).  The module docs it corrects still say a table
-slot "is one process for as long as the table lives".
+way to `PROC_TABLE`, rank 50), and only where debug assertions are
+compiled — the profile the gates boot.  The module docs it corrected
+said a table slot "is one process for as long as the table lives".
 
 # Findings for the phase
 
@@ -313,4 +322,6 @@ Two rules the sweep keeps, found on the way:
 - The reap record carries the slot and the pid.
 - `rfork_clone`'s mid-copy unwind frees the child's slot at once: that
   child is freed in place and never reaches a CPU's reap slot.
-- The reverse-map assertion needs the page-cache query: the owner's.
+- The reverse-map assertion asks the page cache through one read-only
+  query; `port/src` is the owner's, and it landed with the approval
+  (`5517368`).

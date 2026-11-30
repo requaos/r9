@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T12:55:00.000Z"
+last_updated: "2026-11-30T13:23:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: Plan 09-02 executed locally — the exit sweep on x86_64 (the audit's two fixes, a returned stack slot zeroed, the sweep as the deferred reap's last step, the std gate's 2,176-fork leg; RED once, GREEN six times); eight commits over origin/main (b557cad), none pushed; one port/src diff awaits the owner
+last_activity_desc: The owner approved plan 09-02's port/src query and gave the word to push — the exit sweep on x86_64 complete (the reverse map asserted too); ten commits on main, pushed; plan 09-03 (the sweep on aarch64) started at the same word
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -46,10 +46,13 @@ available memory holds the whole guest, a sparse file when it holds only what th
 a refusal by name otherwise; and CI runs the 8G boot leg only, the load being the KVM host's.
 **CI on `307f63e` is green end to end: `xtask` 10 of 10, `gates` 19 of 19**
 (section 4 of the package); the records commit is `b557cad`, pushed — `origin/main` is
-`b557cad`, its CI green the same way.  **On top of it, local and NOT pushed (a push needs the
-owner's word): eight commits** — Phase 9's research and draft (`364dd2c`), its decisions and
-fifteen plans (`c211131`), plan 09-01 (`fbed249`: a std program runs on r9), and plan 09-02
-(`73513c3`, `2f8a62b`, `0217c16`, `53dafea`: the exit sweep on x86_64) with this record.
+`b557cad`, its CI green the same way.  **Pushed at the owner's word (2026-11-30: "I approve,
+push it and start on the next plan"): ten commits** — Phase 9's research and draft (`364dd2c`),
+its decisions and fifteen plans (`c211131`), plan 09-01 (`fbed249`: a std program runs on
+r9), plan 09-02 (`73513c3`, `2f8a62b`, `0217c16`, `53dafea`: the exit sweep on x86_64;
+`7c1921e`: its records), the sweep's assertion over the reverse map on the page cache's one
+`port/src` query (`5517368`, the owner's approval), and this record.  `origin/main` is this
+record's commit; its CI is read after the push (the next record).
 Phase 6's fifteen questions are answered (2026-11-29;
 `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`,
 D-01 to D-15): three waves with a stop after each, the network leg first; and, before Phase 6,
@@ -685,10 +688,12 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   2,048th process exits and rc's next fork fails with "proc: table full"), GREEN four times under
   KVM and twice under TCG; eight other x64 image gates at their usual stage counts; 1,399 host
   tests.
-  The kernel's per-exit heap residue of 128 bytes is gone.  **For the owner:** one `port/src`
-  diff to approve — a read-only query on the page cache for the sweep's reverse-map assertion
-  (drafted and proven in a scratch worktree; `09-02-SUMMARY.md`).  **Next: plan 09-03, the exit
-  sweep on aarch64**, which carries the same audit.  `port/src` is
+  The kernel's per-exit heap residue of 128 bytes is gone.  **The owner approved the plan's one
+  `port/src` edit the same day** (`5517368`: the sweep asserts the page cache's reverse map is
+  empty too, asked through `PageCache::rmap_count_for` before the table's lock; the gates green
+  again with the assertion in the kernel, 1,400 host tests).  **Pushed at the owner's word**
+  (2026-11-30).  **Next: plan 09-03, the exit sweep on aarch64** — started at that word
+  ("start on the next plan"), the same audit first.  `port/src` is
   diff-first throughout (the IPv6 plan's edits are many).  Meanwhile the owner
   runs the aarch64 HVF series on the Mac (section 3 of the stop's package).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

@@ -829,10 +829,11 @@ exit 0 at their usual counts.
   in production, one more in `kstack.rs`, two more in tests).  Two test-only blocks are added
   in `x86_64/src/proc.rs`: the arm test's read of a member's pid, and the leaver's
   dereference of the child it alone holds.
-- `port/src` adds none.  The sweep's assertion over the page cache's reverse map would ask
-  the cache for a slot's entries through one read-only query (`PageCache::rmap_count_for`); it
-  is drafted and not applied, the module being the owner's to approve (`09-02-SUMMARY.md`).
-  aarch64 adds none: its sweep is plan 09-03.
+- `port/src/pagecache.rs` gains `PageCache::rmap_count_for` — a read under `PAGE_CACHE`
+  alone, with no `unsafe` — for the sweep's assertion over the reverse map, which is a
+  `debug_assert!` in `free_dead_slot` and adds none.  The `port/src` edit is the owner's
+  approval of 2026-11-30 (`5517368`); port lint-visible stays 40.  aarch64 adds none: its
+  sweep is plan 09-03.
 
 ## ds/ and crypto/ (Phase 3)
 
