@@ -1,0 +1,28 @@
+# The ether device's lost wakeup — the RED of its fix (kept).  The new host test on the
+# UNCHANGED device (main = 908e71f + nothing; port/src/netif.rs and devether.rs as they
+# stood), then the same test with the fix, 2026-11-30.  The test drives the real
+# devether::read and devether::write with the sibling CPU's interrupt injected
+# between the check and the waiter registration (through the current hook both
+# loops call exactly there) and again after it; the stub block counts a park
+# taken with no wake delivered.
+
+## RED — the unchanged device: cargo test -p port --lib the_block_loops_lose_no_wakeup (rc=101)
+
+thread 'devether_tests::the_block_loops_lose_no_wakeup_between_the_check_and_the_registration' (4074380) panicked at port/src/devether_tests.rs:380:5:
+assertion `left == right` failed: (1) the reader parked with the frame queued: the ingress woke nobody
+  left: 1
+ right: 0
+
+## GREEN — with the fix: the eight devether/netif pins
+test devether_tests::conv_close_last_close_reset_is_donor_intentional ... ok
+test devether_tests::netif_waitset_513th_registration_is_loudly_dropped ... ok
+test devether_tests::netif_waitset_duplicate_and_zero_registrations_stay_idempotent ... ok
+test devether_tests::readnum_content_max_ethertype_65535 ... ok
+test devether_tests::netif_waitset_retains_the_whole_proc_table_and_take_returns_all ... ok
+test devether_tests::readnum_content_neg1_matches_donor_truncation ... ok
+test devether_tests::readnum_content_zero_pads_numsize ... ok
+test devether_tests::the_block_loops_lose_no_wakeup_between_the_check_and_the_registration ... ok
+test result: ok. 262 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

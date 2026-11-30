@@ -78,6 +78,9 @@ Tech Debt lists what they still call open that is fixed.
 - Fix approach: rewrite the two heap comments to the "supplier with the lock
   released" rule. State the unit at `devip::stack::set_clock` (milliseconds) and
   name both registrations. All are `port/src` edits: show the diff first.
+  *2026-11-30: the two heap comments are FIXED (`321eefd`, a diff the owner
+  approved); the devether comments are rewritten by the ether fix awaiting
+  approval (see Known Bugs); the rest stay open.*
 
 **The lock-rank table does not carry the kernel's real ordering rules:**
 - Issue: `port/src/smp.rs:242-279` documents twelve ranks and "strictly increasing".
@@ -249,6 +252,14 @@ Tech Debt lists what they still call open that is fixed.
 - Fix: the check and the registration in one `INGRESS` critical section,
   `prepare_block()` before it, and a re-test of the predicate. A `port/src` edit:
   diff first.
+  *2026-11-30, the owner's word "sort the lost wake up in the ether device":
+  FIXED and proven in a worktree, the diff awaiting approval
+  (`09-05-PORT-ETHER-DIFF.patch`, RED kept in `09-05-ETHER-RED.log`).  The read's
+  check and registration are one `INGRESS` section (`netif::pop_frame_or_register`);
+  the write's check cannot share it (the driver's `tx_post` takes a lock of
+  INGRESS's own rank), so it registers, re-tests the ring once, then parks;
+  `WaitSet::register` clears the wake flag first.  A host test injects the
+  sibling's interrupt through the `current` hook both loops call in the gap.*
 
 **The aarch64 net-smoke gate flakes under TCG:**
 - Symptoms: about 3 runs in 100 fail at `netip: FAIL udpwrite`. Caught twice with
@@ -752,6 +763,11 @@ PROC-04 in Phase 7; WINDOWS #70 in Phase 8.
   bit was cleared inside a `debug_assert!`, so no slot ever came back
   (`0217c16`, 2026-11-30).
 - Priority: high. Add one release-profile smoke leg per architecture.
+  *2026-11-30: FIXED (`3087128`).  The flake builds `kernel-x64-release` and
+  `kernel-virt-release`; `boot-r9-smoke-x64-release` and `boot-r9-smoke-release`
+  boot them through the composed smoke gate; `gates.yml` runs both on every push.
+  Green here at the debug smoke gates' stage counts (38 and 30).  Not covered: the
+  quick gate (rio) and the net gates in release.*
 
 **No KVM in CI, and six x86_64 gates are host-only (verified):**
 - What's not tested: every CI gate job runs TCG. `boot-r9-churn-x64`,

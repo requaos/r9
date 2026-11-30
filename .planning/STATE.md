@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T20:59:00.000Z"
+last_updated: "2026-11-30T22:55:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: The owner's four answers on plan 09-05 (D-13 to D-16): aarch64's leg with 09-14, attach.rs lifted into port/src as a diff, plan 09-10 carries the bintime writes, lazily shared segments their own plan next (lock-free throughout); the codebase map drawn for the first time (c98c338) and the graph rebuilt; two port/src diffs await approval; the owner runs the aarch64 HVF pass on the Mac
+last_activity_desc: The two approved port/src diffs landed on main (heap comments 321eefd, attach.rs lift 4b5ac3f) after the four commits were pushed (ad9cc5f..467ca23); the lazy plan is 09-05b; the release profile is in the flake and CI (3087128: two release kernels, two smoke gates on them, green here); the ether lost wakeup is fixed and proven in a worktree, its diff awaiting approval; the owner runs the aarch64 HVF pass on the Mac
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -801,8 +801,30 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   no CI job; `flake.lock` pins Harvey at `c697666b` while the supply docs cite
   `bd7a6982`.  **Two `port/src` diffs await the owner's approval**: the heap comments
   (`09-05-PORT-HEAP-DIFF.patch`) and the `attach.rs` lift (`09-05-PORT-DIFF.patch`,
-  proven in a worktree).  **Next: plan 09-05b, lazily shared segments (the
-  owner's number, 2026-11-30: "call the lazy plan 09-05b") — then plan 09-06.**
+  proven in a worktree).  **The owner's word of the same evening** ("I approve
+  the two diffs, call the lazy plan 09-05b, push the four other commits, then
+  sort the lost wake up in the ether device and finally add a release-profile in
+  the flake and add it to CI"):
+  - **Pushed** the four (`ad9cc5f..467ca23`); the two approved diffs **landed**
+     on `main` — `321eefd` the heap comments, `4b5ac3f` the `attach.rs` lift —
+     and were verified there (check, the four clippy legs, 1,434 tests, the
+     aarch64 host tests 86 and 102, the std gate under KVM at 30 stages).
+  - **Plan 09-05b** is the lazy plan's number (`908e71f`), to be written.
+  - **The release profile** (`3087128`): the flake builds `kernel-x64-release`
+     and `kernel-virt-release`; two apps boot them through the composed smoke
+     gate; `gates.yml` runs both on every push (22 jobs).  Green here: x86_64
+     under KVM twice and TCG once at 38 stages, aarch64 under TCG twice at 30.
+  - **The ether lost wakeup**: FIXED and proven in the worktree
+     `target/ap-debug/ether-fix` (commit `e0bf506` there), the diff shown and
+     AWAITING THE OWNER'S APPROVAL (`09-05-PORT-ETHER-DIFF.patch`; RED kept in
+     `09-05-ETHER-RED.log`): the read's check and registration in one `INGRESS`
+     section, the write's register-then-re-test, `WaitSet::register` clearing the
+     wake flag first; a host test injects the sibling's interrupt in the gap.
+     Verified there: check, the four clippy legs, 1,435 tests, and the net gates
+     of both architectures.
+  **Local and unpushed over `origin/main` = `467ca23`: `908e71f`, `321eefd`,
+  `4b5ac3f`, `3087128` and this record.  Next: the owner's word on the ether
+  diff; plan 09-05b, lazily shared segments — to be written; then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
