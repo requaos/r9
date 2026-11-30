@@ -867,8 +867,10 @@ Measured with the comment-stripping scan on `328e0f9` and `e3a4b2e`, before and 
   register decoding, the calendar arithmetic and the TSC anchoring hold none (rdtsc is
   `cpu.rs`'s).  x86_64 lint-visible **190 → 191**; `x86_64/src` SAFETY comments
   **212 → 213**.
-- `#c/bintime`'s half (`port/src/devcons.rs`, proven in a worktree and awaiting the
-  owner's approval) adds no `unsafe`.
+- `#c/bintime`'s half (`port/src/devcons.rs`, `2e9b314` — the owner's approval of
+  2026-11-30) adds no `unsafe`: the record is built with `to_ne_bytes`, the clock hook
+  is a plain function pointer behind the pid hook's lock, and the boot self-tests
+  (each `main.rs`) only call it.  aarch64's `rtc.rs` refactoring adds none.
 
 ## ds/ and crypto/ (Phase 3)
 

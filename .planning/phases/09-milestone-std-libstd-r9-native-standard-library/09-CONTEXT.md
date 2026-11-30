@@ -172,6 +172,28 @@ file's result recorded (passes, or why not applicable).  libtest's
 subprocess-per-test needs the exit sweep (D-02), `Command::output()` and
 D-06.
 
+**D-11 — `#c/bintime`'s numbers are in the processor's native byte
+order.**  *(The owner, 2026-11-30, on plan 09-04's diff: "the
+endian-ness is processor dependent. x86_64 should follow its native
+byte-order which I believe is little-endian, but please verify first and
+also check what aarch64 native endian-ness is.")*  Verified before it was
+written: x86_64's target is `target-endian: little` and the architecture
+has no other; aarch64 runs little-endian at both exception levels — the
+kernel's entry only ORs the cache and MMU bits into `SCTLR_EL1`, never
+its EE or E0E, and the user frame's processor state is seeded zero.  The
+donor's code writes little-endian too (`vlong2le`); its manual page
+alone, and STD-K02's first wording, said big-endian.  STD-K02 amended;
+the plan's reader and writer agree by construction (`09-04-SUMMARY.md`).
+
+**D-12 — `#c/bintime`'s writes are a feature to build soon.**  *(The
+owner, 2026-11-30: "The donor lets a write set the time as a feature, we
+just havn't implemented that yet, though we can and should soon.")*  The
+donor's three writes — set the time, trim it over a period, set the
+frequency interpreted for the ticks — are not served by plan 09-04: the
+file is read-only and says so.  The plan that carries them is to be
+placed; plan 09-10 (`std::time`) is the nearest, and the RTC anchor is
+the one thing a write would move.
+
 **Carried, not re-asked:** the `port/src` rule is the standing one —
 diff-first, the diff shown before each edit; Phase 9's `port/src` edits
 are many in the IPv6 plan and few elsewhere.  Phase 4's D-16 and D-27

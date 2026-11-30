@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T15:24:00.000Z"
+last_updated: "2026-11-30T15:57:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: Plan 09-03 pushed (origin/main = 5d8f58a, CI green 10 of 10 and 20 of 20); plan 09-04 half done — the x86_64 wall clock committed locally (9eca3b6, not pushed: nsec() answers, tos->cyclefreq), #c/bintime proven in a worktree on both architectures with its port/src diff waiting for the owner's approval
+last_activity_desc: Plan 09-04 executed and pushed at the owner's word — the x86_64 wall clock (9eca3b6) and #c/bintime on both architectures (2e9b314) in the processors' native byte order (the owner's D-11; the writes a feature to build soon, D-12); STD-K02 ticked; plan 09-05 (segattach family) begun; the owner runs the aarch64 HVF pass on the Mac
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -52,12 +52,12 @@ its decisions and fifteen plans (`c211131`), plan 09-01 (`fbed249`: a std progra
 r9), plan 09-02 (`73513c3`, `2f8a62b`, `0217c16`, `53dafea`: the exit sweep on x86_64;
 `7c1921e`: its records), the sweep's assertion over the reverse map on the page cache's one
 `port/src` query (`5517368`, the owner's approval), and that record (`328e0f9`).
-`origin/main` is `5d8f58a` — plan 09-03's five commits (`cfa8aee`, `6aefd60`,
-`8125326`, `e3a4b2e`, `5d8f58a`), pushed at the owner's word — and **its CI is green end
-to end: `xtask` 10 of 10, `gates` 20 of 20** (the aarch64 host tests' first native run on
-the arm runner included).  **On top of it, local and NOT pushed (a push needs the
-owner's word): two commits** — plan 09-04's x86_64 half (`9eca3b6`: the wall clock) and
-this record.
+`5d8f58a` — plan 09-03's five commits, pushed at the owner's word — had **its CI green
+end to end: `xtask` 10 of 10, `gates` 20 of 20** (the aarch64 host tests' first native
+run on the arm runner included).  **`origin/main` is plan 09-04's commits, pushed at the
+owner's word (2026-11-30: "apply it, re-verify, commit, and tick STD-K02, then push")**:
+`9eca3b6` (the x86_64 clock), `298ce08` (the plan's first records), `2e9b314`
+(`#c/bintime`) and this record.  CI on it is read after the push (the next record).
 Phase 6's fifteen questions are answered (2026-11-29;
 `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`,
 D-01 to D-15): three waves with a stop after each, the network leg first; and, before Phase 6,
@@ -69,10 +69,10 @@ are recorded (`09-CONTEXT.md`); plan 09-01 put a std program in the chain image;
 forks in one boot at the 2,048-slot table — and plan 09-03 (2026-11-30) the same on
 aarch64, 640 forks at the 512-slot table, with a process's kernel stack moved into its
 table slot's own window of kernel addresses.  STD-K01 is complete on both.  Plan 09-04
-is half done (2026-11-30): the x86_64 wall clock (`9eca3b6` — the RTC read once at
-boot, `nsec()`, `tos->cyclefreq`), and `#c/bintime` proven in a worktree on both
-architectures, its `port/src` diff waiting for the owner's approval
-(`09-04-PORT-DIFF.patch`).
+is done (2026-11-30): the x86_64 wall clock (`9eca3b6` — the RTC read once at boot,
+`nsec()`, `tos->cyclefreq`) and `#c/bintime` on both architectures (`2e9b314`), its
+numbers in the processors' native byte order by the owner's decision.  STD-K02 is
+complete.  Next is plan 09-05, the `segattach` family (begun).
 
 
 ## Performance Metrics
@@ -719,29 +719,35 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   aarch64 HVF pass is the owner's, on the Mac.**  Pushed at the owner's word the same
   day ("push it and start on the next plan"): `origin/main` = `5d8f58a`, its CI green
   end to end (`xtask` 10 of 10, `gates` 20 of 20).
-  **Plan 09-04, the wall clock — half done (2026-11-30).**  Its x86_64 half is
-  `9eca3b6` (local, not pushed): `platform/q35/rtc.rs` reads the mc146818 RTC once at
-  boot, decodes it as status B declares (BCD or binary, 12 or 24 hours; the century
-  register or the 19xx/20xx rule), refuses a reading that names no time, and anchors the
-  epoch to the TSC — `nsec()` answers (it failed with "nsec: no RTC" before); the timer
-  publishes the TSC rate and exec writes it into `tos->cyclefreq`.  RED once (the std
-  gate's new stage times out on the kernel without a clock line), GREEN twice under KVM
-  and twice under TCG (the boot line read 2026-11-30 14:56:11 UTC at a host time of
-  14:56); the other eight x64 image gates unchanged; 1,408 host tests.  **Its
-  `#c/bintime` half is proven in a scratch worktree and NOT applied** — the `port/src`
-  diff is `09-04-PORT-DIFF.patch` (with `09-04-ARCH-DIFF.patch`, the arch side and the
-  gate stages): 24 bytes, three big-endian 8-byte numbers (nanoseconds, the fast
-  clock's ticks, its rate — the donor reports its FAST clock, not the scheduler tick;
-  its manual page says big-endian and its code writes little-endian, the requirement
-  follows the page), whole numbers only, the chan's offset not moved, read-only; a
-  clock hook on each architecture and a boot self-test that walks, opens and reads the
-  file twice and says whether it advanced.  In the worktree: the four tests, 1,412 host
-  tests, the x86_64 std gate under KVM and TCG and the aarch64 smoke gate under TCG
-  green with the stage.  **For the owner: approve that diff.**  After it: apply, commit,
-  tick STD-K02, and plan 09-05 (`segattach` — `port/src` too, by way of the syscall
-  table's slots).  `port/src` is diff-first throughout (the IPv6 plan's edits are
-  many).  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
-  the stop's package).
+  **Plan 09-04 is EXECUTED (2026-11-30), the wall clock and `#c/bintime` — four commits
+  over `5d8f58a`, pushed at the owner's word.**  `9eca3b6`: `platform/q35/rtc.rs` reads
+  the mc146818 RTC once at boot, decodes it as status B declares (BCD or binary, 12 or
+  24 hours; the century register or the 19xx/20xx rule), refuses a reading that names no
+  time, and anchors the epoch to the TSC — `nsec()` answers (it failed with "nsec: no
+  RTC" before); the timer publishes the TSC rate and exec writes it into
+  `tos->cyclefreq`.  RED once (the std gate's new stage times out on the kernel without
+  a clock line), GREEN twice under KVM and twice under TCG (the boot line read
+  2026-11-30 14:56:11 UTC at a host time of 14:56).  `2e9b314`: `#c/bintime` on both
+  architectures — the `port/src` diff was drafted, proven in a worktree, shown, and
+  approved; **the owner's decision on it changed the byte order to the processor's
+  NATIVE one, verified first: little-endian on x86_64 (its target says so, and the
+  architecture has no other) and on aarch64 (the kernel's entry never sets SCTLR_EL1's
+  EE or E0E; the user frame's processor state is seeded zero)** — the donor's code
+  agrees, its manual page alone said big-endian (the context's D-11; STD-K02 amended).
+  The file is 24 bytes through a clock hook each architecture registers, whole numbers
+  only, a read leaving the offset alone; each boot reads it twice through its own path
+  and proves the byte order and the advance; the std program reads it in plan 09-10.
+  **The owner's word on the writes** (D-12): "The donor lets a write set the time as a
+  feature, we just havn't implemented that yet, though we can and should soon" — the
+  plan to carry them is to be placed.  GREEN on both architectures (the std gate twice
+  under KVM and once under TCG, 20 stages; the aarch64 smoke gate twice under TCG, 30;
+  every other x86_64 and aarch64 image gate at its usual count); 1,412 host tests.
+  **STD-K02 is ticked.  The owner works on the aarch64 HVF run on the Mac.**
+  **Next: plan 09-05 — `segattach`, `segdetach`, `segfree` (STD-K03)**, begun at the
+  owner's word ("begin plan 09-05"): the design written first, both architectures, a
+  `port/src` diff if one is needed (shown first).  `port/src` is diff-first throughout
+  (the IPv6 plan's edits are many).  Meanwhile the owner runs the aarch64 HVF series on
+  the Mac (section 3 of
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
   Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
   interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);
