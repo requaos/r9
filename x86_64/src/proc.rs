@@ -448,6 +448,25 @@ pub struct Note {
     pub len: usize,
 }
 
+/// A child's parent: the parent's table slot and its pid, the two read
+/// together where the wait record is posted.  Neither names a process
+/// alone — a slot is used again once its process has been swept out of
+/// it, and pids are never given twice — so a child whose parent is gone
+/// finds no process here, where a pointer to the slot would find the
+/// next one to occupy it (plan 09-02's audit, hazard 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParentRef {
+    pub slot: u16,
+    pub pid: u64,
+}
+
+impl ParentRef {
+    /// The reference to `proc`.
+    pub fn of(proc: &Proc) -> Self {
+        ParentRef { slot: proc.table_slot, pid: proc.pid }
+    }
+}
+
 /// Exit/wait record slot (the exits/await path fills and consumes).
 pub struct WaitRecord {
     pub pid: u64,
@@ -1460,9 +1479,10 @@ pub struct Proc {
     /// deliver_notes records it (all 832 bytes), NOTED's NCONT/NRSTR put
     /// it back.  Meaningful only while note_ureg != 0.
     pub note_fpsave: crate::fpu::FpState,
-    /// The rfork parent — EXITS posts the wait record here.  Null for
-    /// the staged init.
-    pub parent: *mut Proc,
+    /// The rfork parent, by table slot and pid — EXITS posts its wait
+    /// record there.  `None` for the staged init and for the churn
+    /// driver's first proc.
+    pub parent: Option<ParentRef>,
     /// rfork'd children not yet reaped by AWAIT.  RFNOWAIT children
     /// are excluded: they post no record and are invisible to AWAIT.
     pub children_live: usize,
@@ -1587,7 +1607,7 @@ impl Proc {
             blocked_in_kernel: false,
             fpsave: crate::fpu::FpState::DEFAULT,
             note_fpsave: crate::fpu::FpState::DEFAULT,
-            parent: ptr::null_mut(),
+            parent: None,
             children_live: 0,
             nowait: false,
             wake_pending: AtomicBool::new(false),
@@ -2758,36 +2778,23 @@ pub(crate) fn dump_proc_states() {
             continue;
         }
         let name = p.name_str();
-        // 14-06 cycle 3: the dump must SURVIVE a corrupt parent —
-        // it exists to diagnose wedges, and the first live run of the
-        // chain wedged with one proc holding a garbage parent pointer
-        // (the dump crashed before naming the blocked procs).  Print
-        // the raw pointer when it is outside the table; the audit of
-        // WHO set it follows from the printed value.  The range is
-        // measured from the LOCKED payload (the IrqSpinLock wrapper's
-        // header fields sit before it), never the static wrapper.
-        let lo = ptr::from_ref(&*table) as usize;
-        let hi = lo + core::mem::size_of::<ProcTable>();
-        let pp = p.parent as usize;
-        let parent_pid = if pp == 0 {
-            0
-        } else if (lo..=hi).contains(&pp) {
-            // SAFETY: bounds-proven table-resident; the lock is held.
-            unsafe { (*(pp as *const Proc)).pid }
-        } else {
-            0xffff
-        };
+        // 14-06 cycle 3 kept in spirit: the dump exists to diagnose
+        // wedges, so it must not be the thing that crashes first.  The
+        // parent is a ParentRef now — a pid and a table slot, read off
+        // the locked payload, never a pointer to follow — so a corrupt
+        // one cannot take the dump down with it.
+        let parent = p.parent.map_or((0, 0), |id| (id.pid, usize::from(id.slot)));
         let argv_str = core::str::from_utf8(&p.argv).unwrap_or("?");
         println!(
-            "wedgedbg: pid={} state={} cons_wait={} blocked_in_kernel={} sleep_until={} name={} parent={} (raw {:#x}) argv={}",
+            "wedgedbg: pid={} state={} cons_wait={} blocked_in_kernel={} sleep_until={} name={} parent={} (slot {}) argv={}",
             p.pid,
             state_name(p.state),
             p.cons_waiting,
             p.blocked_in_kernel,
             p.sleep_until,
             name,
-            parent_pid,
-            pp,
+            parent.0,
+            parent.1,
             argv_str
         );
     }
@@ -3458,7 +3465,12 @@ pub fn current_fd_list() -> Vec<(u64, u32)> {
 /// sits Blocked in AWAIT (Blocked → Ready + run-queue enqueue;
 /// blocked_in_kernel stays set — the parent resumes through the sched
 /// loop's swtch).  The record is kernel memory in the parent's table
-/// slot (no cross-process pointers).  PROC_TABLE-brief.
+/// slot.  The parent is FOUND here, by the [`ParentRef`] rfork recorded,
+/// in the critical section that posts: one that has exited takes no
+/// record (nothing would ever read it), and a slot in use again is not
+/// this child's parent — its pid says so.  Until 2026-11-30 the record
+/// was posted through a raw pointer to the slot (plan 09-02's audit,
+/// hazard 1).  PROC_TABLE-brief.
 ///
 /// SMP-03 (D-22, Pitfall 4): the record push, the wake_pending publish
 /// (Release) and the Blocked→Ready transition share ONE PROC_TABLE
@@ -3466,18 +3478,24 @@ pub fn current_fd_list() -> Vec<(u64, u32)> {
 /// Blocked-set under the same lock — so an AWAITing parent either
 /// consumes the flag and re-checks (finding the record) or is readied
 /// here.
-pub fn post_wait_record(parent: *mut Proc, pid: u64, msg: &[u8]) {
-    if parent.is_null() {
-        return;
-    }
+pub fn post_wait_record(parent: Option<ParentRef>, pid: u64, msg: &[u8]) {
+    let Some(id) = parent else { return };
     let node = LockNode::new();
-    // Held for the posting + wake (the parent pointer is
-    // table-resident).
-    let _guard = PROC_TABLE.lock(&node);
-    // SAFETY: parent names a PROC_TABLE-resident Proc (recorded at
-    // rfork; slots are never freed this era) and the table lock is held
-    // — the deref cannot race (IRQ-safe ranked lock, brief section).
-    let parent = unsafe { &mut *parent };
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(parent) = table
+        .procs
+        .get_mut(usize::from(id.slot))
+        .and_then(|slot| slot.as_mut())
+        .filter(|p| p.pid == id.pid && p.state != ProcState::Moribund)
+    else {
+        return;
+    };
+    push_wait_record(parent, pid, msg);
+}
+
+/// The wait record and its wake, on a parent the caller holds the table
+/// lock for (post_wait_record's body, apart from the finding).
+fn push_wait_record(parent: &mut Proc, pid: u64, msg: &[u8]) {
     let mut rec = WaitRecord { pid, msg: [0; ERRMAX], msg_len: msg.len().min(ERRMAX) };
     rec.msg[..rec.msg_len].copy_from_slice(&msg[..rec.msg_len]);
     parent.wait_records.push_back(rec);
@@ -3817,7 +3835,7 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
     #[cfg(not(test))]
     child.context.set_stack_pointer(child.kstack_top as u64 - 0x400);
     child.context.rbx = child.frame as u64;
-    child.parent = ptr::addr_of!(*parent) as *mut Proc;
+    child.parent = Some(ParentRef::of(parent));
     child.nowait = nowait;
     // Donor newproc: the child INHERITS the notify handler; the note
     // queue/last-note/note_ureg start empty (Proc::new).
@@ -3976,20 +3994,54 @@ mod tests {
         let mut parent = mock_proc();
         parent.state = ProcState::Blocked;
         parent.children_live = 2;
-        let pp: *mut Proc = &mut parent;
-        post_wait_record(pp, 7, b"done");
+        push_wait_record(&mut parent, 7, b"done");
         assert_eq!(parent.wait_records.len(), 1);
         assert_eq!(parent.wait_records[0].pid, 7);
         assert_eq!(&parent.wait_records[0].msg[..parent.wait_records[0].msg_len], b"done");
         // The Blocked parent was woken.
         assert_eq!(parent.state, ProcState::Ready);
-        // A null parent (the staged init) posts nothing, never panics.
-        post_wait_record(ptr::null_mut(), 7, b"done");
         // The consumer side: pop decrements children_live.
         let rec = parent.wait_records.pop_front().unwrap();
         assert_eq!(rec.pid, 7);
         parent.children_live = parent.children_live.saturating_sub(1);
         assert_eq!(parent.children_live, 1);
+    }
+
+    /// The parent a wait record is posted to is the one rfork named and
+    /// no other: found by table slot AND pid, in the posting's own
+    /// critical section (plan 09-02's audit, hazard 1 — the record used
+    /// to go through a raw pointer to the slot).
+    #[test]
+    fn a_wait_record_reaches_the_parent_it_names_and_nobody_else() {
+        let mut parent = new_user_proc("waitparent").expect("construction succeeds");
+        parent.state = ProcState::Blocked;
+        parent.children_live = 1;
+        let id = ParentRef::of(&parent);
+        post_wait_record(Some(id), 7, b"done");
+        assert_eq!(parent.wait_records.len(), 1);
+        assert_eq!(parent.wait_records[0].pid, 7);
+        assert_eq!(&parent.wait_records[0].msg[..parent.wait_records[0].msg_len], b"done");
+        assert_eq!(parent.state, ProcState::Ready, "the Blocked parent was woken");
+
+        // A ref that names the slot but not the process in it — the pid
+        // of a parent swept out of its slot: nothing is posted.
+        let gone = ParentRef { slot: id.slot, pid: id.pid.wrapping_add(1) };
+        post_wait_record(Some(gone), 8, b"late");
+        assert_eq!(parent.wait_records.len(), 1, "a ref with another pid posts nothing");
+
+        // A ref to a slot nobody is in.
+        let empty = ParentRef { slot: empty_table_slot(), pid: id.pid };
+        post_wait_record(Some(empty), 8, b"late");
+        assert_eq!(parent.wait_records.len(), 1, "an empty slot takes no record");
+
+        // No parent at all (the staged init).
+        post_wait_record(None, 8, b"late");
+        assert_eq!(parent.wait_records.len(), 1);
+
+        // A parent that has exited takes no record.
+        parent.state = ProcState::Moribund;
+        post_wait_record(Some(id), 8, b"late");
+        assert_eq!(parent.wait_records.len(), 1, "a dead parent takes no record");
     }
 
     /// record_argv's truncation rule: args append NUL-joined while they

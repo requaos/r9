@@ -401,15 +401,19 @@ fn spawn_and_wait(
     let argv: &[&[u8]] = &[leaf];
     crate::exec::exec_into(&mut child, inp.img, bin, name, argv)
         .map_err(|_| "exec_into failed (staging/seed)")?;
+    // The parent and the wait flag go on BEFORE the child can run: the
+    // seeding below is what makes it schedulable (Ready ⟺ enqueued), and
+    // a child that exited first would post its record to no parent.
+    let mut me = crate::proc::current().expect("churngate: no current proc");
+    child.parent = Some(crate::proc::ParentRef::of(&me));
+    child.nowait = sem_gen;
+    if !sem_gen {
+        me.children_live += 1;
+    }
     // The first-resume seeding (rfork_copy's tail): the scheduler's
     // ONE swtch arm enters ring 3 through the trampoline.
     crate::proc::first_resume_seed(&mut child);
-    // SAFETY: current_proc is this driver, table-resident.
-    child.parent = crate::proc::current_proc();
-    child.nowait = sem_gen;
     if !sem_gen {
-        let mut me = crate::proc::current().expect("churngate: no current proc");
-        me.children_live += 1;
         // The AWAIT discipline: block until the child's exit record
         // posts, with a sleep_until watchdog so a wedge fails loud.
         let start = timer::ticks();
