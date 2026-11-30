@@ -95,7 +95,9 @@ first.**  *(Against the recommendation of semantics first.)*
   the host harness, all of it in CI.
 - *Wave 3, discovery:* multicast receive, UDP over IPv6, `beacon` and
   `discover`, the lifecycle — which needs the two-guest venue (D-04) and a
-  wall clock (D-13).
+  wall clock (D-13).  The stack's
+  own IPv6 leg (multicast receive, UDP and TCP over v6) moved to Phase 9
+  the same day (its STD-K04).
 - *Before anything else is built on the std:* factotum, pulled forward by
   D-03 — the std's first consumer.
 
@@ -179,10 +181,16 @@ recommendation to defer DIST-08.)*  Its layout and protocol are written
 first, then built.  And by this decision `segattach` joins the closed
 syscall table: IG-D03 is amended by the owner, 2026-11-29.  DIST-08
 carries it.
+*Moved forward the same day (Phase 9's D-04):* `segattach`, `segdetach`
+and `segfree` are armed in Phase 9 (its STD-K03), whose std first needs
+them; the ring's design and build stay here.
 
 **D-13 — A wall clock on x86_64**: read the RTC for an epoch at boot (an
 `x86_64/` change), and a boot token that scales the beacon period and the
 two thresholds for the gates.
+*Moved forward the same day (Phase 9's D-05):* the RTC read and
+`#c/bintime` are Phase 9's (its STD-K02); the scaling boot token stays
+here.
 
 **D-14 — Lease records: the geometric chunk spine is taken now.**
 *(Against "a home-only shard now, the spine later".)*  The owner design

@@ -111,14 +111,25 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 ### Native Standard Library (Milestone STD)
 
 *Order (owner, 2026-11-29): this milestone runs before Phase 6, and factotum is the std's first consumer — Phase 6's `06-CONTEXT.md`, D-03.*
+*Amended 2026-11-29, before planning, by the owner's ten decisions for this phase (`.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`, D-01 to D-10): the notes on STD-01, STD-03, STD-04, STD-05, STD-06 and STD-07 below, and the prerequisite rows STD-K01 to STD-K05 after them.*
 
-- [ ] **STD-01**: A Rust program built for an r9 userland target is converted to `a.out` by `xtask/src/elf2aout.rs` and loaded by the kernel with no ELF loader (IG-D02, IG-D04)
+- [ ] **STD-01**: A Rust program built for an r9 userland target is converted to `a.out` by `xtask/src/elf2aout.rs` and loaded by the kernel with no ELF loader (IG-D02, IG-D04). Amended 2026-11-29: the target is upstream `std` with the r9 overlay under `sys/src/libstd_r9/` (D-01); x86_64 is proven first and aarch64 in the same phase (D-09); r9-built programs enter the chain image (D-07)
 - [ ] **STD-02**: `std::fs` works over 9P: open, read, write, seek, stat, remove, `ReadDir` via `dirread(2)`, permission bits `0o777`, `DMDIR`, `DMAPPEND`, `DMEXCL` (IG-L01)
-- [ ] **STD-03**: `std::net` works over `/net/tcp` and `/net/udp` (clone, ctl, data, listen; UDP `headers` 52-byte frames) with IPv6 `[fe80::1]!564` and IPv4 `10.0.0.1!564` dial forms (IG-L01)
-- [ ] **STD-04**: `std::thread` and `std::sync` work: `rfork(RFPROC | RFMEM | RFFDG)` threads with `segattach` stacks and guard pages, TLS via `%gs` / `FS_BASE`, uncontended CAS in user space and contended sleep on `rendezvous` (IG-L01)
-- [ ] **STD-05**: `std::process`, `std::env`, `std::io` and stdio work: `rfork` plus `exec(a.out)`, exit status from `#c/wait` or `/proc/<pid>/wait`, `pipe(2)` stdio, `/env/<name>` 1:1, fd 0, 1, 2 (IG-L01)
-- [ ] **STD-06**: `std::alloc` and `std::time` work: `sbrk(2)` heap with large buffers via `segattach(2)`, `Instant` from calibrated `RDTSC`, `SystemTime` from `#c/bintime` (IG-L01)
-- [ ] **STD-07**: A `std` test suite passes on r9 under multi-CPU, and idiomatic Rust binaries run without `#![no_std]` (IG section 8 gate)
+- [ ] **STD-03**: `std::net` works over `/net/tcp` and `/net/udp` (clone, ctl, data, listen; UDP `headers` 52-byte frames) with IPv6 and IPv4 dial forms (IG-L01). Amended 2026-11-29 (D-05): TCP and UDP over IPv6 join the stack in this phase (STD-K04), so the IPv6 leg is live here; the dial text is the kernel's unbracketed form (`fec0::15!80`) unless STD-K04 makes the bracketed form parse as well
+- [ ] **STD-04**: `std::thread` and `std::sync` work: `rfork(RFPROC | RFMEM | RFFDG)` threads with `segattach` stacks and a read-only guard page below each, TLS through the pointer in the thread's own Tos page (the kernel gives every process a private one; `has-thread-local` is false), uncontended CAS in user space and contended sleep on `rendezvous` (IG-L01). Amended 2026-11-29 (D-03, D-04): "TLS via `%gs` / `FS_BASE`" replaced — the kernel offers no way to set either, and user GS must stay 0; `segattach` joins the table in this phase (STD-K03)
+- [ ] **STD-05**: `std::process`, `std::env`, `std::io` and stdio work: `rfork` plus `exec(a.out)`, exit status through `await(2)` (a Rust process spells its code in its exit message: 0 is the empty message, N its decimal), `pipe(2)` stdio, `/env/<name>` 1:1, fd 0, 1, 2 (IG-L01). Amended 2026-11-29 (D-06): "`#c/wait` or `/proc/<pid>/wait`" replaced — neither exists on r9, and `await` is the wait
+- [ ] **STD-06**: `std::alloc` and `std::time` work: `sbrk(2)` heap with large buffers via `segattach(2)`, `Instant` from calibrated `RDTSC`, `SystemTime` from `#c/bintime` (IG-L01). Amended 2026-11-29 (D-05): `#c/bintime` and the x86_64 wall clock are this phase's (STD-K02)
+- [ ] **STD-07**: A `std` test suite passes on r9 under multi-CPU, and idiomatic Rust binaries run without `#![no_std]` (IG section 8 gate). Amended 2026-11-29 (D-10): the suite is r9's own tests of every backend plus the upstream `library/tests` files that build for r9, each file's result recorded; on x86_64 first, then aarch64 (D-09)
+
+#### Phase 9's kernel prerequisites (STD-K)
+
+*Added 2026-11-29 by the owner's decision D-02 (Phase 9's `09-CONTEXT.md`): kernel work no STD requirement named, without which the std's threads and processes cannot run.  Each is its own plan and its own gate in Phase 9, before the backends that need it.*
+
+- [ ] **STD-K01**: The exit sweep: an exited process's table slot is reused once its CPU has left it and its parent has its record, on x86_64 and aarch64; a boot forks more processes than the table holds (more than 2048 under the churn profile) without "proc: table full"; no entry of a dead process remains in the page cache's reverse map or the mapping log (`09-RESEARCH.md` §2.5: "slots are never REAPED this era")
+- [ ] **STD-K02**: A wall clock on x86_64 and `#c/bintime` on both architectures: `nsec()` answers on x86_64 from the RTC read at boot (Phase 6's D-13, moved here by D-05), and `#c/bintime` serves the donor's binary time — a read returns 24 bytes, three big-endian 8-byte numbers: nanoseconds since the epoch, clock ticks, clock frequency, and reads do not move the offset (Harvey cons(3)) — so `SystemTime` has a source
+- [ ] **STD-K03**: `segattach(attr, class, va, len)`, `segdetach(addr)` and `segfree(va, len)` join the syscall table — slots 30, 31, 32, by the owner's decision of 2026-11-29 (IG-D03 amended; the dated row is in PROJECT.md) — with the donor's semantics (Harvey segattach(2)): classes `memory` and `shared`; attributes `SG_RONLY` (0040) and `SG_CEXEC`; `va` rounded down and `va+len` up; no overlap; `va` 0 lets the kernel choose; a shared segment is inherited by children and survives `rfork`, and `exec` releases one that overlaps the new image; `segdetach` frees; `segfree` releases physical memory within a span and leaves the range valid, zero-filled at next touch.  The loud-`None` pins on slots 30 and 31 change on purpose.  (The ring they were amended for stays Phase 6's.)
+- [ ] **STD-K04**: TCP and UDP over IPv6 in the kernel's stack (Phase 6's third wave, moved here by D-05): `connect`, `announce`, `listen` and the UDP `headers` mode over v6 addresses, shown in a gate on a v6-capable venue
+- [ ] **STD-K05**: The image manifest stages an r9-built program at a new path: a `rust` entry needs no `replaces` when no Harvey member occupies its path and must be built from this tree (the provenance check, extended); the chain image carries this phase's programs (HARN-05 amended by the owner, 2026-11-29, D-07: the default image is no longer all-Harvey; no Harvey binary is replaced)
 
 ### Track P Stage P1: Kernel Devices
 
@@ -305,6 +316,11 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | STD-05 | Phase 9 | Pending |
 | STD-06 | Phase 9 | Pending |
 | STD-07 | Phase 9 | Pending |
+| STD-K01 | Phase 9 | Pending |
+| STD-K02 | Phase 9 | Pending |
+| STD-K03 | Phase 9 | Pending |
+| STD-K04 | Phase 9 | Pending |
+| STD-K05 | Phase 9 | Pending |
 | KDEV-01 | Phase 10 | Pending |
 | KDEV-02 | Phase 10 | Pending |
 | KDEV-03 | Phase 10 | Pending |

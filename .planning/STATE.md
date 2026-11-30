@@ -651,11 +651,19 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   facts shape the plans, verified: process-table slots are never reused (the exit sweep is a
   prerequisite: every thread is a process, and the test harness runs each test in one); the top
   eight bytes of each process's private Tos page are free (thread-private storage with no
-  syscall); `exits(msg)` is the only exit and `await` the only wait.  **The owner's: the ten
-  questions of `09-CONTEXT.md` (the std mechanism; the kernel work the phase carries; TLS;
-  `segattach`; the clock and IPv6; the exit-status convention; the gate image; the unsafe
-  policy; the architecture order; what "the std test suite" is).  The plans follow the answers.**
-  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of the stop's package).
+  syscall); `exits(msg)` is the only exit and `await` the only wait.  **The owner answered the
+  ten questions the same evening (`09-CONTEXT.md`, D-01 to D-10):** upstream `std` with an r9
+  overlay; the kernel prerequisites carried as leading plans (five new requirement rows,
+  STD-K01 to STD-K05); software TLS through the Tos page; **`segattach`, `segdetach` and
+  `segfree` armed now** (IG-D03's dated row in PROJECT.md); **the clock and IPv6 both brought
+  forward** (Phase 6's D-13 and the stack's IPv6 leg); the exit code spelled in the exit
+  message; **r9-built programs enter the chain image** (HARN-05's dated row: the default image
+  is no longer all-Harvey); the unsafe policy in the kernel's shape with named floors; both
+  architectures, x86_64 first; the suite is r9's own tests plus the upstream files that build.
+  **Fifteen plans are written (`09-01-PLAN.md` to `09-15-PLAN.md`, four waves); plan 09-01 — the
+  committed slice — is next.**  `port/src` is diff-first throughout (the IPv6 plan's edits are
+  many).  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of the stop's
+  package).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
   Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
   interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);

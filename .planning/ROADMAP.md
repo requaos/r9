@@ -159,7 +159,7 @@ Plans:
   5. After 30 seconds of silence the peer's `.status` reads `unhealthy`, its `healthy_replicas` bit clears and its socket stays open; a heartbeat restores it; beyond 330 seconds its `/srv` entries are removed.
 **Plans**: TBD
 **Open questions**: W7 (`DiscoveryBeaconV2` stated 192 bytes, fields sum to 202). Discovery stays in this phase although the v3.0 guide's row does not name it (owner, 2026-11-25). Note N5 (`cmd/discover` authenticates via Factotum). Ring bypass (DIST-08) is placed here by the roadmapper. The v3.0 compendium says received `9P2000.aead` frames are verified and decrypted on receive into ordinary page-cache frames or `#M` ring buffers; there is no fault-time decrypt. Landing sites `sys/src/cmd/beacon/`, `sys/src/cmd/discover/`, `port/src/union.rs`, `port/src/legacy_9p.rs` do not exist at HEAD. Edits under `port/src` need owner approval.
-*Settled 2026-11-29 by the owner (the fifteen decisions in the phase's `06-CONTEXT.md`, D-01 to D-15):* three waves with an owner stop after each, **the network leg first** (the listener, the gateway, interop), then the kernel-side semantics, then discovery (D-01); W7 is 208 bytes (D-02); factotum is pulled forward and the std is built first (D-03); the ring is designed and built here, `segattach` joining the syscall table by the owner's decision (D-12); the re-key afid is renumbered (D-06); the geometric chunk spine is taken (D-14); the `port/src` diff-first rule is waived again for this phase, the cumulative diff reviewed at each stop and before any push (D-15).  The requirements carry the amendments (DIST-04, 05, 06, 08, 09, 10).
+*Settled 2026-11-29 by the owner (the fifteen decisions in the phase's `06-CONTEXT.md`, D-01 to D-15):* three waves with an owner stop after each, **the network leg first** (the listener, the gateway, interop), then the kernel-side semantics, then discovery (D-01); W7 is 208 bytes (D-02); factotum is pulled forward and the std is built first (D-03); the ring is designed and built here, `segattach` joining the syscall table by the owner's decision (D-12); the re-key afid is renumbered (D-06); the geometric chunk spine is taken (D-14); the `port/src` diff-first rule is waived again for this phase, the cumulative diff reviewed at each stop and before any push (D-15).  The requirements carry the amendments (DIST-04, 05, 06, 08, 09, 10).  *Moved forward into Phase 9 by the owner's decisions of the same day (Phase 9's D-04, D-05):* the syscall half of D-12 (`segattach` joins the table there, STD-K03 — the ring's design and build stay here), D-13 (the x86_64 wall clock, STD-K02), and the stack's IPv6 leg of the third wave (STD-K04); discovery and its venue stay here.
 
 #### Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync
 **Goal**: Notes are delivered only onto a genuine stack, and the riscv64 kernel is back in step with the portable layer.
@@ -193,14 +193,41 @@ Plans:
 #### Phase 9: Milestone STD - libstd_r9 Native Standard Library
 **Goal**: A Rust program using ordinary `std` builds for r9, runs as an `a.out` without `#![no_std]`, and uses files, networking, threads, processes, time and environment through Plan 9 primitives.
 **Depends on**: Phase 5.  It runs before Phase 6 (owner, 2026-11-29): factotum, pulled forward from Phase 12, is the std's first consumer and Phase 6's first work
-**Requirements**: STD-01, STD-02, STD-03, STD-04, STD-05, STD-06, STD-07
+**Requirements**: STD-01, STD-02, STD-03, STD-04, STD-05, STD-06, STD-07, STD-K01, STD-K02, STD-K03, STD-K04, STD-K05
 **Success Criteria** (what must be TRUE):
   1. A Rust binary written with `std` builds for an r9 userland target, is converted to `a.out` by `xtask/src/elf2aout.rs`, and runs on r9 under q35.
   2. `std::fs` opens, reads, writes, stats, lists and removes files over 9P, and `std::net` connects and accepts over `/net/tcp` using both IPv4 and IPv6 dial strings.
   3. `std::thread` spawns and joins threads across CPUs, and `Mutex` contention sleeps and wakes through `rendezvous`.
   4. The `std` test suite passes on r9 under multi-CPU, with `std::process`, `env`, `time` and `alloc` covered.
-**Plans**: TBD
+  5. The prerequisites hold: a boot forks more processes than the table holds without "proc: table full"; `nsec()` answers on x86_64 and `#c/bintime` serves; `segattach`, `segdetach` and `segfree` answer with the donor's semantics; TCP and UDP over IPv6 connect (STD-K01 to STD-K05; the owner's decisions of 2026-11-29).
+**Plans:** 0/15 plans executed
+
+Plans:
+**Wave 1 — the committed shape**
+- [ ] 09-01-PLAN.md — The r9 std overlay in the tree, the target, `elf2aout`, `cargo xtask std`, the program in the chain image, and the gate (`STD-01`, `STD-K05`)
+
+**Wave 2 — the kernel prerequisites**
+- [ ] 09-02-PLAN.md — The exit sweep on x86_64: process-table slots are reused (`STD-K01`)
+- [ ] 09-03-PLAN.md — The exit sweep on aarch64 (`STD-K01`)
+- [ ] 09-04-PLAN.md — The wall clock on x86_64 and `#c/bintime` (`STD-K02`)
+- [ ] 09-05-PLAN.md — `segattach`, `segdetach` and `segfree` join the table (`STD-K03`)
+- [ ] 09-06-PLAN.md — IPv6 for TCP and UDP in the stack (`STD-K04`)
+
+**Wave 3 — the std backends on x86_64** *(blocked on Wave 2)*
+- [ ] 09-07-PLAN.md — `std::fs`, `std::io` and paths over Plan 9 files (`STD-02`)
+- [ ] 09-08-PLAN.md — `std::thread` and thread-local storage over `rfork` and the Tos page (`STD-04`)
+- [ ] 09-09-PLAN.md — `std::sync` on `rendezvous` (`STD-04`)
+- [ ] 09-10-PLAN.md — `std::time` over the TSC and `#c/bintime` (`STD-06`)
+- [ ] 09-11-PLAN.md — `std::process`, `std::env`, pipes and stdio (`STD-05`)
+- [ ] 09-12-PLAN.md — `std::net` over `/net` conversations (`STD-03`)
+
+**Wave 4 — the suite, aarch64, the stop** *(blocked on Wave 3)*
+- [ ] 09-13-PLAN.md — The std test suite on r9, x86_64 (`STD-07`)
+- [ ] 09-14-PLAN.md — aarch64: the std's second proof (`STD-01`, `STD-04`, `STD-07`)
+- [ ] 09-15-PLAN.md — The phase's records and the owner's stop
+
 **Open questions**: How `std` is built for the r9 target (custom target JSON with `-Zbuild-std` against the pinned nightly versus another mechanism) is a planning decision. `elf2aout` lands here, not in Phase 15, because the Phase 9 gate cannot be met without it; Phase 15 runs the same tool natively. Landing site `sys/src/libstd_r9/` does not exist at HEAD.
+*Settled 2026-11-29 by the owner (the ten decisions in the phase's `09-CONTEXT.md`, D-01 to D-10):* `std` is upstream `std` with an r9 overlay under `sys/src/libstd_r9/`, Plan 9 syscalls directly; the phase carries its kernel prerequisites as leading plans (STD-K01 to STD-K05, amended into the requirements before planning): the exit sweep, a wall clock on x86_64 and `#c/bintime`, the `segattach` family armed (IG-D03 amended), TCP and UDP over IPv6 (moved forward from Phase 6's third wave), and the manifest's new-path Rust member; r9-built programs enter the chain image (HARN-05 amended); TLS is software, through each thread's Tos page; a Rust process spells its exit code in its exit message; both architectures, x86_64 first; the suite is r9's own tests plus the upstream files that build.  The open question above is settled as the first mechanism.
 
 ### v3.3 Harvey Userland Port - Track P (Planned)
 
@@ -325,7 +352,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
-| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 0/TBD | Not started | - |
+| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 0/15 | Executing (decided 2026-11-29; runs before Phase 6) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |

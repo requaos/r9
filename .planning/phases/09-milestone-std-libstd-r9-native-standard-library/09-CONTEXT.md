@@ -1,9 +1,9 @@
 # Phase 9: Milestone STD - libstd_r9 Native Standard Library - Context
 
 **Gathered:** 2026-11-29
-**Status:** DRAFT for the owner's discussion — every decision below is a
-question with a recommendation; none is taken.  The plans come after the
-owner answers them.
+**Decided:** 2026-11-29 — the owner answered all ten questions below
+(D-01 to D-10); the plans come next.  Three went against the
+recommendation and say so: D-04, D-05 and D-07.
 
 Research: `09-RESEARCH.md` beside this file (four read-only passes over
 `main` at `b557cad`, and a `std` program built in scratch and booted on
@@ -32,17 +32,18 @@ and `rendezvous` (04); `std::process`, `env`, `io` and stdio over
 `sbrk`, `RDTSC` and a wall clock (06); a test suite under multi-CPU
 (07).
 
-**What the research found this phase must add that no requirement
-names** — the kernel work without which the std is a toy: the exit
-sweep (process-table slots reused), a wall clock on x86_64 and
-`#c/bintime`, and the image manifest's way to stage an r9-built program.
-Each is the owner's to place (Q-02, Q-05, Q-07).
+**What no STD requirement named, added by the decisions of 2026-11-29**
+— the kernel work without which the std is a toy, now STD-K01 to
+STD-K05 in `.planning/REQUIREMENTS.md`: the exit sweep (process-table
+slots reused), a wall clock on x86_64 and `#c/bintime`, the `segattach`
+family armed, TCP and UDP over IPv6, and the manifest's way to stage an
+r9-built program (D-02, D-04, D-05, D-07).
 
 **Out of this phase** (as today): the POSIX layer (IG-L01 forbids it);
-`segattach` and its ring (Phase 6's D-12 — Q-04); TCP and UDP over IPv6
-in the stack (Phase 6's third wave — Q-05); a Rust libc; the Track P
-programs, factotum included (Phase 6, Phases 10 to 12); a native
-toolchain (Phase 15); self-hosting.
+the ring `segattach` was amended for (Phase 6's D-12, whose syscall half
+moved here by D-04); a Rust libc; the Track P programs, factotum
+included (Phase 6, Phases 10 to 12); a native toolchain (Phase 15);
+self-hosting.
 
 ## What exists today, in one paragraph each
 
@@ -77,127 +78,105 @@ variable; a `std` crate must stay out of the kernel's Cargo workspace;
 the image manifest cannot stage an r9-built file at a new path;
 `elf2aout` does not exist.
 
-## Decisions for the owner
+## Decisions (the owner's, 2026-11-29)
 
-Each is the owner's; the recommendation is mine.  "Against" marks where
-the planning text or my first reading differs.
+Each was put as a question with a recommendation; the owner's answer is
+the decision.  Three went against the recommendation and say so: D-04,
+D-05 and D-07.  The numbers are this phase's own, as the other phases'
+contexts number theirs; another phase's decision is named with its phase.
 
-**Q-01 — How `std` is built for r9.**  The roadmap leaves it "a planning
-decision".
-*Recommendation:* **upstream `std` with an r9 overlay** — a custom target
-(`x86_64-unknown-r9.json`, `"os": "r9"`, no `target-family`), the r9
+**D-01 — `std` is upstream `std` with an r9 overlay.**  A custom target
+(`x86_64-unknown-r9`, `"os": "r9"`, no `target-family`); the r9
 backends as a tree under `sys/src/libstd_r9/` that nix overlays onto a
-copy of the pinned `rust-src`, `cargo -Zbuild-std=std,panic_abort
--Zbuild-std-features=compiler-builtins-mem`, then `elf2aout`.  Plan 9
-syscalls directly, no libc, no POSIX layer — IG-L01 as written, and the
-mechanism the slice proved.  The alternative is the unix route Redox
-takes (`target-family = "unix"` plus a Rust libc with POSIX semantics):
-no std patch to maintain, and a libc to write and keep forever.  A
-compiler fork (patched rustc built in nix) is a third way, at hours a
-change.
-*Against:* nothing; the design text never reconciled "a full Rust `std`"
-with "a crate `libstd_r9` whose lib.rs exposes std module re-exports".
+copy of the pinned `rust-src`; `cargo -Zbuild-std=std,panic_abort
+-Zbuild-std-features=compiler-builtins-mem`; then `elf2aout`.  Plan 9
+syscalls directly: no libc, no POSIX layer — IG-L01 as written, and the
+mechanism the slice proved.  What `libstd_r9` is, settled: the r9
+target's `std` — upstream plus the overlay — with the raw syscall layer
+and the entry point inside the overlay itself.  A compiler fork and the
+unix route (a libc) are not taken.
 
-**Q-02 — The kernel work this phase carries.**  `std` with threads and
-processes cannot run on a kernel whose process table is a per-boot
-budget: every thread is a process, and the test harness runs each test in
-one.  No STD requirement names a kernel change, and each requirement maps
-to exactly one phase.
-*Recommendation:* **Phase 9 carries its prerequisites as leading plans**,
-each its own commit with its gate — the exit sweep on both architectures
-first, then the clock of Q-05 — recorded as new requirement rows
-(amended before planning, the D-35 discipline) rather than a phase of
-their own.
+**D-02 — Phase 9 carries its kernel prerequisites as leading plans.**
+Each is its own commit with its gate, recorded as requirement rows
+amended before planning (STD-K01 to STD-K05 in `.planning/REQUIREMENTS.md`):
+the exit sweep first, then the clock, then `segattach`, then IPv6.  A
+separate phase was the alternative; not taken.
 
-**Q-03 — Thread-local storage.**  STD-04 says "TLS via `%gs` /
-`FS_BASE`"; the kernel offers no way to set either, user GS must stay 0
-(the kernel's own `swapgs` contract), and the design's `x86_64/src/mmu.rs`
-does not exist.
-*Recommendation:* **software TLS through the Tos page** —
-`has-thread-local: false`; each thread finds its table through the
-pointer in the top eight bytes of its own Tos page, an r9 ABI convention
-the kernel already provides and a test will pin; `std`'s key-based
-thread-locals on top of it.  No syscall, no kernel change; a load and an
-index per access.  STD-04's words are amended.  *The alternative:* native
-TLS — the kernel saves and restores FS_BASE (x86_64) and TPIDR_EL0
-(aarch64) per process and a new syscall sets it: faster, what the
-requirement says, and a syscall joins the locked table for good.
+**D-03 — Thread-local storage is software, through the Tos page.**
+`has-thread-local: false`.  Each thread finds its table through the
+pointer in the top eight bytes of its own Tos page — the private page
+the kernel already gives every process, whose top eight bytes nothing
+writes (x86_64 `[USTACKTOP − 8, USTACKTOP)`; the aarch64 address is
+research item 3).  This is an r9 ABI convention; a kernel test pins
+that nothing seeds those bytes and that `rfork` keeps the page private.
+`std`'s key-based thread-locals run on it.  No syscall, no kernel change.
+STD-04's "TLS via `%gs` / `FS_BASE`" is amended to say so.  Native TLS
+(the kernel saving FS_BASE and TPIDR_EL0, a syscall to set them) stays a
+recorded option for later.
 
-**Q-04 — `segattach` in this phase.**  STD-04 wants "`segattach` stacks
-and guard pages"; STD-06 wants "large buffers via `segattach(2)`".  Slot
-30 is `None`; the owner's amendment that lets it join the table is
-recorded under Phase 6 (D-12), the phase after this one.
-*Recommendation:* **Phase 9 does not need it.**  Thread stacks come from
-the shared heap (under RFMEM it is one heap); large buffers grow the
-break, which reaches USTOP.  Guard pages need a protection change the
-syscall list does not have, `segattach` or not.  STD-04 and STD-06 are
-amended to say so; `segattach` stays Phase 6's, where the ring needs it.
+**D-04 — `segattach`, `segdetach` and `segfree` join the table now.**
+*(Against the recommendation to leave them to Phase 6.)*  The owner's
+amendment of Phase 6's D-12 moves forward: slots 30, 31 and 32 are armed
+in this phase, and the std uses them for thread stacks and large
+buffers (STD-K03).  Their semantics are this phase's to define, in the
+plan that arms them: an attached segment is a named, page-aligned range
+at a chosen address, private or shared per the `rfork` rules, freed with
+the process; a guard page is an address the segment leaves unmapped.
+The ring they were amended for stays Phase 6's.  IG-D03's lock record
+carries the dated row (PROJECT.md).
 
-**Q-05 — The wall clock and IPv6 before Phase 6.**  STD-06's
-`SystemTime` reads `#c/bintime`, which does not exist, on a machine whose
-`nsec()` says "no RTC"; STD-03's IPv6 dial form meets a kernel that
-rejects TCP and UDP over v6.  Both were placed in Phase 6 (D-13, and its
-third wave).
-*Recommendation:* **the clock comes forward, IPv6 stays.**  Phase 9 reads
-the RTC on x86_64 (Phase 6's D-13, an `x86_64/` change), serves
-`#c/bintime` (a small `port/src/devcons.rs` change), and `SystemTime`
-is met here.  `std::net` parses and prints both dial forms — the
-kernel's unbracketed `fec0::15!80` among them — and STD-03's live IPv6
-leg is verified where the stack gets it, in Phase 6 (the requirement
-amended to say so).
+**D-05 — The clock and IPv6 both come forward.**  *(Against "the clock
+forward, IPv6 stays".)*  Phase 9 reads the RTC on x86_64 (Phase 6's
+D-13), serves `#c/bintime` (STD-K02), and brings TCP and UDP over IPv6
+into the stack (Phase 6's third wave, STD-K04), so STD-03's IPv6 leg
+and STD-06's `SystemTime` are both met here.  Dial text is the
+kernel's — unbracketed — unless the IPv6 plan makes the bracketed form
+parse too.  Phase 6 keeps discovery and its venue.
 
-**Q-06 — The exit status convention.**  A Plan 9 process exits with a
-message; `std::process::ExitStatus::code()` is a number; libtest's child
-exits 50.
-*Recommendation:* **the code is spelled in the message** — 0 is the
-empty message, any other code its decimal — which the slice showed
-end to end (`process 5 exited: "7"`, then `$status` is `7` in rc); a
-message that is not a number is a failure whose text `ExitStatus`
-carries; `await` is the wait.  Every Rust program on r9 shares it, and
-rc shows what it shows today.  *The alternatives:* a tagged message
-(`rust:exit=7`, clearer in a log, a token in `$status`), or a numeric
-status field added to the kernel's await record (a kernel change on both
-architectures).
+**D-06 — A Rust process spells its exit code in its exit message.**
+0 is the empty message; any other code its decimal.  A message that is
+not a number is a failure whose text `ExitStatus` carries; `await` is
+the wait.  Shown end to end in the slice (`process 5 exited: "7"`, then
+`$status` is `7` in rc).  Every Rust program on r9 shares it; libtest's
+child exits 50 on it.  STD-05's "`#c/wait` or `/proc/<pid>/wait`" is
+amended to `await`.
 
-**Q-07 — How an r9-built program enters an image.**  A manifest `rust`
-entry must `replaces` a Harvey file (HARN-05), and the default image
-stays all-Harvey.
-*Recommendation:* **a gate image of this phase's own** (the chain image
-plus its std programs), and a `rust` manifest entry that needs no
-`replaces` when no Harvey member occupies its path — the provenance
-check extended so a Rust member must be built from this tree.  The chain,
-tier, services and other images are not touched until a Track P swap
-replaces a Harvey binary by the one-entry-per-commit rule.
+**D-07 — r9-built programs enter the chain image.**  *(Against a
+dedicated gate image.)*  The chain image — the one every x86_64 shell
+gate boots — gains this phase's Rust programs as manifest members, and
+the default image stops being all-Harvey.  The manifest's `rust` entry
+learns to stand at a new path (no `replaces` needed when no Harvey
+member occupies it), with the provenance check extended so a Rust
+member must be built from this tree (HARN-05 amended; the dated row in
+PROJECT.md).  Harvey binaries are still never replaced by this phase.
 
-**Q-08 — The unsafe policy for the userland runtime.**  The kernel's
-policy names `port/`'s floor modules and `ds/`'s two; nothing covers
-`sys/src/libstd_r9/`.
-*Recommendation:* the same shape — per-module `forbid(unsafe_code)`
-with the floor modules named (`raw`, the syscall wrappers; `rt`, the
-entry and the thread start; `tls`), `[lints] workspace = true`,
-`undocumented_unsafe_blocks = deny`, every block listed in
-`UNSAFE-AUDIT.md`; the overlay's files, compiled inside `std` where the
-workspace lint cannot reach, audited by the same list.
+**D-08 — The unsafe policy takes the kernel's shape for the userland
+runtime.**  Per-module `forbid(unsafe_code)` under
+`sys/src/libstd_r9/`, with the floor modules named — `raw` (the syscall
+wrappers), `rt` (the entry point and the thread start), `tls` —
+`[lints] workspace = true`, `undocumented_unsafe_blocks = deny`, every
+block listed in `UNSAFE-AUDIT.md`.  The overlay's files, compiled inside
+`std` where the workspace lint cannot reach, are audited by the same
+list.  A new floor module is the owner's approval, as in `port/`.
 
-**Q-09 — Architectures.**  STD-07 says "under multi-CPU"; the success
-criteria name q35; every new kernel boot gate runs on q35 and virt.
-*Recommendation:* **both in this phase, x86_64 first** — the slice is
-x86_64; aarch64 gets its target spec, its `SVC` stubs and its own gate
-as the last plans, as the std's second proof.
+**D-09 — Both architectures, x86_64 first.**  The target spec, the
+stubs and the gates for x86_64 lead; aarch64's target, its `SVC` stubs,
+its Tos-page address and its own gate close the phase — the std's second
+proof.  New gates run at `-smp 2` on q35 and virt.
 
-**Q-10 — What "the std test suite" is (STD-07).**  Upstream's
-`library/std` tests number about a hundred files; many need what r9
-does not have.
-*Recommendation:* **r9's own tests of every backend, run by libtest in
-the guest under `-smp 2`, plus the upstream `library/tests` files that
-build for r9 — each file's result recorded** (passes, or why not
-applicable).  libtest runs each test in a subprocess, which needs the
-exit sweep, `Command::output()` and Q-06.
+**D-10 — "The std test suite" is r9's own tests of every backend plus
+the upstream files that build.**  r9's tests of fs, net, thread, sync,
+process, env, time and alloc run by libtest in the guest under `-smp 2`;
+the upstream `library/tests` files that build for r9 run too, each
+file's result recorded (passes, or why not applicable).  libtest's
+subprocess-per-test needs the exit sweep (D-02), `Command::output()` and
+D-06.
 
-**Carried, not re-asked:** the `port/src` rule is the standing one
-(diff-first, the diff shown before each edit — Phase 9's `port/src`
-edits are few: `#c/bintime`, whatever the exit sweep needs in the page
-cache); say the word if the Phase 5 waiver is wanted again.
+**Carried, not re-asked:** the `port/src` rule is the standing one —
+diff-first, the diff shown before each edit; Phase 9's `port/src` edits
+are many in the IPv6 plan and few elsewhere.  Phase 4's D-16 and D-27
+stand; Phase 6's D-03 (the std first) is this phase's reason;
+IG-D02, IG-D04 locked; IG-D03 carries its new dated row (D-04).
 
 ## Specific Ideas
 
@@ -213,19 +192,26 @@ cache); say the word if the Phase 5 waiver is wanted again.
 - **`restricted_std` goes away by overlay**: `r9` joins the targets
   `std/build.rs` lists as having a stable std, so user programs write no
   feature line for it.
+- **`_start` lives in the overlay**, as the other no-crt targets have
+  it: `pal/r9` exports the entry point in module assembly, alone in its
+  section at 0x200028, so a program links nothing but `std`.  The
+  thread trampoline — the child's first instructions on its new stack —
+  is beside it.
 - **The exit sweep.**  A slot is freed when the exiting CPU has left it
   and the parent has its record — under the table lock, since every
   cross-CPU reader holds it and tests `state != Moribund`.  The reverse
   map and the mapping log must carry no entry of the dead process by
   then.  Pinned by a test that forks the table empty and fills it again;
   the churn profile's 2048 is a gate, not a budget.
-- **A thread is a process that shares the heap.**  The parent allocates
-  the stack from the shared heap and publishes `{closure, stack, tls}`
-  in one shared slot under the spawn lock; the child reads it, switches
-  stack, writes its table pointer into its own Tos page, and runs the
-  closure.  Join is a packet (`Arc`, `Mutex`, `Condvar`) — `rendezvous`
-  underneath; the thread-process exits by `exits("")` under RFNOWAIT, so
-  no zombie and no await record competes with the children's.
+- **A thread is a process that shares the heap.**  The parent attaches
+  the stack (`segattach`, D-04) with a guard page below it, or takes it
+  from the shared heap until that plan lands, and publishes `{closure,
+  stack, tls}` in one shared slot under the spawn lock; the child reads
+  it, switches stack, writes its table pointer into its own Tos page,
+  and runs the closure.  Join is a packet (`Arc`, `Mutex`, `Condvar`) —
+  `rendezvous` underneath; the thread-process exits by `exits("")` under
+  RFNOWAIT, so no await record competes with the children's (research
+  item 2).
 - **Keys on the Tos page.**  A fixed table of 256 slots per thread (the
   slice's shape), a global key counter, destructors run by the runtime
   at thread exit in `std`'s two-round contract.
