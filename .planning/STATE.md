@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T18:44:00.000Z"
+last_updated: "2026-11-30T20:59:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: Plan 09-05 executed and pushed at the owner's word — segattach, segdetach and segfree on both architectures, a shared segment shared whole at the fork, the gate leg (/bin/segtest, the tree's first raw program); origin/main = ad9cc5f, its CI green 10 of 10 and 20 of 20 (quick-gate-tcg was red once on 877e772, unexplained); STD-K03 ticked (aarch64's leg with plan 09-14); the owner runs the aarch64 HVF pass on the Mac
+last_activity_desc: The owner's four answers on plan 09-05 (D-13 to D-16): aarch64's leg with 09-14, attach.rs lifted into port/src as a diff, plan 09-10 carries the bintime writes, lazily shared segments their own plan next (lock-free throughout); the codebase map drawn for the first time (c98c338) and the graph rebuilt; two port/src diffs await approval; the owner runs the aarch64 HVF pass on the Mac
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -783,9 +783,26 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   commit and in 4 of 4 runs here at `877e772` itself, its log never read — an
   intermittent in the rio leg on the hosted TCG runner, by the evidence; by its log,
   not yet.
-  **Next: the owner's word on the open questions in `09-05-SUMMARY.md` (aarch64's leg,
-  `attach.rs` in `port/src`, lazy shared segments, where D-12 lives), then plan 09-06
-  (IPv6, STD-K04 — `port/src`, diff first).**
+  **The owner's answers of 2026-11-30 (the context's D-13 to D-16):** aarch64's leg
+  waits for plan 09-14; `attach.rs` is lifted into `port/src` (a diff shown first, the
+  copies to go); plan 09-10 carries the `#c/bintime` writes; lazily shared segments get
+  their own plan, NEXT — before 09-06 — with the page map on the mapping log's kind of
+  frame-backed table, lock-free throughout (a lock-free insert in `ds/src/tpht`),
+  `segfree` freeing for every sharer, and the RFMEM frame table for the count.
+  The second round of questions came after **the codebase map was drawn for the first
+  time (`.planning/codebase/`, seven documents, `c98c338`) and the graph rebuilt**
+  (code only, `.planning/` excluded: 10,246 nodes, 346 communities, in
+  `graphify-out/`), and it opened with a correction the owner's tell forced: the
+  kernel heap is NOT fixed — it has grown by 32 MiB extents since `23b863f`, to 64 of
+  them, on x86_64 alone; the two comments saying otherwise are corrected as a diff.
+  The map's concerns pass found, besides: a lost wakeup in the ether device
+  (`port/src/devether.rs:564-580`, `:663-682` — no `prepare_block()`, acknowledged
+  since 2026-11-26); no release-profile kernel is ever built; six x86_64 gates have
+  no CI job; `flake.lock` pins Harvey at `c697666b` while the supply docs cite
+  `bd7a6982`.  **Two `port/src` diffs await the owner's approval**: the heap comments
+  (`09-05-PORT-HEAP-DIFF.patch`) and the `attach.rs` lift (`09-05-PORT-DIFF.patch`,
+  proven in a worktree).  **Next: the plan for lazily shared segments — its number to
+  confirm with the owner (09-05b proposed) — then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

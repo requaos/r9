@@ -444,14 +444,20 @@ this fix's to add (Findings).
    `877e772` itself.  Open only as far as its log is wanted (`gh auth
    login` on the host would let it be read here).
 2. **The push** — *done, at the owner's word.*
-3. **aarch64's leg**: with plan 09-14, or its aarch64 userland target
-   brought forward into a small follow-up now?
-4. **`attach.rs` in `port/src`?**  The two copies are one file; the lift
-   is a move and two `use`s, shown as a diff first if wanted.
-5. **Shared segments, lazily**: the eager sweep costs a frame per
-   untouched page at every fork — right for a thread's stack, wrong for
-   a segment of gigabytes.  The donor's shape (one `Segment` object, a
-   page map shared by the family) needs a lock and a place in the rank
-   order — the owner's decision, and a plan of its own.
-6. **D-12**, the `#c/bintime` writes ("we can and should soon"): which
-   plan carries them — 09-10, where `std::time` reads the file?
+3. **aarch64's leg** — *decided (D-13): with plan 09-14.*
+4. **`attach.rs` in `port/src`?** — *decided (D-14): lifted, as a diff
+   shown first; no copies.*  The lift is proven in a worktree and shown
+   as `09-05-PORT-DIFF.patch`.
+5. **Shared segments, lazily** — *decided (D-16), in two rounds: its own
+   plan, next, before 09-06; the page map on the mapping log's kind of
+   frame-backed table; lock-free throughout (a lock-free insert in the
+   table — new `unsafe` in `ds/src/tpht`, shown first); `segfree` frees
+   for every sharer (the segment keeps its holder list); the reference
+   count in the RFMEM frame table.*  The second round came after the
+   codebase map (`.planning/codebase/`, `c98c338`) and the graph were
+   rebuilt, and it opened with a correction: the kernel heap is not
+   fixed — it grows by extents since `23b863f` (x86_64 only), and the two
+   comments saying otherwise are corrected as a diff
+   (`09-05-PORT-HEAP-DIFF.patch`).
+6. **D-12**, the `#c/bintime` writes — *decided (D-15): plan 09-10
+   carries them.*

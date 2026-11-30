@@ -167,6 +167,10 @@ Tech Debt lists what they still call open that is fixed.
 - Fix approach: the donor's shape (one `Segment` object, a page map shared by the
   family) needs a lock and a rank. Open owner decision (09-05-SUMMARY.md,
   Question 5): a plan of its own.
+  *Decided 2026-11-30 (`09-CONTEXT.md`, D-16), after this map was drawn:
+  its own plan, next; the page map on the mapping log's kind of
+  frame-backed table, lock-free throughout; `segfree` frees for every
+  sharer; the RFMEM frame table holds the count.*
 
 **Stale records:**
 - Issue: the planning records list as open what the tree has fixed, and the

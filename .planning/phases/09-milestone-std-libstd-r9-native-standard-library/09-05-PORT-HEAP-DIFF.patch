@@ -1,0 +1,72 @@
+From 6628104f64905cd2312aea65a69ea862be636a16 Mon Sep 17 00:00:00 2001
+From: Neil Skinner <reqpro@requaos.com>
+Date: Mon, 30 Nov 2026 15:54:20 -0500
+Subject: [PATCH] =?UTF-8?q?docs(port):=20the=20heap=20does=20reach=20the?=
+ =?UTF-8?q?=20page=20allocator=20=E2=80=94=20the=20rank=20table's=20and=20?=
+ =?UTF-8?q?the=20allocator's=20stale=20notes?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Since 23b863f (2026-11-29) the kernel heap grows: an allocation its
+first extent cannot satisfy asks an extent supplier for another 32 MiB
+(x86_64 publishes one, a run of frames from the page allocator through
+the direct map; aarch64 publishes none and stays at its first extent).
+
+The rank table's HeapAlloc paragraph (smp.rs) and the allocator's note
+on GlobalQuickAlloc (globalalloc.rs) still said the heap never reaches
+back into the page allocator because its arena is the static GlobalHeap.
+The code three functions below the second note states the real
+invariant, and these two now say the same: the supplier runs with the
+heap lock RELEASED and never from inside the page allocator's critical
+section, so no PageAlloc <-> HeapAlloc cycle can exist.
+
+Comments only.  Found by the codebase map's concerns pass
+(.planning/codebase/CONCERNS.md), 2026-11-30.
+---
+ port/src/globalalloc.rs | 8 +++++---
+ port/src/smp.rs         | 9 ++++++---
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/port/src/globalalloc.rs b/port/src/globalalloc.rs
+index c677fae..315b16e 100644
+--- a/port/src/globalalloc.rs
++++ b/port/src/globalalloc.rs
+@@ -220,9 +220,11 @@ mod global {
+     /// `LockRank::HeapAlloc` (80) serializes malloc/free/realloc/stats/
+     /// census across all cpus with IRQs masked; 80 sits above every lock
+     /// that may allocate while held and below only the never-allocating
+-    /// NetIrq/Console ranks, and the arena is the static GlobalHeap, so
+-    /// the heap never reaches back into the page allocator — no
+-    /// PageAlloc <-> HeapAlloc cycle can exist (05-RESEARCH §3.2).
++    /// NetIrq/Console ranks.  The static GlobalHeap is the first extent;
++    /// the heap grows by asking the extent supplier for more (`grow`,
++    /// below) with this lock RELEASED and never from inside the page
++    /// allocator's critical section — so no PageAlloc <-> HeapAlloc cycle
++    /// can exist (05-RESEARCH §3.2).
+     pub struct GlobalQuickAlloc {
+         inner: IrqSpinLock<*mut QuickFit>,
+     }
+diff --git a/port/src/smp.rs b/port/src/smp.rs
+index d89941a..86d20a1 100644
+--- a/port/src/smp.rs
++++ b/port/src/smp.rs
+@@ -257,9 +257,12 @@ pub fn prepare_block() {
+ ///
+ /// HeapAlloc at 80 — above PageAlloc and below only NetIrq/Console, which
+ /// never allocate — is what lets a Roaring container upgrade allocate from
+-/// the heap while PAGE_ALLOC (70) is held, while the heap itself never
+-/// reaches back into the page allocator (its arena is the static
+-/// GlobalHeap), so no 70 <-> 80 cycle can exist (05-RESEARCH §3.2).
++/// the heap while PAGE_ALLOC (70) is held.  The heap does reach back into
++/// the page allocator, for an extent (`globalalloc.rs`: since 2026-11-29
++/// the heap grows, where the architecture publishes an extent supplier),
++/// but only with its own lock RELEASED and never from inside the page
++/// allocator's critical section — so no 70 <-> 80 cycle can exist
++/// (05-RESEARCH §3.2).
+ #[repr(u16)]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ pub enum LockRank {
+-- 
+2.56.0
+

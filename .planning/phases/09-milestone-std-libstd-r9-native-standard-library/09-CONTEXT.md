@@ -194,6 +194,50 @@ file is read-only and says so.  The plan that carries them is to be
 placed; plan 09-10 (`std::time`) is the nearest, and the RTC anchor is
 the one thing a write would move.
 
+**D-13 — aarch64's gate leg waits for plan 09-14.**  *(The owner,
+2026-11-30, on plan 09-05's report: "aarch64's leg waits for
+09-14".)*  STD-K03 stands ticked with its note: the family is host-tested
+on aarch64 and every aarch64 gate is green; the leg that calls it from a
+program waits for the userland target 09-14 brings.
+
+**D-14 — `attach.rs` lives in `port/src`, once.**  *(The owner: "lift as a
+diff is fine no copies".)*  The per-architecture copies are one module —
+nothing in it is the architecture's.  The lift is shown as a diff first
+and proven in a worktree (`09-05-PORT-DIFF.patch`); the two copies go.
+
+**D-15 — Plan 09-10 carries the `#c/bintime` writes (D-12).**  *(The
+owner: "plan 09-10 carries the `#c/bintime` writes (D-12)".)*
+
+**D-16 — Lazily shared segments get their own plan, next, before plan
+09-06.**  *(The owner, 2026-11-30, in two rounds of questions; the second
+after the codebase map and the graph were rebuilt — "We need to update
+the codebase map and graph, then after considering that new data,
+re-present these questions".)*  What replaces the eager fork sweep of
+`9c8411e`:
+
+- the page map is a frame-backed table of the mapping log's kind
+  (`port/src/proclog.rs`), keyed by page index — nothing of it from the
+  heap;
+- it is lock-free THROUGHOUT: a page's first appearance takes no lock —
+  a lock-free insert in the table itself, new `unsafe` in `ds/src/tpht`
+  (the one unsafe-holding module), every diff shown first;
+- `segfree` on a shared segment frees for every sharer: the entry leaves
+  by a lock-free removal, each holder's mapping and leaf go with the TLB
+  shot down as the evictor does — modelled on the evictor, which works
+  from the reverse map attached pages never enter, so the segment keeps
+  its own list of holders;
+- the reference count is the RFMEM frame table's (`SHARED_PAGES`): the
+  segment holds one reference, each holder's mapping one, the frame
+  frees at the last; a first touch racing a `segfree` is closed by one
+  re-check after the mapping is recorded.
+
+The owner's tell in that round is honoured in the records: the kernel
+heap is not fixed — it has grown by extents since `23b863f` (x86_64
+only; aarch64 publishes no supplier).  The two comments that still said
+otherwise — the HeapAlloc paragraph of `port/src/smp.rs` and the note in
+`port/src/globalalloc.rs` — are corrected now, as a diff
+(`09-05-PORT-HEAP-DIFF.patch`), not with the plan.
+
 **Carried, not re-asked:** the `port/src` rule is the standing one —
 diff-first, the diff shown before each edit; Phase 9's `port/src` edits
 are many in the IPv6 plan and few elsewhere.  Phase 4's D-16 and D-27
