@@ -4081,6 +4081,33 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
         }
     }
 
+    // Shared-class attached segments (plan 09-05): the WHOLE segment is
+    // shared — "shared segments are inherited by the children of the
+    // attaching process and remain untouched across a fork"
+    // (segattach(2)) — not only the pages resident at the fork.  A page
+    // the parent lacks is materialized now and shared, as the RFMEM sweep
+    // does for bss: left alone, each process would fault it in PRIVATELY
+    // (the std gate measured it: a child's write into a page neither had
+    // touched was its parent's to miss).  The cost is the segment's pages
+    // at the fork; a lazily shared segment — the donor's one Segment
+    // object — is a later design.
+    let shared: Vec<AttachedSeg> = parent
+        .segments
+        .as_ref()
+        .map(|segments| segments.attached.iter().copied().filter(|seg| seg.shared).collect())
+        .unwrap_or_default();
+    for seg in shared {
+        let mut va = seg.base;
+        while va < seg.top {
+            if parent.mapping_log.get(va).is_none() {
+                fault::ensure_user_resident(parent, va, va + PAGE_SIZE_4K, false)?;
+                let rec = parent.mapping_log.get(va).expect("the shared page is now mapped");
+                rfork_share_mapping(child, &rec)?;
+            }
+            va += PAGE_SIZE_4K;
+        }
+    }
+
     // Mirror the segment map + demand-page byte source so the child's
     // future faults resolve in the child.
     child.segments = parent.segments.clone();
@@ -5662,6 +5689,32 @@ mod attach_tests {
             out - 1,
             "exactly one frame: the page, the log keeps its blocks while it has records"
         );
+    }
+
+    /// A shared segment is shared WHOLE, the pages nobody has touched
+    /// included ("remain untouched across a fork", segattach(2); plan
+    /// 09-05): at the fork every page the parent lacks is materialized for
+    /// it and shared — until that sweep the child faulted such a page in
+    /// privately (the std gate measured it).
+    #[test]
+    fn fork_shares_a_shared_segments_untouched_pages_too() {
+        let frame = crate::dat::Ureg::zeroed();
+        let (mut parent, base, bare) = proc_with_segment(Class::Shared, 0, 2);
+        assert_eq!(parent.release_pages(base + P, base + 2 * P), 1, "the second page goes again");
+        assert!(
+            parent.mapping_log.get(base + P).is_none(),
+            "untouched, as far as the fork can see"
+        );
+        let child_pid = rfork_clone(&mut parent, &frame, RFPROC | RFNOWAIT).expect("the fork");
+        let page =
+            parent.mapping_log.get(base + P).expect("the fork materialized the page for the parent");
+        assert_eq!(page.kind, SegKind::Attached);
+        with_child(child_pid, |child| {
+            let child_page = child.mapping_log.get(base + P).expect("and the child shares it");
+            assert_eq!(child_page.phys, page.phys, "the parent's frame, not a private page");
+        });
+        assert_eq!(sharers(page.phys as u64), Some(2), "counted for both");
+        retire(child_pid, bare);
     }
 
     /// Exec: a segment the new image leaves alone keeps its pages — off

@@ -4042,6 +4042,33 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         }
     }
 
+    // Shared-class attached segments (plan 09-05): the WHOLE segment is
+    // shared — "shared segments are inherited by the children of the
+    // attaching process and remain untouched across a fork"
+    // (segattach(2)) — not only the pages resident at the fork.  A page
+    // the parent lacks is materialized now and shared, as the RFMEM sweep
+    // does for bss: left alone, each process would fault it in PRIVATELY
+    // (x86_64's std gate measured it: a child's write into a page neither
+    // had touched was its parent's to miss).  The cost is the segment's
+    // pages at the fork; a lazily shared segment — the donor's one
+    // Segment object — is a later design.
+    let shared: Vec<AttachedSeg> = parent
+        .segments
+        .as_ref()
+        .map(|segments| segments.attached.iter().copied().filter(|seg| seg.shared).collect())
+        .unwrap_or_default();
+    for seg in shared {
+        let mut va = seg.base;
+        while va < seg.top {
+            if parent.mapping_log.get(va).is_none() {
+                crate::fault::ensure_user_resident(parent, va, va + PAGE_SIZE_4K, false)?;
+                let rec = parent.mapping_log.get(va).expect("the shared page is now mapped");
+                rfork_share_mapping(child, &rec)?;
+            }
+            va += PAGE_SIZE_4K;
+        }
+    }
+
     // Mirror the segment map + demand-page byte source so the child's
     // future faults resolve in the child.
     child.segments = parent.segments.clone();
