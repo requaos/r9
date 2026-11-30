@@ -65,7 +65,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use port::Result;
 use port::dat::Chan;
@@ -530,13 +530,51 @@ fn rfmem_join(parent: &mut Proc, child: &mut Proc) {
 /// Dissolve the proc's membership (exec/exit via free_user_mappings —
 /// the address space the family co-owns is gone).  The pages themselves
 /// are released by the mapping_log walk's refcount pivot; this drops
-/// only the membership record.
-fn rfmem_leave(proc: &mut Proc) {
-    let Some(family) = proc.rfmem_family.take() else { return };
+/// only the membership record.  Returns whether the proc was in a
+/// family: the caller then waits out the arms in flight
+/// (`rfmem_wait_arms`) before it touches the address space the family
+/// shares.
+fn rfmem_leave(proc: &mut Proc) -> bool {
+    let Some(family) = proc.rfmem_family.take() else { return false };
     let node = LockNode::new();
     let mut families = RFMEM_FAMILIES.lock(&node);
     if let Some(pos) = families.iter().position(|&(f, pid)| f == family && pid == proc.pid) {
         families.swap_remove(pos);
+    }
+    true
+}
+
+/// The brk arms in flight through an RFMEM family, on any CPU (plan
+/// 09-03's audit, hazard 2; the x86_64 sweep's).  An arm
+/// (`rfmem_family_members`, used by `rfmem_brk_set`) holds the members
+/// as pointers and works on them WITHOUT the process table's lock — a
+/// mapping step may take a frame, and a record goes into a member's log
+/// through the lock itself — so a member must not be left to exit or
+/// exec under an arm: its user mappings are cleared first and its root
+/// page goes back at the reap, and the arm would map pages into a table
+/// that is gone, or edit the break of whatever takes the slot.
+///
+/// The order that closes it: the arm raises the count BEFORE it reads
+/// the family, and a leaving member leaves the family (so no arm started
+/// after that holds it) and THEN reads the count.  So every arm that can
+/// hold the member has raised the count by the time the member reads
+/// it, and has not lowered it: the member waits until the arm is done.
+/// An arm never waits on the member — it runs on its own CPU through
+/// frame allocations and the table's lock, neither of which the waiting
+/// member holds — so the wait ends.
+static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait until no brk arm is in flight (a leaving RFMEM member, after
+/// `rfmem_leave`).  A spin, the way the kernel's locks wait.  The loop
+/// services a remote TLB shootdown (port/src/smp.rs, Pitfall 1): it runs
+/// with IRQs masked — from a syscall, or from the fault handler's kill —
+/// and an arm's frame allocation runs the evictor, whose shootdown waits
+/// for every CPU's ack; a spinner that never acked would hold the arm it
+/// is waiting for.
+fn rfmem_wait_arms() {
+    while FAMILY_ARMS.load(Ordering::Acquire) != 0 {
+        port::smp::poll_shootdown_if_pending();
+        core::hint::spin_loop();
     }
 }
 
@@ -560,15 +598,19 @@ fn rfmem_leave(proc: &mut Proc) {
 /// mapped and releases the published refcounts (the last release frees)
 /// — the family is left exactly as at entry.
 pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> {
-    let members = rfmem_family_members(family);
+    // The arm: its members are this proc's to edit for as long as `arm`
+    // lives (FAMILY_ARMS), and no longer.
+    let arm = rfmem_family_members(family);
+    let members = arm.members();
     if members.len() < 2 {
         if let Some(&m) = members.first() {
-            // SAFETY: table-resident pointer (rfmem_family_members; the
-            // PROC_TABLE slots are never freed this era, so the target is
-            // always a live Proc).  The write is a single aligned usize
-            // store to the member's bss end, which cannot tear on
-            // aarch64 (aligned word atomicity); a member running on
-            // another CPU reads either the old or the new break in its
+            // SAFETY: `m` is a member of a live arm (FAMILY_ARMS): a
+            // member leaves its family before it touches its own mappings
+            // and then waits every arm out, so the Proc `m` names is alive
+            // and in place for the arm's life.  The write is a single
+            // aligned usize store to the member's bss end, which cannot
+            // tear on aarch64 (aligned word atomicity); a member running
+            // on another CPU reads either the old or the new break in its
             // fault path — both are valid break states (the grown pages
             // are mapped below only for multi-member families).
             unsafe {
@@ -593,9 +635,10 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         let entry = Entry::rw_user_data().with_phys_addr(pa);
         let mut mapped: Vec<*mut Proc> = Vec::new();
         let mut failed = false;
-        for &m in &members {
-            // SAFETY: table-resident pointer (the PROC_TABLE slots are
-            // never freed this era).  map_to edits the member's table
+        for &m in members {
+            // SAFETY: a member of a live arm (FAMILY_ARMS — the lone
+            // member's argument above): alive and in place for the arm's
+            // life.  map_to edits the member's table
             // (ACTIVE for the caller, INACTIVE for its siblings) adding a
             // VA that was previously INVALID for every member: no CPU's
             // TLB can hold a stale translation for it (a translation for
@@ -630,9 +673,9 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             // This page never published a refcount: unmap it from the
             // members that took it, drop their records, free the page.
             for &m in &mapped {
-                // SAFETY: m is a PROC_TABLE-resident member pointer from
-                // the `mapped` list this growth built (slots never freed
-                // this era).  The VA being removed is above every member's
+                // SAFETY: `m` is a member of the live arm (FAMILY_ARMS),
+                // taken from `mapped`, the list this growth just built.
+                // The VA being removed is above every member's
                 // CURRENT break (breaks move only after the whole growth
                 // completes, below), so no member can legitimately hold a
                 // translation for it on any CPU — a wild member touching
@@ -666,9 +709,8 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         // per member — each page's count runs members.len() → 0, the
         // last release freeing it.
         for &(done_va, done_pa) in &done {
-            for &m in &members {
-                // SAFETY: m is a PROC_TABLE-resident member pointer from
-                // `members` (slots never freed this era).  As in the
+            for &m in members {
+                // SAFETY: a member of the live arm (FAMILY_ARMS).  As in the
                 // growth arm above: done_va sits above every member's
                 // CURRENT break (breaks move only after a fully
                 // successful growth; this is the failure unwind), so no
@@ -701,9 +743,9 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         return Err("brk: out of memory");
     }
     // Move every member's break (shrink included — ends only).
-    for &m in &members {
-        // SAFETY: as above — a table-resident pointer (slots never
-        // freed); the write is a single aligned usize store that cannot
+    for &m in members {
+        // SAFETY: as above — a member of the live arm (FAMILY_ARMS); the
+        // write is a single aligned usize store that cannot
         // tear on aarch64, and every grown VA was mapped into this
         // member's table by the loop above BEFORE its break moves (the
         // family invariant), so no member's fault path can fault on a
@@ -717,28 +759,47 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     Ok(())
 }
 
+/// A brk arm through an RFMEM family: the members as raw pointers, for
+/// the arm's life.  Dropping it lowers [`FAMILY_ARMS`], which it raised
+/// before the family was read.
+pub struct FamilyArm {
+    members: Vec<*mut Proc>,
+}
+
+impl FamilyArm {
+    /// The members: pointers to edit through until the arm drops.
+    pub fn members(&self) -> &[*mut Proc] {
+        &self.members
+    }
+}
+
+impl Drop for FamilyArm {
+    fn drop(&mut self) {
+        FAMILY_ARMS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The proc's family siblings as raw Proc pointers (sys_brk_'s growth
-/// arm edits every member).  PROC_TABLE-brief: the pointers are
-/// table-resident (the PROC_TABLE slots are never freed this era), so
-/// they stay live after the lock drops; the caller's mutation discipline
+/// arm edits every member), held for an arm's life.  The count goes up
+/// BEFORE the family is read — the order `rfmem_leave` depends on
+/// (FAMILY_ARMS).  PROC_TABLE-brief; the caller's mutation discipline
 /// (rfmem_brk_set's add-above-the-break / unwound-before-break-move
 /// invariants) is what makes the raw edits sound under SMP.
-pub fn rfmem_family_members(family: u64) -> Vec<*mut Proc> {
+pub fn rfmem_family_members(family: u64) -> FamilyArm {
+    FAMILY_ARMS.fetch_add(1, Ordering::AcqRel);
     let node = LockNode::new();
     let pids: Vec<u64> = {
         let families = RFMEM_FAMILIES.lock(&node);
         families.iter().filter(|&&(f, _)| f == family).map(|&(_, pid)| pid).collect()
     };
     let table = PROC_TABLE.lock(&node);
-    let mut out = Vec::new();
-    for p in table.procs.iter() {
-        if let Some(p) = p {
-            if pids.contains(&p.pid) && p.state != ProcState::Moribund {
-                out.push(ptr::addr_of!(*p) as *mut Proc);
-            }
+    let mut members = Vec::new();
+    for p in table.procs.iter().flatten() {
+        if pids.contains(&p.pid) && p.state != ProcState::Moribund {
+            members.push(ptr::addr_of!(*p) as *mut Proc);
         }
     }
-    out
+    FamilyArm { members }
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,6 +1527,15 @@ impl Proc {
     /// A written data page left the cache at its first write, so it is the
     /// proc's, and is freed here like any private page.
     pub fn free_user_mappings(&mut self) {
+        // An RFMEM member leaves its family BEFORE anything of its address
+        // space goes, and waits the brk arms out (FAMILY_ARMS): a brk on a
+        // sibling CPU edits the members through pointers, without the
+        // process table's lock, and must find this one whole until it is
+        // done.  The pages themselves are released by the refcount pivot
+        // below.
+        if rfmem_leave(self) {
+            rfmem_wait_arms();
+        }
         // The log leaves the proc first, under PROC_TABLE: brk's family
         // arm and the evictor on another CPU reach a log through the
         // table, so once this returns nobody else can be in the old one,
@@ -1522,12 +1592,6 @@ impl Proc {
         }
         self.segments = None;
         self.text_source = None;
-        // The address space the RFMEM family co-owns is gone (EXEC's
-        // replacement path and EXITS both land here) — dissolve the
-        // membership.  The shared pages themselves were released by the
-        // refcount pivot above; the donor's exec drops the shared
-        // segments the same way (the proc's new image is private).
-        rfmem_leave(self);
     }
 
     /// EXITS: free the root-table page and the kernel-stack pages
@@ -4319,16 +4383,18 @@ mod husk_sweep_tests {
 /// placed in the table the way `new_user_proc` places one.
 #[cfg(test)]
 mod test_support {
-    use super::{KSTACK_PAGES, Proc, PROC_TABLE, LockNode};
+    use super::{KSTACK_PAGES, LockNode, PROC_TABLE, Proc};
 
     /// A mock process in the table's lowest free slot.  Its slot and pid.
     pub(super) fn mock_in_table(name: &str) -> (u16, u64) {
         let node = LockNode::new();
         let mut table = PROC_TABLE.lock(&node);
-        let at = table.procs.iter().position(|slot| slot.is_none()).expect("the host table has room");
+        let at =
+            table.procs.iter().position(|slot| slot.is_none()).expect("the host table has room");
         let pid = table.next_pid;
         table.next_pid += 1;
-        table.procs[at] = Some(Proc::new(pid, at as u16, name, 0, [0; KSTACK_PAGES], core::ptr::null_mut()));
+        table.procs[at] =
+            Some(Proc::new(pid, at as u16, name, 0, [0; KSTACK_PAGES], core::ptr::null_mut()));
         (at as u16, pid)
     }
 
@@ -4336,7 +4402,8 @@ mod test_support {
     pub(super) fn empty_table_slot() -> u16 {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
-        let at = table.procs.iter().position(|slot| slot.is_none()).expect("the host table has room");
+        let at =
+            table.procs.iter().position(|slot| slot.is_none()).expect("the host table has room");
         at as u16
     }
 
@@ -4351,7 +4418,10 @@ mod test_support {
     pub(super) fn set_state(slot: u16, pid: u64, state: super::ProcState) {
         let node = LockNode::new();
         let mut table = PROC_TABLE.lock(&node);
-        let p = table.procs[usize::from(slot)].as_mut().filter(|p| p.pid == pid).expect("the mock is in its slot");
+        let p = table.procs[usize::from(slot)]
+            .as_mut()
+            .filter(|p| p.pid == pid)
+            .expect("the mock is in its slot");
         p.state = state;
     }
 }
@@ -4361,13 +4431,16 @@ mod test_support {
 #[cfg(test)]
 mod parent_ref_tests {
     use super::test_support::{empty_table_slot, mock_in_table, set_state};
-    use super::{ParentRef, Proc, ProcState, PROC_TABLE, LockNode, post_wait_record, push_wait_record};
+    use super::{
+        LockNode, PROC_TABLE, ParentRef, Proc, ProcState, post_wait_record, push_wait_record,
+    };
 
     /// Wait-record bookkeeping on a mock: the record lands in post order,
     /// wakes a Blocked parent, and AWAIT's pivot fields behave.
     #[test]
     fn wait_record_bookkeeping() {
-        let mut parent = Proc::new(1, 0, "mock", 0, [0; super::KSTACK_PAGES], core::ptr::null_mut());
+        let mut parent =
+            Proc::new(1, 0, "mock", 0, [0; super::KSTACK_PAGES], core::ptr::null_mut());
         parent.state = ProcState::Blocked;
         parent.children_live = 2;
         push_wait_record(&mut parent, 7, b"done");
@@ -4394,7 +4467,10 @@ mod parent_ref_tests {
         {
             let node = LockNode::new();
             let table = PROC_TABLE.lock(&node);
-            let parent = table.procs[usize::from(slot)].as_ref().filter(|p| p.pid == pid).expect("the parent");
+            let parent = table.procs[usize::from(slot)]
+                .as_ref()
+                .filter(|p| p.pid == pid)
+                .expect("the parent");
             assert_eq!(parent.wait_records.len(), 1);
             assert_eq!(parent.wait_records[0].pid, 7);
             assert_eq!(&parent.wait_records[0].msg[..parent.wait_records[0].msg_len], b"done");
@@ -4412,7 +4488,10 @@ mod parent_ref_tests {
         {
             let node = LockNode::new();
             let table = PROC_TABLE.lock(&node);
-            let parent = table.procs[usize::from(slot)].as_ref().filter(|p| p.pid == pid).expect("the parent");
+            let parent = table.procs[usize::from(slot)]
+                .as_ref()
+                .filter(|p| p.pid == pid)
+                .expect("the parent");
             assert_eq!(parent.wait_records.len(), 1, "none of the three posted a record");
         }
 
@@ -4421,7 +4500,127 @@ mod parent_ref_tests {
         post_wait_record(Some(id), 8, b"late");
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
-        let parent = table.procs[usize::from(slot)].as_ref().filter(|p| p.pid == pid).expect("the parent");
+        let parent =
+            table.procs[usize::from(slot)].as_ref().filter(|p| p.pid == pid).expect("the parent");
         assert_eq!(parent.wait_records.len(), 1, "a dead parent takes no record");
+    }
+}
+
+/// A brk arm holds its family's members for its life and no longer (plan
+/// 09-03's audit, hazard 2): the count is up while the arm lives; a
+/// member that leaves the family UNDER an arm waits the arm out before
+/// its mappings go; one that left before the arm read the family is not
+/// in it.
+#[cfg(test)]
+mod family_arm_tests {
+    use super::test_support::mock_in_table;
+    use super::{FAMILY_ARMS, LockNode, PROC_TABLE, rfmem_family_members};
+
+    /// A family of this test's own, far from the allocator's.
+    const FAMILY: u64 = 0x5a5a_0003;
+
+    /// Put a table-resident mock in the family, the way rfork_join does.
+    fn join_family(slot: u16, pid: u64) {
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)]
+                .as_mut()
+                .filter(|p| p.pid == pid)
+                .expect("the member is in its slot");
+            p.rfmem_family = Some(FAMILY);
+        }
+        let node = LockNode::new();
+        super::RFMEM_FAMILIES.lock(&node).push((FAMILY, pid));
+    }
+
+    #[test]
+    fn a_family_member_leaves_under_no_arm() {
+        let (a_slot, a_pid) = mock_in_table("arm-a");
+        let (b_slot, b_pid) = mock_in_table("arm-b");
+        join_family(a_slot, a_pid);
+        join_family(b_slot, b_pid);
+        {
+            let arm = rfmem_family_members(FAMILY);
+            assert_eq!(
+                FAMILY_ARMS.load(core::sync::atomic::Ordering::Acquire),
+                1,
+                "the count is up while the arm lives"
+            );
+            // SAFETY: the test's own arm holds the members (FAMILY_ARMS);
+            // the read is of a field written once at construction.
+            let pids: Vec<u64> = arm.members().iter().map(|&m| unsafe { (*m).pid }).collect();
+            assert_eq!(pids.len(), 2, "both members");
+            assert!(pids.contains(&a_pid) && pids.contains(&b_pid));
+        }
+        assert_eq!(
+            FAMILY_ARMS.load(core::sync::atomic::Ordering::Acquire),
+            0,
+            "and down when it drops"
+        );
+
+        // A member leaves while an arm is up (the arm on this thread, the
+        // leaver on another): its mappings are touched only after the arm.
+        let arm = rfmem_family_members(FAMILY);
+        let leaver = std::thread::spawn(move || {
+            // The member's own CPU: reached under the lock, edited without
+            // it, as an exit does.
+            let b = {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                table
+                    .procs
+                    .iter()
+                    .flatten()
+                    .find(|p| p.pid == b_pid)
+                    .map(|p| core::ptr::addr_of!(*p) as *mut super::Proc)
+                    .expect("the member is in its slot")
+            };
+            // SAFETY: the member is this thread's alone — the test's arm
+            // holds it in its family until it drops, and no other thread
+            // touches it before the join.
+            unsafe { &mut *b }.free_user_mappings();
+        });
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!leaver.is_finished(), "a member under an arm does not get as far as its mappings");
+        drop(arm);
+        leaver.join().expect("the member goes on once the arm is gone");
+        {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            let b = table
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| p.pid == b_pid)
+                .expect("the member is in its slot");
+            assert!(b.rfmem_family.is_none(), "the member left the family");
+            assert!(b.mapping_log.is_empty(), "and its mappings went after the arm");
+        }
+
+        // A member that left before the arm read the family is not in it.
+        let arm = rfmem_family_members(FAMILY);
+        assert_eq!(arm.members().len(), 1, "the other member alone remains");
+        drop(arm);
+        let a = {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            table
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| p.pid == a_pid)
+                .map(|p| core::ptr::addr_of!(*p) as *mut super::Proc)
+                .expect("the member is in its slot")
+        };
+        // The last member leaves too (no arm up; the table lock is not
+        // held across the call — the log's `take` takes it itself).
+        // SAFETY: this thread alone holds the member: no arm is up, and
+        // the other thread has joined.
+        unsafe { &mut *a }.free_user_mappings();
+        assert!(super::test_support::slot_names(a_slot, a_pid));
+        assert_eq!(FAMILY_ARMS.load(core::sync::atomic::Ordering::Acquire), 0);
+        super::test_support::set_state(b_slot, b_pid, super::ProcState::Moribund);
+        super::test_support::set_state(a_slot, a_pid, super::ProcState::Moribund);
     }
 }
