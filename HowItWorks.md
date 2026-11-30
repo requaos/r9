@@ -263,6 +263,86 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   provenance check requires it to be an std build's artifact under
   `target/std/`.
 
+## userland — what the std needs from the kernel (Phase 9, plans 09-02 to 09-05)
+
+Four kernel plans stand between the first std program and the backends
+that follow (09-07 to 09-12).  Each is gated in the std gate
+(`gates/x86_64/std-r9.expect`, the flake app `boot-r9-std-x64`) and on
+aarch64 in its smoke gate.
+
+- **The exit sweep** (09-02 x86_64, 09-03 aarch64).  A process table
+  slot is used again.  Exit's last step — the root table and the kernel
+  stack given back, the slot cleared — does not run on the stack being
+  given back: it is deferred to the scheduler stack of the CPU that ran
+  the exit (x86_64 `reap_moribund` → `reap` → `free_dead_slot`; aarch64
+  the same, its stack's window unmapped first).  The reap record carries
+  the slot and the pid, checked in every build, so a slot's next
+  occupant is never swept for its predecessor; the mapping log and the
+  page cache's reverse map are asserted empty at the reap
+  (`PageCache::rmap_count_for`).  A child's parent is named by slot and
+  pid (`ParentRef`), never a pointer, and an RFMEM family is read under
+  an arm count (`FAMILY_ARMS`), not through member pointers.  x86_64's
+  `kstack::free` zeroes a returned stack slot and releases it in every
+  build.  aarch64 gives each table slot a fixed window of kernel VA for
+  its stack (`aarch64/src/kstack.rs`: `MAX_PROCS` windows of 32 KiB,
+  mapped when the process is built, unmapped at the reap).  The std gate
+  forks 2,176 processes in one boot on a 2,048-slot table (aarch64's
+  smoke gate: 640 on 512).
+- **The wall clock** (09-04).  x86_64 reads the mc146818 RTC once, at
+  boot, right after the timer (`x86_64/src/platform/q35/rtc.rs`: ports
+  0x70/0x71, the update-in-progress waited out, the fields decoded as
+  status register B declares them, the century register where it holds
+  one and the 19xx/20xx rule where it does not) and anchors the epoch to
+  the TSC: `nsec()` is the anchor plus the counter's nanoseconds.  The
+  timer publishes the TSC rate it measured, and exec writes it into
+  `tos->cyclefreq` (Tos offset 40).  `#c/bintime` (`port/src/devcons.rs`)
+  is 24 bytes — nanoseconds, ticks, the tick rate — in the processor's
+  native byte order (the owner's D-11; the donor's manual page alone
+  says big-endian), whole numbers only, a read leaving the offset alone;
+  writes are a feature for plan 09-10 (D-12, D-15).  Each architecture
+  registers a clock hook and proves at boot that the file answers and
+  advances.  aarch64's clock was already there (the PL031 RTC and the
+  generic timer).
+- **Attached segments** (09-05): `segattach`(30), `segdetach`(31) and
+  `segfree`(32) on both architectures, by the owner's D-04.  The
+  arithmetic — the classes `memory` and `shared`, `SG_RONLY` and
+  `SG_CEXEC`, `va` rounded down and `va + len` rounded up, the overlap
+  test, the hole search for `va` 0 from the stack segment's base
+  downward, exec's division of the list — is `attach.rs` (today one file
+  in each of `x86_64/src` and `aarch64/src`; its lift into `port/src` is
+  decided, D-14).  `Segments.attached` holds at most sixteen segments.
+  A record in the mapping log names its own leaf (`Attached` or
+  `AttachedReadOnly`), so the first touch, fork's copy arm and exec's
+  re-map all map a read-only segment's page read-only without the list;
+  the pages are demand-zero and anonymous — never cached, never evicted.
+  A write to a present read-only attached page kills the writer by name
+  ("write to a read-only segment"); a kernel write into one through a
+  syscall buffer is refused.  `SG_RONLY` is the segment's, whole: a
+  guarded stack is two adjacent segments, a one-page read-only one at
+  the foot.  Fork shares a shared-class segment's resident records by
+  frame and copies every other attached record; since `9c8411e` it also
+  materialises every untouched page of a shared-class segment, so the
+  segment is shared whole (a lazily shared segment object replaces this
+  — D-16, its own plan).  Exec releases the `SG_CEXEC` segments and
+  those the new image meets, and carries the rest with their pages:
+  their records come off the log and their leaves out of the table
+  before the free, and go back after `install_image`.  `segdetach`
+  releases a segment with its pages; `segfree` releases the frames of a
+  span and the range fills with zeros at its next touch; `brk` refuses
+  to grow into a segment.  On the wire `attr` is an `int` and `len` a
+  `ulong` — 32-bit in Plan 9 C on every architecture, the slot's upper
+  half garbage — so both are masked (`fcb52eb`).
+- **A raw program** (`sys/src/libstd_r9/examples/segtest`, the gate's
+  leg for the family): no std, its own `_start` (the overlay's `rt.rs`
+  without the runtime), the overlay's `raw.rs` included by path.  `cargo
+  xtask std` builds a program whose root says `#![no_std]` against `core`
+  alone, by the same three steps; `elf2aout` takes a program with no
+  writable static (its data and bss are empty).  The std gate's ten
+  `segtest-*` stages: a stack with a read-only guard at its foot, the
+  guard reads and the stack keeps a write, a child dies by name on the
+  guard and is reaped, `segfree`'s zeros, a shared segment shows a
+  child's write, the three refusals, detach.
+
 ## x86_64
 
 ## riscv64
