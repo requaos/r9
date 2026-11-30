@@ -16,8 +16,9 @@
 #   3b. the clock (plan 09-04, STD-K02): the kernel read the RTC once at
 #      boot and says what it read — a date in the 2020s or later, and
 #      `nsec()` answering — so a wall clock exists on x86_64 (until this
-#      plan `nsec()` failed with "nsec: no RTC").  Two boot lines, staged
-#      after the prompt's own boot markers (the timer line precedes them).
+#      plan `nsec()` failed with "nsec: no RTC") — and `#c/bintime` read
+#      twice at boot, advancing.  Three boot lines, staged before the
+#      prompt (the timer line precedes them).
 #   4. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
@@ -137,6 +138,10 @@ expect_before {
 set timeout 120
 stage clock-epoch {clock: 20(2[1-9]|[3-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]) [0-9][0-9]:[0-9][0-9]:[0-9][0-9] UTC read once from the mc146818 RTC}
 stage clock-nsec {clock: nsec\(\) answers [1-9][0-9]+}
+# And #c/bintime through the file's own read path: two records two
+# milliseconds apart, advancing together (the kernel reads it at boot as
+# a program would — until a std program can, plan 09-10).
+stage clock-bintime {clock: #c/bintime answers [0-9]+ ns, [0-9]+ ticks at [0-9]+ Hz, then [0-9]+ ns and [0-9]+ ticks two milliseconds on — advancing}
 set timeout 600
 
 # --- 1. the chain's rc prompt (rcmain's default '% ') ------------------
@@ -225,5 +230,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), the exit sweep reused the table's slots, and nsec() answers from the RTC"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

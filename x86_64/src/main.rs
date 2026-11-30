@@ -696,6 +696,59 @@ pub(crate) struct ExecPrologue {
 /// prints): the mb2 module stash reconciliation, the port-device hook
 /// registrations, the ROOT env seed, and the devroot mount with its
 /// root attach.  Runs entirely in the IF=0 boot window.
+/// One `#c/bintime` record — (nanoseconds since the epoch, ticks, Hz) —
+/// read the way a program reads it: the file walked, opened and read
+/// through the console device's own path (plan 09-04).
+#[cfg(dev_exec)]
+fn bintime_record() -> Option<(u64, u64, u64)> {
+    let root = port::devcons::attach();
+    let walked = port::devcons::walk(&root, b"bintime").ok()?;
+    let mut open = port::devcons::open(&walked, port::dat::OREAD).ok()?;
+    let mut record = [0u8; 24];
+    let n = port::devcons::read(&mut open, &mut record, u64::MAX).ok()?;
+    (n == 24).then(|| {
+        let number = |at: usize| u64::from_ne_bytes(record[at..at + 8].try_into().expect("eight bytes"));
+        (number(0), number(8), number(16))
+    })
+}
+
+/// The clock's proof through `#c/bintime`'s own read path (plan 09-04):
+/// two records two milliseconds of TSC apart, said on the console with
+/// whether the nanoseconds and the ticks advanced together — the line the
+/// gate stages.
+#[cfg(dev_exec)]
+fn clock_selftest() {
+    let Some(first) = bintime_record() else {
+        println!("clock: #c/bintime does not answer");
+        return;
+    };
+    // The record's numbers decode in the kernel's own byte order: the
+    // frequency they name is the rate the clock itself reports, however
+    // the bytes were read (a record read in the wrong order names a
+    // byte-swapped rate).
+    let own_hz = platform::q35::rtc::bintime().map(|clock| clock.hz);
+    if own_hz != Some(first.2) {
+        println!(
+            "clock: #c/bintime's frequency reads {} Hz where the clock says {} — the record is not in the native byte order",
+            first.2,
+            own_hz.unwrap_or(0)
+        );
+        return;
+    }
+    let until = cpu::rdtsc().saturating_add(first.2 / 500);
+    while cpu::rdtsc() < until {}
+    match bintime_record() {
+        Some(second) => {
+            let advancing = if second.0 > first.0 && second.1 > first.1 { "advancing" } else { "NOT advancing" };
+            println!(
+                "clock: #c/bintime answers {} ns, {} ticks at {} Hz, then {} ns and {} ticks two milliseconds on — {advancing}",
+                first.0, first.1, first.2, second.0, second.1
+            );
+        }
+        None => println!("clock: #c/bintime answered once and not again"),
+    }
+}
+
 #[cfg(dev_exec)]
 pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // D-03: the bootfs module.  GRUB loaded bootfs.paq as mb2 tag 3;
@@ -751,6 +804,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     });
     port::devcons::set_pid_hook(proc::current_pid);
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
+    // devcons's clock hook (plan 09-04): #c/bintime reports the RTC's
+    // epoch and the TSC from one counter read.
+    port::devcons::set_clock_hook(platform::q35::rtc::bintime);
+    // Its proof at boot, through the file's own read path.
+    clock_selftest();
     // devcons's current-user hooks (18-02, AUTH-03): #c/user serves the
     // per-proc field (seeded glenda, fork-copied), devcap's eve gate
     // and capuse mutation ride the same pair.  NOT dev-gated — every

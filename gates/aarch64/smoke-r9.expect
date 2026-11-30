@@ -21,7 +21,8 @@
 #   instantiates the always-on virtio-net NIC and the driver's
 #   `#l0: virtio: 1000Mbps: ` bind line must appear in the capture) —
 #   and the sweep's 640 `spawn` lines, each alone on its line, counted
-#   over the whole capture.
+#   over the whole capture —
+#   and #c/bintime advancing between two reads at boot (plan 09-04).
 #
 #   exit 0 only when EVERY stage passed; a failure exits 1 and names
 #   the failed stage on stderr (banner/paqfs/stacksmoke/prompt/echo/
@@ -172,6 +173,15 @@ expect_before {
 
 # 1. the staged boot sequence: banner → paqfs server → stacksmoke → prompt
 stage banner    {r9 from the Internet}
+
+# 1a. the binary time (plan 09-04, STD-K02): #c/bintime read twice at
+#     boot through the file's own path, two milliseconds apart, advancing
+#     together — the line is the kernel's (until a std program can read
+#     it, plan 09-10).  It comes BEFORE the SMP markers: the hooks are
+#     registered, and the self-test run, ahead of the second CPU's
+#     bring-up (the first aarch64 run of this stage sat after them and
+#     the line was already consumed).
+stage clock-bintime {clock: #c/bintime answers [0-9]+ ns, [0-9]+ ticks at [0-9]+ Hz, then [0-9]+ ns and [0-9]+ ticks two milliseconds on — advancing}
 
 # 1b. the SMP bring-up markers (SMP-04/SMP-07, proven through SMP-09's
 #     R9_SMP): with 2+ CPUs the kernel logs CPU 1's online marker and
@@ -374,6 +384,6 @@ if {[string match "*unsupported this era*" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — no-unsupported-era (no 'unsupported this era' in the capture)"
 
-puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), ls/ps/cat sweep, DEL safety, the exit sweep, restart, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, DEL safety, the exit sweep, restart, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
 cleanup
 exit 0

@@ -277,9 +277,23 @@ pub fn nsec_epoch() -> Option<u64> {
     Some(anchor + tsc_ns(cpu::rdtsc(), hz))
 }
 
+/// `#c/bintime`'s reading (plan 09-04): nanoseconds since the epoch, the
+/// TSC's count, and the TSC's rate — the first two from ONE counter read,
+/// so they describe the same instant (the donor: "ticks and nsec are
+/// synchronized").  None without a clock.
+#[allow(dead_code)] // registered as devcons's clock hook by exec_prologue (dev_exec)
+pub fn bintime() -> Option<port::devcons::BinTime> {
+    let anchor = ANCHOR_NS.load(Ordering::Acquire);
+    let hz = FAST_HZ.load(Ordering::Acquire);
+    if anchor == 0 || hz == 0 {
+        return None;
+    }
+    let ticks = cpu::rdtsc();
+    Some(port::devcons::BinTime { nsec: anchor + tsc_ns(ticks, hz), ticks, hz })
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests {    use super::*;
 
     /// A reading in the shape QEMU's RTC gives (24-hour, BCD, no century
     /// register) for a stated civil time.

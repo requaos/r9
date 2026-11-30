@@ -45,16 +45,11 @@ static RTC_VA: AtomicU64 = AtomicU64::new(0);
 /// The anchor: epoch_ns - mono_ns at first call (0 = unanchored).
 static ANCHOR_NS: AtomicU64 = AtomicU64::new(0);
 
-/// The generic timer's monotonic nanosecond count (CNTPCT scaled by the
+/// A counter reading's monotonic nanoseconds (CNTPCT scaled by the
 /// runtime CNTFRQ; u128 math — cntpct*1e9 overflows u64 within minutes
 /// at the measured frequencies).
-fn mono_ns() -> u64 {
-    let cntpct = CNTPCT_EL0.get();
-    let cntfrq = CNTFRQ_EL0.get();
-    if cntfrq == 0 {
-        return 0;
-    }
-    (cntpct as u128 * 1_000_000_000u128 / cntfrq as u128) as u64
+fn mono_ns(cntpct: u64, cntfrq: u64) -> u64 {
+    (u128::from(cntpct) * 1_000_000_000u128 / u128::from(cntfrq)) as u64
 }
 
 /// Map the PL031 page and read RTCDR (epoch seconds).  None on a map
@@ -83,11 +78,14 @@ fn rtc_read_secs() -> Option<u64> {
     Some(unsafe { core::ptr::read_volatile(ptr) } as u64)
 }
 
-/// Epoch nanoseconds for NSEC(53): the PL031's epoch-seconds read
-/// anchored once against the generic timer's monotonic count, then
-/// anchor + mono per call.
-pub fn nsec_epoch() -> Option<u64> {
-    let mono = mono_ns();
+/// Epoch nanoseconds at ONE counter reading (so that a caller can pair
+/// them with the count itself): the PL031's epoch-seconds read anchored
+/// once against the generic timer's monotonic count, then anchor + mono.
+fn nsec_at(cntpct: u64, cntfrq: u64) -> Option<u64> {
+    if cntfrq == 0 {
+        return None;
+    }
+    let mono = mono_ns(cntpct, cntfrq);
     let mut anchor = ANCHOR_NS.load(Ordering::Relaxed);
     if anchor == 0 {
         let secs = rtc_read_secs()?;
@@ -98,4 +96,30 @@ pub fn nsec_epoch() -> Option<u64> {
         ANCHOR_NS.store(anchor, Ordering::Relaxed);
     }
     Some(anchor + mono)
+}
+
+/// Epoch nanoseconds for NSEC(53): the PL031's epoch-seconds read
+/// anchored once against the generic timer's monotonic count, then
+/// anchor + mono per call.
+pub fn nsec_epoch() -> Option<u64> {
+    nsec_at(CNTPCT_EL0.get(), CNTFRQ_EL0.get())
+}
+
+/// `#c/bintime`'s reading (plan 09-04): nanoseconds since the epoch, the
+/// generic timer's count, and its rate — the first two from ONE counter
+/// read, so they describe the same instant (the donor: "ticks and nsec
+/// are synchronized").
+#[allow(dead_code)] // registered as devcons's clock hook by exec_prologue (dev_exec)
+pub fn bintime() -> Option<port::devcons::BinTime> {
+    let (cntpct, cntfrq) = (CNTPCT_EL0.get(), CNTFRQ_EL0.get());
+    Some(port::devcons::BinTime { nsec: nsec_at(cntpct, cntfrq)?, ticks: cntpct, hz: cntfrq })
+}
+
+/// Spin until the generic timer's count has passed `ms` milliseconds — a
+/// boot-time wait that leaves the IRQ mask as it found it.
+#[allow(dead_code)] // read by main's clock self-test (dev_exec)
+pub fn wait_millis(ms: u64) {
+    let cntfrq = CNTFRQ_EL0.get();
+    let until = CNTPCT_EL0.get().saturating_add(cntfrq.saturating_mul(ms) / 1000);
+    while CNTPCT_EL0.get() < until {}
 }

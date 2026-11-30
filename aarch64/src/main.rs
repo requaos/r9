@@ -817,6 +817,58 @@ pub(crate) fn exec_prologue(initrd_img: Option<&'static [u8]>) -> ExecPrologue {
 
 /// The shared prologue proper: `bootargs` is the DTB boot string (empty
 /// when the launcher wrote none), merged into the ROOT env seed.
+/// One `#c/bintime` record — (nanoseconds since the epoch, ticks, Hz) —
+/// read the way a program reads it: the file walked, opened and read
+/// through the console device's own path (plan 09-04).
+#[cfg(dev_exec)]
+fn bintime_record() -> Option<(u64, u64, u64)> {
+    let root = port::devcons::attach();
+    let walked = port::devcons::walk(&root, b"bintime").ok()?;
+    let mut open = port::devcons::open(&walked, port::dat::OREAD).ok()?;
+    let mut record = [0u8; 24];
+    let n = port::devcons::read(&mut open, &mut record, u64::MAX).ok()?;
+    (n == 24).then(|| {
+        let number = |at: usize| u64::from_ne_bytes(record[at..at + 8].try_into().expect("eight bytes"));
+        (number(0), number(8), number(16))
+    })
+}
+
+/// The clock's proof through `#c/bintime`'s own read path (plan 09-04):
+/// two records two milliseconds apart, said on the console with whether
+/// the nanoseconds and the ticks advanced together — the line the gate
+/// stages.
+#[cfg(dev_exec)]
+fn clock_selftest() {
+    let Some(first) = bintime_record() else {
+        println!("clock: #c/bintime does not answer");
+        return;
+    };
+    // The record's numbers decode in the kernel's own byte order: the
+    // frequency they name is the rate the clock itself reports, however
+    // the bytes were read (a record read in the wrong order names a
+    // byte-swapped rate).
+    let own_hz = platform::rtc::bintime().map(|clock| clock.hz);
+    if own_hz != Some(first.2) {
+        println!(
+            "clock: #c/bintime's frequency reads {} Hz where the clock says {} — the record is not in the native byte order",
+            first.2,
+            own_hz.unwrap_or(0)
+        );
+        return;
+    }
+    platform::rtc::wait_millis(2);
+    match bintime_record() {
+        Some(second) => {
+            let advancing = if second.0 > first.0 && second.1 > first.1 { "advancing" } else { "NOT advancing" };
+            println!(
+                "clock: #c/bintime answers {} ns, {} ticks at {} Hz, then {} ns and {} ticks two milliseconds on — {advancing}",
+                first.0, first.1, first.2, second.0, second.1
+            );
+        }
+        None => println!("clock: #c/bintime answered once and not again"),
+    }
+}
+
 #[cfg(dev_exec)]
 pub(crate) fn exec_prologue_with_bootargs(
     initrd_img: Option<&'static [u8]>,
@@ -851,6 +903,11 @@ pub(crate) fn exec_prologue_with_bootargs(
     });
     port::devcons::set_pid_hook(proc::current_pid);
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
+    // devcons's clock hook (plan 09-04): #c/bintime reports the PL031's
+    // epoch and the generic timer's count from one counter read.
+    port::devcons::set_clock_hook(platform::rtc::bintime);
+    // Its proof at boot, through the file's own read path.
+    clock_selftest();
     // devcons's current-user hooks (20-01, the x86_64 18-02 AUTH-03
     // twin): #c/user serves the per-proc field (seeded glenda,
     // fork-copied); boot's #c/hostowner write and devcap's eve gate and
