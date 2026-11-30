@@ -195,12 +195,55 @@ process 5 exited: "7"
 - **`RUSTFLAGS` reaches the host build scripts too** and fails them with
   a user linker script; `cargo rustc … -- -Clink-arg=…` passes it to the
   final crate only.
-- **A line sent to the console at once arrives garbled**: 31 characters
-  typed in one `send` reached rc as `=tatus` ("rc: #d/0: token '=tatus':
-  syntax error"); typed in pieces with 40 ms between, it arrives whole.
-  The gates type short lines.  Same family as the dropped characters the
-  stop package records on the output path (`05-OWNER-STOP-4.md`,
-  "Known flakes") — a console RX defect, not chased here.
+- **A kernel defect of the console path, found by the gate and not fixed
+  here: `=` typed at rc's prompt does not reach the shell where it was
+  typed.**  First seen as "a line sent at once arrives garbled" (31
+  characters in one `send` reached rc as the token `=tatus`); typing
+  slowly did not cure it, and the probe showed why (`run/tokens*.log`,
+  `run/probe.log`, plan 09-01): `echo ab=cd` is the token `=b`,
+  `echo exit=7` the token `=xit`, `echo xit=7` `=it`, `echo a=1` `=`,
+  `echo "ab=cd"` `=ab`, `echo a=b=c` `=` — in one write and character by
+  character at 30, 100 and 200 ms alike, so it is the character, not the
+  speed.  The token is `=` followed by the word before it less its first
+  character; what followed the `=` is gone.  Every other character tried
+  through the same path arrives intact (`+ : , . - _ ! @ % *`, and `$`,
+  `#`, `^`, `&`, which rc reads as its own syntax).  A line typed in one
+  write with `=` inside single quotes (the large-memory gate's awk program)
+  works.  With `rc -c 'echo ab=cd'` the inner rc says "line 2: token '=b'",
+  as if a newline entered the word.  The mechanism is not established; the
+  std gate keeps `=` out of what it types.
+- **A program's read of the console returns 0 bytes at once** (the same
+  plan's probe): `/bin/rhello read`, typed a line after, printed `read: 0
+  bytes` before the line was consumed, and rc took the typed line as its
+  next command (a bare `ab=cd` is an assignment to rc, so silence).  The
+  gate's programs read nothing from the console; `STD-05`'s stdin and the
+  suite's output capture (a thread-local, not the console) do not meet it
+  either, but a program that reads its standard input through the console
+  does: for plan 09-11 to establish on both architectures.
+
+### What building the committed shape taught (plan 09-01)
+
+- **The overlay's unsafe policy is carried by the files' own attributes**,
+  since the workspace lint cannot reach a `std` built by build-std: the
+  syscall wrappers offer safe typed calls (slices, checked paths), the
+  error table and the key table sit behind `std`'s own mutex, and only
+  `raw`, `rt` and the allocator hold `unsafe` (16 blocks, 15 unsafe fns,
+  2 unsafe impls; `UNSAFE-AUDIT.md`, "Userland delta").  D-08's `tls`
+  floor was not needed; the allocator's took its place.
+- **The assembler builds what the manifest names**: a `rust` entry with no
+  `replaces` names an std build's artifact, and `cargo xtask image` builds
+  it first (`image::std_programs`), so no gate script had to change.
+- **`expect`'s braced block must start at the brace**: `expect { -re {…} {} … }`
+  with a space after the brace is one glob pattern, never a match — three
+  diagnostic drivers stalled on it before the `-d` log showed `match glob
+  pattern " -re {% } …"`.  The gate drivers put the first pattern on the
+  next line.
+- **The console ends a line with CR CR LF**: a stage's regex wants `\r+\n`.
+- **A pre-existing flake in the xtask suite**, met once in a run and
+  reproduced at 1 in 480 runs of the lib test binary on four cores:
+  `image::tests::a_second_bake_overwrites_the_creds_with_new_values` fails
+  `spawn …/fake-authdomain-gen …: Text file busy`.  Not this plan's code;
+  recorded in the summary.
 
 ### What the slice did not do
 

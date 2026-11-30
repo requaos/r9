@@ -228,6 +228,41 @@ Future Improvements:
 - If the page allocator made use of something like a free list, we could add the early pages to that free list, and avoid the weird hack of marking everything as allocated up front and having to later mark as unallocated.
 - Move the page allocator to port.
 
+## userland — a program with std
+
+A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
+(Phase 9, plan 09-01).  It is upstream `std` plus an overlay:
+
+- **The target** (`sys/src/libstd_r9/targets/x86_64-unknown-r9.json`):
+  `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
+  panic abort, no native thread-local storage, an SSE userland.
+- **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
+  files placed path-for-path over a copy of the pinned `library/`, and nine
+  exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
+  selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
+  counted, so a toolchain that moved fails by name).  The backends speak
+  Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
+  arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
+  the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
+  bytes, key-based thread-locals, descriptors 0–2 for the standard
+  streams, the `[argc][argv…]` block for the arguments.  Threads, time,
+  files, the network, processes and `sync` are still `std`'s `unsupported`
+  backends: the plans that follow (09-07 to 09-12).
+- **The entry point** (`pal/r9/rt.rs`): module assembly, the first byte of
+  the text segment (0x200028), calling the C `main` rustc generates.
+- **The build** (`cargo xtask std`): the overlay applied to
+  `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
+  -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
+  by `__CARGO_TESTS_ONLY_SRC_ROOT`), the link layout `ld/x86_64-r9-user.ld`
+  passed to the final crate only, and `xtask/src/elf2aout.rs` — the ELF's
+  code and read-only data from INITTEXT as the text, the data on the 2 MiB
+  boundary the kernel maps it at.
+- **The image**: a manifest `rust` entry with no `replaces` is a new
+  member (`xtask/manifests/amd64/chain.toml`, `/amd64/bin/rhello`); the
+  assembler builds what such an entry names before the bake, and the
+  provenance check requires it to be an std build's artifact under
+  `target/std/`.
+
 ## x86_64
 
 ## riscv64

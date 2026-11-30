@@ -1141,6 +1141,20 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-mem-pressure-x64";
           };
+          # Phase 9 (STD-01, STD-K05): the std gate — a program written with
+          # ordinary std runs on r9.  The chain image carries it as an
+          # r9-built member (the owner's D-07 of 2026-11-29); assembling
+          # the image builds it (cargo xtask std: the overlay, build-std,
+          # elf2aout), so the app needs the toolchain rust-src rides in.
+          boot-r9-std-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-std-x64" ./nix/gates/std-r9-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-std-x64";
+          };
           # SCALE-01: the large-memory gate — the kernel manages and uses a
           # machine's RAM at R9_MEM_SIZES (8G by default; the scale audit's
           # series is the KVM host's: 8G 32G 100G 128G).  The wrapper reads

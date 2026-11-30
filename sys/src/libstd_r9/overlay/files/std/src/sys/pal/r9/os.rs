@@ -1,0 +1,110 @@
+//! The `std::sys::pal::os` items for r9.
+
+#![forbid(unsafe_code)]
+
+use super::{raw, unsupported};
+use crate::ffi::{OsStr, OsString};
+use crate::marker::PhantomData;
+use crate::path::{self, PathBuf};
+use crate::{fmt, io};
+
+pub fn getcwd() -> io::Result<PathBuf> {
+    unsupported()
+}
+
+pub fn chdir(_: &path::Path) -> io::Result<()> {
+    unsupported()
+}
+
+pub struct SplitPaths<'a>(!, PhantomData<&'a ()>);
+
+pub fn split_paths(_unparsed: &OsStr) -> SplitPaths<'_> {
+    panic!("unsupported")
+}
+
+impl<'a> Iterator for SplitPaths<'a> {
+    type Item = PathBuf;
+    fn next(&mut self) -> Option<PathBuf> {
+        self.0
+    }
+}
+
+#[derive(Debug)]
+pub struct JoinPathsError;
+
+pub fn join_paths<I, T>(_paths: I) -> Result<OsString, JoinPathsError>
+where
+    I: Iterator<Item = T>,
+    T: AsRef<OsStr>,
+{
+    Err(JoinPathsError)
+}
+
+impl fmt::Display for JoinPathsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        "not supported on this platform yet".fmt(f)
+    }
+}
+
+impl crate::error::Error for JoinPathsError {}
+
+pub fn current_exe() -> io::Result<PathBuf> {
+    unsupported()
+}
+
+pub fn temp_dir() -> PathBuf {
+    PathBuf::from("/tmp")
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    None
+}
+
+/// `exit(code)`.  A Plan 9 process exits with a message, not a number, so
+/// a Rust process spells its code in the message: 0 is the empty message,
+/// any other code its decimal — what `rc` shows as `$status`, and what a
+/// Rust parent reads back from `await(2)` (Phase 9's D-06).
+pub fn exit(code: i32) -> ! {
+    if code == 0 {
+        raw::exits(b"")
+    }
+    // The decimal code, written right to left.
+    let mut buf = [0u8; 16];
+    let mut n = code.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if code < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    raw::exits(&buf[i..])
+}
+
+/// The pid, from `#c/pid` (the kernel writes it there; a Plan 9 program
+/// has no syscall for it).
+pub fn getpid() -> u32 {
+    const PATH: &[u8] = b"#c/pid\0";
+    let fd = raw::open(PATH, 0);
+    if fd < 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 16];
+    let n = raw::pread(fd as usize, &mut buf, raw::STREAM);
+    raw::close(fd as usize);
+    if n <= 0 {
+        return 0;
+    }
+    let text = core::str::from_utf8(&buf[..n as usize]).unwrap_or("");
+    text.trim().parse().unwrap_or(0)
+}
+
+pub fn page_size() -> usize {
+    4096
+}

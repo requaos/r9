@@ -307,6 +307,22 @@ fn main() {
                 ]),
         )
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
+        .subcommand(
+            clap::Command::new("std")
+                .about("Build an example program with std for r9's userland (Phase 9, STD-01): the \
+                        r9 overlay (sys/src/libstd_r9/overlay) applied to a copy of the toolchain's \
+                        library/, cargo -Zbuild-std against it, and the ELF converted to a.out \
+                        (target/std/<arch>/<program>.aout, the path the chain manifest's rust \
+                        entries name)")
+                .args(&[
+                    clap::arg!(--arch <arch> "Target architecture (x86-64 today; aarch64 with plan 09-14)")
+                        .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+                    clap::arg!(--program <name> "The example under sys/src/libstd_r9/examples/")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .default_value("rhello"),
+                    clap::arg!(--verbose "Print the cargo command"),
+                ]),
+        )
         .get_matches();
 
     if let Err(e) = match matches.subcommand() {
@@ -338,6 +354,7 @@ fn main() {
         Some(("rfork-header", m)) => RforkHeaderStep::new(m).run(),
         Some(("miri", m)) => MiriStep::new(m).run(),
         Some(("test-9p", m)) => Test9pStep::new(m).run(),
+        Some(("std", m)) => StdStep::new(m).run(),
         Some(("initrd", m)) => InitrdStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
         Some(("gate", m)) => gate::GateStep::new(m).run(),
@@ -4221,6 +4238,13 @@ fn assemble_named_image(
     }
     // The per-architecture resolver: R9_HARVEY_DIR wins, then
     // R9_HARVEY_DIR_ARM64/_AMD64 (D-21).  No built-in default path (D-01).
+    // The manifest's r9-built members are built first (Phase 9, STD-K05): a
+    // `rust` entry whose artifact is under target/std/ names an example
+    // program, and the assembler builds it here, so every gate that
+    // assembles the image stages a fresh artifact.
+    for program in image::std_programs(&manifest) {
+        xtask::std_build::build(&ws, arch, &program, verbose)?;
+    }
     let tree = harvey::harvey_dir(arch)?;
     let mkpaqfs = mkpaqfs_path()?;
     let out_dir = ws.join(format!("target/images/{}", arch_dir_name(arch)));
@@ -4975,6 +4999,29 @@ impl Test9pStep {
 
     fn run(self) -> Result<()> {
         xtask::test9p::run(&workspace(), Path::new(&cargo()))
+    }
+}
+
+/// `cargo xtask std`: a program with std for r9, end to end (Phase 9, STD-01).
+struct StdStep {
+    arch: Arch,
+    program: String,
+    verbose: bool,
+}
+
+impl StdStep {
+    fn new(matches: &clap::ArgMatches) -> Self {
+        Self {
+            arch: Arch::from(matches),
+            program: matches.get_one::<String>("program").cloned().unwrap_or_default(),
+            verbose: verbose(matches),
+        }
+    }
+
+    fn run(self) -> Result<()> {
+        let built = xtask::std_build::build(&workspace(), self.arch, &self.program, self.verbose)?;
+        println!("== std: {} built — {}", self.program, built.aout.display());
+        Ok(())
     }
 }
 

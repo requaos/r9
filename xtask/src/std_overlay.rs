@@ -1,0 +1,361 @@
+//! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
+//!
+//! r9's `std` is upstream `std` with a small overlay: nine exact-string
+//! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
+//! dependency line selecting an r9 backend — and the r9 files placed
+//! path-for-path over a copy of the toolchain's `library/` tree
+//! (`sys/src/libstd_r9/overlay/files/`).  cargo's `-Zbuild-std` takes its
+//! sources from one place, the sysroot's `lib/rustlib/src/rust/library`, or
+//! from `__CARGO_TESTS_ONLY_SRC_ROOT`; the overlay is applied to a copy and
+//! that variable names it (`xtask::std_build`).
+//!
+//! Every edit is an exact-string replacement with its anchor counted: a
+//! toolchain that moved under us fails by name, here, instead of
+//! silently dropping an arm and compiling a std without it.  The test
+//! `the_edits_apply_to_the_toolchains_own_sources` runs the edits against
+//! the devshell's own sources, so `cargo xtask test` catches the drift.
+
+use std::{
+    fmt,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// One edit: in `file` (relative to `library/std/`), the exact `anchor`
+/// becomes `replacement`.
+#[derive(Debug)]
+pub struct Edit {
+    pub file: &'static str,
+    pub anchor: &'static str,
+    pub replacement: &'static str,
+}
+
+/// The nine edits, as `09-RESEARCH.md` §1 records them.
+pub const EDITS: &[Edit] = &[
+    // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
+    Edit {
+        file: "Cargo.toml",
+        anchor: "[target.'cfg(any(all(target_family = \"wasm\", target_os = \"unknown\"), target_os = \"xous\", target_os = \"vexos\", all(target_vendor = \"fortanix\", target_env = \"sgx\")))'.dependencies]",
+        replacement: "[target.'cfg(any(all(target_family = \"wasm\", target_os = \"unknown\"), target_os = \"xous\", target_os = \"vexos\", target_os = \"r9\", all(target_vendor = \"fortanix\", target_env = \"sgx\")))'.dependencies]",
+    },
+    // r9's std is not `restricted_std`: a program writes no feature line for it.
+    Edit {
+        file: "build.rs",
+        anchor: "        || target_os == \"vexos\"\n",
+        replacement: "        || target_os == \"vexos\"\n        || target_os == \"r9\"\n",
+    },
+    // The platform layer.
+    Edit {
+        file: "src/sys/pal/mod.rs",
+        anchor: "    _ => {\n        mod unsupported;\n        pub use self::unsupported::*;\n    }\n}",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use self::r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use self::unsupported::*;\n    }\n}",
+    },
+    // The allocator.
+    Edit {
+        file: "src/sys/alloc/mod.rs",
+        anchor: "    target_os = \"zkvm\" => {\n        mod zkvm;\n    }\n}",
+        replacement: "    target_os = \"zkvm\" => {\n        mod zkvm;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n    }\n}",
+    },
+    // io::Error.
+    Edit {
+        file: "src/sys/io/error/mod.rs",
+        anchor: "    any(\n        target_os = \"vexos\",\n        target_family = \"wasm\",\n        target_os = \"zkvm\",\n    ) => {",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    any(\n        target_os = \"vexos\",\n        target_family = \"wasm\",\n        target_os = \"zkvm\",\n    ) => {",
+    },
+    // Random bytes.
+    Edit {
+        file: "src/sys/random/mod.rs",
+        anchor: "    _ => {}\n}",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::fill_bytes;\n    }\n    _ => {}\n}",
+    },
+    // Key-based thread-local storage.
+    Edit {
+        file: "src/sys/thread_local/mod.rs",
+        anchor: "        _ => {}\n    }\n}",
+        replacement: "        target_os = \"r9\" => {\n            mod racy;\n            mod r9;\n            pub(super) use racy::LazyKey;\n            pub(super) use r9::{Key, get, set};\n            use r9::{create, destroy};\n        }\n        _ => {}\n    }\n}",
+    },
+    // The standard streams.
+    Edit {
+        file: "src/sys/stdio/mod.rs",
+        anchor: "    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
+    },
+    // The arguments.
+    Edit {
+        file: "src/sys/args/mod.rs",
+        anchor: "    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
+    },
+];
+
+/// An edit whose anchor was not found exactly once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AnchorError {
+    pub file: String,
+    pub found: usize,
+}
+
+impl fmt::Display for AnchorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "std overlay: {}: the anchor was found {} times, want exactly 1 — the toolchain's \
+             std moved under the overlay (phase 9's plans re-anchor it)",
+            self.file, self.found
+        )
+    }
+}
+
+impl std::error::Error for AnchorError {}
+
+/// Where the toolchain keeps the sources `-Zbuild-std` reads.
+pub fn library_src(sysroot: &Path) -> PathBuf {
+    sysroot.join("lib/rustlib/src/rust/library")
+}
+
+/// Apply the nine edits to the `library/std/` under `dst` (a copy).  A
+/// file that already holds an edit's result is left alone, so a copy made
+/// over an earlier one keeps what cargo has built.
+pub fn apply_edits(dst: &Path) -> Result<(), AnchorError> {
+    for edit in EDITS {
+        let path = dst.join("std").join(edit.file);
+        let text = fs::read_to_string(&path).map_err(|e| AnchorError {
+            file: format!("{}: cannot read it ({e})", edit.file),
+            found: 0,
+        })?;
+        // An edited file whose text is already what this edit makes of
+        // its anchor was overlaid before: the anchor is gone.  Written
+        // only when the text changes, so an unchanged std stays built.
+        if text.contains(edit.replacement) && !text.contains(edit.anchor) {
+            continue;
+        }
+        let found = text.matches(edit.anchor).count();
+        if found != 1 {
+            return Err(AnchorError { file: edit.file.to_string(), found });
+        }
+        let edited = text.replacen(edit.anchor, edit.replacement, 1);
+        fs::write(&path, edited).map_err(|e| AnchorError {
+            file: format!("{}: cannot write it ({e})", edit.file),
+            found: 1,
+        })?;
+    }
+    Ok(())
+}
+
+/// Place the overlay's files over the `library/` tree at `dst`: what is
+/// `overlay_files/std/…` lands at `dst/std/…`.
+pub fn place_files(dst: &Path, overlay_files: &Path) -> std::io::Result<()> {
+    copy_tree(overlay_files, dst)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("the overlay's files: {e}")))
+}
+
+/// Copy `src` to `dst`, following symlinks (the toolchain's `library/` is a
+/// symlink farm into the `rust-src` component) and making everything
+/// writable (the store's copies are read-only).
+pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        make_writable(dst, true)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
+        make_writable(dst, false)?;
+        // The source's modification time, so an unchanged std is not rebuilt.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dst)?
+            .set_modified(meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH))?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn make_writable(path: &Path, dir: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(if dir { 0o755 } else { 0o644 }))
+}
+
+#[cfg(not(unix))]
+fn make_writable(_path: &Path, _dir: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Remove a tree made by `copy_tree` (the store's read-only bits would
+/// stop a plain remove_dir_all).
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    relax(path)?;
+    fs::remove_dir_all(path)
+}
+
+#[cfg(unix)]
+fn relax(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // A directory must be writable to remove what is in it.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    if fs::metadata(path)?.is_dir() {
+        for entry in fs::read_dir(path)? {
+            relax(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn relax(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The whole overlay over a fresh copy: `src` (the toolchain's `library/`)
+/// is copied to `dst`, the edits applied, the files placed.
+pub fn apply(src: &Path, dst: &Path, overlay_files: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    remove_tree(dst)?;
+    copy_tree(src, dst)?;
+    apply_edits(dst)?;
+    place_files(dst, overlay_files)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_tree(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("r9-std-overlay-{name}-{}", std::process::id()));
+        let _ = remove_tree(&dir);
+        fs::create_dir_all(dir.join("std")).unwrap();
+        dir
+    }
+
+    /// A tree whose every edited file holds its anchor once, between two
+    /// other lines.
+    fn tree_with_anchors(name: &str) -> PathBuf {
+        let dir = temp_tree(name);
+        for edit in EDITS {
+            let path = dir.join("std").join(edit.file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("before\n{}after\n", edit.anchor)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn every_edit_applies_to_a_tree_holding_its_anchors() {
+        let dir = tree_with_anchors("applies");
+        apply_edits(&dir).unwrap();
+        for edit in EDITS {
+            let text = fs::read_to_string(dir.join("std").join(edit.file)).unwrap();
+            assert!(text.contains(edit.replacement), "{} lacks its replacement", edit.file);
+            assert!(text.starts_with("before\n") && text.ends_with("after\n"), "{}: the rest moved", edit.file);
+        }
+        remove_tree(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_anchor_missing_or_twice_is_named() {
+        let dir = tree_with_anchors("missing");
+        let first = &EDITS[0];
+        let path = dir.join("std").join(first.file);
+        // Twice.
+        fs::write(&path, format!("{}{}", first.anchor, first.anchor)).unwrap();
+        assert_eq!(apply_edits(&dir), Err(AnchorError { file: first.file.to_string(), found: 2 }));
+        // Missing.
+        fs::write(&path, "something else").unwrap();
+        assert_eq!(apply_edits(&dir), Err(AnchorError { file: first.file.to_string(), found: 0 }));
+        // Absent.
+        fs::remove_file(&path).unwrap();
+        let err = apply_edits(&dir).unwrap_err();
+        assert!(err.file.starts_with(first.file) && err.file.contains("cannot read"), "{err}");
+        remove_tree(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_nine_edits_are_the_researchs() {
+        assert_eq!(EDITS.len(), 9);
+        assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
+        // Every edited file is distinct: two anchors never share a file.
+        let mut files: Vec<&str> = EDITS.iter().map(|e| e.file).collect();
+        files.sort();
+        files.dedup();
+        assert_eq!(files.len(), EDITS.len());
+    }
+
+    #[test]
+    fn the_overlay_files_are_where_the_tree_expects_them() {
+        let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sys/src/libstd_r9/overlay/files");
+        for rel in [
+            "std/src/sys/pal/r9/mod.rs",
+            "std/src/sys/pal/r9/raw.rs",
+            "std/src/sys/pal/r9/rt.rs",
+            "std/src/sys/alloc/r9.rs",
+            "std/src/sys/io/error/r9.rs",
+            "std/src/sys/random/r9.rs",
+            "std/src/sys/thread_local/key/r9.rs",
+            "std/src/sys/stdio/r9.rs",
+            "std/src/sys/args/r9.rs",
+        ] {
+            assert!(files.join(rel).is_file(), "the overlay lacks {rel}");
+        }
+    }
+
+    /// The drift guard: the edits against the devshell's own sources.
+    /// Skipped, by name, where no rustc is on the PATH.
+    #[test]
+    fn the_edits_apply_to_the_toolchains_own_sources() {
+        let Ok(output) = std::process::Command::new("rustc").arg("--print").arg("sysroot").output()
+        else {
+            eprintln!("the_edits_apply_to_the_toolchains_own_sources: no rustc on the PATH; skipped");
+            return;
+        };
+        assert!(output.status.success());
+        let sysroot = String::from_utf8(output.stdout).unwrap();
+        let src = library_src(Path::new(sysroot.trim()));
+        if !src.join("std/Cargo.toml").exists() {
+            eprintln!("the_edits_apply_to_the_toolchains_own_sources: no rust-src in {src:?}; skipped");
+            return;
+        }
+        // Only the edited files are copied: the whole tree is 48 MiB.
+        let dir = temp_tree("toolchain");
+        for edit in EDITS {
+            let from = src.join("std").join(edit.file);
+            let to = dir.join("std").join(edit.file);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(&from, &to).unwrap();
+            // fs::copy keeps the store's read-only mode; the edits write.
+            make_writable(&to, false).unwrap();
+        }
+        apply_edits(&dir).expect("the toolchain's std moved under the overlay");
+        remove_tree(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_follows_symlinks_and_writes_writable() {
+        let dir = temp_tree("copy");
+        let src = dir.join("src");
+        let real = dir.join("real");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("file"), b"bytes").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, src.join("link-dir")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real.join("file"), src.join("link-file")).unwrap();
+        let dst = dir.join("dst");
+        copy_tree(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("link-dir/file")).unwrap(), b"bytes");
+        assert_eq!(fs::read(dst.join("link-file")).unwrap(), b"bytes");
+        assert!(!fs::symlink_metadata(dst.join("link-file")).unwrap().file_type().is_symlink());
+        fs::write(dst.join("link-file"), b"again").unwrap();
+        remove_tree(&dir).unwrap();
+    }
+}

@@ -771,6 +771,37 @@ architecture crate's leg by the host.  They were run here all the same, under
 debug knowledge base, `frame-backed-tpht`): 74 and 90 tests at the two cfg legs, 72
 and 88 at the commit before.
 
+### Userland delta — the r9 std overlay (Phase 9, 2026-11-29; `09-01`)
+
+The first userland code in the tree is not a crate of the workspace: it is the r9
+overlay (`sys/src/libstd_r9/overlay/files/std/src/sys/…`), compiled inside `std` by
+`cargo -Zbuild-std` (`xtask::std_build`), where the workspace's
+`undocumented_unsafe_blocks = deny` cannot reach it.  The policy is the kernel's
+(Phase 9's D-08) and it is carried by the files' own attributes, so the build
+enforces it: a module that may hold no `unsafe` says
+`#![forbid(unsafe_code)]`, and one that may says
+`#![deny(undocumented_unsafe_blocks)]` (or `…_unsafe_code` where std's signature
+makes the function `unsafe` and the body holds no operation).  Measured in the tree
+(`grep` counts of the files):
+
+| Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
+|---|---|---|---|---|
+| `pal/r9/raw.rs` — the syscall wire form: four naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 | 5 (4 naked, `brk`) | — | deny undocumented blocks |
+| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read | 3 | 1 (`c_str`) | 1 `global_asm!` | deny undocumented blocks |
+| `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 6 | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | deny undocumented blocks |
+| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | deny undocumented unsafe code |
+| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 (1 is the `Dtor` type) | — | deny undocumented unsafe code |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs` | 0 | 0 | — | forbid unsafe code |
+
+**16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`** —
+none of it in the kernel's counts: no kernel byte changed.  The floor modules are
+`raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
+was not needed — the key table sits behind `std`'s own mutex and its operations
+hold no unsafe block — and the allocator's took its place, as `globalalloc` is a
+floor in `port/`.  The error table (`r9err.rs`) was built the same way.  Every
+block carries its `SAFETY:` comment; the two allocator impls carry theirs on the
+`impl`.  A new floor module among these is the owner's approval, as in `port/`.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

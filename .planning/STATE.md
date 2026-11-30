@@ -660,10 +660,19 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   message; **r9-built programs enter the chain image** (HARN-05's dated row: the default image
   is no longer all-Harvey); the unsafe policy in the kernel's shape with named floors; both
   architectures, x86_64 first; the suite is r9's own tests plus the upstream files that build.
-  **Fifteen plans are written (`09-01-PLAN.md` to `09-15-PLAN.md`, four waves); plan 09-01 — the
-  committed slice — is next.**  `port/src` is diff-first throughout (the IPv6 plan's edits are
-  many).  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of the stop's
-  package).
+  **Fifteen plans are written (`09-01-PLAN.md` to `09-15-PLAN.md`, four waves);
+  plan 09-01 is EXECUTED (2026-11-29):** the overlay in the tree under
+  `sys/src/libstd_r9/` (unsafe in `raw`, `rt` and the allocator only; six files
+  forbid it), `xtask/src/elf2aout.rs`, the overlay applier with its drift guard,
+  `cargo xtask std`, the chain image's first r9-built member (`/amd64/bin/rhello`,
+  built by the assembler), and the gate `boot-r9-std-x64` — RED once, then GREEN
+  three times under KVM, twice under TCG, once on two cores.  Host: 150 xtask lib
+  tests, check and both clippy legs clean.  **Two kernel findings for the phase**
+  (`09-01-SUMMARY.md`): the console path mis-delivers `=` typed at rc's prompt
+  (deterministic; the gate avoids `=`), and a program's read of the console returns
+  0 bytes at once.  **Next: plan 09-02, the exit sweep on x86_64.**  `port/src` is
+  diff-first throughout (the IPv6 plan's edits are many).  Meanwhile the owner
+  runs the aarch64 HVF series on the Mac (section 3 of the stop's package).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
   Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
   interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);

@@ -22,6 +22,25 @@ To build for aarch64, run `cargo xtask build --arch aarch64` (supported platform
 There are other useful `xtask` subcommands; run
 `cargo xtask help` to see what is available.
 
+### Programs with `std`
+
+A program written with ordinary Rust — `std`, no `#![no_std]`, no libc —
+builds for r9's userland (Phase 9):
+
+```
+cargo xtask std --arch x86-64 --program rhello
+nix run .#boot-r9-std-x64
+```
+
+The first builds `sys/src/libstd_r9/examples/rhello` into a Plan 9 `a.out`
+(`target/std/x86_64/rhello.aout`): upstream `std` with a small r9 overlay
+applied to a copy of the pinned toolchain's sources, `cargo -Zbuild-std`
+against it, and `xtask/src/elf2aout.rs`.  The second boots the chain image
+— which carries it as `rhello`, the image's first r9-built member (the
+owner's decision of 2026-11-29) — and requires what it prints.  The overlay,
+the target, the link layout and the unsafe policy are described in
+`sys/src/libstd_r9/README.md`.
+
 Right now, r9 is not self-hosting.
 
 ## Runtime Dependencies

@@ -32,6 +32,12 @@
 //! mode = "0775"                           # optional, defaults to 0755
 //!
 //! [[file]]
+//! path = "/amd64/bin/rhello"              # a NEW member (Phase 9's D-07, 2026-11-29):
+//! source = "rust"                         # no `replaces` when no Harvey member
+//! from = "target/std/x86_64/rhello.aout"  # occupies the path; the artifact is then
+//!                                         # an std build's (cargo xtask std)
+//!
+//! [[file]]
 //! path = "/etc/generated"
 //! source = "generated"
 //! generator = "UNRESOLVED"                # rejected until plan 01-16 registers generators
@@ -54,7 +60,9 @@
 //! entry produces is `IMAGE-DRIFT unlisted`; a declared entry that is not
 //! staged is `IMAGE-DRIFT missing`; a `[[tree]]` member whose bytes disagree
 //! with its members record is `IMAGE-DRIFT changed`; a `rust` source under a
-//! Harvey tree root, or byte-identical to the artifact it replaces, is
+//! Harvey tree root, byte-identical to the artifact it replaces, or a new
+//! member (no `replaces`) whose artifact is not an std build's under
+//! `target/std/` or whose path another entry or a Harvey file occupies, is
 //! `IMAGE-PROVENANCE`; a source escaping its allowed root is `IMAGE-PATH`;
 //! and a generated entry naming no registered generator (including the
 //! reserved `UNRESOLVED` the manifest emitter writes) is `IMAGE-GENERATOR`.
@@ -255,6 +263,10 @@ pub struct Assembled {
     pub members: Vec<Member>,
     /// The baked `.paq`'s sha256 (per-bake: mkpaqfs embeds a time field).
     pub sha256: String,
+    /// The image paths (without the leading `/`) of the `rust` entries:
+    /// r9-built members the Harvey reference bake cannot have, so the
+    /// reference comparison reports them instead of differing over them.
+    pub rust_members: Vec<String>,
 }
 
 /// A manifest emitted from a reference member list.
@@ -396,8 +408,13 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
         Source::Rust => {
             let from = require_field(file, image, "from")?;
             validate_relative(from, image, &format!("entry {} `from`", file.path))?;
-            let replaces = require_field(file, image, "replaces")?;
-            validate_relative(replaces, image, &format!("entry {} `replaces`", file.path))?;
+            // `replaces` names the Harvey artifact the entry stands in for.
+            // Without it the entry is a new member (Phase 9's D-07), and
+            // `check_provenance` then requires an std build's artifact at a
+            // path nothing else occupies.
+            if let Some(replaces) = file.replaces.as_deref() {
+                validate_relative(replaces, image, &format!("entry {} `replaces`", file.path))?;
+            }
             reject_field(file, image, file.generator.as_deref(), "generator", "rust")?;
             reject_generator_fields(file, image, "rust")?;
         }
@@ -1341,6 +1358,11 @@ fn check_drift(
 /// inside the workspace, never under a Harvey tree root (after symlink
 /// resolution), and its bytes must differ from the Harvey artifact it
 /// replaces.  A `replaces` file absent from the tree is itself `IMAGE-PATH`.
+///
+/// A `rust` entry with no `replaces` is a new member (Phase 9's D-07,
+/// HARN-05 amended 2026-11-29): its artifact must be an std build's, under
+/// `target/std/`, and nothing else may occupy its path — another entry, or
+/// a file of the Harvey tree (to stand in for that, `replaces` names it).
 fn check_provenance(
     manifest: &Manifest,
     tree: &Path,
@@ -1359,7 +1381,6 @@ fn check_provenance(
         harvey_roots.iter().filter_map(|root| root.canonicalize().ok()).collect();
     for file in manifest.file.iter().filter(|file| file.source == Source::Rust) {
         let from = file.from.as_deref().unwrap_or_default();
-        let replaces = file.replaces.as_deref().unwrap_or_default();
         let src = workspace.join(from);
         let canonical_src = src.canonicalize().map_err(|e| -> crate::DynError {
             format!(
@@ -1396,6 +1417,10 @@ fn check_provenance(
                 .into());
             }
         }
+        let Some(replaces) = file.replaces.as_deref() else {
+            check_new_member(manifest, file, &canonical_src, &canonical_workspace, tree)?;
+            continue;
+        };
         let replaced = tree.join(replaces);
         if !replaced.is_file() {
             return Err(format!(
@@ -1421,6 +1446,61 @@ fn check_provenance(
             )
             .into());
         }
+    }
+    Ok(())
+}
+
+/// The new-member half of the Rust provenance rule (Phase 9's D-07): an
+/// std build's artifact, at a path nothing else occupies.
+fn check_new_member(
+    manifest: &Manifest,
+    file: &FileEntry,
+    canonical_src: &Path,
+    canonical_workspace: &Path,
+    tree: &Path,
+) -> Result<()> {
+    let from = file.from.as_deref().unwrap_or_default();
+    let std_dir = canonical_workspace.join("target").join("std");
+    if !canonical_src.starts_with(&std_dir) {
+        return Err(format!(
+            "IMAGE-PROVENANCE: image \"{}\" entry {} `from` = {} is a new member (no `replaces`) \
+             but not an std build's artifact under {} — cargo xtask std writes them there",
+            manifest.image,
+            file.path,
+            from,
+            std_dir.display()
+        )
+        .into());
+    }
+    let relative = file.path.trim_start_matches('/');
+    let declared_elsewhere = manifest
+        .file
+        .iter()
+        .filter(|other| other.path == file.path)
+        .count()
+        > 1
+        || manifest.tree.iter().any(|t| {
+            let prefix = t.path.trim_start_matches('/');
+            relative.starts_with(prefix) && relative[prefix.len()..].starts_with('/')
+        });
+    if declared_elsewhere {
+        return Err(format!(
+            "IMAGE-PROVENANCE: image \"{}\" entry {} is a new member (no `replaces`) but another \
+             entry declares its path — to stand in for a member, name it in `replaces`",
+            manifest.image, file.path
+        )
+        .into());
+    }
+    let harveys = tree.join(relative);
+    if harveys.exists() {
+        return Err(format!(
+            "IMAGE-PROVENANCE: image \"{}\" entry {} is a new member (no `replaces`) but the Harvey \
+             tree has a file at its path ({}) — to stand in for it, name it in `replaces`",
+            manifest.image,
+            file.path,
+            harveys.display()
+        )
+        .into());
     }
     Ok(())
 }
@@ -1965,6 +2045,12 @@ fn assemble_checked_with(
     let members_path = out_dir.join(format!("{}.members", manifest.image));
     write_members(&members, &members_path)?;
     let sha256 = sha256_file(&paq)?;
+    let rust_members: Vec<String> = manifest
+        .file
+        .iter()
+        .filter(|file| file.source == Source::Rust)
+        .map(|file| file.path.trim_start_matches('/').to_string())
+        .collect();
     Ok(Assembled {
         arch: manifest.arch,
         image: manifest.image,
@@ -1973,6 +2059,7 @@ fn assemble_checked_with(
         members_path,
         members,
         sha256,
+        rust_members,
     })
 }
 
@@ -2002,6 +2089,30 @@ pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
         return Err(format!("mkpaqfs {} -o {} {} failed: {status}", mkpaqfs.display(), out.display(), stage_dir.display()).into());
     }
     Ok(())
+}
+
+/// The example programs a manifest's new `rust` members name — their
+/// artifacts under `target/std/` — for `xtask::std_build` to build before
+/// the bake (Phase 9, STD-K05).
+pub fn std_programs(manifest: &Manifest) -> Vec<String> {
+    let mut programs: Vec<String> = Vec::new();
+    for file in &manifest.file {
+        if file.source != Source::Rust || file.replaces.is_some() {
+            continue;
+        }
+        let Some(from) = file.from.as_deref() else { continue };
+        let Some(program) = from
+            .strip_prefix("target/std/")
+            .and_then(|rest| rest.rsplit('/').next())
+            .and_then(|name| name.strip_suffix(".aout"))
+        else {
+            continue;
+        };
+        if !programs.iter().any(|p| p == program) {
+            programs.push(program.to_string());
+        }
+    }
+    programs
 }
 
 /// The paths a manifest's bake depends on (the staleness check reads their
@@ -2136,8 +2247,14 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
     let assembled_by_path: BTreeMap<&str, &Member> =
         assembled.members.iter().map(|member| (member.path.as_str(), member)).collect();
     let mut differences: Vec<String> = Vec::new();
+    let mut built_here: Vec<String> = Vec::new();
     for member in &assembled.members {
         match reference_by_path.get(member.path.as_str()) {
+            // An r9-built member (a `rust` entry) is not in the Harvey
+            // reference bake by nature; reported, never a difference.
+            None if assembled.rust_members.iter().any(|p| p == &member.path) => {
+                built_here.push(format!("  r9-built: {}", member.line()))
+            }
             None => differences.push(format!("  added: {}", member.line())),
             Some(want) => {
                 if member.is_dir != want.is_dir {
@@ -2175,6 +2292,15 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
         if !assembled_by_path.contains_key(want.path.as_str()) {
             differences.push(format!("  removed: {}", want.line()));
         }
+    }
+    if !built_here.is_empty() {
+        println!(
+            "image {}/{}: {} r9-built member(s) the reference bake does not have:\n{}",
+            assembled.arch,
+            assembled.image,
+            built_here.len(),
+            built_here.join("\n")
+        );
     }
     if differences.is_empty() {
         Ok(())
@@ -2557,14 +2683,15 @@ mode = \"0775\"
     }
 
     #[test]
-    fn rust_manifest_requires_from_replaces_and_a_valid_mode() {
+    fn rust_manifest_requires_from_and_a_valid_mode() {
         let manifest = parse_manifest(&rust_manifest()).unwrap();
         assert_eq!(manifest.file[0].source, Source::Rust);
         assert_eq!(manifest.file[0].replaces.as_deref(), Some("amd64/bin/ps"));
 
+        // A new member (Phase 9's D-07): no `replaces` parses.
         let text = rust_manifest().replace("replaces = \"amd64/bin/ps\"\n", "");
-        let err = parse_manifest(&text).unwrap_err().to_string();
-        assert!(err.contains("requires `replaces`"), "{err}");
+        let manifest = parse_manifest(&text).unwrap();
+        assert_eq!(manifest.file[0].replaces, None);
 
         let text = rust_manifest().replace("from = \"probe/ps.aout\"\n", "");
         let err = parse_manifest(&text).unwrap_err().to_string();
@@ -2838,6 +2965,112 @@ members = \"t.members\"
         assert!(err.contains("identical to the Harvey artifact"), "{err}");
     }
 
+    /// A new member (Phase 9's D-07): an std build's artifact at a path
+    /// nothing else occupies passes; one outside target/std/, or one whose
+    /// path another entry or a Harvey file occupies, is `IMAGE-PROVENANCE`.
+    #[test]
+    fn a_new_rust_member_must_be_an_std_builds_artifact_at_an_unoccupied_path() {
+        let new_member = "\
+schema = 1
+arch = \"amd64\"
+image = \"chain\"
+
+[[file]]
+path = \"/amd64/bin/rhello\"
+source = \"rust\"
+from = \"target/std/x86_64/rhello.aout\"
+
+[[file]]
+path = \"/amd64/bin/other\"
+source = \"rust\"
+from = \"target/std/x86_64/other.aout\"
+replaces = \"amd64/bin/other\"
+";
+        let scratch = Scratch::new("provenance-new-member");
+        let workspace = scratch.0.join("ws");
+        let tree = scratch.0.join("tree");
+        fs::create_dir_all(workspace.join("target/std/x86_64")).unwrap();
+        fs::write(workspace.join("target/std/x86_64/rhello.aout"), b"r9-bytes").unwrap();
+        fs::write(workspace.join("target/std/x86_64/other.aout"), b"r9-bytes-2").unwrap();
+        fs::create_dir_all(tree.join("amd64/bin")).unwrap();
+        fs::write(tree.join("amd64/bin/other"), b"harvey-bytes").unwrap();
+
+        let manifest = parse_manifest(new_member).unwrap();
+        check_provenance(&manifest, &tree, std::slice::from_ref(&tree), &workspace).unwrap();
+
+        // Not an std build's artifact.
+        fs::create_dir_all(workspace.join("probe")).unwrap();
+        fs::write(workspace.join("probe/rhello.aout"), b"r9-bytes").unwrap();
+        let moved = new_member.replace("target/std/x86_64/rhello.aout", "probe/rhello.aout");
+        let manifest = parse_manifest(&moved).unwrap();
+        let err = check_provenance(&manifest, &tree, &[], &workspace).unwrap_err().to_string();
+        assert!(err.contains("IMAGE-PROVENANCE") && err.contains("not an std build's artifact"), "{err}");
+
+        // A Harvey file occupies the path: it must be named in `replaces`.
+        fs::write(tree.join("amd64/bin/rhello"), b"harvey-hello").unwrap();
+        let manifest = parse_manifest(new_member).unwrap();
+        let err = check_provenance(&manifest, &tree, &[], &workspace).unwrap_err().to_string();
+        assert!(err.contains("IMAGE-PROVENANCE") && err.contains("the Harvey tree has a file at its path"), "{err}");
+        fs::remove_file(tree.join("amd64/bin/rhello")).unwrap();
+
+        // Another entry declaring the path is the parser's own refusal.
+        let twice = format!("{new_member}\n[[file]]\npath = \"/amd64/bin/rhello\"\nsource = \"rust\"\nfrom = \"target/std/x86_64/other.aout\"\nreplaces = \"amd64/bin/other\"\n");
+        let err = parse_manifest(&twice).unwrap_err().to_string();
+        assert!(err.contains("duplicate image path /amd64/bin/rhello"), "{err}");
+    }
+
+    /// The new `rust` members' programs are what the assembler builds first.
+    #[test]
+    fn std_programs_are_the_new_rust_members_under_target_std() {
+        let text = "\
+schema = 1
+arch = \"amd64\"
+image = \"chain\"
+
+[[file]]
+path = \"/amd64/bin/rhello\"
+source = \"rust\"
+from = \"target/std/x86_64/rhello.aout\"
+
+[[file]]
+path = \"/amd64/bin/again\"
+source = \"rust\"
+from = \"target/std/x86_64/rhello.aout\"
+
+[[file]]
+path = \"/amd64/bin/ps\"
+source = \"rust\"
+from = \"probe/ps.aout\"
+replaces = \"amd64/bin/ps\"
+";
+        let manifest = parse_manifest(text).unwrap();
+        assert_eq!(std_programs(&manifest), vec!["rhello".to_string()]);
+    }
+
+    /// The reference comparison reports an r9-built member and does not
+    /// differ over it; a member nothing declares is still `added`.
+    #[test]
+    fn compare_members_reports_r9_built_members_without_differing() {
+        let assembled = Assembled {
+            arch: "amd64".to_string(),
+            image: "chain".to_string(),
+            stage_dir: PathBuf::from("/stage"),
+            paq: PathBuf::from("/stage/chain.paq"),
+            members_path: PathBuf::from("/stage/chain.members"),
+            members: vec![
+                Member { path: "amd64/bin/ps".to_string(), is_dir: false, mode: 0o755, size: Some(1), sha256: Some("a".to_string()) },
+                Member { path: "amd64/bin/rhello".to_string(), is_dir: false, mode: 0o755, size: Some(2), sha256: Some("b".to_string()) },
+            ],
+            sha256: "digest".to_string(),
+            rust_members: vec!["amd64/bin/rhello".to_string()],
+        };
+        let reference = vec![Member { path: "amd64/bin/ps".to_string(), is_dir: false, mode: 0o755, size: Some(1), sha256: Some("a".to_string()) }];
+        compare_members(&assembled, &reference).unwrap();
+        let undeclared = Assembled { rust_members: Vec::new(), ..assembled };
+        let err = compare_members(&undeclared, &reference).unwrap_err().to_string();
+        assert!(err.contains("added: amd64/bin/rhello"), "{err}");
+    }
+
     /// A genuine Rust artifact (different bytes, outside the Harvey roots)
     /// passes the provenance check.
     #[test]
@@ -2984,6 +3217,7 @@ members = \"../t.members\"
             members_path: scratch.0.join("smoke.members"),
             members: members.clone(),
             sha256: "digest".to_string(),
+            rust_members: Vec::new(),
         };
         compare_members(&assembled, &members).unwrap();
 
@@ -3031,6 +3265,7 @@ members = \"../t.members\"
                 sha256: Some("realhash".to_string()),
             }],
             sha256: "digest".to_string(),
+            rust_members: Vec::new(),
         };
         let reference = parse_reference_members("adm/auth file 600 32 opaque\n").unwrap();
         compare_members(&assembled, &reference).unwrap();

@@ -231,6 +231,21 @@ jobs:
       - name: x64 -smp 2 small-memory pressure gate (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-mem-pressure-x64
 
+  # Phase 9 (STD-01): a program written with ordinary std runs on r9.  The
+  # chain image carries it (the owner's D-07 of 2026-11-29); the assembler
+  # builds it.  The leg asks the runner for a boot and nothing more.
+  boot-r9-std-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x64 -smp 2 std gate — an r9-built std program in the chain image (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-std-x64
+
   # SCALE-01: the memory model at a large memory size.  8G is the size a
   # runner can back (the guest is a sparse file: QEMU writes only what the
   # guest writes); the audit's series up to 128 GiB is the owner's KVM host

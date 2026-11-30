@@ -18,11 +18,14 @@
 //! 01-08, D-01/D-21): it is the ONE reader of the tree variables.
 
 pub mod config;
+pub mod elf2aout;
 pub mod harvey;
 pub mod image;
 pub mod lintcontract;
 pub mod miri;
 pub mod rforkh;
+pub mod std_build;
+pub mod std_overlay;
 pub mod test9p;
 pub mod uregcheck;
 

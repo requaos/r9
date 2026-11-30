@@ -1,0 +1,171 @@
+#!/usr/bin/env expect
+# std-r9.expect — the std gate's driver (Phase 9, STD-01 and STD-K05).
+#
+# Boots the composed CHAIN ISO — the image every x86_64 shell gate boots,
+# now carrying /amd64/bin/rhello, an r9-built member — under
+# `-smp 2`, waits for rc's prompt, and proves that a program written with
+# ordinary Rust `std` runs on r9:
+#
+#   1. `/bin/rhello` prints each of its lines (the standard streams, the
+#      heap through brk_, HashMap with the kernel's random keys, env::args()
+#      and process::id()), exits with the empty message, and rc prompts
+#      again;
+#   2. an argument reaches it (`/bin/rhello extra` → `2 argument(s)`);
+#   3. an exit code reaches rc: `/bin/rhello 7` exits with the message `7`,
+#      and `echo $status` answers `7` (the convention of D-06).
+#
+# Lines are typed SLOWLY, a character at a time, and none contains `=`:
+# typed at rc's prompt, `=` reaches the shell two positions early —
+# `echo ab=cd` is the token `=b`, `echo status=$status` the token `=tatus`
+# — in one write and character by character alike (measured 2026-11-29;
+# an open defect of the console path, 09-RESEARCH.md §1).  Every other
+# character tried arrives intact.
+#
+# Markers: PRESENCE assertions in step order within a leg (each leg's lines
+# are the program's own; the typed command never contains them).
+#
+# Env (exported by nix/gates/std-r9-x64.sh — the flake app):
+#   R9_QEMU      default qemu-system-x86_64
+#   R9_ISO       REQUIRED — the composed chain ISO
+#   R9_STD_LOG   REQUIRED — the serial capture (fresh per run)
+#   R9_MEM       guest RAM (default 1024M)
+#   R9_STD_TYPE_MS  the gap between typed characters (default 100)
+#   R9_MACHINE/R9_CPU/R9_ACCEL — q35, and the caller's cpu model and accelerator
+#   R9_RUN_TAG   the per-run tag in qemu's argv (-name)
+#
+# exit 0 only when EVERY stage passed; exit 1 names the failed stage on
+# stderr; exit 2 on a contract violation (missing env).
+#
+# usage: env R9_ISO=… R9_STD_LOG=… expect gates/x86_64/std-r9.expect
+
+set timeout 600                    ;# per stage, TCG-sized
+# NOTE: log_user stays ON — expect 5.45 writes NOTHING to log_file when
+# log_user is 0 (measured: the capture file would be empty).
+
+# --- required env (loud, before any spawn) -------------------------------
+foreach v {R9_ISO R9_STD_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "std-r9-x64: \$$v unset — run via the flake app (nix run .#boot-r9-std-x64)"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64std-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+
+# --- Hygiene: a fresh capture per run -----------------------------------
+exec rm -f $env(R9_STD_LOG)
+
+# --- spawn qemu: -smp 2, the chain ISO on -cdrom ------------------------
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+# match_max is set AFTER the spawn: set before it, the value does not
+# reach the spawned process (expect 5.45: every spawn starts at the 2000
+# default — measured 2026-11-28 on the smp-stress gate).
+match_max 262144
+log_file $env(R9_STD_LOG)
+
+# --- teardown: kill qemu's process group ------------------------------
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+# --- staged ordered assertions (each stage names its failure) ---------
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "std-r9-x64: stage ok — $name" }
+        timeout { puts stderr "std-r9-x64: TIMEOUT at stage: $name"; cleanup; exit 1 }
+        eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: $name"; cleanup; exit 1 }
+    }
+}
+
+# A line typed a character at a time, R9_STD_TYPE_MS (default 100) between
+# characters.
+set type_ms [expr {[info exists env(R9_STD_TYPE_MS)] ? $env(R9_STD_TYPE_MS) : 100}]
+proc slow {line} {
+    global type_ms
+    foreach c [split $line ""] {
+        send -- $c
+        after $type_ms
+    }
+    send -- "\r"
+}
+
+# fast-fail on any deadlock/panic/rank vocabulary anywhere on the wire.
+expect_before {
+    -re {WATCHDOG:|panic|lock rank|unresolvable fault|proc: table full} {
+        puts stderr "std-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting"
+        cleanup
+        exit 1
+    }
+}
+
+# --- 1. the chain's rc prompt (rcmain's default '% ') ------------------
+stage boot-prompt {% }
+# After the prompt every stage is the program's own line or the shell's
+# answer, a second or two under TCG: a leg that waits longer than this has
+# lost its typed line, and says which.
+set timeout 120
+
+# --- 2. the program, bare: every line, a clean exit, a live shell ------
+slow "/bin/rhello"
+stage rhello-banner {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+stage rhello-heap {heap works: 100 elements, sum 14950}
+stage rhello-hashmap {hashmap works: m\[answer\] = 42}
+stage rhello-stderr {stderr works too}
+stage rhello-exited {process [0-9]+ exited: ""}
+stage rhello-prompt {% }
+
+# --- 3. an argument reaches it -----------------------------------------
+slow "/bin/rhello extra"
+stage rhello-two-args {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+stage rhello-stderr-again {stderr works too}
+stage rhello-prompt-again {% }
+
+# --- 4. the exit code, as rc sees it -----------------------------------
+slow "/bin/rhello 7"
+stage rhello-code-banner {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+stage rhello-code-exited {process [0-9]+ exited: "7"}
+stage rhello-code-prompt {% }
+# The shell's own report of the last status: 7 (a failure to rc: non-empty).
+slow {echo $status}
+# The console ends a line with CR CR LF.
+stage rhello-status {echo \$status\r+\n7\r+\n}
+stage rhello-status-prompt {% }
+
+# --- 5. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
+send -- "\001x"
+set timeout 30
+expect {
+    eof {}
+    timeout { cleanup }
+}
+catch {close -i $spawn_id}
+catch {wait -i $spawn_id}
+
+# --- 6. the whole capture: the program's lines are present, the kernel's
+#        failure words are not -------------------------------------------
+log_file                           ;# stop + flush before the whole-file scan
+set fh [open $env(R9_STD_LOG) r]
+set whole [read $fh]
+close $fh
+foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault" "proc: table full"} {
+    if {[string first $bad $whole] >= 0} {
+        puts stderr "std-r9-x64: FAILED — forbidden marker '$bad' in the capture"
+        exit 1
+    }
+}
+puts stderr "std-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault/table-full in the capture"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status)"
+exit 0

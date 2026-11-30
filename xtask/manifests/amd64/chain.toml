@@ -11,6 +11,9 @@
 # chain --compare-reference`.  /amd64/bin/ps is a per-file entry: it is the
 # D-27 swap target every chain-family image stages.
 #
+# /amd64/bin/rhello is the image's first r9-built member (2026-11-29, Phase
+# 9's D-07): a `rust` entry with no `replaces`, staged from the std build.
+#
 # Every file maps to the tree file with the same sha256 (identical relative path
 # first, then identical basename, then the lexically first); an unmatched entry fails
 # parse_manifest, so a manifest can never silently omit a file.
@@ -66,6 +69,16 @@ path = "/amd64/bin/ps"
 source = "harvey"
 from = "amd64/bin/ps"
 mode = "0755"
+
+# An r9-built program: the first written with ordinary std for r9 (Phase 9,
+# STD-01).  The owner's decision D-07 of 2026-11-29 puts r9-built programs
+# into this image.  A new member — no Harvey file occupies the path, so
+# there is no `replaces`; the artifact is the std build's, which the
+# assembler builds first (cargo xtask std).
+[[file]]
+path = "/amd64/bin/rhello"
+source = "rust"
+from = "target/std/x86_64/rhello.aout"
 
 [[file]]
 path = "/amd64/bin/rc"

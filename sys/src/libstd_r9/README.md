@@ -1,0 +1,61 @@
+# `sys/src/libstd_r9` — the Rust `std` for r9's userland
+
+Phase 9 (Milestone STD).  Ordinary Rust — `std`, no `#![no_std]`, no
+libc — for programs that run on r9 as Plan 9 `a.out`.
+
+**What this is.**  Upstream `std` plus a small overlay: a custom target
+(`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
+and has never heard of), a set of r9 backend files placed path-for-path
+over `std`'s own tree (`overlay/files/`), and nine exact-string edits to
+`std`'s dispatch files, each selecting an r9 arm.  The backends speak
+Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
+no POSIX layer, as the design's IG-L01 says.  The decision and the
+reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
+(D-01); what the kernel gives and what `std` needs is its `09-RESEARCH.md`.
+
+```
+sys/src/libstd_r9/
+├── overlay/files/std/src/sys/   the r9 backends, path-for-path with std's tree
+│   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point),
+│   │                            mod.rs, os.rs, r9err.rs (the error table)
+│   ├── alloc/r9.rs              dlmalloc over brk_
+│   ├── io/error/r9.rs           io::Error from errstr
+│   ├── random/r9.rs             #c/urandom
+│   ├── thread_local/key/r9.rs   key-based TLS (one thread, until the thread plan)
+│   ├── stdio/r9.rs              descriptors 0, 1, 2
+│   └── args/r9.rs               the [argc][argv…] block
+├── targets/                     the target specs (x86_64 now; aarch64 with plan 09-14)
+├── ld/                          the user link layouts (a.out's shape: the header
+│                                at 0x200000, _start at 0x200028, data on 2 MiB)
+└── examples/<name>/             example programs, each a Cargo workspace of its own
+```
+
+**How a program is built** (`cargo xtask std --arch x86-64 --program <name>`):
+
+1. `xtask/src/std_overlay.rs` copies the toolchain's `library/` (the
+   `rust-src` component of the pinned nightly) into
+   `target/std-overlay/library` and applies the overlay — every edit an
+   exact-string insertion with its anchor counted, so a toolchain that
+   moved under us fails loudly instead of silently dropping an arm.
+2. `cargo rustc -Zbuild-std=std,panic_abort
+   -Zbuild-std-features=compiler-builtins-mem` builds `std` from that
+   copy (`__CARGO_TESTS_ONLY_SRC_ROOT`) and the program against it, with
+   the linker script passed to the final crate only.
+3. `xtask/src/elf2aout.rs` converts the ELF to the Plan 9 `a.out` the
+   kernel loads (`target/std/<arch>/<name>.aout`).
+
+**How a program enters an image.**  A manifest entry with
+`source = "rust"` and `from = "target/std/<arch>/<name>.a.out"`
+(`xtask/manifests/amd64/chain.toml`); the chain image carries the
+examples, and the gate `nix run .#boot-r9-std-x64` builds one, assembles
+the image, boots it at `-smp 2` and requires the program's lines.
+
+**A program is `fn main` and nothing else.**  The entry point is in the
+overlay (`pal/r9/rt.rs`): the kernel enters at `_start` with the Tos
+pointer in AX and the `[argc][argv…]` block at SP, and `_start` calls the
+C `main` rustc generates.
+
+**Unsafe.**  The policy is the kernel's (Phase 9's D-08): the floor
+modules are `raw` (the syscall wrappers) and `rt` (the entry point; the
+thread start joins it), each block commented and listed in
+`UNSAFE-AUDIT.md`; `tls` joins them with the thread plan.
