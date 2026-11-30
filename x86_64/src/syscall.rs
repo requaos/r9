@@ -2050,9 +2050,8 @@ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 
 /// NSEC(53): NO arguments (the amd64 stub emits no arg0 spill — a
 /// generic SP+8 read would consume the return-address slot, Pitfall
-/// 5).  Return the epoch-nanosecond clock, or the loud no-RTC error.
-/// x86_64 has no epoch clock this era (the LAPIC tick count is
-/// monotonic-only); the seam is ready for one.
+/// 5).  Return the epoch-nanosecond clock, or the loud no-RTC error —
+/// which a boot whose RTC gave no time still answers (plan 09-04).
 fn sys_nsec(_frame: &mut Ureg, proc: &mut Proc) -> u64 {
     match nsec_now() {
         Some(ns) => ns,
@@ -2060,7 +2059,8 @@ fn sys_nsec(_frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
 }
 
-/// NSEC's clock source seam (the aarch64 platform::rtc role).
+/// NSEC's clock source seam (the aarch64 platform::rtc role): the RTC's
+/// epoch anchored to the TSC at boot (platform/q35/rtc.rs).
 pub(crate) fn nsec_now() -> Option<u64> {
     #[cfg(test)]
     {
@@ -2072,7 +2072,7 @@ pub(crate) fn nsec_now() -> Option<u64> {
     }
     #[cfg(not(test))]
     {
-        None
+        crate::platform::q35::rtc::nsec_epoch()
     }
 }
 

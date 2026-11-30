@@ -13,6 +13,11 @@
 #   2. an argument reaches it (`/bin/rhello extra` → `2 argument(s)`);
 #   3. an exit code reaches rc: `/bin/rhello 7` exits with the message `7`,
 #      and `echo $status` answers `7` (the convention of D-06);
+#   3b. the clock (plan 09-04, STD-K02): the kernel read the RTC once at
+#      boot and says what it read — a date in the 2020s or later, and
+#      `nsec()` answering — so a wall clock exists on x86_64 (until this
+#      plan `nsec()` failed with "nsec: no RTC").  Two boot lines, staged
+#      after the prompt's own boot markers (the timer line precedes them).
 #   4. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
@@ -29,7 +34,8 @@
 # is also why the leg is a typed function and not a shell loop: a loop
 # needs `i=0`.
 #
-# Markers: PRESENCE assertions in step order within a leg (each leg's lines
+# Markers: PRESENCE assertions in step order within a leg (the clock's two
+# are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and one
 # COUNT: the sweep's 2,176 `spawn` lines, each alone on its line, counted
 # over the whole capture (the definition's echo carries the words inside a
@@ -122,6 +128,17 @@ expect_before {
     }
 }
 
+# --- 0. the clock (plan 09-04): the RTC read once at boot, and nsec() ----
+# The date is as the RTC gave it (UTC) — a year of 2021 or later is the
+# "past 2020" sanity the plan asks of the epoch; the RTC's battery or the
+# host's clock being wrong shows here by the year.  Both lines follow the
+# timer's early in boot, so a boot that has not printed them in two
+# minutes never will (the RED on the kernel without the clock, kept).
+set timeout 120
+stage clock-epoch {clock: 20(2[1-9]|[3-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]) [0-9][0-9]:[0-9][0-9]:[0-9][0-9] UTC read once from the mc146818 RTC}
+stage clock-nsec {clock: nsec\(\) answers [1-9][0-9]+}
+set timeout 600
+
 # --- 1. the chain's rc prompt (rcmain's default '% ') ------------------
 stage boot-prompt {% }
 # After the prompt every stage is the program's own line or the shell's
@@ -208,5 +225,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), and the exit sweep reused the table's slots"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), the exit sweep reused the table's slots, and nsec() answers from the RTC"
 exit 0

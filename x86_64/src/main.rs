@@ -317,6 +317,10 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     // programming and the first arm.  Its tick sweep carries the
     // console-RX echo, so serial input goes live the moment ticks do.
     platform::q35::timer::init();
+    // The clock: the RTC is read ONCE here — the TSC rate is known, and
+    // no userland exists yet — and the epoch anchored to the counter
+    // (plan 09-04: nsec() and #c/bintime answer from it from here on).
+    platform::q35::rtc::init();
 
     // The IOAPIC: MADT-driven (base + GSI base + the IntSrcOverride
     // fold — D-06, zero hardcoded GSIs), every RTE masked for a known

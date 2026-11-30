@@ -20,6 +20,9 @@ pub mod netgate;
 #[cfg(any(test, dev_churn))]
 pub mod churngate;
 pub mod pci;
+/// The mc146818 real-time clock: the epoch for `nsec()` and `#c/bintime`
+/// (plan 09-04).
+pub mod rtc;
 pub mod timer;
 
 use core::cell::SyncUnsafeCell;

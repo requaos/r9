@@ -89,6 +89,11 @@ pub struct TimerState {
     pub tsc_delta: u64,
     /// Periodic: LAPIC ICR count per tick interval.
     pub icr: u32,
+    /// The resolved TSC rate in Hz (printed at init; published since
+    /// 2026-11-30 so a nanosecond clock can scale the counter and the
+    /// Tos the kernel seeds can carry it — plan 09-04).  0 never: init
+    /// resolves the rate before it builds a state, in either mode.
+    pub tsc_hz: u64,
 }
 
 /// What a tick must perform to re-arm (the re-arm-FIRST discipline: a
@@ -194,7 +199,7 @@ pub fn init() {
             // SAFETY: CPUID.1.ECX[24] is set (mode == TscDeadline) — the
             // MSR write is gated exactly per the prohibition.
             unsafe { cpu::wrmsr(MSR_IA32_TSC_DEADLINE, cpu::rdtsc() + delta) };
-            TimerState { mode, tsc_delta: delta, icr: 0 }
+            TimerState { mode, tsc_delta: delta, icr: 0, tsc_hz }
         }
         TimerMode::Periodic => {
             // The LAPIC countdown rate is NOT the TSC rate (the in-kernel
@@ -224,7 +229,7 @@ pub fn init() {
             // TSC-deadline timer): the SIPI went out one cycle after
             // INIT and the online poll gave up ~0.4 ms later, before
             // the AP had run ap_main (measured live, TCG, 27-11).
-            TimerState { mode, tsc_delta: tsc_delta(tsc_hz, TICK_MS).unwrap_or(0), icr }
+            TimerState { mode, tsc_delta: tsc_delta(tsc_hz, TICK_MS).unwrap_or(0), icr, tsc_hz }
         }
     };
 
@@ -233,6 +238,14 @@ pub fn init() {
     // inside the arming window (IF=0), before any tick reader can run;
     // the cell is never written again.
     unsafe { *STATE.get() = Some(state) }
+}
+
+/// The TSC rate the timer was armed with, in Hz (plan 09-04: the RTC's
+/// nanosecond clock scales the counter by it, the Tos the kernel seeds
+/// carries it as `cyclefreq`).  None before init (and after an init that
+/// failed loudly).
+pub fn tsc_hz() -> Option<u64> {
+    state().map(|state| state.tsc_hz)
 }
 
 /// The timer interrupt handler (IRQ context, from trap's dispatch —
@@ -683,6 +696,7 @@ mod tests {
             mode: TimerMode::TscDeadline,
             tsc_delta: 102_400_000,
             icr: 0,
+            tsc_hz: 2_048_000_000,
         };
         let ticks = AtomicU64::new(41);
         let (rearm, prev) = tick_plan(&state, 1_000_000, &ticks);
@@ -690,7 +704,7 @@ mod tests {
         assert_eq!(ticks.load(Ordering::Relaxed), 42);
         assert_eq!(rearm, Rearm::TscDeadline(1_000_000 + 102_400_000));
         // Periodic shape: ICR rewrite, same single increment.
-        let state = TimerState { mode: TimerMode::Periodic, tsc_delta: 0, icr: 625_000 };
+        let state = TimerState { mode: TimerMode::Periodic, tsc_delta: 0, icr: 625_000, tsc_hz: 0 };
         let ticks = AtomicU64::new(0);
         let (rearm, prev) = tick_plan(&state, 7_777_777, &ticks);
         assert_eq!(prev, 0);

@@ -7,7 +7,8 @@
 //! DEMAND-loaded at first touch by the ring-3 `#PF` pager (`fault.rs`).
 //! Only the top-of-stack seed page, the deeper eager stack and the Tos
 //! slot are mapped at install — the first instruction needs its initial
-//! [argc][argv] block resident.  A cold text/data/bss page faults into the
+//! [argc][argv] block resident — and the one Tos field the kernel writes,
+//! `cyclefreq`, is written there (plan 09-04).  A cold text/data/bss page faults into the
 //! kernel, which fills it from the proc's byte source (or zeroes it) and
 //! retries the faulting instruction.
 //!
@@ -33,9 +34,17 @@ use crate::proc::{phys_ptr_mut, ByteBacking, ByteSource, Proc, ProcState, SegKin
 use crate::usermem::UserAddressSpace;
 
 /// Harvey sizeof(Tos) on amd64 (sys/include/tos.h: the same 88 bytes —
-/// identical pointer/long sizes) — the Tos page is mapped zeroed; r9
-/// never writes Tos fields this phase (cheap insurance only).
+/// identical pointer/long sizes) — the Tos page is mapped zeroed, and one
+/// field of it is written at exec (below).
 const TOS_SIZE: usize = 88;
+/// `tos->cyclefreq`'s offset in Tos: after the 40-byte `prof` struct.
+/// The ONE field the kernel writes (plan 09-04): the TSC rate the timer
+/// measured, so a program's cycle counts need no calibration of their
+/// own; zero when the calibration failed (the header's "0 otherwise").
+/// Every other field stays as the page was mapped — zero: pid, the
+/// cycle counters, the scratch words (the last eight bytes of the page
+/// are r9's own, for thread-private storage — Phase 9's D-03).
+const TOS_CYCLEFREQ: usize = 40;
 
 /// 14-06: the eagerly-mapped stack depth at exec — the no-pager era's
 /// stand-in for the aarch64 demand-paged stack: the chain's boot(8)
@@ -347,9 +356,13 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     // donor's placement (sysexec: `stack = TSTKTOP-sizeof(Tos)`), NOT
     // below the seed pages: the stack grows DOWN, so at the top only
     // the struct's 88 bytes ever sit above the arg block.  The page is
-    // zeroed; r9 writes no Tos fields (libc's plock reads tos->pid and
-    // tolerates zero/garbage; getpid reads #c/pid).
+    // zeroed; of Tos the kernel writes one field, cyclefreq (plan 09-04),
+    // and no other: libc's plock reads tos->pid and tolerates zero
+    // (getpid reads #c/pid), its profiler scales by cyclefreq when it is
+    // non-zero and not otherwise.
     let tos_va = seed_tos_va();
+    let cyclefreq = crate::platform::q35::timer::tsc_hz().unwrap_or(0);
+    write_stack_bytes(proc, tos_va + TOS_CYCLEFREQ, &cyclefreq.to_le_bytes())?;
 
     // Write [argc][argv0]…[nil] + strings through the pages' kernel
     // aliases.  Layout ascending from user_sp (the execregs contract —
