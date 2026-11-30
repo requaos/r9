@@ -78,6 +78,8 @@ fn kind_code(kind: SegKind) -> u64 {
         SegKind::Bss => 2,
         SegKind::Stack => 3,
         SegKind::Tos => 4,
+        SegKind::Attached => 5,
+        SegKind::AttachedReadOnly => 6,
     }
 }
 
@@ -87,7 +89,12 @@ fn kind_of(code: u64) -> SegKind {
         1 => SegKind::Data,
         2 => SegKind::Bss,
         3 => SegKind::Stack,
-        _ => SegKind::Tos,
+        4 => SegKind::Tos,
+        // Plan 09-05's attached segments: code 7 is never written, and a
+        // record read back with it is a corrupt table, not a kind.
+        5 => SegKind::Attached,
+        6 => SegKind::AttachedReadOnly,
+        _ => unreachable!("mapping log: kind code {code} is not one of the six"),
     }
 }
 
@@ -135,7 +142,15 @@ mod tests {
     #[test]
     fn a_mapping_record_round_trips_through_the_log_for_every_kind() {
         let before = frames_outstanding();
-        let kinds = [SegKind::Text, SegKind::Data, SegKind::Bss, SegKind::Stack, SegKind::Tos];
+        let kinds = [
+            SegKind::Text,
+            SegKind::Data,
+            SegKind::Bss,
+            SegKind::Stack,
+            SegKind::Tos,
+            SegKind::Attached,
+            SegKind::AttachedReadOnly,
+        ];
         let mut log = MappingLog::new();
         for (i, kind) in kinds.iter().enumerate() {
             let va = 0x7fff_ffff_f000 - i * 0x20_0000;

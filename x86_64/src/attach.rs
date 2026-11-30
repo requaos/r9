@@ -1,0 +1,502 @@
+//! Attached segments' arithmetic (plan 09-05, STD-K03; the donor's
+//! `segattach(2)` and `segment.c`): the classes and the two attributes,
+//! the rounding, the overlap test, the hole search for `va == 0`, exec's
+//! division of the list, and the span `segfree` releases.  Pure — no page
+//! table, no lock — so the host tests pin every rule; `proc.rs` keeps the
+//! list in `Segments`, the syscall and the fault path call in here.
+
+use alloc::vec::Vec;
+
+use port::mem::{PAGE_SIZE_4K, VirtRange};
+
+/// `SG_RONLY` (libc.h): only read access to the segment — the guard page
+/// of a thread stack is a read-only page at its foot.
+pub const SG_RONLY: u64 = 0o40;
+/// `SG_CEXEC`: the segment is detached when the process execs.  These
+/// two are the attributes; every other bit of `attr` comes to nothing
+/// (the donor clears `SG_TYPE`, its three class bits, and sets the
+/// class's own; here the class is its own field).
+pub const SG_CEXEC: u64 = 0o100;
+
+/// The most attached segments one process holds (the donor's table is
+/// `NSEG` = 16 for everything, its five fixed segments included).
+pub const MAX_ATTACHED: usize = 16;
+
+/// The two classes every system has (segattach(2)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// `memory`: private — copied at fork.
+    Memory,
+    /// `shared`: shared by physical page at fork, and inherited across
+    /// exec unless the attribute says otherwise.
+    Shared,
+}
+
+impl Class {
+    /// The class a name names; any other name is no class.
+    pub fn from_name(name: &[u8]) -> Option<Class> {
+        match name {
+            b"memory" => Some(Class::Memory),
+            b"shared" => Some(Class::Shared),
+            _ => None,
+        }
+    }
+}
+
+/// One attached segment: its pages, its class and its attributes.  The
+/// range is a plain pair so the record is `Copy` (`VirtRange` is not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachedSeg {
+    /// The first byte's address, page-aligned.
+    pub base: usize,
+    /// One past the last byte's address, page-aligned.
+    pub top: usize,
+    /// The `shared` class: pages shared at fork by physical page.
+    pub shared: bool,
+    /// `SG_RONLY`: every page maps read-only.
+    pub ronly: bool,
+    /// `SG_CEXEC`: released at exec.
+    pub cexec: bool,
+}
+
+impl AttachedSeg {
+    /// The segment's pages as a range (the kernel's paths use `base` and
+    /// `top`; the tests compare ranges).
+    #[cfg(test)]
+    pub fn range(&self) -> VirtRange {
+        VirtRange::with_end(self.base, self.top)
+    }
+
+    /// Whether `va` lies in the segment.
+    pub fn contains(&self, va: usize) -> bool {
+        self.base <= va && va < self.top
+    }
+}
+
+/// Why segattach, segdetach or segfree refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachError {
+    /// "bad arg in system call": a `va` at or above `ustop` or rounding
+    /// to 0, a length that rounds to 0, a class not known, an address in
+    /// no attached segment, a span that leaves its segment.
+    BadArg,
+    /// "segments overlap".
+    Overlap,
+    /// "virtual memory exhausted": sixteen segments attached, or no hole
+    /// below `ustop` for this one.
+    NoRoom,
+}
+
+impl AttachError {
+    /// The errstr the syscall answers with.
+    pub const fn message(self) -> &'static str {
+        match self {
+            AttachError::BadArg => "bad arg in system call",
+            AttachError::Overlap => "segments overlap",
+            AttachError::NoRoom => "virtual memory exhausted",
+        }
+    }
+}
+
+/// Round an address down to its page.
+pub fn round_down_page(va: usize) -> usize {
+    va & !(PAGE_SIZE_4K - 1)
+}
+
+/// Round an address up to a page (an overflow is refused by the caller's
+/// checked arithmetic, so this one saturates rather than wraps).
+pub fn round_up_page(va: usize) -> usize {
+    va.saturating_add(PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1)
+}
+
+/// Whether `[start, end)` meets the range at all.
+pub fn overlaps(range: &VirtRange, start: usize, end: usize) -> bool {
+    start < range.0.end && range.0.start < end
+}
+
+/// The hole `segattach` takes for `va == 0` (the donor's walk: from the
+/// stack segment's base down, below every segment the candidate would
+/// meet), for a length already rounded up.  The lowest base among the
+/// segments a candidate meets is the next top, so the walk only ever
+/// goes down and ends.
+pub fn find_hole(
+    images: &[VirtRange],
+    attached: &[AttachedSeg],
+    len: usize,
+    ustop: usize,
+) -> Result<usize, AttachError> {
+    if len == 0 {
+        return Err(AttachError::BadArg);
+    }
+    let mut top = ustop;
+    loop {
+        let Some(base) = top.checked_sub(len).filter(|base| *base != 0) else {
+            return Err(AttachError::NoRoom);
+        };
+        let mut next = None;
+        let mut consider = |start: usize, end: usize| {
+            if start < top && base < end && next.is_none_or(|low: usize| start < low) {
+                next = Some(start);
+            }
+        };
+        for range in images {
+            consider(range.0.start, range.0.end);
+        }
+        for seg in attached {
+            consider(seg.base, seg.top);
+        }
+        match next {
+            Some(low) => top = low,
+            None => return Ok(base),
+        }
+    }
+}
+
+/// What `segattach(attr, class, va, len)` attaches: the range, the class
+/// and the attributes, or why it refused.  `images` are the process's
+/// other segments (the image's five ranges) and `attached` its attached
+/// ones; `ustop` the ceiling a non-zero `va` must stay under.
+pub fn attach(
+    images: &[VirtRange],
+    attached: &[AttachedSeg],
+    class: Class,
+    attr: u64,
+    va: usize,
+    len: usize,
+    ustop: usize,
+) -> Result<AttachedSeg, AttachError> {
+    if va != 0 && va >= ustop {
+        return Err(AttachError::BadArg);
+    }
+    // The page's rounding: va down to its page, va + len up to the next
+    // one — so the span the caller asked for lies whole inside.  (A
+    // rounded length added to the rounded base falls short of va + len
+    // whenever va is unaligned: the first test run caught it.)
+    let Some(end) = va.checked_add(len) else {
+        return Err(AttachError::BadArg);
+    };
+    let len = round_up_page(end) - round_down_page(va);
+    if len == 0 {
+        return Err(AttachError::BadArg);
+    }
+    if attached.len() >= MAX_ATTACHED {
+        return Err(AttachError::NoRoom);
+    }
+    let base = if va == 0 {
+        find_hole(images, attached, len, ustop)?
+    } else {
+        let base = round_down_page(va);
+        if base == 0 {
+            return Err(AttachError::BadArg);
+        }
+        base
+    };
+    let top = base + len;
+    let meets = |start: usize, end: usize| start < top && base < end;
+    if images.iter().any(|r| meets(r.0.start, r.0.end))
+        || attached.iter().any(|seg| meets(seg.base, seg.top))
+    {
+        return Err(AttachError::Overlap);
+    }
+    Ok(AttachedSeg {
+        base,
+        top,
+        shared: class == Class::Shared,
+        ronly: attr & SG_RONLY != 0,
+        cexec: attr & SG_CEXEC != 0,
+    })
+}
+
+/// Exec's division of the list: the segments that survive the new image
+/// (no `SG_CEXEC`, meeting none of its ranges) and those released with
+/// everything else.
+pub fn partition_for_exec(
+    attached: &[AttachedSeg],
+    image: &[VirtRange],
+) -> (Vec<AttachedSeg>, Vec<AttachedSeg>) {
+    let mut kept = Vec::new();
+    let mut released = Vec::new();
+    for seg in attached {
+        let meets_image = image.iter().any(|r| overlaps(r, seg.base, seg.top));
+        if seg.cexec || meets_image {
+            released.push(*seg);
+        } else {
+            kept.push(*seg);
+        }
+    }
+    (kept, released)
+}
+
+/// The page-aligned span `segfree(va, len)` releases inside the segment
+/// `[base, top)` the first byte lies in, or why it refused: the span
+/// must lie in that segment.
+pub fn span_within(
+    base: usize,
+    top: usize,
+    va: usize,
+    len: usize,
+) -> Result<VirtRange, AttachError> {
+    let from = round_down_page(va);
+    let Some(to) = va.checked_add(len).map(round_up_page) else {
+        return Err(AttachError::BadArg);
+    };
+    if from < base || to > top {
+        return Err(AttachError::BadArg);
+    }
+    Ok(VirtRange::with_end(from, to))
+}
+
+/// Whether a break grown to `addr` would run into an attached segment:
+/// the range `[old_end, addr)` meets one.
+pub fn break_meets_segment(attached: &[AttachedSeg], old_end: usize, addr: usize) -> bool {
+    attached.iter().any(|seg| old_end < seg.top && seg.base < addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USTOP: usize = 0x7fff_efff_f000;
+    const K: usize = PAGE_SIZE_4K;
+
+    /// An image's five ranges in the shape install_image builds: text at
+    /// 2 MiB, data at 4 MiB, bss beyond it, the stack window, the Tos.
+    fn image() -> Vec<VirtRange> {
+        vec![
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_2000),
+            VirtRange::with_end(0x40_2000, 0x40_3000),
+            VirtRange::with_end(USTOP, USTOP + 16 * 1024 * 1024),
+            VirtRange::with_end(USTOP + 16 * 1024 * 1024 - 2 * K, USTOP + 16 * 1024 * 1024 - K),
+        ]
+    }
+
+    fn seg(range: VirtRange, shared: bool, ronly: bool, cexec: bool) -> AttachedSeg {
+        AttachedSeg { base: range.0.start, top: range.0.end, shared, ronly, cexec }
+    }
+
+    #[test]
+    fn the_classes_are_the_donors_two_names() {
+        assert_eq!(Class::from_name(b"memory"), Some(Class::Memory));
+        assert_eq!(Class::from_name(b"shared"), Some(Class::Shared));
+        assert_eq!(Class::from_name(b"lock"), None, "the lock class is machine-specific");
+        assert_eq!(Class::from_name(b""), None);
+        assert_eq!(Class::from_name(b"Memory"), None);
+    }
+
+    /// va and len are rounded as the page says — va down, va + len up —
+    /// and the two attributes are the ones kept; the class is by name.
+    #[test]
+    fn attach_rounds_the_range_and_keeps_the_two_attributes() {
+        let ro =
+            attach(&image(), &[], Class::Memory, SG_RONLY, 0x1000_0123, 2 * K + 1, USTOP).unwrap();
+        assert_eq!(
+            ro.range(),
+            VirtRange::with_end(0x1000_0000, 0x1000_3000),
+            "va down, va+len up: 0x1000_0123 + 0x2001"
+        );
+        assert!(ro.ronly && !ro.shared && !ro.cexec);
+        // An unaligned va with a page's length reaches into its third page.
+        let s = attach(&image(), &[], Class::Memory, 0, 0x1000_1800, K, USTOP).unwrap();
+        assert_eq!(
+            s.range(),
+            VirtRange::with_end(0x1000_1000, 0x1000_3000),
+            "va + len rounded up, not the length"
+        );
+        // An aligned va and length are unchanged.
+        let s = attach(&image(), &[], Class::Memory, 0, 0x1000_2000, 2 * K, USTOP).unwrap();
+        assert_eq!(s.range(), VirtRange::with_end(0x1000_2000, 0x1000_4000));
+        let s =
+            attach(&image(), &[], Class::Shared, SG_CEXEC | 0o7 | 0o2000, 0x2000_0000, K, USTOP)
+                .unwrap();
+        assert!(
+            s.shared && s.cexec && !s.ronly,
+            "the class bits (0o7) and unknown attribute bits come to nothing"
+        );
+        assert_eq!(s.range(), VirtRange::with_end(0x2000_0000, 0x2000_1000));
+    }
+
+    #[test]
+    fn attach_refuses_what_the_page_refuses() {
+        let images = image();
+        // va at or above ustop.
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, USTOP, K, USTOP),
+            Err(AttachError::BadArg)
+        );
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, usize::MAX, K, USTOP),
+            Err(AttachError::BadArg)
+        );
+        // A non-zero va that rounds to 0.
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, 0xfff, K, USTOP),
+            Err(AttachError::BadArg)
+        );
+        // And one just past that boundary stands.
+        assert!(attach(&images, &[], Class::Memory, 0, 0x1000, K, USTOP).is_ok());
+        // A length that rounds to 0.
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, 0x10_0000, 0, USTOP),
+            Err(AttachError::BadArg)
+        );
+        // An overlap with the image's text, with its bss, with the stack
+        // window — and with an attached segment.
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, 0x20_0800, K, USTOP),
+            Err(AttachError::Overlap)
+        );
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, 0x40_2800, 2 * K, USTOP),
+            Err(AttachError::Overlap)
+        );
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, USTOP + K, K, USTOP - K),
+            Err(AttachError::BadArg),
+            "…and above ustop before that"
+        );
+        // A range that would wrap.
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, USTOP - K, usize::MAX, USTOP),
+            Err(AttachError::BadArg)
+        );
+    }
+
+    /// The ceiling applies to a non-zero va only: a hole is searched for
+    /// below ustop, so an attached segment can never sit in the stack
+    /// window — unless the caller names an address there, which the
+    /// ceiling refuses.
+    #[test]
+    fn a_non_zero_va_stays_below_ustop() {
+        let images = image();
+        // Just under ustop is fine.
+        assert!(attach(&images, &[], Class::Memory, 0, USTOP - K, K, USTOP).is_ok());
+        // Crossing ustop into the stack window: overlap with the stack.
+        assert_eq!(
+            attach(&images, &[], Class::Memory, 0, USTOP - K, 2 * K, USTOP),
+            Err(AttachError::Overlap)
+        );
+    }
+
+    /// va == 0 takes the first hole below ustop from the top down: the
+    /// first segment ends at ustop, the next below it, and a third that
+    /// would not fit between two others lands below the lower one.
+    #[test]
+    fn a_zero_va_takes_the_first_hole_below_ustop() {
+        let images = image();
+        let a = attach(&images, &[], Class::Memory, 0, 0, 4 * K, USTOP).unwrap();
+        assert_eq!(a.range(), VirtRange::with_end(USTOP - 4 * K, USTOP));
+        let b = attach(&images, &[a], Class::Memory, 0, 0, 2 * K, USTOP).unwrap();
+        assert_eq!(
+            b.range(),
+            VirtRange::with_end(USTOP - 6 * K, USTOP - 4 * K),
+            "directly below the first"
+        );
+        // A gap too small for the next one: it goes below.
+        let c = attach(&images, &[a, b], Class::Shared, 0, 0x1000_0000, 3 * K, USTOP).unwrap();
+        assert_eq!(
+            c.range(),
+            VirtRange::with_end(0x1000_0000, 0x1000_3000),
+            "not below ustop: named"
+        );
+        let d = attach(&images, &[a, c], Class::Memory, 0, 0, 4 * K, USTOP).unwrap();
+        assert_eq!(
+            d.range(),
+            VirtRange::with_end(USTOP - 8 * K, USTOP - 4 * K),
+            "a and c leave it a hole of 4 pages"
+        );
+        // A hole search that runs out of room below the image.
+        let big = attach(&images, &[], Class::Memory, 0, 0, USTOP - 0x30_0000, USTOP);
+        assert_eq!(
+            big,
+            Err(AttachError::NoRoom),
+            "it cannot fit above the image without meeting it"
+        );
+        // And exactly the room above the image's top fits.
+        let top = image().iter().map(|r| r.0.end).filter(|end| *end < USTOP).max().unwrap();
+        let fit = attach(&images, &[], Class::Memory, 0, 0, USTOP - top, USTOP).unwrap();
+        assert_eq!(fit.range(), VirtRange::with_end(top, USTOP));
+    }
+
+    /// Sixteen attached segments, no more.
+    #[test]
+    fn sixteen_segments_at_most() {
+        let images = image();
+        let mut attached = Vec::new();
+        for _ in 0..MAX_ATTACHED {
+            attached.push(attach(&images, &attached, Class::Memory, 0, 0, K, USTOP).unwrap());
+        }
+        assert_eq!(
+            attach(&images, &attached, Class::Memory, 0, 0, K, USTOP),
+            Err(AttachError::NoRoom)
+        );
+        // Even where a named address would fit.
+        assert_eq!(
+            attach(&images, &attached, Class::Memory, 0, 0x8000_0000, K, USTOP),
+            Err(AttachError::NoRoom)
+        );
+    }
+
+    /// Exec releases a `SG_CEXEC` segment and one meeting the new image,
+    /// and keeps the rest.
+    #[test]
+    fn exec_divides_the_list() {
+        let images = image();
+        let keep = seg(VirtRange::with_end(0x1000_0000, 0x1001_0000), true, false, false);
+        let cexec = seg(VirtRange::with_end(0x2000_0000, 0x2001_0000), false, false, true);
+        let meets = seg(VirtRange::with_end(0x40_1800, 0x40_2800), false, true, false);
+        let (kept, released) = partition_for_exec(&[keep, cexec, meets], &images);
+        assert_eq!(kept, vec![keep]);
+        assert_eq!(released, vec![cexec, meets], "released in list order");
+        // A range ending exactly at the image's text start does not meet it.
+        let beside = seg(VirtRange::with_end(0x1f_f000, 0x20_0000), false, false, false);
+        assert_eq!(partition_for_exec(&[beside], &images).0, vec![beside]);
+    }
+
+    /// segfree's span is the page-rounded part of the segment the
+    /// arguments name, and nothing outside it.
+    #[test]
+    fn segfree_names_a_span_inside_the_segment() {
+        let s = seg(VirtRange::with_end(0x1000_0000, 0x1000_8000), false, false, false);
+        let within = |va, len| span_within(s.base, s.top, va, len);
+        assert_eq!(
+            within(0x1000_0123, 2 * K + 1),
+            Ok(VirtRange::with_end(0x1000_0000, 0x1000_3000))
+        );
+        assert_eq!(within(0x1000_0000, 0x8000), Ok(s.range()), "the whole segment");
+        assert_eq!(within(0x1000_7000, 2 * K), Err(AttachError::BadArg), "past the top");
+        assert_eq!(within(0x0fff_f000, K), Err(AttachError::BadArg), "below the base");
+        assert_eq!(
+            within(0x1000_1000, usize::MAX),
+            Err(AttachError::BadArg),
+            "a length that wraps"
+        );
+        // Zero length rounds to nothing: an empty span inside the segment.
+        assert_eq!(
+            within(0x1000_2123, 0),
+            Ok(VirtRange::with_end(0x1000_2000, 0x1000_3000)),
+            "va+len rounds up"
+        );
+    }
+
+    /// The break cannot grow into an attached segment.
+    #[test]
+    fn the_break_stops_at_an_attached_segment() {
+        let s = seg(VirtRange::with_end(0x5000_0000, 0x5001_0000), false, false, false);
+        assert!(!break_meets_segment(&[s], 0x40_3000, 0x5000_0000), "ending at its base is fine");
+        assert!(break_meets_segment(&[s], 0x40_3000, 0x5000_0001));
+        assert!(
+            !break_meets_segment(&[s], 0x5001_0000, 0x6000_0000),
+            "starting at its top is fine"
+        );
+        assert!(break_meets_segment(&[s], 0x5000_8000, 0x5000_9000), "inside it");
+    }
+
+    /// The error strings are the donor's.
+    #[test]
+    fn the_errors_are_the_donors() {
+        assert_eq!(AttachError::BadArg.message(), "bad arg in system call");
+        assert_eq!(AttachError::Overlap.message(), "segments overlap");
+        assert_eq!(AttachError::NoRoom.message(), "virtual memory exhausted");
+    }
+}

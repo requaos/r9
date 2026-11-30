@@ -149,7 +149,19 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
             }
             return;
         }
-        unresolvable(frame, cr2, if err.write { "write" } else { "access" });
+        // A write to a read-only attached segment's page is the guard
+        // page of a thread stack (plan 09-05): named as what it is.
+        let guard = err.write
+            && proc
+                .mapping_log
+                .get(page_va)
+                .is_some_and(|rec| rec.kind == SegKind::AttachedReadOnly);
+        let access = match (err.write, guard) {
+            (true, true) => "write to a read-only segment",
+            (true, false) => "write",
+            (false, _) => "access",
+        };
+        unresolvable(frame, cr2, access);
     }
 
     // A present-leaf write to text is never a demand fault.
@@ -165,6 +177,11 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         // The stack range IS the 16 MiB growth bound — a Stack
         // classification is always in-bounds.
         Some(SegKind::Stack) => page_in_zeroed(&mut proc, page_va, SegKind::Stack),
+        // An attached segment's page (plan 09-05): demand-zero, mapped
+        // with the leaf its kind names — read-only under SG_RONLY.
+        Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
+            page_in_zeroed(&mut proc, page_va, kind)
+        }
         None => unresolvable(frame, cr2, "unmapped"),
     };
     if let Err(reason) = resolved {
@@ -352,12 +369,15 @@ fn record_mapping(proc: &mut Proc, page_va: usize, pa: u64, kind: SegKind) -> Re
     proc.mapping_log.insert(MappingRecord::at(page_va, pa as usize, kind))
 }
 
-/// Page-in a zeroed bss/stack/tos page.  `alloc_phys_page` already zeroes
-/// the frame through the seam; the mapping is writable, no-execute.
+/// Page-in a zeroed bss/stack/tos/attached page.  `alloc_phys_page`
+/// already zeroes the frame through the seam; the mapping is the kind's
+/// leaf — writable, no-execute, and read-only for an `SG_RONLY` attached
+/// segment's page (plan 09-05), the same leaf the fork's copy arm and
+/// exec's re-map give a record of that kind.
 fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
     let pa = alloc_phys_page().map_err(|_| "fault: phys page alloc failed")?;
     record_mapping(proc, page_va, pa, kind)?;
-    if let Err(reason) = map_user_leaf(proc, page_va, pa, USER_DATA_RW) {
+    if let Err(reason) = map_user_leaf(proc, page_va, pa, kind.pte()) {
         proc.mapping_log.remove(page_va);
         return Err(reason);
     }
@@ -436,6 +456,23 @@ pub(crate) fn ensure_user_resident(
             Some(growth @ (SegKind::Bss | SegKind::Stack | SegKind::Tos)) => {
                 if !mapped {
                     page_in_zeroed(proc, page, growth)?;
+                }
+            }
+            // An attached segment's page (plan 09-05): paged in with its
+            // kind's leaf; a kernel write into a read-only one is refused
+            // as a write to text is — a `read` whose buffer is a guard
+            // page errors, it never maps the guard writable.
+            Some(SegKind::AttachedReadOnly) => {
+                if writable {
+                    return Err("usermem: write to a read-only segment");
+                }
+                if !mapped {
+                    page_in_zeroed(proc, page, SegKind::AttachedReadOnly)?;
+                }
+            }
+            Some(SegKind::Attached) => {
+                if !mapped {
+                    page_in_zeroed(proc, page, SegKind::Attached)?;
                 }
             }
             None => {
