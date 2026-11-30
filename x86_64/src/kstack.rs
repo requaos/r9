@@ -28,7 +28,10 @@
 //! be handed out again at once.  A slot is only returned by the sched
 //! loop's deferred reap, after the exiting CPU has left the stack
 //! (proc.rs's `reap_moribund`), so a sibling's new proc can never be
-//! started on a stack another CPU still runs on.
+//! started on a stack another CPU still runs on.  It comes back zeroed
+//! ([`free`]): since the exit sweep (proc.rs, plan 09-02) a slot IS
+//! handed out again — until 2026-11-30 none ever was — and a new
+//! process's stack starts as if its pages were the allocator's.
 //!
 //! The arena sits below the 1 GiB alias ceiling today.  [`top_va`] is
 //! the ONE place a stack's VA is derived: rebuilding the kernel's map of
@@ -181,15 +184,46 @@ mod live {
         FREE.alloc().map(|slot| base + slot as u64 * SLOT_BYTES)
     }
 
-    /// Return the slot whose base PA is `base_pa`.
+    /// Return the slot whose base PA is `base_pa`.  Its mapped pages are
+    /// zeroed first, the way `init` zeroed them once: since the exit
+    /// sweep (plan 09-02, 2026-11-30) a slot is handed out again — until
+    /// then none ever was — and the next process's stack starts from the
+    /// state the first one's did, not from the last one's frames (the
+    /// guard page is unmapped and is not touched).  The zeroing runs
+    /// BEFORE the bit clears: from that moment another CPU may take the
+    /// slot and seed its first frame at its top.  The caller never stands
+    /// on the slot — the deferred reap runs on the Mach scheduler stack,
+    /// and an unwind's on the parent's stack.
     pub fn free(base_pa: u64) {
         let base = BASE.load(Ordering::Acquire);
-        debug_assert!(
-            base != 0 && base_pa >= base && base_pa < base + super::arena_bytes(),
-            "kstack: {base_pa:#x} is not an arena slot"
-        );
+        let in_arena = base != 0
+            && base_pa >= base
+            && base_pa < base + super::arena_bytes()
+            && (base_pa - base).is_multiple_of(SLOT_BYTES);
+        debug_assert!(in_arena, "kstack: {base_pa:#x} is not an arena slot");
+        if !in_arena {
+            return;
+        }
         let slot = ((base_pa - base) / SLOT_BYTES) as usize;
-        debug_assert!(FREE.free(slot), "kstack: slot {base_pa:#x} returned twice");
+        // SAFETY: `base_pa` names a slot of the arena the boot
+        // reservation holds out of the frame allocator (`init`'s
+        // contract, the same span `init` zeroes); the span written is its
+        // mapped part, the guard page below it left alone; and no CPU runs
+        // on it — the slot's bit is still set, so only the caller can be
+        // returning it, and the caller is where the doc above says (the
+        // deferred reap, or an unwind), never on this stack.
+        unsafe {
+            core::ptr::write_bytes(
+                phys_ptr_mut(base_pa + PAGE_SIZE_4K as u64),
+                0,
+                (SLOT_BYTES - PAGE_SIZE_4K as u64) as usize,
+            );
+        }
+        // Evaluated in every build: the bit is what lets the slot be taken
+        // again (inside a `debug_assert!` it was not evaluated in release,
+        // and no slot ever came back there).
+        let returned = FREE.free(slot);
+        debug_assert!(returned, "kstack: slot {base_pa:#x} returned twice");
     }
 
     /// The stack's top VA — the alias of the byte after its last page.
