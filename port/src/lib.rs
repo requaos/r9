@@ -27,6 +27,8 @@ pub mod aead_loop;
 #[forbid(unsafe_code)]
 pub mod allocator;
 #[forbid(unsafe_code)]
+pub mod attach;
+#[forbid(unsafe_code)]
 pub mod bitmapalloc;
 // chan (Phase 4, D-22): the `9P2000.aead` envelope — the 28-byte header, the
 // keyed BLAKE3 packet MAC and the per-direction session keys.  The `fid`

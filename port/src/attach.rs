@@ -4,14 +4,12 @@
 //! division of the list, and the span `segfree` releases.  Pure — no page
 //! table, no lock — so the host tests pin every rule; `proc.rs` keeps the
 //! list in `Segments`, the syscall and the fault path call in here.
-//!
-//! This is `x86_64/src/attach.rs` word for word: nothing here is the
-//! architecture's.  One copy in `port/src` would serve both, and that is
-//! the owner's decision (`port/src` is edited with a diff shown first).
+//! Nothing in it is the architecture's — x86_64 and aarch64 call the same
+//! module — so it lives in `port` (the owner's decision of 2026-11-30).
 
 use alloc::vec::Vec;
 
-use port::mem::{PAGE_SIZE_4K, VirtRange};
+use crate::mem::{PAGE_SIZE_4K, VirtRange};
 
 /// `SG_RONLY` (libc.h): only read access to the segment — the guard page
 /// of a thread stack is a read-only page at its foot.

@@ -15,11 +15,11 @@ use alloc::vec::Vec;
 use core::ptr;
 
 use port::Result;
+use port::attach::AttachedSeg;
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
 use port::paqfs::PaqDir;
 use port::println;
 
-use crate::attach::AttachedSeg;
 use crate::kmem::physaddr_as_ptr_mut_offset_from_kzero;
 use crate::pagealloc;
 use crate::param::KZERO;
@@ -536,7 +536,7 @@ pub fn exec_replace(
     let image = image_ranges(&aout);
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
-    let (kept, released) = crate::attach::partition_for_exec(&attached, &image);
+    let (kept, released) = port::attach::partition_for_exec(&attached, &image);
     let kept_records = proc.detach_attached_pages(&kept);
     if !released.is_empty() {
         port::println!(

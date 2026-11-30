@@ -68,6 +68,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use port::Result;
+use port::attach::AttachedSeg;
 use port::dat::Chan;
 use port::devenv::EnvGroup;
 use port::fdgrp::FdGroup;
@@ -80,7 +81,6 @@ use port::println;
 use port::rendez::RendezGroup;
 use port::smp::LockRank;
 
-use crate::attach::AttachedSeg;
 use crate::kmem::{from_ptr_to_physaddr_offset_from_kzero, physaddr_as_ptr_mut_offset_from_kzero};
 use crate::kstack;
 use crate::maplog::MappingLog;
@@ -229,7 +229,7 @@ pub struct Segments {
 }
 
 /// The most attached segments one process holds.
-pub const MAX_ATTACHED: usize = crate::attach::MAX_ATTACHED;
+pub const MAX_ATTACHED: usize = port::attach::MAX_ATTACHED;
 
 impl Segments {
     /// Classify a faulting user VA.  Only the text range is page-rounded at
@@ -5056,7 +5056,7 @@ mod attach_tests {
         AttachedSeg, LockNode, PAGE_SIZE_4K, PROC_TABLE, Proc, ProcState, SegKind, Segments,
         VirtRange, free_dead_slot, mapping_page_key, release_user_page, share_user_page,
     };
-    use crate::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
+    use port::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
     use crate::vm::{AccessPermission, Entry};
 
     const P: usize = PAGE_SIZE_4K;

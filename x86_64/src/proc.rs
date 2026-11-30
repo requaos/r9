@@ -74,6 +74,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use port::Result;
+use port::attach::AttachedSeg;
 use port::dat::Chan;
 use port::devenv::EnvGroup;
 use port::fdgrp::FdGroup;
@@ -88,7 +89,6 @@ use port::rendez::RendezGroup;
 use port::rfork::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFREND};
 use port::smp::LockRank;
 
-use crate::attach::AttachedSeg;
 use crate::dat::Ureg;
 #[cfg(not(test))]
 use crate::dat::Stack;
@@ -317,7 +317,7 @@ pub struct Segments {
 }
 
 /// The most attached segments one process holds.
-pub const MAX_ATTACHED: usize = crate::attach::MAX_ATTACHED;
+pub const MAX_ATTACHED: usize = port::attach::MAX_ATTACHED;
 
 impl Segments {
     /// Classify a user VA (exec.rs's eager map records byte-exact
@@ -5472,7 +5472,7 @@ mod fdgrp_release_tests {
 #[cfg(test)]
 mod attach_tests {
     use super::*;
-    use crate::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
+    use port::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
     use port::rfork::RFPROC;
 
     const P: usize = PAGE_SIZE_4K;
@@ -5781,7 +5781,7 @@ mod attach_tests {
         // va + len reaches into the third, which rounds up to its own
         // boundary: still the middle page alone.
         let span =
-            crate::attach::span_within(base, base + 3 * P, base + P + 0x123, P - 0x123).unwrap();
+            port::attach::span_within(base, base + 3 * P, base + P + 0x123, P - 0x123).unwrap();
         assert_eq!(span, VirtRange::with_end(base + P, base + 2 * P));
         assert_eq!(proc.release_pages(span.0.start, span.0.end), 1);
         assert_eq!(frames_outstanding(), out - 1);

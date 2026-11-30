@@ -277,7 +277,7 @@ fn install_image(
     name: &str,
     args: &[&[u8]],
     aout: &AoutHeader,
-    attached: Vec<crate::attach::AttachedSeg>,
+    attached: Vec<port::attach::AttachedSeg>,
 ) -> Result<(usize, usize)> {
     // Record the segment map and the byte source.
     let [text, data, bss, stack, tos] = image_ranges(aout);
@@ -549,7 +549,7 @@ pub fn exec_replace(
     let image = image_ranges(&aout);
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
-    let (kept, released) = crate::attach::partition_for_exec(&attached, &image);
+    let (kept, released) = port::attach::partition_for_exec(&attached, &image);
     let kept_records = proc.detach_attached_pages(&kept);
     if !released.is_empty() {
         port::println!(

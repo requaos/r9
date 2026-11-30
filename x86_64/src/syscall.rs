@@ -24,6 +24,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use port::attach::{AttachError, Class, attach};
 use port::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
     DEV_ROOT, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
@@ -33,7 +34,6 @@ use port::namec::{self, NamecMode, PATHMAX};
 use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
 use port::println;
 
-use crate::attach::{AttachError, Class, attach};
 use crate::dat::Ureg;
 use crate::exec;
 use crate::proc::{self, ByteBacking, Proc, ProcState, SegKind, ERRMAX};
@@ -1194,7 +1194,7 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
     // Plan 09-05: the break cannot grow into an attached segment — the
     // heap and the segments share the room below USTOP.
-    if crate::attach::break_meets_segment(&proc.segments.as_ref().unwrap().attached, old_end, addr)
+    if port::attach::break_meets_segment(&proc.segments.as_ref().unwrap().attached, old_end, addr)
     {
         return brk_failed(proc, addr, "brk: segments overlap");
     }
@@ -2149,8 +2149,8 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         .find(|range| range.0.contains(&va))
         .map(|range| {
             (
-                crate::attach::round_down_page(range.0.start),
-                crate::attach::round_up_page(range.0.end),
+                port::attach::round_down_page(range.0.start),
+                port::attach::round_up_page(range.0.end),
             )
         });
     let Some((base, top)) =
@@ -2158,7 +2158,7 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     else {
         return err(proc, AttachError::BadArg.message());
     };
-    let span = match crate::attach::span_within(base, top, va, len) {
+    let span = match port::attach::span_within(base, top, va, len) {
         Ok(span) => span,
         Err(reason) => return err(proc, reason.message()),
     };
