@@ -10,6 +10,12 @@
 //! the final crate only (in `RUSTFLAGS` it fails the host's build scripts);
 //! the entry is the text segment's first byte; `_start` calls the C `main`
 //! rustc generates.
+//!
+//! A RAW program — one whose root says `#![no_std]` (plan 09-05's `segtest`) —
+//! links no std, so it brings its own `_start` (the overlay's `rt.rs` is std's)
+//! and names its syscalls through the overlay's `raw.rs`, included by path; it
+//! is built against `core` alone, by the same three steps and to the same
+//! `a.out`.
 
 use std::{
     path::{Path, PathBuf},
@@ -73,7 +79,14 @@ fn sysroot() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(PathBuf::from(String::from_utf8(out.stdout)?.trim()))
 }
 
-/// Build the example `program` for `arch` with `std`.
+/// Whether a program's root makes it a raw program: `#![no_std]` at the
+/// head of a line, as an inner attribute is written.
+pub fn is_raw(root_source: &str) -> bool {
+    root_source.lines().any(|line| line.trim_start().starts_with("#![no_std]"))
+}
+
+/// Build the example `program` for `arch`: with `std`, or raw (see the
+/// module's head).
 pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Result<Built, Box<dyn std::error::Error>> {
     let aout_arch = elf2aout::Arch::from_arch(arch)?;
     let spec = target_spec(workspace, arch);
@@ -103,13 +116,20 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
     println!("== std: applying the r9 overlay to a copy of {}", src.display());
     std_overlay::apply(&src, &overlay, &libstd(workspace).join("overlay/files"))?;
 
-    // 2. std and the program, by build-std against that copy.
+    // 2. std (or core alone, for a raw program) and the program, by
+    //    build-std against that copy.
+    let raw = is_raw(&std::fs::read_to_string(example.join("src").join("main.rs"))?);
+    let build_std = if raw { "core" } else { "std,panic_abort" };
     let target_dir = workspace.join("target/std").join(arch_dir(arch));
     let mut cmd = Command::new(env_or("CARGO", "cargo"));
     cmd.current_dir(&example)
         .env("__CARGO_TESTS_ONLY_SRC_ROOT", &overlay)
         .env("CARGO_TARGET_DIR", &target_dir)
-        .args(["rustc", "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=compiler-builtins-mem"])
+        .args([
+            "rustc",
+            &format!("-Zbuild-std={build_std}"),
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
         .arg("--target")
         .arg(&spec)
         .arg("--")
@@ -164,6 +184,17 @@ mod tests {
         assert_eq!(example_dir(ws, "rhello"), PathBuf::from("/w/sys/src/libstd_r9/examples/rhello"));
         // The path the chain manifest's rust entries name.
         assert_eq!(aout_path(ws, Arch::X86_64, "rhello"), PathBuf::from("/w/target/std/x86_64/rhello.aout"));
+    }
+
+    /// A program is raw when its root says `#![no_std]`; a std program
+    /// (`rhello`) is not, and the words inside a line of prose are not the
+    /// attribute.
+    #[test]
+    fn a_program_is_raw_when_its_root_says_no_std() {
+        assert!(is_raw("//! a raw program.\n#![no_std]\n#![no_main]\nfn main() {}\n"));
+        assert!(is_raw("#![no_std]\n"));
+        assert!(!is_raw("//! It says #![no_std] nowhere that counts.\nfn main() {}\n"));
+        assert!(!is_raw(""));
     }
 
     #[test]

@@ -13,6 +13,8 @@
 #
 # /amd64/bin/rhello is the image's first r9-built member (2026-11-29, Phase
 # 9's D-07): a `rust` entry with no `replaces`, staged from the std build.
+# /amd64/bin/segtest (plan 09-05, STD-K03) is its second: a RAW program —
+# no std, its own entry — built by the same step and staged the same way.
 #
 # Every file maps to the tree file with the same sha256 (identical relative path
 # first, then identical basename, then the lexically first); an unmatched entry fails
@@ -79,6 +81,14 @@ mode = "0755"
 path = "/amd64/bin/rhello"
 source = "rust"
 from = "target/std/x86_64/rhello.aout"
+
+# The segattach family's leg (Phase 9, plan 09-05, STD-K03): a raw
+# program with no writable static, built against core alone by the step
+# that builds rhello (cargo xtask std builds every rust member).
+[[file]]
+path = "/amd64/bin/segtest"
+source = "rust"
+from = "target/std/x86_64/segtest.aout"
 
 [[file]]
 path = "/amd64/bin/rc"

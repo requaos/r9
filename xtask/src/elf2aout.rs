@@ -214,28 +214,34 @@ pub fn convert(elf: &[u8], arch: Arch) -> Result<Vec<u8>, Error> {
         ));
     }
 
-    // The data: the first writable segment, on its boundary.
-    let Some(data) = segs.iter().find(|s| s.writable) else {
-        return layout("no writable segment: the linker script places .data".into());
-    };
-    if data.memsz < data.filesz {
-        return layout("the data segment's memory size is below its file size".into());
-    }
-    if segs.iter().any(|s| s.vaddr > data.vaddr) {
-        return layout(format!(
-            "a segment lies after the data at {:#x}: the a.out has text and data only",
-            segs.iter().filter(|s| s.vaddr > data.vaddr).map(|s| s.vaddr).min().unwrap()
-        ));
+    // The data: the first writable segment, on its boundary — or none,
+    // for a program with no writable static (plan 09-05's raw `segtest`):
+    // its data and bss are then empty, at the address the loader maps
+    // data anyway.
+    let data = segs.iter().find(|s| s.writable);
+    if let Some(data) = data {
+        if data.memsz < data.filesz {
+            return layout("the data segment's memory size is below its file size".into());
+        }
+        if segs.iter().any(|s| s.vaddr > data.vaddr) {
+            return layout(format!(
+                "a segment lies after the data at {:#x}: the a.out has text and data only",
+                segs.iter().filter(|s| s.vaddr > data.vaddr).map(|s| s.vaddr).min().unwrap()
+            ));
+        }
     }
 
     // The text payload: every non-writable segment from INITTEXT up to
-    // the data (the code and the read-only data), in address order.  The
-    // header's 40 bytes at the text base are skipped: the header
-    // replaces them.
+    // the data, when there is one (the code and the read-only data), in
+    // address order.  The header's 40 bytes at the text base are
+    // skipped: the header replaces them.
     let mut text: Vec<u8> = Vec::new();
     let mut next = arch.entry();
     for seg in &segs {
-        if seg.writable || seg.vaddr >= data.vaddr || seg.vaddr < arch.entry() {
+        if seg.writable
+            || data.is_some_and(|data| seg.vaddr >= data.vaddr)
+            || seg.vaddr < arch.entry()
+        {
             continue;
         }
         if seg.vaddr > next {
@@ -260,26 +266,29 @@ pub fn convert(elf: &[u8], arch: Arch) -> Result<Vec<u8>, Error> {
         return layout("empty text".into());
     }
     let text_len = u32::try_from(text.len()).map_err(|_| lay("the text is past 4 GiB".into()))?;
-    let data_len =
-        u32::try_from(data.filesz).map_err(|_| lay("the data is past 4 GiB".into()))?;
-    let bss = u32::try_from(data.memsz - data.filesz)
-        .map_err(|_| lay("the bss is past 4 GiB".into()))?;
-
     // The loader maps data at the next boundary above INITTEXT + text:
-    // the file must say the same address.
+    // the file must say the same address.  (With no data segment, every
+    // segment is in the text, so nothing can lie at that boundary.)
     let want_data = (arch.entry() + text.len() as u64).div_ceil(arch.data_align()) * arch.data_align();
-    if data.vaddr != want_data {
+    let (data_vaddr, data_filesz, data_memsz, data_offset) = match data {
+        Some(data) => (data.vaddr, data.filesz, data.memsz, data.offset),
+        None => (want_data, 0, 0, elf.len()),
+    };
+    if data_vaddr != want_data {
         return layout(format!(
-            "the data is at {:#x}, and the loader would map it at {want_data:#x}",
-            data.vaddr
+            "the data is at {data_vaddr:#x}, and the loader would map it at {want_data:#x}",
         ));
     }
-    let data_end = data.offset.checked_add(data.filesz).filter(|e| *e <= elf.len());
+    let data_len =
+        u32::try_from(data_filesz).map_err(|_| lay("the data is past 4 GiB".into()))?;
+    let bss = u32::try_from(data_memsz - data_filesz)
+        .map_err(|_| lay("the bss is past 4 GiB".into()))?;
+    let data_end = data_offset.checked_add(data_filesz).filter(|e| *e <= elf.len());
     let Some(data_end) = data_end else {
         return layout("the data segment runs past the end of the file".into());
     };
 
-    let mut out = Vec::with_capacity(HDR_SIZE + text.len() + data.filesz);
+    let mut out = Vec::with_capacity(HDR_SIZE + text.len() + data_filesz);
     out.extend_from_slice(&arch.magic().to_be_bytes());
     out.extend_from_slice(&text_len.to_be_bytes());
     out.extend_from_slice(&data_len.to_be_bytes());
@@ -291,7 +300,7 @@ pub fn convert(elf: &[u8], arch: Arch) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&entry.to_be_bytes());
     debug_assert_eq!(out.len(), HDR_SIZE);
     out.extend_from_slice(&text);
-    out.extend_from_slice(&elf[data.offset..data_end]);
+    out.extend_from_slice(&elf[data_offset..data_end]);
     Ok(out)
 }
 
@@ -365,6 +374,31 @@ mod tests {
         assert_eq!(out[HDR_SIZE + 0x10], 0);
         // Then the data, at 40 + text.
         assert_eq!(&out[HDR_SIZE + 0x100..HDR_SIZE + 0x104], &[0x11; 4]);
+    }
+
+    /// A program with no writable static (plan 09-05's raw `segtest`) has
+    /// no writable segment: its data and bss are empty, the text is what
+    /// it holds, and the file carries no data after it.
+    #[test]
+    fn a_program_with_no_writable_segment_has_empty_data_and_bss() {
+        let entry = Arch::Amd64.entry();
+        let e = elf(
+            Arch::Amd64,
+            entry,
+            &[
+                (0x20_0000, R, &[0u8; 40]),
+                (entry, RX, &[0x48, 0x8b, 0x3c]),
+                (entry + 0x80, R, &[0xAB; 0x80]),
+            ],
+            0,
+        );
+        let out = convert(&e, Arch::Amd64).unwrap();
+        assert_eq!(be32(&out, 4), 0x100); // text: the code and the read-only data
+        assert_eq!(be32(&out, 8), 0, "no data");
+        assert_eq!(be32(&out, 12), 0, "no bss");
+        assert_eq!(out.len(), HDR_SIZE + 0x100, "and nothing after it");
+        assert_eq!(&out[HDR_SIZE..HDR_SIZE + 3], &[0x48, 0x8b, 0x3c]);
+        assert_eq!(&out[HDR_SIZE + 0x80..HDR_SIZE + 0x88], &[0xAB; 8]);
     }
 
     #[test]

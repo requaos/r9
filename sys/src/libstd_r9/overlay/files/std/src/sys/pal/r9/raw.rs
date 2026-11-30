@@ -11,9 +11,11 @@
 //!
 //! This is the one module that names a syscall.  Everything it offers the
 //! rest of the overlay is safe to call — the buffers are slices, the path
-//! is checked here — except `brk`, which moves the break under live memory
-//! and is the allocator's to reason about (Phase 9's D-08: the floor
-//! modules are `raw`, `rt` and the allocator's).
+//! is checked here — except the four that change what an address means:
+//! `brk`, which moves the break under live memory and is the allocator's
+//! to reason about; `rfork`, which returns in two processes; and
+//! `segdetach` and `segfree`, which take mappings and their contents away
+//! (Phase 9's D-08: the floor modules are `raw`, `rt` and the allocator's).
 //!
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
@@ -26,14 +28,19 @@ mod nr {
     pub const CLOSE: usize = 4;
     pub const EXITS: usize = 8;
     pub const OPEN: usize = 14;
+    pub const RFORK: usize = 19;
     pub const BRK: usize = 24;
+    pub const SEGATTACH: usize = 30;
+    pub const SEGDETACH: usize = 31;
+    pub const SEGFREE: usize = 32;
     pub const ERRSTR: usize = 41;
+    pub const AWAIT: usize = 47;
     pub const PREAD: usize = 50;
     pub const PWRITE: usize = 51;
 }
 
 /// Plan 9 ERRMAX: the most an error or exit message carries, NUL included.
-const ERRMAX: usize = 128;
+pub const ERRMAX: usize = 128;
 
 // The wire itself.  Each wrapper pushes its arguments below a copy of its
 // return address, so that at the `syscall` the kernel finds the
@@ -176,6 +183,73 @@ pub unsafe fn brk(addr: usize) -> isize {
     // SAFETY: BRK takes one argument, the new break; the caller owns the
     // heap's invariants.
     unsafe { sys1(nr::BRK, addr) }
+}
+
+/// `rfork(2)`: the calling process and, under `RFPROC`, a new one — the
+/// child's pid to the parent, 0 in the child, -1 with `errstr` set.
+///
+/// # Safety
+///
+/// Under `RFPROC` the call returns twice, once in each process, and the
+/// child continues from here in a copy of the address space: a caller
+/// not built for that has undefined behaviour.
+pub unsafe fn rfork(flag: usize) -> isize {
+    debug_assert!(flag <= u32::MAX as usize, "r9 raw::rfork: a flag past 32 bits");
+    // SAFETY: RFORK takes one argument, the flags; what returning in two
+    // processes means is the caller's.
+    unsafe { sys1(nr::RFORK, flag) }
+}
+
+/// `await(2)`: the wait message of the next child that has gone, into
+/// `buf`, NUL-terminated by the kernel; the count is the message's
+/// length, or -1 with `errstr` set when there is none.
+pub fn await_child(buf: &mut [u8]) -> isize {
+    let n = buf.len().min(u32::MAX as usize);
+    debug_assert!(n == buf.len(), "r9 raw::await: a count past 32 bits");
+    // SAFETY: AWAIT takes two arguments, a writable buffer and its size;
+    // the slice is writable for exactly `n` bytes.
+    unsafe { sys2(nr::AWAIT, buf.as_mut_ptr() as usize, n) }
+}
+
+/// `segattach(2)`: a new segment of `class` — `memory` or `shared`,
+/// given NUL-terminated as `open`'s path is — in the calling process,
+/// `len` bytes at `va` (0 lets the kernel place it); its base, or -1
+/// with `errstr` set.  The pages fill with zeros at their first touch.
+pub fn segattach(attr: usize, class: &[u8], va: usize, len: usize) -> isize {
+    debug_assert!(
+        class.last() == Some(&0) && !class[..class.len().saturating_sub(1)].contains(&0),
+        "r9 raw::segattach: the class must end in one NUL and hold no other"
+    );
+    debug_assert!(len <= u32::MAX as usize, "r9 raw::segattach: a length past 32 bits");
+    // SAFETY: SEGATTACH takes four arguments; the class is in this
+    // process's memory, NUL-terminated as checked.
+    unsafe { sys4(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len) }
+}
+
+/// `segdetach(2)`: the attached segment containing `addr` goes.
+///
+/// # Safety
+///
+/// Every address into the segment stops mapping: a caller that keeps one
+/// alive has undefined behaviour.
+pub unsafe fn segdetach(addr: usize) -> isize {
+    // SAFETY: SEGDETACH takes one argument, the address; what the
+    // segment's going means is the caller's.
+    unsafe { sys1(nr::SEGDETACH, addr) }
+}
+
+/// `segfree(2)`: the frames of `len` bytes at `va` go back; the range
+/// stays valid and fills with zeros at its next touch.
+///
+/// # Safety
+///
+/// The span's contents are discarded under it: a caller that keeps live
+/// data there has undefined behaviour.
+pub unsafe fn segfree(va: usize, len: usize) -> isize {
+    debug_assert!(len <= u32::MAX as usize, "r9 raw::segfree: a length past 32 bits");
+    // SAFETY: SEGFREE takes two arguments, the address and the length;
+    // what the span's losing its contents means is the caller's.
+    unsafe { sys2(nr::SEGFREE, va, len) }
 }
 
 /// `pread(2)`: the kernel reads into `buf` and returns the count.

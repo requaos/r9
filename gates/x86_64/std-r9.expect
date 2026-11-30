@@ -19,6 +19,16 @@
 #      plan `nsec()` failed with "nsec: no RTC") — and `#c/bintime` read
 #      twice at boot, advancing.  Three boot lines, staged before the
 #      prompt (the timer line precedes them).
+#   3c. the segattach family (plan 09-05, STD-K03): `/bin/segtest`, a RAW
+#      program — no std, its own entry, the overlay's syscall floor by
+#      path — attaches a stack where the kernel places it and a one-page
+#      SG_RONLY segment at its foot (the guard reads, the stack keeps a
+#      write),
+#      forks a child that writes the guard page and dies BY NAME (the
+#      kernel's line names a write to a read-only segment; the parent
+#      reaps it), frees a page and sees it fill with zeros, shares a
+#      segment with a child and reads the child's write, meets the page's
+#      three refusals, detaches, and exits with the empty message.
 #   4. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
@@ -182,6 +192,26 @@ slow {echo $status}
 stage rhello-status {echo \$status\r+\n(?:[^\n]*\n)*?7\r+\n}
 stage rhello-status-prompt {% }
 
+# --- 4. the segattach family (plan 09-05, STD-K03) ----------------------
+# /bin/segtest is a RAW program — no std, its own entry, the overlay's
+# syscall floor included by path — and what it does is what a std thread
+# will (its stacks are attached segments with a one-page read-only
+# segment at the foot).  The kernel's own line for the child's death is required
+# with the program's: the kill is NAMED, where every other write fault
+# says "write".  (The line is not "unresolvable fault", the fatal marker
+# below: that is a kernel-side diagnosis, this a user process's.)
+slow "/bin/segtest"
+stage segtest-attached {segtest: a stack of 4 pages at 0x[0-9a-f]+, a read-only guard below it}
+stage segtest-pages {segtest: the guard page reads 0, the stack's first page keeps 0x5a5a1234}
+stage segtest-guard-kill {user fault: unresolvable addr=0x[0-9a-f]+ pc=0x[0-9a-f]+ write to a read-only segment pid=[0-9]+ name=segtest}
+stage segtest-reaped {segtest: the child on the guard page: [0-9]+ 0 0 0 fault}
+stage segtest-segfree {segtest: segfree answered 0, its page fills with zeros: reads 0}
+stage segtest-shared {segtest: a shared segment shows the child's write: 0xfeedface}
+stage segtest-refusals {segtest: refusals -1 -1 -1: bad arg in system call \| segments overlap \| bad arg in system call}
+stage segtest-detached {segtest: detached 0 0}
+stage segtest-exited {process [0-9]+ exited: ""}
+stage segtest-prompt {% }
+
 # --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
 # rc's function `f` forks twice at every level and prints `spawn` at each
 # leaf; its argument list loses one word per level.  Eleven words are
@@ -197,7 +227,7 @@ slow {f a a a a a a a a a a a;f a a a a a a a}
 stage spawn-loop {% }
 set timeout 120
 
-# --- 5. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
+# --- 6. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
 set timeout 30
 expect {
@@ -230,5 +260,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

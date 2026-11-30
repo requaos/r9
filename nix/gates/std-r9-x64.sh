@@ -16,6 +16,11 @@
 #     process::id() — exits cleanly, and rc prompts again;
 #   * an argument reaches it (`2 argument(s)`);
 #   * an exit code reaches rc's $status (7): the convention of D-06;
+#   * `/bin/segtest` — a RAW program (no std, its own entry, the overlay's
+#     syscall floor by path), the image's second r9-built member — carries
+#     the segattach family's leg (plan 09-05, STD-K03): a stack with a
+#     one-page read-only segment at its foot, a child dying by name on it,
+#     segfree, a shared segment across a fork, the refusals, detach;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -107,7 +112,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std (the chain image's r9-built member)"
+echo "== workload:     /bin/rhello — a program with ordinary std — and /bin/segtest — a raw program on the segattach family (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
