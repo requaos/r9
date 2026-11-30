@@ -18,9 +18,19 @@
 //! test-1 failure was the PROCEDURE (connect before holding the
 //! conversation open), never the kernel.
 
-use std::sync::Mutex;
+//! The block-loop test drives the real `devether::read` and
+//! `devether::write` with the sibling CPU's interrupt injected at the one
+//! place each loop can lose a wakeup — between its check and its waiter
+//! registration — through the stub `current` hook, which both loops call
+//! exactly there.  The stubs, the hooks, the driver and the wake log are
+//! one process's: every test that uses them takes `ETHER` and publishes
+//! if absent.
 
-use crate::devether::readnum_content;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::dat::{Chan, ORDWR};
+use crate::devether::{self, EtherDriverOps, readnum_content};
 use crate::mcslock::LockNode;
 use crate::netif::{self, Pop};
 
@@ -46,27 +56,76 @@ fn readnum_content_max_ethertype_65535() {
     assert_eq!(readnum_content(65535), b"      65535 ".to_vec());
 }
 
-/// The stub EtherHooks for the conv_close pin: plain fn pointers over
-/// test-module statics (host tests run under std — port is
-/// cfg_attr(not(test), no_std)).  current() returns a fixed NONZERO pid
-/// (WaitSet.register silently drops pid==0, netif.rs:328); block() is a
-/// no-op (the pin drives the close directly — nothing actually parks);
-/// wake() records the pid slice into the log.
+/// The tests that touch the hooks, the driver or the wake log take this:
+/// they are one process's, and libtest runs the rest in parallel.
+static ETHER: Mutex<()> = Mutex::new(());
+
+/// The stub EtherHooks: plain fn pointers over test-module statics (host
+/// tests run under std — port is cfg_attr(not(test), no_std)).
+/// current() answers a fixed NONZERO pid (WaitSet.register silently
+/// drops pid==0); wake() records the pid slice into the log and raises
+/// the flag the arch `block()` would see.
 const STUB_PID: u64 = 42;
+const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 static WAKE_LOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// The sibling CPU's interrupt, landing at one of the two points of a
+/// block loop: `INJECT_AT_CURRENT` runs inside `stub_current`, which both
+/// loops call between the check and the registration — where the lost
+/// wakeup was; `INJECT_AT_BLOCK` inside `stub_block`, after the
+/// registration, where the arch `block()` looks for the wake.  A scenario
+/// arms one and disarms it; `None` lands nothing.
+static INJECT_AT_CURRENT: Mutex<Option<fn()>> = Mutex::new(None);
+static INJECT_AT_BLOCK: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// The arch wake flag's model: `stub_wake` raises it and a park consumes
+/// it (the host's `prepare_block` hook is a no-op — each scenario clears
+/// it).  A park taken with no wake delivered is one the reader would
+/// never return from: counted here so a test fails on it instead of
+/// hanging.
+static WOKE: AtomicBool = AtomicBool::new(false);
+static UNWOKEN_PARKS: AtomicUsize = AtomicUsize::new(0);
+
+/// The stub driver's TX ring: full while set (tx_post answers Ok(false)).
+static RING_FULL: AtomicBool = AtomicBool::new(false);
+
+fn land(inject: &Mutex<Option<fn()>>) {
+    if let Some(f) = *inject.lock().unwrap() {
+        f();
+    }
+}
+
 fn stub_current() -> u64 {
+    land(&INJECT_AT_CURRENT);
     STUB_PID
 }
 
-fn stub_block() {}
+fn stub_block() {
+    land(&INJECT_AT_BLOCK);
+    if !WOKE.swap(false, Ordering::SeqCst) {
+        UNWOKEN_PARKS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 fn stub_wake(pids: &[u64]) {
     WAKE_LOG.lock().unwrap().extend_from_slice(pids);
+    if !pids.is_empty() {
+        WOKE.store(true, Ordering::SeqCst);
+    }
+}
+
+fn stub_tx_post(_frame: &[u8]) -> crate::Result<bool> {
+    Ok(!RING_FULL.load(Ordering::SeqCst))
+}
+
+fn stub_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
+    [(0, 0, 0, 0, 0); 2]
 }
 
 #[test]
 fn conv_close_last_close_reset_is_donor_intentional() {
+    let _ether = ETHER.lock().unwrap();
+    WAKE_LOG.lock().unwrap().clear();
     // G-07-1's pin: the donor's netifclose resets the conversation at
     // the last close (f->type = 0, qclose(f->iq) — 9k netif.c:446/449)
     // and wakes any blocked reader to EOF.  This test passes TODAY — it
@@ -78,7 +137,7 @@ fn conv_close_last_close_reset_is_donor_intentional() {
     // negotiated address from the virtnet gates — a UNICAST address:
     // rx_ingress's multicast gate (frame[0] & 1) drops before demux
     // when prom == 0 (netif.rs:593).
-    netif::publish([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    netif::publish_if_absent([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
 
     // conv_alloc FIRST and conv_open deliberately ABSENT: conv_alloc is
     // the ONLY store allocator (netif.rs:417-419) — conv_open errors
@@ -112,7 +171,7 @@ fn conv_close_last_close_reset_is_donor_intentional() {
     // waiter registers AFTER the pushes so rx_ingress's waiter-take
     // (netif.rs:624-625) cannot consume the registration the EOF-wake
     // assertion depends on.
-    netif::set_hooks(netif::EtherHooks {
+    netif::set_hooks_if_absent(netif::EtherHooks {
         current: stub_current,
         block: stub_block,
         wake: stub_wake,
@@ -213,4 +272,158 @@ fn netif_waitset_duplicate_and_zero_registrations_stay_idempotent() {
     let n2 = ws.take(&mut out);
     assert_eq!(n2, 0, "take drains the set");
     assert_eq!(ws.dropped(), 0, "below capacity nothing is ever dropped");
+}
+
+// ---------------------------------------------------------------------------
+// The block loops on two CPUs (SMP-03, D-22): no wakeup is lost between
+// the check and the registration.
+// ---------------------------------------------------------------------------
+
+/// One frame for the test's conversation: dest = the published MAC,
+/// bytes 12-13 = 0x08,0x06 (ether-type 2054 big-endian).
+fn arp_frame() -> Vec<u8> {
+    let mut frame = vec![0u8; 60];
+    frame[..6].copy_from_slice(&MAC);
+    frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
+    frame[12] = 0x08;
+    frame[13] = 0x06;
+    frame
+}
+
+/// The sibling CPU's RX interrupt: one frame arrives for the
+/// conversation, and the ingress drains the reader set — whoever is in
+/// it is woken; an empty set wakes nobody.
+fn ingress_arp() {
+    netif::rx_ingress(&arp_frame());
+}
+
+/// The sibling CPU's TX interrupt: the ring has room again, and the
+/// retire drains the writer set the same way.
+fn retire_the_ring() {
+    RING_FULL.store(false, Ordering::SeqCst);
+    netif::tx_retired();
+}
+
+/// A data-file chan on a fresh conversation bound to ether-type 2054,
+/// opened twice (so one close leaves it open for the scenarios that
+/// follow, and the last close resets it — the slot is free for whichever
+/// test allocates next).
+fn data_chan() -> Chan {
+    let root = devether::attach(b"").expect("attach");
+    let dir = devether::walk(&root, b"ether0").expect("the interface dir");
+    let clone = devether::walk(&dir, b"clone").expect("clone");
+    let ctl = devether::open(&clone, ORDWR).expect("the clone open allocates");
+    let id = netif::netid(ctl.qid.path);
+    netif::conv_connect(id as usize, 2054).expect("connect 2054");
+    let conv = devether::walk(&dir, id.to_string().as_bytes()).expect("the conversation dir");
+    let data = devether::walk(&conv, b"data").expect("data");
+    let first = devether::open(&data, ORDWR).expect("the data open");
+    let data = devether::open(&data, ORDWR).expect("the data open, again");
+    devether::close(&ctl);
+    devether::close(&first);
+    data
+}
+
+fn reset() {
+    WAKE_LOG.lock().unwrap().clear();
+    WOKE.store(false, Ordering::SeqCst);
+    UNWOKEN_PARKS.store(0, Ordering::SeqCst);
+    RING_FULL.store(false, Ordering::SeqCst);
+}
+
+fn disarm() {
+    *INJECT_AT_CURRENT.lock().unwrap() = None;
+    *INJECT_AT_BLOCK.lock().unwrap() = None;
+}
+
+fn parks() -> usize {
+    UNWOKEN_PARKS.load(Ordering::SeqCst)
+}
+
+fn woke() -> Vec<u64> {
+    WAKE_LOG.lock().unwrap().clone()
+}
+
+/// The two block loops of `#l` (`devether::read_data`, `write_data`) on
+/// two CPUs.  Until 2026-11-30 each checked in one INGRESS acquisition
+/// and registered its waiter in a second, and the sibling CPU's interrupt
+/// could land between them: it did its work — queued the frame, freed
+/// the ring — and drained a waiter set that did not yet hold this
+/// process, so it woke nobody; the process registered and parked for
+/// good (Phase 5's deferred-items, the first entry).  The read now checks
+/// and registers in one acquisition; the write registers and re-tests
+/// the ring once before its first park.
+#[test]
+fn the_block_loops_lose_no_wakeup_between_the_check_and_the_registration() {
+    let _ether = ETHER.lock().unwrap();
+    netif::set_hooks_if_absent(netif::EtherHooks {
+        current: stub_current,
+        block: stub_block,
+        wake: stub_wake,
+    });
+    devether::publish_driver_if_absent(EtherDriverOps {
+        mac: MAC,
+        tx_post: stub_tx_post,
+        ifstats: stub_ifstats,
+    });
+    let frame = arp_frame();
+    let mut buf = [0u8; 1514];
+    let mut data = data_chan();
+
+    // (1) The read, the interrupt in the gap: the frame arrives after the
+    // empty check and before the registration.
+    reset();
+    *INJECT_AT_CURRENT.lock().unwrap() = Some(ingress_arp);
+    let n = devether::read(&mut data, &mut buf, 0).expect("the read returns");
+    disarm();
+    assert_eq!(n as usize, frame.len(), "(1) the read returns the frame that arrived in the gap");
+    assert_eq!(parks(), 0, "(1) the reader parked with the frame queued: the ingress woke nobody");
+    assert_eq!(
+        woke(),
+        Vec::<u64>::new(),
+        "(1) nothing to wake: the frame was taken, not waited for"
+    );
+
+    // (2) The read, the interrupt after the registration: the frame
+    // arrives while the reader is registered, and wakes it.
+    reset();
+    *INJECT_AT_BLOCK.lock().unwrap() = Some(ingress_arp);
+    let n = devether::read(&mut data, &mut buf, 0).expect("the read returns");
+    disarm();
+    assert_eq!(n as usize, frame.len(), "(2) the woken reader takes the frame");
+    assert_eq!(parks(), 0, "(2) the park was woken");
+    assert_eq!(
+        woke(),
+        vec![STUB_PID],
+        "(2) the ingress found the registration and woke the reader"
+    );
+
+    // (3) The write, the interrupt in the gap: the ring frees up after
+    // the full observation and before the registration.
+    reset();
+    RING_FULL.store(true, Ordering::SeqCst);
+    *INJECT_AT_CURRENT.lock().unwrap() = Some(retire_the_ring);
+    let n = devether::write(&mut data, &frame, 0).expect("the write returns");
+    disarm();
+    assert_eq!(n as usize, frame.len(), "(3) the write posts the frame once the ring has room");
+    assert_eq!(parks(), 0, "(3) the writer parked with the ring free: the retire woke nobody");
+    assert_eq!(
+        woke(),
+        Vec::<u64>::new(),
+        "(3) nothing to wake: the frame was posted, not waited for"
+    );
+
+    // (4) The write, the interrupt after the registration: the ring
+    // frees up while the writer is registered, and wakes it.
+    reset();
+    RING_FULL.store(true, Ordering::SeqCst);
+    *INJECT_AT_BLOCK.lock().unwrap() = Some(retire_the_ring);
+    let n = devether::write(&mut data, &frame, 0).expect("the write returns");
+    disarm();
+    assert_eq!(n as usize, frame.len(), "(4) the woken writer posts the frame");
+    assert_eq!(parks(), 0, "(4) the park was woken");
+    assert_eq!(woke(), vec![STUB_PID], "(4) the retire found the registration and woke the writer");
+
+    devether::close(&data);
+    reset();
 }

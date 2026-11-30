@@ -60,6 +60,12 @@
 //!   waiter, DROPS, then blocks — devpipe's register-under-lock →
 //!   drop-lock → block() shape, with the `prepare_block`/`wake_pending`
 //!   2-CPU lost-wakeup invariant of devip/conv.rs's WaitPids::register).
+//!   Since 2026-11-30 the read's check and registration are ONE
+//!   acquisition ([`pop_frame_or_register`]) — until then they were two,
+//!   and the sibling CPU's ingress could land between them.  The write
+//!   cannot hold INGRESS across its check (the driver's `tx_post` takes
+//!   the driver's lock, INGRESS's own rank), so it registers, re-tests
+//!   the ring once, then blocks (`devether::write_data`).
 //!   The IRQ-side wake call happens AFTER the guard drops (INGRESS is
 //!   never held while the wake hook takes PROC_TABLE).
 //! - No allocation happens in IRQ context: each conversation's frame
@@ -370,7 +376,17 @@ impl WaitSet {
     pub(crate) const fn new() -> WaitSet {
         WaitSet { pids: [0; MAX_WAITERS], dropped: 0 }
     }
+    /// Register `pid`, and first clear its wake flag
+    /// (`crate::smp::prepare_block()`): SMP-03's lost-wakeup seam, the
+    /// shape of devip/conv.rs's `WaitPids::register`.  Every caller holds
+    /// INGRESS and blocks right after dropping it, and the arch hook
+    /// takes no lock, so it runs under INGRESS; a wake from the other CPU
+    /// landing any time after the insertion sets the flag, and the arch
+    /// `block()` consumes it instead of parking.  The clear runs even
+    /// when the insert is a no-op (a loop registers again before every
+    /// block, and a wake can have landed since).
     pub(crate) fn register(&mut self, pid: u64) {
+        crate::smp::prepare_block();
         if pid == 0 || self.pids.contains(&pid) {
             return;
         }
@@ -459,6 +475,33 @@ pub fn set_hooks(hooks: EtherHooks) {
     let mut guard = HOOKS.lock(&node);
     assert!(guard.is_none(), "devether: hooks registered twice");
     *guard = Some(hooks);
+}
+
+/// The host tests' form: they share one process, so whichever needs the
+/// hooks first registers them and the rest find them.  Whether this call
+/// was the one that registered.
+#[cfg(test)]
+pub(crate) fn set_hooks_if_absent(hooks: EtherHooks) -> bool {
+    let node = LockNode::new();
+    let mut guard = HOOKS.lock(&node);
+    if guard.is_some() {
+        return false;
+    }
+    *guard = Some(hooks);
+    true
+}
+
+/// The host tests' form of [`publish`] (see [`set_hooks_if_absent`]).
+#[cfg(test)]
+pub(crate) fn publish_if_absent(mac: [u8; 6]) -> bool {
+    let node = LockNode::new();
+    let guard = NETIF.lock(&node);
+    if guard.is_some() {
+        return false;
+    }
+    drop(guard);
+    publish(mac);
+    true
 }
 
 pub(crate) fn hooks() -> Result<EtherHooks> {
@@ -759,12 +802,12 @@ pub(crate) fn tx_posted() {
 }
 
 /// Register the calling pid as blocked on a TX-full write (the write
-/// path's full-ring arm).  SMP-03's 2-CPU lost-wakeup discipline is the
-/// caller's: `crate::smp::prepare_block()` must run BEFORE this
-/// registration (and before the predicate re-test it gates), so a wake
-/// landing between the full-ring observation and the arch `block()`'s
-/// `wake_pending` check is never lost (devip/conv.rs's
-/// `WaitPids::register` carries the same invariant).
+/// path's full-ring arm).  [`WaitSet::register`] clears the pid's wake
+/// flag before it becomes wake-targetable (SMP-03, D-22); because the
+/// ring's check cannot run under INGRESS, the caller then re-tests the
+/// ring once before its first block — a retire on the other CPU may have
+/// freed it between the full observation and this registration, draining
+/// a set that did not yet hold the caller.
 pub(crate) fn register_tx_waiter(pid: u64) {
     let node = LockNode::new();
     let mut ig = INGRESS.lock(&node);
@@ -783,6 +826,11 @@ pub(crate) enum Pop {
 pub(crate) fn pop_frame(id: usize, buf: &mut [u8]) -> Pop {
     let node = LockNode::new();
     let mut ig = INGRESS.lock(&node);
+    pop_locked(&mut ig, id, buf)
+}
+
+/// The pop under INGRESS (both entry points share it).
+fn pop_locked(ig: &mut IngressState, id: usize, buf: &mut [u8]) -> Pop {
     if id >= NFILE {
         return Pop::Closed;
     }
@@ -793,6 +841,30 @@ pub(crate) fn pop_frame(id: usize, buf: &mut [u8]) -> Pop {
         }
     }
     if slot.open { Pop::Empty } else { Pop::Closed }
+}
+
+/// The data-file read's one critical section (SMP-03, D-22): a whole
+/// frame popped into `buf`, `Closed`, or `Empty` — the queue is empty
+/// AND `pid` stands registered as the conversation's reader, its wake
+/// flag cleared first ([`WaitSet::register`]).
+///
+/// The check and the registration are ONE acquisition of INGRESS.  Until
+/// 2026-11-30 they were two (`pop_frame`, then `register_rx_waiter`), and
+/// on two CPUs the sibling's ingress could land between them: it queued
+/// the frame, drained a waiter set that did not yet hold the reader, and
+/// woke nobody — the reader registered and parked with the frame queued
+/// (Phase 5's deferred-items, the first entry; a close between the two
+/// lost the EOF wake the same way).  Now an ingress, or a close, either
+/// finds the frame still queued — the caller takes it — or the reader
+/// registered, and wakes it.
+pub(crate) fn pop_frame_or_register(id: usize, buf: &mut [u8], pid: u64) -> Pop {
+    let node = LockNode::new();
+    let mut ig = INGRESS.lock(&node);
+    let pop = pop_locked(&mut ig, id, buf);
+    if matches!(pop, Pop::Empty) {
+        ig.rx_waiters.register(pid);
+    }
+    pop
 }
 
 /// The head frame's global ingress stamp on conversation `id` (None when
@@ -808,10 +880,12 @@ pub(crate) fn head_seq(id: usize) -> Option<u64> {
     ig.convs[id].store.as_ref().and_then(|s| s.head_seq())
 }
 
-/// Register the calling pid as blocked on a data read (the read path's
-/// register → drop → block shape — see the module header; the caller runs
-/// `crate::smp::prepare_block()` BEFORE registering, per the 2-CPU
-/// `wake_pending` invariant of devip/conv.rs's `WaitPids::register`).
+/// Register the calling pid as blocked on a data read, without the
+/// check: the host tests' form (the close pin registers a reader while
+/// frames stand queued, which [`pop_frame_or_register`] would take).
+/// The kernel's read path goes through that one acquisition instead;
+/// [`WaitSet::register`] clears the pid's wake flag first (SMP-03, D-22).
+#[cfg(test)]
 pub(crate) fn register_rx_waiter(pid: u64) {
     let node = LockNode::new();
     let mut ig = INGRESS.lock(&node);

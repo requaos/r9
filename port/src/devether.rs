@@ -141,6 +141,25 @@ fn driver() -> Result<EtherDriverOps> {
     DRIVER.lock(&node).ok_or("devether: no ether0")
 }
 
+/// The host tests' form of [`publish_driver`]: one process, so whichever
+/// test needs the driver first publishes it (netif's `set_hooks_if_absent`
+/// shape).  Whether this call was the one that published.
+#[cfg(test)]
+pub(crate) fn publish_driver_if_absent(ops: EtherDriverOps) -> bool {
+    let node = LockNode::new();
+    if DRIVER.lock(&node).is_some() {
+        return false;
+    }
+    netif::publish_if_absent(ops.mac);
+    let node = LockNode::new();
+    let mut guard = DRIVER.lock(&node);
+    if guard.is_some() {
+        return false;
+    }
+    *guard = Some(ops);
+    true
+}
+
 /// The published driver ops for the kernel-internal ether consumer (the
 /// devip ether adapter, 08-06; the x86_64 netgate kernel-side ARP
 /// trigger, 13-05 — the OQ-1 resolution: the ONE widened seam, pub(crate)
@@ -558,24 +577,26 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 /// The data-file read (netif.c's `qread(f->iq, a, n)`): a blocking,
 /// whole-frame read (Qmsg — one frame per read; a partial-frame read is
 /// a defect, never a behavior).  The register → drop → block() shape
-/// (devpipe's invariant, restated in netif.rs's header): on this kernel
-/// syscalls run IRQ-masked, so no ingress can interleave between the
-/// empty check and the waiter registration — a wakeup is un-losable.
+/// (devpipe's invariant, restated in netif.rs's header).  The check and
+/// the registration are ONE INGRESS acquisition
+/// (`netif::pop_frame_or_register`, since 2026-11-30): IRQ masking keeps
+/// the interrupts off THIS cpu only — until then the check dropped
+/// INGRESS and the registration took it again, and on a second cpu an
+/// ingress could land between them, queue its frame and find nobody to
+/// wake (SMP-03, D-22; Phase 5's deferred-items, the first entry).  A
+/// frame that arrives once the reader is registered wakes it.
 fn read_data(c: &mut Chan, buf: &mut [u8]) -> Result<u64> {
     let id = netif::netid(c.qid.path) as usize;
-    let mut h: Option<netif::EtherHooks> = None;
+    // The pid is the registration's, so the hooks are wanted before the
+    // first check.
+    let h = netif::hooks()?;
     loop {
-        match netif::pop_frame(id, buf) {
+        match netif::pop_frame_or_register(id, buf, (h.current)()) {
             netif::Pop::Frame(n) => return Ok(n),
             netif::Pop::Closed => return Ok(0), // EOF — the donor's qclosed queue
-            netif::Pop::Empty => {}
+            netif::Pop::Empty => {}             // registered: from here an ingress wakes us
         }
-        if h.is_none() {
-            h = Some(netif::hooks()?);
-        }
-        let pid = (h.unwrap().current)();
-        netif::register_rx_waiter(pid);
-        (h.unwrap().block)(); // park mid-syscall; an ingress frame wakes us
+        (h.block)(); // park mid-syscall; an ingress frame wakes us
     }
 }
 
@@ -660,24 +681,32 @@ fn write_data(_c: &mut Chan, buf: &[u8]) -> Result<u64> {
     frame.extend_from_slice(buf);
     frame[6..12].copy_from_slice(&ops.mac);
     let mut h: Option<netif::EtherHooks> = None;
+    let mut registered = false;
     loop {
-        match (ops.tx_post)(&frame)? {
-            true => {
-                netif::tx_posted(); // outpackets++ per frame posted
-                return Ok(n as u64);
-            }
-            false => {
-                // The TX ring has no free chain — block until the
-                // retire wakes us (register → block is IRQ-atomic here:
-                // syscalls run IRQ-masked, so no retire can interleave).
-                if h.is_none() {
-                    h = Some(netif::hooks()?);
-                }
-                let pid = (h.unwrap().current)();
-                netif::register_tx_waiter(pid);
-                (h.unwrap().block)();
-            }
+        if (ops.tx_post)(&frame)? {
+            netif::tx_posted(); // outpackets++ per frame posted
+            return Ok(n as u64);
         }
+        if !registered {
+            // The TX ring has no free chain.  Register as a waiter (the
+            // registration clears the wake flag first — SMP-03's
+            // seam), then re-test the ring ONCE before the first park:
+            // the check cannot share INGRESS's acquisition with the
+            // registration (tx_post takes the driver's lock, INGRESS's
+            // own rank), and a retire on the other cpu may have freed
+            // the ring between the full observation above and the
+            // registration, draining a set that did not yet hold us.
+            if h.is_none() {
+                h = Some(netif::hooks()?);
+            }
+            netif::register_tx_waiter((h.unwrap().current)());
+            registered = true;
+            continue;
+        }
+        (h.unwrap().block)(); // park mid-syscall; a retire wakes us
+        // The wake drained the waiter set: register again before the
+        // next park.
+        registered = false;
     }
 }
 
