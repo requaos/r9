@@ -417,14 +417,20 @@ fn spawn_and_wait(inp: &Inputs, sem_gen: bool, leaf: &[u8]) -> Result<(), &'stat
     child.slash = Some(inp.slash.dup());
     child.dot = Some(inp.slash.dup());
     child.env_group = inp.root_env.clone();
+    // The parent and the wait flag go on BEFORE exec_into: it is what
+    // seeds the child's frame and enqueues it, and a child that exited
+    // first would post its record to no parent — the driver's wait would
+    // run to its watchdog (plan 09-03's audit; the x86_64 driver's race).
+    let mut me = crate::proc::current().expect("churngate: no current proc");
+    child.parent = Some(crate::proc::ParentRef::of(&me));
+    child.nowait = sem_gen;
+    if !sem_gen {
+        me.children_live += 1;
+    }
     let argv: &[&[u8]] = &[leaf];
     crate::exec::exec_into(&mut child, inp.img, bin, name, argv)
         .map_err(|_| "exec_into failed (staging/seed)")?;
-    child.parent = crate::proc::current_proc();
-    child.nowait = sem_gen;
     if !sem_gen {
-        let mut me = crate::proc::current().expect("churngate: no current proc");
-        me.children_live += 1;
         // The AWAIT discipline: block until the child's exit record
         // posts, with a sleep_until watchdog so a wedge fails loud.
         let start = timer::ticks();
