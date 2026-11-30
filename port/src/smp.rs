@@ -257,9 +257,12 @@ pub fn prepare_block() {
 ///
 /// HeapAlloc at 80 — above PageAlloc and below only NetIrq/Console, which
 /// never allocate — is what lets a Roaring container upgrade allocate from
-/// the heap while PAGE_ALLOC (70) is held, while the heap itself never
-/// reaches back into the page allocator (its arena is the static
-/// GlobalHeap), so no 70 <-> 80 cycle can exist (05-RESEARCH §3.2).
+/// the heap while PAGE_ALLOC (70) is held.  The heap does reach back into
+/// the page allocator, for an extent (`globalalloc.rs`: since 2026-11-29
+/// the heap grows, where the architecture publishes an extent supplier),
+/// but only with its own lock RELEASED and never from inside the page
+/// allocator's critical section — so no 70 <-> 80 cycle can exist
+/// (05-RESEARCH §3.2).
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockRank {

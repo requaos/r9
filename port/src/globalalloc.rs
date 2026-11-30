@@ -220,9 +220,11 @@ mod global {
     /// `LockRank::HeapAlloc` (80) serializes malloc/free/realloc/stats/
     /// census across all cpus with IRQs masked; 80 sits above every lock
     /// that may allocate while held and below only the never-allocating
-    /// NetIrq/Console ranks, and the arena is the static GlobalHeap, so
-    /// the heap never reaches back into the page allocator — no
-    /// PageAlloc <-> HeapAlloc cycle can exist (05-RESEARCH §3.2).
+    /// NetIrq/Console ranks.  The static GlobalHeap is the first extent;
+    /// the heap grows by asking the extent supplier for more (`grow`,
+    /// below) with this lock RELEASED and never from inside the page
+    /// allocator's critical section — so no PageAlloc <-> HeapAlloc cycle
+    /// can exist (05-RESEARCH §3.2).
     pub struct GlobalQuickAlloc {
         inner: IrqSpinLock<*mut QuickFit>,
     }
