@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T18:19:00.000Z"
+last_updated: "2026-11-30T18:44:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: Plan 09-05 executed — segattach, segdetach and segfree on both architectures, a shared segment shared whole at the fork, and the gate leg (/bin/segtest, the tree's first raw program); five commits LOCAL on 877e772, not pushed (the word is the owner's); STD-K03 ticked (aarch64's leg with plan 09-14); CI on 877e772 has quick-gate-tcg red, passing 4 of 4 here — its log is the owner's to fetch; the owner runs the aarch64 HVF pass on the Mac
+last_activity_desc: Plan 09-05 executed and pushed at the owner's word — segattach, segdetach and segfree on both architectures, a shared segment shared whole at the fork, the gate leg (/bin/segtest, the tree's first raw program); origin/main = ad9cc5f, its CI green 10 of 10 and 20 of 20 (quick-gate-tcg was red once on 877e772, unexplained); STD-K03 ticked (aarch64's leg with plan 09-14); the owner runs the aarch64 HVF pass on the Mac
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -744,8 +744,8 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   every other x86_64 and aarch64 image gate at its usual count); 1,412 host tests.
   **STD-K02 is ticked.  The owner works on the aarch64 HVF run on the Mac.**
   **Plan 09-05 is EXECUTED (2026-11-30) — `segattach`, `segdetach` and `segfree` on
-  both architectures, with the gate leg on x86_64; five commits over `877e772`, LOCAL:
-  a push waits for the owner's word.**  `9af4f47`: x86_64's kernel side — `attach.rs`
+  both architectures, with the gate leg on x86_64; five commits over `877e772`, pushed
+  at the owner's word the same day.**  `9af4f47`: x86_64's kernel side — `attach.rs`
   (pure arithmetic, ten tests), `Segments.attached` with the two attributes and the two
   classes, two log kinds (`Attached`, `AttachedReadOnly`) so a record names its own
   leaf, the fault's named guard kill ("write to a read-only segment"), fork's
@@ -776,8 +776,16 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   before it took 517 s); the same command in a clean worktree passed four times here;
   the log needs a login the host does not have, so the owner re-runs it or fetches it.
   Every earlier red of that job was a real defect: not a flake until the log says so.
-  **Next: the owner's word on the push and on the six questions in
-  `09-05-SUMMARY.md`, then plan 09-06 (IPv6, STD-K04 — `port/src`, diff first).**
+  **Pushed at the owner's word ("push", 18:29 UTC): `origin/main` = `ad9cc5f`, the six
+  commits (the five and the records).  Its CI is GREEN end to end — `xtask` 10 of 10
+  (run 46484880324), `gates` 20 of 20 (run 46484879933), `quick-gate-tcg` among them
+  at 624 s.**  The red on `877e772` stands unexplained: the same job green on the next
+  commit and in 4 of 4 runs here at `877e772` itself, its log never read — an
+  intermittent in the rio leg on the hosted TCG runner, by the evidence; by its log,
+  not yet.
+  **Next: the owner's word on the open questions in `09-05-SUMMARY.md` (aarch64's leg,
+  `attach.rs` in `port/src`, lazy shared segments, where D-12 lives), then plan 09-06
+  (IPv6, STD-K04 — `port/src`, diff first).**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

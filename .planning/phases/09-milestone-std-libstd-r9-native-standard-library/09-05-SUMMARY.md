@@ -25,7 +25,8 @@ affects: [09-08 (std::thread stacks with a read-only guard page below each — t
 ## Dependency graph
 
 STD-K03, executed on both architectures; the leg on x86_64.  Five
-commits over `877e772`, local (not pushed when this was written):
+commits over `877e772`, pushed at the owner's word the same day — the tip's
+CI green, `xtask` 10 of 10 and `gates` 20 of 20:
 `9af4f47` x86_64's kernel side, `fcb52eb` its width fix, `b263d7c`
 aarch64's kernel side, `9c8411e` the shared-segment fix on both, and
 `270b887` the gate leg.  Plan 09-08 (`std::thread`) attaches its stacks through
@@ -243,8 +244,8 @@ would rather 09-14's aarch64 userland target come forward into this plan.
 
 # Commits
 
-Local, over `877e772` (not pushed when this was written — a push needs
-the owner's word):
+Over `877e772`, pushed at the owner's word ("push", 18:29 UTC); this
+record's commit is the sixth (`ad9cc5f`, `origin/main`):
 
 | Commit | What |
 |---|---|
@@ -437,9 +438,12 @@ this fix's to add (Findings).
 
 # Questions for the owner
 
-1. **The CI red on `877e772`**: a re-run of `quick-gate-tcg`, or the
-   job's log (`gh auth login` on the host would let it be read here).
-2. **The push**: the five commits (and this record) wait for the word.
+1. **The CI red on `877e772`** — *changed:* the same job was green on
+   `ad9cc5f` (624 s), and the tip's CI is green end to end (`xtask` 10 of
+   10, `gates` 20 of 20).  The one red stands unexplained — 4 of 4 here at
+   `877e772` itself.  Open only as far as its log is wanted (`gh auth
+   login` on the host would let it be read here).
+2. **The push** — *done, at the owner's word.*
 3. **aarch64's leg**: with plan 09-14, or its aarch64 userland target
    brought forward into a small follow-up now?
 4. **`attach.rs` in `port/src`?**  The two copies are one file; the lift
