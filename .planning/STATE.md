@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T22:55:00.000Z"
+last_updated: "2026-11-30T23:19:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: The two approved port/src diffs landed on main (heap comments 321eefd, attach.rs lift 4b5ac3f) after the four commits were pushed (ad9cc5f..467ca23); the lazy plan is 09-05b; the release profile is in the flake and CI (3087128: two release kernels, two smoke gates on them, green here); the ether lost wakeup is fixed and proven in a worktree, its diff awaiting approval; the owner runs the aarch64 HVF pass on the Mac
+last_activity_desc: The ether lost wakeup fixed and landed (38c6923, an approved port/src diff, verified on main); everything over 467ca23 pushed at the owner's word; the owner's word: wait before going any further; next when said: plan 09-05b (lazy shared segments), then 09-06
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -814,17 +814,26 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
      and `kernel-virt-release`; two apps boot them through the composed smoke
      gate; `gates.yml` runs both on every push (22 jobs).  Green here: x86_64
      under KVM twice and TCG once at 38 stages, aarch64 under TCG twice at 30.
-  - **The ether lost wakeup**: FIXED and proven in the worktree
-     `target/ap-debug/ether-fix` (commit `e0bf506` there), the diff shown and
-     AWAITING THE OWNER'S APPROVAL (`09-05-PORT-ETHER-DIFF.patch`; RED kept in
-     `09-05-ETHER-RED.log`): the read's check and registration in one `INGRESS`
-     section, the write's register-then-re-test, `WaitSet::register` clearing the
-     wake flag first; a host test injects the sibling's interrupt in the gap.
-     Verified there: check, the four clippy legs, 1,435 tests, and the net gates
-     of both architectures.
-  **Local and unpushed over `origin/main` = `467ca23`: `908e71f`, `321eefd`,
-  `4b5ac3f`, `3087128` and this record.  Next: the owner's word on the ether
-  diff; plan 09-05b, lazily shared segments — to be written; then plan 09-06.**
+  - **The ether lost wakeup**: FIXED — proven in a worktree, the diff shown,
+     approved ("I approve, push it and then wait before going any further")
+     and LANDED as `38c6923`: the read's check and registration in one
+     `INGRESS` section, the write's register-then-re-test,
+     `WaitSet::register` clearing the wake flag first; a host test injects
+     the sibling's interrupt in the gap (RED kept in `09-05-ETHER-RED.log`).
+     Verified on `main`: check, the four clippy legs, 1,435 tests (one run
+     stopped on the known xtask "Text file busy" flake in `image.rs`'s tests —
+     this time `ndb_template_strips_the_named_rows…`; green in full on the
+     re-run), the aarch64 host tests 86 and 102, and the gates — x86_64
+     net-smoke 47, smoke 38 and the std gate 30 under KVM; aarch64 smoke 30
+     and net-smoke 41 under TCG.  Phase 5's first deferred item is closed.
+  **Pushed at the owner's word, the same evening: everything local over
+  `467ca23` — `908e71f`, `321eefd`, `4b5ac3f`, `3087128`, `bd374c7`,
+  `38c6923` and this record; the two new CI jobs (the release kernels) run
+  on it for the first time.  The owner's word after the push: "wait before
+  going any further."**
+  **Next, when the owner says so: plan 09-05b, lazily shared segments — to be
+  written; then plan 09-06.**  Not requested, from the map: `netif`'s
+  `MAX_WAITERS` is 512 against the churn profile's 2,048 slots.
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

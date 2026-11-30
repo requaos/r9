@@ -14,6 +14,14 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   devpipe/devcons/devip-conv.  Plan 05-08's audit scope was explicitly
   `devpipe.rs`, `devcons.rs` and `devip/conv.rs`, and netif.rs's BusyCell →
   IrqSpinLock conversion (this plan) does not alter the window's shape.
+  **Closed 2026-11-30 (`38c6923`, at the owner's word "sort the lost wake up
+  in the ether device"; found still open by the codebase map's concerns
+  pass).**  The read's check and registration are one INGRESS acquisition
+  (`netif::pop_frame_or_register`); the write's check cannot share it (the
+  driver's `tx_post` takes a lock of INGRESS's own rank), so it registers,
+  re-tests the ring once, then parks; `WaitSet::register` clears the wake
+  flag first.  A host test injects the sibling's interrupt in the gap —
+  RED on the old code, kept (`.planning/phases/09-…/09-05-ETHER-RED.log`).
   Owner: the SMP-03 arch-side plans (05-10/05-12) that wire
   `wake_pending` into `block()`/`wake()`, or a follow-up port/ plan.
   status: acknowledged

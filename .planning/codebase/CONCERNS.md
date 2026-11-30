@@ -79,8 +79,8 @@ Tech Debt lists what they still call open that is fixed.
   released" rule. State the unit at `devip::stack::set_clock` (milliseconds) and
   name both registrations. All are `port/src` edits: show the diff first.
   *2026-11-30: the two heap comments are FIXED (`321eefd`, a diff the owner
-  approved); the devether comments are rewritten by the ether fix awaiting
-  approval (see Known Bugs); the rest stay open.*
+  approved); the devether comments are rewritten by the ether fix
+  (`38c6923`, see Known Bugs); the rest stay open.*
 
 **The lock-rank table does not carry the kernel's real ordering rules:**
 - Issue: `port/src/smp.rs:242-279` documents twelve ranks and "strictly increasing".
@@ -247,14 +247,14 @@ Tech Debt lists what they still call open that is fixed.
   three paths that plan 05-08 did treat call it: `port/src/devcons.rs:1261`,
   `port/src/devpipe.rs:395` and `:477`, `port/src/devip/conv.rs:163`.
 - Workaround: none. No gate has shown it.
-- Status: open, acknowledged 2026-11-26
-  (`.planning/phases/05-*/deferred-items.md`, first entry).
+- Status: FIXED 2026-11-30 (`38c6923`); was open, acknowledged 2026-11-26
+  (`.planning/phases/05-*/deferred-items.md`, first entry — closed there).
 - Fix: the check and the registration in one `INGRESS` critical section,
   `prepare_block()` before it, and a re-test of the predicate. A `port/src` edit:
   diff first.
   *2026-11-30, the owner's word "sort the lost wake up in the ether device":
-  FIXED and proven in a worktree, the diff awaiting approval
-  (`09-05-PORT-ETHER-DIFF.patch`, RED kept in `09-05-ETHER-RED.log`).  The read's
+  FIXED (`38c6923`, a diff the owner approved; RED kept in
+  `09-05-ETHER-RED.log`).  The read's
   check and registration are one `INGRESS` section (`netif::pop_frame_or_register`);
   the write's check cannot share it (the driver's `tx_post` takes a lock of
   INGRESS's own rank), so it registers, re-tests the ring once, then parks;
