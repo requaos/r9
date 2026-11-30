@@ -2075,9 +2075,11 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "segattach: bad argument block");
     };
-    // attr and class are an int and a pointer, va a pointer, len a
-    // ulong: all full-width slots on amd64.
-    let (attr, class_va, va, len) = (args[0], args[1], args[2] as usize, args[3] as usize);
+    // attr is an int and len a ulong — both 32-bit in Plan 9 C, so each
+    // slot's upper half is 6c garbage and is masked (the width
+    // discipline); class and va are pointers, full slots.
+    let (attr, class_va, va, len) =
+        (args[0] & 0xffff_ffff, args[1], args[2] as usize, (args[3] & 0xffff_ffff) as usize);
     let class_name = match copy_user_str(proc, class_va, 32) {
         Ok(name) => name,
         Err(msg) => return err(proc, msg),
@@ -2136,7 +2138,9 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "segfree: bad argument block");
     };
-    let (va, len) = (args[0] as usize, args[1] as usize);
+    // va is a pointer; len is a ulong — 32-bit in Plan 9 C, its slot's
+    // upper half masked (the width discipline).
+    let (va, len) = (args[0] as usize, (args[1] & 0xffff_ffff) as usize);
     let Some(segments) = proc.segments.as_ref() else {
         return err(proc, "segfree: no segments (pre-exec)");
     };
@@ -2856,6 +2860,52 @@ mod tests {
                 "slot {n} must carry a named handler (the owner's D-04)"
             );
         }
+    }
+
+    /// The width discipline on the family, on the real handlers: `len` is
+    /// a `ulong` and `attr` an `int` — 32-bit in Plan 9 C on every
+    /// architecture — so the upper half of each slot is the C compiler's
+    /// stack garbage.  Read unmasked, a garbage `len` overflows `va + len`
+    /// and the call is refused; masked, the segment attaches (and frees)
+    /// at its page-rounded size exactly as a clean one does.
+    #[test]
+    fn segattach_and_segfree_mask_the_ulong_len_to_its_32_bits() {
+        let mut mock = MockStack::new("tsw");
+        mock.buf[96..96 + 7].copy_from_slice(b"memory\0");
+        fn call(mock: &mut MockStack, n: u64, args: &[u64]) -> u64 {
+            let mut frame = Ureg::zeroed();
+            frame.bp = n;
+            frame.sp = mock.base();
+            mock.put(0, 0xdead); // SP+0: the return-address slot, never an arg
+            for (i, arg) in args.iter().enumerate() {
+                mock.put(8 + 8 * i, *arg);
+            }
+            dispatch_proc(frame.bp, &mut frame, mock.proc());
+            frame.ax
+        }
+        let class = mock.base() + 96;
+        // An unaligned length: va + len rounds up to 0x6000.
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, class, 0x3000_0000, 0x5001]), 0x3000_0000);
+        assert_eq!(
+            call(
+                &mut mock,
+                SEGATTACH,
+                &[0x5a5a_5a5a_0000_0000, class, 0x4000_0000, 0x5a5a_5a5a_0000_5001]
+            ),
+            0x4000_0000,
+            "attr and len with garbage above their 32 bits"
+        );
+        let attached = &mock.proc().segments.as_ref().unwrap().attached;
+        assert_eq!(
+            (attached[0].top - attached[0].base, attached[1].top - attached[1].base),
+            (0x6000, 0x6000),
+            "va + len rounded up to the page, the garbage one as the clean one"
+        );
+        assert_eq!(
+            call(&mut mock, SEGFREE, &[0x4000_1000, 0x5a5a_5a5a_0000_2000]),
+            0,
+            "and segfree reads its len the same way"
+        );
     }
 
     /// valid_stat_wire ports the donor's statcheck: a well-formed
