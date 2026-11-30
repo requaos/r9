@@ -19,9 +19,11 @@
 // the leak signal.  The gate samples the cursor before the loop, after
 // ONE exec, after the baseline leg (BASELINE_N execs), and at the end,
 // then asserts the steady-leg slope against CEILING_BYTES_PER_EXEC.
-// Moribund-husk accumulation is NOT chased as a leak: slots are never
-// reaped this era, the husks pin PROC_TABLE slots (static bytes, not
-// heap), and their heap payloads are dropped at exit (exit_tail).
+// Moribund husks are not a leak since the exit sweep (plan 09-03,
+// 2026-11-30): a dead child's slot goes back at its CPU's deferred reap
+// (proc.rs's reap), and its heap payloads are dropped at exit
+// (exit_tail).  Until then the husks pinned PROC_TABLE slots (static
+// bytes, not heap) for the boot's life.
 //
 // THE CEILING: the x86_64 gate's number, unchanged (T-20-23: a ceiling
 // tuned to the aarch64 reading would let a leak report clean).  It was

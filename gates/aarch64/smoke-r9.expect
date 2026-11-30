@@ -11,11 +11,17 @@
 #   ps live-process lines incl rc → cat /lib/namespace's known line →
 #   DEL safety (the interrupt note re-prompts, rc survives; r9delok
 #   proves the partial line did not corrupt the fresh command) →
+#   the exit sweep (plan 09-03, STD-K01): an rc function forks twice at
+#   every level, so the boot sees 640 forks of echo — 128 more than the
+#   512 process-table slots of the kernel this gate boots — and each
+#   prints its line →
 #   exit → init's for(;;) restart to a fresh prompt →
 #   whole-capture post-passes: pid-warning-absent + the nic-bind line
 #   (D-10: the composed boot speaks Ethernet — the spawn argv below
 #   instantiates the always-on virtio-net NIC and the driver's
-#   `#l0: virtio: 1000Mbps: ` bind line must appear in the capture).
+#   `#l0: virtio: 1000Mbps: ` bind line must appear in the capture) —
+#   and the sweep's 640 `spawn` lines, each alone on its line, counted
+#   over the whole capture.
 #
 #   exit 0 only when EVERY stage passed; a failure exits 1 and names
 #   the failed stage on stderr (banner/paqfs/stacksmoke/prompt/echo/
@@ -110,6 +116,10 @@ spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m 1024M \
     -nographic \
     -name $run_tag
 set spawn_pid [exp_pid]
+# Set AFTER the spawn (expect 5.45: a value set before it does not reach
+# the spawned process), and large: the sweep leg puts 640 forks' lines on
+# the wire.
+match_max 262144
 log_file $env(R9_SMOKE_LOG)
 
 # --- teardown: kill qemu's process group ------------------------------
@@ -148,6 +158,13 @@ expect_before {
     # instead of riding the stage timeout (20-01, D-01 groundwork).
     -re {pushword but no argv} {
         puts stderr "smoke-r9: rc argv-stack abort on the wire (pushword but no argv) — WINDOWS #49"
+        cleanup
+        exit 1
+    }
+    # the exit sweep's failure word (plan 09-03): a table slot was never
+    # used again, so the fork that found none said so
+    -re {proc: table full} {
+        puts stderr "smoke-r9: FATAL marker on the wire (proc: table full) — the exit sweep did not reuse a slot"
         cleanup
         exit 1
     }
@@ -266,6 +283,25 @@ stage del-echoed  {r9delok}        ;# occurrence 1: the typed echo
 stage del-answer  {r9delok}        ;# occurrence 2: the OUTPUT — the partial did NOT corrupt the fresh command
 stage del-prompt  {% }
 
+# 4b. the exit sweep (plan 09-03, STD-K01): more processes than the
+#     table holds, forked and exited in one session.  rc's function `f`
+#     forks twice at every level and prints `spawn` at each leaf; its
+#     argument list loses one word a level.  Nine words are 2**9 = 512
+#     leaves and seven more are 128: 640 processes born and exited in one
+#     boot, 128 more than the table holds (this kernel's is 512 — the
+#     churn profile's 2,048 is the x86_64 chain image's).  Until the sweep
+#     a slot was never used again: the forks past the 512th failed with
+#     "proc: table full" — a fatal marker above.  The lines are counted
+#     over the whole capture at the end (each alone on its line).
+send -- {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
+send "\r"
+stage sweep-fn-def {% }
+set timeout 900                    ;# the sweep: 640 forks, TCG-sized
+send -- {f a a a a a a a a a;f a a a a a a a}
+send "\r"
+stage sweep-loop {% }
+set timeout 600
+
 # 5. exit → init's for(;;) restart (sleep(1000), then fexec re-runs
 #    rc): a fresh prompt proves the restart loop end-to-end.
 send "exit\r"
@@ -301,6 +337,17 @@ if {![string match "*#l0: virtio: 1000Mbps: *" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)"
 
+# 7b. the sweep's count: every fork printed its line.  The console ends a
+#     line with CR LF, and Tcl's file channel has translated it to a
+#     newline by the time it is read, so no CR is matched here.
+set spawned [regexp -all {(?:^|\n)spawn\r*\n} $whole]
+if {$spawned != 640} {
+    puts stderr "smoke-r9: sweep FAILED — $spawned spawn lines in the capture, want 640 (a fork that failed prints none)"
+    cleanup
+    exit 1
+}
+puts stderr "smoke-r9: stage ok — sweep (640 processes born and exited in one boot at a 512-slot table)"
+
 # user-hooks-registered / no-unknown-device / no-unsupported-era
 #    (20-01): whole-capture ABSENCE checks.  A devcons hook pair left
 #    unregistered prints `hooks not registered` on every serve (the
@@ -327,6 +374,6 @@ if {[string match "*unsupported this era*" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — no-unsupported-era (no 'unsupported this era' in the capture)"
 
-puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), ls/ps/cat sweep, DEL safety, restart, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), ls/ps/cat sweep, DEL safety, the exit sweep, restart, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
 cleanup
 exit 0

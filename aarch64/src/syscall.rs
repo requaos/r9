@@ -2514,8 +2514,9 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     // same reason as the fd sweep: a mount chan's Tclunk can RPC-block.
     proc::sweep_husk_payloads(proc);
     proc.free_user_mappings();
-    // Drop the husk's remaining heap payloads (the slot itself is never
-    // reaped this era — its Vec/Arc payloads must not ride along):
+    // Drop the husk's remaining heap payloads (its slot goes back at the
+    // deferred reap — the exit sweep, plan 09-03 — and what it still
+    // holds then goes with it):
     // mapping_log/segments/text_source went with free_user_mappings; the
     // exec-recorded argv and the wait-record/note queues go here.
     proc.argv = Vec::new();
