@@ -85,6 +85,8 @@
 # iproute2 (the cpu leg's hostfwd observation) and the text tools.
 #
 # usage: nix run .#boot-r9-smoke-x64   (from the r9 repo root)
+#        nix run .#boot-r9-smoke-x64-release   — the same gate on the release-profile
+#        kernel (kernel-x64-release; its capture lands under target/gates/smoke-r9-x64-release)
 
 set -euo pipefail
 

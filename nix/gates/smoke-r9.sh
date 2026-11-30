@@ -80,6 +80,8 @@ set -e
 
 HARVEY="${R9_HARVEY_DIR_ARM64:-}"
 R9_ROOT="${R9_ROOT:-$PWD}"
+# The release-profile kernel rides this same script (nix run .#boot-r9-smoke-release,
+# kernel-virt-release); that app sets R9_GATE_OUT to target/gates/smoke-r9-release.
 R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/smoke-r9}"
 
 err() { echo "error: $*" >&2; exit 1; }

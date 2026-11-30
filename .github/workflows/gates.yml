@@ -344,6 +344,40 @@ jobs:
       - name: x64 -smp 2 large-memory gate, 8G guest, the boot leg (explicit TCG)
         run: env R9_ACCEL=tcg R9_LARGEMEM_LOAD=0 nix run .#boot-r9-large-memory-x64
 
+  # 2026-11-30: the RELEASE-profile kernels.  Every other job builds and
+  # boots the debug profile.  A release kernel — the profile a release
+  # ships — compiles out the rank checker, the watchdog and every sweep
+  # assertion (they are `debug_assertions`), and until these two jobs
+  # nothing had ever built or booted one (the codebase map's concerns
+  # pass, .planning/codebase/CONCERNS.md).  The flake builds
+  # kernel-x64-release and kernel-virt-release; each job boots one
+  # through the composed smoke gate — the same driver and stages as the
+  # debug-profile smoke jobs, so the release kernel is held to the same
+  # boot.  Explicit TCG (the runner is KVM-less); no continue-on-error.
+  boot-r9-smoke-x64-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the smoke's own per-stage 600 s timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x64 composed smoke, the RELEASE-profile kernel (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64-release
+
+  boot-r9-smoke-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the smoke's own per-stage 600 s timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: composed aarch64 smoke, the RELEASE-profile kernel
+        run: nix run .#boot-r9-smoke-release
+
   # D-13's best-effort second witness for the quick gate: the same
   # assembler + q35cpu kernel + rio assertion developers run locally,
   # under explicit TCG because the runner is KVM-less.  120 min bounds the

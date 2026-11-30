@@ -487,6 +487,35 @@ EARLY
               runHook postInstall
             '';
           };
+          # 2026-11-30: the RELEASE-profile kernel — kernel-x64's build
+          # with `--release`, the same store-path contract
+          # (kernel-x64.elf).  Until this every kernel the flake built,
+          # every gate booted and CI ran was the debug profile: nothing
+          # had ever built or booted a release kernel, which compiles
+          # out the rank checker, the watchdog and every sweep
+          # assertion (they are `debug_assertions`) — the codebase map's
+          # concerns pass found it (.planning/codebase/CONCERNS.md).  The
+          # app `boot-r9-smoke-x64-release` boots it through the composed
+          # smoke gate, and CI runs that on every push.
+          kernel-x64-release = pkgs.stdenv.mkDerivation {
+            pname = "r9-kernel-x64-release";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              ${objcopyExport toolchain}
+              cargo xtask build --arch x86-64 --config q35churnshell --release
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp target/x86_64-unknown-none-elf/release/x86_64 "$out/kernel-x64.elf"
+              runHook postInstall
+            '';
+          };
           # 16-01 (D-05): the exported netdev emitter — a HOST-STD bin
           # wrapping the ONE shared builder (xtask's
           # config::netdev_args) with the committed config_q35shell.toml
@@ -624,6 +653,32 @@ EARLY
               runHook postInstall
             '';
           };
+          # 2026-11-30: the RELEASE-profile kernel-virt — the same build
+          # with `--release` and the same store-path contract (kernel-virt's
+          # comment above, and kernel-x64-release's for why a release
+          # kernel needs building and booting at all).  The app
+          # `boot-r9-smoke-release` boots it; CI runs that on every push.
+          kernel-virt-release = pkgs.stdenv.mkDerivation {
+            pname = "r9-kernel-virt-release";
+            version = self.shortRev or "wip";
+            src = ./.;
+            nativeBuildInputs = [ toolchain pkgs.rustPlatform.cargoSetupHook ];
+            inherit cargoDeps;
+            buildPhase = ''
+              runHook preBuild
+              ${objcopyExport toolchain}
+              cargo xtask build --arch aarch64 --config virtshell --release
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/aarch64/lib"
+              cp target/aarch64-unknown-none-elf/release/aarch64 "$out/kernel-virt.elf"
+              cp aarch64/lib/virt-gicv2.dtb "$out/aarch64/lib/virt-gicv2.dtb"
+              cp aarch64/lib/virt-gicv3.dtb "$out/aarch64/lib/virt-gicv3.dtb"
+              runHook postInstall
+            '';
+          };
           # 20-15 (ARM-09, the owner's separate-profile decision at 20-12):
           # the devcap-carrying arm64 kernel — kernel-virt's derivation with
           # --config virtcpu (virtshell's dev set plus "cap").  The SAME
@@ -666,7 +721,7 @@ EARLY
         # surface; the frozen-list anti-pattern applies to Harvey's
         # consumer side, not here).
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          inherit kernel-x64 netdev-args;
+          inherit kernel-x64 kernel-x64-release netdev-args;
           # 01-13 (HARN-07): the Harvey build supply.  `harvey-hostbin` is
           # the tree toolchain; `harvey-tree-arm64` the smoke slice of the
           # arm64 tree (01-17 extends the same machinery).
@@ -975,6 +1030,19 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-smoke";
           };
+          # 2026-11-30: the composed aarch64 smoke on the RELEASE-profile
+          # kernel (kernel-virt-release) — the same gate, the same
+          # contract; its own output dir, so it never overwrites the
+          # debug-profile gate's capture.
+          boot-r9-smoke-release = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-smoke-release" ./nix/gates/smoke-r9.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt-release}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_GATE_OUT="target/gates/smoke-r9-release"
+            '' bootR9RuntimeInputs}/bin/boot-r9-smoke-release";
+          };
           boot-r9-tier1 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-tier1" ./nix/gates/tier1-r9.sh ''
@@ -1085,6 +1153,21 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
               export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64";
+          };
+          # 2026-11-30: the x64 composed smoke on the RELEASE-profile
+          # kernel (kernel-x64-release) — the same gate; its own output
+          # dir, as the aarch64 one's.
+          boot-r9-smoke-x64-release = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-smoke-x64-release" ./nix/gates/smoke-r9-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64-release}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_NETDEV_EMITTER="${self.packages.${system}.netdev-args}/bin/r9-netdev-args"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
+              export R9_GATE_OUT="target/gates/smoke-r9-x64-release"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64-release";
           };
           boot-r9-tier1-x64 = {
             type = "app";
