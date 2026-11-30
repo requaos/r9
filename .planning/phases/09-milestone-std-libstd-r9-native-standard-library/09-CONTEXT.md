@@ -209,11 +209,11 @@ and proven in a worktree (`09-05-PORT-DIFF.patch`); the two copies go.
 owner: "plan 09-10 carries the `#c/bintime` writes (D-12)".)*
 
 **D-16 — Lazily shared segments get their own plan, next, before plan
-09-06.**  *(The owner, 2026-11-30, in two rounds of questions; the second
-after the codebase map and the graph were rebuilt — "We need to update
-the codebase map and graph, then after considering that new data,
-re-present these questions".)*  What replaces the eager fork sweep of
-`9c8411e`:
+09-06: plan 09-05b.**  *(The owner, 2026-11-30, in two rounds of
+questions; the second after the codebase map and the graph were rebuilt
+— "We need to update the codebase map and graph, then after considering
+that new data, re-present these questions"; and the same day, "call the
+lazy plan 09-05b".)*  What replaces the eager fork sweep of `9c8411e`:
 
 - the page map is a frame-backed table of the mapping log's kind
   (`port/src/proclog.rs`), keyed by page index — nothing of it from the

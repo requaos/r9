@@ -801,8 +801,8 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   no CI job; `flake.lock` pins Harvey at `c697666b` while the supply docs cite
   `bd7a6982`.  **Two `port/src` diffs await the owner's approval**: the heap comments
   (`09-05-PORT-HEAP-DIFF.patch`) and the `attach.rs` lift (`09-05-PORT-DIFF.patch`,
-  proven in a worktree).  **Next: the plan for lazily shared segments — its number to
-  confirm with the owner (09-05b proposed) — then plan 09-06.**
+  proven in a worktree).  **Next: plan 09-05b, lazily shared segments (the
+  owner's number, 2026-11-30: "call the lazy plan 09-05b") — then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
