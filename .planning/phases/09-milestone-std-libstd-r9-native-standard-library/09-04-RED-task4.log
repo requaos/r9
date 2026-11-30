@@ -1,0 +1,21 @@
+# Plan 09-04 — the RED of task 4 (kept).  The std gate's new clock stages on the
+# kernel WITHOUT the clock: 5d8f58a (the pushed tip; nsec() there answers
+# "nsec: no RTC" — syscall.rs's sys_nsec, nsec_now() = None), chain image, q35 at
+# -smp 2, KVM, 2026-11-30.  The driver's own line first, then the boot lines around
+# where the clock's would stand (after the timer's).
+
+## the driver (gates/x86_64/std-r9.expect), rc=1 in 124 s
+
+std-r9-x64: TIMEOUT at stage: clock-epoch
+
+## the capture: no 'clock:' line in it at all; the timer's line, which the clock's follow
+
+lapic: cpuid leaf-1 ecx: x2apic=true tsc-deadline=true
+lapic: x2apic live (msr 0x800 map; lint0/1 masked, no pic)
+timer: 2496079580 Hz (pit 1193182 Hz reference), TscDeadline mode, armed
+ioapic: id 0 version 0x11 rtes 23 gsib 0 (madt 0xfec00000)
+pci: bar4 pa 0xfe000000 size 0x4000 (firmware) readback 0xfe000000
+pci: caps common@0x0+0x1000 notify@0x3000 isr@0x1000 device@0x2000 mult 4
+virtio-net: features offered 0x10130bf8024 negotiated 0x100010020
+
+clock: lines in the capture: 0

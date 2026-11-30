@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T14:19:00.000Z"
+last_updated: "2026-11-30T15:24:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: The exit sweep on both architectures — plan 09-02 pushed with its approved port/src query (origin/main = 328e0f9, CI green 10 of 10 and 20 of 20); plan 09-03 (aarch64) executed as four local commits with the kernel-stack windows, none pushed; STD-K01 complete; next is plan 09-04
+last_activity_desc: Plan 09-03 pushed (origin/main = 5d8f58a, CI green 10 of 10 and 20 of 20); plan 09-04 half done — the x86_64 wall clock committed locally (9eca3b6, not pushed: nsec() answers, tos->cyclefreq), #c/bintime proven in a worktree on both architectures with its port/src diff waiting for the owner's approval
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -52,13 +52,12 @@ its decisions and fifteen plans (`c211131`), plan 09-01 (`fbed249`: a std progra
 r9), plan 09-02 (`73513c3`, `2f8a62b`, `0217c16`, `53dafea`: the exit sweep on x86_64;
 `7c1921e`: its records), the sweep's assertion over the reverse map on the page cache's one
 `port/src` query (`5517368`, the owner's approval), and that record (`328e0f9`).
-`origin/main` is `328e0f9`; **its CI is green end to end: `xtask` 10 of 10, `gates` 20 of
-20** (the std gate's first GitHub run included, with the 2,176-fork sweep leg under TCG).
-**On top of it, local and NOT pushed (a push needs the owner's word): five commits** —
-plan 09-03's four (`cfa8aee`: a child's parent by slot and pid on aarch64; `6aefd60`: a
-brk arm cannot outlive an RFMEM member's exit; `8125326`: a process's kernel stack lives
-in its table slot's own window of kernel addresses; `e3a4b2e`: the sweep and the smoke
-gate's 640-fork leg) and this record.
+`origin/main` is `5d8f58a` — plan 09-03's five commits (`cfa8aee`, `6aefd60`,
+`8125326`, `e3a4b2e`, `5d8f58a`), pushed at the owner's word — and **its CI is green end
+to end: `xtask` 10 of 10, `gates` 20 of 20** (the aarch64 host tests' first native run on
+the arm runner included).  **On top of it, local and NOT pushed (a push needs the
+owner's word): two commits** — plan 09-04's x86_64 half (`9eca3b6`: the wall clock) and
+this record.
 Phase 6's fifteen questions are answered (2026-11-29;
 `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`,
 D-01 to D-15): three waves with a stop after each, the network leg first; and, before Phase 6,
@@ -69,8 +68,11 @@ are recorded (`09-CONTEXT.md`); plan 09-01 put a std program in the chain image;
 (2026-11-30) is the exit sweep on x86_64 — a dead process's table slot is used again, 2,176
 forks in one boot at the 2,048-slot table — and plan 09-03 (2026-11-30) the same on
 aarch64, 640 forks at the 512-slot table, with a process's kernel stack moved into its
-table slot's own window of kernel addresses.  STD-K01 is complete on both.  Next is plan
-09-04, the wall clock on x86_64 and `#c/bintime` (a `port/src` plan: diff first).
+table slot's own window of kernel addresses.  STD-K01 is complete on both.  Plan 09-04
+is half done (2026-11-30): the x86_64 wall clock (`9eca3b6` — the RTC read once at
+boot, `nsec()`, `tos->cyclefreq`), and `#c/bintime` proven in a worktree on both
+architectures, its `port/src` diff waiting for the owner's approval
+(`09-04-PORT-DIFF.patch`).
 
 
 ## Performance Metrics
@@ -714,11 +716,32 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   next fork fails with "proc: table full"), GREEN twice under TCG with the five other
   aarch64 gates at their usual stage counts; the aarch64 crate's host tests under qemu
   81 and 97; `cargo xtask test` 1,400.  **STD-K01 is complete on both architectures; the
-  aarch64 HVF pass is the owner's, on the Mac.**  **Next: plan 09-04, the wall clock on
-  x86_64 and `#c/bintime`** — it edits `port/src/devcons.rs`, so its diff goes to the
-  owner first.  `port/src` is diff-first throughout (the IPv6 plan's edits are many).
-  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of the stop's
-  package).
+  aarch64 HVF pass is the owner's, on the Mac.**  Pushed at the owner's word the same
+  day ("push it and start on the next plan"): `origin/main` = `5d8f58a`, its CI green
+  end to end (`xtask` 10 of 10, `gates` 20 of 20).
+  **Plan 09-04, the wall clock — half done (2026-11-30).**  Its x86_64 half is
+  `9eca3b6` (local, not pushed): `platform/q35/rtc.rs` reads the mc146818 RTC once at
+  boot, decodes it as status B declares (BCD or binary, 12 or 24 hours; the century
+  register or the 19xx/20xx rule), refuses a reading that names no time, and anchors the
+  epoch to the TSC — `nsec()` answers (it failed with "nsec: no RTC" before); the timer
+  publishes the TSC rate and exec writes it into `tos->cyclefreq`.  RED once (the std
+  gate's new stage times out on the kernel without a clock line), GREEN twice under KVM
+  and twice under TCG (the boot line read 2026-11-30 14:56:11 UTC at a host time of
+  14:56); the other eight x64 image gates unchanged; 1,408 host tests.  **Its
+  `#c/bintime` half is proven in a scratch worktree and NOT applied** — the `port/src`
+  diff is `09-04-PORT-DIFF.patch` (with `09-04-ARCH-DIFF.patch`, the arch side and the
+  gate stages): 24 bytes, three big-endian 8-byte numbers (nanoseconds, the fast
+  clock's ticks, its rate — the donor reports its FAST clock, not the scheduler tick;
+  its manual page says big-endian and its code writes little-endian, the requirement
+  follows the page), whole numbers only, the chan's offset not moved, read-only; a
+  clock hook on each architecture and a boot self-test that walks, opens and reads the
+  file twice and says whether it advanced.  In the worktree: the four tests, 1,412 host
+  tests, the x86_64 std gate under KVM and TCG and the aarch64 smoke gate under TCG
+  green with the stage.  **For the owner: approve that diff.**  After it: apply, commit,
+  tick STD-K02, and plan 09-05 (`segattach` — `port/src` too, by way of the syscall
+  table's slots).  `port/src` is diff-first throughout (the IPv6 plan's edits are
+  many).  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
+  the stop's package).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
   Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
   interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);

@@ -860,6 +860,16 @@ Measured with the comment-stripping scan on `328e0f9` and `e3a4b2e`, before and 
   more in tests).  Clippy on virtshell, virtcpu and virtchurn: 51, as before.
 - `port/src` and `x86_64` add none.
 
+### Wall-clock delta (Phase 9, 2026-11-30; `09-04`, part A)
+
+- `x86_64/src/platform/q35/rtc.rs` (new) holds **1** block: `read_register`'s port I/O —
+  the index byte out at 0x70, the data byte in at 0x71 — with its SAFETY comment.  The
+  register decoding, the calendar arithmetic and the TSC anchoring hold none (rdtsc is
+  `cpu.rs`'s).  x86_64 lint-visible **190 → 191**; `x86_64/src` SAFETY comments
+  **212 → 213**.
+- `#c/bintime`'s half (`port/src/devcons.rs`, proven in a worktree and awaiting the
+  owner's approval) adds no `unsafe`.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so
