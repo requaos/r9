@@ -42,8 +42,9 @@ use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
 use port::println;
 use port::rfork::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, RFREND};
 
+use crate::attach::{AttachError, Class, attach};
 use crate::exec;
-use crate::proc::{self, ByteBacking, ERRMAX, Proc, ProcState, MAX_FDS};
+use crate::proc::{self, ByteBacking, ERRMAX, Proc, ProcState, MAX_FDS, SegKind};
 use crate::trap;
 use crate::trap::TrapFrame;
 use crate::usermem::{UserPtr, UserSlice, UserSliceMut, UserString};
@@ -73,6 +74,13 @@ const WSTAT_: u64 = 26;
 const FWSTAT_: u64 = 27;
 const NOTIFY: u64 = 28;
 const NOTED: u64 = 29;
+/// The segattach family (plan 09-05, STD-K03; the owner's D-04 of
+/// 2026-11-29, PROJECT.md's dated row, at x86_64 parity): the three
+/// calls the closed table gains, and no other — 33 (SEGFLUSH) stays
+/// loud-None.
+const SEGATTACH: u64 = 30;
+const SEGDETACH: u64 = 31;
+const SEGFREE: u64 = 32;
 const RENDEZVOUS: u64 = 34;
 const UNMOUNT: u64 = 35;
 const SEMACQUIRE: u64 = 37;
@@ -140,6 +148,9 @@ type Handler = fn(&mut TrapFrame, &mut Proc) -> u64;
 /// reader/sender pair shares its request list under listlock, and the
 /// loser's `while(semacquire(...) < 0)` retry spins forever on a
 /// loud-None.  TSEMACQUIRE(52) stays loud-None (no measured caller).
+/// Plan 09-05 (STD-K03) arms the segattach family — SEGATTACH(30),
+/// SEGDETACH(31), SEGFREE(32) — by the owner's decision of 2026-11-29
+/// (D-04, PROJECT.md's dated row); SEGFLUSH(33) stays loud-None.
 /// The kernel's syscall attack surface is exactly the measured set.
 static DISPATCH: [Option<Handler>; 55] = {
     let mut t: [Option<Handler>; 55] = [None; 55];
@@ -178,6 +189,9 @@ static DISPATCH: [Option<Handler>; 55] = {
     t[PREAD as usize] = Some(sys_pread);
     t[PWRITE as usize] = Some(sys_pwrite);
     t[NSEC as usize] = Some(sys_nsec);
+    t[SEGATTACH as usize] = Some(sys_segattach);
+    t[SEGDETACH as usize] = Some(sys_segdetach);
+    t[SEGFREE as usize] = Some(sys_segfree);
     t
 };
 
@@ -1312,6 +1326,12 @@ fn sys_brk_(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     if addr > exec::USTOP {
         return err(proc, "brk: out of memory");
     }
+    // Plan 09-05: the break cannot grow into an attached segment — the
+    // heap and the segments share the room below USTOP.
+    if crate::attach::break_meets_segment(&proc.segments.as_ref().unwrap().attached, old_end, addr)
+    {
+        return err(proc, "brk: segments overlap");
+    }
     match proc.rfmem_family {
         // The ordinary private shape: move the caller's break only;
         // growth pages fault in lazily on touch.
@@ -2340,6 +2360,124 @@ fn sys_await(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     }
 }
 
+/// SEGATTACH(30): attr, class, va, len (segattach(2); plan 09-05,
+/// STD-K03).  A new segment of the `memory` or `shared` class joins the
+/// process: `va` rounded down, `va + len` up, no overlap with any other
+/// segment, `va` 0 choosing the first hole below USTOP from the top
+/// down; the two attributes are `SG_RONLY` and `SG_CEXEC`, any other bit
+/// comes to nothing; sixteen segments at most.  Its pages are demand-zero
+/// at the first touch (`fault.rs`).  Returns the segment's base.
+fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, proc, 4) else {
+        return err(proc, "segattach: bad argument block");
+    };
+    // attr is an int and len a ulong — both 32-bit in Plan 9 C, so each
+    // slot's upper half is 7c garbage and is masked (the width
+    // discipline); class and va are pointers, full slots.
+    let (attr, class_va, va, len) =
+        (args[0] & 0xffff_ffff, args[1], args[2] as usize, (args[3] & 0xffff_ffff) as usize);
+    let class_name = match copy_user_str(proc, class_va, 32) {
+        Ok(name) => name,
+        Err(msg) => return err(proc, msg),
+    };
+    let Some(class) = Class::from_name(&class_name) else {
+        return err(proc, AttachError::BadArg.message());
+    };
+    let Some(segments) = proc.segments.clone() else {
+        return err(proc, "segattach: no segments (pre-exec)");
+    };
+    let image = segments.image_ranges();
+    match attach(&image, &segments.attached, class, attr, va, len, exec::USTOP) {
+        Ok(segment) => {
+            // The list is the one just tested: the segment goes on it.
+            if let Some(segments) = proc.segments.as_mut() {
+                segments.attached.push(segment);
+            }
+            segment.base as u64
+        }
+        Err(reason) => err(proc, reason.message()),
+    }
+}
+
+/// SEGDETACH(31): addr (segattach(2)).  The attached segment containing
+/// `addr` goes with its pages; the initial stack is no attached segment
+/// and cannot be named.  Only the calling process's own segment goes: a
+/// fork's copy is its own, a `shared` segment's sharers keep theirs (the
+/// RFMEM pivot frees a frame at its last sharer).
+fn sys_segdetach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, proc, 1) else {
+        return err(proc, "segdetach: bad argument block");
+    };
+    let addr = args[0] as usize;
+    let at = proc
+        .segments
+        .as_ref()
+        .and_then(|segments| segments.attached.iter().position(|segment| segment.contains(addr)));
+    match at {
+        Some(at) => {
+            // The list is the one just searched: the segment comes off it.
+            let segment = proc.segments.as_mut().unwrap().attached.remove(at);
+            proc.release_pages(segment.base, segment.top);
+            0
+        }
+        None => err(proc, AttachError::BadArg.message()),
+    }
+}
+
+/// SEGFREE(32): va, len (segattach(2)).  The frames of the page-aligned
+/// span `[va, va+len)` inside the segment `va` lies in are released;
+/// the range stays valid and fills with zeros at the next touch.  Every
+/// zero-filled segment serves — an attached one, bss, the stack, the
+/// Tos — since their pages are all demand-zero; a span meeting a page of
+/// an image-backed kind, or leaving its segment, is refused.
+fn sys_segfree(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+    let Some(args) = sargs(frame, proc, 2) else {
+        return err(proc, "segfree: bad argument block");
+    };
+    // va is a pointer; len is a ulong — 32-bit in Plan 9 C, its slot's
+    // upper half masked (the width discipline).
+    let (va, len) = (args[0] as usize, (args[1] & 0xffff_ffff) as usize);
+    let Some(segments) = proc.segments.as_ref() else {
+        return err(proc, "segfree: no segments (pre-exec)");
+    };
+    let image_zeroed = [&segments.bss, &segments.stack, &segments.tos]
+        .iter()
+        .find(|range| range.0.contains(&va))
+        .map(|range| {
+            (
+                crate::attach::round_down_page(range.0.start),
+                crate::attach::round_up_page(range.0.end),
+            )
+        });
+    let Some((base, top)) =
+        segments.attached_at(va).map(|segment| (segment.base, segment.top)).or(image_zeroed)
+    else {
+        return err(proc, AttachError::BadArg.message());
+    };
+    let span = match crate::attach::span_within(base, top, va, len) {
+        Ok(span) => span,
+        Err(reason) => return err(proc, reason.message()),
+    };
+    let mut page = span.0.start;
+    while page < span.0.end {
+        if proc.mapping_log.get(page).is_some_and(|rec| {
+            !matches!(
+                rec.kind,
+                SegKind::Bss
+                    | SegKind::Stack
+                    | SegKind::Tos
+                    | SegKind::Attached
+                    | SegKind::AttachedReadOnly
+            )
+        }) {
+            return err(proc, AttachError::BadArg.message());
+        }
+        page += port::mem::PAGE_SIZE_4K;
+    }
+    proc.release_pages(span.0.start, span.0.end);
+    0
+}
+
 /// NSEC(53): no arguments (the libc stub passes none — there is no user
 /// memory to validate).  Return the epoch-nanosecond clock.  9k's
 /// sysnsec is todget(nil): time-of-day ns, EPOCH-based — libc's time()
@@ -2847,5 +2985,25 @@ mod rfork_mask_tests {
             assert_eq!(RFORK_SUPPORTED & bit, 0, "{name} must stay outside RFORK_SUPPORTED");
         }
         assert_eq!(RFORK_SUPPORTED, 0x3c7f, "the implemented set is bits 0-6 and 10-13");
+    }
+}
+
+/// The segattach family (plan 09-05, STD-K03): 30, 31 and 32 carry
+/// named handlers by the owner's recorded decision of 2026-11-29 (D-04:
+/// "segattach, segdetach and segfree armed now", PROJECT.md's dated row)
+/// — the three calls the closed table gains and no other.
+#[cfg(test)]
+mod segattach_slot_tests {
+    use super::{DISPATCH, SEGATTACH, SEGDETACH, SEGFREE};
+
+    #[test]
+    fn segattach_slots_carry_named_handlers() {
+        for n in [SEGATTACH, SEGDETACH, SEGFREE] {
+            assert!(
+                DISPATCH[n as usize].is_some(),
+                "slot {n} must carry a named handler (the owner's D-04)"
+            );
+        }
+        assert_eq!(DISPATCH[33], None, "SEGFLUSH stays loud-None");
     }
 }

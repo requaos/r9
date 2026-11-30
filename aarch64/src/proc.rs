@@ -80,6 +80,7 @@ use port::println;
 use port::rendez::RendezGroup;
 use port::smp::LockRank;
 
+use crate::attach::AttachedSeg;
 use crate::kmem::{from_ptr_to_physaddr_offset_from_kzero, physaddr_as_ptr_mut_offset_from_kzero};
 use crate::kstack;
 use crate::maplog::MappingLog;
@@ -163,6 +164,12 @@ static NEXT_NOTEID: AtomicU64 = AtomicU64::new(1);
 
 /// User segment kinds — the fault handler's classification and the mapping
 /// log's tag (rfork-copy/exit-free walk the log by kind).
+///
+/// The last two are plan 09-05's attached segments (`segattach`): a
+/// record names its own leaf, so the read-only attribute is a kind of
+/// its own — the fork's copy arm and the share arm map by the record's
+/// kind, and the evictor, `brk` and the residency path read kinds
+/// without the segment list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegKind {
     Text,
@@ -170,6 +177,24 @@ pub enum SegKind {
     Bss,
     Stack,
     Tos,
+    /// A page of an attached segment anyone may write: demand-zero.
+    Attached,
+    /// A page of an `SG_RONLY` attached segment: demand-zero, mapped
+    /// read-only — the guard page below a thread stack.
+    AttachedReadOnly,
+}
+
+impl SegKind {
+    /// The leaf a demand-zero page of this kind maps with: read-only
+    /// for an `SG_RONLY` attached segment's page, read-write for every
+    /// other zero-filled kind.  (Text and an untouched data page have
+    /// their own leaves, set where they are paged in from the image.)
+    pub(crate) fn entry(self) -> Entry {
+        match self {
+            SegKind::AttachedReadOnly => Entry::ro_user_data(),
+            _ => Entry::rw_user_data(),
+        }
+    }
 }
 
 /// One user mapping — recorded by exec (seed pages), the fault handler
@@ -198,7 +223,13 @@ pub struct Segments {
     pub bss: VirtRange,
     pub stack: VirtRange,
     pub tos: VirtRange,
+    /// The attached segments (plan 09-05: `segattach`), at most
+    /// [`MAX_ATTACHED`]; empty for every process until it attaches one.
+    pub attached: Vec<AttachedSeg>,
 }
+
+/// The most attached segments one process holds.
+pub const MAX_ATTACHED: usize = crate::attach::MAX_ATTACHED;
 
 impl Segments {
     /// Classify a faulting user VA.  Only the text range is page-rounded at
@@ -232,8 +263,30 @@ impl Segments {
         } else if self.stack.0.contains(&va) {
             Some(SegKind::Stack)
         } else {
-            None
+            // An attached segment answers by its attribute: the kind is
+            // the leaf the page maps with.
+            self.attached
+                .iter()
+                .find(|seg| seg.contains(va))
+                .map(|seg| if seg.ronly { SegKind::AttachedReadOnly } else { SegKind::Attached })
         }
+    }
+
+    /// The attached segment containing `va`, if any.
+    pub fn attached_at(&self, va: usize) -> Option<AttachedSeg> {
+        self.attached.iter().copied().find(|seg| seg.contains(va))
+    }
+
+    /// The image's five ranges: what a new exec's overlap test and the
+    /// hole search for `va == 0` take as taken.
+    pub fn image_ranges(&self) -> [VirtRange; 5] {
+        [
+            self.text.clone(),
+            self.data.clone(),
+            self.bss.clone(),
+            self.stack.clone(),
+            self.tos.clone(),
+        ]
     }
 }
 
@@ -253,7 +306,7 @@ pub(crate) fn data_page_key(image_id: u32, pid: u64, exec_gen: u32, va: usize) -
 }
 
 /// The cache key for a mapping-log record, or `None` for anonymous kinds
-/// (bss/stack/tos are never cached or evicted).
+/// (bss/stack/tos and the attached kinds are never cached or evicted).
 pub(crate) fn mapping_page_key(
     image_id: u32,
     pid: u64,
@@ -263,7 +316,11 @@ pub(crate) fn mapping_page_key(
     match rec.kind {
         SegKind::Text => Some(text_page_key(image_id, rec.va)),
         SegKind::Data => Some(data_page_key(image_id, pid, exec_gen, rec.va)),
-        SegKind::Bss | SegKind::Stack | SegKind::Tos => None,
+        SegKind::Bss
+        | SegKind::Stack
+        | SegKind::Tos
+        | SegKind::Attached
+        | SegKind::AttachedReadOnly => None,
     }
 }
 
@@ -1479,7 +1536,8 @@ impl Proc {
 
     /// Validate a user-VA range against the proc's segment map
     /// BEFORE the kernel reads or writes it.  The range must lie wholly
-    /// inside ONE of the proc's segments (text/data/bss/stack/tos).  A
+    /// inside ONE of the proc's segments (text/data/bss/stack/tos, or an
+    /// attached one).  A
     /// zero-length range is trivially valid (a null buffer with n=0 is not
     /// an error).  `writable` is accepted for the signature and the
     /// future read-only-text enforcement — r9's user entries are currently
@@ -1505,7 +1563,8 @@ impl Proc {
         let (start, end) = (va as usize, end as usize);
         let contained = [&segs.text, &segs.data, &segs.bss, &segs.stack, &segs.tos]
             .iter()
-            .any(|r| r.0.start <= start && start < end && end <= r.0.end);
+            .any(|r| r.0.start <= start && start < end && end <= r.0.end)
+            || segs.attached.iter().any(|seg| seg.base <= start && start < end && end <= seg.top);
         if contained { Ok(()) } else { Err("bad user address") }
     }
 
@@ -1600,6 +1659,82 @@ impl Proc {
         }
         self.segments = None;
         self.text_source = None;
+    }
+
+    /// The records of the pages in `[start, end)`, each off the log — the
+    /// pages `segdetach` names, `segfree`'s span, or those of an attached
+    /// segment an exec leaves in place.  A page not resident has none.
+    /// Their leaves and frames are the caller's to deal with.
+    fn take_records(&mut self, start: usize, end: usize) -> Vec<MappingRecord> {
+        let mut records = Vec::new();
+        let mut va = start;
+        while va < end {
+            if let Some(rec) = self.mapping_log.remove(va) {
+                records.push(rec);
+            }
+            va += PAGE_SIZE_4K;
+        }
+        records
+    }
+
+    /// Release the frames of the records in `[start, end)` — `segdetach`'s
+    /// whole segment, or `segfree`'s span — each leaf cleared before its
+    /// frame goes back (a shared segment's through the RFMEM pivot: the
+    /// last sharer frees).  The caller has checked that every record in
+    /// the span is a zero-filled page's; pages not resident have nothing
+    /// to release.  How many pages went back.
+    pub fn release_pages(&mut self, start: usize, end: usize) -> usize {
+        let records = self.take_records(start, end);
+        for rec in &records {
+            unmap_user(self.root_table, rec.va);
+            if release_user_page(rec.phys as u64)
+                && let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
+            {
+                println!("proc: deallocate user page {:#x}: {err:?}", rec.phys);
+            }
+        }
+        records.len()
+    }
+
+    /// Exec's first half for the attached segments a new image leaves in
+    /// place (plan 09-05): their records come off the log and their
+    /// leaves out of the table — the FRAMES STAY — so `free_user_mappings`
+    /// frees everything else and never sees them.  The records, to map
+    /// again once the new image's tables stand (`remap_attached_pages`).
+    pub fn detach_attached_pages(&mut self, kept: &[AttachedSeg]) -> Vec<MappingRecord> {
+        let mut records = Vec::new();
+        for seg in kept {
+            for rec in self.take_records(seg.base, seg.top) {
+                unmap_user(self.root_table, rec.va);
+                records.push(rec);
+            }
+        }
+        records
+    }
+
+    /// Give back the frames of records `detach_attached_pages` took out,
+    /// for an exec that failed after the old image was freed: the dying
+    /// process's teardown will not see them (they are off its log).
+    pub fn free_detached_pages(&mut self, records: &[MappingRecord]) {
+        for rec in records {
+            if release_user_page(rec.phys as u64)
+                && let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
+            {
+                println!("proc: deallocate user page {:#x}: {err:?}", rec.phys);
+            }
+        }
+    }
+
+    /// Exec's second half: the pages `detach_attached_pages` took out go
+    /// back into the new image's tables, each with its own leaf, and
+    /// their records into the log.
+    pub fn remap_attached_pages(&mut self, records: &[MappingRecord]) -> Result<()> {
+        for rec in records {
+            let entry = rec.kind.entry().with_phys_addr(PhysAddr::new(rec.phys as u64));
+            crate::fault::map_active_user(rec.va, entry)?;
+            self.mapping_log.insert(*rec).map_err(|_| "exec: attached page record failed")?;
+        }
+        Ok(())
     }
 
     /// Take the root-table page and the kernel-stack pages back (the PAs
@@ -3482,7 +3617,9 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
             cache.mark_data_dirty(PhysAddr::new(rec.phys as u64));
         }
     }
-    let entry = Entry::rw_user_data().with_phys_addr(PhysAddr::new(rec.phys as u64));
+    // The record's own leaf: read-write for the RFMEM kinds, read-only
+    // for a shared `SG_RONLY` segment's page.
+    let entry = rec.kind.entry().with_phys_addr(PhysAddr::new(rec.phys as u64));
     // SAFETY: child.root_table names the child's pagealloc'd root table
     // (the construction invariant) — an INACTIVE table edited through its
     // KZERO+PA alias via map_to's temp-recursive dance.  The child is
@@ -3516,7 +3653,10 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
 }
 
 /// Clear the 4 KiB user leaf at `va` in `root_table`, a proc's own root
-/// table (the construction invariant), as the fork's unwinds do.
+/// table (the construction invariant): the fork's unwinds on a child
+/// under construction, and `release_pages` and `detach_attached_pages`
+/// on the CURRENT proc's table, where map_to's per-write TLB invalidate
+/// covers this CPU.
 fn unmap_user(root_table: *mut RootPageTable, va: usize) {
     let mut physalloc = PhysPageAllocator {};
     let mut vmt = VmTraitImpl {};
@@ -3631,6 +3771,7 @@ fn rfork_copy_mapping(
     let entry = match rec.kind {
         SegKind::Text => Entry::ro_user_text(),
         SegKind::Data if parent_untouched_data => Entry::ro_user_data(),
+        SegKind::AttachedReadOnly => Entry::ro_user_data(),
         _ => Entry::rw_user_data(),
     }
     .with_phys_addr(pa);
@@ -3724,9 +3865,19 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         if copied.is_err() {
             return;
         }
+        // A shared-class attached segment goes by the RFMEM rule (plan
+        // 09-05): the parent's frame in the child too, with the record's
+        // own leaf.  Every other attached record takes the copy arm,
+        // which maps the copy with that leaf as well.
+        let attached_shared = matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
+            && parent
+                .segments
+                .as_ref()
+                .and_then(|segments| segments.attached_at(rec.va))
+                .is_some_and(|seg| seg.shared);
         let result = if rec.kind == SegKind::Text {
             rfork_share_text(parent, child, &rec, &mut text_copy)
-        } else if rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss) {
+        } else if attached_shared || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss)) {
             rfork_share_mapping(child, &rec)
         } else {
             rfork_copy_mapping(parent, child, &rec, &mut text_copy)
@@ -4862,5 +5013,254 @@ mod sweep_tests {
         }
         set_state(next_slot, next_pid, ProcState::Moribund);
         free_dead_slot(next_slot, next_pid);
+    }
+}
+
+/// Attached segments through the host's seams (plan 09-05): the
+/// classification and validation, the leaves the two kinds name, exec's
+/// division of the list against a real segment map, and the log's half of
+/// exec's two halves.  aarch64 has no host page tables, so the paths that
+/// map or clear a leaf are the gates' to prove (x86_64's seam runs them on
+/// the host: the same design, `x86_64/src/proc.rs`'s `attach_tests`).
+#[cfg(test)]
+mod attach_tests {
+    use super::test_support::{mock_in_table, set_state};
+    use super::{
+        AttachedSeg, LockNode, PAGE_SIZE_4K, PROC_TABLE, Proc, ProcState, SegKind, Segments,
+        VirtRange, free_dead_slot, mapping_page_key, release_user_page, share_user_page,
+    };
+    use crate::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
+    use crate::vm::{AccessPermission, Entry};
+
+    const P: usize = PAGE_SIZE_4K;
+
+    /// A segment map in the shape install_image builds: text at 2 MiB,
+    /// data at 4 MiB, bss beyond it, the stack window, the Tos, and no
+    /// attached segment.
+    fn image() -> Segments {
+        Segments {
+            text: VirtRange::with_end(0x20_0000, 0x20_1000),
+            data: VirtRange::with_end(0x40_0000, 0x40_1000),
+            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
+            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
+            attached: Vec::new(),
+        }
+    }
+
+    /// An attached segment of `class` and `attr` at `base`, `pages` pages,
+    /// as segattach would place it beside `segments`' own.
+    fn segment_in(segments: &Segments, class: Class, attr: u64, base: usize, pages: usize) -> AttachedSeg {
+        attach(
+            &segments.image_ranges(),
+            &segments.attached,
+            class,
+            attr,
+            base,
+            pages * P,
+            usize::MAX,
+        )
+        .expect("the segment attaches")
+    }
+
+    /// A table-resident mock that owns `segments`, and a pointer to it —
+    /// reached as its own CPU would reach it.  The caller stands alone
+    /// with it: no other thread touches it, and the table's lock is not
+    /// held across what follows (the log's steps take it themselves).
+    fn mock_with(segments: Segments) -> (u16, u64, *mut Proc) {
+        let (slot, pid) = mock_in_table("attachee");
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let proc = table.procs[usize::from(slot)]
+            .as_mut()
+            .filter(|p| p.pid == pid)
+            .expect("the mock is in its slot");
+        proc.segments = Some(segments);
+        (slot, pid, core::ptr::addr_of!(*proc) as *mut Proc)
+    }
+
+    /// A mock's exit through the table's own last step.  What is left of
+    /// its log goes first, as an exit's free takes it.
+    fn retire(slot: u16, pid: u64, proc: *mut Proc) {
+        // SAFETY: the mock is this test's alone (`mock_with`).
+        drop(unsafe { (*proc).mapping_log.take() });
+        set_state(slot, pid, ProcState::Moribund);
+        free_dead_slot(slot, pid);
+    }
+
+    /// How many sharers the RFMEM table counts for a frame.
+    fn sharers(frame: u64) -> Option<usize> {
+        let node = LockNode::new();
+        super::SHARED_PAGES
+            .lock(&node)
+            .map
+            .iter()
+            .find(|entry| entry.0 == frame)
+            .map(|entry| entry.1)
+    }
+
+    /// An attached segment answers `classify` by its attribute — the kind
+    /// is the leaf its pages map with — and `validate_user_range` accepts
+    /// a range inside one; the image's own classification is unchanged.
+    #[test]
+    fn an_attached_segment_classifies_by_its_attribute() {
+        let mut segments = image();
+        segments.attached.push(segment_in(&segments, Class::Memory, SG_RONLY, 0x3000_0000, 1));
+        let (slot, pid, proc) = mock_with(segments);
+        // SAFETY: reads of the mock's segment map; this test is alone with it.
+        unsafe {
+            let proc = &*proc;
+            let segments = proc.segments.as_ref().unwrap();
+            assert_eq!(
+                segments.classify(0x3000_0000),
+                Some(SegKind::AttachedReadOnly),
+                "SG_RONLY: read-only"
+            );
+            assert_eq!(segments.classify(0x3000_0000 + 0x234), Some(SegKind::AttachedReadOnly));
+            assert_eq!(
+                segments.classify(0x3000_0000 + P),
+                None,
+                "the next page is not in a one-page segment"
+            );
+            assert_eq!(segments.attached_at(0x3000_0000).map(|seg| seg.ronly), Some(true));
+            assert_eq!(
+                segments.classify(0x20_0800),
+                Some(SegKind::Text),
+                "the image's ranges still answer"
+            );
+            assert_eq!(segments.classify(0x5000_0000), None, "and what is nobody's is nobody's");
+            assert!(proc.validate_user_range(0x3000_0000 as u64, P as u64, true).is_ok());
+            assert!(
+                proc.validate_user_range(0x3000_0000 as u64, 2 * P as u64, true).is_err(),
+                "one page only"
+            );
+        }
+        retire(slot, pid, proc);
+
+        let mut segments = image();
+        segments.attached.push(segment_in(&segments, Class::Shared, 0, 0x3000_0000, 1));
+        let (slot, pid, proc) = mock_with(segments);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(
+                (*proc).segments.as_ref().unwrap().classify(0x3000_0000),
+                Some(SegKind::Attached),
+                "no attribute: the read-write kind"
+            );
+        }
+        retire(slot, pid, proc);
+    }
+
+    /// The two kinds name their leaves: an attached page maps read-write
+    /// and no-execute like bss, a read-only one read-only at both ELs —
+    /// and both are anonymous, never a cache key.
+    #[test]
+    fn the_kinds_name_their_leaves() {
+        assert_eq!(SegKind::Attached.entry(), Entry::rw_user_data());
+        assert_eq!(
+            SegKind::Bss.entry(),
+            Entry::rw_user_data(),
+            "the zero-filled kinds are unchanged"
+        );
+        let guard = SegKind::AttachedReadOnly.entry();
+        assert_eq!(guard, Entry::ro_user_data());
+        assert_eq!(
+            u8::from(guard.access_permission()),
+            u8::from(AccessPermission::AllRo),
+            "read-only at EL0 and EL1"
+        );
+        assert!(guard.uxn() && guard.pxn(), "no execute, at either EL");
+        assert!(guard.valid());
+        for kind in [SegKind::Attached, SegKind::AttachedReadOnly] {
+            assert_eq!(
+                mapping_page_key(1, 1, 1, &super::MappingRecord::at(0x3000_0000, 0x1000, kind)),
+                None
+            );
+        }
+    }
+
+    /// Exec divides the list against the new image (plan 09-05): a
+    /// segment with `SG_CEXEC` is released, so is one the new image's
+    /// ranges meet (here a bss grown out under it), and every other — its
+    /// class either — is inherited with its pages.
+    #[test]
+    fn exec_divides_the_list_against_the_new_image() {
+        let mut segments = image();
+        let met = segment_in(&segments, Class::Memory, 0, 0x5000_0000, 1);
+        let kept = segment_in(&segments, Class::Memory, 0, 0x6000_0000, 2);
+        let shared = segment_in(&segments, Class::Shared, SG_RONLY, 0x6100_0000, 1);
+        let cexec = segment_in(&segments, Class::Shared, SG_CEXEC, 0x6200_0000, 1);
+        segments.attached = vec![kept, shared, cexec, met];
+        let mut new_image = image();
+        new_image.bss = VirtRange::with_end(0x40_1000, 0x5100_0000);
+        let (survivors, released) =
+            partition_for_exec(&segments.attached, &new_image.image_ranges());
+        assert_eq!(
+            survivors,
+            vec![kept, shared],
+            "both classes survive, SG_CEXEC or no overlap deciding"
+        );
+        assert_eq!(released, vec![cexec, met], "SG_CEXEC, and the segment the new bss meets");
+        // The image's own exec (same ranges again) keeps everything but
+        // the SG_CEXEC one.
+        let (survivors, released) =
+            partition_for_exec(&segments.attached, &segments.image_ranges());
+        assert_eq!(survivors.len(), 3);
+        assert_eq!(released, vec![cexec]);
+    }
+
+    /// The log's half of exec: the survivors' records come off the log
+    /// and nothing else's do, in page order; a frame two sharers hold
+    /// stays with its other sharer when the detached records go back
+    /// (the failed exec's path), and the last sharer's release frees it.
+    #[test]
+    fn the_records_of_the_survivors_come_off_the_log_and_a_shared_frame_stays() {
+        let mut segments = image();
+        let kept = segment_in(&segments, Class::Memory, 0, 0x3000_0000, 3);
+        let gone = segment_in(&segments, Class::Shared, SG_CEXEC, 0x4000_0000, 1);
+        segments.attached = vec![kept, gone];
+        let (slot, pid, proc) = mock_with(segments);
+        // SAFETY: the mock is this test's alone (`mock_with`); every step
+        // below takes the table's lock itself or touches no lock.
+        unsafe {
+            let proc = &mut *proc;
+            let base = kept.base;
+            for page in 0..3 {
+                proc.mapping_log
+                    .insert(super::MappingRecord::at(
+                        base + page * P,
+                        0x1234_0000 + page * P,
+                        SegKind::Attached,
+                    ))
+                    .expect("a record");
+            }
+            proc.mapping_log
+                .insert(super::MappingRecord::at(gone.base, 0x4321_0000, SegKind::AttachedReadOnly))
+                .expect("a record");
+
+            let taken = proc.take_records(kept.base, kept.top);
+            assert_eq!(taken.len(), 3, "the survivor's pages, and only those");
+            assert_eq!(taken[0].va, base);
+            assert_eq!(taken[2].phys, 0x1234_0000 + 2 * P, "in page order, frames as recorded");
+            assert_eq!(taken[2].kind, SegKind::Attached);
+            assert_eq!(
+                proc.mapping_log.len(),
+                1,
+                "the other segment's record stays for the free walk"
+            );
+            assert!(proc.mapping_log.get(base).is_none());
+
+            // A frame two sharers hold: the detached record's release
+            // leaves it to the other.
+            const FRAME: u64 = 0x5a5a_1000;
+            assert_eq!(sharers(FRAME), None, "the test's frame, in no family");
+            share_user_page(FRAME);
+            let shared = super::MappingRecord::at(base, FRAME as usize, SegKind::Attached);
+            proc.free_detached_pages(&[shared]);
+            assert_eq!(sharers(FRAME), Some(1), "still one sharer's: not freed");
+            assert!(release_user_page(FRAME), "and the last sharer's release frees it");
+            assert_eq!(sharers(FRAME), None, "the table as it was found");
+        }
+        retire(slot, pid, proc);
     }
 }

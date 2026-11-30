@@ -19,6 +19,7 @@ use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
 use port::paqfs::PaqDir;
 use port::println;
 
+use crate::attach::AttachedSeg;
 use crate::kmem::physaddr_as_ptr_mut_offset_from_kzero;
 use crate::pagealloc;
 use crate::param::KZERO;
@@ -251,29 +252,41 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
+/// The image's five ranges as a header places them — page-rounded text
+/// for the classifier, byte-exact data/bss ends, the stack window and
+/// its Tos — in the order `Segments`'s fields take them:
+/// `[text, data, bss, stack, tos]`.  What an exec's division of the
+/// attached segments takes as the new image (plan 09-05).
+fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
+    let text_end = (aout.text_va + aout.text as usize).next_multiple_of(PAGE_SIZE_4K);
+    let data_end = aout.data_va + aout.data as usize;
+    let bss_end = data_end + aout.bss as usize;
+    [
+        VirtRange::with_end(TEXT_MAP_BASE, text_end),
+        VirtRange::with_end(aout.data_va, data_end),
+        VirtRange::with_end(data_end, bss_end),
+        VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP),
+        VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K),
+    ]
+}
+
 /// Record the segment map + the demand-page byte source + the proc name,
 /// eagerly map data+bss, then seed the two eager stack-side pages.
 /// Shared by first-exec (exec_into) and image replacement (exec_replace);
-/// returns (user_sp, tos_va).
+/// returns (user_sp, tos_va).  `attached` is the list of attached
+/// segments the new image leaves in place — empty for a first exec, the
+/// survivors of exec's division for a replacement (plan 09-05).
 fn install_image(
     proc: &mut Proc,
     source: ByteSource,
     name: &str,
     args: &[&[u8]],
     aout: &AoutHeader,
+    attached: Vec<AttachedSeg>,
 ) -> Result<(usize, usize)> {
-    // Record the segment map (page-rounded for the fault classifier) and the
-    // demand-page byte source.
-    let text_end = (aout.text_va + aout.text as usize).next_multiple_of(PAGE_SIZE_4K);
-    let data_end = aout.data_va + aout.data as usize;
-    let bss_end = data_end + aout.bss as usize;
-    proc.segments = Some(Segments {
-        text: VirtRange::with_end(TEXT_MAP_BASE, text_end),
-        data: VirtRange::with_end(aout.data_va, data_end),
-        bss: VirtRange::with_end(data_end, bss_end),
-        stack: VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP),
-        tos: VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K),
-    });
+    // Record the segment map and the byte source.
+    let [text, data, bss, stack, tos] = image_ranges(aout);
+    proc.segments = Some(Segments { text, data, bss, stack, tos, attached });
     proc.set_name(name);
     // A new image's user FP/SIMD state starts at zero (q0-q31, FPCR,
     // FPSR): the saved copy, plus the live registers when this proc owns
@@ -382,7 +395,7 @@ pub fn exec_into(
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
     let aout = read_aout(&backing)?;
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = install_image(proc, source, name, args, &aout)?;
+    let (user_sp, tos_va) = install_image(proc, source, name, args, &aout, Vec::new())?;
 
     // The forkret-shaped frame at kstack_top - 288 (the published TrapFrame
     // stride): R0 = tos, SP = seeded user stack, PC = entry, PSR = 0 (EL0t),
@@ -514,6 +527,25 @@ pub fn exec_replace(
     // frame whose pc/sp name freed text pages.)
     check_seed_fit(args)?;
 
+    // Exec's division of the attached segments (plan 09-05), BEFORE
+    // anything is freed: one with SG_CEXEC, or meeting the new image,
+    // is released with everything else; the rest are inherited with
+    // their pages — off the log and out of the table here, so that
+    // free_user_mappings never frees their frames, and back once the
+    // new image's tables stand.
+    let image = image_ranges(&aout);
+    let attached =
+        proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
+    let (kept, released) = crate::attach::partition_for_exec(&attached, &image);
+    let kept_records = proc.detach_attached_pages(&kept);
+    if !released.is_empty() {
+        port::println!(
+            "exec: releasing {} attached segment(s), keeping {}",
+            released.len(),
+            kept.len()
+        );
+    }
+
     // Close on exec (the donor sysexec `fdclose(i, CCEXEC)` loop, 9k
     // sysproc.c:519-523; x86_64's placement): after every validation
     // check, so a failed exec closes nothing, and BEFORE the segment
@@ -545,13 +577,24 @@ pub fn exec_replace(
     // so the process dies loudly via the exit tail (the fault-kill
     // shape — the parent reaps the wait record like any other death).
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = match install_image(proc, source, name, args, &aout) {
+    let (user_sp, tos_va) = match install_image(proc, source, name, args, &aout, kept) {
         Ok(v) => v,
         Err(msg) => {
             println!("exec: post-free seed failed ({msg}) — killing pid {}", proc.pid);
+            proc.free_detached_pages(&kept_records);
             crate::syscall::exit_tail(proc, msg.as_bytes());
         }
     };
+    // The inherited attached segments' pages go back into the new
+    // image's tables, each with its own leaf.
+    if let Err(msg) = proc.remap_attached_pages(&kept_records) {
+        println!(
+            "exec: an attached segment's pages could not go back ({msg}) — killing pid {}",
+            proc.pid
+        );
+        proc.free_detached_pages(&kept_records);
+        crate::syscall::exit_tail(proc, msg.as_bytes());
+    }
 
     // REWRITE THE LIVE TRAP FRAME in place — the dispatch return path's
     // restore + eret enters the new image.

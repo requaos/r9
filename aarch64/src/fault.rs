@@ -118,6 +118,14 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
             }
             return;
         }
+        // A write to a read-only attached segment's page is the guard
+        // page of a thread stack (plan 09-05): named as what it is.
+        let access = match access {
+            "write" if segments.classify(va) == Some(SegKind::AttachedReadOnly) => {
+                "write to a read-only segment"
+            }
+            other => other,
+        };
         unresolvable(frame, class, far, access);
     }
 
@@ -130,6 +138,11 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         // classification is always in-bounds; faults below the bound
         // classify None and fall through to unresolvable.
         Some(SegKind::Stack) => page_in_zeroed(&mut proc, page_va, SegKind::Stack),
+        // An attached segment's page (plan 09-05): demand-zero, mapped
+        // with the leaf its kind names — read-only under SG_RONLY.
+        Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
+            page_in_zeroed(&mut proc, page_va, kind)
+        }
         None => unresolvable(frame, class, far, access),
     };
     if let Err(reason) = resolved {
@@ -465,6 +478,23 @@ pub(crate) fn ensure_user_resident(
                     page_in_zeroed(proc, page, growth)?;
                 }
             }
+            // An attached segment's page (plan 09-05): paged in with its
+            // kind's leaf; a kernel write into a read-only one is refused
+            // as a write to text is — a `read` whose buffer is a guard
+            // page errors, it never maps the guard writable.
+            Some(SegKind::AttachedReadOnly) => {
+                if writable {
+                    return Err("usermem: write to a read-only segment");
+                }
+                if !mapped {
+                    page_in_zeroed(proc, page, SegKind::AttachedReadOnly)?;
+                }
+            }
+            Some(SegKind::Attached) => {
+                if !mapped {
+                    page_in_zeroed(proc, page, SegKind::Attached)?;
+                }
+            }
             None => {
                 if !mapped {
                     // An unmapped in-segment page is bss-growth or
@@ -478,8 +508,9 @@ pub(crate) fn ensure_user_resident(
     Ok(())
 }
 
-/// Map a zeroed page (bss/stack/tos).  Stack faults arrive only inside the
-/// 16 MiB growth bound — the segment classifier bounds them.
+/// Map a zeroed page (bss/stack/tos, or an attached segment's).  Stack
+/// faults arrive only inside the 16 MiB growth bound — the segment
+/// classifier bounds them.
 fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
     let pa = pagealloc::allocate_physpage().map_err(|_| "fault: phys page alloc failed")?;
     map_active_user(page_va, Entry::rw_user_data().with_phys_addr(pa))?;
@@ -487,6 +518,12 @@ fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), 
     // (the faulting proc's TTBR0 is live); the whole page is zeroed.
     let dst = unsafe { core::slice::from_raw_parts_mut(page_va as *mut u8, PAGE_SIZE_4K) };
     dst.fill(0);
+    // A read-only attached page is filled through the writable leaf and
+    // then takes its own (plan 09-05): the fill above needs the first.
+    let entry = kind.entry();
+    if entry != Entry::rw_user_data() {
+        map_active_user(page_va, entry.with_phys_addr(pa))?;
+    }
     match kind {
         SegKind::Stack => println!("fault: stack growth va={page_va:#x}"),
         SegKind::Bss => println!("fault: bss page-in va={page_va:#x}"),
@@ -503,10 +540,11 @@ fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), 
 }
 
 /// Map `entry` at `va` in the ACTIVE user root table — the faulting
-/// process's TTBR0 is live, and map_to's temp-recursive dance edits it
-/// directly (its per-write full TLB invalidate is heavy but correct;
-/// optimization is future work).
-fn map_active_user(va: usize, entry: Entry) -> Result<(), &'static str> {
+/// process's TTBR0 is live (and, for an exec's re-map of an inherited
+/// attached segment's pages, the exec'ing process's), and map_to's
+/// temp-recursive dance edits it directly (its per-write full TLB
+/// invalidate is heavy but correct; optimization is future work).
+pub(crate) fn map_active_user(va: usize, entry: Entry) -> Result<(), &'static str> {
     let mut physalloc = PhysPageAllocator {};
     let mut vmt = VmTraitImpl {};
     vm::root_page_table(RootPageTableType::User)
