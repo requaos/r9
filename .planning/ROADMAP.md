@@ -200,7 +200,7 @@ Plans:
   3. `std::thread` spawns and joins threads across CPUs, and `Mutex` contention sleeps and wakes through `rendezvous`.
   4. The `std` test suite passes on r9 under multi-CPU, with `std::process`, `env`, `time` and `alloc` covered.
   5. The prerequisites hold: a boot forks more processes than the table holds without "proc: table full"; `nsec()` answers on x86_64 and `#c/bintime` serves; `segattach`, `segdetach` and `segfree` answer with the donor's semantics; TCP and UDP over IPv6 connect (STD-K01 to STD-K05; the owner's decisions of 2026-11-29).
-**Plans:** 4/15 plans executed
+**Plans:** 5/15 plans executed
 
 Plans:
 **Wave 1 — the committed shape**
@@ -214,7 +214,8 @@ Plans:
   *Executed (2026-11-30): the audit found x86_64's two hazards present verbatim (the raw parent pointer, the brk arm's member pointers — fixed first, `cfa8aee` and `6aefd60`) and a third of aarch64's own: each process's kernel stack was bumped into fresh kernel addresses and never unmapped, so a reused slot would have left dead stacks' frames mapped and grown the kernel table for the machine's life.  A stack's addresses are its table slot's now (`aarch64/src/kstack.rs`, `8125326`), and the sweep is the deferred reap's last step with the log and the reverse map asserted empty (`e3a4b2e`).  RED once (the 512th process exits and rc's next fork fails with "proc: table full"), then GREEN twice under TCG with the five other aarch64 gates at their usual stage counts.  STD-K01 is complete on both architectures; the aarch64 HVF pass is the owner's, on the Mac (`09-03-SUMMARY.md`).*
 - [x] 09-04-PLAN.md — The wall clock on x86_64 and `#c/bintime` (`STD-K02`)
   *Executed (2026-11-30): the x86_64 clock (`9eca3b6` — the RTC read once at boot and anchored to the TSC, `nsec()` answering, `tos->cyclefreq` carrying the measured TSC rate) and `#c/bintime` on both architectures (`2e9b314` — the `port/src` diff shown first and approved, 24 bytes through a clock hook each architecture registers, a boot self-test reading the file twice through its own path).  The owner's decision on the draft: the numbers are in the processor's NATIVE byte order, verified little-endian on both (the context's D-11); the donor's writes to the file are a feature to build soon (D-12).  RED once, then GREEN on both architectures — the std gate twice under KVM and once under TCG with the bintime stage, the aarch64 smoke gate twice under TCG.  The std program reads the file in plan 09-10 (`09-04-SUMMARY.md`).*
-- [ ] 09-05-PLAN.md — `segattach`, `segdetach` and `segfree` join the table (`STD-K03`)
+- [x] 09-05-PLAN.md — `segattach`, `segdetach` and `segfree` join the table (`STD-K03`)
+  *Executed (2026-11-30): five commits over `877e772`, local until the owner's word — `9af4f47` x86_64's kernel side (`attach.rs`, two log kinds so a record names its own leaf, the fault's named guard kill, fork's share-or-copy, exec's division with the pages kept, the three handlers, `brk`'s refusal); `fcb52eb` a width fix the first commit needed (`len` is a `ulong`, 32-bit on the wire); `b263d7c` aarch64's kernel side; `9c8411e` a shared segment shared whole at the fork (the gate measured the first design's private page-ins); `270b887` the gate leg — `/bin/segtest`, the tree's first RAW program, ten stages in the std gate.  RED once on `877e772`'s kernel (`syscall 30 unimplemented`), GREEN under KVM twice and TCG once, 30 stages; every other x86_64 and aarch64 gate at its usual count.  Two corrections the execution forced, both the manual page's against the plan's text: `SG_RONLY` is the segment's (a guarded stack is two segments), and `attr`/`len` are 32-bit on the wire.  aarch64's gate leg waits for plan 09-14's userland target.  CI on `877e772` has `quick-gate-tcg` red (passes 4/4 here; the log is the owner's to fetch).  (`09-05-SUMMARY.md`.)*
 - [ ] 09-06-PLAN.md — IPv6 for TCP and UDP in the stack (`STD-K04`)
 
 **Wave 3 — the std backends on x86_64** *(blocked on Wave 2)*
@@ -356,7 +357,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
-| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 4/15 | Executing (09-01 done 2026-11-29, a std program runs on r9; 09-02 and 09-03 done 2026-11-30, the exit sweep on both architectures; 09-04 done 2026-11-30, the wall clock and #c/bintime) | - |
+| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 5/15 | Executing (09-01 done 2026-11-29, a std program runs on r9; 09-02 and 09-03 done 2026-11-30, the exit sweep on both architectures; 09-04 done 2026-11-30, the wall clock and #c/bintime; 09-05 done 2026-11-30, the segattach family on both architectures and its gate leg on x86_64 — LOCAL, unpushed) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |

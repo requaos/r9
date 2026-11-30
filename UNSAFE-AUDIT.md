@@ -786,14 +786,15 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: four naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 | 5 (4 naked, `brk`) | — | deny undocumented blocks |
+| `pal/r9/raw.rs` — the syscall wire form: four naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers) | 5 (4 naked, `brk`; 8 since `09-05`) | — | deny undocumented blocks |
 | `pal/r9/rt.rs` — the entry point in module assembly, the seed block read | 3 | 1 (`c_str`) | 1 `global_asm!` | deny undocumented blocks |
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 6 | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | deny undocumented blocks |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | deny undocumented unsafe code |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 (1 is the `Dtor` type) | — | deny undocumented unsafe code |
 | `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs` | 0 | 0 | — | forbid unsafe code |
 
-**16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`** —
+**16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
+(21 and 18 since plan `09-05`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -871,6 +872,31 @@ Measured with the comment-stripping scan on `328e0f9` and `e3a4b2e`, before and 
   2026-11-30) adds no `unsafe`: the record is built with `to_ne_bytes`, the clock hook
   is a plain function pointer behind the pid hook's lock, and the boot self-tests
   (each `main.rs`) only call it.  aarch64's `rtc.rs` refactoring adds none.
+
+### Attached-segment delta (Phase 9, 2026-11-30; `09-05`)
+
+- **No production `unsafe` is new in either kernel.**  x86_64 (`9af4f47`, `fcb52eb`,
+  `9c8411e`): the family's paths call the existing leaf, map and unmap helpers, and
+  `attach.rs` is pure arithmetic.  aarch64 (`b263d7c`, `9c8411e`): release and exec's two
+  halves reuse `unmap_user` and the active-table helper `fault::map_active_user` (now
+  `pub(crate)`), and the first touch's fill is the block that filled bss's pages before.
+  The comment-stripping count (blocks / unsafe fns, non-test): x86_64 177 / 22 and
+  aarch64 205 / 8, as before the plan.
+- **In tests:** x86_64's `proc::attach_tests` holds two blocks (a leaf read through the
+  mock seam's slot pointer; a child reached as its own CPU would reach it), aarch64's
+  four (a mock proc reached by pointer outside the table lock); each with its SAFETY
+  comment.  Test blocks: x86_64 35 → 37, aarch64 23 → 27.
+- **The overlay's floor** (`pal/r9/raw.rs`, `270b887`): five blocks, each with its
+  `SAFETY:` comment — `rfork` (an `unsafe fn`: the call returns in two processes),
+  `segdetach` and `segfree` (`unsafe fn`s: they take mappings and their contents away),
+  `await_child` and `segattach` (safe).  `raw.rs` 7 → 12 blocks, 5 → 8 unsafe fns; the
+  floor gains no module.
+- **The tree's first raw program** (`sys/src/libstd_r9/examples/segtest`, `270b887`): a
+  program, not a floor — twelve blocks (volatile reads and writes of the segments' own
+  pages, the floor's unsafe calls, one `from_utf8_unchecked` over the kernel's own
+  NUL-terminated text) and one `global_asm!` entry, every block with its SAFETY comment;
+  the workspace's deny cannot reach an example crate, and the floor's own deny is a lint
+  only the compiler's crates know.  It compiles inside no kernel count.
 
 ## ds/ and crypto/ (Phase 3)
 

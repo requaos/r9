@@ -385,6 +385,15 @@ identical at `aarch64/src/syscall.rs:144-182`).  Numbers are Harvey's
 - `segbrk` (12), `segattach` (30), `segdetach` (31), `segfree` (32),
   `segflush` (33): all `None`.  No protection change, no fixed-address
   anonymous map, no guard pages.
+  *Updated 2026-11-30 (plan 09-05, STD-K03):* `segattach`, `segdetach` and
+  `segfree` are armed on both architectures (`9af4f47`, `fcb52eb`,
+  `b263d7c`; 38 of the 55 slots), with the donor's classes and attributes,
+  a hole search for `va` 0, `segfree` zero-filled at the next touch; a
+  `shared` segment is shared whole at the fork (`9c8411e`); the gate is
+  `/bin/segtest` (`270b887`).  `segbrk` and `segflush` stay `None`.  Two
+  facts for the std's callers: `attr` and `len` are 32-bit on the wire
+  (the floor's wrappers refuse more), and `SG_RONLY` is the segment's —
+  a guarded stack is two segments (`09-05-SUMMARY.md`, Findings).
 - The only shared memory is `rfork(RFMEM)`: data and bss pages are
   shared by physical page; stack, Tos and text are always private copies
   (`x86_64/src/proc.rs:3633-3637`).

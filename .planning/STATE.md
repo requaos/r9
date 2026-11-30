@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T15:57:00.000Z"
+last_updated: "2026-11-30T18:19:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: Plan 09-04 executed and pushed at the owner's word — the x86_64 wall clock (9eca3b6) and #c/bintime on both architectures (2e9b314) in the processors' native byte order (the owner's D-11; the writes a feature to build soon, D-12); STD-K02 ticked; plan 09-05 (segattach family) begun; the owner runs the aarch64 HVF pass on the Mac
+last_activity_desc: Plan 09-05 executed — segattach, segdetach and segfree on both architectures, a shared segment shared whole at the fork, and the gate leg (/bin/segtest, the tree's first raw program); five commits LOCAL on 877e772, not pushed (the word is the owner's); STD-K03 ticked (aarch64's leg with plan 09-14); CI on 877e772 has quick-gate-tcg red, passing 4 of 4 here — its log is the owner's to fetch; the owner runs the aarch64 HVF pass on the Mac
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -743,11 +743,43 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   under KVM and once under TCG, 20 stages; the aarch64 smoke gate twice under TCG, 30;
   every other x86_64 and aarch64 image gate at its usual count); 1,412 host tests.
   **STD-K02 is ticked.  The owner works on the aarch64 HVF run on the Mac.**
-  **Next: plan 09-05 — `segattach`, `segdetach`, `segfree` (STD-K03)**, begun at the
-  owner's word ("begin plan 09-05"): the design written first, both architectures, a
-  `port/src` diff if one is needed (shown first).  `port/src` is diff-first throughout
-  (the IPv6 plan's edits are many).  Meanwhile the owner runs the aarch64 HVF series on
-  the Mac (section 3 of
+  **Plan 09-05 is EXECUTED (2026-11-30) — `segattach`, `segdetach` and `segfree` on
+  both architectures, with the gate leg on x86_64; five commits over `877e772`, LOCAL:
+  a push waits for the owner's word.**  `9af4f47`: x86_64's kernel side — `attach.rs`
+  (pure arithmetic, ten tests), `Segments.attached` with the two attributes and the two
+  classes, two log kinds (`Attached`, `AttachedReadOnly`) so a record names its own
+  leaf, the fault's named guard kill ("write to a read-only segment"), fork's
+  share-or-copy, exec's division with the survivors' pages kept and re-mapped, the three
+  handlers, `brk`'s refusal, the pins changed on purpose.  `fcb52eb`: a width fix the
+  first commit needed — `len` is a `ulong` and `attr` an `int`, 32-bit in Plan 9 C on
+  every architecture, the slot's upper half garbage; RED/GREEN through the mock stack.
+  `b263d7c`: aarch64's kernel side, the mask from its first line, `SegKind::entry()`,
+  the first touch's fill through the writable leaf before the kind's own.  `9c8411e`:
+  a shared segment is shared WHOLE at the fork — the first design shared the records
+  resident at the fork, so a page first touched afterwards was private; the std gate
+  measured it (a child's `0xfeedface`, its parent's `0`) and the fork now materializes
+  and shares every page the parent lacks (the RFMEM bss sweep's rule; a lazily shared
+  segment object is an open design — a lock — for the owner).  `270b887`: the gate leg
+  — `/bin/segtest`, the tree's first RAW program (no std, its own `_start`, the
+  overlay's floor by path, built by `cargo xtask std` against core alone, a second
+  `rust` member of the chain image), ten stages in the std gate: a four-page stack with
+  a one-page `SG_RONLY` segment at its foot (the attribute is the segment's, whole — a
+  guarded stack is two segments, where the plan's task said one), the child's named
+  death and the parent's reaping, segfree's zeros, the shared segment's write, the three
+  refusals, detach.  RED once on `877e772`'s kernel (`syscall 30 unimplemented`, kept),
+  GREEN under KVM twice and TCG once (30 stages); every other x86_64 gate and the seven
+  aarch64 gate runs at the usual counts; 1,434 host tests; the aarch64 crate's 96 and
+  112 under qemu; no production `unsafe` new.  **STD-K03 is ticked with a note:
+  aarch64's leg waits for plan 09-14's userland target.**  **CI on `877e772` is not all
+  green**: `xtask` 10 of 10, `gates` 19 of 20 — `quick-gate-tcg` failed after 680 s
+  (one 600 s stage timeout early in its rio leg, by the arithmetic; the green run
+  before it took 517 s); the same command in a clean worktree passed four times here;
+  the log needs a login the host does not have, so the owner re-runs it or fetches it.
+  Every earlier red of that job was a real defect: not a flake until the log says so.
+  **Next: the owner's word on the push and on the six questions in
+  `09-05-SUMMARY.md`, then plan 09-06 (IPv6, STD-K04 — `port/src`, diff first).**
+  Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
+  `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
   Three waves with an owner stop after each, **the network leg first** (the listener, the gateway,
   interop), then the kernel-side semantics, then discovery (D-01).  The beacon is 208 bytes (D-02);

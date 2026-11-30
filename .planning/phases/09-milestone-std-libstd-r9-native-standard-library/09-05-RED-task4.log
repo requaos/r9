@@ -1,0 +1,26 @@
+# Plan 09-05 — the RED of task 4 (kept).  The std gate's new segtest stages on the
+# kernel WITHOUT the family: 877e772 (the pushed tip; slots 30, 31 and 32 are None
+# there, so dispatch answers the loud unimplemented line), with the chain image that
+# carries /bin/segtest, q35 at -smp 2, KVM, 2026-11-30.  The driver's own line first,
+# then the capture around where the program's lines would stand (after the rhello
+# legs).  The driver is a scratch copy of gates/x86_64/std-r9.expect with the stage
+# timeout at 90 s instead of 600 (the RED is the stage's timeout either way).
+
+## the driver, rc=1: 18 stages ok, then the first of the leg's
+
+std-r9-x64: stage ok — rhello-status-prompt
+std-r9-x64: TIMEOUT at stage: segtest-attached
+
+## the capture: the kernel's line for slot 30, and the program's own
+
+% /bin/segtest
+syscall 30 unimplemented (pid 9 segtest)
+segtest: segattach failed: syscall not implementedprocess 9 exited: "segattach failed"
+churngate: heap exit 1531904 33554432
+% 
+
+(The program of this run ended its lines without a newline — fixed afterwards; the
+RED is the kernel's answer, not the program's formatting.  None of the ten lines the
+leg's stages require — segtest-attached through segtest-prompt — is in the capture:
+the program's first call is refused, and it exits.  The later lines of the capture,
+from the prompt on, are the driver's 90 s wait for a line that cannot come.)
