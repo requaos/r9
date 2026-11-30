@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T00:40:00.000Z"
-last_activity: 2026-11-29
-last_activity_desc: Phase 9 started at the owner's word — research and a draft context (ten questions); a std program ran on r9 in scratch; before it, the scale closure, the clock fix and the host-aware large-memory gate pushed (origin/main = b557cad), CI green end to end
+last_updated: "2026-11-30T12:55:00.000Z"
+last_activity: 2026-11-30
+last_activity_desc: Plan 09-02 executed locally — the exit sweep on x86_64 (the audit's two fixes, a returned stack slot zeroed, the sweep as the deferred reap's last step, the std gate's 2,176-fork leg; RED once, GREEN six times); eight commits over origin/main (b557cad), none pushed; one port/src diff awaits the owner
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -45,15 +45,22 @@ file the right backing? — named the defect: the gate never looked at its host.
 available memory holds the whole guest, a sparse file when it holds only what the leg touches,
 a refusal by name otherwise; and CI runs the 8G boot leg only, the load being the KVM host's.
 **CI on `307f63e` is green end to end: `xtask` 10 of 10, `gates` 19 of 19**
-(section 4 of the package); `origin/main` is `307f63e`.  The records commit follows.
+(section 4 of the package); the records commit is `b557cad`, pushed — `origin/main` is
+`b557cad`, its CI green the same way.  **On top of it, local and NOT pushed (a push needs the
+owner's word): eight commits** — Phase 9's research and draft (`364dd2c`), its decisions and
+fifteen plans (`c211131`), plan 09-01 (`fbed249`: a std program runs on r9), and plan 09-02
+(`73513c3`, `2f8a62b`, `0217c16`, `53dafea`: the exit sweep on x86_64) with this record.
 Phase 6's fifteen questions are answered (2026-11-29;
 `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`,
 D-01 to D-15): three waves with a stop after each, the network leg first; and, before Phase 6,
 the Rust std for r9 (Phase 9) with factotum as its first consumer.  No plan is written yet.
-Phase 9 started the same evening at the owner's word ("start the Rust `std` for r9"): its research
-and a draft context with ten questions are under
-`.planning/phases/09-milestone-std-libstd-r9-native-standard-library/`, and a `std` program has
-run on r9 in scratch (upstream `std` with an r9 overlay, a custom target, `elf2aout`).
+Phase 9 (started 2026-11-29 at the owner's word, "start the Rust `std` for r9") is executing
+under `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/`: its ten decisions
+are recorded (`09-CONTEXT.md`); plan 09-01 put a std program in the chain image; plan 09-02
+(2026-11-30) is the exit sweep on x86_64 — a dead process's table slot is used again, 2,176
+forks in one boot at the 2,048-slot table.  **One `port/src` diff waits for the owner's
+approval** (a read-only page-cache query, for the sweep's reverse-map assertion).  Next is
+plan 09-03, the sweep on aarch64.
 
 
 ## Performance Metrics
@@ -670,7 +677,18 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   tests, check and both clippy legs clean.  **Two kernel findings for the phase**
   (`09-01-SUMMARY.md`): the console path mis-delivers `=` typed at rc's prompt
   (deterministic; the gate avoids `=`), and a program's read of the console returns
-  0 bytes at once.  **Next: plan 09-02, the exit sweep on x86_64.**  `port/src` is
+  0 bytes at once.  **Plan 09-02 is EXECUTED (2026-11-30), the exit sweep on x86_64** — four
+  commits over `fbed249`: the audit's two fixes first (a child's parent by table slot and pid,
+  `73513c3`; a brk arm cannot outlive an RFMEM member's exit, `2f8a62b`), a returned kernel-stack
+  slot comes back zeroed and is released in release builds (`0217c16`), and the sweep as the last
+  step of the deferred reap with the std gate's 2,176-fork leg (`53dafea`) — RED once (the
+  2,048th process exits and rc's next fork fails with "proc: table full"), GREEN four times under
+  KVM and twice under TCG; eight other x64 image gates at their usual stage counts; 1,399 host
+  tests.
+  The kernel's per-exit heap residue of 128 bytes is gone.  **For the owner:** one `port/src`
+  diff to approve — a read-only query on the page cache for the sweep's reverse-map assertion
+  (drafted and proven in a scratch worktree; `09-02-SUMMARY.md`).  **Next: plan 09-03, the exit
+  sweep on aarch64**, which carries the same audit.  `port/src` is
   diff-first throughout (the IPv6 plan's edits are many).  Meanwhile the owner
   runs the aarch64 HVF series on the Mac (section 3 of the stop's package).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

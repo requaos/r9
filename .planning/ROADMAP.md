@@ -200,15 +200,16 @@ Plans:
   3. `std::thread` spawns and joins threads across CPUs, and `Mutex` contention sleeps and wakes through `rendezvous`.
   4. The `std` test suite passes on r9 under multi-CPU, with `std::process`, `env`, `time` and `alloc` covered.
   5. The prerequisites hold: a boot forks more processes than the table holds without "proc: table full"; `nsec()` answers on x86_64 and `#c/bintime` serves; `segattach`, `segdetach` and `segfree` answer with the donor's semantics; TCP and UDP over IPv6 connect (STD-K01 to STD-K05; the owner's decisions of 2026-11-29).
-**Plans:** 1/15 plans executed
+**Plans:** 2/15 plans executed
 
 Plans:
 **Wave 1 — the committed shape**
-- [ ] 09-01-PLAN.md — The r9 std overlay in the tree, the target, `elf2aout`, `cargo xtask std`, the program in the chain image, and the gate (`STD-01`, `STD-K05`)
+- [x] 09-01-PLAN.md — The r9 std overlay in the tree, the target, `elf2aout`, `cargo xtask std`, the program in the chain image, and the gate (`STD-01`, `STD-K05`)
   *Executed (2026-11-29): `sys/src/libstd_r9/` (the overlay, the x86_64 target, the link layout, the example `rhello`), `xtask/src/{elf2aout,std_overlay,std_build}.rs` and `cargo xtask std`, the chain image's first r9-built member with the assembler building it, and the gate `boot-r9-std-x64` — RED once (a std that cannot print), then GREEN three times under KVM, twice under TCG, once on two cores.  The overlay's unsafe policy is carried by the files' own attributes (UNSAFE-AUDIT's userland delta).  Two kernel findings recorded for the phase: the console path mis-delivers `=` typed at the prompt, and a program's console read returns 0 bytes at once (`09-01-SUMMARY.md`).*
 
 **Wave 2 — the kernel prerequisites**
-- [ ] 09-02-PLAN.md — The exit sweep on x86_64: process-table slots are reused (`STD-K01`)
+- [x] 09-02-PLAN.md — The exit sweep on x86_64: process-table slots are reused (`STD-K01`)
+  *Executed (2026-11-30): the audit first, and it made two fixes prerequisites, each its own commit — a child's parent is named by table slot and pid, and a brk arm cannot outlive an RFMEM member's exit — plus a returned kernel-stack slot comes back zeroed.  Then the sweep as the last step of the deferred reap, and the std gate's leg that forks 2,176 times at the 2,048-slot table the chain image's kernel carries (the plan said 512; see the summary): RED once, then GREEN four times under KVM and twice under TCG; the churn, smp-stress, smoke, tier-1, services, net-smoke, auth and mem-pressure x64 gates at their usual stage counts; the kernel's per-exit heap residue of 128 bytes is gone.  STD-K01 stays open for aarch64 (plan 09-03) and for the reverse-map assertion, whose one query on `port/src/pagecache.rs` awaits the owner's approval (`09-02-SUMMARY.md`).*
 - [ ] 09-03-PLAN.md — The exit sweep on aarch64 (`STD-K01`)
 - [ ] 09-04-PLAN.md — The wall clock on x86_64 and `#c/bintime` (`STD-K02`)
 - [ ] 09-05-PLAN.md — `segattach`, `segdetach` and `segfree` join the table (`STD-K03`)
@@ -353,7 +354,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
-| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 1/15 | Executing (09-01 done 2026-11-29; a std program runs on r9) | - |
+| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 2/15 | Executing (09-01 done 2026-11-29, a std program runs on r9; 09-02 done 2026-11-30, the exit sweep on x86_64) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |

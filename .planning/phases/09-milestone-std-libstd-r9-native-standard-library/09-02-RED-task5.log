@@ -1,0 +1,57 @@
+# Plan 09-02 — the RED of task 5 (kept).  The std gate's new sweep leg on the
+# kernel WITHOUT the sweep: 2f8a62b (the two audit fixes, no slot ever freed),
+# chain image, q35 at -smp 2, KVM, 2026-11-30.  The driver's own lines first,
+# then the tail of the serial capture around the 2,048th process.
+
+## the driver (gates/x86_64/std-r9.expect), rc=1 in 24 s
+
+std-r9-x64: stage ok — boot-prompt
+std-r9-x64: stage ok — rhello-banner
+std-r9-x64: stage ok — rhello-heap
+std-r9-x64: stage ok — rhello-hashmap
+std-r9-x64: stage ok — rhello-stderr
+std-r9-x64: stage ok — rhello-exited
+std-r9-x64: stage ok — rhello-prompt
+std-r9-x64: stage ok — rhello-two-args
+std-r9-x64: stage ok — rhello-stderr-again
+std-r9-x64: stage ok — rhello-prompt-again
+std-r9-x64: stage ok — rhello-code-banner
+std-r9-x64: stage ok — rhello-code-exited
+std-r9-x64: stage ok — rhello-code-prompt
+std-r9-x64: stage ok — rhello-status
+std-r9-x64: stage ok — rhello-status-prompt
+std-r9-x64: stage ok — spawn-fn-def
+std-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting
+
+## the capture, the last 30 lines; 2,040 spawn lines in all (2,048 pids born, 8 of them the boot's own)
+
+sched: switch 4->2040
+spawn
+process 2040 exited: ""
+churngate: heap exit 2347008 33554432
+spawn
+process 2041 exited: ""
+churngate: heap exit 2347136 33554432
+spawn
+process 2042 exited: ""
+churngate: heap exit 2347264 33554432
+spawn
+process 2043 exited: ""
+churngate: heap exit 2347392 33554432
+spawn
+process 2044 exited: ""
+churngate: heap exit 2347520 33554432
+spawn
+process 2045 exited: ""
+churngate: heap exit 2347648 33554432
+spawn
+process 2046 exited: ""
+churngate: heap exit 2347776 33554432
+spawn
+process 2047 exited: ""
+churngate: heap exit 2347904 33554432
+spawn
+process 2048 exited: ""
+churngate: heap exit 2348032 33554432
+rc: try again: proc: table full
+% 

@@ -1,0 +1,119 @@
+# Plan 09-02 — the port/src diff for the owner's approval (not applied).
+# On 53dafea: one read-only query on the page cache, two doc comments brought up to
+# date, a unit test, and the exit sweep's assertion over the reverse map.
+# Proven in a scratch worktree at 53dafea: the page cache's test passes, the x86_64
+# crate's 217 host tests pass, clippy's counts are unchanged (port 43, x86_64 55).
+# To apply: git apply this file; then commit as its own commit.
+
+diff --git a/port/src/pagecache.rs b/port/src/pagecache.rs
+index 2be55c6..5556a29 100644
+--- a/port/src/pagecache.rs
++++ b/port/src/pagecache.rs
+@@ -48,7 +48,10 @@
+ //!   way: by [`PageCache::mark_data_dirty`], or here when the arch
+ //!   answers `DirtyRestored`.
+ //! - *A unique slot per process.*  `RmapEntry::proc_slot` is the process's
+-//!   index in the arch process table, which no second process occupies.
++//!   index in the arch process table, which no second process occupies
++//!   while an entry of the first remains: exit removes a process's entries
++//!   ([`PageCache::remove_proc_rmaps`]) before the arch's exit sweep gives
++//!   its slot back, and the sweep asks ([`PageCache::rmap_count_for`]).
+ //!
+ //! Unmapped frames (no entry left) cost nothing to reclaim: `evict_one`
+ //! hands them back without calling the arch evictor.
+@@ -151,8 +154,10 @@ impl PageKind {
+ /// One process mapping of a shared frame.
+ ///
+ /// `proc_slot` is the process's index in the arch process table, not its
+-/// pid: pids wrap, a table index is one process for as long as the table
+-/// lives, and the evictor resolves an entry by indexing the table.
++/// pid: pids wrap, and a table index is one process at a time — the arch
++/// gives a slot back only once its process's entries are gone (exit's
++/// [`PageCache::remove_proc_rmaps`]) — and the evictor resolves an entry
++/// by indexing the table.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct RmapEntry {
+     pub proc_slot: u16,
+@@ -611,6 +616,18 @@ impl<F: Frames> PageCache<F> {
+         })
+     }
+ 
++    /// How many mappings `proc_slot` still has in the reverse map.  The
++    /// arch's exit sweep asks before it gives a slot back, where the
++    /// answer must be zero: exit's `remove_proc_rmaps` has run.  A read
++    /// under `PAGE_CACHE` alone — take it before the process table's
++    /// lock, never under it (the evictor holds this one on its way to
++    /// that one).
++    pub fn rmap_count_for(&self, proc_slot: u16) -> usize {
++        self.under(|state, _| {
++            state.rmap.values().map(|entries| entries.iter().filter(|entry| entry.proc_slot == proc_slot).count()).sum()
++        })
++    }
++
+     /// Reclaim one droppable frame: choose it, let the arch evictor try it,
+     /// and take it out of the cache only when it reports
+     /// [`EvictOutcome::Dropped`].
+@@ -1088,6 +1105,27 @@ mod tests {
+         assert_eq!(cache.remove_proc_rmaps(42), 0);
+     }
+ 
++    /// The exit sweep's question (plan 09-02): a slot's entries are
++    /// counted until exit removes them, and not after.
++    #[test]
++    fn rmap_count_for_sees_a_slots_entries_until_exit_removes_them() {
++        let _stats = crate::palloc::stats_test_guard();
++        let cache = cache();
++        let a = PageKey::new(5, 0x10);
++        let b = PageKey::new(5, 0x20);
++        cache.insert_text(a, pa(60)).unwrap();
++        cache.insert_text(b, pa(61)).unwrap();
++        cache.add_rmap(a, RmapEntry { proc_slot: 9, page_va: 0x1000 });
++        cache.add_rmap(a, RmapEntry { proc_slot: 10, page_va: 0x2000 });
++        cache.add_rmap(b, RmapEntry { proc_slot: 9, page_va: 0x3000 });
++        assert_eq!(cache.rmap_count_for(9), 2);
++        assert_eq!(cache.rmap_count_for(10), 1);
++        assert_eq!(cache.rmap_count_for(11), 0);
++        assert_eq!(cache.remove_proc_rmaps(9), 2);
++        assert_eq!(cache.rmap_count_for(9), 0, "the sweep's answer once the process is gone");
++        assert_eq!(cache.rmap_count_for(10), 1, "and another slot's entries are not touched");
++    }
++
+     /// Test 5 (MEM-16 adjacency/encoding): adjacent page indices and image
+     /// ids pack to distinct keys; a cold lookup is `None`.
+     #[test]
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index 35b3837..5c5d2a3 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -2153,7 +2153,8 @@ fn reap(entry: MoribundReap) {
+ /// Everything else was let go before, in `exit_tail`: every user page
+ /// and page-table page, every reverse-map entry of the slot
+ /// (`PageCache::remove_proc_rmaps`), the log's records, the fd group,
+-/// the groups and chans.  The log is asserted empty here.
++/// the groups and chans.  The log is asserted empty here, and so is the
++/// reverse map (`PageCache::rmap_count_for`).
+ ///
+ /// The pid is checked in every build: the record is the dead proc's
+ /// own, and a slot found holding another process is never that one's
+@@ -2161,6 +2162,13 @@ fn reap(entry: MoribundReap) {
+ /// the slot is empty the moment the lock releases, nothing can reach
+ /// the taken value, and its heap frees run with no lock held.
+ fn free_dead_slot(slot: u16, pid: u64) {
++    // The reverse map is behind PAGE_CACHE (20): asked before the table's
++    // lock, never under it — the evictor holds that one on its way to this.
++    #[cfg(debug_assertions)]
++    if let Some(cache) = crate::pagealloc::page_cache() {
++        let left = cache.rmap_count_for(slot);
++        debug_assert!(left == 0, "proc: pid {pid} left {left} mappings in the reverse map");
++    }
+     let at = usize::from(slot);
+     let node = LockNode::new();
+     let mut table = PROC_TABLE.lock(&node);
+
+# The port diff's proof in the scratch worktree (2026-11-30, at 53dafea with the patch applied).
+# The page-cache test cannot be run without the query (it does not compile): its RED is that.
+
+    test pagecache::tests::rmap_count_for_sees_a_slots_entries_until_exit_removes_them ... ok
+    test result: ok. 1 passed; 0 failed; 0 measured; 0 filtered out; 247 filtered out
+    test result: ok. 217 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+    warning: port (lib) generated 43 warnings (unchanged); x86_64 (bin x86_64) generated 55 warnings (unchanged)

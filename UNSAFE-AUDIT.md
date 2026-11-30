@@ -802,6 +802,38 @@ floor in `port/`.  The error table (`r9err.rs`) was built the same way.  Every
 block carries its `SAFETY:` comment; the two allocator impls carry theirs on the
 `impl`.  A new floor module among these is the owner's approval, as in `port/`.
 
+### Exit-sweep delta — a dead process's table slot is used again (Phase 9, 2026-11-30; `09-02`)
+
+Measured with the counting rule above on `fbed249` and `53dafea` (the comment-stripping
+scan of every file, before and after); the clippy legs that compile the changed code
+exit 0 at their usual counts.
+
+- `x86_64/src/proc.rs` **29 → 27** blocks.  The two dereferences of a raw parent pointer are
+  gone with the pointer: `Proc.parent` is a `ParentRef` — the table slot and the pid — and
+  `post_wait_record` finds the parent under `PROC_TABLE` through the guard, where before it
+  dereferenced the pointer; the wedge dump reads the pid off the locked payload, where before
+  it followed the pointer behind a range check.  The exit sweep itself holds no `unsafe`: the
+  reap record carries the slot and the pid, and `free_dead_slot` takes the `Proc` out under
+  the lock and drops it after.
+- The four blocks of brk's family arm (`rfmem_brk_set`) are the same sites with another
+  argument.  They said the slots are never freed; a slot is freed now, so they say what makes
+  a member the arm's: `FAMILY_ARMS` is raised before the family is read, and a member that
+  leaves (exit or exec) leaves the family first and waits the arms out before it touches its
+  own mappings.  So do the three that named the never-freed slot for the owning CPU's current
+  pointer (`release_left_proc`), the guard's dereference and `pick_next`'s context: a slot is
+  emptied only by the sweep, on the CPU that ran the exit, after its hand-off.
+- `x86_64/src/kstack.rs` **3 → 4**: `free` zeroes a returned slot's mapped pages before the
+  slot's bit clears — a slot is handed out again since the sweep, and `init`'s zeroing was
+  once, at boot.  The guard page below the slot is not touched.
+- x86_64 lint-visible **191 → 190**; `x86_64/src` SAFETY comments **212 → 212** (two fewer
+  in production, one more in `kstack.rs`, two more in tests).  Two test-only blocks are added
+  in `x86_64/src/proc.rs`: the arm test's read of a member's pid, and the leaver's
+  dereference of the child it alone holds.
+- `port/src` adds none.  The sweep's assertion over the page cache's reverse map would ask
+  the cache for a slot's entries through one read-only query (`PageCache::rmap_count_for`); it
+  is drafted and not applied, the module being the owner's to approve (`09-02-SUMMARY.md`).
+  aarch64 adds none: its sweep is plan 09-03.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so
