@@ -12,11 +12,13 @@
 // the leak signal.  The gate samples the cursor before the loop, after
 // ONE exec, after the baseline leg (BASELINE_N execs — the derivation
 // input), and at the end, then asserts the steady-leg slope against
-// CEILING_BYTES_PER_EXEC below.  Moribund-husk accumulation is NOT
-// chased as a leak: slots are never reaped this era (proc.rs:103-110),
-// the husks pin PROC_TABLE slots (static bytes, not heap), and their
-// heap payloads are dropped at exit (exit_tail) — a known bounded era
-// shape excluded from the ceiling derivation (OQ-2's resolution).
+// CEILING_BYTES_PER_EXEC below.  Moribund husks are not a leak since
+// the exit sweep (plan 09-02, 2026-11-30): a dead child's slot goes
+// back at its CPU's deferred reap (proc.rs's reap_moribund), and its
+// heap payloads are dropped at exit (exit_tail).  Until then the husks
+// pinned PROC_TABLE slots (static bytes, not heap) for the boot's life
+// — a bounded shape the ceiling derivation was written without
+// (OQ-2's resolution).
 //
 // THE CEILING (OQ-2): derived from the FIRST measured-green baseline
 // as  max(3 x steady_per_exec, 1024) + 512  — a 3x headroom over the

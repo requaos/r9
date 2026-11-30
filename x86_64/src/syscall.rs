@@ -2180,11 +2180,11 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     proc::release_fd_group(&mut proc.fd_group, proc::empty_fdgroup(), port::namec::close_chan);
     proc::rendez_remove(proc);
     proc.free_user_mappings();
-    // Drop the husk's remaining heap payloads (the slot itself is never
-    // reaped this era): the argv/wait/note queues AND — 17-02's #44
-    // fix — the group handles + slash/dot chans (the donor pexit's
-    // closepgrp/closergrp/slash+dot cclose re-keyed as singleton
-    // swaps; a last sharer's group dies with the old Arc's drop).
+    // Drop the husk's remaining heap payloads (its slot goes back at the
+    // deferred reap — the exit sweep, plan 09-02): the argv/wait/note
+    // queues AND — 17-02's #44 fix — the group handles + slash/dot chans
+    // (the donor pexit's closepgrp/closergrp/slash+dot cclose re-keyed as
+    // singleton swaps; a last sharer's group dies with the old Arc's drop).
     proc.argv = Vec::new();
     proc.wait_records = VecDeque::new();
     proc.note_queue = VecDeque::new();

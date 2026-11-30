@@ -12,17 +12,28 @@
 #      again;
 #   2. an argument reaches it (`/bin/rhello extra` → `2 argument(s)`);
 #   3. an exit code reaches rc: `/bin/rhello 7` exits with the message `7`,
-#      and `echo $status` answers `7` (the convention of D-06).
+#      and `echo $status` answers `7` (the convention of D-06);
+#   4. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
+#      every level and prints a line at each leaf, so the boot sees 2,176
+#      forks of echo — 128 more than the 2,048 process-table slots of the
+#      kernel this image boots (the churn profile, which the flake's
+#      kernel-x64 carries) — and every one of them runs: no slot runs out.
 #
 # Lines are typed SLOWLY, a character at a time, and none contains `=`:
 # typed at rc's prompt, `=` reaches the shell two positions early —
 # `echo ab=cd` is the token `=b`, `echo status=$status` the token `=tatus`
 # — in one write and character by character alike (measured 2026-11-29;
 # an open defect of the console path, 09-RESEARCH.md §1).  Every other
-# character tried arrives intact.
+# character tried arrives intact, the sweep's braces, parentheses,
+# semicolons, tildes and `$*(2-)` among them (measured 2026-11-30).  This
+# is also why the leg is a typed function and not a shell loop: a loop
+# needs `i=0`.
 #
 # Markers: PRESENCE assertions in step order within a leg (each leg's lines
-# are the program's own; the typed command never contains them).
+# are the program's own; the typed command never contains them), and one
+# COUNT: the sweep's 2,176 `spawn` lines, each alone on its line, counted
+# over the whole capture (the definition's echo carries the words inside a
+# longer line, and is not counted).
 #
 # Env (exported by nix/gates/std-r9-x64.sh — the flake app):
 #   R9_QEMU      default qemu-system-x86_64
@@ -140,9 +151,29 @@ stage rhello-code-exited {process [0-9]+ exited: "7"}
 stage rhello-code-prompt {% }
 # The shell's own report of the last status: 7 (a failure to rc: non-empty).
 slow {echo $status}
-# The console ends a line with CR CR LF.
-stage rhello-status {echo \$status\r+\n7\r+\n}
+# The console ends a line with CR CR LF, and the kernel may print whole
+# lines between the echoed command and the shell's answer: under TCG a tick
+# can preempt rc between its fork and its wait, and pick_next then prints
+# "sched: switch N->M" (measured 2026-11-30, a timeout on this stage).
+# The answer is the first line that is `7` alone; anything else may stand
+# before it.
+stage rhello-status {echo \$status\r+\n(?:[^\n]*\n)*?7\r+\n}
 stage rhello-status-prompt {% }
+
+# --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
+# rc's function `f` forks twice at every level and prints `spawn` at each
+# leaf; its argument list loses one word per level.  Eleven words are
+# 2**11 = 2,048 leaves and seven more are 128: 2,176 processes born and
+# exited in one boot, 128 more than the table holds.  Until the sweep a
+# slot was never used again: the forks past the 2,048th failed with
+# "proc: table full" — a fatal marker above.  (The line is one command
+# list; rc runs the second call when the first has returned.)
+slow {fn f {if(~ $#* 0) echo spawn; if not {f $*(2-); f $*(2-)}}}
+stage spawn-fn-def {% }
+set timeout 600                    ;# the sweep: 2,176 forks, TCG-sized
+slow {f a a a a a a a a a a a;f a a a a a a a}
+stage spawn-loop {% }
+set timeout 120
 
 # --- 5. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
@@ -167,5 +198,15 @@ foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault" "proc: table f
     }
 }
 puts stderr "std-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault/table-full in the capture"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status)"
+# The sweep's count: every fork printed its line (each alone on a line of
+# the capture).  The console ends a line with CR CR LF, and Tcl's file
+# channel has translated it to a newline by the time it is read (the
+# default `auto` translation), so no CR is matched here.
+set spawned [regexp -all {(?:^|\n)spawn\r*\n} $whole]
+if {$spawned != 2176} {
+    puts stderr "std-r9-x64: FAILED — $spawned spawn lines in the capture, want 2176 (a fork that failed prints none)"
+    exit 1
+}
+puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), and the exit sweep reused the table's slots"
 exit 0

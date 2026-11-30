@@ -167,22 +167,25 @@ pub(crate) const KZERO_MAP_LIMIT: u64 = 1 << 30;
 pub const KNAMELEN: usize = port::namec::PATHMAX;
 /// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
 pub const ERRMAX: usize = 128;
-/// Proc table size.  Slots are never REAPED this era (a Moribund husk
-/// pins its slot — the documented exit-sweep deferral), so the table is
-/// a boot-session fork BUDGET, not a concurrency bound: the 07-07 net
-/// sweep alone forks ~20 times, and the 06-07 tier-1 sweep MEASURES 201
-/// born-traced pids for the full sweep.  512 covers the measured 201 +
-/// the boot chain with >2x headroom; the exit-sweep deferral stays the
-/// tracked follow-up (a long-lived shell still eventually fills ANY
-/// fixed table).
+/// Proc table size — how many processes may EXIST at once.  A dead
+/// process's slot goes back on the CPU that ran its exit (the sweep,
+/// `reap_moribund`), so a boot forks as many processes as it likes.
+/// Until 2026-11-30 a Moribund husk pinned its slot for the boot's life
+/// (the documented exit-sweep deferral), and the table was a fork
+/// BUDGET instead: 512 covered the 07-07 net sweep's ~20 forks and the
+/// 06-07 tier-1 sweep's measured 201 born-traced pids with headroom,
+/// and a long-lived shell filled any fixed table in the end.
 #[cfg(not(dev_churn))]
 pub const MAX_PROCS: usize = 512;
-/// The churn profile's fork budget (17-02, cfg-gated so every other
-/// build keeps the measured-201 shape above): WINDOWS #44's repro
-/// shape is ~1400 fork+exec iterations plus CR-03's RFMEM contenders
-/// (~40 generations x 5 procs) — a boot-session budget above the
-/// default.  The static table grows ~1 MiB of .bss under the gate (a
-/// Proc is ~600 bytes); the 1024M guest carries it trivially.
+/// The churn profile's table (17-02, cfg-gated so every other build
+/// keeps the 512 above): 2,048.  It was a budget for the churn DRIVER's
+/// ~1400 fork+exec iterations plus CR-03's RFMEM contenders (~40
+/// generations x 5 procs) while no slot was ever given back; since the
+/// sweep it is the size of the table every chain-image gate boots with
+/// (the flake's kernel-x64 is built with this profile), and the std
+/// gate's 2,176-fork leg runs past it (gates/x86_64/std-r9.expect).
+/// The static table is 6.1 MiB of .bss (a Proc is 3,136 bytes); the
+/// 1024M guest carries it trivially.
 #[cfg(dev_churn)]
 pub const MAX_PROCS: usize = 2048;
 /// Open fd slots per proc (init's closefds closes 3..29 — the table
@@ -208,7 +211,16 @@ pub(crate) const KSTACK_PAGES: usize = 8;
 /// its kernel-stack slot, parked on the exiting CPU's
 /// `Mach::moribund_reap` slot from `exit_tail` until that CPU's sched
 /// loop frees them after the moribund hand-off swtch (reap_moribund).
-pub(crate) type MoribundReap = (u64, u64);
+/// Since 2026-11-30 (plan 09-02) the table slot and the pid ride along:
+/// the same step on the same CPU gives the slot back, and the pid is
+/// what tells that the slot still holds the proc that died in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoribundReap {
+    pub(crate) pml4_pa: u64,
+    pub(crate) kstack_pa: u64,
+    pub(crate) slot: u16,
+    pub(crate) pid: u64,
+}
 /// Queued-notes capacity (the note delivery path fills it).
 pub const NOTE_QUEUE_CAP: usize = 8;
 /// The exec-recorded argv's byte bound (the /proc/N/args content —
@@ -1476,8 +1488,10 @@ pub fn sem_wake(pa: u64, delta: u64) {
 pub struct Proc {
     pub pid: u64,
     /// This proc's index in `PROC_TABLE`: its page-cache reverse-map slot
-    /// (`rmap_slot`).  A table slot is one process for as long as the table
-    /// lives; pids wrap, it does not.
+    /// (`rmap_slot`).  A slot names one process at a time: it is used
+    /// again only after the exit sweep took the last one out
+    /// (`free_dead_slot`), with every reverse-map entry of that one
+    /// already removed.
     pub table_slot: u16,
     pub name: Vec<u8>,
     pub state: ProcState,
@@ -1883,9 +1897,10 @@ impl Proc {
 
     /// The page-cache reverse-map slot for this proc: its index in
     /// `PROC_TABLE`.  The evictor resolves an entry by indexing the table,
-    /// so a slot must name exactly one process — the pid's low 16 bits wrap
-    /// after 65,536 forks (they were the slot until 2026-11-28), a table
-    /// slot never does.
+    /// so a slot must name exactly one process: the pid's low 16 bits wrap
+    /// after 65,536 forks (they were the slot until 2026-11-28), while a
+    /// table slot is used again only once the process in it is gone with
+    /// every entry of its own (the exit sweep, plan 09-02).
     pub fn rmap_slot(&self) -> u16 {
         self.table_slot
     }
@@ -2028,9 +2043,7 @@ impl Proc {
     /// loop's `reap_moribund` runs after the hand-off, on the Mach
     /// scheduler stack.
     pub fn defer_root_kstack_reap(&mut self) {
-        let slot = self.kstack_pas[0];
-        self.kstack_pas = [0; KSTACK_PAGES];
-        let entry: MoribundReap = (self.pml4_pa, slot);
+        let entry = self.take_reap_record();
         let slot = crate::dat::this_mach().moribund_reap.get();
         // SAFETY: per-CPU slot — written only on the owning CPU in
         // IRQ-masked syscall context (here) and taken in this CPU's
@@ -2043,6 +2056,16 @@ impl Proc {
             );
             *slot = Some(entry);
         }
+    }
+
+    /// Take what the deferred reap will free: the PML4 page, the
+    /// kernel-stack slot (cleared here, so nothing frees it twice), the
+    /// table slot and the pid.  The caller is on the proc's own CPU, in
+    /// its exit.
+    pub(crate) fn take_reap_record(&mut self) -> MoribundReap {
+        let kstack_pa = self.kstack_pas[0];
+        self.kstack_pas = [0; KSTACK_PAGES];
+        MoribundReap { pml4_pa: self.pml4_pa, kstack_pa, slot: self.table_slot, pid: self.pid }
     }
 
     /// Seed a forkret-shaped 184-byte Ureg at the top of this proc's
@@ -2080,19 +2103,88 @@ impl Proc {
 /// nothing would recycle and zero the page first; see leave_proc_table.)
 /// The stack slot
 /// returns to the arena here and only here, for the same reason: a
-/// sibling's new proc may take it the moment it is free.  No lock is
-/// held here; free_phys_page takes the page allocator's own lock.
+/// sibling's new proc may take it the moment it is free.  Since
+/// 2026-11-30 (plan 09-02) the table slot goes back in the same step
+/// (`reap`).  No lock is held across the frees; free_phys_page takes
+/// the page allocator's own lock.
 fn reap_moribund() {
     let slot = crate::dat::this_mach().moribund_reap.get();
     // SAFETY: per-CPU slot — taken only on the owning CPU's sched loop
     // (IRQ-masked); exit_tail's write is the owning CPU's too.
     let entry = unsafe { (*slot).take() };
-    let Some((pml4_pa, kstack_pa)) = entry else { return };
-    free_phys_page(pml4_pa);
-    // A zero PA is the host-test mock's "no stack" (nothing to return).
-    if kstack_pa != 0 {
-        kstack::free(kstack_pa);
+    if let Some(entry) = entry {
+        reap(entry);
     }
+}
+
+/// What the deferred reap does for one dead proc (`reap_moribund`, on
+/// the CPU that ran its exit): the root page and the kernel-stack slot
+/// go back, then the table slot.
+fn reap(entry: MoribundReap) {
+    free_phys_page(entry.pml4_pa);
+    // A zero PA is the host-test mock's "no stack" (nothing to return).
+    if entry.kstack_pa != 0 {
+        kstack::free(entry.kstack_pa);
+    }
+    free_dead_slot(entry.slot, entry.pid);
+}
+
+/// The exit sweep's last step (plan 09-02, STD-K01; its first is
+/// `sweep_husk_payloads`, in `exit_tail`): a dead proc's table slot goes
+/// back, and with it the last of what the husk held — its name, its
+/// user, the retained capacity of its note and wait queues.  A slot is
+/// then free for the next rfork or exec (`new_user_proc` takes the
+/// lowest free one), where until 2026-11-30 it stayed taken for the
+/// boot's life and the table was a fork budget.
+///
+/// It runs where `reap` runs: on the CPU that ran the exit, from its
+/// scheduler stack — after `release_left_proc` consumed that CPU's
+/// current-proc pointer and the hand-off swtch left the kernel stack.
+/// That is what makes the slot free to use again.  The references to a
+/// process that outlive the table's lock are: the owning CPU's own
+/// (gone by now, and a proc is made `Moribund` only by the CPU that
+/// runs it); a context `pick_next` returned (that proc is `Running`,
+/// and only its own CPU can sweep it, after the swtch that follows); a
+/// child's `ParentRef` (checked against the pid where it is used); and
+/// a brk arm's member pointers (a member leaves its family and waits
+/// the arms out before its exit gets as far as its mappings:
+/// `FAMILY_ARMS`).  The audit is plan 09-02's summary, task 1.
+///
+/// Everything else was let go before, in `exit_tail`: every user page
+/// and page-table page, every reverse-map entry of the slot
+/// (`PageCache::remove_proc_rmaps`), the log's records, the fd group,
+/// the groups and chans.  The log is asserted empty here.
+///
+/// The pid is checked in every build: the record is the dead proc's
+/// own, and a slot found holding another process is never that one's
+/// to free.  The `Proc` is TAKEN under the lock and dropped after it:
+/// the slot is empty the moment the lock releases, nothing can reach
+/// the taken value, and its heap frees run with no lock held.
+fn free_dead_slot(slot: u16, pid: u64) {
+    let at = usize::from(slot);
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(proc) = table.procs.get_mut(at).and_then(|entry| entry.as_mut()) else {
+        println!("proc: exit sweep of pid {pid}: slot {slot} is already free");
+        return;
+    };
+    if proc.pid != pid {
+        println!("proc: exit sweep of pid {pid}: slot {slot} holds pid {} — left alone", proc.pid);
+        return;
+    }
+    debug_assert!(
+        proc.state == ProcState::Moribund,
+        "proc: exit sweep of pid {pid} in state {}",
+        state_name(proc.state)
+    );
+    debug_assert!(
+        proc.mapping_log.is_empty(),
+        "proc: pid {pid} left {} records in its mapping log",
+        proc.mapping_log.len()
+    );
+    let taken = table.procs[at].take();
+    drop(table);
+    drop(taken);
 }
 
 impl crate::usermem::UserAddressSpace for Proc {
@@ -2297,24 +2389,29 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
     let mut proc = Proc::new(pid, at as u16, name, kstack_top, kstack_pas, pml4_pa);
     proc.preopen_cons_fds();
     table.procs[at] = Some(proc);
-    // The table is a fixed static and slots are never freed this era,
-    // so the handle stays valid after the guard drops.
+    // The table is a fixed static, and a slot is given back only by the
+    // sweep — on the CPU that ran the proc's exit, or in the unwind of a
+    // child that never ran — so the handle stays valid after the guard
+    // drops.
     Ok(ProcGuard(ptr::from_mut(table.procs[at].as_mut().unwrap())))
 }
 
 /// A guard handle to a PROC_TABLE-resident Proc.  Deref/DerefMut reach
-/// the proc; the table slots are never freed this era and handles live
-/// only in the OWNING CPU's boot/syscall/trap context (the per-CPU
-/// `Mach.current_proc` slot is written only by that CPU), so the target
-/// is stable for the guard's lifetime.
+/// the proc; handles live only in the OWNING CPU's boot/syscall/trap
+/// context (the per-CPU `Mach.current_proc` slot is written only by that
+/// CPU), and a slot is emptied only there too — by the sweep, after the
+/// proc's hand-off swtch — so the target is stable for the guard's
+/// lifetime.  A child under construction is its builder's alone until
+/// it is enqueued, and the builder's unwind is what empties it.
 pub struct ProcGuard(*mut Proc);
 
 impl Deref for ProcGuard {
     type Target = Proc;
 
     fn deref(&self) -> &Proc {
-        // SAFETY: new_user_proc's invariant — the Proc lives in a
-        // static PROC_TABLE slot that is never freed/moved this era.
+        // SAFETY: new_user_proc's invariant — the Proc lives in a static
+        // PROC_TABLE slot that is emptied only by the sweep (never moved),
+        // and never while this CPU holds the guard (the type's doc).
         unsafe { &*self.0 }
     }
 }
@@ -2610,8 +2707,10 @@ fn release_left_proc() {
         return;
     }
     // SAFETY: the per-CPU current pointer names a PROC_TABLE-resident
-    // Proc (slots are never freed this era) and is read on the owning
-    // CPU; the pid field is a plain u64 write-once at construction.
+    // Proc and is read on the owning CPU; the slot it names is emptied
+    // only by this CPU's own sweep, later in this loop iteration
+    // (reap_moribund, after this step), and the pid field is a plain u64
+    // write-once at construction.
     let cur_pid = unsafe { (*cur).pid };
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
@@ -2814,10 +2913,11 @@ pub(crate) fn sched_loop() -> ! {
             // discipline); ctx names the picked proc's
             // PROC_TABLE-resident saved context (a mid-syscall block's
             // sched() save, a preempt park's save, or the fork-seeded
-            // first_entry trampoline) — the pointer escaped the lock
-            // under pick_next's discipline (the Ready check under
-            // PROC_TABLE filtered stale entries; slots are never freed
-            // this era).
+            // first_entry trampoline).  The pointer left the lock with
+            // the proc Running and its kstack token set under it
+            // (pick_next's Ready check filtered the stale entries): only
+            // the CPU that runs a proc can exit it, and only that CPU
+            // sweeps its slot — after the swtch that follows here.
             Some(ctx) => unsafe { swtch::swtch(&mut *sched_context(), &*ctx) }
             None => {
                 all_blocked += 1;
@@ -3098,7 +3198,8 @@ pub fn mnt_contention_wait() {
 
 /// The exit-time shared empty fd group: exit_tail detaches the dying
 /// proc's group by REPLACING it, and the husk keeps the replacement
-/// forever (slots are never reaped this era) — every husk shares ONE
+/// until the sweep takes its slot (`reap_moribund`, plan 09-02; until
+/// 2026-11-30 that was for the boot's life) — every husk shares ONE
 /// empty group instead (a dead proc never touches its group again).
 pub fn empty_fdgroup() -> Arc<Lock<FdGroup<MAX_FDS>>> {
     let node = LockNode::new();
@@ -3174,11 +3275,12 @@ pub(crate) fn split_fd_group_in_place(
 }
 
 /// 17-02 (the #44 fix, WINDOWS row closure): the shared EMPTY pgrp —
-/// the exit sweep's singleton (empty_fdgroup's shape).  Slots are never
-/// reaped this era, so every group handle a Moribund husk pins is a
-/// permanent allocation; the sweep swaps each for a singleton clone
-/// (refcount bump only) and lets the old Arc drop — a last sharer's
-/// group (and its mount table) dies with it, the donor pexit
+/// the exit sweep's singleton (empty_fdgroup's shape).  A husk keeps
+/// its handles until the sweep takes its slot, and while no slot was
+/// ever reaped (until 2026-11-30) every handle a Moribund husk pinned
+/// was a permanent allocation; the sweep swaps each for a singleton
+/// clone (refcount bump only) and lets the old Arc drop — a last
+/// sharer's group (and its mount table) dies with it, the donor pexit
 /// closepgrp's refcount semantics.
 pub fn empty_pgrp() -> Arc<Lock<Pgrp>> {
     let node = LockNode::new();
@@ -3216,10 +3318,12 @@ pub fn empty_rendez_group() -> Arc<Lock<RendezGroup>> {
 
 static EMPTY_RENDEZGROUP: Lock<Option<Arc<Lock<RendezGroup>>>> = Lock::new("emptyrgrp", None);
 
-/// 17-02 (the #44 fix): the exit sweep — a Moribund husk pins its slot
-/// forever, so every heap payload it retains is a permanent allocation
-/// (the churn gate measured the whole set: one fresh fd group + the
-/// pgrp/env/rgrp Arc shells + the slash/dot chans per exit).  The donor
+/// 17-02 (the #44 fix): the exit sweep's first step, in `exit_tail`
+/// (its last is `free_dead_slot`, plan 09-02).  While a Moribund husk
+/// pinned its slot for the boot's life — until 2026-11-30 — every heap
+/// payload it retained was a permanent allocation (the churn gate
+/// measured the whole set: one fresh fd group + the pgrp/env/rgrp Arc
+/// shells + the slash/dot chans per exit).  The donor
 /// pexit's closefgrp/closepgrp/closergrp re-keyed: the group handles
 /// swap for shared singletons (the old Arcs drop here — a last sharer's
 /// group dies with it).  The slash/dot chans DROP without the
@@ -3591,23 +3695,9 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64) -> Result<u64> {
     // PROC_TABLE-resident.  A mid-copy Err that just returned would
     // leave the half-built child Runnable in the table — unwind
     // instead: mark Moribund, free the pages already copied, then the
-    // PML4 and kstack by their recorded PAs.
+    // PML4, the kstack and the table slot by what the child recorded.
     if let Err(msg) = rfork_copy(parent, &mut child, frame, flag) {
-        child.state = ProcState::Moribund;
-        // The child is mid-construction and was never enqueued, so nobody
-        // else can be in its log: taken and dropped on this CPU.
-        let log = child.mapping_log.take();
-        log.for_each(|rec| {
-            if release_user_page(rec.phys as u64) {
-                free_phys_page(rec.phys as u64);
-            }
-        });
-        drop(log);
-        for pa in core::mem::take(&mut child.mapping_tables) {
-            free_phys_page(pa);
-        }
-        child.free_root_table_and_kstack();
-        return Err(msg);
+        return Err(unwind_unrun_child(child, msg));
     }
     // The copy succeeded — under RFMEM the pair now co-owns the shared
     // Data/Bss pages: record the family membership.
@@ -3632,6 +3722,37 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64) -> Result<u64> {
     let child_pid = child.pid;
     enqueue_ready(child_pid);
     Ok(child_pid)
+}
+
+/// `rfork_clone`'s mid-construction unwind (17-01, the WR-03 OOM-release
+/// family): the child is marked Moribund, the pages already copied go
+/// back, then the PML4 page and the kernel-stack slot by what the child
+/// recorded — in place, since a never-run child's pages are nobody's
+/// live state — and its table slot with them (plan 09-02).  This child
+/// never reaches a CPU's deferred reap, so its slot is given back here,
+/// on the CPU that built it: the child was never enqueued, and no other
+/// CPU so much as knows its pid.  The guard is consumed; nothing may
+/// reach the child through it after this.
+fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
+    child.state = ProcState::Moribund;
+    // The child is mid-construction and was never enqueued, so nobody
+    // else can be in its log: taken and dropped on this CPU.
+    let log = child.mapping_log.take();
+    log.for_each(|rec| {
+        if release_user_page(rec.phys as u64) {
+            free_phys_page(rec.phys as u64);
+        }
+    });
+    drop(log);
+    for pa in core::mem::take(&mut child.mapping_tables) {
+        free_phys_page(pa);
+    }
+    child.free_root_table_and_kstack();
+    let dead = (child.table_slot, child.pid);
+    // The guard is not touched from here on (it has no Drop to run): the
+    // slot is emptied while the handle still exists, on this CPU alone.
+    free_dead_slot(dead.0, dead.1);
+    msg
 }
 
 /// RFMEM's share arm, for one parent mapping: no copy — the parent's PA
@@ -4110,6 +4231,25 @@ mod tests {
         parent.state = ProcState::Moribund;
         post_wait_record(Some(id), 8, b"late");
         assert_eq!(parent.wait_records.len(), 1, "a dead parent takes no record");
+
+        // Swept out — an empty slot — and then the slot in use again: the
+        // ref names neither.
+        parent.free_user_mappings();
+        let entry = parent.take_reap_record();
+        drop(parent);
+        reap(entry);
+        assert!(!slot_names(id.slot, id.pid));
+        post_wait_record(Some(id), 9, b"late");
+        let mut next = new_user_proc("next-in-slot").expect("construction succeeds");
+        if next.table_slot == id.slot {
+            post_wait_record(Some(id), 9, b"late");
+            assert!(
+                next.wait_records.is_empty(),
+                "the slot's next occupant is not this child's parent"
+            );
+            assert!(!next.wake_pending.load(Ordering::Acquire), "and was not woken");
+        }
+        next.state = ProcState::Moribund;
     }
 
     /// A brk arm holds its family's members for its life and no longer:
@@ -4121,12 +4261,16 @@ mod tests {
     fn a_family_member_leaves_under_no_arm() {
         let mut parent = new_user_proc("armparent").expect("construction succeeds");
         let frame = crate::dat::Ureg::zeroed();
-        let child_pid =
-            rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT).expect("the fork makes a family");
+        let child_pid = rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT)
+            .expect("the fork makes a family");
         let family = parent.rfmem_family.expect("the fork made a family");
         {
             let arm = rfmem_family_members(family);
-            assert_eq!(FAMILY_ARMS.load(Ordering::Acquire), 1, "the count is up while the arm lives");
+            assert_eq!(
+                FAMILY_ARMS.load(Ordering::Acquire),
+                1,
+                "the count is up while the arm lives"
+            );
             // SAFETY: the test's own arm holds the members (FAMILY_ARMS);
             // the read is of a field written once at construction.
             let pids: Vec<u64> = arm.members().iter().map(|&m| unsafe { (*m).pid }).collect();
@@ -4182,6 +4326,90 @@ mod tests {
         if let Some(child) = table.procs.iter_mut().flatten().find(|p| p.pid == child_pid) {
             child.state = ProcState::Moribund;
         }
+    }
+
+    /// One process born and dead the way the kernel does it, short of
+    /// running: `new_user_proc`, a page of bss mapped, then what
+    /// `exit_tail` frees and what the scheduler's reap frees on the CPU
+    /// that ran the exit.  Returns the slot and the pid it had: by the
+    /// end the slot no longer names it.
+    fn birth_and_death(va: usize) -> (u16, u64) {
+        let mut child = new_user_proc("sweeptest").expect("the table never fills");
+        child.map_user_page(va, SegKind::Bss).expect("a page of bss");
+        // exit_tail's half: the mappings go, the state is Moribund, and
+        // the record is taken for the scheduler.
+        child.free_user_mappings();
+        child.state = ProcState::Moribund;
+        let entry = child.take_reap_record();
+        let had = (child.table_slot, child.pid);
+        drop(child);
+        // reap_moribund's half, on the CPU that ran the exit.
+        reap(entry);
+        had
+    }
+
+    /// Whether table slot `slot` still names `pid`.
+    fn slot_names(slot: u16, pid: u64) -> bool {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        matches!(&table.procs[usize::from(slot)], Some(p) if p.pid == pid)
+    }
+
+    /// The exit sweep (plan 09-02, STD-K01): more processes than the table
+    /// holds are born and die through the table's own functions, and the
+    /// table never fills — each dead one's slot is the next one's.  Until
+    /// 2026-11-30 a slot was taken for the boot's life, and the fork that
+    /// found none failed with "proc: table full".
+    #[test]
+    fn slots_are_used_again_past_the_table_size() {
+        let frames = frames_outstanding();
+        let mut last = (0, 0);
+        for _ in 0..MAX_PROCS + 100 {
+            last = birth_and_death(0x0040_0000);
+        }
+        // (Not "is None": another test's fork may have taken the slot
+        // already — which is the sweep working.)
+        assert!(!slot_names(last.0, last.1), "the last process born does not hold its slot");
+        // Nothing of the 612 leaked: every frame each one took (the root
+        // page, the page-table pages, the bss page, the log's) came back
+        // on this thread.
+        assert_eq!(frames_outstanding(), frames, "every frame of every dead process went back");
+    }
+
+    /// A note posted to a process that has exited fails — before the sweep
+    /// and after it: /proc/N/note to a dead pid is "no such process", and
+    /// never a note waiting where the slot's next occupant would find it.
+    #[test]
+    fn a_note_to_a_dead_process_fails() {
+        let mut dead = new_user_proc("deadnote").expect("construction succeeds");
+        let pid = dead.pid;
+        dead.state = ProcState::Moribund;
+        assert_eq!(post_note(pid, b"intr"), Err("devproc: no such process"));
+        dead.free_user_mappings();
+        let entry = dead.take_reap_record();
+        drop(dead);
+        reap(entry);
+        assert_eq!(post_note(pid, b"intr"), Err("devproc: no such process"));
+        assert!(!proc_list_live().contains(&pid));
+    }
+
+    /// A failed fork gives its child's slot back at once: the child never
+    /// ran, never reaches a CPU's reap, and its slot names no process
+    /// once the unwind is done.
+    #[test]
+    fn an_unwound_fork_child_gives_its_slot_back() {
+        let child = new_user_proc("unwound").expect("construction succeeds");
+        let (slot, pid) = (child.table_slot, child.pid);
+        let frames = frames_outstanding();
+        assert_eq!(unwind_unrun_child(child, "test: the copy failed"), "test: the copy failed");
+        assert!(!slot_names(slot, pid), "the slot no longer names the child");
+        {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            assert!(table.procs.iter().flatten().all(|p| p.pid != pid), "and no slot does");
+        }
+        // One frame was out for the child — its root page — and it went back.
+        assert_eq!(frames_outstanding(), frames - 1, "the root page went back");
     }
 
     /// record_argv's truncation rule: args append NUL-joined while they

@@ -15,7 +15,11 @@
 #     brk_, HashMap with the kernel's random keys, env::args() and
 #     process::id() — exits cleanly, and rc prompts again;
 #   * an argument reaches it (`2 argument(s)`);
-#   * an exit code reaches rc's $status (7): the convention of D-06.
+#   * an exit code reaches rc's $status (7): the convention of D-06;
+#   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
+#     every level, so the boot sees 2,176 forks of echo — 128 more than the
+#     2,048 process-table slots this kernel carries (q35churnshell's churn
+#     profile) — and each prints its line: a slot is used again.
 #
 # The leg asks the host for a boot and nothing more (the lesson of the
 # large-memory job, 2026-11-29).
