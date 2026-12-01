@@ -795,11 +795,15 @@ fn ra6(id: usize, args: &[&[u8]]) -> Result<()> {
 }
 
 /// findlocalip (devip.c:723-726): the local address closest to the
-/// remote.  Address-class demux (contract §12.4): 127/8 and ::1 → the
-/// loopback iface's address; a v4 remote → the first configured v4
-/// address; a real-v6 remote → the first configured v6 address (08-07's
-/// icmpv6 leg — the connect path's recorded laddr).  IPnoaddr when
-/// nothing is bound/configured.
+/// remote.  Address-class demux (contract §12.4): 127/8 → the loopback
+/// iface's v4 address and ::1 → its v6 one; a v4 remote → the first
+/// configured v4 address; a real-v6 remote → the first configured v6
+/// address (08-07's icmpv6 leg — the connect path's recorded laddr).
+/// IPnoaddr when nothing is bound/configured.  The loopback class is
+/// taken in the REMOTE's family (plan 09-06): until it the first
+/// loopback-class local of either family served, and a v6 connect bound
+/// 127.0.0.1 whenever that address had been added first — its SYN never
+/// left, and the connect timed out.
 pub(crate) fn find_local_ip(raddr: &[u8; 16]) -> [u8; 16] {
     let node = LockNode::new();
     let guard = IFC.lock(&node);
@@ -809,7 +813,7 @@ pub(crate) fn find_local_ip(raddr: &[u8; 16]) -> [u8; 16] {
             if l.absorbed || l.tentative {
                 continue;
             }
-            if loopback && stack::is_loopback_class(&l.local) {
+            if loopback && stack::is_loopback_class(&l.local) && is_v4(&l.local) == is_v4(raddr) {
                 return l.local;
             }
         }

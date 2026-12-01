@@ -881,11 +881,10 @@ fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
         let re = s.remote_endpoint().ok_or("devip: listen pop without a peer")?;
         let le = s.local_endpoint().ok_or("devip: listen pop without a local endpoint")?;
         let established = s.state() == smoltcp::socket::tcp::State::Established;
-        let (smoltcp::wire::IpAddress::Ipv4(ra), smoltcp::wire::IpAddress::Ipv4(la)) = (re.addr, le.addr) else {
-            // A v6 incoming call lands with 08-06's ether leg.
-            return Err("bad ip address syntax");
-        };
-        (v4prefix_of(&ra.octets()), re.port, v4prefix_of(&la.octets()), le.port, established)
+        // Either family (plan 09-06): until it a v6 incoming call was
+        // "bad ip address syntax".
+        let ip16 = crate::devip::proto::ip16;
+        (ip16(&re.addr), re.port, ip16(&le.addr), le.port, established)
     };
     let nid = {
         let node = LockNode::new();

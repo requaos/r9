@@ -42,7 +42,7 @@ use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
 use smoltcp::storage::{PacketBuffer, PacketMetadata};
 use smoltcp::time::Duration;
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address};
 
 use crate::mcslock::LockNode;
 use crate::Result;
@@ -251,7 +251,17 @@ fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
             return Err("connection in use");
         }
         // setraddrport (devip.c:885-903): addr!port[!r].
-        let (raddr, rport, restricted) = parse_raddrport(args[0])?;
+        let (raddr, rport, restricted, bracketed) = parse_raddrport(args[0])?;
+        if bracketed {
+            // Plan 09-06: the kernel's dial text is unbracketed; the
+            // bracketed form parses too, and the kernel says which it used
+            // (the bracketed one alone — the common form prints nothing).
+            crate::println!(
+                "devip: {} connect [{}]: the bracketed dial text",
+                alloc::string::String::from_utf8_lossy(p.name()),
+                alloc::string::String::from_utf8_lossy(&crate::devip::format_ip(&raddr))
+            );
+        }
         c.raddr = raddr;
         c.rport = rport;
         if restricted {
@@ -426,7 +436,7 @@ fn set_laddrport(
     } else if head == b"*" {
         t.table_mut(p)[id].laddr = IP_NOADDR;
     } else {
-        let addr = parse_ip(head).ok_or("bad ip address syntax")?;
+        let addr = parse_ip(unbracket(head)).ok_or("bad ip address syntax")?;
         if !super::ipifc::ip_for_me(&addr) {
             return Err("not a local IP address");
         }
@@ -446,21 +456,64 @@ fn set_laddrport(
     }
 }
 
+/// The address between brackets, or the text as it is: the bracketed dial
+/// text (plan 09-06, `[v6]!port`) beside the kernel's unbracketed one.
+fn unbracket(s: &[u8]) -> &[u8] {
+    match (s.first(), s.last()) {
+        (Some(b'['), Some(b']')) if s.len() > 2 => &s[1..s.len() - 1],
+        _ => s,
+    }
+}
+
 /// setraddrport (devip.c:885-903): `addr!port[!r]` — no '!' →
-/// "malformed address"; bad address → Ebadip.
-fn parse_raddrport(s: &[u8]) -> Result<([u8; 16], u16, bool)> {
-    let Some(i) = s.iter().position(|&b| b == b'!') else {
-        return Err("malformed address");
+/// "malformed address"; bad address → Ebadip.  The bracketed form
+/// `[addr]!port[!r]` parses too (plan 09-06: D-05 left it to this plan);
+/// the last answer says which form came.
+fn parse_raddrport(s: &[u8]) -> Result<([u8; 16], u16, bool, bool)> {
+    let (text, rest, bracketed) = if s.first() == Some(&b'[') {
+        let close = s.iter().position(|&b| b == b']').ok_or("bad ip address syntax")?;
+        if s.get(close + 1) != Some(&b'!') {
+            return Err("malformed address");
+        }
+        (&s[1..close], &s[close + 2..], true)
+    } else {
+        let i = s.iter().position(|&b| b == b'!').ok_or("malformed address")?;
+        (&s[..i], &s[i + 1..], false)
     };
-    let addr = parse_ip(&s[..i]).ok_or("bad ip address syntax")?;
-    let rest = &s[i + 1..];
+    let addr = parse_ip(text).ok_or("bad ip address syntax")?;
     let (port_s, flag_s) = match rest.iter().position(|&b| b == b'!') {
         Some(j) => (&rest[..j], Some(&rest[j + 1..])),
         None => (rest, None),
     };
     let port = atoi(port_s) as u16;
     let restricted = flag_s.is_some_and(|f| f.contains(&b'r'));
-    Ok((addr, port, restricted))
+    Ok((addr, port, restricted, bracketed))
+}
+
+/// The smoltcp form of a devip address: a v4-mapped one is v4, anything
+/// else v6 (plan 09-06 — TCP and UDP over IPv6).
+pub(crate) fn ip_of(a: &[u8; 16]) -> IpAddress {
+    match v4_of(a) {
+        Some(v4) => IpAddress::Ipv4(Ipv4Address::from(v4)),
+        None => IpAddress::Ipv6(Ipv6Address::from(*a)),
+    }
+}
+
+/// The devip 16-byte form of a smoltcp address: v4 mapped under the
+/// v4prefix, v6 as it is.
+pub(crate) fn ip16(addr: &IpAddress) -> [u8; 16] {
+    match addr {
+        IpAddress::Ipv4(v4) => v4prefix_of(&v4.octets()),
+        IpAddress::Ipv6(v6) => v6.octets(),
+    }
+}
+
+/// A recorded local address as the socket's own: none for IPnoaddr and
+/// for the unspecified address of either family (smoltcp picks the
+/// source then, and errors on an unspecified Some).
+fn local_of(laddr: &[u8; 16]) -> Option<IpAddress> {
+    let ip = ip_of(laddr);
+    (laddr != &IP_NOADDR && !ip.is_unspecified()).then_some(ip)
 }
 
 /// Is the address multicast (v4 224/4 or v6 ff00/8)?
@@ -557,11 +610,9 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 let c = &t.table(p)[id];
                 (c.laddr, c.lport, c.raddr, c.rport, c.ttl)
             };
-            // The v4 leg (the donor's V4 arm); v6 destinations land with
-            // the icmpv6 leg's plan (udp's recorded corner shape).
-            let Some(r4) = v4_of(&raddr) else {
-                return Err("bad ip address syntax");
-            };
+            // Both families (plan 09-06): a v6 destination connects over
+            // the same socket — until it, the v4 arm alone (the donor's
+            // V4 arm) and "bad ip address syntax" for a v6 one.
             // The address-class demux (contract §12.4): the conv's core
             // is picked from the REMOTE address class and recorded.
             let sel = demux_addr(&raddr);
@@ -572,15 +623,12 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 let core = g.core_mut(sel).ok_or("devip: no bound medium")?;
                 // IpListenEndpoint.addr = None → smoltcp's source pick
                 // (get_source_address); the conv's recorded laddr when set
-                // (the guest gate's 127.0.0.1).  NEVER an unspecified
-                // Some (smoltcp errors Unaddressable on it).
-                let local = IpListenEndpoint {
-                    addr: v4_of(&laddr).map(|a| IpAddress::Ipv4(Ipv4Address::from(a))),
-                    port: lport,
-                };
+                // (the guest gate's 127.0.0.1 or ::1).  NEVER an
+                // unspecified Some (smoltcp errors Unaddressable on it).
+                let local = IpListenEndpoint { addr: local_of(&laddr), port: lport };
                 s.connect(
                     core.iface.context(),
-                    IpEndpoint { addr: IpAddress::Ipv4(Ipv4Address::from(r4)), port: rport },
+                    IpEndpoint { addr: ip_of(&raddr), port: rport },
                     local,
                 )
                 .map_err(|e| match e {
@@ -1084,8 +1132,8 @@ fn udp_socket(laddr: [u8; 16], lport: u16, ttl: u32) -> Result<udp::Socket<'stat
         PacketBuffer::new(alloc::vec![PacketMetadata::EMPTY; UDP_RX_META], alloc::vec![0; UDP_BUF]),
         PacketBuffer::new(alloc::vec![PacketMetadata::EMPTY; UDP_RX_META], alloc::vec![0; UDP_BUF]),
     );
-    let bind_addr = v4_of(&laddr).map(|a| IpAddress::Ipv4(Ipv4Address::from(a)));
-    s.bind(IpListenEndpoint { addr: bind_addr, port: lport })
+    // Either family (plan 09-06): a v4-mapped local binds v4, a v6 one v6.
+    s.bind(IpListenEndpoint { addr: local_of(&laddr), port: lport })
         .map_err(|_| "connection in use")?;
     if ttl > 0 && ttl <= 255 {
         s.set_hop_limit(Some(ttl as u8));
@@ -1245,17 +1293,13 @@ fn synthesize_udphdr(
         return 0;
     }
     let mut hdr = [0u8; 52];
-    // raddr/rport: the sender.
-    if let IpAddress::Ipv4(r) = meta.endpoint.addr {
-        hdr[0..16].copy_from_slice(&v4prefix_of(&r.octets()));
-    }
+    // raddr/rport: the sender — either family (plan 09-06: v4-mapped, or
+    // v6 as it is).
+    hdr[0..16].copy_from_slice(&ip16(&meta.endpoint.addr));
     // laddr: the packet's receiving address when the conv's is
     // unspecified (announce cleared it); the conv's recorded local
     // otherwise.
-    let receiving = match meta.local_address {
-        Some(IpAddress::Ipv4(l)) => v4prefix_of(&l.octets()),
-        _ => IP_NOADDR,
-    };
+    let receiving = meta.local_address.as_ref().map(ip16).unwrap_or(IP_NOADDR);
     let local = if laddr == IP_NOADDR { receiving } else { laddr };
     hdr[16..32].copy_from_slice(&local);
     // ifcaddr: the receiving interface's local (this era's one-address
@@ -1362,17 +1406,14 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     if payload.len() > UDP_BUF {
         return Err("read or write too large");
     }
-    let Some(dst4) = v4_of(&daddr16) else {
-        // A v6 destination on the v4 udp conv — the donor's udpwrite4/
-        // udpwrite6 split; the v6 leg lands with 08-06.
-        return Err("bad ip address syntax");
-    };
-    let local = v4_of(&laddr16)
-        .map(|a| IpAddress::Ipv4(Ipv4Address::from(a)))
-        .or_else(|| {
-            let r = super::ipifc::find_local_ip(&daddr16);
-            v4_of(&r).map(|a| IpAddress::Ipv4(Ipv4Address::from(a)))
-        });
+    // Both families (plan 09-06): a v6 destination goes out as v6 — until
+    // it, "bad ip address syntax" (the donor's udpwrite4/udpwrite6 split).
+    // The local address: the conv's recorded one when it is of the
+    // destination's family, else the one find_localip picks for the remote.
+    let dst = ip_of(&daddr16);
+    let local = local_of(&laddr16)
+        .filter(|l| l.version() == dst.version())
+        .or_else(|| local_of(&super::ipifc::find_local_ip(&daddr16)));
     // The OQ-1 bridge rule (contract §12.6's recorded PASS-path verdict):
     // a conv whose recorded laddr is the unspecified address IN THE
     // absorbed `add 0.0.0.0 0.0.0.0` DHCP-in-progress state (the
@@ -1383,16 +1424,22 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
     // naive shape the 08-02 pin (h) proved dead.  Keyed on the accept-all
     // marker, NOT just the unspecified laddr: an unspecified-laddr conv on
     // an ADDRESSED interface must ride smoltcp's source selection (the
-    // iface's real address), never 0.0.0.0.
+    // iface's real address), never 0.0.0.0.  The unspecified local is of
+    // the destination's family (the accept-all state is DHCP's, v4; a v6
+    // destination under it gets ::, the same rule).
     let local = match local {
         Some(a) => Some(a),
         None if laddr16 == IP_NOADDR && super::selftab_acceptall() => {
-            Some(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED))
+            Some(if matches!(dst, IpAddress::Ipv4(_)) {
+                IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
+            } else {
+                IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
+            })
         }
         None => None,
     };
     let meta = udp::UdpMetadata {
-        endpoint: IpEndpoint { addr: IpAddress::Ipv4(Ipv4Address::from(dst4)), port: dport },
+        endpoint: IpEndpoint { addr: dst, port: dport },
         local_address: local,
         meta: smoltcp::phy::PacketMeta::default(),
     };
@@ -1496,16 +1543,12 @@ pub(crate) fn udp_rx_drain() {
                 };
                 let Some((pkt, meta)) = next else { break };
                 UDP_IN.fetch_add(1, Ordering::Relaxed);
-                // The sender's quad (v4-mapped into the devip 16-byte
-                // form; v6 senders land with 08-6's udp6 leg).
-                let (raddr, rport) = match meta.endpoint.addr {
-                    IpAddress::Ipv4(a) => (v4prefix_of(&a.octets()), meta.endpoint.port),
-                    _ => continue,
-                };
-                let local16 = match meta.local_address {
-                    Some(IpAddress::Ipv4(a)) => v4prefix_of(&a.octets()),
-                    _ => laddr,
-                };
+                // The sender's quad: v4-mapped into the devip 16-byte form,
+                // or v6 as it is (plan 09-06 — until it a v6 sender was
+                // dropped here).
+                let raddr = ip16(&meta.endpoint.addr);
+                let rport = meta.endpoint.port;
+                let local16 = meta.local_address.as_ref().map(ip16).filter(|l| l != &IP_NOADDR).unwrap_or(laddr);
                 // Per-quad demux: an existing spawned conv of this
                 // announcer with this quad?
                 let existing = t

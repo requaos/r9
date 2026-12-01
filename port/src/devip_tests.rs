@@ -58,6 +58,10 @@ use smoltcp::wire::IpEndpoint;
 use smoltcp::wire::IpListenEndpoint;
 use smoltcp::wire::IpProtocol;
 use smoltcp::wire::Ipv4Address;
+use smoltcp::wire::Ipv6Address;
+use smoltcp::wire::Ipv6Cidr;
+use smoltcp::wire::Ipv6Packet;
+use smoltcp::wire::Ipv6Repr;
 use smoltcp::wire::Ipv4Cidr;
 use smoltcp::wire::Ipv4Packet;
 use smoltcp::wire::Ipv4Repr;
@@ -4037,4 +4041,328 @@ fn stack_drain_and_wake_wakes_every_waiter_in_chunks() {
     );
     assert!(!stack::drain_and_wake(&set), "nothing left: no wake");
     WAKE_LOG.lock().unwrap().clear();
+}
+
+// ---------------------------------------------------------------------------
+// Plan 09-06 (STD-K04): TCP and UDP over IPv6 — the v6 twins of the pins
+// above, on the same scripted stack with a v6 address beside the v4 one.
+// The devip 16-byte form of a real v6 address is its own octets.
+// ---------------------------------------------------------------------------
+
+/// The scripted v6 peer (the local is the ipifc pins' GUEST6, fec0::15).
+const PEER6: Ipv6Address = Ipv6Address::new(0xfec0, 0, 0, 0, 0, 0, 0, 0x16);
+
+fn set_guest_addr6() {
+    let mut g = stack::enter_stack();
+    let core = g.core.as_mut().expect("pin: stack installed");
+    core.iface.update_ip_addrs(|addrs| {
+        addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(GUEST6, 64))).expect("pin: addr fits");
+    });
+}
+
+fn v6(a: Ipv6Address) -> [u8; 16] {
+    a.octets()
+}
+
+/// Craft a bare-IPv6 UDP datagram with a valid checksum.
+fn udp6_frame(src: Ipv6Address, dst: Ipv6Address, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = alloc_vec(40 + 8 + payload.len());
+    {
+        let mut ip = Ipv6Packet::new_unchecked(&mut bytes);
+        Ipv6Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Udp,
+            payload_len: 8 + payload.len(),
+            hop_limit: 64,
+        }
+        .emit(&mut ip);
+    }
+    let mut udp = UdpPacket::new_unchecked(&mut bytes[40..]);
+    UdpRepr { src_port: sport, dst_port: dport }.emit(
+        &mut udp,
+        &IpAddress::Ipv6(src),
+        &IpAddress::Ipv6(dst),
+        payload.len(),
+        |b| b.copy_from_slice(payload),
+        &ChecksumCapabilities::default(),
+    );
+    bytes
+}
+
+/// Craft a bare-IPv6 TCP segment with a valid checksum.
+fn tcp6_frame(
+    src: Ipv6Address,
+    dst: Ipv6Address,
+    sport: u16,
+    dport: u16,
+    seq: i32,
+    ack: Option<i32>,
+    control: TcpControl,
+    payload: &[u8],
+) -> Vec<u8> {
+    let repr = TcpRepr {
+        src_port: sport,
+        dst_port: dport,
+        seq_number: TcpSeqNumber(seq),
+        ack_number: ack.map(TcpSeqNumber),
+        control,
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload,
+    };
+    let mut bytes = alloc_vec(40 + repr.buffer_len());
+    {
+        let mut ip = Ipv6Packet::new_unchecked(&mut bytes);
+        Ipv6Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Tcp,
+            payload_len: repr.buffer_len(),
+            hop_limit: 64,
+        }
+        .emit(&mut ip);
+    }
+    repr.emit(
+        &mut TcpPacket::new_unchecked(&mut bytes[40..]),
+        &IpAddress::Ipv6(src),
+        &IpAddress::Ipv6(dst),
+        &ChecksumCapabilities::default(),
+    );
+    bytes
+}
+
+/// The n-th captured TX frame, as the scripted device logged it.
+fn tx_frame(n: usize) -> Vec<u8> {
+    let g = stack::enter_stack();
+    let core = g.core.as_ref().expect("pin: stack installed");
+    core.dev_scripted().tx_log[n].clone()
+}
+
+/// Parse a captured bare-IPv6 frame's TCP leg: (src, dst, sport, dport,
+/// seq, ack, syn).
+fn parse_tcp6(frame: &[u8]) -> (Ipv6Address, Ipv6Address, u16, u16, i32, Option<i32>, bool) {
+    let ip = Ipv6Packet::new_checked(frame).expect("pin: ipv6 parse");
+    let tcp = TcpPacket::new_checked(ip.payload()).expect("pin: tcp parse");
+    (
+        ip.src_addr(),
+        ip.dst_addr(),
+        tcp.src_port(),
+        tcp.dst_port(),
+        tcp.seq_number().0,
+        if tcp.ack() { Some(tcp.ack_number().0) } else { None },
+        tcp.syn(),
+    )
+}
+
+/// Parse a captured bare-IPv6 frame's UDP leg: (src, dst, sport, dport,
+/// payload).
+fn parse_udp6(frame: &[u8]) -> (Ipv6Address, Ipv6Address, u16, u16, Vec<u8>) {
+    let ip = Ipv6Packet::new_checked(frame).expect("pin: ipv6 parse");
+    let udp = UdpPacket::new_checked(ip.payload()).expect("pin: udp parse");
+    (ip.src_addr(), ip.dst_addr(), udp.src_port(), udp.dst_port(), udp.payload().to_vec())
+}
+
+/// A UDP datagram from a v6 sender, read by an announced headers-mode
+/// conv: the 52-byte prefix carries both addresses as v6 octets and the
+/// sender's port.  Until plan 09-06 the drain dropped the datagram.
+#[test]
+fn udp_v6_headers_mode_synthesizes_the_prefix_with_v6_addresses() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    set_guest_addr6();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("pin (v6e): announce");
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"headers").expect("pin (v6e): headers");
+    push_rx(udp6_frame(PEER6, GUEST6, 4321, 7, b"v6 payload"));
+    stack::drive_stack();
+
+    let mut buf = [0u8; 128];
+    let n = crate::devip::proto::udp_read_data(id, &mut buf).expect("pin (v6e): read delivers") as usize;
+    assert_eq!(n, 52 + 10, "pin (v6e): one datagram, prefix + payload");
+    assert_eq!(&buf[0..16], &v6(PEER6), "pin (v6e): raddr, v6 as it is");
+    assert_eq!(&buf[16..32], &v6(GUEST6), "pin (v6e): laddr (the receiving address)");
+    assert_eq!(&buf[32..48], &v6(GUEST6), "pin (v6e): ifcaddr");
+    assert_eq!(&buf[48..50], &4321u16.to_be_bytes(), "pin (v6e): rport big-endian");
+    assert_eq!(&buf[50..52], &7u16.to_be_bytes(), "pin (v6e): lport big-endian");
+    assert_eq!(&buf[52..n], b"v6 payload", "pin (v6e): the payload verbatim");
+}
+
+/// A v6 datagram to an announced (non-headers) conv spawns a conv of the
+/// sender's v6 quad, and the reply on it leaves as a v6 datagram to the
+/// sender (the write's v6 arm — "bad ip address syntax" until 09-06).
+#[test]
+fn udp_v6_datagram_spawns_a_v6_quad_and_the_reply_leaves_as_v6() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    set_guest_addr6();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"announce 7").expect("pin (v6sp): announce");
+
+    push_rx(udp6_frame(PEER6, GUEST6, 5000, 7, b"one"));
+    stack::drive_stack();
+    crate::devip::proto::udp_rx_drain();
+    assert_eq!(udp_conv_snapshot(id).7, 1, "pin (v6sp): one incall");
+    let nid = {
+        let node = crate::mcslock::LockNode::new();
+        let t = crate::devip::conv::TABLES.lock(&node);
+        t.table(Proto::Udp)[id].incall[0]
+    };
+    let spawned = udp_conv_snapshot(nid);
+    assert_eq!(spawned.0, crate::devip::conv::ConvState::Connected, "pin (v6sp): Connected");
+    assert_eq!(spawned.4, v6(PEER6), "pin (v6sp): raddr is the v6 sender");
+    assert_eq!(spawned.5, 5000, "pin (v6sp): the sender's port");
+
+    let base = tx_count();
+    crate::devip::proto::udp_write_data(nid, b"reply").expect("pin (v6sp): the reply goes out");
+    let sent = tx_count();
+    assert!(sent > base, "pin (v6sp): a frame left");
+    let (src, dst, sport, dport, payload) = parse_udp6(&tx_frame(sent - 1));
+    assert_eq!((src, dst), (GUEST6, PEER6), "pin (v6sp): v6 to v6, from the interface's v6 address");
+    assert_eq!((sport, dport), (7, 5000), "pin (v6sp): the announced port back to the sender's");
+    assert_eq!(payload, b"reply", "pin (v6sp): the payload verbatim");
+    let qid = crate::dat::Qid {
+        path: crate::devip::qid(Proto::Udp.index(), id as u64, crate::devip::QLISTEN),
+        vers: 0,
+        typ: crate::dat::QTFILE,
+    };
+    let lc = crate::dat::Chan::new(crate::dat::DEV_IP, qid, crate::dat::OREAD);
+    let nc = crate::devip::open(&lc, crate::dat::OREAD).expect("pin (v6sp): listen open");
+    crate::devip::close(&nc);
+}
+
+/// The bracketed dial text parses as the unbracketed one does: a UDP
+/// conv connected to `[v6]!port` records the v6 remote, and its write
+/// leaves as a v6 datagram.
+#[test]
+fn udp_v6_connect_with_brackets_records_the_quad_and_writes_v6() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    set_guest_addr6();
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"connect [fec0::16]!9")
+        .expect("pin (v6c): the bracketed connect");
+    let snap = udp_conv_snapshot(id);
+    assert_eq!(snap.0, crate::devip::conv::ConvState::Connected, "pin (v6c): Connected");
+    assert_eq!(snap.4, v6(PEER6), "pin (v6c): raddr, the bracket's address");
+    assert_eq!(snap.5, 9, "pin (v6c): rport");
+    // The scripted stack's address is set on the interface directly, not
+    // through the self table, so findlocalip records IPnoaddr and smoltcp
+    // picks the source — the wire below names it.  (The guest, where
+    // `add` records the address, names it in the conv: the gate's leg.)
+    assert_eq!(snap.2, crate::devip::IP_NOADDR, "pin (v6c): laddr, IPnoaddr on the scripted stack");
+    let base = tx_count();
+    crate::devip::proto::udp_write_data(id, b"out").expect("pin (v6c): the write goes out");
+    let (src, dst, sport, dport, payload) = parse_udp6(&tx_frame(tx_count() - 1));
+    assert_eq!((src, dst, dport), (GUEST6, PEER6, 9), "pin (v6c): a v6 datagram to the bracketed remote");
+    assert!(sport != 0 && payload == b"out", "pin (v6c): from an assigned local port, the payload verbatim");
+    assert!(tx_count() > base);
+}
+
+/// A TCP connect to a v6 remote: the SYN leaves as v6, the scripted
+/// v6 SYN-ACK answered from inside the park, the conv Established with
+/// the v6 quad — "bad ip address syntax" until 09-06.
+#[test]
+fn tcp_v6_connect_blocks_until_established_with_the_v6_quad() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    set_guest_addr6();
+    let (id, _guard) = alloc_tcp_conv();
+    let before = block_count();
+    set_on_block(move || {
+        let (src, dst, sport, _, seq, ack, syn) = parse_tcp6(&tx_frame(tx_count() - 1));
+        assert!(syn && ack.is_none(), "pin (v6conn): the SYN left before the park's answer");
+        assert_eq!((src, dst), (GUEST6, PEER6), "pin (v6conn): the SYN is v6");
+        push_rx(tcp6_frame(PEER6, GUEST6, 1234, sport, PEER_ISN, Some(seq + 1), TcpControl::Syn, &[]));
+    });
+    crate::devip::proto::ctl_write(Proto::Tcp, id, b"connect [fec0::16]!1234")
+        .expect("pin (v6conn): the bracketed connect");
+    assert!(block_count() > before, "pin (v6conn): the connect BLOCKED — the answer fired from inside the park");
+    let snap = tcp_conv_snapshot(id);
+    assert_eq!(snap.0, ConvState::Connected, "pin (v6conn): Connected at the file level");
+    assert_eq!(snap.3, v6(PEER6), "pin (v6conn): raddr recorded as v6");
+    assert_eq!(snap.4, 1234, "pin (v6conn): rport recorded");
+    assert_eq!(snap.1, crate::devip::IP_NOADDR, "pin (v6conn): laddr, IPnoaddr on the scripted stack (the SYN named the source)");
+    assert_eq!(tcp_sock_state(id), Some(tcp::State::Established));
+}
+
+/// An incoming v6 call: the accept pool takes the v6 SYN, answers v6,
+/// and the listen open pops it as a new conv carrying the v6 quad —
+/// "bad ip address syntax" at the pop until 09-06.
+#[test]
+fn tcp_v6_incoming_call_pops_from_the_pool_with_the_v6_quad() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    set_guest_addr6();
+    let (id, _guard) = alloc_tcp_conv();
+    crate::devip::proto::ctl_write(Proto::Tcp, id, b"announce 7").expect("pin (v6pop): announce");
+    let base = tx_count();
+    push_rx(tcp6_frame(PEER6, GUEST6, 1111, 7, 500, None, TcpControl::Syn, &[]));
+    stack::drive_stack();
+    assert_eq!(tcp_pool_listening(id), Some(127), "pin (v6pop): the SYN occupied a member");
+    let (src, dst, sport, dport, _, ack, syn) = parse_tcp6(&tx_frame(base));
+    assert_eq!((src, dst, sport, dport), (GUEST6, PEER6, 7, 1111), "pin (v6pop): the SYN-ACK is v6, to the caller");
+    assert!(syn && ack.is_some(), "pin (v6pop): a SYN-ACK");
+
+    let nc = crate::devip::open(&tcp_listen_chan(id), crate::dat::OREAD).expect("pin (v6pop): listen open");
+    let nid = ((nc.qid.path >> 5) & 0xfff) as usize;
+    assert_ne!(nid, id, "pin (v6pop): the pop materialized a NEW conv");
+    let nsnap = tcp_conv_snapshot(nid);
+    assert_eq!(nsnap.3, v6(PEER6), "pin (v6pop): the call's raddr, v6");
+    assert_eq!(nsnap.4, 1111, "pin (v6pop): the call's rport");
+    assert_eq!(nsnap.2, 7, "pin (v6pop): the accepted conv's lport is the announced one");
+    // The pop reads both endpoints off the socket, so the conv's laddr
+    // is the interface's v6 address whatever the self table holds.
+    assert_eq!(nsnap.1, v6(GUEST6), "pin (v6pop): the accepted conv's laddr, v6");
+    crate::devip::close(&nc);
+}
+
+/// findlocalip's loopback class is taken in the remote's family (plan
+/// 09-06): with 127.0.0.1 and ::1 both on the loopback, in either order,
+/// a v6 loopback remote gets ::1 and a v4 one 127.0.0.1.  Until the fix
+/// the first loopback-class local of either family served — a v6 connect
+/// bound 127.0.0.1 whenever that had been added first (the gate fixture's
+/// order), its SYN never left, and the connect timed out.
+#[test]
+fn find_local_ip_takes_the_loopback_class_in_the_remote_s_family() {
+    use crate::devip::{conv, ipifc};
+    let _serial = fresh_scripted_stack();
+    let ifc = conv::conv_alloc(conv::Proto::Ipifc).expect("pin (lo6): ipifc clone");
+    // The real medium's model (bind needs its own loopback core); the
+    // device is swapped for the scripted one after, as the v6rt pin does.
+    {
+        let mut g = stack::enter_stack();
+        g.core = None;
+    }
+    ipifc::ctl(ifc, b"bind", &[b"loopback"]).expect("pin (lo6): bind");
+    {
+        let mut g = stack::enter_stack();
+        g.core = Some(StackCore::new_scripted(ScriptedDev::new()));
+    }
+    let lo6 = crate::devip::parse_ip(b"::1").expect("::1 parses");
+    let lo4 = crate::devip::parse_ip(b"127.0.0.1").expect("127.0.0.1 parses");
+    // The gate fixture's order: v4 first.
+    ipifc::ctl(ifc, b"add", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (lo6): the v4 add");
+    ipifc::ctl(ifc, b"add", &[b"::1", b"/128"]).expect("pin (lo6): the v6 add");
+    assert_eq!(ipifc::find_local_ip(&lo6), lo6, "pin (lo6): a v6 loopback remote gets ::1");
+    assert_eq!(ipifc::find_local_ip(&lo4), lo4, "pin (lo6): a v4 loopback remote gets 127.0.0.1");
+    // A v6 connect in that state records ::1 as its local, and its
+    // datagram leaves from ::1.
+    let (id, _guard) = alloc_udp_conv();
+    crate::devip::proto::ctl_write(Proto::Udp, id, b"connect [::1]!9").expect("pin (lo6): the connect");
+    assert_eq!(udp_conv_snapshot(id).2, v6(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1)), "pin (lo6): laddr ::1");
+    crate::devip::proto::udp_write_data(id, b"lo6").expect("pin (lo6): the write goes out");
+    let (src, dst, _, dport, _) = parse_udp6(&tx_frame(tx_count() - 1));
+    assert_eq!((src, dst, dport), (Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1), Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1), 9), "pin (lo6): from ::1 to ::1");
+
+    // Teardown (the v6rt pin's): the addresses, the binding, the conv.
+    drop(_guard);
+    ipifc::ctl(ifc, b"remove", &[b"::1", b"/128"]).expect("pin (lo6): the v6 remove");
+    ipifc::ctl(ifc, b"remove", &[b"127.0.0.1", b"255.0.0.0"]).expect("pin (lo6): the v4 remove");
+    ipifc::ctl(ifc, b"unbind", &[]).expect("pin (lo6): unbind");
+    conv::conv_close(conv::Proto::Ipifc, ifc);
 }
