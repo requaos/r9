@@ -567,6 +567,13 @@ pub fn exec_replace(
     // freeing its page — no stale translation can point at recycled
     // pages.)
     proc.free_user_mappings();
+    // The released attached segments' handles go with them (plan 09-05b);
+    // the inherited ones keep theirs.
+    for segment in &released {
+        if let Some(id) = segment.segment {
+            crate::sharedseg::release(id);
+        }
+    }
     // Donor sysexec clears the note machinery: a stale handler VA
     // would redirect note delivery into the NEW image, and queued
     // notes named the old image's context.

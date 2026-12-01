@@ -668,14 +668,14 @@ pub(crate) fn set_table_entry(table_pa: u64, idx: usize, val: u64) {
 /// Invalidate one VA's translation (needed only when a PRESENT entry
 /// is replaced or cleared in the ACTIVE table; harmless otherwise).
 #[cfg(not(test))]
-fn invlpg(va: usize) {
+pub(crate) fn invlpg(va: usize) {
     // SAFETY: invlpg is a pure TLB-management instruction on the
     // caller-named VA.
     unsafe { core::arch::asm!("invlpg ({0})", in(reg) va, options(att_syntax, nostack, preserves_flags)) };
 }
 
 #[cfg(test)]
-fn invlpg(_va: usize) {}
+pub(crate) fn invlpg(_va: usize) {}
 
 /// Map the 4 KiB page `pa` at `va` in the table rooted at `pml4_pa`
 /// with leaf flags `leaf` (PTE_USER_*).  Allocates missing
@@ -763,7 +763,7 @@ fn unlink_user_half(pml4_pa: u64) {
 
 /// Clear the 4 KiB leaf at `va` (if present).  Returns true when a
 /// mapping existed (the caller's free-side bookkeeping).
-fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
+pub(crate) fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
     let mut table_pa = pml4_pa;
     for level in 0..3 {
         let shift = 39 - 9 * level;
@@ -785,7 +785,7 @@ fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
 }
 
 /// The 8-byte leaf PTE slot for `va`, or `None` when a level is absent.
-fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
+pub(crate) fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
     let mut table_pa = pml4_pa;
     for level in 0..3 {
         let shift = 39 - 9 * level;
@@ -806,7 +806,7 @@ fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
 /// Clear the leaf PTE at `slot` atomically (`swap(0, AcqRel)`) and return
 /// the old entry (MEM-15, T-05-34).  The caller inspects `PTE_D` before
 /// releasing `PROC_TABLE`.
-fn pte_swap_zero(slot: *mut u64) -> u64 {
+pub(crate) fn pte_swap_zero(slot: *mut u64) -> u64 {
     // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table;
     // AtomicU64's representation is the PTE word and the table is only
     // edited under PROC_TABLE (this path) or by the owning CPU.
@@ -1082,7 +1082,7 @@ pub(crate) fn set_tss_rsp0(_top: u64) {}
 /// the refcount table is mutated from syscall context on ANY CPU and
 /// read at exit/exec on ANY CPU; IRQ-safe because a timer tick can
 /// preempt into PROC_TABLE work on the same CPU.
-static SHARED_PAGES: IrqSpinLock<SharedPages> =
+pub(crate) static SHARED_PAGES: IrqSpinLock<SharedPages> =
     IrqSpinLock::new("rfmem", LockRank::VmShared, SharedPages::new());
 
 /// The PA → sharer-count table behind SHARED_PAGES.  An ordered map
@@ -1093,7 +1093,7 @@ static SHARED_PAGES: IrqSpinLock<SharedPages> =
 /// shared segment holds one entry per page it has touched (measured on
 /// the host: a hundred thousand pages, five hundred thousand shares and
 /// releases, 7.1 s by the scan, 0.04 s by the map).
-struct SharedPages {
+pub(crate) struct SharedPages {
     map: BTreeMap<u64, usize>,
 }
 
@@ -1105,7 +1105,7 @@ impl SharedPages {
     /// Record one more sharer of `pa` (rfork's RFMEM arm; a later
     /// holder of a shared segment's page): the first share inserts at 2
     /// (parent + child); a later share increments.
-    fn share(&mut self, pa: u64) {
+    pub(crate) fn share(&mut self, pa: u64) {
         // One put in, then raised: the first share is two sharers.
         *self.map.entry(pa).or_insert(1) += 1;
     }
@@ -1114,7 +1114,7 @@ impl SharedPages {
     /// the brk_ family-growth arm and a shared segment's first touch: a
     /// fresh page mapped into every member at once).  The page must be
     /// absent — a re-share of a live page goes through share().
-    fn share_new(&mut self, pa: u64, count: usize) {
+    pub(crate) fn share_new(&mut self, pa: u64, count: usize) {
         debug_assert!(count >= 2, "share_new with fewer than two sharers");
         debug_assert!(!self.map.contains_key(&pa), "share_new on a page the table already counts");
         self.map.insert(pa, count);
@@ -1126,7 +1126,13 @@ impl SharedPages {
     /// release was the last sharer.  False = sibling sharers still map
     /// the page: the caller unmaps it from the exiting proc's table but
     /// must NOT return it to the allocator.
-    fn release(&mut self, pa: u64) -> bool {
+    /// How many sharers the table counts for a frame (tests).
+    #[cfg(test)]
+    pub(crate) fn sharers(&self, pa: u64) -> Option<usize> {
+        self.map.get(&pa).copied()
+    }
+
+    pub(crate) fn release(&mut self, pa: u64) -> bool {
         let Some(count) = self.map.get_mut(&pa) else {
             return true;
         };
@@ -2281,7 +2287,7 @@ fn reap(entry: MoribundReap) {
 /// to free.  The `Proc` is TAKEN under the lock and dropped after it:
 /// the slot is empty the moment the lock releases, nothing can reach
 /// the taken value, and its heap frees run with no lock held.
-fn free_dead_slot(slot: u16, pid: u64) {
+pub(crate) fn free_dead_slot(slot: u16, pid: u64) {
     // The reverse map is behind PAGE_CACHE (20): asked before the table's
     // lock, never under it — the evictor holds that one on its way to this.
     #[cfg(debug_assertions)]
@@ -2341,7 +2347,7 @@ impl crate::usermem::UserAddressSpace for Proc {
 
 /// The process table — a small fixed array behind the mcslock idiom.
 pub struct ProcTable {
-    procs: [Option<Proc>; MAX_PROCS],
+    pub(crate) procs: [Option<Proc>; MAX_PROCS],
     next_pid: u64,
 }
 
@@ -4090,33 +4096,14 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
         }
     }
 
-    // Shared-class attached segments (plan 09-05): the WHOLE segment is
-    // shared — "shared segments are inherited by the children of the
-    // attaching process and remain untouched across a fork"
-    // (segattach(2)) — not only the pages resident at the fork.  A page
-    // the parent lacks is materialized now and shared, as the RFMEM sweep
-    // does for bss: left alone, each process would fault it in PRIVATELY
-    // (the std gate measured it: a child's write into a page neither had
-    // touched was its parent's to miss).  The cost is the segment's pages
-    // at the fork; a lazily shared segment — the donor's one Segment
-    // object — is a later design.
-    let shared: Vec<AttachedSeg> = parent
-        .segments
-        .as_ref()
-        .map(|segments| segments.attached.iter().copied().filter(|seg| seg.shared).collect())
-        .unwrap_or_default();
-    for seg in shared {
-        let mut va = seg.base;
-        while va < seg.top {
-            if parent.mapping_log.get(va).is_none() {
-                fault::ensure_user_resident(parent, va, va + PAGE_SIZE_4K, false)?;
-                let rec = parent.mapping_log.get(va).expect("the shared page is now mapped");
-                rfork_share_mapping(child, &rec)?;
-            }
-            va += PAGE_SIZE_4K;
-        }
-    }
-
+    // A shared-class attached segment (plan 09-05) is one segment object
+    // with one page map (plan 09-05b, `sharedseg.rs`): the child's list
+    // carries the handle, the log walk above shared the pages resident in
+    // the parent, and a page neither has touched appears at its first
+    // touch by whichever holder touches it.  Until 09-05b the whole
+    // segment was materialised here, page by page — the fork's cost was
+    // the segment's size, and on a 1 GiB guest a 2 GiB segment could not
+    // be forked at all.
     // Mirror the segment map + demand-page byte source so the child's
     // future faults resolve in the child.
     child.segments = parent.segments.clone();
@@ -5728,28 +5715,56 @@ mod attach_tests {
 
     /// A shared segment is shared WHOLE, the pages nobody has touched
     /// included ("remain untouched across a fork", segattach(2); plan
-    /// 09-05): at the fork every page the parent lacks is materialized for
-    /// it and shared — until that sweep the child faulted such a page in
-    /// privately (the std gate measured it).
+    /// 09-05): the segment is one object with one page map (plan 09-05b),
+    /// so a page nobody has touched appears at the first touch by
+    /// whichever holder touches it, as the same frame in both.  The fork
+    /// materialises nothing — until 09-05b it did, page by page.
     #[test]
     fn fork_shares_a_shared_segments_untouched_pages_too() {
         let frame = crate::dat::Ureg::zeroed();
         let (mut parent, base, bare) = proc_with_segment(Class::Shared, 0, 2);
+        // The segment's handle goes on the list the fork clones.
+        let id = crate::sharedseg::attach().expect("a slot");
+        parent.segments.as_mut().unwrap().attached[0].segment = Some(id);
         assert_eq!(parent.release_pages(base + P, base + 2 * P), 1, "the second page goes again");
         assert!(
             parent.mapping_log.get(base + P).is_none(),
             "untouched, as far as the fork can see"
         );
         let child_pid = rfork_clone(&mut parent, &frame, RFPROC | RFNOWAIT).expect("the fork");
-        let page =
-            parent.mapping_log.get(base + P).expect("the fork materialized the page for the parent");
-        assert_eq!(page.kind, SegKind::Attached);
-        with_child(child_pid, |child| {
-            let child_page = child.mapping_log.get(base + P).expect("and the child shares it");
-            assert_eq!(child_page.phys, page.phys, "the parent's frame, not a private page");
+        assert!(
+            parent.mapping_log.get(base + P).is_none(),
+            "the fork materialised nothing: the page is still untouched"
+        );
+        // The child's touch of the untouched page places it in the
+        // segment's map…
+        with_child_mut(child_pid, |child| {
+            crate::sharedseg::first_touch(child, base + P, SegKind::Attached, id, P).expect("the child's touch");
         });
-        assert_eq!(sharers(page.phys as u64), Some(2), "counted for both");
+        let page = with_child(child_pid, |child| {
+            child.mapping_log.get(base + P).expect("the child's record")
+        });
+        // …and the parent's finds it.
+        crate::sharedseg::first_touch(&mut parent, base + P, SegKind::Attached, id, P)
+            .expect("the parent's touch");
+        assert_eq!(
+            parent.mapping_log.get(base + P).map(|record| record.phys),
+            Some(page.phys),
+            "the child's frame, not a private page"
+        );
+        assert_eq!(sharers(page.phys as u64), Some(3), "the segment's and both mappings'");
         retire(child_pid, bare);
+        assert_eq!(sharers(page.phys as u64), Some(2), "the segment's and the parent's");
+        // The parent's exit: its mapping's reference, then — the last
+        // handle — the segment's, with the map's frames.
+        let pid = parent.pid;
+        parent.free_user_mappings();
+        drop(parent);
+        crate::sharedseg::release(id);
+        assert!(crate::sharedseg::segment(id).is_none(), "released with its last handle");
+        assert_eq!(sharers(page.phys as u64), None, "the page's frame is nobody's");
+        retire(pid, 0);
+        assert_eq!(frames_outstanding(), 0, "nothing of the segment or its holders is left");
     }
 
     /// Exec: a segment the new image leaves alone keeps its pages — off

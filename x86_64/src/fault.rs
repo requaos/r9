@@ -178,9 +178,10 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         // classification is always in-bounds.
         Some(SegKind::Stack) => page_in_zeroed(&mut proc, page_va, SegKind::Stack),
         // An attached segment's page (plan 09-05): demand-zero, mapped
-        // with the leaf its kind names — read-only under SG_RONLY.
+        // with the leaf its kind names — read-only under SG_RONLY; a
+        // shared segment's page through the segment's map (plan 09-05b).
         Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
-            page_in_zeroed(&mut proc, page_va, kind)
+            page_in_attached(&mut proc, page_va, kind)
         }
         None => unresolvable(frame, cr2, "unmapped"),
     };
@@ -191,7 +192,7 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
 }
 
 /// Map `pa` (or a cached shared frame) at `page_va` with `leaf`.
-fn map_user_leaf(proc: &mut Proc, page_va: usize, pa: u64, leaf: u64) -> Result<(), &'static str> {
+pub(crate) fn map_user_leaf(proc: &mut Proc, page_va: usize, pa: u64, leaf: u64) -> Result<(), &'static str> {
     let created = super::pml4_map_user(proc.pml4_pa, page_va, pa, leaf)
         .map_err(|_| "fault: user map failed")?;
     for c in created.into_iter().flatten() {
@@ -365,8 +366,23 @@ fn fill_page_from_source(
 /// Record a user mapping (rfork's copy and exit's free walk this log).
 /// Fails only when the log cannot get an index page; the caller then
 /// unmaps and frees the page it just mapped.
-fn record_mapping(proc: &mut Proc, page_va: usize, pa: u64, kind: SegKind) -> Result<(), &'static str> {
+pub(crate) fn record_mapping(proc: &mut Proc, page_va: usize, pa: u64, kind: SegKind) -> Result<(), &'static str> {
     proc.mapping_log.insert(MappingRecord::at(page_va, pa as usize, kind))
+}
+
+/// An attached segment's page (plan 09-05): a private segment's is
+/// demand-zero; a shared one's is the segment's (plan 09-05b, D-16) —
+/// found in its map, or placed there now for every holder to find.
+fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
+    let shared = proc
+        .segments
+        .as_ref()
+        .and_then(|segments| segments.attached_at(page_va))
+        .and_then(|segment| segment.segment.map(|id| (id, segment.base)));
+    match shared {
+        Some((id, base)) => crate::sharedseg::first_touch(proc, page_va, kind, id, page_va - base),
+        None => page_in_zeroed(proc, page_va, kind),
+    }
 }
 
 /// Page-in a zeroed bss/stack/tos/attached page.  `alloc_phys_page`
@@ -461,18 +477,14 @@ pub(crate) fn ensure_user_resident(
             // An attached segment's page (plan 09-05): paged in with its
             // kind's leaf; a kernel write into a read-only one is refused
             // as a write to text is — a `read` whose buffer is a guard
-            // page errors, it never maps the guard writable.
-            Some(SegKind::AttachedReadOnly) => {
-                if writable {
+            // page errors, it never maps the guard writable.  A shared
+            // segment's page comes through the segment's map (09-05b).
+            Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
+                if kind == SegKind::AttachedReadOnly && writable {
                     return Err("usermem: write to a read-only segment");
                 }
                 if !mapped {
-                    page_in_zeroed(proc, page, SegKind::AttachedReadOnly)?;
-                }
-            }
-            Some(SegKind::Attached) => {
-                if !mapped {
-                    page_in_zeroed(proc, page, SegKind::Attached)?;
+                    page_in_attached(proc, page, kind)?;
                 }
             }
             None => {

@@ -2092,7 +2092,15 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     };
     let image = segments.image_ranges();
     match attach(&image, &segments.attached, class, attr, va, len, exec::USTOP) {
-        Ok(segment) => {
+        Ok(mut segment) => {
+            // A shared class is one segment object with one page map
+            // (plan 09-05b): the list's entry carries its handle.
+            if segment.shared {
+                match crate::sharedseg::attach() {
+                    Ok(id) => segment.segment = Some(id),
+                    Err(msg) => return err(proc, msg),
+                }
+            }
             // The list is the one just tested: the segment goes on it.
             if let Some(segments) = proc.segments.as_mut() {
                 segments.attached.push(segment);
@@ -2122,6 +2130,11 @@ fn sys_segdetach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             // The list is the one just searched: the segment comes off it.
             let segment = proc.segments.as_mut().unwrap().attached.remove(at);
             proc.release_pages(segment.base, segment.top);
+            // A shared segment's other holders keep it; the last handle's
+            // release frees it (plan 09-05b).
+            if let Some(id) = segment.segment {
+                crate::sharedseg::release(id);
+            }
             0
         }
         None => err(proc, AttachError::BadArg.message()),
@@ -2178,8 +2191,17 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         }
         page += port::mem::PAGE_SIZE_4K;
     }
-    proc.release_pages(span.0.start, span.0.end);
-    0
+    // A shared segment's span is freed for every holder (plan 09-05b).
+    match segments.attached_at(va).and_then(|segment| segment.segment) {
+        Some(id) => match crate::sharedseg::free_span(id, base, span.0.start, span.0.end) {
+            Ok(_) => 0,
+            Err(msg) => err(proc, msg),
+        },
+        None => {
+            proc.release_pages(span.0.start, span.0.end);
+            0
+        }
+    }
 }
 
 /// NSEC(53): NO arguments (the amd64 stub emits no arg0 spill — a
@@ -2313,7 +2335,18 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     // drops there, before any divergence.
     proc::release_fd_group(&mut proc.fd_group, proc::empty_fdgroup(), port::namec::close_chan);
     proc::rendez_remove(proc);
+    // The shared segments this proc held a handle on: released once its
+    // own mappings have gone (plan 09-05b).
+    let shared: Vec<_> = proc
+        .segments
+        .iter()
+        .flat_map(|segments| segments.attached.iter())
+        .filter_map(|segment| segment.segment)
+        .collect();
     proc.free_user_mappings();
+    for id in shared {
+        crate::sharedseg::release(id);
+    }
     // Drop the husk's remaining heap payloads (its slot goes back at the
     // deferred reap — the exit sweep, plan 09-02): the argv/wait/note
     // queues AND — 17-02's #44 fix — the group handles + slash/dot chans

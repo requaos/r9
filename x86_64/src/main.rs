@@ -17,6 +17,7 @@ mod pagealloc;
 mod pio;
 mod platform;
 mod seg;
+mod sharedseg;
 mod trap;
 mod uart16550;
 
