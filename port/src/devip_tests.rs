@@ -4366,3 +4366,33 @@ fn find_local_ip_takes_the_loopback_class_in_the_remote_s_family() {
     ipifc::ctl(ifc, b"unbind", &[]).expect("pin (lo6): unbind");
     conv::conv_close(conv::Proto::Ipifc, ifc);
 }
+
+/// A connect the protocol refuses before any handshake — here a tcp
+/// remote port 0 (smoltcp's Unaddressable) — is a connect that never was:
+/// the conv goes back to Idle, and the same conv connects again.  Until
+/// plan 09-06 it stayed Connecting (the donor's connectctlmsg), and the
+/// retry was "connection in use".  A connect the tcp bridge sees fail
+/// keeps the donor's other shape (Connected, the reason hung on it — the
+/// rst pin).
+#[test]
+fn a_connect_that_fails_before_the_handshake_leaves_the_conv_idle() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (id, _guard) = alloc_tcp_conv();
+    let err = proto::ctl_write(Proto::Tcp, id, b"connect 10.0.0.2!0")
+        .err()
+        .expect("pin (idle): remote port 0: the connect fails before a SYN");
+    assert_eq!(err, "connection timed out", "pin (idle): the Unaddressable mapping");
+    let snap = tcp_conv_snapshot(id);
+    assert_eq!(snap.0, ConvState::Idle, "pin (idle): Idle, as before the verb");
+    assert_eq!(snap.1, crate::devip::IP_NOADDR, "pin (idle): laddr cleared");
+    assert_eq!(snap.2, 0, "pin (idle): lport cleared");
+    assert_eq!(snap.3, crate::devip::IP_NOADDR, "pin (idle): raddr cleared");
+    assert_eq!(snap.4, 0, "pin (idle): rport cleared");
+    assert!(!snap.5, "pin (idle): no hangup — nothing hung on a conv that never connected");
+    assert_eq!(tx_count(), 0, "pin (idle): no SYN left");
+    // The same conv connects again.
+    scripted_connect(id, 1234);
+    assert_eq!(tcp_conv_snapshot(id).0, ConvState::Connected, "pin (idle): the retry on the same conv");
+    assert_eq!(tcp_conv_snapshot(id).4, 1234, "pin (idle): the retry's remote");
+}

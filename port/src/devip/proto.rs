@@ -286,7 +286,30 @@ fn ctl_connect(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
         }
     }
     // The proto connect (icmp: create + bind the socket, Connected now).
-    connect_proto(p, id)?;
+    // A failure BEFORE the handshake — a remote no interface can reach,
+    // a port taken, no bound medium — is a connect that never was: the
+    // conv goes back to Idle, as before the verb.  (The donor's
+    // connectctlmsg leaves it Connecting, so a retry is "connection in
+    // use" and nothing on the conv says why; plan 09-06, the owner's word:
+    // the bug is not inherited.  A connect the tcp bridge itself sees
+    // fail — refused, timed out — is the other shape, the donor's
+    // Fsconnected(c, reason): Connected with the reason hung on it, and
+    // stays so; `tcp_connect_fail` has already written it when the
+    // bridge's error comes back, so the state is not Connecting then.)
+    if let Err(reason) = connect_proto(p, id) {
+        let node = LockNode::new();
+        let mut t = conv::TABLES.lock(&node);
+        let c = &mut t.table_mut(p)[id];
+        if c.state == ConvState::Connecting {
+            c.state = ConvState::Idle;
+            c.laddr = IP_NOADDR;
+            c.lport = 0;
+            c.raddr = IP_NOADDR;
+            c.rport = 0;
+            c.restricted = false;
+        }
+        return Err(reason);
+    }
     {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
