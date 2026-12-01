@@ -1,0 +1,33 @@
+# Plan 09-06 — the RED (IG-V01), 2026-12-01T19:51Z
+# port/src/devip/proto.rs and devip.rs as they were at 8ea2e41 (the change stashed); the five new pins of devip_tests.rs
+
+test devip_tests::udp_v6_connect_with_brackets_records_the_quad_and_writes_v6 ... FAILED
+test devip_tests::tcp_v6_connect_blocks_until_established_with_the_v6_quad ... FAILED
+test devip_tests::udp_v6_datagram_spawns_a_v6_quad_and_the_reply_leaves_as_v6 ... FAILED
+test devip_tests::udp_v6_headers_mode_synthesizes_the_prefix_with_v6_addresses ... FAILED
+test devip_tests::tcp_v6_incoming_call_pops_from_the_pool_with_the_v6_quad ... FAILED
+thread 'devip_tests::udp_v6_connect_with_brackets_records_the_quad_and_writes_v6' (609751) panicked at port/src/devip_tests.rs:4248:10:
+pin (v6c): the bracketed connect: "bad ip address syntax"
+thread 'devip_tests::tcp_v6_connect_blocks_until_established_with_the_v6_quad' (609749) panicked at port/src/devip_tests.rs:4283:10:
+pin (v6conn): the bracketed connect: "bad ip address syntax"
+thread 'devip_tests::udp_v6_datagram_spawns_a_v6_quad_and_the_reply_leaves_as_v6' (609752) panicked at port/src/devip_tests.rs:4209:5:
+thread 'devip_tests::udp_v6_headers_mode_synthesizes_the_prefix_with_v6_addresses' (609753) panicked at port/src/devip_tests.rs:4187:5:
+thread 'devip_tests::tcp_v6_incoming_call_pops_from_the_pool_with_the_v6_quad' (609750) panicked at port/src/devip_tests.rs:4311:74:
+pin (v6pop): listen open: "bad ip address syntax"
+test result: FAILED. 1 passed; 5 failed; 0 ignored; 0 measured; 270 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p port --lib`
+
+## the leg's RED in the gate's own form (main's kernel 8ea2e41 + the v6 leg in gates/x86_64/smoke-r9-net.expect), 2026-12-01T20:31Z
+% stage ok — v6-lc-prompt
+echo add ::1 /128stage ok — v6-add-echoed
+% stage ok — v6-add-prompt
+netip: v6 selftab okstage ok — v6-selftab
+echo: write error: bad ip address syntax
+netip: FAIL a fixture printed netip: FAIL — aborting (the failing stage is named on the wire)
+
+## the guest's v6 probes on the same kernel (the scratch driver v6-probe.expect; the net image under KVM)
+add ::1 /128 on the loopback: ok (status, ipselftab and iproute carry ::1 on loopback0)
+ip/ping -6 ::1: replies
+tcp connect '[::1]!7': echo: write error: bad ip address syntax
+tcp connect ::1!7: echo: write error: bad ip address syntax (local ::1!47513 remote ::1!7)
+udp connect ::1!<port>: ok; udp write: echo: write error: bad ip address syntax

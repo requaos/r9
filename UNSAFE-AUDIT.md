@@ -736,6 +736,10 @@ alias before the map can name it; and another holder's leaf cleared as
 the evictor clears one — `map_to` of an empty entry under `PROC_TABLE`, a
 shootdown before any frame goes; test-only +1 (a mock reached by
 pointer).  Each block carries its SAFETY comment (4 and 4).
+
+**Plan 09-06 — TCP and UDP over IPv6 (2026-12-01; `25c4adc`,
+`df227e8`): no site.**  The change is in `port/src/devip/` — `port/` is
+`#![forbid(unsafe_code)]` — and in the gate drivers.
 - The three fixes that precede the series (a written data page leaves the page
   cache; aarch64's fault handler waits an eviction out; the fork's unwind frees
   no frame the cache owns) add no site: `leaf_present` walks the live table

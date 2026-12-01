@@ -925,7 +925,30 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   itself — the four concurrent tests with every one of the sixty-four
   seeds, and the whole growing module with seeds 0..32 (two chunks): no
   undefined behaviour, no failing seed.**
-  **Next, when the owner says so: a push of the ten, then plan 09-06.**
+  **The eleven pushed at the owner's word; CI on `8ea2e41` green end to
+  end (xtask 10/10 run 46723531784, gates 22/22 run 46723531771).**
+  **2026-12-01 — plan 09-06 EXECUTED, committed on `main`, not pushed
+  (`09-06-SUMMARY.md`).**  Grounded first: every line the research cited
+  checked; the venue measured in a guest — the loopback medium takes
+  `add ::1 /128` as it was, so the leg needs no slirp prefix; the RED in
+  the guest: TCP `connect ::1!7` and the bracketed form "bad ip address
+  syntax", UDP's write the same (its connect already accepted v6).  Then
+  the diff in a worktree, shown and approved ("I approve the diff, so
+  get that into main, but skip running the gates because we have an
+  important plan to implement now"): `25c4adc` the address bridge (three
+  helpers; every v4-only site of tcp and udp in both families; the
+  bracketed dial text with the kernel's line; findlocalip's loopback
+  family — a second defect the leg found, my first probe had passed by
+  adding ::1 first); `df227e8` a connect that fails before any handshake
+  leaves the conv Idle ("We need that failed connect thing fixed, don't
+  inherit the bug from the donor"); `ae1bb97` the leg in both net gates.
+  Seven pins, red on the old code; the host legs green on `main` (ds 2,
+  port 43, 1,466 tests); the leg green once per arch on the plan's
+  kernel before the gates were skipped; the boot gates on `main`'s final
+  kernel not run, at the owner's word.  add6 keeps refusing link-local
+  prefixes (the donor's); the ether venue for v6 stays Phase 6's.
+  **Next: a push of the three on the word; then the owner's
+  `docs/shared-segment-plan.md` — "foundational to our goals".**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

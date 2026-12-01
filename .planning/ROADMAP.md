@@ -200,7 +200,7 @@ Plans:
   3. `std::thread` spawns and joins threads across CPUs, and `Mutex` contention sleeps and wakes through `rendezvous`.
   4. The `std` test suite passes on r9 under multi-CPU, with `std::process`, `env`, `time` and `alloc` covered.
   5. The prerequisites hold: a boot forks more processes than the table holds without "proc: table full"; `nsec()` answers on x86_64 and `#c/bintime` serves; `segattach`, `segdetach` and `segfree` answer with the donor's semantics; TCP and UDP over IPv6 connect (STD-K01 to STD-K05; the owner's decisions of 2026-11-29).
-**Plans:** 6/16 plans executed (09-05b, lazily shared segments — the sixteenth, executed 2026-12-01)
+**Plans:** 7/16 plans executed (09-05b, lazily shared segments — the sixteenth, executed 2026-12-01; 09-06, IPv6 for TCP and UDP, executed 2026-12-01)
 
 Plans:
 **Wave 1 — the committed shape**
@@ -219,8 +219,9 @@ Plans:
 - [x] 09-05b-PLAN.md — Lazily shared segments: one segment object and a page map, so a fork costs nothing whatever the segment's size (`STD-K03`, `STD-04`)
   *Executed (2026-12-01), committed on `main` and not pushed: `72977c6` the count's home (D-17, a `BTreeMap`); `1f1f1c3` the table's steps through a shared reference and `insert_in_place`, with a published table that never moves (`Retired`) — fixing a latent use-after-free in every step of the mapping log and the page cache; `cf86e42` `ProcLog::get_or_insert`; `9611cff` the handle; `e35cfe0` x86_64's and `48f803d` aarch64's kernel side, the fork sweep of `9c8411e` deleted; `706b16c` the leg `segshare` — a 2 GiB shared segment forked on a 1 GiB guest, RED kept (`09-05b-RED.log`), GREEN twice under KVM and once under TCG, forty stages.  Miri over the table module with all sixty-four seeds.  A `ds/src/tpht` diff found after the approved three landed at the owner's word (`4db70a8`: a move's first pass holds the block).  Summary in `09-05b-SUMMARY.md`.*
   *Written 2026-12-01, not executed — the owner's number of 2026-11-30 ("call the lazy plan 09-05b"); what it builds is the context's D-16: the page map on the mapping log's kind of frame-backed table, a first appearance lock-free (the table's steps and its insert through a shared reference), `segfree` freeing for every sharer, `SHARED_PAGES` for the count.  It replaces the eager fork sweep of `9c8411e`.  The owner's readings of 2026-12-01 are recorded (D-17 the count's home a `BTreeMap`, D-18 the lock-free reading); execution waits for the word.*
-- [ ] 09-06-PLAN.md — IPv6 for TCP and UDP in the stack (`STD-K04`)
+- [x] 09-06-PLAN.md — IPv6 for TCP and UDP in the stack (`STD-K04`)
   *Ordered after the plan for lazily shared segments — the owner's D-16 of 2026-11-30 (its own plan, next; lock-free throughout).*
+  *Executed (2026-12-01), committed on `main` and not pushed: `25c4adc` the address bridge — three helpers, and every v4-only site of tcp and udp in both families — with the bracketed dial text and findlocalip's loopback family (a second defect the leg found: with 127.0.0.1 added before ::1 a v6 connect bound 127.0.0.1 and timed out); `df227e8` a connect that fails before any handshake leaves the conv Idle (the owner: "don't inherit the bug from the donor"); `ae1bb97` the leg, typed rc in both net gates over ::1 on the loopback — the venue the plan measured, no slirp prefix.  The boot gates skipped at the owner's word; the leg green once per arch on the plan's kernel; host legs green.  Summary in `09-06-SUMMARY.md`; the RED kept in `09-06-RED.log`.*
 
 **Wave 3 — the std backends on x86_64** *(blocked on Wave 2)*
 - [ ] 09-07-PLAN.md — `std::fs`, `std::io` and paths over Plan 9 files (`STD-02`)

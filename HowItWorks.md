@@ -344,6 +344,17 @@ aarch64 in its smoke gate.
   to grow into a segment.  On the wire `attr` is an `int` and `len` a
   `ulong` — 32-bit in Plan 9 C on every architecture, the slot's upper
   half garbage — so both are masked (`fcb52eb`).
+- **TCP and UDP over IPv6** (09-06): every socket is built in both
+  families from the conv's 16-byte addresses — tcp's connect and its
+  listen pop, udp's bind, write, receive and headers-mode prefix — so a
+  v6 remote connects, a v6 call is accepted, and a v6 datagram goes and
+  comes (until this plan only the icmpv6 leg spoke v6).  findlocalip
+  gives a loopback-class remote a local of its own family.  The dial
+  text is the kernel's unbracketed form (`tcp!::1!7`); the bracketed
+  `[::1]!7` parses too and the kernel prints one line for it.  A
+  connect the protocol refuses before any handshake leaves the conv
+  Idle (the donor left it Connecting).  The loopback medium takes
+  `add ::1 /128`; the net gates type a v6 leg there.
 - **A raw program** (`sys/src/libstd_r9/examples/segtest`, the gate's
   leg for the family): no std, its own `_start` (the overlay's `rt.rs`
   without the runtime), the overlay's `raw.rs` included by path.  `cargo

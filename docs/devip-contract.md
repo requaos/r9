@@ -31,6 +31,22 @@ source's bound is 128, not 15.
 Each stack implements IPv4 AND IPv6; stacks are independent.  All addresses are 16-byte IPv6
 form; v4 is carried mapped under the 12-byte `v4prefix` (`00..00 ff ff`).
 
+*IPv6 for TCP and UDP (plan 09-06, 2026-12-01; until it only the icmpv6 leg spoke
+v6, and a v6 TCP connect, a v6 incoming call and a v6 UDP datagram were
+"bad ip address syntax" or dropped).*  Every socket is built in both
+families from the conv's 16-byte addresses: tcp's connect, its listen pop,
+udp's bind, its write, its receive drain and its 52-byte headers-mode
+prefix carry v4-mapped or v6 addresses alike.  The loopback class in
+findlocalip is taken in the remote's family (::1 for ::1, 127.0.0.1 for
+127.0.0.1).  The dial text: the kernel's form is unbracketed (`tcp!::1!7`);
+the bracketed form (`tcp![::1]!7`) parses too, in `connect` and in
+`announce`, and the kernel prints one line for the bracketed form alone
+(`devip: tcp connect [::1]: the bracketed dial text`).  *A connect the
+protocol refuses before any handshake leaves the conv Idle* — a remote
+port 0, a local port taken, no bound medium — so the same conv connects
+again (the donor's `connectctlmsg` left it Connecting); a connect the tcp
+bridge sees fail keeps §3's shape, Connected with the reason hung on it.
+
 The tree is three levels: the top directory, one directory per protocol, one directory per
 conversation.  Qids are packed (`devip.c:35-49`):
 
