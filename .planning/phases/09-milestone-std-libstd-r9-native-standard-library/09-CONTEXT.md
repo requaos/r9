@@ -244,6 +244,44 @@ are many in the IPv6 plan and few elsewhere.  Phase 4's D-16 and D-27
 stand; Phase 6's D-03 (the std first) is this phase's reason;
 IG-D02, IG-D04 locked; IG-D03 carries its new dated row (D-04).
 
+**D-17 — The shared reference count's home is `SHARED_PAGES`, as an
+ordered map.**  *(The owner, 2026-12-01, answering plan 09-05b's first
+reading — "Make it a `BTreeMap`".)*  D-16's count stays in the RFMEM
+frame table, and the table stops being a linear `Vec`:
+`SharedPages.map` becomes a `BTreeMap<u64, usize>` on both architectures,
+in plan 09-05b, as its own commit.  Why: the `Vec`'s scan is sized for
+"a handful" of RFMEM pages (`aarch64/src/proc.rs`'s own comment), and a
+lazily shared segment holds one entry per touched page — n pages cost
+n²/2 comparisons across their touches and as much again at release; 2 GiB
+is 1.4 × 10¹¹.  `share`, `share_new` and `release` keep their meanings and
+their lock (`rfmem`, VmShared); a share and a release cost no scan.
+
+**D-18 — "Lock-free throughout" is the first appearance's, not the
+structure's.**  *(The owner, 2026-12-01, answering the plan's second
+reading — "a first appearance takes no lock unless the table must grow;
+while it is growing, that is one locked step per four appearances".)*  A
+page's first appearance takes no lock beyond its home block's while the
+table has room.  When the table must change — no table yet, a bank at
+its grow percent, a block holding two blocks' worth, the block or the
+banks full — the step runs under the process table's lock as the mapping
+log's steps do (`inserts_per_step` is 4), and the next appearance is
+lock-free again.  What this asks of the table, found while the plan was
+written: its steps and `Slot::take` take `&mut self` today only so the
+borrow checker keeps a `get` reference from outliving a `take`
+(`ds/src/tpht/growing.rs`, `Slot::get`'s SAFETY comment).  In the plan
+they take `&self`, the consumer's lock is the exclusivity, Miri is the
+proof, and the rule that replaces the borrow checker's — a step holds no
+`get` reference across a `set` or a `take` — is written where that
+comment is.  A lock-free growing table, the structure too, is not this
+plan's.
+
+**D-19 — CI runs no test leg under `dev_churn`; the churn-cfg tests run
+locally as needed.**  *(The owner, 2026-12-01 — "don't worry about running
+dev_churn in CI, we can run that locally as needed".)*  The question
+`e4127fa` left open is closed: port's tests under the churn cfg (268 on
+2026-12-01) are a local step when a change touches the waiter sets, not
+a CI job.
+
 ## Specific Ideas
 
 - **The committed slice first (STD-01).**  `sys/src/libstd_r9/` holds the

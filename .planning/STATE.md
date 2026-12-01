@@ -848,7 +848,8 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   (port's unchanged at 43), 1,441 tests, port's 268 under the churn cfg as
   well (by hand), the aarch64 host tests 86 and 102, and twelve gates — eight
   on the churn kernel under KVM, four aarch64 under TCG.  Open beside it: CI
-  runs no tests under `dev_churn` (a churn-cfg test leg is the owner's call).
+  runs no tests under `dev_churn` (closed 2026-12-01 — D-19: no CI leg; the churn-cfg
+  tests run locally as needed).
   **CI on `ecf0af9` is GREEN end to end: `xtask` 10 of 10 (run 46604238227),
   `gates` 22 of 22 (run 46604238256).**
   **2026-12-01, at the owner's word "write plan 09-05b and then fix the harvey
@@ -863,10 +864,13 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   SAFETY comment says so), so the plan has them take `&self`, the consumer's
   lock as the exclusivity and Miri as the proof; and `SHARED_PAGES` is a
   linear `Vec` (one entry per touched page: quadratic past about ten
-  thousand).  **Two readings are the owner's before execution** (the plan's
-  last section): the count's home (D-17 — as is, an ordered map, or a count
-  in each record) and what "lock-free throughout" covers when the table must
-  grow.  The pin drift (`26c473b`): `flake.lock` has named `c697666b` since
+  thousand).  **The two readings the plan asked for are answered** (the owner,
+  2026-12-01 — `09-CONTEXT.md`): D-17, the count's home — "Make it a
+  `BTreeMap`": `SHARED_PAGES` becomes an ordered map on both arches, its own
+  commit, task 3 of the plan; D-18, "lock-free throughout" — "a first
+  appearance takes no lock unless the table must grow; while it is growing,
+  that is one locked step per four appearances": as planned.  The pin drift
+  (`26c473b`): `flake.lock` has named `c697666b` since
   `626c80c` (2026-11-23); the supply doc, the two trees' list comments and
   twelve manifest headers said `bd7a6982`.  All twenty recorded list hashes
   re-recorded by their recipes at the locked rev, from the read-only
@@ -874,8 +878,8 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   `nix/`, `.github` and `.planning` in Harvey); the arm64 `STAGE_SRCS`
   comment's "stage-build.sh:54" was line 44 at both pins.  Every hash in
   the fix was read from the lock, not typed.
-  **Next, when the owner says so: the two readings answered, then plan 09-05b
-  executed; then plan 09-06.**
+  **Next, when the owner says so: plan 09-05b executed — its first diff is the table's,
+  shown before it lands; then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

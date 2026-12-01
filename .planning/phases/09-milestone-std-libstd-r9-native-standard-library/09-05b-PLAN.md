@@ -26,6 +26,7 @@ must_haves:
     - "A page's first appearance takes no lock beyond its home block's while the table has room; the table's own growth runs under the process table's lock, as the mapping log's does"
     - "segfree frees the span for every sharer: their leaves are cleared, their records dropped, one shootdown follows, and each sharer's next touch is a zero page"
     - "The segment's frames come back exactly once: the segment holds one reference and each mapping one (SHARED_PAGES); the last holder's release returns them and the table's"
+    - "The shared reference count is an ordered map (D-17): a share and a release cost no scan, whatever the entry count"
   prohibitions:
     - statement: "No path walks a shared segment page by page — at a fork, a detach, an exec, an exit or a segfree; a walk visits the pages that exist"
       status: resolved
@@ -67,8 +68,9 @@ D-16 (2026-11-30): the page map on the mapping log's kind of frame-backed
 table; lock-free throughout — a page's first appearance takes no lock;
 `segfree` frees for every sharer; the reference count in `SHARED_PAGES`
 (the segment one reference, each mapping one); a re-check after the record
-is published closes the race with `segfree`.  Two readings are the owner's
-to confirm before execution — they are at the end of this plan.
+is published closes the race with `segfree`.  The two readings the plan
+asked for were answered on 2026-12-01 (D-17, D-18 — at the end of this
+plan).
 
 What the code is today, checked 2026-12-01 at `ecf0af9`:
 
@@ -143,7 +145,16 @@ What the code is today, checked 2026-12-01 at `ecf0af9`:
    Tests beside the module's: two threads, one key, a frame each — one
    record in the log, the other frame back; the step under a placement.
 
-3. **The segment object** (both arches, `proc.rs` beside `SHARED_PAGES`).
+3. **The count's home (D-17)** (both arches, `proc.rs`).  `SharedPages.map`
+   becomes a `BTreeMap<u64, usize>`: `share` inserts at 2 or increments,
+   `share_new` inserts a page born shared by `count`, `release` answers
+   true at the last and drops its entry — the meanings and the lock
+   (`rfmem`, VmShared) as today, the nodes from the heap as the `Vec`'s
+   were, and no scan.  A test with a hundred thousand entries: shared
+   twice, released once (false), released again (true, gone), the size
+   exact after each; the RFMEM tests beside them unchanged.  Its own
+   commit, before the segment object builds on it.
+4. **The segment object** (both arches, `proc.rs` beside `SHARED_PAGES`).
    `SharedSegment { gen, pages: ProcLog<PageRecord, ArchFrames, Procs>,
    ronly }`, the record two words `{offset, frame}`, the key the page's
    offset in the segment, `Procs` the lock as for the mapping log.  The
@@ -158,7 +169,7 @@ What the code is today, checked 2026-12-01 at `ecf0af9`:
    a stranger's pages.  `segattach` takes no frame for the segment: the
    first page builds the first table (two frames).
 
-4. **The first touch through the map** (`fault.rs`, both arches, the kind's
+5. **The first touch through the map** (`fault.rs`, both arches, the kind's
    leaf).  `pages.get(offset)`: a frame → map it, record it,
    `share_user_page`.  None → `alloc_phys_page`, then `get_or_insert`: ours
    → `share_new_user_page(pa, 2)` (the segment's reference and this
@@ -167,7 +178,7 @@ What the code is today, checked 2026-12-01 at `ecf0af9`:
    the map still names the frame — else a `segfree` passed under this
    touch: unmap, drop the record, release, and take the fault again.
 
-5. **`segfree` for every sharer; the release** (`syscall.rs`, `proc.rs`).
+6. **`segfree` for every sharer; the release** (`syscall.rs`, `proc.rs`).
    `segfree(va, len)`: the map's records in the span — a walk, never the
    span's pages, so a terabyte freed with ten pages in it costs ten — each
    removed.  Under PROC_TABLE every process whose `attached` names the
@@ -185,7 +196,7 @@ What the code is today, checked 2026-12-01 at `ecf0af9`:
    balance.  The fork's sweep of the whole segment is deleted: the child's
    list carries the handle, and the log walk shares what is resident.
 
-6. **The leg**: `segshare`, a raw program like `segtest` — a 2 GiB shared
+7. **The leg**: `segshare`, a raw program like `segtest` — a 2 GiB shared
    segment on the gate's 1 GiB guest.  The parent writes page 0 and the
    last page, forks; the child writes page 1 and reads both of the
    parent's; the parent reads the child's; the child writes page 700,
@@ -194,7 +205,7 @@ What the code is today, checked 2026-12-01 at `ecf0af9`:
    still reads; the child detaches.  Stages in `gates/x86_64/std-r9.expect`
    in the `segtest-*` pattern; a third `rust` member in `chain.toml`.
 
-7. Records: SUMMARY, ROADMAP, REQUIREMENTS (STD-K03), STATE, UNSAFE-AUDIT,
+8. Records: SUMMARY, ROADMAP, REQUIREMENTS (STD-K03), STATE, UNSAFE-AUDIT,
    HowItWorks, CONCERNS.
 
 ## Verification (IG-V01)
@@ -224,27 +235,25 @@ smoke and net-smoke under TCG unchanged (D-13: no aarch64 leg before
   same page publishes a record of a frame the free has dropped.  The
   re-check after publication catches it; the leg's `segfree` stage races
   nothing, so the proof is a host test with the test seam, not the gate.
-- **`SHARED_PAGES` is a linear scan.**  One entry per touched page: n pages
-  cost n²/2 comparisons across their touches and as much again at release
-  — 2 GiB is 1.4 × 10¹¹.  The RFMEM fork of a process with n shared pages
-  pays the same today.  The count's home is the owner's call (below).
+- **`SHARED_PAGES` was a linear scan.**  One entry per touched page: n pages
+  cost n²/2 comparisons — 2 GiB is 1.4 × 10¹¹, and an RFMEM fork of n
+  shared pages pays it today.  D-17 makes the table an ordered map (task 3),
+  so the segment's cost goes with the pages that exist, and the fork's
+  goes with it.
 - **The RED run exhausts the guest.**  The fork's unwind frees what it
   materialised and the evictor runs meanwhile; other processes may see an
   allocation fail for a moment.  It is a kept log, not a gate stage.
 
-## Open for the owner, before execution
+## The owner's readings (2026-12-01)
 
-- **The reference count's home (D-17).**  (a) `SHARED_PAGES` as it is —
-  correct, and slow past about ten thousand touched pages per machine.
-  (b) the same table an ordered map (`BTreeMap`), one commit on both
-  arches, no new module and no unsafe — recommended.  (c) a count in each
-  record of the segment's own map (three-word records): `SHARED_PAGES`
-  stays the RFMEM families' handful, but every release path learns the
-  segment's kind.
-- **The reading of "lock-free throughout".**  As planned: a first
-  appearance takes no lock unless the table must change; then the step
-  runs under PROC_TABLE as the mapping log's steps do, and the next
-  appearance is lock-free again — while the table is growing, one locked
-  step per four appearances (`inserts_per_step`).  If "throughout" meant
-  the structure as well, that is a lock-free growing table, a design of
-  its own.
+The plan asked two questions before execution; the owner's answers are
+recorded in `09-CONTEXT.md` and the plan stands on them.
+
+- **The reference count's home (D-17): an ordered map.**  "Make it a
+  `BTreeMap`" — the same table, one commit on both arches, no new module
+  and no unsafe (task 3).
+- **The reading of "lock-free throughout" (D-18): the first
+  appearance's, not the structure's.**  "a first appearance takes no lock
+  unless the table must grow; while it is growing, that is one locked
+  step per four appearances" — as planned.  A lock-free growing table is
+  not this plan's.
