@@ -68,7 +68,8 @@ Tech Debt lists what they still call open that is fixed.
   - `port/src/netif.rs:357-359`: `MAX_WAITERS` is "sized ... to the LIVE proc table,
     512 on both arches". The churn profile's table is 2,048
     (`x86_64/src/proc.rs:191`, `aarch64/src/proc.rs:125`) and every x86_64 image
-    gate boots that kernel.
+    gate boots that kernel.  *2026-12-01: FIXED (`e4127fa`) — the comment states
+    both profiles and the constant follows them.*
   - `port/src/devcons.rs:43` and `:94`: `// XXX: Just for testing.` sits on the
     kernel's production console print path (`Console::putstr`, `print`).
   - `x86_64/src/dat.rs:273`: `#[allow(unused)] // XXX: remove soon.` on `Intr(u8)`.
@@ -481,7 +482,9 @@ key or package-manager auth file exists within three levels of the root.
 
 **`WaitSet::register` is a linear scan under a rank-90 lock:**
 - Files: `port/src/netif.rs:373-391` (`pids.contains(&pid)` over 512 entries).
-  Minor at today's waiter counts.
+  Minor at today's waiter counts.  *2026-12-01 (`e4127fa`): under the churn
+  profile the scan is over 2,048 entries — four times the work per
+  registration there; still minor at today's counts.*
 
 ---
 
@@ -612,6 +615,13 @@ key or package-manager auth file exists within three levels of the root.
 **Waiter sets:**
 - Current capacity: `MAX_WAITERS = 512` per set (`port/src/lib.rs:263`), against a
   2,048-slot table in the churn profile.
+  *2026-12-01: FIXED (`e4127fa`, the owner's design begun in the tree and
+  finished at their word): the sets follow the table — 2,048 under the churn
+  profile, compile-time asserted against `MAX_PROCS` on both arches — and
+  drain in 64-pid stack chunks, lock released before every wake; the cost is
+  about 0.95 MiB more kernel image under the churn profile.  No gate has more
+  than 512 waiters on one set, and CI runs no tests under `dev_churn`, so the
+  capacity is carried by the assert and the capacity pins.*
 - Limit: a full set drops the registration, counts and prints it, and "the caller
   still blocks" (`port/src/netif.rs:373-391`) — a proc parked until some other wake.
 - Scaling path: size the sets from the table, or make a registration refuse by

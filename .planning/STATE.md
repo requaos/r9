@@ -6,9 +6,9 @@ current_phase: 05
 current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 status: executing
 stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-11-30T23:19:00.000Z"
+last_updated: "2026-12-01T08:08:00.000Z"
 last_activity: 2026-11-30
-last_activity_desc: The ether lost wakeup fixed and landed (38c6923, an approved port/src diff, verified on main); everything over 467ca23 pushed at the owner's word; the owner's word: wait before going any further; next when said: plan 09-05b (lazy shared segments), then 09-06
+last_activity_desc: CI on 5488169 green 10/10 and 22/22; the waiter sets sized to the churn profile's 2,048 slots with 64-pid chunked drains (e4127fa: the owner's in-flight work finished — the four devip stack sites, six tests, the capacity pins following MAX_WAITERS) pushed at the owner's word; next when said: plan 09-05b (lazy shared segments), then 09-06
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
@@ -831,9 +831,27 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   `38c6923` and this record; the two new CI jobs (the release kernels) run
   on it for the first time.  The owner's word after the push: "wait before
   going any further."**
+  **CI on `5488169` is GREEN end to end: `xtask` 10 of 10 (run 46535675012),
+  `gates` 22 of 22 (run 46535674845) — the first run of the two release-kernel
+  jobs (`boot-r9-smoke-release` 229 s, `boot-r9-smoke-x64-release` 654 s under
+  TCG) and `quick-gate-tcg` green at 770 s.**
+  **2026-12-01 — the waiter sets under the churn profile (`e4127fa`), pushed at
+  the owner's word "approve, push".**  The owner began it in the tree
+  ("I have some work in-flight … please pick up where I left off"):
+  `port::MAX_WAITERS` 512 → 2,048 under `dev_churn`, asserted against each
+  arch's `MAX_PROCS` at compile time, and drains in `WAKE_BATCH` (64) stack
+  chunks in `netif.rs` and `devip/stack.rs`.  Finished: the four devip files
+  still holding a 16 KiB set on the stack (`conv.rs`, `netlog.rs`, `ipifc.rs`,
+  `proto.rs`); six tests (chunks whole and in order, one bounded pass under
+  re-registration, a real ingress across chunks, `drain_and_wake`); the six
+  capacity pins follow `MAX_WAITERS`.  Verified: check, the four clippy legs
+  (port's unchanged at 43), 1,441 tests, port's 268 under the churn cfg as
+  well (by hand), the aarch64 host tests 86 and 102, and twelve gates — eight
+  on the churn kernel under KVM, four aarch64 under TCG.  Open beside it: CI
+  runs no tests under `dev_churn` (a churn-cfg test leg is the owner's call).
   **Next, when the owner says so: plan 09-05b, lazily shared segments — to be
-  written; then plan 09-06.**  Not requested, from the map: `netif`'s
-  `MAX_WAITERS` is 512 against the churn profile's 2,048 slots.
+  written; then plan 09-06.**  Not requested, from the map: the Harvey pin
+  drift in the supply docs.
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
