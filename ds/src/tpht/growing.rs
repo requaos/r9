@@ -37,21 +37,35 @@
 //! such a block's move, or the table's doubling, when its home is full and
 //! its chain is as long as a block, instead of adding to the chain.
 //!
-//! **Reads are lock-free; writes and steps are the consumer's to serialise.**
-//! [`GrowingTpht::lookup`], [`GrowingTpht::remove`] and
-//! [`GrowingTpht::for_each`] take `&self` and take no lock of their own
-//! beyond a home block's seqlock.  [`GrowingTpht::insert`] and the methods
-//! that change the structure — [`GrowingTpht::replace_with`],
+//! **Reads are lock-free, and so is an insert that finds room; steps are the
+//! consumer's to serialise.**  [`GrowingTpht::lookup`],
+//! [`GrowingTpht::remove`], [`GrowingTpht::for_each`] and
+//! [`GrowingTpht::insert_in_place`] take `&self` and take no lock of their
+//! own beyond a home block's seqlock.  The methods that change the structure
+//! — [`GrowingTpht::install_first`], [`GrowingTpht::replace_with`],
 //! [`GrowingTpht::move_to`] and [`GrowingTpht::step`], of which
-//! [`GrowingTpht::finish`] is a run — take `&mut self`.  In Rust that is the
-//! whole contract: no `&self` is live beside a `&mut self`.  A consumer that
-//! lets another CPU read while it writes, through its own discipline (a
-//! kernel), has three things to know, and the rest follows from them:
+//! [`GrowingTpht::finish`] is a run — take `&self` as well (since
+//! 2026-12-01, plan 09-05b): a consumer whose inserts come from every CPU
+//! reaches them without an exclusive reference.  [`GrowingTpht::insert`]
+//! keeps `&mut self` for the consumer that writes through one owner, and is
+//! the same placement behind that signature.
+//!
+//! So the exclusivity of steps is the consumer's lock, and what keeps a
+//! reference good is not the borrow checker but this: *a published table
+//! never moves, and is not owned again until it is freed.*  A table is
+//! boxed when it enters a slot and stays in that box; a slot's `take` hands
+//! the pointer on as a [`Retired`], which claims the box back only in its
+//! drop.  A lock-free read or placement may hold a reference across a
+//! step, and the reference names the same table until the consumer drops
+//! what the step handed back.  A consumer that lets other CPUs read and
+//! insert while it steps has these things to know, and the rest follows
+//! from them:
 //!
 //! - *The structure is a seqlock.*  `structure` is odd while a step runs and
-//!   changes with every step; a lookup or a removal reads it before and
-//!   after and starts again if it changed, so a block moved under a read is
-//!   never taken for an absent key.
+//!   changes with every step; a lookup, a removal or a placement reads it
+//!   before and after and starts again if it changed, so a block moved
+//!   under a read is never taken for an absent key, an entry a removal
+//!   took is counted once, and an entry a move left behind is placed again.
 //! - *A step builds no store.*  The next table is built by
 //!   [`GrowingTpht::build_next`] and handed to `replace_with`, so a consumer
 //!   takes a store's memory (frames, for a kernel) outside its critical
@@ -62,8 +76,13 @@
 //!   again from the table that is there.  Moving a block buffers its entries, at
 //!   most one home block's worth, on the heap.
 //! - *A replaced table is handed back, never dropped here.*  The step that
-//!   empties it returns it, for the consumer to free once no reader can be
-//!   in it.
+//!   empties it returns a [`Retired`], for the consumer to drop once no
+//!   reader can be in it — the one moment a reference into it stops being
+//!   good.  Claiming the box back inside the step, as `take` did until
+//!   2026-12-01, is undefined behaviour while a reader holds a reference
+//!   into it: Miri's finding on the first shape of plan 09-05b.
+//! - *Two steps never overlap.*  The generation tells a reader that a step
+//!   ran, not that two did; the consumer's lock is what keeps them apart.
 //!
 //! **A walk runs on a snapshot, and no step may run under it.**
 //! [`GrowingTpht::snapshot`] reads the structure once, under the
@@ -76,7 +95,7 @@
 
 use alloc::boxed::Box;
 use core::hint::spin_loop;
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::fence;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -84,6 +103,21 @@ use super::feistel;
 use super::flattened::{FlattenedTphtShard, banks_for_occupancy};
 use super::store::TphtStore;
 use super::{HOME_SLOTS, NoProbe, TphtError};
+
+#[cfg(test)]
+use core::cell::Cell;
+
+// Test seams, per thread, each one shot.  `UNDER_THE_NEXT_READ`: what runs
+// under the next lock-free read once its first run is over — 1, a block's
+// move; 2, an entry taken out of the old block and then a move; 3, an entry
+// copied to the new table and then a move (see `under_the_next_read`).
+// `AFTER_THE_COPY`: an entry taken out of the old block between a move's two
+// loops, as a lock-free removal lands there (4, the entry's key).
+#[cfg(test)]
+thread_local! {
+    static UNDER_THE_NEXT_READ: Cell<(u8, u64, u64)> = const { Cell::new((0, 0, 0)) };
+    static AFTER_THE_COPY: Cell<(u8, u64)> = const { Cell::new((0, 0)) };
+}
 
 /// How a [`GrowingTpht`] is sized, and when it is replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,17 +239,75 @@ pub enum Insert {
     Replace { block: usize, in_new: bool },
 }
 
+/// What an insert through a shared reference answers
+/// ([`GrowingTpht::insert_in_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed<const WORDS: usize> {
+    /// The entry went in, from this CPU.
+    Now,
+    /// The key was present already: the value that is, never the one
+    /// offered.
+    There([u64; WORDS]),
+    /// The table must make room first.  As [`Insert::Replace`]: the
+    /// consumer runs the steps under its own lock and places again.  With
+    /// `block` 0: no table is built yet.
+    Full { block: usize, in_new: bool },
+}
+
 /// What a step hands back, for the consumer to free once no reader can be in
 /// it.
 pub struct Handback<const WORDS: usize, S: TphtStore<WORDS>> {
     /// A table the step did not need: a replacement was already on, or the
     /// table is not the double of the one it would replace.
-    pub unused: Option<Table<WORDS, S>>,
+    pub unused: Option<Retired<WORDS, S>>,
     /// The table a replacement has emptied.
-    pub replaced: Option<Table<WORDS, S>>,
+    pub replaced: Option<Retired<WORDS, S>>,
 }
 
-/// One owned table, published to lock-free readers by an atomic pointer.
+/// A table out of the structure, for the consumer to drop once no reader
+/// can be in it.  It holds the table's box unclaimed: the table has not
+/// moved, and nothing owns it again until the drop, so a reference a
+/// lock-free read or placement took before the step names the same table
+/// until then.
+pub struct Retired<const WORDS: usize, S: TphtStore<WORDS>> {
+    pointer: NonNull<Table<WORDS, S>>,
+    /// The home blocks of the table, read while it was still reachable.
+    blocks: usize,
+}
+
+impl<const WORDS: usize, S: TphtStore<WORDS>> Retired<WORDS, S> {
+    /// A table never published, retired as it is: no reader can be in it.
+    fn fresh(table: Table<WORDS, S>) -> Self {
+        let blocks = table.blocks();
+        Self { pointer: NonNull::from(Box::leak(Box::new(table))), blocks }
+    }
+
+    /// A table taken from a slot, with its home blocks as they were read
+    /// before the take.
+    fn published(pointer: NonNull<Table<WORDS, S>>, blocks: usize) -> Self {
+        Self { pointer, blocks }
+    }
+
+    /// The home blocks of the retired table.
+    pub fn blocks(&self) -> usize {
+        self.blocks
+    }
+}
+
+impl<const WORDS: usize, S: TphtStore<WORDS>> Drop for Retired<WORDS, S> {
+    /// The one release of the table's box.  Whoever drops a retired table
+    /// has waited for the readers: this is the moment a reference into it
+    /// stops being good.
+    fn drop(&mut self) {
+        // SAFETY: the pointer is a box `Slot::set` put in a slot or `fresh`
+        // made, and the swap in `Slot::take` or the leak in `fresh` left it
+        // to this release, exactly once.
+        drop(unsafe { Box::from_raw(self.pointer.as_ptr()) });
+    }
+}
+
+/// One owned table, published to lock-free readers by an atomic pointer:
+/// the pointer is the table's box, and the box is what the slot owns.
 struct Slot<const WORDS: usize, S: TphtStore<WORDS>> {
     pointer: AtomicPtr<Table<WORDS, S>>,
 }
@@ -233,37 +325,46 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Slot<WORDS, S> {
 
     /// The table in the slot, if any.
     fn get(&self) -> Option<&Table<WORDS, S>> {
-        // SAFETY: the pointer is null, or was produced by `Box::into_raw`
-        // in `set` for a box this slot owns; the box is released only by
-        // `take`, which a caller reaches through `&mut self` or the slot's
-        // drop, and either excludes a live `&self` borrow of the slot.
+        // SAFETY: the pointer is null, or is a box this slot owns, put
+        // there by `set`.  A published table never moves and is freed only
+        // by the consumer once no reader can be in it (the module
+        // documentation), so a reference from here names the same table
+        // for as long as a lock-free read or placement may hold it —
+        // across a step, a `take` that hands the box on, or a `set` that
+        // puts another table in the slot.
         unsafe { self.pointer.load(Ordering::Acquire).as_ref() }
     }
 
-    /// Put `table` in the slot, which must be empty.  Only from the
-    /// owner's `&mut self` methods, like `take`.
-    fn set(&mut self, table: Table<WORDS, S>) {
+    /// Put `table` in the slot, which must be empty: boxed here, and in
+    /// that box until a retired table drops it.  Only from a step, like
+    /// `take`.
+    fn set(&self, table: Table<WORDS, S>) {
         // (`Box::into_raw` is safe: it only passes ownership to the pointer.)
-        let pointer = Box::into_raw(Box::new(table));
-        self.pointer.store(pointer, Ordering::Release);
+        self.set_box(NonNull::from(Box::leak(Box::new(table))));
     }
 
-    /// Take the table out, if any.  It takes `&mut self`, so the borrow
-    /// checker keeps every `get` reference from outliving it.
-    fn take(&mut self) -> Option<Table<WORDS, S>> {
-        let pointer = self.pointer.swap(null_mut(), Ordering::AcqRel);
-        if pointer.is_null() {
-            return None;
-        }
-        // SAFETY: a non-null pointer was stored by `set` from
-        // `Box::into_raw`, and the swap took it: this is the one release.
-        Some(*unsafe { Box::from_raw(pointer) })
+    /// Put a table's box in the slot, which must be empty: a box taken from
+    /// another slot, moved on as a pointer, the table never moved and never
+    /// owned again meanwhile.
+    fn set_box(&self, pointer: NonNull<Table<WORDS, S>>) {
+        self.pointer.store(pointer.as_ptr(), Ordering::Release);
+    }
+
+    /// Take the table's box out, if any, as a pointer: the table is not
+    /// moved and the box not claimed, so every reference into it stays good
+    /// until the consumer drops what the step hands back.  Until 2026-12-01
+    /// the table was moved out and the box freed here, inside the step — a
+    /// lock-free reader that had taken a reference a moment before named
+    /// freed memory until it was done.
+    fn take(&self) -> Option<NonNull<Table<WORDS, S>>> {
+        NonNull::new(self.pointer.swap(null_mut(), Ordering::AcqRel))
     }
 }
 
 impl<const WORDS: usize, S: TphtStore<WORDS>> Drop for Slot<WORDS, S> {
     fn drop(&mut self) {
-        drop(self.take());
+        let blocks = self.get().map_or(0, Table::blocks);
+        drop(self.take().map(|pointer| Retired::published(pointer, blocks)));
     }
 }
 
@@ -358,19 +459,25 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// The value under `key`.  Lock-free: a lookup reads the structure's
     /// generation before and after, and starts again if a step ran meanwhile.
     pub fn lookup(&self, key: u64) -> Option<[u64; WORDS]> {
-        self.stable(|me| {
-            if let Some(old) = me.old.get()
-                && home_block(key, old.blocks()) >= me.watermark.load(Ordering::Relaxed)
-            {
-                return old.get(key);
-            }
-            me.current.get()?.get(key)
-        })
+        self.stable(|me| me.get_here(key))
+    }
+
+    /// The value under `key` in the table that holds its home block now:
+    /// the old table's while that block has not moved, the current one's
+    /// after.
+    fn get_here(&self, key: u64) -> Option<[u64; WORDS]> {
+        if let Some(old) = self.old.get()
+            && home_block(key, old.blocks()) >= self.watermark.load(Ordering::Relaxed)
+        {
+            return old.get(key);
+        }
+        self.current.get()?.get(key)
     }
 
     /// Remove the entry under `key`; whether one was removed.  Lock-free,
     /// like [`Self::lookup`]: a block moved under a removal makes it start
-    /// again, so the entry is removed from wherever it ended up.
+    /// again, so the entry is removed from wherever it ended up — and
+    /// counted once, though a step's copy of it be met the second time.
     pub fn remove(&self, key: u64) -> bool {
         let mut removed = false;
         self.stable(|me| {
@@ -384,8 +491,14 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
                 _ => return,
             };
             if table.shard.remove(key, |candidate| candidate[0] == key) {
+                // A second run, after a step, may meet the entry again:
+                // a block's move copies its entries before it clears the
+                // old block, and a removal that landed between the two
+                // took the original.  The copy is the one entry.
+                if !removed {
+                    me.len.fetch_sub(1, Ordering::Relaxed);
+                }
                 removed = true;
-                me.len.fetch_sub(1, Ordering::Relaxed);
             }
         });
         removed
@@ -393,34 +506,91 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
     /// Insert `value` under `key` without changing the structure.
     ///
-    /// For the consumer's serialised writers.  A consumer that must not
-    /// take a store's memory inside its critical section installs the first
-    /// table with [`Self::build_first`] and [`Self::install_first`]
+    /// For the consumer that writes through one owner.  A consumer that must
+    /// not take a store's memory inside its critical section installs the
+    /// first table with [`Self::build_first`] and [`Self::install_first`]
     /// beforehand; built here otherwise.  `Err(Exists)` when the key is
-    /// present (this is not
-    /// an upsert: remove first).  `Ok(Insert::Replace { .. })` when the
-    /// table must make room; the consumer then runs the protocol the
-    /// variant's documentation names, and calls this again.
+    /// present (this is not an upsert: remove first).  `Ok(Insert::Replace
+    /// { .. })` when the table must make room; the consumer then runs the
+    /// protocol the variant's documentation names, and calls this again.
     /// [`TphtError::NoMemory`] when a table cannot be built.
     pub fn insert(&mut self, key: u64, value: [u64; WORDS]) -> Result<Insert, TphtError> {
         debug_assert_eq!(value[0], key, "a growing table's value starts with its key");
         if self.needs_table() {
             self.current.set(self.build_first()?);
         }
+        let mut again = false;
+        match self.place(key, value, &mut again)? {
+            Placed::Now => Ok(Insert::Done),
+            Placed::There(_) => Err(TphtError::Exists),
+            Placed::Full { block, in_new } => Ok(Insert::Replace { block, in_new }),
+        }
+    }
+
+    /// Insert `value` under `key` without changing the structure, from any
+    /// CPU: the only lock taken is the home block's.
+    ///
+    /// Where the CPUs race to place a key, one answers [`Placed::Now`] and
+    /// the others [`Placed::There`]: the value that is, never the one
+    /// offered.  A step that runs under a placement starts it again — an
+    /// entry that moved with its block is found, one a move left behind is
+    /// placed again — and the count follows the entry that is there,
+    /// whichever way the race went and whatever the last run answers.
+    ///
+    /// [`Placed::Full`] when the table must make room first, as
+    /// [`Self::insert`] answers [`Insert::Replace`]; `block` is 0 when no
+    /// table is built yet.  The consumer then runs the steps under its own
+    /// lock — [`Self::install_first`], [`Self::replace_with`],
+    /// [`Self::move_to`], [`Self::finish`] — and calls this again.
+    pub fn insert_in_place(&self, key: u64, value: [u64; WORDS]) -> Result<Placed<WORDS>, TphtError> {
+        debug_assert_eq!(value[0], key, "a growing table's value starts with its key");
+        if self.needs_table() {
+            return Ok(Placed::Full { block: 0, in_new: false });
+        }
+        let mut again = false;
+        let placed = self.stable(|me| me.place(key, value, &mut again));
+        if again && !matches!(placed, Ok(Placed::Now)) {
+            // An earlier run put the entry in, and the step that started
+            // this one again may have lost it with its block.  Placed
+            // again, the count was put right in `place`; not placed — the
+            // table asked for room, or another CPU's entry is there — the
+            // lost one comes off here.
+            if self.stable(|me| me.get_here(key)) != Some(value) {
+                self.len.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        placed
+    }
+
+    /// Put `value` under `key` in the table that holds its home block now,
+    /// without changing the structure: one run, on the structure as it
+    /// stands.
+    ///
+    /// `again` says this is a second run, a step having run under the
+    /// first: the entry the first run placed may have been lost with its
+    /// block, and is taken off the count before this one goes on.
+    fn place(&self, key: u64, value: [u64; WORDS], again: &mut bool) -> Result<Placed<WORDS>, TphtError> {
         if self.old.get().is_none()
             && let Some(current) = self.current.get()
             && current.banked
             && self.len() >= current.blocks() * HOME_SLOTS * usize::from(self.growth.grow_percent) / 100
         {
-            return Ok(Insert::Replace { block: home_block(key, current.blocks()), in_new: false });
+            return Ok(Placed::Full { block: home_block(key, current.blocks()), in_new: false });
         }
-        let in_old = self
-            .old
-            .get()
-            .is_some_and(|old| home_block(key, old.blocks()) >= self.watermark.load(Ordering::Relaxed));
-        let (table, in_new) = match (in_old, self.old.get(), self.current.get()) {
+        // The current table first, then the old one, then the watermark.  A
+        // replacement that starts between the reads leaves the entry in
+        // the table that becomes the old one, where its block still is; read
+        // the other way round, it could land in the new one ahead of its
+        // block's move, and the move would meet it there.  What a first run
+        // leaves behind when a step overlaps it is an entry no read reaches
+        // (an old block past the watermark): off the count by `again`, and
+        // placed again where the key lives now.
+        let current = self.current_here();
+        let old = self.old.get();
+        let in_old = old.is_some_and(|old| home_block(key, old.blocks()) >= self.watermark.load(Ordering::Relaxed));
+        let (table, in_new) = match (in_old, old, current) {
             (true, Some(old), _) => (old, false),
-            (_, _, Some(current)) => (current, self.old.get().is_some()),
+            (_, _, Some(current)) => (current, old.is_some()),
             _ => unreachable!("a table is built above"),
         };
         let home = home_block(key, table.blocks());
@@ -429,23 +599,62 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
         // hold for every distribution of keys, not only for spread ones.
         // The entry that would be past it asks for its block to be moved (or
         // the table doubled) instead of a place at the end of the chain.
+        // Through a shared reference the check and the insert are two
+        // steps: CPUs that pass it together put an entry or two past two
+        // blocks' worth, and the doubled table's banks take them.
         if table.shard.block_holds_two_blocks_worth(home) {
-            return Ok(Insert::Replace { block: home, in_new });
+            return Ok(Placed::Full { block: home, in_new });
         }
-        match table.shard.insert(key, value, |candidate| candidate[0] == key) {
-            Ok(_) => {
-                self.len.fetch_add(1, Ordering::Relaxed);
-                self.inserts_since_step.fetch_add(1, Ordering::Relaxed);
-                Ok(Insert::Done)
+        loop {
+            match table.shard.insert(key, value, |candidate| candidate[0] == key) {
+                Ok(_) => {
+                    if *again {
+                        // The entry a step lost.
+                        self.len.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    *again = true;
+                    self.len.fetch_add(1, Ordering::Relaxed);
+                    self.inserts_since_step.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Placed::Now);
+                }
+                Err(TphtError::Exists) => {
+                    // Another CPU's entry, or this one's own from a run a
+                    // step interrupted.
+                    if let Some(existing) = table.get(key) {
+                        return Ok(Placed::There(existing));
+                    }
+                    // Removed between the two: the place is open again.
+                }
+                Err(TphtError::HomeFull | TphtError::BanksFull) => {
+                    return Ok(Placed::Full { block: home, in_new });
+                }
+                Err(error) => return Err(error),
             }
-            Err(TphtError::HomeFull | TphtError::BanksFull) => {
-                Ok(Insert::Replace { block: home, in_new })
-            }
-            Err(error) => Err(error),
         }
     }
 
-    /// Build the first table.  Allocates; changes nothing.
+    /// The current table, waited for through the instant of a swap in which
+    /// the slot is empty.  A table that is settled and empty is none of a
+    /// placement's: `insert` builds the first table and `insert_in_place`
+    /// asks for it before either comes here.
+    fn current_here(&self) -> Option<&Table<WORDS, S>> {
+        loop {
+            if let Some(current) = self.current.get() {
+                return Some(current);
+            }
+            // A step mid-swap keeps the generation odd until its `set`.  An
+            // even generation after an empty slot means the step is over —
+            // and its table, published before that store, is visible now:
+            // read again rather than take the empty slot for the table's.
+            if self.structure.load(Ordering::Acquire) & 1 == 0 {
+                return self.current.get();
+            }
+            spin_loop();
+        }
+    }
+
+    /// Build the first table, not yet boxed or published: it moves freely
+    /// until a slot takes it.  Allocates; changes nothing.
     pub fn build_first(&self) -> Result<Table<WORDS, S>, TphtError> {
         Table::first(self.growth)
     }
@@ -463,13 +672,13 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
     /// Install the first table.  A table built for a log that has one by
     /// now comes back unused.
-    pub fn install_first(&mut self, first: Table<WORDS, S>) -> Option<Table<WORDS, S>> {
+    pub fn install_first(&self, first: Table<WORDS, S>) -> Option<Retired<WORDS, S>> {
         self.stepped(|me| {
             if me.current.get().is_none() {
                 me.current.set(first);
                 None
             } else {
-                Some(first)
+                Some(Retired::fresh(first))
             }
         })
     }
@@ -490,21 +699,24 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// find one block where [`Self::move_one`] counts on two, and the
     /// premise of that method would fail.  A consumer that gets `next` back
     /// builds again, from the table that is there.
-    pub fn replace_with(&mut self, next: Table<WORDS, S>, block: usize) -> Handback<WORDS, S> {
+    pub fn replace_with(&self, next: Table<WORDS, S>, block: usize) -> Handback<WORDS, S> {
         self.stepped(|me| {
             let mut handback = Handback::default();
-            match me.current.take() {
-                Some(previous) if me.old.get().is_none() && next.blocks() == previous.blocks() * 2 => {
-                    me.old.set(previous);
+            let no_replacement = me.old.get().is_none();
+            // Read before the take: inside a step nothing else moves a slot.
+            let (previous_blocks, previous) = (me.current.get().map_or(0, Table::blocks), me.current.take());
+            match previous {
+                Some(previous) if no_replacement && next.blocks() == previous_blocks * 2 => {
+                    me.old.set_box(previous);
                     me.current.set(next);
                     me.watermark.store(0, Ordering::Relaxed);
                     me.inserts_since_step.store(0, Ordering::Relaxed);
                 }
                 Some(previous) => {
-                    me.current.set(previous);
-                    handback.unused = Some(next);
+                    me.current.set_box(previous);
+                    handback.unused = Some(Retired::fresh(next));
                 }
-                None => handback.unused = Some(next),
+                None => handback.unused = Some(Retired::fresh(next)),
             }
             handback.replaced = me.move_up_to(block + 1);
             handback
@@ -513,14 +725,14 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
     /// Move the old blocks up to and including `block` (in the old table's
     /// numbering) while a replacement is in progress.  Nothing otherwise.
-    pub fn move_to(&mut self, block: usize) -> Option<Table<WORDS, S>> {
+    pub fn move_to(&self, block: usize) -> Option<Retired<WORDS, S>> {
         self.stepped(|me| me.move_up_to(block + 1))
     }
 
     /// Move one old block, once `inserts_per_step` inserts have passed
     /// since the last move.  The replaced table comes back when its last
     /// block has moved.
-    pub fn step(&mut self) -> Option<Table<WORDS, S>> {
+    pub fn step(&self) -> Option<Retired<WORDS, S>> {
         if !self.step_due() {
             return None;
         }
@@ -529,7 +741,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     }
 
     /// Move every old block that is left.  The replaced table comes back.
-    pub fn finish(&mut self) -> Option<Table<WORDS, S>> {
+    pub fn finish(&self) -> Option<Retired<WORDS, S>> {
         self.stepped(|me| {
             let blocks = me.old.get().map_or(0, Table::blocks);
             me.move_up_to(blocks)
@@ -557,8 +769,11 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// Forget every entry and drop every table.  For the consumer's
     /// serialised writers, with no reader in the table.
     pub fn clear(&mut self) {
-        drop(self.current.take());
-        drop(self.old.take());
+        // The owner's, with no reader in the table: the boxes go back now.
+        let (blocks, current) = (self.current.get().map_or(0, Table::blocks), self.current.take());
+        drop(current.map(|pointer| Retired::published(pointer, blocks)));
+        let (blocks, old) = (self.old.get().map_or(0, Table::blocks), self.old.take());
+        drop(old.map(|pointer| Retired::published(pointer, blocks)));
         self.structure.fetch_add(2, Ordering::Release);
         self.watermark.store(0, Ordering::Relaxed);
         self.inserts_since_step.store(0, Ordering::Relaxed);
@@ -576,6 +791,9 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             }
             let value = read(self);
             fence(Ordering::Acquire);
+            // Tests: what the test armed, once the first run is over.
+            #[cfg(test)]
+            self.under_the_next_read();
             if self.structure.load(Ordering::Relaxed) == before {
                 return value;
             }
@@ -583,8 +801,10 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     }
 
     /// Run `step` as one change of the structure: the generation is odd
-    /// while it runs, and even and new when it has.
-    fn stepped<T>(&mut self, step: impl FnOnce(&mut Self) -> T) -> T {
+    /// while it runs, and even and new when it has.  The consumer's lock
+    /// keeps two steps apart: the generation would tell a reader that a
+    /// step ran, not that two did.
+    fn stepped<T>(&self, step: impl FnOnce(&Self) -> T) -> T {
         let generation = self.structure.load(Ordering::Relaxed);
         self.structure.store(generation + 1, Ordering::Relaxed);
         // A release store orders what came before it, not what follows: the
@@ -597,9 +817,56 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
         value
     }
 
+    /// Tests: the step armed for the read in progress, by
+    /// [`Self::a_step_runs_under_the_next_read`].  One shot.
+    #[cfg(test)]
+    fn under_the_next_read(&self) {
+        let (what, key, word) = UNDER_THE_NEXT_READ.get();
+        if what == 0 {
+            return;
+        }
+        UNDER_THE_NEXT_READ.set((0, 0, 0));
+        match what {
+            // A block's move, as a consumer's step runs it.
+            1 => drop(self.stepped(Self::move_one)),
+            // What a move's second loop does to an entry that landed in the
+            // old block after its first: takes it out, then moves.
+            2 => self.stepped(|me| {
+                if let Some(old) = me.old.get() {
+                    let _ = old.shard.remove(key, |candidate| candidate[0] == key);
+                }
+                drop(me.move_one());
+            }),
+            // What a move's first loop did before a removal met its second:
+            // the entry copied to the new table, then moved.
+            3 => self.stepped(|me| {
+                if let Some(current) = me.current.get() {
+                    let mut copied = [0u64; WORDS];
+                    copied[0] = key;
+                    if WORDS > 1 {
+                        copied[1] = word;
+                    }
+                    current
+                        .shard
+                        .insert(key, copied, |candidate| candidate[0] == key)
+                        .expect("a doubled table has room for the block it takes over");
+                }
+                drop(me.move_one());
+            }),
+            _ => unreachable!("no such step"),
+        }
+    }
+
+    /// Tests: arm a step to run under the next lock-free read, once its
+    /// first run is over — `UNDER_THE_NEXT_READ` names the three.
+    #[cfg(test)]
+    fn a_step_runs_under_the_next_read(&self, what: u8, key: u64, word: u64) {
+        UNDER_THE_NEXT_READ.set((what, key, word));
+    }
+
     /// Move the old blocks below `up_to`.  The table a replacement has
     /// emptied comes back.
-    fn move_up_to(&mut self, up_to: usize) -> Option<Table<WORDS, S>> {
+    fn move_up_to(&self, up_to: usize) -> Option<Retired<WORDS, S>> {
         let mut replaced = None;
         while self.old.get().is_some() && self.watermark.load(Ordering::Relaxed) < up_to {
             replaced = self.move_one();
@@ -617,26 +884,40 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// it maps onto are empty until it moves: a key of the old block lives in
     /// the old table exactly while its block is at or past the watermark, so
     /// no entry of the new table is one of its keys yet.
-    fn move_one(&mut self) -> Option<Table<WORDS, S>> {
+    fn move_one(&self) -> Option<Retired<WORDS, S>> {
         let block = self.watermark.load(Ordering::Relaxed);
-        let old = self.old.get()?;
-        let current = self.current.get().expect("a table is being replaced, so one is waiting");
-        let mut moved = |key: u64, value: [u64; WORDS]| {
-            current
-                .shard
-                .insert(key, value, |candidate| candidate[0] == key)
-                .expect("a doubled table has room for the block it takes over");
+        let old_blocks = {
+            let old = self.old.get()?;
+            let current = self.current.get().expect("a table is being replaced, so one is waiting");
+            let mut moved = |key: u64, value: [u64; WORDS]| {
+                current
+                    .shard
+                    .insert(key, value, |candidate| candidate[0] == key)
+                    .expect("a doubled table has room for the block it takes over");
+            };
+            old.shard.for_each_home_in_block(block, |value: [u64; WORDS]| moved(value[0], value));
+            old.shard.for_each_spilled_in_block(block, &mut moved);
+            // Tests: what the test armed, between the two loops.
+            #[cfg(test)]
+            if let (4, key) = AFTER_THE_COPY.get() {
+                AFTER_THE_COPY.set((0, 0));
+                let _ = old.shard.remove(key, |candidate| candidate[0] == key);
+            }
+            let mut gone = |key: u64, _value: [u64; WORDS]| {
+                // An entry a lock-free removal took between the copy and
+                // here is gone already: its copy is that removal's to find
+                // again.
+                let _ = old.shard.remove(key, |candidate| candidate[0] == key);
+            };
+            old.shard.for_each_home_in_block(block, |value: [u64; WORDS]| gone(value[0], value));
+            old.shard.for_each_spilled_in_block(block, &mut gone);
+            old.blocks()
         };
-        old.shard.for_each_home_in_block(block, |value: [u64; WORDS]| moved(value[0], value));
-        old.shard.for_each_spilled_in_block(block, &mut moved);
-        let mut gone = |key: u64, _value: [u64; WORDS]| {
-            debug_assert!(old.shard.remove(key, |candidate| candidate[0] == key), "a moved entry is still in the old block");
-        };
-        old.shard.for_each_home_in_block(block, |value: [u64; WORDS]| gone(value[0], value));
-        old.shard.for_each_spilled_in_block(block, &mut gone);
+        // No reference into either table is live past the block above: the
+        // last block's move takes the old table out of its slot.
         let moved = self.watermark.fetch_add(1, Ordering::Relaxed) + 1;
-        if moved == old.blocks() {
-            self.old.take()
+        if moved == old_blocks {
+            self.old.take().map(|pointer| Retired::published(pointer, old_blocks))
         } else {
             None
         }
@@ -645,8 +926,10 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
 
 impl<const WORDS: usize, S: TphtStore<WORDS>> Drop for GrowingTpht<WORDS, S> {
     fn drop(&mut self) {
-        drop(self.current.take());
-        drop(self.old.take());
+        let (blocks, current) = (self.current.get().map_or(0, Table::blocks), self.current.take());
+        drop(current.map(|pointer| Retired::published(pointer, blocks)));
+        let (blocks, old) = (self.old.get().map_or(0, Table::blocks), self.old.take());
+        drop(old.map(|pointer| Retired::published(pointer, blocks)));
     }
 }
 
@@ -1319,5 +1602,424 @@ mod tests {
     fn an_insert_whose_value_does_not_start_with_its_key_is_refused() {
         let mut table = Log::new(Growth::LOG);
         let _ = table.insert(1, [2, 3]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a growing table's value starts with its key")]
+    fn an_in_place_insert_whose_value_does_not_start_with_its_key_is_refused() {
+        let table = Log::new(Growth::LOG);
+        let _ = table.insert_in_place(1, [2, 3]);
+    }
+
+    /// A table with room for everything the tests below place — home-only,
+    /// sixteen slots a block — and no step ever due: placements meet no
+    /// structural change.
+    fn roomy() -> Log {
+        let table = Log::new(Growth { start_blocks: miri_scaled(2048, 16), banked_from: usize::MAX, grow_percent: 100, inserts_per_step: usize::MAX });
+        drop(table.install_first(table.build_first().expect("a boxed table is always had")));
+        table
+    }
+
+    /// The module's insert tests, through the shared reference: `Now` where
+    /// `insert` says `Done`, `There` where it says `Exists`, and a value
+    /// that is not the one offered.
+    #[test]
+    fn an_insert_in_place_answers_as_insert_does() {
+        let table = Log::new(small_growth());
+        drop(table.install_first(table.build_first().expect("a boxed table is always had")));
+        assert_eq!(table.insert_in_place(9, value(9)), Ok(Placed::Now));
+        assert_eq!(table.insert_in_place(9, [9, 99]), Ok(Placed::There(value(9))), "the value that is, not the one offered");
+        assert_eq!(table.len(), 1, "the second placed nothing");
+        assert!(table.remove(9));
+        assert_eq!(table.insert_in_place(9, [9, 99]), Ok(Placed::Now), "removed, the place is open again");
+        assert_eq!(table.lookup(9), Some([9, 99]));
+        // No table yet: room is asked for, and `block` is 0.
+        let empty = Log::new(small_growth());
+        assert_eq!(empty.insert_in_place(1, value(1)), Ok(Placed::Full { block: 0, in_new: false }));
+    }
+
+    /// A step under a placement: the entry moved with its block is found,
+    /// and counted once.
+    #[test]
+    fn a_placement_a_move_ran_under_finds_its_entry_and_counts_it_once() {
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut model = BTreeMap::new();
+        // Keys of old block 0 until the insert that finds it full; moving
+        // that block leaves block 1 of the old table in place.
+        let mut rng = SplitMix64(0x0000_0000_0000_1d07);
+        while !table.replacing() {
+            let key = rng.next();
+            if feistel::split(key, 1).0 != 0 {
+                continue;
+            }
+            make_room_and_insert(&mut table, key);
+            model.insert(key, value(key));
+        }
+        assert_eq!(table.blocks_to_move(), 1, "old block 1 is still there");
+        let key = loop {
+            let key = rng.next();
+            if feistel::split(key, 1).0 == 1 {
+                break key;
+            }
+        };
+        assert_eq!(table.lookup(key), None);
+        table.a_step_runs_under_the_next_read(1, key, 0);
+        let placed = table.insert_in_place(key, value(key)).expect("a boxed table is always had");
+        assert!(matches!(placed, Placed::There(v) if v == value(key)), "the entry moved with its block: {placed:?}");
+        assert!(!table.replacing(), "the last old block moved");
+        assert_eq!(table.len(), model.len() as u64 as usize + 1, "counted once");
+        model.insert(key, value(key));
+        check(&table, &model, &[]);
+    }
+
+    /// A step under a placement: the entry the move's second loop took, as
+    /// one that landed after its copy, is placed again, and counted once.
+    #[test]
+    fn a_placement_a_move_left_behind_is_placed_again_and_counted_once() {
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut model = BTreeMap::new();
+        let mut rng = SplitMix64(0x0000_0000_0000_1d17);
+        while !table.replacing() {
+            let key = rng.next();
+            if feistel::split(key, 1).0 != 0 {
+                continue;
+            }
+            make_room_and_insert(&mut table, key);
+            model.insert(key, value(key));
+        }
+        let key = loop {
+            let key = rng.next();
+            if feistel::split(key, 1).0 == 1 {
+                break key;
+            }
+        };
+        table.a_step_runs_under_the_next_read(2, key, 0);
+        assert_eq!(table.insert_in_place(key, value(key)), Ok(Placed::Now), "placed again, in the table that is");
+        assert_eq!(table.lookup(key), Some(value(key)));
+        assert_eq!(table.len(), model.len() + 1, "counted once");
+        model.insert(key, value(key));
+        check(&table, &model, &[]);
+    }
+
+    /// A step under a placement loses the entry, and the run that follows
+    /// asks for room instead of placing again: the lost entry's count goes
+    /// with it.  (Found by the every-CPU test under load, one run in a
+    /// hundred.)
+    #[test]
+    fn a_placement_a_step_lost_is_not_counted_when_the_next_run_asks_for_room() {
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 2, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut model = BTreeMap::new();
+        let mut rng = SplitMix64(0x0000_0000_0000_1d47);
+        // Keys of old block 0 until the table is at its percentage: that
+        // insert starts a replacement, which moves block 0 and stops one
+        // block short.
+        loop {
+            let key = loop {
+                let key = rng.next();
+                if feistel::split(key, 1).0 == 0 {
+                    break key;
+                }
+            };
+            match table.insert(key, value(key)) {
+                Ok(Insert::Done) => {}
+                Ok(Insert::Replace { block: 0, in_new: false }) => {
+                    let next = table.build_next().expect("a boxed table is always had");
+                    drop(table.replace_with(next, 0));
+                    break;
+                }
+                other => panic!("block 0 at its percentage is the only answer: {other:?}"),
+            }
+            model.insert(key, value(key));
+        }
+        assert!(table.replacing() && table.blocks_to_move() == 1, "old block 1 waits");
+        // The new table to its percentage while the old one waits: more
+        // keys of the moved block go to the new one, and `insert` does not
+        // look at the percentage while a replacement is on.
+        while table.len() < 4 * HOME_SLOTS * 85 / 100 {
+            let key = loop {
+                let key = rng.next();
+                if feistel::split(key, 1).0 == 0 {
+                    break key;
+                }
+            };
+            assert_eq!(table.insert(key, value(key)), Ok(Insert::Done));
+            model.insert(key, value(key));
+        }
+        // A key of the waiting block: placed into the old table, then lost
+        // by the move that ends the replacement — and the next run finds
+        // the new table at its percentage.
+        let key = loop {
+            let key = rng.next();
+            if feistel::split(key, 1).0 == 1 {
+                break key;
+            }
+        };
+        let before = table.len();
+        table.a_step_runs_under_the_next_read(2, key, 0);
+        assert!(matches!(table.insert_in_place(key, value(key)), Ok(Placed::Full { block: _, in_new: false })));
+        assert!(!table.replacing(), "the move ended the replacement");
+        assert_eq!(table.lookup(key), None, "the entry was lost");
+        assert_eq!(table.len(), before, "and is not counted");
+        check(&table, &model, &[key]);
+    }
+
+    /// A step under a removal: the move had copied the entry before the
+    /// removal took the original, and the second run meets the copy.  One
+    /// entry leaves, and the count says so once.
+    #[test]
+    fn a_removal_a_move_ran_under_takes_the_entry_once() {
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut model = BTreeMap::new();
+        let mut rng = SplitMix64(0x0000_0000_0000_1d27);
+        while !table.replacing() {
+            let key = rng.next();
+            if feistel::split(key, 1).0 != 0 {
+                continue;
+            }
+            make_room_and_insert(&mut table, key);
+            model.insert(key, value(key));
+        }
+        let key = make_room_and_insert_key_of_old_block_1(&mut table, &mut model, &mut rng);
+        assert_eq!(table.blocks_to_move(), 1, "old block 1 still holds the key");
+        table.a_step_runs_under_the_next_read(3, key, value(key)[1]);
+        assert!(table.remove(key));
+        assert!(!table.replacing(), "the last old block moved");
+        assert_eq!(table.lookup(key), None, "the copy went too");
+        model.remove(&key);
+        assert_eq!(table.len(), model.len(), "the entry left once");
+        check(&table, &model, &[key]);
+    }
+
+    /// A key of the old table's block 1, placed while block 0's move has
+    /// the replacement one block short.
+    fn make_room_and_insert_key_of_old_block_1(table: &mut Log, model: &mut BTreeMap<u64, [u64; 2]>, rng: &mut SplitMix64) -> u64 {
+        loop {
+            let key = rng.next();
+            if feistel::split(key, 1).0 != 1 {
+                continue;
+            }
+            make_room_and_insert(table, key);
+            model.insert(key, value(key));
+            return key;
+        }
+    }
+
+    /// A lock-free removal that lands between a move's two loops takes the
+    /// entry the move just copied.  The move does not insist on it: the
+    /// copy is the removal's to find again, and it is what stays.
+    #[test]
+    fn a_move_lets_a_removal_have_the_entry_it_copied() {
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut model = BTreeMap::new();
+        let mut rng = SplitMix64(0x0000_0000_0000_1d37);
+        while !table.replacing() {
+            let key = rng.next();
+            if feistel::split(key, 1).0 != 0 {
+                continue;
+            }
+            make_room_and_insert(&mut table, key);
+            model.insert(key, value(key));
+        }
+        let key = make_room_and_insert_key_of_old_block_1(&mut table, &mut model, &mut rng);
+        let before = table.len();
+        AFTER_THE_COPY.with(|armed| armed.set((4, key)));
+        drop(table.finish());
+        assert!(!table.replacing());
+        assert_eq!(table.lookup(key), Some(value(key)), "the copy is what stays");
+        assert_eq!(table.len(), before, "the count follows the entries");
+        check(&table, &model, &[]);
+    }
+
+    /// Disjoint keys, placed from two threads into a table with room: every
+    /// one goes in, each is found, and the count is exact.
+    #[test]
+    fn placements_from_two_threads_each_take_their_own_keys() {
+        let threads = miri_scaled(2, 2);
+        let per_thread = miri_scaled(2_000, 20);
+        let table = Arc::new(roomy());
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let table = Arc::clone(&table);
+                scope.spawn(move || {
+                    for i in 0..per_thread {
+                        let key = ((thread as u64) << 40) | i as u64;
+                        assert_eq!(table.insert_in_place(key, value(key)), Ok(Placed::Now), "thread {thread}: key {i}");
+                    }
+                });
+            }
+        });
+        let mut model = BTreeMap::new();
+        for thread in 0..threads {
+            for i in 0..per_thread {
+                let key = ((thread as u64) << 40) | i as u64;
+                model.insert(key, value(key));
+            }
+        }
+        check(&table, &model, &[1 << 62]);
+    }
+
+    /// The same keys from two threads, each offering its own value: a key
+    /// goes in once — one `Now` a key — and every other answer names the
+    /// value that went in.
+    #[test]
+    fn the_same_keys_from_two_threads_go_in_once() {
+        let keys = miri_scaled(500, 30);
+        let table = Arc::new(roomy());
+        let nows = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..2u64 {
+                let table = Arc::clone(&table);
+                let nows = &nows;
+                scope.spawn(move || {
+                    for key in 0..keys as u64 {
+                        let offered = [key, (key.wrapping_mul(31) | 1) ^ (thread << 60)];
+                        match table.insert_in_place(key, offered) {
+                            Ok(Placed::Now) => {
+                                nows.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(Placed::There(existing)) => {
+                                let other = [key, (key.wrapping_mul(31) | 1) ^ ((1 - thread) << 60)];
+                                assert_eq!(existing, other, "the other thread's value, not this one's offer");
+                            }
+                            other => panic!("a table with room: {other:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(nows.load(Ordering::Relaxed), keys as usize, "one placement a key");
+        assert_eq!(table.len(), keys as usize);
+        for key in 0..keys as u64 {
+            let found = table.lookup(key).expect("every key is in");
+            assert!(found[1] == (key.wrapping_mul(31) | 1) || found[1] == ((key.wrapping_mul(31) | 1) ^ (1 << 60)));
+        }
+    }
+
+    /// The consumer's protocol with inserts from every CPU (plan 09-05b's
+    /// page map), as the mapping log runs it: a step due after a placement
+    /// and a placement that asks for room both run under the consumer's
+    /// lock through the shared reference, a next table is built outside it,
+    /// and the tables a step hands back are freed once no reader can be in
+    /// them — after the threads.
+    struct EveryCpu {
+        table: Log,
+        lock: std::sync::Mutex<()>,
+    }
+
+    /// What one CPU's placements hand back.  Each CPU frees its own once
+    /// every CPU is done: a retired table is not `Send`, and never needs
+    /// to be — the CPU that steps frees what the step handed back, after
+    /// the readers have left.
+    type Handed = Vec<Retired<2, BoxedStore<2>>>;
+
+    fn place_from_any_cpu(shared: &EveryCpu, handed: &mut Handed, key: u64) -> Placed<2> {
+        loop {
+            match shared.table.insert_in_place(key, value(key)) {
+                Ok(placed @ (Placed::Now | Placed::There(_))) => {
+                    // A step due is run now, under the lock: a replacement
+                    // left waiting while inserts pour into the new table
+                    // finds its banks full.
+                    if shared.table.step_due() {
+                        let _step = shared.lock.lock().unwrap();
+                        handed.extend(shared.table.step());
+                    }
+                    return placed;
+                }
+                Ok(Placed::Full { block, in_new }) => {
+                    if shared.table.needs_table() {
+                        // Built outside the lock, installed inside it.
+                        let first = shared.table.build_first().expect("a boxed table is always had");
+                        let _step = shared.lock.lock().unwrap();
+                        handed.extend(shared.table.install_first(first));
+                        continue;
+                    }
+                    if in_new {
+                        let _step = shared.lock.lock().unwrap();
+                        handed.extend(shared.table.finish());
+                        continue;
+                    }
+                    if shared.table.replacing() {
+                        let _step = shared.lock.lock().unwrap();
+                        handed.extend(shared.table.move_to(block));
+                        continue;
+                    }
+                    let next = shared.table.build_next().expect("a boxed table is always had");
+                    let _step = shared.lock.lock().unwrap();
+                    let back = shared.table.replace_with(next, block);
+                    handed.extend(back.unused);
+                    handed.extend(back.replaced);
+                }
+                Err(error) => panic!("unexpected insert error: {error:?}"),
+            }
+        }
+    }
+
+    /// Every CPU inserts, every CPU steps: the model is met, each key once.
+    #[test]
+    fn inserts_and_steps_from_every_cpu_match_a_map() {
+        let threads = miri_scaled(2, 2);
+        let per_thread = miri_scaled(3_000, 30);
+        let shared = EveryCpu { table: Log::new(small_growth()), lock: std::sync::Mutex::new(()) };
+        // How many CPUs are out of their placements — by finishing them or
+        // by dying.  A CPU frees what its steps handed back once every CPU
+        // is out: no reader can be in a table then.  A CPU that panicked is
+        // out too, so the others go on to the scope, which reports it.
+        let out = AtomicUsize::new(0);
+        struct Out<'a>(&'a AtomicUsize);
+        impl Drop for Out<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let shared = &shared;
+                let out = &out;
+                scope.spawn(move || {
+                    let counted_out = Out(out);
+                    let mut handed = Handed::new();
+                    for i in 0..per_thread {
+                        place_from_any_cpu(shared, &mut handed, ((thread as u64) << 40) | i as u64);
+                    }
+                    drop(counted_out);
+                    while out.load(Ordering::SeqCst) < threads as usize {
+                        std::thread::yield_now();
+                    }
+                    drop(handed);
+                });
+            }
+        });
+        // The replacement in progress is finished, as the consumer would;
+        // its table goes back with no reader in it.
+        {
+            let _step = shared.lock.lock().unwrap();
+            drop(shared.table.finish());
+        }
+        assert!(!shared.table.replacing());
+        let mut model = BTreeMap::new();
+        for thread in 0..threads {
+            for i in 0..per_thread {
+                let key = ((thread as u64) << 40) | i as u64;
+                model.insert(key, value(key));
+            }
+        }
+        check(&shared.table, &model, &[1 << 62]);
+    }
+
+    /// The steps through a shared reference, one after another as a
+    /// consumer runs them: the generation moves as `&mut self` had it move.
+    #[test]
+    fn the_steps_through_a_shared_reference_change_the_generation() {
+        let shared = EveryCpu { table: Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1 }), lock: std::sync::Mutex::new(()) };
+        let start = shared.table.structure.load(Ordering::Relaxed);
+        let first = shared.table.build_first().expect("a boxed table is always had");
+        drop(shared.table.install_first(first));
+        assert_eq!(shared.table.structure.load(Ordering::Relaxed), start + 2);
+        assert!(shared.table.step().is_none(), "no insert has passed, so no block is due");
+        let mut handed = Vec::new();
+        let _ = place_from_any_cpu(&shared, &mut handed, 7);
+        assert_eq!(shared.table.structure.load(Ordering::Relaxed), start + 2, "a placement with room is no step");
+        drop(handed);
     }
 }

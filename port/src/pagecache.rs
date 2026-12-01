@@ -85,7 +85,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use ds::tpht::TphtError;
-use ds::tpht::growing::{Growth, GrowingTpht, Insert, Table};
+use ds::tpht::growing::{Growth, GrowingTpht, Insert, Retired, Table};
 
 use crate::framestore::{FrameStore, Frames};
 use crate::mcslock::{Lock, LockNode};
@@ -296,7 +296,7 @@ impl<F: Frames> PageCache<F> {
     /// Run `f` under `PAGE_CACHE`.  Whatever `f` puts in `freed` — a table
     /// the structure no longer reaches — is dropped once the lock is gone:
     /// its frames go back outside `PAGE_CACHE`, by the hundred.
-    fn under<T>(&self, f: impl FnOnce(&mut CacheState<F>, &mut Vec<Table<WORDS, FrameStore<F>>>) -> T) -> T {
+    fn under<T>(&self, f: impl FnOnce(&mut CacheState<F>, &mut Vec<Retired<WORDS, FrameStore<F>>>) -> T) -> T {
         let mut freed = Vec::new();
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
@@ -837,7 +837,7 @@ fn entered<F: Frames>(
     key: PageKey,
     pa: PhysAddr,
     kind: PageKind,
-    freed: &mut Vec<Table<WORDS, FrameStore<F>>>,
+    freed: &mut Vec<Retired<WORDS, FrameStore<F>>>,
 ) {
     state.droppable.push_back((key, pa, kind));
     record_cache_insert();

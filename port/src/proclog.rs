@@ -75,7 +75,7 @@ use core::sync::atomic::fence;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ds::tpht::TphtError;
-use ds::tpht::growing::{Growth, GrowingTpht, Insert, Table};
+use ds::tpht::growing::{Growth, GrowingTpht, Insert, Retired};
 
 use crate::framestore::{FrameStore, Frames};
 use crate::mem::PAGE_SIZE_4K;
@@ -398,7 +398,7 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
     /// Free a table the structure no longer reaches, once no lock-free
     /// reader can be in it.  Outside the critical section: the frames go
     /// back by the hundred, and the lock is not held for that.
-    fn release(readers: &AtomicUsize, table: Option<Table<WORDS, FrameStore<F>>>) {
+    fn release(readers: &AtomicUsize, table: Option<Retired<WORDS, FrameStore<F>>>) {
         if table.is_some() {
             Self::wait_for_readers(readers);
         }
