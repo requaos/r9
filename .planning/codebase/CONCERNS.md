@@ -691,8 +691,8 @@ the box inside a step while a lock-free reader on another CPU could hold
 a `&Table` into it — a latent use-after-free at every step of the mapping
 log and the page cache.  A published table now never moves (`Retired`,
 released in its drop after the readers leave).  A second finding, a
-move's first pass read without the block held, is `08bdf23` (awaiting the
-owner's word at this note).  `09-05b-SUMMARY.md` has both.
+move's first pass read without the block held, is `4db70a8` (approved).
+`09-05b-SUMMARY.md` has both.
 
 **The Harvey userland supply:**
 - Risk: the chain image's C programs come from a GitHub input (`requaos/harvey`,

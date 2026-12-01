@@ -912,13 +912,20 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   nest in strictly increasing rank: the scan and the take are two
   sections); a lock node reused on a second queue corrupted the MCS queue;
   a consumer that never steps floods the new table's banks.
-  **One `ds/src/tpht` diff found after the approved three awaits the
-  owner's word: `08bdf23` in the worktree — a move's first pass held the
-  block as a writer does (it read as a seqlock reader; a lock-free insert
-  could land between the passes and be taken out uncopied; Miri seeds 16
-  and 35 showed it).  With it, Miri's sixty-four seeds are clean.**
-  **Next, when the owner says so: the word on `08bdf23` (cherry-picked
-  after `48f803d`), a push of the seven, then plan 09-06.**
+  **One `ds/src/tpht` diff was found after the approved three — a move's
+  first pass read as a seqlock reader while a lock-free insert could land
+  between the passes and be taken out uncopied (Miri seeds 16 and 35
+  showed it).  The owner: "I approve the diff" — cherry-picked as
+  `4db70a8`, with `4f82779` the two clippy warnings it carried (ds at
+  its two again).  With it, Miri's sixty-four seeds are clean.**
+  **On the final shape (`4f82779`), again: check, the four clippy legs at
+  their counts (ds at its two), 1,459 tests, the table's module 300 times;
+  the std gate twice under KVM and once under TCG, forty stages; x86_64
+  smoke, net-smoke and churn; aarch64 smoke and net-smoke; Miri on `main`
+  itself — the four concurrent tests with every one of the sixty-four
+  seeds, and the whole growing module with seeds 0..32 (two chunks): no
+  undefined behaviour, no failing seed.**
+  **Next, when the owner says so: a push of the ten, then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

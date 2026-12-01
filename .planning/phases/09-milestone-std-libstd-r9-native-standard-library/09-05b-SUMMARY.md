@@ -1,13 +1,19 @@
 # Plan 09-05b — Lazily shared segments: summary
 
-**Status (2026-12-01): EXECUTED and committed on `main`, not pushed.  One
-`ds/src/tpht` diff found after the approved three awaits the owner's word
-(`08bdf23`, below).**
+**Status (2026-12-01): EXECUTED and committed on `main`, not pushed.**
 
 `origin/main` was `f046fa8` when the plan started (pushed at the owner's
 "go ahead and push"); `main` now holds, in order: `72977c6` task 3;
 `1f1f1c3`, `cf86e42`, `9611cff` the three approved diffs; `e35cfe0`
-x86_64's kernel side; `706b16c` the leg; `48f803d` aarch64's kernel side.
+x86_64's kernel side; `706b16c` the leg; `48f803d` aarch64's kernel side;
+`7c7681b` the records; `4db70a8` the move's first pass holding the block
+(the owner's "I approve the diff"), and `4f82779` the two clippy warnings
+that diff carried (ds at its two again).  Verified again on that shape:
+  the std gate twice under KVM and once under TCG at forty stages; x86_64
+  smoke, net-smoke and churn; aarch64 smoke and net-smoke; Miri on `main`
+  itself — the four concurrent tests with all sixty-four seeds and the
+  whole growing module with seeds 0..32, nothing undefined, nothing
+  failing.
 
 ## What was built
 
@@ -80,8 +86,9 @@ under the `rfmem` lock, each with a look at the page map:**
   over the `tpht` module with every one of the sixty-four seeds (in four
   chunks of sixteen — all sixty-four at once outgrow this host's 30 GiB
   and the run dies silently at sixteen minutes) and the slab with
-  sixty-four: no undefined behaviour, no failing seed — **on the shape
-  with `08bdf23`**.
+  sixty-four: no undefined behaviour, no failing seed — **with the move's
+  first pass holding the block** (the worktree's `08bdf23`, `main`'s
+  `4db70a8`: the same two files, byte for byte).
 - **UNSAFE-AUDIT**: `ds/src/tpht` 2 → 2; `x86_64/src/sharedseg.rs` +1
   production block (the shared reference from the slot's box), 3
   test-only; `aarch64/src/sharedseg.rs` +3 production (the same, the
@@ -107,7 +114,7 @@ under the `rfmem` lock, each with a look at the page map:**
    mover's generation store before the inserter's check load; a store
    buffer allows the same read).  Miri showed it as a key the every-CPU
    test could not find (seeds 16 and 35: copied 8, removed 9).  Fixed by
-   `for_each_in_block_held` (`08bdf23`, awaiting approval); Miri with every
+   `for_each_in_block_held` (`4db70a8`, approved); Miri with every
    seed after it.
 3. **Two atomics read in sequence, each honest, the pair wrong.**  The
    slot read empty in the middle of a step's swap, then the generation
@@ -163,12 +170,7 @@ appears at its first touch by whichever holder touches it.
 
 ## Open
 
-- **`08bdf23`** (`fix(ds): a block's move holds the block through its
-  first pass`) is in the worktree, not on `main`: a `ds/src/tpht` diff,
-  shown to the owner with this summary, awaiting the word.  Without it
-  the kernel's shared-segment map carries the race of finding 2 under two
-  CPUs (a window of nanoseconds; no gate has shown it).
-- A push of the seven commits needs its word.
+- A push of the ten commits needs its word.
 - aarch64's shared-segment leaf paths have no gate until plan 09-14 (D-13);
   aarch64 has no host page tables.
 - Not release-gated: the quick gate and the net gates (as before).
