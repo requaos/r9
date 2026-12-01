@@ -561,6 +561,13 @@ pub fn exec_replace(
     // byte source.  (proc.free_user_mappings clears each leaf BEFORE
     // freeing its page — no stale translation can point at recycled pages.)
     proc.free_user_mappings();
+    // The released attached segments' handles go with them (plan 09-05b);
+    // the inherited ones keep theirs.
+    for segment in &released {
+        if let Some(id) = segment.segment {
+            crate::sharedseg::release(id);
+        }
+    }
     // Donor sysexec clears the note machinery (9front sysproc.c:
     // freenotes + notify=nil + noteureg=nil): a stale handler VA would
     // redirect note delivery into the NEW image, and queued

@@ -14,6 +14,7 @@ mod kmem;
 mod kstack;
 mod maplog;
 mod pagealloc;
+mod sharedseg;
 mod param;
 mod platform;
 mod pre_mmu;

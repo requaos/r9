@@ -139,9 +139,10 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         // classify None and fall through to unresolvable.
         Some(SegKind::Stack) => page_in_zeroed(&mut proc, page_va, SegKind::Stack),
         // An attached segment's page (plan 09-05): demand-zero, mapped
-        // with the leaf its kind names — read-only under SG_RONLY.
+        // with the leaf its kind names — read-only under SG_RONLY; a
+        // shared segment's page through the segment's map (plan 09-05b).
         Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
-            page_in_zeroed(&mut proc, page_va, kind)
+            page_in_attached(&mut proc, page_va, kind)
         }
         None => unresolvable(frame, class, far, access),
     };
@@ -344,7 +345,7 @@ fn fill_page_from_source(
 
 /// Map `pa` at the kernel's `KZERO + pa` alias and return the writable
 /// pointer.  `map_to` REPLACES, so re-mapping an existing alias is safe.
-fn map_kernel_alias(pa: PhysAddr) -> Result<*mut u8, &'static str> {
+pub(crate) fn map_kernel_alias(pa: PhysAddr) -> Result<*mut u8, &'static str> {
     let mut physalloc = PhysPageAllocator {};
     let mut vmt = VmTraitImpl {};
     vm::kernel_pagetable()
@@ -365,7 +366,7 @@ fn map_kernel_alias(pa: PhysAddr) -> Result<*mut u8, &'static str> {
 /// Record the mapping in the proc's log (the fork's copy and the exit
 /// walk read it by kind).  Fails only when a frame for the log's table
 /// cannot be had; the callers then take the mapping out again.
-fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind: SegKind) -> Result<(), &'static str> {
+pub(crate) fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind: SegKind) -> Result<(), &'static str> {
     proc.mapping_log
         .insert(MappingRecord::at(page_va, pa.addr() as usize, kind))
         .map_err(|_| "fault: mapping record failed")
@@ -481,18 +482,14 @@ pub(crate) fn ensure_user_resident(
             // An attached segment's page (plan 09-05): paged in with its
             // kind's leaf; a kernel write into a read-only one is refused
             // as a write to text is — a `read` whose buffer is a guard
-            // page errors, it never maps the guard writable.
-            Some(SegKind::AttachedReadOnly) => {
-                if writable {
+            // page errors, it never maps the guard writable.  A shared
+            // segment's page comes through the segment's map (09-05b).
+            Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
+                if kind == SegKind::AttachedReadOnly && writable {
                     return Err("usermem: write to a read-only segment");
                 }
                 if !mapped {
-                    page_in_zeroed(proc, page, SegKind::AttachedReadOnly)?;
-                }
-            }
-            Some(SegKind::Attached) => {
-                if !mapped {
-                    page_in_zeroed(proc, page, SegKind::Attached)?;
+                    page_in_attached(proc, page, kind)?;
                 }
             }
             None => {
@@ -506,6 +503,21 @@ pub(crate) fn ensure_user_resident(
         page += PAGE_SIZE_4K;
     }
     Ok(())
+}
+
+/// An attached segment's page (plan 09-05): a private segment's is
+/// demand-zero; a shared one's is the segment's (plan 09-05b, D-16) —
+/// found in its map, or placed there now for every holder to find.
+fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
+    let shared = proc
+        .segments
+        .as_ref()
+        .and_then(|segments| segments.attached_at(page_va))
+        .and_then(|segment| segment.segment.map(|id| (id, segment.base)));
+    match shared {
+        Some((id, base)) => crate::sharedseg::first_touch(proc, page_va, kind, id, page_va - base),
+        None => page_in_zeroed(proc, page_va, kind),
+    }
 }
 
 /// Map a zeroed page (bss/stack/tos, or an attached segment's).  Stack

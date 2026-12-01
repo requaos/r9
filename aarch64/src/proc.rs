@@ -406,7 +406,7 @@ impl ByteBacking {
 /// release walk; the rfork mid-copy unwind) — the same leaf discipline
 /// as PROC_TABLE (rank 50): callers may hold PROC_TABLE when they take
 /// it, never the reverse.
-static SHARED_PAGES: IrqSpinLock<SharedPages> =
+pub(crate) static SHARED_PAGES: IrqSpinLock<SharedPages> =
     IrqSpinLock::new("rfmem", LockRank::VmShared, SharedPages::new());
 
 /// The PA → sharer-count table behind SHARED_PAGES.  An ordered map
@@ -417,7 +417,7 @@ static SHARED_PAGES: IrqSpinLock<SharedPages> =
 /// shared segment holds one entry per page it has touched (measured on
 /// the host: a hundred thousand pages, five hundred thousand shares and
 /// releases, 7.1 s by the scan, 0.04 s by the map).
-struct SharedPages {
+pub(crate) struct SharedPages {
     map: BTreeMap<u64, usize>,
 }
 
@@ -429,7 +429,7 @@ impl SharedPages {
     /// Record one more sharer of `pa` (rfork's RFMEM arm; a later
     /// holder of a shared segment's page): the first share inserts at 2
     /// (parent + child); a later share increments.
-    fn share(&mut self, pa: u64) {
+    pub(crate) fn share(&mut self, pa: u64) {
         // One put in, then raised: the first share is two sharers.
         *self.map.entry(pa).or_insert(1) += 1;
     }
@@ -438,7 +438,7 @@ impl SharedPages {
     /// the brk_ family-growth arm and a shared segment's first touch: a
     /// fresh page mapped into every member at once).  The page must be
     /// absent — a re-share of a live page goes through share().
-    fn share_new(&mut self, pa: u64, count: usize) {
+    pub(crate) fn share_new(&mut self, pa: u64, count: usize) {
         debug_assert!(count >= 2, "share_new with fewer than two sharers");
         debug_assert!(!self.map.contains_key(&pa), "share_new on a page the table already counts");
         self.map.insert(pa, count);
@@ -450,7 +450,13 @@ impl SharedPages {
     /// release was the last sharer.  False = sibling sharers still map
     /// the page: the caller unmaps it from the exiting proc's table but
     /// must NOT return it to the allocator.
-    fn release(&mut self, pa: u64) -> bool {
+    /// How many sharers the table counts for a frame (tests).
+    #[cfg(test)]
+    pub(crate) fn sharers(&self, pa: u64) -> Option<usize> {
+        self.map.get(&pa).copied()
+    }
+
+    pub(crate) fn release(&mut self, pa: u64) -> bool {
         let Some(count) = self.map.get_mut(&pa) else {
             return true;
         };
@@ -1886,7 +1892,7 @@ fn reap(entry: MoribundReap) {
 /// The `Proc` is TAKEN under the lock and dropped after it: the slot is
 /// empty the moment the lock releases, nothing can reach the taken
 /// value, and its heap frees run with no lock held.
-fn free_dead_slot(slot: u16, pid: u64) {
+pub(crate) fn free_dead_slot(slot: u16, pid: u64) {
     // The reverse map is behind PAGE_CACHE (20): asked before the table's
     // lock, never under it — the evictor holds that one on its way to this.
     #[cfg(debug_assertions)]
@@ -1926,7 +1932,7 @@ fn free_dead_slot(slot: u16, pid: u64) {
 /// module header), so a waker on one CPU and a block() on another
 /// serialize on the one lock.
 pub struct ProcTable {
-    procs: [Option<Proc>; MAX_PROCS],
+    pub(crate) procs: [Option<Proc>; MAX_PROCS],
     next_pid: u64,
 }
 
@@ -3659,7 +3665,7 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
 /// under construction, and `release_pages` and `detach_attached_pages`
 /// on the CURRENT proc's table, where map_to's per-write TLB invalidate
 /// covers this CPU.
-fn unmap_user(root_table: *mut RootPageTable, va: usize) {
+pub(crate) fn unmap_user(root_table: *mut RootPageTable, va: usize) {
     let mut physalloc = PhysPageAllocator {};
     let mut vmt = VmTraitImpl {};
     // SAFETY: `root_table` names a proc's pagealloc'd root table (the
@@ -4044,33 +4050,14 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         }
     }
 
-    // Shared-class attached segments (plan 09-05): the WHOLE segment is
-    // shared — "shared segments are inherited by the children of the
-    // attaching process and remain untouched across a fork"
-    // (segattach(2)) — not only the pages resident at the fork.  A page
-    // the parent lacks is materialized now and shared, as the RFMEM sweep
-    // does for bss: left alone, each process would fault it in PRIVATELY
-    // (x86_64's std gate measured it: a child's write into a page neither
-    // had touched was its parent's to miss).  The cost is the segment's
-    // pages at the fork; a lazily shared segment — the donor's one
-    // Segment object — is a later design.
-    let shared: Vec<AttachedSeg> = parent
-        .segments
-        .as_ref()
-        .map(|segments| segments.attached.iter().copied().filter(|seg| seg.shared).collect())
-        .unwrap_or_default();
-    for seg in shared {
-        let mut va = seg.base;
-        while va < seg.top {
-            if parent.mapping_log.get(va).is_none() {
-                crate::fault::ensure_user_resident(parent, va, va + PAGE_SIZE_4K, false)?;
-                let rec = parent.mapping_log.get(va).expect("the shared page is now mapped");
-                rfork_share_mapping(child, &rec)?;
-            }
-            va += PAGE_SIZE_4K;
-        }
-    }
-
+    // A shared-class attached segment (plan 09-05) is one segment object
+    // with one page map (plan 09-05b, `sharedseg.rs`): the child's list
+    // carries the handle, the log walk above shared the pages resident in
+    // the parent, and a page neither has touched appears at its first
+    // touch by whichever holder touches it.  Until 09-05b the whole
+    // segment was materialised here, page by page — the fork's cost was
+    // the segment's size, and on a 1 GiB guest a 2 GiB segment could not
+    // be forked at all.
     // Mirror the segment map + demand-page byte source so the child's
     // future faults resolve in the child.
     child.segments = parent.segments.clone();
@@ -4729,11 +4716,11 @@ mod husk_sweep_tests {
 /// tables): a process with no pages, no stack and a null root table,
 /// placed in the table the way `new_user_proc` places one.
 #[cfg(test)]
-mod test_support {
+pub(crate) mod test_support {
     use super::{KSTACK_PAGES, LockNode, PROC_TABLE, Proc};
 
     /// A mock process in the table's lowest free slot.  Its slot and pid.
-    pub(super) fn mock_in_table(name: &str) -> (u16, u64) {
+    pub(crate) fn mock_in_table(name: &str) -> (u16, u64) {
         let node = LockNode::new();
         let mut table = PROC_TABLE.lock(&node);
         let at =
