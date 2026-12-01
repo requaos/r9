@@ -1,4 +1,4 @@
-# The x86_64 cpu image (build/x86_64/mkimage.sh §15 at bd7a698): the chain
+# The x86_64 cpu image (build/x86_64/mkimage.sh §15 at c697666): the chain
 # tree + the §14 auth suite + cmd/cpu + aux/listen + the real cpurc + the
 # tcp17010 service file + the §15 font payload + the §15 bake-time p9sk1
 # domain + the 19-10 desktop suite.

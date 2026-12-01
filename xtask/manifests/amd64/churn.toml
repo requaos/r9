@@ -1,4 +1,4 @@
-# The x86_64 CHURN image (build/x86_64/mkimage.sh §12 at bd7a698): the
+# The x86_64 CHURN image (build/x86_64/mkimage.sh §12 at c697666): the
 # chain tree + test/dc + the churncats C driver + the committed
 # /lib/churn-cats.rc fixture that rides the skeleton.
 #

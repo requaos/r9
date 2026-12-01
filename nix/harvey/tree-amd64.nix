@@ -35,8 +35,11 @@
 let
   env = import ./build-env.nix { inherit pkgs harveySrc; };
 
-  # sha256 of each extracted list text at
-  # bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.  Re-record at a pin bump.
+  # sha256 of each extracted list text at the pin `flake.lock` names:
+  # c697666ba315f137ca2fd11768f835d04bd9f018 (re-recorded 2026-12-01 across the bump
+  # from the `legacy-final` pin; every list unchanged).  Re-record at a pin
+  # bump — the recipe below, run over `git show <rev>:<path>` in a read-only
+  # checkout, is enough.
   #
   # Recipe (identical in the guest below):
   #   tiers:  gawk '!/^[ \t]*#/ && NF {print $1}' build/x86_64/tiers/<t>.txt

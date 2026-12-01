@@ -1,4 +1,4 @@
-# The x86_64 SERVICES image (build/x86_64/mkimage.sh §11 at bd7a698): the
+# The x86_64 SERVICES image (build/x86_64/mkimage.sh §11 at c697666): the
 # chain tree + the tier-1 h* helpers + the computed tier-2 services set +
 # the net/utility members + the §11k host-built hmkdir + the DESK-03
 # payload (the whole font tree; /lib/ndb/local composed from the tree's

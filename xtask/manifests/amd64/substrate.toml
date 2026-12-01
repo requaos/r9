@@ -3,7 +3,7 @@
 # Mirrors Harvey's build/x86_64/mkimage.sh §13 (the 18-01 substrate bake:
 # the marker-image shape — the committed skeleton minus rc+usr, the empty
 # mount points — with randread as this image's /amd64/init) at
-# bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.
+# c697666ba315f137ca2fd11768f835d04bd9f018.
 #
 # Derived by `cargo xtask image --arch x86-64 --image substrate
 # --emit-manifest` from harvey-reference-amd64's substrate.members (the

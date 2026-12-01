@@ -1263,7 +1263,8 @@ const Q35_NET_ROUTE_MARKER: &str = "pci: inta -> gsi 22";
 /// bootfs.paq via the 07-01 harvey: initrd channel) to the rc `% `
 /// prompt; the harness then types the one-line sweep invocation and the
 /// sweep's markers come back over the socket serial.  The boot-chain
-/// staging matches the packaged smoke's (build/aarch64/smoke-r9.expect):
+/// staging matches the packaged smoke's (r9's gates/aarch64/smoke-r9.expect; in
+/// Harvey's build/aarch64/ until the pin bump of 2026-11-23):
 /// banner -> paqfs -> stacksmoke -> the literal "% ".  The sweep's
 /// markers are printed by /lib/net-sweep.rc (07-04): a FAIL line names
 /// its stage and aborts the run immediately (never a 300s hang);

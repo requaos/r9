@@ -4,7 +4,7 @@
 # build/aarch64/mkimage.sh bakes (bootfs.paq: the boot chain, the real
 # init, the v1.0 subset, the net tools, the image probes, the tier-1 h*
 # payload and the committed skeleton) at Harvey pin
-# bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.  Derived from
+# c697666ba315f137ca2fd11768f835d04bd9f018.  Derived from
 # harvey-reference-arm64's bootfs.members (one fresh run of the pinned
 # mkimage.sh) by `cargo xtask image --emit-manifest`; every file maps to
 # a tree file with the same sha256, including the tier-1 sentinel

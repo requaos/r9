@@ -2,7 +2,7 @@
 #
 # One [[library]] per entry of Harvey's pinned tier-0 allowlist,
 # build/x86_64/tiers/tier0-libs.txt at
-# bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.  `cargo xtask image --arch
+# c697666ba315f137ca2fd11768f835d04bd9f018.  `cargo xtask image --arch
 # x86-64 --libraries` checks every listed name against this table and the
 # resolved tree: a missing row or a missing amd64/lib/<lib>.a is a named
 # failure.

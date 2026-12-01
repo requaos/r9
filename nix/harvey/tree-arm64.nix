@@ -40,8 +40,11 @@
 let
   env = import ./build-env.nix { inherit pkgs harveySrc; };
 
-  # sha256 of each extracted list text at
-  # bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.  Re-record at a pin bump.
+  # sha256 of each extracted list text at the pin `flake.lock` names:
+  # c697666ba315f137ca2fd11768f835d04bd9f018 (re-recorded 2026-12-01 across the bump
+  # from the `legacy-final` pin; every list unchanged).  Re-record at a pin
+  # bump — the recipe below, run over `git show <rev>:<path>` in a read-only
+  # checkout, is enough.
   #
   # Recipe (identical in the guest below):
   #   tiers:  gawk '!/^[ \t]*#/ && NF {print $1}' build/aarch64/tiers/<t>.txt
@@ -57,8 +60,10 @@ let
   probeListSha256 = "4ab7dd0ba8af1ac4fce092ce6edba05b82fbd358990ad1eb45344c4ee8894f3f";
   # mkimage.sh's committed tier-1 fixed inputs line.
   fixedInputsLineSha256 = "4de59b09f52cbbd737ff0a80b038482394d00e410050b1c50ffa257ebac3c4c8";
-  # sha256 of the pinned `STAGE_SRCS=...` line (stage-build.sh:54 at
-  # bd7a6982a3e4f465f8ed3da5e0c7290521514ff0).  Re-record at a pin bump.
+  # sha256 of the pinned `STAGE_SRCS=...` line — `grep -m1` takes the first
+  # of two identical lines in stage-build.sh (line 44 at the `legacy-final`
+  # pin and at c697666 alike) — at the pin `flake.lock` names (re-recorded
+  # 2026-12-01, unchanged).  Re-record at a pin bump.
   stageSrcsLineSha256 = "311086077628ded705ccd5f10ebfca2676f3d718fd08f3f18e6f80b12c3f9e2d";
 in
 env.mkTreeDerivation {

@@ -3,7 +3,7 @@
 # Mirrors Harvey's build/x86_64/mkimage.sh §8 (the chain bake: boot(8) +
 # paqfs, the real init, rc + the core set, the verbatim rcmain and timezone
 # copies, and the committed skeleton) at
-# bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.
+# c697666ba315f137ca2fd11768f835d04bd9f018.
 #
 # Derived by `cargo xtask image --arch x86-64 --image chain
 # --emit-manifest` from harvey-reference-amd64's chain.members (the D-29

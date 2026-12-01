@@ -1,4 +1,4 @@
-# The x86_64 NET image (build/x86_64/mkimage.sh §10 at bd7a698): the chain
+# The x86_64 NET image (build/x86_64/mkimage.sh §10 at c697666): the chain
 # tree + the net payload (the ip container's binaries, the three 6c
 # helpers, the utility set) + the /lib fixtures (netaddr.rc and the five
 # netip-*.rc sweeps) that ride the committed skeleton.

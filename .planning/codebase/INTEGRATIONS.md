@@ -19,8 +19,11 @@ substrate, the **GRUB2/xorriso/OVMF** boot-image chain, **GitHub Actions** CI, a
   - SDK/Client: Nix flake input `harvey` (`flake.nix` `inputs.harvey.url`), locked in `flake.lock` to
     rev `c697666ba315f137ca2fd11768f835d04bd9f018` (narHash `sha256-VhB2RKggOVWGNjiMHC0s6OMK7q3khwskByCyaTFbKwg=`);
     `inputs.harvey.inputs.nixpkgs.follows = "nixpkgs"` so Harvey's packages build against r9's nixpkgs pin.
-  - Drift to know: `docs/harvey-supply.md` §1 and the list-sha256 comments in `nix/harvey/tree-amd64.nix`
-    / `nix/harvey/tree-arm64.nix` cite the older pin `bd7a6982…`. The lock is authoritative.
+  - Drift, resolved 2026-12-01: `docs/harvey-supply.md` §1, the list-sha256 comments in
+    `nix/harvey/tree-amd64.nix` / `tree-arm64.nix` and twelve `xtask/manifests` headers cited the older
+    pin `bd7a6982…`. They name the lock's rev now; the twenty recorded list hashes were re-recorded by
+    their recipes at it (all unchanged — the bump touched only `.expect` drivers, `nix/`, `.github`
+    and `.planning` in Harvey). The lock stays authoritative.
   - Reverse pin: Harvey's own flake has an `r9` input (the nested `harvey.r9` lock node, an older r9
     revision). No `follows` is set on it — Harvey's `outputs` function needs it (`flake.nix` header, Pitfall 8).
   - Source acquisition (`flake.nix` `harveyTreeSrc`): when locked, `pkgs.fetchFromGitHub { rev, hash = narHash }`

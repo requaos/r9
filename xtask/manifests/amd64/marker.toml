@@ -3,7 +3,7 @@
 # Mirrors Harvey's build/x86_64/mkimage.sh §1-6 (the marker bake: the
 # committed skeleton minus the rc+usr subtrees, the empty mount points, the
 # smokesleep marker as /amd64/init, and churnmark/churnsem beside it) at
-# bd7a6982a3e4f465f8ed3da5e0c7290521514ff0.
+# c697666ba315f137ca2fd11768f835d04bd9f018.
 #
 # Derived by `cargo xtask image --arch x86-64 --image marker
 # --emit-manifest` from harvey-reference-amd64's marker.members (the D-29

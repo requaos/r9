@@ -1,4 +1,4 @@
-# The x86_64 auth image (build/x86_64/mkimage.sh §14 at bd7a698): the chain
+# The x86_64 auth image (build/x86_64/mkimage.sh §14 at c697666): the chain
 # tree + the computed auth suite + the h* helper vocabulary + the host-side
 # clients + the §14 bake-time p9sk1 domain.
 #

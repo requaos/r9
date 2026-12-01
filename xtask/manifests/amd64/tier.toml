@@ -1,4 +1,4 @@
-# The x86_64 TIER image (build/x86_64/mkimage.sh §9 at bd7a698): the chain
+# The x86_64 TIER image (build/x86_64/mkimage.sh §9 at c697666): the chain
 # tree + the tier-1 sweep payload (the h* renamed copies computed from
 # tiers/tier1-cmds.txt) + the sweep script, sentinel and nm fixture under
 # /lib/tier1 + the tier termrc override.

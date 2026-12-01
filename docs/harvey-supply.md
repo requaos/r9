@@ -14,8 +14,12 @@ construction; nothing in the harness ever writes into them.
 
 - Harvey arrives as a normal flake input (`inputs.harvey.url =
   "github:requaos/harvey"`, locked by `flake.lock` to a pushed commit — the
-  current pin is `bd7a6982a3e4f465f8ed3da5e0c7290521514ff0`, the pushed
-  `legacy-final` commit, per D-23).
+  current pin is `c697666ba315f137ca2fd11768f835d04bd9f018`, read from
+  `flake.lock`: the pushed tip of Harvey's `master` (its `HEAD` too), two
+  commits after the `legacy-final` tag — the freeze note, then the move of
+  r9's composition into this repo — locked by r9's `626c80c` on 2026-11-23,
+  per D-23).  The supply docs and the trees' list comments name that pin; a
+  bump re-records them (`nix/harvey/tree-*.nix`).
 - The devshell (`nix develop`) exports `R9_HARVEY_DIR_ARM64` and
   `R9_HARVEY_DIR_AMD64`, each naming the complete tree for its architecture
   (D-21). They resolve to the flake attributes `harvey-tree-arm64` and
