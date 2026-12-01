@@ -849,9 +849,33 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   well (by hand), the aarch64 host tests 86 and 102, and twelve gates — eight
   on the churn kernel under KVM, four aarch64 under TCG.  Open beside it: CI
   runs no tests under `dev_churn` (a churn-cfg test leg is the owner's call).
-  **Next, when the owner says so: plan 09-05b, lazily shared segments — to be
-  written; then plan 09-06.**  Not requested, from the map: the Harvey pin
-  drift in the supply docs.
+  **CI on `ecf0af9` is GREEN end to end: `xtask` 10 of 10 (run 46604238227),
+  `gates` 22 of 22 (run 46604238256).**
+  **2026-12-01, at the owner's word "write plan 09-05b and then fix the harvey
+  pin drift" — both done, local, not pushed.**  `09-05b-PLAN.md` written
+  (`ee5e685`): the page map on the mapping log's kind of frame-backed table;
+  a segment object per shared segment, reached through a shared reference;
+  a first touch lock-free while the table has room; `segfree` for every
+  sharer by a walk of the pages that exist; the count in `SHARED_PAGES`; the
+  fork's sweep of `9c8411e` deleted; the leg `segshare` (a 2 GiB segment on
+  the gate's 1 GiB guest).  What writing it found: the table's steps and
+  `Slot::take` take `&mut self` for the borrow checker's sake (`Slot::get`'s
+  SAFETY comment says so), so the plan has them take `&self`, the consumer's
+  lock as the exclusivity and Miri as the proof; and `SHARED_PAGES` is a
+  linear `Vec` (one entry per touched page: quadratic past about ten
+  thousand).  **Two readings are the owner's before execution** (the plan's
+  last section): the count's home (D-17 — as is, an ordered map, or a count
+  in each record) and what "lock-free throughout" covers when the table must
+  grow.  The pin drift (`26c473b`): `flake.lock` has named `c697666b` since
+  `626c80c` (2026-11-23); the supply doc, the two trees' list comments and
+  twelve manifest headers said `bd7a6982`.  All twenty recorded list hashes
+  re-recorded by their recipes at the locked rev, from the read-only
+  checkout — every one unchanged (the bump touched only `.expect` drivers,
+  `nix/`, `.github` and `.planning` in Harvey); the arm64 `STAGE_SRCS`
+  comment's "stage-build.sh:54" was line 44 at both pins.  Every hash in
+  the fix was read from the lock, not typed.
+  **Next, when the owner says so: the two readings answered, then plan 09-05b
+  executed; then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**
