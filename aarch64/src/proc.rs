@@ -60,7 +60,7 @@
 //!   `pick_next`'s debug tripwire panics if another CPU's `cur_kstack`
 //!   still names the candidate.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
@@ -409,58 +409,57 @@ impl ByteBacking {
 static SHARED_PAGES: IrqSpinLock<SharedPages> =
     IrqSpinLock::new("rfmem", LockRank::VmShared, SharedPages::new());
 
-/// The PA → sharer-count table behind SHARED_PAGES.  A Vec with a
-/// linear scan is the right shape: the entry count is the shared
-/// Data/Bss page count of the live RFMEM families (ping's is a
-/// handful), and share/release run at fork/exit rates, never per-op.
+/// The PA → sharer-count table behind SHARED_PAGES.  An ordered map
+/// (plan 09-05b, D-17): a share and a release find their frame by key,
+/// whatever the entry count.  Until 2026-12-01 it was a `Vec` with a
+/// linear scan, sized for a handful of RFMEM pages — right while the
+/// entries were a family's Data/Bss pages, and quadratic once a lazily
+/// shared segment holds one entry per page it has touched (measured on
+/// the host: a hundred thousand pages, five hundred thousand shares and
+/// releases, 7.1 s by the scan, 0.04 s by the map).
 struct SharedPages {
-    map: Vec<(u64, usize)>,
+    map: BTreeMap<u64, usize>,
 }
 
 impl SharedPages {
     const fn new() -> Self {
-        Self { map: Vec::new() }
+        Self { map: BTreeMap::new() }
     }
 
-    /// Record one more sharer of `pa` (rfork's RFMEM arm): the first
-    /// share inserts at 2 (parent + child); a later share (a shared
-    /// proc forking again under RFMEM) increments.
+    /// Record one more sharer of `pa` (rfork's RFMEM arm; a later
+    /// holder of a shared segment's page): the first share inserts at 2
+    /// (parent + child); a later share increments.
     fn share(&mut self, pa: u64) {
-        for entry in &mut self.map {
-            if entry.0 == pa {
-                entry.1 += 1;
-                return;
-            }
-        }
-        self.map.push((pa, 2));
+        // One put in, then raised: the first share is two sharers.
+        *self.map.entry(pa).or_insert(1) += 1;
     }
 
-    /// Insert a page BORN shared by `count` procs (the rfork bss-sweep
-    /// and the brk_ family-growth arm: a fresh zero page mapped into
-    /// every family member at once).  The page must be absent — a
-    /// re-share of a live page goes through share().
+    /// Insert a page BORN shared by `count` procs (the rfork bss-sweep,
+    /// the brk_ family-growth arm and a shared segment's first touch: a
+    /// fresh page mapped into every member at once).  The page must be
+    /// absent — a re-share of a live page goes through share().
     fn share_new(&mut self, pa: u64, count: usize) {
         debug_assert!(count >= 2, "share_new with fewer than two sharers");
-        self.map.push((pa, count));
+        debug_assert!(!self.map.contains_key(&pa), "share_new on a page the table already counts");
+        self.map.insert(pa, count);
     }
 
     /// Drop one sharer of `pa`.  Returns true when the caller must FREE
-    /// the page — either it was never shared (absent from the table:
-    /// an ordinary per-proc page, the pre-RFMEM free behavior) or this
+    /// the page — either it was never shared (absent from the table: an
+    /// ordinary per-proc page, the pre-RFMEM free behavior) or this
     /// release was the last sharer.  False = sibling sharers still map
     /// the page: the caller unmaps it from the exiting proc's table but
     /// must NOT return it to the allocator.
     fn release(&mut self, pa: u64) -> bool {
-        if let Some(pos) = self.map.iter().position(|entry| entry.0 == pa) {
-            let remaining = self.map[pos].1 - 1;
-            if remaining == 0 {
-                self.map.swap_remove(pos);
-                return true;
-            }
-            self.map[pos].1 = remaining;
-            return false;
+        let Some(count) = self.map.get_mut(&pa) else {
+            return true;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.map.remove(&pa);
+            return true;
         }
-        true
+        false
     }
 }
 
@@ -4268,6 +4267,32 @@ mod rfmem_tests {
         assert!(t.release(0x7000));
         assert!(t.release(0x7000)); // absent now — recycled PA is ordinary
     }
+
+    /// Plan 09-05b, D-17: a share and a release find their frame
+    /// whatever the entry count.  A hundred thousand pages — what a
+    /// lazily shared segment touches — each shared twice (three sharers:
+    /// the first share is two), released twice (held), a third time
+    /// (gone, and a recycled PA is ordinary).
+    #[test]
+    fn a_hundred_thousand_pages_are_found_by_key() {
+        let mut t = SharedPages::new();
+        for i in 0..100_000u64 {
+            t.share(i << 12);
+            t.share(i << 12);
+        }
+        assert_eq!(t.map.len(), 100_000);
+        for i in 0..100_000u64 {
+            assert_eq!(t.map[&(i << 12)], 3, "the first share is two, the second three");
+            assert!(!t.release(i << 12), "two sharers left");
+            assert!(!t.release(i << 12), "one sharer left");
+        }
+        assert_eq!(t.map.len(), 100_000, "held pages stay counted");
+        for i in 0..100_000u64 {
+            assert!(t.release(i << 12), "the last sharer frees");
+            assert!(t.release(i << 12), "absent now");
+        }
+        assert!(t.map.is_empty());
+    }
 }
 
 /// Host pins for the semaphore wait registry (CR-03): `sem_wake` CONSUMES
@@ -5121,12 +5146,7 @@ mod attach_tests {
     /// How many sharers the RFMEM table counts for a frame.
     fn sharers(frame: u64) -> Option<usize> {
         let node = LockNode::new();
-        super::SHARED_PAGES
-            .lock(&node)
-            .map
-            .iter()
-            .find(|entry| entry.0 == frame)
-            .map(|entry| entry.1)
+        super::SHARED_PAGES.lock(&node).map.get(&frame).copied()
     }
 
     /// An attached segment answers `classify` by its attribute — the kind
