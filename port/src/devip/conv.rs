@@ -50,7 +50,7 @@ use alloc::vec::Vec;
 use smoltcp::iface::SocketHandle;
 
 use crate::mcslock::{Lock, LockNode};
-use crate::{MAX_WAITERS, Result};
+use crate::{MAX_WAITERS, Result, WAKE_BATCH};
 
 /// The five conv states (`ip.h:71-75` verbatim).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,11 +123,13 @@ impl Proto {
 }
 
 /// A per-conv blocked-reader pid set (fixed capacity: one waiter per
-/// proc, sized by the shared MAX_WAITERS const to the LIVE proc table —
-/// 512 on both arches; the stale "MAX_PROCS=16 slots can never fill"
-/// comment this once carried was false the moment the table grew,
-/// WR-05/17-03.  pid 0 marks an empty slot; NO allocation — the wake
-/// drain moves pids through a caller's stack buffer).  The CONV — not
+/// proc, sized by the shared `MAX_WAITERS` const to the live proc table
+/// on both arches — 512 by default, 2,048 under `dev_churn`,
+/// compile-time asserted against `MAX_PROCS`; the stale "MAX_PROCS=16
+/// slots can never fill" comment this once carried was false the moment
+/// the table grew, WR-05/17-03.  pid 0 marks an empty slot; NO
+/// allocation — the wake drain moves pids through a caller's
+/// [`WAKE_BATCH`] stack chunk).  The CONV — not
 /// the waker — owns the waiter set (contract §12.2, P-C).
 ///
 /// SMP-03 (D-22): [`WaitPids::register`] is the devip-wide lost-wakeup
@@ -179,11 +181,15 @@ impl WaitPids {
         }
     }
 
-    /// Drain the set into a stack buffer (the wake hook's input) —
-    /// returns the count; every drained slot clears.
-    pub(crate) fn take(&mut self, out: &mut [u64; MAX_WAITERS]) -> usize {
+    /// Drain up to `out.len()` pids starting at `*cursor`, clearing each
+    /// drained slot and advancing `*cursor` monotonically toward
+    /// `MAX_WAITERS` — one full pass in [`WAKE_BATCH`] chunks, bounded
+    /// even if a woken proc re-registers into an earlier slot.
+    pub(crate) fn take_from(&mut self, cursor: &mut usize, out: &mut [u64]) -> usize {
         let mut n = 0;
-        for p in self.pids.iter_mut() {
+        while *cursor < self.pids.len() && n < out.len() {
+            let p = &mut self.pids[*cursor];
+            *cursor += 1;
             if *p != 0 {
                 out[n] = *p;
                 *p = 0;
@@ -191,6 +197,26 @@ impl WaitPids {
             }
         }
         n
+    }
+
+    /// Drain the whole set into `out` (a syscall-context caller's own
+    /// Vec, as ipifc's unbind sweep and the stale-close sweep collect
+    /// pids) — no stack buffer, however large the set.
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<u64>) {
+        for p in self.pids.iter_mut() {
+            if *p != 0 {
+                out.push(*p);
+                *p = 0;
+            }
+        }
+    }
+
+    /// Drain the set into `out` from index 0 — returns the count; every
+    /// drained slot clears.
+    #[cfg(test)]
+    pub(crate) fn take(&mut self, out: &mut [u64]) -> usize {
+        let mut cursor = 0;
+        self.take_from(&mut cursor, out)
     }
 
     /// The full-arm drop count (WR-05's loud observable; 0 whenever
@@ -596,8 +622,14 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
     if id >= NCONV {
         return;
     }
-    let mut pids = [0u64; MAX_WAITERS];
-    let nwake;
+    // The first chunk of waiters leaves the set under the table guard,
+    // as the whole set once did; the rest follow chunk by chunk once it
+    // has dropped (`wake_conv_from`) — a 2,048-slot set never sits on
+    // the stack.  A close that is not the last returns before they are
+    // set.
+    let mut pids = [0u64; WAKE_BATCH];
+    let mut cursor;
+    let mut nwake;
     let mut tcp_drove_close = false;
     {
         let node = LockNode::new();
@@ -618,7 +650,8 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
             let table = t.table_mut(p);
             let (incall, sock, pool, estab, sel) = {
                 let c = &mut table[id];
-                nwake = c.waiters.take(&mut pids);
+                cursor = 0;
+                nwake = c.waiters.take_from(&mut cursor, &mut pids);
                 (
                     core::mem::take(&mut c.incall),
                     c.sock.take(),
@@ -689,11 +722,7 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
         // survives).
         t.table_mut(p)[id].close_reset();
     }
-    if nwake > 0
-        && let Ok(h) = super::stack::hooks()
-    {
-        (h.wake)(&pids[..nwake]);
-    }
+    wake_conv_from(p, id, pids, nwake, cursor);
     // Emit the FIN (the close sequenced it into the egress queue) — after
     // every guard dropped (the seam's wake-after-drop discipline).
     if tcp_drove_close {
@@ -705,16 +734,37 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
 /// proto's hangup paths — a reader that blocked before the socket
 /// existed re-checks and registers on the now-real socket).
 pub(crate) fn wake_conv(p: Proto, id: usize) {
-    let mut pids = [0u64; MAX_WAITERS];
-    let n = {
+    wake_conv_from(p, id, [0u64; WAKE_BATCH], 0, 0);
+}
+
+/// Wake `pids[..nwake]` — a chunk already taken under a guard that has
+/// dropped — then finish draining the conv's waiters from `cursor` to
+/// `MAX_WAITERS` in [`WAKE_BATCH`] chunks: TABLES is taken for one chunk
+/// at a time and released before every wake call (never held across
+/// `PROC_TABLE`).
+fn wake_conv_from(
+    p: Proto,
+    id: usize,
+    mut pids: [u64; WAKE_BATCH],
+    mut nwake: usize,
+    mut cursor: usize,
+) {
+    let mut cached_hooks = None;
+    loop {
+        if nwake > 0 {
+            if cached_hooks.is_none() {
+                cached_hooks = super::stack::hooks().ok();
+            }
+            if let Some(h) = cached_hooks {
+                (h.wake)(&pids[..nwake]);
+            }
+        }
+        if cursor >= MAX_WAITERS {
+            break;
+        }
         let node = LockNode::new();
         let mut t = TABLES.lock(&node);
-        t.table_mut(p)[id].waiters.take(&mut pids)
-    };
-    if n > 0
-        && let Ok(h) = super::stack::hooks()
-    {
-        (h.wake)(&pids[..n]);
+        nwake = t.table_mut(p)[id].waiters.take_from(&mut cursor, &mut pids);
     }
 }
 

@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 use smoltcp::wire::{IpCidr, Ipv4Cidr};
 
 use crate::mcslock::{Lock, LockNode};
-use crate::{MAX_WAITERS, Result};
+use crate::Result;
 
 use super::conv::{self, Proto};
 use super::medium;
@@ -300,7 +300,6 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
     {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
-        let mut scratch = [0u64; MAX_WAITERS];
         for p in Proto::ALL {
             for c in t.table_mut(p).iter_mut() {
                 if c.sel == sel && (c.sock.is_some() || c.pool.is_some()) {
@@ -311,8 +310,7 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
                         c.hangup = Some(msg.clone());
                     }
                     c.errq.push_back(msg);
-                    let n = c.waiters.take(&mut scratch);
-                    pids.extend_from_slice(&scratch[..n]);
+                    c.waiters.drain_into(&mut pids);
                 }
             }
         }

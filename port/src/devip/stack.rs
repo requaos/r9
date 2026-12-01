@@ -78,7 +78,7 @@ use smoltcp::wire::HardwareAddress;
 
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::smp::LockRank;
-use crate::{MAX_WAITERS, Result};
+use crate::{MAX_WAITERS, Result, WAKE_BATCH};
 
 use super::phyadapt::{EtherDev, LoopbackDev, StackDev};
 
@@ -180,11 +180,11 @@ fn instant_to_ticks(at: Instant) -> u64 {
 
 // ---------------------------------------------------------------------------
 // The fixed-capacity pid sets (netif.rs's WaitSet shape): one waiter per
-// proc, sized by the shared MAX_WAITERS const to the LIVE proc table
-// (512 on both arches — the stale "MAX_PROCS=16" capacity comment this
-// once carried was false the moment the table grew; WR-05, 17-03).  pid
-// 0 marks an empty slot.  NO allocation ANYWHERE — the IRQ-side tick
-// sweep and the waker bridge move pids through a caller's stack buffer.
+// proc, sized by the shared MAX_WAITERS const to the live proc table on
+// both arches (512 by default, 2,048 under dev_churn, compile-time
+// asserted against MAX_PROCS).  pid 0 marks an empty slot.  NO allocation
+// ANYWHERE — the IRQ-side tick sweep and the waker bridge move pids
+// through a small WAKE_BATCH stack buffer.
 // ---------------------------------------------------------------------------
 
 pub(crate) struct WaitSet {
@@ -216,11 +216,14 @@ impl WaitSet {
             );
         }
     }
-    /// Drain the set into a stack buffer (the wake hook's input) — returns
-    /// the count; every drained slot clears.
-    pub(crate) fn take(&mut self, out: &mut [u64; MAX_WAITERS]) -> usize {
+    /// Drain up to `out.len()` pids starting at `*cursor`, clearing each
+    /// drained slot and advancing `*cursor` monotonically toward
+    /// `MAX_WAITERS`.
+    pub(crate) fn take_from(&mut self, cursor: &mut usize, out: &mut [u64]) -> usize {
         let mut n = 0;
-        for p in self.pids.iter_mut() {
+        while *cursor < self.pids.len() && n < out.len() {
+            let p = &mut self.pids[*cursor];
+            *cursor += 1;
             if *p != 0 {
                 out[n] = *p;
                 *p = 0;
@@ -228,6 +231,18 @@ impl WaitSet {
             }
         }
         n
+    }
+    /// Drain the set into `out` from index 0 — returns the count; every
+    /// drained slot clears.
+    #[cfg(test)]
+    pub(crate) fn take(&mut self, out: &mut [u64]) -> usize {
+        let mut cursor = 0;
+        self.take_from(&mut cursor, out)
+    }
+    /// Clear every slot without a stack buffer (test reset).
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.pids.fill(0);
     }
     /// Remove one pid (CR-07/17-07: the block-loop EXIT path's arm — the
     /// deregister counterpart register never had).  A pid not present is
@@ -246,6 +261,31 @@ impl WaitSet {
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
     }
+}
+
+/// Drain `set` in [`WAKE_BATCH`] stack chunks, dropping the `IrqSpinLock`
+/// before every wake call.  Returns whether at least one pid was woken.
+pub(crate) fn drain_and_wake(set: &IrqSpinLock<WaitSet>) -> bool {
+    let mut pids = [0u64; WAKE_BATCH];
+    let mut cursor = 0;
+    let mut woke_any = false;
+    let mut cached_hooks = None;
+    while cursor < MAX_WAITERS {
+        let n = {
+            let node = LockNode::new();
+            set.lock(&node).take_from(&mut cursor, &mut pids)
+        };
+        if n > 0 {
+            woke_any = true;
+            if cached_hooks.is_none() {
+                cached_hooks = hooks().ok();
+            }
+            if let Some(h) = cached_hooks {
+                (h.wake)(&pids[..n]);
+            }
+        }
+    }
+    woke_any
 }
 
 /// Pids blocked in devip file ops — the timer leg's wake set (the tick
@@ -361,17 +401,8 @@ pub fn tick_check(now_ticks: u64) {
     if now_ticks < deadline {
         return;
     }
-    let mut pids = [0u64; MAX_WAITERS];
-    let n = {
-        let node = LockNode::new();
-        NET_WAITERS.lock(&node).take(&mut pids)
-    };
-    if n == 0 {
+    if !drain_and_wake(&NET_WAITERS) {
         STACK_DEBT.store(true, Ordering::Release);
-        return;
-    }
-    if let Ok(h) = hooks() {
-        (h.wake)(&pids[..n]);
     }
 }
 
@@ -389,17 +420,8 @@ pub fn tick_check(now_ticks: u64) {
 /// the IRQ against any syscall holder on either CPU (D-22); no other port
 /// lock is taken; the wake hook (PROC_TABLE) runs after the guard drops.
 pub fn note_rx_pending() {
-    let mut pids = [0u64; MAX_WAITERS];
-    let n = {
-        let node = LockNode::new();
-        NET_WAITERS.lock(&node).take(&mut pids)
-    };
-    if n == 0 {
+    if !drain_and_wake(&NET_WAITERS) {
         STACK_DEBT.store(true, Ordering::Release);
-        return;
-    }
-    if let Ok(h) = hooks() {
-        (h.wake)(&pids[..n]);
     }
 }
 
@@ -647,14 +669,7 @@ pub fn drive_stack() {
     }
     // Wake AFTER the guard drops — never the wake hook while the lock is
     // held (the hook takes PROC_TABLE).
-    let mut pids = [0u64; MAX_WAITERS];
-    let n = {
-        let node = LockNode::new();
-        PENDING_WAKES.lock(&node).take(&mut pids)
-    };
-    if n > 0 && let Ok(h) = hooks() {
-        (h.wake)(&pids[..n]);
-    }
+    drain_and_wake(&PENDING_WAKES);
     if DRIVE_PRINT.load(Ordering::Relaxed) {
         let n = DRIVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         crate::println!("devip: drive ok {n}");
@@ -701,14 +716,13 @@ pub(crate) fn install_test_stack(core: StackCore) {
     }
     NET_DEADLINE.store(DEADLINE_DISARMED, Ordering::Release);
     STACK_DEBT.store(false, Ordering::Release);
-    let mut scratch = [0u64; MAX_WAITERS];
     {
         let node = LockNode::new();
-        PENDING_WAKES.lock(&node).take(&mut scratch);
+        PENDING_WAKES.lock(&node).clear();
     }
     {
         let node = LockNode::new();
-        NET_WAITERS.lock(&node).take(&mut scratch);
+        NET_WAITERS.lock(&node).clear();
     }
 }
 

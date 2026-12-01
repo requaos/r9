@@ -84,7 +84,7 @@ use alloc::vec::Vec;
 
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::smp::LockRank;
-use crate::{MAX_WAITERS, Result};
+use crate::{MAX_WAITERS, Result, WAKE_BATCH};
 
 // ---------------------------------------------------------------------------
 // Qid scheme (netif.h:5-28 verbatim).  The tags are the low 5 bits of the
@@ -360,11 +360,11 @@ pub(crate) struct IngressState {
 }
 
 /// A fixed-capacity pid set (one waiter per proc — sized by the shared
-/// MAX_WAITERS const to the LIVE proc table, 512 on both arches; the
-/// stale "MAX_PROCS=16" invariant this once rested on was false the
-/// moment the table grew).  pid 0 marks an empty slot (pids start at
-/// 1).  No allocation ANYWHERE — the IRQ-side drain moves the pids
-/// into a caller's stack buffer.
+/// `MAX_WAITERS` const to the live proc table on both arches: 512 by
+/// default, 2,048 under `dev_churn`, compile-time asserted against
+/// `MAX_PROCS`).  pid 0 marks an empty slot (pids start at 1).  No
+/// allocation ANYWHERE — drains move pids in [`WAKE_BATCH`]-sized
+/// stack chunks so even a 2,048-slot set stays light on the kernel stack.
 pub(crate) struct WaitSet {
     pids: [u64; MAX_WAITERS],
     /// Registrations dropped because the set was full (WR-05's loud
@@ -405,11 +405,16 @@ impl WaitSet {
             );
         }
     }
-    /// Drain the set into a stack buffer (the wake hook's input) —
-    /// returns the count; every drained slot clears.
-    pub(crate) fn take(&mut self, out: &mut [u64; MAX_WAITERS]) -> usize {
+    /// Drain up to `out.len()` pids starting at `*cursor`, clearing each
+    /// drained slot and advancing `*cursor` monotonically toward
+    /// `MAX_WAITERS`.  A caller with a small stack buffer loops until
+    /// `*cursor >= MAX_WAITERS` — guaranteeing one full pass over the set
+    /// with bounded work even if woken procs re-register into earlier slots.
+    pub(crate) fn take_from(&mut self, cursor: &mut usize, out: &mut [u64]) -> usize {
         let mut n = 0;
-        for p in self.pids.iter_mut() {
+        while *cursor < self.pids.len() && n < out.len() {
+            let p = &mut self.pids[*cursor];
+            *cursor += 1;
             if *p != 0 {
                 out[n] = *p;
                 *p = 0;
@@ -418,11 +423,46 @@ impl WaitSet {
         }
         n
     }
+    /// Drain the set into `out` from index 0 — returns the count; every
+    /// drained slot clears.
+    #[cfg(test)]
+    pub(crate) fn take(&mut self, out: &mut [u64]) -> usize {
+        let mut cursor = 0;
+        self.take_from(&mut cursor, out)
+    }
     /// The full-arm drop count (WR-05's loud observable — the pins
     /// read it; 0 whenever capacity held).
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped
+    }
+}
+
+/// Wake `pids[..nwake]` outside `INGRESS`, then finish draining any
+/// remaining chunks of `pick` from `cursor` to `MAX_WAITERS` — releasing
+/// `INGRESS` before every `(h.wake)` call (never held across `PROC_TABLE`).
+fn wake_remaining(
+    mut pids: [u64; WAKE_BATCH],
+    mut nwake: usize,
+    mut cursor: usize,
+    pick: fn(&mut IngressState) -> &mut WaitSet,
+) {
+    let mut cached_hooks = None;
+    loop {
+        if nwake > 0 {
+            if cached_hooks.is_none() {
+                cached_hooks = hooks().ok();
+            }
+            if let Some(h) = cached_hooks {
+                (h.wake)(&pids[..nwake]);
+            }
+        }
+        if cursor >= MAX_WAITERS {
+            break;
+        }
+        let node = LockNode::new();
+        let mut ig = INGRESS.lock(&node);
+        nwake = pick(&mut ig).take_from(&mut cursor, &mut pids);
     }
 }
 
@@ -610,7 +650,8 @@ pub(crate) fn conv_close(id: usize) {
     if id >= NFILE {
         return;
     }
-    let mut pids = [0u64; MAX_WAITERS];
+    let mut pids = [0u64; WAKE_BATCH];
+    let mut cursor = MAX_WAITERS;
     let mut nwake = 0;
     {
         let node = LockNode::new();
@@ -645,15 +686,14 @@ pub(crate) fn conv_close(id: usize) {
                 store.free.clear();
                 store.free.extend((0..FRAME_SLOTS as u16).rev());
             }
-            nwake = ig.rx_waiters.take(&mut pids);
+            cursor = 0;
+            nwake = ig.rx_waiters.take_from(&mut cursor, &mut pids);
         }
     }
     // A blocked reader of the closed conversation wakes and reads EOF
     // (the donor's qclose → qwait-returns-0 arm).  The wake hook call is
     // OUTSIDE the locks (never hold either across PROC_TABLE).
-    if nwake > 0 && let Ok(h) = hooks() {
-        (h.wake)(&pids[..nwake]);
-    }
+    wake_remaining(pids, nwake, cursor, |ig| &mut ig.rx_waiters);
 }
 
 /// `connect N` (netifwrite): set the conversation's ether-type filter.
@@ -765,16 +805,15 @@ pub fn rx_ingress(frame: &[u8]) {
     if !delivered {
         return;
     }
-    let mut pids = [0u64; MAX_WAITERS];
-    let nwake = ig.rx_waiters.take(&mut pids);
+    let mut pids = [0u64; WAKE_BATCH];
+    let mut cursor = 0;
+    let nwake = ig.rx_waiters.take_from(&mut cursor, &mut pids);
     drop(ig);
     // The wake AFTER the guard drops (INGRESS is never held across the
     // hook's PROC_TABLE take).  A missing hook registration with live
     // waiters is a boot-order bug (hooks register before the first exec);
     // the reader wedges loudly at a gate timeout if so.
-    if nwake > 0 && let Ok(h) = hooks() {
-        (h.wake)(&pids[..nwake]);
-    }
+    wake_remaining(pids, nwake, cursor, |ig| &mut ig.rx_waiters);
 }
 
 /// The TX retire's wake: a write blocked on a full ring (D-08's
@@ -782,15 +821,7 @@ pub fn rx_ingress(frame: &[u8]) {
 /// gate's timeout catches it) readies here.  Called by the IRQ handler
 /// when its TX drain retired ≥1 entry.
 pub fn tx_retired() {
-    let mut pids = [0u64; MAX_WAITERS];
-    let nwake = {
-        let node = LockNode::new();
-        let mut ig = INGRESS.lock(&node);
-        ig.tx_waiters.take(&mut pids)
-    };
-    if nwake > 0 && let Ok(h) = hooks() {
-        (h.wake)(&pids[..nwake]);
-    }
+    wake_remaining([0u64; WAKE_BATCH], 0, 0, |ig| &mut ig.tx_waiters);
 }
 
 /// outpackets++ — the write path's per-frame-posted count (the donor's
@@ -835,10 +866,10 @@ fn pop_locked(ig: &mut IngressState, id: usize, buf: &mut [u8]) -> Pop {
         return Pop::Closed;
     }
     let slot = &mut ig.convs[id];
-    if let Some(store) = slot.store.as_mut() {
-        if let Some(n) = store.pop(buf) {
-            return Pop::Frame(n);
-        }
+    if let Some(store) = slot.store.as_mut()
+        && let Some(n) = store.pop(buf)
+    {
+        return Pop::Frame(n);
     }
     if slot.open { Pop::Empty } else { Pop::Closed }
 }

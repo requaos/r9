@@ -3817,43 +3817,58 @@ fn ipifc_v6_verbs_add6_ra6_try() {
 // ---------------------------------------------------------------------------
 // WR-05 capacity pins (17-03), devip half: the stack's NET_WAITERS /
 // PENDING_WAKES WaitSet and the conv's per-conv WaitPids must hold
-// EVERY possible waiter — one per proc, the live table is 512 — and the
+// EVERY possible waiter — one per proc, `MAX_WAITERS` slots (512, or
+// 2,048 under the churn profile) — and the
 // full arm must be LOUD (counted + reported, never a silent drop,
 // never a panic).  Pure-struct pins over the same contract the netif
 // home pins (devether_tests.rs): each set is driven directly, never
 // through the seam's statics (no publish, no hooks — Pitfall 8).
 // ---------------------------------------------------------------------------
 
-/// stack::WaitSet — the table-sized capacity (512 distinct pids all
-/// register and all come back on take).
+/// stack::WaitSet — the table-sized capacity (every slot's worth of
+/// distinct pids register and all come back on take; 512 by default,
+/// 2,048 under the churn profile).
 #[test]
 fn stack_waitset_retains_the_whole_proc_table_and_take_returns_all() {
     let mut ws = stack::WaitSet::new();
-    for pid in 1..=512u64 {
+    let cap = crate::MAX_WAITERS as u64;
+    for pid in 1..=cap {
         ws.register(pid);
     }
     let mut out = [0u64; crate::MAX_WAITERS];
     let n = ws.take(&mut out);
-    assert_eq!(n, 512, "512 distinct live pids all register (the set is sized to the table)");
+    assert_eq!(
+        n as u64, cap,
+        "every slot's worth of distinct live pids register (the set is sized to the table)"
+    );
     let mut seen: Vec<u64> = out[..n].to_vec();
     seen.sort_unstable();
-    assert_eq!(seen, (1..=512).collect::<Vec<u64>>(), "no pid silently dropped");
+    assert_eq!(seen, (1..=cap).collect::<Vec<u64>>(), "no pid silently dropped");
 }
 
-/// stack::WaitSet — the 513th distinct registration hits the full arm:
-/// the table-sized prefix survives, the drop is loud, never a panic.
+/// stack::WaitSet — the first registration beyond capacity hits the
+/// full arm: the table-sized prefix survives, the drop is loud, never a
+/// panic.
 #[test]
-fn stack_waitset_513th_registration_is_loudly_dropped() {
+fn stack_waitset_beyond_capacity_registration_is_loudly_dropped() {
     let mut ws = stack::WaitSet::new();
-    for pid in 1..=513u64 {
+    let cap = crate::MAX_WAITERS as u64;
+    for pid in 1..=cap + 1 {
         ws.register(pid);
     }
     let mut out = [0u64; crate::MAX_WAITERS];
     let n = ws.take(&mut out);
-    assert_eq!(n, 512, "the table-sized prefix survives; only the beyond-capacity 513th drops");
+    assert_eq!(
+        n as u64, cap,
+        "the table-sized prefix survives; only the beyond-capacity registration drops"
+    );
     // The loud arm's observable: the beyond-capacity drop is counted
     // (and reported on the console in-kernel) — never silent.
-    assert_eq!(ws.dropped(), 1, "the 513th registration's drop is counted and reported, not silent");
+    assert_eq!(
+        ws.dropped(),
+        1,
+        "the beyond-capacity registration's drop is counted and reported, not silent"
+    );
 }
 
 /// stack::WaitSet — the register contract below capacity is unchanged
@@ -3878,31 +3893,44 @@ fn stack_waitset_duplicate_and_zero_registrations_stay_idempotent() {
 #[test]
 fn conv_waitset_retains_the_whole_proc_table_and_take_returns_all() {
     let mut wp = crate::devip::conv::WaitPids::new();
-    for pid in 1..=512u64 {
+    let cap = crate::MAX_WAITERS as u64;
+    for pid in 1..=cap {
         wp.register(pid);
     }
     let mut out = [0u64; crate::MAX_WAITERS];
     let n = wp.take(&mut out);
-    assert_eq!(n, 512, "512 distinct live pids all register (the set is sized to the table)");
+    assert_eq!(
+        n as u64, cap,
+        "every slot's worth of distinct live pids register (the set is sized to the table)"
+    );
     let mut seen: Vec<u64> = out[..n].to_vec();
     seen.sort_unstable();
-    assert_eq!(seen, (1..=512).collect::<Vec<u64>>(), "no pid silently dropped");
+    assert_eq!(seen, (1..=cap).collect::<Vec<u64>>(), "no pid silently dropped");
 }
 
-/// conv::WaitPids — the 513th distinct registration hits the full arm:
-/// the table-sized prefix survives, the drop is loud, never a panic.
+/// conv::WaitPids — the first registration beyond capacity hits the
+/// full arm: the table-sized prefix survives, the drop is loud, never a
+/// panic.
 #[test]
-fn conv_waitset_513th_registration_is_loudly_dropped() {
+fn conv_waitset_beyond_capacity_registration_is_loudly_dropped() {
     let mut wp = crate::devip::conv::WaitPids::new();
-    for pid in 1..=513u64 {
+    let cap = crate::MAX_WAITERS as u64;
+    for pid in 1..=cap + 1 {
         wp.register(pid);
     }
     let mut out = [0u64; crate::MAX_WAITERS];
     let n = wp.take(&mut out);
-    assert_eq!(n, 512, "the table-sized prefix survives; only the beyond-capacity 513th drops");
+    assert_eq!(
+        n as u64, cap,
+        "the table-sized prefix survives; only the beyond-capacity registration drops"
+    );
     // The loud arm's observable: the beyond-capacity drop is counted
     // (and reported on the console in-kernel) — never silent.
-    assert_eq!(wp.dropped(), 1, "the 513th registration's drop is counted and reported, not silent");
+    assert_eq!(
+        wp.dropped(),
+        1,
+        "the beyond-capacity registration's drop is counted and reported, not silent"
+    );
 }
 
 /// conv::WaitPids — the register contract below capacity is unchanged
@@ -3920,4 +3948,93 @@ fn conv_waitset_duplicate_and_zero_registrations_stay_idempotent() {
     let n2 = wp.take(&mut out);
     assert_eq!(n2, 0, "take drains the set");
     assert_eq!(wp.dropped(), 0, "below capacity nothing is ever dropped");
+}
+
+/// stack::WaitSet — more waiters than one `WAKE_BATCH` chunk drain
+/// whole and in order (the set is sized to the proc table, 2,048 under
+/// the churn profile; its drains read it in chunks, never onto the
+/// stack whole).
+#[test]
+fn stack_waitset_drains_whole_in_chunks() {
+    let mut ws = stack::WaitSet::new();
+    let total = (3 * crate::WAKE_BATCH + 5) as u64;
+    for pid in 1..=total {
+        ws.register(pid);
+    }
+    let mut seen = Vec::new();
+    let mut cursor = 0;
+    let mut out = [0u64; crate::WAKE_BATCH];
+    let mut reads = 0;
+    while cursor < crate::MAX_WAITERS {
+        let n = ws.take_from(&mut cursor, &mut out);
+        seen.extend_from_slice(&out[..n]);
+        reads += 1;
+    }
+    assert_eq!(seen, (1..=total).collect::<Vec<u64>>(), "every waiter once, in slot order");
+    // 197 waiters: three full chunks, then a fourth that runs past them
+    // to the end of the set — at most MAX_WAITERS / WAKE_BATCH reads.
+    assert_eq!(reads, 4, "a read fills its chunk or reaches the end of the set");
+}
+
+/// conv::WaitPids — the chunked drain, and `drain_into`, the collector
+/// the unbind and stale-close sweeps gather pids with (no stack buffer).
+#[test]
+fn conv_waitpids_drain_whole_in_chunks_and_drain_into_collects_all() {
+    let mut wp = crate::devip::conv::WaitPids::new();
+    let total = (3 * crate::WAKE_BATCH + 5) as u64;
+    for pid in 1..=total {
+        wp.register(pid);
+    }
+    let mut seen = Vec::new();
+    let mut cursor = 0;
+    let mut out = [0u64; crate::WAKE_BATCH];
+    while cursor < crate::MAX_WAITERS {
+        let n = wp.take_from(&mut cursor, &mut out);
+        seen.extend_from_slice(&out[..n]);
+    }
+    assert_eq!(seen, (1..=total).collect::<Vec<u64>>(), "the chunked drain: every waiter once");
+
+    for pid in 1..=130u64 {
+        wp.register(pid);
+    }
+    let mut collected = Vec::new();
+    wp.drain_into(&mut collected);
+    assert_eq!(
+        collected,
+        (1..=130).collect::<Vec<u64>>(),
+        "drain_into: every waiter, in slot order"
+    );
+    assert_eq!(wp.take(&mut out), 0, "and the set is empty");
+}
+
+/// `stack::drain_and_wake` — the stack's wake set drains in chunks and
+/// wakes every waiter, the lock released before each wake (a local lock
+/// of the seam's own rank stands in for NET_WAITERS; the stub hooks
+/// record the wakes).  An empty set wakes nobody.
+#[test]
+fn stack_drain_and_wake_wakes_every_waiter_in_chunks() {
+    let _seam = SEAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_hooks();
+    WAKE_LOG.lock().unwrap().clear();
+    let set = crate::mcslock::IrqSpinLock::new(
+        "pin_waiters",
+        crate::smp::LockRank::NetIrq,
+        stack::WaitSet::new(),
+    );
+    let total = (3 * crate::WAKE_BATCH + 5) as u64;
+    {
+        let node = crate::mcslock::LockNode::new();
+        let mut g = set.lock(&node);
+        for pid in 1..=total {
+            g.register(pid);
+        }
+    }
+    assert!(stack::drain_and_wake(&set), "waiters were woken");
+    assert_eq!(
+        WAKE_LOG.lock().unwrap().clone(),
+        (1..=total).collect::<Vec<u64>>(),
+        "every waiter, once, in slot order — three chunks and a remainder"
+    );
+    assert!(!stack::drain_and_wake(&set), "nothing left: no wake");
+    WAKE_LOG.lock().unwrap().clear();
 }

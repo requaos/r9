@@ -112,6 +112,38 @@ fn stub_wake(pids: &[u64]) {
     if !pids.is_empty() {
         WOKE.store(true, Ordering::SeqCst);
     }
+    // A scenario's switch: every woken reader blocks again at once, into
+    // whatever slot is free (the drain's own cursor is past it) — the
+    // shape of a woken proc re-registering behind a chunked drain.
+    if REREGISTER_ON_WAKE.load(Ordering::SeqCst) {
+        for pid in pids {
+            netif::register_rx_waiter(*pid);
+        }
+    }
+}
+
+/// Whether `stub_wake` re-registers every pid it wakes (see there).
+static REREGISTER_ON_WAKE: AtomicBool = AtomicBool::new(false);
+
+/// A chunked drain of a set with `total` waiters: every pid once, in
+/// slot order, in at most `MAX_WAITERS / WAKE_BATCH` chunk reads (a read
+/// fills its chunk or runs to the end of the set, whichever comes first).
+fn drain_in_chunks(ws: &mut crate::netif::WaitSet, total: u64) -> (Vec<u64>, usize) {
+    let mut seen = Vec::new();
+    let mut cursor = 0;
+    let mut out = [0u64; crate::WAKE_BATCH];
+    let mut reads = 0;
+    while cursor < crate::MAX_WAITERS {
+        let n = ws.take_from(&mut cursor, &mut out);
+        seen.extend_from_slice(&out[..n]);
+        reads += 1;
+    }
+    assert_eq!(seen, (1..=total).collect::<Vec<u64>>(), "every waiter once, in slot order");
+    assert!(
+        reads <= crate::MAX_WAITERS / crate::WAKE_BATCH,
+        "one pass: {reads} chunk reads at most"
+    );
+    (seen, reads)
 }
 
 fn stub_tx_post(_frame: &[u8]) -> crate::Result<bool> {
@@ -124,7 +156,7 @@ fn stub_ifstats() -> [(u16, u16, u16, u32, u32); 2] {
 
 #[test]
 fn conv_close_last_close_reset_is_donor_intentional() {
-    let _ether = ETHER.lock().unwrap();
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
     WAKE_LOG.lock().unwrap().clear();
     // G-07-1's pin: the donor's netifclose resets the conversation at
     // the last close (f->type = 0, qclose(f->iq) — 9k netif.c:446/449)
@@ -210,50 +242,109 @@ fn conv_close_last_close_reset_is_donor_intentional() {
 
 // ---------------------------------------------------------------------------
 // WR-05 capacity pins (17-03): the WaitSet must hold EVERY possible
-// waiter — one per proc, and the live proc table is 512 (MAX_PROCS at
-// x86_64/src/proc.rs:112 and aarch64/src/proc.rs:73) — and the full arm
+// waiter — one per proc, the live proc table's size (MAX_PROCS, 512 or
+// 2,048 under the churn profile, which `MAX_WAITERS` mirrors and the
+// arches assert) — and the full arm
 // must be LOUD (counted + reported, never a silent drop, never a
 // panic).  Pure-struct pins: each constructs the set directly and never
 // touches the published device (Pitfall 8 — the publish-once discipline
 // above stays the single publish's only consumer).
 // ---------------------------------------------------------------------------
 
-/// The table-sized capacity: 512 distinct nonzero pids all register and
-/// are ALL returned by take — none silently dropped (the 16-slot arrays
-/// fail this today; that is the RED).
+/// The table-sized capacity: every slot's worth of distinct nonzero pids
+/// register and are ALL returned by take — none silently dropped (512 by
+/// default, 2,048 under the churn profile: the set follows
+/// `MAX_WAITERS`, which the arches assert against their `MAX_PROCS`).
 #[test]
 fn netif_waitset_retains_the_whole_proc_table_and_take_returns_all() {
     let mut ws = crate::netif::WaitSet::new();
-    for pid in 1..=512u64 {
+    let cap = crate::MAX_WAITERS as u64;
+    for pid in 1..=cap {
         ws.register(pid);
     }
     let mut out = [0u64; crate::MAX_WAITERS];
     let n = ws.take(&mut out);
-    assert_eq!(n, 512, "512 distinct live pids all register (the set is sized to the table)");
+    assert_eq!(
+        n as u64, cap,
+        "every slot's worth of distinct live pids register (the set is sized to the table)"
+    );
     let mut seen: Vec<u64> = out[..n].to_vec();
     seen.sort_unstable();
-    assert_eq!(seen, (1..=512).collect::<Vec<u64>>(), "no pid silently dropped");
+    assert_eq!(seen, (1..=cap).collect::<Vec<u64>>(), "no pid silently dropped");
 }
 
-/// The 513th distinct registration hits the full arm: the table-sized
-/// prefix survives, the beyond-capacity registration is dropped —
-/// LOUDLY (counted + reported), never a panic, never silence.
+/// The first registration beyond capacity hits the full arm: the
+/// table-sized prefix survives, the beyond-capacity registration is
+/// dropped — LOUDLY (counted + reported), never a panic, never silence.
 #[test]
-fn netif_waitset_513th_registration_is_loudly_dropped() {
+fn netif_waitset_beyond_capacity_registration_is_loudly_dropped() {
     let mut ws = crate::netif::WaitSet::new();
-    for pid in 1..=513u64 {
+    let cap = crate::MAX_WAITERS as u64;
+    for pid in 1..=cap + 1 {
         ws.register(pid);
     }
     let mut out = [0u64; crate::MAX_WAITERS];
     let n = ws.take(&mut out);
-    assert_eq!(n, 512, "the table-sized prefix survives; only the beyond-capacity 513th drops");
+    assert_eq!(
+        n as u64, cap,
+        "the table-sized prefix survives; only the beyond-capacity registration drops"
+    );
     // The loud arm's observable: the beyond-capacity drop is counted
     // (and reported on the console in-kernel) — never silent.
     assert_eq!(
         ws.dropped(),
         1,
-        "the 513th registration's drop is counted and reported, not silent"
+        "the beyond-capacity registration's drop is counted and reported, not silent"
     );
+}
+
+/// More waiters than one `WAKE_BATCH` chunk drain whole and in order: the
+/// set is sized to the proc table (2,048 under the churn profile) and
+/// never sits on the stack — the drain reads it in chunks, one slot at
+/// a time, however many waiters it holds.
+#[test]
+fn netif_waitset_drains_whole_in_chunks() {
+    let mut ws = crate::netif::WaitSet::new();
+    let total = (3 * crate::WAKE_BATCH + 5) as u64;
+    for pid in 1..=total {
+        ws.register(pid);
+    }
+    let (_, reads) = drain_in_chunks(&mut ws, total);
+    // 197 waiters: three full chunks, then a fourth that runs past them
+    // to the end of the set.
+    assert_eq!(reads, 4, "a read fills its chunk or reaches the end of the set");
+    let mut cursor = 0;
+    let mut out = [0u64; crate::WAKE_BATCH];
+    assert_eq!(ws.take_from(&mut cursor, &mut out), 0, "drained");
+}
+
+/// One pass is bounded: a woken proc that re-registers into a slot the
+/// cursor has passed is not woken again by the same drain — the next one
+/// wakes it.  (Before the cursor, a drain that looped while the set was
+/// non-empty could chase re-registrations for good.)
+#[test]
+fn netif_waitset_one_pass_is_bounded_under_re_registration() {
+    let mut ws = crate::netif::WaitSet::new();
+    for pid in 1..=20u64 {
+        ws.register(pid);
+    }
+    let mut cursor = 0;
+    let mut out = [0u64; crate::WAKE_BATCH];
+    // The first chunk wakes pids 1..=20 — and they all block again at
+    // once, into the slots just freed.
+    assert_eq!(ws.take_from(&mut cursor, &mut out), 20);
+    for pid in 1..=20u64 {
+        ws.register(pid);
+    }
+    // The rest of the pass finds nothing and ends.
+    let mut rest = 0;
+    while cursor < crate::MAX_WAITERS {
+        rest += ws.take_from(&mut cursor, &mut out);
+    }
+    assert_eq!(rest, 0, "the re-registrations sit behind the cursor");
+    // The next pass wakes them.
+    let mut cursor = 0;
+    assert_eq!(ws.take_from(&mut cursor, &mut out), 20);
 }
 
 /// The register contract below capacity is unchanged: duplicates stay
@@ -355,7 +446,7 @@ fn woke() -> Vec<u64> {
 /// the ring once before its first park.
 #[test]
 fn the_block_loops_lose_no_wakeup_between_the_check_and_the_registration() {
-    let _ether = ETHER.lock().unwrap();
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
     netif::set_hooks_if_absent(netif::EtherHooks {
         current: stub_current,
         block: stub_block,
@@ -423,6 +514,58 @@ fn the_block_loops_lose_no_wakeup_between_the_check_and_the_registration() {
     assert_eq!(n as usize, frame.len(), "(4) the woken writer posts the frame");
     assert_eq!(parks(), 0, "(4) the park was woken");
     assert_eq!(woke(), vec![STUB_PID], "(4) the retire found the registration and woke the writer");
+
+    devether::close(&data);
+    reset();
+}
+
+/// Through the real ingress: every registered reader is woken however
+/// many chunks they take, each chunk woken outside INGRESS — and when a
+/// woken reader re-registers at once, one ingress is still one bounded
+/// pass (the re-registrations wait for the next frame).
+#[test]
+fn an_ingress_wakes_every_registered_reader_however_many_chunks() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    netif::set_hooks_if_absent(netif::EtherHooks {
+        current: stub_current,
+        block: stub_block,
+        wake: stub_wake,
+    });
+    devether::publish_driver_if_absent(EtherDriverOps {
+        mac: MAC,
+        tx_post: stub_tx_post,
+        ifstats: stub_ifstats,
+    });
+    let frame = arp_frame();
+    let mut data = data_chan();
+    let total = (3 * crate::WAKE_BATCH + 5) as u64;
+
+    reset();
+    for pid in 1..=total {
+        netif::register_rx_waiter(pid);
+    }
+    netif::rx_ingress(&frame);
+    assert_eq!(woke(), (1..=total).collect::<Vec<u64>>(), "every reader, once, in slot order");
+
+    // With re-registration on wake: the drain still ends, and wakes
+    // each reader exactly once.
+    reset();
+    REREGISTER_ON_WAKE.store(true, Ordering::SeqCst);
+    for pid in 1..=total {
+        netif::register_rx_waiter(pid);
+    }
+    netif::rx_ingress(&frame);
+    REREGISTER_ON_WAKE.store(false, Ordering::SeqCst);
+    assert_eq!(
+        woke(),
+        (1..=total).collect::<Vec<u64>>(),
+        "a reader woken and re-registered behind the cursor is not woken twice by one ingress"
+    );
+
+    // They all stand registered: the next frame wakes them again.
+    reset();
+    netif::rx_ingress(&frame);
+    assert_eq!(woke().len(), total as usize, "the re-registered readers wait for the next frame");
 
     devether::close(&data);
     reset();

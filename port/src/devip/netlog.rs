@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::mcslock::{Lock, LockNode};
-use crate::{MAX_WAITERS, Result};
+use crate::{MAX_WAITERS, Result, WAKE_BATCH};
 
 use super::conv::WaitPids;
 use super::{parse_ip, stack};
@@ -150,8 +150,12 @@ pub(crate) fn emit(flag: u32, line: Vec<u8>) {
     if !flag_on(flag) {
         return;
     }
-    let mut pids = [0u64; MAX_WAITERS];
-    let n = {
+    // The first chunk of waiters leaves the set under the lock, as the
+    // whole set once did; the rest follow chunk by chunk once it has
+    // dropped (`wake_waiters_from`).
+    let mut pids = [0u64; WAKE_BATCH];
+    let mut cursor = 0;
+    let nwake = {
         let node = LockNode::new();
         let mut g = NETLOG.lock(&node);
         if g.q.len() >= LOG_Q_CAP {
@@ -159,12 +163,33 @@ pub(crate) fn emit(flag: u32, line: Vec<u8>) {
             g.dropped += 1;
         }
         g.q.push_back(line);
-        g.waiters.take(&mut pids)
+        g.waiters.take_from(&mut cursor, &mut pids)
     };
-    if n > 0
-        && let Ok(h) = stack::hooks()
-    {
-        (h.wake)(&pids[..n]);
+    wake_waiters_from(pids, nwake, cursor);
+}
+
+/// Wake `pids[..nwake]` — a chunk already taken under the lock, now
+/// dropped — then finish draining the readers from `cursor` to
+/// `MAX_WAITERS` in [`WAKE_BATCH`] chunks: NETLOG is taken for one chunk
+/// at a time and released before every wake call (never held across
+/// `PROC_TABLE`).
+fn wake_waiters_from(mut pids: [u64; WAKE_BATCH], mut nwake: usize, mut cursor: usize) {
+    let mut cached_hooks = None;
+    loop {
+        if nwake > 0 {
+            if cached_hooks.is_none() {
+                cached_hooks = stack::hooks().ok();
+            }
+            if let Some(h) = cached_hooks {
+                (h.wake)(&pids[..nwake]);
+            }
+        }
+        if cursor >= MAX_WAITERS {
+            break;
+        }
+        let node = LockNode::new();
+        let mut g = NETLOG.lock(&node);
+        nwake = g.waiters.take_from(&mut cursor, &mut pids);
     }
 }
 

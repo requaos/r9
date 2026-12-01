@@ -189,6 +189,9 @@ pub const MAX_PROCS: usize = 512;
 /// 1024M guest carries it trivially.
 #[cfg(dev_churn)]
 pub const MAX_PROCS: usize = 2048;
+// Every kernel waiter set in `port` is sized to one slot per process;
+// keep the two definitions locked together across every cfg profile.
+const _: () = assert!(port::MAX_WAITERS == MAX_PROCS);
 /// Open fd slots per proc (init's closefds closes 3..29 — the table
 /// must hold fds through 29 without making that fatal; pipe+dup flows
 /// hold several at once).

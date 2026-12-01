@@ -253,13 +253,18 @@ pub type Result<T> = core::result::Result<T, &'static str>;
 /// The shared fixed capacity of every kernel waiter set (WR-05, 17-03):
 /// one waiter slot per possible proc.  The port crate cannot import the
 /// arch crates' `MAX_PROCS` (they depend on port), so the value is
-/// defined HERE, once, and must track the arch tables it mirrors —
-/// `x86_64/src/proc.rs` (`MAX_PROCS: usize = 512`) and
-/// `aarch64/src/proc.rs` (512 since the v2.0 pin).  Any arch bump of
-/// MAX_PROCS must bump this in the same change; the waiter sets' loud
-/// full arm (counted + reported, never a silent drop) is the guard
-/// that fires if the two ever drift apart under load.  (The dev_churn
-/// gate profile raises x86_64's fork BUDGET to 2048 for the churn
-/// loop's ~1600 procs; those are not net waiters — and a waiter set
-/// that ever fills there reports loudly instead of dropping silently.)
+/// defined HERE, once, and mirrors both arches' `MAX_PROCS` under the
+/// same `cfg(dev_churn)` split (`x86_64/src/proc.rs` and
+/// `aarch64/src/proc.rs`, each asserting `port::MAX_WAITERS == MAX_PROCS`
+/// at compile time).  The waiter sets' loud full arm (counted + reported,
+/// never a silent drop) remains as the runtime guard; callers drain in
+/// [`WAKE_BATCH`]-sized stack chunks so 2,048 slots never put a 16 KiB
+/// buffer on a 28 KiB kernel stack.
+#[cfg(not(dev_churn))]
 pub const MAX_WAITERS: usize = 512;
+#[cfg(dev_churn)]
+pub const MAX_WAITERS: usize = 2048;
+
+/// Stack-buffer chunk size for allocation-free waiter drains (512 bytes
+/// on the stack — safe even when an IRQ interrupts a deep kernel call).
+pub(crate) const WAKE_BATCH: usize = 64;
