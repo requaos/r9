@@ -717,6 +717,25 @@ the scan is the scanner's.
   and one in a test); `aarch64/src` SAFETY comments 216 → 223.
 - `ds/src/tpht` is unchanged in its sites: the two of the growing table's `Slot`
   (the mapping-log delta above), none elsewhere.
+
+**Plan 09-05b — lazily shared segments (2026-12-01; `1f1f1c3`, `e35cfe0`,
+`48f803d`).**  `ds/src/tpht` keeps its two sites — `Slot::get`'s
+`as_ref` and the table box's one release, moved from `Slot::take` into
+`Retired`'s drop — with their SAFETY comments rewritten to the new rule:
+*a published table never moves and is not owned again until it is freed*,
+so a lock-free read or placement may hold a reference across a step (the
+steps take `&self` since this plan; the consumer's lock is the
+exclusivity).  No new module in `ds/` holds unsafe.
+`x86_64/src/sharedseg.rs` adds **+1** production block: the shared
+reference to a slot's box, taken under the slot lock and used after it —
+the box stands while the caller holds the handle, since a release finds
+no holder while one does; test-only +3 (a leaf read, two through the
+seam's alias).  `aarch64/src/sharedseg.rs` adds **+3** production blocks:
+the same shared reference; the zero of a new frame through the kernel's
+alias before the map can name it; and another holder's leaf cleared as
+the evictor clears one — `map_to` of an empty entry under `PROC_TABLE`, a
+shootdown before any frame goes; test-only +1 (a mock reached by
+pointer).  Each block carries its SAFETY comment (4 and 4).
 - The three fixes that precede the series (a written data page leaves the page
   cache; aarch64's fault handler waits an eviction out; the fork's unwind frees
   no frame the cache owns) add no site: `leaf_present` walks the live table

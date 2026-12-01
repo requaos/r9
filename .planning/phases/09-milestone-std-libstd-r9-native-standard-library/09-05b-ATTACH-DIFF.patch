@@ -1,0 +1,52 @@
+diff --git a/port/src/attach.rs b/port/src/attach.rs
+index c9b848c..7e0e115 100644
+--- a/port/src/attach.rs
++++ b/port/src/attach.rs
+@@ -45,6 +45,19 @@ impl Class {
+     }
+ }
+ 
++/// Which shared segment an attached segment is a handle on (plan 09-05b):
++/// the slot the segment object lives in, and the generation the slot had
++/// when the segment was attached.  A slot is reused and its generation
++/// rises each time, so a handle whose generation is not its slot's names a
++/// segment that is gone — never another's pages.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SharedId {
++    /// The slot in the architecture's table of shared segments.
++    pub slot: u16,
++    /// The slot's generation at the attach.
++    pub generation: u32,
++}
++
+ /// One attached segment: its pages, its class and its attributes.  The
+ /// range is a plain pair so the record is `Copy` (`VirtRange` is not).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -59,6 +72,10 @@ pub struct AttachedSeg {
+     pub ronly: bool,
+     /// `SG_CEXEC`: released at exec.
+     pub cexec: bool,
++    /// The shared segment this one is a handle on: `None` for a private
++    /// segment, and for a shared one until the architecture's segattach
++    /// takes a slot for it (the arithmetic here names no segment).
++    pub segment: Option<SharedId>,
+ }
+ 
+ impl AttachedSeg {
+@@ -206,6 +223,7 @@ pub fn attach(
+         shared: class == Class::Shared,
+         ronly: attr & SG_RONLY != 0,
+         cexec: attr & SG_CEXEC != 0,
++        segment: None,
+     })
+ }
+ 
+@@ -274,7 +292,7 @@ mod tests {
+     }
+ 
+     fn seg(range: VirtRange, shared: bool, ronly: bool, cexec: bool) -> AttachedSeg {
+-        AttachedSeg { base: range.0.start, top: range.0.end, shared, ronly, cexec }
++        AttachedSeg { base: range.0.start, top: range.0.end, shared, ronly, cexec, segment: None }
+     }
+ 
+     #[test]

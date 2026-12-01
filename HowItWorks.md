@@ -310,9 +310,7 @@ aarch64 in its smoke gate.
   arithmetic — the classes `memory` and `shared`, `SG_RONLY` and
   `SG_CEXEC`, `va` rounded down and `va + len` rounded up, the overlap
   test, the hole search for `va` 0 from the stack segment's base
-  downward, exec's division of the list — is `attach.rs` (today one file
-  in each of `x86_64/src` and `aarch64/src`; its lift into `port/src` is
-  decided, D-14).  `Segments.attached` holds at most sixteen segments.
+  downward, exec's division of the list — is `port/src/attach.rs` (lifted by D-14).  `Segments.attached` holds at most sixteen segments.
   A record in the mapping log names its own leaf (`Attached` or
   `AttachedReadOnly`), so the first touch, fork's copy arm and exec's
   re-map all map a read-only segment's page read-only without the list;
@@ -322,10 +320,22 @@ aarch64 in its smoke gate.
   syscall buffer is refused.  `SG_RONLY` is the segment's, whole: a
   guarded stack is two adjacent segments, a one-page read-only one at
   the foot.  Fork shares a shared-class segment's resident records by
-  frame and copies every other attached record; since `9c8411e` it also
-  materialises every untouched page of a shared-class segment, so the
-  segment is shared whole (a lazily shared segment object replaces this
-  — D-16, its own plan).  Exec releases the `SG_CEXEC` segments and
+  frame and copies every other attached record.  **A shared-class
+  segment is one object with one page map** (09-05b, `sharedseg.rs` on
+  each architecture; the donor's `Segment`): the attached list's entry
+  carries a handle (`SharedId`: a slot and its generation), the slot
+  holds a `ProcLog` from a page's offset to its frame, and a page appears
+  at its first touch by whichever holder touches it — the fork costs the
+  pages resident in the parent, never the segment's size (until 09-05b
+  the fork materialised the whole segment, and on a 1 GiB guest a 2 GiB
+  segment could not be forked).  The frame is counted in `SHARED_PAGES`
+  (an ordered map since D-17): the segment one reference, each mapping
+  one, every count taken or given under the `rfmem` lock with a look at
+  the map; `segfree` frees its span for every holder (each leaf cleared
+  under `PROC_TABLE`, one shootdown, then the references); a holder's
+  detach, exec and exit give its handle back, and the last handle's
+  release drains the map and prints what went back.  Exec releases the
+  `SG_CEXEC` segments and
   those the new image meets, and carries the rest with their pages:
   their records come off the log and their leaves out of the table
   before the free, and go back after `install_image`.  `segdetach`

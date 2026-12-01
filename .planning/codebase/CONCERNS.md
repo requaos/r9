@@ -685,6 +685,15 @@ bound on a program's virtual size, not on stored files).
 - Migration plan: `xtask/src/std_overlay.rs` counts each anchor and has a drift
   guard; bump the pin and the overlay in one plan, never separately.
 
+**The growing table's slot (dated note, 2026-12-01):** RESOLVED by plan
+09-05b (`1f1f1c3`): `Slot::take` moved the table out of its box and freed
+the box inside a step while a lock-free reader on another CPU could hold
+a `&Table` into it — a latent use-after-free at every step of the mapping
+log and the page cache.  A published table now never moves (`Retired`,
+released in its drop after the readers leave).  A second finding, a
+move's first pass read without the block held, is `08bdf23` (awaiting the
+owner's word at this note).  `09-05b-SUMMARY.md` has both.
+
 **The Harvey userland supply:**
 - Risk: the chain image's C programs come from a GitHub input (`requaos/harvey`,
   locked at `c697666b…` in `flake.lock`), the owner's fork of a dormant upstream.

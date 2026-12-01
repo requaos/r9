@@ -1,0 +1,330 @@
+diff --git a/port/src/pagecache.rs b/port/src/pagecache.rs
+index 5556a29..5540450 100644
+--- a/port/src/pagecache.rs
++++ b/port/src/pagecache.rs
+@@ -85,7 +85,7 @@ use alloc::collections::{BTreeMap, VecDeque};
+ use alloc::vec::Vec;
+ 
+ use ds::tpht::TphtError;
+-use ds::tpht::growing::{Growth, GrowingTpht, Insert, Table};
++use ds::tpht::growing::{Growth, GrowingTpht, Insert, Retired, Table};
+ 
+ use crate::framestore::{FrameStore, Frames};
+ use crate::mcslock::{Lock, LockNode};
+@@ -296,7 +296,7 @@ impl<F: Frames> PageCache<F> {
+     /// Run `f` under `PAGE_CACHE`.  Whatever `f` puts in `freed` — a table
+     /// the structure no longer reaches — is dropped once the lock is gone:
+     /// its frames go back outside `PAGE_CACHE`, by the hundred.
+-    fn under<T>(&self, f: impl FnOnce(&mut CacheState<F>, &mut Vec<Table<WORDS, FrameStore<F>>>) -> T) -> T {
++    fn under<T>(&self, f: impl FnOnce(&mut CacheState<F>, &mut Vec<Retired<WORDS, FrameStore<F>>>) -> T) -> T {
+         let mut freed = Vec::new();
+         let node = LockNode::new();
+         let mut state = self.state.lock(&node);
+@@ -837,7 +837,7 @@ fn entered<F: Frames>(
+     key: PageKey,
+     pa: PhysAddr,
+     kind: PageKind,
+-    freed: &mut Vec<Table<WORDS, FrameStore<F>>>,
++    freed: &mut Vec<Retired<WORDS, FrameStore<F>>>,
+ ) {
+     state.droppable.push_back((key, pa, kind));
+     record_cache_insert();
+diff --git a/port/src/proclog.rs b/port/src/proclog.rs
+index dec910c..2e16a80 100644
+--- a/port/src/proclog.rs
++++ b/port/src/proclog.rs
+@@ -26,20 +26,26 @@
+ //!
+ //! *Who touches a log, and how.*  Two CPUs may touch one log at once: the
+ //! proc's own CPU; a syscall on any CPU that records pages in another
+-//! process's log (`brk`, for an RFMEM sibling); and the evictor on any CPU,
++//! process's log (`brk`, for an RFMEM sibling); the evictor on any CPU,
+ //! which reads a record by address and removes it, under the process
+-//! table's lock.  The rule the log keeps:
++//! table's lock; and — for a shared segment's page map (plan 09-05b) —
++//! every holder's CPU, placing a page's first appearance.  The rule the log
++//! keeps:
+ //!
+ //! - *Reads are lock-free.*  A lookup (every page fault asks "is this page
+ //!   mapped?") and a removal take no lock beyond a home block's seqlock and
+ //!   hold a reader ticket.  A walk takes the lock for one moment, to put
+ //!   the walking flag up and read the structure together, and holds no
+ //!   lock while it runs.
+-//! - *Inserts and every structural step run under the lock.*  The next
+-//!   table is built before the lock is taken, since no frame may be taken
+-//!   under it (the frame allocator runs the evictor, which takes the
+-//!   lock).  An insert from any CPU goes through [`ProcLog::insert`], so it
+-//!   is safe from any CPU.
++//! - *An insert that finds room is lock-free; every structural step runs
++//!   under the lock.*  [`ProcLog::get_or_insert`] places a record on its
++//!   home block from any CPU, a reader ticket out — the way a shared
++//!   segment's page map takes a page's first appearance (plan 09-05b).  When
++//!   the table must change, the steps run under the lock, as they do for
++//!   [`ProcLog::insert`], whose placement is under the lock as it always
++//!   was.  The next table is built before the lock is taken, since no frame
++//!   may be taken under it (the frame allocator runs the evictor, which
++//!   takes the lock).
+ //! - *A replaced table is freed once no reader can be in it.*  The step
+ //!   that empties a table hands it back, and it is dropped after the
+ //!   critical section, when no reader ticket is out.  A ticket is taken
+@@ -75,7 +81,7 @@ use core::sync::atomic::fence;
+ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+ use ds::tpht::TphtError;
+-use ds::tpht::growing::{Growth, GrowingTpht, Insert, Table};
++use ds::tpht::growing::{Growth, GrowingTpht, Insert, Placed as PlacedInTable};
+ 
+ use crate::framestore::{FrameStore, Frames};
+ use crate::mem::PAGE_SIZE_4K;
+@@ -220,8 +226,8 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
+     /// Fails only when a frame for the table cannot be had: the records
+     /// are unchanged then.
+     ///
+-    /// Safe from any CPU: the insert and every step on the structure run
+-    /// under the lock, and the next table is built before it.
++    /// The owner's insert: the placement and every step on the structure
++    /// run under the lock, and the next table is built before it.
+     pub fn insert(&mut self, record: R) -> Result<(), &'static str> {
+         let page = record.page();
+         debug_assert!(page & (PAGE_SIZE_4K - 1) == 0, "mapping log: {page:#x} is not a page");
+@@ -236,53 +242,107 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
+             }
+             match L::held(|| self.place(key, value)) {
+                 Ok(Placed::In) => break,
+-                Ok(Placed::Room { block, in_new }) => {
+-                    if in_new {
+-                        let walking = &self.walking;
+-                        Self::release(&self.readers, Self::stepped(walking, || self.table.finish()));
+-                    }
+-                    // The next table is built before the lock, and in that
+-                    // time the table it was doubled from may be replaced
+-                    // whole by another CPU.  It goes in only while it is
+-                    // still the double of the one it finds; otherwise it
+-                    // comes back unused and is built again, from the table
+-                    // that is there.
+-                    loop {
+-                        if self.table.replacing() {
+-                            // The block is one of the old table's own.
+-                            let walking = &self.walking;
+-                            Self::release(&self.readers, Self::stepped(walking, || self.table.move_to(block)));
+-                            break;
+-                        }
+-                        let mut next = Some(self.table.build_next().map_err(|_| NO_FRAME)?);
+-                        #[cfg(test)]
+-                        self.another_cpu_replaces_in_the_gap();
+-                        let walking = &self.walking;
+-                        let mut unused = None;
+-                        let replaced = Self::stepped(walking, || {
+-                            // A step runs its closure once, on the round that is not held off.
+-                            let next = next.take().expect("the next table is still to be installed");
+-                            let back = self.table.replace_with(next, block);
+-                            unused = back.unused;
+-                            back.replaced
+-                        });
+-                        Self::release(&self.readers, replaced);
+-                        let not_needed = unused.is_some();
+-                        Self::release(&self.readers, unused);
+-                        if !not_needed {
+-                            break;
+-                        }
+-                    }
+-                }
++                Ok(Placed::Room { block, in_new }) => self.make_room(block, in_new)?,
+                 Err(TAKEN) => continue,
+                 Err(reason) => return Err(reason),
+             }
+         }
++        self.step_if_due();
++        Ok(())
++    }
++
++    /// The record for `record`'s page: this one, placed now if the page had
++    /// none, or the one that was there.  A record is never replaced.
++    ///
++    /// Lock-free while the table has room: the record goes in on its home
++    /// block from any CPU, a reader ticket out.  Where the CPUs race to
++    /// place a page, one places it and the others get its record.  When the
++    /// table must change, the steps run under the lock as [`Self::insert`]'s
++    /// do and the placement is tried again.  Fails only when a frame for a
++    /// table cannot be had: the records are unchanged then.
++    pub fn get_or_insert(&self, record: R) -> Result<R, &'static str> {
++        let page = record.page();
++        debug_assert!(page & (PAGE_SIZE_4K - 1) == 0, "mapping log: {page:#x} is not a page");
++        let key = key_of(page);
++        let value = record.words();
++        debug_assert_eq!(value[0], key, "a record's first word is its page's number");
++        loop {
++            if self.table.needs_table() {
++                // Built before the lock: no frame may be taken under it.
++                let first = self.table.build_first().map_err(|_| NO_FRAME)?;
++                drop(L::held(|| self.table.install_first(first)));
++            }
++            // The ticket is out for the placement and no longer: a step
++            // waits for the readers to leave before it frees a table.
++            let placed = {
++                let _reader = Reader::enter(&self.readers);
++                self.table.insert_in_place(key, value)
++            };
++            match placed {
++                Ok(PlacedInTable::Now) => {
++                    self.step_if_due();
++                    return Ok(record);
++                }
++                Ok(PlacedInTable::There(existing)) => return Ok(R::from_words(key, existing[1])),
++                Ok(PlacedInTable::Full { block, in_new }) => self.make_room(block, in_new)?,
++                Err(TphtError::NoMemory) => return Err(NO_FRAME),
++                Err(TphtError::BadBlockCount) => return Err("mapping log: the table cannot double again"),
++                Err(TphtError::Exists) => unreachable!("a placement answers There for a key that is present"),
++                Err(TphtError::HomeFull | TphtError::BanksFull) => unreachable!("a full block asks for room"),
++            }
++        }
++    }
++
++    /// Make room for an entry whose home block is `block`, in the old
++    /// table's numbering unless a replacement is on and the entry is headed
++    /// for the new one (`in_new`), in which case that replacement is
++    /// finished first.  The steps run under the lock, each table built
++    /// before it.
++    fn make_room(&self, block: usize, in_new: bool) -> Result<(), &'static str> {
++        if in_new {
++            let walking = &self.walking;
++            Self::release(&self.readers, Self::stepped(walking, || self.table.finish()));
++        }
++        // The next table is built before the lock, and in that time the
++        // table it was doubled from may be replaced whole by another CPU.
++        // It goes in only while it is still the double of the one it finds;
++        // otherwise it comes back unused and is built again, from the table
++        // that is there.
++        loop {
++            if self.table.replacing() {
++                // The block is one of the old table's own.
++                let walking = &self.walking;
++                Self::release(&self.readers, Self::stepped(walking, || self.table.move_to(block)));
++                break;
++            }
++            let mut next = Some(self.table.build_next().map_err(|_| NO_FRAME)?);
++            #[cfg(test)]
++            self.another_cpu_replaces_in_the_gap();
++            let walking = &self.walking;
++            let mut unused = None;
++            let replaced = Self::stepped(walking, || {
++                // A step runs its closure once, on the round that is not held off.
++                let next = next.take().expect("the next table is still to be installed");
++                let back = self.table.replace_with(next, block);
++                unused = back.unused;
++                back.replaced
++            });
++            Self::release(&self.readers, replaced);
++            let not_needed = unused.is_some();
++            Self::release(&self.readers, unused);
++            if !not_needed {
++                break;
++            }
++        }
++        Ok(())
++    }
++
++    /// Move an old block once one is due, under the lock as every step.
++    fn step_if_due(&self) {
+         if self.table.step_due() {
+             let walking = &self.walking;
+             Self::release(&self.readers, Self::stepped(walking, || self.table.step()));
+         }
+-        Ok(())
+     }
+ 
+     /// Call `f` for every record, once each.  The owner's walk: while it
+@@ -338,7 +398,7 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
+     /// structure — do what that CPU may do in the time: begin a replacement
+     /// of its own and finish it.
+     #[cfg(test)]
+-    fn another_cpu_replaces_in_the_gap(&mut self) {
++    fn another_cpu_replaces_in_the_gap(&self) {
+         if !ANOTHER_CPU_REPLACES_IN_THE_GAP.with(|armed| armed.replace(false)) {
+             return;
+         }
+@@ -395,10 +455,11 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
+         }
+     }
+ 
+-    /// Free a table the structure no longer reaches, once no lock-free
+-    /// reader can be in it.  Outside the critical section: the frames go
+-    /// back by the hundred, and the lock is not held for that.
+-    fn release(readers: &AtomicUsize, table: Option<Table<WORDS, FrameStore<F>>>) {
++    /// Drop what a step handed back — a table the structure no longer
++    /// reaches — once no lock-free reader can be in it.  Outside the critical
++    /// section: the frames go back by the hundred, and the lock is not held
++    /// for that.
++    fn release<T>(readers: &AtomicUsize, table: Option<T>) {
+         if table.is_some() {
+             Self::wait_for_readers(readers);
+         }
+@@ -873,4 +934,68 @@ mod tests {
+         drop(log);
+         assert_eq!(outstanding(), before);
+     }
++
++    /// Plan 09-05b: a page's record is placed once, and whoever comes
++    /// second gets the record that is there — never a replacement.
++    #[test]
++    fn get_or_insert_places_a_page_once_and_answers_the_record_there() {
++        let before = outstanding();
++        let log = Log::new();
++        assert!(log.table.needs_table());
++        let mine = Rec { va: 0x20_0000, phys: frame(1), kind: 5 };
++        assert_eq!(log.get_or_insert(mine), Ok(mine), "the first appearance is placed");
++        assert!(!log.table.needs_table(), "the first table was built outside the lock and installed inside it");
++        assert_eq!(log.frames_held(), 2, "a small table is two frames");
++        let theirs = Rec { va: 0x20_0000, phys: frame(2), kind: 5 };
++        assert_eq!(log.get_or_insert(theirs), Ok(mine), "the second gets the first's record");
++        assert_eq!(log.get(0x20_0000), Some(mine));
++        assert_eq!(log.len(), 1);
++        let next = Rec { va: 0x20_1000, phys: frame(3), kind: 5 };
++        assert_eq!(log.get_or_insert(next), Ok(next));
++        assert_eq!(log.len(), 2);
++        drop(log);
++        assert_eq!(outstanding(), before);
++    }
++
++    /// Two CPUs place the same pages, each offering its own frame: a page
++    /// goes in once, the other CPU gets the record that went in, and the
++    /// table grows under them — every step through a shared reference.
++    #[test]
++    fn two_cpus_placing_the_same_pages_get_one_record_a_page() {
++        let log = Arc::new(Log::new());
++        let pages = 400;
++        let mine = AtomicUsize::new(0);
++        std::thread::scope(|scope| {
++            for cpu in 0..2usize {
++                let log = Arc::clone(&log);
++                let mine = &mine;
++                scope.spawn(move || {
++                    for i in 1..=pages {
++                        let va = 0x20_0000 + i * K;
++                        let offered = Rec { va, phys: frame(i * 10 + cpu), kind: 5 };
++                        match log.get_or_insert(offered) {
++                            Ok(found) if found == offered => {
++                                mine.fetch_add(1, Ordering::SeqCst);
++                            }
++                            Ok(found) => {
++                                let other = Rec { va, phys: frame(i * 10 + 1 - cpu), kind: 5 };
++                                assert_eq!(found, other, "the other CPU's record, never a third");
++                            }
++                            Err(reason) => panic!("get_or_insert: {reason}"),
++                        }
++                    }
++                });
++            }
++        });
++        assert_eq!(mine.load(Ordering::SeqCst), pages, "a page is placed exactly once");
++        assert_eq!(log.len(), pages);
++        for i in 1..=pages {
++            let found = log.get(0x20_0000 + i * K).expect("every page is in");
++            assert!(found.phys == frame(i * 10) || found.phys == frame(i * 10 + 1), "one of the two frames offered");
++        }
++        assert!(log.blocks() > 16, "the table grew under the two CPUs");
++        let mut walked = 0;
++        log.for_each(|_| walked += 1);
++        assert_eq!(walked, pages, "a walk meets every record once");
++    }
+ }

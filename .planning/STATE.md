@@ -878,8 +878,47 @@ Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-m
   `nix/`, `.github` and `.planning` in Harvey); the arm64 `STAGE_SRCS`
   comment's "stage-build.sh:54" was line 44 at both pins.  Every hash in
   the fix was read from the lock, not typed.
-  **Next, when the owner says so: plan 09-05b executed — its first diff is the table's,
-  shown before it lands; then plan 09-06.**
+  **The owner's readings came the same hour (D-17 a `BTreeMap`, D-18 the
+  first appearance's lock, D-19 no churn leg), and then "go ahead and push"
+  (pushed: `f046fa8` = `origin/main`) and "don't worry about CI, just start
+  working on the plan".**
+  **CI on `f046fa8`: left alone at the owner's word.**
+  **2026-12-01 — plan 09-05b EXECUTED, committed on `main`, not pushed
+  (`09-05b-SUMMARY.md`).**  `72977c6` the count's home (a `BTreeMap` on
+  both arches: a hundred thousand pages 0.04 s where the scan took 7.1 s);
+  the three diffs written in a worktree and shown — the table's steps
+  through `&self` with `insert_in_place`, the log's `get_or_insert`, the
+  handle — and committed at the owner's word as `1f1f1c3`, `cf86e42`,
+  `9611cff`, each intermediate built from a clean worktree; then
+  `e35cfe0` x86_64's kernel side, `706b16c` the leg `segshare`, `48f803d`
+  aarch64's.  The fork's sweep of `9c8411e` is deleted on both: a shared
+  segment is one object with one page map, a page appears at its first
+  touch by whichever holder touches it.  RED kept (`09-05b-RED.log`: on
+  `72977c6` the fork of a 2 GiB segment on the 1 GiB guest fails in the
+  allocator); GREEN twice under KVM and once under TCG, forty stages, the
+  other x86_64 gates and aarch64 smoke and net-smoke green; check, the
+  four clippy legs at their counts, 1,459 tests, aarch64's 90 and 106;
+  Miri over the table module with all sixty-four seeds (in chunks of
+  sixteen: all at once outgrow this host's memory).  **The findings, each
+  in the summary:** `Slot::take` freed the table's box inside a step while
+  a lock-free reader could hold a reference into it — a latent
+  use-after-free in the mapping log and the page cache since the table
+  landed, fixed by `Retired` (a published table never moves); `remove`
+  counted an entry twice under a step; a move's second pass asserted an
+  entry a lock-free removal may have taken; the first placement read two
+  atomics in sequence and took the table for settled and empty; a lost
+  placement's count stayed on when the next run asked for room; the rank
+  check caught the slot lock under `PROC_TABLE` on the first boot (locks
+  nest in strictly increasing rank: the scan and the take are two
+  sections); a lock node reused on a second queue corrupted the MCS queue;
+  a consumer that never steps floods the new table's banks.
+  **One `ds/src/tpht` diff found after the approved three awaits the
+  owner's word: `08bdf23` in the worktree — a move's first pass held the
+  block as a writer does (it read as a seqlock reader; a lock-free insert
+  could land between the passes and be taken out uncopied; Miri seeds 16
+  and 35 showed it).  With it, Miri's sixty-four seeds are clean.**
+  **Next, when the owner says so: the word on `08bdf23` (cherry-picked
+  after `48f803d`), a push of the seven, then plan 09-06.**
   Meanwhile the owner runs the aarch64 HVF series on the Mac (section 3 of
   `05-OWNER-STOP-4.md`).
 - **Phase 6 — its fifteen questions are answered (2026-11-29; `06-CONTEXT.md`, D-01 to D-15).**

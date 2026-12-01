@@ -1,0 +1,15 @@
+# Plan 09-05b — the RED (IG-V01), 2026-12-01T13:34Z
+# kernel: main at 72977c6 (before the plan: the fork sweep of 9c8411e at work); image: the chain with /bin/segshare (built in the plan's worktree); q35 at -smp 2, 1024M, KVM
+# driver: gates/x86_64/std-r9.expect with the segshare stages
+
+## the guest's segshare lines
+% /bin/segshare
+segshare: a shared segment of 2147483648 bytes at 0x7fff7efff000
+segshare: rfork failed: fault: phys page alloc failed
+
+## the driver's last stages
+process 9 exited: ""std-r9-x64: stage ok — segtest-exited
+% std-r9-x64: stage ok — segtest-prompt
+segshare: a shared segment of 2147483648 bytes at 0x7ffstd-r9-x64: stage ok — segshare-attached
+% std-r9-x64: TIMEOUT at stage: segshare-forked
+== rc=1 iso in /home/req/code/r9/target/ap-debug/05b/run.7LQVnc kernel=/home/req/code/r9/target/ap-debug/supply-kernel-x64-today

@@ -319,7 +319,7 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | STD-07 | Phase 9 | Pending |
 | STD-K01 | Phase 9 | Done 2026-11-30 (plans 09-02, 09-03) |
 | STD-K02 | Phase 9 | Done 2026-11-30 (plan 09-04) |
-| STD-K03 | Phase 9 | Done 2026-11-30 (plan 09-05; aarch64's gate leg with plan 09-14) |
+| STD-K03 | Phase 9 | Done 2026-11-30 (plan 09-05; aarch64's gate leg with plan 09-14); a shared segment is one object with a page map since 2026-12-01 (plan 09-05b, `09-05b-SUMMARY.md`) |
 | STD-K04 | Phase 9 | Pending |
 | STD-K05 | Phase 9 | Pending |
 | KDEV-01 | Phase 10 | Pending |
