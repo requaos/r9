@@ -371,7 +371,128 @@ send "\} <>\[4\]/net/tcp/clone\r"
 stage tcp-echo-response {netip: tcp echo ok}
 stage tcp-prompt        {% }
 
-# 8. the completion marker: typed echo, two-occurrence (the typed
+# 8. the v6 leg (plan 09-06, STD-K04): TCP and UDP over IPv6 inside the
+#    guest.  The loopback medium — the fixture's, still bound with
+#    127.0.0.1 — takes ::1 beside it (`add ::1 /128`: the venue the plan
+#    measured; no slirp prefix is needed).  Then the echo servers answer
+#    over v6: tcpecho (!7, still running from the tcp leg) to the
+#    bracketed dial text — the kernel's own line for it is required — and
+#    to the unbracketed one; udpecho (headers mode) to a v6 datagram; and
+#    a listen announces on [::1].  Until the plan each was "bad ip
+#    address syntax" (09-06-RED.log).  Markers a typed line carries stage
+#    two-occurrence (typed echo, then output); a block's markers stage
+#    once (the continuation stages consumed the typed lines).
+send {lc=`{grep -l 'device loopback' /net/ipifc/[0-9]*/status | sed 's#.*/ipifc/##; s#/status##'}}
+send "\r"
+stage v6-lc-prompt {% }
+send "echo add ::1 /128 > /net/ipifc/\$lc/ctl\r"
+stage v6-add-echoed {add ::1 /128}
+stage v6-add-prompt {% }
+send "grep -s '^::1 ' /net/ipselftab && echo netip: v6 selftab ok || echo netip: 'FAIL' v6selftab\r"
+stage v6-selftab-echoed {netip: v6 selftab ok}
+stage v6-selftab        {netip: v6 selftab ok}
+stage v6-selftab-prompt {% }
+
+# the tcp client block over ::1, fd 4 held: the bracketed dial text,
+# then the unbracketed one, each echoed by tcpecho.
+send "v6tag=netip-v6-tcp-probe-09-06\r"
+stage v6-tag-prompt {% }
+send "{\r"
+stage v6-c1 {\t}
+send {t=`{cat <[0=4]}; d=/net/tcp/$t/data}
+send "\r"
+stage v6-c2 {\t}
+send {echo connect '[::1]!7' >[1=4]}
+send "\r"
+stage v6-c3 {\t}
+send {echo $v6tag > $d}
+send "\r"
+stage v6-c4 {\t}
+send {reply=`{dd -if $d -bs 512 -count 1 >[2]/dev/null}}
+send "\r"
+stage v6-c5 {\t}
+send {if (~ $reply $v6tag) echo netip: v6 tcp echo ok}
+send "\r"
+stage v6-c6 {\t}
+send {if (! ~ $reply $v6tag) echo netip: 'FAIL' v6tcpcompare}
+send "\r"
+stage v6-c7 {\t}
+send {echo connect ::1!7 >[1=4]}
+send "\r"
+stage v6-c8 {\t}
+send {echo v6-unbracketed > $d}
+send "\r"
+stage v6-c9 {\t}
+send {reply=`{dd -if $d -bs 512 -count 1 >[2]/dev/null}}
+send "\r"
+stage v6-c10 {\t}
+send {if (~ $reply v6-unbracketed) echo netip: v6 tcp unbracketed ok}
+send "\r"
+stage v6-c11 {\t}
+send {if (! ~ $reply v6-unbracketed) echo netip: 'FAIL' v6tcpunbracketed}
+send "\r"
+stage v6-c12 {\t}
+send {echo PROBE-V6-TCP `{cat /net/tcp/$t/local} `{cat /net/tcp/$t/remote}}
+send "\r"
+stage v6-c13 {\t}
+send "\} <>\[4\]/net/tcp/clone\r"
+stage v6-bracket-line {devip: tcp connect \[::1\]: the bracketed dial text}
+stage v6-tcp-echo    {netip: v6 tcp echo ok}
+stage v6-tcp-unbr    {netip: v6 tcp unbracketed ok}
+stage v6-tcp-local   {PROBE-V6-TCP ::1![0-9]+ ::1!7}
+stage v6-tcp-prompt  {% }
+
+# the udp client block over ::1 to udpecho (headers mode), the
+# server's port read back from the file tree as the fixture does.
+send {uport=''; while (~ $uport '') { for (d in /net/udp/[0-9]*) { loc=`{cat $d/local >[2]/dev/null}; if (~ $loc *!*) { p=`{echo $loc | sed 's/.*!//'}; if (! ~ $p '' 0) uport=$p } } }}
+send "\r"
+stage v6-uport-prompt {% }
+send "{\r"
+stage v6-u1 {\t}
+send {u=`{cat <[0=4]}}
+send "\r"
+stage v6-u2 {\t}
+send {echo connect '[::1]!'$uport >[1=4]}
+send "\r"
+stage v6-u3 {\t}
+send {echo PROBE-V6-UDP > /net/udp/$u/data}
+send "\r"
+stage v6-u4 {\t}
+send {reply=`{dd -if /net/udp/$u/data -bs 512 -count 1 >[2]/dev/null}}
+send "\r"
+stage v6-u5 {\t}
+send {if (~ $reply PROBE-V6-UDP) echo netip: v6 udp echo ok}
+send "\r"
+stage v6-u6 {\t}
+send {if (! ~ $reply PROBE-V6-UDP) echo netip: 'FAIL' v6udpcompare}
+send "\r"
+stage v6-u7 {\t}
+send {echo PROBE-V6-UDP-REMOTE `{cat /net/udp/$u/remote}}
+send "\r"
+stage v6-u8 {\t}
+send "\} <>\[4\]/net/udp/clone\r"
+stage v6-udp-echo   {netip: v6 udp echo ok}
+stage v6-udp-remote {PROBE-V6-UDP-REMOTE ::1![0-9]+}
+stage v6-udp-prompt {% }
+
+# a listen announced on the bracketed v6 address: the conv's local
+# names ::1 and the port.
+send "{\r"
+stage v6-a1 {\t}
+send {s=`{cat <[0=4]}}
+send "\r"
+stage v6-a2 {\t}
+send {echo announce '[::1]!6001' >[1=4]}
+send "\r"
+stage v6-a3 {\t}
+send {echo PROBE-V6-ANNOUNCE `{cat /net/tcp/$s/local}}
+send "\r"
+stage v6-a4 {\t}
+send "\} <>\[4\]/net/tcp/clone\r"
+stage v6-announce  {PROBE-V6-ANNOUNCE ::1!6001}
+stage v6-ann-prompt {% }
+
+# 9. the completion marker: typed echo, two-occurrence (the typed
 #    command's echo first, then the echo binary's OUTPUT — a missing
 #    echo OR a missing output fails its own stage; smoke-r9.expect's
 #    echo round-trip discipline).
@@ -380,7 +501,7 @@ stage marker-echoed   {NET-SMOKE: ALL STAGES PASS}
 stage marker-response {NET-SMOKE: ALL STAGES PASS}
 stage marker-prompt   {% }
 
-# 9. pid-warning-absent: #c/pid resolved getpid() all boot, so init's
+# 10. pid-warning-absent: #c/pid resolved getpid() all boot, so init's
 #    pri-10 write named the REAL pid — the designed-degradation
 #    warning's pid-0 ctl path fragment must be ABSENT from the whole
 #    capture (its presence proves getpid() failed and the write
@@ -396,7 +517,7 @@ if {[string match "*#p/0/ctl*" $whole]} {
 }
 puts stderr "smoke-r9-net: stage ok — pid-warning-absent (no #p/0/ctl in the capture)"
 
-# 10. nic-bind: D-10's end state — the composed boot bound the always-on
+# 11. nic-bind: D-10's end state — the composed boot bound the always-on
 #     virtio-net NIC (the static + dhcp legs above drive it for real).
 #     The driver's bind line must be PRESENT in the whole capture.
 if {![string match "*#l0: virtio: 1000Mbps: *" $whole]} {
