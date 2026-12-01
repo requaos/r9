@@ -884,6 +884,12 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
     /// it maps onto are empty until it moves: a key of the old block lives in
     /// the old table exactly while its block is at or past the watermark, so
     /// no entry of the new table is one of its keys yet.
+    ///
+    /// The first pass holds the block as a writer does
+    /// ([`FlattenedTphtShard::for_each_in_block_held`]); the second takes
+    /// out every entry the block holds when it comes, a lock-free insert
+    /// that landed after the first pass included — that insert's own
+    /// placement saw the step and places again where the key lives now.
     fn move_one(&self) -> Option<Retired<WORDS, S>> {
         let block = self.watermark.load(Ordering::Relaxed);
         let old_blocks = {
@@ -895,8 +901,10 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
                     .insert(key, value, |candidate| candidate[0] == key)
                     .expect("a doubled table has room for the block it takes over");
             };
-            old.shard.for_each_home_in_block(block, |value: [u64; WORDS]| moved(value[0], value));
-            old.shard.for_each_spilled_in_block(block, &mut moved);
+            // With the block held: what is read here is what the second
+            // pass takes out, and an insert that reaches the block after
+            // this has seen the step, and starts again.
+            old.shard.for_each_in_block_held(block, |key, value| moved(key, value));
             // Tests: what the test armed, between the two loops.
             #[cfg(test)]
             if let (4, key) = AFTER_THE_COPY.get() {

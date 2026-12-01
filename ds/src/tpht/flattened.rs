@@ -685,6 +685,37 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
         }
     }
 
+    /// Call `f` with every entry of `block`, at home and on its chain,
+    /// with the block held as a writer holds it: its seqlock is taken for
+    /// the whole read.  A move's first pass reads a block this way — what
+    /// it reads here is what it takes out in its second — and an insert or
+    /// a removal that reaches the block meanwhile waits on the seqlock and,
+    /// taking it after this, has seen the step that moves the block (the
+    /// unlock is a release, its lock an acquire).  Read as
+    /// [`Self::for_each_home_in_block`] reads, a snapshot under no lock, a
+    /// lock-free insert could land between the two passes and be taken out
+    /// uncopied, and its own check miss the step: Miri's finding on the
+    /// first shape of plan 09-05b.
+    pub fn for_each_in_block_held(&self, block: usize, mut f: impl FnMut(u64, [u64; WORDS])) {
+        let header = self.home.header(block);
+        let generation = Self::lock(header);
+        let occupied = header.occupied_mask.load(Ordering::Relaxed);
+        for slot in 0..HOME_SLOTS {
+            if occupied & (1u16 << slot) == 0 {
+                continue;
+            }
+            let Some(ptr) = TinyPtr::new(header.tiny_ptrs[slot].load(Ordering::Relaxed)) else {
+                continue;
+            };
+            let value = self.read_value(self.slot_index(block, ptr));
+            f(value[0], value);
+        }
+        if let Some(overflow) = &self.overflow {
+            overflow.for_each_in_block(block, &mut f);
+        }
+        Self::unlock(header, generation);
+    }
+
     /// Yield `(key, value)` of every entry in the overflow chains, block by
     /// block.  Nothing for a home-only shard.
     pub fn for_each_spilled(&self, mut f: impl FnMut(u64, [u64; WORDS])) {
