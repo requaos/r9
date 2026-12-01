@@ -895,7 +895,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
         let old_blocks = {
             let old = self.old.get()?;
             let current = self.current.get().expect("a table is being replaced, so one is waiting");
-            let mut moved = |key: u64, value: [u64; WORDS]| {
+            let moved = |key: u64, value: [u64; WORDS]| {
                 current
                     .shard
                     .insert(key, value, |candidate| candidate[0] == key)
@@ -904,7 +904,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             // With the block held: what is read here is what the second
             // pass takes out, and an insert that reaches the block after
             // this has seen the step, and starts again.
-            old.shard.for_each_in_block_held(block, |key, value| moved(key, value));
+            old.shard.for_each_in_block_held(block, moved);
             // Tests: what the test armed, between the two loops.
             #[cfg(test)]
             if let (4, key) = AFTER_THE_COPY.get() {
