@@ -90,6 +90,14 @@ path = "/amd64/bin/segtest"
 source = "rust"
 from = "target/std/x86_64/segtest.aout"
 
+# The lazily shared segment's leg (Phase 9, plan 09-05b, STD-K03): raw as
+# segtest, built by the same step — a shared segment twice the gate
+# guest's memory, attached and forked.
+[[file]]
+path = "/amd64/bin/segshare"
+source = "rust"
+from = "target/std/x86_64/segshare.aout"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"

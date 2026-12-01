@@ -212,6 +212,30 @@ stage segtest-detached {segtest: detached 0 0}
 stage segtest-exited {process [0-9]+ exited: ""}
 stage segtest-prompt {% }
 
+# --- 4b. a lazily shared segment (plan 09-05b, STD-K03) -----------------
+# /bin/segshare is the image's third r9-built member, raw as segtest.  A
+# shared segment twice the guest's memory is attached and forked: the fork
+# costs the pages resident in the parent, never the segment's size (until
+# this plan the kernel materialised the whole segment, and the fork of a
+# 2 GiB segment on a 1 GiB guest failed).  Then the child's writes are the
+# parent's to read, the child's segfree frees the page for the parent too,
+# and the segment lives while one holder does.
+slow "/bin/segshare"
+stage segshare-attached {segshare: a shared segment of 2147483648 bytes at 0x[0-9a-f]+}
+stage segshare-forked {segshare: forked}
+stage segshare-cross {segshare: the child's page 1 reads 0xfeedface, its page 700 reads 0xbeef0700}
+stage segshare-freed {segshare: the child freed page 1: the parent reads 0}
+stage segshare-detached {segshare: the parent detached 0}
+# The child's detach is the big segment's last handle: the kernel says
+# what went — four pages (0, the last and 700, and page 1 again: the
+# parent's read after the free is a touch, and a fresh zero page), four
+# frames — and the signals' segment goes with the parent's.
+stage segshare-released {shared segment [0-9]+\.[0-9]+: released, pages 4, frames back 4}
+stage segshare-child {segshare: the child freed page 1 \(0\) and reads 0; after the parent's detach its page 700 reads 0xbeef0700; detached 0}
+stage segshare-exited {process [0-9]+ exited: ""}
+stage segshare-signals {shared segment [0-9]+\.[0-9]+: released, pages 1, frames back 1}
+stage segshare-prompt {% }
+
 # --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
 # rc's function `f` forks twice at every level and prints `spawn` at each
 # leaf; its argument list loses one word per level.  Eleven words are

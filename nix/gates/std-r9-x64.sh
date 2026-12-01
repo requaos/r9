@@ -21,6 +21,13 @@
 #     the segattach family's leg (plan 09-05, STD-K03): a stack with a
 #     one-page read-only segment at its foot, a child dying by name on it,
 #     segfree, a shared segment across a fork, the refusals, detach;
+#   * `/bin/segshare` — the image's third r9-built member, raw as
+#     segtest — carries the lazily shared segment's leg (plan 09-05b,
+#     STD-K03): a shared segment twice the guest's memory is attached and
+#     forked (the fork costs the pages resident, never the segment's size),
+#     the child's writes are the parent's, the child's segfree frees the
+#     page for the parent too, and the kernel says what each segment gave
+#     back at its last handle's release;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -112,7 +119,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — and /bin/segtest — a raw program on the segattach family (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — and /bin/segshare — a raw program on the lazily shared segment (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
