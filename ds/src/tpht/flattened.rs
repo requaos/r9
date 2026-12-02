@@ -19,10 +19,24 @@
 //!
 //! This writer assigns tiny pointers `1..=16` — the block's own window — so
 //! `spilled_mask` stays zero; it is maintained anyway so the field means what
-//! the layout says.  Neighbourhood displacement through `17..=255` and
-//! clock-nibble eviction are not Phase 3 requirements: `deref_tiny` resolves
-//! the full pointer range from one arena slot read with no header probe
-//! (DS-03) and `clock_nibbles` is initialised to zero and otherwise unused.
+//! the layout says.  Neighbourhood displacement through `17..=255` is not
+//! a Phase 3 requirement: `deref_tiny` resolves the full pointer range from
+//! one arena slot read with no header probe (DS-03).
+//!
+//! **The clock (plan 17-01, MEM-19).**  The header's reserved word,
+//! [`TphtBucketHeader::clock_nibbles`], is sixteen 4-bit counters, one a
+//! home slot: the block's clock.  An entry enters at
+//! [`CLOCK_INSERTED`], a hit through [`FlattenedTphtShard::touch`] takes
+//! its slot to [`CLOCK_TOUCHED`], a removal zeroes it, and
+//! [`FlattenedTphtShard::sweep_home`] — one writer section — names the
+//! coldest occupied slots and ages every occupied slot by one.  A cache
+//! built on the shard sweeps when a block is full or memory is short, and
+//! the second chance is the fifteen sweeps a touched entry lives through.
+//! A table that never sweeps (every mapping log) pays one atomic
+//! read-modify-write an insert and a removal, on a line each already
+//! writes.  Clock-nibble eviction was not a Phase 3 requirement: from
+//! DS-01 to 2026-12-01 the word was "initialised to zero and otherwise
+//! unused".
 //!
 //! **Home block and spill.**  A key's home block is the low `index_bits` of
 //! the mixed Feistel half.  A block with banks places up to `SPILL_THRESHOLD`
@@ -101,6 +115,63 @@ impl IndexChoice {
     }
 }
 
+/// The counter a home slot is given when an entry is inserted (plan
+/// 17-01): mid-life, neither the coldest of a block at once nor immune.
+pub const CLOCK_INSERTED: u8 = 7;
+
+/// The counter a touched slot is taken to (plan 17-01): fifteen sweeps of
+/// its block before it is as cold as an entry nobody touched for eight.
+pub const CLOCK_TOUCHED: u8 = 15;
+
+/// How many of a block's coldest entries one sweep names (plan 17-01):
+/// the consumer checks each outside the block for a pin or a mapping
+/// still being installed, and the next is tried when one is refused.
+pub const SWEEP_CANDIDATES: usize = 3;
+
+/// One entry a sweep named: its home tiny pointer and its counter as it
+/// was before the sweep aged the block (plan 17-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cold {
+    /// The entry's tiny pointer, `1..=16`: its words are
+    /// `read_slot((block << 4) | ptr - 1)`.
+    pub ptr: TinyPtr,
+    /// The slot's counter before this sweep aged it.
+    pub counter: u8,
+}
+
+/// What one sweep of a home block found (plan 17-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sweep {
+    /// The block holds no entry.
+    Empty,
+    /// Every entry is young: the lowest counter is at or above the floor
+    /// the caller named, and the sweep wrote nothing — no counter aged.
+    Young {
+        /// The lowest counter among the occupied slots.
+        lowest: u8,
+    },
+    /// Up to [`SWEEP_CANDIDATES`] of the block's coldest entries, lowest
+    /// counter first; every occupied slot has aged by one.
+    Cold {
+        /// The coldest entries, the unused ones counter 0 and pointer 1.
+        coldest: [Cold; SWEEP_CANDIDATES],
+        /// How many of `coldest` are named: the block's occupancy, at most
+        /// three.
+        len: usize,
+    },
+}
+
+impl Sweep {
+    /// The entries the sweep named, coldest first; none for an empty or a
+    /// young block.
+    pub fn coldest(&self) -> &[Cold] {
+        match self {
+            Sweep::Cold { coldest, len } => &coldest[..*len],
+            _ => &[],
+        }
+    }
+}
+
 /// The 16-slot, 64-byte home block header of guide section 5.2.
 #[repr(C, align(64))]
 pub struct TphtBucketHeader {
@@ -114,7 +185,7 @@ pub struct TphtBucketHeader {
     quotients: [AtomicU16; HOME_SLOTS],
     /// Each entry's tiny pointer (`1..=255`, 0 = empty).
     tiny_ptrs: [AtomicU8; HOME_SLOTS],
-    /// Sixteen 4-bit clock/aging counters (unused in Phase 3).
+    /// Sixteen 4-bit clock counters, one a home slot (plan 17-01).
     clock_nibbles: AtomicU64,
 }
 
@@ -133,6 +204,25 @@ impl TphtBucketHeader {
             tiny_ptrs: [const { AtomicU8::new(0) }; HOME_SLOTS],
             clock_nibbles: AtomicU64::new(0),
         }
+    }
+
+    /// Slot `slot`'s counter, the low nibble slot 0.
+    #[inline]
+    fn nibble(&self, slot: usize) -> u8 {
+        ((self.clock_nibbles.load(Ordering::Relaxed) >> (slot * 4)) & 0xF) as u8
+    }
+
+    /// Take slot `slot`'s counter to `value`: one read-modify-write on the
+    /// word, so a touch and a sweep on different slots of one block lose
+    /// neither.
+    #[inline]
+    fn set_nibble(&self, slot: usize, value: u8) {
+        let shift = slot * 4;
+        self.clock_nibbles
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                Some((word & !(0xFu64 << shift)) | (u64::from(value) << shift))
+            })
+            .expect("the clock word holds counters, never a poison");
     }
 }
 
@@ -351,6 +441,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
                 header.tiny_ptrs[slot].store(ptr.get(), Ordering::Release);
                 Self::set_spilled(header, slot, ptr);
                 header.occupied_mask.store(occupied | (1u16 << slot), Ordering::Release);
+                header.set_nibble(slot, CLOCK_INSERTED);
                 Ok(Some(ptr))
             }
         } else {
@@ -466,6 +557,7 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
             header.quotients[slot].store(0, Ordering::Release);
             Self::clear_spilled(header, slot);
             header.occupied_mask.store(occupied & !(1u16 << slot), Ordering::Release);
+            header.set_nibble(slot, 0);
             removed = true;
             break;
         }
@@ -474,6 +566,101 @@ impl<const WORDS: usize, P: Probe, S: TphtStore<WORDS>> FlattenedTphtShard<WORDS
         }
         Self::unlock(header, generation);
         removed
+    }
+
+    /// Note a hit on a home entry (plan 17-01): the slot's counter goes to
+    /// [`CLOCK_TOUCHED`].  One load of the clock word, and one
+    /// read-modify-write only while the counter is below that — a hot
+    /// entry stops writing its line after its first touch a cycle.
+    ///
+    /// No writer section: the word's every writer is a read-modify-write,
+    /// so a touch loses no sweep and no sweep loses a touch (which then
+    /// reads the word again).  A touch whose entry left between the lookup
+    /// and this call lands on the slot's next occupant, and gives it a
+    /// longer life: nothing else.
+    pub fn touch(&self, key: u64, ptr: TinyPtr) {
+        let (block, _) = self.split_key(key);
+        let slot = ptr.get() as usize - 1;
+        debug_assert!(slot < HOME_SLOTS);
+        let header = self.home.header(block);
+        if header.nibble(slot) != CLOCK_TOUCHED {
+            header.set_nibble(slot, CLOCK_TOUCHED);
+        }
+    }
+
+    /// Sweep home block `block` (plan 17-01): one writer section on the
+    /// block's header.  The lowest counter among the occupied slots is
+    /// taken; with `min_before` set to a floor `t` and that lowest at or
+    /// above it, the sweep answers [`Sweep::Young`] and writes nothing — a
+    /// block whose coldest entry was touched within its last sweeps is
+    /// left alone and not aged.  Otherwise it answers the
+    /// [`SWEEP_CANDIDATES`] coldest occupied slots, lowest counter first,
+    /// each with its counter as it was, and ages every occupied slot by
+    /// one (zero stays zero), reading the word again if a touch landed in
+    /// the section.  An empty block answers [`Sweep::Empty`].
+    ///
+    /// The sweep reads no entry and calls nothing: whether a named entry
+    /// may go is the consumer's, outside the section — a pinned frame or a
+    /// mapping still being installed is checked through
+    /// [`Self::read_slot`] on the candidate's slot id, and the next
+    /// candidate is tried when one is refused.
+    pub fn sweep_home(&self, block: usize, min_before: Option<u8>) -> Sweep {
+        let header = self.home.header(block);
+        let generation = Self::lock(header);
+        let none = || Cold { ptr: TinyPtr::new(1).expect("one is a tiny pointer"), counter: 0 };
+        let mut coldest = [none(); SWEEP_CANDIDATES];
+        let sweep = loop {
+            let occupied = header.occupied_mask.load(Ordering::Relaxed);
+            if occupied == 0 {
+                break Sweep::Empty;
+            }
+            let clocks = header.clock_nibbles.load(Ordering::Relaxed);
+            self.probe.header_read();
+            // The lowest counter, and the three coldest slots by counter
+            // then by position: at most sixteen, insertion order is enough.
+            let mut lowest = 16u8;
+            coldest.fill(Cold { ptr: TinyPtr::new(1).expect("one is a tiny pointer"), counter: 16 });
+            let mut len = 0usize;
+            for slot in 0..HOME_SLOTS {
+                if occupied & (1u16 << slot) == 0 {
+                    continue;
+                }
+                let counter = ((clocks >> (slot * 4)) & 0xF) as u8;
+                lowest = lowest.min(counter);
+                let ptr = TinyPtr::new((slot + 1) as u8).expect("a home slot index is 1..=16");
+                let at = coldest.iter().position(|cold| counter < cold.counter).unwrap_or(SWEEP_CANDIDATES);
+                if at < SWEEP_CANDIDATES {
+                    coldest.copy_within(at..SWEEP_CANDIDATES - 1, at + 1);
+                    coldest[at] = Cold { ptr, counter };
+                }
+                len += 1;
+            }
+            if min_before.is_some_and(|floor| lowest >= floor) {
+                break Sweep::Young { lowest };
+            }
+            // Age every occupied slot by one; a touch that landed since the
+            // read makes the store fail, and the word is read again.
+            let mut aged = clocks;
+            for slot in 0..HOME_SLOTS {
+                if occupied & (1u16 << slot) != 0 {
+                    let shift = slot * 4;
+                    aged = (aged & !(0xFu64 << shift)) | (((clocks >> shift) & 0xF).saturating_sub(1) << shift);
+                }
+            }
+            if header
+                .clock_nibbles
+                .compare_exchange(clocks, aged, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let named = len.min(SWEEP_CANDIDATES);
+                for cold in &mut coldest[named..] {
+                    *cold = none();
+                }
+                break Sweep::Cold { coldest, len: named };
+            }
+        };
+        Self::unlock(header, generation);
+        sweep
     }
 
     /// Resolve a value from a `(key, tiny_ptr)` pair in **exactly one arena
@@ -1977,5 +2164,201 @@ mod tests {
             (1, 0),
             "remove's clearing write is not an arena read; the fast path is still (1, 0) (DS-03)"
         );
+    }
+
+    // ---- The clock (plan 17-01, MEM-19): touch, sweep, age ----------------
+    //
+    // A home-only shard of one block: every key's home is block 0, and every
+    // entry sits in a home slot with a counter of the reserved word.
+
+    type Clock = FlattenedTphtShard<2, NoProbe, BoxedStore<2>>;
+
+    fn one_block() -> Clock {
+        FlattenedTphtShard::with_banks(1, 0).expect("one block is a valid block count")
+    }
+
+    /// `n` distinct keys.
+    fn clock_keys(n: u64) -> Vec<u64> {
+        (1..=n).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect()
+    }
+
+    /// Insert `n` distinct keys at home and answer their tiny pointers.
+    fn fill<P: Probe>(shard: &FlattenedTphtShard<2, P, BoxedStore<2>>, n: u64) -> Vec<(u64, TinyPtr)> {
+        clock_keys(n)
+            .into_iter()
+            .map(|key| {
+                let ptr = shard
+                    .insert(key, [key, !key], |v| v[0] == key)
+                    .expect("the keys fit")
+                    .expect("a home-only shard places every key at home");
+                (key, ptr)
+            })
+            .collect()
+    }
+
+    /// The counter a sweep reported for `ptr`, if it named that entry.
+    fn reported(sweep: &Sweep, ptr: TinyPtr) -> Option<u8> {
+        sweep.coldest().iter().find(|cold| cold.ptr == ptr).map(|cold| cold.counter)
+    }
+
+    #[test]
+    fn an_empty_block_sweeps_to_empty() {
+        let shard = one_block();
+        assert_eq!(shard.sweep_home(0, None), Sweep::Empty);
+        assert_eq!(shard.sweep_home(0, Some(8)), Sweep::Empty);
+    }
+
+    #[test]
+    fn a_touch_answers_young_where_no_touch_answered_cold() {
+        let shard = one_block();
+        let entries = fill(&shard, 4);
+        // Nothing touched: every counter is CLOCK_INSERTED, below the floor.
+        let sweep = shard.sweep_home(0, Some(8));
+        assert!(matches!(sweep, Sweep::Cold { len: 3, .. }), "{sweep:?}");
+        for (key, ptr) in &entries[..3] {
+            assert_eq!(reported(&sweep, *ptr), Some(CLOCK_INSERTED), "{key}");
+        }
+        // Every entry touched since: above the floor, and the sweep writes
+        // nothing — no counter aged.
+        for (key, ptr) in &entries {
+            shard.touch(*key, *ptr);
+        }
+        assert_eq!(shard.sweep_home(0, Some(8)), Sweep::Young { lowest: CLOCK_TOUCHED });
+        // The skipped sweep aged nothing: the next one reports all fifteen.
+        let sweep = shard.sweep_home(0, None);
+        assert!(entries.iter().all(|(_, ptr)| reported(&sweep, *ptr) != Some(CLOCK_TOUCHED - 1)));
+        assert!(entries[..SWEEP_CANDIDATES].iter().all(|(_, ptr)| reported(&sweep, *ptr) == Some(CLOCK_TOUCHED)));
+    }
+
+    #[test]
+    fn fifteen_sweeps_make_a_touched_entry_the_coldest() {
+        let shard = one_block();
+        let entries = fill(&shard, 2);
+        let (touched, other) = (entries[0].1, entries[1].1);
+        shard.touch(entries[0].0, touched);
+        // Before round k the touched entry's counter is 15 − (k − 1) and the
+        // other's 7 − (k − 1), to zero: for fifteen rounds the other is the
+        // colder, and the sixteenth reports the touched one at zero too.
+        for round in 1..=15 {
+            let sweep = shard.sweep_home(0, None);
+            let coldest = sweep.coldest();
+            assert_eq!(coldest[0].ptr, other, "round {round}: the untouched entry goes first");
+            assert_eq!(reported(&sweep, touched), Some(CLOCK_TOUCHED - (round as u8 - 1)));
+        }
+        let sweep = shard.sweep_home(0, None);
+        assert_eq!(reported(&sweep, touched), Some(0), "fifteen rounds on, it is as cold as the rest");
+    }
+
+    #[test]
+    fn a_sweep_ages_every_occupied_slot_and_names_the_lowest() {
+        let shard = one_block();
+        let entries = fill(&shard, HOME_SLOTS as u64);
+        assert!(entries.iter().all(|(_, ptr)| ptr.get() <= HOME_SLOTS as u8));
+        shard.touch(entries[0].0, entries[0].1);
+        shard.touch(entries[1].0, entries[1].1);
+        // A full block, two entries touched: the three coldest are untouched
+        // ones, and the sweep reports their counters as they were.
+        let sweep = shard.sweep_home(0, None);
+        let coldest = sweep.coldest();
+        assert_eq!(coldest.len(), SWEEP_CANDIDATES);
+        for cold in coldest {
+            assert_eq!(cold.counter, CLOCK_INSERTED);
+            assert!(cold.ptr != entries[0].1 && cold.ptr != entries[1].1, "a touched entry is not among the coldest");
+        }
+        // A candidate's words are read by its slot id.
+        for cold in coldest {
+            let words = shard.read_slot((0 << 4) | u32::from(cold.ptr.get() - 1)).expect("an occupied slot");
+            assert_eq!(words[1], !words[0], "the entry's own words");
+        }
+        // Every sweep ages every occupied slot by one, the touched ones too:
+        // the next sweeps report the untouched ones a counter lower each time,
+        // and the touched two stay out of the coldest three while fourteen
+        // entries are colder.
+        for round in 1..=5u8 {
+            let sweep = shard.sweep_home(0, Some(8));
+            let coldest = sweep.coldest();
+            assert_eq!(coldest.len(), SWEEP_CANDIDATES);
+            assert_eq!(coldest[0].counter, CLOCK_INSERTED - round, "round {round}");
+            assert!(reported(&sweep, entries[0].1).is_none() && reported(&sweep, entries[1].1).is_none());
+        }
+    }
+
+    #[test]
+    fn an_emptied_slot_is_never_a_candidate() {
+        let shard = one_block();
+        let entries = fill(&shard, 3);
+        assert!(shard.remove(entries[1].0, |v| v[0] == entries[1].0));
+        let sweep = shard.sweep_home(0, None);
+        assert_eq!(sweep.coldest().len(), 2, "two entries remain");
+        assert!(reported(&sweep, entries[1].1).is_none(), "the removed one is no candidate");
+        assert_eq!(shard.lookup(entries[1].0, |v| v[0] == entries[1].0), None);
+    }
+
+    /// A probe that touches one entry whenever the shard reads a header:
+    /// the seam that lands a touch inside a sweep's section.
+    #[derive(Clone)]
+    struct TouchingProbe {
+        shard: Arc<std::sync::Mutex<Option<(std::sync::Weak<ClockWork>, u64, TinyPtr)>>>,
+        armed: Arc<AtomicUsize>,
+    }
+    // The probe needs the shard, and the shard holds the probe: a weak
+    // reference avoids an `Arc` cycle (which Miri's leak check catches).
+    type ClockWork = FlattenedTphtShard<2, TouchingProbe, BoxedStore<2>>;
+
+    impl Probe for TouchingProbe {
+        fn header_read(&self) {
+            if self.armed.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            self.armed.fetch_sub(1, Ordering::Relaxed);
+            let target = self
+                .shard
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|(weak, key, ptr)| weak.upgrade().map(|shard| (shard, *key, *ptr)));
+            if let Some((shard, key, ptr)) = target {
+                shard.touch(key, ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn a_touch_landing_inside_a_sweep_is_not_lost() {
+        let armed = Arc::new(AtomicUsize::new(0));
+        let holder: Arc<std::sync::Mutex<Option<(std::sync::Weak<ClockWork>, u64, TinyPtr)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let probe = TouchingProbe { shard: holder.clone(), armed: armed.clone() };
+        let shard = Arc::new(
+            FlattenedTphtShard::<2, TouchingProbe, BoxedStore<2>>::with_banks_and_probe(1, 0, probe)
+                .expect("one block is a valid block count"),
+        );
+        let entries = fill(&shard, 4);
+        *holder.lock().unwrap() = Some((Arc::downgrade(&shard), entries[0].0, entries[0].1));
+        // The next header read — the sweep's, after its load of the word —
+        // touches entry 0: the sweep's store must not overwrite it.
+        armed.store(1, Ordering::Relaxed);
+        let sweep = shard.sweep_home(0, None);
+        assert!(reported(&sweep, entries[0].1).is_none(), "the touched entry is not among the coldest");
+        assert!(entries[1..].iter().any(|(_, ptr)| reported(&sweep, *ptr).is_some()), "the others are");
+        for (key, _) in &entries {
+            assert!(shard.lookup(*key, |v| v[0] == *key).is_some(), "{key} still resolves");
+        }
+    }
+
+    #[test]
+    fn a_touch_on_a_reused_slot_harms_nothing() {
+        let shard = one_block();
+        let entries = fill(&shard, 2);
+        assert!(shard.remove(entries[0].0, |v| v[0] == entries[0].0));
+        let key = 0xDEAD_BEEF;
+        let ptr = shard.insert(key, [key, !key], |v| v[0] == key).expect("fits").expect("at home");
+        assert_eq!(ptr, entries[0].1, "the freed slot is the one taken");
+        // The stale touch lands on the new entry: a longer life, nothing else.
+        shard.touch(entries[0].0, ptr);
+        let Found { value, home } = shard.lookup(key, |v| v[0] == key).expect("the new entry resolves");
+        assert_eq!((value, home), ([key, !key], Some(ptr)));
+        let sweep = shard.sweep_home(0, None);
+        assert_eq!(sweep.coldest()[0].ptr, entries[1].1, "the untouched entry is the coldest");
     }
 }
