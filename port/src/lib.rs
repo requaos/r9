@@ -129,6 +129,10 @@ pub mod palloc;
 // SuperpageResidency ([AtomicU64; 8] over 512 4 KiB sub-pages).
 #[forbid(unsafe_code)]
 pub mod superpage;
+// swapindex (Phase 17, 17-02, MEM-21, D-07/D-19): cold frame-backed
+// GrowingTpht swap index, address-space table, and alias counts.
+#[forbid(unsafe_code)]
+pub mod swapindex;
 // pagecache (Phase 5, 05-16, MEM-16, D-18/D-29): the growing-TPHT
 // `palloc.hash` image page cache — exact (image_id, page_idx) keys on a
 // GrowingTpht over FrameStore (page frames, sized by DEBT-04's

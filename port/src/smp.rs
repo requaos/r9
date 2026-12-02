@@ -276,6 +276,12 @@ pub enum LockRank {
     VmShared = 30,
     FidShard = 40,
     ProcTable = 50,
+    /// D-19 (plan 17-02): compressed swap store (classes, scratch pool, block tier).
+    SwapStore = 55,
+    /// D-19 (plan 17-02): cold swap index, address-space table, and alias counts.
+    SwapIndex = 56,
+    /// D-19 (plan 17-02): pager state and epoch-quarantined frame list.
+    PageOut = 57,
     RunQueue = 60,
     PageAlloc = 70,
     HeapAlloc = 80,
@@ -1071,14 +1077,22 @@ mod tests {
             (LockRank::DevTop, "dev_top"),
             (LockRank::FidShard, "fid_shard"),
             (LockRank::ProcTable, "proc_table"),
+            (LockRank::SwapStore, "swap_store"),
+            (LockRank::SwapIndex, "swap_index"),
+            (LockRank::PageOut, "page_out"),
+            (LockRank::RunQueue, "run_queue"),
             (LockRank::PageAlloc, "page_alloc"),
             (LockRank::HeapAlloc, "heap_alloc"),
             (LockRank::Console, "console"),
         ] {
             rank_before_acquire(rank, name);
         }
-        assert_eq!(test_held_lock_count(), 6);
+        assert_eq!(test_held_lock_count(), 10);
         // Non-LIFO release clears held ranks cleanly (SMP-12 empty).
+        rank_after_release(LockRank::PageOut, "page_out");
+        rank_after_release(LockRank::SwapIndex, "swap_index");
+        rank_after_release(LockRank::SwapStore, "swap_store");
+        rank_after_release(LockRank::RunQueue, "run_queue");
         rank_after_release(LockRank::ProcTable, "proc_table");
         rank_after_release(LockRank::DevTop, "dev_top");
         rank_after_release(LockRank::Console, "console");
