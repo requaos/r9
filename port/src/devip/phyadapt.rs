@@ -46,7 +46,8 @@ pub const LOOPBACK_Q_CAP: usize = 64;
 
 /// The fixed loopback Device: a bounded VecDeque of whole packets.
 /// transmit pushes, receive pops (the seam's synchronous drive replaces
-/// the donor's loopback kproc reader — r9 has no kprocs by design).
+/// the donor's loopback kproc reader — loopback stays synchronous even now
+/// that kernel processes exist in `port::kproc`, D-05/D-16).
 pub struct LoopbackDev {
     queue: VecDeque<Vec<u8>>,
     /// Packets dropped on a full queue (the donor's qpass-failure arm —

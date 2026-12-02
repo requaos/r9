@@ -1146,6 +1146,9 @@ pub struct Proc {
     /// blocked mid-syscall).  The sched loop resumes such procs via swtch;
     /// every other Ready proc resumes via trap_return on `frame`.
     pub blocked_in_kernel: bool,
+    /// True for a kernel-only process created via [`kproc_create`] (MEM-20,
+    /// D-05/D-16): no user mappings, no fds, no segments, never enters EL0.
+    pub is_kproc: bool,
     /// The user FP/SIMD state (q0-q31, FPCR, FPSR) while the proc does
     /// not own the registers; stale while it does (fpu.rs's LIVE_OWNER
     /// invariant).  Installed at every switch-in (activate_first,
@@ -1335,6 +1338,7 @@ impl Proc {
             last_note: [0; ERRMAX],
             last_note_len: 0,
             blocked_in_kernel: false,
+            is_kproc: false,
             fpsave: crate::fpu::FpState::ZERO,
             note_fpsave: crate::fpu::FpState::ZERO,
             parent: None,
@@ -2073,8 +2077,11 @@ fn unwind_new_proc(root_pa: PhysAddr, live_kstack_pas: &[u64], context: &'static
 /// The proc starts with no segments, no byte source, and an empty mapping
 /// log; fd 0/1/2 are the devcons preopen (filled at construction).
 ///
-/// Returns a ProcGuard, never a `&'static mut Proc`.
-pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
+/// Allocate a process-table slot, empty user root page table (kernel half in
+/// TTBR1), and kernel stack.  Shared by [`new_user_proc`] (`is_kproc = false`,
+/// preopens console fds) and [`kproc_create`] (`is_kproc = true`, no fds, no
+/// user mappings/segments).
+fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
     // Allocate the per-process root page table first (BEFORE taking the
     // table lock — the lock is never held across a pagealloc call): one
     // pagealloc'd page, mapped at KZERO+PA in the kernel table (the
@@ -2155,7 +2162,10 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
     let pid = table.next_pid;
     table.next_pid += 1;
     let mut proc = Proc::new(pid, at as u16, name, kstack::top_va(at as u16), kstack_pas, root_ptr);
-    proc.preopen_cons_fds();
+    proc.is_kproc = is_kproc;
+    if !is_kproc {
+        proc.preopen_cons_fds();
+    }
     table.procs[at] = Some(proc);
     BUILDING[at].store(false, Ordering::Release);
     // The table is a fixed static, and a slot is given back only by the
@@ -2163,9 +2173,26 @@ pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
     // child that never ran, so the handle stays valid after the guard
     // drops (the module header's locking discipline; the proc is NOT yet
     // enqueued — construction-Ready with a null frame is not schedulable
-    // until exec_into/rfork_clone seeds the frame and calls
+    // until exec_into/rfork_clone/seed_kernel_context seeds it and calls
     // enqueue_ready, SMP-11).
     Ok(ProcGuard(ptr::from_mut(table.procs[at].as_mut().unwrap())))
+}
+
+/// Returns a ProcGuard, never a `&'static mut Proc`.
+pub fn new_user_proc(name: &str) -> Result<ProcGuard> {
+    alloc_proc(name, false)
+}
+
+/// Create and enqueue a kernel-only process (`MEM-20`, D-05, D-16, plan 17-02
+/// task 2): a process-table slot, a kernel stack, an empty user root page
+/// table (kernel half in TTBR1), `is_kproc = true`, no preopened fds, no
+/// segments, seeded to enter `entry` on its next pick.  Returns its PID.
+pub fn kproc_create(name: &str, entry: fn() -> !) -> Result<u64> {
+    let mut proc = alloc_proc(name, true)?;
+    let pid = proc.pid;
+    seed_kernel_context(&mut proc, entry);
+    println!("kproc: {name} pid={pid}");
+    Ok(pid)
 }
 
 /// The table slots being built.  `new_user_proc` reserves a slot
@@ -2332,21 +2359,18 @@ pub fn activate_first(p: &mut Proc) {
     crate::fpu::install(&mut p.fpsave);
 }
 
-/// 20-09 (dev_churn, the x86_64 17-02 twin): seed a freshly built
-/// proc's KERNEL entry — the per-CPU sched_context seeding shape re-keyed
-/// onto a proc.  The context resume `ret`s into `entry` on the proc's own
-/// kstack (sp 16 bytes under the top, AAPCS64-aligned); no TrapFrame,
-/// never EL0 — the churn driver's orchestrator context.  aarch64's
-/// pick_next resumes a Ready proc through swtch only when
-/// blocked_in_kernel is set (everything else trap_returns into its
-/// frame, and new_user_proc leaves that frame null), so the flag is
-/// what routes the driver's first pick to `entry`.  SMP-11: the seed is
-/// the moment the proc becomes schedulable, so it enters the run queue
-/// here (Ready ⟺ enqueued).
-#[cfg(dev_churn)]
+/// Seed a freshly built proc's KERNEL entry (MEM-20, D-16; lifted out of
+/// `dev_churn` in plan 17-02 task 2): the per-CPU sched_context seeding shape
+/// re-keyed onto a proc.  The context resume `ret`s into `entry` on the proc's
+/// own kstack (sp 16 bytes under the top, AAPCS64-aligned); no TrapFrame,
+/// never EL0.  aarch64's pick_next resumes a Ready proc through swtch only
+/// when blocked_in_kernel is set (everything else trap_returns into its frame,
+/// and alloc_proc leaves that frame null), so the flag routes the first pick
+/// to `entry`.  SMP-11: the seed is the moment the proc becomes schedulable,
+/// so it enters the run queue here (Ready ⟺ enqueued).
 pub(crate) fn seed_kernel_context(p: &mut Proc, entry: fn() -> !) {
     p.context.set_return(entry as *const () as u64);
-    p.context.set_stack_pointer(p.kstack_top as u64 - 16);
+    p.context.set_stack_pointer(p.kstack_top.saturating_sub(16) as u64);
     p.blocked_in_kernel = true;
     enqueue_ready(p.pid);
 }
@@ -2575,6 +2599,15 @@ pub fn block() {
         }
         cur.state = ProcState::Blocked;
         cur.blocked_in_kernel = true;
+        // Preserve the live trap frame for any blocking path entered from a
+        // trap (including EL0 data/instruction abort in plan 17-02): pick_next
+        // reinstalls cur.frame into PerCpu.cur_frame upon resume.
+        if !cur.is_kproc {
+            let cf = read_curframe();
+            if !cf.is_null() {
+                cur.frame = cf;
+            }
+        }
         // Leave: park the user FP/SIMD state — the sched loop installs
         // the next proc's (possibly this one again, from this save).
         crate::fpu::leave(&mut cur.fpsave);
@@ -2948,9 +2981,31 @@ pub fn pipe_wake(pids: &[u64]) {
 /// on the exec profiles (raspi has none — and no userspace to contend).
 #[cfg(dev_exec)]
 pub fn mnt_contention_wait() {
-    let mut cur = current().expect("mnt contention wait with no current process");
-    cur.sleep_until = crate::platform::timer::ticks() + 1;
+    {
+        let mut cur = current().expect("mnt contention wait with no current process");
+        cur.sleep_until = crate::platform::timer::ticks() + 1;
+    }
     block();
+}
+
+/// Timed sleep for a kernel process or blocking kernel path (`MEM-20`,
+/// plan 17-02): park for at least `ms` milliseconds on the 1 kHz virt tick
+/// (1 ms/tick, minimum 1 tick), wakeable early via [`pipe_wake`].
+pub fn kproc_sleep_ms(ms: u64) {
+    #[cfg(all(dev_exec, platform = "virt"))]
+    {
+        port::smp::prepare_block();
+        let deadline = crate::platform::timer::ticks().saturating_add(ms.max(1));
+        if let Some(mut cur) = current() {
+            cur.sleep_until = deadline;
+        }
+        block();
+    }
+    #[cfg(not(all(dev_exec, platform = "virt")))]
+    {
+        let _ = ms;
+        block();
+    }
 }
 
 /// The exit-time shared empty fd group (06-07, measured at the tier-1
@@ -5299,5 +5354,43 @@ mod attach_tests {
             assert_eq!(sharers(FRAME), None, "the table as it was found");
         }
         retire(slot, pid, proc);
+    }
+
+    fn dummy_kproc_entry() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Plan 17-02 task 2 (MEM-20): `seed_kernel_context` is un-gated from
+    /// `dev_churn`, seeds a kernel-only proc (`is_kproc = true`, no segments,
+    /// null EL0 frame, `blocked_in_kernel = true`, `x30 == entry`), and
+    /// `pipe_wake` transitions a blocked kproc back to Ready.
+    #[test]
+    fn seed_kernel_context_and_kproc_wake_work_without_dev_churn() {
+        let (slot, pid) = super::test_support::mock_in_table("testkproc");
+        let entry_addr = dummy_kproc_entry as *const () as u64;
+        {
+            let node = super::LockNode::new();
+            let mut table = super::PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().expect("mock slot");
+            p.is_kproc = true;
+            super::seed_kernel_context(p, dummy_kproc_entry);
+            assert!(p.is_kproc);
+            assert!(p.segments.is_none(), "kproc has no user segments");
+            assert!(p.frame.is_null(), "kproc has no EL0 trap frame");
+            assert!(p.blocked_in_kernel, "kproc starts via Resume::Switch");
+            assert_eq!(p.context.x30, entry_addr, "x30 seeded to entry");
+            p.state = super::ProcState::Blocked;
+        }
+        super::pipe_wake(&[pid]);
+        {
+            let node = super::LockNode::new();
+            let mut table = super::PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().expect("mock slot");
+            assert_eq!(p.state, super::ProcState::Ready, "pipe_wake readies blocked kproc");
+            assert!(p.wake_pending.load(core::sync::atomic::Ordering::Acquire));
+            table.procs[usize::from(slot)] = None;
+        }
     }
 }

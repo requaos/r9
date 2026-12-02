@@ -823,14 +823,15 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // ever reads it, and even there the value is dead state kept honest.
     #[cfg(dev_cap)]
     port::devcap::set_tick_hook(platform::timer::ticks);
-    // devpipe's block/wake hooks — a read on an empty pipe parks the
-    // caller via the sched machinery (registered before the first exec
-    // so the very first blocked reader resolves).
-    port::devpipe::set_hooks(port::devpipe::PipeHooks {
+    // Unified kproc + block/wake hook registry (plan 17-02, MEM-20, D-16):
+    // kernel workers (pager) and devpipe share this single arch registration.
+    port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
         wake: proc::pipe_wake,
         note_pending: proc::note_pending,
+        sleep_ms: proc::kproc_sleep_ms,
+        create: proc::kproc_create,
     });
     // devmnt's contention-wait hook (the same injected-hook idiom).
     port::devmnt::set_contention_hook(proc::mnt_contention_wait);

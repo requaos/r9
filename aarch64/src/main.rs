@@ -931,11 +931,15 @@ pub(crate) fn exec_prologue_with_bootargs(
     // wakes the queue's waiters.  Registered before the first exec so
     // boot's connectembed (pipe → fork → exec paqfs, which blocks reading
     // its end) can block the very first pipe's readers.
-    port::devpipe::set_hooks(port::devpipe::PipeHooks {
+    // Unified kproc + block/wake hook registry (plan 17-02, MEM-20, D-16):
+    // kernel workers (pager) and devpipe share this single arch registration.
+    port::kproc::set_hooks(port::kproc::KprocHooks {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
         wake: proc::pipe_wake,
         note_pending: proc::note_pending,
+        sleep_ms: proc::kproc_sleep_ms,
+        create: proc::kproc_create,
     });
     // devmnt's contention-wait hook (06-07): a concurrent RPC caller
     // parks ~1 tick and retries (the tier-1 sweep's pipelines are the

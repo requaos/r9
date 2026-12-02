@@ -104,6 +104,10 @@ pub mod fdt;
 #[forbid(unsafe_code)]
 pub mod fid;
 pub mod globalalloc;
+// kproc (Phase 17, 17-02, MEM-20, D-05/D-16): kernel-process creation and the
+// unified block/wake registry shared by kernel workers and devpipe.
+#[forbid(unsafe_code)]
+pub mod kproc;
 #[forbid(unsafe_code)]
 pub mod maths;
 pub mod mcslock;

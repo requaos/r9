@@ -158,7 +158,24 @@ pub fn set_hooks(hooks: PipeHooks) {
 
 fn hooks() -> Result<PipeHooks> {
     let node = LockNode::new();
-    HOOKS.lock(&node).ok_or("devpipe: block/wake hooks not registered")
+    if let Some(h) = *HOOKS.lock(&node) {
+        return Ok(h);
+    }
+    // Plan 17-02 (MEM-20, D-16): pipes take their block/wake hooks from the
+    // unified kproc registry when no standalone devpipe hook was installed.
+    crate::kproc::hooks()
+        .map(|k| PipeHooks {
+            current: k.current,
+            block: k.block,
+            wake: k.wake,
+            note_pending: k.note_pending,
+        })
+        .ok_or("devpipe: block/wake hooks not registered")
+}
+
+#[cfg(test)]
+pub(crate) fn hooks_for_test() -> Result<PipeHooks> {
+    hooks()
 }
 
 /// The pipe-id sequence (qid path bases) — 9k's pipealloc.path.

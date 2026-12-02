@@ -18,10 +18,11 @@
 //!   is always false and non-broadcast multicasts are never delivered
 //!   (qemu's RX filter without CTRL_VQ delivers only our MAC + broadcast
 //!   anyway — the filter question is moot on the gates).
-//! - No kprocs and no `etheroq` → `etheriq` TX loopback/broadcast
-//!   feedback this phase (nothing in the ARP gate needs it) — Phase 8's
-//!   arp/ethermedium binding EXPECTS it and must add it then; the
-//!   omission is deliberate and loud (07-07 must_haves).
+//! - No netif kproc and no `etheroq` → `etheriq` TX loopback/broadcast
+//!   feedback this phase (kernel processes exist since Phase 17 D-05/D-16 in
+//!   `port::kproc`, but nothing in the ARP gate needs a netif reader kproc) —
+//!   Phase 8's arp/ethermedium binding EXPECTS TX loopback feedback and must
+//!   add it then; the omission is deliberate and loud (07-07 must_haves).
 //! - The blocking data read (netif's `qread(f->iq, …)`, Qmsg mode) is
 //!   complete and correct here, but NO Phase-7 gate ever blocks on it
 //!   (RESEARCH OQ-1's disposition: the sweep writes, never reads; the
