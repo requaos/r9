@@ -132,6 +132,17 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 - [x] **STD-K04**: TCP and UDP over IPv6 in the kernel's stack (Phase 6's third wave, moved here by D-05): `connect`, `announce`, `listen` and the UDP `headers` mode over v6 addresses, shown in a gate on a v6-capable venue (done 2026-12-01 by plan 09-06: the venue is ::1 on the loopback medium; the dial text both bracketed and unbracketed; `09-06-SUMMARY.md`)
 - [ ] **STD-K05**: The image manifest stages an r9-built program at a new path: a `rust` entry needs no `replaces` when no Harvey member occupies its path and must be built from this tree (the provenance check, extended); the chain image carries this phase's programs (HARN-05 amended by the owner, 2026-11-29, D-07: the default image is no longer all-Harvey; no Harvey binary is replaced)
 
+### Memory Reclaim (Phase 17)
+
+*Added 2026-12-01 by the owner's eighteen decisions for the phase (`.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-CONTEXT.md`, D-01 to D-18): the clock sweep in the page cache, anonymous swap to compressed RAM, and the 2 MiB block class.  The owner called it "foundational to our goals"; it runs beside Phase 9, whose remaining plans wait for it.*
+
+- [ ] **MEM-19**: The page cache chooses its victims by a clock over the Flattened TPHT's home blocks — the coldest entry of a block in one cache line, a second chance of fifteen sweeps, an unmapped page before a mapped one — with no FIFO queue and no walk of one; its table stops doubling at a cap (one block per twelve managed frames) and evicts in place there; the arch evictor's three outcomes, the reverse map's rules and the one IPI round a victim are unchanged (D-15; plan 17-01)
+- [ ] **MEM-20**: A kernel process is created by a call any kernel worker can make — a process-table slot, a stack from the arena, a table with the kernel half alone, and a context the scheduler's one switch enters — and it blocks and wakes through one registry the pipe's hooks share; the `dev_churn` seed is lifted out of its profile on both architectures.  The recorded decision that reverses "r9 has no kprocs by design" (D-05, D-16; plan 17-02)
+- [ ] **MEM-21**: Anonymous memory pages out to a compressed pool in RAM and comes back byte for byte — private pages (bss, brk, stack, Tos) and a shared segment's pages — by a kernel pager that keeps free frames above a high-water mark and by a fault's bounded fallback that takes the faulting process's own pages first; every compressed unit is LZ4 with a CRC32C and a unit that fails it is never mapped; an incompressible page or a full pool leaves a page resident, and a process whose fault finds nothing to page dies naming the tier; a fork's child sees its parent's swapped pages (a copy without RFMEM, shared with it); exit, `exec`, a release and `segfree` drain them; a gate on both architectures dirties 1.4 times the managed frames and ends with the pool empty (D-01, D-02, D-09 to D-13; plan 17-02)
+- [ ] **MEM-22**: `#c/swap` is the donor's file — a status block to read whose swap line is in pages, `start` to kick the pager once, a decimal fd to attach a block device (hostowner only; `swap: no block device` until Phase 13's driver) — and a boot token `zram=<size>` sizes the pool, with defaults by machine class (D-03, D-11; plan 17-02)
+- [ ] **MEM-23**: A frame the pager clears is purged in three layers — the cache entry, every holder's leaf, every CPU's translation — before it is overwritten or returned to the clean pool: an explicit syscall keeps the eager IPI round, and page-out goes by a zero-IPI epoch that each CPU acknowledges at its table reload or its tick, the frame waiting in a quarantine until every CPU has (D-08; plan 17-02)
+- [ ] **MEM-24**: The frame allocator has a 2 MiB block class — an aligned run of 512 frames found through the residency line MEM-08 built, taken and returned as one, with a reserve — and a 2 MiB window of a shared segment takes a block at its 64th fault, one leaf for every holder on both architectures; a block-class page leaves and returns to swap as one unit, and only a `segfree` or an exec partition that cuts a window demotes it, in place (D-06, D-14; plan 17-03)
+
 ### Track P Stage P1: Kernel Devices
 
 - [ ] **KDEV-01**: A device-parity inventory comparing Harvey's devtab with r9 `port/src` is committed for `#c`, `#d`, `#e`, `#s`, `#|`, `#I`, `#p`, with every gap closed (several already exist in Rust at HEAD)
@@ -322,6 +333,12 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | STD-K03 | Phase 9 | Done 2026-11-30 (plan 09-05; aarch64's gate leg with plan 09-14); a shared segment is one object with a page map since 2026-12-01 (plan 09-05b, `09-05b-SUMMARY.md`) |
 | STD-K04 | Phase 9 | Done 2026-12-01 (plan 09-06; the v6 leg in both net gates; the ether venue for v6 stays Phase 6's) |
 | STD-K05 | Phase 9 | Pending |
+| MEM-19 | Phase 17 | Pending |
+| MEM-20 | Phase 17 | Pending |
+| MEM-21 | Phase 17 | Pending |
+| MEM-22 | Phase 17 | Pending |
+| MEM-23 | Phase 17 | Pending |
+| MEM-24 | Phase 17 | Pending |
 | KDEV-01 | Phase 10 | Pending |
 | KDEV-02 | Phase 10 | Pending |
 | KDEV-03 | Phase 10 | Pending |

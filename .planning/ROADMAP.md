@@ -178,6 +178,7 @@ Plans:
 
 - [ ] **Phase 8: SMP Scale-Out and Deferred Verification** - more than two CPUs under soak, the full arm64 HVF series, WINDOWS items closed
 - [ ] **Phase 9: Milestone STD - libstd_r9 Native Standard Library** - `std` fs, net, thread, sync, process, alloc, time, env over Plan 9 syscalls
+- [ ] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
 
 #### Phase 8: SMP Scale-Out and Deferred Verification
 **Goal**: r9 runs on more than two CPUs without deadlock or fault, and the verification the owner deferred to the SMP work is closed.
@@ -240,6 +241,26 @@ Plans:
 
 **Open questions**: How `std` is built for the r9 target (custom target JSON with `-Zbuild-std` against the pinned nightly versus another mechanism) is a planning decision. `elf2aout` lands here, not in Phase 15, because the Phase 9 gate cannot be met without it; Phase 15 runs the same tool natively. Landing site `sys/src/libstd_r9/` does not exist at HEAD.
 *Settled 2026-11-29 by the owner (the ten decisions in the phase's `09-CONTEXT.md`, D-01 to D-10):* `std` is upstream `std` with an r9 overlay under `sys/src/libstd_r9/`, Plan 9 syscalls directly; the phase carries its kernel prerequisites as leading plans (STD-K01 to STD-K05, amended into the requirements before planning): the exit sweep, a wall clock on x86_64 and `#c/bintime`, the `segattach` family armed (IG-D03 amended), TCP and UDP over IPv6 (moved forward from Phase 6's third wave), and the manifest's new-path Rust member; r9-built programs enter the chain image (HARN-05 amended); TLS is software, through each thread's Tos page; a Rust process spells its exit code in its exit message; both architectures, x86_64 first; the suite is r9's own tests plus the upstream files that build.  The open question above is settled as the first mechanism.
+
+#### Phase 17: Memory Reclaim — Eviction, Swap and Large Pages
+**Goal**: Anonymous memory is reclaimed under pressure without a fault failing — the page cache chooses its victims by a clock, anonymous pages page out to compressed RAM and, later, to a block device, and dense shared segments run on 2 MiB pages — on q35 and virt at two CPUs.
+**Depends on**: Phase 5, plan 09-05b.  It runs beside Phase 9 (owner, 2026-12-01: the shared-segment plan "is foundational to our goals"; the std's remaining plans wait for it).
+**Requirements**: MEM-19, MEM-20, MEM-21, MEM-22, MEM-23, MEM-24
+**Success Criteria** (what must be TRUE):
+  1. The page cache has no FIFO queue: a victim is the coldest entry of a home block, found in one cache line, and a page touched since its block was last swept is not chosen while an older one shares the block.
+  2. A kernel process runs — the pager — created by a call other kernel workers can make, blocking and waking through one registry.
+  3. A private page and a shared segment's page page out to compressed RAM, with a checksum in every unit, and come back byte for byte; a fault under pressure pages out its own process's pages before it dies naming the tier; a fork's child sees its parent's swapped pages.
+  4. `#c/swap` reads the donor's status block, `start` kicks the pager, and a boot token sizes the pool.
+  5. A frame the pager clears is not overwritten until every CPU has passed the epoch; an explicit unmap still flushes first.
+  6. A 2 MiB window of a shared segment takes an aligned block at its 64th fault, one leaf for every holder, on both architectures; it leaves and returns to swap as one unit.
+**Plans:** 0/3 executed
+
+Plans:
+- [ ] 17-01-PLAN.md — The clock sweep in the page cache (`MEM-19`)
+- [ ] 17-02-PLAN.md — Swap at 4 KiB: the kernel process, the epoch, compressed RAM, the pager, `#c/swap` (`MEM-20`, `MEM-21`, `MEM-22`, `MEM-23`)
+- [ ] 17-03-PLAN.md — The 2 MiB block class: allocation, not collapse (`MEM-24`)
+
+**Open questions**: Edits under `port/src` need owner approval (diff-first throughout).  The lock ranks the plans need are proposed in 17-02 (section H) and placed by the owner's word with the first diff that needs one.  The swap index is built on the growing frame-backed table, not the chained table the two documents name (17-02, section C); told to the owner.  A block device tier, swap to a file server and authenticated disk units wait for Phase 13's driver, the std and factotum (D-02, D-12 of the phase's `17-CONTEXT.md`).  Landing sites `port/src/{kproc,swapindex,swap,pageout}.rs`, `ds/src/lz4.rs` and `nix/gates/swap-r9*.sh` do not exist at HEAD.
 
 ### v3.3 Harvey Userland Port - Track P (Planned)
 
