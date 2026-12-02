@@ -37,7 +37,7 @@ use port::println;
 use crate::dat::Ureg;
 use crate::exec;
 use crate::proc::{self, ByteBacking, Proc, ProcState, SegKind, ERRMAX};
-use crate::usermem::{UserPtr, UserSlice, UserSliceMut, UserString};
+use crate::usermem::{UserSlice, UserSliceMut, UserString};
 
 // The frozen syscall numbers (Harvey sys/src/libc/9syscall/sys.h —
 // the shared table 0..54, identical membership on every arch).
@@ -277,7 +277,7 @@ pub(crate) fn dispatch_proc(n: u64, frame: &mut Ureg, proc: &mut Proc) -> bool {
 /// zeroed.)
 fn sargs(frame: &mut Ureg, proc: &mut Proc, arity: usize) -> Option<[u64; 5]> {
     let base = frame.sp;
-    let block = UserSlice::validated_only(proc, base, 8 + 8 * arity as u64).ok()?;
+    let block = UserSlice::new(proc, base, 8 + 8 * arity as u64).ok()?;
     let mut out = [0u64; 5];
     for (i, slot) in out.iter_mut().enumerate().take(arity) {
         *slot = block.read_u64(8 + 8 * i)?;
@@ -328,12 +328,10 @@ pub(crate) fn copy_exec_args(
     if argv_va != 0 {
         loop {
             let slot_va = argv_va + 8 * argv.len() as u64;
-            // The argv slot block rides usermem's validated-only
-            // pointer — the slots are user stack/data the process
-            // itself wrote to set up the call (resident by
-            // construction).
-            let slot = UserPtr::validated_only(proc, slot_va)?;
-            let ptr = slot.read_u64();
+            // Force resident + pin the argv slot (plan 17-02, D-01: stack/data
+            // pages may have paged out before EXEC).
+            let slot = UserSlice::new(proc, slot_va, 8)?;
+            let ptr = slot.read_u64(0).ok_or("exec: bad argv slot")?;
             if ptr == 0 {
                 break;
             }
@@ -566,11 +564,9 @@ fn sys_noted(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             if nureg < 8 {
                 return err(proc, "noted: not notified");
             }
-            // [nureg-8, nureg+184): the chain word and the saved Ureg,
-            // through the usermem validated-only variant — delivery
-            // forced its pages resident and nothing unmaps them while the
-            // handler runs.  Saved-Ureg byte offsets: sp@168, pc@144.
-            let saved = match UserSlice::validated_only(proc, nureg - 8, 8 + UREG_SIZE as u64) {
+            // [nureg-8, nureg+184): force resident + pin (plan 17-02, D-01:
+            // stack pages may page out while the note handler runs).
+            let saved = match UserSlice::new(proc, nureg - 8, 8 + UREG_SIZE as u64) {
                 Ok(s) => s,
                 Err(_) => return err(proc, "noted: bad saved ureg"),
             };
@@ -1207,6 +1203,9 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             let page = port::mem::PAGE_SIZE_4K;
             let grown_start = exec::round_up_pow2(old_end, page);
             let grown_end = exec::round_up_pow2(addr, page);
+            if grown_end < grown_start {
+                proc.release_pages(grown_end, grown_start);
+            }
             let mut va = grown_start;
             while va < grown_end {
                 if let Err(reason) = proc.map_user_page(va, SegKind::Bss) {

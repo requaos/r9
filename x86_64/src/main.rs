@@ -49,6 +49,8 @@ mod usermem;
 #[allow(dead_code)]
 mod swtch;
 #[allow(dead_code)]
+mod swap_arch;
+#[allow(dead_code)]
 mod syscall;
 
 extern crate alloc;
@@ -838,6 +840,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     if cpu::has_sse4_2(cpu::cpuid(1, 0).2) {
         port::swap::set_crc32c_hook(cpu::crc32c_hw);
     }
+    // Swap engine, `#c/swap` status/control hooks, and pager callbacks (MEM-21/22/23).
+    swap_arch::init(facts.cmdline());
     // devmnt's contention-wait hook (the same injected-hook idiom).
     port::devmnt::set_contention_hook(proc::mnt_contention_wait);
     // devether/devip hooks under their own cfgs (the q35exec profile
@@ -1024,6 +1028,8 @@ fn exec_bootstrap(facts: &mb2::Facts) -> ! {
     // proc's kstack.  IRQs never unmasked in kernel context on the way
     // in (the whole bootstrap ran IF=0).
     proc::activate_first(&mut proc);
+    // Start the background kernel pager kproc once pid 1 is claimed (MEM-20/21).
+    swap_arch::start_pager();
     // SMP-01/SMP-07 (D-26): start the MADT-declared APs only NOW —
     // after the bootstrap proc is built AND claimed (activate_first
     // published it Running).  exec_into enqueued it Ready (the

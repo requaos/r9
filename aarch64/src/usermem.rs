@@ -126,10 +126,9 @@ impl UserSlice {
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: pin })
     }
 
-    /// Validate-only variant (documented; zero-behavior-change): for ranges
-    /// whose residency is guaranteed by construction — the syscall arg
-    /// block at SP+8 (the stub wrote through it) and NOTED's saved-ureg
-    /// window (forced resident at delivery).  Never use for a cold buffer.
+    /// Validate-only variant (kept for host unit tests; live syscall callers
+    /// use [`Self::new`] so swapped stack pages are paged in and pinned).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn validated_only(proc: &Proc, va: u64, len: u64) -> Result<UserSlice, &'static str> {
         proc.validate_user_range(va, len, false)?;
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: PinGuard::empty() })
@@ -211,12 +210,14 @@ impl UserSliceMut {
     }
 }
 
-/// A validated pointer to a single typed value in user memory (exec's argv
-/// slot walk).  Read-only; residency is the caller's documented variant.
+/// A validated pointer to a single typed value in user memory (kept for host
+/// tests; live exec argv reads use [`UserSlice::new`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct UserPtr {
     ptr: *const u8,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl UserPtr {
     /// Validate-only constructor for one `u64`-sized read (the argv slot
     /// walk: the argv block is user stack/data the process itself wrote —
@@ -245,22 +246,31 @@ pub struct UserString;
 
 impl UserString {
     /// Copy the NUL-terminated string at `va` into an owned Vec, excluding
-    /// the terminator.  Errors: null pointer, string longer than `max`, or
-    /// a byte outside the proc's segments.
-    pub fn copy_from(proc: &Proc, va: u64, max: usize) -> Result<Vec<u8>, &'static str> {
+    /// the terminator.  Forces each page resident and pins it across the copy
+    /// so a background pager cannot swap it out mid-read (plan 17-02, D-01).
+    pub fn copy_from(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();
         if va == 0 {
             return Err("null string pointer");
         }
+        let mut ensured: Option<usize> = None;
+        let mut _pin = PinGuard::empty();
         loop {
             if out.len() >= max {
                 return Err("string too long");
             }
-            proc.validate_user_range(va + out.len() as u64, 1, false)?;
-            // SAFETY: this byte's page membership was just validated; the
-            // byte is resident by construction (the process wrote the
-            // string); the proc's TTBR0 is live in its syscall context.
-            let b = unsafe { ((va + out.len() as u64) as *const u8).read() };
+            let addr = va + out.len() as u64;
+            proc.validate_user_range(addr, 1, false)?;
+            let page = addr as usize & !(PAGE_SIZE_4K - 1);
+            if ensured != Some(page) {
+                _pin = PinGuard::empty();
+                crate::fault::ensure_user_resident(proc, page, page + PAGE_SIZE_4K, false)?;
+                _pin = pin_user_span(proc, page as u64, 1)?;
+                ensured = Some(page);
+            }
+            // SAFETY: this byte's page membership was just validated, forced
+            // resident, and pinned; the proc's TTBR0 is live in syscall context.
+            let b = unsafe { (addr as *const u8).read() };
             if b == 0 {
                 return Ok(out);
             }

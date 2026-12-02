@@ -34,12 +34,15 @@ use port::proclog::{LogLock, ProcLog, Record};
 #[cfg(not(test))]
 use port::mem::{PhysAddr, PhysRange};
 #[cfg(not(test))]
-use crate::pagealloc::{allocate_physpage, deallocate_physpage};
+use crate::pagealloc::{allocate_physpage, allocate_physpage_no_evict, deallocate_physpage};
 #[cfg(not(test))]
 use crate::param::KZERO;
 use crate::proc::{MappingRecord, SegKind, PROC_TABLE};
 #[cfg(not(test))]
-use crate::vm::{self, Entry, PageSize, PhysPageAllocator, RootPageTableType, VaMapping, VmTraitImpl};
+use crate::vm::{
+    self, Entry, PageSize, PhysPageAllocator, PhysPageAllocatorNoEvict, RootPageTableType,
+    VaMapping, VmTraitImpl,
+};
 
 /// A record's frame is the low 48 bits of its word.
 const PA_MASK: u64 = 0x0000_ffff_ffff_ffff;
@@ -197,6 +200,57 @@ unsafe impl Frames for ArchFrames {
     }
 }
 
+/// Non-evicting frames for `SwapIndex` (`GrowingTpht<2, FrameStore<ArchFramesNoEvict>>`):
+/// allocates both the frame and any intermediate kernel alias page tables without
+/// invoking eviction, so page-out never recurses into eviction (plan 17-02).
+pub struct ArchFramesNoEvict;
+
+#[cfg(not(test))]
+fn alias_no_evict(pa: u64) -> Result<(), vm::PageTableError> {
+    let mut physalloc = PhysPageAllocatorNoEvict {};
+    let mut vmt = VmTraitImpl {};
+    vm::kernel_pagetable()
+        .map_phys_range(
+            &mut physalloc,
+            &mut vmt,
+            "swapidxframe",
+            &PhysRange::with_pa_len(PhysAddr::new(pa), PAGE_SIZE_4K),
+            VaMapping::Offset(KZERO),
+            Entry::rw_kernel_data(),
+            PageSize::Page4K,
+            RootPageTableType::Kernel,
+        )
+        .map(|_| ())
+}
+
+// SAFETY: same lifetime and exclusive-ownership contract as `ArchFrames`,
+// differing only in using non-evicting allocation.
+unsafe impl Frames for ArchFramesNoEvict {
+    fn take() -> Result<u64, NoFrame> {
+        #[cfg(not(test))]
+        {
+            let pa = allocate_physpage_no_evict().map_err(|_| NoFrame)?.addr();
+            if alias_no_evict(pa).is_err() {
+                let _ = deallocate_physpage(PhysAddr::new(pa));
+                return Err(NoFrame);
+            }
+            Ok(pa)
+        }
+        #[cfg(test)]
+        {
+            seam::take()
+        }
+    }
+
+    fn give(pa: u64) {
+        <ArchFrames as Frames>::give(pa)
+    }
+
+    fn at(pa: u64) -> *mut u8 {
+        <ArchFrames as Frames>::at(pa)
+    }
+}
+
 /// The process table's lock: every change to a log's structure runs under
 /// it, so the evictor, which reads and removes a record under the same
 /// lock, never meets a structure half changed.  Taken with nothing else
@@ -215,7 +269,7 @@ impl LogLock for Procs {
 }
 
 /// The segment kinds' codes inside a record.
-fn kind_code(kind: SegKind) -> u64 {
+pub(crate) fn kind_code(kind: SegKind) -> u64 {
     match kind {
         SegKind::Text => 0,
         SegKind::Data => 1,
@@ -227,7 +281,7 @@ fn kind_code(kind: SegKind) -> u64 {
     }
 }
 
-fn kind_of(code: u64) -> SegKind {
+pub(crate) fn kind_of(code: u64) -> SegKind {
     match code {
         0 => SegKind::Text,
         1 => SegKind::Data,

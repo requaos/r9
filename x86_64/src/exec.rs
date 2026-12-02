@@ -550,6 +550,7 @@ pub fn exec_replace(
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
     let (kept, released) = port::attach::partition_for_exec(&attached, &image);
+    crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
     if !released.is_empty() {
         port::println!(
@@ -567,6 +568,7 @@ pub fn exec_replace(
     // freeing its page — no stale translation can point at recycled
     // pages.)
     proc.free_user_mappings();
+    proc.private_space = crate::swap_arch::alloc_space();
     // The released attached segments' handles go with them (plan 09-05b);
     // the inherited ones keep theirs.
     for segment in &released {

@@ -105,12 +105,20 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     // look again: the record is gone, and the page comes back in below.
     let mut already_mapped = proc.mapping_log.get(page_va).is_some();
     if already_mapped && !leaf_present(page_va) {
+        if crate::swap_arch::try_cancel_evicting(&mut proc, page_va) {
+            return;
+        }
         let node = LockNode::new();
         drop(proc::PROC_TABLE.lock(&node));
         already_mapped = proc.mapping_log.get(page_va).is_some();
     }
 
     if already_mapped {
+        // Software-managed ARMv8 Access Flag second-chance fault (plan 17-02):
+        // Pass A cleared AF=0 on a cold leaf; re-enable AF=1 and resume.
+        if matches!(class, 8..=11) && vm::ensure_user_leaf_accessed(page_va) {
+            return;
+        }
         if access == "write" && segments.classify(va) == Some(SegKind::Data) {
             if let Err(reason) = promote_data_page(&mut proc, page_va) {
                 println!("user fault: {reason}");
@@ -131,7 +139,11 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
 
     let resolved = match segments.classify(va) {
         Some(SegKind::Text) => page_in_from_image(&mut proc, page_va, SegKind::Text),
-        Some(SegKind::Data) => page_in_from_image(&mut proc, page_va, SegKind::Data),
+        Some(SegKind::Data) => match crate::swap_arch::try_page_in_private(&mut proc, page_va, SegKind::Data) {
+            Ok(true) => Ok(()),
+            Ok(false) => page_in_from_image(&mut proc, page_va, SegKind::Data),
+            Err(e) => Err(e),
+        },
         Some(SegKind::Bss) => page_in_zeroed(&mut proc, page_va, SegKind::Bss),
         Some(SegKind::Tos) => page_in_zeroed(&mut proc, page_va, SegKind::Tos),
         // The stack segment range IS the 16 MiB growth bound — a Stack
@@ -196,7 +208,7 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
 
     // Miss: allocate + fill OUTSIDE `PAGE_CACHE` (a miss must never hold the
     // Rank-20 lock across allocation, whose evictor re-acquires it).
-    let mut pa = pagealloc::allocate_physpage().map_err(|_| "fault: phys page alloc failed")?;
+    let mut pa = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
     if let Err(reason) = fill_page_from_source(proc, page_va, kind, pa) {
         let _ = pagealloc::deallocate_physpage(pa);
         return Err(reason);
@@ -424,11 +436,18 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
 pub(crate) fn ensure_stack_resident(proc: &mut Proc, start: usize, end: usize) {
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        if proc.mapping_log.get(page).is_none() {
-            if page_in_zeroed(proc, page, SegKind::Stack).is_err() {
-                println!("fault: stack page-in failed during note delivery");
-                kill_current_process();
+        if proc.mapping_log.get(page).is_some() {
+            if !leaf_present(page) {
+                let _ = crate::swap_arch::try_cancel_evicting(proc, page);
+            } else {
+                let _ = vm::ensure_user_leaf_accessed(page);
             }
+        }
+        if proc.mapping_log.get(page).is_none()
+            && page_in_zeroed(proc, page, SegKind::Stack).is_err()
+        {
+            println!("fault: stack page-in failed during note delivery");
+            kill_current_process();
         }
         page += PAGE_SIZE_4K;
     }
@@ -455,6 +474,13 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
+        if proc.mapping_log.get(page).is_some() {
+            if !leaf_present(page) {
+                let _ = crate::swap_arch::try_cancel_evicting(proc, page);
+            } else {
+                let _ = vm::ensure_user_leaf_accessed(page);
+            }
+        }
         let mapped = proc.mapping_log.get(page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
@@ -467,7 +493,7 @@ pub(crate) fn ensure_user_resident(
                 }
             }
             Some(SegKind::Data) => {
-                if !mapped {
+                if !mapped && !crate::swap_arch::try_page_in_private(proc, page, SegKind::Data)? {
                     page_in_from_image(proc, page, SegKind::Data)?;
                 }
                 if writable {
@@ -524,7 +550,10 @@ fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<()
 /// faults arrive only inside the 16 MiB growth bound — the segment
 /// classifier bounds them.
 fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
-    let pa = pagealloc::allocate_physpage().map_err(|_| "fault: phys page alloc failed")?;
+    if crate::swap_arch::try_page_in_private(proc, page_va, kind)? {
+        return Ok(());
+    }
+    let pa = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
     map_active_user(page_va, Entry::rw_user_data().with_phys_addr(pa))?;
     // SAFETY: page_va was just mapped r/w in the ACTIVE user table above
     // (the faulting proc's TTBR0 is live); the whole page is zeroed.

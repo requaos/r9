@@ -1,0 +1,1380 @@
+//! aarch64/src/swap_arch.rs — architecture glue for Phase 17 plan 17-02
+//! (MEM-21/MEM-22/MEM-23: zram frame ops via reusable `SWAP_ALIAS_VA`,
+//! Pass A/B anonymous page-out with software Access Flag second-chance,
+//! fault cancel/page-in/fallback, fork aliasing + RFMEM `Resident(pa)`,
+//! and `#c/swap` hooks).
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use port::attach::SharedId;
+use port::devcons::{SwapHooks, SwapSnapshot};
+use port::mcslock::{Lock, LockNode};
+use port::mem::{PAGE_SIZE_4K, PhysAddr};
+use port::pageout::{
+    EvictCandidate, FALLBACK_BATCH_PAGES, OOM_NOTHING_TO_PAGE, OOM_ZRAM_FULL, OwnerId,
+    PAGER_BATCH_PAGES, PageInLookup, PageOutEngine, PagerHooks, PassBResult, SWAP_CORRUPT_PAGE,
+};
+use port::swap::{
+    ARENA_BYTES, Lz4ZramPool, NO_BLOCK_DEVICE_MSG, PagerError, TieredSwapStore, ZramFrameOps,
+    default_zram_bytes, parse_zram_bootarg,
+};
+use port::swapindex::SpaceId;
+
+use crate::fault::{map_active_user, record_mapping};
+use crate::maplog::{ArchFramesNoEvict, kind_code, kind_of};
+use crate::pagealloc;
+use crate::proc::{
+    self, MappingRecord, PROC_TABLE, Proc, ProcState, SegKind, release_user_page,
+    share_new_user_page, share_user_page,
+};
+use crate::sharedseg;
+use crate::vm::{self, AccessPermission, Entry, PageSize, PhysPageAllocator, RootPageTableType, VmTraitImpl};
+
+/// Global aarch64 swap engine, published once during boot (null before `init`).
+static ENGINE: AtomicPtr<PageOutEngine<ArchFramesNoEvict>> = AtomicPtr::new(ptr::null_mut());
+
+#[inline]
+pub(crate) fn engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
+    let p = ENGINE.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `ENGINE` is published once in `init` from `Box::into_raw` and
+    // lives for the lifetime of the kernel.
+    Some(unsafe { &*p })
+}
+
+// ---------------------------------------------------------------------------
+// 64 KiB (16-frame) zram arena table over non-contiguous PageAlloc frames
+// ---------------------------------------------------------------------------
+
+const FRAMES_PER_ARENA: usize = ARENA_BYTES / PAGE_SIZE_4K;
+
+struct ArenaTable {
+    slots: Vec<Option<[u64; FRAMES_PER_ARENA]>>,
+    free: Vec<usize>,
+}
+
+impl ArenaTable {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), free: Vec::new() }
+    }
+}
+
+static ARENAS: Lock<ArenaTable> = Lock::new("a64_zram_arenas", ArenaTable::new());
+
+fn current_core_id() -> usize {
+    #[cfg(not(test))]
+    {
+        crate::smp::this_cpu().cpu_id as usize
+    }
+    #[cfg(test)]
+    {
+        0
+    }
+}
+
+fn free_phys_page(pa: u64) {
+    let _ = pagealloc::deallocate_physpage(PhysAddr::new(pa));
+}
+
+fn read_phys_page(src_pfn: usize, dst: &mut [u8; PAGE_SIZE_4K]) {
+    let pa = PhysAddr::new((src_pfn as u64) << 12);
+    let ok = pagealloc::with_swap_alias(pa, |va| {
+        // SAFETY: `va` maps `pa` as one readable 4 KiB kernel page via
+        // `SWAP_ALIAS_VA`; `dst` is a disjoint 4 KiB scratch buffer.
+        unsafe { ptr::copy_nonoverlapping(va as *const u8, dst.as_mut_ptr(), PAGE_SIZE_4K) };
+    });
+    assert!(ok.is_some(), "swap: read_phys_page alias unavailable");
+}
+
+fn write_phys_page(dst_pfn: usize, src: &[u8; PAGE_SIZE_4K]) {
+    let pa = PhysAddr::new((dst_pfn as u64) << 12);
+    let ok = pagealloc::with_swap_alias(pa, |va| {
+        // SAFETY: `va` maps `pa` as one writable 4 KiB kernel page via
+        // `SWAP_ALIAS_VA`; `src` is a disjoint 4 KiB scratch buffer.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), va, PAGE_SIZE_4K) };
+    });
+    assert!(ok.is_some(), "swap: write_phys_page alias unavailable");
+}
+
+fn alloc_arena_64k() -> Option<usize> {
+    let mut frames = [0u64; FRAMES_PER_ARENA];
+    for i in 0..FRAMES_PER_ARENA {
+        match pagealloc::allocate_physpage_no_evict() {
+            Ok(pa) => frames[i] = pa.addr(),
+            Err(_) => {
+                for &pa in &frames[..i] {
+                    free_phys_page(pa);
+                }
+                return None;
+            }
+        }
+    }
+    let node = LockNode::new();
+    let mut tbl = ARENAS.lock(&node);
+    if let Some(idx) = tbl.free.pop() {
+        tbl.slots[idx] = Some(frames);
+        Some(idx)
+    } else {
+        let idx = tbl.slots.len();
+        tbl.slots.push(Some(frames));
+        Some(idx)
+    }
+}
+
+fn free_arena_64k(token: usize) {
+    let frames = {
+        let node = LockNode::new();
+        let mut tbl = ARENAS.lock(&node);
+        let taken = tbl.slots.get_mut(token).and_then(Option::take);
+        if taken.is_some() {
+            tbl.free.push(token);
+        }
+        taken
+    };
+    if let Some(frames) = frames {
+        for pa in frames {
+            free_phys_page(pa);
+        }
+    }
+}
+
+fn arena_frames(token: usize) -> [u64; FRAMES_PER_ARENA] {
+    let node = LockNode::new();
+    let tbl = ARENAS.lock(&node);
+    tbl.slots[token].expect("zram: live arena token")
+}
+
+fn write_arena_slice(token: usize, offset: usize, src: &[u8]) {
+    let frames = arena_frames(token);
+    let mut done = 0usize;
+    while done < src.len() {
+        let pos = offset + done;
+        let page_idx = pos / PAGE_SIZE_4K;
+        let in_page = pos % PAGE_SIZE_4K;
+        let chunk = (PAGE_SIZE_4K - in_page).min(src.len() - done);
+        let pa = PhysAddr::new(frames[page_idx]);
+        let ok = pagealloc::with_swap_alias(pa, |va| {
+            // SAFETY: `va` maps `frames[page_idx]` read/write for 4 KiB;
+            // `in_page + chunk <= PAGE_SIZE_4K` and `src` is disjoint.
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr().add(done), va.add(in_page), chunk) };
+        });
+        assert!(ok.is_some(), "swap: write_arena_slice alias unavailable");
+        done += chunk;
+    }
+}
+
+fn read_arena_slice(token: usize, offset: usize, dst: &mut [u8]) {
+    let frames = arena_frames(token);
+    let mut done = 0usize;
+    while done < dst.len() {
+        let pos = offset + done;
+        let page_idx = pos / PAGE_SIZE_4K;
+        let in_page = pos % PAGE_SIZE_4K;
+        let chunk = (PAGE_SIZE_4K - in_page).min(dst.len() - done);
+        let pa = PhysAddr::new(frames[page_idx]);
+        let ok = pagealloc::with_swap_alias(pa, |va| {
+            // SAFETY: `va` maps `frames[page_idx]` readable for 4 KiB;
+            // `in_page + chunk <= PAGE_SIZE_4K` and `dst` is disjoint.
+            unsafe { ptr::copy_nonoverlapping((va as *const u8).add(in_page), dst.as_mut_ptr().add(done), chunk) };
+        });
+        assert!(ok.is_some(), "swap: read_arena_slice alias unavailable");
+        done += chunk;
+    }
+}
+
+fn zram_ops() -> ZramFrameOps {
+    ZramFrameOps {
+        current_core_id,
+        read_phys_page,
+        write_phys_page,
+        alloc_arena_64k,
+        free_arena_64k,
+        write_arena_slice,
+        read_arena_slice,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initialization, `#c/swap` hooks, and pager kproc startup
+// ---------------------------------------------------------------------------
+
+pub(crate) fn init(bootargs: &str) {
+    if !ENGINE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let total_ram_bytes = pagealloc::total_managed_frames() * PAGE_SIZE_4K;
+    let zram_bytes =
+        parse_zram_bootarg(bootargs).unwrap_or_else(|| default_zram_bytes(total_ram_bytes));
+    let cores = port::smp::num_online_cpus().clamp(4, 16);
+    let pool = Lz4ZramPool::new(zram_ops(), cores, zram_bytes);
+    let max_arenas = pool.max_arenas();
+    let raw = Box::into_raw(Box::new(PageOutEngine::new(TieredSwapStore::new(pool))));
+    ENGINE.store(raw, Ordering::Release);
+
+    port::pageout::set_pager_hooks(PagerHooks {
+        deficit_to_target: pagealloc::deficit_to_target,
+        drain_quarantine: drain_quarantine_now,
+        quarantine_len,
+        reclaim_clean_batch: pager_reclaim_clean_batch,
+        reclaim_anon_batch: pager_reclaim_anon_batch,
+        record_pass: || {
+            if let Some(e) = engine() {
+                e.record_pass();
+            }
+        },
+    });
+
+    port::devcons::set_swap_hooks(SwapHooks {
+        snapshot: swap_snapshot,
+        kick_pager,
+        attach_fd: |_fd| Err(NO_BLOCK_DEVICE_MSG),
+    });
+
+    port::println!(
+        "swap: zram={} bytes ({} arenas, {} pages cap)",
+        zram_bytes,
+        max_arenas,
+        zram_bytes / PAGE_SIZE_4K
+    );
+}
+
+pub(crate) fn start_pager() {
+    if let Err(err) = port::pageout::start_pager() {
+        port::println!("swap: pager kproc start failed: {err}");
+    }
+}
+
+fn kick_pager() {
+    let _ = port::pageout::start_pager();
+    port::pageout::wake_pager();
+}
+
+fn swap_snapshot() -> SwapSnapshot {
+    let pool = pagealloc::pool_snapshot();
+    let total_pages = pagealloc::total_managed_frames() as u64;
+    let free_pages = pool.clean + pool.dirty;
+    let used_pages = total_pages.saturating_sub(free_pages);
+    let (kheap_used, kheap_max) = pagealloc::usage_bytes();
+    let (store_st, pager_st, qlen) = match engine() {
+        Some(e) => (e.store_stats(), e.pager_stats(), e.quarantine_len() as u64),
+        None => (Default::default(), Default::default(), 0),
+    };
+    let zram_cap_pages = (store_st.zram_max_arenas * ARENA_BYTES / PAGE_SIZE_4K) as u64;
+    SwapSnapshot {
+        total_mem_bytes: total_pages * PAGE_SIZE_4K as u64,
+        kernel_pages: 0,
+        user_used_pages: used_pages,
+        user_total_pages: total_pages,
+        swap_used_pages: store_st.stored_pages as u64,
+        swap_total_pages: zram_cap_pages + store_st.block_capacity_pages as u64,
+        kheap_used_bytes: kheap_used as u64,
+        kheap_max_bytes: kheap_max as u64,
+        zram_bytes: store_st.zram_compressed_bytes as u64,
+        zram_arenas: store_st.zram_arenas as u64,
+        passes: pager_st.passes,
+        pages_out: pager_st.pages_out,
+        pages_in: pager_st.pages_in,
+        incompressible: pager_st.incompressible,
+        swap_full: pager_st.swap_full,
+        quarantine_len: qlen,
+        epoch_seq: port::smp::current_epoch(),
+    }
+}
+
+pub(crate) fn drain_quarantine_now() -> usize {
+    let Some(e) = engine() else { return 0 };
+    e.drain_quarantine(|pa| match pagealloc::deallocate_physpage(pa) {
+        Ok(()) => port::palloc::record_evict_reclaimed(),
+        Err(_) => port::palloc::record_evict_free_failure(),
+    })
+}
+
+fn quarantine_len() -> usize {
+    engine().map_or(0, |e| e.quarantine_len())
+}
+
+// ---------------------------------------------------------------------------
+// Owner / space lifecycle & teardown drains
+// ---------------------------------------------------------------------------
+
+pub(crate) fn alloc_space() -> Option<SpaceId> {
+    engine().and_then(|e| e.alloc_space().ok())
+}
+
+fn release_resident_anchor(pa: u64) {
+    if release_user_page(pa) {
+        free_phys_page(pa);
+    }
+}
+
+pub(crate) fn release_space(id: SpaceId) {
+    if let Some(e) = engine() {
+        e.release_space(id, release_resident_anchor);
+    }
+}
+
+pub(crate) fn release_proc_spaces(proc: &mut Proc) {
+    if let Some(space) = proc.private_space.take() {
+        release_space(space);
+    }
+    if let Some(space) = proc.shared_data_space.take() {
+        release_space(space);
+    }
+}
+
+pub(crate) fn destroy_shared_seg(id: SharedId) {
+    if let Some(e) = engine() {
+        e.destroy_shared_seg(id);
+    }
+}
+
+pub(crate) fn drain_proc_span(proc: &Proc, start_va: usize, end_va: usize) {
+    let Some(e) = engine() else { return };
+    if start_va >= end_va {
+        return;
+    }
+    let start_vpn = (start_va >> 12) as u64;
+    let end_vpn = end_va.div_ceil(PAGE_SIZE_4K) as u64;
+    if let Some(space) = proc.private_space {
+        e.drain_span(OwnerId::Private(space), start_vpn, end_vpn, release_resident_anchor);
+    }
+    if let Some(space) = proc.shared_data_space {
+        e.drain_span(OwnerId::Private(space), start_vpn, end_vpn, release_resident_anchor);
+    }
+}
+
+pub(crate) fn drain_shared_span(id: SharedId, from_offset: usize, to_offset: usize) {
+    let Some(e) = engine() else { return };
+    if from_offset >= to_offset {
+        return;
+    }
+    let start_vpn = (from_offset >> 12) as u64;
+    let end_vpn = to_offset.div_ceil(PAGE_SIZE_4K) as u64;
+    e.drain_span(OwnerId::Shared(id), start_vpn, end_vpn, |_| {});
+}
+
+fn owner_for_proc_page(proc: &Proc, page_va: usize, kind: SegKind) -> Option<(OwnerId, u64)> {
+    if matches!(kind, SegKind::Attached | SegKind::AttachedReadOnly)
+        && let Some(seg) = proc.segments.as_ref().and_then(|s| s.attached_at(page_va))
+        && let Some(id) = seg.segment
+    {
+        return Some((OwnerId::Shared(id), ((page_va - seg.base) >> 12) as u64));
+    }
+    let space = proc.swap_space_for(kind)?;
+    Some((OwnerId::Private(space), (page_va >> 12) as u64))
+}
+
+fn map_into_proc_root(proc: &mut Proc, va: usize, entry: Entry) -> Result<(), &'static str> {
+    if proc.root_table.is_null() {
+        return Err("swap: null root table");
+    }
+    let mut physalloc = PhysPageAllocator {};
+    let mut vmt = VmTraitImpl {};
+    // SAFETY: `proc.root_table` is this live process's pagealloc'd root table;
+    // `map_to` uses its temp-recursive slot 511 dance safely whether active or inactive.
+    unsafe {
+        (*proc.root_table)
+            .map_to(&mut physalloc, &mut vmt, entry, va, PageSize::Page4K, RootPageTableType::User)
+            .map_err(|_| "fault: user map failed")
+    }
+}
+
+fn unmap_from_proc_root(proc: &mut Proc, va: usize) {
+    let _ = map_into_proc_root(proc, va, Entry::empty());
+}
+
+fn restore_proc_leaf(proc: &Proc, va: usize, pa: u64, kind: SegKind) {
+    if proc.root_table.is_null() {
+        return;
+    }
+    let entry = kind.entry().with_phys_addr(PhysAddr::new(pa)).with_page_or_table(true);
+    // SAFETY: `proc.root_table` is live under `PROC_TABLE`; `with_user_leaf_mut`
+    // walks the existing L3 descriptor without allocating and flushes on exit.
+    unsafe {
+        let _ = (*proc.root_table).with_user_leaf_mut(va, |slot| {
+            ptr::write_volatile(slot, entry);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fault path: cancel Pass A, page-in swapped pages, bounded self-reclaim
+// ---------------------------------------------------------------------------
+
+pub(crate) fn try_cancel_evicting(proc: &mut Proc, page_va: usize) -> bool {
+    let Some(e) = engine() else { return false };
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    let Some(rec) = proc.mapping_log.get(page_va) else {
+        drop(table);
+        return false;
+    };
+    let Some((owner, vpn)) = owner_for_proc_page(proc, page_va, rec.kind) else {
+        drop(table);
+        return false;
+    };
+    if !e.cancel_evicting(owner, vpn) {
+        drop(table);
+        return false;
+    }
+    restore_proc_leaf(proc, page_va, rec.phys as u64, rec.kind);
+    drop(table);
+    true
+}
+
+pub(crate) fn try_page_in_private(
+    proc: &mut Proc,
+    page_va: usize,
+    kind: SegKind,
+) -> Result<bool, &'static str> {
+    let Some(e) = engine() else { return Ok(false) };
+    let Some(space) = proc.swap_space_for(kind) else { return Ok(false) };
+    let owner = OwnerId::Private(space);
+    let vpn = (page_va >> 12) as u64;
+    let is_rfmem_data = matches!(kind, SegKind::Data | SegKind::Bss)
+        && proc.rfmem_family.is_some()
+        && proc.shared_data_space == Some(space);
+
+    loop {
+        match e.begin_page_in(owner, vpn) {
+            PageInLookup::NotSwapped => return Ok(false),
+            PageInLookup::Busy => {
+                let _ = port::kproc::sleep_ms(1);
+                if proc.mapping_log.get(page_va).is_some() {
+                    return Ok(true);
+                }
+            }
+            PageInLookup::Resident(pa) => {
+                if proc.mapping_log.get(page_va).is_some() {
+                    e.abort_page_in(owner, vpn);
+                    return Ok(true);
+                }
+                share_user_page(pa);
+                let entry = kind.entry().with_phys_addr(PhysAddr::new(pa));
+                if let Err(err) = map_active_user(page_va, entry) {
+                    if release_user_page(pa) {
+                        free_phys_page(pa);
+                    }
+                    e.abort_page_in(owner, vpn);
+                    return Err(err);
+                }
+                if let Err(err) = record_mapping(proc, page_va, PhysAddr::new(pa), kind) {
+                    let _ = map_active_user(page_va, Entry::empty());
+                    if release_user_page(pa) {
+                        free_phys_page(pa);
+                    }
+                    e.abort_page_in(owner, vpn);
+                    return Err(err);
+                }
+                if let Some(fam) = proc.rfmem_family {
+                    let arm = proc::rfmem_family_members(fam);
+                    // SAFETY: `arm` holds `FAMILY_ARMS`, keeping live member pointers valid.
+                    let all_mapped = arm
+                        .members()
+                        .iter()
+                        .all(|&m| unsafe { (*m).mapping_log.get(page_va).is_some() });
+                    drop(arm);
+                    if all_mapped {
+                        e.finish_rfmem_all_mapped(space, vpn);
+                        release_resident_anchor(pa);
+                    } else {
+                        e.abort_page_in(owner, vpn);
+                    }
+                } else {
+                    e.finish_rfmem_all_mapped(space, vpn);
+                    release_resident_anchor(pa);
+                }
+                return Ok(true);
+            }
+            PageInLookup::Swapped(handle) => {
+                let pa = match alloc_phys_page_for_fault(proc, page_va) {
+                    Ok(pa) => pa,
+                    Err(err) => {
+                        e.abort_page_in(owner, vpn);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = e.load_swapped_page(handle, (pa.addr() >> 12) as usize) {
+                    free_phys_page(pa.addr());
+                    e.abort_page_in(owner, vpn);
+                    return Err(match err {
+                        PagerError::Corrupt => SWAP_CORRUPT_PAGE,
+                        _ => "swap: read failed",
+                    });
+                }
+
+                let entry = kind.entry().with_phys_addr(pa);
+                if is_rfmem_data && let Some(fam) = proc.rfmem_family {
+                    if let Err(err) = map_active_user(page_va, entry) {
+                        free_phys_page(pa.addr());
+                        e.abort_page_in(owner, vpn);
+                        return Err(err);
+                    }
+                    if let Err(err) = record_mapping(proc, page_va, pa, kind) {
+                        let _ = map_active_user(page_va, Entry::empty());
+                        free_phys_page(pa.addr());
+                        e.abort_page_in(owner, vpn);
+                        return Err(err);
+                    }
+                    share_new_user_page(pa.addr(), 2);
+                    if let Err(err) = e.publish_rfmem_resident(space, vpn, pa.addr(), handle) {
+                        release_resident_anchor(pa.addr());
+                        e.abort_page_in(owner, vpn);
+                        return Err(err);
+                    }
+                    let arm = proc::rfmem_family_members(fam);
+                    let mut all_mapped = true;
+                    for &member_ptr in arm.members() {
+                        // SAFETY: `FamilyArm` holds `FAMILY_ARMS`, keeping members live.
+                        let member = unsafe { &mut *member_ptr };
+                        if member.mapping_log.get(page_va).is_some() {
+                            continue;
+                        }
+                        share_user_page(pa.addr());
+                        if map_into_proc_root(member, page_va, entry).is_ok() {
+                            if record_mapping(member, page_va, pa, kind).is_err() {
+                                unmap_from_proc_root(member, page_va);
+                                release_resident_anchor(pa.addr());
+                                all_mapped = false;
+                            }
+                        } else {
+                            release_resident_anchor(pa.addr());
+                            all_mapped = false;
+                        }
+                    }
+                    drop(arm);
+                    if all_mapped {
+                        e.finish_rfmem_all_mapped(space, vpn);
+                        release_resident_anchor(pa.addr());
+                    } else {
+                        e.abort_page_in(owner, vpn);
+                    }
+                    return Ok(true);
+                }
+
+                if let Err(err) = map_active_user(page_va, entry) {
+                    free_phys_page(pa.addr());
+                    e.abort_page_in(owner, vpn);
+                    return Err(err);
+                }
+                if let Err(err) = record_mapping(proc, page_va, pa, kind) {
+                    let _ = map_active_user(page_va, Entry::empty());
+                    free_phys_page(pa.addr());
+                    e.abort_page_in(owner, vpn);
+                    return Err(err);
+                }
+                e.finish_page_in_swapped(owner, vpn, handle);
+                return Ok(true);
+            }
+        }
+    }
+}
+
+pub(crate) fn try_page_in_shared(
+    proc: &mut Proc,
+    page_va: usize,
+    kind: SegKind,
+    id: SharedId,
+    offset: usize,
+) -> Result<bool, &'static str> {
+    let Some(e) = engine() else { return Ok(false) };
+    let owner = OwnerId::Shared(id);
+    let page = offset & !(PAGE_SIZE_4K - 1);
+    let vpn = (page >> 12) as u64;
+
+    match e.begin_page_in(owner, vpn) {
+        PageInLookup::NotSwapped => Ok(false),
+        PageInLookup::Busy => {
+            let _ = port::kproc::sleep_ms(1);
+            Ok(false)
+        }
+        PageInLookup::Resident(_) => {
+            e.abort_page_in(owner, vpn);
+            Ok(false)
+        }
+        PageInLookup::Swapped(handle) => {
+            let pa = match alloc_phys_page_for_fault(proc, page_va) {
+                Ok(pa) => pa,
+                Err(err) => {
+                    e.abort_page_in(owner, vpn);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = e.load_swapped_page(handle, (pa.addr() >> 12) as usize) {
+                free_phys_page(pa.addr());
+                e.abort_page_in(owner, vpn);
+                return Err(match err {
+                    PagerError::Corrupt => SWAP_CORRUPT_PAGE,
+                    _ => "swap: read failed",
+                });
+            }
+            if let Err(err) = sharedseg::install_restored_page(proc, page_va, kind, id, page, pa) {
+                free_phys_page(pa.addr());
+                e.abort_page_in(owner, vpn);
+                return Err(err);
+            }
+            e.finish_page_in_swapped(owner, vpn, handle);
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn alloc_phys_page_for_fault(
+    proc: &mut Proc,
+    exclude_va: usize,
+) -> Result<PhysAddr, &'static str> {
+    if let Ok(pa) = pagealloc::allocate_physpage() {
+        return Ok(pa);
+    }
+    let Some(e) = engine() else {
+        return Err("fault: phys page alloc failed");
+    };
+
+    port::pageout::wake_pager();
+    if drain_quarantine_now() > 0 && let Ok(pa) = pagealloc::allocate_physpage() {
+        return Ok(pa);
+    }
+
+    let (reclaimed, saw_zram_full) = reclaim_own_anon_pages(e, proc, exclude_va, FALLBACK_BATCH_PAGES);
+    if reclaimed > 0 && let Ok(pa) = pagealloc::allocate_physpage() {
+        return Ok(pa);
+    }
+
+    if let Some(pa) = port::pageout::wait_for_pager_briefly(|| pagealloc::allocate_physpage().ok()) {
+        return Ok(pa);
+    }
+
+    let st = e.store_stats();
+    let zram_full = saw_zram_full || st.zram_max_arenas == 0 || st.zram_arenas >= st.zram_max_arenas;
+    Err(if zram_full { OOM_ZRAM_FULL } else { OOM_NOTHING_TO_PAGE })
+}
+
+fn reclaim_own_anon_pages(
+    e: &PageOutEngine<ArchFramesNoEvict>,
+    proc: &mut Proc,
+    exclude_va: usize,
+    limit: usize,
+) -> (usize, bool) {
+    let Some(space) = proc.private_space else { return (0, false) };
+    if proc.root_table.is_null() {
+        return (0, false);
+    }
+    let owner = OwnerId::Private(space);
+    let mut cands = [None::<EvictCandidate>; FALLBACK_BATCH_PAGES];
+    let mut ncand = 0usize;
+    let max_pick = limit.min(FALLBACK_BATCH_PAGES);
+
+    {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        let blocks = proc.mapping_log.block_count();
+        if blocks > 0 {
+            let start = e.clock_hand(owner) % blocks;
+            let mut visited = 0usize;
+            let mut hand = start;
+            while visited < blocks && ncand < max_pick {
+                let blk = hand;
+                hand = (hand + 1) % blocks;
+                visited += 1;
+                proc.mapping_log.for_each_in_block_held(blk, |rec| {
+                    if ncand >= max_pick || rec.va == exclude_va || !is_own_private_anon(proc, &rec) {
+                        return;
+                    }
+                    let pa = rec.phys as u64;
+                    if pagealloc::is_pinned(PhysAddr::new(pa)) {
+                        return;
+                    }
+                    let vpn = (rec.va >> 12) as u64;
+                    let mut cleared = false;
+                    // SAFETY: `proc.root_table` is live under `PROC_TABLE`.
+                    unsafe {
+                        let _ = (*proc.root_table).with_user_leaf_mut(rec.va, |slot| {
+                            let cur = *slot;
+                            if !cur.valid() || cur.phys_addr().addr() != pa {
+                                return;
+                            }
+                            if rec.kind == SegKind::Data
+                                && !matches!(cur.access_permission(), AccessPermission::AllRw)
+                            {
+                                return;
+                            }
+                            if !e.mark_evicting(owner, vpn) {
+                                return;
+                            }
+                            ptr::write_volatile(slot, Entry::empty());
+                            cleared = true;
+                        });
+                    }
+                    if cleared {
+                        vm::tlbi_vae1is(rec.va);
+                        cands[ncand] = Some(EvictCandidate {
+                            owner,
+                            vpn,
+                            va: rec.va,
+                            pa,
+                            kind_code: kind_code(rec.kind) as u8,
+                            pid: proc.pid,
+                            is_rfmem: false,
+                        });
+                        ncand += 1;
+                    }
+                });
+            }
+            e.set_clock_hand(owner, hand);
+        }
+    }
+
+    let mut freed = 0usize;
+    let mut saw_zram_full = false;
+    for cand in cands[..ncand].iter().flatten() {
+        let res = e.finish_pass_b_one(
+            cand,
+            true,
+            || {
+                let node = LockNode::new();
+                let _table = PROC_TABLE.lock(&node);
+                if e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
+                    proc.mapping_log.remove(cand.va);
+                    true
+                } else {
+                    false
+                }
+            },
+            || {
+                let node = LockNode::new();
+                let _table = PROC_TABLE.lock(&node);
+                if e.clear_evicting_stay_resident(cand.owner, cand.vpn) {
+                    restore_proc_leaf(proc, cand.va, cand.pa, kind_of(u64::from(cand.kind_code)));
+                }
+            },
+        );
+        match res {
+            PassBResult::SwappedOut => {
+                if kind_of(u64::from(cand.kind_code)) == SegKind::Data
+                    && let Some(cache) = pagealloc::page_cache()
+                {
+                    cache.mark_data_dirty(PhysAddr::new(cand.pa));
+                }
+                free_phys_page(cand.pa);
+                freed += 1;
+            }
+            PassBResult::SwapFull => saw_zram_full = true,
+            PassBResult::Incompressible | PassBResult::Canceled => {}
+        }
+    }
+    (freed, saw_zram_full)
+}
+
+fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
+    match rec.kind {
+        SegKind::Text => false,
+        SegKind::Data | SegKind::Bss => proc.rfmem_family.is_none(),
+        SegKind::Stack | SegKind::Tos => true,
+        SegKind::Attached | SegKind::AttachedReadOnly => proc
+            .segments
+            .as_ref()
+            .and_then(|s| s.attached_at(rec.va))
+            .is_none_or(|seg| !seg.shared && seg.segment.is_none()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background pager stages (clean epoch-quarantine + anonymous Pass A/B)
+// ---------------------------------------------------------------------------
+
+fn pager_reclaim_clean_batch(want: usize) -> usize {
+    let Some(cache) = pagealloc::page_cache() else { return 0 };
+    let Some(e) = engine() else { return 0 };
+    let victims = cache.reclaim(pagealloc::is_pinned, proc::evict_user_frame, want);
+    if victims.is_empty() {
+        return 0;
+    }
+    port::palloc::record_evict_call();
+
+    let mut mapped = [PhysAddr::new(0); PAGER_BATCH_PAGES];
+    let mut nmapped = 0usize;
+    let mut freed_now = 0usize;
+    for (cand, _flush_va) in victims {
+        if cand.rmaps.is_empty() {
+            match pagealloc::deallocate_physpage(cand.pa) {
+                Ok(()) => port::palloc::record_evict_reclaimed(),
+                Err(_) => port::palloc::record_evict_free_failure(),
+            }
+            freed_now += 1;
+        } else if nmapped < mapped.len() {
+            mapped[nmapped] = cand.pa;
+            nmapped += 1;
+        } else {
+            port::smp::request_shootdown(None);
+            match pagealloc::deallocate_physpage(cand.pa) {
+                Ok(()) => port::palloc::record_evict_reclaimed(),
+                Err(_) => port::palloc::record_evict_free_failure(),
+            }
+            freed_now += 1;
+        }
+    }
+    if freed_now > 0 {
+        e.record_clean_unmapped(freed_now as u64);
+    }
+    if nmapped > 0 {
+        let seq = port::smp::request_epoch();
+        let mut quarantined = 0usize;
+        for &pa in &mapped[..nmapped] {
+            if e.quarantine_push(pa, seq) {
+                quarantined += 1;
+            } else {
+                port::smp::request_shootdown(None);
+                match pagealloc::deallocate_physpage(pa) {
+                    Ok(()) => port::palloc::record_evict_reclaimed(),
+                    Err(_) => port::palloc::record_evict_free_failure(),
+                }
+                freed_now += 1;
+            }
+        }
+        e.record_clean_mapped(nmapped as u64);
+        return freed_now + quarantined;
+    }
+    freed_now
+}
+
+fn check_and_clear_af_on_proc(proc: &Proc, va: usize, pa: u64, data_must_be_rw: bool) -> Option<bool> {
+    if proc.root_table.is_null() {
+        return None;
+    }
+    let mut result = None;
+    // SAFETY: `proc.root_table` is live under `PROC_TABLE`.
+    unsafe {
+        let _ = (*proc.root_table).with_user_leaf_mut(va, |slot| {
+            let cur = *slot;
+            if !cur.valid() || cur.phys_addr().addr() != pa {
+                return;
+            }
+            if data_must_be_rw && !matches!(cur.access_permission(), AccessPermission::AllRw) {
+                return;
+            }
+            if cur.accessed() {
+                ptr::write_volatile(slot, cur.with_accessed(false));
+                result = Some(true);
+            } else {
+                result = Some(false);
+            }
+        });
+    }
+    result
+}
+
+fn clear_leaf_on_proc(proc: &Proc, va: usize, pa: u64) {
+    if proc.root_table.is_null() {
+        return;
+    }
+    // SAFETY: `proc.root_table` is live under `PROC_TABLE`.
+    unsafe {
+        let _ = (*proc.root_table).with_user_leaf_mut(va, |slot| {
+            let cur = *slot;
+            if cur.valid() && cur.phys_addr().addr() == pa {
+                ptr::write_volatile(slot, Entry::empty());
+            }
+        });
+    }
+}
+
+fn pager_reclaim_anon_batch(want: usize) -> usize {
+    let Some(e) = engine() else { return 0 };
+    let max_pick = want.min(PAGER_BATCH_PAGES);
+    let mut cands = [None::<EvictCandidate>; PAGER_BATCH_PAGES];
+    let mut ncand = 0usize;
+    let cursor = e.next_rr_cursor();
+
+    // Pass A (part 1): private and RFMEM processes.
+    {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let nslots = table.procs.len();
+        for offset in 0..nslots {
+            if ncand >= max_pick {
+                break;
+            }
+            let idx = (cursor + offset) % nslots;
+            let Some(proc) = table.procs[idx].as_ref() else { continue };
+            if proc.is_kproc || proc.state == ProcState::Moribund || proc.segments.is_none() {
+                continue;
+            }
+            let blocks = proc.mapping_log.block_count();
+            if blocks == 0 {
+                continue;
+            }
+            let Some(priv_space) = proc.private_space else { continue };
+            let start = e.clock_hand(OwnerId::Private(priv_space)) % blocks;
+            let mut hand = start;
+            let max_blocks = blocks.min(8);
+            let mut picked_this_proc = 0usize;
+            let proc_quota = (proc.mapping_log.len() / 64).clamp(2, max_pick - ncand);
+
+            for _ in 0..max_blocks {
+                if ncand >= max_pick || picked_this_proc >= proc_quota {
+                    break;
+                }
+                let blk = hand;
+                hand = (hand + 1) % blocks;
+                proc.mapping_log.for_each_in_block_held(blk, |rec| {
+                    if ncand >= max_pick || picked_this_proc >= proc_quota {
+                        return;
+                    }
+                    if matches!(rec.kind, SegKind::Text) {
+                        return;
+                    }
+                    if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
+                        && proc
+                            .segments
+                            .as_ref()
+                            .and_then(|s| s.attached_at(rec.va))
+                            .is_some_and(|seg| seg.shared || seg.segment.is_some())
+                    {
+                        return;
+                    }
+                    let pa = rec.phys as u64;
+                    if pagealloc::is_pinned(PhysAddr::new(pa)) {
+                        return;
+                    }
+                    let data_rw = rec.kind == SegKind::Data;
+                    let is_rfmem_data =
+                        matches!(rec.kind, SegKind::Data | SegKind::Bss) && proc.rfmem_family.is_some();
+                    let Some(space) = proc.swap_space_for(rec.kind) else { return };
+                    let owner = OwnerId::Private(space);
+                    let vpn = (rec.va >> 12) as u64;
+
+                    if is_rfmem_data {
+                        let fam = proc.rfmem_family.unwrap();
+                        let mut any_valid = false;
+                        let mut any_accessed = false;
+                        for m in table.procs.iter().flatten() {
+                            if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
+                                continue;
+                            }
+                            if let Some(acc) = check_and_clear_af_on_proc(m, rec.va, pa, data_rw) {
+                                any_valid = true;
+                                if acc {
+                                    any_accessed = true;
+                                }
+                            }
+                        }
+                        if !any_valid || any_accessed || !e.mark_evicting(owner, vpn) {
+                            return;
+                        }
+                        for m in table.procs.iter().flatten() {
+                            if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
+                                continue;
+                            }
+                            clear_leaf_on_proc(m, rec.va, pa);
+                        }
+                    } else {
+                        match check_and_clear_af_on_proc(proc, rec.va, pa, data_rw) {
+                            Some(false) => {}
+                            _ => return,
+                        }
+                        if !e.mark_evicting(owner, vpn) {
+                            return;
+                        }
+                        clear_leaf_on_proc(proc, rec.va, pa);
+                    }
+
+                    cands[ncand] = Some(EvictCandidate {
+                        owner,
+                        vpn,
+                        va: rec.va,
+                        pa,
+                        kind_code: kind_code(rec.kind) as u8,
+                        pid: proc.pid,
+                        is_rfmem: is_rfmem_data,
+                    });
+                    ncand += 1;
+                    picked_this_proc += 1;
+                });
+            }
+            e.set_clock_hand(OwnerId::Private(priv_space), hand);
+        }
+    }
+
+    // Pass A (part 2): SharedSegments (VmShared(30) -> ProcTable(50) -> PageOut(57)).
+    if ncand < max_pick {
+        let mut seg_ids = [None::<SharedId>; 64];
+        let nsegs = sharedseg::collect_live_ids(&mut seg_ids);
+        for offset in 0..nsegs {
+            if ncand >= max_pick {
+                break;
+            }
+            let Some(id) = seg_ids[(cursor + offset) % nsegs] else { continue };
+            let owner = OwnerId::Shared(id);
+            sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                let blocks = seg_pages.block_count();
+                if blocks == 0 {
+                    return;
+                }
+                let start = e.clock_hand(owner) % blocks;
+                let mut hand = start;
+                let max_blocks = blocks.min(8);
+                for _ in 0..max_blocks {
+                    if ncand >= max_pick {
+                        break;
+                    }
+                    let blk = hand;
+                    hand = (hand + 1) % blocks;
+                    seg_pages.for_each_in_block_held(blk, |rec| {
+                        if ncand >= max_pick {
+                            return;
+                        }
+                        let pa = rec.frame;
+                        if pagealloc::is_pinned(PhysAddr::new(pa)) {
+                            return;
+                        }
+                        let mut any_accessed = false;
+                        for p in table.procs.iter().flatten() {
+                            if p.state == ProcState::Moribund {
+                                continue;
+                            }
+                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                            let va = base + rec.offset;
+                            if check_and_clear_af_on_proc(p, va, pa, false) == Some(true) {
+                                any_accessed = true;
+                            }
+                        }
+                        if any_accessed {
+                            return;
+                        }
+                        let vpn = (rec.offset >> 12) as u64;
+                        if !e.mark_evicting(owner, vpn) {
+                            return;
+                        }
+                        for p in table.procs.iter().flatten() {
+                            if p.state == ProcState::Moribund {
+                                continue;
+                            }
+                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                            clear_leaf_on_proc(p, base + rec.offset, pa);
+                        }
+                        cands[ncand] = Some(EvictCandidate {
+                            owner,
+                            vpn,
+                            va: rec.offset,
+                            pa,
+                            kind_code: kind_code(SegKind::Attached) as u8,
+                            pid: 0,
+                            is_rfmem: false,
+                        });
+                        ncand += 1;
+                    });
+                }
+                e.set_clock_hand(owner, hand);
+            });
+        }
+    }
+
+    if ncand == 0 {
+        return 0;
+    }
+
+    let seq = port::smp::request_epoch();
+    while !port::smp::epoch_passed(seq) {
+        let _ = port::kproc::sleep_ms(1);
+    }
+
+    let mut freed = 0usize;
+    for cand in cands[..ncand].iter().flatten() {
+        let mut refs_to_release = 0usize;
+        let res = e.finish_pass_b_one(
+            cand,
+            false,
+            || commit_pass_b_candidate(e, cand, &mut refs_to_release),
+            || restore_pass_b_candidate(e, cand),
+        );
+        if res == PassBResult::SwappedOut {
+            match cand.owner {
+                OwnerId::Private(_) if !cand.is_rfmem => {
+                    if kind_of(u64::from(cand.kind_code)) == SegKind::Data
+                        && let Some(cache) = pagealloc::page_cache()
+                    {
+                        cache.mark_data_dirty(PhysAddr::new(cand.pa));
+                    }
+                    free_phys_page(cand.pa);
+                }
+                OwnerId::Private(_) => {
+                    if kind_of(u64::from(cand.kind_code)) == SegKind::Data
+                        && let Some(cache) = pagealloc::page_cache()
+                    {
+                        cache.mark_data_dirty(PhysAddr::new(cand.pa));
+                    }
+                    let mut last = refs_to_release == 0;
+                    for _ in 0..refs_to_release {
+                        if release_user_page(cand.pa) {
+                            last = true;
+                        }
+                    }
+                    if last {
+                        free_phys_page(cand.pa);
+                    }
+                }
+                OwnerId::Shared(_) => {
+                    let mut last = false;
+                    for _ in 0..refs_to_release {
+                        if release_user_page(cand.pa) {
+                            last = true;
+                        }
+                    }
+                    if last {
+                        free_phys_page(cand.pa);
+                    }
+                }
+            }
+            freed += 1;
+        }
+    }
+    freed
+}
+
+fn commit_pass_b_candidate(
+    e: &PageOutEngine<ArchFramesNoEvict>,
+    cand: &EvictCandidate,
+    refs_to_release: &mut usize,
+) -> bool {
+    match cand.owner {
+        OwnerId::Private(space) => {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            if !cand.is_rfmem {
+                let Some(proc) = table
+                    .procs
+                    .iter()
+                    .flatten()
+                    .find(|p| p.pid == cand.pid && p.private_space == Some(space))
+                else {
+                    return false;
+                };
+                if proc.mapping_log.get(cand.va).is_none_or(|r| r.phys as u64 != cand.pa) {
+                    return false;
+                }
+                if !e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
+                    return false;
+                }
+                proc.mapping_log.remove(cand.va);
+                *refs_to_release = 1;
+                true
+            } else {
+                let any_live = table.procs.iter().flatten().any(|p| {
+                    p.shared_data_space == Some(space)
+                        && p.mapping_log.get(cand.va).is_some_and(|r| r.phys as u64 == cand.pa)
+                });
+                if !any_live || !e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
+                    return false;
+                }
+                let mut count = 0usize;
+                for p in table.procs.iter().flatten() {
+                    if p.shared_data_space == Some(space)
+                        && p.mapping_log.get(cand.va).is_some_and(|r| r.phys as u64 == cand.pa)
+                    {
+                        p.mapping_log.remove(cand.va);
+                        count += 1;
+                    }
+                }
+                *refs_to_release = count;
+                true
+            }
+        }
+        OwnerId::Shared(id) => {
+            let mut ok = false;
+            sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                if seg_pages.get(cand.va).is_none_or(|r| r.frame != cand.pa) {
+                    return;
+                }
+                if !e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
+                    return;
+                }
+                let mut count = 0usize;
+                if seg_pages.remove(cand.va).is_some() {
+                    count += 1;
+                }
+                for p in table.procs.iter().flatten() {
+                    let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                    let va = base + cand.va;
+                    if p.mapping_log.get(va).is_some_and(|r| r.phys as u64 == cand.pa) {
+                        p.mapping_log.remove(va);
+                        count += 1;
+                    }
+                }
+                *refs_to_release = count;
+                ok = true;
+            });
+            ok
+        }
+    }
+}
+
+fn restore_pass_b_candidate(e: &PageOutEngine<ArchFramesNoEvict>, cand: &EvictCandidate) {
+    match cand.owner {
+        OwnerId::Private(space) => {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            if !e.clear_evicting_stay_resident(cand.owner, cand.vpn) {
+                return;
+            }
+            for p in table.procs.iter().flatten() {
+                let matches_owner = if cand.is_rfmem {
+                    p.shared_data_space == Some(space)
+                } else {
+                    p.pid == cand.pid && p.private_space == Some(space)
+                };
+                if !matches_owner {
+                    continue;
+                }
+                if let Some(rec) = p.mapping_log.get(cand.va)
+                    && rec.phys as u64 == cand.pa
+                {
+                    restore_proc_leaf(p, cand.va, cand.pa, rec.kind);
+                }
+            }
+        }
+        OwnerId::Shared(id) => {
+            sharedseg::with_segment_for_pass_a(id, |_seg_pages| {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                if !e.clear_evicting_stay_resident(cand.owner, cand.vpn) {
+                    return;
+                }
+                for p in table.procs.iter().flatten() {
+                    let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                    let va = base + cand.va;
+                    if let Some(rec) = p.mapping_log.get(va)
+                        && rec.phys as u64 == cand.pa
+                    {
+                        restore_proc_leaf(p, va, cand.pa, rec.kind);
+                    }
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fork integration (Task 8)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn fork_prepare_parent(parent: &Proc) {
+    let Some(e) = engine() else { return };
+    let node = LockNode::new();
+    let _table = PROC_TABLE.lock(&node);
+    for space in [parent.private_space, parent.shared_data_space].into_iter().flatten() {
+        for vpn in e.cancel_all_evicting(OwnerId::Private(space)) {
+            let va = (vpn << 12) as usize;
+            if let Some(rec) = parent.mapping_log.get(va) {
+                restore_proc_leaf(parent, va, rec.phys as u64, rec.kind);
+            }
+        }
+    }
+}
+
+pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<(), &'static str> {
+    let Some(e) = engine() else { return Ok(()) };
+    let ds = match parent.shared_data_space {
+        Some(ds) => ds,
+        None => {
+            let ds = e.alloc_space()?;
+            if let (Some(p_space), Some(segs)) = (parent.private_space, parent.segments.as_ref()) {
+                let start_vpn = (segs.data.0.start >> 12) as u64;
+                let end_vpn = segs.bss.0.end.div_ceil(PAGE_SIZE_4K) as u64;
+                if let Err(err) = e.move_swapped_vpns(p_space, ds, start_vpn, end_vpn) {
+                    e.release_space(ds, release_resident_anchor);
+                    return Err(err);
+                }
+            }
+            parent.shared_data_space = Some(ds);
+            ds
+        }
+    };
+    e.acquire_space(ds)?;
+    child.shared_data_space = Some(ds);
+    Ok(())
+}
+
+pub(crate) fn is_rfmem_data_swapped(proc: &Proc, va: usize) -> bool {
+    let Some(e) = engine() else { return false };
+    let Some(ds) = proc.shared_data_space else { return false };
+    e.is_swapped(OwnerId::Private(ds), (va >> 12) as u64)
+}
+
+pub(crate) fn fork_alias_swapped(
+    parent: &Proc,
+    child: &mut Proc,
+    rfmem: bool,
+) -> Result<(), &'static str> {
+    let Some(e) = engine() else { return Ok(()) };
+    let Some(dst) = child.private_space else { return Ok(()) };
+    let is_shared_seg = |vpn: u64| {
+        let va = (vpn << 12) as usize;
+        parent
+            .segments
+            .as_ref()
+            .and_then(|s| s.attached_at(va))
+            .is_some_and(|seg| seg.shared || seg.segment.is_some())
+    };
+    let mut copy_res = |vpn: u64, src_pa: u64| -> Result<(), &'static str> {
+        let va = (vpn << 12) as usize;
+        let kind = parent
+            .segments
+            .as_ref()
+            .and_then(|s| s.classify(va))
+            .unwrap_or(SegKind::Bss);
+        let new_pa = pagealloc::allocate_physpage().map_err(|_| "rfork: resident swap copy alloc failed")?;
+        let mut page_buf = [0u8; PAGE_SIZE_4K];
+        read_phys_page((src_pa >> 12) as usize, &mut page_buf);
+        write_phys_page((new_pa.addr() >> 12) as usize, &page_buf);
+        let entry = kind.entry().with_phys_addr(new_pa);
+        if let Err(err) = map_into_proc_root(child, va, entry) {
+            free_phys_page(new_pa.addr());
+            return Err(err);
+        }
+        if let Err(err) = child.mapping_log.insert(MappingRecord::at(va, new_pa.addr() as usize, kind)) {
+            unmap_from_proc_root(child, va);
+            free_phys_page(new_pa.addr());
+            return Err(err);
+        }
+        Ok(())
+    };
+
+    if let Some(p_space) = parent.private_space {
+        e.fork_alias_swapped(OwnerId::Private(p_space), dst, is_shared_seg, &mut copy_res)?;
+    }
+    if !rfmem && let Some(ds) = parent.shared_data_space {
+        e.fork_alias_swapped(OwnerId::Private(ds), dst, is_shared_seg, &mut copy_res)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_kept_private_attached_resident(
+    proc: &mut Proc,
+    kept: &[port::attach::AttachedSeg],
+) -> Result<(), &'static str> {
+    let Some(e) = engine() else { return Ok(()) };
+    let Some(space) = proc.private_space else { return Ok(()) };
+    for seg in kept {
+        if seg.shared || seg.segment.is_some() {
+            continue;
+        }
+        let kind = if seg.ronly { SegKind::AttachedReadOnly } else { SegKind::Attached };
+        let mut va = seg.base;
+        while va < seg.top {
+            if e.is_swapped(OwnerId::Private(space), (va >> 12) as u64) {
+                let _ = try_page_in_private(proc, va, kind)?;
+            }
+            va += PAGE_SIZE_4K;
+        }
+    }
+    Ok(())
+}

@@ -470,14 +470,14 @@ impl SharedPages {
 }
 
 /// rfork's RFMEM arm: record the child sharing the parent's page.
-fn share_user_page(pa: u64) {
+pub(crate) fn share_user_page(pa: u64) {
     let node = LockNode::new();
     SHARED_PAGES.lock(&node).share(pa);
 }
 
 /// The rfork bss-sweep and sys_brk_ family arm: record a page BORN
 /// shared by `count` members (never a re-share of a live page).
-fn share_new_user_page(pa: u64, count: usize) {
+pub(crate) fn share_new_user_page(pa: u64, count: usize) {
     let node = LockNode::new();
     SHARED_PAGES.lock(&node).share_new(pa, count);
 }
@@ -485,7 +485,7 @@ fn share_new_user_page(pa: u64, count: usize) {
 /// The free-side pivot (free_user_mappings + rfork's mid-copy unwind):
 /// true = deallocate the page (never shared, or this was the last
 /// sharer); false = siblings still map it (unmap only).
-fn release_user_page(pa: u64) -> bool {
+pub(crate) fn release_user_page(pa: u64) -> bool {
     let node = LockNode::new();
     SHARED_PAGES.lock(&node).release(pa)
 }
@@ -1282,6 +1282,10 @@ pub struct Proc {
     /// construction, after exec/exit (free_user_mappings dissolves the
     /// membership), and for every non-RFMEM fork child.
     pub rfmem_family: Option<u64>,
+    /// Private address-space id for swapped private pages (plan 17-02, D-07).
+    pub(crate) private_space: Option<port::swapindex::SpaceId>,
+    /// Shared address-space id for RFMEM-shared `Data`/`Bss` pages (plan 17-02, Task 8).
+    pub(crate) shared_data_space: Option<port::swapindex::SpaceId>,
     /// The proc's user (donor `up->user`): seeded `glenda` at
     /// construction, fork-copied, served by #c/user through the devcons
     /// hooks, and MUTATED by devcap's capuse success path (the donor's
@@ -1366,6 +1370,8 @@ impl Proc {
             rgrp: Arc::new(Lock::new("rendez", RendezGroup::new())),
             rendval: 0,
             rfmem_family: None,
+            private_space: None,
+            shared_data_space: None,
             // The donor seeds the first proc's user from eve (k10
             // main.c: `kstrdup(&p->user, eve)`); r9's sane-default era
             // seeds glenda directly — every #c/user consumer (init's
@@ -1382,6 +1388,17 @@ impl Proc {
         let n = bytes.len().min(KNAMELEN - 1);
         self.name[..n].copy_from_slice(&bytes[..n]);
         self.name[n] = 0;
+    }
+
+    /// Which swap [`SpaceId`] owns a page of `kind` in this process (`Data`/`Bss`
+    /// use `shared_data_space` when in an RFMEM family so sibling stacks at the
+    /// same VA never collide; plan 17-02, Task 8).
+    pub(crate) fn swap_space_for(&self, kind: SegKind) -> Option<port::swapindex::SpaceId> {
+        if matches!(kind, SegKind::Data | SegKind::Bss) && self.shared_data_space.is_some() {
+            self.shared_data_space
+        } else {
+            self.private_space
+        }
     }
 
     /// Record the exec argv (NUL-joined, the donor's
@@ -1671,6 +1688,7 @@ impl Proc {
         }
         self.segments = None;
         self.text_source = None;
+        crate::swap_arch::release_proc_spaces(self);
     }
 
     /// The records of the pages in `[start, end)`, each off the log — the
@@ -1696,6 +1714,7 @@ impl Proc {
     /// the span is a zero-filled page's; pages not resident have nothing
     /// to release.  How many pages went back.
     pub fn release_pages(&mut self, start: usize, end: usize) -> usize {
+        crate::swap_arch::drain_proc_span(self, start, end);
         let records = self.take_records(start, end);
         for rec in &records {
             unmap_user(self.root_table, rec.va);
@@ -2052,7 +2071,7 @@ pub fn any_other_active_procs(my_pid: u64) -> bool {
         .procs
         .iter()
         .flatten()
-        .any(|p| p.pid != my_pid && p.state != ProcState::Moribund)
+        .any(|p| !p.is_kproc && p.pid != my_pid && p.state != ProcState::Moribund)
 }
 
 /// The shared mid-construction unwind for new_user_proc — free the
@@ -2157,12 +2176,15 @@ fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
         return Err(msg);
     }
 
+    let private_space = if is_kproc { None } else { crate::swap_arch::alloc_space() };
+
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
     let pid = table.next_pid;
     table.next_pid += 1;
     let mut proc = Proc::new(pid, at as u16, name, kstack::top_va(at as u16), kstack_pas, root_ptr);
     proc.is_kproc = is_kproc;
+    proc.private_space = private_space;
     if !is_kproc {
         proc.preopen_cons_fds();
     }
@@ -3900,6 +3922,12 @@ fn rfork_copy_mapping(
 fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<()> {
     let nowait = flag & port::rfork::RFNOWAIT != 0;
     let rfmem = flag & port::rfork::RFMEM != 0;
+    // Plan 17-02 (Task 8): cancel in-flight Pass A evictions on the parent
+    // before walking `mapping_log`, and set up `shared_data_space` on RFMEM.
+    crate::swap_arch::fork_prepare_parent(parent);
+    if rfmem {
+        crate::swap_arch::fork_rfmem_setup(parent, child)?;
+    }
     // The eager copy, with the donor dupseg shape (sys/src/9/port/
     // segment.c) under RFMEM: SG_STACK is ALWAYS a fresh copy (never
     // shared — note delivery and the libc Tos machinery write the
@@ -3993,8 +4021,10 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         if let Some((start, end)) = sweep {
             let mut va = start;
             while va < end {
-                if parent.mapping_log.get(va).is_some() {
-                    // Shared by the log walk above.
+                if parent.mapping_log.get(va).is_some()
+                    || crate::swap_arch::is_rfmem_data_swapped(parent, va)
+                {
+                    // Already shared (resident or swapped in shared_data_space).
                     va += PAGE_SIZE_4K;
                     continue;
                 }
@@ -4104,6 +4134,9 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
             }
         }
     }
+
+    // Plan 17-02 (Task 8): alias parent's swapped private pages into child.
+    crate::swap_arch::fork_alias_swapped(parent, child, rfmem)?;
 
     // A shared-class attached segment (plan 09-05) is one segment object
     // with one page map (plan 09-05b, `sharedseg.rs`): the child's list

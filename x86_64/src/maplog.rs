@@ -22,7 +22,10 @@ use port::mcslock::LockNode;
 use port::mem::PAGE_SIZE_4K;
 use port::proclog::{LogLock, ProcLog, Record};
 
-use crate::proc::{MappingRecord, SegKind, PROC_TABLE, alloc_phys_page, free_phys_page, phys_ptr_mut};
+use crate::proc::{
+    MappingRecord, SegKind, PROC_TABLE, alloc_phys_page, alloc_phys_page_no_evict, free_phys_page,
+    phys_ptr_mut,
+};
 
 /// A record's frame is the low 48 bits of its word.
 const PA_MASK: u64 = 0x0000_ffff_ffff_ffff;
@@ -53,6 +56,26 @@ unsafe impl Frames for ArchFrames {
     }
 }
 
+/// Non-evicting frames for `SwapIndex` (`GrowingTpht<2, FrameStore<ArchFramesNoEvict>>`):
+/// never recurses into eviction while paging out (plan 17-02).
+pub struct ArchFramesNoEvict;
+
+// SAFETY: `alloc_phys_page_no_evict` hands out a zeroed owned page with the
+// same lifetime contract as `ArchFrames`, without invoking eviction.
+unsafe impl Frames for ArchFramesNoEvict {
+    fn take() -> Result<u64, NoFrame> {
+        alloc_phys_page_no_evict().map_err(|_| NoFrame)
+    }
+
+    fn give(pa: u64) {
+        free_phys_page(pa)
+    }
+
+    fn at(pa: u64) -> *mut u8 {
+        phys_ptr_mut(pa)
+    }
+}
+
 /// The process table's lock: every change to a log's structure runs under
 /// it, so the evictor, which reads and removes a record under the same
 /// lock, never meets a structure half changed.  Taken with nothing else
@@ -71,7 +94,7 @@ impl LogLock for Procs {
 }
 
 /// The segment kinds' codes inside a record.
-fn kind_code(kind: SegKind) -> u64 {
+pub(crate) fn kind_code(kind: SegKind) -> u64 {
     match kind {
         SegKind::Text => 0,
         SegKind::Data => 1,
@@ -83,7 +106,7 @@ fn kind_code(kind: SegKind) -> u64 {
     }
 }
 
-fn kind_of(code: u64) -> SegKind {
+pub(crate) fn kind_of(code: u64) -> SegKind {
     match code {
         0 => SegKind::Text,
         1 => SegKind::Data,

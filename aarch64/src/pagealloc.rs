@@ -72,6 +72,12 @@ static ZERO_ALIAS_STATE: AtomicUsize = AtomicUsize::new(0);
 /// `PAGE_ALLOC` is never held across `zero_frame`.
 static ZERO_ALIAS_LOCK: Lock<()> = Lock::new("palloc_zero_alias", ());
 
+/// Dedicated boot-mapped reusable kernel VA for zero-allocation 4 KiB swap
+/// frame / zram arena copies (`vm::retarget_kernel_leaf`, plan 17-02).
+static SWAP_ALIAS_VA: AtomicUsize = AtomicUsize::new(0);
+static SWAP_ALIAS_STATE: AtomicUsize = AtomicUsize::new(0);
+static SWAP_ALIAS_LOCK: Lock<()> = Lock::new("palloc_swap_alias", ());
+
 /// The live image page cache.  Always there in the kernel; `None` in a
 /// host test, which has no page allocator to take the table's frames from
 /// (the cache is `port`'s to test, on heap pages).
@@ -123,6 +129,12 @@ pub fn init_page_allocator(
     // The High-Water Pager: seed ~15% clean before the first allocation.
     // `zero_frame` establishes the reusable alias on its first call.
     let _ = page_alloc().refill_clean_pool(zero_frame);
+    // Pre-map the swap copy alias while memory is plentiful so zram copies
+    // never allocate kernel page tables under pressure (plan 17-02).
+    if let Ok(anchor) = allocate_physpage_no_evict() {
+        let _ = ensure_swap_alias(anchor);
+        let _ = deallocate_physpage(anchor);
+    }
 
     Ok(())
 }
@@ -150,9 +162,86 @@ fn max_frames_from_dtb(_dt: &DeviceTree) -> Option<usize> {
 /// retries (bounded inside `alloc_clean`) instead of panicking under
 /// pressure.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
-    let pa = page_alloc().alloc_clean(zero_frame, crate::fault::evict_re_readable_pages)?;
+    let res = page_alloc().alloc_clean(zero_frame, crate::fault::evict_re_readable_pages);
+    if page_alloc().deficit_to_target() > 0 {
+        port::pageout::wake_pager();
+    }
+    let pa = res?;
     ALLOCATED_FRAMES.fetch_add(1, Ordering::Relaxed);
     Ok(pa)
+}
+
+/// Allocate one zeroed physical page WITHOUT invoking eviction (plan 17-02:
+/// used by `SwapIndex` frames and `Lz4ZramPool` arenas so page-out never
+/// recurses into eviction).
+pub fn allocate_physpage_no_evict() -> Result<PhysAddr, PageAllocError> {
+    let pa = page_alloc().alloc_clean_no_evict(zero_frame)?;
+    ALLOCATED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    Ok(pa)
+}
+
+/// Frames needed to restore free memory back to the High-Water target (~15%).
+pub fn deficit_to_target() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    page_alloc().deficit_to_target()
+}
+
+/// Total frames managed by `PAGE_ALLOC`.
+pub fn total_managed_frames() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    page_alloc().total_managed()
+}
+
+/// Temporarily map `pa` at the boot-allocated `SWAP_ALIAS_VA` (zero page-table
+/// allocations, zero `KERNEL_VM` lock) and invoke `f(ptr)` for a bounded copy.
+pub fn with_swap_alias<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> Option<R> {
+    if SWAP_ALIAS_STATE.load(Ordering::Acquire) != 2 {
+        let _ = ensure_swap_alias(pa);
+    }
+    let node = LockNode::new();
+    let _guard = SWAP_ALIAS_LOCK.lock(&node);
+    if SWAP_ALIAS_STATE.load(Ordering::Acquire) != 2 {
+        return None;
+    }
+    let va = SWAP_ALIAS_VA.load(Ordering::Relaxed);
+    crate::vm::retarget_kernel_leaf(va, pa).ok()?;
+    Some(f(va as *mut u8))
+}
+
+fn ensure_swap_alias(anchor: PhysAddr) -> Option<usize> {
+    if SWAP_ALIAS_STATE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let va = crate::vm::next_free_device_page4k().map(anchor);
+    let mut physalloc = PhysPageAllocator {};
+    let mut vmt = VmTraitImpl {};
+    let mapped = crate::vm::kernel_pagetable().map_phys_range(
+        &mut physalloc,
+        &mut vmt,
+        "pallocswap",
+        &PhysRange::with_pa_len(anchor, PAGE_SIZE_4K),
+        VaMapping::Addr(va),
+        Entry::rw_kernel_data(),
+        crate::vm::PageSize::Page4K,
+        RootPageTableType::Kernel,
+    );
+    if mapped.is_ok() {
+        SWAP_ALIAS_VA.store(va, Ordering::Release);
+        SWAP_ALIAS_STATE.store(2, Ordering::Release);
+        Some(va)
+    } else {
+        SWAP_ALIAS_STATE.store(0, Ordering::Release);
+        None
+    }
 }
 
 /// Return a physical page to the allocator's dirty pool.

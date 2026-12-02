@@ -42,6 +42,8 @@ mod fpu;
 mod proc;
 mod regblock;
 mod registers;
+#[allow(dead_code)]
+mod swap_arch;
 mod swtch;
 mod syscall;
 mod textcopy;
@@ -770,6 +772,8 @@ fn exec_bootstrap(
     // EL1h IRQ mid-tail, whose preempt() would see "Running" and stash a
     // transient boot-stack frame over proc.frame.
     proc::activate_first(&mut proc);
+    // Start the background kernel pager kproc once pid 1 is claimed (MEM-20/21).
+    swap_arch::start_pager();
     // SMP-04/SMP-07 (D-26): start the DTB-declared secondaries only NOW —
     // after the bootstrap proc is built AND claimed (activate_first
     // published it Running).  exec_into enqueues it Ready (the churn
@@ -947,6 +951,8 @@ pub(crate) fn exec_prologue_with_bootargs(
     if registers::has_crc32() {
         port::swap::set_crc32c_hook(registers::crc32c_hw);
     }
+    // Swap engine, `#c/swap` status/control hooks, and pager callbacks (MEM-21/22/23).
+    swap_arch::init(core::str::from_utf8(bootargs).unwrap_or(""));
     // devmnt's contention-wait hook (06-07): a concurrent RPC caller
     // parks ~1 tick and retries (the tier-1 sweep's pipelines are the
     // first measured concurrent mount-session callers) — the same

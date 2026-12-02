@@ -327,7 +327,11 @@ static FIRST_ABOVE_4G: AtomicBool = AtomicBool::new(false);
 /// Allocate one zeroed physical page.  Reclaims re-readable pages and retries
 /// (bounded inside `alloc_clean`) instead of panicking under pressure.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
-    let pa = page_alloc().alloc_clean(zero_frame, crate::proc::evict_re_readable_pages)?;
+    let res = page_alloc().alloc_clean(zero_frame, crate::proc::evict_re_readable_pages);
+    if page_alloc().deficit_to_target() > 0 {
+        port::pageout::wake_pager();
+    }
+    let pa = res?;
     ALLOCATED_FRAMES.fetch_add(1, Ordering::Relaxed);
     // Printed with no lock held: the pool's went back inside alloc_clean.
     let addr = pa.addr();
@@ -344,6 +348,33 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
         port::println!("{line}: {addr:#x}");
     }
     Ok(pa)
+}
+
+/// Allocate one zeroed physical page WITHOUT invoking eviction (plan 17-02:
+/// used by `SwapIndex` frames and `Lz4ZramPool` arenas so page-out never
+/// recurses into eviction).
+pub fn allocate_physpage_no_evict() -> Result<PhysAddr, PageAllocError> {
+    let pa = page_alloc().alloc_clean_no_evict(zero_frame)?;
+    ALLOCATED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    Ok(pa)
+}
+
+/// Frames needed to restore free memory back to the High-Water target (~15%).
+pub fn deficit_to_target() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    page_alloc().deficit_to_target()
+}
+
+/// Total frames managed by `PAGE_ALLOC`.
+pub fn total_managed_frames() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    page_alloc().total_managed()
 }
 
 /// Return a physical page to the allocator's dirty pool.

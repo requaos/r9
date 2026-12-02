@@ -232,15 +232,19 @@ pub const NOTE_QUEUE_CAP: usize = 8;
 pub const ARGV_CAP: usize = 256;
 
 // --- x86_64 PTE bits (the aarch64 vm::Entry kinds re-keyed) ---
-const PTE_P: u64 = 1 << 0;
+pub(crate) const PTE_P: u64 = 1 << 0;
 const PTE_RW: u64 = 1 << 1;
 const PTE_US: u64 = 1 << 2;
+/// Hardware accessed bit: the CPU sets it on any TLB fill/access (plan 17-02
+/// clock second-chance selection).
+pub(crate) const PTE_A: u64 = 1 << 5;
 /// Hardware dirty bit: the CPU sets it on the first store to a present,
 /// writable user page (MEM-15, D-15).
 pub(crate) const PTE_D: u64 = 1 << 6;
 /// The frame address inside a page-table entry (the flags are its low 12
 /// bits).
 const PTE_FRAME: u64 = 0x000f_ffff_ffff_f000;
+pub(crate) const PTE_PA_MASK: u64 = PTE_FRAME;
 const PTE_NX: u64 = 1 << 63;
 /// A user leaf entry: present, user-accessible, READ-ONLY, EXECUTABLE
 /// (MEM-15/D-15's W^X text: no `PTE_RW`, so a ring-3 store faults and the
@@ -573,6 +577,12 @@ pub(crate) fn phys_ptr_mut(pa: u64) -> *mut u8 {
     pa as *mut u8
 }
 
+/// Const-pointer twin of [`phys_ptr_mut`] for read-only page copies (swap/fork).
+#[inline]
+pub(crate) fn phys_ptr(pa: u64) -> *const u8 {
+    phys_ptr_mut(pa) as *const u8
+}
+
 /// Allocate one fresh ZEROED page, returning its "PA" (the aarch64
 /// map_one_user_page zeroing discipline, folded into the seam so no
 /// caller can forget it).
@@ -583,6 +593,22 @@ pub(crate) fn alloc_phys_page() -> Result<u64> {
         .map_err(|_| "page alloc failed")?;
     zero_page(pa);
     Ok(pa)
+}
+
+/// Non-evicting page allocation for `SwapIndex` and `Lz4ZramPool` arenas
+/// (plan 17-02: never recurses into eviction while paging out).
+#[cfg(not(test))]
+pub(crate) fn alloc_phys_page_no_evict() -> Result<u64> {
+    let pa = crate::pagealloc::allocate_physpage_no_evict()
+        .map(|p| p.addr())
+        .map_err(|_| "page alloc failed")?;
+    zero_page(pa);
+    Ok(pa)
+}
+
+#[cfg(test)]
+pub(crate) fn alloc_phys_page_no_evict() -> Result<u64> {
+    alloc_phys_page()
 }
 
 /// Free a page the seam (or a table walk) allocated.
@@ -684,7 +710,7 @@ pub(crate) fn invlpg(_va: usize) {}
 /// CALLER must record for the owning proc's exit free — a walk failure
 /// frees them itself, leaving no leaks).  A present-leaf replacement
 /// invalidates the VA.
-fn pml4_map_user(
+pub(crate) fn pml4_map_user(
     pml4_pa: u64,
     va: usize,
     pa: u64,
@@ -813,11 +839,26 @@ pub(crate) fn pte_swap_zero(slot: *mut u64) -> u64 {
     unsafe { (&*(slot as *const AtomicU64)).swap(0, Ordering::AcqRel) }
 }
 
-/// Restore a previously swapped leaf entry (the dirty-race abort).
-fn pte_restore(slot: *mut u64, old: u64) {
+/// Restore a previously swapped leaf entry (the dirty-race abort or Pass A cancel).
+pub(crate) fn pte_restore(slot: *mut u64, old: u64) {
     // SAFETY: pte_swap_zero's contract; the restore publishes the exact
     // entry the hardware had before the swap.
     unsafe { (&*(slot as *const AtomicU64)).store(old, Ordering::Release) };
+}
+
+/// Load a leaf PTE atomically under `PROC_TABLE`.
+pub(crate) fn pte_load(slot: *mut u64) -> u64 {
+    // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table.
+    unsafe { (&*(slot as *const AtomicU64)).load(Ordering::Acquire) }
+}
+
+/// Test and atomically clear `PTE_A` (hardware Accessed bit) on `slot`
+/// (plan 17-02 second-chance clock selection).  Returns `true` if `PTE_A` was set.
+pub(crate) fn pte_test_and_clear_accessed(slot: *mut u64) -> bool {
+    // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table;
+    // edited under PROC_TABLE.
+    let old = unsafe { (&*(slot as *const AtomicU64)).fetch_and(!PTE_A, Ordering::AcqRel) };
+    old & PTE_A != 0
 }
 
 /// Unmap an eviction candidate's frame wherever the page cache's reverse
@@ -1147,21 +1188,21 @@ impl SharedPages {
 }
 
 /// rfork's RFMEM arm: record the child sharing the parent's page.
-fn share_user_page(pa: u64) {
+pub(crate) fn share_user_page(pa: u64) {
     let node = LockNode::new();
     SHARED_PAGES.lock(&node).share(pa);
 }
 
 /// The rfork bss-sweep and sys_brk_ family arm: record a page BORN
 /// shared by `count` members (never a re-share of a live page).
-fn share_new_user_page(pa: u64, count: usize) {
+pub(crate) fn share_new_user_page(pa: u64, count: usize) {
     let node = LockNode::new();
     SHARED_PAGES.lock(&node).share_new(pa, count);
 }
 
 /// The free-side pivot (free_user_mappings + rfork's mid-copy unwind):
 /// true = deallocate the page; false = siblings still map it.
-fn release_user_page(pa: u64) -> bool {
+pub(crate) fn release_user_page(pa: u64) -> bool {
     let node = LockNode::new();
     SHARED_PAGES.lock(&node).release(pa)
 }
@@ -1712,6 +1753,13 @@ pub struct Proc {
     /// The RFMEM family id (None at construction, after exec/exit, and
     /// for every non-RFMEM fork child).
     pub rfmem_family: Option<u64>,
+    /// Private address-space id for swapped private pages (`Stack`, `Tos`,
+    /// private `Attached`, and non-RFMEM `Data`/`Bss`; plan 17-02, D-07).
+    pub(crate) private_space: Option<port::swapindex::SpaceId>,
+    /// Shared address-space id for RFMEM-shared `Data`/`Bss` pages (allocated
+    /// on the first `rfork(RFMEM)` and shared across siblings; plan 17-02,
+    /// Task 8).
+    pub(crate) shared_data_space: Option<port::swapindex::SpaceId>,
     /// The proc's user (donor `up->user`): seeded `glenda` at
     /// construction, fork-copied, served by #c/user through the devcons
     /// hooks, and MUTATED by devcap's capuse success path (the donor's
@@ -1772,6 +1820,8 @@ impl Proc {
             rgrp: Arc::new(Lock::new("rendez", RendezGroup::new())),
             rendval: 0,
             rfmem_family: None,
+            private_space: None,
+            shared_data_space: None,
             // The donor seeds the first proc's user from eve (k10
             // main.c: `kstrdup(&p->user, eve)`); r9's sane-default era
             // seeds glenda directly — every #c/user consumer (init's
@@ -1793,6 +1843,17 @@ impl Proc {
     /// The process's name as a string (a non-UTF-8 byte reads as "?").
     pub fn name_str(&self) -> &str {
         core::str::from_utf8(&self.name).unwrap_or("?")
+    }
+
+    /// Which swap [`SpaceId`] owns a page of `kind` in this process (`Data`/`Bss`
+    /// use `shared_data_space` when in an RFMEM family so sibling stacks at the
+    /// same VA never collide; plan 17-02, Task 8).
+    pub(crate) fn swap_space_for(&self, kind: SegKind) -> Option<port::swapindex::SpaceId> {
+        if matches!(kind, SegKind::Data | SegKind::Bss) && self.shared_data_space.is_some() {
+            self.shared_data_space
+        } else {
+            self.private_space
+        }
     }
 
     /// Record the exec argv (NUL-joined, the donor's `p->args` shape)
@@ -1980,7 +2041,7 @@ impl Proc {
     /// proc's table with the segment's leaf kind, record it, and
     /// return the page's PA (exec's install body consumer).
     pub(crate) fn map_user_page(&mut self, va: usize, kind: SegKind) -> Result<u64> {
-        let pa = alloc_phys_page()?;
+        let pa = crate::swap_arch::alloc_phys_page_for_fault(self, va)?;
         let created = match pml4_map_user(self.pml4_pa, va, pa, kind.pte()) {
             Ok(created) => created,
             Err(msg) => {
@@ -2075,6 +2136,9 @@ impl Proc {
         }
         self.segments = None;
         self.text_source = None;
+        // Drain swapped and evicting sets for this process's private space
+        // (and RFMEM shared_data_space if this was the last family member).
+        crate::swap_arch::release_proc_spaces(self);
     }
 
     /// Free the PML4 page and return the kernel-stack slot IN PLACE.
@@ -2104,6 +2168,7 @@ impl Proc {
     /// the span is a zero-filled page's; pages not resident have nothing
     /// to release.  How many pages went back.
     pub fn release_pages(&mut self, start: usize, end: usize) -> usize {
+        crate::swap_arch::drain_proc_span(self, start, end);
         let mut released = 0;
         let mut va = start;
         while va < end {
@@ -2466,7 +2531,7 @@ pub fn any_other_active_procs(my_pid: u64) -> bool {
         .procs
         .iter()
         .flatten()
-        .any(|p| p.pid != my_pid && p.state != ProcState::Moribund)
+        .any(|p| !p.is_kproc && p.pid != my_pid && p.state != ProcState::Moribund)
 }
 
 /// The mid-construction unwind for new_user_proc: free the PML4 page
@@ -2514,6 +2579,8 @@ fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
         *pa = slot + (i * PAGE_SIZE_4K) as u64;
     }
 
+    let private_space = if is_kproc { None } else { crate::swap_arch::alloc_space() };
+
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
     let pid = table.next_pid;
@@ -2524,11 +2591,15 @@ fn alloc_proc(name: &str, is_kproc: bool) -> Result<ProcGuard> {
         // frees (the module locking discipline); the burned pid is
         // harmless.
         drop(table);
+        if let Some(space) = private_space {
+            crate::swap_arch::release_space(space);
+        }
         unwind_new_proc(pml4_pa, kstack_pas[0]);
         return Err("proc: table full");
     };
     let mut proc = Proc::new(pid, at as u16, name, kstack_top, kstack_pas, pml4_pa);
     proc.is_kproc = is_kproc;
+    proc.private_space = private_space;
     if !is_kproc {
         proc.preopen_cons_fds();
     }
@@ -4011,6 +4082,13 @@ fn rfork_copy_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
 fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> Result<()> {
     let nowait = flag & RFNOWAIT != 0;
     let rfmem = flag & RFMEM != 0;
+    // Plan 17-02 (Task 8): settle any in-flight Pass A evictions on the parent
+    // before walking `mapping_log`, and set up `shared_data_space` on RFMEM
+    // before the log walk / RFMEM sweep so swapped Data/Bss pages move cleanly.
+    crate::swap_arch::fork_prepare_parent(parent);
+    if rfmem {
+        crate::swap_arch::fork_rfmem_setup(parent, child)?;
+    }
     // The eager copy, with the donor dupseg shape under RFMEM:
     // SG_STACK is ALWAYS a fresh copy (note delivery and the libc Tos
     // machinery write the proc's OWN stack pages); SG_BSS/SG_DATA
@@ -4088,8 +4166,11 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
         if let Some((start, end)) = sweep {
             let mut va = start;
             while va < end {
-                if parent.mapping_log.get(va).is_some() {
-                    // Shared by the log walk above.
+                if parent.mapping_log.get(va).is_some()
+                    || crate::swap_arch::is_rfmem_data_swapped(parent, va)
+                {
+                    // Already shared (resident in the log walk above, or
+                    // swapped in the shared `shared_data_space`).
                     va += PAGE_SIZE_4K;
                     continue;
                 }
@@ -4154,6 +4235,10 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
             }
         }
     }
+
+    // Plan 17-02 (Task 8): alias parent's swapped private pages into
+    // `child.private_space` (copy semantics on first touch, zero frames now).
+    crate::swap_arch::fork_alias_swapped(parent, child, rfmem)?;
 
     // A shared-class attached segment (plan 09-05) is one segment object
     // with one page map (plan 09-05b, `sharedseg.rs`): the child's list

@@ -182,6 +182,7 @@ pub fn tick() {
         // exactly as preempt()/reschedule() do (the proc.rs module-header
         // discipline: the lock is only ever held in IRQ-masked context).
         crate::proc::tick_timeouts(n + 1);
+        port::pageout::on_cpu0_tick(n + 1);
         // The net-deadline sweep (08-04, D-05's timer leg): the
         // poll_at-armed one-shot deadline rides the existing 1 ms tick —
         // on expiry the devip waiters wake and drive the stack from

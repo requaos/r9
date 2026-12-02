@@ -620,6 +620,61 @@ impl RootPageTable {
         // slot is the leaf PTE for `va`.
         Some(unsafe { &mut (*table).entries[va_index(va, Level::Level3)] })
     }
+
+    /// Walk `self` (whether active or another process's user page table) using
+    /// the temp-recursive slot 511 dance and run `f` on the existing 4 KiB
+    /// leaf descriptor for `va`, allocating nothing.  Returns `None` if any
+    /// table level is missing (or in host tests).
+    pub fn with_user_leaf_mut<R>(
+        &mut self,
+        va: usize,
+        f: impl FnOnce(&mut Entry) -> R,
+    ) -> Option<R> {
+        #[cfg(test)]
+        {
+            let _ = (va, f);
+            None
+        }
+        #[cfg(not(test))]
+        {
+            let mut vmt = VmTraitImpl {};
+            let temp = vmt.generate_temp_recursive_address(self);
+            let old = vmt.replace_recursive_entry(RootPageTableType::User, temp);
+            let res = self.leaf_entry_mut(RootPageTableType::User, va).map(f);
+            vmt.write_recursive_entry(RootPageTableType::User, old);
+            res
+        }
+    }
+}
+
+/// If the ACTIVE user table maps `va` with a valid leaf whose Access Flag
+/// (`AF`, bit 10) is clear (plan 17-02 software second-chance clock), set
+/// `AF = 1` and issue `dsb ishst; isb`, returning `true`.
+pub fn ensure_user_leaf_accessed(va: usize) -> bool {
+    #[cfg(test)]
+    {
+        let _ = va;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        let mut root = root_page_table(RootPageTableType::User);
+        let Some(slot) = root.leaf_entry_mut(RootPageTableType::User, va) else {
+            return false;
+        };
+        let cur = *slot;
+        if !cur.valid() || cur.accessed() {
+            return false;
+        }
+        // SAFETY: `slot` is the live level-3 descriptor in this CPU's active
+        // user table; setting AF=1 makes the existing translation accessible
+        // without changing the mapped PA or permissions.
+        unsafe {
+            write_volatile(slot, cur.with_accessed(true));
+            core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+        true
+    }
 }
 
 /// Retarget an EXISTING kernel leaf mapping at `va` to `pa` (no table
@@ -1026,6 +1081,16 @@ pub struct PhysPageAllocator {}
 impl PageAllocator for PhysPageAllocator {
     fn alloc_physpage(&mut self) -> Result<PhysAddr, PageAllocError> {
         pagealloc::allocate_physpage()
+    }
+}
+
+/// Non-evicting page-table allocator for `SwapIndex` (`ArchFramesNoEvict`) so
+/// kernel alias mappings never recurse into eviction during page-out.
+pub struct PhysPageAllocatorNoEvict {}
+
+impl PageAllocator for PhysPageAllocatorNoEvict {
+    fn alloc_physpage(&mut self) -> Result<PhysAddr, PageAllocError> {
+        pagealloc::allocate_physpage_no_evict()
     }
 }
 

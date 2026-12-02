@@ -38,7 +38,7 @@ use port::println;
 
 use crate::dat::Ureg;
 use crate::proc::{
-    self, alloc_phys_page, data_page_key, free_phys_page, phys_ptr_mut, text_page_key, MappingRecord, Proc,
+    self, data_page_key, free_phys_page, phys_ptr_mut, text_page_key, MappingRecord, Proc,
     SegKind,
 };
 
@@ -136,11 +136,19 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     };
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
-    // A fault on an already-mapped page is a protection violation, except
-    // the one sanctioned case: a kernel write to an untouched Data page
-    // through `UserSliceMut` promotes it to dirty (MEM-15).  A write to
-    // text (or a fetch from data) kills the offending process (T-05-35).
-    let already_mapped = proc.mapping_log.get(page_va).is_some();
+    // A fault on an already-mapped page is a protection violation, except:
+    // (1) Pass A in flight (`evicting` cleared the leaf while keeping the
+    //     record — cancel Pass A and restore the leaf, plan 17-02), or
+    // (2) a kernel write to an untouched Data page promotes it to dirty.
+    // If Pass B completed while we raced, `mapping_log` is now empty and we
+    // fall through to page-in from swap.
+    let mut already_mapped = proc.mapping_log.get(page_va).is_some();
+    if already_mapped {
+        if crate::swap_arch::try_cancel_evicting(&mut proc, page_va) {
+            return;
+        }
+        already_mapped = proc.mapping_log.get(page_va).is_some();
+    }
     if already_mapped {
         if err.write && segments.classify(va) == Some(SegKind::Data) {
             if let Err(reason) = promote_data_page(&mut proc, page_va) {
@@ -171,7 +179,11 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
 
     let resolved = match segments.classify(va) {
         Some(SegKind::Text) => page_in_from_image(&mut proc, page_va, SegKind::Text),
-        Some(SegKind::Data) => page_in_from_image(&mut proc, page_va, SegKind::Data),
+        Some(SegKind::Data) => match crate::swap_arch::try_page_in_private(&mut proc, page_va, SegKind::Data) {
+            Ok(true) => Ok(()),
+            Ok(false) => page_in_from_image(&mut proc, page_va, SegKind::Data),
+            Err(e) => Err(e),
+        },
         Some(SegKind::Bss) => page_in_zeroed(&mut proc, page_va, SegKind::Bss),
         Some(SegKind::Tos) => page_in_zeroed(&mut proc, page_va, SegKind::Tos),
         // The stack range IS the 16 MiB growth bound — a Stack
@@ -239,7 +251,7 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
         return map_cached_frame(proc, cache, key, entry, page_va, page.pa.addr(), kind);
     }
 
-    let mut pa = alloc_phys_page().map_err(|_| "fault: phys page alloc failed")?;
+    let mut pa = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
     if let Err(reason) = fill_page_from_source(proc, page_va, kind, pa) {
         free_phys_page(pa);
         return Err(reason);
@@ -391,10 +403,17 @@ fn page_in_attached(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<()
 /// segment's page (plan 09-05), the same leaf the fork's copy arm and
 /// exec's re-map give a record of that kind.
 fn page_in_zeroed(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
-    let pa = alloc_phys_page().map_err(|_| "fault: phys page alloc failed")?;
-    record_mapping(proc, page_va, pa, kind)?;
+    if crate::swap_arch::try_page_in_private(proc, page_va, kind)? {
+        return Ok(());
+    }
+    let pa = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
+    if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
+        free_phys_page(pa);
+        return Err(reason);
+    }
     if let Err(reason) = map_user_leaf(proc, page_va, pa, kind.pte()) {
         proc.mapping_log.remove(page_va);
+        free_phys_page(pa);
         return Err(reason);
     }
     match kind {
@@ -426,6 +445,9 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
 pub(crate) fn ensure_stack_resident(proc: &mut Proc, start: usize, end: usize) {
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
+        if proc.mapping_log.get(page).is_some() {
+            let _ = crate::swap_arch::try_cancel_evicting(proc, page);
+        }
         if proc.mapping_log.get(page).is_none()
             && page_in_zeroed(proc, page, SegKind::Stack).is_err()
         {
@@ -450,6 +472,9 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
+        if proc.mapping_log.get(page).is_some() {
+            let _ = crate::swap_arch::try_cancel_evicting(proc, page);
+        }
         let mapped = proc.mapping_log.get(page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
@@ -462,7 +487,7 @@ pub(crate) fn ensure_user_resident(
                 }
             }
             Some(SegKind::Data) => {
-                if !mapped {
+                if !mapped && !crate::swap_arch::try_page_in_private(proc, page, SegKind::Data)? {
                     page_in_from_image(proc, page, SegKind::Data)?;
                 }
                 if writable {

@@ -313,6 +313,7 @@ pub fn tick() {
     #[cfg(dev_exec)]
     if cpu0 {
         crate::proc::tick_timeouts(prev + 1);
+        port::pageout::on_cpu0_tick(prev + 1);
         // The net-deadline sweep (08-04, D-05's timer leg — D-10 wires it
         // on x86_64, the aarch64 platform/virt/timer.rs precedent
         // verbatim): the poll_at-armed one-shot deadline rides the

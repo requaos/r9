@@ -326,6 +326,7 @@ impl UserString {
             return Err("null string pointer");
         }
         let mut ensured: Option<usize> = None;
+        let mut _pin = PinGuard::empty();
         loop {
             if out.len() >= max {
                 return Err("string too long");
@@ -334,7 +335,9 @@ impl UserString {
             proc.validate_user_range(addr, 1, false)?;
             let page = addr as usize & !(PAGE_SIZE_4K - 1);
             if ensured != Some(page) {
+                _pin = PinGuard::empty();
                 proc.ensure_user_resident(page, page + PAGE_SIZE_4K, false)?;
+                _pin = pin_user_span(proc, page as u64, 1)?;
                 ensured = Some(page);
             }
             // SAFETY: this byte's page membership was just validated and

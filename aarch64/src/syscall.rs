@@ -47,7 +47,7 @@ use crate::exec;
 use crate::proc::{self, ByteBacking, ERRMAX, Proc, ProcState, MAX_FDS, SegKind};
 use crate::trap;
 use crate::trap::TrapFrame;
-use crate::usermem::{UserPtr, UserSlice, UserSliceMut, UserString};
+use crate::usermem::{UserSlice, UserSliceMut, UserString};
 
 // The frozen syscall numbers (Harvey sys/src/libc/9syscall/sys.h).
 const BIND: u64 = 2;
@@ -248,11 +248,9 @@ pub fn dispatch(frame: &mut TrapFrame) {
 /// caller's 32-bit op already zeroed.)
 fn sargs(frame: &mut TrapFrame, proc: &mut Proc, arity: usize) -> Option<[u64; 5]> {
     let base = frame.sp + 8;
-    // The arg block rides the usermem validated-only variant — it lives
-    // on the live user stack, which the stub wrote through to make the
-    // call (resident by construction; validated without forcing
-    // residency).
-    let block = UserSlice::validated_only(proc, base, 8 * arity as u64).ok()?;
+    // Force resident + pin the syscall arg block on stack (plan 17-02, D-01:
+    // stack pages may page out between syscalls).
+    let block = UserSlice::new(proc, base, 8 * arity as u64).ok()?;
     let mut out = [0u64; 5];
     for (i, slot) in out.iter_mut().enumerate().take(arity) {
         *slot = block.read_u64(8 * i)?;
@@ -265,7 +263,7 @@ fn sargs(frame: &mut TrapFrame, proc: &mut Proc, arity: usize) -> Option<[u64; 5
 /// length at `max` (ERRMAX-ish — Plan 9's string ceiling).  The returned
 /// bytes EXCLUDE the terminator.  The loop is homed in
 /// usermem::UserString; this wrapper keeps the call sites' shape.
-fn copy_user_str(proc: &Proc, va: u64, max: usize) -> Result<Vec<u8>, &'static str> {
+fn copy_user_str(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'static str> {
     UserString::copy_from(proc, va, max)
 }
 
@@ -623,11 +621,9 @@ fn sys_noted(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             if nureg < 8 {
                 return err(proc, "noted: not notified");
             }
-            // [nureg-8, nureg+280): the chain word and the saved Ureg,
-            // through the usermem validated-only variant — deliver_notes
-            // forced the pages resident and nothing unmaps them while the
-            // handler runs.
-            let saved = match UserSlice::validated_only(proc, nureg - 8, 8 + trap::UREG_SIZE as u64)
+            // [nureg-8, nureg+280): force resident + pin (plan 17-02, D-01:
+            // stack pages may page out while the note handler runs).
+            let saved = match UserSlice::new(proc, nureg - 8, 8 + trap::UREG_SIZE as u64)
             {
                 Ok(s) => s,
                 Err(_) => return err(proc, "noted: bad saved ureg"),
@@ -848,30 +844,34 @@ fn sys_unmount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     };
     let (name_va, old_va) = (args[0], args[1]);
 
+    if proc.slash.is_none() || proc.dot.is_none() {
+        return err(proc, "unmount: no namespace (pre-exec)");
+    }
+    // Copy user path strings BEFORE borrowing slash/dot so `copy_user_str`
+    // can demand-page swapped user string pages cleanly.
+    let old = match copy_user_str(proc, old_va, PATHMAX) {
+        Ok(s) => s,
+        Err(msg) => return err(proc, msg),
+    };
+    let name_opt = if name_va == 0 {
+        None
+    } else {
+        match copy_user_str(proc, name_va, PATHMAX) {
+            Ok(s) => Some(s),
+            Err(msg) => return err(proc, msg),
+        }
+    };
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
         return err(proc, "unmount: no namespace (pre-exec)");
     };
     // Both resolves run WITHOUT the pgrp lock held (namec's
     // per-consult snapshots); the lock covers the mount-table REMOVAL
     // only.
-    let old = match copy_user_str(proc, old_va, PATHMAX) {
-        Ok(s) => s,
-        Err(msg) => return err(proc, msg),
-    };
     let tgt = match namec::namec(&old, slash, dot, &proc.pgrp, NamecMode::MountTarget) {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
     };
-    let from = if name_va == 0 {
-        None
-    } else {
-        let name = match copy_user_str(proc, name_va, PATHMAX) {
-            Ok(s) => s,
-            Err(msg) => {
-                port::namec::close_chan(&tgt);
-                return err(proc, msg);
-            }
-        };
+    let from = if let Some(name) = name_opt {
         // Aopen: walk with the final redirect, then open OREAD — the
         // opened chan is the chan identity cunmount matches against.
         let walked = match namec::namec(&name, slash, dot, &proc.pgrp, NamecMode::Open) {
@@ -892,6 +892,8 @@ fn sys_unmount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
                 return err(proc, msg);
             }
         }
+    } else {
+        None
     };
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
@@ -1334,8 +1336,14 @@ fn sys_brk_(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     }
     match proc.rfmem_family {
         // The ordinary private shape: move the caller's break only;
-        // growth pages fault in lazily on touch.
+        // growth pages fault in lazily on touch (shrink releases above new end).
         None => {
+            let page = port::mem::PAGE_SIZE_4K;
+            let new_pg = addr.next_multiple_of(page);
+            let old_pg = old_end.next_multiple_of(page);
+            if new_pg < old_pg {
+                proc.release_pages(new_pg, old_pg);
+            }
             proc.segments.as_mut().unwrap().bss.0.end = addr;
             0
         }
@@ -1504,7 +1512,7 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// turn).  The x86_64 copy_exec_args, with the aarch64 errstr for a bad
 /// argv slot kept.
 pub(crate) fn copy_exec_args(
-    proc: &Proc,
+    proc: &mut Proc,
     path_va: u64,
     argv_va: u64,
 ) -> Result<(Vec<u8>, Vec<Vec<u8>>), &'static str> {
@@ -1518,12 +1526,9 @@ pub(crate) fn copy_exec_args(
                 return Err("exec: too many args");
             }
             let slot_va = argv_va + 8 * argv.len() as u64;
-            // The argv slot block rides
-            // usermem's validated-only pointer — the slots are user
-            // stack/data the process itself wrote to set up the call
-            // (resident by construction).
-            let slot = UserPtr::validated_only(proc, slot_va).map_err(|_| "exec: bad argv block")?;
-            let ptr = slot.read_u64();
+            // Force resident + pin the argv slot (plan 17-02, D-01).
+            let slot = UserSlice::new(proc, slot_va, 8).map_err(|_| "exec: bad argv block")?;
+            let ptr = slot.read_u64(0).ok_or("exec: bad argv block")?;
             if ptr == 0 {
                 break;
             }

@@ -199,7 +199,109 @@ pub(crate) fn release(id: SharedId) {
         }
     });
     drop(segment);
+    crate::swap_arch::destroy_shared_seg(id);
     port::println!("shared segment {}.{generation}: released, pages {pages}, frames back {back}", id.slot);
+}
+
+/// Collect live `SharedId`s into `out` without allocating (used by pager Pass A).
+pub(crate) fn collect_live_ids(out: &mut [Option<SharedId>]) -> usize {
+    let node = LockNode::new();
+    let table = SHARED_SEGMENTS.lock(&node);
+    let mut n = 0usize;
+    for (idx, slot) in table.iter().enumerate() {
+        if n >= out.len() {
+            break;
+        }
+        if slot.segment.is_some() {
+            out[n] = Some(SharedId { slot: idx as u16, generation: slot.generation });
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Run `f` with the live `SharedSegment`'s `PageMap` while holding
+/// `SHARED_SEGMENTS(30)` so `f` may safely acquire `PROC_TABLE(50) -> PageOut(57)`
+/// in ascending rank order without the segment disappearing underneath it.
+pub(crate) fn with_segment_for_pass_a<R>(id: SharedId, f: impl FnOnce(&PageMap) -> R) -> Option<R> {
+    let node = LockNode::new();
+    let table = SHARED_SEGMENTS.lock(&node);
+    let seg = table
+        .get(usize::from(id.slot))
+        .filter(|slot| slot.generation == id.generation)
+        .and_then(|slot| slot.segment.as_deref())?;
+    Some(f(&seg.pages))
+}
+
+/// Base virtual address where `proc` attaches shared segment `id`, if any.
+pub(crate) fn attached_base(proc: &Proc, id: SharedId) -> Option<usize> {
+    proc.segments
+        .as_ref()?
+        .attached
+        .iter()
+        .find(|seg| seg.segment == Some(id))
+        .map(|seg| seg.base)
+}
+
+/// Publish a frame restored from swap into `SharedSegment` `id` at `page` and
+/// map it into `proc` at `va` (plan 17-02 page-in).
+pub(crate) fn install_restored_page(
+    proc: &mut Proc,
+    va: usize,
+    kind: SegKind,
+    id: SharedId,
+    page: usize,
+    frame: PhysAddr,
+) -> Result<(), &'static str> {
+    let Some(segment) = segment(id) else { return Err("fault: segment gone") };
+    {
+        let node = LockNode::new();
+        SHARED_PAGES.lock(&node).share_new(frame.addr(), 2);
+    }
+    match segment.pages.get_or_insert(PageRecord { offset: page, frame: frame.addr() }) {
+        Ok(found) if found.frame == frame.addr() => match settle(proc, segment, va, page, frame.addr(), kind) {
+            Ok(Settled::Mapped) | Ok(Settled::Again) => Ok(()),
+            Err(reason) => {
+                let node = LockNode::new();
+                let mut counts = SHARED_PAGES.lock(&node);
+                let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
+                if ours {
+                    counts.release(frame.addr());
+                }
+                let last = counts.release(frame.addr());
+                drop(counts);
+                if last {
+                    let _ = pagealloc::deallocate_physpage(frame);
+                }
+                Err(reason)
+            }
+        },
+        Ok(found) => {
+            let node = LockNode::new();
+            let mut counts = SHARED_PAGES.lock(&node);
+            let still = segment.pages.get(page) == Some(found);
+            if still {
+                counts.share(found.frame);
+            }
+            counts.release(frame.addr());
+            let _ = counts.release(frame.addr());
+            drop(counts);
+            let _ = pagealloc::deallocate_physpage(frame);
+            if still {
+                let _ = settle(proc, segment, va, page, found.frame, kind)?;
+            }
+            Ok(())
+        }
+        Err(reason) => {
+            let node = LockNode::new();
+            let mut counts = SHARED_PAGES.lock(&node);
+            counts.release(frame.addr());
+            let _ = counts.release(frame.addr());
+            drop(counts);
+            let _ = pagealloc::deallocate_physpage(frame);
+            Err(reason)
+        }
+    }
 }
 
 /// What a touch's mapping came to.
@@ -235,7 +337,13 @@ pub(crate) fn first_touch(proc: &mut Proc, va: usize, kind: SegKind, id: SharedI
             }
             continue;
         }
-        let frame = pagealloc::allocate_physpage().map_err(|_| "fault: phys page alloc failed")?;
+        if crate::swap_arch::try_page_in_shared(proc, va, kind, id, page)? {
+            return Ok(());
+        }
+        if segment.pages.get(page).is_some() {
+            continue;
+        }
+        let frame = crate::swap_arch::alloc_phys_page_for_fault(proc, va)?;
         // Zero before the map can name it: every holder finds a zero page.
         // SAFETY: the alias is one page of a frame this touch holds alone.
         unsafe { core::slice::from_raw_parts_mut(map_kernel_alias(frame)?, PAGE_SIZE_4K).fill(0) };
@@ -353,6 +461,7 @@ fn settle(
 pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> Result<usize, &'static str> {
     let Some(segment) = segment(id) else { return Err("segfree: segment gone") };
     let (from, to) = (start - base, end - base);
+    crate::swap_arch::drain_shared_span(id, from, to);
     // The map's records in the span — a walk of the pages that exist, so
     // a terabyte freed with ten pages in it costs ten.
     let mut pairs: Vec<(usize, u64)> = Vec::new();
