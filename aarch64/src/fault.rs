@@ -578,13 +578,12 @@ fn flush_icache_user_range(start: usize, end: usize) {
 }
 
 /// Live evictor: drop up to `target` unpinned re-readable pages (MEM-15,
-/// MEM-14, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the caller is
-/// `PageAlloc::alloc_clean`), so the lock order is
-/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (one `PageCache::evict_one`: the
-/// choice of a victim and its removal, `proc::evict_user_frame` inside) ->
-/// release -> `request_shootdown` (SGI 1) -> `PAGE_ALLOC (70)`.  Pinned
-/// frames are skipped and counted by `PageCache::evict_one`
-/// (`pinned_skipped`).
+/// MEM-14, MEM-19, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the
+/// caller is `PageAlloc::alloc_clean`), so the lock order is
+/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (`PageCache::reclaim`: the choice of
+/// each victim and its removal, `proc::evict_user_frame` inside) -> release ->
+/// `request_shootdown` (SGI 1) -> `PAGE_ALLOC (70)`.  Pinned frames are
+/// skipped and counted by `PageCache::reclaim` (`pinned_skipped`).
 pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     port::palloc::record_evict_call();
     let Some(cache) = pagealloc::page_cache() else {
@@ -624,11 +623,9 @@ pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
             );
         }
     }
-    let mut freed = 0;
-    while freed < target {
-        let Some((candidate, _)) = cache.evict_one(pagealloc::is_pinned, proc::evict_user_frame) else {
-            break;
-        };
+    let victims = cache.reclaim(pagealloc::is_pinned, proc::evict_user_frame, target);
+    let freed = victims.len();
+    for (candidate, _) in victims {
         // The cleared leaves sit at as many addresses as the frame had
         // mappings, so every CPU's TLB is flushed before the frame returns
         // to the allocator.  (Until 2026-11-28 the request named the
@@ -649,7 +646,6 @@ pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
                 println!("evict: free {:#x} failed: {err:?}", candidate.pa.addr());
             }
         }
-        freed += 1;
     }
     freed
 }

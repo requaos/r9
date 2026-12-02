@@ -910,24 +910,21 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
 }
 
 /// Live evictor: drop up to `target` unpinned re-readable pages (MEM-15,
-/// MEM-14, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the caller is
-/// `PageAlloc::alloc_clean`), so the lock order is
-/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (one `PageCache::evict_one`: the
-/// choice of a victim and its removal, `evict_user_frame` inside) ->
-/// release -> `request_shootdown` (LAPIC 0xF0) -> `PAGE_ALLOC (70)`.
-/// Pinned frames are skipped and counted by `PageCache::evict_one`
-/// (`pinned_skipped`).  A frame no process maps any more (its last entry
-/// went with an exit) is handed back without the arch evictor and freed:
-/// until 2026-11-28 it was taken out of the cache and then skipped, which
-/// leaked it.
+/// MEM-14, MEM-19, D-14/D-17/D-21).  Runs with `PAGE_ALLOC` released (the
+/// caller is `PageAlloc::alloc_clean`), so the lock order is
+/// `PAGE_CACHE (20) -> PROC_TABLE (50)` (`PageCache::reclaim`: the choice of
+/// each victim and its removal, `evict_user_frame` inside) -> release ->
+/// `request_shootdown` (LAPIC 0xF0) -> `PAGE_ALLOC (70)`.  Pinned frames are
+/// skipped and counted by `PageCache::reclaim` (`pinned_skipped`).  A frame
+/// no process maps any more (its last entry went with an exit) is handed back
+/// without the arch evictor and freed: until 2026-11-28 it was taken out of
+/// the cache and then skipped, which leaked it.
 pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
     port::palloc::record_evict_call();
     let Some(cache) = crate::pagealloc::page_cache() else { return 0 };
-    let mut freed = 0;
-    while freed < target {
-        let Some((candidate, va)) = cache.evict_one(crate::pagealloc::is_pinned, evict_user_frame) else {
-            break;
-        };
+    let victims = cache.reclaim(crate::pagealloc::is_pinned, evict_user_frame, target);
+    let freed = victims.len();
+    for (candidate, va) in victims {
         // A frame nobody mapped (`rmaps` empty) never reached
         // `evict_user_frame`: no leaf was cleared, so no translation needs
         // flushing.  Text is RO and never dirty; data passes the cleared VA
@@ -943,7 +940,6 @@ pub(crate) fn evict_re_readable_pages(target: usize) -> usize {
             Ok(()) => port::palloc::record_evict_reclaimed(),
             Err(_) => port::palloc::record_evict_free_failure(),
         }
-        freed += 1;
     }
     freed
 }

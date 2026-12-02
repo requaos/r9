@@ -261,6 +261,25 @@ pub fn init_page_allocator(facts: &Facts, kernel_phys_end: u64) -> Result<(), In
         alloc.set_high_first();
     }
     PAGE_ALLOC.store(alloc::boxed::Box::into_raw(alloc), Ordering::Release);
+
+    // The page cache's reclaim hooks and its cap (plan 17-01, MEM-19): the
+    // hooks it reclaims with on its own — a pin's test and a frame's return
+    // — and one home block per twelve managed frames for the table, rounded
+    // down to a power of two: the home slots at the load where the table
+    // doubles holding every frame the machine has.  Set before the first
+    // insert; the cap is refused once a table is built.
+    port::pagecache::set_reclaim_hooks(port::pagecache::ReclaimHooks {
+        is_pinned,
+        free_frame: |pa| {
+            if let Err(err) = deallocate_physpage(pa) {
+                port::println!("pagealloc: a swept page's frame {:#x}: {err:?}", pa.addr());
+            }
+        },
+    });
+    let cap = port::pagecache::cache_cap_for(page_alloc().total_managed());
+    if let Err(error) = PAGE_CACHE.set_max_blocks(cap) {
+        port::println!("pagealloc: the page cache's cap of {cap} blocks: {error:?}");
+    }
     // The guard page below every kernel stack, then the arena itself
     // (its zeroing runs through the split alias: the proof every page
     // but the guards is still reachable).
