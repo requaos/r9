@@ -9,8 +9,11 @@ use crate::{
     param::KZERO,
 };
 use bitstruct::bitstruct;
-use core::{fmt, sync::atomic::Ordering};
-use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
+use core::{
+    fmt,
+    ptr::write_volatile,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use port::mcslock::{IrqSpinLock, LockNode};
 use port::smp::LockRank;
@@ -30,6 +33,66 @@ use port::{
 /// holds no other lock.  User-pgtype walks stay unlocked: their dance
 /// writes the ACTIVE user table's slot (per-CPU TTBR0).
 static KERNEL_VM: IrqSpinLock<()> = IrqSpinLock::new("kernel_vm", LockRank::KernelVm, ());
+
+/// Per-CPU flag set while THIS CPU holds `KERNEL_VM` (Rank 25), so
+/// `pagealloc::allocate_physpage()` delegates to `allocate_physpage_no_evict()`
+/// instead of calling `PAGE_CACHE` (Rank 20) or sleeping under `KERNEL_VM`.
+static IN_KERNEL_VM: [AtomicBool; port::smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; port::smp::MAX_CPUS];
+
+/// True when the calling CPU currently holds `KERNEL_VM`.
+pub(crate) fn holding_kernel_vm() -> bool {
+    let cpu = port::smp::current_cpu_id().min(port::smp::MAX_CPUS - 1);
+    IN_KERNEL_VM[cpu].load(Ordering::Relaxed)
+}
+
+/// RAII guard for `KERNEL_VM` + per-CPU `IN_KERNEL_VM` flag.
+struct KernelVmGuard<'a> {
+    _guard: port::mcslock::IrqLockGuard<'a, ()>,
+    cpu: usize,
+}
+
+impl<'a> KernelVmGuard<'a> {
+    fn lock(node: &'a LockNode) -> Self {
+        let guard = KERNEL_VM.lock(node);
+        let cpu = port::smp::current_cpu_id().min(port::smp::MAX_CPUS - 1);
+        IN_KERNEL_VM[cpu].store(true, Ordering::Relaxed);
+        Self { _guard: guard, cpu }
+    }
+}
+
+impl Drop for KernelVmGuard<'_> {
+    fn drop(&mut self) {
+        IN_KERNEL_VM[self.cpu].store(false, Ordering::Relaxed);
+    }
+}
+
+/// Switch only THIS CPU's private `TTBR0_EL1` to `target_pa` and flush only
+/// this PE's local TLB (`tlbi vmalle1; dsb nsh; isb`).  Used when walking an
+/// inactive user `RootPageTable` so no process's permanent self-recursive
+/// `entries[511]` is ever mutated across CPUs.
+#[cfg(not(test))]
+fn load_ttbr0_local(target_pa: PhysAddr) {
+    let pa = target_pa.addr();
+    // SAFETY: `target_pa` names a live user `RootPageTable` whose slot 511 is
+    // permanently self-recursive (`init_empty_root_page_table`).  Switching
+    // `TTBR0_EL1` and issuing non-shareable `tlbi vmalle1` affects only this
+    // PE's lower-half walks and never mutates any shared page table.
+    unsafe {
+        core::arch::asm!(
+            "dsb ishst",
+            "msr ttbr0_el1, {pa}",
+            "isb",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            pa = in(reg) pa,
+        );
+    }
+}
+
+#[cfg(test)]
+fn load_ttbr0_local(_target_pa: PhysAddr) {}
 
 #[cfg(not(test))]
 use port::println;
@@ -376,6 +439,11 @@ impl Table {
     }
 
     /// Return the next table in the walk.  If it doesn't exist, create it.
+    /// When walking an inactive user table (`pgtype == User && old_recursive !=
+    /// temp_recursive`), restore `old_recursive` into this CPU's `TTBR0_EL1`
+    /// across `alloc_physpage()` (which may evict or sleep) and re-install
+    /// `temp_recursive` immediately afterwards.
+    #[allow(clippy::too_many_arguments)]
     fn next_mut<A: PageAllocator, B: VmTrait>(
         &mut self,
         page_allocator: &mut A,
@@ -383,6 +451,8 @@ impl Table {
         pgtype: RootPageTableType,
         level: Level,
         va: usize,
+        old_recursive: Entry,
+        temp_recursive: Entry,
     ) -> Result<&mut Table, PageTableError> {
         // Try to get a valid page table entry.
         let index = va_index(va, level);
@@ -404,10 +474,22 @@ impl Table {
             });
         }
 
-        // Create a new page table and write the entry into the parent table
+        // Create a new page table and write the entry into the parent table.
+        // Restore the caller's TTBR0 around `alloc_physpage()` when editing an
+        // inactive user table so eviction / self-reclaim / sleep sees the
+        // calling process's real table.
+        let switched_user = pgtype == RootPageTableType::User && old_recursive != temp_recursive;
+        if switched_user {
+            vmtrait_impl.write_recursive_entry(pgtype, old_recursive);
+        }
         let page_pa = page_allocator.alloc_physpage();
         let page_pa = match page_pa {
-            Ok(p) => p,
+            Ok(p) => {
+                if switched_user {
+                    vmtrait_impl.write_recursive_entry(pgtype, temp_recursive);
+                }
+                p
+            }
             Err(err) => {
                 println!("error:vm:next_mut:can't allocate physpage");
                 return Err(PageTableError::AllocationFailed(err));
@@ -474,45 +556,89 @@ impl RootPageTable {
     ) -> Result<(), PageTableError> {
         // The Kernel-pgtype dance's cross-CPU serialization (KERNEL_VM's
         // doc above).  The Option guard keeps the lock to end of fn; User
-        // walks skip it (per-CPU active table).
+        // walks switch only THIS CPU's private TTBR0_EL1 (never mutating any
+        // root table's slot 511).
         let node = LockNode::new();
         let _kernel_vm_guard =
-            matches!(pgtype, RootPageTableType::Kernel).then(|| KERNEL_VM.lock(&node));
-        // We change the last entry of the root page table to the address of
-        // self for the duration of this method.  This allows us to work with
-        // this hierarchy of pagetables even if it's not the current translation
-        // table.  We *must* return it to its original state on exit.
-        // TODO Only do this if self != kernel_root()
+            matches!(pgtype, RootPageTableType::Kernel).then(|| KernelVmGuard::lock(&node));
+        // For Kernel walks we temporarily aim slot 511 at `self` under
+        // `KERNEL_VM`; for User walks we temporarily load `self` into THIS
+        // CPU's private `TTBR0_EL1` so every user root table's slot 511 stays
+        // permanently self-recursive and immune to concurrent walks on sibling
+        // CPUs.  We *must* restore the previous state on every exit.
         let temp_recursive_entry = vmtrait_impl.generate_temp_recursive_address(self);
         let old_recursive_entry =
             vmtrait_impl.replace_recursive_entry(pgtype, temp_recursive_entry);
 
-        // Walk + write the destination entry.  The recursive slot-511
-        // restore below runs on EVERY exit, success or walk failure:
-        // an early Err return that skipped it left the ACTIVE table's slot
-        // pointing at this (other) root table, and each later map_to read
-        // the corrupted slot as its "old" entry and restored the corruption
-        // — the recursive self-map stayed permanently wrong outside the
-        // dance.
+        // Walk + write the destination entry.  Restore runs on EVERY exit,
+        // success or walk failure.
         let result: Result<(), PageTableError> = (|| {
             let dest_entry = match page_size {
                 PageSize::Page4K => self
-                    .next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level0, va)
+                    .next_mut(
+                        page_allocator,
+                        vmtrait_impl,
+                        pgtype,
+                        Level::Level0,
+                        va,
+                        old_recursive_entry,
+                        temp_recursive_entry,
+                    )
                     .and_then(|t1| {
-                        t1.next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level1, va)
+                        t1.next_mut(
+                            page_allocator,
+                            vmtrait_impl,
+                            pgtype,
+                            Level::Level1,
+                            va,
+                            old_recursive_entry,
+                            temp_recursive_entry,
+                        )
                     })
                     .and_then(|t2| {
-                        t2.next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level2, va)
+                        t2.next_mut(
+                            page_allocator,
+                            vmtrait_impl,
+                            pgtype,
+                            Level::Level2,
+                            va,
+                            old_recursive_entry,
+                            temp_recursive_entry,
+                        )
                     })
                     .and_then(|t3| t3.entry_mut(Level::Level3, va)),
                 PageSize::Page2M => self
-                    .next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level0, va)
+                    .next_mut(
+                        page_allocator,
+                        vmtrait_impl,
+                        pgtype,
+                        Level::Level0,
+                        va,
+                        old_recursive_entry,
+                        temp_recursive_entry,
+                    )
                     .and_then(|t1| {
-                        t1.next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level1, va)
+                        t1.next_mut(
+                            page_allocator,
+                            vmtrait_impl,
+                            pgtype,
+                            Level::Level1,
+                            va,
+                            old_recursive_entry,
+                            temp_recursive_entry,
+                        )
                     })
                     .and_then(|t2| t2.entry_mut(Level::Level2, va)),
                 PageSize::Page1G => self
-                    .next_mut(page_allocator, vmtrait_impl, pgtype, Level::Level0, va)
+                    .next_mut(
+                        page_allocator,
+                        vmtrait_impl,
+                        pgtype,
+                        Level::Level0,
+                        va,
+                        old_recursive_entry,
+                        temp_recursive_entry,
+                    )
                     .and_then(|t1| t1.entry_mut(Level::Level1, va)),
             };
             let dest_entry = match dest_entry {
@@ -637,11 +763,13 @@ impl RootPageTable {
         }
         #[cfg(not(test))]
         {
+            let saved_irq = port::smp::irq_save_disable();
             let mut vmt = VmTraitImpl {};
             let temp = vmt.generate_temp_recursive_address(self);
             let old = vmt.replace_recursive_entry(RootPageTableType::User, temp);
             let res = self.leaf_entry_mut(RootPageTableType::User, va).map(f);
             vmt.write_recursive_entry(RootPageTableType::User, old);
+            port::smp::irq_restore(saved_irq);
             res
         }
     }
@@ -1132,6 +1260,17 @@ impl VmTrait for VmTraitImpl {
     }
 
     fn replace_recursive_entry(&mut self, pgtype: RootPageTableType, entry: Entry) -> Entry {
+        if pgtype == RootPageTableType::User {
+            // Per-CPU private TTBR0_EL1 switch: never mutate any user root
+            // table's permanent self-recursive slot 511, which another CPU may
+            // be walking concurrently (e.g. pager vs rfork_copy).
+            let old_pa = ttbr0_el1();
+            let target_pa = entry.phys_addr();
+            if target_pa != old_pa {
+                load_ttbr0_local(target_pa);
+            }
+            return Entry::rw_kernel_data().with_phys_addr(old_pa).with_page_or_table(true);
+        }
         let page_table = root_page_table(pgtype);
         let old_recursive_entry = page_table.entries[511];
         self.write_recursive_entry(pgtype, entry);
@@ -1139,6 +1278,13 @@ impl VmTrait for VmTraitImpl {
     }
 
     fn write_recursive_entry(&mut self, pgtype: RootPageTableType, entry: Entry) {
+        if pgtype == RootPageTableType::User {
+            let target_pa = entry.phys_addr();
+            if ttbr0_el1() != target_pa {
+                load_ttbr0_local(target_pa);
+            }
+            return;
+        }
         let mut page_table = root_page_table(pgtype);
         // SAFETY: the recursive slot write goes through the guard's
         // DerefMut (root_page_table's invariant); invalidate_all_tlb_entries

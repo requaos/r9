@@ -167,6 +167,9 @@ const SWAP_RESERVE_FRAMES: usize = 64;
 /// Try to allocate a zeroed physical page.  Reclaims re-readable pages (and
 /// under swap pressure, anonymous pages) instead of panicking.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
+    if crate::vm::holding_kernel_vm() {
+        return allocate_physpage_no_evict();
+    }
     if page_alloc().free_frames_approx() <= SWAP_RESERVE_FRAMES {
         let _ = crate::swap_arch::evict_re_readable_then_anon(32);
     }
