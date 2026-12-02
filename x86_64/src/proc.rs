@@ -4008,6 +4008,7 @@ fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
         }
     });
     drop(log);
+    crate::swap_arch::release_proc_spaces(&mut child);
     for pa in core::mem::take(&mut child.mapping_tables) {
         free_phys_page(pa);
     }
@@ -4041,21 +4042,58 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
         .map_err(|_| "rfork: child mapping record failed")
 }
 
+/// RAII frame pin holding a parent page resident across `alloc_phys_page()`
+/// and `copy_nonoverlapping` inside `rfork_copy_mapping` so neither the
+/// background pager nor self-reclaim can evict/recycle the source frame
+/// underneath the copy (plan 17-02).
+struct FramePin(Option<u32>);
+
+impl FramePin {
+    fn pin(pa: u64) -> Self {
+        #[cfg(not(test))]
+        if let Ok(pfn) = port::palloc::phys_to_pfn(PhysAddr::new(pa))
+            && crate::pagealloc::pin_frame(pfn).is_ok()
+        {
+            return Self(Some(pfn));
+        }
+        #[cfg(test)]
+        let _ = pa;
+        Self(None)
+    }
+}
+
+impl Drop for FramePin {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        if let Some(pfn) = self.0 {
+            let _ = crate::pagealloc::unpin_frame(pfn);
+        }
+    }
+}
+
 /// The copy arm of the fork, for one parent mapping (always for
 /// Text/Stack/Tos; for Data/Bss without RFMEM): the parent's bytes copy
 /// through the two pages' kernel aliases into the child's fresh page, which
 /// maps into the child's table at the same VA with the same segment kind.
-fn rfork_copy_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+fn rfork_copy_mapping(parent: &Proc, child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+    // Pin `rec.phys` BEFORE `alloc_phys_page()` and re-check `parent.mapping_log`:
+    // if the pager already moved this page to swap before we pinned it, skip it
+    // here — `swap_arch::fork_alias_swapped` aliases it right after the walk.
+    let _src_pin = FramePin::pin(rec.phys as u64);
+    if parent.mapping_log.get(rec.va) != Some(*rec) {
+        return Ok(());
+    }
     let pa = alloc_phys_page().map_err(|_| "rfork: page alloc failed")?;
     // (The fresh page is pre-zeroed by the seam; the full-page copy
     // overwrites every byte.)
-    // SAFETY: both "PAs" name owned pages; exactly one
-    // non-overlapping page is copied.
+    // SAFETY: `rec.phys` is pinned and verified still mapped in `parent`; `pa`
+    // is a freshly allocated distinct page, so the two 4 KiB pages cannot overlap.
     unsafe {
         let src = phys_ptr_mut(rec.phys as u64);
         let dst = phys_ptr_mut(pa);
         ptr::copy_nonoverlapping(src, dst, PAGE_SIZE_4K);
     }
+    drop(_src_pin);
     let created = match pml4_map_user(child.pml4_pa, rec.va, pa, rec.kind.pte()) {
         Ok(created) => created,
         Err(_) => {
@@ -4069,10 +4107,16 @@ fn rfork_copy_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     for c in created.into_iter().flatten() {
         child.mapping_tables.push(c);
     }
-    child
+    if child
         .mapping_log
         .insert(MappingRecord::at(rec.va, pa as usize, rec.kind))
-        .map_err(|_| "rfork: child mapping record failed")
+        .is_err()
+    {
+        pml4_unmap_user(child.pml4_pa, rec.va);
+        free_phys_page(pa);
+        return Err("rfork: child mapping record failed");
+    }
+    Ok(())
 }
 
 /// The fallible body of rfork_clone after the child exists: an EAGER
@@ -4120,9 +4164,14 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
                 .is_some_and(|seg| seg.shared);
         let result =
             if attached_shared || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss)) {
-                rfork_share_mapping(child, &rec)
+                let _pin = FramePin::pin(rec.phys as u64);
+                if parent.mapping_log.get(rec.va) != Some(rec) {
+                    Ok(())
+                } else {
+                    rfork_share_mapping(child, &rec)
+                }
             } else {
-                rfork_copy_mapping(child, &rec)
+                rfork_copy_mapping(parent, child, &rec)
             };
         if let Err(msg) = result {
             copied = Err(msg);

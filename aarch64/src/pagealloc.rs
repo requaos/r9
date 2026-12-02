@@ -158,11 +158,19 @@ fn max_frames_from_dtb(_dt: &DeviceTree) -> Option<usize> {
     None
 }
 
-/// Try to allocate a zeroed physical page.  Reclaims re-readable pages and
-/// retries (bounded inside `alloc_clean`) instead of panicking under
-/// pressure.
+/// Reserve cushion (frames) kept available for non-evicting swap metadata
+/// (`alloc_arena_64k` 16-frame zram arenas + `SwapIndex` frames) so an
+/// emergency fault reclaim never starves its own arena allocation at 0 free
+/// frames (plan 17-02).
+const SWAP_RESERVE_FRAMES: usize = 64;
+
+/// Try to allocate a zeroed physical page.  Reclaims re-readable pages (and
+/// under swap pressure, anonymous pages) instead of panicking.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
-    let res = page_alloc().alloc_clean(zero_frame, crate::fault::evict_re_readable_pages);
+    if page_alloc().free_frames_approx() <= SWAP_RESERVE_FRAMES {
+        let _ = crate::swap_arch::evict_re_readable_then_anon(32);
+    }
+    let res = page_alloc().alloc_clean(zero_frame, crate::swap_arch::evict_re_readable_then_anon);
     if page_alloc().deficit_to_target() > 0 {
         port::pageout::wake_pager();
     }
@@ -196,6 +204,15 @@ pub fn total_managed_frames() -> usize {
         return 0;
     }
     page_alloc().total_managed()
+}
+
+/// Approximate free frames currently available (`clean + evictable dirty`).
+pub fn free_frames_approx() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    page_alloc().free_frames_approx()
 }
 
 /// Temporarily map `pa` at the boot-allocated `SWAP_ALIAS_VA` (zero page-table

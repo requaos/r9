@@ -3651,6 +3651,7 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
             }
         });
         drop(log);
+        crate::swap_arch::release_proc_spaces(&mut child);
         child.free_root_table_and_kstack();
         // The slot goes back here too (plan 09-03): this child is freed
         // in place and never reaches a CPU's deferred reap.  The guard is
@@ -3812,12 +3813,43 @@ fn rfork_share_text(
 /// its INACTIVE root table at the same VA with the same segment kind, and
 /// the record goes in last.  A failure after the page is taken gives the
 /// page back, and a mapping that gets no record is unmapped first.
+/// RAII frame pin holding a parent page resident across `allocate_physpage()`
+/// and `copy_page` inside `rfork_copy_mapping` (plan 17-02).
+struct FramePin(Option<u32>);
+
+impl FramePin {
+    fn pin(pa: u64) -> Self {
+        #[cfg(not(test))]
+        if let Ok(pfn) = port::palloc::phys_to_pfn(PhysAddr::new(pa))
+            && pagealloc::pin_frame(pfn).is_ok()
+        {
+            return Self(Some(pfn));
+        }
+        #[cfg(test)]
+        let _ = pa;
+        Self(None)
+    }
+}
+
+impl Drop for FramePin {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        if let Some(pfn) = self.0 {
+            let _ = pagealloc::unpin_frame(pfn);
+        }
+    }
+}
+
 fn rfork_copy_mapping(
     parent: &Proc,
     child: &mut Proc,
     rec: &MappingRecord,
     text_copy: &mut crate::textcopy::TextCopy,
 ) -> Result<()> {
+    let _src_pin = FramePin::pin(rec.phys as u64);
+    if parent.mapping_log.get(rec.va) != Some(*rec) {
+        return Ok(());
+    }
     // Whether the parent's data page is still an untouched (cacheable,
     // droppable) page: a written page takes a private RW copy, an
     // untouched one keeps the RO/write-protect state and joins the cache.
@@ -3969,7 +4001,12 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         let result = if rec.kind == SegKind::Text {
             rfork_share_text(parent, child, &rec, &mut text_copy)
         } else if attached_shared || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss)) {
-            rfork_share_mapping(child, &rec)
+            let _pin = FramePin::pin(rec.phys as u64);
+            if parent.mapping_log.get(rec.va) != Some(rec) {
+                Ok(())
+            } else {
+                rfork_share_mapping(child, &rec)
+            }
         } else {
             rfork_copy_mapping(parent, child, &rec, &mut text_copy)
         };

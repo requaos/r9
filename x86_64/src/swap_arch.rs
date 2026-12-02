@@ -6,7 +6,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use port::attach::SharedId;
 use port::devcons::{SwapHooks, SwapSnapshot};
@@ -615,6 +615,60 @@ pub(crate) fn try_page_in_shared(
     }
 }
 
+/// Per-CPU re-entrancy guard for [`evict_re_readable_then_anon`].
+static IN_ALLOC_RECLAIM: [AtomicBool; port::smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; port::smp::MAX_CPUS];
+
+/// Unified `PageAlloc::alloc_clean` evictor callback: reclaims clean image
+/// pages first (cheapest); if none are available and we are in a user process,
+/// drains epoch-quarantined frames, runs bounded self-reclaim of this process's
+/// own count-1 anonymous pages, and finally waits briefly for the background
+/// pager (covering `mapping_log`/`segment.pages` table growth and page-table
+/// allocations under pressure as well as data faults).
+pub(crate) fn evict_re_readable_then_anon(target: usize) -> usize {
+    let clean = proc::evict_re_readable_pages(target);
+    if clean > 0 {
+        return clean;
+    }
+    let Some(e) = engine() else {
+        return 0;
+    };
+    let cpu = current_core_id().min(port::smp::MAX_CPUS - 1);
+    if IN_ALLOC_RECLAIM[cpu]
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return 0;
+    }
+
+    let mut reclaimed = drain_quarantine_now();
+    if reclaimed == 0
+        && let Some(mut cur) = proc::current()
+        && !cur.is_kproc
+    {
+        let (own, _zram_full) =
+            reclaim_own_anon_pages(e, &mut cur, usize::MAX, target.max(FALLBACK_BATCH_PAGES));
+        reclaimed = own;
+    }
+    if reclaimed == 0 && proc::current().is_some_and(|cur| !cur.is_kproc) {
+        // Wake the background pager (which can reclaim SharedSegments and
+        // other processes' anonymous pages) and wait briefly if free frames
+        // are critically low.
+        port::pageout::wake_pager();
+        for _ in 0..5 {
+            reclaimed = drain_quarantine_now();
+            if reclaimed > 0 || crate::pagealloc::free_frames_approx() > 16 {
+                reclaimed = reclaimed.max(1);
+                break;
+            }
+            let _ = port::kproc::sleep_ms(2);
+        }
+    }
+
+    IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
+    reclaimed
+}
+
 /// Allocate one zeroed physical page for a user fault (or `brk` growth):
 /// 1. Fast path via `alloc_phys_page()` (which already runs clean-cache eviction).
 /// 2. Drain any ready epoch-quarantined frames and retry.
@@ -664,109 +718,122 @@ fn reclaim_own_anon_pages(
 ) -> (usize, bool) {
     let Some(space) = proc.private_space else { return (0, false) };
     let owner = OwnerId::Private(space);
-    let mut cands = [None::<EvictCandidate>; FALLBACK_BATCH_PAGES];
-    let mut ncand = 0usize;
     let max_pick = limit.min(FALLBACK_BATCH_PAGES);
-
-    // Pick candidates under PROC_TABLE(50) -> PageOut(57).
-    {
-        let node = LockNode::new();
-        let _table = PROC_TABLE.lock(&node);
-        let blocks = proc.mapping_log.block_count();
-        if blocks > 0 {
-            let start = e.clock_hand(owner) % blocks;
-            let mut visited = 0usize;
-            let mut hand = start;
-            while visited < blocks && ncand < max_pick {
-                let blk = hand;
-                hand = (hand + 1) % blocks;
-                visited += 1;
-                proc.mapping_log.for_each_in_block_held(blk, |rec| {
-                    if ncand >= max_pick || rec.va == exclude_va {
-                        return;
-                    }
-                    if !is_own_private_anon(proc, &rec) {
-                        return;
-                    }
-                    let pa = rec.phys as u64;
-                    if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
-                        return;
-                    }
-                    let Some(slot) = pml4_leaf_slot(proc.pml4_pa, rec.va) else { return };
-                    let pte = pte_load(slot);
-                    if pte & PTE_P == 0 || (pte & PTE_PA_MASK) != pa {
-                        return;
-                    }
-                    // Untouched Data belongs to PAGE_CACHE, not anonymous swap.
-                    if rec.kind == SegKind::Data && (pte & PTE_D) == 0 {
-                        return;
-                    }
-                    let vpn = (rec.va >> 12) as u64;
-                    if !e.mark_evicting(owner, vpn) {
-                        return;
-                    }
-                    pte_swap_zero(slot);
-                    invlpg(rec.va);
-                    cands[ncand] = Some(EvictCandidate {
-                        owner,
-                        vpn,
-                        va: rec.va,
-                        pa,
-                        kind_code: kind_code(rec.kind) as u8,
-                        pid: proc.pid,
-                        is_rfmem: false,
-                    });
-                    ncand += 1;
-                });
-            }
-            e.set_clock_hand(owner, hand);
-        }
-    }
-
-    let mut freed = 0usize;
+    let mut total_freed = 0usize;
     let mut saw_zram_full = false;
-    for cand in cands[..ncand].iter().flatten() {
-        let res = e.finish_pass_b_one(
-            cand,
-            true,
-            || {
-                let node = LockNode::new();
-                let _table = PROC_TABLE.lock(&node);
-                if e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
-                    proc.mapping_log.remove(cand.va);
-                    true
-                } else {
-                    false
+
+    // Up to 4 bounded rounds when a batch hits clustered incompressible noise,
+    // stopping as soon as any frames are freed or zram fills.
+    for _round in 0..4 {
+        let mut cands = [None::<EvictCandidate>; FALLBACK_BATCH_PAGES];
+        let mut ncand = 0usize;
+        let mut scanned_all = false;
+
+        // Pick candidates under PROC_TABLE(50) -> PageOut(57).
+        {
+            let node = LockNode::new();
+            let _table = PROC_TABLE.lock(&node);
+            let blocks = proc.mapping_log.block_count();
+            if blocks > 0 {
+                let start = e.clock_hand(owner) % blocks;
+                let mut visited = 0usize;
+                let mut hand = start;
+                while visited < blocks && ncand < max_pick {
+                    let blk = hand;
+                    hand = (hand + 1) % blocks;
+                    visited += 1;
+                    proc.mapping_log.for_each_in_block_held(blk, |rec| {
+                        if ncand >= max_pick || rec.va == exclude_va {
+                            return;
+                        }
+                        if !is_own_private_anon(proc, &rec) {
+                            return;
+                        }
+                        let pa = rec.phys as u64;
+                        if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
+                            return;
+                        }
+                        let Some(slot) = pml4_leaf_slot(proc.pml4_pa, rec.va) else { return };
+                        let pte = pte_load(slot);
+                        if pte & PTE_P == 0 || (pte & PTE_PA_MASK) != pa {
+                            return;
+                        }
+                        // Untouched Data belongs to PAGE_CACHE, not anonymous swap.
+                        if rec.kind == SegKind::Data && (pte & PTE_D) == 0 {
+                            return;
+                        }
+                        let vpn = (rec.va >> 12) as u64;
+                        if !e.mark_evicting(owner, vpn) {
+                            return;
+                        }
+                        pte_swap_zero(slot);
+                        invlpg(rec.va);
+                        cands[ncand] = Some(EvictCandidate {
+                            owner,
+                            vpn,
+                            va: rec.va,
+                            pa,
+                            kind_code: kind_code(rec.kind) as u8,
+                            pid: proc.pid,
+                            is_rfmem: false,
+                        });
+                        ncand += 1;
+                    });
                 }
-            },
-            || {
-                let node = LockNode::new();
-                let _table = PROC_TABLE.lock(&node);
-                if e.clear_evicting_stay_resident(cand.owner, cand.vpn)
-                    && let Some(slot) = pml4_leaf_slot(proc.pml4_pa, cand.va)
-                {
-                    let kind = kind_of(u64::from(cand.kind_code));
-                    pte_restore(slot, (cand.pa & PTE_PA_MASK) | kind.pte() | PTE_A);
-                }
-            },
-        );
-        match res {
-            PassBResult::SwappedOut => {
-                if kind_of(u64::from(cand.kind_code)) == SegKind::Data
-                    && let Some(cache) = crate::pagealloc::page_cache()
-                {
-                    cache.mark_data_dirty(PhysAddr::new(cand.pa));
-                }
-                free_phys_page(cand.pa);
-                freed += 1;
+                scanned_all = visited >= blocks;
+                e.set_clock_hand(owner, hand);
             }
-            PassBResult::SwapFull => {
-                saw_zram_full = true;
+        }
+
+        if ncand == 0 {
+            break;
+        }
+        for cand in cands[..ncand].iter().flatten() {
+            let res = e.finish_pass_b_one(
+                cand,
+                true,
+                || {
+                    let node = LockNode::new();
+                    let _table = PROC_TABLE.lock(&node);
+                    if e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
+                        proc.mapping_log.remove(cand.va);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                || {
+                    let node = LockNode::new();
+                    let _table = PROC_TABLE.lock(&node);
+                    if e.clear_evicting_stay_resident(cand.owner, cand.vpn)
+                        && let Some(slot) = pml4_leaf_slot(proc.pml4_pa, cand.va)
+                    {
+                        let kind = kind_of(u64::from(cand.kind_code));
+                        pte_restore(slot, (cand.pa & PTE_PA_MASK) | kind.pte() | PTE_A);
+                    }
+                },
+            );
+            match res {
+                PassBResult::SwappedOut => {
+                    if kind_of(u64::from(cand.kind_code)) == SegKind::Data
+                        && let Some(cache) = crate::pagealloc::page_cache()
+                    {
+                        cache.mark_data_dirty(PhysAddr::new(cand.pa));
+                    }
+                    free_phys_page(cand.pa);
+                    total_freed += 1;
+                }
+                PassBResult::SwapFull => {
+                    saw_zram_full = true;
+                }
+                PassBResult::Incompressible | PassBResult::Canceled => {}
             }
-            PassBResult::Incompressible | PassBResult::Canceled => {}
+        }
+        if total_freed > 0 || saw_zram_full || scanned_all {
+            break;
         }
     }
-    (freed, saw_zram_full)
+    (total_freed, saw_zram_full)
 }
 
 /// True if `rec` is a count-1 private anonymous page owned exclusively by `proc`
@@ -857,129 +924,159 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     let mut ncand = 0usize;
     let cursor = e.next_rr_cursor();
 
-    // Pass A (part 1): private and RFMEM processes in PROC_TABLE (round-robin).
+    // Pass A (part 1): private and RFMEM processes in PROC_TABLE (D-10
+    // proportional: heavy consumers >= max_res/4 first, smaller idle procs
+    // only when heavy consumers yielded no candidates).
     {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
         let nslots = table.procs.len();
-        for offset in 0..nslots {
-            if ncand >= max_pick {
+        let max_res = table
+            .procs
+            .iter()
+            .flatten()
+            .filter(|p| !p.is_kproc && p.state != ProcState::Moribund && p.segments.is_some())
+            .map(|p| p.mapping_log.len())
+            .max()
+            .unwrap_or(0);
+        let heavy_floor = (max_res / 4).max(64);
+        let mut cleared_heavy = false;
+        for tier in 0..2 {
+            if ncand > 0 || (tier == 1 && cleared_heavy) {
                 break;
             }
-            let idx = (cursor + offset) % nslots;
-            let Some(proc) = table.procs[idx].as_ref() else { continue };
-            if proc.is_kproc || proc.state == ProcState::Moribund || proc.segments.is_none() {
-                continue;
-            }
-            let blocks = proc.mapping_log.block_count();
-            if blocks == 0 {
-                continue;
-            }
-            let Some(priv_space) = proc.private_space else { continue };
-            let start = e.clock_hand(OwnerId::Private(priv_space)) % blocks;
-            let mut hand = start;
-            let max_blocks = blocks.min(8);
-            let mut picked_this_proc = 0usize;
-            let proc_quota = (proc.mapping_log.len() / 64).clamp(2, max_pick - ncand);
-
-            for _ in 0..max_blocks {
-                if ncand >= max_pick || picked_this_proc >= proc_quota {
+            let min_res = if tier == 0 { heavy_floor } else { 1 };
+            for offset in 0..nslots {
+                if ncand >= max_pick {
                     break;
                 }
-                let blk = hand;
-                hand = (hand + 1) % blocks;
-                proc.mapping_log.for_each_in_block_held(blk, |rec| {
+                let idx = (cursor + offset) % nslots;
+                let Some(proc) = table.procs[idx].as_ref() else { continue };
+                if proc.is_kproc || proc.state == ProcState::Moribund || proc.segments.is_none() {
+                    continue;
+                }
+                let res_len = proc.mapping_log.len();
+                if res_len < min_res {
+                    continue;
+                }
+                let blocks = proc.mapping_log.block_count();
+                if blocks == 0 {
+                    continue;
+                }
+                let Some(priv_space) = proc.private_space else { continue };
+                let start = e.clock_hand(OwnerId::Private(priv_space)) % blocks;
+                let mut hand = start;
+                let max_blocks = blocks.min(16);
+                let mut picked_this_proc = 0usize;
+                let proc_quota = (res_len / 32).clamp(2, max_pick - ncand);
+
+                for _ in 0..max_blocks {
                     if ncand >= max_pick || picked_this_proc >= proc_quota {
-                        return;
+                        break;
                     }
-                    if matches!(rec.kind, SegKind::Text) {
-                        return;
-                    }
-                    // SharedSegment pages are handled in part 2 below.
-                    if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
-                        && proc
-                            .segments
-                            .as_ref()
-                            .and_then(|s| s.attached_at(rec.va))
-                            .is_some_and(|seg| seg.shared || seg.segment.is_some())
-                    {
-                        return;
-                    }
-                    let pa = rec.phys as u64;
-                    if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
-                        return;
-                    }
-                    let Some(slot) = pml4_leaf_slot(proc.pml4_pa, rec.va) else { return };
-                    let pte = pte_load(slot);
-                    if pte & PTE_P == 0 || (pte & PTE_PA_MASK) != pa {
-                        return;
-                    }
-                    if rec.kind == SegKind::Data && (pte & PTE_D) == 0 {
-                        return;
-                    }
+                    let blk = hand;
+                    hand = (hand + 1) % blocks;
+                    proc.mapping_log.for_each_in_block_held(blk, |rec| {
+                        if ncand >= max_pick || picked_this_proc >= proc_quota {
+                            return;
+                        }
+                        if matches!(rec.kind, SegKind::Text) {
+                            return;
+                        }
+                        // SharedSegment pages are handled in part 2 below.
+                        if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
+                            && proc
+                                .segments
+                                .as_ref()
+                                .and_then(|s| s.attached_at(rec.va))
+                                .is_some_and(|seg| seg.shared || seg.segment.is_some())
+                        {
+                            return;
+                        }
+                        let pa = rec.phys as u64;
+                        if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
+                            return;
+                        }
+                        let Some(slot) = pml4_leaf_slot(proc.pml4_pa, rec.va) else { return };
+                        let pte = pte_load(slot);
+                        if pte & PTE_P == 0 || (pte & PTE_PA_MASK) != pa {
+                            return;
+                        }
+                        if rec.kind == SegKind::Data && (pte & PTE_D) == 0 {
+                            return;
+                        }
 
-                    let is_rfmem_data =
-                        matches!(rec.kind, SegKind::Data | SegKind::Bss) && proc.rfmem_family.is_some();
-                    let Some(space) = proc.swap_space_for(rec.kind) else { return };
-                    let owner = OwnerId::Private(space);
-                    let vpn = (rec.va >> 12) as u64;
+                        let is_rfmem_data = matches!(rec.kind, SegKind::Data | SegKind::Bss)
+                            && proc.rfmem_family.is_some();
+                        let Some(space) = proc.swap_space_for(rec.kind) else { return };
+                        let owner = OwnerId::Private(space);
+                        let vpn = (rec.va >> 12) as u64;
 
-                    if is_rfmem_data {
-                        let fam = proc.rfmem_family.unwrap();
-                        // Second-chance across every member of the RFMEM family.
-                        let mut any_accessed = false;
-                        for m in table.procs.iter().flatten() {
-                            if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
-                                continue;
-                            }
-                            if let Some(mslot) = pml4_leaf_slot(m.pml4_pa, rec.va) {
-                                let mpte = pte_load(mslot);
-                                if mpte & PTE_P != 0 && (mpte & PTE_PA_MASK) == pa && pte_test_and_clear_accessed(mslot) {
-                                    any_accessed = true;
+                        if is_rfmem_data {
+                            let fam = proc.rfmem_family.unwrap();
+                            let mut any_accessed = false;
+                            for m in table.procs.iter().flatten() {
+                                if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
+                                    continue;
+                                }
+                                if let Some(mslot) = pml4_leaf_slot(m.pml4_pa, rec.va) {
+                                    let mpte = pte_load(mslot);
+                                    if mpte & PTE_P != 0
+                                        && (mpte & PTE_PA_MASK) == pa
+                                        && pte_test_and_clear_accessed(mslot)
+                                    {
+                                        any_accessed = true;
+                                    }
                                 }
                             }
-                        }
-                        if any_accessed {
-                            return;
-                        }
-                        if !e.mark_evicting(owner, vpn) {
-                            return;
-                        }
-                        for m in table.procs.iter().flatten() {
-                            if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
-                                continue;
+                            if any_accessed {
+                                if tier == 0 {
+                                    cleared_heavy = true;
+                                }
+                                return;
                             }
-                            if let Some(mslot) = pml4_leaf_slot(m.pml4_pa, rec.va) {
-                                let mpte = pte_load(mslot);
-                                if mpte & PTE_P != 0 && (mpte & PTE_PA_MASK) == pa {
-                                    pte_swap_zero(mslot);
+                            if !e.mark_evicting(owner, vpn) {
+                                return;
+                            }
+                            for m in table.procs.iter().flatten() {
+                                if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
+                                    continue;
+                                }
+                                if let Some(mslot) = pml4_leaf_slot(m.pml4_pa, rec.va) {
+                                    let mpte = pte_load(mslot);
+                                    if mpte & PTE_P != 0 && (mpte & PTE_PA_MASK) == pa {
+                                        pte_swap_zero(mslot);
+                                    }
                                 }
                             }
+                        } else {
+                            if pte_test_and_clear_accessed(slot) {
+                                if tier == 0 {
+                                    cleared_heavy = true;
+                                }
+                                return;
+                            }
+                            if !e.mark_evicting(owner, vpn) {
+                                return;
+                            }
+                            pte_swap_zero(slot);
                         }
-                    } else {
-                        if pte_test_and_clear_accessed(slot) {
-                            return;
-                        }
-                        if !e.mark_evicting(owner, vpn) {
-                            return;
-                        }
-                        pte_swap_zero(slot);
-                    }
 
-                    cands[ncand] = Some(EvictCandidate {
-                        owner,
-                        vpn,
-                        va: rec.va,
-                        pa,
-                        kind_code: kind_code(rec.kind) as u8,
-                        pid: proc.pid,
-                        is_rfmem: is_rfmem_data,
+                        cands[ncand] = Some(EvictCandidate {
+                            owner,
+                            vpn,
+                            va: rec.va,
+                            pa,
+                            kind_code: kind_code(rec.kind) as u8,
+                            pid: proc.pid,
+                            is_rfmem: is_rfmem_data,
+                        });
+                        ncand += 1;
+                        picked_this_proc += 1;
                     });
-                    ncand += 1;
-                    picked_this_proc += 1;
-                });
+                }
+                e.set_clock_hand(OwnerId::Private(priv_space), hand);
             }
-            e.set_clock_hand(OwnerId::Private(priv_space), hand);
         }
     }
 
@@ -1321,15 +1418,46 @@ pub(crate) fn fork_alias_swapped(
 ) -> Result<(), &'static str> {
     let Some(e) = engine() else { return Ok(()) };
     let Some(dst) = child.private_space else { return Ok(()) };
-    let is_shared_seg = |vpn: u64| {
+    // Ensure SwapIndex (non-evicting ArchFramesNoEvict) has enough free frames
+    // for a full doubling if `rfork_copy` drove the pool down to the reserve.
+    let need = (e.index.blocks() / 2).clamp(128, 512);
+    for _ in 0..10 {
+        if crate::pagealloc::free_frames_approx() >= need {
+            break;
+        }
+        if evict_re_readable_then_anon(64) == 0 {
+            break;
+        }
+    }
+    // Skip SharedSegment ranges (owned by SharedId) AND any VA already copied
+    // resident into `child.mapping_log` (if `parent` swapped that page out
+    // after `for_each` already copied it into `child`, aliasing it would
+    // duplicate the entry and orphan the alias if `child` later swaps it out).
+    let child_log = &child.mapping_log;
+    let skip_vpn = |vpn: u64| {
         let va = (vpn << 12) as usize;
+        if child_log.get(va).is_some() {
+            return true;
+        }
         parent
             .segments
             .as_ref()
             .and_then(|s| s.attached_at(va))
             .is_some_and(|seg| seg.shared || seg.segment.is_some())
     };
-    let mut copy_res = |vpn: u64, src_pa: u64| -> Result<(), &'static str> {
+    let mut copy_res_list: Vec<(u64, u64)> = Vec::new();
+    let mut collect_res = |vpn: u64, src_pa: u64| -> Result<(), &'static str> {
+        copy_res_list.push((vpn, src_pa));
+        Ok(())
+    };
+
+    if let Some(p_space) = parent.private_space {
+        e.fork_alias_swapped(OwnerId::Private(p_space), dst, skip_vpn, &mut collect_res)?;
+    }
+    if !rfmem && let Some(ds) = parent.shared_data_space {
+        e.fork_alias_swapped(OwnerId::Private(ds), dst, skip_vpn, &mut collect_res)?;
+    }
+    for (vpn, src_pa) in copy_res_list {
         let va = (vpn << 12) as usize;
         let kind = parent
             .segments
@@ -1355,14 +1483,6 @@ pub(crate) fn fork_alias_swapped(
             free_phys_page(new_pa);
             return Err(err);
         }
-        Ok(())
-    };
-
-    if let Some(p_space) = parent.private_space {
-        e.fork_alias_swapped(OwnerId::Private(p_space), dst, is_shared_seg, &mut copy_res)?;
-    }
-    if !rfmem && let Some(ds) = parent.shared_data_space {
-        e.fork_alias_swapped(OwnerId::Private(ds), dst, is_shared_seg, &mut copy_res)?;
     }
     Ok(())
 }
