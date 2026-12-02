@@ -291,6 +291,10 @@ pub fn tick() {
     // SMP-12: the per-CPU progress heartbeat — every CPU's tick, every
     // config (a no-op in release builds and before register_port_smp).
     port::smp::watchdog_heartbeat();
+    // MEM-23 (D-08): service any pending zero-IPI TLB epoch (or missed
+    // shootdown) on every CPU's tick so quarantined frames are bounded by
+    // at most one tick (10 ms on q35).
+    port::smp::poll_shootdown_if_pending();
     let cpu0 = crate::dat::this_mach().cpu_id == 0;
     // The global 100 Hz timebase: CPU 0 only (SMP-01).
     let prev = if cpu0 {

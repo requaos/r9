@@ -202,6 +202,8 @@ pub fn send_resched_ipi(cpu: usize) {
 
 /// Send the TLB-shootdown IPI to a remote cpu.
 pub fn send_shootdown_ipi(cpu: usize) {
+    #[cfg(test)]
+    test_hooks::record_shootdown_ipi();
     (arch().send_shootdown_ipi)(cpu)
 }
 
@@ -715,6 +717,10 @@ pub fn test_held_lock_count() -> usize {
 static SHOOTDOWN_CLAIM: AtomicBool = AtomicBool::new(false);
 /// The current shootdown generation; 0 = no request has ever been issued.
 static SHOOTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Highest generation that requires a full TLB flush (`request_epoch` or
+/// `request_shootdown(None)`).  A remote CPU whose ack is below this must run
+/// a full flush even if a newer single-page shootdown overwrote `SHOOTDOWN_VA`.
+static FULL_FLUSH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// The current generation's target: 0 = full flush, non-zero = one page VA.
 static SHOOTDOWN_VA: AtomicUsize = AtomicUsize::new(0);
 /// Per-cpu ack generations.
@@ -724,7 +730,8 @@ static SHOOTDOWN_ACK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_
 /// the target locally and ack the generation.  Lock-free and wait-free —
 /// this is the call inside both `MCSLock` and `IrqSpinLock` spin loops
 /// that keeps an IRQ-masked spinner from deadlocking a remote initiator
-/// (SMP-07).
+/// (SMP-07), and the call in each architecture's `tick()` that bounds
+/// zero-IPI epoch quiescence (MEM-23, D-08).
 pub fn poll_shootdown_if_pending() {
     let seq = SHOOTDOWN_SEQ.load(Ordering::Acquire);
     if seq == 0 {
@@ -737,12 +744,16 @@ pub fn poll_shootdown_if_pending() {
         // panicking inside a spin loop.
         return;
     }
-    if SHOOTDOWN_ACK[cpu].load(Ordering::Relaxed) < seq {
-        let va = SHOOTDOWN_VA.load(Ordering::Relaxed);
-        // The VA write happens-before the seq bump (Release), and the
-        // claim holds the VA stable until every online cpu has acked this
-        // seq, so a poller always reads the VA belonging to the seq it
-        // acks.
+    let ack = SHOOTDOWN_ACK[cpu].load(Ordering::Relaxed);
+    if ack < seq {
+        // If any un-acked full-flush epoch or full shootdown sits at or before
+        // `seq`, a later single-page `SHOOTDOWN_VA` must not mask it: run a
+        // full flush so both are satisfied together.
+        let need_full = ack < FULL_FLUSH_SEQ.load(Ordering::Acquire);
+        let va = if need_full { 0 } else { SHOOTDOWN_VA.load(Ordering::Relaxed) };
+        // The VA and FULL_FLUSH_SEQ writes happen-before the seq bump
+        // (Release), and the claim serializes every initiator, so a poller
+        // always flushes at least everything required up to `seq`.
         local_tlb_flush(if va == 0 { None } else { Some(va) });
         SHOOTDOWN_ACK[cpu].store(seq, Ordering::Release);
     }
@@ -766,8 +777,12 @@ pub fn request_shootdown(target_va: Option<usize>) -> u64 {
         poll_shootdown_if_pending();
         hint::spin_loop();
     }
-    SHOOTDOWN_VA.store(target_va.unwrap_or(0), Ordering::Relaxed);
+    let va = target_va.unwrap_or(0);
+    SHOOTDOWN_VA.store(va, Ordering::Relaxed);
     let seq = SHOOTDOWN_SEQ.load(Ordering::Relaxed) + 1;
+    if va == 0 {
+        FULL_FLUSH_SEQ.store(seq, Ordering::Relaxed);
+    }
     SHOOTDOWN_SEQ.store(seq, Ordering::Release);
     let my = current_cpu_id();
     if my < MAX_CPUS {
@@ -789,6 +804,98 @@ pub fn request_shootdown(target_va: Option<usize>) -> u64 {
     }
     SHOOTDOWN_CLAIM.store(false, Ordering::Release);
     seq
+}
+
+/// Start a zero-IPI generational TLB epoch (MEM-23, D-08, plan 17-02):
+/// flushes the calling CPU's TLB, advances the global generation under
+/// `SHOOTDOWN_CLAIM`, records that every other CPU needs a full flush up to
+/// this sequence, pre-acks the caller, and returns immediately without
+/// sending any IPI or spinning on remote CPUs.
+///
+/// Remote CPUs ack when they reload their page-table root (`switch_cr3` /
+/// `vm::switch`) via [`shootdown_seq_before_flush`] + [`ack_full_flush`], or
+/// at their timer tick / spin-loop poll via [`poll_shootdown_if_pending`].
+/// Call [`epoch_passed`] to test whether every online CPU has passed the
+/// returned sequence (frames cleared before this call stay quarantined until
+/// it answers `true`).
+pub fn request_epoch() -> u64 {
+    while SHOOTDOWN_CLAIM.swap(true, Ordering::AcqRel) {
+        poll_shootdown_if_pending();
+        hint::spin_loop();
+    }
+    local_tlb_flush(None);
+    SHOOTDOWN_VA.store(0, Ordering::Relaxed);
+    let seq = SHOOTDOWN_SEQ.load(Ordering::Relaxed) + 1;
+    FULL_FLUSH_SEQ.store(seq, Ordering::Relaxed);
+    SHOOTDOWN_SEQ.store(seq, Ordering::Release);
+    let my = current_cpu_id();
+    if my < MAX_CPUS {
+        SHOOTDOWN_ACK[my].store(seq, Ordering::Release);
+    }
+    SHOOTDOWN_CLAIM.store(false, Ordering::Release);
+    seq
+}
+
+/// True once every online CPU has acknowledged a full TLB flush at or past
+/// `seq` (MEM-23, D-08).  `seq == 0` is trivially passed.
+pub fn epoch_passed(seq: u64) -> bool {
+    if seq == 0 {
+        return true;
+    }
+    let mut passed = true;
+    each_online(|cpu| {
+        if SHOOTDOWN_ACK[cpu].load(Ordering::Acquire) < seq {
+            passed = false;
+        }
+    });
+    passed
+}
+
+/// The current global shootdown/epoch generation (for `#c/swap` diagnostics).
+pub fn current_epoch() -> u64 {
+    SHOOTDOWN_SEQ.load(Ordering::Acquire)
+}
+
+/// Sample the current generation immediately BEFORE a hardware full-TLB
+/// reload (`switch_cr3` on x86_64, `vm::switch(User)` on aarch64), paired
+/// with [`ack_full_flush`] immediately AFTER the reload.  Sampling before
+/// guarantees every PTE clear published into `seq` happened-before the
+/// reload, and an epoch published during the reload is never falsely acked.
+pub fn shootdown_seq_before_flush() -> u64 {
+    SHOOTDOWN_SEQ.load(Ordering::Acquire)
+}
+
+/// Acknowledge a full TLB flush for the `seq` sampled via
+/// [`shootdown_seq_before_flush`] before the hardware reload completed.
+/// Lock-free and wait-free; a no-op during early boot when `seq == 0`.
+pub fn ack_full_flush(seq: u64) {
+    if seq == 0 {
+        return;
+    }
+    let cpu = current_cpu_id();
+    if cpu < MAX_CPUS && SHOOTDOWN_ACK[cpu].load(Ordering::Relaxed) < seq {
+        SHOOTDOWN_ACK[cpu].store(seq, Ordering::Release);
+    }
+}
+
+/// Iterate every online cpu (the kernel build walks `0..num_online_cpus()`).
+#[cfg(not(test))]
+fn each_online(mut f: impl FnMut(usize)) {
+    let n = num_online_cpus().min(MAX_CPUS);
+    for cpu in 0..n {
+        f(cpu);
+    }
+}
+
+/// Host tests iterate the calling thread's own online mask.
+#[cfg(test)]
+fn each_online(mut f: impl FnMut(usize)) {
+    let mask = test_hooks::online_mask();
+    for cpu in 0..MAX_CPUS {
+        if mask & (1u64 << cpu) != 0 {
+            f(cpu);
+        }
+    }
 }
 
 /// Iterate every online cpu except `my` (the kernel build walks the dense
@@ -825,7 +932,7 @@ fn each_online_remote(my: usize, mut f: impl FnMut(usize)) {
 
 #[cfg(test)]
 pub mod test_hooks {
-    use super::{SHOOTDOWN_ACK, SHOOTDOWN_CLAIM, SHOOTDOWN_SEQ, SHOOTDOWN_VA};
+    use super::{FULL_FLUSH_SEQ, SHOOTDOWN_ACK, SHOOTDOWN_CLAIM, SHOOTDOWN_SEQ, SHOOTDOWN_VA};
     use core::cell::Cell;
     use core::sync::atomic::Ordering;
 
@@ -836,6 +943,7 @@ pub mod test_hooks {
         static ONLINE_MASK: Cell<u64> = const { Cell::new(0b1) };
         static FLUSH_COUNT: Cell<u64> = const { Cell::new(0) };
         static LAST_FLUSH_VA: Cell<Option<usize>> = const { Cell::new(None) };
+        static SHOOTDOWN_IPI_COUNT: Cell<u64> = const { Cell::new(0) };
     }
 
     /// The per-thread cpu-id override (None: the default arch's, cpu 0).
@@ -887,14 +995,24 @@ pub mod test_hooks {
     pub fn last_flush_va() -> Option<usize> {
         LAST_FLUSH_VA.with(|c| c.get())
     }
+    pub fn record_shootdown_ipi() {
+        SHOOTDOWN_IPI_COUNT.with(|c| c.set(c.get() + 1));
+    }
+    pub fn shootdown_ipi_count() -> u64 {
+        SHOOTDOWN_IPI_COUNT.with(|c| c.get())
+    }
 
     /// Inject a pending shootdown without an initiator (single-threaded
     /// poll tests).  The caller holds the claim (`claim_shootdown`) so a
     /// parallel request test cannot interleave a VA bump.  Returns the new
     /// generation.
     pub fn inject_shootdown(va: Option<usize>) -> u64 {
-        SHOOTDOWN_VA.store(va.unwrap_or(0), Ordering::Relaxed);
+        let raw = va.unwrap_or(0);
+        SHOOTDOWN_VA.store(raw, Ordering::Relaxed);
         let seq = SHOOTDOWN_SEQ.load(Ordering::Relaxed) + 1;
+        if raw == 0 {
+            FULL_FLUSH_SEQ.store(seq, Ordering::Relaxed);
+        }
         SHOOTDOWN_SEQ.store(seq, Ordering::Release);
         seq
     }
@@ -902,6 +1020,11 @@ pub mod test_hooks {
         while SHOOTDOWN_CLAIM.swap(true, Ordering::AcqRel) {
             std::thread::yield_now();
         }
+        // Catch this test CPU up to any prior parallel test's full-flush epoch
+        // before injecting a single-page shootdown, so `FULL_FLUSH_SEQ` from an
+        // unrelated parallel test does not override the injected VA.
+        let cur = SHOOTDOWN_SEQ.load(Ordering::Acquire);
+        SHOOTDOWN_ACK[super::current_cpu_id()].store(cur, Ordering::Release);
     }
     pub fn release_shootdown() {
         SHOOTDOWN_CLAIM.store(false, Ordering::Release);
@@ -909,6 +1032,10 @@ pub mod test_hooks {
     /// The ack generation of the calling thread's cpu slot.
     pub fn my_ack() -> u64 {
         SHOOTDOWN_ACK[super::current_cpu_id()].load(Ordering::Acquire)
+    }
+    /// Set a specific cpu's ack generation directly (test setup / ack-injection seam).
+    pub fn set_ack(cpu: usize, seq: u64) {
+        SHOOTDOWN_ACK[cpu].store(seq, Ordering::Release);
     }
     /// The current global shootdown generation.
     pub fn current_seq() -> u64 {
@@ -1100,5 +1227,172 @@ mod tests {
         assert!(test_hooks::registered());
         let result = std::panic::catch_unwind(|| register_arch(&TEST_ARCH));
         assert!(result.is_err(), "a second registration must panic");
+    }
+
+    // -- MEM-23 (D-08, plan 17-02 task 3): zero-IPI generational TLB epoch --
+
+    #[test]
+    fn epoch_sends_no_ipi_and_holds_until_every_cpu_acks() {
+        test_hooks::set_cpu_id(26);
+        test_hooks::set_online_mask((1 << 26) | (1 << 27));
+        test_hooks::set_ack(27, 0);
+
+        let ipis_before = test_hooks::shootdown_ipi_count();
+        let flushes_before = test_hooks::flush_count();
+        let seq = request_epoch();
+
+        assert_eq!(test_hooks::shootdown_ipi_count(), ipis_before, "request_epoch sends zero IPIs");
+        assert!(test_hooks::flush_count() > flushes_before, "initiator flushes locally");
+        assert_eq!(test_hooks::last_flush_va(), None, "initiator runs a full flush");
+        assert_eq!(test_hooks::my_ack(), seq, "initiator pre-acks itself");
+        assert!(!epoch_passed(seq), "quarantined frame stays until remote cpu 27 acks");
+
+        // Remote cpu 27 acks -> epoch passes.
+        test_hooks::set_ack(27, seq);
+        assert!(epoch_passed(seq), "epoch passes once every online cpu has acked");
+        assert!(epoch_passed(0), "epoch 0 is always passed");
+    }
+
+    #[test]
+    fn table_reload_acks_sampled_epoch_without_masking_newer_one() {
+        test_hooks::set_cpu_id(28);
+        test_hooks::set_online_mask((1 << 28) | (1 << 29));
+        test_hooks::set_ack(29, 0);
+
+        let seq1 = request_epoch();
+        assert!(!epoch_passed(seq1));
+
+        // Simulate cpu 29 sampling seq before its CR3/TTBR0 reload.
+        let sampled = shootdown_seq_before_flush();
+        assert!(sampled >= seq1);
+
+        // Another epoch starts while cpu 29 is mid-reload.
+        let seq2 = request_epoch();
+        assert!(seq2 > sampled);
+
+        // Cpu 29 finishes its reload and acks only `sampled`.
+        test_hooks::set_cpu_id(29);
+        let flushes_before = test_hooks::flush_count();
+        ack_full_flush(sampled);
+        assert_eq!(test_hooks::flush_count(), flushes_before, "reload ack does not double-flush");
+
+        test_hooks::set_cpu_id(28);
+        assert!(epoch_passed(seq1), "first epoch passed by reload");
+        assert!(!epoch_passed(seq2), "epoch published during reload is not falsely acked");
+
+        // Next reload/tick on cpu 29 catches seq2.
+        test_hooks::set_cpu_id(29);
+        poll_shootdown_if_pending();
+        test_hooks::set_cpu_id(28);
+        assert!(epoch_passed(seq2));
+    }
+
+    #[test]
+    fn tick_poll_acks_pending_epoch_with_full_flush() {
+        test_hooks::set_cpu_id(30);
+        test_hooks::set_online_mask((1 << 30) | (1 << 31));
+        test_hooks::set_ack(31, 0);
+
+        let seq = request_epoch();
+        assert!(!epoch_passed(seq));
+
+        // Cpu 31's timer tick calls poll_shootdown_if_pending().
+        test_hooks::set_cpu_id(31);
+        let before = test_hooks::flush_count();
+        poll_shootdown_if_pending();
+        assert_eq!(test_hooks::flush_count(), before + 1);
+        assert_eq!(test_hooks::last_flush_va(), None, "epoch requires a full flush");
+
+        test_hooks::set_cpu_id(30);
+        assert!(epoch_passed(seq), "tick poll satisfies the epoch");
+    }
+
+    #[test]
+    fn eager_single_page_shootdown_after_epoch_still_full_flushes_unacked_cpu() {
+        use std::sync::{Arc, Barrier};
+        // Cpu 32 issues an epoch, then immediately an eager single-page
+        // shootdown before cpu 33 has acked the epoch. Cpu 33 must run a FULL
+        // flush (None), not just the single page 0x4000, so the epoch's
+        // cleared pages are not left stale in cpu 33's TLB.
+        test_hooks::set_cpu_id(32);
+        test_hooks::set_online_mask((1 << 32) | (1 << 33));
+        test_hooks::set_ack(33, 0);
+
+        let epoch_seq = request_epoch();
+        assert!(!epoch_passed(epoch_seq));
+
+        let ready = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready_b = Arc::clone(&ready);
+        let stop_b = Arc::clone(&stop);
+        let poller = std::thread::spawn(move || {
+            test_hooks::set_cpu_id(33);
+            ready_b.wait();
+            let mut saw_full = false;
+            while !stop_b.load(Ordering::Relaxed) {
+                let before = test_hooks::flush_count();
+                poll_shootdown_if_pending();
+                if test_hooks::flush_count() > before && test_hooks::last_flush_va().is_none() {
+                    saw_full = true;
+                }
+                std::thread::yield_now();
+            }
+            saw_full
+        });
+
+        ready.wait();
+        let eager_seq = request_shootdown(Some(0x4000));
+        stop.store(true, Ordering::Relaxed);
+        let saw_full = poller.join().expect("poller thread");
+        assert!(eager_seq > epoch_seq);
+        assert!(saw_full, "unacked remote cpu must full-flush when an eager VA follows an epoch");
+        assert!(epoch_passed(epoch_seq));
+    }
+
+    #[test]
+    fn eager_round_and_epoch_never_interleave_generations() {
+        use std::sync::{Arc, Barrier};
+        // Cpu 34 runs eager shootdowns and cpu 35 polls + issues epochs in
+        // parallel: SHOOTDOWN_CLAIM serializes them so both complete cleanly
+        // with strictly monotonic generations and zero deadlock.
+        let start = Arc::new(Barrier::new(2));
+        let start_b = Arc::clone(&start);
+        let done_eager = Arc::new(AtomicBool::new(false));
+        let done_b = Arc::clone(&done_eager);
+
+        let worker = std::thread::spawn(move || {
+            test_hooks::set_cpu_id(35);
+            test_hooks::set_online_mask((1 << 34) | (1 << 35));
+            start_b.wait();
+            let mut prev = 0u64;
+            let mut epochs = 0usize;
+            while !done_b.load(Ordering::Relaxed) {
+                poll_shootdown_if_pending();
+                if epochs < 8 {
+                    let s = request_epoch();
+                    assert!(s > prev);
+                    prev = s;
+                    epochs += 1;
+                }
+                std::thread::yield_now();
+            }
+            poll_shootdown_if_pending();
+            prev
+        });
+
+        test_hooks::set_cpu_id(34);
+        test_hooks::set_online_mask((1 << 34) | (1 << 35));
+        start.wait();
+        let mut prev_eager = 0u64;
+        for i in 0..8usize {
+            let s = request_shootdown(Some(0x1000 * (i + 1)));
+            assert!(s > prev_eager);
+            prev_eager = s;
+        }
+        done_eager.store(true, Ordering::Relaxed);
+        let last_epoch = worker.join().expect("epoch worker");
+        assert!(last_epoch > 0);
+        poll_shootdown_if_pending();
+        assert!(epoch_passed(last_epoch));
     }
 }

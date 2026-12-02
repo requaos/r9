@@ -1027,13 +1027,18 @@ pub(crate) fn read_cr3() -> u64 {
 }
 
 /// Switch the active address space (the aarch64 vm::switch re-key).
+/// Loading CR3 flushes every non-global TLB entry (r9 uses no PCIDs), so
+/// sampling the shootdown/epoch generation immediately before and acking
+/// immediately after closes any pending zero-IPI epoch (MEM-23, D-08).
 #[cfg(not(test))]
 pub(crate) fn switch_cr3(pml4_pa: u64) {
+    let seq = port::smp::shootdown_seq_before_flush();
     // SAFETY: a pure control-register write; the caller (the
     // scheduler's locked step) guarantees the table is fully built.
     unsafe {
         core::arch::asm!("mov %rax, %cr3", in("rax") pml4_pa, options(att_syntax, nostack, preserves_flags))
     };
+    port::smp::ack_full_flush(seq);
 }
 
 #[cfg(test)]

@@ -881,6 +881,10 @@ pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
         // word under HVF (r9 Harvey phase 20-06, net-smoke run 21).
         match pgtype {
             RootPageTableType::User => {
+                // MEM-23 (D-08): sample the epoch before the hardware reload
+                // + full TLB invalidation and ack immediately after so every
+                // user context switch closes pending zero-IPI epochs.
+                let seq = port::smp::shootdown_seq_before_flush();
                 core::arch::asm!(
                     "dsb ishst",      // page-table stores visible to the walker
                     "msr ttbr0_el1, {pt_phys}",
@@ -890,6 +894,7 @@ pub unsafe fn switch(page_table: &RootPageTable, pgtype: RootPageTableType) {
                     "isb",          // synchronize context and ensure that no instructions
                                     // are fetched using the old translation
                     pt_phys = in(reg) pt_phys);
+                port::smp::ack_full_flush(seq);
             }
             RootPageTableType::Kernel => {
                 core::arch::asm!(
