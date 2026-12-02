@@ -1,0 +1,127 @@
+#!/usr/bin/expect -f
+# gates/x86_64/swap-r9.expect — the x86_64 4 KiB zram swap gate driver
+# (Phase 17, plan 17-02, MEM-20..23, D-01..D-13).
+
+set timeout 600
+
+foreach v {R9_ISO R9_SMOKE_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "swap-r9-x64: \$$v unset — run via nix run .#boot-r9-swap-x64"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64swap-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "256M"}]
+set maxf [expr {[info exists env(R9_PALLOC_MAX_FRAMES)] ? $env(R9_PALLOC_MAX_FRAMES) : 4096}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+proc stage {name re} {
+    global expect_out
+    expect {
+        -re $re { puts stderr "swap-r9-x64: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION} {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            puts stderr "swap-r9-x64: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "swap-r9-x64: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "swap-r9-x64: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+
+proc slow {line} {
+    foreach ch [split $line ""] {
+        send -- $ch
+        after 15
+    }
+    send -- "\r"
+}
+
+stage palloc-cap "palloc: managed_frames=$maxf"
+stage zram-boot  {swap: zram=[0-9]+ bytes \([0-9]+ arenas, [0-9]+ pages cap\)}
+stage kproc-boot {kproc: pager pid=[0-9]+}
+stage prompt     {% }
+
+# Exercise #c/swap writes: "start" twice (idempotent), decimal fd refused.
+slow "echo start > '#c/swap'"
+stage swap-start-1 {% }
+slow "echo start > '#c/swap'"
+stage swap-start-2 {% }
+slow "echo 3 > '#c/swap'"
+stage swap-fd-refused {swap: no block device}
+stage swap-fd-prompt {% }
+
+# Run /bin/swapstress (1.4x RAM across private heap + shared seg, half noise,
+# fork alias check, full byte-for-byte verify, and D-13 incompressible OOM).
+slow "/bin/swapstress"
+proc stage_no_fault {name re} {
+    global expect_out
+    expect {
+        -re $re { puts stderr "swap-r9-x64: stage ok — $name" }
+        -re {user fault: unresolvable.*name=swapstress|swapstress:.*(failed|mismatch|panicked)} {
+            puts stderr "swap-r9-x64: FAIL ($name) — swapstress faulted/failed early"
+            cleanup; exit 1
+        }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION} {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            puts stderr "swap-r9-x64: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "swap-r9-x64: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "swap-r9-x64: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+stage_no_fault dirtied   {swapstress: dirtied [0-9]+ pages \(private=[0-9]+ shared=[0-9]+, half noise\)}
+stage_no_fault mid-swap  {swapstress: mid-swap: ([1-9][0-9]*)/([0-9]+) swap}
+stage_no_fault mid-zram  {swapstress: mid-swap: zram: bytes=([1-9][0-9]*) arenas=([1-9][0-9]*)}
+stage_no_fault mid-pager {swapstress: mid-swap: pager: passes=[0-9]+ out=([1-9][0-9]*) in=[0-9]+ incompressible=([1-9][0-9]*)}
+stage_no_fault verified  {swapstress: verified [0-9]+ pages byte-for-byte}
+stage_no_fault fork-ok   {swapstress: fork child verified [1-9][0-9]* pages}
+stage_no_fault stress-ok {swapstress: PASS}
+stage post-prompt {% }
+
+# Post-exit #c/swap: MUST show 0 stored pages and 0 zram arenas (plan 17-02 Task 10).
+slow "cat '#c/swap'"
+stage clean-swap  {0/([0-9]+) swap}
+stage clean-zram  {zram: bytes=0 arenas=0}
+stage clean-pager {pager: passes=[0-9]+ out=([1-9][0-9]*) in=([1-9][0-9]*) incompressible=([1-9][0-9]*)}
+stage swap-prompt {% }
+
+# D-13 incompressible OOM probe (runs after verifying clean post-exit state).
+slow "/bin/swapstress oom"
+stage oom-d13   {out of memory: nothing to page}
+stage oom-reap  {swapstress: oom child reaped:}
+stage oom-prompt {% }
+
+# Record #c/sysstat as well.
+slow "cat '#c/sysstat'"
+stage sysstat-out {evictor: dropped_text=[0-9]+ dropped_data=[0-9]+ pinned_skipped=[0-9]+ evict_calls=[0-9]+ reclaimed=[0-9]+ free_failures=0}
+stage done-prompt {% }
+
+cleanup
+puts stderr "swap-r9-x64: ALL STAGES PASS — boot (palloc_max_frames=$maxf, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork alias verify, D-13 OOM death string, post-exit 0 stored pages & 0 arenas"
+exit 0

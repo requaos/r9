@@ -92,7 +92,15 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
     let spec = target_spec(workspace, arch);
     let ld = link_script(workspace, arch);
     let example = example_dir(workspace, program);
-    if aout_arch != elf2aout::Arch::Amd64 {
+    if !example.join("Cargo.toml").is_file() {
+        return Err(format!(
+            "no example program at {} (each is a directory with a Cargo.toml)",
+            example.display()
+        )
+        .into());
+    }
+    let raw = is_raw(&std::fs::read_to_string(example.join("src").join("main.rs"))?);
+    if aout_arch != elf2aout::Arch::Amd64 && !raw {
         return Err(format!(
             "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
         ).into());
@@ -101,13 +109,6 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
         if !path.is_file() {
             return Err(format!("{what} is missing: {}", path.display()).into());
         }
-    }
-    if !example.join("Cargo.toml").is_file() {
-        return Err(format!(
-            "no example program at {} (each is a directory with a Cargo.toml)",
-            example.display()
-        )
-        .into());
     }
 
     // 1. The overlay over a fresh copy of the toolchain's library/.
@@ -118,7 +119,6 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
 
     // 2. std (or core alone, for a raw program) and the program, by
     //    build-std against that copy.
-    let raw = is_raw(&std::fs::read_to_string(example.join("src").join("main.rs"))?);
     let build_std = if raw { "core" } else { "std,panic_abort" };
     let target_dir = workspace.join("target/std").join(arch_dir(arch));
     let mut cmd = Command::new(env_or("CARGO", "cargo"));

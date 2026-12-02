@@ -98,6 +98,14 @@ path = "/amd64/bin/segshare"
 source = "rust"
 from = "target/std/x86_64/segshare.aout"
 
+# Phase 17 plan 17-02 swap gate workload (MEM-20..23): raw program dirtying
+# 1.4x managed frames across private heap + shared segment (half noise),
+# verifying byte-for-byte + fork aliasing + D-13 OOM death string.
+[[file]]
+path = "/amd64/bin/swapstress"
+source = "rust"
+from = "target/std/x86_64/swapstress.aout"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"
