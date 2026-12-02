@@ -65,7 +65,12 @@ impl io::Write for Stderr {
     }
 }
 
-pub const STDIN_BUF_SIZE: usize = 0;
+/// The standard input's buffer.  Zero until 2026-12-01: a `BufReader` with
+/// no buffer reads into an empty slice, every `BufRead` method (`read_line`,
+/// `lines`, `read_until`, `fill_buf`) saw end of file at once, and only a
+/// plain `Read::read` — which bypasses an empty buffer — reached the kernel
+/// (09-01's second finding).  Upstream's size.
+pub const STDIN_BUF_SIZE: usize = 8 * 1024;
 
 /// r9 has no EBADF to recognise: an error on a standard stream is any
 /// other error.

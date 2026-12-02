@@ -13,9 +13,16 @@
 //! A decimal argument is the exit code (the code spelled in the exit
 //! message, as every Rust program on r9 does).
 //!
-//! The arguments avoid `=`: typed at rc's prompt, `=` does not reach a
-//! program where it was typed (2026-11-29: `echo ab=cd` arrives as the
-//! token `=b`), a defect of the console path this gate keeps clear of.
+//! `read` and `readline` are two more modes (2026-12-01, 09-01's second
+//! finding): each reads one line of the console — `read` into a stack
+//! buffer through `Read::read`, `readline` through `Read::read_line`, the
+//! `BufRead` path — and prints its length and bytes.  Until that day the
+//! overlay gave the standard input a buffer of no bytes, and every
+//! `BufRead` method saw end of file at once.
+//!
+//! No argument spells `=`: in Plan 9's rc `=` ends a word, and an unquoted
+//! `ab=cd` after a command is a syntax error of the shell's own (the same
+//! from `9 rc -Y` on a host) — not the console's doing.  Quote it.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +41,21 @@ fn main() {
     m.insert("answer", 42);
     println!("hashmap works: m[answer] = {}", m["answer"]);
     eprintln!("stderr works too");
+    for mode in ["read", "readline"] {
+        if args.iter().any(|a| a == mode) {
+            use std::io::{BufRead, Read};
+            let mut buf = [0u8; 64];
+            let mut line = String::new();
+            let n = if mode == "read" {
+                std::io::stdin().read(&mut buf).expect("stdin read")
+            } else {
+                std::io::stdin().read_line(&mut line).expect("stdin read_line")
+            };
+            let bytes: &[u8] = if mode == "read" { &buf[..n] } else { line.as_bytes() };
+            println!("{mode}: {n} bytes: {:02x?}", bytes);
+            std::process::exit(0);
+        }
+    }
     if let Some(code) = code {
         std::process::exit(code);
     }

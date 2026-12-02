@@ -29,21 +29,30 @@
 #      reaps it), frees a page and sees it fill with zeros, shares a
 #      segment with a child and reads the child's write, meets the page's
 #      three refusals, detaches, and exits with the empty message.
+#   3d. the standard input (09-01's second finding, fixed 2026-12-01): the
+#      overlay gave the standard input a buffer of no bytes, so every
+#      BufRead method — read_line among them — saw end of file at once,
+#      and a plain Read::read, which bypasses an empty buffer, was the only
+#      path that reached the kernel.  `/bin/rhello read` and
+#      `/bin/rhello readline` now each read the line typed AFTER them and
+#      print its length and bytes.
 #   4. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
 #      kernel this image boots (the churn profile, which the flake's
 #      kernel-x64 carries) — and every one of them runs: no slot runs out.
 #
-# Lines are typed SLOWLY, a character at a time, and none contains `=`:
-# typed at rc's prompt, `=` reaches the shell two positions early —
-# `echo ab=cd` is the token `=b`, `echo status=$status` the token `=tatus`
-# — in one write and character by character alike (measured 2026-11-29;
-# an open defect of the console path, 09-RESEARCH.md §1).  Every other
-# character tried arrives intact, the sweep's braces, parentheses,
-# semicolons, tildes and `$*(2-)` among them (measured 2026-11-30).  This
-# is also why the leg is a typed function and not a shell loop: a loop
-# needs `i=0`.
+# Lines are typed SLOWLY, a character at a time, and none contains `=`
+# unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
+# error of the shell's own — `rc: #d/0: token '=b': syntax error` — in one
+# write and character by character alike, and from `rc -c 'echo ab=cd'`,
+# which never touches the console; `9 rc -Y -c 'echo ab=cd'` on a host
+# answers the same (measured 2026-12-01; until then this was written down
+# as a defect of the console path, which delivers every character intact).
+# Quote it (`echo 'ab=cd'`), or join with carets.  Every other character
+# tried arrives intact, the sweep's braces, parentheses, semicolons, tildes
+# and `$*(2-)` among them (measured 2026-11-30).  This is also why the leg
+# is a typed function and not a shell loop: a loop needs `i=0`.
 #
 # Markers: PRESENCE assertions in step order within a leg (the clock's two
 # are the kernel's own boot lines; each leg's lines
@@ -191,6 +200,21 @@ slow {echo $status}
 # before it.
 stage rhello-status {echo \$status\r+\n(?:[^\n]*\n)*?7\r+\n}
 stage rhello-status-prompt {% }
+
+# --- 3d. the standard input (09-01's second finding) ---------------------
+# The program is reading before the line is typed: the banner is its
+# proof, and the line's bytes are the program's own afterwards (the
+# kernel echoes the typed line too — the program's line names the count).
+slow "/bin/rhello read"
+stage stdin-read-banner {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+slow "one line"
+stage stdin-read-line {read: 9 bytes: \[6f, 6e, 65, 20, 6c, 69, 6e, 65, 0a\]}
+stage stdin-read-prompt {% }
+slow "/bin/rhello readline"
+stage stdin-readline-banner {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+slow "typed text"
+stage stdin-readline-line {readline: 11 bytes: \[74, 79, 70, 65, 64, 20, 74, 65, 78, 74, 0a\]}
+stage stdin-readline-prompt {% }
 
 # --- 4. the segattach family (plan 09-05, STD-K03) ----------------------
 # /bin/segtest is a RAW program — no std, its own entry, the overlay's
