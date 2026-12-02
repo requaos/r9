@@ -215,6 +215,13 @@ pub(crate) const QID_SYSSTAT: u64 = 10;
 pub(crate) const QID_BINTIME: u64 = 11;
 /// One `#c/bintime` record: three 8-byte numbers.
 const BINTIME_LEN: u64 = 24;
+/// The swap control and status file (Phase 17, plan 17-02, MEM-22, D-03;
+/// donor `devcons.c:622`, mode 0664): reads return the donor's seven-line
+/// memory/swap summary plus r9's zram and pager counters; writes accept
+/// `"start"` (idempotent pager kick) or, for the hostowner (`iseve()`) only,
+/// a decimal fd which answers `"swap: no block device"` until Phase 13's
+/// storage driver lands.
+pub(crate) const QID_SWAP: u64 = 12;
 
 /// attach: the devcons root chan (one console tree this era — the attach
 /// spec is empty, the devroot attach precedent).
@@ -250,7 +257,7 @@ const TIME_DEFAULT: &[u8] = b"1700000000\n";
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it.  lengths are computed at read/stat time
 /// (hostowner's and time's vary).
-const FILES: [(&[u8], u64, u32); 11] = [
+const FILES: [(&[u8], u64, u32); 12] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o444),
@@ -262,6 +269,7 @@ const FILES: [(&[u8], u64, u32); 11] = [
     (b"urandom", QID_URANDOM, 0o444),
     (b"sysstat", QID_SYSSTAT, 0o444),
     (b"bintime", QID_BINTIME, 0o444),
+    (b"swap", QID_SWAP, 0o664),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -527,6 +535,103 @@ fn sysstat_len() -> u64 {
     sysstat_content().len() as u64
 }
 
+// ---------------------------------------------------------------------------
+// `#c/swap` (Phase 17, plan 17-02, MEM-22, D-03): the donor's swap status and
+// control file (`devcons.c:622`, `:913-928`, `:1094-1111`).
+// ---------------------------------------------------------------------------
+
+/// Point-in-time memory, zram, and pager snapshot rendered by `#c/swap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwapSnapshot {
+    pub total_mem_bytes: u64,
+    pub kernel_pages: u64,
+    pub user_used_pages: u64,
+    pub user_total_pages: u64,
+    pub swap_used_pages: u64,
+    pub swap_total_pages: u64,
+    pub kheap_used_bytes: u64,
+    pub kheap_max_bytes: u64,
+    pub zram_bytes: u64,
+    pub zram_arenas: u64,
+    pub passes: u64,
+    pub pages_out: u64,
+    pub pages_in: u64,
+    pub incompressible: u64,
+    pub swap_full: u64,
+    pub quarantine_len: u64,
+    pub epoch_seq: u64,
+}
+
+/// Architecture hooks backing `#c/swap` reads and writes.
+#[derive(Clone, Copy)]
+pub struct SwapHooks {
+    pub snapshot: fn() -> SwapSnapshot,
+    pub kick_pager: fn(),
+    pub attach_fd: fn(u32) -> crate::Result<()>,
+}
+
+static SWAP_HOOKS: Lock<Option<SwapHooks>> = Lock::new("swaphooks", None);
+
+/// Register the `#c/swap` hooks once during boot.
+pub fn set_swap_hooks(hooks: SwapHooks) {
+    let node = LockNode::new();
+    let mut guard = SWAP_HOOKS.lock(&node);
+    *guard = Some(hooks);
+}
+
+fn swap_hooks() -> Option<SwapHooks> {
+    let node = LockNode::new();
+    *SWAP_HOOKS.lock(&node)
+}
+
+/// Render the `#c/swap` status text: donor's seven lines first, then r9's
+/// compressed pool and pager lines (MEM-22, D-03).
+fn swap_content() -> alloc::vec::Vec<u8> {
+    let snap = swap_hooks().map(|h| (h.snapshot)()).unwrap_or_default();
+    alloc::format!(
+        "{} memory\n4096 pagesize\n{} kernel\n{}/{} user\n{}/{} swap\n{}/{} kernel malloc\n0/0 kernel draw\nzram: bytes={} arenas={}\npager: passes={} out={} in={} incompressible={} full={} quarantine={} epoch={}\n",
+        snap.total_mem_bytes,
+        snap.kernel_pages,
+        snap.user_used_pages,
+        snap.user_total_pages,
+        snap.swap_used_pages,
+        snap.swap_total_pages,
+        snap.kheap_used_bytes,
+        snap.kheap_max_bytes,
+        snap.zram_bytes,
+        snap.zram_arenas,
+        snap.passes,
+        snap.pages_out,
+        snap.pages_in,
+        snap.incompressible,
+        snap.swap_full,
+        snap.quarantine_len,
+        snap.epoch_seq,
+    )
+    .into_bytes()
+}
+
+fn swap_len() -> u64 {
+    swap_content().len() as u64
+}
+
+fn parse_decimal_fd(buf: &[u8]) -> Option<u32> {
+    let trimmed = buf
+        .iter()
+        .copied()
+        .take_while(|&b| b != b'\n' && b != b'\r' && b != b' ' && b != b'\t');
+    let mut saw = false;
+    let mut val: u32 = 0;
+    for b in trimmed {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        saw = true;
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    saw.then_some(val)
+}
+
 /// Walk a single name component from the devcons root.
 pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan> {
     if c.qid.typ != QTDIR || c.qid.path != QID_ROOT {
@@ -656,6 +761,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
         sysstat_len()
     } else if *qid == QID_BINTIME {
         BINTIME_LEN
+    } else if *qid == QID_SWAP {
+        swap_len()
     } else {
         0
     };
@@ -696,6 +803,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
                     sysstat_len()
                 } else if qid == QID_BINTIME {
                     BINTIME_LEN
+                } else if qid == QID_SWAP {
+                    swap_len()
                 } else {
                     0
                 };
@@ -787,6 +896,14 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
         // advance below, as cons(3) has it — a read does not affect the
         // offset.
         QID_BINTIME => return bintime_read(buf),
+        QID_SWAP => {
+            let content = swap_content();
+            let start = (off as usize).min(content.len());
+            let avail = &content[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            n as u64
+        }
         _ => return Err("devcons: read of unknown file"),
     };
     if offset == u64::MAX {
@@ -868,6 +985,31 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
                 }
             }
             Ok(buf.len() as u64)
+        }
+        QID_SWAP => {
+            if buf.is_empty() || buf.len() >= 128 {
+                return Err("devcons: bad arg to swap write");
+            }
+            if buf.starts_with(b"start") {
+                if let Some(hooks) = swap_hooks() {
+                    (hooks.kick_pager)();
+                } else {
+                    let _ = crate::pageout::start_pager();
+                }
+                return Ok(buf.len() as u64);
+            }
+            if !iseve()? {
+                return Err("devcons: swap attach requires the hostowner");
+            }
+            let Some(fd) = parse_decimal_fd(buf) else {
+                return Err("devcons: bad arg to swap write");
+            };
+            if let Some(hooks) = swap_hooks() {
+                (hooks.attach_fd)(fd)?;
+                Ok(buf.len() as u64)
+            } else {
+                Err(crate::swap::NO_BLOCK_DEVICE_MSG)
+            }
         }
         _ => Err("devcons: write of a directory"),
     }
@@ -1963,5 +2105,134 @@ pub(crate) mod tests {
             listing.windows(9).any(|w| w == [7, 0, b'b', b'i', b'n', b't', b'i', b'm', b'e']),
             "the listing names bintime"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // #c/swap (Phase 17, plan 17-02, MEM-22, D-03)
+    // -------------------------------------------------------------------
+
+    static SWAP_KICKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    fn stub_swap_snapshot() -> super::SwapSnapshot {
+        super::SwapSnapshot {
+            total_mem_bytes: 256 * 1024 * 1024,
+            kernel_pages: 1024,
+            user_used_pages: 3000,
+            user_total_pages: 64512,
+            swap_used_pages: 42,
+            swap_total_pages: 65536,
+            kheap_used_bytes: 4 * 1024 * 1024,
+            kheap_max_bytes: 32 * 1024 * 1024,
+            zram_bytes: 128 * 1024,
+            zram_arenas: 3,
+            passes: 7,
+            pages_out: 50,
+            pages_in: 8,
+            incompressible: 2,
+            swap_full: 0,
+            quarantine_len: 1,
+            epoch_seq: 99,
+        }
+    }
+
+    fn stub_swap_kick() {
+        SWAP_KICKS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn stub_swap_attach(_fd: u32) -> crate::Result<()> {
+        Err(crate::swap::NO_BLOCK_DEVICE_MSG)
+    }
+
+    fn install_swap_hooks_once() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            super::set_swap_hooks(super::SwapHooks {
+                snapshot: stub_swap_snapshot,
+                kick_pager: stub_swap_kick,
+                attach_fd: stub_swap_attach,
+            })
+        });
+    }
+
+    #[test]
+    fn swap_walk_reads_at_offsets_and_lists_in_root() {
+        install_swap_hooks_once();
+        let root = root_chan();
+        let walked = super::walk(&root, b"swap").expect("#c/swap exists");
+        assert_eq!(walked.qid.path, super::QID_SWAP);
+
+        let mut c = super::open(&walked, crate::dat::OREAD).expect("OREAD #c/swap");
+        // Two streaming reads at small chunk size, then EOF.
+        let mut first = [0u8; 40];
+        let n1 = super::read(&mut c, &mut first, u64::MAX).expect("first chunk");
+        assert_eq!(n1, 40);
+        let mut rest = [0u8; 512];
+        let n2 = super::read(&mut c, &mut rest, u64::MAX).expect("second chunk");
+        assert!(n2 > 0);
+        let n3 = super::read(&mut c, &mut rest, u64::MAX).expect("eof read");
+        assert_eq!(n3, 0, "streaming read reaches EOF");
+
+        let mut full = Vec::new();
+        full.extend_from_slice(&first[..n1 as usize]);
+        full.extend_from_slice(&rest[..n2 as usize]);
+        let text = core::str::from_utf8(&full).expect("valid utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "268435456 memory");
+        assert_eq!(lines[1], "4096 pagesize");
+        assert_eq!(lines[2], "1024 kernel");
+        assert_eq!(lines[3], "3000/64512 user");
+        assert_eq!(lines[4], "42/65536 swap");
+        assert_eq!(lines[5], "4194304/33554432 kernel malloc");
+        assert_eq!(lines[6], "0/0 kernel draw");
+        assert_eq!(lines[7], "zram: bytes=131072 arenas=3");
+        assert_eq!(
+            lines[8],
+            "pager: passes=7 out=50 in=8 incompressible=2 full=0 quarantine=1 epoch=99"
+        );
+
+        // Explicit offset read matches substring.
+        let mut mid = [0u8; 20];
+        let nm = super::read(&mut c, &mut mid, 17).expect("explicit offset read");
+        assert_eq!(&mid[..nm as usize], &full[17..17 + nm as usize]);
+
+        // Root listing names swap.
+        let mut rc = root_chan();
+        let mut lbuf = [0u8; 2048];
+        let ln = super::read(&mut rc, &mut lbuf, 0).expect("root listing");
+        assert!(
+            lbuf[..ln as usize].windows(6).any(|w| w == [4, 0, b's', b'w', b'a', b'p']),
+            "root listing names swap"
+        );
+    }
+
+    #[test]
+    fn swap_write_start_twice_and_fd_refusal_respects_hostowner() {
+        let _guard = seam_guard();
+        install_user_hooks_once();
+        install_swap_hooks_once();
+        clear_stub_hostowner();
+
+        let root = root_chan();
+        let walked = super::walk(&root, b"swap").expect("#c/swap exists");
+        let mut c = super::open(&walked, crate::dat::OWRITE).expect("OWRITE #c/swap");
+
+        // "start" works even for a non-hostowner and is harmless twice.
+        set_stub_user(b"alice");
+        let before = SWAP_KICKS.load(core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(super::write(&mut c, b"start").unwrap(), 5);
+        assert_eq!(super::write(&mut c, b"start\n").unwrap(), 6);
+        assert_eq!(SWAP_KICKS.load(core::sync::atomic::Ordering::SeqCst), before + 2);
+
+        // Decimal fd refused for non-hostowner (iseve() checked first).
+        let err_non_eve = super::write(&mut c, b"3").unwrap_err();
+        assert!(err_non_eve.contains("hostowner"), "got: {err_non_eve}");
+
+        // Decimal fd under hostowner ("glenda") returns D-02/D-03 refusal.
+        set_stub_user(b"glenda");
+        let err_eve = super::write(&mut c, b"3\n").unwrap_err();
+        assert_eq!(err_eve, crate::swap::NO_BLOCK_DEVICE_MSG);
+
+        // Non-decimal garbage is rejected as bad arg.
+        assert!(super::write(&mut c, b"bogus").is_err());
     }
 }
