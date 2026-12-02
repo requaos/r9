@@ -746,6 +746,18 @@ pointer).  Each block carries its SAFETY comment (4 and 4).
   through `leaf_entry_mut`, and `frame_is_cached` is an ordinary lookup.  The
   counts above are those of the tree with them.
 
+**Plan 17-01 — the clock in the page cache (2026-12-02): no site.**  The
+counters are atomics in the Flattened TPHT's reserved header word
+(`ds/src/tpht/flattened.rs`: `touch`, `sweep_home`, the header's two nibble
+helpers, one read-modify-write each in `insert` and `remove`), the cap is a
+`Growth` field (`growing.rs`), the cache's reclaim and its insert-time
+eviction are `port/src/pagecache.rs` under `#![forbid(unsafe_code)]`, and
+the two architectures register the hooks and set the cap with two ordinary
+calls.  `ds/src/tpht` keeps its two sites (`growing.rs`: the retired
+table's `Box::from_raw` and the published pointer's `as_ref`) — eight
+`unsafe` tokens before and after, none of them this plan's; `cargo xtask
+check`'s unsafe gate is green on the tree with it.
+
 The lint contract's R7 (its module documentation) keeps the heap-backed store out
 of every kernel crate's production code.
 

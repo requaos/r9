@@ -1,0 +1,36 @@
+# Plan 17-01 — RED (task 1: the baseline, and the pins on the code before each diff)
+
+## Task 1: the baseline, 2026-12-01, `main` at `281e3f4` (the queue as it is)
+
+The mem-pressure gates, with `#c/sysstat`'s evictor line as each gate's driver reads it:
+
+```
+x86_64, KVM, 8 MiB pool:  mem-pressure-r9-x64: sysstat — dropped_text=38 dropped_data=10 pinned_skipped=0 evict_calls=3 reclaimed=48 free_failures=0
+x86_64, KVM, 8 MiB pool:  mem-pressure-r9-x64: ALL STAGES PASS — 8 MiB pool boot, bounded burst reclaims text+data, byte-identical re-fault, MEM_PRESSURE_OK
+aarch64, TCG, 8 MiB pool:  mem-pressure-r9: sysstat — dropped_text=61 dropped_data=35 pinned_skipped=0 evict_calls=6 reclaimed=96 free_failures=0
+aarch64, TCG, 8 MiB pool:  mem-pressure-r9: ALL STAGES PASS — 8 MiB pool boot, bounded burst reclaims text+data, byte-identical re-fault, MEM_PRESSURE_OK
+```
+
+Stage counts: x86_64 14, aarch64 13, both PASS.  (The gate's own comment records an earlier
+run as evict_calls=2, dropped_text=64, dropped_data=16: the numbers move run to run; the
+counters to compare after the sweep are these two lines.)
+
+The refault count of a single hot page — the >370,000 of the evict_one comment — is not in
+these counters; the sweep's effect on it is measured by the pins of task 4 on the host, not
+by the gate.
+
+## Task 2 (the clock in `ds/src/tpht/flattened.rs`): the pins on the code before the diff
+
+    error: could not compile `ds` (lib test) due to 32 previous errors
+      11 error[E0599]: no method named `sweep_home` found for struct `FlattenedTphtShard`
+       4 error[E0433]: failed to resolve: use of undeclared type `Sweep`
+       3 error[E0425]: cannot find value `CLOCK_INSERTED` / `CLOCK_TOUCHED`
+       2 error[E0425]: cannot find value `SWEEP_CANDIDATES`
+
+## Task 3 (the cap in `ds/src/tpht/growing.rs`): the pins on the code before the diff
+
+    error: could not compile `ds` (lib test) due to 15 previous errors
+       4 error[E0560]: struct `Growth` has no field named `max_blocks`
+       3 error[E0599]: no method named `sweep_home` / `read_slot` / `lookup_touched` on `GrowingTpht`
+       3 error[E0599]: no variant named `Evict` found for enum `Insert`
+       2 error[E0433]: use of undeclared type `Sweep`

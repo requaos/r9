@@ -344,6 +344,29 @@ aarch64 in its smoke gate.
   to grow into a segment.  On the wire `attr` is an `int` and `len` a
   `ulong` — 32-bit in Plan 9 C on every architecture, the slot's upper
   half garbage — so both are masked (`fcb52eb`).
+- **The page cache's clock** (17-01): a victim is chosen by a clock over
+  the table's home blocks, not by the FIFO queue the evictor walked until
+  2026-12-01.  The Flattened TPHT's header carries sixteen 4-bit counters
+  in its reserved word (`ds/src/tpht/flattened.rs`): an entry enters at 7,
+  a lookup takes its slot to 15, a removal zeroes it, and a sweep of a
+  block — one writer section — names its three coldest entries and ages
+  every occupied slot by one.  `PageCache::reclaim` sweeps from a hand:
+  the pages nobody maps first, from blocks whose coldest entry is below 8
+  (a young block is left alone and not aged); then those blocks' mapped
+  pages through the arch evictor; then anything.  A page nobody maps costs
+  no arch work and no flush.  The table is home-only at every size, since
+  a spilled entry would have no clock, and is capped at
+  `cache_cap_for(managed_frames)` — one block per twelve frames, a power
+  of two — so that it stops doubling at the load where its home slots
+  hold every frame the machine has: a full block at the cap gives its
+  coldest unmapped entry back through the `ReclaimHooks` each
+  architecture registers (a pin's test and `deallocate_physpage`), and a
+  page a block has no room for is not cached (`Full`), as when no frame
+  could be had for a table.  A written data page leaves through a
+  `pa -> key` index of untouched-data pages, where the queue's walk found
+  it.  The arch evictors call `reclaim(.., target)` once per reclaim batch
+  — taking up to `target` victims, each flushed and freed in turn — and
+  `evict_one` is its one-victim form.
 - **TCP and UDP over IPv6** (09-06): every socket is built in both
   families from the conv's 16-byte addresses — tcp's connect and its
   listen pop, udp's bind, write, receive and headers-mode prefix — so a

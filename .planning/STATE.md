@@ -5,17 +5,17 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 17
 current_phase_name: Memory Reclaim - Eviction, Swap and Large Pages
 status: executing
-stopped_at: Phase 5's stop 4 cleared 2026-12-01 (the owner: the aarch64 HVF series passed); Phase 17 begun at the owner's word, plan 17-01 in hand
-last_updated: "2026-12-01T23:00:00.000Z"
-last_activity: 2026-12-01
-last_activity_desc: CI on 5488169 green 10/10 and 22/22; the waiter sets sized to the churn profile's 2,048 slots with 64-pid chunked drains (e4127fa: the owner's in-flight work finished — the four devip stack sites, six tests, the capacity pins following MAX_WAITERS) pushed at the owner's word; next when said: plan 09-05b (lazy shared segments), then 09-06
-state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
+stopped_at: plan 17-01 (MEM-19, clock sweep in the page cache) executed and landed on main (b660255, 25f97d7, 67b4107, unpushed), GREEN twice across host/x86_64/aarch64; next: plan 17-02 (swap at 4 KiB)
+last_updated: "2026-12-02T13:30:00.000Z"
+last_activity: 2026-12-02
+last_activity_desc: pushed cd9aed7..281e3f4 (STD-K05, Phase 5 stop 4 cleared, 09-01 console findings closed); executed and landed plan 17-01 (b660255, 25f97d7, 67b4107) with GREEN twice and 64-seed Miri over ds/src/tpht; next: plan 17-02
+state_head: 67b4107
 progress:
   total_phases: 3
   completed_phases: 0
   total_plans: 19
-  completed_plans: 7
-  percent: 37
+  completed_plans: 8
+  percent: 42
 ---
 
 # Project State
@@ -25,15 +25,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-25)
 
 **Core value:** The OS boots to rio on QEMU q35 at every commit.
-**Current focus:** Phase 17 — Memory Reclaim: the clock sweep in the page cache (plan 17-01)
+**Current focus:** Phase 17 — Memory Reclaim: swap at 4 KiB (plan 17-02, next after 17-01)
 
 ## Current Position
 
 Phase: 17 (Memory Reclaim — eviction, swap and large pages), begun at the owner's word 2026-12-01;
 Phase 9 (the std) at 7 of 16, paused by the owner for it; Phase 5 approved complete 2026-12-01
-Plans: Phase 17, 0 of 3 — 17-01 in hand; Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
-Status: executing 17-01 (the clock sweep); two console findings of 09-01 being fixed beside it
-Last activity: 2026-12-01 — Phase 17's records pushed (`d3a3335`, `ebcbaf8`; CI on `d3a3335` green,
+Plans: Phase 17, 1 of 3 — 17-01 done 2026-12-02 (`b660255`, `25f97d7`, `67b4107`), 17-02 next; Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
+Status: 17-01 landed on `main` (unpushed); ready for push word and plan 17-02
+Last activity: 2026-12-02 — `cd9aed7..281e3f4` pushed; plan 17-01 (MEM-19: clock nibble protocol in FlattenedTphtShard, capped home-only GrowingTpht, queue-less clock PageCache, arch cap/hooks/batch `reclaim`) landed on `main` (`b660255`, `25f97d7`, `67b4107`), GREEN twice across host tests, aarch64 host tests, and all 6 x86_64/aarch64 boot gates.
+Before that, 2026-12-01 — Phase 17's records pushed (`d3a3335`, `ebcbaf8`; CI on `d3a3335` green,
 the first run of plan 09-06's kernel changes); STD-K05 ticked; Phase 5's stop 4 cleared by the
 owner (the aarch64 HVF series passed); the order and the pool's defaults accepted (D-19, D-20).
 Before that, 2026-11-29 — the scale closure and the network clock fix on the remote
@@ -636,11 +637,10 @@ The WINDOWS ledger (51 open, 4 waived, 17 fixed, 72 total) is frozen at `.planni
 
 ## Session Continuity
 
-Last session: 2026-12-01
-Stopped at: plan 17-01 in hand — its task 1 (the baseline), then the diffs of tasks 2 to 4
-for the owner's word; the console fixes of 09-01's findings beside it
-Resume file: .planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-01-PLAN.md
-(the phase's context: 17-CONTEXT.md beside it)
+Last session: 2026-12-02
+Stopped at: plan 17-01 landed on `main` (`b660255`, `25f97d7`, `67b4107`, unpushed); ready for push word and plan 17-02
+Resume file: .planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-02-PLAN.md
+(the phase's context: 17-CONTEXT.md beside it; 17-01-SUMMARY.md holds the clock sweep's record)
 
 ## Operator Next Steps
 

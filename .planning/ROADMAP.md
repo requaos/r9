@@ -254,10 +254,10 @@ Plans:
   4. `#c/swap` reads the donor's status block, `start` kicks the pager, and a boot token sizes the pool.
   5. A frame the pager clears is not overwritten until every CPU has passed the epoch; an explicit unmap still flushes first.
   6. A 2 MiB window of a shared segment takes an aligned block at its 64th fault, one leaf for every holder, on both architectures; it leaves and returns to swap as one unit.
-**Plans:** 0/3 executed
+**Plans:** 1/3 executed
 
 Plans:
-- [ ] 17-01-PLAN.md — The clock sweep in the page cache (`MEM-19`)
+- [x] 17-01-PLAN.md — The clock sweep in the page cache (`MEM-19`, done 2026-12-02; `b660255`, `25f97d7`, `67b4107`)
 - [ ] 17-02-PLAN.md — Swap at 4 KiB: the kernel process, the epoch, compressed RAM, the pager, `#c/swap` (`MEM-20`, `MEM-21`, `MEM-22`, `MEM-23`)
 - [ ] 17-03-PLAN.md — The 2 MiB block class: allocation, not collapse (`MEM-24`)
 
@@ -382,11 +382,12 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 2. Guide Phase 0 - Design Lock and rfork Flag Reservation | v3.0 | 6/6 | Complete | 2026-11-24 |
 | 3. Guide Phase 1 - crypto/ and ds/ Foundations | v3.0 | 13/13 | Complete | 2026-11-24 |
 | 4. Guide Phase 2 - 9P2000.aead Transport and FidTable | v3.0 | 25/25 | Complete | 2026-11-25 |
-| 5. Guide Phase 3 - Early SMP, Course Correction and Memory Pools | v3.1 | 27/27 | At owner stop 4 (held 2026-11-29, approval pending) | - |
+| 5. Guide Phase 3 - Early SMP, Course Correction and Memory Pools | v3.1 | 27/27 | Complete (Owner Stop 4 cleared 2026-12-01) | 2026-12-01 |
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
-| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 5/16 | Executing (09-01 done 2026-11-29, a std program runs on r9; 09-02 and 09-03 done 2026-11-30, the exit sweep on both architectures; 09-04 done 2026-11-30, the wall clock and #c/bintime; 09-05 done 2026-11-30, the segattach family on both architectures and its gate leg on x86_64) | - |
+| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 7/16 | Paused for Phase 17 (09-01..09-06 + 09-05b done; resumes at 09-07/09-08) | - |
+| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 1/3 | Executing (17-01 done 2026-12-02, clock sweep in page cache; next: 17-02) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |
