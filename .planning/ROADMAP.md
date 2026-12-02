@@ -260,7 +260,7 @@ Plans:
 - [ ] 17-02-PLAN.md — Swap at 4 KiB: the kernel process, the epoch, compressed RAM, the pager, `#c/swap` (`MEM-20`, `MEM-21`, `MEM-22`, `MEM-23`)
 - [ ] 17-03-PLAN.md — The 2 MiB block class: allocation, not collapse (`MEM-24`)
 
-**Open questions**: Edits under `port/src` need owner approval (diff-first throughout).  The lock ranks the plans need are proposed in 17-02 (section H) and placed by the owner's word with the first diff that needs one.  The swap index is built on the growing frame-backed table, not the chained table the two documents name (17-02, section C); told to the owner.  A block device tier, swap to a file server and authenticated disk units wait for Phase 13's driver, the std and factotum (D-02, D-12 of the phase's `17-CONTEXT.md`).  Landing sites `port/src/{kproc,swapindex,swap,pageout}.rs`, `ds/src/lz4.rs` and `nix/gates/swap-r9*.sh` do not exist at HEAD.
+**Open questions**: Edits under `port/src` need owner approval (diff-first throughout).  The lock ranks are placed by the owner (D-19: `SwapStore` 55, `SwapIndex` 56, `PageOut` 57), as are the compressed pool's defaults (D-20).  The swap index is built on the growing frame-backed table, not the chained table the two documents name (17-02, section C); told to the owner.  A block device tier, swap to a file server and authenticated disk units wait for Phase 13's driver, the std and factotum (D-02, D-12 of the phase's `17-CONTEXT.md`).  Landing sites `port/src/{kproc,swapindex,swap,pageout}.rs`, `ds/src/lz4.rs` and `nix/gates/swap-r9*.sh` do not exist at HEAD.
 
 ### v3.3 Harvey Userland Port - Track P (Planned)
 

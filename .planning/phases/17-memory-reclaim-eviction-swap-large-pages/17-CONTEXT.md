@@ -3,7 +3,8 @@
 **Gathered:** 2026-12-01
 **Decided:** 2026-12-01 — the owner answered eighteen questions in
 five rounds (D-01 to D-18); the three plans come next.  Four went
-against the recommendation and say so: D-05, D-07, D-08 and D-16.
+against the recommendation and say so: D-05, D-07, D-08 and D-16.  Two
+proposals the plans made were accepted the same day (D-19, D-20).
 
 The owner's word that started the phase: `docs/shared-segment-plan.md`
 "is foundational to our goals" (2026-12-01), then "consider the swap
@@ -245,6 +246,19 @@ aligned first.**  The owner: "Commit them with the plans, but first fix
 them so they align with the code as it is now and the decisions I have
 made."
 
+**D-19 — The three lock ranks are placed: `SwapStore` 55, `SwapIndex` 56,
+`PageOut` 57.**  *(The owner, on the plans' proposal: "accept the
+proposed locks", 2026-12-01.)*  As plan 17-02's section H stood: above
+`ProcTable` (50), below `RunQueue` (60); no two of the three nest;
+`PageOut` → `PageAlloc` (70) is the drain's order.  They enter the rank
+table (`port/src/smp.rs`, SMP-12/D-26) with the first diff that needs
+one, and no other rank moves.
+
+**D-20 — The compressed pool's defaults: up to 4 GiB of RAM 256 MiB, up
+to 32 GiB 1 GiB, above 4 GiB.**  *(The owner, on the plans' proposal:
+"accept the … proposed zram defaults", 2026-12-01.)*  The `zram=<size>`
+token overrides them; a size, never a share (D-11).
+
 ## Specific Ideas
 
 **The sweep (plan 17-01).**  The nibble protocol: a slot's counter is 15
@@ -356,5 +370,5 @@ lands.
 4. For 17-03: the `SharedSegment` slot count (the key's sixteen bits);
    x86_64's `pml4_leaf_slot` callers against a 2 MiB leaf; aarch64's
    `map_to` with `PageSize::Page2M` at a user address.
-5. For all three: the lock ranks proposed in each plan, which are the
-   owner's to place (D-26).
+5. For all three: the lock ranks are settled (D-19); the rank table
+   gains those three entries and nothing else.

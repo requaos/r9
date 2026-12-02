@@ -352,7 +352,7 @@ Because every input is strictly 4,096 bytes (\<= 65,535), the LZ4 hash table sto
 
 ## **4\. Frame-Backed Lz4ZramPool & Two-Tier TieredSwapStore (port/src/swap.rs)**
 
-port/src/swap.rs implements Tier 0/1 (Lz4ZramPool) under `#![forbid(unsafe_code)]`, and Tier 2's seam — the BlockSwapDevice hooks, 64 KiB write-behind batching and RoaringBitmap discard tracking — which answers "no block device" until Phase 13's driver (D-02).  Locks are the kernel's (`port::mcslock`, placed in the rank table by the owner's word: proposed `SwapStore` 55, `SwapIndex` 56, `PageOut` 57, plan 17-02 section H); there is no `spin` crate.  
+port/src/swap.rs implements Tier 0/1 (Lz4ZramPool) under `#![forbid(unsafe_code)]`, and Tier 2's seam — the BlockSwapDevice hooks, 64 KiB write-behind batching and RoaringBitmap discard tracking — which answers "no block device" until Phase 13's driver (D-02).  Locks are the kernel's (`port::mcslock`, placed in the rank table by the owner's word: `SwapStore` 55, `SwapIndex` 56, `PageOut` 57 (D-19; plan 17-02 section H); there is no `spin` crate.  
 `// port/src/swap.rs`  
 `#![no_std]`  
 `#![forbid(unsafe_code)]`
