@@ -58,9 +58,22 @@ impl SuperpageResidency {
         true
     }
 
+    /// Whether none of the 512 sub-pages is resident.
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|word| word.load(Ordering::Acquire) == 0)
+    }
+
     /// Whether every one of the 512 sub-pages is resident.
     pub fn is_full(&self) -> bool {
         self.count() == SUBPAGES
+    }
+
+    /// Mark every one of the 512 sub-pages resident (2 MiB block allocation).
+    /// Each word is stored with `Release`, symmetrical to [`Self::reset`].
+    pub fn set_all(&self) {
+        for word in &self.bits {
+            word.store(u64::MAX, Ordering::Release);
+        }
     }
 
     /// The number of resident sub-pages.
@@ -98,21 +111,30 @@ mod tests {
 
         let residency = SuperpageResidency::new();
         assert_eq!(residency.count(), 0);
+        assert!(residency.is_empty());
         assert!(!residency.is_full());
 
         for idx in 0..SUBPAGES {
             assert!(residency.set_bit(idx), "bit {idx} is in range");
         }
+        assert!(!residency.is_empty());
         assert!(residency.is_full());
         assert_eq!(residency.count(), SUBPAGES);
 
         assert!(residency.clear_bit(64));
+        assert!(!residency.is_empty());
         assert!(!residency.is_full());
         assert_eq!(residency.count(), SUBPAGES - 1);
 
         residency.reset();
         assert_eq!(residency.count(), 0);
+        assert!(residency.is_empty());
         assert!(!residency.is_full());
+
+        residency.set_all();
+        assert!(!residency.is_empty());
+        assert!(residency.is_full());
+        assert_eq!(residency.count(), SUBPAGES);
         assert_eq!(size_of::<SuperpageResidency>(), 64, "reset changes no layout");
     }
 

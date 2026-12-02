@@ -53,6 +53,7 @@ use crate::mcslock::{IrqLockGuard, IrqSpinLock, LockNode};
 use crate::mem::{PhysAddr, PhysRange};
 use crate::pagealloc::PageAllocError;
 use crate::smp::{current_cpu_id, LockRank, MAX_CPUS};
+use crate::superpage::{self, SuperpageResidency};
 
 /// How deep the calling cpu is inside the page allocator's critical
 /// sections, one count a cpu.  The kernel heap's growth reads it: the
@@ -103,6 +104,17 @@ impl Drop for Section<'_> {
 pub const FRAMES_PER_CHUNK: u32 = 1 << 16;
 /// The frame size this allocator manages.
 pub const FRAME_SIZE: usize = 4096;
+/// 4 KiB frames in one 2 MiB block (`1 << BLOCK_SHIFT`).
+pub const FRAMES_PER_BLOCK: usize = superpage::SUBPAGES;
+/// Bit shift from frame number (`pfn`) to 2 MiB window number (`pfn >> 9`).
+pub const BLOCK_SHIFT: u32 = 9;
+/// Size of one 2 MiB block in bytes.
+pub const BLOCK_SIZE: usize = FRAMES_PER_BLOCK * FRAME_SIZE;
+/// Default informational block reserve (64 blocks = 128 MiB; MEM-24).
+pub const DEFAULT_BLOCK_RESERVE: usize = 64;
+/// Sub-block batch refilled from `dirty` when `clean` is empty while `dirty`
+/// still has free 4 KiB frames (strictly `< FRAMES_PER_BLOCK`).
+const SUB_BLOCK_REFILL_BATCH: usize = LOW_WATER_MIN;
 /// Clean-frame target as a percentage of managed frames (D-14/D-17).
 pub const CLEAN_TARGET_PCT: usize = 15;
 /// The clean target's ceiling, in frames (64 MiB): the pool is a size,
@@ -172,6 +184,16 @@ pub fn parse_max_frames_bootarg(cmdline: &str) -> Option<usize> {
         .filter(|frames| *frames > 0)
 }
 
+/// Parse an exact whitespace-delimited `block_reserve=<N>` token (MEM-24).
+///
+/// `0` is valid; an absent or malformed token returns `None`.
+pub fn parse_block_reserve_bootarg(cmdline: &str) -> Option<usize> {
+    cmdline
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("block_reserve="))
+        .and_then(|value| value.parse::<usize>().ok())
+}
+
 /// Lock-free evictor counters served by `#c/sysstat` (D-17).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvictorStats {
@@ -206,6 +228,18 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
+/// Lock-free 2 MiB block-class counters served by `#c/sysstat` (MEM-24).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockStats {
+    pub free: u64,
+    pub reserve: u64,
+    pub promotions: u64,
+    pub demotions: u64,
+    pub block_out: u64,
+    pub block_in: u64,
+    pub no_block: u64,
+}
+
 static EVICT_DROPPED_TEXT: AtomicU64 = AtomicU64::new(0);
 static EVICT_DROPPED_DATA: AtomicU64 = AtomicU64::new(0);
 static EVICT_PINNED_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -218,6 +252,11 @@ static CACHE_INSERTS: AtomicU64 = AtomicU64::new(0);
 static CACHE_INSERT_FAILURES: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static BLOCK_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static BLOCK_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
+static BLOCK_OUT: AtomicU64 = AtomicU64::new(0);
+static BLOCK_IN: AtomicU64 = AtomicU64::new(0);
+static BLOCK_NO_BLOCK: AtomicU64 = AtomicU64::new(0);
 
 /// Count one dropped re-readable text page.
 pub fn record_evict_text() {
@@ -306,6 +345,44 @@ pub fn cache_stats() -> CacheStats {
     }
 }
 
+/// Count one 2 MiB window promotion.
+pub fn record_block_promotion() {
+    BLOCK_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one 2 MiB window in-place demotion.
+pub fn record_block_demotion() {
+    BLOCK_DEMOTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one whole 2 MiB block paged out to swap.
+pub fn record_block_out() {
+    BLOCK_OUT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one whole 2 MiB block paged back in from swap.
+pub fn record_block_in() {
+    BLOCK_IN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one 2 MiB block allocation miss (fallback or exhaustion).
+pub fn record_no_block() {
+    BLOCK_NO_BLOCK.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A lock-free snapshot of the monotonic 2 MiB block-class event counters.
+pub fn block_event_stats() -> BlockStats {
+    BlockStats {
+        free: 0,
+        reserve: 0,
+        promotions: BLOCK_PROMOTIONS.load(Ordering::Relaxed),
+        demotions: BLOCK_DEMOTIONS.load(Ordering::Relaxed),
+        block_out: BLOCK_OUT.load(Ordering::Relaxed),
+        block_in: BLOCK_IN.load(Ordering::Relaxed),
+        no_block: BLOCK_NO_BLOCK.load(Ordering::Relaxed),
+    }
+}
+
 /// Reset the counters (host tests only).
 #[cfg(test)]
 pub(crate) fn reset_evictor_stats() {
@@ -321,6 +398,11 @@ pub(crate) fn reset_evictor_stats() {
     CACHE_INSERT_FAILURES.store(0, Ordering::Relaxed);
     CACHE_HITS.store(0, Ordering::Relaxed);
     CACHE_MISSES.store(0, Ordering::Relaxed);
+    BLOCK_PROMOTIONS.store(0, Ordering::Relaxed);
+    BLOCK_DEMOTIONS.store(0, Ordering::Relaxed);
+    BLOCK_OUT.store(0, Ordering::Relaxed);
+    BLOCK_IN.store(0, Ordering::Relaxed);
+    BLOCK_NO_BLOCK.store(0, Ordering::Relaxed);
 }
 
 /// Serialise host tests that assert on the process-wide counters.
@@ -350,6 +432,23 @@ struct PoolState {
     /// `palloc_high_first` boot token), the lowest otherwise.  Set once
     /// at boot, before the first frame moves.
     high_first: bool,
+    /// Aligned 2 MiB window indices `w = pfn >> 9` whose 512 frames are all in
+    /// `managed`.
+    complete_windows: RoaringBitmap,
+    /// Free 2 MiB blocks (frames in no 4 KiB pool; `residency[w].is_empty()`).
+    blocks_free: RoaringBitmap,
+    /// Subset of `blocks_free` whose contents are unzeroed (returned by
+    /// `free_block`) and need zeroing before hand-out.
+    blocks_dirty: RoaringBitmap,
+    /// Currently allocated 2 MiB blocks (`residency[w].is_full()`; frames not
+    /// in 4 KiB `active` unless demoted via `demote_block`).
+    blocks_active: RoaringBitmap,
+    /// Lowest window index covered by `residency`.
+    window_base: u32,
+    /// One 64-byte `SuperpageResidency` per 2 MiB window in `window_base..`.
+    residency: Vec<SuperpageResidency>,
+    /// Informational block reserve (`block_reserve=<n>`, default 64 blocks).
+    block_reserve: usize,
 }
 
 impl PoolState {
@@ -365,7 +464,82 @@ impl PoolState {
             low_water: LOW_WATER_MIN,
             target_clean: 0,
             high_first: false,
+            complete_windows: RoaringBitmap::new(),
+            blocks_free: RoaringBitmap::new(),
+            blocks_dirty: RoaringBitmap::new(),
+            blocks_active: RoaringBitmap::new(),
+            window_base: 0,
+            residency: Vec::new(),
+            block_reserve: DEFAULT_BLOCK_RESERVE,
         }
+    }
+
+    fn residency_for(&self, w: u32) -> Option<&SuperpageResidency> {
+        let idx = w.checked_sub(self.window_base)? as usize;
+        self.residency.get(idx)
+    }
+
+    fn set_residency(&self, pfn: u32) {
+        if let Some(line) = self.residency_for(pfn >> BLOCK_SHIFT) {
+            line.set_bit((pfn & (FRAMES_PER_BLOCK as u32 - 1)) as usize);
+        }
+    }
+
+    fn clear_residency(&self, pfn: u32) {
+        if let Some(line) = self.residency_for(pfn >> BLOCK_SHIFT) {
+            line.clear_bit((pfn & (FRAMES_PER_BLOCK as u32 - 1)) as usize);
+        }
+    }
+
+    fn clean_blocks_count(&self) -> usize {
+        self.blocks_free.len().saturating_sub(self.blocks_dirty.len()) as usize
+    }
+
+    fn clean_equiv_frames(&self) -> usize {
+        self.clean.len() as usize + self.clean_blocks_count() * FRAMES_PER_BLOCK
+    }
+
+    fn free_equiv_frames(&self) -> usize {
+        self.clean.len() as usize
+            + self.dirty.len().saturating_sub(self.pinned.len()) as usize
+            + (self.blocks_free.len() as usize) * FRAMES_PER_BLOCK
+    }
+
+    /// Graduate window `w` into `blocks_free` if it is complete, has empty
+    /// residency, and all 512 frames are in `clean` with none pinned.
+    fn try_form_block(&mut self, w: u32) -> bool {
+        if !self.complete_windows.contains(w)
+            || self.blocks_free.contains(w)
+            || self.blocks_active.contains(w)
+            || self.clean.len() < FRAMES_PER_BLOCK as u64
+        {
+            return false;
+        }
+        let Some(line) = self.residency_for(w) else {
+            return false;
+        };
+        if !line.is_empty() {
+            return false;
+        }
+        let base = w << BLOCK_SHIFT;
+        let end = base + FRAMES_PER_BLOCK as u32;
+        if !self.clean.contains(base)
+            || !self.clean.contains(end - 1)
+            || self.pinned.contains(base)
+            || self.pinned.contains(end - 1)
+        {
+            return false;
+        }
+        for pfn in base + 1..end - 1 {
+            if !self.clean.contains(pfn) || self.pinned.contains(pfn) {
+                return false;
+            }
+        }
+        let mut window_run = RoaringBitmap::new();
+        window_run.insert_run(base..end);
+        self.clean.andnot(&window_run);
+        self.blocks_free.insert(w);
+        true
     }
 }
 
@@ -423,21 +597,50 @@ impl PageAlloc {
     /// Take `frames` consecutive managed frames for one owner (the kernel
     /// heap's next extent).  They come from the dirty pool, never from the
     /// clean one: those are the ready zeroed frames every allocation draws
-    /// on.  The frames are marked active; the caller zeroes them.  `None`
-    /// when no such run is free.
+    /// on.  If no dirty run fits and `frames <= FRAMES_PER_BLOCK`, one free
+    /// block is carved so heap growth never stalls while blocks are free.
+    /// The frames are marked active; the caller zeroes them.  `None` when no
+    /// such run is free.
     pub fn take_run(&self, frames: usize) -> Option<PhysAddr> {
         if frames == 0 {
             return None;
         }
         let node = LockNode::new();
         let mut state = self.enter(&node);
-        let first = state.dirty.find_run_excluding(frames, &state.pinned, &state.active)?;
-        for pfn in first..first + frames as u32 {
-            state.dirty.remove(pfn);
-            state.active.insert(pfn);
+        if let Some(first) = state.dirty.find_run_excluding(frames, &state.pinned, &state.active) {
+            for pfn in first..first + frames as u32 {
+                state.dirty.remove(pfn);
+                state.active.insert(pfn);
+                state.set_residency(pfn);
+            }
+            return Some(pfn_to_phys(first));
         }
-        Some(pfn_to_phys(first))
-}
+        if frames <= FRAMES_PER_BLOCK {
+            let high_first = state.high_first;
+            let w = if high_first {
+                state.blocks_free.pop_last()
+            } else {
+                pop_first(&mut state.blocks_free)
+            }?;
+            let was_dirty = state.blocks_dirty.remove(w);
+            let first = w << BLOCK_SHIFT;
+            let taken_end = first + frames as u32;
+            let block_end = first + FRAMES_PER_BLOCK as u32;
+            state.active.insert_run(first..taken_end);
+            for pfn in first..taken_end {
+                state.set_residency(pfn);
+            }
+            if taken_end < block_end {
+                if was_dirty {
+                    state.dirty.insert_run(taken_end..block_end);
+                } else {
+                    state.clean.insert_run(taken_end..block_end);
+                }
+            }
+            return Some(pfn_to_phys(first));
+        }
+        None
+    }
 
     /// Seed the managed frames from `available_mem` minus `used_ranges`,
     /// optionally capped to `max_frames`.
@@ -490,15 +693,21 @@ impl PageAlloc {
         // full chunk's container takes, for this set and the dirty pool's
         // clone) on every boot, for as long as the kernel ran.
         let mut managed = RoaringBitmap::new();
+        let mut stretches: Vec<(u32, u32)> = Vec::new();
         let mut at = first;
         for &(used_first, used_last) in &used {
             if at < used_first {
-                managed.insert_run(at..used_first.min(last));
+                let seg_end = used_first.min(last);
+                if at < seg_end {
+                    managed.insert_run(at..seg_end);
+                    stretches.push((at, seg_end));
+                }
             }
             at = at.max(used_last);
         }
         if at < last {
             managed.insert_run(at..last);
+            stretches.push((at, last));
         }
         let total = match max_frames {
             Some(cap) => managed.len().min(cap as u64),
@@ -510,8 +719,8 @@ impl PageAlloc {
         // whatever the machine's size); capped, the first `total` frames,
         // lowest first — the frames past a cap are not managed at all,
         // on any path.
-        let (managed, dirty) = if total as u64 == managed.len() {
-            (managed.clone(), managed)
+        let (managed, dirty, stretches) = if total as u64 == managed.len() {
+            (managed.clone(), managed, stretches)
         } else {
             // The first `total` managed frames are the managed frames
             // below the frame the count reaches: the walk stops at the
@@ -526,21 +735,50 @@ impl PageAlloc {
                 }
             }
             let mut kept = RoaringBitmap::new();
+            let mut kept_stretches: Vec<(u32, u32)> = Vec::new();
             let mut at = first;
             for &(used_first, used_last) in &used {
                 if at >= cut {
                     break;
                 }
                 if at < used_first {
-                    kept.insert_run(at..used_first.min(cut));
+                    let seg_end = used_first.min(cut);
+                    if at < seg_end {
+                        kept.insert_run(at..seg_end);
+                        kept_stretches.push((at, seg_end));
+                    }
                 }
                 at = at.max(used_last);
             }
             if at < cut {
                 kept.insert_run(at..cut);
+                kept_stretches.push((at, cut));
             }
-            (kept.clone(), kept)
+            (kept.clone(), kept, kept_stretches)
         };
+
+        // Complete 2 MiB windows fully inside managed RAM, plus one 64-byte
+        // SuperpageResidency per window (allocated once outside PAGE_ALLOC).
+        let mut complete_windows = RoaringBitmap::new();
+        for &(seg_start, seg_end) in &stretches {
+            let w_first = seg_start.div_ceil(FRAMES_PER_BLOCK as u32);
+            let w_end = seg_end >> BLOCK_SHIFT;
+            if w_first < w_end {
+                complete_windows.insert_run(w_first..w_end);
+            }
+        }
+        let (window_base, residency) =
+            match (complete_windows.iter().next(), complete_windows.last()) {
+                (Some(lo), Some(hi)) => {
+                    let count = (hi - lo + 1) as usize;
+                    let mut lines = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        lines.push(SuperpageResidency::new());
+                    }
+                    (lo, lines)
+                }
+                _ => (0, Vec::new()),
+            };
 
         let node = LockNode::new();
         let mut state = self.enter(&node);
@@ -553,6 +791,12 @@ impl PageAlloc {
         state.total_managed = total;
         state.target_clean = clean_target(total);
         state.low_water = low_water(total);
+        state.complete_windows = complete_windows;
+        state.blocks_free = RoaringBitmap::new();
+        state.blocks_dirty = RoaringBitmap::new();
+        state.blocks_active = RoaringBitmap::new();
+        state.window_base = window_base;
+        state.residency = residency;
         Ok(())
     }
 
@@ -589,12 +833,71 @@ impl PageAlloc {
         self.enter(&node).target_clean
     }
 
+    /// Set the informational 2 MiB block reserve target (`block_reserve=<n>`).
+    pub fn set_block_reserve(&self, blocks: usize) {
+        let node = LockNode::new();
+        self.enter(&node).block_reserve = blocks;
+    }
+
+    /// The informational 2 MiB block reserve target (default 64 blocks).
+    pub fn block_reserve(&self) -> usize {
+        let node = LockNode::new();
+        self.enter(&node).block_reserve
+    }
+
+    /// Number of free 2 MiB blocks currently held in `blocks_free`.
+    pub fn free_blocks(&self) -> usize {
+        let node = LockNode::new();
+        self.enter(&node).blocks_free.len() as usize
+    }
+
+    /// Number of currently allocated 2 MiB blocks.
+    pub fn active_blocks(&self) -> usize {
+        let node = LockNode::new();
+        self.enter(&node).blocks_active.len() as usize
+    }
+
+    /// Whether window `block_id` (`pfn >> 9`) is currently a free 2 MiB block.
+    pub fn is_free_block(&self, block_id: u32) -> bool {
+        let node = LockNode::new();
+        self.enter(&node).blocks_free.contains(block_id)
+    }
+
+    /// Whether `base` is currently an active (undemoted) 2 MiB block.
+    pub fn is_active_block(&self, base: PhysAddr) -> bool {
+        if base.addr() % BLOCK_SIZE as u64 != 0 {
+            return false;
+        }
+        let Ok(pfn) = phys_to_pfn(base) else {
+            return false;
+        };
+        let node = LockNode::new();
+        self.enter(&node).blocks_active.contains(pfn >> BLOCK_SHIFT)
+    }
+
+    /// Combined snapshot of free/reserve blocks and monotonic block-class
+    /// event counters for `#c/sysstat`.
+    pub fn block_stats(&self) -> BlockStats {
+        let mut stats = block_event_stats();
+        let node = LockNode::new();
+        let state = self.enter(&node);
+        stats.free = state.blocks_free.len();
+        stats.reserve = state.block_reserve as u64;
+        stats
+    }
+
     /// Pool cardinalities `(clean, dirty, active, pinned)` — host tests and
-    /// live diagnostics.
+    /// live diagnostics.  `active` counts both 4 KiB frames and live 2 MiB
+    /// blocks (`blocks_active * 512`).
     pub fn pool_lens(&self) -> (u64, u64, u64, u64) {
         let node = LockNode::new();
         let state = self.enter(&node);
-        (state.clean.len(), state.dirty.len(), state.active.len(), state.pinned.len())
+        (
+            state.clean.len(),
+            state.dirty.len(),
+            state.active.len() + state.blocks_active.len() * FRAMES_PER_BLOCK as u64,
+            state.pinned.len(),
+        )
     }
 
     /// The exact evictable set: `dirty \ (pinned ∪ active)`.
@@ -639,6 +942,7 @@ impl PageAlloc {
         if *count == 0 {
             state.pin_counts.remove(&pfn);
             state.pinned.remove(pfn);
+            state.try_form_block(pfn >> BLOCK_SHIFT);
         }
         Ok(())
     }
@@ -653,8 +957,9 @@ impl PageAlloc {
         state.pin_counts.contains_key(&pfn)
     }
 
-    /// Return a frame to the dirty pool.  Double-free, a pinned frame, and
-    /// an out-of-range frame are rejected cleanly.
+    /// Return a frame to the dirty pool.  Double-free, a pinned frame, a frame
+    /// inside an undemoted 2 MiB block, and an out-of-range frame are rejected
+    /// cleanly.
     pub fn free_frame(&self, pa: PhysAddr) -> Result<(), PageAllocError> {
         let pfn = phys_to_pfn(pa)?;
         let node = LockNode::new();
@@ -668,11 +973,180 @@ impl PageAlloc {
         if !state.active.remove(pfn) {
             return Err(PageAllocError::NotAllocated);
         }
+        state.clear_residency(pfn);
         state.dirty.insert(pfn);
         Ok(())
     }
 
-    /// Zero up to `max_frames` dirty frames into the clean pool.
+    /// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).
+    ///
+    /// Pops from `blocks_free` first (lowest first, or highest under
+    /// `palloc_high_first`); if `blocks_free` is empty, claims an unallocated,
+    /// unpinned complete window from `clean ∪ dirty`.  Any dirty frames are
+    /// zeroed via `zero_frame` *outside* `PAGE_ALLOC`.  Returns `OutOfSpace`
+    /// without invoking 4 KiB eviction so the caller can decide whether to
+    /// fall back to 4 KiB or page out another whole block (D-06).
+    pub fn alloc_block<Z>(&self, zero_frame: Z) -> Result<PhysAddr, PageAllocError>
+    where
+        Z: Fn(PhysAddr),
+    {
+        enum Claim {
+            Clean(u32),
+            AllDirty(u32),
+            PartialDirty(u32, [u64; superpage::WORDS]),
+        }
+
+        let claim = {
+            let node = LockNode::new();
+            let mut state = self.enter(&node);
+            let high_first = state.high_first;
+            let popped = if high_first {
+                state.blocks_free.pop_last()
+            } else {
+                pop_first(&mut state.blocks_free)
+            };
+            if let Some(w) = popped {
+                let was_dirty = state.blocks_dirty.remove(w);
+                state.blocks_active.insert(w);
+                if let Some(line) = state.residency_for(w) {
+                    line.set_all();
+                }
+                let base = w << BLOCK_SHIFT;
+                Some(if was_dirty { Claim::AllDirty(base) } else { Claim::Clean(base) })
+            } else {
+                let mut candidates = state.complete_windows.difference(&state.blocks_active);
+                let mut found = None;
+                loop {
+                    let next_w = if high_first {
+                        candidates.pop_last()
+                    } else {
+                        pop_first(&mut candidates)
+                    };
+                    let Some(w) = next_w else { break };
+                    if state.blocks_free.contains(w) {
+                        continue;
+                    }
+                    if !state.residency_for(w).is_some_and(SuperpageResidency::is_empty) {
+                        continue;
+                    }
+                    let base = w << BLOCK_SHIFT;
+                    let end = base + FRAMES_PER_BLOCK as u32;
+                    let mut dirty_mask = [0u64; superpage::WORDS];
+                    let mut all_free = true;
+                    for sub in 0..FRAMES_PER_BLOCK {
+                        let pfn = base + sub as u32;
+                        if state.pinned.contains(pfn) {
+                            all_free = false;
+                            break;
+                        }
+                        if state.dirty.contains(pfn) {
+                            dirty_mask[sub / 64] |= 1u64 << (sub % 64);
+                        } else if !state.clean.contains(pfn) {
+                            all_free = false;
+                            break;
+                        }
+                    }
+                    if !all_free {
+                        continue;
+                    }
+                    let mut window_run = RoaringBitmap::new();
+                    window_run.insert_run(base..end);
+                    state.clean.andnot(&window_run);
+                    state.dirty.andnot(&window_run);
+                    state.blocks_active.insert(w);
+                    if let Some(line) = state.residency_for(w) {
+                        line.set_all();
+                    }
+                    found = Some(Claim::PartialDirty(base, dirty_mask));
+                    break;
+                }
+                found
+            }
+        };
+
+        let Some(claim) = claim else {
+            return Err(PageAllocError::OutOfSpace);
+        };
+        match claim {
+            Claim::Clean(base) => Ok(pfn_to_phys(base)),
+            Claim::AllDirty(base) => {
+                for sub in 0..FRAMES_PER_BLOCK as u32 {
+                    zero_frame(pfn_to_phys(base + sub));
+                }
+                Ok(pfn_to_phys(base))
+            }
+            Claim::PartialDirty(base, dirty_mask) => {
+                for (word_idx, mut bits) in dirty_mask.into_iter().enumerate() {
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        let sub = (word_idx as u32) * 64 + tz;
+                        zero_frame(pfn_to_phys(base + sub));
+                        bits &= bits - 1;
+                    }
+                }
+                Ok(pfn_to_phys(base))
+            }
+        }
+    }
+
+    /// Return a live 2 MiB block to the block class (`residency.reset()`,
+    /// returned to `blocks_free` as dirty so the next `alloc_block` or
+    /// High-Water refill zeroes it outside the lock).  Misaligned, non-block,
+    /// double-freed, or pinned blocks are rejected cleanly.
+    pub fn free_block(&self, base: PhysAddr) -> Result<(), PageAllocError> {
+        if base.addr() % BLOCK_SIZE as u64 != 0 {
+            return Err(PageAllocError::MisalignedAddr);
+        }
+        let pfn = phys_to_pfn(base)?;
+        let w = pfn >> BLOCK_SHIFT;
+        let node = LockNode::new();
+        let mut state = self.enter(&node);
+        if !state.complete_windows.contains(w) {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        if !state.blocks_active.contains(w) {
+            return Err(PageAllocError::NotAllocated);
+        }
+        let end = pfn + FRAMES_PER_BLOCK as u32;
+        for f in pfn..end {
+            if state.pin_counts.contains_key(&f) {
+                return Err(PageAllocError::NotAllocated);
+            }
+        }
+        state.blocks_active.remove(w);
+        if let Some(line) = state.residency_for(w) {
+            line.reset();
+        }
+        state.blocks_free.insert(w);
+        state.blocks_dirty.insert(w);
+        Ok(())
+    }
+
+    /// Convert a live 2 MiB block in place into 512 active 4 KiB frames
+    /// (MEM-24 demotion).  Leaves `residency` full; callers then free
+    /// individual frames via [`Self::free_frame`], and once all 512 are freed
+    /// and zeroed the window graduates back into `blocks_free`.
+    pub fn demote_block(&self, base: PhysAddr) -> Result<(), PageAllocError> {
+        if base.addr() % BLOCK_SIZE as u64 != 0 {
+            return Err(PageAllocError::MisalignedAddr);
+        }
+        let pfn = phys_to_pfn(base)?;
+        let w = pfn >> BLOCK_SHIFT;
+        let node = LockNode::new();
+        let mut state = self.enter(&node);
+        if !state.complete_windows.contains(w) {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        if !state.blocks_active.remove(w) {
+            return Err(PageAllocError::NotAllocated);
+        }
+        state.active.insert_run(pfn..pfn + FRAMES_PER_BLOCK as u32);
+        Ok(())
+    }
+
+    /// Zero up to `max_frames` dirty frames into the clean pool, graduating
+    /// any complete, empty-residency window whose 512 frames are all clean
+    /// into `blocks_free`.
     ///
     /// The `PAGE_ALLOC` lock is released around `zero_frame`, so the
     /// High-Water Pager never zeroes while holding the rank-70 lock.
@@ -701,29 +1175,72 @@ impl PageAlloc {
             }
             batch
         };
-        if batch.is_empty() {
-            return 0;
+        let mut moved = 0usize;
+        if !batch.is_empty() {
+            for pfn in &batch {
+                zero_frame(pfn_to_phys(*pfn));
+            }
+            let node = LockNode::new();
+            let mut state = self.enter(&node);
+            for pfn in &batch {
+                state.clean.insert(*pfn);
+            }
+            let mut last_w = u32::MAX;
+            for pfn in &batch {
+                let w = *pfn >> BLOCK_SHIFT;
+                if w != last_w {
+                    last_w = w;
+                    state.try_form_block(w);
+                }
+            }
+            moved += batch.len();
         }
-        for pfn in &batch {
-            zero_frame(pfn_to_phys(*pfn));
+        // When dirty 4 KiB frames are exhausted and room for a full 2 MiB
+        // block remains in the budget, pre-zero dirty blocks into clean blocks.
+        while max_frames.saturating_sub(moved) >= FRAMES_PER_BLOCK {
+            let dirty_w = {
+                let node = LockNode::new();
+                let mut state = self.enter(&node);
+                let high_first = state.high_first;
+                let w = if high_first {
+                    state.blocks_dirty.pop_last()
+                } else {
+                    pop_first(&mut state.blocks_dirty)
+                };
+                if let Some(w) = w {
+                    state.blocks_free.remove(w);
+                    if let Some(line) = state.residency_for(w) {
+                        line.set_all();
+                    }
+                }
+                w
+            };
+            let Some(w) = dirty_w else { break };
+            let base = w << BLOCK_SHIFT;
+            for sub in 0..FRAMES_PER_BLOCK as u32 {
+                zero_frame(pfn_to_phys(base + sub));
+            }
+            let node = LockNode::new();
+            let mut state = self.enter(&node);
+            if let Some(line) = state.residency_for(w) {
+                line.reset();
+            }
+            state.blocks_free.insert(w);
+            moved += FRAMES_PER_BLOCK;
         }
-        let node = LockNode::new();
-        let mut state = self.enter(&node);
-        for pfn in &batch {
-            state.clean.insert(*pfn);
-        }
-        batch.len()
+        moved
     }
 
-    /// Top the clean pool up to the High-Water target (~15%).  Returns
-    /// the number of frames moved.
+    /// Top the clean pool up to the High-Water target (~15%).  Clean 2 MiB
+    /// blocks count as 512 clean frames each.  Returns the number of frames
+    /// moved.
     pub fn refill_clean_pool<F>(&self, zero_frame: F) -> usize
     where
         F: Fn(PhysAddr),
     {
         let node = LockNode::new();
         let state = self.enter(&node);
-        let want = state.target_clean.saturating_sub(state.clean.len() as usize);
+        let want = state.target_clean.saturating_sub(state.clean_equiv_frames());
         drop(state);
         self.refill_clean_batch(want, zero_frame)
     }
@@ -732,7 +1249,9 @@ impl PageAlloc {
     ///
     /// `zero_frame` zeroes a dirty frame (called outside `PAGE_ALLOC`);
     /// `evict_fn(target)` runs the arch evictor and returns how many frames
-    /// it reclaimed.  `alloc_clean` drops `PAGE_ALLOC` (Rank 70) completely
+    /// it reclaimed.  Never carves a 2 MiB block while any frame is free in
+    /// `clean` or `dirty`; carves one (512 clean frames) when both 4 KiB pools
+    /// are empty.  `alloc_clean` drops `PAGE_ALLOC` (Rank 70) completely
     /// before invoking `evict_fn`, which may acquire `PAGE_CACHE` (Rank 20)
     /// and `PROC_TABLE` (Rank 50) and re-enter `PAGE_ALLOC` (Rank 70) to
     /// return frames.
@@ -745,8 +1264,9 @@ impl PageAlloc {
             let need = {
                 let node = LockNode::new();
                 let state = self.enter(&node);
-                if (state.clean.len() as usize) < state.low_water {
-                    state.target_clean.saturating_sub(state.clean.len() as usize)
+                let clean_equiv = state.clean_equiv_frames();
+                if clean_equiv < state.low_water {
+                    state.target_clean.saturating_sub(clean_equiv)
                 } else {
                     0
                 }
@@ -755,14 +1275,105 @@ impl PageAlloc {
                 self.refill_clean_batch(need, &zero_frame);
             }
 
+            // Fast path: hand out a ready clean 4 KiB frame.
             {
                 let node = LockNode::new();
                 let mut state = self.enter(&node);
                 let popped = if state.high_first { state.clean.pop_last() } else { pop_first(&mut state.clean) };
                 if let Some(pfn) = popped {
                     state.active.insert(pfn);
+                    state.set_residency(pfn);
                     return Ok(pfn_to_phys(pfn));
                 }
+            }
+
+            // `clean` is empty (e.g., clean_equiv is held in `blocks_free`):
+            // pull a sub-block batch from `dirty` before ever carving a block.
+            let dirty_batch: Vec<u32> = {
+                let node = LockNode::new();
+                let mut state = self.enter(&node);
+                let mut rest = state.dirty.difference(&state.pinned.union(&state.active));
+                let high_first = state.high_first;
+                let mut batch = Vec::new();
+                while batch.len() < SUB_BLOCK_REFILL_BATCH {
+                    let next = if high_first { rest.pop_last() } else { pop_first(&mut rest) };
+                    let Some(pfn) = next else { break };
+                    if state.dirty.remove(pfn) {
+                        batch.push(pfn);
+                    }
+                }
+                batch
+            };
+            if !dirty_batch.is_empty() {
+                for pfn in &dirty_batch {
+                    zero_frame(pfn_to_phys(*pfn));
+                }
+                let first = dirty_batch[0];
+                let node = LockNode::new();
+                let mut state = self.enter(&node);
+                state.active.insert(first);
+                state.set_residency(first);
+                for &pfn in &dirty_batch[1..] {
+                    state.clean.insert(pfn);
+                }
+                let mut last_w = u32::MAX;
+                for &pfn in &dirty_batch[1..] {
+                    let w = pfn >> BLOCK_SHIFT;
+                    if w != last_w {
+                        last_w = w;
+                        state.try_form_block(w);
+                    }
+                }
+                return Ok(pfn_to_phys(first));
+            }
+
+            // Both 4 KiB pools are empty: carve one 2 MiB block into 512 clean
+            // frames (1 returned active, 511 left in `clean`).
+            let carved = {
+                let node = LockNode::new();
+                let mut state = self.enter(&node);
+                let high_first = state.high_first;
+                let popped = if high_first {
+                    state.blocks_free.pop_last()
+                } else {
+                    pop_first(&mut state.blocks_free)
+                };
+                if let Some(w) = popped {
+                    let was_dirty = state.blocks_dirty.remove(w);
+                    let base = w << BLOCK_SHIFT;
+                    let chosen = if high_first { base + FRAMES_PER_BLOCK as u32 - 1 } else { base };
+                    let rest = if high_first {
+                        base..base + FRAMES_PER_BLOCK as u32 - 1
+                    } else {
+                        base + 1..base + FRAMES_PER_BLOCK as u32
+                    };
+                    if !was_dirty {
+                        state.clean.insert_run(rest);
+                        state.active.insert(chosen);
+                        state.set_residency(chosen);
+                        return Ok(pfn_to_phys(chosen));
+                    }
+                    if let Some(line) = state.residency_for(w) {
+                        line.set_all();
+                    }
+                    Some((w, base, chosen, rest))
+                } else {
+                    None
+                }
+            };
+            if let Some((w, base, chosen, rest)) = carved {
+                for sub in 0..FRAMES_PER_BLOCK as u32 {
+                    zero_frame(pfn_to_phys(base + sub));
+                }
+                let node = LockNode::new();
+                let mut state = self.enter(&node);
+                if let Some(line) = state.residency_for(w) {
+                    line.reset();
+                }
+                state.clean.insert_run(rest);
+                state.active.insert(chosen);
+                state.set_residency(chosen);
+                return Ok(pfn_to_phys(chosen));
             }
 
             if attempt == MAX_EVICT_ATTEMPTS {
@@ -787,22 +1398,22 @@ impl PageAlloc {
         self.alloc_clean(zero_frame, |_| 0)
     }
 
-    /// Approximate free frames currently available (`clean + evictable dirty`)
-    /// without allocating a Roaring difference bitmap (O(1) under `PAGE_ALLOC`).
+    /// Approximate free frames currently available (`clean + evictable dirty +
+    /// blocks_free * 512`) without allocating a Roaring difference bitmap
+    /// (O(1) under `PAGE_ALLOC`).
     pub fn free_frames_approx(&self) -> usize {
         let node = LockNode::new();
         let state = self.enter(&node);
-        (state.clean.len() + state.dirty.len().saturating_sub(state.pinned.len())) as usize
+        state.free_equiv_frames()
     }
 
-    /// Frames needed to restore the clean+dirty free pool back to the
-    /// High-Water target (`target_clean`, ~15% of managed RAM).  Returns 0
-    /// when free memory is at or above target.
+    /// Frames needed to restore the free pool back to the High-Water target
+    /// (`target_clean`, ~15% of managed RAM).  Returns 0 when free memory is
+    /// at or above target.
     pub fn deficit_to_target(&self) -> usize {
         let node = LockNode::new();
         let state = self.enter(&node);
-        let free = (state.clean.len() + state.dirty.len().saturating_sub(state.pinned.len())) as usize;
-        state.target_clean.saturating_sub(free)
+        state.target_clean.saturating_sub(state.free_equiv_frames())
     }
 }
 
@@ -1334,5 +1945,188 @@ mod tests {
             assert!(alloc.is_pinned(phys_to_pfn(*pa).unwrap()), "pinned frames stay pinned");
         }
         assert!(evictor_stats().pinned_skipped > 0, "the evictor saw pinned frames");
+    }
+
+    /// Plan 17-03 Task 2 pin 1 & 4: a window with one dirty frame is no block
+    /// until the refill zeroes it; once all 512 frames are clean with empty
+    /// residency, the window becomes a block and its 512 frames leave the 4 KiB
+    /// pools.
+    #[test]
+    fn clean_window_graduates_to_block_only_after_last_dirty_frame_is_zeroed() {
+        let alloc = allocator(FRAMES_PER_BLOCK);
+        assert_eq!(alloc.free_blocks(), 0);
+        assert!(!alloc.is_free_block(0));
+
+        // 511 clean + 1 dirty: still no block.
+        assert_eq!(alloc.refill_clean_batch(FRAMES_PER_BLOCK - 1, |_| {}), FRAMES_PER_BLOCK - 1);
+        assert_eq!(alloc.free_blocks(), 0, "one dirty frame prevents block formation");
+        assert!(!alloc.is_free_block(0));
+        let (clean, dirty, active, _) = alloc.pool_lens();
+        assert_eq!((clean, dirty, active), (511, 1, 0));
+
+        // Zero the last dirty frame: the window becomes a block and leaves the
+        // 4 KiB pools.
+        assert_eq!(alloc.refill_clean_batch(1, |_| {}), 1);
+        assert_eq!(alloc.free_blocks(), 1);
+        assert!(alloc.is_free_block(0));
+        let (clean, dirty, active, _) = alloc.pool_lens();
+        assert_eq!((clean, dirty, active), (0, 0, 0), "block frames leave the 4 KiB pools");
+    }
+
+    /// Plan 17-03 Task 2 pin 2: `alloc_block` hands out an aligned, zeroed run
+    /// (zeroing outside `PAGE_ALLOC` only when dirty), `free_block` returns it
+    /// to the block class and rejects double-free/misaligned/pinned blocks, and
+    /// `demote_block` turns a live block into 512 active 4 KiB frames whose
+    /// individual frees graduate back to a block once refilled.
+    #[test]
+    fn alloc_free_and_demote_block_round_trip() {
+        use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        static PAGE_CACHE_LOCK: crate::mcslock::Lock<()> =
+            crate::mcslock::Lock::new_ranked("test_palloc_block_zero", LockRank::PageCache, ());
+
+        let alloc = allocator(2 * FRAMES_PER_BLOCK);
+        assert_eq!(alloc.refill_clean_batch(2 * FRAMES_PER_BLOCK, |_| {}), 2 * FRAMES_PER_BLOCK);
+        assert_eq!(alloc.free_blocks(), 2);
+
+        // Clean block requires zero calls to `zero_frame`.
+        let zeroed = AtomicUsize::new(0);
+        let b0 = alloc
+            .alloc_block(|pa| {
+                // Taking Rank 20 panics if PAGE_ALLOC (Rank 70) is held.
+                let node = LockNode::new();
+                let _g = PAGE_CACHE_LOCK.lock(&node);
+                assert_eq!(pa.addr() % FRAME_SIZE as u64, 0);
+                zeroed.fetch_add(1, AtomicOrdering::Relaxed);
+            })
+            .expect("first block");
+        assert_eq!(b0.addr(), 0);
+        assert_eq!(b0.addr() % BLOCK_SIZE as u64, 0);
+        assert_eq!(zeroed.load(AtomicOrdering::Relaxed), 0, "clean block needs no zeroing");
+        assert_eq!(alloc.free_blocks(), 1);
+        assert_eq!(alloc.active_blocks(), 1);
+        assert!(alloc.is_active_block(b0));
+        // Undemoted block frame cannot be freed as a 4 KiB frame.
+        assert_eq!(alloc.free_frame(b0), Err(PageAllocError::NotAllocated));
+        // Misaligned free_block is rejected.
+        assert_eq!(
+            alloc.free_block(PhysAddr::new(FRAME_SIZE as u64)),
+            Err(PageAllocError::MisalignedAddr)
+        );
+        // Pinned sub-frame blocks free_block.
+        alloc.pin_frame(7).unwrap();
+        assert_eq!(alloc.free_block(b0), Err(PageAllocError::NotAllocated));
+        alloc.unpin_frame(7).unwrap();
+
+        // Freeing b0 returns it to blocks_free (dirty); double-free rejected.
+        alloc.free_block(b0).unwrap();
+        assert_eq!(alloc.free_block(b0), Err(PageAllocError::NotAllocated));
+        assert_eq!(alloc.free_blocks(), 2);
+        assert_eq!(alloc.active_blocks(), 0);
+
+        // Re-allocating b0 (lowest window) zeroes all 512 frames outside lock.
+        let b0_again = alloc
+            .alloc_block(|pa| {
+                // Taking Rank 20 panics if PAGE_ALLOC (Rank 70) is held.
+                let node = LockNode::new();
+                let _g = PAGE_CACHE_LOCK.lock(&node);
+                assert_eq!(pa.addr() % FRAME_SIZE as u64, 0);
+                zeroed.fetch_add(1, AtomicOrdering::Relaxed);
+            })
+            .expect("reallocated dirty block");
+        assert_eq!(b0_again, b0);
+        assert_eq!(zeroed.load(AtomicOrdering::Relaxed), FRAMES_PER_BLOCK);
+
+        // Demoting b0 converts it into 512 active 4 KiB frames; free_block is
+        // now rejected, and freeing + zeroing all 512 reforms the block.
+        alloc.demote_block(b0).unwrap();
+        assert!(!alloc.is_active_block(b0));
+        assert_eq!(alloc.free_block(b0), Err(PageAllocError::NotAllocated));
+        for i in 0..FRAMES_PER_BLOCK {
+            alloc.free_frame(PhysAddr::new((i * FRAME_SIZE) as u64)).unwrap();
+        }
+        assert_eq!(alloc.free_blocks(), 1, "still dirty until refilled");
+        assert_eq!(alloc.refill_clean_batch(FRAMES_PER_BLOCK, |_| {}), FRAMES_PER_BLOCK);
+        assert_eq!(alloc.free_blocks(), 2, "window reforms as a block");
+    }
+
+    /// Plan 17-03 Task 2 pin 3: a 4 KiB allocation never carves a block while
+    /// any frame is free in `clean` or `dirty`, and carves one (512 clean
+    /// frames: 1 active + 511 clean) when neither pool has a free frame.
+    #[test]
+    fn four_kib_alloc_never_carves_while_free_frames_exist_and_carves_when_empty() {
+        // Window 0 (0..512) + 4 extra frames (512..516).
+        let alloc = allocator(FRAMES_PER_BLOCK + 4);
+        assert_eq!(alloc.refill_clean_batch(FRAMES_PER_BLOCK, |_| {}), FRAMES_PER_BLOCK);
+        assert_eq!(alloc.free_blocks(), 1, "window 0 is a block");
+        let (clean, dirty, _, _) = alloc.pool_lens();
+        assert_eq!((clean, dirty), (0, 4), "4 frames remain in dirty");
+
+        // All 4 dirty frames satisfy 4 KiB allocations without carving window 0.
+        for expected_pfn in 512u64..516 {
+            let pa = alloc.alloc_clean(|_| {}, |_| 0).unwrap();
+            assert_eq!(pa.addr(), expected_pfn * FRAME_SIZE as u64);
+            assert_eq!(alloc.free_blocks(), 1, "block stays intact while 4 KiB frames exist");
+        }
+
+        // Now both 4 KiB pools are empty; the next 4 KiB allocation carves window 0.
+        let carved = alloc.alloc_clean(|_| {}, |_| 0).unwrap();
+        assert_eq!(carved.addr(), 0);
+        assert_eq!(alloc.free_blocks(), 0, "block carved");
+        let (clean, dirty, active, _) = alloc.pool_lens();
+        assert_eq!((clean, dirty, active), (511, 0, 5), "511 clean frames left after carving");
+    }
+
+    /// Plan 17-03 Task 2 pin 5 & 6: managed count, low-water, High-Water
+    /// target, `free_frames_approx`, and `deficit_to_target` count a block as
+    /// 512 frames; `palloc_high_first` reverses block hand-out order; and
+    /// `block_reserve=<n>` parses cleanly.
+    #[test]
+    fn blocks_count_as_512_frames_and_high_first_reverses_block_order() {
+        let alloc = allocator(4 * FRAMES_PER_BLOCK);
+        assert_eq!(alloc.total_managed(), 4 * FRAMES_PER_BLOCK);
+        assert_eq!(alloc.block_reserve(), DEFAULT_BLOCK_RESERVE);
+        alloc.set_block_reserve(12);
+        assert_eq!(alloc.block_reserve(), 12);
+
+        // Zero all 4 windows into blocks: free_frames_approx and deficit see
+        // all 2048 frames even though clean and dirty are both empty.
+        assert_eq!(alloc.refill_clean_batch(4 * FRAMES_PER_BLOCK, |_| {}), 4 * FRAMES_PER_BLOCK);
+        assert_eq!(alloc.free_blocks(), 4);
+        assert_eq!(alloc.free_frames_approx(), 4 * FRAMES_PER_BLOCK);
+        assert_eq!(alloc.deficit_to_target(), 0);
+        // High-Water refill sees clean_equiv >= target_clean and does 0 work.
+        assert_eq!(alloc.refill_clean_pool(|_| {}), 0);
+
+        // Default order: lowest block first (0, 1, 2, 3).
+        let got: Vec<u64> = (0..4)
+            .map(|_| alloc.alloc_block(|_| {}).unwrap().addr() / BLOCK_SIZE as u64)
+            .collect();
+        assert_eq!(got, vec![0, 1, 2, 3]);
+        assert_eq!(alloc.alloc_block(|_| {}), Err(PageAllocError::OutOfSpace));
+
+        // High-first order: highest block first (3, 2, 1, 0).
+        let hi = allocator(4 * FRAMES_PER_BLOCK);
+        hi.set_high_first();
+        assert_eq!(hi.refill_clean_batch(4 * FRAMES_PER_BLOCK, |_| {}), 4 * FRAMES_PER_BLOCK);
+        let got_hi: Vec<u64> = (0..4)
+            .map(|_| hi.alloc_block(|_| {}).unwrap().addr() / BLOCK_SIZE as u64)
+            .collect();
+        assert_eq!(got_hi, vec![3, 2, 1, 0]);
+
+        // Unrefilled dirty RAM fallback also respects high_first and zeroes
+        // outside the lock.
+        let unrefilled = allocator(3 * FRAMES_PER_BLOCK);
+        unrefilled.set_high_first();
+        assert_eq!(unrefilled.free_blocks(), 0);
+        let top = unrefilled.alloc_block(|_| {}).unwrap();
+        assert_eq!(top.addr(), 2 * BLOCK_SIZE as u64);
+
+        // Bootarg parser.
+        assert_eq!(parse_block_reserve_bootarg("block_reserve=32"), Some(32));
+        assert_eq!(parse_block_reserve_bootarg("quiet block_reserve=0 console=0"), Some(0));
+        assert_eq!(parse_block_reserve_bootarg("block_reserve=abc"), None);
+        assert_eq!(parse_block_reserve_bootarg("xblock_reserve=8"), None);
+        assert_eq!(parse_block_reserve_bootarg("block_reserve"), None);
     }
 }
