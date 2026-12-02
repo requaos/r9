@@ -285,6 +285,7 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
                 }
                 Ok(PlacedInTable::There(existing)) => return Ok(R::from_words(key, existing[1])),
                 Ok(PlacedInTable::Full { block, in_new }) => self.make_room(block, in_new)?,
+                Ok(PlacedInTable::Evict { .. }) => unreachable!("a log has no cap: never Evict"),
                 Err(TphtError::NoMemory) => return Err(NO_FRAME),
                 Err(TphtError::BadBlockCount) => return Err("mapping log: the table cannot double again"),
                 Err(TphtError::Exists) => unreachable!("a placement answers There for a key that is present"),
@@ -491,6 +492,7 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
         match self.table.insert(key, value) {
             Ok(Insert::Done) => Ok(Placed::In),
             Ok(Insert::Replace { block, in_new }) => Ok(Placed::Room { block, in_new }),
+            Ok(Insert::Evict { .. }) => unreachable!("a log has no cap: never Evict"),
             Err(TphtError::NoMemory) => Err(NO_FRAME),
             Err(TphtError::Exists) => Err("mapping log: the page is recorded twice"),
             Err(TphtError::BadBlockCount) => Err("mapping log: the table cannot double again"),

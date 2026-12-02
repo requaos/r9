@@ -100,7 +100,7 @@ use core::sync::atomic::fence;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use super::feistel;
-use super::flattened::{FlattenedTphtShard, banks_for_occupancy};
+use super::flattened::{FlattenedTphtShard, Sweep, banks_for_occupancy};
 use super::store::TphtStore;
 use super::{HOME_SLOTS, NoProbe, TphtError};
 
@@ -133,18 +133,44 @@ pub struct Growth {
     pub grow_percent: u8,
     /// Inserts between two block moves while a table is being replaced.
     pub inserts_per_step: usize,
+    /// The most home blocks the table may have (a power of two, at least
+    /// [`Self::start_blocks`]; plan 17-01).  `None`: it doubles for as long
+    /// as it is asked to.  `Some(cap)`: below the cap a full block grows
+    /// the table as before; at the cap it cannot double, and an insert
+    /// that finds its block full answers [`Insert::Evict`] — the consumer
+    /// sweeps the block and tries again.  A capped table is home-only at
+    /// every size (set `banked_from` past any size), so that every entry
+    /// sits in a home slot with a clock.
+    pub max_blocks: Option<usize>,
 }
 
 impl Growth {
     /// The mapping log's sizing: 16 blocks (two frames) without banks to
     /// start; banks and doubling at 85% from 256 blocks; one old block moved
-    /// every four inserts during a replacement.
-    pub const LOG: Growth = Growth { start_blocks: 16, banked_from: 256, grow_percent: 85, inserts_per_step: 4 };
+    /// every four inserts during a replacement.  No cap: a log is
+    /// authoritative, and grows with what it maps.
+    pub const LOG: Growth = Growth {
+        start_blocks: 16,
+        banked_from: 256,
+        grow_percent: 85,
+        inserts_per_step: 4,
+        max_blocks: None,
+    };
 
-    /// The page cache's sizing: 64 blocks to start; banks and doubling at
-    /// 85% from 256 blocks, as the log's; one old block moved every four
-    /// inserts during a replacement.
-    pub const CACHE: Growth = Growth { start_blocks: 64, banked_from: 256, grow_percent: 85, inserts_per_step: 4 };
+    /// The page cache's sizing: 64 blocks to start, home-only at every size
+    /// (a cache's every entry sits in a home slot with a clock, to be
+    /// swept: plan 17-01, MEM-19), so it doubles where random placement
+    /// fills its first block, about 77% of the home slots, where the banked
+    /// table doubled at 85%; one old block moved every four inserts during
+    /// a replacement.  No cap here: the machine's is set when its frames
+    /// are counted, as a [`Growth`] of this one with `max_blocks`.
+    pub const CACHE: Growth = Growth {
+        start_blocks: 64,
+        banked_from: usize::MAX,
+        grow_percent: 85,
+        inserts_per_step: 4,
+        max_blocks: None,
+    };
 }
 
 /// One table at one size.
@@ -211,6 +237,16 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> Table<WORDS, S> {
         self.shard.lookup(key, |candidate| candidate[0] == key).map(|found| found.value)
     }
 
+    /// The value under `key`, and the entry's clock touched when it sits in
+    /// a home slot (plan 17-01): what a cache's hit goes through.
+    fn get_touched(&self, key: u64) -> Option<[u64; WORDS]> {
+        let found = self.shard.lookup(key, |candidate| candidate[0] == key)?;
+        if let Some(ptr) = found.home {
+            self.shard.touch(key, ptr);
+        }
+        Some(found.value)
+    }
+
     /// Call `f` with each store the table is built on: its home store, and
     /// its overflow store when it has banks.
     pub fn each_store(&self, f: &mut dyn FnMut(&S)) {
@@ -237,6 +273,10 @@ pub enum Insert {
     /// for the new table (`in_new`), in which case that replacement has to
     /// be finished first.
     Replace { block: usize, in_new: bool },
+    /// The table is at its cap and cannot grow: the entry's home block,
+    /// `block`, is full, and the consumer sweeps it — takes an entry out —
+    /// and calls this again (plan 17-01).
+    Evict { block: usize },
 }
 
 /// What an insert through a shared reference answers
@@ -252,6 +292,8 @@ pub enum Placed<const WORDS: usize> {
     /// consumer runs the steps under its own lock and places again.  With
     /// `block` 0: no table is built yet.
     Full { block: usize, in_new: bool },
+    /// The table is at its cap: as [`Insert::Evict`] (plan 17-01).
+    Evict { block: usize },
 }
 
 /// What a step hands back, for the consumer to free once no reader can be in
@@ -462,6 +504,38 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
         self.stable(|me| me.get_here(key))
     }
 
+    /// The value under `key`, the entry's clock touched when it is in the
+    /// current table's home slot (plan 17-01): the hit a cache counts
+    /// before a sweep of the block.  An entry still in the old table of a
+    /// replacement is found and not touched: its block moves, and it is
+    /// touched where it lands.
+    pub fn lookup_touched(&self, key: u64) -> Option<[u64; WORDS]> {
+        self.stable(|me| {
+            if let Some(old) = me.old.get()
+                && home_block(key, old.blocks()) >= me.watermark.load(Ordering::Relaxed)
+            {
+                return old.get(key);
+            }
+            me.current.get()?.get_touched(key)
+        })
+    }
+
+    /// Sweep home block `block` of the current table
+    /// ([`FlattenedTphtShard::sweep_home`]; plan 17-01): the consumer's
+    /// work, under its own lock, where no step can run under it.  A block
+    /// of the old table of a replacement is not reached: its entries move,
+    /// and are swept where they land.  `block` past the table is empty.
+    pub fn sweep_home(&self, block: usize, min_before: Option<u8>) -> Sweep {
+        self.stable(|me| me.current.get().map_or(Sweep::Empty, |current| current.shard.sweep_home(block, min_before)))
+    }
+
+    /// The words of home slot `slot_id` of the current table — the
+    /// bounds-checked read a sweep's candidate is read by
+    /// (`(block << 4) | ptr - 1`, plan 17-01).  `None` past the arena.
+    pub fn read_slot(&self, slot_id: u32) -> Option<[u64; WORDS]> {
+        self.stable(|me| me.current.get()?.shard.read_slot(slot_id))
+    }
+
     /// The value under `key` in the table that holds its home block now:
     /// the old table's while that block has not moved, the current one's
     /// after.
@@ -524,6 +598,7 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
             Placed::Now => Ok(Insert::Done),
             Placed::There(_) => Err(TphtError::Exists),
             Placed::Full { block, in_new } => Ok(Insert::Replace { block, in_new }),
+            Placed::Evict { block } => Ok(Insert::Evict { block }),
         }
     }
 
@@ -626,6 +701,12 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
                     // Removed between the two: the place is open again.
                 }
                 Err(TphtError::HomeFull | TphtError::BanksFull) => {
+                    // A capped table is home-only, so this is HomeFull, and
+                    // the table it is full in is the current one (nothing
+                    // replaces at the cap): the block is swept, not grown.
+                    if self.growth.max_blocks == Some(table.blocks()) {
+                        return Ok(Placed::Evict { block: home });
+                    }
                     return Ok(Placed::Full { block: home, in_new });
                 }
                 Err(error) => return Err(error),
@@ -1004,6 +1085,7 @@ mod tests {
             banked_from: miri_scaled(32, 2),
             grow_percent: 85,
             inserts_per_step: miri_scaled(4, 1),
+            max_blocks: None,
         }
     }
 
@@ -1020,6 +1102,7 @@ mod tests {
             match table.insert(key, value(key)) {
                 Ok(Insert::Done) => break,
                 Ok(Insert::Replace { block, in_new }) => make_room(table, block, in_new),
+                Ok(Insert::Evict { .. }) => panic!("no table in these tests has a cap"),
                 Err(TphtError::Exists) => {
                     table.remove(key);
                 }
@@ -1225,7 +1308,7 @@ mod tests {
 
     #[test]
     fn the_step_that_empties_the_old_table_hands_it_back() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1 });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1, max_blocks: None });
         // Fill block 0 of a two-block table so the table is replaced.
         let mut rng = SplitMix64(0x0000_0000_0000_0e57);
         let mut asked = None;
@@ -1237,6 +1320,7 @@ mod tests {
             match table.insert(key, value(key)) {
                 Ok(Insert::Done) => {}
                 Ok(replace @ Insert::Replace { .. }) => asked = Some((key, replace)),
+                Ok(Insert::Evict { .. }) => panic!("no table in these tests has a cap"),
                 Err(error) => panic!("unexpected insert error: {error:?}"),
             }
         }
@@ -1258,7 +1342,7 @@ mod tests {
 
     #[test]
     fn a_next_table_built_for_a_replacement_already_on_comes_back_unused() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut rng = SplitMix64(0x0000_0000_0000_0f67);
         // Start a replacement and leave it one block short.
         let mut started = false;
@@ -1296,7 +1380,7 @@ mod tests {
     /// move counts on two.
     #[test]
     fn a_next_table_doubled_from_a_table_replaced_since_comes_back_unused() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut model = BTreeMap::new();
         for key in 1..=12u64 {
             put(&mut table, key);
@@ -1340,7 +1424,7 @@ mod tests {
     #[test]
     fn a_block_never_holds_more_than_two_blocks_worth() {
         // Banks from the first table, so that a chain can exist at all.
-        let mut table = Log::new(Growth { start_blocks: 4, banked_from: 4, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 4, banked_from: 4, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut rng = SplitMix64(0x0000_0000_0000_1c0f);
         let mut model = BTreeMap::new();
         let mut moves = 0;
@@ -1405,7 +1489,7 @@ mod tests {
     fn a_walk_during_a_replacement_reads_old_then_new_and_misses_nothing() {
         // No step ever falls due: the replacement goes as far as the
         // consumer pushes it and stops there.
-        let growth = Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX };
+        let growth = Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None };
         let mut table = Log::new(growth);
         let mut model = BTreeMap::new();
         // Keys of old block 0 only, until the block is full: the insert
@@ -1487,7 +1571,7 @@ mod tests {
 
     #[test]
     fn a_block_full_in_the_new_table_asks_for_the_replacement_to_finish_first() {
-        let growth = Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX };
+        let growth = Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None };
         let mut table = Log::new(growth);
         let mut model = BTreeMap::new();
         // Seventeen keys of old block 0 that all share one home block in
@@ -1555,7 +1639,7 @@ mod tests {
     /// again once the step is over.
     #[test]
     fn every_step_changes_the_structures_generation() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1 });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1, max_blocks: None });
         fn generation(table: &Log) -> u64 {
             table.structure.load(Ordering::Relaxed)
         }
@@ -1624,7 +1708,7 @@ mod tests {
     /// sixteen slots a block — and no step ever due: placements meet no
     /// structural change.
     fn roomy() -> Log {
-        let table = Log::new(Growth { start_blocks: miri_scaled(2048, 16), banked_from: usize::MAX, grow_percent: 100, inserts_per_step: usize::MAX });
+        let table = Log::new(Growth { start_blocks: miri_scaled(2048, 16), banked_from: usize::MAX, grow_percent: 100, inserts_per_step: usize::MAX, max_blocks: None });
         drop(table.install_first(table.build_first().expect("a boxed table is always had")));
         table
     }
@@ -1651,7 +1735,7 @@ mod tests {
     /// and counted once.
     #[test]
     fn a_placement_a_move_ran_under_finds_its_entry_and_counts_it_once() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut model = BTreeMap::new();
         // Keys of old block 0 until the insert that finds it full; moving
         // that block leaves block 1 of the old table in place.
@@ -1685,7 +1769,7 @@ mod tests {
     /// one that landed after its copy, is placed again, and counted once.
     #[test]
     fn a_placement_a_move_left_behind_is_placed_again_and_counted_once() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut model = BTreeMap::new();
         let mut rng = SplitMix64(0x0000_0000_0000_1d17);
         while !table.replacing() {
@@ -1716,7 +1800,7 @@ mod tests {
     /// hundred.)
     #[test]
     fn a_placement_a_step_lost_is_not_counted_when_the_next_run_asks_for_room() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 2, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 2, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut model = BTreeMap::new();
         let mut rng = SplitMix64(0x0000_0000_0000_1d47);
         // Keys of old block 0 until the table is at its percentage: that
@@ -1777,7 +1861,7 @@ mod tests {
     /// entry leaves, and the count says so once.
     #[test]
     fn a_removal_a_move_ran_under_takes_the_entry_once() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut model = BTreeMap::new();
         let mut rng = SplitMix64(0x0000_0000_0000_1d27);
         while !table.replacing() {
@@ -1818,7 +1902,7 @@ mod tests {
     /// copy is the removal's to find again, and it is what stays.
     #[test]
     fn a_move_lets_a_removal_have_the_entry_it_copied() {
-        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX });
+        let mut table = Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: usize::MAX, max_blocks: None });
         let mut model = BTreeMap::new();
         let mut rng = SplitMix64(0x0000_0000_0000_1d37);
         while !table.replacing() {
@@ -1958,6 +2042,7 @@ mod tests {
                     handed.extend(back.unused);
                     handed.extend(back.replaced);
                 }
+                Ok(Placed::Evict { .. }) => panic!("no table in these tests has a cap"),
                 Err(error) => panic!("unexpected insert error: {error:?}"),
             }
         }
@@ -2019,7 +2104,7 @@ mod tests {
     /// consumer runs them: the generation moves as `&mut self` had it move.
     #[test]
     fn the_steps_through_a_shared_reference_change_the_generation() {
-        let shared = EveryCpu { table: Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1 }), lock: std::sync::Mutex::new(()) };
+        let shared = EveryCpu { table: Log::new(Growth { start_blocks: 2, banked_from: 64, grow_percent: 85, inserts_per_step: 1, max_blocks: None }), lock: std::sync::Mutex::new(()) };
         let start = shared.table.structure.load(Ordering::Relaxed);
         let first = shared.table.build_first().expect("a boxed table is always had");
         drop(shared.table.install_first(first));
@@ -2029,5 +2114,114 @@ mod tests {
         let _ = place_from_any_cpu(&shared, &mut handed, 7);
         assert_eq!(shared.table.structure.load(Ordering::Relaxed), start + 2, "a placement with room is no step");
         drop(handed);
+    }
+
+    // ---- The cap and the clock (plan 17-01, MEM-19) -----------------------
+
+    /// A growth with a cap of one block, home-only: nothing spills, and
+    /// nothing doubles.
+    fn capped_growth() -> Growth {
+        Growth { start_blocks: 1, banked_from: usize::MAX, grow_percent: 85, inserts_per_step: 4, max_blocks: Some(1) }
+    }
+
+    #[test]
+    fn at_the_cap_a_full_block_answers_evict() {
+        let mut table = Log::new(capped_growth());
+        let mut model = BTreeMap::new();
+        let mut evicted = None;
+        for key in 0..17u64 {
+            match table.insert(key, value(key)) {
+                Ok(Insert::Done) => {
+                    model.insert(key, value(key));
+                }
+                Ok(Insert::Evict { block }) => {
+                    evicted = Some((key, block));
+                    break;
+                }
+                other => panic!("unexpected answer: {other:?}"),
+            }
+        }
+        let (seventeenth, block) = evicted.expect("one home block holds sixteen entries, no more");
+        assert_eq!((block, table.blocks(), table.len()), (0, 1, 16), "the cap is not doubled past");
+        check(&table, &model, &[seventeenth]);
+        // The consumer sweeps the block, takes an entry out, and the
+        // seventeenth goes in where it was.
+        let sweep = table.sweep_home(0, None);
+        let cold = sweep.coldest()[0];
+        let words = table.read_slot((0 << 4) | u32::from(cold.ptr.get() - 1)).expect("an occupied slot");
+        assert!(table.remove(words[0]), "the named entry is the one removed");
+        assert_eq!(table.insert(seventeenth, value(seventeenth)), Ok(Insert::Done));
+        model.remove(&words[0]);
+        model.insert(seventeenth, value(seventeenth));
+        check(&table, &model, &[words[0]]);
+    }
+
+    #[test]
+    fn below_the_cap_a_full_block_doubles() {
+        let mut table = Log::new(Growth { max_blocks: Some(2), ..capped_growth() });
+        let mut model = BTreeMap::new();
+        let mut evicted = None;
+        for key in 0..64u64 {
+            match table.insert(key, value(key)) {
+                Ok(Insert::Done) => {
+                    model.insert(key, value(key));
+                }
+                Ok(Insert::Replace { block, in_new }) => {
+                    assert_ne!(table.blocks(), 2, "a table at the cap is never asked to double");
+                    make_room(&mut table, block, in_new);
+                    drop(table.step());
+                    continue;
+                }
+                Ok(Insert::Evict { block }) => {
+                    evicted = Some(block);
+                    break;
+                }
+                Err(error) => panic!("unexpected answer: {error:?}"),
+            }
+        }
+        let block = evicted.expect("two blocks of sixteen home slots fill, and then evict");
+        assert_eq!((block, table.blocks(), table.len()), (block, 2, 32));
+        assert!(!table.has_banks(), "home-only at every size");
+        check(&table, &model, &[]);
+    }
+
+    #[test]
+    fn the_cache_s_growth_is_home_only_at_every_size_and_the_log_s_is_as_it_was() {
+        assert_eq!(Growth::CACHE.banked_from, usize::MAX, "a cache's every entry sits in a home slot with a clock");
+        assert_eq!(Growth::CACHE.max_blocks, None, "no cap until the machine's is set");
+        assert_eq!(Growth::CACHE.start_blocks, 64);
+        assert_eq!(
+            Growth::LOG,
+            Growth { start_blocks: 16, banked_from: 256, grow_percent: 85, inserts_per_step: 4, max_blocks: None }
+        );
+        let growth = Growth { start_blocks: miri_scaled(Growth::CACHE.start_blocks, 2), ..Growth::CACHE };
+        let count = miri_scaled(2_000, 60) as u64;
+        let mut table = Log::new(growth);
+        let mut model = BTreeMap::new();
+        for key in 0..count {
+            put(&mut table, key);
+            model.insert(key, value(key));
+        }
+        assert!(!table.has_banks());
+        assert!(table.blocks() > growth.start_blocks, "a home-only table doubles at its first full block");
+        check(&table, &model, &[]);
+    }
+
+    #[test]
+    fn a_lookup_through_the_shard_touches_its_entry() {
+        let mut table = Log::new(capped_growth());
+        for key in 0..4u64 {
+            put(&mut table, key);
+        }
+        // A plain lookup touches nothing: the lowest counter is the
+        // inserted one, below the floor.  (This sweep ages the block.)
+        assert_eq!(table.lookup(0), Some(value(0)));
+        assert!(matches!(table.sweep_home(0, Some(8)), Sweep::Cold { len: 3, .. }));
+        // A touched lookup takes every entry to fifteen: the block is young.
+        for key in 0..4u64 {
+            assert_eq!(table.lookup_touched(key), Some(value(key)));
+        }
+        assert_eq!(table.sweep_home(0, Some(8)), Sweep::Young { lowest: 15 });
+        assert_eq!(table.len(), 4, "a touch changes no count");
     }
 }
