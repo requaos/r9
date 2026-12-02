@@ -381,3 +381,26 @@ spine is taken now (D-14).
 **Found by that research and fixed the same day** (`fix(x86_64): the
 network stack's clock ran ten times slow`): x86_64 fed the 100 Hz tick
 counter to a clock the stack reads as milliseconds.
+
+## Cleared (2026-12-01)
+
+The owner: "clear phase 5's stop 4 because the aarch64 HVF series passed."
+
+Phase 5 is complete by the owner's word: the cumulative `port/src` diff
+(section 1) is approved with it, and the aarch64 HVF series of section 3
+ran on the owner's Mac and passed.  `main` had moved on when the word
+came — `ebcbaf8`: Phase 9's plans 09-01 to 09-06 and Phase 17's records
+after the closure — and the series is recorded as the owner's word, on
+whatever kernel the Mac held.
+
+Two things the clearance does not do:
+
+- The requirement rows of Phase 5 in `.planning/REQUIREMENTS.md` are not
+  ticked by it.  25 of the 28 are open there though all 27 plans are
+  executed (CORR-03, CORR-05 and DEBT-04 are the three ticked); each row
+  is to be read against its plan's summary and the tree before it is
+  ticked — a records task of its own, not closed by the owner's word
+  alone (`DEBT-05`'s threat-model row among them: `docs/threat-model.md`
+  still names the retired items four times).
+- Phase 8's SMP-05 (the full arm64 HVF series on the kernel of that
+  phase) stays open: the series here is this closure's.

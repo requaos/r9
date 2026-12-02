@@ -130,7 +130,8 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 - [x] **STD-K03**: `segattach(attr, class, va, len)`, `segdetach(addr)` and `segfree(va, len)` join the syscall table — slots 30, 31, 32, by the owner's decision of 2026-11-29 (IG-D03 amended; the dated row is in PROJECT.md) — with the donor's semantics (Harvey segattach(2)): classes `memory` and `shared`; attributes `SG_RONLY` (0040) and `SG_CEXEC`; `va` rounded down and `va+len` up; no overlap; `va` 0 lets the kernel choose; a shared segment is inherited by children and survives `rfork`, and `exec` releases one that overlaps the new image; `segdetach` frees; `segfree` releases physical memory within a span and leaves the range valid, zero-filled at next touch.  The loud-`None` pins on slots 30 and 31 change on purpose.  (The ring they were amended for stays Phase 6's.)
   *Done 2026-11-30 (plan 09-05): on both architectures — `9af4f47` and `fcb52eb` (x86_64), `b263d7c` and `9c8411e` (both) — with the gate leg on x86_64 (`/bin/segtest`, a raw program, `270b887`); aarch64's leg lands with plan 09-14, whose userland target it needs.  Two facts recorded with it: `attr` and `len` are 32-bit on the wire, and `SG_RONLY` is the segment's — a read-only guard page is a one-page segment of its own below the stack.*
 - [x] **STD-K04**: TCP and UDP over IPv6 in the kernel's stack (Phase 6's third wave, moved here by D-05): `connect`, `announce`, `listen` and the UDP `headers` mode over v6 addresses, shown in a gate on a v6-capable venue (done 2026-12-01 by plan 09-06: the venue is ::1 on the loopback medium; the dial text both bracketed and unbracketed; `09-06-SUMMARY.md`)
-- [ ] **STD-K05**: The image manifest stages an r9-built program at a new path: a `rust` entry needs no `replaces` when no Harvey member occupies its path and must be built from this tree (the provenance check, extended); the chain image carries this phase's programs (HARN-05 amended by the owner, 2026-11-29, D-07: the default image is no longer all-Harvey; no Harvey binary is replaced)
+- [x] **STD-K05**: The image manifest stages an r9-built program at a new path: a `rust` entry needs no `replaces` when no Harvey member occupies its path and must be built from this tree (the provenance check, extended); the chain image carries this phase's programs (HARN-05 amended by the owner, 2026-11-29, D-07: the default image is no longer all-Harvey; no Harvey binary is replaced)
+  *Done 2026-11-29 (plan 09-01, `fbed249`): the chain image's first r9-built member at a new path — a `rust` entry built from this tree, no Harvey member replaced — and the raw programs after it (`segtest`, plan 09-05; `segshare`, plan 09-05b).  Ticked 2026-12-01 at the owner's word.*
 
 ### Memory Reclaim (Phase 17)
 
@@ -332,7 +333,7 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | STD-K02 | Phase 9 | Done 2026-11-30 (plan 09-04) |
 | STD-K03 | Phase 9 | Done 2026-11-30 (plan 09-05; aarch64's gate leg with plan 09-14); a shared segment is one object with a page map since 2026-12-01 (plan 09-05b, `09-05b-SUMMARY.md`) |
 | STD-K04 | Phase 9 | Done 2026-12-01 (plan 09-06; the v6 leg in both net gates; the ether venue for v6 stays Phase 6's) |
-| STD-K05 | Phase 9 | Pending |
+| STD-K05 | Phase 9 | Done 2026-11-29 (plan 09-01; ticked 2026-12-01) |
 | MEM-19 | Phase 17 | Pending |
 | MEM-20 | Phase 17 | Pending |
 | MEM-21 | Phase 17 | Pending |

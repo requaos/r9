@@ -1,21 +1,21 @@
 ---
 gsd_state_version: "1.0"
-milestone: v3.1
-milestone_name: Early SMP and Cluster Fabric
-current_phase: 05
-current_phase_name: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
+milestone: v3.2
+milestone_name: SMP Scale-Out and Native std
+current_phase: 17
+current_phase_name: Memory Reclaim - Eviction, Swap and Large Pages
 status: executing
-stopped_at: Phase 5 owner stop 4 held 2026-11-29 — awaiting the owner's review and approval
-last_updated: "2026-12-01T08:08:00.000Z"
-last_activity: 2026-11-30
+stopped_at: Phase 5's stop 4 cleared 2026-12-01 (the owner: the aarch64 HVF series passed); Phase 17 begun at the owner's word, plan 17-01 in hand
+last_updated: "2026-12-01T23:00:00.000Z"
+last_activity: 2026-12-01
 last_activity_desc: CI on 5488169 green 10/10 and 22/22; the waiter sets sized to the churn profile's 2,048 slots with 64-pid chunked drains (e4127fa: the owner's in-flight work finished — the four devip stack sites, six tests, the capacity pins following MAX_WAITERS) pushed at the owner's word; next when said: plan 09-05b (lazy shared segments), then 09-06
 state_head: 0d08e6cb86af0bee94f6ab67b4e126692773ecd7
 progress:
   total_phases: 3
   completed_phases: 0
-  total_plans: 27
-  completed_plans: 27
-  percent: 100
+  total_plans: 19
+  completed_plans: 7
+  percent: 37
 ---
 
 # Project State
@@ -25,14 +25,18 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-25)
 
 **Core value:** The OS boots to rio on QEMU q35 at every commit.
-**Current focus:** Phase 05 — Guide Phase 3 - Early SMP, Course Correction and Memory Pools
+**Current focus:** Phase 17 — Memory Reclaim: the clock sweep in the page cache (plan 17-01)
 
 ## Current Position
 
-Phase: 05 (Guide Phase 3 - Early SMP, Course Correction and Memory Pools) — at the owner's fourth stop
-Plans: 27 of 27 executed
-Status: Owner stop 4 held 2026-11-29; the phase is complete when the owner approves it
-Last activity: 2026-11-29 — the scale closure and the network clock fix on the remote
+Phase: 17 (Memory Reclaim — eviction, swap and large pages), begun at the owner's word 2026-12-01;
+Phase 9 (the std) at 7 of 16, paused by the owner for it; Phase 5 approved complete 2026-12-01
+Plans: Phase 17, 0 of 3 — 17-01 in hand; Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
+Status: executing 17-01 (the clock sweep); two console findings of 09-01 being fixed beside it
+Last activity: 2026-12-01 — Phase 17's records pushed (`d3a3335`, `ebcbaf8`; CI on `d3a3335` green,
+the first run of plan 09-06's kernel changes); STD-K05 ticked; Phase 5's stop 4 cleared by the
+owner (the aarch64 HVF series passed); the order and the pool's defaults accepted (D-19, D-20).
+Before that, 2026-11-29 — the scale closure and the network clock fix on the remote
 (`5246d5a`, pushed 15:10 from this clone by no command of mine; the owner's
 instruction that followed: "make sure all this work is merged into main and pushed"); the gate
 evidence rerun on that tip with the machine to itself (the table is in the stop's package,
@@ -603,7 +607,7 @@ Settle each when its phase is planned. Detail: `.planning/INGEST-CONFLICTS.md`. 
 - x86_64 kernel byte change, until `boot-iso` is a pure derivation (CORR-02): re-derive and commit the `boot-iso` `outputHash`, run the x64 TCG gates in an amd64 Docker container (clean up afterwards), and get the owner's linux boot-iso check.
 - x86_64 kernel byte change, once CORR-02 has landed: green CI on the commit is the check; no hash, no owner boot-iso check (owner, 2026-11-25).
 - No phase reintroduces software RAM encryption, `PKEY`/`WRPKRU` page-fault hooks, or Rust rewrites of `6c`/`6a`/`6l` without a recorded owner decision first (v3.0 guide rule 4).
-- Phase 5 only: the `port/src` diff-first rule is waived; the owner reviews the cumulative `port/src` diff at four owner stops and before any push (05-CONTEXT.md D-30, D-32).
+- Phase 5 only: the `port/src` diff-first rule is waived; the owner reviews the cumulative `port/src` diff at four owner stops and before any push (05-CONTEXT.md D-30, D-32).  *(Phase 5 approved complete 2026-12-01, its fourth stop cleared: the waiver ended with it — `port/src` is diff-first again, as the plans of Phases 9 and 17 say.)*
 - aarch64 kernel byte change: quick pass now (tier-1 on HVF and TCG; smoke, net-smoke, cpu once on HVF); full HVF series at Phase 8. Kernel builds are reproducible, so compare kernel sha256 to prove a pin move changes nothing.
 - Kernels are built without FP/SIMD; kernel SIMD goes through `fpu::kernel_begin()` / `with_simd()`; user FP state is per process (save at switch, copy on fork, reset on exec); arm64 is the reference for x86_64.
 - No AI attribution in commits or PRs. Never stage the 11 pre-modified troff/postscript font files in Harvey (a darwin case-collision artifact).
@@ -632,10 +636,11 @@ The WINDOWS ledger (51 open, 4 waived, 17 fixed, 72 total) is frozen at `.planni
 
 ## Session Continuity
 
-Last session: 2026-11-29
-Stopped at: Phase 5 owner stop 4 held — the package awaits the owner
-Resume file: .planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md
-(the phase's context: 05-CONTEXT.md beside it)
+Last session: 2026-12-01
+Stopped at: plan 17-01 in hand — its task 1 (the baseline), then the diffs of tasks 2 to 4
+for the owner's word; the console fixes of 09-01's findings beside it
+Resume file: .planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-01-PLAN.md
+(the phase's context: 17-CONTEXT.md beside it)
 
 ## Operator Next Steps
 
