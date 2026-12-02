@@ -833,6 +833,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         sleep_ms: proc::kproc_sleep_ms,
         create: proc::kproc_create,
     });
+    // Hardware CRC32C hook for swap units (D-12, plan 17-02 task 6): enabled
+    // whenever CPUID.1.ECX[20] advertises SSE4.2; software table otherwise.
+    if cpu::has_sse4_2(cpu::cpuid(1, 0).2) {
+        port::swap::set_crc32c_hook(cpu::crc32c_hw);
+    }
     // devmnt's contention-wait hook (the same injected-hook idiom).
     port::devmnt::set_contention_hook(proc::mnt_contention_wait);
     // devether/devip hooks under their own cfgs (the q35exec profile

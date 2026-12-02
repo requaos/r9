@@ -304,6 +304,67 @@ pub enum DataFaultStatusCode {
     UnsupportedAtomicHardwareUpdateFault = 49,
 }
 
+/// Pure decision helper: does `ID_AA64ISAR0_EL1[19:16]` advertise ARMv8 CRC32
+/// instructions (`crc32cx` / `crc32cb`; D-12, plan 17-02 task 6)?
+pub fn has_crc32_from_isar0(isar0: u64) -> bool {
+    ((isar0 >> 16) & 0xF) >= 1
+}
+
+/// Read `ID_AA64ISAR0_EL1` to test whether ARMv8 CRC32 instructions are
+/// implemented on this core.
+#[cfg(not(test))]
+pub fn has_crc32() -> bool {
+    let isar0: u64;
+    // SAFETY: ID_AA64ISAR0_EL1 is an EL1-readable read-only feature register
+    // with no side effects.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, id_aa64isar0_el1",
+            out(reg) isar0,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    has_crc32_from_isar0(isar0)
+}
+
+/// Hardware Castagnoli CRC32C using ARMv8 `crc32cx` / `crc32cb` (D-12, plan
+/// 17-02 task 6).  Registered with `port::swap::set_crc32c_hook` at boot only
+/// when [`has_crc32`] is true.
+pub fn crc32c_hw(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut chunks = data.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        // SAFETY: only called when ID_AA64ISAR0_EL1.CRC32 >= 1; `crc32cx`
+        // operates purely on GPR operands with no memory access.
+        unsafe {
+            core::arch::asm!(
+                ".arch_extension crc",
+                "crc32cx {crc:w}, {crc:w}, {word:x}",
+                crc = inout(reg) crc,
+                word = in(reg) word,
+                options(pure, nomem, nostack),
+            );
+        }
+    }
+    for &byte in chunks.remainder() {
+        // SAFETY: only called when ID_AA64ISAR0_EL1.CRC32 >= 1; `crc32cb`
+        // operates purely on GPR operands with no memory access.
+        unsafe {
+            core::arch::asm!(
+                ".arch_extension crc",
+                "crc32cb {crc:w}, {crc:w}, {byte:w}",
+                crc = inout(reg) crc,
+                byte = in(reg) u32::from(byte),
+                options(pure, nomem, nostack),
+            );
+        }
+    }
+    !crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +416,24 @@ mod tests {
         // Same-EL data aborts are kernel faults — the user decoder rejects them.
         let same_el = EsrEl1((37 << 26) | 6);
         assert!(EsrEl1IssDataAbort::from_esr_el1(same_el).is_none());
+    }
+
+    #[test]
+    fn hardware_crc32c_matches_software_table() {
+        assert!(has_crc32_from_isar0(1 << 16));
+        assert!(!has_crc32_from_isar0(0));
+        assert_eq!(crc32c_hw(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_hw(b""), 0);
+        let mut page = [0u8; 4096];
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = ((i * 73) ^ (i >> 3)) as u8;
+        }
+        for len in [0usize, 1, 7, 8, 9, 15, 63, 64, 4095, 4096] {
+            assert_eq!(
+                crc32c_hw(&page[..len]),
+                port::swap::crc32c_sw(&page[..len]),
+                "hw vs sw CRC32C mismatch at len={len}"
+            );
+        }
     }
 }

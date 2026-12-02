@@ -941,6 +941,12 @@ pub(crate) fn exec_prologue_with_bootargs(
         sleep_ms: proc::kproc_sleep_ms,
         create: proc::kproc_create,
     });
+    // Hardware CRC32C hook for swap units (D-12, plan 17-02 task 6): enabled
+    // whenever ID_AA64ISAR0_EL1.CRC32 >= 1; software table otherwise.
+    #[cfg(not(test))]
+    if registers::has_crc32() {
+        port::swap::set_crc32c_hook(registers::crc32c_hw);
+    }
     // devmnt's contention-wait hook (06-07): a concurrent RPC caller
     // parks ~1 tick and retries (the tier-1 sweep's pipelines are the
     // first measured concurrent mount-session callers) — the same

@@ -344,6 +344,53 @@ pub fn has_x2apic(cpuid1_ecx: u32) -> bool {
     cpuid1_ecx & (1 << 21) != 0
 }
 
+/// Pure decision helper: does leaf-1 ECX bit 20 (`CPUID_EXT_SSE4_2`)
+/// advertise the SSE4.2 `crc32` instructions (D-12, plan 17-02 task 6)?
+/// Host-testable without a CPU.
+#[cfg_attr(not(dev_exec), allow(dead_code))]
+pub fn has_sse4_2(cpuid1_ecx: u32) -> bool {
+    cpuid1_ecx & (1 << 20) != 0
+}
+
+/// Hardware Castagnoli CRC32C using SSE4.2 `crc32q` / `crc32b` (D-12, plan
+/// 17-02 task 6).  Registered with `port::swap::set_crc32c_hook` at boot only
+/// when `has_sse4_2(cpuid(1, 0).2)` is true.
+#[cfg_attr(not(dev_exec), allow(dead_code))]
+pub fn crc32c_hw(data: &[u8]) -> u32 {
+    let mut crc: u64 = 0xFFFF_FFFF;
+    let mut chunks = data.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        // SAFETY: only called when CPUID.1.ECX[20] (SSE4.2) is set; `crc32q`
+        // operates purely on GPR operands with no memory access.
+        unsafe {
+            asm!(
+                "crc32q {word}, {crc}",
+                crc = inout(reg) crc,
+                word = in(reg) word,
+                options(att_syntax, pure, nomem, nostack),
+            );
+        }
+    }
+    for &byte in chunks.remainder() {
+        let mut crc32 = crc as u32;
+        // SAFETY: only called when CPUID.1.ECX[20] (SSE4.2) is set; `crc32b`
+        // operates purely on GPR operands with no memory access.
+        unsafe {
+            asm!(
+                "crc32b {byte}, {crc:e}",
+                crc = inout(reg) crc32,
+                byte = in(reg_byte) byte,
+                options(att_syntax, pure, nomem, nostack),
+            );
+        }
+        crc = u64::from(crc32);
+    }
+    !(crc as u32)
+}
+
 /// Pure decision helper: does leaf-1 ECX bit 30 (`CPUID_EXT_RDRAND`)
 /// advertise the RDRAND instruction?  Host-testable without a CPU —
 /// entropy's source gate routes through this (18-01/D-05).  KVM's
@@ -495,5 +542,27 @@ mod tests {
         assert_eq!(physical_address_limit(46), 1 << 46);
         assert_eq!(physical_address_limit(0x27ff), 1 << 52, "the high bits of EAX are not the width");
         assert_eq!(physical_address_limit(0xff), 1 << 52);
+    }
+
+    #[test]
+    fn hardware_crc32c_matches_software_table() {
+        assert!(has_sse4_2(1 << 20));
+        assert!(!has_sse4_2(0));
+        let (_, _, ecx, _) = cpuid(1, 0);
+        if has_sse4_2(ecx) {
+            assert_eq!(crc32c_hw(b"123456789"), 0xE306_9283);
+            assert_eq!(crc32c_hw(b""), 0);
+            let mut page = [0u8; 4096];
+            for (i, b) in page.iter_mut().enumerate() {
+                *b = ((i * 73) ^ (i >> 3)) as u8;
+            }
+            for len in [0usize, 1, 7, 8, 9, 15, 63, 64, 4095, 4096] {
+                assert_eq!(
+                    crc32c_hw(&page[..len]),
+                    port::swap::crc32c_sw(&page[..len]),
+                    "hw vs sw CRC32C mismatch at len={len}"
+                );
+            }
+        }
     }
 }
