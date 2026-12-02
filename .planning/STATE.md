@@ -694,7 +694,10 @@ Resume file: .planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-01-
   tests, check and both clippy legs clean.  **Two kernel findings for the phase**
   (`09-01-SUMMARY.md`): the console path mis-delivers `=` typed at rc's prompt
   (deterministic; the gate avoids `=`), and a program's read of the console returns
-  0 bytes at once.  **Plan 09-02 is EXECUTED (2026-11-30), the exit sweep on x86_64** — four
+  0 bytes at once.  **Both closed 2026-12-01 at the owner's word**: the first was
+  rc's own grammar (`=` ends a word in Plan 9's rc; the console delivers every
+  character intact); the second the overlay's zero-byte stdin buffer, fixed to
+  upstream's 8 KiB with the std gate's `stdin` leg (forty-six stages).  **Plan 09-02 is EXECUTED (2026-11-30), the exit sweep on x86_64** — four
   commits over `fbed249`: the audit's two fixes first (a child's parent by table slot and pid,
   `73513c3`; a brk arm cannot outlive an RFMEM member's exit, `2f8a62b`), a returned kernel-stack
   slot comes back zeroed and is released in release builds (`0217c16`), and the sweep as the last

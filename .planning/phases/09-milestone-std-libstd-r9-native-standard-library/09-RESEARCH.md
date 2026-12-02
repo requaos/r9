@@ -212,6 +212,9 @@ process 5 exited: "7"
   works.  With `rc -c 'echo ab=cd'` the inner rc says "line 2: token '=b'",
   as if a newline entered the word.  The mechanism is not established; the
   std gate keeps `=` out of what it types.
+  *(Corrected 2026-12-01: rc's own grammar, not the console's — `rc -c
+  'echo ab=cd'` fails the same way with the string arriving by argv, and
+  `9 rc -Y` on a host answers the same error.  `09-01-SUMMARY.md`.)*
 - **A program's read of the console returns 0 bytes at once** (the same
   plan's probe): `/bin/rhello read`, typed a line after, printed `read: 0
   bytes` before the line was consumed, and rc took the typed line as its
@@ -220,6 +223,8 @@ process 5 exited: "7"
   suite's output capture (a thread-local, not the console) do not meet it
   either, but a program that reads its standard input through the console
   does: for plan 09-11 to establish on both architectures.
+  *(Fixed 2026-12-01: the overlay's zero-byte stdin buffer, not the
+  console; every `BufRead` method saw EOF at once.  `09-01-SUMMARY.md`.)*
 
 ### What building the committed shape taught (plan 09-01)
 

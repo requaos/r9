@@ -207,6 +207,7 @@ Plans:
 **Wave 1 — the committed shape**
 - [x] 09-01-PLAN.md — The r9 std overlay in the tree, the target, `elf2aout`, `cargo xtask std`, the program in the chain image, and the gate (`STD-01`, `STD-K05`)
   *Executed (2026-11-29): `sys/src/libstd_r9/` (the overlay, the x86_64 target, the link layout, the example `rhello`), `xtask/src/{elf2aout,std_overlay,std_build}.rs` and `cargo xtask std`, the chain image's first r9-built member with the assembler building it, and the gate `boot-r9-std-x64` — RED once (a std that cannot print), then GREEN three times under KVM, twice under TCG, once on two cores.  The overlay's unsafe policy is carried by the files' own attributes (UNSAFE-AUDIT's userland delta).  Two kernel findings recorded for the phase: the console path mis-delivers `=` typed at the prompt, and a program's console read returns 0 bytes at once (`09-01-SUMMARY.md`).*
+  *Both closed 2026-12-01 at the owner's word: the first was rc's own grammar — in Plan 9's rc `=` ends a word, so `echo ab=cd` unquoted is a syntax error of the shell's, and the console delivers every character intact; the second was the overlay's zero-byte buffer for the standard input, which made every `BufRead` method see end of file at once — fixed to upstream's 8 KiB, with `rhello`'s `read` and `readline` modes and the std gate's `stdin` leg (forty-six stages; RED kept in `09-01-CONSOLE-RED.log`, GREEN twice under KVM and once under TCG).*
 
 **Wave 2 — the kernel prerequisites**
 - [x] 09-02-PLAN.md — The exit sweep on x86_64: process-table slots are reused (`STD-K01`)

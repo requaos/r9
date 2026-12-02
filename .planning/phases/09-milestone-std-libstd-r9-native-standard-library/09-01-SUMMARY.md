@@ -132,8 +132,32 @@ coverage:
 1. **The kernel's console path mis-delivers `=`** (deterministic, in one
    write and character by character; `09-RESEARCH.md` §1).  The gate keeps
    `=` out of what it types.  A kernel defect for the phase to place.
+   **Corrected 2026-12-01: not a kernel defect, and the console delivers
+   every character intact.**  In Plan 9's rc `=` ends a word and an
+   assignment may only lead a command, so an unquoted `ab=cd` after
+   `echo` is a syntax error of the shell's own — `rc: #d/0: token '=b':
+   syntax error`, the token text being the lexer's buffer with `=` written
+   over the last word's first character.  Proven in the guest without the
+   console in the loop: `rc -c 'echo ab=cd'`, the string arriving by
+   argv, fails the same way, and `echo 'ab=cd'` prints; and on the host
+   `9 rc -Y -c 'echo ab=cd'` (Plan 9's syntax) answers the same error
+   while plan9port's default syntax prints `ab=cd`.  Quote it, or join
+   with carets.  The gate's header and the example's comment say so.
 2. **A program's read of the console returns 0 bytes at once.**  For
    plan 09-11 to establish; recorded in the research.
+   **Fixed 2026-12-01.**  Not the console's either: the overlay gave the
+   standard input a buffer of no bytes (`STDIN_BUF_SIZE: usize = 0`), and
+   a `BufReader` with no buffer reads into an empty slice, so every
+   `BufRead` method — `read_line`, `lines`, `read_until`, `fill_buf` —
+   saw end of file at once; a plain `Read::read`, which bypasses an empty
+   buffer, was the only path that reached the kernel (the trace of the
+   syscalls showed `pread(0, 0x1, 0)`).  The overlay takes upstream's
+   8 KiB; `rhello` gains `read` and `readline` modes and the std gate a
+   `stdin` leg of six stages (forty-six in all), RED on the old constant
+   (`09-01-CONSOLE-RED.log`: `readline: 0 bytes: []` before the line was
+   consumed), then GREEN twice under KVM and once under TCG.  One
+   observation left as it is: a zero-length read of the console waits for
+   a line, then returns 0 and leaves the line queued.
 3. **A pre-existing flake in the xtask suite**: 1 in 480 runs of the lib
    test binary on four cores,
    `image::tests::a_second_bake_overwrites_the_creds_with_new_values`

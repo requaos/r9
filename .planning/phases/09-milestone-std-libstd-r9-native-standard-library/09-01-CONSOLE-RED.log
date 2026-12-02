@@ -1,0 +1,47 @@
+# 09-01's second finding — the RED of the std gate's stdin leg (2026-12-01)
+
+The leg as committed, run on the overlay's zero-byte stdin buffer (main at cd9aed7's
+sys/src/libstd_r9/overlay/files/std/src/sys/stdio/r9.rs): `read` passes (a plain Read::read
+bypasses an empty buffer), `readline` prints its zero bytes BEFORE the line is typed and
+exits; the line goes to rc, and the stage times out.
+
+heap std-r9-x64: stage ok — stdin-read-banner
+std-r9-x64: stage ok — stdin-read-line
+% std-r9-x64: stage ok — stdin-read-prompt
+heap works: 1std-r9-x64: stage ok — stdin-readline-banner
+% std-r9-x64: TIMEOUT at stage: stdin-readline-line
+error: std FAILED (the driver named the stage on stderr; capture: /home/req/code/r9/target/ap-debug/wt-console/target/gates/std-r9-x64/std-r
+
+--- the capture, from /bin/rhello readline:
+120:% /bin/rhello readline<CR><CR>
+121-hello from std on r9: 2 argument(s), pid 10<CR>
+122-heap works: 100 elements, sum 14950<CR>
+123-hashmap works: m[answer] = 42<CR>
+124-stderr works too<CR>
+125-typed text<CR><CR>
+126-readline: 0 bytes: []<CR>
+127-process 10 exited: ""<CR><CR>
+128-churngate: heap exit 1544192 33554432<CR><CR>
+
+# The two probes that placed the causes (scratch drivers, captures trimmed)
+
+## rc's own grammar: the string arrives by argv, never through the console
+% echo 'echo ab=cd' > /tmp/t<CR><CR>
+% rc -c 'echo ab=cd'<CR><CR>
+rc: line 2: token '=b': syntax error<CR>
+% echo ab=cd<CR><CR>
+rc: #d/0: token '=b': syntax error<CR>
+% echo ab=cd<CR><CR>
+rc: #d/0: token '=b': syntax error<CR>
+% echo 'ab=cd'<CR><CR>
+ab=cd<CR>
+
+## the syscall as the kernel saw it (a trace build of the worktree, since removed): pread(fd 0, buf 0x1, n 0)
+PREADTRACE fd=0 buf=0x1 n=0 off=0xffffffffffffffff qid=0x1<CR><CR>
+fillbuf: 0 bytes<CR>
+PREADTRACE fd=0 buf=0x1 n=0 off=0xffffffffffffffff qid=0x1<CR><CR>
+readline: 0 bytes: ""<CR>
+
+## on the host: plan9port's rc in Plan 9's syntax mode
+9 rc -Y -c 'echo ab=cd'  =>  rc: line 2: token '=': syntax error
+9 rc -Y -c "echo 'ab=cd'"  =>  ab=cd
