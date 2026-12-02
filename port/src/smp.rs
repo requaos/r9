@@ -761,7 +761,7 @@ pub fn poll_shootdown_if_pending() {
         // (Release), and the claim serializes every initiator, so a poller
         // always flushes at least everything required up to `seq`.
         local_tlb_flush(if va == 0 { None } else { Some(va) });
-        SHOOTDOWN_ACK[cpu].store(seq, Ordering::Release);
+        SHOOTDOWN_ACK[cpu].fetch_max(seq, Ordering::Release);
     }
 }
 
@@ -783,6 +783,12 @@ pub fn request_shootdown(target_va: Option<usize>) -> u64 {
         poll_shootdown_if_pending();
         hint::spin_loop();
     }
+    // A prior zero-IPI `request_epoch()` releases `SHOOTDOWN_CLAIM` while
+    // remote CPUs still have `SHOOTDOWN_ACK[cpu] < FULL_FLUSH_SEQ`.  Service
+    // any pending epoch on THIS CPU before overwriting `SHOOTDOWN_VA` and
+    // pre-acking `SHOOTDOWN_ACK[my]` to `seq`, otherwise we would falsely ack
+    // an epoch whose cleared frames are still cached in this CPU's TLB.
+    poll_shootdown_if_pending();
     let va = target_va.unwrap_or(0);
     SHOOTDOWN_VA.store(va, Ordering::Relaxed);
     let seq = SHOOTDOWN_SEQ.load(Ordering::Relaxed) + 1;
@@ -792,7 +798,7 @@ pub fn request_shootdown(target_va: Option<usize>) -> u64 {
     SHOOTDOWN_SEQ.store(seq, Ordering::Release);
     let my = current_cpu_id();
     if my < MAX_CPUS {
-        SHOOTDOWN_ACK[my].store(seq, Ordering::Release);
+        SHOOTDOWN_ACK[my].fetch_max(seq, Ordering::Release);
     }
     each_online_remote(my, send_shootdown_ipi);
     loop {
@@ -836,7 +842,7 @@ pub fn request_epoch() -> u64 {
     SHOOTDOWN_SEQ.store(seq, Ordering::Release);
     let my = current_cpu_id();
     if my < MAX_CPUS {
-        SHOOTDOWN_ACK[my].store(seq, Ordering::Release);
+        SHOOTDOWN_ACK[my].fetch_max(seq, Ordering::Release);
     }
     SHOOTDOWN_CLAIM.store(false, Ordering::Release);
     seq
@@ -879,8 +885,8 @@ pub fn ack_full_flush(seq: u64) {
         return;
     }
     let cpu = current_cpu_id();
-    if cpu < MAX_CPUS && SHOOTDOWN_ACK[cpu].load(Ordering::Relaxed) < seq {
-        SHOOTDOWN_ACK[cpu].store(seq, Ordering::Release);
+    if cpu < MAX_CPUS {
+        SHOOTDOWN_ACK[cpu].fetch_max(seq, Ordering::Release);
     }
 }
 
@@ -1408,5 +1414,42 @@ mod tests {
         assert!(last_epoch > 0);
         poll_shootdown_if_pending();
         assert!(epoch_passed(last_epoch));
+    }
+
+    #[test]
+    fn request_shootdown_flushes_pending_epoch_before_pre_acking_self() {
+        use std::sync::{Arc, Barrier};
+        // Cpu 36 posts a zero-IPI epoch and releases SHOOTDOWN_CLAIM while
+        // cpu 37 has not flushed yet.  Cpu 37 then immediately starts an eager
+        // single-page shootdown: it must full-flush its own TLB for the
+        // pending epoch before advancing SHOOTDOWN_ACK[37] past `epoch_seq`.
+        test_hooks::set_cpu_id(36);
+        test_hooks::set_online_mask((1 << 36) | (1 << 37));
+        test_hooks::set_ack(37, 0);
+
+        let epoch_seq = request_epoch();
+        assert!(!epoch_passed(epoch_seq));
+
+        let start = Arc::new(Barrier::new(2));
+        let start_b = Arc::clone(&start);
+        let initiator = std::thread::spawn(move || {
+            test_hooks::set_cpu_id(37);
+            test_hooks::set_online_mask((1 << 36) | (1 << 37));
+            start_b.wait();
+            let flushes_before = test_hooks::flush_count();
+            let eager_seq = request_shootdown(Some(0x7000));
+            (eager_seq, test_hooks::flush_count() - flushes_before, test_hooks::last_flush_va())
+        });
+
+        start.wait();
+        while !initiator.is_finished() {
+            poll_shootdown_if_pending();
+            std::thread::yield_now();
+        }
+        let (eager_seq, local_flushes, last_va) = initiator.join().expect("initiator thread");
+        assert!(eager_seq > epoch_seq);
+        assert!(local_flushes >= 1, "initiator must flush pending epoch before pre-acking itself");
+        assert_eq!(last_va, None, "pending epoch requires a full flush on the initiator");
+        assert!(epoch_passed(epoch_seq));
     }
 }
