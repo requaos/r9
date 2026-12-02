@@ -776,6 +776,34 @@ impl PageAlloc {
         }
         Err(PageAllocError::OutOfSpace)
     }
+
+    /// Allocate one zeroed frame without invoking eviction on exhaustion
+    /// (plan 17-02: used by `SwapIndex` and `Lz4ZramPool` arenas so page-out
+    /// never recurses into eviction).
+    pub fn alloc_clean_no_evict<Z>(&self, zero_frame: Z) -> Result<PhysAddr, PageAllocError>
+    where
+        Z: Fn(PhysAddr),
+    {
+        self.alloc_clean(zero_frame, |_| 0)
+    }
+
+    /// Approximate free frames currently available (`clean + evictable dirty`)
+    /// without allocating a Roaring difference bitmap (O(1) under `PAGE_ALLOC`).
+    pub fn free_frames_approx(&self) -> usize {
+        let node = LockNode::new();
+        let state = self.enter(&node);
+        (state.clean.len() + state.dirty.len().saturating_sub(state.pinned.len())) as usize
+    }
+
+    /// Frames needed to restore the clean+dirty free pool back to the
+    /// High-Water target (`target_clean`, ~15% of managed RAM).  Returns 0
+    /// when free memory is at or above target.
+    pub fn deficit_to_target(&self) -> usize {
+        let node = LockNode::new();
+        let state = self.enter(&node);
+        let free = (state.clean.len() + state.dirty.len().saturating_sub(state.pinned.len())) as usize;
+        state.target_clean.saturating_sub(free)
+    }
 }
 
 /// Remove and return the smallest member of `bitmap`.

@@ -365,6 +365,22 @@ impl<R: Record, F: Frames, L: LogLock> ProcLog<R, F, L> {
         drop(walking);
     }
 
+    /// Number of home blocks in the current table (0 before the first insert).
+    /// Safe to read under the consumer's structural lock (`L`, e.g. `PROC_TABLE`)
+    /// without re-acquiring it (plan 17-02 clock hand).
+    pub fn block_count(&self) -> usize {
+        let _reader = Reader::enter(&self.readers);
+        self.table.blocks()
+    }
+
+    /// Visit every record in home block `block` while the caller ALREADY holds
+    /// the consumer's structural lock `L` (`PROC_TABLE`), so no structural step
+    /// can race and `L::held` is NOT re-entered (plan 17-02 Pass A selection).
+    pub fn for_each_in_block_held(&self, block: usize, mut f: impl FnMut(R)) {
+        let _reader = Reader::enter(&self.readers);
+        self.table.walk_block_held(block, |key, value| f(R::from_words(key, value[1])));
+    }
+
     /// Forget every record; the frames go back.  For the owner, with
     /// nothing else live on the log.  Exit and exec take the log instead.
     pub fn clear(&mut self) {

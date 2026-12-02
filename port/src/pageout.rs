@@ -1,0 +1,1845 @@
+//! Portable page-out, page-in, kernel pager, and epoch quarantine engine
+//! (Phase 17, plan 17-02, MEM-21/MEM-23, D-01/D-05/D-07/D-08/D-09/D-10/D-12/D-13).
+//!
+//! Safe Rust only (mounted under `#[forbid(unsafe_code)]` in `port/src/lib.rs`).
+//!
+//! Lock hierarchy (D-19, `port/src/smp.rs`):
+//!   `PageCache(20)` < `VmShared(30)` < `ProcTable(50)`
+//!     < `SwapStore(55)` < `SwapIndex(56)` < `PageOut(57)`
+//!     < `RunQueue(60)` < `PageAlloc(70)`.
+//!
+//! Invariants preserved by every method in this module:
+//! - No two of `SwapStore(55)`, `SwapIndex(56)`, `PageOut(57)` ever nest.
+//! - `ProcTable(50) -> PageOut(57)` is strictly ascending (used in Pass A,
+//!   fault cancel, and Pass B atomic handoff).
+//! - No frame allocation happens while holding `PageOut(57)`, `SwapIndex(56)`,
+//!   or `SwapStore(55)` locks; `SwapIndex` and `Lz4ZramPool` use non-evicting
+//!   frame allocation so page-out never recurses into eviction.
+//! - Quarantine uses a pre-allocated ring buffer (zero heap allocation on the
+//!   page-out path).
+//! - No device or 9P RPC is ever imported or called here (trap-context rule).
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use ds::roaring::RoaringBitmap;
+
+use crate::attach::SharedId;
+use crate::framestore::Frames;
+use crate::mcslock::{IrqSpinLock, Lock, LockNode};
+use crate::mem::PhysAddr;
+use crate::smp::{self, LockRank};
+use crate::swap::{PagerError, SwapStoreStats, TieredSwapStore};
+use crate::swapindex::{AnonKey, SpaceId, SpaceTable, SwapAliases, SwapEntry, SwapHandle, SwapIndex};
+
+/// Maximum anonymous pages a faulting process reclaims from itself before
+/// waiting briefly or failing (D-10).
+pub const FALLBACK_BATCH_PAGES: usize = 32;
+
+/// Maximum pages processed in one background pager Pass A / Pass B batch.
+pub const PAGER_BATCH_PAGES: usize = 32;
+
+/// Fixed pre-allocated capacity of the epoch-quarantine ring (zero heap growth
+/// on the page-out path).
+pub const QUARANTINE_CAP: usize = 512;
+
+/// Upper bound (milliseconds) a faulting process may sleep waiting for
+/// in-flight Pass A / pager reclaim before failing (D-05).
+pub const FAULT_WAIT_MAX_MS: u64 = 20;
+
+/// Exact D-13 OOM death string when compressed swap reached its cap (or could
+/// not take an arena/index frame).
+pub const OOM_ZRAM_FULL: &str = "out of memory: zram full";
+
+/// Exact D-13 OOM death string when RAM is exhausted and no page can leave
+/// (e.g. pinned or incompressible with no block device).
+pub const OOM_NOTHING_TO_PAGE: &str = "out of memory: nothing to page";
+
+/// Exact D-12 death string when a swapped unit fails its CRC32C check.
+pub const SWAP_CORRUPT_PAGE: &str = "swap: corrupt page";
+
+// ---------------------------------------------------------------------------
+// 64-bit (35-bit private VPN) Roaring bitmap set (`VpnSet`)
+// ---------------------------------------------------------------------------
+
+/// Compressed set of 64-bit virtual page numbers backed by `RoaringBitmap`
+/// per 32-bit high band (`hi = (vpn >> 32) as u32`, `lo = vpn as u32`).
+///
+/// User stacks sit near `0x7fff_f000_0000` (`vpn = 0x7_ffff_0000`, 35 bits),
+/// which exceeds `u32::MAX`.  Banding by `vpn >> 32` keeps both low heap VPNs
+/// (`band 0`) and high stack VPNs (`band 7`) lossless with O(1) empty checks
+/// on first-touch faults.
+#[derive(Default)]
+pub struct VpnSet {
+    bands: BTreeMap<u32, RoaringBitmap>,
+    count: usize,
+}
+
+impl VpnSet {
+    /// An empty VPN set (zero heap allocations).
+    pub const fn new() -> Self {
+        Self { bands: BTreeMap::new(), count: 0 }
+    }
+
+    /// True when the set holds no page numbers.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Cardinality of the set.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Fast O(1) membership test (`false` immediately when empty).
+    #[inline]
+    pub fn contains(&self, vpn: u64) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let hi = (vpn >> 32) as u32;
+        let lo = vpn as u32;
+        self.bands.get(&hi).is_some_and(|bm| bm.contains(lo))
+    }
+
+    /// Insert `vpn`.  Returns `true` if newly inserted.
+    pub fn insert(&mut self, vpn: u64) -> bool {
+        let hi = (vpn >> 32) as u32;
+        let lo = vpn as u32;
+        let inserted = self.bands.entry(hi).or_default().insert(lo);
+        if inserted {
+            self.count += 1;
+        }
+        inserted
+    }
+
+    /// Remove `vpn`.  Returns `true` if it was present.
+    pub fn remove(&mut self, vpn: u64) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let hi = (vpn >> 32) as u32;
+        let lo = vpn as u32;
+        let mut empty_band = false;
+        let removed = if let Some(bm) = self.bands.get_mut(&hi) {
+            let r = bm.remove(lo);
+            empty_band = bm.is_empty();
+            r
+        } else {
+            false
+        };
+        if empty_band {
+            self.bands.remove(&hi);
+        }
+        if removed {
+            self.count -= 1;
+        }
+        removed
+    }
+
+    /// Snapshot every VPN currently in the set.
+    pub fn snapshot_all(&self) -> Vec<u64> {
+        if self.count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.count);
+        for (&hi, bm) in &self.bands {
+            let prefix = u64::from(hi) << 32;
+            for lo in bm.iter() {
+                out.push(prefix | u64::from(lo));
+            }
+        }
+        out
+    }
+
+    /// Drain every VPN in the set, leaving it empty.
+    pub fn drain_all(&mut self) -> Vec<u64> {
+        let out = self.snapshot_all();
+        self.bands.clear();
+        self.count = 0;
+        out
+    }
+
+    /// Drain every VPN in `[start_vpn, end_vpn)`.
+    pub fn drain_range(&mut self, start_vpn: u64, end_vpn: u64) -> Vec<u64> {
+        if self.count == 0 || start_vpn >= end_vpn {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let hi_start = (start_vpn >> 32) as u32;
+        let hi_end = ((end_vpn - 1) >> 32) as u32;
+        let mut empty_bands = Vec::new();
+        for (&hi, bm) in self.bands.range_mut(hi_start..=hi_end) {
+            let prefix = u64::from(hi) << 32;
+            let lo_min = if hi == hi_start { start_vpn as u32 } else { 0 };
+            let lo_max = if hi == hi_end { (end_vpn - 1) as u32 } else { u32::MAX };
+            let mut matched = Vec::new();
+            for lo in bm.iter() {
+                if lo >= lo_min && lo <= lo_max {
+                    matched.push(lo);
+                }
+            }
+            for lo in matched {
+                if bm.remove(lo) {
+                    self.count -= 1;
+                    out.push(prefix | u64::from(lo));
+                }
+            }
+            if bm.is_empty() {
+                empty_bands.push(hi);
+            }
+        }
+        for hi in empty_bands {
+            self.bands.remove(&hi);
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner identity and candidate descriptor
+// ---------------------------------------------------------------------------
+
+/// Owner of an anonymous page in the swap subsystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerId {
+    /// A private process address space or RFMEM shared data space.
+    Private(SpaceId),
+    /// A `SharedSegment` attached via `segattach`.
+    Shared(SharedId),
+}
+
+impl OwnerId {
+    fn sort_key(self) -> (u8, u16, u32) {
+        match self {
+            OwnerId::Private(s) => (0, s.slot, u32::from(s.generation)),
+            OwnerId::Shared(s) => (1, s.slot, s.generation),
+        }
+    }
+
+    /// Build the cold-index [`AnonKey`] for `vpn` under this owner.
+    #[inline]
+    pub fn anon_key(self, vpn: u64) -> AnonKey {
+        match self {
+            OwnerId::Private(space) => AnonKey::private(space, vpn),
+            OwnerId::Shared(seg_id) => AnonKey::shared(seg_id, vpn as u32),
+        }
+    }
+}
+
+impl PartialOrd for OwnerId {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OwnerId {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+/// One candidate page picked in Pass A and carried to Pass B without heap
+/// allocation (stored in a fixed stack array `[Option<EvictCandidate>; 32]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictCandidate {
+    /// Swap owner (`Private(SpaceId)` or `Shared(SharedId)`).
+    pub owner: OwnerId,
+    /// Virtual page number (`va >> 12` for private/RFMEM; `offset >> 12` for shared).
+    pub vpn: u64,
+    /// Page-aligned user VA (private/RFMEM) or byte offset inside segment (shared).
+    pub va: usize,
+    /// Physical address of the resident 4 KiB frame.
+    pub pa: u64,
+    /// Architecture-specific `SegKind` tag (for leaf restore on cancel/skip).
+    pub kind_code: u8,
+    /// Representative owning PID (private/RFMEM) or 0 for shared segment.
+    pub pid: u64,
+    /// True when `owner` is an RFMEM shared `Data`/`Bss` space.
+    pub is_rfmem: bool,
+}
+
+/// Outcome of compressing and committing one Pass B / self-reclaim candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassBResult {
+    /// Page was compressed, indexed, unmapped from records, and is ready for
+    /// immediate physical frame free by the caller.
+    SwappedOut,
+    /// A fault cancelled `evicting` or the owner exited before commit; any
+    /// speculative compressed slot was rolled back.
+    Canceled,
+    /// Page did not compress below `ZRAM_MAX_COMPRESSED_BYTES` and no block
+    /// device is attached; leaf was restored and page remains resident.
+    Incompressible,
+    /// Zram hit its cap (or could not take an arena/index frame); leaf was
+    /// restored and page remains resident.
+    SwapFull,
+}
+
+/// Result of checking whether a faulting `(owner, vpn)` is in swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageInLookup {
+    /// Not swapped — proceed with normal first-touch zero/attach fault.
+    NotSwapped,
+    /// Another CPU/thread is already paging this exact `(owner, vpn)` in —
+    /// yield briefly and retry.
+    Busy,
+    /// Resident frame left by an RFMEM sibling that already paged it back in
+    /// (Task 8); caller attaches `pa` and finishes.
+    Resident(u64),
+    /// Swapped out under `handle`; caller allocates a frame, calls
+    /// `load_swapped_page`, maps it, and finishes.
+    Swapped(SwapHandle),
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-capacity epoch quarantine (MEM-23, D-08)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct QuarantineEntry {
+    pa: PhysAddr,
+    epoch_seq: u64,
+}
+
+/// Pre-allocated circular buffer of frames freed under a zero-IPI epoch that
+/// must wait until `smp::epoch_passed(seq)` before returning to `PageAlloc`.
+struct Quarantine {
+    buf: Vec<QuarantineEntry>,
+    head: usize,
+    len: usize,
+}
+
+impl Quarantine {
+    fn new(cap: usize) -> Self {
+        let mut buf = Vec::with_capacity(cap);
+        buf.resize(cap, QuarantineEntry { pa: PhysAddr::new(0), epoch_seq: 0 });
+        Self { buf, head: 0, len: 0 }
+    }
+
+    fn cap(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, pa: PhysAddr, epoch_seq: u64) -> bool {
+        if self.len >= self.cap() {
+            return false;
+        }
+        let tail = (self.head + self.len) % self.cap();
+        self.buf[tail] = QuarantineEntry { pa, epoch_seq };
+        self.len += 1;
+        true
+    }
+
+    fn pop_ready(&mut self, out: &mut [PhysAddr]) -> usize {
+        let mut popped = 0;
+        while popped < out.len() && self.len > 0 {
+            let front = self.buf[self.head];
+            if !smp::epoch_passed(front.epoch_seq) {
+                break;
+            }
+            out[popped] = front.pa;
+            self.head = (self.head + 1) % self.cap();
+            self.len -= 1;
+            popped += 1;
+        }
+        popped
+    }
+
+    #[cfg(test)]
+    fn oldest_seq(&self) -> Option<u64> {
+        if self.len == 0 { None } else { Some(self.buf[self.head].epoch_seq) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free pager statistics
+// ---------------------------------------------------------------------------
+
+/// Lock-free diagnostic counters exported via `#c/swap` (MEM-22).
+#[derive(Default)]
+pub struct PagerStats {
+    pub passes: AtomicU64,
+    pub pages_out: AtomicU64,
+    pub pages_in: AtomicU64,
+    pub incompressible: AtomicU64,
+    pub swap_full: AtomicU64,
+    pub evict_canceled: AtomicU64,
+    pub corrupt_pages: AtomicU64,
+    pub clean_unmapped_reclaimed: AtomicU64,
+    pub clean_mapped_reclaimed: AtomicU64,
+    pub fallback_pages_out: AtomicU64,
+    pub quarantine_drained: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`PagerStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PagerStatsSnapshot {
+    pub passes: u64,
+    pub pages_out: u64,
+    pub pages_in: u64,
+    pub incompressible: u64,
+    pub swap_full: u64,
+    pub evict_canceled: u64,
+    pub corrupt_pages: u64,
+    pub clean_unmapped_reclaimed: u64,
+    pub clean_mapped_reclaimed: u64,
+    pub fallback_pages_out: u64,
+    pub quarantine_drained: u64,
+}
+
+impl PagerStats {
+    /// Lock-free snapshot of every counter.
+    pub fn snapshot(&self) -> PagerStatsSnapshot {
+        PagerStatsSnapshot {
+            passes: self.passes.load(Ordering::Relaxed),
+            pages_out: self.pages_out.load(Ordering::Relaxed),
+            pages_in: self.pages_in.load(Ordering::Relaxed),
+            incompressible: self.incompressible.load(Ordering::Relaxed),
+            swap_full: self.swap_full.load(Ordering::Relaxed),
+            evict_canceled: self.evict_canceled.load(Ordering::Relaxed),
+            corrupt_pages: self.corrupt_pages.load(Ordering::Relaxed),
+            clean_unmapped_reclaimed: self.clean_unmapped_reclaimed.load(Ordering::Relaxed),
+            clean_mapped_reclaimed: self.clean_mapped_reclaimed.load(Ordering::Relaxed),
+            fallback_pages_out: self.fallback_pages_out.load(Ordering::Relaxed),
+            quarantine_drained: self.quarantine_drained.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-owner swap state under LockRank::PageOut (57)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct OwnerSwapState {
+    swapped: VpnSet,
+    evicting: VpnSet,
+    paging_in: VpnSet,
+    clock_hand: usize,
+}
+
+struct PagerState {
+    owners: BTreeMap<OwnerId, OwnerSwapState>,
+    quarantine: Quarantine,
+    in_flight_pass_a: usize,
+    rr_cursor: usize,
+}
+
+impl PagerState {
+    fn new() -> Self {
+        Self {
+            owners: BTreeMap::new(),
+            quarantine: Quarantine::new(QUARANTINE_CAP),
+            in_flight_pass_a: 0,
+            rr_cursor: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core portable engine (`PageOutEngine<F: Frames>`)
+// ---------------------------------------------------------------------------
+
+/// Complete portable swap & page-out engine, parameterized over frame backing
+/// `F: Frames` so both architectures run the exact same state machine and host
+/// tests verify every path on `HeapFrames` with zero global state.
+pub struct PageOutEngine<F: Frames> {
+    /// Address-space ID allocator and refcounts (`LockRank::SwapIndex` = 56).
+    pub spaces: SpaceTable,
+    /// Cold frame-backed `GrowingTpht` swap index (`LockRank::SwapIndex` = 56).
+    pub index: SwapIndex<F>,
+    /// Shared-handle alias refcounts for non-RFMEM forks (`LockRank::SwapIndex` = 56).
+    pub aliases: SwapAliases,
+    /// Two-tier compressed RAM + block-seam store (`LockRank::SwapStore` = 55).
+    pub store: TieredSwapStore,
+    /// Per-owner bitmaps, clock hands, and epoch quarantine (`LockRank::PageOut` = 57).
+    state: IrqSpinLock<PagerState>,
+    /// Lock-free diagnostic counters.
+    pub stats: PagerStats,
+}
+
+impl<F: Frames> PageOutEngine<F> {
+    /// Construct a fresh engine wrapping `store`.
+    pub fn new(store: TieredSwapStore) -> Self {
+        Self {
+            spaces: SpaceTable::new(),
+            index: SwapIndex::new(),
+            aliases: SwapAliases::new(),
+            store,
+            state: IrqSpinLock::new("page_out", LockRank::PageOut, PagerState::new()),
+            stats: PagerStats::default(),
+        }
+    }
+
+    /// Snapshot of compressed store statistics (`#c/swap`).
+    pub fn store_stats(&self) -> SwapStoreStats {
+        self.store.stats()
+    }
+
+    /// Snapshot of pager counters (`#c/swap`).
+    pub fn pager_stats(&self) -> PagerStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Record one completed background pager pass.
+    pub fn record_pass(&self) {
+        self.stats.passes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record unmapped clean frames reclaimed without a TLB flush.
+    pub fn record_clean_unmapped(&self, n: u64) {
+        self.stats.clean_unmapped_reclaimed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Record mapped clean frames reclaimed via epoch + quarantine.
+    pub fn record_clean_mapped(&self, n: u64) {
+        self.stats.clean_mapped_reclaimed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Next round-robin cursor value (for fair multi-owner Pass A scanning).
+    pub fn next_rr_cursor(&self) -> usize {
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        let cur = st.rr_cursor;
+        st.rr_cursor = cur.wrapping_add(1);
+        cur
+    }
+
+    // -- Address-space and owner lifecycle -----------------------------------
+
+    /// Allocate a fresh [`SpaceId`] with refcount 1 (`SwapIndex(56)`).
+    pub fn alloc_space(&self) -> Result<SpaceId, &'static str> {
+        self.spaces.alloc().ok_or("swap: space table full")
+    }
+
+    /// Increment refcount of an existing [`SpaceId`] (`rfork(RFMEM)`).
+    pub fn acquire_space(&self, id: SpaceId) -> Result<(), &'static str> {
+        if self.spaces.retain(id) { Ok(()) } else { Err("swap: stale space id") }
+    }
+
+    /// Drop one member of `id`.  When the last member leaves, clears every
+    /// `evicting` bit, drains every swapped VPN from `SwapIndex`, releases
+    /// aliases, frees unaliased swap slots, and invokes `release_resident(pa)`
+    /// for any `SwapEntry::Resident(pa)` anchor.
+    pub fn release_space(&self, id: SpaceId, release_resident: impl FnMut(u64)) {
+        if !self.spaces.release(id) {
+            return;
+        }
+        self.destroy_owner(OwnerId::Private(id), release_resident);
+    }
+
+    /// Tear down all swap state for a `SharedSegment` when its last holder
+    /// detaches or exits.
+    pub fn destroy_shared_seg(&self, id: SharedId) {
+        self.destroy_owner(OwnerId::Shared(id), |_| {});
+    }
+
+    fn destroy_owner(&self, owner: OwnerId, mut release_resident: impl FnMut(u64)) {
+        let swapped = {
+            let node = LockNode::new();
+            let mut st = self.state.lock(&node);
+            let Some(mut entry) = st.owners.remove(&owner) else {
+                return;
+            };
+            st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(entry.evicting.len());
+            entry.swapped.drain_all()
+        };
+        for vpn in swapped {
+            self.drop_swapped_key(owner.anon_key(vpn), &mut release_resident);
+        }
+    }
+
+    /// Drain swapped VPNs in `[start_vpn, end_vpn)` for `owner` (`segdetach`,
+    /// `segfree`, `brk` shrink).  No-op with zero allocations when empty.
+    pub fn drain_span(
+        &self,
+        owner: OwnerId,
+        start_vpn: u64,
+        end_vpn: u64,
+        mut release_resident: impl FnMut(u64),
+    ) -> usize {
+        let drained = {
+            let node = LockNode::new();
+            let mut guard = self.state.lock(&node);
+            let st = &mut *guard;
+            let Some(entry) = st.owners.get_mut(&owner) else {
+                return 0;
+            };
+            let ev = entry.evicting.drain_range(start_vpn, end_vpn);
+            st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(ev.len());
+            entry.swapped.drain_range(start_vpn, end_vpn)
+        };
+        let n = drained.len();
+        for vpn in drained {
+            self.drop_swapped_key(owner.anon_key(vpn), &mut release_resident);
+        }
+        n
+    }
+
+    /// Move already-swapped VPNs in `[start_vpn, end_vpn)` from `from` to `to`
+    /// when a process enters its first `rfork(RFMEM)` family (zero RAM frames
+    /// allocated).
+    pub fn move_swapped_vpns(
+        &self,
+        from: SpaceId,
+        to: SpaceId,
+        start_vpn: u64,
+        end_vpn: u64,
+    ) -> Result<usize, &'static str> {
+        let vpns = {
+            let node = LockNode::new();
+            let mut st = self.state.lock(&node);
+            let Some(entry) = st.owners.get_mut(&OwnerId::Private(from)) else {
+                return Ok(0);
+            };
+            entry.swapped.drain_range(start_vpn, end_vpn)
+        };
+        if vpns.is_empty() {
+            return Ok(0);
+        }
+        let mut moved = Vec::with_capacity(vpns.len());
+        for &vpn in &vpns {
+            let src_key = AnonKey::private(from, vpn);
+            let Some(entry) = self.index.remove(src_key) else {
+                continue;
+            };
+            let dst_key = AnonKey::private(to, vpn);
+            if let Err(err) = self.index.insert(dst_key, entry) {
+                // Best-effort restore on index OOM so no entry is lost.
+                let _ = self.index.insert(src_key, entry);
+                let node = LockNode::new();
+                let mut st = self.state.lock(&node);
+                let src_owner = st.owners.entry(OwnerId::Private(from)).or_default();
+                src_owner.swapped.insert(vpn);
+                for &already in &moved {
+                    let _ = st.owners.entry(OwnerId::Private(to)).or_default().swapped.insert(already);
+                }
+                return Err(err);
+            }
+            moved.push(vpn);
+        }
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        let dst_owner = st.owners.entry(OwnerId::Private(to)).or_default();
+        for &vpn in &moved {
+            dst_owner.swapped.insert(vpn);
+        }
+        Ok(moved.len())
+    }
+
+    fn drop_swapped_key(&self, key: AnonKey, release_resident: &mut impl FnMut(u64)) {
+        let Some(entry) = self.index.remove(key) else {
+            return;
+        };
+        match entry {
+            SwapEntry::Swapped(handle) => {
+                if self.aliases.release(handle) {
+                    self.store.free_swap_slot(handle);
+                }
+            }
+            SwapEntry::Resident(pa) => {
+                release_resident(pa.addr());
+            }
+        }
+    }
+
+    // -- Clock hand & bitmap queries -----------------------------------------
+
+    /// Fast O(1) check whether `(owner, vpn)` is currently swapped out.
+    pub fn is_swapped(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let st = self.state.lock(&node);
+        st.owners.get(&owner).is_some_and(|o| o.swapped.contains(vpn))
+    }
+
+    /// True if `(owner, vpn)` is currently marked `evicting` (Pass A in flight).
+    pub fn is_evicting(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let st = self.state.lock(&node);
+        st.owners.get(&owner).is_some_and(|o| o.evicting.contains(vpn))
+    }
+
+    /// Number of swapped pages recorded for `owner`.
+    pub fn swapped_count(&self, owner: OwnerId) -> usize {
+        let node = LockNode::new();
+        let st = self.state.lock(&node);
+        st.owners.get(&owner).map_or(0, |o| o.swapped.len())
+    }
+
+    /// Read the per-owner block clock hand (safe to call under `PROC_TABLE(50)`
+    /// because `50 < 57`).
+    pub fn clock_hand(&self, owner: OwnerId) -> usize {
+        let node = LockNode::new();
+        let st = self.state.lock(&node);
+        st.owners.get(&owner).map_or(0, |o| o.clock_hand)
+    }
+
+    /// Persist the updated per-owner block clock hand (`50 < 57`).
+    pub fn set_clock_hand(&self, owner: OwnerId, hand: usize) {
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        st.owners.entry(owner).or_default().clock_hand = hand;
+    }
+
+    /// Number of pages currently between Pass A and Pass B.
+    pub fn in_flight_pass_a(&self) -> usize {
+        let node = LockNode::new();
+        self.state.lock(&node).in_flight_pass_a
+    }
+
+    // -- Pass A / Cancel / Pass B state transitions --------------------------
+
+    /// Mark `(owner, vpn)` as `evicting` during Pass A (legal under
+    /// `PROC_TABLE(50)` since `50 < 57`).  Returns `false` if already evicting
+    /// or currently paging in.
+    pub fn mark_evicting(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let mut guard = self.state.lock(&node);
+        let st = &mut *guard;
+        let entry = st.owners.entry(owner).or_default();
+        if entry.evicting.contains(vpn) || entry.paging_in.contains(vpn) {
+            return false;
+        }
+        entry.evicting.insert(vpn);
+        st.in_flight_pass_a += 1;
+        true
+    }
+
+    /// Cancel an in-flight Pass A eviction when a fault touches `(owner, vpn)`
+    /// (legal under `PROC_TABLE(50)`).  Returns `true` if `evicting` was set
+    /// and has now been cleared (caller restores the hardware leaf PTE).
+    pub fn cancel_evicting(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let mut guard = self.state.lock(&node);
+        let st = &mut *guard;
+        let Some(entry) = st.owners.get_mut(&owner) else {
+            return false;
+        };
+        if !entry.evicting.remove(vpn) {
+            return false;
+        }
+        st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(1);
+        self.stats.evict_canceled.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Clear `evicting` without counting a fault cancel (used when Pass B hits
+    /// `Incompressible` or `SwapFull` and keeps the page resident).
+    pub fn clear_evicting_stay_resident(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let mut guard = self.state.lock(&node);
+        let st = &mut *guard;
+        let Some(entry) = st.owners.get_mut(&owner) else {
+            return false;
+        };
+        if !entry.evicting.remove(vpn) {
+            return false;
+        }
+        st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(1);
+        true
+    }
+
+    /// Cancel all in-flight Pass A evictions on `owner` (called by `rfork`
+    /// under `PROC_TABLE(50)` before walking parent mappings) and return the
+    /// cancelled VPNs so the caller can restore their leaves.
+    pub fn cancel_all_evicting(&self, owner: OwnerId) -> Vec<u64> {
+        let node = LockNode::new();
+        let mut guard = self.state.lock(&node);
+        let st = &mut *guard;
+        let Some(entry) = st.owners.get_mut(&owner) else {
+            return Vec::new();
+        };
+        let vpns = entry.evicting.drain_all();
+        st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(vpns.len());
+        vpns
+    }
+
+    /// Atomically transition `(owner, vpn)` from `evicting` to `swapped`
+    /// inside Pass B's `PROC_TABLE(50) -> PageOut(57)` critical section.
+    /// Returns `true` iff `evicting` was still set (not cancelled or exited).
+    pub fn commit_evicting_to_swapped(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let mut guard = self.state.lock(&node);
+        let st = &mut *guard;
+        let Some(entry) = st.owners.get_mut(&owner) else {
+            return false;
+        };
+        if !entry.evicting.remove(vpn) {
+            return false;
+        }
+        st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(1);
+        entry.swapped.insert(vpn);
+        true
+    }
+
+    /// Execute Pass B for one candidate after the epoch has passed (or for a
+    /// count-1 private self-reclaim page whose local TLB was already flushed).
+    ///
+    /// Lock sequence (zero nesting of 55/56/57):
+    /// 1. Quick `is_evicting` check (`PageOut(57)`).
+    /// 2. `store.write_page_4k(pfn)` (`SwapStore(55)` alone).
+    /// 3. `index.insert(key, Swapped(handle))` (`SwapIndex(56)` alone).
+    /// 4. `commit_under_proc`: caller takes `[VmShared(30) ->] ProcTable(50)`,
+    ///    calls [`Self::commit_evicting_to_swapped`] (`PageOut(57)`), removes
+    ///    mapping record(s) if true, and drops locks.
+    /// 5. On cancel/exit during compression, rolls back `SwapIndex(56)` and
+    ///    `SwapStore(55)` cleanly.
+    pub fn finish_pass_b_one(
+        &self,
+        cand: &EvictCandidate,
+        is_fallback: bool,
+        commit_under_proc: impl FnOnce() -> bool,
+        restore_on_skip: impl FnOnce(),
+    ) -> PassBResult {
+        if !self.is_evicting(cand.owner, cand.vpn) {
+            return PassBResult::Canceled;
+        }
+        let pfn = (cand.pa >> 12) as usize;
+        let handle = match self.store.write_page_4k(pfn) {
+            Ok(h) => h,
+            Err(PagerError::Incompressible) => {
+                self.stats.incompressible.fetch_add(1, Ordering::Relaxed);
+                restore_on_skip();
+                return PassBResult::Incompressible;
+            }
+            Err(_) => {
+                self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+                restore_on_skip();
+                return PassBResult::SwapFull;
+            }
+        };
+
+        let key = cand.owner.anon_key(cand.vpn);
+        if self.index.insert(key, SwapEntry::Swapped(handle)).is_err() {
+            self.store.free_swap_slot(handle);
+            self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+            restore_on_skip();
+            return PassBResult::SwapFull;
+        }
+
+        if !commit_under_proc() {
+            let _ = self.index.remove(key);
+            self.store.free_swap_slot(handle);
+            return PassBResult::Canceled;
+        }
+
+        self.stats.pages_out.fetch_add(1, Ordering::Relaxed);
+        if is_fallback {
+            self.stats.fallback_pages_out.fetch_add(1, Ordering::Relaxed);
+        }
+        PassBResult::SwappedOut
+    }
+
+    // -- Page-in protocol ----------------------------------------------------
+
+    /// Begin a page-in lookup for `(owner, vpn)`.
+    ///
+    /// - Returns `NotSwapped` in O(1) when `owner.swapped` does not contain `vpn`.
+    /// - Serializes concurrent faulters on the same `(owner, vpn)` via `paging_in`
+    ///   (returning `Busy` to the second faulter).
+    /// - Otherwise returns `Swapped(handle)` or `Resident(pa)` with `paging_in`
+    ///   held until the caller calls one of `finish_page_in_*` or `abort_page_in`.
+    pub fn begin_page_in(&self, owner: OwnerId, vpn: u64) -> PageInLookup {
+        {
+            let node = LockNode::new();
+            let mut st = self.state.lock(&node);
+            let Some(entry) = st.owners.get_mut(&owner) else {
+                return PageInLookup::NotSwapped;
+            };
+            if !entry.swapped.contains(vpn) {
+                return PageInLookup::NotSwapped;
+            }
+            if entry.paging_in.contains(vpn) {
+                return PageInLookup::Busy;
+            }
+            entry.paging_in.insert(vpn);
+        }
+
+        match self.index.get(owner.anon_key(vpn)) {
+            Some(SwapEntry::Swapped(handle)) => PageInLookup::Swapped(handle),
+            Some(SwapEntry::Resident(pa)) => PageInLookup::Resident(pa.addr()),
+            None => {
+                self.abort_page_in(owner, vpn);
+                PageInLookup::NotSwapped
+            }
+        }
+    }
+
+    /// Decompress and CRC32C-verify `handle` into physical frame `dst_pfn`
+    /// (`SwapStore(55)` alone).  On `Corrupt`, increments `stats.corrupt_pages`
+    /// and never writes `dst_pfn`.
+    pub fn load_swapped_page(&self, handle: SwapHandle, dst_pfn: usize) -> Result<(), PagerError> {
+        let res = self.store.read_page_4k(handle, dst_pfn);
+        if res == Err(PagerError::Corrupt) {
+            self.stats.corrupt_pages.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Complete a private or shared-segment page-in after the caller has
+    /// mapped the restored frame and published its mapping record(s).
+    pub fn finish_page_in_swapped(&self, owner: OwnerId, vpn: u64, handle: SwapHandle) {
+        let _ = self.index.remove(owner.anon_key(vpn));
+        {
+            let node = LockNode::new();
+            let mut st = self.state.lock(&node);
+            if let Some(entry) = st.owners.get_mut(&owner) {
+                entry.swapped.remove(vpn);
+                entry.paging_in.remove(vpn);
+            }
+        }
+        if self.aliases.release(handle) {
+            self.store.free_swap_slot(handle);
+        }
+        self.stats.pages_in.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Transition an RFMEM swapped entry to `SwapEntry::Resident(pa)` after
+    /// loading `pa` from `old_handle` (Task 8), freeing `old_handle` once
+    /// unaliased.  `paging_in` stays held until either
+    /// [`Self::finish_rfmem_all_mapped`] or [`Self::abort_page_in`] is called.
+    pub fn publish_rfmem_resident(
+        &self,
+        space: SpaceId,
+        vpn: u64,
+        pa: u64,
+        old_handle: SwapHandle,
+    ) -> Result<(), &'static str> {
+        let key = AnonKey::private(space, vpn);
+        self.index.insert(key, SwapEntry::Resident(PhysAddr::new(pa)))?;
+        if self.aliases.release(old_handle) {
+            self.store.free_swap_slot(old_handle);
+        }
+        self.stats.pages_in.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Clear `SwapEntry::Resident(pa)` once every live member of the RFMEM
+    /// family has mapped `pa`.
+    pub fn finish_rfmem_all_mapped(&self, space: SpaceId, vpn: u64) {
+        let _ = self.index.remove(AnonKey::private(space, vpn));
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        if let Some(entry) = st.owners.get_mut(&OwnerId::Private(space)) {
+            entry.swapped.remove(vpn);
+            entry.paging_in.remove(vpn);
+        }
+    }
+
+    /// Release `paging_in` without clearing `swapped` (on allocation/map error
+    /// or when an RFMEM `Resident(pa)` entry stays published for remaining
+    /// siblings).
+    pub fn abort_page_in(&self, owner: OwnerId, vpn: u64) {
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        if let Some(entry) = st.owners.get_mut(&owner) {
+            entry.paging_in.remove(vpn);
+        }
+    }
+
+    // -- Fork aliasing (Task 8) ----------------------------------------------
+
+    /// Duplicate swapped pages of `src` into a fresh non-RFMEM child space
+    /// `dst` by aliasing each `SwapHandle` in [`SwapAliases`] (zero frames
+    /// allocated for swapped pages; copy semantics preserved on first fault).
+    ///
+    /// Any VPN for which `skip_vpn(vpn)` is true (e.g. a `SharedSegment`
+    /// range, which keeps its `SharedId` ownership) is skipped.  If an RFMEM
+    /// parent had a transitional `SwapEntry::Resident(pa)`, `copy_resident`
+    /// copies that frame eagerly for the non-RFMEM child.
+    pub fn fork_alias_swapped(
+        &self,
+        src: OwnerId,
+        dst: SpaceId,
+        skip_vpn: impl Fn(u64) -> bool,
+        mut copy_resident: impl FnMut(u64, u64) -> Result<(), &'static str>,
+    ) -> Result<usize, &'static str> {
+        let vpns = {
+            let node = LockNode::new();
+            let st = self.state.lock(&node);
+            match st.owners.get(&src) {
+                Some(entry) => entry.swapped.snapshot_all(),
+                None => return Ok(0),
+            }
+        };
+        if vpns.is_empty() {
+            return Ok(0);
+        }
+        let mut aliased = 0usize;
+        for vpn in vpns {
+            if skip_vpn(vpn) {
+                continue;
+            }
+            let Some(entry) = self.index.get(src.anon_key(vpn)) else {
+                continue;
+            };
+            match entry {
+                SwapEntry::Swapped(handle) => {
+                    self.aliases.acquire(handle);
+                    let dst_key = AnonKey::private(dst, vpn);
+                    if let Err(err) = self.index.insert(dst_key, SwapEntry::Swapped(handle)) {
+                        if self.aliases.release(handle) {
+                            self.store.free_swap_slot(handle);
+                        }
+                        return Err(err);
+                    }
+                    {
+                        let node = LockNode::new();
+                        let mut st = self.state.lock(&node);
+                        st.owners.entry(OwnerId::Private(dst)).or_default().swapped.insert(vpn);
+                    }
+                    aliased += 1;
+                }
+                SwapEntry::Resident(pa) => {
+                    copy_resident(vpn, pa.addr())?;
+                }
+            }
+        }
+        Ok(aliased)
+    }
+
+    // -- Epoch quarantine (MEM-23, D-08) -------------------------------------
+
+    /// Queue `pa` for deferred free once `smp::epoch_passed(epoch_seq)` is
+    /// true.  Returns `false` if the pre-allocated ring is full.
+    pub fn quarantine_push(&self, pa: PhysAddr, epoch_seq: u64) -> bool {
+        let node = LockNode::new();
+        self.state.lock(&node).quarantine.push(pa, epoch_seq)
+    }
+
+    /// Number of frames currently waiting in the epoch quarantine.
+    pub fn quarantine_len(&self) -> usize {
+        let node = LockNode::new();
+        self.state.lock(&node).quarantine.len()
+    }
+
+    /// Free every quarantined frame whose epoch has passed, returning the
+    /// number freed.  Drops `PageOut(57)` before invoking `free_frame`.
+    pub fn drain_quarantine(&self, mut free_frame: impl FnMut(PhysAddr)) -> usize {
+        let mut total = 0usize;
+        let mut batch = [PhysAddr::new(0); 64];
+        loop {
+            let n = {
+                let node = LockNode::new();
+                self.state.lock(&node).quarantine.pop_ready(&mut batch)
+            };
+            if n == 0 {
+                break;
+            }
+            for &pa in &batch[..n] {
+                free_frame(pa);
+            }
+            total += n;
+            self.stats.quarantine_drained.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        total
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global kernel pager kproc lifecycle & hooks (D-05, D-09, MEM-20/21/23)
+// ---------------------------------------------------------------------------
+
+/// Architecture callbacks driving the global kernel pager kproc.
+#[derive(Clone, Copy)]
+pub struct PagerHooks {
+    /// Frames needed to return free memory to the High-Water target (~15%).
+    pub deficit_to_target: fn() -> usize,
+    /// Drain epoch-passed frames from the quarantine ring; returns freed count.
+    pub drain_quarantine: fn() -> usize,
+    /// Current length of the epoch quarantine ring.
+    pub quarantine_len: fn() -> usize,
+    /// Reclaim up to `want` clean page-cache frames (unmapped freed at once,
+    /// mapped queued into quarantine under one epoch).
+    pub reclaim_clean_batch: fn(usize) -> usize,
+    /// Run Pass A -> `request_epoch()` -> wait `epoch_passed` -> Pass B over
+    /// up to `want` anonymous pages (private + RFMEM + shared segments).
+    pub reclaim_anon_batch: fn(usize) -> usize,
+    /// Increment the pager pass counter.
+    pub record_pass: fn(),
+}
+
+static PAGER_HOOKS: Lock<Option<PagerHooks>> = Lock::new("pager_hooks", None);
+static PAGER_PID: AtomicU64 = AtomicU64::new(0);
+static PAGER_STARTED: AtomicBool = AtomicBool::new(false);
+static PAGER_SLEEPING: AtomicBool = AtomicBool::new(false);
+static PAGER_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static FAULT_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Register the architecture's pager callbacks once during boot.
+pub fn set_pager_hooks(hooks: PagerHooks) {
+    let node = LockNode::new();
+    let mut guard = PAGER_HOOKS.lock(&node);
+    *guard = Some(hooks);
+}
+
+fn pager_hooks() -> Option<PagerHooks> {
+    let node = LockNode::new();
+    *PAGER_HOOKS.lock(&node)
+}
+
+/// Start the kernel pager process once (idempotent: a second call, such as
+/// `#c/swap` receiving `"start"` after boot, simply wakes the running pager).
+pub fn start_pager() -> Result<u64, &'static str> {
+    if PAGER_STARTED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        wake_pager();
+        return Ok(PAGER_PID.load(Ordering::Acquire));
+    }
+    match crate::kproc::kproc_create("pager", pager_entry) {
+        Ok(pid) => {
+            PAGER_PID.store(pid, Ordering::Release);
+            wake_pager();
+            Ok(pid)
+        }
+        Err(err) => {
+            PAGER_STARTED.store(false, Ordering::Release);
+            Err(err)
+        }
+    }
+}
+
+/// Wake the kernel pager if it is parked (lock-free fast path safe from
+/// `allocate_physpage`, CPU 0 timer tick, and `#c/swap`).
+pub fn wake_pager() {
+    PAGER_WAKE_PENDING.store(true, Ordering::SeqCst);
+    if PAGER_SLEEPING.load(Ordering::SeqCst) {
+        let pid = PAGER_PID.load(Ordering::Acquire);
+        if pid != 0 {
+            let _ = crate::kproc::wake(&[pid]);
+        }
+    }
+}
+
+/// Called from CPU 0's timer tick (`tick % 10 == 0`): drains epoch-passed
+/// quarantine frames and wakes the pager if memory is below target.
+pub fn on_cpu0_tick(tick: u64) {
+    if !tick.is_multiple_of(10) {
+        return;
+    }
+    let Some(hooks) = pager_hooks() else {
+        return;
+    };
+    let _ = (hooks.drain_quarantine)();
+    if (hooks.deficit_to_target)() > 0 || (hooks.quarantine_len)() > 0 {
+        wake_pager();
+    }
+}
+
+/// Wait briefly (up to [`FAULT_WAIT_MAX_MS`]) for the background pager /
+/// epoch quarantine to free a frame after a faulting process exhausted its own
+/// bounded self-reclaim (D-05).  Returns `Some(pa)` as soon as `try_alloc`
+/// succeeds, or `None` after `FAULT_WAIT_MAX_MS`.
+pub fn wait_for_pager_briefly(mut try_alloc: impl FnMut() -> Option<PhysAddr>) -> Option<PhysAddr> {
+    FAULT_WAITERS.fetch_add(1, Ordering::AcqRel);
+    wake_pager();
+    let step_ms = 2u64;
+    let steps = FAULT_WAIT_MAX_MS / step_ms;
+    let mut found = None;
+    for _ in 0..steps {
+        if let Some(hooks) = pager_hooks() {
+            let _ = (hooks.drain_quarantine)();
+        }
+        if let Some(pa) = try_alloc() {
+            found = Some(pa);
+            break;
+        }
+        wake_pager();
+        let _ = crate::kproc::sleep_ms(step_ms);
+    }
+    if found.is_none() {
+        if let Some(hooks) = pager_hooks() {
+            let _ = (hooks.drain_quarantine)();
+        }
+        found = try_alloc();
+    }
+    FAULT_WAITERS.fetch_sub(1, Ordering::AcqRel);
+    found
+}
+
+/// Entry point of the kernel pager process (`kproc`, D-05, D-09, MEM-20/21).
+///
+/// Reclaims cheapest-first to keep free frames at or above the High-Water
+/// target:
+/// 1. Drain epoch-passed quarantine frames.
+/// 2. Clean page-cache frames (unmapped without flush, mapped via epoch + quarantine).
+/// 3. Anonymous pages (Pass A -> zero-IPI epoch -> Pass B).
+///
+/// Sleeps 1 ms between active passes (never bounded by a 100 Hz tick) and
+/// parks via `kproc::block_here` when memory is above target and quarantine is
+/// empty.  Never returns; never issues a 9P RPC.
+pub fn pager_entry() -> ! {
+    loop {
+        let Some(hooks) = pager_hooks() else {
+            let _ = crate::kproc::sleep_ms(10);
+            continue;
+        };
+
+        let _ = (hooks.drain_quarantine)();
+        let deficit = (hooks.deficit_to_target)();
+        let qlen = (hooks.quarantine_len)();
+
+        if deficit == 0 && qlen == 0 && FAULT_WAITERS.load(Ordering::Acquire) == 0 {
+            PAGER_WAKE_PENDING.store(false, Ordering::SeqCst);
+            PAGER_SLEEPING.store(true, Ordering::SeqCst);
+            let still_idle = !PAGER_WAKE_PENDING.load(Ordering::SeqCst)
+                && (hooks.deficit_to_target)() == 0
+                && (hooks.quarantine_len)() == 0
+                && FAULT_WAITERS.load(Ordering::Acquire) == 0;
+            if still_idle {
+                let _ = crate::kproc::block_here();
+            }
+            PAGER_SLEEPING.store(false, Ordering::SeqCst);
+            continue;
+        }
+
+        if deficit > 0 || FAULT_WAITERS.load(Ordering::Acquire) > 0 {
+            (hooks.record_pass)();
+            let clean = (hooks.reclaim_clean_batch)(PAGER_BATCH_PAGES);
+            let _ = (hooks.drain_quarantine)();
+            let rem_deficit = (hooks.deficit_to_target)();
+            let anon = if rem_deficit > 0 || FAULT_WAITERS.load(Ordering::Acquire) > 0 {
+                (hooks.reclaim_anon_batch)(PAGER_BATCH_PAGES)
+            } else {
+                0
+            };
+            if clean == 0 && anon == 0 {
+                // Nothing could be reclaimed right now (e.g. zram full or all
+                // remaining pages pinned/incompressible); yield 1 ms so we
+                // never spin-burn a CPU.
+                let _ = crate::kproc::sleep_ms(1);
+                continue;
+            }
+        }
+
+        // Between active passes: 1 ms timed sleep (or immediate next pass when
+        // a faulter is actively waiting on frames).
+        if FAULT_WAITERS.load(Ordering::Acquire) == 0 || (hooks.quarantine_len)() > 0 {
+            let _ = crate::kproc::sleep_ms(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host tests (Tasks 7 & 8 pins on mock processes + HeapFrames)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framestore::test_frames::HeapFrames;
+    use crate::swap::{ARENA_BYTES, Lz4ZramPool, ZramFrameOps};
+    use ds::lz4::LZ4_PAGE_SIZE;
+    use std::sync::Mutex;
+
+    struct MockHw {
+        pages: Vec<[u8; LZ4_PAGE_SIZE]>,
+        free_list: Vec<usize>,
+        arenas: Vec<Option<Vec<u8>>>,
+        live_arenas: usize,
+        corrupt_next_arena_byte: bool,
+    }
+
+    static HW: Mutex<MockHw> = Mutex::new(MockHw {
+        pages: Vec::new(),
+        free_list: Vec::new(),
+        arenas: Vec::new(),
+        live_arenas: 0,
+        corrupt_next_arena_byte: false,
+    });
+    static HW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_hw(num_pages: usize) {
+        let mut hw = HW.lock().unwrap();
+        hw.pages = vec![[0u8; LZ4_PAGE_SIZE]; num_pages];
+        hw.free_list = (0..num_pages).rev().collect();
+        hw.arenas.clear();
+        hw.live_arenas = 0;
+        hw.corrupt_next_arena_byte = false;
+    }
+
+    fn hw_alloc_page() -> Option<usize> {
+        let mut hw = HW.lock().unwrap();
+        let pfn = hw.free_list.pop()?;
+        hw.pages[pfn].fill(0);
+        Some(pfn)
+    }
+
+    fn hw_free_page(pfn: usize) {
+        let mut hw = HW.lock().unwrap();
+        hw.free_list.push(pfn);
+    }
+
+    fn hw_ops() -> ZramFrameOps {
+        ZramFrameOps {
+            current_core_id: || 0,
+            alloc_arena_64k: || {
+                let mut hw = HW.lock().unwrap();
+                let idx = hw.arenas.len();
+                hw.arenas.push(Some(vec![0u8; ARENA_BYTES]));
+                hw.live_arenas += 1;
+                Some(idx)
+            },
+            free_arena_64k: |tok| {
+                let mut hw = HW.lock().unwrap();
+                let slot = &mut hw.arenas[tok];
+                assert!(slot.is_some(), "double arena free");
+                *slot = None;
+                hw.live_arenas -= 1;
+            },
+            read_phys_page: |pfn, dst| {
+                let hw = HW.lock().unwrap();
+                dst.copy_from_slice(&hw.pages[pfn]);
+            },
+            write_phys_page: |pfn, src| {
+                let mut hw = HW.lock().unwrap();
+                hw.pages[pfn].copy_from_slice(src);
+            },
+            read_arena_slice: |tok, off, dst| {
+                let hw = HW.lock().unwrap();
+                let arena = hw.arenas[tok].as_ref().unwrap();
+                dst.copy_from_slice(&arena[off..off + dst.len()]);
+            },
+            write_arena_slice: |tok, off, src| {
+                let mut hw = HW.lock().unwrap();
+                let corrupt = hw.corrupt_next_arena_byte;
+                hw.corrupt_next_arena_byte = false;
+                let arena = hw.arenas[tok].as_mut().unwrap();
+                arena[off..off + src.len()].copy_from_slice(src);
+                if corrupt {
+                    arena[off] ^= 0x40;
+                }
+            },
+        }
+    }
+
+    fn make_engine(zram_cap: usize) -> PageOutEngine<HeapFrames> {
+        let pool = Lz4ZramPool::new(hw_ops(), 2, zram_cap);
+        PageOutEngine::new(TieredSwapStore::new(pool))
+    }
+
+    fn fill_compressible(pfn: usize, tag: u32) {
+        let mut hw = HW.lock().unwrap();
+        let page = &mut hw.pages[pfn];
+        for (i, chunk) in page.chunks_exact_mut(4).enumerate() {
+            let val = if i % 16 < 12 { tag } else { tag.wrapping_add(i as u32) };
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    fn fill_incompressible(pfn: usize, seed: u64) {
+        let mut hw = HW.lock().unwrap();
+        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for b in hw.pages[pfn].iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+    }
+
+    /// Mock process table entry for host verification of Tasks 7 & 8.
+    struct MockProc {
+        space: SpaceId,
+        /// `vpn -> (pfn, leaf_present)`
+        mappings: BTreeMap<u64, (usize, bool)>,
+    }
+
+    impl MockProc {
+        fn new(engine: &PageOutEngine<HeapFrames>) -> Self {
+            Self { space: engine.alloc_space().unwrap(), mappings: BTreeMap::new() }
+        }
+    }
+
+    #[test]
+    fn vpn_set_handles_35bit_stack_vpns_without_truncation() {
+        let mut set = VpnSet::new();
+        assert!(set.is_empty());
+        // Low heap VPN and high 35-bit stack VPN that share identical low 32 bits.
+        let low_vpn: u64 = 0x0000_0000_ffff_0000;
+        let stack_vpn: u64 = 0x0000_0007_ffff_0000;
+        assert!(set.insert(stack_vpn));
+        assert!(set.contains(stack_vpn));
+        assert!(!set.contains(low_vpn), "35-bit stack VPN must not collide with low 32-bit VPN");
+        assert!(set.insert(low_vpn));
+        assert_eq!(set.len(), 2);
+        let drained = set.drain_range(stack_vpn, stack_vpn + 1);
+        assert_eq!(drained, vec![stack_vpn]);
+        assert!(!set.contains(stack_vpn));
+        assert!(set.contains(low_vpn));
+    }
+
+    /// Task 7 pin 1: private page (including 35-bit stack VA) and shared segment
+    /// page both page out through Pass A -> Pass B and return byte-for-byte.
+    #[test]
+    fn private_and_shared_pages_page_out_and_return_byte_for_byte() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(32);
+        let engine = make_engine(4 * ARENA_BYTES);
+
+        // Private 35-bit stack page.
+        let mut proc = MockProc::new(&engine);
+        let stack_vpn: u64 = 0x7_ffff_0005;
+        let pfn_priv = hw_alloc_page().unwrap();
+        fill_compressible(pfn_priv, 0xCAFE_0001);
+        let orig_priv = HW.lock().unwrap().pages[pfn_priv];
+        proc.mappings.insert(stack_vpn, (pfn_priv, true));
+
+        // Shared segment page.
+        let seg_id = SharedId { slot: 3, generation: 9 };
+        let seg_vpn: u64 = 17;
+        let pfn_seg = hw_alloc_page().unwrap();
+        fill_compressible(pfn_seg, 0xBEEF_0017);
+        let orig_seg = HW.lock().unwrap().pages[pfn_seg];
+        let mut seg_pages: BTreeMap<u64, usize> = BTreeMap::new();
+        seg_pages.insert(seg_vpn, pfn_seg);
+
+        // Pass A: mark evicting and clear leaf.
+        let owner_priv = OwnerId::Private(proc.space);
+        assert!(engine.mark_evicting(owner_priv, stack_vpn));
+        proc.mappings.get_mut(&stack_vpn).unwrap().1 = false;
+
+        let owner_seg = OwnerId::Shared(seg_id);
+        assert!(engine.mark_evicting(owner_seg, seg_vpn));
+        assert_eq!(engine.in_flight_pass_a(), 2);
+
+        // Pass B: compress, index, handoff, free physical frames.
+        let cand_priv = EvictCandidate {
+            owner: owner_priv,
+            vpn: stack_vpn,
+            va: (stack_vpn << 12) as usize,
+            pa: (pfn_priv as u64) << 12,
+            kind_code: 0,
+            pid: 1,
+            is_rfmem: false,
+        };
+        assert_eq!(
+            engine.finish_pass_b_one(
+                &cand_priv,
+                false,
+                || {
+                    if engine.commit_evicting_to_swapped(owner_priv, stack_vpn) {
+                        proc.mappings.remove(&stack_vpn);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                || unreachable!(),
+            ),
+            PassBResult::SwappedOut
+        );
+        hw_free_page(pfn_priv);
+
+        let cand_seg = EvictCandidate {
+            owner: owner_seg,
+            vpn: seg_vpn,
+            va: (seg_vpn << 12) as usize,
+            pa: (pfn_seg as u64) << 12,
+            kind_code: 0,
+            pid: 0,
+            is_rfmem: false,
+        };
+        assert_eq!(
+            engine.finish_pass_b_one(
+                &cand_seg,
+                false,
+                || {
+                    if engine.commit_evicting_to_swapped(owner_seg, seg_vpn) {
+                        seg_pages.remove(&seg_vpn);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                || unreachable!(),
+            ),
+            PassBResult::SwappedOut
+        );
+        hw_free_page(pfn_seg);
+
+        assert_eq!(engine.in_flight_pass_a(), 0);
+        assert_eq!(engine.store_stats().stored_pages, 2);
+        assert!(engine.is_swapped(owner_priv, stack_vpn));
+        assert!(engine.is_swapped(owner_seg, seg_vpn));
+
+        // Page-in private stack page into a fresh frame and verify bytes.
+        let PageInLookup::Swapped(h_priv) = engine.begin_page_in(owner_priv, stack_vpn) else {
+            panic!("expected Swapped for private page");
+        };
+        // Concurrent second faulter sees Busy.
+        assert_eq!(engine.begin_page_in(owner_priv, stack_vpn), PageInLookup::Busy);
+        let new_priv = hw_alloc_page().unwrap();
+        engine.load_swapped_page(h_priv, new_priv).expect("decompress private");
+        engine.finish_page_in_swapped(owner_priv, stack_vpn, h_priv);
+        assert_eq!(HW.lock().unwrap().pages[new_priv], orig_priv);
+        assert!(!engine.is_swapped(owner_priv, stack_vpn));
+
+        // Page-in shared segment page into a fresh frame and verify bytes.
+        let PageInLookup::Swapped(h_seg) = engine.begin_page_in(owner_seg, seg_vpn) else {
+            panic!("expected Swapped for shared seg page");
+        };
+        let new_seg = hw_alloc_page().unwrap();
+        engine.load_swapped_page(h_seg, new_seg).expect("decompress shared");
+        engine.finish_page_in_swapped(owner_seg, seg_vpn, h_seg);
+        assert_eq!(HW.lock().unwrap().pages[new_seg], orig_seg);
+
+        // Zero stored pages, zero arenas, empty index.
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(engine.store_stats().zram_arenas, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+        assert_eq!(engine.index.len(), 0);
+        assert_eq!(engine.pager_stats().pages_out, 2);
+        assert_eq!(engine.pager_stats().pages_in, 2);
+    }
+
+    /// Task 7 pin 2: a fault on an evicting page cancels Pass A, restores the
+    /// leaf, and Pass B skips (even if compression raced before commit).
+    #[test]
+    fn fault_on_evicting_page_cancels_and_pass_b_skips() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(16);
+        let engine = make_engine(4 * ARENA_BYTES);
+        let mut proc = MockProc::new(&engine);
+        let owner = OwnerId::Private(proc.space);
+        let vpn = 42u64;
+        let pfn = hw_alloc_page().unwrap();
+        fill_compressible(pfn, 0x1234_5678);
+        proc.mappings.insert(vpn, (pfn, true));
+
+        // Pass A clears leaf and marks evicting.
+        assert!(engine.mark_evicting(owner, vpn));
+        proc.mappings.get_mut(&vpn).unwrap().1 = false;
+
+        // Fault arrives before Pass B: cancels evicting and restores leaf.
+        assert!(engine.cancel_evicting(owner, vpn));
+        proc.mappings.get_mut(&vpn).unwrap().1 = true;
+        assert_eq!(engine.pager_stats().evict_canceled, 1);
+
+        // Pass B runs and skips cleanly.
+        let cand = EvictCandidate {
+            owner,
+            vpn,
+            va: (vpn << 12) as usize,
+            pa: (pfn as u64) << 12,
+            kind_code: 0,
+            pid: 1,
+            is_rfmem: false,
+        };
+        assert_eq!(
+            engine.finish_pass_b_one(&cand, false, || panic!("must not commit"), || panic!()),
+            PassBResult::Canceled
+        );
+        assert!(!engine.is_swapped(owner, vpn));
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+
+        // Also test cancel racing *during* Pass B compression (between write_page_4k and commit):
+        assert!(engine.mark_evicting(owner, vpn));
+        assert_eq!(
+            engine.finish_pass_b_one(
+                &cand,
+                false,
+                || {
+                    // Simulate fault cancelling right before commit acquires PROC_TABLE.
+                    assert!(engine.cancel_evicting(owner, vpn));
+                    engine.commit_evicting_to_swapped(owner, vpn)
+                },
+                || unreachable!(),
+            ),
+            PassBResult::Canceled
+        );
+        assert_eq!(engine.index.len(), 0);
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+    }
+
+    /// Task 7 pin 3: an incompressible page stays resident, clears evicting,
+    /// restores its leaf, and increments `incompressible` (not `swap_full`).
+    #[test]
+    fn incompressible_page_stays_resident_and_restores_leaf() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(16);
+        let engine = make_engine(4 * ARENA_BYTES);
+        let mut proc = MockProc::new(&engine);
+        let owner = OwnerId::Private(proc.space);
+        let vpn = 9u64;
+        let pfn = hw_alloc_page().unwrap();
+        fill_incompressible(pfn, 0xDEAD_BEEF);
+        proc.mappings.insert(vpn, (pfn, true));
+
+        assert!(engine.mark_evicting(owner, vpn));
+        proc.mappings.get_mut(&vpn).unwrap().1 = false;
+
+        let cand = EvictCandidate {
+            owner,
+            vpn,
+            va: (vpn << 12) as usize,
+            pa: (pfn as u64) << 12,
+            kind_code: 0,
+            pid: 1,
+            is_rfmem: false,
+        };
+        let mut restored = false;
+        let res = engine.finish_pass_b_one(
+            &cand,
+            false,
+            || panic!("incompressible must not commit"),
+            || {
+                assert!(engine.clear_evicting_stay_resident(owner, vpn));
+                proc.mappings.get_mut(&vpn).unwrap().1 = true;
+                restored = true;
+            },
+        );
+        assert_eq!(res, PassBResult::Incompressible);
+        assert!(restored);
+        assert!(proc.mappings[&vpn].1, "leaf restored");
+        assert!(!engine.is_evicting(owner, vpn));
+        assert!(!engine.is_swapped(owner, vpn));
+        assert_eq!(engine.pager_stats().incompressible, 1);
+        assert_eq!(engine.pager_stats().swap_full, 0);
+        assert_eq!(engine.index.len(), 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+    }
+
+    /// Task 7 pin 4: exit, `segfree`, and shared-segment release drain their
+    /// swapped sets to an empty index and zero zram arenas.
+    #[test]
+    fn exit_and_segfree_drain_to_empty_index_and_zero_arenas() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(64);
+        let engine = make_engine(4 * ARENA_BYTES);
+
+        let proc = MockProc::new(&engine);
+        let owner_priv = OwnerId::Private(proc.space);
+        let seg_id = SharedId { slot: 1, generation: 2 };
+        let owner_seg = OwnerId::Shared(seg_id);
+
+        for i in 0..20u64 {
+            let pfn = hw_alloc_page().unwrap();
+            fill_compressible(pfn, i as u32 + 100);
+            let owner = if i < 10 { owner_priv } else { owner_seg };
+            assert!(engine.mark_evicting(owner, i));
+            let cand = EvictCandidate {
+                owner,
+                vpn: i,
+                va: (i << 12) as usize,
+                pa: (pfn as u64) << 12,
+                kind_code: 0,
+                pid: 1,
+                is_rfmem: false,
+            };
+            assert_eq!(
+                engine.finish_pass_b_one(&cand, false, || engine.commit_evicting_to_swapped(owner, i), || panic!()),
+                PassBResult::SwappedOut
+            );
+            hw_free_page(pfn);
+        }
+        assert_eq!(engine.store_stats().stored_pages, 20);
+        assert!(engine.store_stats().zram_arenas >= 1);
+
+        // Partial segfree drains half of the shared segment.
+        assert_eq!(engine.drain_span(owner_seg, 10, 15, |_| {}), 5);
+        assert_eq!(engine.store_stats().stored_pages, 15);
+
+        // Process exit drains its private space; segment release drains the rest.
+        engine.release_space(proc.space, |_| {});
+        assert_eq!(engine.store_stats().stored_pages, 5);
+        engine.destroy_shared_seg(seg_id);
+
+        assert_eq!(engine.index.len(), 0);
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(engine.store_stats().zram_arenas, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+    }
+
+    /// Task 7 pin 5 + D-12: corrupt swap unit returns `PagerError::Corrupt`,
+    /// increments `corrupt_pages`, and leaves destination frame untouched.
+    #[test]
+    fn corrupt_swap_unit_is_rejected_and_counted() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(16);
+        let engine = make_engine(4 * ARENA_BYTES);
+        let proc = MockProc::new(&engine);
+        let owner = OwnerId::Private(proc.space);
+        let pfn = hw_alloc_page().unwrap();
+        fill_compressible(pfn, 0x55AA_55AA);
+
+        // Corrupt the compressed byte written to the arena.
+        HW.lock().unwrap().corrupt_next_arena_byte = true;
+        assert!(engine.mark_evicting(owner, 7));
+        let cand = EvictCandidate {
+            owner,
+            vpn: 7,
+            va: 7 << 12,
+            pa: (pfn as u64) << 12,
+            kind_code: 0,
+            pid: 1,
+            is_rfmem: false,
+        };
+        assert_eq!(
+            engine.finish_pass_b_one(&cand, false, || engine.commit_evicting_to_swapped(owner, 7), || panic!()),
+            PassBResult::SwappedOut
+        );
+        hw_free_page(pfn);
+
+        let PageInLookup::Swapped(handle) = engine.begin_page_in(owner, 7) else {
+            panic!("expected Swapped");
+        };
+        let dst = hw_alloc_page().unwrap();
+        HW.lock().unwrap().pages[dst].fill(0xCC);
+        assert_eq!(engine.load_swapped_page(handle, dst), Err(PagerError::Corrupt));
+        assert_eq!(HW.lock().unwrap().pages[dst], [0xCC; LZ4_PAGE_SIZE]);
+        assert_eq!(engine.pager_stats().corrupt_pages, 1);
+        engine.abort_page_in(owner, 7);
+        engine.release_space(proc.space, |_| {});
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+    }
+
+    /// Task 8 pins:
+    /// 1. Non-RFMEM fork aliases swapped pages; child reads parent's swapped
+    ///    page into a private frame while parent's copy survives; alias
+    ///    outlives one owner's exit and frees only when the last leaves.
+    /// 2. RFMEM sharers share `SpaceId` and see `Resident(pa)` until all map.
+    #[test]
+    fn fork_non_rfmem_alias_and_rfmem_resident_sharing() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(32);
+        let engine = make_engine(4 * ARENA_BYTES);
+
+        // --- Part 1: Non-RFMEM fork aliasing ---
+        let parent = MockProc::new(&engine);
+        let p_owner = OwnerId::Private(parent.space);
+        let pfn = hw_alloc_page().unwrap();
+        fill_compressible(pfn, 0xFACE_B00C);
+        let orig = HW.lock().unwrap().pages[pfn];
+
+        assert!(engine.mark_evicting(p_owner, 10));
+        let cand = EvictCandidate {
+            owner: p_owner,
+            vpn: 10,
+            va: 10 << 12,
+            pa: (pfn as u64) << 12,
+            kind_code: 0,
+            pid: 1,
+            is_rfmem: false,
+        };
+        assert_eq!(
+            engine.finish_pass_b_one(&cand, false, || engine.commit_evicting_to_swapped(p_owner, 10), || panic!()),
+            PassBResult::SwappedOut
+        );
+        hw_free_page(pfn);
+
+        // Fork child without RFMEM: aliases parent's swapped page with 0 frames.
+        let child = MockProc::new(&engine);
+        let c_owner = OwnerId::Private(child.space);
+        assert_eq!(
+            engine.fork_alias_swapped(p_owner, child.space, |_| false, |_, _| Ok(())).unwrap(),
+            1
+        );
+        assert!(engine.is_swapped(c_owner, 10));
+        assert_eq!(engine.store_stats().stored_pages, 1, "single shared compressed slot");
+
+        // Parent exits FIRST -> alias keeps compressed slot alive for child!
+        engine.release_space(parent.space, |_| {});
+        assert_eq!(engine.store_stats().stored_pages, 1, "alias outlived parent exit");
+
+        // Child faults it back byte-for-byte -> now last owner, slot frees!
+        let PageInLookup::Swapped(ch) = engine.begin_page_in(c_owner, 10) else {
+            panic!("child must see Swapped");
+        };
+        let c_pfn = hw_alloc_page().unwrap();
+        engine.load_swapped_page(ch, c_pfn).unwrap();
+        engine.finish_page_in_swapped(c_owner, 10, ch);
+        assert_eq!(HW.lock().unwrap().pages[c_pfn], orig);
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+        engine.release_space(child.space, |_| {});
+
+        // --- Part 2: RFMEM shared space + Resident(pa) handoff ---
+        let rf_space = engine.alloc_space().unwrap();
+        engine.acquire_space(rf_space).unwrap(); // 2 RFMEM members
+        let rf_owner = OwnerId::Private(rf_space);
+
+        let pfn2 = hw_alloc_page().unwrap();
+        fill_compressible(pfn2, 0x9988_7766);
+        let orig2 = HW.lock().unwrap().pages[pfn2];
+        assert!(engine.mark_evicting(rf_owner, 20));
+        let cand2 = EvictCandidate {
+            owner: rf_owner,
+            vpn: 20,
+            va: 20 << 12,
+            pa: (pfn2 as u64) << 12,
+            kind_code: 0,
+            pid: 2,
+            is_rfmem: true,
+        };
+        assert_eq!(
+            engine.finish_pass_b_one(&cand2, false, || engine.commit_evicting_to_swapped(rf_owner, 20), || panic!()),
+            PassBResult::SwappedOut
+        );
+        hw_free_page(pfn2);
+
+        // Member A faults it in and publishes Resident(pa) for Member B.
+        let PageInLookup::Swapped(rh) = engine.begin_page_in(rf_owner, 20) else {
+            panic!("RFMEM member A sees Swapped");
+        };
+        let restored_pfn = hw_alloc_page().unwrap();
+        let restored_pa = (restored_pfn as u64) << 12;
+        engine.load_swapped_page(rh, restored_pfn).unwrap();
+        assert_eq!(HW.lock().unwrap().pages[restored_pfn], orig2);
+        engine.publish_rfmem_resident(rf_space, 20, restored_pa, rh).unwrap();
+        // Compressed slot is already freed; Resident(pa) stays until B maps.
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        engine.abort_page_in(rf_owner, 20); // release paging_in while B hasn't mapped yet
+
+        // Member B faults on the same VPN and receives Resident(restored_pa)!
+        assert_eq!(engine.begin_page_in(rf_owner, 20), PageInLookup::Resident(restored_pa));
+        engine.finish_rfmem_all_mapped(rf_space, 20);
+        assert!(!engine.is_swapped(rf_owner, 20));
+        assert_eq!(engine.index.len(), 0);
+
+        // Releasing both RFMEM members recycles the space cleanly.
+        engine.release_space(rf_space, |_| {});
+        engine.release_space(rf_space, |_| {});
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+    }
+
+    /// Quarantine holds frames until every online CPU has acked the epoch
+    /// (MEM-23, D-08).
+    #[test]
+    fn quarantine_holds_frames_until_epoch_passes() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(8);
+        let engine = make_engine(2 * ARENA_BYTES);
+
+        let mut q = Quarantine::new(4);
+        let cur = smp::current_epoch();
+        // A future sequence that has not yet been acked by online CPUs stays held,
+        // while an already-passed sequence drains immediately.
+        assert!(q.push(PhysAddr::new(0x1000), cur));
+        assert_eq!(q.oldest_seq(), Some(cur));
+        let mut out = [PhysAddr::new(0); 4];
+        if smp::epoch_passed(cur) {
+            assert_eq!(q.pop_ready(&mut out), 1);
+            assert_eq!(out[0], PhysAddr::new(0x1000));
+        }
+
+        // Engine quarantine push + drain at an already-passed sequence (0).
+        assert!(engine.quarantine_push(PhysAddr::new(0x2000), 0));
+        assert!(engine.quarantine_push(PhysAddr::new(0x3000), 0));
+        assert_eq!(engine.quarantine_len(), 2);
+        let mut freed = Vec::new();
+        assert_eq!(engine.drain_quarantine(|pa| freed.push(pa)), 2);
+        assert_eq!(freed, vec![PhysAddr::new(0x2000), PhysAddr::new(0x3000)]);
+        assert_eq!(engine.quarantine_len(), 0);
+        assert_eq!(engine.pager_stats().quarantine_drained, 2);
+    }
+}

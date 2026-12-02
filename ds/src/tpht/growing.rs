@@ -536,6 +536,26 @@ impl<const WORDS: usize, S: TphtStore<WORDS>> GrowingTpht<WORDS, S> {
         self.stable(|me| me.current.get()?.shard.read_slot(slot_id))
     }
 
+    /// Visit every entry in home block `block` (both home slots and spilled
+    /// chain) while the caller holds the consumer's structural lock so no step
+    /// can move or retire tables concurrently (plan 17-02 anonymous clock
+    /// selection).  Out-of-range `block` is a no-op.
+    pub fn walk_block_held(&self, block: usize, mut f: impl FnMut(u64, [u64; WORDS])) {
+        if let Some(old) = self.old.get()
+            && block >= self.watermark.load(Ordering::Relaxed)
+            && block < old.blocks()
+        {
+            old.shard.for_each_home_in_block(block, |value: [u64; WORDS]| f(value[0], value));
+            old.shard.for_each_spilled_in_block(block, &mut f);
+        }
+        if let Some(current) = self.current.get()
+            && block < current.blocks()
+        {
+            current.shard.for_each_home_in_block(block, |value: [u64; WORDS]| f(value[0], value));
+            current.shard.for_each_spilled_in_block(block, &mut f);
+        }
+    }
+
     /// The value under `key` in the table that holds its home block now:
     /// the old table's while that block has not moved, the current one's
     /// after.
