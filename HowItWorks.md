@@ -367,6 +367,56 @@ aarch64 in its smoke gate.
   it.  The arch evictors call `reclaim(.., target)` once per reclaim batch
   — taking up to `target` victims, each flushed and freed in turn — and
   `evict_one` is its one-victim form.
+- **Swap at 4 KiB** (17-02, `MEM-20`..`MEM-23`): anonymous memory (private
+  `Data`/`Bss`/`Stack`/`Tos`, RFMEM-shared `Data`/`Bss`, and `SharedSegment`
+  pages) pages out to a compressed LZ4+CRC32C pool in RAM and comes back byte
+  for byte on both x86_64 and aarch64.  Four portable safe modules carry the
+  machinery under `#![forbid(unsafe_code)]`:
+  - `port/src/kproc.rs` (`MEM-20`, D-05/D-16): the general kernel-process
+    primitive (`kproc_create` lifted out of `dev_churn` on both arches,
+    printing `kproc: pager pid=2` at boot) and one block/wake/timed-sleep hook
+    registry shared with `devpipe`.
+  - `port/src/smp.rs` (`MEM-23`, D-08): zero-IPI generational TLB epochs
+    (`request_epoch` bumps `SHOOTDOWN_SEQ` + `FULL_FLUSH_SEQ`, flushes locally,
+    and returns without IPI; remote CPUs ack on CR3/`TTBR0_EL1` reload or on
+    their timer tick/lock poll).  Explicit unmaps retain eager
+    `request_shootdown` (which drains any pending local epoch before advancing
+    its own ack).  Mapped clean page-cache frames reclaimed by the pager wait
+    in a 512-slot pre-allocated `Quarantine` ring until `epoch_passed(seq)`
+    and are drained by the pager and CPU 0's tick.
+  - `port/src/swapindex.rs` + `port/src/swap.rs` + `ds/src/lz4.rs` (D-02/D-07/
+    D-11/D-12/D-19/D-20): D-19 lock ranks `SwapStore = 55`, `SwapIndex = 56`,
+    `PageOut = 57` (strictly between `ProcTable = 50` and `RunQueue = 60`,
+    never nesting).  `SwapIndex` holds `SwapHandle` / RFMEM `Resident(pa)`
+    entries in a `GrowingTpht` backed by non-evicting frames (`ArchFramesNoEvict`)
+    with lock-free lookups, keyed by `AnonKey` (`SharedId` for shared segments;
+    dual `SpaceId` on `Proc` — `private_space` for `Stack`/`Tos` and private
+    heap, `shared_data_space` allocated lazily on first `rfork(RFMEM)`).
+    `Lz4ZramPool` packs 4 KiB pages compressed by `ds::lz4` (safe Rust,
+    ~1.8 GiB/s encode, ~1.7 GiB/s decode on host) plus a 4-byte hardware
+    CRC32C trailer into 64 KiB (16-frame) arenas across 14 size classes (capped
+    by `zram=<size>` or D-20 machine-class defaults), with a `BlockSwapDevice`
+    hook seam answering `swap: no block device` until Phase 13.
+  - `port/src/pageout.rs` + `{x86_64,aarch64}/src/swap_arch.rs` + `#c/swap` in
+    `port/src/devcons.rs` (`MEM-21`, `MEM-22`): the background `pager` kproc
+    runs Pass A (second-chance clock via hardware `PTE_A` on x86_64 and
+    software Access Flag `AF` faults on aarch64, D-10 heavy-tier first, marks
+    `evicting` in a 35-bit banded `VpnSet`, clears leaves while keeping
+    `mapping_log` intact) → one `request_epoch()` → Pass B (compress, index,
+    commit `evicting -> swapped`, free physical frames immediately; faults
+    hitting an evicting page cancel Pass A and restore the leaf).  Faults under
+    pressure self-reclaim up to 32 count-1 own private pages (local
+    `invlpg`/`tlbi vae1is`, zero IPI/epoch) before waiting briefly for the
+    pager and dying with the exact D-13 death string (`out of memory: zram full`
+    or `out of memory: nothing to page`).  Non-RFMEM forks alias swapped
+    handles in `SwapAliases`; exit, `exec`, segment release, and `segfree`
+    drain their spans to zero stored pages and zero arenas.  On aarch64,
+    zram copies use boot-pre-mapped `SWAP_ALIAS_VA` (zero `KERNEL_VM` lock) and
+    inactive user table walks switch only the calling CPU's private `TTBR0_EL1`
+    so every user root table's slot 511 remains permanently self-recursive.
+    `#c/swap` serves the donor's 7-line status block plus `zram:` and `pager:`
+    lines, accepts idempotent `"start"`, and refuses decimal fds after an
+    `iseve()` check.
 - **TCP and UDP over IPv6** (09-06): every socket is built in both
   families from the conv's 16-byte addresses — tcp's connect and its
   listen pop, udp's bind, write, receive and headers-mode prefix — so a

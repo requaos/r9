@@ -254,14 +254,14 @@ Plans:
   4. `#c/swap` reads the donor's status block, `start` kicks the pager, and a boot token sizes the pool.
   5. A frame the pager clears is not overwritten until every CPU has passed the epoch; an explicit unmap still flushes first.
   6. A 2 MiB window of a shared segment takes an aligned block at its 64th fault, one leaf for every holder, on both architectures; it leaves and returns to swap as one unit.
-**Plans:** 1/3 executed
+**Plans:** 2/3 executed
 
 Plans:
 - [x] 17-01-PLAN.md — The clock sweep in the page cache (`MEM-19`, done 2026-12-02; `b660255`, `25f97d7`, `67b4107`)
-- [ ] 17-02-PLAN.md — Swap at 4 KiB: the kernel process, the epoch, compressed RAM, the pager, `#c/swap` (`MEM-20`, `MEM-21`, `MEM-22`, `MEM-23`)
+- [x] 17-02-PLAN.md — Swap at 4 KiB: the kernel process, the epoch, compressed RAM, the pager, `#c/swap` (`MEM-20`, `MEM-21`, `MEM-22`, `MEM-23`, done 2026-12-02; `c23947b`..`cd86953`, `17-02-SUMMARY.md`; GREEN twice on both arches at `-smp 2`, 10/10 regression gates, Miri clean)
 - [ ] 17-03-PLAN.md — The 2 MiB block class: allocation, not collapse (`MEM-24`)
 
-**Open questions**: Edits under `port/src` need owner approval (diff-first throughout).  The lock ranks are placed by the owner (D-19: `SwapStore` 55, `SwapIndex` 56, `PageOut` 57), as are the compressed pool's defaults (D-20).  The swap index is built on the growing frame-backed table, not the chained table the two documents name (17-02, section C); told to the owner.  A block device tier, swap to a file server and authenticated disk units wait for Phase 13's driver, the std and factotum (D-02, D-12 of the phase's `17-CONTEXT.md`).  Landing sites `port/src/{kproc,swapindex,swap,pageout}.rs`, `ds/src/lz4.rs` and `nix/gates/swap-r9*.sh` do not exist at HEAD.
+**Open questions**: Edits under `port/src` need owner approval (diff-first throughout).  A block device tier, swap to a file server and authenticated disk units wait for Phase 13's driver, the std and factotum (D-02, D-12 of the phase's `17-CONTEXT.md`).
 
 ### v3.3 Harvey Userland Port - Track P (Planned)
 
@@ -387,7 +387,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
 | 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 7/16 | Paused for Phase 17 (09-01..09-06 + 09-05b done; resumes at 09-07/09-08) | - |
-| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 1/3 | Executing (17-01 done 2026-12-02, clock sweep in page cache; next: 17-02) | - |
+| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 2/3 | Executing (17-01, 17-02 done 2026-12-02; next: 17-03) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |

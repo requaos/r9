@@ -758,6 +758,45 @@ table's `Box::from_raw` and the published pointer's `as_ref`) — eight
 `unsafe` tokens before and after, none of them this plan's; `cargo xtask
 check`'s unsafe gate is green on the tree with it.
 
+**Plan 17-02 — swap at 4 KiB (2026-12-02; `c23947b`..`cd86953`): zero sites in
+`ds/` and `port/`; +13 lint-visible sites in `x86_64/` and +20 in `aarch64/`.**
+- `ds/`: **0 new sites.**  `ds/src/lz4.rs` is mounted under `#[forbid(unsafe_code)]`;
+  `ds/src/tpht/growing.rs::walk_block_held` is safe code; `ds/src/tpht` keeps
+  its 8 `unsafe` tokens unchanged.
+- `port/`: **0 new sites.**  All four new modules (`kproc.rs`, `swapindex.rs`,
+  `swap.rs`, `pageout.rs`) carry `#[forbid(unsafe_code)]`; no fifth floor
+  module is added; `smp.rs`, `proclog.rs`, `palloc.rs`, `devpipe.rs`, and
+  `devcons.rs` add zero `unsafe` blocks.
+- `x86_64/`: **+12 blocks + 1 `unsafe impl`**, all with concrete `// SAFETY:`
+  contracts verified by `clippy::undocumented_unsafe_blocks = deny`:
+  - `cpu.rs` (+2 blocks): SSE4.2 `crc32q`/`crc32b` inline asm in `crc32c_hw`.
+  - `maplog.rs` (+1 `unsafe impl Frames for ArchFramesNoEvict`): non-evicting
+    frame supplier for `SwapIndex`.
+  - `proc.rs` (+2 blocks): atomic `pte_load` and `pte_test_and_clear_accessed`
+    on live leaf PTE slots.
+  - `swap_arch.rs` (+8 blocks): publish-once `ENGINE` deref, direct-map
+    `copy_nonoverlapping` for page/arena reads and writes (4), RFMEM
+    `FamilyArm` member derefs (2), and direct-map page copy (1).
+- `aarch64/`: **+19 blocks + 1 `unsafe impl`**, all with concrete `// SAFETY:`
+  contracts verified by `clippy::undocumented_unsafe_blocks = deny`:
+  - `maplog.rs` (+1 `unsafe impl Frames for ArchFramesNoEvict`): non-evicting
+    frame supplier for `SwapIndex`.
+  - `registers.rs` (+3 blocks): `ID_AA64ISAR0_EL1` feature read and ARMv8
+    `crc32cx`/`crc32cb` inline asm in `crc32c_hw`.
+  - `swap_arch.rs` (+12 blocks): publish-once `ENGINE` deref (1),
+    `copy_nonoverlapping` through boot-mapped `SWAP_ALIAS_VA` (4),
+    `with_user_leaf_mut` / `root_table` derefs under `PROC_TABLE` (5), and
+    RFMEM `FamilyArm` member derefs (2).
+  - `usermem.rs` (+1 block): per-page pinned user byte read in
+    `UserString::copy_from` after residency enforcement.
+  - `vm.rs` (+2 blocks): `load_ttbr0_local` (per-CPU `TTBR0_EL1` switch with
+    local `tlbi vmalle1; dsb nsh; isb` replacing shared slot-511 mutation on
+    `RootPageTableType::User`, `cd86953`) and `ensure_user_leaf_accessed`
+    (volatile `AF=1` update + `dsb ishst; isb`).
+All three CI clippy legs exit 0 under `undocumented_unsafe_blocks = deny` at
+unchanged warning counts (`ds` 2, `port` 43, `x86_64` 16 / `q35cpu` 32,
+`aarch64` `virtshell` 50).
+
 The lint contract's R7 (its module documentation) keeps the heap-backed store out
 of every kernel crate's production code.
 

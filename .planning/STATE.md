@@ -5,17 +5,17 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 17
 current_phase_name: Memory Reclaim - Eviction, Swap and Large Pages
 status: executing
-stopped_at: plan 17-01 (MEM-19, clock sweep in the page cache) executed and landed on main (b660255, 25f97d7, 67b4107, unpushed), GREEN twice across host/x86_64/aarch64; next: plan 17-02 (swap at 4 KiB)
-last_updated: "2026-12-02T13:30:00.000Z"
+stopped_at: plan 17-02 (MEM-20..23, 4 KiB zram swap, kproc, zero-IPI epoch, pager, #c/swap) executed and landed on main (c23947b..cd86953, unpushed), GREEN twice on x86_64 KVM+TCG and aarch64 TCG at -smp 2; next: push word, then plan 17-03 (2 MiB block class)
+last_updated: "2026-12-02T22:00:00.000Z"
 last_activity: 2026-12-02
-last_activity_desc: pushed cd9aed7..281e3f4 (STD-K05, Phase 5 stop 4 cleared, 09-01 console findings closed); executed and landed plan 17-01 (b660255, 25f97d7, 67b4107) with GREEN twice and 64-seed Miri over ds/src/tpht; next: plan 17-02
-state_head: 67b4107
+last_activity_desc: executed and landed plan 17-02 (c23947b..cd86953: ds::lz4, zero-IPI epoch + TCG fix, kproc, swapindex + D-19 ranks, Lz4ZramPool + CRC32C, pageout + quarantine, #c/swap, arch wiring + aarch64 per-CPU TTBR0_EL1, swapstress + 2-CPU gates); GREEN twice on both arches, 10/10 regression gates, Miri clean; next: plan 17-03
+state_head: cd86953
 progress:
   total_phases: 3
   completed_phases: 0
   total_plans: 19
-  completed_plans: 8
-  percent: 42
+  completed_plans: 9
+  percent: 47
 ---
 
 # Project State
@@ -25,15 +25,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-25)
 
 **Core value:** The OS boots to rio on QEMU q35 at every commit.
-**Current focus:** Phase 17 — Memory Reclaim: swap at 4 KiB (plan 17-02, next after 17-01)
+**Current focus:** Phase 17 — Memory Reclaim: 2 MiB block class (plan 17-03, next after 17-02)
 
 ## Current Position
 
 Phase: 17 (Memory Reclaim — eviction, swap and large pages), begun at the owner's word 2026-12-01;
 Phase 9 (the std) at 7 of 16, paused by the owner for it; Phase 5 approved complete 2026-12-01
-Plans: Phase 17, 1 of 3 — 17-01 done 2026-12-02 (`b660255`, `25f97d7`, `67b4107`), 17-02 next; Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
-Status: 17-01 landed on `main` (unpushed); ready for push word and plan 17-02
-Last activity: 2026-12-02 — `cd9aed7..281e3f4` pushed; plan 17-01 (MEM-19: clock nibble protocol in FlattenedTphtShard, capped home-only GrowingTpht, queue-less clock PageCache, arch cap/hooks/batch `reclaim`) landed on `main` (`b660255`, `25f97d7`, `67b4107`), GREEN twice across host tests, aarch64 host tests, and all 6 x86_64/aarch64 boot gates.
+Plans: Phase 17, 2 of 3 — 17-01 done 2026-12-02 (`b660255`..`9a5429a`, pushed), 17-02 done 2026-12-02 (`c23947b`..`cd86953`, unpushed), 17-03 next; Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
+Status: 17-02 landed on `main` (unpushed); ready for push word and plan 17-03
+Last activity: 2026-12-02 — plan 17-02 (`MEM-20`..`MEM-23`: safe `ds::lz4` @ 1,838/1,697 MiB/s, zero-IPI TLB epoch + TCG fix `dcd8600`, `kproc` primitive, `SwapIndex` + D-19 ranks 55/56/57, `Lz4ZramPool` + HW CRC32C, `PageOutEngine` + quarantine, `#c/swap`, x86_64 & aarch64 wiring + per-CPU `TTBR0_EL1` fix `cd86953`, `swapstress` + 2-CPU swap gates) landed on `main` (`c23947b`..`cd86953`), GREEN twice on x86_64 KVM+TCG and aarch64 TCG, 10/10 regression gates, `cargo xtask test` ×2 (1,520/0/4), `a64-host-tests` (92/0 + 108/0), all 3 CI clippy legs at baseline, and Miri clean over `ds::lz4` and `ds::tpht::growing`.
+Before that, 2026-12-02 — `cd9aed7..281e3f4` and plan 17-01 (`b660255..9a5429a`, MEM-19 clock sweep in the page cache) pushed.
 Before that, 2026-12-01 — Phase 17's records pushed (`d3a3335`, `ebcbaf8`; CI on `d3a3335` green,
 the first run of plan 09-06's kernel changes); STD-K05 ticked; Phase 5's stop 4 cleared by the
 owner (the aarch64 HVF series passed); the order and the pool's defaults accepted (D-19, D-20).

@@ -1,0 +1,183 @@
+# Plan 17-02 — Task 1 verification & RED pins (`main` at `9a5429a`)
+
+## Task 1: Architectural facts verified on `main` at `9a5429a` (2026-12-02)
+
+### 1. TLB state on process migration & aarch64 `tlbi ...is` (Section B)
+- **x86_64:** No PCIDs (`x86_64/src/proc.rs:753`). Every context exit leaves the
+  process's PML4 before switching off its kernel stack: `sched()` (`:2965`),
+  `reschedule()` (`:2794`), and `sched_from_moribund()` (`:3249`) all call
+  `leave_proc_table()` (loads `bootpml4` into CR3, flushing all non-global
+  entries). `pick_next()` (`:3199`) calls `switch_cr3(p.pml4_pa)`. `Proc::on_cpu`
+  guarantees a process executes on at most one CPU at a time.
+  **Result:** A count-1 private page of the currently running process has
+  translations ONLY in the current CPU's TLB. The fault fallback's local `invlpg`
+  with zero IPI and zero epoch is sound on x86_64.
+- **aarch64:** No ASIDs (`aarch64/src/vm.rs:866`). Unlike x86_64, `block()`
+  (`aarch64/src/proc.rs:2565`) and `reschedule()` (`:2421`) do not switch
+  `TTBR0_EL1` away before idling, so an idle CPU's `TTBR0_EL1` can still name the
+  last process it ran. However, every TLB invalidation in `aarch64/src/vm.rs`
+  (`tlbi_vae1is`, `invalidate_all_tlb_entries`, `switch`) and `aarch64/src/smp.rs`
+  (`local_tlb_flush`) executes ARMv8 Inner Shareable broadcasts
+  (`dsb ishst; tlbi vae1is/vmalle1is; dsb ish; isb`), which hardware broadcasts
+  to every PE in the Inner Shareable domain before `dsb ish` completes.
+  **Result:** (a) Local `tlbi vae1is` for a count-1 private page in the fault
+  fallback purges every PE's TLB in hardware (even an idle CPU with stale TTBR0)
+  with zero IPI and zero epoch. (b) On aarch64, explicit unmaps do not strictly
+  need SGI 1 for TLB coherence alone; keeping `request_shootdown` for explicit
+  unmaps preserves the portable SMP-07 shootdown contract and synchronizes remote
+  IRQ-masked sections, while page-out uses the zero-IPI epoch (`request_epoch`).
+
+### 2. Kernel access to a swapped user page — `UserSlice` residency (Risk 1)
+- Both `x86_64/src/usermem.rs` and `aarch64/src/usermem.rs` fuse validation,
+  `fault::ensure_user_resident(proc, start, end, writable)`, and
+  `pin_user_span(proc, va, len)` (`PinGuard`) inside `UserSlice::new` and
+  `UserSliceMut::new`.
+- `ensure_user_resident` (`x86_64/src/fault.rs:442`, `aarch64/src/fault.rs:447`)
+  calls the same `page_in_from_image` / `page_in_zeroed` / `page_in_attached`
+  paths as `user_fault`. Once Task 7 teaches `page_in_zeroed` and
+  `page_in_attached` to page in swapped pages, `UserSlice::new` and
+  `UserSliceMut::new` automatically restore swapped pages and pin them across
+  any syscall sleep — no full swapped-set drain before syscalls is needed.
+- **Hazard caught (`validated_only`):** Both architectures exposed
+  `UserSlice::validated_only` (skipping `ensure_user_resident` and `PinGuard`)
+  for stack ranges: the syscall argument block at `SP+8`, `copy_exec_args` argv
+  slots, and `NOTED`'s saved `note_ureg`. Before swap, stack pages were never
+  evicted. Once stack pages can be paged out (D-01), a concurrent pager could
+  evict those stack pages between user write / `deliver_notes` and syscall read.
+  Closed in Task 7 (`fe37b0a`) by routing those call sites through
+  `UserSlice::new` and forcing residency + per-page pinning in
+  `UserString::copy_from`.
+
+### 3. Blocking inside a user page fault (Risk 2)
+- **x86_64:** `intrcommon` (`x86_64/src/trap.rs:437-443`) builds `Ureg` on the
+  proc's `kstack`, preserves the frame pointer in callee-saved `%rbx` across
+  `callq trap`, and `trap()` (`:877-883`) reads `CR2` into a Rust local before
+  calling `fault::user_fault(trap_frame, cr2)`. A `proc::sched()` inside
+  `user_fault` parks the proc's kernel stack via `swtch`, migrates safely to any
+  CPU on wake, unwinds back through `trap()` → `intrcommon`, and `iretq` retries
+  the faulting instruction.
+- **aarch64:** `trap.S` (`:140-198`) builds `TrapFrame` on `SP_EL1` (the proc's
+  `kstack`), stores it in `PerCpu::cur_frame`, and `trap()` (`:644-683`) reads
+  `ESR_EL1`/`FAR_EL1` into Rust locals before calling `fault::user_fault`.
+  `trap_return` reloads `sp` from `PerCpu::cur_frame` and `eret`s to retry.
+- **Two fixes required (applied in Task 2 / Task 7):**
+  1. Neither `x86_64::proc::sched()` (`:2946`) nor `aarch64::proc::block()`
+     (`:2565`) previously saved `cur.frame = read_curframe()` (unlike
+     `reschedule()` which does at `x86_64:2784` and `aarch64:2437`). Saving
+     `cur.frame` when `!cur.is_kproc && !cf.is_null()` guarantees `pick_next`
+     always restores the live `#PF`/abort frame into `cur_frame` after migration.
+  2. `user_fault` holds `mut proc: ProcGuard` (`*mut Proc`). Any blocking path
+     inside `user_fault` drops `ProcGuard` before calling `sched()`/`block()`
+     (which acquires its own `ProcGuard`) so no two `&mut Proc` references alias.
+
+### 4. Epoch / eager-shootdown interleaving invariant (caught before Task 3)
+- `port::smp::request_shootdown(Some(va))` overwrites `SHOOTDOWN_VA` under
+  `SHOOTDOWN_CLAIM`. If an eager single-page shootdown ran immediately after a
+  lazy `request_epoch()` released `SHOOTDOWN_CLAIM`, a remote CPU that had not
+  yet acked the epoch would read `Some(va)` instead of `0` (full flush) and ack
+  both generations with only a single-page flush.
+- Fix in Task 3: track `FULL_FLUSH_SEQ: AtomicU64` (set on `request_epoch()` and
+  `request_shootdown(None)`). In `poll_shootdown_if_pending()`, whenever
+  `ack < FULL_FLUSH_SEQ`, force `local_tlb_flush(None)` regardless of the latest
+  `SHOOTDOWN_VA`. Table-reload acks read `shootdown_seq_before_flush()` (Acquire)
+  before CR3/TTBR0 reload and call `ack_full_flush(seq)` (Release) after it.
+
+---
+
+## Wave 1 RED pins (before diffs on `9a5429a`)
+
+### Task 4 (`ds/src/lz4.rs`)
+- No `ds::lz4` module exists in `ds/src/lib.rs` at `9a5429a` (`error[E0433]: failed to resolve: could not find 'lz4' in 'ds'`).
+
+### Task 3 (`port/src/smp.rs` epoch)
+- No `request_epoch`, `epoch_passed`, `current_epoch`, `shootdown_seq_before_flush`, or `ack_full_flush` exist in `port/src/smp.rs` at `9a5429a`.
+
+### Task 2 (`port/src/kproc.rs` + arch `kproc_create`)
+- No `port/src/kproc.rs` module exists at `9a5429a`; `seed_kernel_context` is gated behind `#[cfg(dev_churn)]` on both `x86_64/src/proc.rs:2666` and `aarch64/src/proc.rs:2346`; `Proc` has no `is_kproc` field; `kproc_create` does not exist on either architecture.
+
+---
+
+## Wave 2 RED pins (before diffs on `6150849`)
+
+### Task 5 (`port/src/swapindex.rs` + D-19 lock ranks in `port/src/smp.rs`)
+- `LockRank` in `port/src/smp.rs` has no `SwapStore` (55), `SwapIndex` (56), or `PageOut` (57) variants at `6150849`.
+- No `port/src/swapindex.rs` module exists (`AnonKey`, `SpaceId`, `SpaceTable`, `SwapHandle`, `SwapEntry`, `SwapIndex`, `SwapAliases` absent).
+
+### Task 6 (`port/src/swap.rs` + arch CRC32C hooks)
+- No `port/src/swap.rs` module exists (`Lz4ZramPool`, `TieredSwapStore`, `BlockSwapDevice`, `PagerError`, `crc32c`, `parse_zram_bootarg`, `default_zram_bytes` absent).
+- Neither `x86_64/src/cpu.rs` nor `aarch64/src/registers.rs` exposes a hardware CRC32C helper.
+
+---
+
+## Wave 3 RED pins (Tasks 7, 8, 9) @ `1d485fc`
+- Task 7: `port/src/pageout.rs` absent; `GrowingTpht::walk_block_held` and `ProcLog::for_each_in_block_held` absent; `PTE_A` absent on x86_64; `PageAlloc::alloc_clean_no_evict` absent.
+- Task 8: `private_space` / `shared_data_space` absent on `Proc` on both architectures.
+- Task 9: `#c/swap` (`QID_SWAP`) absent in `port/src/devcons.rs`.
+- Task 7/10 baseline: D-13 OOM death strings (`out of memory: zram full`, `out of memory: nothing to page`) absent.
+
+---
+
+## Wave 4 RED pins (Task 10 + IG-V01 live SMP defect catches)
+
+### Task 10 RED pin: `/bin/swapstress` on pre-swap kernel `f5bab97` (`palloc_max_frames=4096`, `-smp 2`)
+```
+% /bin/swapstress
+swapstress: start managed=1024 target=1432 (private=716 shared=716)
+swapstress: dirtied 1432 pages (private=716 shared=716, half noise)
+swapstress: mid-swap: 0 memory
+swapstress: mid-swap: 4096 pagesize
+swapstress: mid-swap: 0 kernel
+swapstress: mid-swap: 0/0 user
+swapstress: mid-swap: 0/0 swap
+swapstress: mid-swap: 0/0 kernel malloc
+swapstress: mid-swap: 0/0 kernel draw
+swapstress: mid-swap: zram: bytes=0 arenas=0
+swapstress: mid-swap: pager: passes=0 out=0 in=0 incompressible=0 full=0 quarantine=0 epoch=0
+swapstress: verified 1432 pages byte-for-byte
+shared segment 0.1: released, pages 716, frames back 716
+swapstress: rfork failed: rfork: page alloc failed
+process 6 exited: "rfork failed"
+churngate: heap exit 1323008 33554432
+%
+```
+(No `#c/swap` arch hooks registered on `f5bab97`, so `0/0 swap`, `zram: bytes=0 arenas=0`, `pager: passes=0`, and Step B failed with `rfork: page alloc failed`.)
+
+### Wave 4 IG-V01 RED catch #1: x86_64 TCG `-smp 2` false epoch ack in `port/src/smp.rs` (at `51fae46`, fixed in `dcd8600`)
+- Live x86_64 TCG `-smp 2` (`qemu64` and `max`; `-smp 1` passed):
+  ```
+  user trap: unhandled vector 6 pc=0x204972 addr=0x204970
+  shared segment 0.1: released, pages 1919, frames back 1919
+  process 9 exited: "sys: trap"
+  ```
+  and under `-d int` trace:
+  ```
+  1011: v=0e e=0014 i=0 cpl=3 IP=0023:0000000000201174 ... CR2=0000000000201174
+  1012: v=0d e=0000 i=0 cpl=3 IP=0023:0000000000200352 ... CCS=00007ffffe4cd000 CCD=00007ffffe4cd05a CCO=ADDB
+  ```
+  CPU 1 (`swapstress`) called `request_shootdown` immediately after CPU 0 (`pager`) posted `request_epoch()` and released `SHOOTDOWN_CLAIM`; `SHOOTDOWN_CLAIM.swap(true)` succeeded on the first try without calling `poll_shootdown_if_pending()`, advancing `SHOOTDOWN_ACK[1]` past `FULL_FLUSH_SEQ` without running `local_tlb_flush(None)`. CPU 0 drained quarantine and freed `0x200000`'s frame while CPU 1 still held it in its TLB.
+- Host RED pin on `51fae46` before `dcd8600`:
+  ```
+  thread 'smp::tests::request_shootdown_flushes_pending_epoch_before_pre_acking_self' panicked at port/src/smp.rs:1445:9:
+  initiator must flush pending epoch before pre-acking itself
+  test result: FAILED. 0 passed; 1 failed
+  ```
+
+### Wave 4 IG-V01 RED catch #2: aarch64 TCG `-smp 2` shared slot-511 race in `aarch64/src/vm.rs` (at `dcd8600`, fixed in `cd86953`)
+- Live aarch64 TCG `-smp 2` during Step B `rfork_copy`:
+  ```
+  fault: text page-in va=0x10000
+  TrapFrame {
+      x0: 0x0000ffffffe00000,
+      x3: 0x0000000000010000,
+      x27: 0x0060000040036703,
+      x28: 0xffff800042a30000,
+      x30: 0xffff800040088e14,
+      pc: 0xffff8000400879b0,
+      ...
+  }
+  esr_el1: EsrEl1 { iss: 0x00000007, il: true, ec: Ok(DataAbortSameEl), iss2: 0x00 }
+  far_el1: 0x0000ffffffe00000
+  Unhandled interrupt
+  kernel halted
+  ```
+  Symbolized: `pc` = `<aarch64::vm::Table>::next_mut` (`aarch64/src/vm.rs:389`), called from `Table::map_to`. While CPU 0 (`swapstress`, `TTBR0 = 0x42a30000`) ran `rfork_copy` (`(*child.root_table).map_to`), the temp-recursive dance mutated `proc10.root_table.entries[511]` to point to `child.root_table`; concurrently CPU 1 (`pager`, `TTBR0 = 0x40036000`) ran `evict_user_frame(proc10)`, walked `proc10.root_table` through `proc10.root_table.entries[511]`, got diverted into `child.root_table` (`entries[0] == 0`), and faulted at `0x0000ffffffe00000` (`iss = 7`, Level 3 translation fault). Fixed in `cd86953` by switching per-CPU `TTBR0_EL1` instead of mutating shared `entries[511]`.
