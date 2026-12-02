@@ -37,3 +37,6 @@ pub mod clientset;
 // attribute at the top of slab.rs itself (Phase 5 D-09).
 #[forbid(unsafe_code)]
 pub mod slab;
+// The 17-02 safe 4 KiB LZ4 raw block codec (MEM-21, D-12): zero unsafe.
+#[forbid(unsafe_code)]
+pub mod lz4;
