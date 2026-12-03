@@ -1360,7 +1360,7 @@ fn demote_window(
 /// their own CPUs.
 pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa: u64) -> bool {
     #[cfg(not(test))]
-    if pagealloc::free_frames_approx() < 16 {
+    if pagealloc::free_frames_approx() < 8 {
         return false;
     }
     let Some(segment) = segment(id) else {

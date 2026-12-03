@@ -1980,81 +1980,88 @@ fn page_out_one_block_for_self(
 
     for id in order {
         let owner = OwnerId::Shared(id);
-        let mut picked: Option<BlockEvictCandidate> = None;
-        sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
-            let node = LockNode::new();
-            let table = PROC_TABLE.lock(&node);
-            let blocks = seg_pages.block_count();
-            for blk in 0..blocks {
-                if picked.is_some() {
-                    break;
-                }
-                seg_pages.for_each_in_block_held(blk, |rec| {
-                    if picked.is_some() || !rec.is_block {
-                        return;
+        for _attempt in 0..8 {
+            let mut picked: Option<BlockEvictCandidate> = None;
+            sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                let blocks = seg_pages.block_count();
+                for blk in 0..blocks {
+                    if picked.is_some() {
+                        break;
                     }
-                    if exclude == Some((id, rec.offset)) {
-                        return;
-                    }
-                    let pa = rec.frame;
-                    if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
-                        return;
-                    }
-                    let base_vpn = (rec.offset >> 12) as u64;
-                    if !e.mark_evicting(owner, base_vpn) {
-                        return;
-                    }
-                    for p in table.procs.iter().flatten() {
-                        if p.state == ProcState::Moribund {
-                            continue;
+                    seg_pages.for_each_in_block_held(blk, |rec| {
+                        if picked.is_some() || !rec.is_block {
+                            return;
                         }
-                        let Some(base) = sharedseg::attached_base(p, id) else { continue };
-                        let va = base + rec.offset;
-                        if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va)
-                            && sz == PAGE_SIZE_2M
-                        {
-                            let pte = pte_load(slot);
-                            if pte & PTE_P != 0 && (pte & PTE_2M_ADDR_MASK) == pa {
-                                pte_swap_zero_block(slot);
-                                invlpg(va);
+                        if exclude == Some((id, rec.offset)) {
+                            return;
+                        }
+                        let pa = rec.frame;
+                        if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
+                            return;
+                        }
+                        let base_vpn = (rec.offset >> 12) as u64;
+                        if !e.mark_evicting(owner, base_vpn) {
+                            return;
+                        }
+                        for p in table.procs.iter().flatten() {
+                            if p.state == ProcState::Moribund {
+                                continue;
+                            }
+                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                            let va = base + rec.offset;
+                            if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va)
+                                && sz == PAGE_SIZE_2M
+                            {
+                                let pte = pte_load(slot);
+                                if pte & PTE_P != 0 && (pte & PTE_2M_ADDR_MASK) == pa {
+                                    pte_swap_zero_block(slot);
+                                    invlpg(va);
+                                }
                             }
                         }
-                    }
-                    picked = Some(BlockEvictCandidate {
-                        id,
-                        win_off: rec.offset,
-                        base_vpn,
-                        block_pa: pa,
+                        picked = Some(BlockEvictCandidate {
+                            id,
+                            win_off: rec.offset,
+                            base_vpn,
+                            block_pa: pa,
+                        });
                     });
-                });
-            }
-        });
-
-        let Some(bcand) = picked else { continue };
-        port::smp::request_shootdown(None);
-        let mut refs_to_release = 0usize;
-        let res = e.finish_pass_b_block(
-            owner,
-            bcand.base_vpn,
-            bcand.block_pa,
-            true,
-            alloc_handle_table_frame,
-            write_handle_table_frame,
-            free_handle_table_frame,
-            || commit_pass_b_block(e, &bcand, &mut refs_to_release),
-            || restore_pass_b_block(e, &bcand),
-        );
-        if res == PassBResult::SwappedOut {
-            let mut last = false;
-            for _ in 0..refs_to_release {
-                if release_user_page(bcand.block_pa) {
-                    last = true;
                 }
+            });
+
+            let Some(bcand) = picked else { break };
+            port::smp::request_shootdown(None);
+            let mut refs_to_release = 0usize;
+            let res = e.finish_pass_b_block(
+                owner,
+                bcand.base_vpn,
+                bcand.block_pa,
+                true,
+                alloc_handle_table_frame,
+                write_handle_table_frame,
+                free_handle_table_frame,
+                || commit_pass_b_block(e, &bcand, &mut refs_to_release),
+                || restore_pass_b_block(e, &bcand),
+            );
+            if res == PassBResult::SwappedOut {
+                let mut last = false;
+                for _ in 0..refs_to_release {
+                    if release_user_page(bcand.block_pa) {
+                        last = true;
+                    }
+                }
+                if last {
+                    free_phys_block(bcand.block_pa);
+                }
+                return true;
+            } else if res == PassBResult::Incompressible
+                && sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa)
+            {
+                continue;
             }
-            if last {
-                free_phys_block(bcand.block_pa);
-            }
-            return true;
+            break;
         }
     }
     false
