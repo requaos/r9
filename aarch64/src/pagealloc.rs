@@ -188,7 +188,7 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
         return allocate_physpage_no_evict();
     }
     if page_alloc().free_frames_approx() <= SWAP_RESERVE_FRAMES {
-        let _ = crate::swap_arch::evict_re_readable_then_anon(32);
+        let _ = crate::swap_arch::evict_for_swap_reserve(32);
     }
     let res = page_alloc().alloc_clean(zero_frame, crate::swap_arch::evict_re_readable_then_anon);
     if page_alloc().deficit_to_target() > 0 {

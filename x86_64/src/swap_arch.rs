@@ -894,17 +894,47 @@ fn alloc_phys_block_for_page_in(
 static IN_ALLOC_RECLAIM: [AtomicBool; port::smp::MAX_CPUS] =
     [const { AtomicBool::new(false) }; port::smp::MAX_CPUS];
 
-/// Unified `PageAlloc::alloc_clean` evictor callback: reclaims clean image
-/// pages first (cheapest); if none are available and we are in a user process,
-/// drains epoch-quarantined frames, runs bounded self-reclaim of this process's
-/// own count-1 anonymous pages, and finally waits briefly for the background
-/// pager (covering `mapping_log`/`segment.pages` table growth and page-table
-/// allocations under pressure as well as data faults).
-pub(crate) fn evict_re_readable_then_anon(target: usize) -> usize {
-    let clean = proc::evict_re_readable_pages(target);
-    if clean > 0 {
+/// Minimum droppable clean text/image pages left resident during proactive
+/// reserve-cushion and background clean reclaim while `free > 16`.  Prevents
+/// executing code that spans two text pages from ping-pong evicting its own
+/// text while free frames remain.  True exhaustion (`alloc_clean` at 0 free)
+/// still calls `evict_re_readable_then_anon` and evicts all droppable pages.
+const RESERVE_CLEAN_FLOOR: usize = 8;
+
+/// Proactive reserve-cushion reclaim called from `allocate_physpage` when
+/// `free_frames_approx() <= SWAP_RESERVE_FRAMES`.  No-op when swap is inactive;
+/// keeps `RESERVE_CLEAN_FLOOR` hot text pages in `PAGE_CACHE` and falls through
+/// to inline anonymous reclaim whenever clean eviction falls short of `target`.
+pub(crate) fn evict_for_swap_reserve(target: usize) -> usize {
+    if engine().is_none() {
+        return 0;
+    }
+    let droppable = port::palloc::cache_stats().droppable as usize;
+    let clean = if droppable > RESERVE_CLEAN_FLOOR {
+        proc::evict_re_readable_pages((droppable - RESERVE_CLEAN_FLOOR).min(target))
+    } else {
+        0
+    };
+    if clean >= target {
         return clean;
     }
+    clean + reclaim_anon_inline(target.saturating_sub(clean).max(FALLBACK_BATCH_PAGES))
+}
+
+/// Unified `PageAlloc::alloc_clean` evictor callback: reclaims clean image
+/// pages first (cheapest); if clean eviction did not satisfy `target` and swap
+/// is active, falls through to inline anonymous reclaim (quarantine drain,
+/// bounded self-reclaim of count-1 anonymous pages / whole self blocks, and a
+/// brief pager wait).
+pub(crate) fn evict_re_readable_then_anon(target: usize) -> usize {
+    let clean = proc::evict_re_readable_pages(target);
+    if clean >= target {
+        return clean;
+    }
+    clean + reclaim_anon_inline(target.saturating_sub(clean).max(FALLBACK_BATCH_PAGES))
+}
+
+fn reclaim_anon_inline(target: usize) -> usize {
     let Some(e) = engine() else {
         return 0;
     };
@@ -1139,7 +1169,16 @@ fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
 fn pager_reclaim_clean_batch(want: usize) -> usize {
     let Some(cache) = crate::pagealloc::page_cache() else { return 0 };
     let Some(e) = engine() else { return 0 };
-    let victims = cache.reclaim(crate::pagealloc::is_pinned, proc::evict_user_frame, want);
+    let budget = if crate::pagealloc::free_frames_approx() > 16 {
+        let droppable = port::palloc::cache_stats().droppable as usize;
+        if droppable <= RESERVE_CLEAN_FLOOR {
+            return 0;
+        }
+        (droppable - RESERVE_CLEAN_FLOOR).min(want)
+    } else {
+        want
+    };
+    let victims = cache.reclaim(crate::pagealloc::is_pinned, proc::evict_user_frame, budget);
     if victims.is_empty() {
         return 0;
     }
