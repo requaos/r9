@@ -197,11 +197,18 @@ pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     if crate::vm::holding_kernel_vm() {
         return allocate_physpage_no_evict();
     }
-    if page_alloc().deficit_to_target() > 0 && free_4k_frames() <= SWAP_RESERVE_FRAMES {
+    // One reading of the pool serves both the reserve check before the
+    // allocation and the pager's wake after it.  Until 2026-12-03 every
+    // allocation took `PAGE_ALLOC` twice for them (three times under
+    // pressure).  A pool exactly at its target is one frame short after
+    // this allocation and no wake says so here; the tick's wake (every
+    // ten ticks, while any deficit stands) covers it.
+    let below_target = page_alloc().deficit_to_target() > 0;
+    if below_target && free_4k_frames() <= SWAP_RESERVE_FRAMES {
         let _ = crate::swap_arch::evict_for_swap_reserve(32);
     }
     let res = page_alloc().alloc_clean(zero_frame, crate::swap_arch::evict_re_readable_then_anon);
-    if page_alloc().deficit_to_target() > 0 {
+    if below_target {
         port::pageout::wake_pager();
     }
     let pa = res?;
