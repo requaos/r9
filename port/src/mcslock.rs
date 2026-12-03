@@ -156,6 +156,16 @@ impl<T> OnceStatic<T> {
         }
     }
 
+    /// Replace the published value.  The caller is alone with every
+    /// reader of what the two values name (the page allocator re-seeds
+    /// under its own lock): a reader that loaded the old one keeps a live
+    /// reference, since a published value is `&'static` and is never
+    /// dropped.
+    pub fn republish(&self, val: &'static T) {
+        let p = val as *const T as *mut T;
+        self.ptr.store(p, Ordering::Release);
+    }
+
     /// The published value, or None before publication.
     pub fn get(&self) -> Option<&'static T> {
         let p = self.ptr.load(Ordering::Acquire);

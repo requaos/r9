@@ -478,8 +478,9 @@ pub fn unpin_frame(pfn: u32) -> Result<(), PageAllocError> {
     page_alloc().unpin_frame(pfn)
 }
 
-/// Whether a physical page is pinned.  Legal from `PAGE_CACHE` (Rank 20):
-/// ascending to `PAGE_ALLOC` (70) is the documented order.
+/// Whether a physical page is pinned.  A load: it takes no lock, so it is
+/// legal wherever it is called (under `PAGE_CACHE`, Rank 20, as the pager
+/// calls it page by page).
 pub fn is_pinned(pa: PhysAddr) -> bool {
     let ptr = PAGE_ALLOC.load(Ordering::Acquire);
     if ptr.is_null() {

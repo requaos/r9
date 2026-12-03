@@ -6,19 +6,20 @@
 //! - `dirty` — a frame that is free but not yet zeroed,
 //! - `clean` — a zeroed frame ready to hand out,
 //! - `active` — a frame handed out and not yet freed,
-//! - `pinned` — a frame some kernel path holds across a sleep (MEM-10).
+//! - a pin — a frame some kernel path holds across a sleep (MEM-10).  Not
+//!   a pool bitmap: a count per frame, taken with no lock (`PinCounts`).
 //!
 //! The evictable set is the exact set algebra
 //! `Evictable = Dirty \ (Pinned ∪ Active)` (D-14, D-21): a pinned or active
-//! frame can never be selected for reclaim.  Nested pins work through a
-//! count per pinned frame; `is_pinned` takes `PAGE_ALLOC` (Rank 70), so it
-//! is legal from `PAGE_CACHE` (Rank 20) — the documented order is
-//! ascending — and no path holds `PAGE_ALLOC` while taking `PAGE_CACHE`.
-//! The counts live in a map that holds an entry per pinned frame and
-//! nothing for the rest: until 2026-11-27 there was a `u32` for every
-//! frame of the machine's whole address span, allocated at boot from the
-//! fixed kernel heap — 100 MiB of it on a 100 GiB machine, all of it at
-//! 32 GiB (.planning/SCALE-AUDIT.md, M5).
+//! frame can never be selected for reclaim.  Nested pins work through the
+//! count.  A pin, an unpin and `is_pinned` take no lock (until 2026-12-03
+//! each took `PAGE_ALLOC`), so `is_pinned` is legal wherever it is called,
+//! under `PAGE_CACHE` (Rank 20) as the pager calls it.  The counts live one
+//! table per 256 MiB chunk, made when the chunk's first frame is pinned:
+//! neither the dense `u32` per frame the allocator had until 2026-11-27 —
+//! 100 MiB of it on a 100 GiB machine, all of it at 32 GiB, from the
+//! then-fixed heap (.planning/SCALE-AUDIT.md, M5) — nor the map with an
+//! entry per pinned frame that replaced it, a heap node and a lock a pin.
 //!
 //! The High-Water Pager zeroes dirty frames in batches *outside* the
 //! `PAGE_ALLOC` lock and holds about 15% of managed memory clean — up to
@@ -41,15 +42,15 @@
 //! `-smp 2` gate can drive the evictor deterministically while QEMU `-m`
 //! stays large enough for the static `.bss` and initrd.
 
-use alloc::collections::btree_map::Entry;
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cmp::Ordering as Cmp;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use ds::roaring::RoaringBitmap;
 
-use crate::mcslock::{IrqLockGuard, IrqSpinLock, LockNode};
+use crate::mcslock::{IrqLockGuard, IrqSpinLock, LockNode, OnceStatic};
 use crate::mem::{PhysAddr, PhysRange};
 use crate::pagealloc::PageAllocError;
 use crate::smp::{current_cpu_id, LockRank, MAX_CPUS};
@@ -62,6 +63,12 @@ use crate::superpage::{self, SuperpageResidency};
 /// PAGE_ALLOC held, so the reverse nesting would be a cycle), and from
 /// inside that lock the growth would take it again.
 static INSIDE: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+
+// How many times this thread has entered the critical section (tests).
+#[cfg(test)]
+thread_local! {
+    static ENTERS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 /// Whether the calling cpu is inside the page allocator's critical
 /// section (it holds PAGE_ALLOC).
@@ -417,14 +424,9 @@ struct PoolState {
     clean: RoaringBitmap,
     dirty: RoaringBitmap,
     active: RoaringBitmap,
-    pinned: RoaringBitmap,
     /// Every frame the allocator manages — the bound each frame number
     /// is checked against; empty before `init_ranges`.
     managed: RoaringBitmap,
-    /// The pin count of each frame that has one: an entry per pinned
-    /// frame and none for the rest, so nothing here scales with the
-    /// machine's size.  A frame with an entry is in `pinned` too.
-    pin_counts: BTreeMap<u32, u32>,
     total_managed: usize,
     low_water: usize,
     target_clean: usize,
@@ -457,9 +459,7 @@ impl PoolState {
             clean: RoaringBitmap::new(),
             dirty: RoaringBitmap::new(),
             active: RoaringBitmap::new(),
-            pinned: RoaringBitmap::new(),
             managed: RoaringBitmap::new(),
-            pin_counts: BTreeMap::new(),
             total_managed: 0,
             low_water: LOW_WATER_MIN,
             target_clean: 0,
@@ -499,15 +499,17 @@ impl PoolState {
         self.clean.len() as usize + self.clean_blocks_count() * FRAMES_PER_BLOCK
     }
 
-    fn free_equiv_frames(&self) -> usize {
+    /// `pinned`: how many frames hold a pin, as [`PinCounts::total`]
+    /// reads it (the counts are not under this lock).
+    fn free_equiv_frames(&self, pinned: usize) -> usize {
         self.clean.len() as usize
-            + self.dirty.len().saturating_sub(self.pinned.len()) as usize
+            + self.dirty.len().saturating_sub(pinned as u64) as usize
             + (self.blocks_free.len() as usize) * FRAMES_PER_BLOCK
     }
 
     /// Graduate window `w` into `blocks_free` if it is complete, has empty
     /// residency, and all 512 frames are in `clean` with none pinned.
-    fn try_form_block(&mut self, w: u32) -> bool {
+    fn try_form_block(&mut self, pins: &PinCounts, w: u32) -> bool {
         if !self.complete_windows.contains(w)
             || self.blocks_free.contains(w)
             || self.blocks_active.contains(w)
@@ -525,13 +527,13 @@ impl PoolState {
         let end = base + FRAMES_PER_BLOCK as u32;
         if !self.clean.contains(base)
             || !self.clean.contains(end - 1)
-            || self.pinned.contains(base)
-            || self.pinned.contains(end - 1)
+            || pins.holds(base)
+            || pins.holds(end - 1)
         {
             return false;
         }
         for pfn in base + 1..end - 1 {
-            if !self.clean.contains(pfn) || self.pinned.contains(pfn) {
+            if !self.clean.contains(pfn) || pins.holds(pfn) {
                 return false;
             }
         }
@@ -556,9 +558,189 @@ fn low_water(total: usize) -> usize {
     (total * 5 / 100).clamp(LOW_WATER_MIN, LOW_WATER_MAX)
 }
 
+/// The chunk a pin table covers, as the pool bitmaps' chunks are: 256 MiB,
+/// named by a frame number's high bits (`pfn >> 16`).
+const PIN_CHUNK_SHIFT: u32 = 16;
+const PIN_CHUNK_FRAMES: usize = 1 << PIN_CHUNK_SHIFT;
+
+/// The pin count of each frame, with no lock over it.
+///
+/// A pin is taken for every syscall's argument block and for every page of
+/// a user buffer, and looked at for every page the pager scans.  Until
+/// 2026-12-03 each of those took `PAGE_ALLOC` (Rank 70), found the frame
+/// in a map and set or cleared its bit in a fourth pool bitmap: the one
+/// lock on a syscall's hot path, twice over for a buffer.
+///
+/// The counts are atomics: a pin is one `fetch_update`, an unpin another,
+/// `is_pinned` a load.  They live in a table of 65,536 `AtomicU16` per
+/// 256 MiB chunk of the managed span, made when the chunk's first frame
+/// is pinned and never freed.  A machine pays 128 KiB for each chunk that
+/// has ever held a pinned frame and 8 bytes for each of the rest, so
+/// nothing here scales with the machine until it pins there — not the
+/// dense `u32` per frame of the whole address span that SCALE-AUDIT's M5
+/// removed, and not a heap node per pin either.
+///
+/// The tables and the managed map are published through [`OnceStatic`]:
+/// written by `init_ranges` under `PAGE_ALLOC` (once at boot; again when
+/// a test re-seeds) and read with one atomic load by the lock-free paths.
+/// A count is `u16`: a 65,536th holder of one frame is refused by name.
+struct PinCounts {
+    /// One cell per chunk of the span.
+    index: OnceStatic<PinIndex>,
+    /// The managed frames as stretches: the lock-free paths' bound.
+    managed: OnceStatic<ManagedStretches>,
+    /// How many frames hold a pin — what the `pinned` pool's length was.
+    total: AtomicUsize,
+}
+
+struct PinIndex {
+    /// The chunk of the span's first frame; a frame's cell is
+    /// `(pfn >> PIN_CHUNK_SHIFT) - first_chunk`.
+    first_chunk: u32,
+    chunks: Box<[OnceStatic<PinChunk>]>,
+}
+
+struct PinChunk {
+    counts: Box<[AtomicU16]>,
+}
+
+/// A chunk's table before its first pin: every count zero.
+fn zero_chunk() -> Box<[AtomicU16]> {
+    core::iter::repeat_with(|| AtomicU16::new(0)).take(PIN_CHUNK_FRAMES).collect::<Vec<_>>().into_boxed_slice()
+}
+
+struct ManagedStretches {
+    /// Ascending, disjoint, half-open `[first, end)` frame ranges.
+    stretches: Box<[(u32, u32)]>,
+}
+
+impl PinCounts {
+    const fn new() -> Self {
+        Self {
+            index: OnceStatic::new(),
+            managed: OnceStatic::new(),
+            total: AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether `pfn` is a managed frame, by the published stretches.
+    fn manages(&self, pfn: u32) -> bool {
+        self.managed.get().is_some_and(|map| {
+            map.stretches.binary_search_by(|&(first, end)| {
+                if pfn < first {
+                    Cmp::Greater
+                } else if pfn >= end {
+                    Cmp::Less
+                } else {
+                    Cmp::Equal
+                }
+            }).is_ok()
+        })
+    }
+
+    /// The published table of `pfn`'s chunk, if the chunk has one.
+    fn table(&self, pfn: u32) -> Option<&'static PinChunk> {
+        let index = self.index.get()?;
+        let chunk = (pfn >> PIN_CHUNK_SHIFT).checked_sub(index.first_chunk)?;
+        index.chunks.get(chunk as usize)?.get()
+    }
+
+    fn count(table: &'static PinChunk, pfn: u32) -> &'static AtomicU16 {
+        &table.counts[(pfn & (PIN_CHUNK_FRAMES as u32 - 1)) as usize]
+    }
+
+    /// Whether `pfn` holds a pin: a load, at any rank.
+    fn holds(&self, pfn: u32) -> bool {
+        self.table(pfn).is_some_and(|table| Self::count(table, pfn).load(Ordering::Acquire) != 0)
+    }
+
+    /// How many frames hold a pin.
+    fn total(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// One more holder of `pfn`.  The 0 -> 1 count makes the frame a
+    /// pinned one; the limit leaves it as it is.
+    fn count_up(&self, table: &'static PinChunk, pfn: u32) -> Result<(), PageAllocError> {
+        match Self::count(table, pfn)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        {
+            Ok(0) => {
+                self.total.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(_) => Err(PageAllocError::OutOfSpace),
+        }
+    }
+
+    /// One holder fewer of `pfn`; the 1 -> 0 count makes the frame
+    /// unpinned.  A frame that holds none is `NotAllocated`.
+    fn count_down(&self, table: &'static PinChunk, pfn: u32) -> Result<(), PageAllocError> {
+        match Self::count(table, pfn)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        {
+            Ok(1) => {
+                self.total.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(_) => Err(PageAllocError::NotAllocated),
+        }
+    }
+
+    /// The frames that hold a pin, as a bitmap: for the lock-held readers
+    /// that do set algebra with the pools (tests and diagnostics; a run
+    /// for the heap when it met a pinned frame).  It walks every table
+    /// ever made, so no hot path calls it.
+    fn frames(&self) -> RoaringBitmap {
+        let mut out = RoaringBitmap::new();
+        let Some(index) = self.index.get() else { return out };
+        for (at, cell) in index.chunks.iter().enumerate() {
+            let Some(table) = cell.get() else { continue };
+            let base = (index.first_chunk + at as u32) << PIN_CHUNK_SHIFT;
+            for (off, count) in table.counts.iter().enumerate() {
+                if count.load(Ordering::Acquire) != 0 {
+                    out.insert(base + off as u32);
+                }
+            }
+        }
+        out
+    }
+
+    /// `init_ranges`'s publication, under `PAGE_ALLOC`: the new managed
+    /// stretches; an index for the new span, a new one when the old is
+    /// outgrown (its tables stay where they are, unreachable); and every
+    /// table of a span that fits emptied — a re-seed drops every pin.
+    fn reseed(&self, first_chunk: u32, chunks: usize, stretches: Box<[(u32, u32)]>) {
+        self.managed.republish(Box::leak(Box::new(ManagedStretches { stretches })));
+        let fits = self.index.get().is_some_and(|index| {
+            first_chunk >= index.first_chunk
+                && first_chunk + chunks as u32 <= index.first_chunk + index.chunks.len() as u32
+        });
+        if fits {
+            let index = self.index.get().unwrap();
+            for cell in index.chunks.iter() {
+                if let Some(table) = cell.get() {
+                    table.counts.iter().for_each(|count| count.store(0, Ordering::Release));
+                }
+            }
+        } else {
+            let index = PinIndex {
+                first_chunk,
+                chunks: core::iter::repeat_with(OnceStatic::new).take(chunks).collect::<Vec<_>>().into_boxed_slice(),
+            };
+            self.index.republish(Box::leak(Box::new(index)));
+        }
+        self.total.store(0, Ordering::Relaxed);
+    }
+}
+
 /// The portable frame allocator.
 pub struct PageAlloc {
     state: IrqSpinLock<PoolState>,
+    /// The pin counts, outside the lock (see [`PinCounts`]).
+    pins: PinCounts,
 }
 
 impl Default for PageAlloc {
@@ -572,6 +754,7 @@ impl PageAlloc {
     pub fn new() -> Self {
         Self {
             state: IrqSpinLock::new("page_alloc", LockRank::PageAlloc, PoolState::empty()),
+            pins: PinCounts::new(),
         }
     }
 
@@ -582,6 +765,8 @@ impl PageAlloc {
         let state = self.state.lock(node);
         let cpu = current_cpu_id();
         INSIDE[cpu].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        ENTERS.with(|enters| enters.set(enters.get() + 1));
         Section { state, cpu }
     }
 
@@ -592,6 +777,16 @@ impl PageAlloc {
         let node = LockNode::new();
         let _section = self.enter(&node);
         held_on_this_cpu()
+    }
+
+    /// Run `f` and report how many times this thread entered the
+    /// critical section meanwhile (tests: a pin must not).
+    #[cfg(test)]
+    fn enters<R>(&self, f: impl FnOnce() -> R) -> (R, usize) {
+        let before = ENTERS.with(|enters| enters.get());
+        let out = f();
+        let seen = ENTERS.with(|enters| enters.get()) - before;
+        (out, seen)
     }
 
     /// Take `frames` consecutive managed frames for one owner (the kernel
@@ -607,7 +802,18 @@ impl PageAlloc {
         }
         let node = LockNode::new();
         let mut state = self.enter(&node);
-        if let Some(first) = state.dirty.find_run_excluding(frames, &state.pinned, &state.active) {
+        // The first run clear of `active`; it is the answer unless it met
+        // a pinned frame (no free frame is one), when the set is built and
+        // the search is exact.
+        let first = state.dirty.find_run_excluding(frames, &RoaringBitmap::new(), &state.active);
+        let first = match first {
+            Some(first) if (first..first + frames as u32).any(|pfn| self.pins.holds(pfn)) => {
+                let pinned = self.pins.frames();
+                state.dirty.find_run_excluding(frames, &pinned, &state.active)
+            }
+            other => other,
+        };
+        if let Some(first) = first {
             for pfn in first..first + frames as u32 {
                 state.dirty.remove(pfn);
                 state.active.insert(pfn);
@@ -785,9 +991,13 @@ impl PageAlloc {
         state.clean = RoaringBitmap::new();
         state.dirty = dirty;
         state.active = RoaringBitmap::new();
-        state.pinned = RoaringBitmap::new();
         state.managed = managed;
-        state.pin_counts.clear();
+        // The pin counts follow the new map: the index covers its chunks.
+        let (first_chunk, chunks) = match (stretches.first(), stretches.last()) {
+            (Some(&(first, _)), Some(&(_, end))) => (first >> PIN_CHUNK_SHIFT, ((end - 1) >> PIN_CHUNK_SHIFT) - (first >> PIN_CHUNK_SHIFT) + 1),
+            _ => (0, 0),
+        };
+        self.pins.reseed(first_chunk, chunks as usize, stretches.into_boxed_slice());
         state.total_managed = total;
         state.target_clean = clean_target(total);
         state.low_water = low_water(total);
@@ -896,65 +1106,84 @@ impl PageAlloc {
             state.clean.len(),
             state.dirty.len(),
             state.active.len() + state.blocks_active.len() * FRAMES_PER_BLOCK as u64,
-            state.pinned.len(),
+            self.pins.total() as u64,
         )
     }
 
-    /// The exact evictable set: `dirty \ (pinned ∪ active)`.
+    /// The exact evictable set: `dirty \ (pinned ∪ active)`.  The pinned
+    /// frames are gathered from their tables: a diagnostic, no hot path.
     pub fn evictable_dirty(&self) -> RoaringBitmap {
         let node = LockNode::new();
         let state = self.enter(&node);
-        state.dirty.difference(&state.pinned.union(&state.active))
+        let pinned = self.pins.frames();
+        state.dirty.difference(&pinned.union(&state.active))
     }
 
-    /// Increment the pin count of `pfn`; the frame enters the `pinned`
-    /// Roaring pool on the `0 -> 1` transition.
+    /// One more holder of `pfn`.  Takes no lock: the count is an atomic in
+    /// its chunk's table, which the first pin in the chunk made.  A frame
+    /// past the managed bound is refused by name, as on every path, and
+    /// so is a 65,536th holder of one frame.
     pub fn pin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
-        let node = LockNode::new();
-        let mut guard = self.enter(&node);
-        let state = &mut *guard;
-        if !state.managed.contains(pfn) {
+        if !self.pins.manages(pfn) {
             return Err(PageAllocError::OutOfBounds);
         }
-        match state.pin_counts.entry(pfn) {
-            Entry::Occupied(mut count) => *count.get_mut() += 1,
-            Entry::Vacant(slot) => {
-                slot.insert(1);
-                state.pinned.insert(pfn);
-            }
+        match self.pins.table(pfn) {
+            Some(table) => self.pins.count_up(table, pfn),
+            None => self.pin_first_in_chunk(pfn),
         }
-        Ok(())
     }
 
-    /// Decrement the pin count of `pfn`; the frame leaves the `pinned`
-    /// pool only on the `1 -> 0` transition.
-    pub fn unpin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
-        let node = LockNode::new();
-        let mut guard = self.enter(&node);
-        let state = &mut *guard;
-        if !state.managed.contains(pfn) {
-            return Err(PageAllocError::OutOfBounds);
+    /// The first pin in a chunk.  Its table is made outside the lock —
+    /// the heap may have to grow for it, which it cannot under
+    /// `PAGE_ALLOC` — and published under the lock after a second look:
+    /// another cpu may have made it meanwhile, and the table that lost is
+    /// dropped with its box.
+    fn pin_first_in_chunk(&self, pfn: u32) -> Result<(), PageAllocError> {
+        if let Some(table) = self.pins.table(pfn) {
+            return self.pins.count_up(table, pfn);
         }
-        let Some(count) = state.pin_counts.get_mut(&pfn) else {
-            return Err(PageAllocError::NotAllocated);
-        };
-        *count -= 1;
-        if *count == 0 {
-            state.pin_counts.remove(&pfn);
-            state.pinned.remove(pfn);
-            state.try_form_block(pfn >> BLOCK_SHIFT);
-        }
-        Ok(())
-    }
-
-    /// Whether `pfn` is pinned.  Consults the pin counts under
-    /// `PAGE_ALLOC` (Rank 70), so it is legal from `PAGE_CACHE` (Rank 20):
-    /// the documented order is ascending and no path holds `PAGE_ALLOC`
-    /// while taking `PAGE_CACHE`.
-    pub fn is_pinned(&self, pfn: u32) -> bool {
+        let made = Box::new(PinChunk {
+            counts: zero_chunk(),
+        });
         let node = LockNode::new();
         let state = self.enter(&node);
-        state.pin_counts.contains_key(&pfn)
+        // The bound again under the lock: a re-seed may have moved it.
+        if !state.managed.contains(pfn) {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        let index = self.pins.index.get().ok_or(PageAllocError::OutOfBounds)?;
+        let chunk = (pfn >> PIN_CHUNK_SHIFT)
+            .checked_sub(index.first_chunk)
+            .ok_or(PageAllocError::OutOfBounds)?;
+        let cell = index.chunks.get(chunk as usize).ok_or(PageAllocError::OutOfBounds)?;
+        let table = match cell.get() {
+            Some(table) => table,
+            None => {
+                cell.publish(Box::leak(made));
+                cell.get().ok_or(PageAllocError::UnableToMap)?
+            }
+        };
+        drop(state);
+        self.pins.count_up(table, pfn)
+    }
+
+    /// One holder fewer of `pfn`; the frame is unpinned on the `1 -> 0`
+    /// count.  Takes no lock.  Until 2026-12-03 the last holder also asked
+    /// whether the frame's window forms a block: it never could, a pinned
+    /// frame being never in `clean` (`free_frame` refuses one, and the
+    /// zeroing batches pass one by).
+    pub fn unpin_frame(&self, pfn: u32) -> Result<(), PageAllocError> {
+        if !self.pins.manages(pfn) {
+            return Err(PageAllocError::OutOfBounds);
+        }
+        self.pins.table(pfn).ok_or(PageAllocError::NotAllocated).and_then(|table| self.pins.count_down(table, pfn))
+    }
+
+    /// Whether `pfn` is pinned: a load, so it takes no lock and is legal
+    /// wherever it is called — under `PAGE_CACHE` (Rank 20), as the pager
+    /// calls it page by page.
+    pub fn is_pinned(&self, pfn: u32) -> bool {
+        self.pins.holds(pfn)
     }
 
     /// Return a frame to the dirty pool.  Double-free, a pinned frame, a frame
@@ -967,7 +1196,7 @@ impl PageAlloc {
         if !state.managed.contains(pfn) {
             return Err(PageAllocError::OutOfBounds);
         }
-        if state.pin_counts.contains_key(&pfn) {
+        if self.pins.holds(pfn) {
             return Err(PageAllocError::NotAllocated);
         }
         if !state.active.remove(pfn) {
@@ -1035,7 +1264,7 @@ impl PageAlloc {
                     let mut all_free = true;
                     for sub in 0..FRAMES_PER_BLOCK {
                         let pfn = base + sub as u32;
-                        if state.pinned.contains(pfn) {
+                        if self.pins.holds(pfn) {
                             all_free = false;
                             break;
                         }
@@ -1109,7 +1338,7 @@ impl PageAlloc {
         }
         let end = pfn + FRAMES_PER_BLOCK as u32;
         for f in pfn..end {
-            if state.pin_counts.contains_key(&f) {
+            if self.pins.holds(f) {
                 return Err(PageAllocError::NotAllocated);
             }
         }
@@ -1161,17 +1390,27 @@ impl PageAlloc {
         let batch: Vec<u32> = {
             let node = LockNode::new();
             let mut state = self.enter(&node);
-            let mut rest = state.dirty.difference(&state.pinned.union(&state.active));
             let high_first = state.high_first;
             let mut batch = Vec::new();
             // The same order the pools hand frames out in: the lowest
-            // frames of the dirty pool, or its highest when `high_first`.
+            // frames of the dirty pool, or its highest when `high_first`,
+            // taken straight off the pool.  A frame that is pinned or
+            // active — no free frame is, but the pools are not disjoint by
+            // type — is set aside and put back before the lock goes.
+            // Until 2026-12-03 this was a difference of two bitmaps the
+            // size of the machine's active frames, for every batch.
+            let mut aside = Vec::new();
             while batch.len() < max_frames {
-                let next = if high_first { rest.pop_last() } else { pop_first(&mut rest) };
+                let next = if high_first { state.dirty.pop_last() } else { pop_first(&mut state.dirty) };
                 let Some(pfn) = next else { break };
-                if state.dirty.remove(pfn) {
+                if self.pins.holds(pfn) || state.active.contains(pfn) {
+                    aside.push(pfn);
+                } else {
                     batch.push(pfn);
                 }
+            }
+            for pfn in aside.drain(..) {
+                state.dirty.insert(pfn);
             }
             batch
         };
@@ -1190,7 +1429,7 @@ impl PageAlloc {
                 let w = *pfn >> BLOCK_SHIFT;
                 if w != last_w {
                     last_w = w;
-                    state.try_form_block(w);
+                    state.try_form_block(&self.pins, w);
                 }
             }
             moved += batch.len();
@@ -1306,7 +1545,7 @@ impl PageAlloc {
                 while batch.len() < SUB_BLOCK_REFILL_BATCH {
                     let popped = if high_first { state.dirty.pop_last() } else { pop_first(&mut state.dirty) };
                     let Some(pfn) = popped else { break };
-                    if state.pinned.contains(pfn) || state.active.contains(pfn) {
+                    if self.pins.holds(pfn) || state.active.contains(pfn) {
                         aside.push(pfn);
                     } else {
                         batch.push(pfn);
@@ -1334,7 +1573,7 @@ impl PageAlloc {
                     let w = pfn >> BLOCK_SHIFT;
                     if w != last_w {
                         last_w = w;
-                        state.try_form_block(w);
+                        state.try_form_block(&self.pins, w);
                     }
                 }
                 return Ok(pfn_to_phys(first));
@@ -1417,7 +1656,7 @@ impl PageAlloc {
     pub fn free_frames_approx(&self) -> usize {
         let node = LockNode::new();
         let state = self.enter(&node);
-        state.free_equiv_frames()
+        state.free_equiv_frames(self.pins.total())
     }
 
     /// Frames needed to restore the free pool back to the High-Water target
@@ -1426,7 +1665,7 @@ impl PageAlloc {
     pub fn deficit_to_target(&self) -> usize {
         let node = LockNode::new();
         let state = self.enter(&node);
-        state.target_clean.saturating_sub(state.free_equiv_frames())
+        state.target_clean.saturating_sub(state.free_equiv_frames(self.pins.total()))
     }
 }
 
@@ -1549,6 +1788,117 @@ mod tests {
         alloc.init_ranges(frames_phys(64), core::iter::once(hole), None).unwrap();
         assert!(!alloc.is_pinned(30));
         assert_eq!(alloc.unpin_frame(30), Err(PageAllocError::NotAllocated));
+    }
+
+    /// A pin, an unpin and `is_pinned` take no lock (2026-12-03, the
+    /// owner's performance reading).  Every syscall's argument block and
+    /// every page of a user buffer goes through the first two, and the
+    /// pager's scan through the third; until this each took `PAGE_ALLOC`.
+    /// The first pin in a chunk is the one exception: it takes the lock
+    /// once, to make the chunk's table, and never again.
+    #[test]
+    fn a_pin_an_unpin_and_is_pinned_take_no_lock() {
+        let alloc = allocator(64);
+        let ((), first) = alloc.enters(|| alloc.pin_frame(30).unwrap());
+        assert_eq!(first, 1, "the chunk's table is made under PAGE_ALLOC, once");
+        let (seen, look) = alloc.enters(|| alloc.is_pinned(30));
+        let ((), pin) = alloc.enters(|| alloc.pin_frame(30).unwrap());
+        let ((), unpins) = alloc.enters(|| {
+            alloc.unpin_frame(30).unwrap();
+            alloc.unpin_frame(30).unwrap();
+        });
+        let (gone, look_again) = alloc.enters(|| alloc.is_pinned(30));
+        assert_eq!((pin, look, look_again, unpins), (0, 0, 0, 0), "acquisitions of PAGE_ALLOC");
+        assert!(seen, "pinned");
+        assert!(!gone, "and not once the last holder left");
+        let ((), again) = alloc.enters(|| alloc.pin_frame(40).unwrap());
+        assert_eq!(again, 0, "the next frame of the chunk: its table is there");
+        alloc.unpin_frame(40).unwrap();
+        assert!(!alloc.is_pinned(40));
+    }
+
+    /// A re-seed publishes the new map: every count is zero whoever made
+    /// it, in this chunk or a later one; a frame outside the new span is
+    /// refused; and a span that outgrew its index gets a new one.
+    #[test]
+    fn a_reseed_drops_every_pin_of_every_chunk() {
+        let alloc = allocator(1usize << 17);
+        alloc.pin_frame(5).unwrap();
+        alloc.pin_frame((1 << 16) + 9).unwrap();
+        assert_eq!(alloc.pool_lens().3, 2);
+        // The same span again: the tables stay, emptied.
+        alloc.init_ranges(frames_phys(1 << 17), core::iter::empty(), None).unwrap();
+        assert!(!alloc.is_pinned(5) && !alloc.is_pinned((1 << 16) + 9));
+        assert_eq!(alloc.pool_lens().3, 0);
+        assert_eq!(alloc.unpin_frame(5), Err(PageAllocError::NotAllocated));
+        // A smaller span: its frame count fits the index, and the frame
+        // beyond the span is not managed.
+        alloc.init_ranges(frames_phys(1000), core::iter::empty(), None).unwrap();
+        assert_eq!(alloc.pin_frame(70000), Err(PageAllocError::OutOfBounds));
+        // A span larger than the index ever covered.
+        alloc.init_ranges(frames_phys(1 << 18), core::iter::empty(), None).unwrap();
+        alloc.pin_frame((1 << 17) + 3).unwrap();
+        assert!(alloc.is_pinned((1 << 17) + 3));
+        alloc.pin_frame(5).unwrap();
+        assert!(alloc.is_pinned(5), "and a count made before the new index does not come back");
+        assert_eq!(alloc.pool_lens().3, 2);
+    }
+
+    /// The count of one frame is a `u16`: the 65,536th pin is refused by
+    /// name, and the count does not wrap (a wrap would read as unpinned
+    /// with the holders still on it).
+    #[test]
+    fn a_frame_pinned_to_the_count_limit_is_refused_not_wrapped() {
+        let alloc = allocator(64);
+        for _ in 0..u16::MAX {
+            alloc.pin_frame(7).unwrap();
+        }
+        assert_eq!(alloc.pin_frame(7), Err(PageAllocError::OutOfSpace), "past the limit");
+        assert!(alloc.is_pinned(7), "and still pinned");
+        for _ in 0..u16::MAX {
+            alloc.unpin_frame(7).unwrap();
+        }
+        assert!(!alloc.is_pinned(7), "released by the last holder");
+        assert_eq!(alloc.unpin_frame(7), Err(PageAllocError::NotAllocated));
+    }
+
+    /// The counts live one table per 256 MiB chunk: a frame of the second
+    /// chunk is pinned, looked up and released exactly as one of the
+    /// first, and leaves the evictable set and the heap's runs as it did
+    /// when the pins were one map.
+    #[test]
+    fn a_frame_of_a_later_chunk_is_pinned_as_one_of_the_first() {
+        let frames = 1usize << 17; // two whole chunks
+        let alloc = allocator(frames);
+        let first_of_later = 1u32 << 16;
+        let later = first_of_later + 700;
+        alloc.pin_frame(10).unwrap();
+        let ((), made) = alloc.enters(|| alloc.pin_frame(later).unwrap());
+        assert_eq!(made, 1, "the second chunk's table is made under the lock, once");
+        let ((), again) = alloc.enters(|| alloc.pin_frame(first_of_later).unwrap());
+        assert_eq!(again, 0, "and not for the next frame of that chunk");
+        for pinned in [10, later, first_of_later] {
+            assert!(alloc.is_pinned(pinned), "{pinned}");
+            assert!(!alloc.is_pinned(pinned + 1), "{} is not pinned", pinned + 1);
+            assert_eq!(alloc.pool_lens().3, 3);
+        }
+        let evictable = alloc.evictable_dirty();
+        for pinned in [10, later, first_of_later] {
+            assert!(!evictable.contains(pinned), "{pinned} is not evictable");
+        }
+        assert_eq!(evictable.len(), frames as u64 - 3);
+
+        // A run for the heap stops short of a pinned frame: the first run
+        // of sixteen clear of frame 10 starts at 11.
+        let run = phys_to_pfn(alloc.take_run(16).unwrap()).unwrap();
+        assert_eq!(run, 11);
+
+        // Released in any order; the chunk boundary is nothing special.
+        alloc.unpin_frame(later).unwrap();
+        alloc.unpin_frame(10).unwrap();
+        assert!(alloc.is_pinned(first_of_later) && !alloc.is_pinned(10));
+        alloc.unpin_frame(first_of_later).unwrap();
+        assert_eq!(alloc.pool_lens().3, 0);
     }
 
     /// With the high-first order every frame comes off the top: the
