@@ -710,10 +710,12 @@ pub(crate) fn first_touch_step(
 
     // 2. Check for an existing 4 KiB page another holder touched.
     if let Some(found) = segment.pages.get(page).filter(|r| !r.is_block) {
+        if win_off_opt.is_some_and(|w| segment.is_promoting(w)) {
+            return Ok(TouchOutcome::Again);
+        }
         let node = LockNode::new();
         let mut counts = SHARED_PAGES.lock(&node);
-        let still = segment.pages.get(page) == Some(found)
-            && win_off_opt.is_none_or(|w| !segment.is_promoting(w));
+        let still = segment.pages.get(page) == Some(found);
         if still {
             counts.share(found.frame);
         }
