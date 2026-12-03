@@ -55,7 +55,7 @@ use port::smp::LockRank;
 use crate::proc::fault::{map_user_leaf, map_user_leaf_2m, record_mapping, record_mapping_2m};
 use crate::maplog::{ArchFrames, Procs};
 use crate::proc::{
-    MappingRecord, PAGE_MASK_2M, PROC_TABLE, PTE_2M_ADDR_MASK, PTE_P, Proc, ProcState,
+    MappingRecord, PAGE_MASK_2M, PROC_TABLE, PTE_2M_ADDR_MASK, PTE_P, PTE_PA_MASK, Proc, ProcState,
     SHARED_PAGES, SegKind, Segments, alloc_phys_block, alloc_phys_page, demote_phys_block,
     free_phys_block, free_phys_page, invlpg, phys_ptr, phys_ptr_mut,
     pml4_demote_user_2m_with_table, pml4_leaf_slot, pml4_leaf_slot_with_size, pml4_unmap_user,
@@ -333,6 +333,28 @@ fn give_block(frame: u64) -> bool {
     false
 }
 
+/// Pin `SharedSegment` `id` against concurrent `release(id)` for a caller that
+/// does not hold a process handle (e.g., pager-driven `demote_incompressible_block`).
+/// Increments `promo_in_flight` while holding `SHARED_SEGMENTS(30)` so `release`
+/// cannot take or drop the `Box<SharedSegment>` until the returned `PromoFlight`
+/// guard drops.
+fn pin_for_pager(id: SharedId) -> Option<(&'static SharedSegment, PromoFlight<'static>)> {
+    let node = LockNode::new();
+    let slots = SHARED_SEGMENTS.lock(&node);
+    let found = slots
+        .get(usize::from(id.slot))?
+        .segment
+        .as_deref()
+        .filter(|segment| segment.generation == id.generation)?;
+    found.promo_in_flight.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    let pointer = found as *const SharedSegment;
+    // SAFETY: `promo_in_flight` was incremented under `SHARED_SEGMENTS`; `release`
+    // refuses to take `slot.segment` while `promo_in_flight != 0`, so the boxed
+    // `SharedSegment` stays alive and unmoved until `PromoFlight` drops.
+    let seg = unsafe { &*pointer };
+    Some((seg, PromoFlight(seg)))
+}
+
 /// Release a handle: with no holder left, the segment goes — its frames,
 /// then its map's — and says so, in the exit sweep's style.  The caller
 /// has taken the handle off its own list first.
@@ -348,13 +370,32 @@ pub(crate) fn release(id: SharedId) {
         }
     }
     // Not under PROC_TABLE: a lock is never taken under one of a higher
-    // rank (D-26), and the scan above made this safe without it.
-    let node = LockNode::new();
-    let taken = SHARED_SEGMENTS
-        .lock(&node)
-        .get_mut(usize::from(id.slot))
-        .filter(|slot| slot.generation == id.generation)
-        .and_then(|slot| slot.segment.take());
+    // rank (D-26), and the scan above made this safe without it.  Wait for any
+    // pager-pinned `PromoFlight` (e.g. `demote_incompressible_block`) to drop
+    // before taking and freeing the box.
+    let taken = loop {
+        let node = LockNode::new();
+        let mut slots = SHARED_SEGMENTS.lock(&node);
+        let Some(slot) = slots
+            .get_mut(usize::from(id.slot))
+            .filter(|slot| slot.generation == id.generation)
+        else {
+            return;
+        };
+        let Some(seg) = slot.segment.as_deref() else {
+            return;
+        };
+        if seg.promo_in_flight.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+            drop(slots);
+            port::smp::poll_shootdown_if_pending();
+            #[cfg(not(test))]
+            crate::proc::kproc_sleep_ms(1);
+            #[cfg(test)]
+            core::hint::spin_loop();
+            continue;
+        }
+        break slot.segment.take();
+    };
     let Some(segment) = taken else { return };
     let generation = segment.generation;
     let mut pages = 0;
@@ -458,13 +499,17 @@ pub(crate) fn install_restored_block(
     }
     match segment.pages.get_or_insert(PageRecord::block(win_off, block_pa)) {
         Ok(found) if found.is_block && found.frame == block_pa => {
-            match settle_block(proc, segment, va_win, win_off, block_pa, kind) {
+            match settle_block(proc, id, segment, va_win, win_off, block_pa, kind) {
                 Ok(Settled::Mapped) | Ok(Settled::Again) => Ok(()),
                 Err(reason) => {
+                    let ours = {
+                        let node = LockNode::new();
+                        let _table = PROC_TABLE.lock(&node);
+                        segment.pages.get(win_off) == Some(found)
+                            && segment.pages.remove(win_off).is_some()
+                    };
                     let node = LockNode::new();
                     let mut counts = SHARED_PAGES.lock(&node);
-                    let ours = segment.pages.get(win_off) == Some(found)
-                        && segment.pages.remove(win_off).is_some();
                     if ours {
                         counts.release(block_pa);
                     }
@@ -489,7 +534,7 @@ pub(crate) fn install_restored_block(
             drop(counts);
             free_phys_block(block_pa);
             if still {
-                let _ = settle_block(proc, segment, va_win, win_off, found.frame, kind)?;
+                let _ = settle_block(proc, id, segment, va_win, win_off, found.frame, kind)?;
             }
             Ok(())
         }
@@ -522,24 +567,31 @@ pub(crate) fn install_restored_page(
     }
     let win_off_opt = window_bounds(proc, id, va).and_then(|(_, _, w)| w.map(|(_, off)| off));
     match segment.pages.get_or_insert(PageRecord::page(page, frame)) {
-        Ok(found) if !found.is_block && found.frame == frame => match settle(proc, segment, va, page, frame, kind, win_off_opt) {
-            Ok(Settled::Mapped) => Ok(()),
-            Ok(Settled::Again) => Ok(()),
-            Err(reason) => {
-                let node = LockNode::new();
-                let mut counts = SHARED_PAGES.lock(&node);
-                let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
-                if ours {
-                    counts.release(frame);
+        Ok(found) if !found.is_block && found.frame == frame => {
+            match settle(proc, id, segment, va, page, frame, kind, win_off_opt) {
+                Ok(Settled::Mapped) => Ok(()),
+                Ok(Settled::Again) => Ok(()),
+                Err(reason) => {
+                    let ours = {
+                        let node = LockNode::new();
+                        let _table = PROC_TABLE.lock(&node);
+                        segment.pages.get(page) == Some(found)
+                            && segment.pages.remove(page).is_some()
+                    };
+                    let node = LockNode::new();
+                    let mut counts = SHARED_PAGES.lock(&node);
+                    if ours {
+                        counts.release(frame);
+                    }
+                    let last = counts.release(frame);
+                    drop(counts);
+                    if last {
+                        free_phys_page(frame);
+                    }
+                    Err(reason)
                 }
-                let last = counts.release(frame);
-                drop(counts);
-                if last {
-                    free_phys_page(frame);
-                }
-                Err(reason)
             }
-        },
+        }
         Ok(found) => {
             let node = LockNode::new();
             let mut counts = SHARED_PAGES.lock(&node);
@@ -552,7 +604,7 @@ pub(crate) fn install_restored_page(
             drop(counts);
             free_phys_page(frame);
             if still {
-                let _ = settle(proc, segment, va, page, found.frame, kind, win_off_opt)?;
+                let _ = settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)?;
             }
             Ok(())
         }
@@ -692,6 +744,7 @@ pub(crate) fn first_touch_step(
     if let Some((va_win, win_off)) = eligible_win
         && let Some(found) = segment.pages.get(win_off).filter(|r| r.is_block)
     {
+        crate::swap_arch::cancel_shared_evicting(id, win_off, found.frame, true);
         let node = LockNode::new();
         let mut counts = SHARED_PAGES.lock(&node);
         let still = segment.pages.get(win_off) == Some(found);
@@ -702,7 +755,7 @@ pub(crate) fn first_touch_step(
         if !still {
             return Ok(TouchOutcome::Again);
         }
-        return match settle_block(proc, segment, va_win, win_off, found.frame, kind)? {
+        return match settle_block(proc, id, segment, va_win, win_off, found.frame, kind)? {
             Settled::Mapped => Ok(TouchOutcome::Mapped),
             Settled::Again => Ok(TouchOutcome::Again),
         };
@@ -713,6 +766,7 @@ pub(crate) fn first_touch_step(
         if win_off_opt.is_some_and(|w| segment.is_promoting(w)) {
             return Ok(TouchOutcome::Again);
         }
+        crate::swap_arch::cancel_shared_evicting(id, page, found.frame, false);
         let node = LockNode::new();
         let mut counts = SHARED_PAGES.lock(&node);
         let still = segment.pages.get(page) == Some(found);
@@ -723,7 +777,7 @@ pub(crate) fn first_touch_step(
         if !still {
             return Ok(TouchOutcome::Again);
         }
-        return match settle(proc, segment, va, page, found.frame, kind, win_off_opt)? {
+        return match settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)? {
             Settled::Mapped => Ok(TouchOutcome::Mapped),
             Settled::Again => Ok(TouchOutcome::Again),
         };
@@ -763,13 +817,18 @@ pub(crate) fn first_touch_step(
     let placed = segment.pages.get_or_insert(PageRecord::page(page, frame));
     match placed {
         Ok(found) if !found.is_block && found.frame == frame => {
-            match settle(proc, segment, va, page, frame, kind, win_off_opt) {
+            match settle(proc, id, segment, va, page, frame, kind, win_off_opt) {
                 Ok(Settled::Mapped) => Ok(TouchOutcome::Mapped),
                 Ok(Settled::Again) => Ok(TouchOutcome::Again),
                 Err(reason) => {
+                    let ours = {
+                        let node = LockNode::new();
+                        let _table = PROC_TABLE.lock(&node);
+                        segment.pages.get(page) == Some(found)
+                            && segment.pages.remove(page).is_some()
+                    };
                     let node = LockNode::new();
                     let mut counts = SHARED_PAGES.lock(&node);
-                    let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
                     if ours {
                         counts.release(frame);
                     }
@@ -797,7 +856,7 @@ pub(crate) fn first_touch_step(
             if !still {
                 return Ok(TouchOutcome::Again);
             }
-            match settle(proc, segment, va, page, found.frame, kind, win_off_opt)? {
+            match settle(proc, id, segment, va, page, found.frame, kind, win_off_opt)? {
                 Settled::Mapped => Ok(TouchOutcome::Mapped),
                 Settled::Again => Ok(TouchOutcome::Again),
             }
@@ -1133,6 +1192,7 @@ fn promote_window(
 /// record, and re-check that the block record still stands in `segment.pages`.
 fn settle_block(
     proc: &mut Proc,
+    id: SharedId,
     segment: &SharedSegment,
     va_win: usize,
     win_off: usize,
@@ -1147,25 +1207,57 @@ fn settle_block(
         pml4_unmap_user_2m(proc.pml4_pa, va_win);
         return Err(reason);
     }
-    if segment
-        .pages
-        .get(win_off)
-        .is_some_and(|found| found.is_block && found.frame == block_pa)
-    {
+    let (still, removed) = {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        let ok = segment.promo_in_flight.load(core::sync::atomic::Ordering::SeqCst) == 0
+            && segment
+                .pages
+                .get(win_off)
+                .is_some_and(|found| found.is_block && found.frame == block_pa)
+            && !crate::swap_arch::is_shared_evicting_held(id, (win_off >> 12) as u64);
+        if ok {
+            (true, false)
+        } else {
+            if proc.pml4_pa != 0
+                && let Some((slot, sz)) = pml4_leaf_slot_with_size(proc.pml4_pa, va_win)
+                && sz == PAGE_SIZE_2M
+            {
+                let pte = pte_load(slot);
+                if pte & PTE_P != 0 && (pte & PTE_2M_ADDR_MASK) == block_pa {
+                    pte_swap_zero_block(slot);
+                }
+            }
+            let ours = proc
+                .mapping_log
+                .get(va_win)
+                .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa);
+            if ours {
+                proc.mapping_log.remove(va_win);
+            }
+            (false, ours)
+        }
+    };
+    if still {
         return Ok(Settled::Mapped);
     }
-    pml4_unmap_user_2m(proc.pml4_pa, va_win);
-    proc.mapping_log.remove(va_win);
-    give_block(block_pa);
+    invlpg(va_win);
+    if removed {
+        give_block(block_pa);
+    }
     Ok(Settled::Again)
 }
 
 /// Map `frame` at `va` with the kind's leaf, publish the record, and then
-/// the re-check: a `segfree` or promotion may have passed under the mapping.
-/// The record still in the map, the mapping stands; gone, the mapping is
-/// undone with its reference and the touch starts again.
+/// the re-check: a `segfree`, promotion, or Pass A/B eviction may have passed
+/// under the mapping.  The record still in the map (and not evicting or
+/// promoting), the mapping stands; otherwise the mapping is undone under
+/// `PROC_TABLE` and its reference is returned only if this path still owned the
+/// mapping record.
+#[allow(clippy::too_many_arguments)]
 fn settle(
     proc: &mut Proc,
+    id: SharedId,
     segment: &SharedSegment,
     va: usize,
     page: usize,
@@ -1188,17 +1280,44 @@ fn settle(
             counts.release(frame);
         }
     }
-    let still = segment
-        .pages
-        .get(page)
-        .is_some_and(|found| !found.is_block && found.frame == frame)
-        && win_off_opt.is_none_or(|w| !segment.is_promoting(w));
+    // Check `seg.promo` (rank 30) BEFORE acquiring `PROC_TABLE` (rank 50).
+    let promo_busy = win_off_opt.is_some_and(|w| segment.is_promoting(w));
+    let (still, removed) = {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        let ok = !promo_busy
+            && segment.promo_in_flight.load(core::sync::atomic::Ordering::SeqCst) == 0
+            && segment
+                .pages
+                .get(page)
+                .is_some_and(|found| !found.is_block && found.frame == frame)
+            && !crate::swap_arch::is_shared_evicting_held(id, (page >> 12) as u64);
+        if ok {
+            (true, false)
+        } else {
+            if proc.pml4_pa != 0
+                && let Some((slot, sz)) = pml4_leaf_slot_with_size(proc.pml4_pa, va)
+                && sz == PAGE_SIZE_4K
+            {
+                let pte = pte_load(slot);
+                if pte & PTE_P != 0 && (pte & PTE_PA_MASK) == frame {
+                    pte_swap_zero(slot);
+                }
+            }
+            let ours = proc.mapping_log.get(va).is_some_and(|r| r.phys as u64 == frame);
+            if ours {
+                proc.mapping_log.remove(va);
+            }
+            (false, ours)
+        }
+    };
     if still {
         return Ok(Settled::Mapped);
     }
-    pml4_unmap_user(proc.pml4_pa, va);
-    proc.mapping_log.remove(va);
-    give(frame);
+    invlpg(va);
+    if removed {
+        give(frame);
+    }
     Ok(Settled::Again)
 }
 
@@ -1399,7 +1518,10 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
     if crate::pagealloc::free_frames_approx() < 8 {
         return false;
     }
-    let Some(segment) = segment(id) else {
+    // Pin the segment under `SHARED_SEGMENTS` (`promo_in_flight += 1`) before
+    // dropping the lock so a last-holder `release(id)` cannot free the box
+    // while this demotion runs or sleeps for `epoch_passed`.
+    let Some((segment, _flight)) = pin_for_pager(id) else {
         return false;
     };
     let claimed = {
@@ -1426,7 +1548,6 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
         }
     };
 
-    let _flight = PromoFlight::enter(segment);
     crate::swap_arch::wait_evicting_window_clear(id, win_off);
 
     let seq = {
@@ -1463,8 +1584,8 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
         .get(win_off)
         .is_some_and(|r| r.is_block && r.frame == block_pa)
     {
-        drop(_flight);
         finish_mark(segment);
+        drop(_flight);
         return false;
     }
 
@@ -1504,8 +1625,8 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
     }
 
     port::palloc::record_block_demotion();
-    drop(_flight);
     finish_mark(segment);
+    drop(_flight);
     true
 }
 
@@ -1563,6 +1684,9 @@ pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> 
         demote_window(None, segment, id, base, win_off, block_pa)?;
     }
 
+    // Hold Pass A scans off this segment while draining swap entries and
+    // removing page records so `commit_pass_b_*` cannot race `free_span`.
+    let _flight = PromoFlight::enter(segment);
     crate::swap_arch::drain_shared_span(id, from, to);
     // Clear fault counts for windows touched by the freed span.
     {

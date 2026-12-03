@@ -526,7 +526,36 @@ pub(crate) fn try_cancel_evicting(proc: &mut Proc, page_va: usize) -> bool {
         drop(table);
         return false;
     }
-    restore_proc_leaf(proc, page_va, rec.phys as u64, rec.kind);
+    match owner {
+        OwnerId::Shared(id) => {
+            let offset = (vpn << 12) as usize;
+            for p in table.procs.iter().flatten() {
+                let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                let va = base + offset;
+                if let Some(hrec) = p.mapping_log.get(va)
+                    && hrec.phys == rec.phys
+                {
+                    restore_proc_leaf(p, va, rec.phys as u64, hrec.kind);
+                }
+            }
+        }
+        OwnerId::Private(space)
+            if proc.shared_data_space == Some(space)
+                && matches!(rec.kind, SegKind::Data | SegKind::Bss) =>
+        {
+            for p in table.procs.iter().flatten() {
+                if p.shared_data_space == Some(space)
+                    && let Some(hrec) = p.mapping_log.get(page_va)
+                    && hrec.phys == rec.phys
+                {
+                    restore_proc_leaf(p, page_va, rec.phys as u64, hrec.kind);
+                }
+            }
+        }
+        OwnerId::Private(_) => {
+            restore_proc_leaf(proc, page_va, rec.phys as u64, rec.kind);
+        }
+    }
     drop(table);
     true
 }
@@ -815,6 +844,44 @@ fn page_in_whole_block(
     }
     e.finish_page_in_block(owner, base_vpn, ht_pa, read_handle_table_frame, free_handle_table_frame);
     Ok(true)
+}
+
+/// True if `(Shared(id), vpn)` is currently marked `evicting`; caller already
+/// holds `PROC_TABLE(50)` (`50 < 57`).
+pub(crate) fn is_shared_evicting_held(id: SharedId, vpn: u64) -> bool {
+    engine().is_some_and(|e| e.is_evicting(OwnerId::Shared(id), vpn))
+}
+
+/// Cancel an in-flight Pass A/B eviction of `(Shared(id), offset)` and restore
+/// any live holders' cleared leaves under `PROC_TABLE(50)` before another holder
+/// maps the same page or 2 MiB block.
+pub(crate) fn cancel_shared_evicting(id: SharedId, offset: usize, pa: u64, is_block: bool) {
+    let Some(e) = engine() else { return };
+    let owner = OwnerId::Shared(id);
+    let vpn = (offset >> 12) as u64;
+    if !e.is_evicting(owner, vpn) {
+        return;
+    }
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    if !e.cancel_evicting(owner, vpn) {
+        return;
+    }
+    for p in table.procs.iter().flatten() {
+        let Some(base) = sharedseg::attached_base(p, id) else { continue };
+        let va = base + offset;
+        if let Some(rec) = p.mapping_log.get(va)
+            && rec.phys as u64 == pa
+        {
+            if is_block {
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    restore_proc_leaf_2m(p, va, pa, rec.kind);
+                }
+            } else {
+                restore_proc_leaf(p, va, pa, rec.kind);
+            }
+        }
+    }
 }
 
 /// Wait until no 4 KiB page (nor the base 2 MiB block) inside `win_off..win_off+2MiB`
@@ -1273,6 +1340,9 @@ fn reclaim_own_anon_pages(
                 || {
                     let node = LockNode::new();
                     let _table = PROC_TABLE.lock(&node);
+                    if proc.mapping_log.get(cand.va).is_none_or(|r| r.phys as u64 != cand.pa) {
+                        return false;
+                    }
                     if e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
                         proc.mapping_log.remove(cand.va);
                         true
@@ -1492,6 +1562,8 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     let mut max_shared_pages = 0usize;
     for id in seg_ids[..nsegs].iter().flatten().copied() {
         sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+            let node = LockNode::new();
+            let _table = PROC_TABLE.lock(&node);
             let mut count = 0usize;
             for blk in 0..seg_pages.block_count() {
                 seg_pages.for_each_in_block_held(blk, |rec| {
@@ -1986,6 +2058,7 @@ fn commit_pass_b_block(
                 .get(va_win)
                 .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == cand.block_pa)
             {
+                clear_leaf_on_proc_2m(p, va_win, cand.block_pa);
                 p.mapping_log.remove(va_win);
                 count += 1;
             }
@@ -2191,6 +2264,7 @@ fn commit_pass_b_candidate(
                     let Some(base) = sharedseg::attached_base(p, id) else { continue };
                     let va = base + cand.va;
                     if p.mapping_log.get(va).is_some_and(|r| r.phys as u64 == cand.pa) {
+                        clear_leaf_on_proc(p, va, cand.pa);
                         p.mapping_log.remove(va);
                         count += 1;
                     }

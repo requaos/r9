@@ -538,9 +538,40 @@ fn try_cancel_evicting_with(
         drop(table);
         return false;
     }
-    let leaf = (rec.phys as u64 & PTE_PA_MASK) | rec.kind.pte() | PTE_A;
-    if let Some(slot) = pml4_leaf_slot(proc.pml4_pa, page_va) {
-        pte_restore(slot, leaf);
+    match owner {
+        OwnerId::Shared(id) => {
+            let offset = (vpn << 12) as usize;
+            for p in table.procs.iter().flatten() {
+                let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                let va = base + offset;
+                if let Some(hrec) = p.mapping_log.get(va)
+                    && hrec.phys == rec.phys
+                    && let Some(slot) = pml4_leaf_slot(p.pml4_pa, va)
+                {
+                    pte_restore(slot, (rec.phys as u64 & PTE_PA_MASK) | hrec.kind.pte() | PTE_A);
+                }
+            }
+        }
+        OwnerId::Private(space)
+            if proc.shared_data_space == Some(space)
+                && matches!(rec.kind, SegKind::Data | SegKind::Bss) =>
+        {
+            for p in table.procs.iter().flatten() {
+                if p.shared_data_space == Some(space)
+                    && let Some(hrec) = p.mapping_log.get(page_va)
+                    && hrec.phys == rec.phys
+                    && let Some(slot) = pml4_leaf_slot(p.pml4_pa, page_va)
+                {
+                    pte_restore(slot, (rec.phys as u64 & PTE_PA_MASK) | hrec.kind.pte() | PTE_A);
+                }
+            }
+        }
+        OwnerId::Private(_) => {
+            let leaf = (rec.phys as u64 & PTE_PA_MASK) | rec.kind.pte() | PTE_A;
+            if let Some(slot) = pml4_leaf_slot(proc.pml4_pa, page_va) {
+                pte_restore(slot, leaf);
+            }
+        }
     }
     drop(table);
     true
@@ -854,6 +885,47 @@ fn page_in_whole_block(
     }
     e.finish_page_in_block(owner, base_vpn, ht_pa, read_handle_table_frame, free_handle_table_frame);
     Ok(true)
+}
+
+/// True if `(Shared(id), vpn)` is currently marked `evicting`; caller already
+/// holds `PROC_TABLE(50)` (`50 < 57`).
+pub(crate) fn is_shared_evicting_held(id: SharedId, vpn: u64) -> bool {
+    engine().is_some_and(|e| e.is_evicting(OwnerId::Shared(id), vpn))
+}
+
+/// Cancel an in-flight Pass A/B eviction of `(Shared(id), offset)` and restore
+/// any live holders' cleared leaves under `PROC_TABLE(50)` before another holder
+/// maps the same page or 2 MiB block.
+pub(crate) fn cancel_shared_evicting(id: SharedId, offset: usize, pa: u64, is_block: bool) {
+    let Some(e) = engine() else { return };
+    let owner = OwnerId::Shared(id);
+    let vpn = (offset >> 12) as u64;
+    if !e.is_evicting(owner, vpn) {
+        return;
+    }
+    let node = LockNode::new();
+    let table = PROC_TABLE.lock(&node);
+    if !e.cancel_evicting(owner, vpn) {
+        return;
+    }
+    for p in table.procs.iter().flatten() {
+        let Some(base) = sharedseg::attached_base(p, id) else { continue };
+        let va = base + offset;
+        if let Some(rec) = p.mapping_log.get(va)
+            && rec.phys as u64 == pa
+        {
+            if is_block {
+                if rec.size == PAGE_SIZE_2M
+                    && let Some(pd_slot) = pml4_pd_slot(p.pml4_pa, va)
+                {
+                    let entry = (pa & PTE_2M_ADDR_MASK) | PTE_PS | rec.kind.pte() | PTE_A;
+                    pte_restore(pd_slot, entry);
+                }
+            } else if let Some(slot) = pml4_leaf_slot(p.pml4_pa, va) {
+                pte_restore(slot, (pa & PTE_PA_MASK) | rec.kind.pte() | PTE_A);
+            }
+        }
+    }
 }
 
 /// Wait until no 4 KiB page (nor the base 2 MiB block) inside `win_off..win_off+2MiB`
@@ -1340,6 +1412,9 @@ fn reclaim_own_anon_pages(
                 || {
                     let node = LockNode::new();
                     let _table = PROC_TABLE.lock(&node);
+                    if proc.mapping_log.get(cand.va).is_none_or(|r| r.phys as u64 != cand.pa) {
+                        return false;
+                    }
                     if e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
                         proc.mapping_log.remove(cand.va);
                         true
@@ -1501,6 +1576,8 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     let mut max_shared_pages = 0usize;
     for id in seg_ids[..nsegs].iter().flatten().copied() {
         sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+            let node = LockNode::new();
+            let _table = PROC_TABLE.lock(&node);
             let mut count = 0usize;
             for blk in 0..seg_pages.block_count() {
                 seg_pages.for_each_in_block_held(blk, |rec| {
@@ -2047,6 +2124,14 @@ fn commit_pass_b_block(
                 .get(va_win)
                 .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == cand.block_pa)
             {
+                if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va_win)
+                    && sz == PAGE_SIZE_2M
+                    && pte_load(slot) & PTE_P != 0
+                    && (pte_load(slot) & PTE_2M_ADDR_MASK) == cand.block_pa
+                {
+                    pte_swap_zero_block(slot);
+                    invlpg(va_win);
+                }
                 p.mapping_log.remove(va_win);
                 count += 1;
             }
@@ -2262,6 +2347,14 @@ fn commit_pass_b_candidate(
                     let Some(base) = sharedseg::attached_base(p, id) else { continue };
                     let va = base + cand.va;
                     if p.mapping_log.get(va).is_some_and(|r| r.phys as u64 == cand.pa) {
+                        if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va)
+                            && sz == PAGE_SIZE_4K
+                            && pte_load(slot) & PTE_P != 0
+                            && (pte_load(slot) & PTE_PA_MASK) == cand.pa
+                        {
+                            pte_swap_zero(slot);
+                            invlpg(va);
+                        }
                         p.mapping_log.remove(va);
                         count += 1;
                     }
