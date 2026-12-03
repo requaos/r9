@@ -909,6 +909,45 @@ pub(crate) fn first_touch_step(
     }
 }
 
+/// How many times a first touch asks again before each further retry costs
+/// a tick asleep ([`first_touch`]).
+///
+/// A page fault runs with this cpu's interrupts masked (an EL0 exception is
+/// taken with `PSTATE.I` set), so a retry that waits for ANOTHER cpu can
+/// wait forever: what it waits for may need this cpu's tick.  That was the
+/// x86_64 swap gate's wedge of 2026-12-03, and the shape is this
+/// architecture's: the pager's in-place demotion holds the segment's
+/// `promo_in_flight` pin across its own epoch wait, a first touch of
+/// ANOTHER window of that segment asks again at `settle`'s re-check with no
+/// mark of its own to block on, and the pager — asleep for a tick that only
+/// cpu 0's tick times out, waiting for an epoch cpu 0 must ack — never
+/// moved (cpu 0's heartbeat stood at 200 against cpu 1's 4640, every lock
+/// free).
+///
+/// A step that resolves on this cpu alone asks again once or twice: a
+/// Pass A the next step cancels, a record the next step finds.  One that
+/// needs another cpu gets the tick, and the tick reaches what it waits for.
+const AGAIN_SPINS: u32 = 8;
+
+/// [`first_touch`]'s count of retries: the ones up to [`AGAIN_SPINS`] spin,
+/// every later one costs a tick asleep, and a wait that blocked on a
+/// window's mark and was woken starts the count again.
+#[derive(Default)]
+struct Again(u32);
+
+impl Again {
+    /// Count a retry; whether this one is asleep.
+    fn retry(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 > AGAIN_SPINS
+    }
+
+    /// A wait on a window's mark ended: the count starts again.
+    fn woken(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// The page's first touch by this process, through the segment's map.
 pub(crate) fn first_touch(
     proc: &mut Proc,
@@ -919,12 +958,22 @@ pub(crate) fn first_touch(
 ) -> Result<(), &'static str> {
     let Some(seg) = segment(id) else { return Err("fault: segment gone") };
     let eligible_win_off = window_bounds(proc, id, va).and_then(|(_, _, w)| w.map(|(_, off)| off));
+    let mut again = Again::default();
     loop {
         match first_touch_step(proc, va, kind, id, offset)? {
             TouchOutcome::Mapped => return Ok(()),
             TouchOutcome::Again => {
-                if let Some(win_off) = eligible_win_off {
-                    let _ = wait_for_promotion(proc, seg, win_off);
+                // A promotion on this window: blocked on its mark, woken
+                // by its end — a fresh count.
+                if let Some(win_off) = eligible_win_off
+                    && wait_for_promotion(proc, seg, win_off)
+                {
+                    again.woken();
+                    continue;
+                }
+                if again.retry() {
+                    #[cfg(not(test))]
+                    crate::proc::kproc_sleep_ms(1);
                 }
             }
         }
@@ -2042,6 +2091,26 @@ mod tests {
 
         retire(slot, pid);
         release(id);
+    }
+
+    /// The x86_64 swap gate's wedge of 2026-12-03, as this architecture's
+    /// count keeps it ([`AGAIN_SPINS`]): [`AGAIN_SPINS`] retries spin, every
+    /// later one is asleep — never a spin with the tick masked out — and a
+    /// wait that blocked on a mark starts the count again.  (A first touch
+    /// itself needs this host's page tables; the x86_64 pin drives one.)
+    #[test]
+    fn again_spins_a_few_times_then_sleeps() {
+        let mut again = Again::default();
+        for _ in 0..AGAIN_SPINS {
+            assert!(!again.retry(), "the first retries spin");
+        }
+        assert!(again.retry(), "the next is asleep");
+        assert!(again.retry(), "and each one after it");
+        again.woken();
+        for _ in 0..AGAIN_SPINS {
+            assert!(!again.retry(), "woken: the first retries spin again");
+        }
+        assert!(again.retry());
     }
 
     /// Plan 17-03 Task 6 (aarch64 host pins): window-cut predicate distinguishes

@@ -940,6 +940,52 @@ pub(crate) fn first_touch_step(
     }
 }
 
+/// How many times a first touch asks again before each further retry costs
+/// a tick asleep ([`first_touch`]).
+///
+/// A page fault runs with this cpu's interrupts masked (the trap entry's
+/// `cli`), so a retry that waits for ANOTHER cpu can wait forever: what it
+/// waits for may need this cpu's tick.  That was the x86_64 swap gate's
+/// wedge of 2026-12-03.  The pager's in-place demotion holds the segment's
+/// `promo_in_flight` pin across its own epoch wait, and a first touch of
+/// ANOTHER window of that segment asks again at `settle`'s re-check with no
+/// mark of its own to block on; the pager, asleep for a tick that only cpu
+/// 0's tick times out and waiting for an epoch cpu 0 must ack, never moved
+/// (cpu 0's heartbeat stood at 200 against cpu 1's 4640, every lock free).
+///
+/// A step that resolves on this cpu alone asks again once or twice: a
+/// Pass A the next step cancels, a record the next step finds.  One that
+/// needs another cpu gets the tick, and the tick reaches what it waits for.
+const AGAIN_SPINS: u32 = 8;
+
+/// [`first_touch`]'s count of retries: the ones up to [`AGAIN_SPINS`] spin,
+/// every later one costs a tick asleep, and a wait that blocked on a
+/// window's mark and was woken starts the count again.
+#[derive(Default)]
+struct Again(u32);
+
+impl Again {
+    /// Count a retry; whether this one is asleep.
+    fn retry(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 > AGAIN_SPINS
+    }
+
+    /// A wait on a window's mark ended: the count starts again.
+    fn woken(&mut self) {
+        self.0 = 0;
+    }
+}
+
+/// Test seams for [`first_touch`]'s retries on this thread: the retries
+/// and the sleeps counted so far, and a hook run at each (a test ends the
+/// loop it made endless).
+#[cfg(test)]
+thread_local! {
+    static AGAIN_SEEN: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    static AGAIN_HOOK: Cell<Option<Box<dyn FnMut(u32, u32)>>> = const { Cell::new(None) };
+}
+
 /// The page's first touch by this process, through the segment's map.
 /// `offset` is the page's in the segment; `va` its address in this one.
 pub(crate) fn first_touch(
@@ -951,15 +997,44 @@ pub(crate) fn first_touch(
 ) -> Result<(), &'static str> {
     let Some(seg) = segment(id) else { return Err("fault: segment gone") };
     let eligible_win_off = window_bounds(proc, id, va).and_then(|(_, _, w)| w.map(|(_, off)| off));
+    let mut again = Again::default();
     loop {
         match first_touch_step(proc, va, kind, id, offset)? {
             TouchOutcome::Mapped => return Ok(()),
             TouchOutcome::Again => {
-                if let Some(win_off) = eligible_win_off {
-                    let _ = wait_for_promotion(proc, seg, win_off);
+                // A promotion on this window: blocked on its mark, woken
+                // by its end — a fresh count.
+                if let Some(win_off) = eligible_win_off
+                    && wait_for_promotion(proc, seg, win_off)
+                {
+                    again.woken();
+                    continue;
                 }
+                let asleep = again.retry();
+                if asleep {
+                    #[cfg(not(test))]
+                    crate::proc::kproc_sleep_ms(1);
+                }
+                #[cfg(test)]
+                note_again(asleep);
             }
         }
+    }
+}
+
+/// Count one retry ([`AGAIN_SEEN`]) and run the test's hook, if any.
+#[cfg(test)]
+fn note_again(asleep: bool) {
+    let (mut retries, mut sleeps) = AGAIN_SEEN.with(Cell::get);
+    if asleep {
+        sleeps += 1;
+    } else {
+        retries += 1;
+    }
+    AGAIN_SEEN.with(|seen| seen.set((retries, sleeps)));
+    if let Some(mut hook) = AGAIN_HOOK.with(Cell::take) {
+        hook(retries, sleeps);
+        AGAIN_HOOK.with(|slot| slot.set(Some(hook)));
     }
 }
 
@@ -2168,6 +2243,64 @@ mod tests {
         crate::swap_arch::drain_test_quarantine();
         assert_eq!(crate::proc::blocks_outstanding(), before_blocks);
         assert_eq!(frames_outstanding(), before_frames);
+    }
+
+    /// The swap gate's wedge of 2026-12-03 ([`AGAIN_SPINS`]): with the
+    /// segment pinned and no mark on the page's own window to block on,
+    /// a first touch asks again [`AGAIN_SPINS`] times and then waits a
+    /// tick at each further retry — never a spin with the tick masked out.
+    #[test]
+    fn a_pinned_segment_is_waited_out_asleep() {
+        crate::swap_arch::drain_test_quarantine();
+        let before_frames = frames_outstanding();
+        let id = attach().expect("a slot");
+        let mut a = holder("pinned", id, 1024);
+        touch(&mut a, id, 0);
+        let seg = segment(id).unwrap();
+        // The pager's pin, as `demote_incompressible_block` holds it across
+        // its epoch wait; the first window's mark is not this page's.
+        seg.promo_in_flight.store(1, core::sync::atomic::Ordering::SeqCst);
+        let offset = 512 * P + 3 * P;
+        let _ = AGAIN_SEEN.with(|seen| seen.replace((0, 0)));
+        AGAIN_HOOK.with(|hook| {
+            hook.set(Some(Box::new(move |retries, sleeps| {
+                // The demotion ends after a hundred retries.
+                if retries + sleeps == 100 {
+                    seg.promo_in_flight.store(0, core::sync::atomic::Ordering::SeqCst);
+                }
+            })))
+        });
+        let touched = first_touch(&mut a, BASE + offset, SegKind::Attached, id, offset);
+        AGAIN_HOOK.with(Cell::take);
+        touched.expect("the touch maps once the pin drops");
+        assert_eq!(
+            AGAIN_SEEN.with(Cell::get),
+            (AGAIN_SPINS, 100 - AGAIN_SPINS),
+            "asleep from the next retry on"
+        );
+        assert!(a.mapping_log.get(BASE + offset).is_some(), "the page is mapped");
+
+        retire(a);
+        release(id);
+        crate::swap_arch::drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before_frames);
+    }
+
+    /// The count behind that pin: [`AGAIN_SPINS`] retries spin, every later
+    /// one is asleep, and a wait that blocked on a mark starts it again.
+    #[test]
+    fn again_spins_a_few_times_then_sleeps() {
+        let mut again = Again::default();
+        for _ in 0..AGAIN_SPINS {
+            assert!(!again.retry(), "the first retries spin");
+        }
+        assert!(again.retry(), "the next is asleep");
+        assert!(again.retry(), "and each one after it");
+        again.woken();
+        for _ in 0..AGAIN_SPINS {
+            assert!(!again.retry(), "woken: the first retries spin again");
+        }
+        assert!(again.retry());
     }
 
     /// Plan 17-03 Task 4 pin 4: a first touch under a promotion answers `Again`
