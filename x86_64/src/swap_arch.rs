@@ -1552,7 +1552,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             }
             let Some(id) = seg_ids[(cursor + offset) % nsegs] else { continue };
             let owner = OwnerId::Shared(id);
-            sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
+            if sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
                 let node = LockNode::new();
                 let table = PROC_TABLE.lock(&node);
                 let blocks = seg_pages.block_count();
@@ -1682,7 +1682,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     });
                 }
                 e.set_clock_hand(owner, hand);
-            });
+            })
+            .is_none()
+            {
+                cleared_shared = true;
+            }
         }
     }
 
