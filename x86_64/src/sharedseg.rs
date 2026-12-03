@@ -46,18 +46,19 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use core::cell::Cell;
 
-use port::attach::SharedId;
+use port::attach::{AttachedSeg, SharedId};
 use port::mcslock::{IrqSpinLock, LockNode};
-use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K};
+use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, VirtRange};
 use port::proclog::{ProcLog, Record};
 use port::smp::LockRank;
 
 use crate::proc::fault::{map_user_leaf, map_user_leaf_2m, record_mapping, record_mapping_2m};
 use crate::maplog::{ArchFrames, Procs};
 use crate::proc::{
-    PAGE_MASK_2M, PROC_TABLE, Proc, ProcState, SHARED_PAGES, SegKind, Segments, alloc_phys_block,
-    free_phys_block, free_phys_page, invlpg, phys_ptr, phys_ptr_mut, pml4_leaf_slot,
-    pml4_unmap_user, pml4_unmap_user_2m, pte_swap_zero, pte_swap_zero_block,
+    MappingRecord, PAGE_MASK_2M, PROC_TABLE, Proc, ProcState, SHARED_PAGES, SegKind, Segments,
+    alloc_phys_block, alloc_phys_page, demote_phys_block, free_phys_block, free_phys_page, invlpg,
+    phys_ptr, phys_ptr_mut, pml4_demote_user_2m_with_table, pml4_leaf_slot, pml4_unmap_user,
+    pml4_unmap_user_2m, pte_swap_zero, pte_swap_zero_block,
 };
 
 /// Bit 51 in `PageRecord`'s payload word marks a 2 MiB block record (MEM-24).
@@ -1141,14 +1142,242 @@ fn settle(
     Ok(Settled::Again)
 }
 
+/// True if `[span_start, span_end)` overlaps 2 MiB window
+/// `[win_start, win_start + 2 MiB)` without covering it completely.
+pub(crate) fn span_partially_cuts_window(span_start: usize, span_end: usize, win_start: usize) -> bool {
+    let win_end = win_start.saturating_add(PAGE_SIZE_2M);
+    let overlaps = span_start < win_end && win_start < span_end;
+    let covers_whole = span_start <= win_start && span_end >= win_end;
+    overlaps && !covers_whole
+}
+
+/// Demote promoted 2 MiB window `win_off` (physical `block_pa`) of `segment`
+/// in place on the same 512 frames (Plan 17-03 Task 6, MEM-24):
+/// - Allocates one PT page per holder BEFORE mutating any leaf, record, or
+///   refcount: on failure returns `Err("out of memory")` and frees nothing.
+/// - Converts the block in `palloc` via `demote_phys_block` (does NOT call
+///   `free_block`).
+/// - Replaces the 2 MiB `PageRecord` with 512 4 KiB `PageRecord`s and each
+///   holder's 2 MiB PD entry + `MappingRecord` with 512 4 KiB PTEs + records.
+/// - Runs one eager shootdown (D-08) and increments `demotions`.
+fn demote_window(
+    mut caller: Option<&mut Proc>,
+    segment: &SharedSegment,
+    id: SharedId,
+    seg_base: usize,
+    win_off: usize,
+    block_pa: u64,
+) -> Result<(), &'static str> {
+    // Wait out any in-flight promotion/demotion on `win_off`, then claim mark.
+    loop {
+        let claimed = {
+            let node = LockNode::new();
+            let mut promo = segment.promo.lock(&node);
+            if promo.promoting.contains_key(&win_off) {
+                false
+            } else {
+                promo.promoting.insert(win_off, Vec::new());
+                true
+            }
+        };
+        if claimed {
+            break;
+        }
+        if let Some(ref p) = caller {
+            let _ = wait_for_promotion(p, segment, win_off);
+        } else {
+            port::smp::poll_shootdown_if_pending();
+            core::hint::spin_loop();
+        }
+    }
+
+    let finish_mark = |segment: &SharedSegment| {
+        let waiters = {
+            let node = LockNode::new();
+            segment.promo.lock(&node).promoting.remove(&win_off).unwrap_or_default()
+        };
+        if !waiters.is_empty() {
+            crate::proc::pipe_wake(&waiters);
+        }
+    };
+
+    // Re-check that `win_off` is still this 2 MiB block.
+    if !segment
+        .pages
+        .get(win_off)
+        .is_some_and(|r| r.is_block && r.frame == block_pa)
+    {
+        finish_mark(segment);
+        return Ok(());
+    }
+
+    let va_win = seg_base + win_off;
+    let caller_pid = caller.as_ref().map(|p| p.pid);
+    let _arm = OpArm::enter(segment);
+
+    // Discover every live holder that currently maps this 2 MiB block.
+    let caller_maps = caller.as_ref().is_some_and(|p| {
+        p.mapping_log
+            .get(va_win)
+            .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa)
+    });
+    let caller_kind = caller.as_ref().map(|p| seg_kind_for(p, id));
+    let mut other_holders: Vec<(*mut Proc, SegKind)> = Vec::new();
+    {
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter_mut().flatten() {
+            if Some(p.pid) == caller_pid || p.state == ProcState::Moribund || !carries(p, id) {
+                continue;
+            }
+            if p.mapping_log
+                .get(va_win)
+                .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa)
+            {
+                let hkind = seg_kind_for(p, id);
+                other_holders.push((p as *mut Proc, hkind));
+            }
+        }
+    }
+
+    let total_holders = other_holders.len() + usize::from(caller_maps);
+    // Allocate every required PT page BEFORE mutating any state: on OOM, free
+    // the freshly allocated PT pages, drop `_arm`, clear mark, and free nothing.
+    let mut pt_pages: Vec<u64> = Vec::with_capacity(total_holders);
+    for _ in 0..total_holders {
+        match alloc_phys_page() {
+            Ok(pt) => pt_pages.push(pt),
+            Err(_) => {
+                for pt in pt_pages {
+                    free_phys_page(pt);
+                }
+                drop(_arm);
+                finish_mark(segment);
+                return Err("out of memory");
+            }
+        }
+    }
+
+    // Point of commit: convert the block in palloc in place (does NOT call free_block).
+    demote_phys_block(block_pa);
+
+    // Establish per-frame SHARED_PAGES refcounts for sub-frames 1..512
+    // (sub-frame 0 = `block_pa` ALREADY carries `1 + total_holders` in SHARED_PAGES).
+    if total_holders >= 1 {
+        let refs = 1 + total_holders;
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        for i in 1..port::palloc::FRAMES_PER_BLOCK {
+            let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+            counts.share_new(sub_pa, refs);
+        }
+    }
+
+    // Replace the single 2 MiB `PageRecord` with 512 4 KiB `PageRecord`s.
+    let _ = segment.pages.remove(win_off);
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let off = win_off + i * PAGE_SIZE_4K;
+        let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+        let _ = segment.pages.get_or_insert(PageRecord::page(off, sub_pa));
+    }
+
+    // Demote each holder's PD entry in place and expand its MappingRecord.
+    let mut pt_iter = pt_pages.into_iter();
+    if caller_maps
+        && let (Some(p), Some(ckind), Some(pt_pa)) = (caller.as_deref_mut(), caller_kind, pt_iter.next())
+    {
+        if pml4_demote_user_2m_with_table(p.pml4_pa, va_win, pt_pa).is_ok() {
+            p.mapping_tables.push(pt_pa);
+            p.mapping_log.remove(va_win);
+            for i in 0..port::palloc::FRAMES_PER_BLOCK {
+                let va = va_win + i * PAGE_SIZE_4K;
+                let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+                let _ = p.mapping_log.insert(MappingRecord::at(va, sub_pa as usize, ckind));
+            }
+        } else {
+            free_phys_page(pt_pa);
+        }
+    }
+    for (p_ptr, hkind) in other_holders {
+        let Some(pt_pa) = pt_iter.next() else { break };
+        // SAFETY: `_arm` prevents holders from tearing down their page tables,
+        // and `p_ptr` excludes `caller`.
+        let hp = unsafe { &mut *p_ptr };
+        if pml4_demote_user_2m_with_table(hp.pml4_pa, va_win, pt_pa).is_ok() {
+            hp.mapping_tables.push(pt_pa);
+            hp.mapping_log.remove(va_win);
+            for i in 0..port::palloc::FRAMES_PER_BLOCK {
+                let va = va_win + i * PAGE_SIZE_4K;
+                let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+                let _ = hp.mapping_log.insert(MappingRecord::at(va, sub_pa as usize, hkind));
+            }
+        } else {
+            free_phys_page(pt_pa);
+        }
+    }
+
+    drop(_arm);
+    // Explicit syscall demotion uses an eager shootdown (D-08).
+    port::smp::request_shootdown(None);
+    port::palloc::record_block_demotion();
+    finish_mark(segment);
+    Ok(())
+}
+
+/// Exec's segment partition (Plan 17-03 Task 6): runs `partition_for_exec` and
+/// demotes in place any promoted 2 MiB window of an attached shared segment
+/// that the new image's ranges partially cut.  Non-cutting partitions never
+/// demote.  On table-frame OOM returns `Err("out of memory")` before `exec`
+/// frees anything.
+pub(crate) fn prepare_exec_partition(
+    proc: &mut Proc,
+    attached: &[AttachedSeg],
+    image: &[VirtRange],
+) -> Result<(Vec<AttachedSeg>, Vec<AttachedSeg>), &'static str> {
+    let (kept, released) = port::attach::partition_for_exec(attached, image);
+    for seg in &released {
+        let Some(id) = seg.segment else { continue };
+        let Some(shared) = segment(id) else { continue };
+        let mut cut_blocks: Vec<(usize, u64)> = Vec::new();
+        shared.pages.for_each(|rec| {
+            if !rec.is_block {
+                return;
+            }
+            let va_win = seg.base + rec.offset;
+            if image
+                .iter()
+                .any(|r| span_partially_cuts_window(r.0.start, r.0.end, va_win))
+            {
+                cut_blocks.push((rec.offset, rec.frame));
+            }
+        });
+        for (win_off, block_pa) in cut_blocks {
+            demote_window(Some(proc), shared, id, seg.base, win_off, block_pa)?;
+        }
+    }
+    Ok((kept, released))
+}
+
 /// `segfree` on a shared segment: the span is freed for every holder.
-/// The map's records in the span come out with the segment's references,
-/// then every holder's leaf and record go under `PROC_TABLE`, one
-/// shootdown follows, and then the mappings' references.  How many
-/// holders' mappings went.
+/// A span that partially cuts a promoted 2 MiB window demotes that window in
+/// place first (if table-frame allocation fails, returns `Err("out of memory")`
+/// and frees nothing); a span covering a whole 2 MiB window frees the block
+/// directly without demoting.
 pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> Result<usize, &'static str> {
     let Some(segment) = segment(id) else { return Err("segfree: segment gone") };
     let (from, to) = (start - base, end - base);
+    // Demote any promoted 2 MiB block that `[from, to)` partially cuts BEFORE
+    // mutating or freeing anything in the span.
+    let mut partial_blocks: Vec<(usize, u64)> = Vec::new();
+    segment.pages.for_each(|record| {
+        if record.is_block && span_partially_cuts_window(from, to, record.offset) {
+            partial_blocks.push((record.offset, record.frame));
+        }
+    });
+    for (win_off, block_pa) in partial_blocks {
+        demote_window(None, segment, id, base, win_off, block_pa)?;
+    }
+
     crate::swap_arch::drain_shared_span(id, from, to);
     // Clear fault counts for windows touched by the freed span.
     {
@@ -1558,6 +1787,143 @@ mod tests {
         retire(a);
         release(id);
         crate::swap_arch::drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before_frames);
+    }
+
+    /// Plan 17-03 Task 6 pins (x86_64):
+    /// 1. A one-page `segfree` in a promoted 2 MiB window demotes it in place
+    ///    (on the same frames, without calling `free_block`), increments
+    ///    `demotions`, frees only that 1 page, and the other 511 pages stay
+    ///    mapped and read right;
+    /// 2. A whole-window `segfree` does NOT demote and returns the block whole;
+    /// 3. A cutting `partition_for_exec` demotes the cut window, while a
+    ///    non-cutting partition does NOT demote;
+    /// 4. A failed table-frame allocation during demotion returns
+    ///    `"out of memory"` and frees nothing (the 2 MiB leaf and all 512
+    ///    pages remain intact).
+    #[test]
+    fn demotion_by_partial_segfree_whole_segfree_exec_partition_and_oom_frees_nothing() {
+        crate::swap_arch::drain_test_quarantine();
+        let before_frames = frames_outstanding();
+        let before_blocks = crate::proc::blocks_outstanding();
+        let id = attach().expect("a slot");
+        let mut a = holder("demoa", id, 1024); // 2 windows: [BASE, BASE+4 MiB)
+        let mut b = holder("demob", id, 1024);
+
+        // Promote window 0 and window 1, writing unique markers into pages 0..63
+        // of window 0 and mapping both holders.
+        for i in 0..64usize {
+            touch(&mut a, id, i * P);
+            if i < 63 {
+                let pa = crate::maplog::lookup_mapping(&a.mapping_log, BASE + i * P).unwrap().phys as u64;
+                unsafe { crate::proc::phys_ptr_mut(pa).cast::<u64>().write(0xD000_0000 | i as u64) };
+            }
+        }
+        touch(&mut b, id, 0);
+        for i in 0..64usize {
+            touch(&mut a, id, PAGE_SIZE_2M + i * P);
+        }
+        assert_eq!(crate::proc::blocks_outstanding(), before_blocks + 2);
+        let w0_pa = a.mapping_log.get(BASE).unwrap().phys as u64;
+        let w1_pa = a.mapping_log.get(BASE + PAGE_SIZE_2M).unwrap().phys as u64;
+        assert_eq!(a.mapping_log.get(BASE).unwrap().size, PAGE_SIZE_2M);
+        assert_eq!(a.mapping_log.get(BASE + PAGE_SIZE_2M).unwrap().size, PAGE_SIZE_2M);
+
+        // Pin 4: Failed table-frame allocation during partial segfree returns
+        // "out of memory" and frees NOTHING (2 MiB leaf & record stay intact).
+        let dem_before = port::palloc::block_event_stats().demotions;
+        crate::proc::set_mock_page_limit(Some(frames_outstanding()));
+        assert_eq!(
+            free_span(id, BASE, BASE, BASE + P),
+            Err("out of memory"),
+            "OOM on demotion table frame fails cleanly"
+        );
+        crate::proc::set_mock_page_limit(None);
+        assert_eq!(port::palloc::block_event_stats().demotions, dem_before);
+        assert!(segment(id).unwrap().pages.get(0).unwrap().is_block, "still a 2 MiB block");
+        assert_ne!(leaf(&a, BASE).unwrap() & crate::proc::PTE_PS, 0, "a's 2 MiB leaf untouched");
+        assert_ne!(leaf(&b, BASE).unwrap() & crate::proc::PTE_PS, 0, "b's 2 MiB leaf untouched");
+
+        // Pin 2: Whole-window segfree on window 1 does NOT demote and frees
+        // the 2 MiB block whole.
+        let dem_before_whole = port::palloc::block_event_stats().demotions;
+        assert_eq!(free_span(id, BASE, BASE + PAGE_SIZE_2M, BASE + 2 * PAGE_SIZE_2M).unwrap(), 1);
+        assert_eq!(
+            port::palloc::block_event_stats().demotions,
+            dem_before_whole,
+            "whole-window segfree must not demote"
+        );
+        assert!(segment(id).unwrap().pages.get(PAGE_SIZE_2M).is_none());
+        assert!(a.mapping_log.get(BASE + PAGE_SIZE_2M).is_none());
+        assert_eq!(sharers(w1_pa), None);
+        assert_eq!(crate::proc::blocks_outstanding(), before_blocks + 1, "w1 freed as a whole block");
+
+        // Pin 1: One-page segfree on page 0 of window 0 demotes window 0 in
+        // place (on the same frames!), frees only page 0, and leaves pages
+        // 1..512 mapped and readable with their exact pre-demotion bytes.
+        let dem_before_part = port::palloc::block_event_stats().demotions;
+        let freed = free_span(id, BASE, BASE, BASE + P).unwrap();
+        assert_eq!(freed, 2, "both holders' mappings for page 0 freed");
+        assert_eq!(
+            port::palloc::block_event_stats().demotions,
+            dem_before_part + 1,
+            "partial segfree increments demotions"
+        );
+        assert!(segment(id).unwrap().pages.get(0).is_none(), "page 0 freed from segment");
+        for proc in [&a, &b] {
+            assert!(proc.mapping_log.get(BASE).is_none(), "page 0 unmapped");
+            assert_eq!(leaf(proc, BASE), Some(0));
+            for i in 1..512usize {
+                let va = BASE + i * P;
+                let rec = proc.mapping_log.get(va).expect("4k record after demote");
+                assert_eq!(rec.size, P);
+                assert_eq!(rec.phys as u64, w0_pa + (i * P) as u64, "same underlying frame");
+                let pte = leaf(proc, va).expect("4k leaf after demote");
+                assert_eq!(pte & crate::proc::PTE_PS, 0, "no PTE_PS after demote");
+                assert_eq!(pte & 0x000f_ffff_ffff_f000, w0_pa + (i * P) as u64);
+            }
+        }
+        // Pre-demotion bytes in pages 1..63 read back intact on the same frames.
+        for i in 1..63usize {
+            let val = unsafe { crate::proc::phys_ptr(w0_pa + (i * P) as u64).cast::<u64>().read() };
+            assert_eq!(val, 0xD000_0000 | i as u64, "page {i} intact after demotion");
+        }
+
+        // Pin 3: Re-promote window 1 and test `prepare_exec_partition`:
+        // - non-cutting image range -> does NOT demote;
+        // - cutting image range inside window 1 -> demotes window 1 in place!
+        for i in 0..64usize {
+            touch(&mut a, id, PAGE_SIZE_2M + i * P);
+        }
+        assert!(segment(id).unwrap().pages.get(PAGE_SIZE_2M).unwrap().is_block);
+        let attached = a.segments.as_ref().unwrap().attached.clone();
+
+        // Non-cutting image (disjoint at 0x20_0000..0x20_2000): no demotion!
+        let non_cutting_image = [VirtRange::with_end(0x20_0000, 0x20_2000)];
+        let dem_before_nc = port::palloc::block_event_stats().demotions;
+        let (kept_nc, rel_nc) =
+            prepare_exec_partition(&mut a, &attached, &non_cutting_image).expect("non-cutting exec");
+        assert_eq!(kept_nc.len(), 1);
+        assert!(rel_nc.is_empty());
+        assert_eq!(port::palloc::block_event_stats().demotions, dem_before_nc);
+        assert!(segment(id).unwrap().pages.get(PAGE_SIZE_2M).unwrap().is_block);
+
+        // Cutting image (overlaps only first 8 KiB of window 1): demotes window 1!
+        let cutting_image = [VirtRange::with_end(BASE + PAGE_SIZE_2M, BASE + PAGE_SIZE_2M + 2 * P)];
+        let dem_before_cut = port::palloc::block_event_stats().demotions;
+        let (kept_c, rel_c) =
+            prepare_exec_partition(&mut a, &attached, &cutting_image).expect("cutting exec");
+        assert!(kept_c.is_empty());
+        assert_eq!(rel_c.len(), 1);
+        assert_eq!(port::palloc::block_event_stats().demotions, dem_before_cut + 1);
+        assert!(!segment(id).unwrap().pages.get(PAGE_SIZE_2M).unwrap().is_block);
+        assert_eq!(a.mapping_log.get(BASE + PAGE_SIZE_2M).unwrap().size, P);
+
+        retire(a);
+        retire(b);
+        release(id);
+        crate::swap_arch::drain_test_quarantine();
+        assert_eq!(crate::proc::blocks_outstanding(), before_blocks);
         assert_eq!(frames_outstanding(), before_frames);
     }
 }

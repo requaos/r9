@@ -536,7 +536,7 @@ pub fn exec_replace(
     let image = image_ranges(&aout);
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
-    let (kept, released) = port::attach::partition_for_exec(&attached, &image);
+    let (kept, released) = crate::sharedseg::prepare_exec_partition(proc, &attached, &image)?;
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
     if !released.is_empty() {

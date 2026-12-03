@@ -50,9 +50,9 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use core::cell::Cell;
 
-use port::attach::SharedId;
+use port::attach::{AttachedSeg, SharedId};
 use port::mcslock::{IrqSpinLock, LockNode};
-use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr};
+use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, VirtRange};
 use port::proclog::{ProcLog, Record};
 use port::smp::LockRank;
 
@@ -62,7 +62,8 @@ use crate::fault::{
 use crate::maplog::{ArchFrames, Procs};
 use crate::pagealloc;
 use crate::proc::{
-    PROC_TABLE, Proc, ProcState, SHARED_PAGES, SegKind, Segments, unmap_user, unmap_user_2m,
+    MappingRecord, PROC_TABLE, Proc, ProcState, SHARED_PAGES, SegKind, Segments, unmap_user,
+    unmap_user_2m,
 };
 use crate::vm::{Entry, PageSize, PhysPageAllocator, RootPageTableType, VmTraitImpl};
 
@@ -1108,9 +1109,228 @@ fn settle(
     Ok(Settled::Again)
 }
 
+/// True if `[span_start, span_end)` overlaps 2 MiB window
+/// `[win_start, win_start + 2 MiB)` without covering it completely.
+pub(crate) fn span_partially_cuts_window(span_start: usize, span_end: usize, win_start: usize) -> bool {
+    let win_end = win_start.saturating_add(PAGE_SIZE_2M);
+    let overlaps = span_start < win_end && win_start < span_end;
+    let covers_whole = span_start <= win_start && span_end >= win_end;
+    overlaps && !covers_whole
+}
+
+fn demote_window(
+    mut caller: Option<&mut Proc>,
+    segment: &SharedSegment,
+    id: SharedId,
+    seg_base: usize,
+    win_off: usize,
+    block_pa: u64,
+) -> Result<(), &'static str> {
+    loop {
+        let claimed = {
+            let node = LockNode::new();
+            let mut promo = segment.promo.lock(&node);
+            if promo.promoting.contains_key(&win_off) {
+                false
+            } else {
+                promo.promoting.insert(win_off, Vec::new());
+                true
+            }
+        };
+        if claimed {
+            break;
+        }
+        if let Some(ref p) = caller {
+            let _ = wait_for_promotion(p, segment, win_off);
+        } else {
+            port::smp::poll_shootdown_if_pending();
+            core::hint::spin_loop();
+        }
+    }
+
+    let finish_mark = |segment: &SharedSegment| {
+        let waiters = {
+            let node = LockNode::new();
+            segment.promo.lock(&node).promoting.remove(&win_off).unwrap_or_default()
+        };
+        if !waiters.is_empty() {
+            crate::proc::pipe_wake(&waiters);
+        }
+    };
+
+    if !segment
+        .pages
+        .get(win_off)
+        .is_some_and(|r| r.is_block && r.frame == block_pa)
+    {
+        finish_mark(segment);
+        return Ok(());
+    }
+
+    let va_win = seg_base + win_off;
+    let caller_pid = caller.as_ref().map(|p| p.pid);
+    let _arm = OpArm::enter(segment);
+
+    let caller_maps = caller.as_ref().is_some_and(|p| {
+        p.mapping_log
+            .get(va_win)
+            .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa)
+    });
+    let caller_kind = caller.as_ref().map(|p| seg_kind_for(p, id));
+    let mut other_holders: Vec<(*mut Proc, SegKind)> = Vec::new();
+    {
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter_mut().flatten() {
+            if Some(p.pid) == caller_pid
+                || p.state == ProcState::Moribund
+                || !carries(p, id)
+                || p.root_table.is_null()
+            {
+                continue;
+            }
+            if p.mapping_log
+                .get(va_win)
+                .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa)
+            {
+                let hkind = seg_kind_for(p, id);
+                other_holders.push((p as *mut Proc, hkind));
+            }
+        }
+    }
+
+    let total_holders = other_holders.len() + usize::from(caller_maps);
+    let mut l3_pages: Vec<PhysAddr> = Vec::with_capacity(total_holders);
+    for _ in 0..total_holders {
+        match pagealloc::allocate_physpage() {
+            Ok(l3) => l3_pages.push(l3),
+            Err(_) => {
+                for l3 in l3_pages {
+                    let _ = pagealloc::deallocate_physpage(l3);
+                }
+                drop(_arm);
+                finish_mark(segment);
+                return Err("out of memory");
+            }
+        }
+    }
+
+    let _ = pagealloc::demote_physblock(PhysAddr::new(block_pa));
+
+    if total_holders >= 1 {
+        let refs = 1 + total_holders;
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        for i in 1..port::palloc::FRAMES_PER_BLOCK {
+            let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+            counts.share_new(sub_pa, refs);
+        }
+    }
+
+    let _ = segment.pages.remove(win_off);
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let off = win_off + i * PAGE_SIZE_4K;
+        let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+        let _ = segment.pages.get_or_insert(PageRecord::page(off, sub_pa));
+    }
+
+    let mut l3_iter = l3_pages.into_iter();
+    if caller_maps
+        && let (Some(p), Some(ckind), Some(l3_pa)) = (caller.as_deref_mut(), caller_kind, l3_iter.next())
+    {
+        let ok = if !p.root_table.is_null() {
+            let mut vmt = VmTraitImpl {};
+            // SAFETY: `p.root_table` is live; `l3_pa` is a fresh table page.
+            unsafe {
+                (*p.root_table)
+                    .demote_2m_with_table(&mut vmt, l3_pa, va_win, RootPageTableType::User)
+                    .is_ok()
+            }
+        } else {
+            false
+        };
+        if ok {
+            p.mapping_log.remove(va_win);
+            for i in 0..port::palloc::FRAMES_PER_BLOCK {
+                let va = va_win + i * PAGE_SIZE_4K;
+                let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+                let _ = p.mapping_log.insert(MappingRecord::at(va, sub_pa as usize, ckind));
+            }
+        } else {
+            let _ = pagealloc::deallocate_physpage(l3_pa);
+        }
+    }
+    for (p_ptr, hkind) in other_holders {
+        let Some(l3_pa) = l3_iter.next() else { break };
+        // SAFETY: `_arm` keeps holders alive and `p_ptr` excludes `caller`.
+        let hp = unsafe { &mut *p_ptr };
+        let mut vmt = VmTraitImpl {};
+        let ok = unsafe {
+            (*hp.root_table)
+                .demote_2m_with_table(&mut vmt, l3_pa, va_win, RootPageTableType::User)
+                .is_ok()
+        };
+        if ok {
+            hp.mapping_log.remove(va_win);
+            for i in 0..port::palloc::FRAMES_PER_BLOCK {
+                let va = va_win + i * PAGE_SIZE_4K;
+                let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+                let _ = hp.mapping_log.insert(MappingRecord::at(va, sub_pa as usize, hkind));
+            }
+        } else {
+            let _ = pagealloc::deallocate_physpage(l3_pa);
+        }
+    }
+
+    drop(_arm);
+    port::smp::request_shootdown(None);
+    port::palloc::record_block_demotion();
+    finish_mark(segment);
+    Ok(())
+}
+
+pub(crate) fn prepare_exec_partition(
+    proc: &mut Proc,
+    attached: &[AttachedSeg],
+    image: &[VirtRange],
+) -> Result<(Vec<AttachedSeg>, Vec<AttachedSeg>), &'static str> {
+    let (kept, released) = port::attach::partition_for_exec(attached, image);
+    for seg in &released {
+        let Some(id) = seg.segment else { continue };
+        let Some(shared) = segment(id) else { continue };
+        let mut cut_blocks: Vec<(usize, u64)> = Vec::new();
+        shared.pages.for_each(|rec| {
+            if !rec.is_block {
+                return;
+            }
+            let va_win = seg.base + rec.offset;
+            if image
+                .iter()
+                .any(|r| span_partially_cuts_window(r.0.start, r.0.end, va_win))
+            {
+                cut_blocks.push((rec.offset, rec.frame));
+            }
+        });
+        for (win_off, block_pa) in cut_blocks {
+            demote_window(Some(proc), shared, id, seg.base, win_off, block_pa)?;
+        }
+    }
+    Ok((kept, released))
+}
+
 pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> Result<usize, &'static str> {
     let Some(segment) = segment(id) else { return Err("segfree: segment gone") };
     let (from, to) = (start - base, end - base);
+    let mut partial_blocks: Vec<(usize, u64)> = Vec::new();
+    segment.pages.for_each(|record| {
+        if record.is_block && span_partially_cuts_window(from, to, record.offset) {
+            partial_blocks.push((record.offset, record.frame));
+        }
+    });
+    for (win_off, block_pa) in partial_blocks {
+        demote_window(None, segment, id, base, win_off, block_pa)?;
+    }
+
     crate::swap_arch::drain_shared_span(id, from, to);
     {
         let node = LockNode::new();
@@ -1385,5 +1605,25 @@ mod tests {
 
         retire(slot, pid);
         release(id);
+    }
+
+    /// Plan 17-03 Task 6 (aarch64 host pins): window-cut predicate distinguishes
+    /// partial cuts (demote) from whole-window coverage and disjoint ranges (no
+    /// demote).
+    #[test]
+    fn window_cut_predicate_matches_partial_cuts_only() {
+        let win_start = BASE;
+        let win_end = BASE + PAGE_SIZE_2M;
+        // Whole-window coverage: NOT a partial cut.
+        assert!(!span_partially_cuts_window(win_start, win_end, win_start));
+        assert!(!span_partially_cuts_window(win_start - P, win_end + P, win_start));
+        // Disjoint: NOT a partial cut.
+        assert!(!span_partially_cuts_window(win_end, win_end + P, win_start));
+        assert!(!span_partially_cuts_window(win_start - P, win_start, win_start));
+        // Partial cuts (head, interior, tail): MUST demote.
+        assert!(span_partially_cuts_window(win_start, win_start + P, win_start));
+        assert!(span_partially_cuts_window(win_start + 5 * P, win_start + 6 * P, win_start));
+        assert!(span_partially_cuts_window(win_end - P, win_end, win_start));
+        assert!(span_partially_cuts_window(win_start - P, win_start + P, win_start));
     }
 }

@@ -670,6 +670,7 @@ fn zero_page(pa: u64) {
 #[cfg(test)]
 thread_local! {
     static FRAMES_OUT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static MOCK_PAGE_LIMIT: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
 }
 
 /// Frames this thread's seam has allocated and not got back (tests).
@@ -679,8 +680,17 @@ pub(crate) fn frames_outstanding() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn set_mock_page_limit(limit: Option<usize>) {
+    MOCK_PAGE_LIMIT.with(|l| l.set(limit));
+}
+
+#[cfg(test)]
 pub(crate) fn alloc_phys_page() -> Result<u64> {
     use alloc::alloc::{Layout, alloc};
+    let blocked = MOCK_PAGE_LIMIT.with(|l| l.get().is_some_and(|cap| frames_outstanding() >= cap));
+    if blocked {
+        return Err("page alloc failed");
+    }
     let layout = Layout::from_size_align(PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap();
     // SAFETY: the layout is valid and nonzero-sized.
     let p = unsafe { alloc(layout) } as u64;
