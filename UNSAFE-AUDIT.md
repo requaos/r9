@@ -797,6 +797,60 @@ All three CI clippy legs exit 0 under `undocumented_unsafe_blocks = deny` at
 unchanged warning counts (`ds` 2, `port` 43, `x86_64` 16 / `q35cpu` 32,
 `aarch64` `virtshell` 50).
 
+**Plan 17-03 — the 2 MiB block class (2026-12-03; `44e11be`..`5667d8f`): zero sites in
+`ds/` and `port/`; +25 lint-visible blocks in `x86_64/` (10 in production
+code, 15 in tests) and +32 in `aarch64/` (24 and 8).**  Measured with the
+counting rule above on every file the plan changed (`0d58675` against
+`5667d8f`), comment-stripped lines carrying `unsafe {` and the like, a
+`#[cfg(test)]` region counted as test.  Every new site carries its
+`// SAFETY:` contract, and the three clippy legs that compile them exit 0
+under the workspace's `undocumented_unsafe_blocks = deny`.
+- `ds/`: **0 new sites** (no file changed).  `port/`: **0 new sites** in
+  the five files the plan changed — `palloc.rs` and `superpage.rs` (the
+  block class over `SuperpageResidency`), `pageout.rs` and `swapindex.rs`
+  (the whole-block swap and its handle-table entry), `devcons.rs` (the
+  `blocks` line of `#c/sysstat`); no fifth floor module.
+- `x86_64/` — production, +10:
+  - `proc.rs` (+5): `pml4_leaf_slot_with_size` (+2: the page-directory
+    slot of a `PTE_PS` entry and the page-table slot, each an address
+    into a live table page), `pml4_map_user_2m` (+1), `pml4_pd_slot` (+1),
+    `pml4_demote_user_2m_with_table` (+1: the Release store that puts the
+    new table under the entry), `pte_swap_zero_block` (+1: the entry as an
+    `AtomicU64`); `pml4_leaf_slot` −1, its body having moved into
+    `pml4_leaf_slot_with_size`.
+  - `sharedseg.rs` (+3): the promotion's copy of the resident pages into
+    the block and the one other holder it reaches by pointer under
+    `OpArm` (`promote_window`, +2), `demote_window`'s holder by pointer
+    (+1), and `pin_for_pager`'s deref of the box's address under
+    `SHARED_SEGMENTS` (+1).
+  - `swap_arch.rs` (+2): the handle-table frame read and written through
+    the direct map (`read_handle_table_frame`,
+    `write_handle_table_frame`).
+- `aarch64/` — production, +24:
+  - `vm.rs` (+8): the leaf walker `leaf_entry_with_size_mut` (+3;
+    `leaf_entry_mut` −3, the one walker having replaced the other),
+    `with_user_l2_slot_mut` (+3: a live table's L2 slot, reached through
+    the per-CPU `TTBR0_EL1` switch), `reclaim_empty_l3` (+4), and
+    `fill_demoted_l3_table` (+2: volatile leaf writes).
+  - `sharedseg.rs` (+10): `promote_window` (+5: the page copies through a
+    kernel alias and holders by pointer under `OpArm`), `demote_window`
+    (+3), `pin_for_pager` (+1), `demote_incompressible_block` (+1).
+  - `swap_arch.rs` (+5): the handle-table frame's read and write through
+    boot-mapped `SWAP_ALIAS_VA` (+2), and the root-table derefs under
+    `PROC_TABLE` of `restore_proc_leaf_2m`, `check_and_clear_af_on_proc_2m`
+    and `clear_leaf_on_proc_2m` (+3).
+  - `proc.rs` (+1): `unmap_user_2m`'s root-table deref.
+- In tests, +15 on x86_64 and +8 on aarch64: host mocks reached by
+  pointer and direct-map reads and writes of mock frames (the promotion,
+  demotion and whole-block swap pins), the block allocator's two mocks
+  (`alloc_phys_block`, `free_phys_block`), and the thread-local test
+  engine each `swap_arch.rs` serves to `engine()` (`test_engine`), which
+  exists only under `cfg(test)`.
+All three CI clippy legs exit 0 at `x86_64` 16 / `q35cpu` 32 and
+`aarch64` `virtshell` 49 — the 17-02 baseline, less one.  `port` reads 46
+against 43: three `manual_is_multiple_of` findings in `port/src/palloc.rs`
+that wait for the owner's approval of that diff.
+
 The lint contract's R7 (its module documentation) keeps the heap-backed store out
 of every kernel crate's production code.
 

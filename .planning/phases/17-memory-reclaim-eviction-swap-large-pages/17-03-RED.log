@@ -1,0 +1,178 @@
+# Plan 17-03 — RED pins (`origin/main` at `0d58675`; logs under `target/ap-debug/17-03/`)
+
+## How each task's RED was taken
+
+Every task's pins were written before its diff and run against the tree
+without it.  A pin that names an API the tree does not have yet is the
+strongest RED such a pin can give: the build refuses it, by the missing
+item's name.  Each task's log is that build's output; the items it names
+are listed here, with the pins that asked for them.
+
+### Task 2 — the block class (`port/src/palloc.rs`; `task2-red.log`)
+
+Pins: `alloc_free_and_demote_block_round_trip`,
+`four_kib_alloc_never_carves_while_free_frames_exist_and_carves_when_empty`,
+`clean_window_graduates_to_block_only_after_last_dirty_frame_is_zeroed`,
+`blocks_count_as_512_frames_and_high_first_reverses_block_order`.
+
+RED: 76 compile errors — `BLOCK_SIZE`, `FRAMES_PER_BLOCK`,
+`DEFAULT_BLOCK_RESERVE`, `parse_block_reserve_bootarg`,
+`PageAlloc::alloc_block`, `active_blocks`, `block_reserve` (E0425, E0599,
+E0282).
+
+### Task 3 — the leaf and demotion, both architectures (`task3-red.log`, `task3-a64-red.log`)
+
+Pins: x86_64 `leaf_2m_walkers_swap_zero_guard_and_in_place_demotion`
+(`proc.rs`) and `mapping_record_2m_round_trips_and_resolves_interior_vas`
+(`maplog.rs`); aarch64 `user_2m_block_leaf_and_in_place_demotion` (`vm.rs`)
+and `mapping_record_2m_round_trips_and_resolves_interior_vas` (`maplog.rs`).
+
+RED: x86_64 25 errors — `pml4_leaf_slot_with_size`, `pte_swap_zero_block`,
+`pml4_unmap_user_2m`, `pml4_demote_user_2m`, `pml4_map_user_2m`,
+`pml4_reclaim_empty_pt`, `lookup_mapping`, `take_last_invlpg`, `PTE_PS`
+(`PTE_2M_ADDR_MASK`); aarch64 20 errors — `Table::leaf_entry_with_size_mut`,
+`Table::demote_2m`, `Table::map_user_2m_replacing_l3`,
+`Table::reclaim_empty_l3`, `MappingRecord::at_2m`, `lookup_mapping`.
+
+### Task 4 — the promotion (`task4-red.log`, `task4-a64-red.log`)
+
+Pins: x86_64
+`promotion_at_64th_fault_updates_all_holders_quarantines_old_frames_and_new_holder_maps_one_leaf`,
+`no_block_at_64th_retries_and_promotes_at_128th`,
+`promoting_mark_returns_again_for_first_touch_and_blocks_wakes_resident_fault`;
+aarch64 `promotion_thresholds_block_record_and_waiter_wakeup`.
+
+RED: x86_64 20 errors — `first_touch_step`, `TouchOutcome`,
+`wait_if_promoting`, `begin_promoting_for_test`, `finish_promoting_for_test`,
+`swap_arch::drain_test_quarantine`, `test_quarantine_len`; aarch64 8 —
+`SharedSegment::is_promoting`, `record_window_fault`,
+`begin_promoting_for_test`, `finish_promoting_for_test`, `PageRecord::block`,
+`wait_if_promoting`.
+
+### Task 5 — whole-block swap (`task5-red.log`)
+
+Pins: `port/src/pageout.rs`
+`whole_block_swap_out_page_in_cancel_corrupt_and_destroy`; x86_64
+`whole_block_pass_a_cancel_swap_out_evict_peer_block_and_oom_string`.
+
+RED: 17 errors — `HandleTableHooks`, `PageOutEngine::finish_pass_b_block`,
+`finish_page_in_block`, `load_swapped_block`, `set_handle_table_hooks`.
+
+### Task 6 — demotion by `segfree` and by exec (`task6-red.log`, `task6-a64-red.log`)
+
+Pins: x86_64
+`demotion_by_partial_segfree_whole_segfree_exec_partition_and_oom_frees_nothing`;
+aarch64 `window_cut_predicate_matches_partial_cuts_only`.
+
+RED: x86_64 9 errors — `prepare_exec_partition`,
+`proc::set_mock_page_limit`; aarch64 9 — `span_partially_cuts_window`.
+
+### Task 7 — the leg, on the plan 17-02 kernel (`task7-red.log`)
+
+`/bin/bigblock` run in the swap gate against a kernel without the block
+class (a working-tree build, `r9-kernel-x64-wip`):
+
+```
+/bin/bigblock
+bigblock: FAIL: no blocswap-r9-x64: FAIL (bb-promote) — bigblock faulted/failed
+```
+
+(`bigblock: FAIL: no blocks line in #c/sysstat`, interleaved with the
+driver's line.)  No `blocks free=` line in the capture; `swapstress: PASS`
+in the same boot — plan 17-02's workload stood, the new leg is what was
+red.
+
+## The crash, and the fix (`f38848a`)
+
+### RED: `e3cc056`, aarch64 TCG, `-smp 2` (`swap-a64-tcg-1.out`)
+
+swapstress Step B — the fork leg — died in the kernel, both CPUs:
+
+```
+fault: zero page-in va=0x7ffffeaa0000
+fault: zero page-in va=0x7ffffeaa1000
+esr_el1: EsrEl1 { iss: 0x00000004, il: true, ec: Ok(DataAbortSameEl), iss2: 0x00 }
+far_el1: 0x000480000c3aa592
+far_el1: 0x000480000c3aa60a
+Unhandled interrupt
+kernel halted
+```
+
+`0x0005_0000_0c3a_a55a` is a mapping-log tag: the faulting address is
+`KZERO + tag + 0x38`, a read of a `FrameDir` entry through a frame that
+is not one.  The last page-in Step B printed is page 3129 of its segment;
+page 3130 (`0x7ffffeaa2000`) never faulted: its write went through a
+leaf the kernel had forgotten.
+
+### RED: the detector, eight runs of `e3cc056` (`swap-a64-red-stale-{1..8}.out`, `red-stale-loop.txt`)
+
+A temporary detector at the pager's commit — `commit_pass_b_candidate`'s
+shared arm — printed, for every holder whose leaf still named the frame
+the commit was about to free:
+
+```
+STALE-LEAF-AT-COMMIT: pid=13 va=0x7ffffe746000 pa=0x42b46000 seg=0.2 refs=2 cpu=0
+```
+
+All eight runs, the gate as it stands (`bigblock` and swapstress in the
+same boot).  A leaf's page is its offset in swapstress's Step B segment,
+`0x7ffffde68000` in every run; "faulted" counts console lines at the
+address in Step B.
+
+| run | gate | leaves at the commit | Step B pages (frame) | faulted in Step B | outcome |
+|----|----|----|----|----|----|
+| 1 | rc=0 | 8 | 2270, 2302, 2318, 2336, 2414, 2432, 3142, 3158 | 0 of 8 | PASS |
+| 2 | rc=0 | 1 | 3158 | 0 of 1 | PASS |
+| 3 | rc=0 | 2 | 2054, 3064 | 0 of 2 | PASS |
+| 4 | rc=1 | 2 | 3274, 3432 | 0 of 2 | `fork child mismatch page=3290 word=0 got=0x500000d68a55a want=0x500000cdaa55a` |
+| 5 | rc=1 | 2 | 2436, 2770 | 0 of 2 | `fork child mismatch page=0 word=0 got=0x0 want=0x500000000a55a` |
+| 6 | rc=0 | 4 | 2136, 2218, 2492, 3168 | 0 of 4 | PASS |
+| 7 | rc=0 | 2 | 2364, 3178 | 0 of 2 | PASS |
+| 8 | rc=0 | 3 | 2700, 2722, 2818 | 0 of 3 | PASS |
+
+24 leaves in 8 of 8 runs, and not one of the 24 addresses faulted in
+Step B: every one of those writes went through a stale leaf into a frame
+the kernel had given away.  The control: 23 of 24 pages of the same segment chosen
+otherwise (run 8) each have their page-in line; the console drops about
+a line in eleven of this stream (4,088–4,095 of 4,505 page-ins a run),
+so 24 of 24 missing is not loss.
+
+What the frame had become decided the outcome.  In run 4 the leaf stood
+at Step B page 3432, and the fork child read page 3432's pattern at page
+3290: the stale leaf's frame had been taken again as a live page of the
+same process, and the later write through the leaf overwrote it.  In the
+crash run it had become the process's own mapping-log directory.
+
+### GREEN: the fix's tree (`f38848a`; same tree as the commit first made on)
+
+- `swap-a64-green-head-{1..10}.out`, `green-head-loop.txt`: 10 of 10
+  `rc=0`, the tree byte-identical to the commit on every run.
+- `swap-a64-diag-{1..7}.out`, `swap-a64-diag-loop.txt`: 7 of 7 on a
+  diagnostic build of the same commit (TPHT-ownership probes, since
+  removed; none fired).
+
+## The fix's pins (`0e22294`): RED on `e3cc056`
+
+The tests as committed, applied to `e3cc056` in a worktree
+(`x64-test-red-1.log`):
+
+```
+test swap_arch::tests::first_touch_in_the_pass_a_window_cancels_the_pages_eviction ... FAILED
+thread '...' panicked at x86_64/src/swap_arch.rs:2852:9:
+the touch cancelled the eviction
+test swap_arch::tests::first_touch_of_an_evicting_block_window_cancels_its_eviction ... FAILED
+thread '...' panicked at x86_64/src/swap_arch.rs:2921:9:
+the touch cancelled the eviction
+```
+
+With each test's first pin cut out, so the second runs alone on `e3cc056`'s
+commit (`x64-test-red-2.log`, `x64-test-red-3.log`):
+
+```
+no holder keeps a leaf to the freed frame
+  left: Some(9223512774074900487)
+no holder keeps a leaf to the freed block
+  left: Some(9223512774198427783)
+```
+
+present leaves, naming the frame and the block the commit had just freed.

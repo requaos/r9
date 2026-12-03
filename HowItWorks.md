@@ -417,6 +417,83 @@ aarch64 in its smoke gate.
     `#c/swap` serves the donor's 7-line status block plus `zram:` and `pager:`
     lines, accepts idempotent `"start"`, and refuses decimal fds after an
     `iseve()` check.
+- **The 2 MiB block class** (17-03, `MEM-24`, D-06/D-14): a dense shared
+  segment runs on 2 MiB pages, built as allocation and not as a collapse —
+  nothing waits for 512 four-KiB pages to happen to be contiguous.
+  - `port/src/palloc.rs` + `port/src/superpage.rs`: one `SuperpageResidency`
+    line (64 bytes, 512 bits) per 2 MiB window of managed RAM, indexed by
+    `pfn >> 9` and taken at `init_ranges`.  A window whose line is empty is
+    a *block* of `blocks_free`; its 512 frames are in no 4 KiB pool.
+    `alloc_block` takes one (zeroed outside the lock when it must be) and
+    sets the line full, `free_block` is the reset, and `demote_block` turns
+    a live block back into 512 active 4 KiB frames on the same frames.  The
+    free that empties a window whose frames are all clean and the refill
+    that zeroes a dirty frame make a block; a 4 KiB allocation never carves
+    one while a frame is free in any pool and carves one when none is.
+    Managed frames, the low water and the high-water target count a block
+    as 512; `block_reserve=<n>` (default 64, 128 MiB) is what the pool
+    reports and `#c/sysstat` prints.
+  - The leaf: x86_64 `pml4_map_user_2m` writes `pa | PTE_PS | flags` into
+    the page-directory entry; `pml4_leaf_slot_with_size` answers that entry
+    with `PAGE_SIZE_2M` for any address of the window; `pte_swap_zero`
+    refuses a `PTE_PS` slot and `pte_swap_zero_block` any other, so no 4 KiB
+    path clears 512 pages; `pml4_unmap_user` never clears a 2 MiB leaf
+    (`pml4_unmap_user_2m` does); `pml4_demote_user_2m_with_table` writes
+    512 leaves into a table page the caller holds and swaps the entry for
+    it with one Release store.  aarch64 `map_active_user_2m` writes the
+    level-2 block descriptor (`map_user_2m_replacing_l3` hands back the L3
+    table it displaces), `leaf_entry_with_size_mut` tells a block from a
+    page, `demote_2m` and `unmap_2m` are its other two arms.  Demotion in
+    place costs one new table frame a holder and 512 leaves to the block's
+    own frames.
+  - The record: `PageRecord::block(win_off, block_pa)` in the segment's
+    page map (bit 51 of the payload marks a block) and one `MappingRecord`
+    of `size` 2 MiB in each holder's log; `lookup_mapping` asks the
+    window's base when the page's own record misses.  A new holder's fault
+    anywhere in the window finds the block and installs the one leaf.
+  - Adaptive promotion (D-14): `PROMOTE_THRESHOLDS = [64, 128, 256, 384,
+    448]` faults a window.  At a threshold the faulting process marks the
+    window `promoting` (a first touch answers `Again`; a resident page's
+    fault blocks until the promotion is done and is woken by it), holds a
+    `PromoFlight` — the pager's scans skip the segment while one is held,
+    and the promotion first waits for any eviction in the window to clear —
+    clears every holder's leaves in the window under `PROC_TABLE`, waits
+    one epoch, takes a block (no block free: `NoBlock`, and the window
+    retries at its next threshold), copies the resident pages into it and
+    restores the window's swapped 4 KiB pages there too, publishes the
+    block record, installs one 2 MiB leaf and record in every holder that
+    had mappings in the window, and quarantines the old frames and the
+    replaced table pages.  A sparse window — fewer than 64 faults — never
+    pays.
+  - Whole-block swap (D-06): Pass A marks the block record `evicting` under
+    the window's base vpn and clears every holder's block leaf; Pass B
+    compresses the 512 units into one pinned 4 KiB *handle-table frame* of
+    512 handles, puts one `SwapEntry::HandleTable` in the index for the
+    window, takes the record and frees the block once.  Page-in takes a
+    fresh block — none free: the fault pages out another block, its own
+    segments' first (`page_out_one_block_for_self`, D-10), and with none
+    anywhere dies `out of memory: no 2 MiB block` (D-13) — decompresses the
+    512 units with each checksum checked, restores the record and frees the
+    handle table.  A block is wholly in RAM or wholly out — save one case:
+    with no block device, a block whose units do not fit the pool is
+    demoted in place (`demote_incompressible_block`), so the 4 KiB pager
+    takes its compressible pages and the noise stays resident.
+  - Demotion also when a `segfree` or an exec's partition *cuts* a window
+    (`span_partially_cuts_window`); a whole-window `segfree` does not.
+    `demote_window` takes every holder's table page before it touches
+    anything and, when one cannot be had, answers `out of memory` and
+    frees nothing.  `free_block` is not called: the frames are 4 KiB frames
+    again and the window is a block once its last one is freed.
+  - `#c/sysstat` prints `blocks free= reserve= promotions= demotions=
+    block_out= block_in= no_block=`.
+  - The leaf against the pager: a first touch of a page or a window the
+    pager is evicting cancels the eviction and restores the leaves Pass A
+    cleared before it takes a reference (`cancel_shared_evicting`);
+    `settle` and `settle_block` re-check under `PROC_TABLE` that the record
+    still stands and nothing promotes or evicts it, and otherwise undo
+    their own leaf and record there; the pager's commits clear each
+    holder's leaf as they take its record.  Without this a leaf could
+    outlive its frame (plan 17-03's summary, the crash).
 - **TCP and UDP over IPv6** (09-06): every socket is built in both
   families from the conv's 16-byte addresses — tcp's connect and its
   listen pop, udp's bind, write, receive and headers-mode prefix — so a
