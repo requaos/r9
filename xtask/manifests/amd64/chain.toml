@@ -106,6 +106,14 @@ path = "/amd64/bin/swapstress"
 source = "rust"
 from = "target/std/x86_64/swapstress.aout"
 
+# Phase 17 plan 17-03 2 MiB block-class leg (MEM-24): raw program exercising
+# adaptive promotion (64th fault), whole-block swap out/in, and partial-segfree
+# in-place demotion through #c/sysstat's `blocks` counters.
+[[file]]
+path = "/amd64/bin/bigblock"
+source = "rust"
+from = "target/std/x86_64/bigblock.aout"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"

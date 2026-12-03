@@ -908,6 +908,7 @@ pub(crate) fn exec_prologue_with_bootargs(
     });
     port::devcons::set_pid_hook(proc::current_pid);
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
+    port::devcons::set_block_stats_hook(pagealloc::block_stats);
     // devcons's clock hook (plan 09-04): #c/bintime reports the PL031's
     // epoch and the generic timer's count from one counter read.
     port::devcons::set_clock_hook(platform::rtc::bintime);

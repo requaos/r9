@@ -74,6 +74,42 @@ slow "echo 3 > '#c/swap'"
 stage swap-fd-refused {swap: no block device}
 stage swap-fd-prompt {% }
 
+# Plan 17-03 (MEM-24): 2 MiB block-class leg (adaptive promotion, whole-block
+# swap out/in, whole-window no-demote, partial-segfree in-place demotion).
+# Runs before swapstress so the 16 MiB capped guest still has unfragmented
+# 2 MiB windows (swapstress + swapstress oom scatter long-lived 4 KiB pages
+# across all 8 windows of a 16 MiB cap).
+slow "/bin/bigblock"
+proc stage_bigblock {name re} {
+    global expect_out
+    expect {
+        -re $re { puts stderr "swap-r9-x64: stage ok — $name" }
+        -re {user fault: unresolvable.*name=bigblock|bigblock: FAIL|bigblock panicked} {
+            puts stderr "swap-r9-x64: FAIL ($name) — bigblock faulted/failed"
+            cleanup; exit 1
+        }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION} {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            puts stderr "swap-r9-x64: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "swap-r9-x64: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "swap-r9-x64: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+stage_bigblock bb-promote {bigblock: promoted ok \(promotions=([1-9][0-9]*) free=[0-9]+\)}
+stage_bigblock bb-swap    {bigblock: swap ok \(block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) promotions=[1-9][0-9]*\)}
+stage_bigblock bb-demote  {bigblock: demote ok \(demotions=([1-9][0-9]*)\)}
+stage_bigblock bb-pass    {bigblock: PASS}
+stage bb-prompt {% }
+
+# Post-bigblock #c/swap: MUST return to 0 stored pages and 0 zram arenas.
+slow "cat '#c/swap'"
+stage bb-clean-swap {0/([0-9]+) swap}
+stage bb-clean-zram {zram: bytes=0 arenas=0}
+stage bb-swap-prompt {% }
+
 # Run /bin/swapstress (1.4x RAM across private heap + shared seg, half noise,
 # fork alias check, full byte-for-byte verify, and D-13 incompressible OOM).
 slow "/bin/swapstress"
@@ -117,11 +153,12 @@ stage oom-d13   {out of memory: nothing to page}
 stage oom-reap  {swapstress: oom child reaped:}
 stage oom-prompt {% }
 
-# Record #c/sysstat as well.
+# Record #c/sysstat as well (including the 2 MiB blocks line).
 slow "cat '#c/sysstat'"
 stage sysstat-out {evictor: dropped_text=[0-9]+ dropped_data=[0-9]+ pinned_skipped=[0-9]+ evict_calls=[0-9]+ reclaimed=[0-9]+ free_failures=0}
+stage sysstat-blocks {blocks free=[0-9]+ reserve=[0-9]+ promotions=([1-9][0-9]*) demotions=([1-9][0-9]*) block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) no_block=[0-9]+}
 stage done-prompt {% }
 
 cleanup
-puts stderr "swap-r9-x64: ALL STAGES PASS — boot (palloc_max_frames=$maxf, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork alias verify, D-13 OOM death string, post-exit 0 stored pages & 0 arenas"
+puts stderr "swap-r9-x64: ALL STAGES PASS — boot (palloc_max_frames=$maxf, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork alias verify, D-13 OOM death string, bigblock (2 MiB promotion, whole-block swap out/in, in-place demotion, #c/sysstat blocks line), post-exit 0 stored pages & 0 arenas"
 exit 0

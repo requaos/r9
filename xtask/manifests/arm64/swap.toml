@@ -846,3 +846,9 @@ mode = "0644"
 path = "/arm64/bin/swapstress"
 source = "rust"
 from = "target/std/aarch64/swapstress.aout"
+
+# Phase 17 plan 17-03 2 MiB block-class leg (MEM-24).
+[[file]]
+path = "/arm64/bin/bigblock"
+source = "rust"
+from = "target/std/aarch64/bigblock.aout"

@@ -317,6 +317,24 @@ fn pool_snapshot() -> Option<PoolSnapshot> {
     hook.map(|hook| hook())
 }
 
+/// The arch-side 2 MiB block-class stats hook (`#c/sysstat`, MEM-24).
+static BLOCK_HOOK: Lock<Option<fn() -> crate::palloc::BlockStats>> = Lock::new("consblocks", None);
+
+/// Register the arch-side 2 MiB block-class stats hook.  A second
+/// registration is a boot bug.
+pub fn set_block_stats_hook(hook: fn() -> crate::palloc::BlockStats) {
+    let node = LockNode::new();
+    let mut guard = BLOCK_HOOK.lock(&node);
+    assert!(guard.is_none(), "devcons: block stats hook registered twice");
+    *guard = Some(hook);
+}
+
+fn block_snapshot() -> crate::palloc::BlockStats {
+    let node = LockNode::new();
+    let hook = *BLOCK_HOOK.lock(&node);
+    hook.map_or_else(crate::palloc::block_event_stats, |h| h())
+}
+
 // ---------------------------------------------------------------------------
 // The binary time (plan 09-04, STD-K02): `#c/bintime` reports the wall
 // clock in the donor's shape — nanoseconds since the epoch, the fast
@@ -527,6 +545,20 @@ fn sysstat_content() -> alloc::vec::Vec<u8> {
             .as_bytes(),
         );
     }
+    let blocks = block_snapshot();
+    out.extend_from_slice(
+        alloc::format!(
+            "blocks free={} reserve={} promotions={} demotions={} block_out={} block_in={} no_block={}\n",
+            blocks.free,
+            blocks.reserve,
+            blocks.promotions,
+            blocks.demotions,
+            blocks.block_out,
+            blocks.block_in,
+            blocks.no_block,
+        )
+        .as_bytes(),
+    );
     out
 }
 
