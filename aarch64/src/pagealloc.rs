@@ -327,6 +327,7 @@ pub fn free_blocks() -> usize {
 }
 
 /// Live 2 MiB block-class snapshot for `#c/sysstat`.
+#[cfg(dev_exec)]
 pub fn block_stats() -> palloc::BlockStats {
     let ptr = PAGE_ALLOC.load(Ordering::Acquire);
     if ptr.is_null() {

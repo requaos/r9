@@ -42,6 +42,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::Entry as MapEntry;
 use alloc::vec::Vec;
 #[cfg(test)]
 use core::cell::Cell;
@@ -640,10 +641,16 @@ enum Settled {
     Again,
 }
 
-/// Compute `(seg_base, seg_top, Option<(va_win, win_off)>)` for `va` inside
-/// `proc`'s attachment of `id`.  A 2 MiB VA window `[va_win, va_win + 2 MiB)`
-/// is eligible only when it lies wholly inside `[seg_base, seg_top)`.
-fn window_bounds(proc: &Proc, id: SharedId, va: usize) -> Option<(usize, usize, Option<(usize, usize)>)> {
+/// A 2 MiB window of an attachment: its first address and its offset from
+/// the attachment's base.
+type Window = (usize, usize);
+
+/// `(seg_base, seg_top, window)` for `va` inside `proc`'s attachment of
+/// `id`.  A 2 MiB VA window `[va_win, va_win + 2 MiB)` is eligible only
+/// when it lies wholly inside `[seg_base, seg_top)`.
+type WindowBounds = (usize, usize, Option<Window>);
+
+fn window_bounds(proc: &Proc, id: SharedId, va: usize) -> Option<WindowBounds> {
     let seg = proc
         .segments
         .as_ref()?
@@ -1340,7 +1347,7 @@ pub(crate) fn span_partially_cuts_window(span_start: usize, span_end: usize, win
 ///   holder's 2 MiB PD entry + `MappingRecord` with 512 4 KiB PTEs + records.
 /// - Runs one eager shootdown (D-08) and increments `demotions`.
 fn demote_window(
-    mut caller: Option<&mut Proc>,
+    caller: Option<&mut Proc>,
     segment: &SharedSegment,
     id: SharedId,
     seg_base: usize,
@@ -1352,11 +1359,11 @@ fn demote_window(
         let claimed = {
             let node = LockNode::new();
             let mut promo = segment.promo.lock(&node);
-            if promo.promoting.contains_key(&win_off) {
-                false
-            } else {
-                promo.promoting.insert(win_off, Vec::new());
+            if let MapEntry::Vacant(slot) = promo.promoting.entry(win_off) {
+                slot.insert(Vec::new());
                 true
+            } else {
+                false
             }
         };
         if claimed {
@@ -1467,7 +1474,7 @@ fn demote_window(
     // Demote each holder's PD entry in place and expand its MappingRecord.
     let mut pt_iter = pt_pages.into_iter();
     if caller_maps
-        && let (Some(p), Some(ckind), Some(pt_pa)) = (caller.as_deref_mut(), caller_kind, pt_iter.next())
+        && let (Some(p), Some(ckind), Some(pt_pa)) = (caller, caller_kind, pt_iter.next())
     {
         if pml4_demote_user_2m_with_table(p.pml4_pa, va_win, pt_pa).is_ok() {
             p.mapping_tables.push(pt_pa);
@@ -1527,11 +1534,11 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
     let claimed = {
         let node = LockNode::new();
         let mut promo = segment.promo.lock(&node);
-        if promo.promoting.contains_key(&win_off) {
-            false
-        } else {
-            promo.promoting.insert(win_off, Vec::new());
+        if let MapEntry::Vacant(slot) = promo.promoting.entry(win_off) {
+            slot.insert(Vec::new());
             true
+        } else {
+            false
         }
     };
     if !claimed {
