@@ -46,6 +46,10 @@ static ENGINE: AtomicPtr<PageOutEngine<ArchFramesNoEvict>> = AtomicPtr::new(ptr:
 /// Get the initialized global swap engine, or `None` before `init`.
 #[inline]
 pub(crate) fn engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
+    #[cfg(test)]
+    if let Some(e) = test_engine() {
+        return Some(e);
+    }
     let p = ENGINE.load(Ordering::Acquire);
     if p.is_null() {
         return None;
@@ -53,6 +57,42 @@ pub(crate) fn engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
     // SAFETY: `ENGINE` is published once in `init` from `Box::into_raw` and
     // lives for the lifetime of the kernel.
     Some(unsafe { &*p })
+}
+
+/// A host test's own engine: `engine()` serves it on the installing thread
+/// until the [`TestEngine`] guard drops, so the paths that read the global
+/// engine (a fault's cancel, `settle`'s re-check) run against the test's.
+#[cfg(test)]
+thread_local! {
+    static TEST_ENGINE: core::cell::Cell<*const PageOutEngine<ArchFramesNoEvict>> =
+        const { core::cell::Cell::new(ptr::null()) };
+}
+
+#[cfg(test)]
+fn test_engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
+    let p = TEST_ENGINE.with(core::cell::Cell::get);
+    // SAFETY: `TestEngine::new` stores a live engine's address and the guard's
+    // drop clears it before that engine can go; only this thread reads it.
+    (!p.is_null()).then(|| unsafe { &*p })
+}
+
+/// Publishes a host test's engine to `engine()` on this thread.
+#[cfg(test)]
+struct TestEngine;
+
+#[cfg(test)]
+impl TestEngine {
+    fn new(eng: &PageOutEngine<ArchFramesNoEvict>) -> Self {
+        TEST_ENGINE.with(|slot| slot.set(eng as *const _));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEngine {
+    fn drop(&mut self) {
+        TEST_ENGINE.with(|slot| slot.set(ptr::null()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2718,6 +2758,295 @@ mod tests {
         retire_holder(p);
         sharedseg::release(id);
         eng.destroy_shared_seg(id);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(blocks_outstanding(), before_blocks);
+        assert_eq!(frames_outstanding(), before_frames);
+    }
+
+    fn sharers(frame: u64) -> Option<usize> {
+        let node = LockNode::new();
+        crate::proc::SHARED_PAGES.lock(&node).sharers(frame)
+    }
+
+    /// The 4 KiB leaf at `va`, as the table has it: 0 once cleared.
+    fn leaf(proc: &Proc, va: usize) -> Option<u64> {
+        pml4_leaf_slot(proc.pml4_pa, va).map(|slot| {
+            // SAFETY: the slot is a leaf of this proc's table, named by the
+            // walk of its own address; the read is 8 bytes inside it.
+            unsafe { slot.read() }
+        })
+    }
+
+    /// The 2 MiB leaf covering `va_win`: absent once its PD entry is cleared.
+    fn block_leaf(proc: &Proc, va_win: usize) -> Option<u64> {
+        // SAFETY: as `leaf`: the slot is this proc's own, named by its address.
+        unsafe {
+            pml4_leaf_slot_with_size(proc.pml4_pa, va_win)
+                .filter(|&(_, sz)| sz == PAGE_SIZE_2M)
+                .map(|(slot, _)| slot.read())
+        }
+    }
+
+    fn page_candidate(id: SharedId, offset: usize, pa: u64) -> EvictCandidate {
+        EvictCandidate {
+            owner: OwnerId::Shared(id),
+            vpn: (offset >> 12) as u64,
+            va: offset,
+            pa,
+            kind_code: kind_code(SegKind::Attached) as u8,
+            pid: 0,
+            is_rfmem: false,
+        }
+    }
+
+    /// Pass A on one shared 4 KiB page as `pager_reclaim_anon_batch`'s part 2
+    /// runs it for a page no holder touched since its leaf went in: mark
+    /// `evicting`, then clear every holder's leaf.  The epoch wait before
+    /// Pass B is the window the tests act inside.
+    fn pass_a_shared_page(
+        eng: &PageOutEngine<ArchFramesNoEvict>,
+        id: SharedId,
+        holders: &[&Proc],
+        offset: usize,
+    ) -> EvictCandidate {
+        let frame = sharedseg::with_segment_for_pass_a(id, |pages| {
+            pages.get(offset).expect("the page's record").frame
+        })
+        .expect("held");
+        assert!(eng.mark_evicting(OwnerId::Shared(id), (offset >> 12) as u64));
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        for p in holders {
+            if let Some(slot) = pml4_leaf_slot(p.pml4_pa, BASE + offset)
+                && pte_load(slot) & PTE_P != 0
+                && (pte_load(slot) & PTE_PA_MASK) == frame
+            {
+                pte_swap_zero(slot);
+            }
+        }
+        page_candidate(id, offset, frame)
+    }
+
+    /// Pass A on one shared 2 MiB block, the same way: mark the window
+    /// `evicting`, then clear every holder's PD entry.
+    fn pass_a_shared_block(
+        eng: &PageOutEngine<ArchFramesNoEvict>,
+        id: SharedId,
+        holders: &[&Proc],
+        win_off: usize,
+    ) -> BlockEvictCandidate {
+        let block_pa = sharedseg::with_segment_for_pass_a(id, |pages| {
+            pages.get(win_off).expect("the block's record").frame
+        })
+        .expect("held");
+        let base_vpn = (win_off >> 12) as u64;
+        assert!(eng.mark_evicting(OwnerId::Shared(id), base_vpn));
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        for p in holders {
+            if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, BASE + win_off)
+                && sz == PAGE_SIZE_2M
+                && pte_load(slot) & PTE_P != 0
+                && (pte_load(slot) & PTE_2M_ADDR_MASK) == block_pa
+            {
+                pte_swap_zero_block(slot);
+            }
+        }
+        BlockEvictCandidate { id, win_off, base_vpn, block_pa }
+    }
+
+    /// Pass B for one shared page as the pager runs it: compress and commit
+    /// under `PROC_TABLE`, then give back one reference per removed record
+    /// and free the frame on the last.
+    fn pass_b_shared_page(
+        eng: &PageOutEngine<ArchFramesNoEvict>,
+        cand: &EvictCandidate,
+    ) -> PassBResult {
+        let mut refs_to_release = 0usize;
+        let res = eng.finish_pass_b_one(
+            cand,
+            false,
+            || commit_pass_b_candidate(eng, cand, &mut refs_to_release),
+            || restore_pass_b_candidate(eng, cand),
+        );
+        if res == PassBResult::SwappedOut {
+            let mut last = false;
+            for _ in 0..refs_to_release {
+                if release_user_page(cand.pa) {
+                    last = true;
+                }
+            }
+            if last {
+                free_phys_page(cand.pa);
+            }
+        }
+        res
+    }
+
+    /// Pass B for one shared 2 MiB block, the same way: 512 units into one
+    /// handle-table frame, commit, then the references and `free_phys_block`.
+    fn pass_b_shared_block(
+        eng: &PageOutEngine<ArchFramesNoEvict>,
+        cand: &BlockEvictCandidate,
+    ) -> PassBResult {
+        let mut refs_to_release = 0usize;
+        let res = eng.finish_pass_b_block(
+            OwnerId::Shared(cand.id),
+            cand.base_vpn,
+            cand.block_pa,
+            false,
+            alloc_handle_table_frame,
+            write_handle_table_frame,
+            free_handle_table_frame,
+            || commit_pass_b_block(eng, cand, &mut refs_to_release),
+            || restore_pass_b_block(eng, cand),
+        );
+        if res == PassBResult::SwappedOut {
+            let mut last = false;
+            for _ in 0..refs_to_release {
+                if release_user_page(cand.block_pa) {
+                    last = true;
+                }
+            }
+            if last {
+                free_phys_block(cand.block_pa);
+            }
+        }
+        res
+    }
+
+    /// A second holder's first touch of a shared page inside the pager's
+    /// Pass A -> Pass B window — what every sub-page of a demoted 2 MiB block
+    /// is for its holder:
+    ///
+    /// 1. the touch cancels the eviction and restores the leaf Pass A
+    ///    cleared, and the Pass B that follows commits nothing;
+    /// 2. a commit that finds a holder's leaf still naming the frame takes
+    ///    the leaf with the record: none is left mapping a freed frame.
+    #[test]
+    fn first_touch_in_the_pass_a_window_cancels_the_pages_eviction() {
+        drain_test_quarantine();
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let id = sharedseg::attach().expect("slot");
+        let mut a = test_holder("touchpassa", id, 1);
+        let mut b = test_holder("touchpassb", id, 1);
+        sharedseg::first_touch(&mut a, BASE, SegKind::Attached, id, 0).expect("a's touch");
+        let frame = a.mapping_log.get(BASE).expect("recorded").phys as u64;
+        assert!(b.mapping_log.get(BASE).is_none(), "b has not touched the page");
+        assert_eq!(sharers(frame), Some(2), "the segment and a");
+
+        // 1. Pass A marks and clears a's leaf; b has none to clear.
+        let cand = pass_a_shared_page(&eng, id, &[&a, &b], 0);
+        assert_eq!(leaf(&a, BASE), Some(0), "a's leaf is cleared");
+        sharedseg::first_touch(&mut b, BASE, SegKind::Attached, id, 0).expect("b's touch");
+        assert!(!eng.is_evicting(OwnerId::Shared(id), 0), "the touch cancelled the eviction");
+        assert_eq!(leaf(&a, BASE).map(|pte| pte & PTE_PA_MASK), Some(frame), "a's leaf is back");
+        assert_eq!(leaf(&b, BASE).map(|pte| pte & PTE_PA_MASK), Some(frame), "b maps the page");
+        assert_eq!(sharers(frame), Some(3), "the segment, a and b");
+        let held = frames_outstanding();
+        assert_eq!(pass_b_shared_page(&eng, &cand), PassBResult::Canceled);
+        assert!(!eng.is_swapped(OwnerId::Shared(id), 0));
+        let recorded =
+            sharedseg::with_segment_for_pass_a(id, |pages| pages.get(0).map(|rec| rec.frame));
+        assert_eq!(recorded, Some(Some(frame)), "the page's record stands");
+        for p in [&a, &b] {
+            assert_eq!(leaf(p, BASE).map(|pte| pte & PTE_PA_MASK), Some(frame), "still mapped");
+            assert!(p.mapping_log.get(BASE).is_some(), "the record stands");
+        }
+        assert_eq!(sharers(frame), Some(3));
+        assert_eq!(frames_outstanding(), held, "nothing was freed");
+
+        // 2. Marked evicting with both leaves still in — the state the touch
+        //    used to leave — the commit takes the leaves with the records.
+        assert!(eng.mark_evicting(OwnerId::Shared(id), 0));
+        let cand = page_candidate(id, 0, frame);
+        assert_eq!(pass_b_shared_page(&eng, &cand), PassBResult::SwappedOut);
+        assert!(eng.is_swapped(OwnerId::Shared(id), 0));
+        for p in [&a, &b] {
+            assert_eq!(leaf(p, BASE), Some(0), "no holder keeps a leaf to the freed frame");
+            assert!(p.mapping_log.get(BASE).is_none(), "nor a record");
+        }
+        assert_eq!(sharers(frame), None, "the page's frame is nobody's");
+
+        retire_holder(b);
+        retire_holder(a);
+        sharedseg::release(id);
+        eng.destroy_shared_seg(id);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before, "every frame is back");
+    }
+
+    /// The 2 MiB block's turn at the same two pins: a second holder's first
+    /// touch of a window Pass A is evicting cancels the eviction (1), and a
+    /// commit that finds a holder's PD entry still naming the block takes it
+    /// with the record (2).
+    #[test]
+    fn first_touch_of_an_evicting_block_window_cancels_its_eviction() {
+        drain_test_quarantine();
+        let before_frames = frames_outstanding();
+        let before_blocks = blocks_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let id = sharedseg::attach().expect("slot");
+        let mut a = test_holder("blockpassa", id, 1);
+        let mut b = test_holder("blockpassb", id, 1);
+        // a's 64th fault promotes window 0.
+        for i in 0..64usize {
+            let off = i * PAGE_SIZE_4K;
+            sharedseg::first_touch(&mut a, BASE + off, SegKind::Attached, id, off).expect("a's touch");
+        }
+        let block = a.mapping_log.get(BASE).expect("the 2 MiB record").phys as u64;
+        assert_eq!(a.mapping_log.get(BASE).expect("recorded").size, PAGE_SIZE_2M);
+        assert_eq!(blocks_outstanding(), before_blocks + 1, "one promoted block");
+        assert_eq!(sharers(block), Some(2), "the segment and a");
+
+        // 1. Pass A on the block clears a's PD entry; b has no mapping in
+        //    the window, so its sub-page fault is a first touch.
+        let cand = pass_a_shared_block(&eng, id, &[&a, &b], 0);
+        assert_eq!(block_leaf(&a, BASE), None, "a's PD entry is cleared");
+        let off = 7 * PAGE_SIZE_4K;
+        sharedseg::first_touch(&mut b, BASE + off, SegKind::Attached, id, off).expect("b's touch");
+        assert!(!eng.is_evicting(OwnerId::Shared(id), 0), "the touch cancelled the eviction");
+        for p in [&a, &b] {
+            assert_eq!(
+                block_leaf(p, BASE).map(|pte| pte & PTE_2M_ADDR_MASK),
+                Some(block),
+                "a 2 MiB leaf names the block"
+            );
+            assert_eq!(p.mapping_log.get(BASE).expect("recorded").phys as u64, block);
+        }
+        assert_eq!(sharers(block), Some(3), "the segment, a and b");
+        let held = frames_outstanding();
+        assert_eq!(pass_b_shared_block(&eng, &cand), PassBResult::Canceled);
+        assert!(!eng.is_swapped(OwnerId::Shared(id), 0));
+        for p in [&a, &b] {
+            assert_eq!(block_leaf(p, BASE).map(|pte| pte & PTE_2M_ADDR_MASK), Some(block));
+        }
+        assert_eq!(sharers(block), Some(3));
+        assert_eq!(blocks_outstanding(), before_blocks + 1, "the block is still a's and b's");
+        assert_eq!(frames_outstanding(), held, "nothing else was freed");
+
+        // 2. Marked evicting with both PD entries in, the commit takes them.
+        assert!(eng.mark_evicting(OwnerId::Shared(id), 0));
+        let cand = BlockEvictCandidate { id, win_off: 0, base_vpn: 0, block_pa: block };
+        assert_eq!(pass_b_shared_block(&eng, &cand), PassBResult::SwappedOut);
+        assert!(eng.is_swapped(OwnerId::Shared(id), 0));
+        for p in [&a, &b] {
+            assert_eq!(block_leaf(p, BASE), None, "no holder keeps a leaf to the freed block");
+            assert!(p.mapping_log.get(BASE).is_none(), "nor a record");
+        }
+        assert_eq!(sharers(block), None, "the block is nobody's");
+
+        retire_holder(b);
+        retire_holder(a);
+        sharedseg::release(id);
+        eng.destroy_shared_seg(id);
+        drop(_engine);
         drop(eng);
         drain_test_quarantine();
         assert_eq!(blocks_outstanding(), before_blocks);

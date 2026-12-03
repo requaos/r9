@@ -41,6 +41,10 @@ static ENGINE: AtomicPtr<PageOutEngine<ArchFramesNoEvict>> = AtomicPtr::new(ptr:
 
 #[inline]
 pub(crate) fn engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
+    #[cfg(test)]
+    if let Some(e) = test_engine() {
+        return Some(e);
+    }
     let p = ENGINE.load(Ordering::Acquire);
     if p.is_null() {
         return None;
@@ -48,6 +52,42 @@ pub(crate) fn engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
     // SAFETY: `ENGINE` is published once in `init` from `Box::into_raw` and
     // lives for the lifetime of the kernel.
     Some(unsafe { &*p })
+}
+
+/// A host test's own engine: `engine()` serves it on the installing thread
+/// until the [`TestEngine`] guard drops, so the paths that read the global
+/// engine (a fault's cancel, `settle`'s re-check) run against the test's.
+#[cfg(test)]
+thread_local! {
+    static TEST_ENGINE: core::cell::Cell<*const PageOutEngine<ArchFramesNoEvict>> =
+        const { core::cell::Cell::new(ptr::null()) };
+}
+
+#[cfg(test)]
+fn test_engine() -> Option<&'static PageOutEngine<ArchFramesNoEvict>> {
+    let p = TEST_ENGINE.with(core::cell::Cell::get);
+    // SAFETY: `TestEngine::new` stores a live engine's address and the guard's
+    // drop clears it before that engine can go; only this thread reads it.
+    (!p.is_null()).then(|| unsafe { &*p })
+}
+
+/// Publishes a host test's engine to `engine()` on this thread.
+#[cfg(test)]
+struct TestEngine;
+
+#[cfg(test)]
+impl TestEngine {
+    fn new(eng: &PageOutEngine<ArchFramesNoEvict>) -> Self {
+        TEST_ENGINE.with(|slot| slot.set(eng as *const _));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEngine {
+    fn drop(&mut self) {
+        TEST_ENGINE.with(|slot| slot.set(ptr::null()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2458,4 +2498,171 @@ pub(crate) fn ensure_kept_private_attached_resident(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proc::{Segments, free_dead_slot, test_support::mock_in_table};
+    use port::attach::{Class, MAX_ATTACHED, attach as attach_segment};
+    use port::mem::VirtRange;
+
+    const BASE: usize = 0x3000_0000;
+
+    /// A holder of `id` in the table with a 4 KiB record for the page at
+    /// `offset`, naming `frame`.  A host test here has no page tables (the
+    /// mock's root table is null): the leaf is the gate's to prove; the
+    /// records and the engine's state are this test's.
+    fn holder_with_record(name: &str, id: SharedId, offset: usize, frame: u64) -> (u16, u64) {
+        let (slot, pid) = mock_in_table(name);
+        let mut segments = Segments {
+            text: VirtRange::with_end(0x20_0000, 0x20_1000),
+            data: VirtRange::with_end(0x40_0000, 0x40_1000),
+            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
+            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
+            attached: Vec::new(),
+        };
+        assert!(segments.attached.len() < MAX_ATTACHED);
+        let mut segment =
+            attach_segment(&segments.image_ranges(), &[], Class::Shared, 0, BASE, 4 * PAGE_SIZE_4K, usize::MAX)
+                .expect("the segment attaches");
+        segment.segment = Some(id);
+        segments.attached.push(segment);
+        let pointer = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let proc = table.procs[usize::from(slot)]
+                .as_mut()
+                .filter(|proc| proc.pid == pid)
+                .expect("the mock is in its slot");
+            proc.segments = Some(segments);
+            core::ptr::addr_of!(*proc) as *mut Proc
+        };
+        // SAFETY: the mock is this test's alone; no other thread touches it,
+        // and the table's lock is let go before the log's own is taken.
+        let proc = unsafe { &mut *pointer };
+        proc.mapping_log
+            .insert(MappingRecord::at(BASE + offset, frame as usize, SegKind::Attached))
+            .expect("the record");
+        (slot, pid)
+    }
+
+    /// The holder's exit: its records go, then its slot.
+    fn retire(slot: u16, pid: u64) {
+        let pointer = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let proc = table.procs[usize::from(slot)]
+                .as_mut()
+                .filter(|proc| proc.pid == pid)
+                .expect("the mock is in its slot");
+            core::ptr::addr_of!(*proc) as *mut Proc
+        };
+        // SAFETY: the mock is this test's alone; no other thread touches it.
+        let proc = unsafe { &mut *pointer };
+        drop(proc.mapping_log.take());
+        proc.segments = None;
+        proc.state = ProcState::Moribund;
+        free_dead_slot(slot, pid);
+    }
+
+    fn sharers(frame: u64) -> Option<usize> {
+        let node = LockNode::new();
+        crate::proc::SHARED_PAGES.lock(&node).sharers(frame)
+    }
+
+    /// The segment's record for the page at `offset`, if any.
+    fn segment_record(id: SharedId, offset: usize) -> Option<Option<u64>> {
+        sharedseg::with_segment_for_pass_a(id, |pages| pages.get(offset).map(|rec| rec.frame))
+    }
+
+    /// The holder's record for `va`, if any.
+    fn holder_record(holder: (u16, u64), va: usize) -> Option<u64> {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        table.procs[usize::from(holder.0)]
+            .as_ref()
+            .filter(|proc| proc.pid == holder.1)
+            .expect("the mock is in its slot")
+            .mapping_log
+            .get(va)
+            .map(|rec| rec.phys as u64)
+    }
+
+    fn page_candidate(id: SharedId, offset: usize, pa: u64) -> EvictCandidate {
+        EvictCandidate {
+            owner: OwnerId::Shared(id),
+            vpn: (offset >> 12) as u64,
+            va: offset,
+            pa,
+            kind_code: kind_code(SegKind::Attached) as u8,
+            pid: 0,
+            is_rfmem: false,
+        }
+    }
+
+    /// The engine's side of the fix on this architecture (the leaf is the
+    /// gate's to prove: this host has no page tables):
+    ///
+    /// 1. `cancel_shared_evicting` — what a first touch runs before it maps
+    ///    a page Pass A marked — cancels the mark and leaves the segment's
+    ///    record and the holder's standing, and the commit that follows
+    ///    refuses;
+    /// 2. the commit of a live candidate takes the segment's record and the
+    ///    holder's with it: two references, none left behind.
+    #[test]
+    fn a_cancel_keeps_the_records_and_a_commit_takes_them() {
+        let pool = Lz4ZramPool::new(zram_ops(), 4, 4 * ARENA_BYTES);
+        let eng = PageOutEngine::new(TieredSwapStore::new(pool));
+        let _engine = TestEngine::new(&eng);
+        let id = sharedseg::attach().expect("slot");
+        // A frame of the segment's own, counted for the segment and for the
+        // holder: never the allocator's on this host.
+        let frame = ((u64::from(id.slot) & 0xFF) << 40) | ((u64::from(id.generation) & 0xFFFF) << 24);
+        let placed = sharedseg::with_segment_for_pass_a(id, |pages| {
+            pages.get_or_insert(sharedseg::PageRecord::page(0, frame))
+        })
+        .expect("held")
+        .expect("placed");
+        assert_eq!(placed, sharedseg::PageRecord::page(0, frame), "the segment's record is this test's");
+        {
+            let node = LockNode::new();
+            crate::proc::SHARED_PAGES.lock(&node).share_new(frame, 2);
+        }
+        let holder = holder_with_record("cancelpass", id, 0, frame);
+
+        // 1. The cancel.
+        let cand = page_candidate(id, 0, frame);
+        assert!(eng.mark_evicting(cand.owner, cand.vpn));
+        cancel_shared_evicting(id, 0, frame, false);
+        assert!(!eng.is_evicting(cand.owner, cand.vpn), "the mark is cancelled");
+        assert_eq!(segment_record(id, 0), Some(Some(frame)), "the segment's record stands");
+        assert_eq!(holder_record(holder, BASE), Some(frame), "the holder's record stands");
+        let mut refs_to_release = 0usize;
+        assert!(!commit_pass_b_candidate(&eng, &cand, &mut refs_to_release), "the commit refuses");
+        assert_eq!(refs_to_release, 0, "nothing was removed");
+        assert!(!eng.is_swapped(cand.owner, cand.vpn));
+        assert_eq!(segment_record(id, 0), Some(Some(frame)));
+        assert_eq!(holder_record(holder, BASE), Some(frame));
+        assert_eq!(sharers(frame), Some(2), "the segment and the holder");
+
+        // 2. The commit of a live candidate.
+        assert!(eng.mark_evicting(cand.owner, cand.vpn));
+        assert!(commit_pass_b_candidate(&eng, &cand, &mut refs_to_release));
+        assert_eq!(refs_to_release, 2, "the segment's reference and the holder's");
+        assert!(eng.is_swapped(cand.owner, cand.vpn));
+        assert_eq!(segment_record(id, 0), Some(None), "the segment's record is out");
+        assert_eq!(holder_record(holder, BASE), None, "the holder's record is out");
+        for _ in 0..refs_to_release {
+            release_user_page(frame);
+        }
+        assert_eq!(sharers(frame), None, "the page's frame is nobody's");
+
+        retire(holder.0, holder.1);
+        sharedseg::release(id);
+        eng.destroy_shared_seg(id);
+        drop(_engine);
+        drop(eng);
+    }
 }
