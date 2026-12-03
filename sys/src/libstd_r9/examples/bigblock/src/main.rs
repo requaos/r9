@@ -551,11 +551,13 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
 
     // Step 2 (Task 5): fill windows 1..windows past RAM so whole 2 MiB blocks
     // page out (`block_out > 0`), then verify all windows so swapped blocks
-    // page back in (`block_in > 0`).
+    // page back in (`block_in > 0`).  Touch 448 pages per window so total
+    // touched pages exceed managed RAM even if only window 0 promoted first,
+    // and every window crosses all five adaptive thresholds (64..448).
     let mut touched_per_win = [0usize; 16];
     touched_per_win[0] = 65;
     for w in 1..windows {
-        let pages = if w + 3 >= windows { 256 } else { 64 };
+        let pages = 448usize;
         for p in 0..pages {
             unsafe { write_compressible_page(w0 + w * BLOCK + p * PAGE, w, p) };
         }

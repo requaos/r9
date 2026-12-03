@@ -81,7 +81,9 @@ proc stage_bigblock {name re} {
     global expect_out
     expect {
         -re $re { puts stderr "swap-r9: stage ok — $name" }
-        -re {user fault: unresolvable.*name=bigblock|bigblock: FAIL|bigblock panicked} {
+        -re {user fault: unresolvable.*name=bigblock|bigblock: FAIL[^\r\n]*|bigblock panicked} {
+            set timeout 2
+            expect -re {[^\r\n]*\r?\n} {}
             puts stderr "swap-r9: FAIL ($name) — bigblock faulted/failed"
             cleanup; exit 1
         }
