@@ -152,7 +152,22 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         if crate::swap_arch::try_cancel_evicting(&mut proc, page_va) {
             return;
         }
+        if !err.present {
+            let node = port::mcslock::LockNode::new();
+            drop(super::PROC_TABLE.lock(&node));
+        }
         already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
+        // A stale not-present fault (`!err.present`) that raced a concurrent
+        // `restore_pass_b_*` or sibling mapping now sees a present leaf after
+        // the `PROC_TABLE` barrier: flush and retry instead of killing the proc.
+        if already_mapped
+            && !err.present
+            && super::pml4_leaf_slot_with_size(proc.pml4_pa, page_va)
+                .is_some_and(|(slot, _)| super::pte_load(slot) & PTE_P != 0)
+        {
+            super::invlpg(page_va);
+            return;
+        }
     }
     if already_mapped {
         if err.write && segments.classify(va) == Some(SegKind::Data) {

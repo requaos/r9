@@ -104,7 +104,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     // killed as if it had written its text.  Wait the eviction out, then
     // look again: the record is gone, and the page comes back in below.
     let mut already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
-    if already_mapped && !leaf_present(page_va) {
+    if already_mapped && (!leaf_present(page_va) || matches!(class, 4..=7)) {
         if crate::sharedseg::wait_if_promoting(&proc, page_va) {
             return;
         }
@@ -114,6 +114,14 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         let node = LockNode::new();
         drop(proc::PROC_TABLE.lock(&node));
         already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
+        // A stale Translation Fault (`class 4..=7`, PTE was invalid when the
+        // instruction trapped) that raced a concurrent `restore_pass_b_*` or
+        // sibling mapping now sees a valid leaf after the `PROC_TABLE` barrier:
+        // resume user mode and retry the instruction instead of killing the proc.
+        if already_mapped && matches!(class, 4..=7) && leaf_present(page_va) {
+            vm::tlbi_vae1is(page_va);
+            return;
+        }
     }
 
     if already_mapped {
