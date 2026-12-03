@@ -1596,11 +1596,11 @@ fn check_and_clear_af_on_proc_2m(proc: &Proc, va_win: usize, block_pa: u64) -> O
                 return;
             }
             if cur.accessed() {
-                // A waiter keeps the flag (`Proc::frame_wait`): the page is
-                // left alone, and must look accessed to the next sweep too.
-                if !proc.waiting_for_frame() {
-                    ptr::write_volatile(slot, cur.with_accessed(false));
-                }
+                // A waiter keeps the flag of a page (`Proc::frame_wait`,
+                // `check_and_clear_af_on_proc`); not of a block: any
+                // holder's block is aged the same way, waiting or not
+                // (x86_64's `second_chance_keeps_block` says why).
+                ptr::write_volatile(slot, cur.with_accessed(false));
                 result = Some(true);
             } else {
                 result = Some(false);

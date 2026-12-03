@@ -1636,13 +1636,28 @@ struct BlockEvictCandidate {
 /// cannot touch its pages meanwhile, so clearing would only make its
 /// working set look cold: the frames the pager took from it were spent
 /// on the page-in they made necessary, and the probe that went without
-/// a frame never learned it (2026-12-03).
+/// a frame never learned it (2026-12-03).  A 2 MiB block is not covered
+/// ([`second_chance_keeps_block`]).
 fn second_chance_keeps(proc: &Proc, slot: *mut u64) -> bool {
     if proc.waiting_for_frame() {
         pte_load(slot) & PTE_A != 0
     } else {
         pte_test_and_clear_accessed(slot)
     }
+}
+
+/// The pager's second chance on a holder's 2 MiB leaf: any holder's
+/// block is aged the same way, waiting or not.  [`second_chance_keeps`]
+/// is for a page the waiter may run next.  A block's page-out frees 512
+/// frames for the one page-in it answers, so there is nothing to cycle;
+/// and a process that faults on every step of its work is waiting
+/// whenever the pager looks.  Under the page's rule its blocks were never
+/// aged, the pager fed on the program's cold text instead, and no block
+/// ever went out (the aarch64 swap gate's bigblock stage, one run in
+/// 2026-12-03: `expected whole-block swap (block_out=0->0 block_in=0->0)`,
+/// the guest's console a page-in of the program's text a line).
+fn second_chance_keeps_block(_proc: &Proc, slot: *mut u64) -> bool {
+    pte_test_and_clear_accessed(slot)
 }
 
 fn pager_reclaim_anon_batch(want: usize) -> usize {
@@ -1883,7 +1898,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                                     let pte = pte_load(slot);
                                     if pte & PTE_P != 0
                                         && (pte & PTE_2M_ADDR_MASK) == pa
-                                        && second_chance_keeps(p, slot)
+                                        && second_chance_keeps_block(p, slot)
                                     {
                                         any_accessed = true;
                                     }
@@ -2756,6 +2771,53 @@ mod tests {
         assert!(pte_load(slot) & PTE_A == 0, "its bit cleared for the next sweep");
         assert!(!second_chance_keeps(&p, slot), "which may take it");
 
+        retire_holder(p);
+    }
+
+    /// A 2 MiB block is not covered by the waiter's rule (2026-12-03).  A
+    /// block's page-out frees 512 frames for the one page-in it answers,
+    /// so there is nothing to cycle; and a process that faults on every
+    /// step is waiting whenever the pager looks — under the rule its
+    /// blocks were never aged, the pager fed on the program's cold text
+    /// instead, and no block ever went out (the aarch64 swap gate's
+    /// bigblock stage: `expected whole-block swap (block_out=0->0 ...)`).
+    #[test]
+    fn a_block_is_aged_though_its_holder_waits() {
+        let mut p = new_user_proc("waitkeep-block").expect("proc");
+        let base = 0x1000_0000usize;
+        p.segments = Some(Segments {
+            text: VirtRange::with_end(base, base + 0x1000),
+            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
+            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
+            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+            attached: Vec::new(),
+        });
+        let va = base + 0x3000;
+        let pa = alloc_phys_page().expect("a frame");
+        crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Bss).expect("the record");
+        crate::proc::fault::map_user_leaf(&mut p, va, pa, SegKind::Bss.pte()).expect("the leaf");
+        let slot = pml4_leaf_slot(p.pml4_pa, va).expect("the leaf slot");
+
+        p.frame_wait.store(1, Ordering::Relaxed);
+        pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Bss.pte() | PTE_A);
+        assert!(second_chance_keeps_block(&p, slot), "an accessed block gets its one chance, as anyone's");
+        assert!(pte_load(slot) & PTE_A == 0, "a waiting holder's block is aged: its accessed bit cleared");
+        assert!(
+            !second_chance_keeps_block(&p, slot),
+            "and the next sweep may take it, though its holder still waits"
+        );
+
+        // And the page's rule is the page's still: the same holder, a page.
+        pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Bss.pte() | PTE_A);
+        assert!(second_chance_keeps(&p, slot), "a waiter's accessed page is left alone");
+        assert!(pte_load(slot) & PTE_A != 0, "and its accessed bit is not cleared");
+
+        p.frame_wait.store(0, Ordering::Relaxed);
+        pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Bss.pte() | PTE_A);
+        assert!(second_chance_keeps_block(&p, slot), "a running holder's block gets its one chance");
+        assert!(pte_load(slot) & PTE_A == 0);
+        assert!(!second_chance_keeps_block(&p, slot), "and is taken by the next");
         retire_holder(p);
     }
 
