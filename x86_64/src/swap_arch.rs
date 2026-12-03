@@ -1018,12 +1018,6 @@ pub(crate) fn evict_re_readable_then_anon(target: usize) -> usize {
     clean + reclaim_anon_inline(target.saturating_sub(clean).max(FALLBACK_BATCH_PAGES))
 }
 
-/// Cushion inside `SWAP_RESERVE_FRAMES` (64) held for the background pager's
-/// non-evicting metadata (`alloc_arena_64k` = 16 frames, handle-table frames)
-/// while the pager is actively swapping pages out.  Kept below steady-state
-/// mixed-noise headroom (~39..64) so `swapstress` verification never stalls.
-const PAGER_METADATA_FLOOR: usize = 24;
-
 fn reclaim_anon_inline(target: usize) -> usize {
     let Some(e) = engine() else {
         return 0;
@@ -1047,48 +1041,27 @@ fn reclaim_anon_inline(target: usize) -> usize {
         if reclaimed < 4 && page_out_one_block_for_self(e, &cur, None) {
             reclaimed = reclaimed.saturating_add(port::palloc::FRAMES_PER_BLOCK);
         }
+        if reclaimed == 0 {
+            let (shared_own, _) =
+                reclaim_own_shared_pages(e, &cur, usize::MAX, target.max(FALLBACK_BATCH_PAGES));
+            reclaimed = shared_own;
+        }
     }
     IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
 
-    if proc::current().is_some_and(|cur| !cur.is_kproc) {
+    if reclaimed == 0 && proc::current().is_some_and(|cur| !cur.is_kproc) {
         // Wake the background pager (which can reclaim SharedSegments and
-        // other processes' anonymous pages).  If free 4 KiB frames are still
-        // inside the metadata floor even after inline self-reclaim, hold back
-        // until `free_4k > PAGER_METADATA_FLOOR` (or 16 idle pager passes with
-        // zero `pages_out`) so user faults never starve `alloc_arena_64k`.
-        if reclaimed == 0 || crate::pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR {
-            port::pageout::wake_pager();
-        }
-        if crate::pagealloc::deficit_to_target() > 0
-            && crate::pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR
-        {
-            let st0 = e.pager_stats();
-            let mut last_passes = st0.passes;
-            let mut last_out = st0.pages_out;
-            let mut idle_passes = 0u64;
-            for _ in 0..30 {
-                reclaimed = reclaimed.saturating_add(drain_quarantine_now());
-                if crate::pagealloc::deficit_to_target() == 0
-                    || crate::pagealloc::free_4k_frames() > PAGER_METADATA_FLOOR
-                {
-                    reclaimed = reclaimed.max(1);
-                    break;
-                }
-                let st = e.pager_stats();
-                if st.pages_out > last_out {
-                    last_out = st.pages_out;
-                    last_passes = st.passes;
-                    idle_passes = 0;
-                } else if st.passes > last_passes {
-                    idle_passes += st.passes - last_passes;
-                    last_passes = st.passes;
-                    if idle_passes >= 8 {
-                        break;
-                    }
-                }
-                port::pageout::wake_pager();
-                let _ = port::kproc::sleep_ms(2);
+        // other processes' anonymous pages) and wait briefly if free frames
+        // are critically low (< 16, one 64 KiB zram arena).
+        port::pageout::wake_pager();
+        for _ in 0..5 {
+            reclaimed = drain_quarantine_now();
+            if reclaimed > 0 || crate::pagealloc::free_frames_approx() > 16 {
+                reclaimed = reclaimed.max(1);
+                break;
             }
+            port::pageout::wake_pager();
+            let _ = port::kproc::sleep_ms(2);
         }
     }
 
@@ -1117,9 +1090,21 @@ pub(crate) fn alloc_phys_page_for_fault(proc: &mut Proc, exclude_va: usize) -> R
         return Ok(pa);
     }
 
-    let (reclaimed, saw_zram_full) = reclaim_own_anon_pages(e, proc, exclude_va, FALLBACK_BATCH_PAGES);
+    let (reclaimed, _saw_zram_full) = reclaim_own_anon_pages(e, proc, exclude_va, FALLBACK_BATCH_PAGES);
     if reclaimed > 0 && let Ok(pa) = alloc_phys_page() {
         return Ok(pa);
+    }
+    if reclaimed == 0 {
+        if page_out_one_block_for_self(e, proc, None)
+            && let Ok(pa) = alloc_phys_page()
+        {
+            return Ok(pa);
+        }
+        let (shared_reclaimed, _) =
+            reclaim_own_shared_pages(e, proc, exclude_va, FALLBACK_BATCH_PAGES);
+        if shared_reclaimed > 0 && let Ok(pa) = alloc_phys_page() {
+            return Ok(pa);
+        }
     }
 
     if let Some(pa) = port::pageout::wait_for_pager_briefly(|| {
@@ -1129,8 +1114,142 @@ pub(crate) fn alloc_phys_page_for_fault(proc: &mut Proc, exclude_va: usize) -> R
     }
 
     let st = e.store_stats();
-    let zram_full = saw_zram_full || st.zram_max_arenas == 0 || st.zram_arenas >= st.zram_max_arenas;
+    let zram_full = st.zram_max_arenas == 0 || st.zram_arenas >= st.zram_max_arenas;
     Err(if zram_full { OOM_ZRAM_FULL } else { OOM_NOTHING_TO_PAGE })
+}
+
+/// Self-reclaim up to `limit` 4 KiB pages from `SharedSegment`s attached by
+/// `proc` when private self-reclaim finds nothing compressible (uses one eager
+/// shootdown for the batch, identical to `page_out_one_block_for_self`).
+fn reclaim_own_shared_pages(
+    e: &PageOutEngine<ArchFramesNoEvict>,
+    proc: &Proc,
+    exclude_va: usize,
+    limit: usize,
+) -> (usize, bool) {
+    let mut own_ids: Vec<SharedId> = Vec::new();
+    if let Some(segs) = proc.segments.as_ref() {
+        for seg in &segs.attached {
+            if let Some(id) = seg.segment
+                && !own_ids.contains(&id)
+            {
+                own_ids.push(id);
+            }
+        }
+    }
+    if own_ids.is_empty() {
+        return (0, false);
+    }
+    let max_pick = limit.min(FALLBACK_BATCH_PAGES);
+    let mut total_freed = 0usize;
+    let mut saw_zram_full = false;
+
+    for id in own_ids {
+        let owner = OwnerId::Shared(id);
+        let my_base = sharedseg::attached_base(proc, id);
+        for _round in 0..4 {
+            let mut cands = [None::<EvictCandidate>; FALLBACK_BATCH_PAGES];
+            let mut ncand = 0usize;
+            let mut scanned_all = false;
+            sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
+                let node = LockNode::new();
+                let table = PROC_TABLE.lock(&node);
+                let blocks = seg_pages.block_count();
+                if blocks == 0 {
+                    scanned_all = true;
+                    return;
+                }
+                let start = e.clock_hand(owner) % blocks;
+                let mut hand = start;
+                let mut visited = 0usize;
+                while visited < blocks && ncand < max_pick {
+                    let blk = hand;
+                    hand = (hand + 1) % blocks;
+                    visited += 1;
+                    seg_pages.for_each_in_block_held(blk, |rec| {
+                        if ncand >= max_pick || rec.is_block {
+                            return;
+                        }
+                        if my_base.is_some_and(|b| b + rec.offset == exclude_va) {
+                            return;
+                        }
+                        let pa = rec.frame;
+                        if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
+                            return;
+                        }
+                        let vpn = (rec.offset >> 12) as u64;
+                        if !e.mark_evicting(owner, vpn) {
+                            return;
+                        }
+                        for p in table.procs.iter().flatten() {
+                            if p.state == ProcState::Moribund {
+                                continue;
+                            }
+                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
+                            let va = base + rec.offset;
+                            if let Some(slot) = pml4_leaf_slot(p.pml4_pa, va) {
+                                let pte = pte_load(slot);
+                                if pte & PTE_P != 0 && (pte & PTE_PA_MASK) == pa {
+                                    pte_swap_zero(slot);
+                                    invlpg(va);
+                                }
+                            }
+                        }
+                        cands[ncand] = Some(EvictCandidate {
+                            owner,
+                            vpn,
+                            va: rec.offset,
+                            pa,
+                            kind_code: kind_code(SegKind::Attached) as u8,
+                            pid: 0,
+                            is_rfmem: false,
+                        });
+                        ncand += 1;
+                    });
+                }
+                scanned_all = visited >= blocks;
+                e.set_clock_hand(owner, hand);
+            });
+
+            if ncand == 0 {
+                break;
+            }
+            port::smp::request_shootdown(None);
+            for cand in cands[..ncand].iter().flatten() {
+                let mut refs_to_release = 0usize;
+                match e.finish_pass_b_one(
+                    cand,
+                    true,
+                    || commit_pass_b_candidate(e, cand, &mut refs_to_release),
+                    || restore_pass_b_candidate(e, cand),
+                ) {
+                    PassBResult::SwappedOut => {
+                        let mut last = false;
+                        for _ in 0..refs_to_release {
+                            if release_user_page(cand.pa) {
+                                last = true;
+                            }
+                        }
+                        if last {
+                            free_phys_page(cand.pa);
+                        }
+                        total_freed += 1;
+                    }
+                    PassBResult::SwapFull => {
+                        saw_zram_full = true;
+                    }
+                    PassBResult::Incompressible | PassBResult::Canceled => {}
+                }
+            }
+            if total_freed > 0 || saw_zram_full || scanned_all {
+                break;
+            }
+        }
+        if total_freed >= max_pick || saw_zram_full {
+            break;
+        }
+    }
+    (total_freed, saw_zram_full)
 }
 
 /// Self-reclaim up to `limit` count-1 private anonymous pages belonging to the
