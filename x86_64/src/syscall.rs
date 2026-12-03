@@ -2087,11 +2087,16 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(class) = Class::from_name(&class_name) else {
         return err(proc, AttachError::BadArg.message());
     };
-    let Some(segments) = proc.segments.clone() else {
+    // The ranges through a reference: the list is read here and the match
+    // below takes the process mutably.  (Until 2026-12-03 each attach
+    // cloned the whole `Segments`.)
+    let attempted = proc.segments.as_ref().map(|segments| {
+        attach(&segments.image_ranges(), &segments.attached, class, attr, va, len, exec::USTOP)
+    });
+    let Some(attempted) = attempted else {
         return err(proc, "segattach: no segments (pre-exec)");
     };
-    let image = segments.image_ranges();
-    match attach(&image, &segments.attached, class, attr, va, len, exec::USTOP) {
+    match attempted {
         Ok(mut segment) => {
             // A shared class is one segment object with one page map
             // (plan 09-05b): the list's entry carries its handle.

@@ -131,9 +131,14 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     let Some(mut proc) = proc::current() else {
         panic!("user fault with no current process cr2={cr2:#x}");
     };
-    let Some(segments) = proc.segments.clone() else {
+    // The classification, once, through a reference: the ranges do not
+    // change under a fault (a list changes only in its own process's
+    // syscalls), and the kind is all this handler needs of the segments.
+    // (Until 2026-12-03 every fault cloned the whole `Segments`.)
+    let Some(segments) = proc.segments.as_ref() else {
         unresolvable(frame, cr2, "segments");
     };
+    let kind = segments.classify(va);
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
     // A fault on an already-mapped page is a protection violation, except:
@@ -170,7 +175,7 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         }
     }
     if already_mapped {
-        if err.write && segments.classify(va) == Some(SegKind::Data) {
+        if err.write && kind == Some(SegKind::Data) {
             if let Err(reason) = promote_data_page(&mut proc, page_va) {
                 println!("user fault: {reason}");
                 unresolvable(frame, cr2, "write");
@@ -191,11 +196,11 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     }
 
     // A present-leaf write to text is never a demand fault.
-    if err.write && segments.classify(va) == Some(SegKind::Text) {
+    if err.write && kind == Some(SegKind::Text) {
         unresolvable(frame, cr2, "text write");
     }
 
-    let resolved = match segments.classify(va) {
+    let resolved = match kind {
         Some(SegKind::Text) => page_in_from_image(&mut proc, page_va, SegKind::Text),
         Some(SegKind::Data) => match crate::swap_arch::try_page_in_private(&mut proc, page_va, SegKind::Data) {
             Ok(true) => Ok(()),

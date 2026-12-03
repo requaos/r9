@@ -528,6 +528,17 @@ fn restore_proc_leaf_2m(proc: &Proc, va_win: usize, block_pa: u64, kind: SegKind
 
 pub(crate) fn try_cancel_evicting(proc: &mut Proc, page_va: usize) -> bool {
     let Some(e) = engine() else { return false };
+    // Lock-free fast path: a valid leaf is not being evicted (Pass A clears
+    // it when it marks the page, under `PROC_TABLE`).  Every syscall that
+    // touches a resident user page comes here once per page through
+    // `ensure_user_resident`; until 2026-12-03 each took `PROC_TABLE` and
+    // the engine's state lock to learn that.  A leaf Pass A clears just
+    // after this look makes the access fault again, and that fault — the
+    // leaf absent — takes the lock below.  (The walk reads the live TTBR0:
+    // the calling proc's, which is what every caller runs on.)
+    if crate::fault::leaf_present(page_va) {
+        return false;
+    }
     let node = LockNode::new();
     let table = PROC_TABLE.lock(&node);
     let Some(rec) = crate::maplog::lookup_mapping(&proc.mapping_log, page_va) else {

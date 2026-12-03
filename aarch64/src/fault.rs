@@ -87,9 +87,14 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     };
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
-    let Some(segments) = proc.segments.clone() else {
+    // The classification, once, through a reference: the ranges do not
+    // change under a fault (a list changes only in its own process's
+    // syscalls), and the kind is all this handler needs of the segments.
+    // (Until 2026-12-03 every fault cloned the whole `Segments`.)
+    let Some(segments) = proc.segments.as_ref() else {
         unresolvable(frame, class, far, access);
     };
+    let kind = segments.classify(va);
 
     // A fault on an already-mapped page is a protection/access violation —
     // except the ONE sanctioned case: MEM-15's write-protect dirty
@@ -130,7 +135,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         if matches!(class, 8..=11) && vm::ensure_user_leaf_accessed(page_va) {
             return;
         }
-        if access == "write" && segments.classify(va) == Some(SegKind::Data) {
+        if access == "write" && kind == Some(SegKind::Data) {
             if let Err(reason) = promote_data_page(&mut proc, page_va) {
                 println!("user fault: {reason}");
                 unresolvable(frame, class, far, access);
@@ -140,7 +145,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         // A write to a read-only attached segment's page is the guard
         // page of a thread stack (plan 09-05): named as what it is.
         let access = match access {
-            "write" if segments.classify(va) == Some(SegKind::AttachedReadOnly) => {
+            "write" if kind == Some(SegKind::AttachedReadOnly) => {
                 "write to a read-only segment"
             }
             other => other,
@@ -148,7 +153,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         unresolvable(frame, class, far, access);
     }
 
-    let resolved = match segments.classify(va) {
+    let resolved = match kind {
         Some(SegKind::Text) => page_in_from_image(&mut proc, page_va, SegKind::Text),
         Some(SegKind::Data) => match crate::swap_arch::try_page_in_private(&mut proc, page_va, SegKind::Data) {
             Ok(true) => Ok(()),
@@ -177,7 +182,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
 
 /// Whether the CURRENT proc's table holds a valid leaf for `page_va`.  The
 /// faulting proc's TTBR0 is live, which is what the walk relies on.
-fn leaf_present(page_va: usize) -> bool {
+pub(crate) fn leaf_present(page_va: usize) -> bool {
     vm::root_page_table(RootPageTableType::User)
         .leaf_entry_mut(RootPageTableType::User, page_va)
         .is_some_and(|leaf| leaf.valid())
