@@ -994,6 +994,9 @@ fn promote_window(
                 SHARED_PAGES.lock(&node).share(block_pa);
             }
             let hentry = hkind.entry().with_phys_addr(PhysAddr::new(block_pa));
+            // SAFETY: `holder_proc.root_table` is a live user root table pinned
+            // by `_arm`; `va_win` is 2 MiB-aligned in the user half and `block_pa`
+            // is a live 2 MiB block whose share count was just incremented.
             let mapped = unsafe {
                 let mut physalloc = PhysPageAllocator {};
                 let mut vmt = VmTraitImpl {};
@@ -1265,6 +1268,9 @@ fn demote_window(
         // SAFETY: `_arm` keeps holders alive and `p_ptr` excludes `caller`.
         let hp = unsafe { &mut *p_ptr };
         let mut vmt = VmTraitImpl {};
+        // SAFETY: `hp.root_table` is a live user root table pinned by `_arm`,
+        // `l3_pa` is a freshly allocated zeroed 4 KiB frame, and `va_win` is
+        // 2 MiB-aligned in the user half.
         let ok = unsafe {
             (*hp.root_table)
                 .demote_2m_with_table(&mut vmt, l3_pa, va_win, RootPageTableType::User)
