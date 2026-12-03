@@ -100,6 +100,7 @@ proc stage_bigblock {name re} {
         timeout { puts stderr "swap-r9-x64: FAIL ($name) — timed out"; cleanup; exit 1 }
     }
 }
+stage_bigblock bb-forkexit {bigblock: forkexit ok \(children=[0-9]+ leak=[0-9]+\)}
 stage_bigblock bb-promote {bigblock: promoted ok \(promotions=([1-9][0-9]*) free=[0-9]+\)}
 stage_bigblock bb-swap    {bigblock: swap ok \(block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) promotions=[1-9][0-9]*\)}
 stage_bigblock bb-demote  {bigblock: demote ok \(demotions=([1-9][0-9]*)\)}

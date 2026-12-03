@@ -5,19 +5,22 @@
 //! Default mode (`/bin/bigblock`) proves the full sequence of Tasks 4, 5, and 6
 //! through `#c/sysstat`'s `blocks` counters:
 //! 1. Reads `#c/sysstat` and requires the `blocks free= ...` line (RED on 17-02).
-//! 2. Adaptive promotion (D-14): 63 faults in window 0 promote nothing; the 64th
+//! 2. A process's tables die with it: 48 children that fork and exit at
+//!    once (after 16 that warm what they share) leave no frame behind —
+//!    `#c/swap`'s used user pages, before and after.
+//! 3. Adaptive promotion (D-14): 63 faults in window 0 promote nothing; the 64th
 //!    fault promotes (`promotions` +1) and preserves all 63 written pages; a
 //!    forked child reads the promoted window (single 2 MiB leaf) and writes a
 //!    marker back.
-//! 3. Whole-block swap (D-06): fills additional aligned 2 MiB windows past
+//! 4. Whole-block swap (D-06): fills additional aligned 2 MiB windows past
 //!    available RAM so whole 2 MiB blocks page out (`block_out > 0`), then
 //!    verifies every written page across all windows byte-for-byte, forcing
 //!    whole-block page-in (`block_in > 0`).
-//! 4. Demotion (Task 6): whole-window `segfree` on window 1 does NOT increment
+//! 5. Demotion (Task 6): whole-window `segfree` on window 1 does NOT increment
 //!    `demotions`; a one-page `segfree` on page 0 of window 0 increments
 //!    `demotions` by 1, leaves pages 1..64 intact with their exact markers, and
 //!    returns zero on a fresh read of page 0.
-//! 5. The emptied table (MEM-24, on the release paths): one `memory` page
+//! 6. The emptied table (MEM-24, on the release paths): one `memory` page
 //!    alone in a 2 MiB window of its own costs its page and a table page;
 //!    its `segdetach` returns both — read as `#c/swap`'s used user pages.
 //!
@@ -500,6 +503,66 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         managed_frames, c0.free, c0.reserve, c0.promotions
     );
 
+    // Step 2: a process's intermediate page tables die with it.  A child
+    // that forks and exits at once takes an address space of its own (its
+    // image, its stack: several tables), and every frame of it is back once
+    // its exit's deferred reap has run, the tables included.  (Until
+    // 2026-12-03 aarch64 never returned those: six pages with every
+    // process that exited.)  It runs here, at the quiet start, where no
+    // pager and no cache pressure moves the reading; the first children
+    // warm what they share (the image's pages, in the cache), the rest are
+    // measured.
+    const CHILDREN: usize = 64;
+    const WARM: usize = 16;
+    const LEAK_TOLERATED: usize = 8;
+    let mut spawn = |out: &mut Out| {
+        // SAFETY: the child takes the `pid == 0` branch and exits.
+        let pid = unsafe { raw::rfork(RFPROC) };
+        if pid < 0 {
+            let _ = writeln!(out, "bigblock: FAIL: forkexit rfork failed");
+            out.flush();
+            raw::exits(b"forkexit rfork failed");
+        }
+        if pid == 0 {
+            raw::exits(b"");
+        }
+        let mut wbuf = [0u8; raw::ERRMAX];
+        if raw::await_child(&mut wbuf) < 0 {
+            let _ = writeln!(out, "bigblock: FAIL: forkexit await failed");
+            out.flush();
+            raw::exits(b"forkexit await failed");
+        }
+    };
+    for _ in 0..WARM {
+        spawn(&mut out);
+    }
+    let used0 = read_used_user_pages();
+    for _ in WARM..CHILDREN {
+        spawn(&mut out);
+    }
+    // The last child's reap runs on its own CPU after the hand-off: the
+    // reading settles within a few tries.
+    let mut used1 = read_used_user_pages();
+    for _ in 0..50 {
+        if used1 <= used0 + LEAK_TOLERATED {
+            break;
+        }
+        used1 = read_used_user_pages();
+    }
+    let leak = used1.saturating_sub(used0);
+    if leak > LEAK_TOLERATED {
+        let _ = writeln!(
+            out,
+            "bigblock: FAIL: {} children left {leak} frames behind ({used0} {used1})",
+            CHILDREN - WARM
+        );
+        out.flush();
+        raw::exits(b"forkexit leak");
+    }
+    let _ = writeln!(out, "bigblock: forkexit ok (children={} leak={leak})", CHILDREN - WARM);
+    out.flush();
+
+
     // Attach enough 2 MiB windows to exceed managed RAM with 64-fault
     // promotion-sized touches (plus 1 extra window for 2 MiB VA alignment).
     let windows = (managed_blocks + 6).clamp(10, 14);
@@ -753,6 +816,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
     }
     let _ = writeln!(out, "bigblock: table ok (touch={touch} back={back})");
     out.flush();
+
 
     unsafe {
         let _ = raw::segdetach(raw_base as usize);

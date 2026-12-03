@@ -1702,6 +1702,24 @@ impl Proc {
         if let Some(cache) = cache {
             cache.remove_proc_rmaps(slot);
         }
+        // The user half's intermediate tables die with the address space,
+        // but the root does not: EXEC maps the new image into this same
+        // root, and the exit's deferred reap returns it.  Until 2026-12-03
+        // they were never returned: every process that exited left its
+        // tables behind (six pages for an image and a stack), and an exec
+        // kept whatever room the old image had taken.  The root's entries
+        // go first, each flushed, and the tables after them
+        // (`RootPageTable::free_user_tables`); nothing walks them between.
+        // SAFETY: `self.root_table` names this proc's pagealloc'd root table
+        // (the construction invariant), and this runs on the proc's own cpu
+        // (exit and exec do) — the one whose TTBR0 names it.
+        unsafe {
+            (*self.root_table).free_user_tables(&mut |pa| {
+                if let Err(err) = pagealloc::deallocate_physpage(pa) {
+                    println!("proc: deallocate user table {:#x}: {err:?}", pa.addr());
+                }
+            });
+        }
         self.segments = None;
         self.text_source = None;
         crate::swap_arch::release_proc_spaces(self);

@@ -8,6 +8,7 @@ use crate::{
     pagealloc,
     param::KZERO,
 };
+use alloc::vec::Vec;
 use bitstruct::bitstruct;
 use core::{
     fmt,
@@ -886,6 +887,78 @@ impl RootPageTable {
             port::smp::irq_restore(saved_irq);
             res
         }
+    }
+
+    /// Take the user half of `self` down: every intermediate table under its
+    /// lower 256 entries (the addresses below 2^47) goes back through `free`,
+    /// and the root's own entries with them.  The caller has cleared every
+    /// leaf first; a block or page entry still standing is left alone.  The
+    /// walk is `map_to`'s (this cpu's `TTBR0_EL1` aimed at `self`, the
+    /// children through the recursive slot); it allocates nothing, and is a
+    /// no-op in host tests (no page tables there).
+    ///
+    /// The tables go back only after the root's entries are cleared and each
+    /// clear's flush has run (`write_entry`): the user half is empty by
+    /// then, so no walk reaches a freed page — and a root is walked only by
+    /// the cpu that runs the process, this one.
+    pub fn free_user_tables(&mut self, free: &mut impl FnMut(PhysAddr)) {
+        #[cfg(test)]
+        let _ = free;
+        #[cfg(not(test))]
+        {
+            let saved_irq = port::smp::irq_save_disable();
+            let mut vmt = VmTraitImpl {};
+            let temp = vmt.generate_temp_recursive_address(self);
+            let old = vmt.replace_recursive_entry(RootPageTableType::User, temp);
+            let freed = self.take_user_tables(&vmt);
+            vmt.write_recursive_entry(RootPageTableType::User, old);
+            port::smp::irq_restore(saved_irq);
+            for pa in freed {
+                free(pa);
+            }
+        }
+    }
+
+    /// [`Self::free_user_tables`]'s walk: the tables of the user half, the
+    /// deepest first, with the root's entries cleared behind them.
+    fn take_user_tables(&mut self, vmt: &VmTraitImpl) -> Vec<PhysAddr> {
+        /// The root entries below 2^47: the user half (the kernel's is
+        /// TTBR1's, never this table's).
+        const USER_ROOT_ENTRIES: usize = 256;
+        let mut tables = Vec::new();
+        for l0 in 0..USER_ROOT_ENTRIES {
+            let e0 = self.entries[l0];
+            if !e0.valid() || !e0.is_table(Level::Level0) {
+                continue;
+            }
+            let va0 = l0 << 39;
+            // SAFETY: `e0` is a valid table descriptor of this live hierarchy.
+            let t1 = unsafe {
+                &mut *vmt.resolve_entry_mut::<Table>(e0, RootPageTableType::User, va0, Level::Level1)
+            };
+            for l1 in 0..512 {
+                let e1 = t1.entries[l1];
+                // Nothing, or a 1 GiB block: no table under either.
+                if !e1.valid() || !e1.is_table(Level::Level1) {
+                    continue;
+                }
+                let va1 = va0 | (l1 << 30);
+                // SAFETY: `e1` is a valid table descriptor of this live hierarchy.
+                let t2 = unsafe {
+                    &mut *vmt.resolve_entry_mut::<Table>(e1, RootPageTableType::User, va1, Level::Level2)
+                };
+                for l2 in 0..512 {
+                    let e2 = t2.entries[l2];
+                    if e2.valid() && e2.is_table(Level::Level2) {
+                        tables.push(e2.phys_addr());
+                    }
+                }
+                tables.push(e1.phys_addr());
+            }
+            tables.push(e0.phys_addr());
+            vmt.write_entry(&mut self.entries[l0], Entry::empty());
+        }
+        tables
     }
 
     /// Install a Level 2 2 MiB block descriptor at 2 MiB-aligned `va` (creating
