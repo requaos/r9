@@ -1066,7 +1066,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let mut last_passes = st0.passes;
             let mut last_out = st0.pages_out;
             let mut idle_passes = 0u64;
-            for _ in 0..80 {
+            for _ in 0..30 {
                 reclaimed = reclaimed.saturating_add(drain_quarantine_now());
                 if crate::pagealloc::deficit_to_target() == 0
                     || crate::pagealloc::free_4k_frames() > PAGER_METADATA_FLOOR
@@ -1082,7 +1082,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
                 } else if st.passes > last_passes {
                     idle_passes += st.passes - last_passes;
                     last_passes = st.passes;
-                    if idle_passes >= 16 {
+                    if idle_passes >= 8 {
                         break;
                     }
                 }
@@ -1362,8 +1362,10 @@ struct BlockEvictCandidate {
 /// (1 ms sleeps) -> Pass B (compress, index, commit, free frames immediately).
 fn pager_reclaim_anon_batch(want: usize) -> usize {
     let Some(e) = engine() else { return 0 };
-    let max_pick = want.min(PAGER_BATCH_PAGES);
-    let mut cands = [None::<EvictCandidate>; PAGER_BATCH_PAGES];
+    const ANON_BATCH_MAX: usize = 128;
+    let floor = want.clamp(1, ANON_BATCH_MAX);
+    let max_pick = crate::pagealloc::deficit_to_target().clamp(floor, ANON_BATCH_MAX);
+    let mut cands = alloc::vec![None::<EvictCandidate>; max_pick];
     let mut ncand = 0usize;
     let mut block_cands = [None::<BlockEvictCandidate>; 2];
     let mut nblocks = 0usize;
@@ -1433,7 +1435,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 let Some(priv_space) = proc.private_space else { continue };
                 let start = e.clock_hand(OwnerId::Private(priv_space)) % blocks;
                 let mut hand = start;
-                let max_blocks = blocks.min(16);
+                let max_blocks = blocks.min(32);
                 let mut picked_this_proc = 0usize;
                 let proc_quota = (res_len / 32).max(2).min(priv_pick - ncand);
 
