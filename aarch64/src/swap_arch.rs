@@ -1097,6 +1097,14 @@ fn reclaim_anon_inline(target: usize) -> usize {
         return 0;
     }
 
+    // To its return a user proc here is waiting for frames: count it
+    // (`Proc::frame_wait`), so the pager ages none of its pages meanwhile.
+    // The call never leaves the proc's context, so the same proc uncounts.
+    let mut waiter = false;
+    if let Some(cur) = proc::current() && !cur.is_kproc {
+        cur.frame_wait.fetch_add(1, Ordering::Relaxed);
+        waiter = true;
+    }
     let mut reclaimed = drain_quarantine_now();
     if reclaimed == 0
         && let Some(mut cur) = proc::current()
@@ -1128,6 +1136,9 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let _ = port::kproc::sleep_ms(2);
         }
     }
+    if waiter && let Some(cur) = proc::current() {
+        cur.frame_wait.fetch_sub(1, Ordering::Relaxed);
+    }
 
     reclaimed
 }
@@ -1139,6 +1150,15 @@ pub(crate) fn alloc_phys_page_for_fault(
     if let Ok(pa) = pagealloc::allocate_physpage() {
         return Ok(pa);
     }
+    // The slow path is a wait for frames: the proc is counted
+    // (`Proc::frame_wait`) until it returns, whichever way.
+    proc.frame_wait.fetch_add(1, Ordering::Relaxed);
+    let got = alloc_phys_page_for_fault_slow(proc, exclude_va);
+    proc.frame_wait.fetch_sub(1, Ordering::Relaxed);
+    got
+}
+
+fn alloc_phys_page_for_fault_slow(proc: &mut Proc, exclude_va: usize) -> Result<PhysAddr, &'static str> {
     let Some(e) = engine() else {
         return Err("fault: phys page alloc failed");
     };
@@ -1526,7 +1546,11 @@ fn check_and_clear_af_on_proc(proc: &Proc, va: usize, pa: u64, data_must_be_rw: 
                 return;
             }
             if cur.accessed() {
-                ptr::write_volatile(slot, cur.with_accessed(false));
+                // A waiter keeps the flag (`Proc::frame_wait`): the page is
+                // left alone, and must look accessed to the next sweep too.
+                if !proc.waiting_for_frame() {
+                    ptr::write_volatile(slot, cur.with_accessed(false));
+                }
                 result = Some(true);
             } else {
                 result = Some(false);
@@ -1572,7 +1596,11 @@ fn check_and_clear_af_on_proc_2m(proc: &Proc, va_win: usize, block_pa: u64) -> O
                 return;
             }
             if cur.accessed() {
-                ptr::write_volatile(slot, cur.with_accessed(false));
+                // A waiter keeps the flag (`Proc::frame_wait`): the page is
+                // left alone, and must look accessed to the next sweep too.
+                if !proc.waiting_for_frame() {
+                    ptr::write_volatile(slot, cur.with_accessed(false));
+                }
                 result = Some(true);
             } else {
                 result = Some(false);

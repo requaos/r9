@@ -1280,6 +1280,23 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
     if !rmap_entries_live(&candidate.rmaps, live) {
         return EvictOutcome::Skipped;
     }
+    // A process blocked waiting for a frame keeps a page it has accessed:
+    // it runs that page first when the frame comes (the pager's second
+    // chance, `swap_arch::second_chance_keeps`, for the clean sweep).
+    let keeps = |entry: &RmapEntry| {
+        table
+            .procs
+            .get(usize::from(entry.proc_slot))
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|proc| {
+                proc.waiting_for_frame()
+                    && pml4_leaf_slot(proc.pml4_pa, entry.page_va)
+                        .is_some_and(|slot| pte_load(slot) & PTE_A != 0)
+            })
+    };
+    if candidate.rmaps.iter().any(keeps) {
+        return EvictOutcome::Skipped;
+    }
     // A private untouched-data frame has exactly one owner; a shared RFMEM
     // page is marked dirty when it is shared and is never a candidate.  More
     // owners than that is not a frame this path may clear (the remote flush
@@ -1328,6 +1345,15 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
         invlpg(va);
     }
     EvictOutcome::Dropped(cleared.first().map(|&(_, _, va, _)| va))
+}
+
+impl Proc {
+    /// True while the proc is inside its own wait for a frame
+    /// ([`Proc::frame_wait`]): the pager's second chance and the clean
+    /// sweep keep its accessed pages meanwhile.
+    pub fn waiting_for_frame(&self) -> bool {
+        self.frame_wait.load(Ordering::Relaxed) != 0
+    }
 }
 
 /// Live evictor: drop up to `target` unpinned re-readable pages (MEM-15,
@@ -2113,6 +2139,19 @@ pub struct Proc {
     /// sched() window (a wake readying a proc whose CPU has not yet
     /// reached its swtch) is covered by the same token.
     pub on_cpu: AtomicBool,
+    /// How deep the proc is in its own waits for a frame: the slow path
+    /// of `alloc_phys_page_for_fault`, and a user proc's turn in
+    /// `reclaim_anon_inline` (which the slow path's own allocations enter
+    /// again, hence a depth).  While it is non-zero the pager and the clean
+    /// sweep leave its accessed pages alone and clear no accessed bit of
+    /// its leaves ([`Proc::waiting_for_frame`]).  It cannot touch its pages
+    /// meanwhile, so aging them would make its whole working set look
+    /// cold, and a frame taken from it is spent on the very page-in that
+    /// made the wait necessary (the `swapstress oom` livelock of
+    /// 2026-12-03: one frame passing between the probe's text page and
+    /// its untouched segment page forever).  Advisory: the owner counts,
+    /// the readers load, no order needed.
+    pub frame_wait: AtomicUsize,
     /// sys_sleep's wake deadline in TICKS (0 = not sleeping).
     pub sleep_until: u64,
     /// sys_alarm's expiry deadline in TICKS (0 = disarmed).
@@ -2181,6 +2220,7 @@ impl Proc {
             nowait: false,
             wake_pending: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
+            frame_wait: AtomicUsize::new(0),
             wait_records: VecDeque::new(),
             errstr: [0; ERRMAX],
             pgrp: Arc::new(Lock::new("pgrp", Pgrp::new())),
@@ -5939,6 +5979,53 @@ mod tests {
         assert_ne!(pte & PTE_D, 0, "dirty as the CPU left it");
         assert!(a.mapping_log.get(va).is_some(), "the record stays");
 
+        a.free_user_mappings();
+    }
+
+    /// A process blocked waiting for a frame keeps a page it has accessed:
+    /// the sweep leaves it cached exactly as it was, leaf and record
+    /// intact, and takes it again once the process runs.  A page of the
+    /// same waiter that was not accessed is still taken.  (Until
+    /// 2026-12-03 the sweep took such a page while its owner waited for
+    /// a frame: the OOM probe's text page left on every page-in.)
+    #[test]
+    fn evictor_leaves_a_waiters_accessed_page() {
+        let mut a = new_user_proc("evict-wait").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let cold = alloc_phys_page().expect("a frame");
+        let (va, va_cold) = (0x0040_0000usize, 0x0040_1000);
+        map_frame(&mut a, va, frame, SegKind::Text);
+        map_frame(&mut a, va_cold, cold, SegKind::Text);
+        let slot = pml4_leaf_slot(a.pml4_pa, va).expect("the leaf slot");
+        // SAFETY: `pml4_leaf_slot` names the 8-byte-aligned leaf slot in a
+        // table page the seam allocated for this proc; `AtomicU64` has the
+        // same layout as the entry (pte_swap_zero's own contract).
+        unsafe { (&*(slot as *const AtomicU64)).fetch_or(PTE_A, Ordering::SeqCst) };
+
+        a.frame_wait.store(1, Ordering::Relaxed);
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va)])),
+            EvictOutcome::Skipped,
+            "a waiter's accessed page stays"
+        );
+        assert_eq!(leaf(&a, va).map(|pte| pte & PTE_FRAME), Some(frame), "the leaf stays");
+        assert_ne!(leaf(&a, va), Some(0), "and is not cleared");
+        assert!(leaf(&a, va).is_some_and(|pte| pte & PTE_A != 0), "accessed as the CPU left it");
+        assert!(a.mapping_log.get(va).is_some(), "the record stays");
+        assert_eq!(
+            evict_user_frame(&candidate(cold, PageKind::SharedText, vec![entry(&a, va_cold)])),
+            EvictOutcome::Dropped(Some(va_cold)),
+            "a page of the same waiter that was not accessed is taken"
+        );
+        free_phys_page(cold);
+
+        a.frame_wait.store(0, Ordering::Relaxed);
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va)])),
+            EvictOutcome::Dropped(Some(va)),
+            "once it runs, the page is taken like any other"
+        );
+        free_phys_page(frame);
         a.free_user_mappings();
     }
 

@@ -495,6 +495,15 @@ pub(crate) fn release_user_page(pa: u64) -> bool {
     SHARED_PAGES.lock(&node).release(pa)
 }
 
+impl Proc {
+    /// True while the proc is inside its own wait for a frame
+    /// ([`Proc::frame_wait`]): the pager's second chance and the clean
+    /// sweep keep its accessed pages meanwhile.
+    pub fn waiting_for_frame(&self) -> bool {
+        self.frame_wait.load(Ordering::Relaxed) != 0
+    }
+}
+
 /// Unmap an eviction candidate's frame wherever the page cache's reverse
 /// map says a process maps it, and drop those records (MEM-15/D-14).
 ///
@@ -529,6 +538,27 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
         })
     };
     if !rmap_entries_live(&candidate.rmaps, live) {
+        return EvictOutcome::Skipped;
+    }
+    // A process blocked waiting for a frame keeps a page it has accessed:
+    // it runs that page first when the frame comes (the pager's second
+    // chance, `swap_arch::check_and_clear_af_on_proc`, for the clean sweep).
+    let mut kept = false;
+    for entry in &candidate.rmaps {
+        let Some(proc) = table.procs.get_mut(usize::from(entry.proc_slot)).and_then(|slot| slot.as_mut()) else {
+            continue;
+        };
+        if proc.waiting_for_frame() && !proc.root_table.is_null() {
+            // SAFETY: `proc.root_table` names this proc's pagealloc'd root
+            // table (the construction invariant).  PROC_TABLE (50) is held,
+            // so the proc cannot be started or swapped on another CPU, and
+            // the walk allocates nothing.
+            kept |= unsafe {
+                (*proc.root_table).with_user_leaf_mut(entry.page_va, |leaf| leaf.valid() && leaf.accessed())
+            } == Some(true);
+        }
+    }
+    if kept {
         return EvictOutcome::Skipped;
     }
     for entry in &candidate.rmaps {
@@ -1094,6 +1124,19 @@ pub struct Proc {
     /// deadlock.  The block() window (a wake readying a proc whose cpu
     /// has not yet reached its swtch) is covered by the same token.
     pub on_cpu: AtomicBool,
+    /// How deep the proc is in its own waits for a frame: the slow path
+    /// of `alloc_phys_page_for_fault`, and a user proc's turn in
+    /// `reclaim_anon_inline` (which the slow path's own allocations enter
+    /// again, hence a depth).  While it is non-zero the pager and the clean
+    /// sweep leave its accessed pages alone and clear no accessed flag of
+    /// its leaves ([`Proc::waiting_for_frame`]).  It cannot touch its pages
+    /// meanwhile, so aging them would make its whole working set look
+    /// cold, and a frame taken from it is spent on the very page-in that
+    /// made the wait necessary (the x86_64 `swapstress oom` livelock of
+    /// 2026-12-03: one frame passing between the probe's text page and
+    /// its untouched segment page forever).  Advisory: the owner counts,
+    /// the readers load, no order needed.
+    pub frame_wait: AtomicUsize,
     /// Top of this proc's 16 KiB kernel stack (pagealloc'd at construction).
     pub kstack_top: usize,
     /// Physical pages backing the kernel stack (the EXITS path frees
@@ -1315,6 +1358,7 @@ impl Proc {
             state: ProcState::Ready,
             wake_pending: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
+            frame_wait: AtomicUsize::new(0),
             kstack_top,
             kstack_pas,
             root_table,

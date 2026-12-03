@@ -1155,6 +1155,14 @@ fn reclaim_anon_inline(target: usize) -> usize {
         return 0;
     }
 
+    // To its return a user proc here is waiting for frames: count it
+    // (`Proc::frame_wait`), so the pager ages none of its pages meanwhile.
+    // The call never leaves the proc's context, so the same proc uncounts.
+    let mut waiter = false;
+    if let Some(cur) = proc::current() && !cur.is_kproc {
+        cur.frame_wait.fetch_add(1, Ordering::Relaxed);
+        waiter = true;
+    }
     let mut reclaimed = drain_quarantine_now();
     if reclaimed == 0
         && let Some(mut cur) = proc::current()
@@ -1189,6 +1197,9 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let _ = port::kproc::sleep_ms(2);
         }
     }
+    if waiter && let Some(cur) = proc::current() {
+        cur.frame_wait.fetch_sub(1, Ordering::Relaxed);
+    }
 
     reclaimed
 }
@@ -1206,6 +1217,15 @@ pub(crate) fn alloc_phys_page_for_fault(proc: &mut Proc, exclude_va: usize) -> R
     if let Ok(pa) = alloc_phys_page() {
         return Ok(pa);
     }
+    // The slow path is a wait for frames: the proc is counted
+    // (`Proc::frame_wait`) until it returns, whichever way.
+    proc.frame_wait.fetch_add(1, Ordering::Relaxed);
+    let got = alloc_phys_page_for_fault_slow(proc, exclude_va);
+    proc.frame_wait.fetch_sub(1, Ordering::Relaxed);
+    got
+}
+
+fn alloc_phys_page_for_fault_slow(proc: &mut Proc, exclude_va: usize) -> Result<u64, &'static str> {
     let Some(e) = engine() else {
         return Err("fault: phys page alloc failed");
     };
@@ -1609,6 +1629,22 @@ struct BlockEvictCandidate {
 /// Stage 3 of the background pager: Pass A (clock second-chance via `PTE_A`,
 /// clear leaves, set `evicting`) -> ONE `request_epoch()` -> wait `epoch_passed`
 /// (1 ms sleeps) -> Pass B (compress, index, commit, free frames immediately).
+/// The pager's second chance on `proc`'s leaf `slot`: true when the page
+/// is left alone this sweep.  A running owner's accessed page is skipped
+/// and its bit cleared for the next sweep; a process blocked waiting for
+/// a frame (`Proc::frame_wait`) keeps an accessed page AND its bit.  It
+/// cannot touch its pages meanwhile, so clearing would only make its
+/// working set look cold: the frames the pager took from it were spent
+/// on the page-in they made necessary, and the probe that went without
+/// a frame never learned it (2026-12-03).
+fn second_chance_keeps(proc: &Proc, slot: *mut u64) -> bool {
+    if proc.waiting_for_frame() {
+        pte_load(slot) & PTE_A != 0
+    } else {
+        pte_test_and_clear_accessed(slot)
+    }
+}
+
 fn pager_reclaim_anon_batch(want: usize) -> usize {
     let Some(e) = engine() else { return 0 };
     const ANON_BATCH_MAX: usize = 128;
@@ -1743,7 +1779,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                                     let mpte = pte_load(mslot);
                                     if mpte & PTE_P != 0
                                         && (mpte & PTE_PA_MASK) == pa
-                                        && pte_test_and_clear_accessed(mslot)
+                                        && second_chance_keeps(m, mslot)
                                     {
                                         any_accessed = true;
                                     }
@@ -1770,7 +1806,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                                 }
                             }
                         } else {
-                            if pte_test_and_clear_accessed(slot) {
+                            if second_chance_keeps(proc, slot) {
                                 if tier == 0 {
                                     cleared_heavy = true;
                                 }
@@ -1847,7 +1883,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                                     let pte = pte_load(slot);
                                     if pte & PTE_P != 0
                                         && (pte & PTE_2M_ADDR_MASK) == pa
-                                        && pte_test_and_clear_accessed(slot)
+                                        && second_chance_keeps(p, slot)
                                     {
                                         any_accessed = true;
                                     }
@@ -1900,7 +1936,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             let va = base + rec.offset;
                             if let Some(slot) = pml4_leaf_slot(p.pml4_pa, va) {
                                 let pte = pte_load(slot);
-                                if pte & PTE_P != 0 && (pte & PTE_PA_MASK) == pa && pte_test_and_clear_accessed(slot) {
+                                if pte & PTE_P != 0 && (pte & PTE_PA_MASK) == pa && second_chance_keeps(p, slot) {
                                     any_accessed = true;
                                 }
                             }
@@ -2017,7 +2053,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     if is_rfmem_data {
                         return;
                     }
-                    if pte_test_and_clear_accessed(slot) {
+                    if second_chance_keeps(proc, slot) {
                         return;
                     }
                     let owner = OwnerId::Private(priv_space);
@@ -2682,6 +2718,44 @@ mod tests {
             free_frame: free_handle_table_frame,
         });
         eng
+    }
+
+    /// The pager's second chance for a process blocked waiting for a
+    /// frame (`Proc::frame_wait`): an accessed page is left alone AND its
+    /// bit stays — the next sweep sees it accessed again, as it will be
+    /// the first thing the process runs when its frame comes.  A running
+    /// owner gets the usual chance: skipped once, its bit cleared, taken
+    /// by the next sweep.
+    #[test]
+    fn a_waiter_keeps_its_accessed_page() {
+        let mut p = new_user_proc("waitkeep").expect("proc");
+        let base = 0x1000_0000usize;
+        p.segments = Some(Segments {
+            text: VirtRange::with_end(base, base + 0x1000),
+            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
+            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
+            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+            attached: Vec::new(),
+        });
+        let va = base + 0x3000;
+        let pa = alloc_phys_page().expect("a frame");
+        crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Bss).expect("the record");
+        crate::proc::fault::map_user_leaf(&mut p, va, pa, SegKind::Bss.pte()).expect("the leaf");
+        let slot = pml4_leaf_slot(p.pml4_pa, va).expect("the leaf slot");
+        pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Bss.pte() | PTE_A);
+
+        p.frame_wait.store(1, Ordering::Relaxed);
+        assert!(second_chance_keeps(&p, slot), "a waiter's accessed page is left alone");
+        assert!(pte_load(slot) & PTE_A != 0, "and its accessed bit is not cleared");
+        assert!(second_chance_keeps(&p, slot), "the next sweep sees it the same way");
+
+        p.frame_wait.store(0, Ordering::Relaxed);
+        assert!(second_chance_keeps(&p, slot), "a running owner's accessed page gets its chance");
+        assert!(pte_load(slot) & PTE_A == 0, "its bit cleared for the next sweep");
+        assert!(!second_chance_keeps(&p, slot), "which may take it");
+
+        retire_holder(p);
     }
 
     /// Plan 17-03 Task 5 arch pins (x86_64):
