@@ -865,7 +865,7 @@ impl PageAlloc {
 
     /// Whether `base` is currently an active (undemoted) 2 MiB block.
     pub fn is_active_block(&self, base: PhysAddr) -> bool {
-        if base.addr() % BLOCK_SIZE as u64 != 0 {
+        if !base.is_multiple_of(BLOCK_SIZE as u64) {
             return false;
         }
         let Ok(pfn) = phys_to_pfn(base) else {
@@ -1094,7 +1094,7 @@ impl PageAlloc {
     /// High-Water refill zeroes it outside the lock).  Misaligned, non-block,
     /// double-freed, or pinned blocks are rejected cleanly.
     pub fn free_block(&self, base: PhysAddr) -> Result<(), PageAllocError> {
-        if base.addr() % BLOCK_SIZE as u64 != 0 {
+        if !base.is_multiple_of(BLOCK_SIZE as u64) {
             return Err(PageAllocError::MisalignedAddr);
         }
         let pfn = phys_to_pfn(base)?;
@@ -1127,7 +1127,7 @@ impl PageAlloc {
     /// individual frames via [`Self::free_frame`], and once all 512 are freed
     /// and zeroed the window graduates back into `blocks_free`.
     pub fn demote_block(&self, base: PhysAddr) -> Result<(), PageAllocError> {
-        if base.addr() % BLOCK_SIZE as u64 != 0 {
+        if !base.is_multiple_of(BLOCK_SIZE as u64) {
             return Err(PageAllocError::MisalignedAddr);
         }
         let pfn = phys_to_pfn(base)?;
