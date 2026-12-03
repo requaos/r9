@@ -713,48 +713,52 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         cs.promotions - c0.promotions,
     );
 
-    // Step 3 (Task 6): ensure w0 and w1 are resident (touch page 0 of each),
-    // then verify whole-window segfree on w1 does NOT demote while 1-page
-    // segfree on w0 DOES demote and preserves pages 1..64.
-    if !unsafe { verify_compressible_page(w0, 0, 0) }
-        || !unsafe { verify_compressible_page(w0 + BLOCK, 1, 0) }
-    {
-        let _ = writeln!(out, "bigblock: FAIL: pre-demote verify failed");
-        out.flush();
-        raw::exits(b"pre-demote verify failed");
+    // Step 3 (Task 6): a whole-window segfree on w1 does NOT demote; a
+    // 1-page segfree on w0 DOES demote it in place.  The pager runs under
+    // this guest's pressure and may page window 0 out between two of these
+    // calls (once in 120 runs of the gate it took the window between the
+    // touch and the partial segfree, which then met no block and demoted
+    // nothing): so w0 is made a resident block again before each attempt —
+    // pages 0..64 rewritten, 64 first touches where they were gone — and
+    // an attempt whose segfree met no block is repeated.
+    let mut demoted = false;
+    for _ in 0..8 {
+        for p in 0..=64usize {
+            unsafe { write_compressible_page(w0 + p * PAGE, 0, p) };
+        }
+        let cd0 = read_blocks_counters().unwrap_or_default();
+        if unsafe { raw::segfree(w0 + BLOCK, BLOCK) } < 0 {
+            let _ = writeln!(out, "bigblock: FAIL: whole-window segfree failed");
+            out.flush();
+            raw::exits(b"whole segfree failed");
+        }
+        let cd1 = read_blocks_counters().unwrap_or_default();
+        if cd1.demotions != cd0.demotions {
+            let _ = writeln!(
+                out,
+                "bigblock: FAIL: whole-window segfree demoted ({} -> {})",
+                cd0.demotions, cd1.demotions
+            );
+            out.flush();
+            raw::exits(b"whole segfree demoted");
+        }
+        if unsafe { raw::segfree(w0, PAGE) } < 0 {
+            let _ = writeln!(out, "bigblock: FAIL: partial segfree failed");
+            out.flush();
+            raw::exits(b"partial segfree failed");
+        }
+        let cd2 = read_blocks_counters().unwrap_or_default();
+        if cd2.demotions == cd1.demotions + 1 {
+            demoted = true;
+            break;
+        }
     }
-    let cd0 = read_blocks_counters().unwrap_or_default();
-    if unsafe { raw::segfree(w0 + BLOCK, BLOCK) } < 0 {
-        let _ = writeln!(out, "bigblock: FAIL: whole-window segfree failed");
-        out.flush();
-        raw::exits(b"whole segfree failed");
-    }
-    let cd1 = read_blocks_counters().unwrap_or_default();
-    if cd1.demotions != cd0.demotions {
-        let _ = writeln!(
-            out,
-            "bigblock: FAIL: whole-window segfree demoted ({} -> {})",
-            cd0.demotions, cd1.demotions
-        );
-        out.flush();
-        raw::exits(b"whole segfree demoted");
-    }
-    if unsafe { raw::segfree(w0, PAGE) } < 0 {
-        let _ = writeln!(out, "bigblock: FAIL: partial segfree failed");
-        out.flush();
-        raw::exits(b"partial segfree failed");
-    }
-    let cd2 = read_blocks_counters().unwrap_or_default();
-    if cd2.demotions != cd1.demotions + 1 {
-        let _ = writeln!(
-            out,
-            "bigblock: FAIL: partial segfree did not demote ({} -> {})",
-            cd1.demotions, cd2.demotions
-        );
+    if !demoted {
+        let _ = writeln!(out, "bigblock: FAIL: partial segfree never met a block to demote");
         out.flush();
         raw::exits(b"partial segfree no demote");
     }
-    // Pages 1..65 of w0 must read back intact; page 0 must fault back as zero.
+    // Pages 1..64 of w0 must read back intact; page 0 must fault back as zero.
     for p in 1..65usize {
         if !unsafe { verify_compressible_page(w0 + p * PAGE, 0, p) } {
             let _ = writeln!(
@@ -772,11 +776,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         out.flush();
         raw::exits(b"freed page not zero");
     }
-    let _ = writeln!(
-        out,
-        "bigblock: demote ok (demotions={})",
-        cd2.demotions - cd0.demotions
-    );
+    let _ = writeln!(out, "bigblock: demote ok (demotions=1)");
 
     // Step 5 (MEM-24): one `memory` page alone in a 2 MiB window of its
     // own costs its page and a table page (and the window's upper tables,
