@@ -948,6 +948,11 @@ pub(crate) fn evict_re_readable_then_anon(target: usize) -> usize {
     clean + reclaim_anon_inline(target.saturating_sub(clean).max(FALLBACK_BATCH_PAGES))
 }
 
+/// Cushion inside `SWAP_RESERVE_FRAMES` (64) held for the background pager's
+/// non-evicting metadata (`alloc_arena_64k` = 16 frames, `SwapIndex` growth,
+/// handle-table frames) while the pager is actively swapping pages out.
+const PAGER_METADATA_FLOOR: usize = 48;
+
 fn reclaim_anon_inline(target: usize) -> usize {
     let Some(e) = engine() else {
         return 0;
@@ -972,22 +977,42 @@ fn reclaim_anon_inline(target: usize) -> usize {
             reclaimed = port::palloc::FRAMES_PER_BLOCK;
         }
     }
+    IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
+
     if reclaimed == 0 && proc::current().is_some_and(|cur| !cur.is_kproc) {
         // Wake the background pager (which can reclaim SharedSegments and
-        // other processes' anonymous pages) and wait briefly if free frames
-        // are critically low.
+        // other processes' anonymous pages).  If free frames are inside the
+        // metadata floor, hold back while the pager is actively making progress
+        // so user faults cannot starve `alloc_arena_64k` down to 0 frames.
         port::pageout::wake_pager();
-        for _ in 0..5 {
-            reclaimed = drain_quarantine_now();
-            if reclaimed > 0 || crate::pagealloc::free_frames_approx() > 16 {
-                reclaimed = reclaimed.max(1);
-                break;
+        if crate::pagealloc::free_frames_approx() <= PAGER_METADATA_FLOOR {
+            let st0 = e.pager_stats();
+            let mut last_passes = st0.passes;
+            let mut last_out = st0.pages_out;
+            let mut idle_passes = 0u64;
+            for _ in 0..250 {
+                reclaimed = drain_quarantine_now();
+                if reclaimed > 0 || crate::pagealloc::free_frames_approx() > PAGER_METADATA_FLOOR {
+                    reclaimed = reclaimed.max(1);
+                    break;
+                }
+                let st = e.pager_stats();
+                if st.pages_out > last_out {
+                    last_out = st.pages_out;
+                    last_passes = st.passes;
+                    idle_passes = 0;
+                } else if st.passes > last_passes {
+                    idle_passes += st.passes - last_passes;
+                    last_passes = st.passes;
+                    if idle_passes >= 16 {
+                        break;
+                    }
+                }
+                let _ = port::kproc::sleep_ms(2);
             }
-            let _ = port::kproc::sleep_ms(2);
         }
     }
 
-    IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
     reclaimed
 }
 
@@ -1460,7 +1485,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 }
                 let start = e.clock_hand(owner) % blocks;
                 let mut hand = start;
-                let max_blocks = blocks.min(8);
+                let max_blocks = blocks.min(64);
                 for _ in 0..max_blocks {
                     if ncand >= max_pick && nblocks >= block_cands.len() {
                         break;
