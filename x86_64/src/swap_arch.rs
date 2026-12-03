@@ -1408,9 +1408,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
         let heavy_floor = (max_res / 4).max(64);
         let tier = 0usize;
         let min_res = heavy_floor;
+        let priv_pick = if nsegs > 0 { (max_pick / 2).max(1) } else { max_pick };
         {
             for offset in 0..nslots {
-                if ncand >= max_pick {
+                if ncand >= priv_pick {
                     break;
                 }
                 let idx = (cursor + offset) % nslots;
@@ -1431,16 +1432,16 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 let mut hand = start;
                 let max_blocks = blocks.min(16);
                 let mut picked_this_proc = 0usize;
-                let proc_quota = (res_len / 32).clamp(2, max_pick - ncand);
+                let proc_quota = (res_len / 32).max(2).min(priv_pick - ncand);
 
                 for _ in 0..max_blocks {
-                    if ncand >= max_pick || picked_this_proc >= proc_quota {
+                    if ncand >= priv_pick || picked_this_proc >= proc_quota {
                         break;
                     }
                     let blk = hand;
                     hand = (hand + 1) % blocks;
                     proc.mapping_log.for_each_in_block_held(blk, |rec| {
-                        if ncand >= max_pick || picked_this_proc >= proc_quota {
+                        if ncand >= priv_pick || picked_this_proc >= proc_quota {
                             return;
                         }
                         if matches!(rec.kind, SegKind::Text) {
@@ -1545,7 +1546,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
 
     // Pass A (part 2): SharedSegments (lock order VmShared(30) -> ProcTable(50) -> PageOut(57)).
     let mut cleared_shared = false;
-    if ncand < max_pick {
+    if ncand < max_pick || nblocks < block_cands.len() {
         for offset in 0..nsegs {
             if ncand >= max_pick && nblocks >= block_cands.len() {
                 break;
@@ -1878,7 +1879,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             }
             freed += port::palloc::FRAMES_PER_BLOCK;
         } else if res == PassBResult::Incompressible {
-            let _ = sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa);
+            if sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa) {
+                freed += 1;
+            }
         }
     }
     freed
