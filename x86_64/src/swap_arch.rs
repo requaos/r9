@@ -1044,8 +1044,8 @@ fn reclaim_anon_inline(target: usize) -> usize {
         let (own, _zram_full) =
             reclaim_own_anon_pages(e, &mut cur, usize::MAX, target.max(FALLBACK_BATCH_PAGES));
         reclaimed = own;
-        if reclaimed == 0 && page_out_one_block_for_self(e, &cur, None) {
-            reclaimed = port::palloc::FRAMES_PER_BLOCK;
+        if reclaimed < 4 && page_out_one_block_for_self(e, &cur, None) {
+            reclaimed = reclaimed.saturating_add(port::palloc::FRAMES_PER_BLOCK);
         }
     }
     IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
@@ -1885,7 +1885,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 free_phys_block(bcand.block_pa);
             }
             freed += port::palloc::FRAMES_PER_BLOCK;
-        } else if res == PassBResult::Incompressible
+        } else if (res == PassBResult::Incompressible
+            || (res == PassBResult::SwapFull && {
+                let st = e.store_stats();
+                st.zram_arenas < st.zram_max_arenas
+            }))
             && sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa)
         {
             freed += 1;
@@ -2062,7 +2066,11 @@ fn page_out_one_block_for_self(
                     free_phys_block(bcand.block_pa);
                 }
                 return true;
-            } else if res == PassBResult::Incompressible
+            } else if (res == PassBResult::Incompressible
+                || (res == PassBResult::SwapFull && {
+                    let st = e.store_stats();
+                    st.zram_arenas < st.zram_max_arenas
+                }))
                 && sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa)
             {
                 continue;
