@@ -497,15 +497,28 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
-            if !leaf_present(page) {
-                let _ = crate::sharedseg::wait_if_promoting(proc, page);
-                let _ = crate::swap_arch::try_cancel_evicting(proc, page);
+        // A promotion in flight over a shared segment's page keeps its
+        // leaves until it clears them: wait it out, whatever the leaf says.
+        // Then a present leaf says mapped, resident and not being evicted
+        // in one walk of the table (Pass A clears the leaf when it marks a
+        // page, and a sweep takes the record only after the leaf); until
+        // 2026-12-03 every resident page cost two reads of the log and this
+        // walk besides.  What a sweep takes after this look is the pin
+        // path's to find: it reads the log again when it pins.
+        let mut mapped = !crate::sharedseg::wait_if_promoting(proc, page) && leaf_present(page);
+        if mapped {
+            // The kernel's own access goes through the alias and sets no
+            // flag: mark the leaf, as a user access would have.
+            let _ = vm::ensure_user_leaf_accessed(page);
+        } else if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
+            // Absent: Pass A in flight (a promotion has been waited out above).
+            if crate::swap_arch::try_cancel_evicting(proc, page) {
+                mapped = true;
             } else {
-                let _ = vm::ensure_user_leaf_accessed(page);
+                // Pass B may have taken the record meanwhile.
+                mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
             }
         }
-        let mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
             Some(SegKind::Text) => {

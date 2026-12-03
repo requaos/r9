@@ -517,6 +517,13 @@ pub(crate) fn ensure_stack_resident(proc: &mut Proc, start: usize, end: usize) {
     }
 }
 
+/// Whether `page`'s leaf is present in `proc`'s table (4 KiB or 2 MiB).
+fn leaf_present(proc: &Proc, page: usize) -> bool {
+    proc.pml4_pa != 0
+        && super::pml4_leaf_slot_with_size(proc.pml4_pa, page)
+            .is_some_and(|(slot, _)| super::pte_load(slot) & PTE_P != 0)
+}
+
 /// Force every page in `[start, end)` resident.  A writable range rejects
 /// read-only text (T-05-35) and marks touched Data pages dirty so a kernel
 /// write into an untouched buffer is never dropped (MEM-15).
@@ -531,11 +538,24 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
-            let _ = crate::sharedseg::wait_if_promoting(proc, page);
-            let _ = crate::swap_arch::try_cancel_evicting(proc, page);
+        // A promotion in flight over a shared segment's page keeps its
+        // leaves until it clears them: wait it out, whatever the leaf says.
+        // Then a present leaf says mapped, resident and not being evicted
+        // in one walk of the table (Pass A clears the leaf when it marks a
+        // page, and a sweep takes the record only after the leaf).  Until
+        // 2026-12-03 every resident page cost two reads of the log and this
+        // walk besides.  What a sweep takes after this look is the pin
+        // path's to find: it reads the log again when it pins.
+        let mut mapped = !crate::sharedseg::wait_if_promoting(proc, page) && leaf_present(proc, page);
+        if !mapped && crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
+            // Absent: Pass A in flight (a promotion has been waited out above).
+            if crate::swap_arch::try_cancel_evicting(proc, page) {
+                mapped = true;
+            } else {
+                // Pass B may have taken the record meanwhile.
+                mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
+            }
         }
-        let mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
             Some(SegKind::Text) => {
