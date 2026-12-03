@@ -1352,6 +1352,127 @@ fn demote_window(
     Ok(())
 }
 
+/// Pager-driven in-place demotion of a zram-only 2 MiB block whose whole-block
+/// page-out returned `PassBResult::Incompressible`: converts the block into 512
+/// unmapped 4 KiB `PageRecord`s in `segment.pages` without touching any live
+/// holder's page-table structure, so compressible sub-pages can swap out
+/// individually at 4 KiB granularity while holders re-fault remaining pages on
+/// their own CPUs.
+pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa: u64) -> bool {
+    #[cfg(not(test))]
+    if pagealloc::free_frames_approx() < 16 {
+        return false;
+    }
+    let Some(segment) = segment(id) else {
+        return false;
+    };
+    let claimed = {
+        let node = LockNode::new();
+        let mut promo = segment.promo.lock(&node);
+        if promo.promoting.contains_key(&win_off) {
+            false
+        } else {
+            promo.promoting.insert(win_off, Vec::new());
+            true
+        }
+    };
+    if !claimed {
+        return false;
+    }
+
+    let finish_mark = |segment: &SharedSegment| {
+        let waiters = {
+            let node = LockNode::new();
+            segment.promo.lock(&node).promoting.remove(&win_off).unwrap_or_default()
+        };
+        if !waiters.is_empty() {
+            crate::proc::pipe_wake(&waiters);
+        }
+    };
+
+    let _flight = PromoFlight::enter(segment);
+    crate::swap_arch::wait_evicting_window_clear(id, win_off);
+
+    let seq = {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter().flatten() {
+            if p.state == ProcState::Moribund || !carries(p, id) || p.root_table.is_null() {
+                continue;
+            }
+            let Some(hbase) = attached_base(p, id) else { continue };
+            let hva_win = hbase + win_off;
+            // SAFETY: `p.root_table` is live under `PROC_TABLE`; we only clear
+            // the existing 2 MiB block descriptor at `hva_win`.
+            unsafe {
+                let _ = (*p.root_table).with_user_leaf_with_size_mut(hva_win, |slot, sz| {
+                    if sz == PageSize::Page2M && slot.valid() && slot.phys_addr().addr() == block_pa {
+                        core::ptr::write_volatile(slot, Entry::empty());
+                    }
+                });
+            }
+        }
+        port::smp::request_epoch()
+    };
+
+    while !port::smp::epoch_passed(seq) {
+        #[cfg(not(test))]
+        crate::proc::kproc_sleep_ms(1);
+        #[cfg(test)]
+        break;
+    }
+
+    if !segment
+        .pages
+        .get(win_off)
+        .is_some_and(|r| r.is_block && r.frame == block_pa)
+    {
+        drop(_flight);
+        finish_mark(segment);
+        return false;
+    }
+
+    let _ = pagealloc::demote_physblock(PhysAddr::new(block_pa));
+
+    let mut holder_refs = 0usize;
+    {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter().flatten() {
+            let Some(hbase) = attached_base(p, id) else { continue };
+            let hva_win = hbase + win_off;
+            if p.mapping_log
+                .get(hva_win)
+                .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa)
+            {
+                p.mapping_log.remove(hva_win);
+                holder_refs += 1;
+            }
+        }
+    }
+    if holder_refs > 0 {
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        for _ in 0..holder_refs {
+            let _ = counts.release(block_pa);
+        }
+    }
+
+    let _ = segment.pages.remove(win_off);
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let off = win_off + i * PAGE_SIZE_4K;
+        let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+        if segment.pages.get_or_insert(PageRecord::page(off, sub_pa)).is_err() {
+            let _ = pagealloc::deallocate_physpage(PhysAddr::new(sub_pa));
+        }
+    }
+
+    port::palloc::record_block_demotion();
+    drop(_flight);
+    finish_mark(segment);
+    true
+}
+
 pub(crate) fn prepare_exec_partition(
     proc: &mut Proc,
     attached: &[AttachedSeg],

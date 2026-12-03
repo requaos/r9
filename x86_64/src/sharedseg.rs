@@ -55,10 +55,11 @@ use port::smp::LockRank;
 use crate::proc::fault::{map_user_leaf, map_user_leaf_2m, record_mapping, record_mapping_2m};
 use crate::maplog::{ArchFrames, Procs};
 use crate::proc::{
-    MappingRecord, PAGE_MASK_2M, PROC_TABLE, Proc, ProcState, SHARED_PAGES, SegKind, Segments,
-    alloc_phys_block, alloc_phys_page, demote_phys_block, free_phys_block, free_phys_page, invlpg,
-    phys_ptr, phys_ptr_mut, pml4_demote_user_2m_with_table, pml4_leaf_slot, pml4_unmap_user,
-    pml4_unmap_user_2m, pte_swap_zero, pte_swap_zero_block,
+    MappingRecord, PAGE_MASK_2M, PROC_TABLE, PTE_2M_ADDR_MASK, PTE_P, Proc, ProcState,
+    SHARED_PAGES, SegKind, Segments, alloc_phys_block, alloc_phys_page, demote_phys_block,
+    free_phys_block, free_phys_page, invlpg, phys_ptr, phys_ptr_mut,
+    pml4_demote_user_2m_with_table, pml4_leaf_slot, pml4_leaf_slot_with_size, pml4_unmap_user,
+    pml4_unmap_user_2m, pte_load, pte_swap_zero, pte_swap_zero_block,
 };
 
 /// Bit 51 in `PageRecord`'s payload word marks a 2 MiB block record (MEM-24).
@@ -1383,6 +1384,127 @@ fn demote_window(
     port::palloc::record_block_demotion();
     finish_mark(segment);
     Ok(())
+}
+
+/// Pager-driven in-place demotion of a zram-only 2 MiB block whose whole-block
+/// page-out returned `PassBResult::Incompressible`: converts the block into 512
+/// unmapped 4 KiB `PageRecord`s in `segment.pages` without touching any live
+/// holder's `mapping_tables` vector, so compressible sub-pages can swap out
+/// individually at 4 KiB granularity while holders re-fault remaining pages on
+/// their own CPUs.
+pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa: u64) -> bool {
+    #[cfg(not(test))]
+    if crate::pagealloc::free_frames_approx() < 16 {
+        return false;
+    }
+    let Some(segment) = segment(id) else {
+        return false;
+    };
+    let claimed = {
+        let node = LockNode::new();
+        let mut promo = segment.promo.lock(&node);
+        if promo.promoting.contains_key(&win_off) {
+            false
+        } else {
+            promo.promoting.insert(win_off, Vec::new());
+            true
+        }
+    };
+    if !claimed {
+        return false;
+    }
+
+    let finish_mark = |segment: &SharedSegment| {
+        let waiters = {
+            let node = LockNode::new();
+            segment.promo.lock(&node).promoting.remove(&win_off).unwrap_or_default()
+        };
+        if !waiters.is_empty() {
+            crate::proc::pipe_wake(&waiters);
+        }
+    };
+
+    let _flight = PromoFlight::enter(segment);
+    crate::swap_arch::wait_evicting_window_clear(id, win_off);
+
+    let seq = {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter().flatten() {
+            if p.state == ProcState::Moribund || !carries(p, id) {
+                continue;
+            }
+            let Some(hbase) = attached_base(p, id) else { continue };
+            let hva_win = hbase + win_off;
+            if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, hva_win)
+                && sz == PAGE_SIZE_2M
+            {
+                let pte = pte_load(slot);
+                if pte & PTE_P != 0 && (pte & PTE_2M_ADDR_MASK) == block_pa {
+                    pte_swap_zero_block(slot);
+                    invlpg(hva_win);
+                }
+            }
+        }
+        port::smp::request_epoch()
+    };
+
+    while !port::smp::epoch_passed(seq) {
+        #[cfg(not(test))]
+        crate::proc::kproc_sleep_ms(1);
+        #[cfg(test)]
+        break;
+    }
+
+    if !segment
+        .pages
+        .get(win_off)
+        .is_some_and(|r| r.is_block && r.frame == block_pa)
+    {
+        drop(_flight);
+        finish_mark(segment);
+        return false;
+    }
+
+    demote_phys_block(block_pa);
+
+    let mut holder_refs = 0usize;
+    {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter().flatten() {
+            let Some(hbase) = attached_base(p, id) else { continue };
+            let hva_win = hbase + win_off;
+            if p.mapping_log
+                .get(hva_win)
+                .is_some_and(|r| r.size == PAGE_SIZE_2M && r.phys as u64 == block_pa)
+            {
+                p.mapping_log.remove(hva_win);
+                holder_refs += 1;
+            }
+        }
+    }
+    if holder_refs > 0 {
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        for _ in 0..holder_refs {
+            let _ = counts.release(block_pa);
+        }
+    }
+
+    let _ = segment.pages.remove(win_off);
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let off = win_off + i * PAGE_SIZE_4K;
+        let sub_pa = block_pa + (i as u64) * PAGE_SIZE_4K as u64;
+        if segment.pages.get_or_insert(PageRecord::page(off, sub_pa)).is_err() {
+            free_phys_page(sub_pa);
+        }
+    }
+
+    port::palloc::record_block_demotion();
+    drop(_flight);
+    finish_mark(segment);
+    true
 }
 
 /// Exec's segment partition (Plan 17-03 Task 6): runs `partition_for_exec` and

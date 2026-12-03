@@ -1826,6 +1826,8 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 let _ = pagealloc::deallocate_physblock(PhysAddr::new(bcand.block_pa));
             }
             freed += port::palloc::FRAMES_PER_BLOCK;
+        } else if res == PassBResult::Incompressible {
+            let _ = sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa);
         }
     }
     freed
