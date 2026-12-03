@@ -803,6 +803,47 @@ impl RootPageTable {
         self.with_user_leaf_with_size_mut(va, |slot, _| f(slot))
     }
 
+    /// Walk `self` down to the Level 2 slot for 2 MiB-aligned `va_win`, running
+    /// `f` on that slot even if it is currently invalid (used to restore a
+    /// cleared 2 MiB block descriptor on Pass A cancel or Pass B skip).
+    pub fn with_user_l2_slot_mut<R>(
+        &mut self,
+        va_win: usize,
+        f: impl FnOnce(&mut Entry) -> R,
+    ) -> Option<R> {
+        #[cfg(test)]
+        {
+            let _ = (va_win, f);
+            None
+        }
+        #[cfg(not(test))]
+        {
+            let saved_irq = port::smp::irq_save_disable();
+            let mut vmt = VmTraitImpl {};
+            let temp = vmt.generate_temp_recursive_address(self);
+            let old = vmt.replace_recursive_entry(RootPageTableType::User, temp);
+            let res = (|| {
+                let mut table: *mut Table = self;
+                for level in [Level::Level0, Level::Level1] {
+                    // SAFETY: `table` walks valid table entries in `self`.
+                    let entry = unsafe { &mut (*table).entries[va_index(va_win, level)] };
+                    if !entry.valid() || !entry.is_table(level) {
+                        return None;
+                    }
+                    let next = level.next()?;
+                    // SAFETY: `entry` is a valid table descriptor.
+                    table = unsafe { &mut *vmt.resolve_entry_mut::<Table>(*entry, RootPageTableType::User, va_win, next) };
+                }
+                // SAFETY: `table` names the Level 2 table for `va_win`.
+                let slot = unsafe { &mut (*table).entries[va_index(va_win, Level::Level2)] };
+                Some(f(slot))
+            })();
+            vmt.write_recursive_entry(RootPageTableType::User, old);
+            port::smp::irq_restore(saved_irq);
+            res
+        }
+    }
+
     /// Install a Level 2 2 MiB block descriptor at 2 MiB-aligned `va` (creating
     /// missing L1/L2 tables).  If the Level 2 slot previously held a Level 3
     /// table descriptor (e.g., promoting an emptied 4 KiB window), returns its

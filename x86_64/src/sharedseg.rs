@@ -387,6 +387,78 @@ pub(crate) fn attached_base(proc: &Proc, id: SharedId) -> Option<usize> {
         .map(|seg| seg.base)
 }
 
+/// Eligible 2 MiB window `(va_win, win_off)` covering `va` inside `proc`'s
+/// attachment of `id`, or `None` if `va`'s 2 MiB window extends past the
+/// segment bounds.
+pub(crate) fn window_for_va(proc: &Proc, id: SharedId, va: usize) -> Option<(usize, usize)> {
+    window_bounds(proc, id, va).and_then(|(_, _, w)| w)
+}
+
+/// Publish a 2 MiB block restored from swap into `SharedSegment` `id` at
+/// `win_off` and map its single 2 MiB leaf into `proc` at `va_win` (D-06,
+/// Plan 17-03 Task 5).
+pub(crate) fn install_restored_block(
+    proc: &mut Proc,
+    va_win: usize,
+    kind: SegKind,
+    id: SharedId,
+    win_off: usize,
+    block_pa: u64,
+) -> Result<(), &'static str> {
+    let Some(segment) = segment(id) else { return Err("fault: segment gone") };
+    {
+        let node = LockNode::new();
+        SHARED_PAGES.lock(&node).share_new(block_pa, 2);
+    }
+    match segment.pages.get_or_insert(PageRecord::block(win_off, block_pa)) {
+        Ok(found) if found.is_block && found.frame == block_pa => {
+            match settle_block(proc, segment, va_win, win_off, block_pa, kind) {
+                Ok(Settled::Mapped) | Ok(Settled::Again) => Ok(()),
+                Err(reason) => {
+                    let node = LockNode::new();
+                    let mut counts = SHARED_PAGES.lock(&node);
+                    let ours = segment.pages.get(win_off) == Some(found)
+                        && segment.pages.remove(win_off).is_some();
+                    if ours {
+                        counts.release(block_pa);
+                    }
+                    let last = counts.release(block_pa);
+                    drop(counts);
+                    if last {
+                        free_phys_block(block_pa);
+                    }
+                    Err(reason)
+                }
+            }
+        }
+        Ok(found) => {
+            let node = LockNode::new();
+            let mut counts = SHARED_PAGES.lock(&node);
+            let still = found.is_block && segment.pages.get(win_off) == Some(found);
+            if still {
+                counts.share(found.frame);
+            }
+            counts.release(block_pa);
+            let _ = counts.release(block_pa);
+            drop(counts);
+            free_phys_block(block_pa);
+            if still {
+                let _ = settle_block(proc, segment, va_win, win_off, found.frame, kind)?;
+            }
+            Ok(())
+        }
+        Err(reason) => {
+            let node = LockNode::new();
+            let mut counts = SHARED_PAGES.lock(&node);
+            counts.release(block_pa);
+            let _ = counts.release(block_pa);
+            drop(counts);
+            free_phys_block(block_pa);
+            Err(reason)
+        }
+    }
+}
+
 /// Publish a frame restored from swap into `SharedSegment` `id` at `page` and
 /// map it into `proc` at `va` (plan 17-02 page-in).
 pub(crate) fn install_restored_page(

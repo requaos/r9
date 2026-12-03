@@ -269,12 +269,16 @@ pub enum SwapEntry {
     /// Page resides in swap tier 1, 2, or 3 (`word >> 62 != 0`).
     Swapped(SwapHandle),
     /// Page was restored to a physical frame and awaits mapping into remaining
-    /// `RFMEM` siblings (`word >> 62 == 0`).
+    /// `RFMEM` siblings (`word >> 62 == 0`, bit 51 == 0).
     Resident(PhysAddr),
+    /// Whole 2 MiB block swapped to 512 units whose `SwapHandle`s live in one
+    /// pinned 4 KiB handle-table frame (`word >> 62 == 0`, bit 51 == 1; D-06).
+    HandleTable(PhysAddr),
 }
 
 impl SwapEntry {
-    const RESIDENT_MASK: u64 = (1u64 << 62) - 1;
+    const PA_MASK: u64 = (1u64 << 48) - 1;
+    const HANDLE_TABLE_BIT: u64 = 1u64 << 51;
 
     /// Pack into one 64-bit TPHT payload word.
     #[inline]
@@ -285,8 +289,12 @@ impl SwapEntry {
                 handle.0
             }
             SwapEntry::Resident(pa) => {
-                debug_assert_eq!(pa.addr() >> 62, 0, "physical address must fit in 62 bits");
-                pa.addr() & Self::RESIDENT_MASK
+                debug_assert_eq!(pa.addr() >> 48, 0, "physical address must fit in 48 bits");
+                pa.addr() & Self::PA_MASK
+            }
+            SwapEntry::HandleTable(pa) => {
+                debug_assert_eq!(pa.addr() >> 48, 0, "handle-table PA must fit in 48 bits");
+                (pa.addr() & Self::PA_MASK) | Self::HANDLE_TABLE_BIT
             }
         }
     }
@@ -295,7 +303,11 @@ impl SwapEntry {
     #[inline]
     pub fn from_word(word: u64) -> Self {
         if (word >> 62) == TIER_RESIDENT {
-            SwapEntry::Resident(PhysAddr::new(word & Self::RESIDENT_MASK))
+            if (word & Self::HANDLE_TABLE_BIT) != 0 {
+                SwapEntry::HandleTable(PhysAddr::new(word & Self::PA_MASK))
+            } else {
+                SwapEntry::Resident(PhysAddr::new(word & Self::PA_MASK))
+            }
         } else {
             SwapEntry::Swapped(SwapHandle(word))
         }
@@ -632,6 +644,10 @@ mod tests {
     fn swap_entry_round_trips_resident_and_all_swap_tiers() {
         let resident = SwapEntry::Resident(PhysAddr::new(0x0000_007F_DEAD_0000));
         assert_eq!(SwapEntry::from_word(resident.to_word()), resident);
+
+        let handle_table = SwapEntry::HandleTable(PhysAddr::new(0x0000_007F_BEEF_0000));
+        assert_eq!(SwapEntry::from_word(handle_table.to_word()), handle_table);
+        assert_ne!(handle_table.to_word(), resident.to_word());
 
         for tier in [TIER_ZRAM_ARENA, TIER_BLOCK_SWAP, TIER_INLINE_FILL] {
             let h = SwapHandle((tier << 62) | 0x0123_4567_89AB);

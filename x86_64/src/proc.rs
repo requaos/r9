@@ -1049,6 +1049,26 @@ pub(crate) fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
     pml4_leaf_slot_with_size(pml4_pa, va).map(|(slot, _)| slot)
 }
 
+/// The 8-byte Page Directory (level 2) slot for 2 MiB-aligned `va_win`,
+/// returning `Some` even when the PD entry itself is currently zero (e.g.,
+/// after Pass A cleared a 2 MiB `PTE_PS` leaf so cancel/restore can write it
+/// back without allocating).
+pub(crate) fn pml4_pd_slot(pml4_pa: u64, va_win: usize) -> Option<*mut u64> {
+    let mut table_pa = pml4_pa;
+    for level in 0..2 {
+        let shift = 39 - 9 * level;
+        let idx = (va_win >> shift) & 0x1ff;
+        let e = table_entry(table_pa, idx);
+        if e & PTE_P == 0 {
+            return None;
+        }
+        table_pa = e & PTE_FRAME;
+    }
+    let pd_idx = (va_win >> 21) & 0x1ff;
+    // SAFETY: `table_pa` is a live PD page and `pd_idx < 512`.
+    Some(unsafe { phys_ptr_mut(table_pa).cast::<u64>().add(pd_idx) })
+}
+
 /// Demote the 2 MiB `PTE_PS` leaf at 2 MiB-aligned `va` in place using a
 /// caller-supplied zeroed PT page `pt_pa`.  Populates all 512 4 KiB PTEs to
 /// the block's frames with identical permissions before atomically replacing

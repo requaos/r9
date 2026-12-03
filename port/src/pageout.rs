@@ -293,6 +293,17 @@ pub enum PageInLookup {
     /// Swapped out under `handle`; caller allocates a frame, calls
     /// `load_swapped_page`, maps it, and finishes.
     Swapped(SwapHandle),
+    /// Whole 2 MiB block swapped to 512 units listed in the pinned 4 KiB
+    /// handle-table frame at `PhysAddr` (D-06, MEM-24).
+    HandleTable(PhysAddr),
+}
+
+/// Arch callbacks for reading and freeing pinned 4 KiB handle-table frames
+/// holding 512 `SwapHandle`s of a swapped 2 MiB block (D-06, MEM-24).
+#[derive(Clone, Copy)]
+pub struct HandleTableHooks {
+    pub read_frame: fn(PhysAddr, &mut [u8; 4096]),
+    pub free_frame: fn(PhysAddr),
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +475,8 @@ pub struct PageOutEngine<F: Frames> {
     state: IrqSpinLock<PagerState>,
     /// Lock-free diagnostic counters.
     pub stats: PagerStats,
+    /// Arch hooks for reading/freeing 4 KiB handle-table frames (D-06).
+    handle_hooks: Option<HandleTableHooks>,
 }
 
 impl<F: Frames> PageOutEngine<F> {
@@ -476,7 +489,13 @@ impl<F: Frames> PageOutEngine<F> {
             store,
             state: IrqSpinLock::new("page_out", LockRank::PageOut, PagerState::new()),
             stats: PagerStats::default(),
+            handle_hooks: None,
         }
+    }
+
+    /// Register arch hooks for 2 MiB block handle-table frames (D-06).
+    pub fn set_handle_table_hooks(&mut self, hooks: HandleTableHooks) {
+        self.handle_hooks = Some(hooks);
     }
 
     /// Snapshot of compressed store statistics (`#c/swap`).
@@ -647,6 +666,19 @@ impl<F: Frames> PageOutEngine<F> {
             }
             SwapEntry::Resident(pa) => {
                 release_resident(pa.addr());
+            }
+            SwapEntry::HandleTable(ht_pa) => {
+                if let Some(hooks) = self.handle_hooks {
+                    let mut raw = alloc::boxed::Box::new([0u8; 4096]);
+                    (hooks.read_frame)(ht_pa, &mut raw);
+                    for chunk in raw.chunks_exact(8) {
+                        let h = SwapHandle(u64::from_le_bytes(chunk.try_into().unwrap()));
+                        if self.aliases.release(h) {
+                            self.store.free_swap_slot(h);
+                        }
+                    }
+                    (hooks.free_frame)(ht_pa);
+                }
             }
         }
     }
@@ -838,6 +870,106 @@ impl<F: Frames> PageOutEngine<F> {
         PassBResult::SwappedOut
     }
 
+    /// Complete Pass B for one whole 2 MiB block (`D-06`, `MEM-24`): compress
+    /// all 512 contiguous 4 KiB sub-pages (`base_pfn..base_pfn + 512`), pack
+    /// their 512 `SwapHandle`s into one pinned 4 KiB handle-table frame,
+    /// publish one `SwapEntry::HandleTable` in `SwapIndex`, and commit under
+    /// `commit_under_proc`.  On cancel / incompressible / swap-full, rolls back
+    /// every written slot and frees the handle-table frame cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_pass_b_block(
+        &self,
+        owner: OwnerId,
+        base_vpn: u64,
+        block_pa: u64,
+        is_fallback: bool,
+        alloc_handle_frame: impl FnOnce() -> Option<PhysAddr>,
+        write_handle_frame: impl FnOnce(PhysAddr, &[u8; 4096]),
+        mut free_handle_frame: impl FnMut(PhysAddr),
+        commit_under_proc: impl FnOnce() -> bool,
+        restore_on_skip: impl FnOnce(),
+    ) -> PassBResult {
+        const UNITS: usize = crate::palloc::FRAMES_PER_BLOCK;
+        if !self.is_evicting(owner, base_vpn) {
+            return PassBResult::Canceled;
+        }
+        let Some(ht_pa) = alloc_handle_frame() else {
+            self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+            restore_on_skip();
+            return PassBResult::SwapFull;
+        };
+
+        let base_pfn = (block_pa >> 12) as usize;
+        let mut handles = alloc::boxed::Box::new([SwapHandle(0); UNITS]);
+        let mut written = 0usize;
+        for i in 0..UNITS {
+            if i & 31 == 0 && !self.is_evicting(owner, base_vpn) {
+                for h in &handles[..written] {
+                    self.store.free_swap_slot(*h);
+                }
+                free_handle_frame(ht_pa);
+                return PassBResult::Canceled;
+            }
+            match self.store.write_page_4k(base_pfn + i) {
+                Ok(h) => {
+                    handles[i] = h;
+                    written += 1;
+                }
+                Err(PagerError::Incompressible) => {
+                    for h in &handles[..written] {
+                        self.store.free_swap_slot(*h);
+                    }
+                    free_handle_frame(ht_pa);
+                    self.stats.incompressible.fetch_add(1, Ordering::Relaxed);
+                    restore_on_skip();
+                    return PassBResult::Incompressible;
+                }
+                Err(_) => {
+                    for h in &handles[..written] {
+                        self.store.free_swap_slot(*h);
+                    }
+                    free_handle_frame(ht_pa);
+                    self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+                    restore_on_skip();
+                    return PassBResult::SwapFull;
+                }
+            }
+        }
+
+        let mut raw = alloc::boxed::Box::new([0u8; 4096]);
+        for (i, h) in handles.iter().enumerate() {
+            raw[i * 8..(i + 1) * 8].copy_from_slice(&h.raw().to_le_bytes());
+        }
+        write_handle_frame(ht_pa, &raw);
+
+        let key = owner.anon_key(base_vpn);
+        if self.index.insert(key, SwapEntry::HandleTable(ht_pa)).is_err() {
+            for h in handles.iter() {
+                self.store.free_swap_slot(*h);
+            }
+            free_handle_frame(ht_pa);
+            self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+            restore_on_skip();
+            return PassBResult::SwapFull;
+        }
+
+        if !commit_under_proc() {
+            let _ = self.index.remove(key);
+            for h in handles.iter() {
+                self.store.free_swap_slot(*h);
+            }
+            free_handle_frame(ht_pa);
+            return PassBResult::Canceled;
+        }
+
+        self.stats.pages_out.fetch_add(UNITS as u64, Ordering::Relaxed);
+        if is_fallback {
+            self.stats.fallback_pages_out.fetch_add(UNITS as u64, Ordering::Relaxed);
+        }
+        crate::palloc::record_block_out();
+        PassBResult::SwappedOut
+    }
+
     // -- Page-in protocol ----------------------------------------------------
 
     /// Begin a page-in lookup for `(owner, vpn)`.
@@ -845,8 +977,9 @@ impl<F: Frames> PageOutEngine<F> {
     /// - Returns `NotSwapped` in O(1) when `owner.swapped` does not contain `vpn`.
     /// - Serializes concurrent faulters on the same `(owner, vpn)` via `paging_in`
     ///   (returning `Busy` to the second faulter).
-    /// - Otherwise returns `Swapped(handle)` or `Resident(pa)` with `paging_in`
-    ///   held until the caller calls one of `finish_page_in_*` or `abort_page_in`.
+    /// - Otherwise returns `Swapped(handle)`, `Resident(pa)`, or
+    ///   `HandleTable(ht_pa)` with `paging_in` held until the caller calls one
+    ///   of `finish_page_in_*` or `abort_page_in`.
     pub fn begin_page_in(&self, owner: OwnerId, vpn: u64) -> PageInLookup {
         {
             let node = LockNode::new();
@@ -866,6 +999,7 @@ impl<F: Frames> PageOutEngine<F> {
         match self.index.get(owner.anon_key(vpn)) {
             Some(SwapEntry::Swapped(handle)) => PageInLookup::Swapped(handle),
             Some(SwapEntry::Resident(pa)) => PageInLookup::Resident(pa.addr()),
+            Some(SwapEntry::HandleTable(ht_pa)) => PageInLookup::HandleTable(ht_pa),
             None => {
                 self.abort_page_in(owner, vpn);
                 PageInLookup::NotSwapped
@@ -882,6 +1016,59 @@ impl<F: Frames> PageOutEngine<F> {
             self.stats.corrupt_pages.fetch_add(1, Ordering::Relaxed);
         }
         res
+    }
+
+    /// Decompress and CRC32C-verify all 512 units listed in handle-table frame
+    /// `ht_pa` into `dst_base_pfn..dst_base_pfn + 512` (D-06).  Returns
+    /// `Err(PagerError::Corrupt)` immediately on any corrupted unit.
+    pub fn load_swapped_block(
+        &self,
+        ht_pa: PhysAddr,
+        dst_base_pfn: usize,
+        read_handle_frame: impl FnOnce(PhysAddr, &mut [u8; 4096]),
+    ) -> Result<(), PagerError> {
+        let mut raw = alloc::boxed::Box::new([0u8; 4096]);
+        read_handle_frame(ht_pa, &mut raw);
+        for (i, chunk) in raw.chunks_exact(8).enumerate() {
+            let h = SwapHandle(u64::from_le_bytes(chunk.try_into().unwrap()));
+            self.load_swapped_page(h, dst_base_pfn + i)?;
+        }
+        Ok(())
+    }
+
+    /// Finish whole-block page-in after mapping the fresh 2 MiB block: removes
+    /// the single index entry, clears `swapped`/`paging_in`, frees all 512 swap
+    /// slots and the handle-table frame, and increments `pages_in` + `block_in`.
+    pub fn finish_page_in_block(
+        &self,
+        owner: OwnerId,
+        base_vpn: u64,
+        ht_pa: PhysAddr,
+        read_handle_frame: impl FnOnce(PhysAddr, &mut [u8; 4096]),
+        mut free_handle_frame: impl FnMut(PhysAddr),
+    ) {
+        let mut raw = alloc::boxed::Box::new([0u8; 4096]);
+        read_handle_frame(ht_pa, &mut raw);
+        let _ = self.index.remove(owner.anon_key(base_vpn));
+        {
+            let node = LockNode::new();
+            let mut st = self.state.lock(&node);
+            if let Some(entry) = st.owners.get_mut(&owner) {
+                entry.swapped.remove(base_vpn);
+                entry.paging_in.remove(base_vpn);
+            }
+        }
+        for chunk in raw.chunks_exact(8) {
+            let h = SwapHandle(u64::from_le_bytes(chunk.try_into().unwrap()));
+            if self.aliases.release(h) {
+                self.store.free_swap_slot(h);
+            }
+        }
+        free_handle_frame(ht_pa);
+        self.stats
+            .pages_in
+            .fetch_add(crate::palloc::FRAMES_PER_BLOCK as u64, Ordering::Relaxed);
+        crate::palloc::record_block_in();
     }
 
     /// Complete a private or shared-segment page-in after the caller has
@@ -1000,6 +1187,10 @@ impl<F: Frames> PageOutEngine<F> {
                 }
                 SwapEntry::Resident(pa) => {
                     copy_resident(vpn, pa.addr())?;
+                }
+                SwapEntry::HandleTable(_) => {
+                    // Shared-segment whole blocks keep their `SharedId` ownership
+                    // and are never aliased into a private child space.
                 }
             }
         }
@@ -1841,5 +2032,167 @@ mod tests {
         assert_eq!(freed, vec![PhysAddr::new(0x2000), PhysAddr::new(0x3000)]);
         assert_eq!(engine.quarantine_len(), 0);
         assert_eq!(engine.pager_stats().quarantine_drained, 2);
+    }
+
+    /// Plan 17-03 Task 5 pins (portable engine):
+    /// 1. Whole 2 MiB block pages out to ONE `SwapEntry::HandleTable` index
+    ///    entry and ONE 4 KiB handle-table frame;
+    /// 2. Page-in restores all 512 sub-pages byte-for-byte into a fresh
+    ///    512-frame block, checking every unit's CRC32C, and frees the handle
+    ///    table and all 512 swap slots;
+    /// 3. A fault during Pass A cancels cleanly and leaves the block resident;
+    /// 4. A corrupted unit inside the handle table fails `load_swapped_block`
+    ///    with `PagerError::Corrupt` (caller maps nothing and kills);
+    /// 5. Segment destroy drains a swapped block's handle table and all 512
+    ///    swap slots cleanly to zero arenas.
+    #[test]
+    fn whole_block_swap_out_page_in_cancel_corrupt_and_destroy() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        // 512 source frames + 512 destination frames + 4 handle-table frames.
+        reset_hw(1030);
+        let mut engine = make_engine(16 * ARENA_BYTES);
+
+        fn read_ht(pa: PhysAddr, dst: &mut [u8; 4096]) {
+            let pfn = (pa.addr() >> 12) as usize;
+            dst.copy_from_slice(&HW.lock().unwrap().pages[pfn]);
+        }
+        fn free_ht(pa: PhysAddr) {
+            let pfn = (pa.addr() >> 12) as usize;
+            HW.lock().unwrap().pages[pfn].fill(0);
+        }
+        engine.set_handle_table_hooks(HandleTableHooks {
+            read_frame: read_ht,
+            free_frame: free_ht,
+        });
+
+        let seg_id = SharedId { slot: 3, generation: 1 };
+        let owner = OwnerId::Shared(seg_id);
+        let base_vpn: u64 = 512; // 2 MiB-aligned offset
+        let src_base_pfn: usize = 0;
+        let dst_base_pfn: usize = 512;
+        let ht_pfn: usize = 1024;
+        let ht_pa = PhysAddr::new((ht_pfn as u64) << 12);
+
+        // Seed 512 distinct compressible pages in src_base_pfn..src_base_pfn+512
+        // (mix of repeated words and structured compressible data).
+        {
+            let mut hw = HW.lock().unwrap();
+            for i in 0..512usize {
+                let page = &mut hw.pages[src_base_pfn + i];
+                if i % 4 == 0 {
+                    // Zero / uniform fill -> Tier 0 inline fill.
+                    let word = (i as u32).wrapping_mul(0x0101_0001).to_le_bytes();
+                    for chunk in page.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&word);
+                    }
+                } else {
+                    for (j, b) in page.iter_mut().enumerate() {
+                        *b = ((i ^ (j >> 4)) & 0xFF) as u8;
+                    }
+                }
+            }
+        }
+
+        // Pin A: Pass A cancel aborts Pass B cleanly.
+        assert!(engine.mark_evicting(owner, base_vpn));
+        assert!(engine.cancel_evicting(owner, base_vpn));
+        let mut ht_freed = 0usize;
+        let res = engine.finish_pass_b_block(
+            owner,
+            base_vpn,
+            (src_base_pfn as u64) << 12,
+            false,
+            || Some(ht_pa),
+            |pa, buf| {
+                HW.lock().unwrap().pages[(pa.addr() >> 12) as usize].copy_from_slice(buf);
+            },
+            |_| ht_freed += 1,
+            || true,
+            || {},
+        );
+        assert_eq!(res, PassBResult::Canceled);
+        assert_eq!(engine.index.len(), 0);
+        assert_eq!(ht_freed, 0);
+
+        // Pin B: Whole-block Pass A -> Pass B creates ONE index entry and ONE
+        // handle-table frame.
+        assert!(engine.mark_evicting(owner, base_vpn));
+        let res = engine.finish_pass_b_block(
+            owner,
+            base_vpn,
+            (src_base_pfn as u64) << 12,
+            false,
+            || Some(ht_pa),
+            |pa, buf| {
+                HW.lock().unwrap().pages[(pa.addr() >> 12) as usize].copy_from_slice(buf);
+            },
+            |_| panic!("handle table must not be freed on success"),
+            || engine.commit_evicting_to_swapped(owner, base_vpn),
+            || panic!("must not skip"),
+        );
+        assert_eq!(res, PassBResult::SwappedOut);
+        assert_eq!(engine.index.len(), 1, "one index entry for all 512 units");
+        assert!(engine.is_swapped(owner, base_vpn));
+
+        // Pin C: Corrupting one zram unit triggers PagerError::Corrupt on load.
+        let PageInLookup::HandleTable(found_ht) = engine.begin_page_in(owner, base_vpn) else {
+            panic!("expected HandleTable lookup");
+        };
+        assert_eq!(found_ht, ht_pa);
+        assert_eq!(engine.begin_page_in(owner, base_vpn), PageInLookup::Busy);
+
+        // Corrupt a byte in zram arena 0 temporarily, verify Corrupt, then restore.
+        let saved_byte = {
+            let mut hw = HW.lock().unwrap();
+            let arena = hw.arenas[0].as_mut().unwrap();
+            let b = arena[10];
+            arena[10] ^= 0xFF;
+            b
+        };
+        assert_eq!(
+            engine.load_swapped_block(found_ht, dst_base_pfn, read_ht),
+            Err(PagerError::Corrupt)
+        );
+        assert!(engine.pager_stats().corrupt_pages >= 1);
+        HW.lock().unwrap().arenas[0].as_mut().unwrap()[10] = saved_byte;
+
+        // Pin D: Clean page-in restores all 512 pages byte-for-byte into
+        // dst_base_pfn..dst_base_pfn+512 and frees the handle table & all slots.
+        engine.load_swapped_block(found_ht, dst_base_pfn, read_ht).expect("clean block load");
+        {
+            let hw = HW.lock().unwrap();
+            for i in 0..512usize {
+                assert_eq!(hw.pages[dst_base_pfn + i], hw.pages[src_base_pfn + i], "subpage {i}");
+            }
+        }
+        let mut freed_pa = None;
+        engine.finish_page_in_block(owner, base_vpn, found_ht, read_ht, |pa| freed_pa = Some(pa));
+        assert_eq!(freed_pa, Some(ht_pa));
+        assert_eq!(engine.index.len(), 0);
+        assert!(!engine.is_swapped(owner, base_vpn));
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
+
+        // Pin E: Swapping out again and destroying the shared segment drains
+        // the handle table and all 512 swap slots to 0 arenas.
+        assert!(engine.mark_evicting(owner, base_vpn));
+        let res2 = engine.finish_pass_b_block(
+            owner,
+            base_vpn,
+            (src_base_pfn as u64) << 12,
+            false,
+            || Some(ht_pa),
+            |pa, buf| {
+                HW.lock().unwrap().pages[(pa.addr() >> 12) as usize].copy_from_slice(buf);
+            },
+            |_| panic!("no rollback"),
+            || engine.commit_evicting_to_swapped(owner, base_vpn),
+            || panic!("no skip"),
+        );
+        assert_eq!(res2, PassBResult::SwappedOut);
+        engine.destroy_shared_seg(seg_id);
+        assert_eq!(engine.index.len(), 0);
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(HW.lock().unwrap().live_arenas, 0);
     }
 }
