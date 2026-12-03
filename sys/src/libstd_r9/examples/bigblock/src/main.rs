@@ -466,9 +466,9 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         managed_frames, c0.free, c0.reserve, c0.promotions
     );
 
-    // Attach enough windows to exceed managed RAM by at least 2 blocks (with 1
-    // extra 2 MiB window so rounding up to a 2 MiB VA boundary stays inside).
-    let windows = (managed_blocks + 2).clamp(6, 10);
+    // Attach enough 2 MiB windows to exceed managed RAM with 64-fault
+    // promotion-sized touches (plus 1 extra window for 2 MiB VA alignment).
+    let windows = (managed_blocks + 6).clamp(10, 14);
     let seg_len = (windows + 1) * BLOCK;
     let raw_base = raw::segattach(0, b"shared\0", 0, seg_len);
     if raw_base < 0 {
@@ -549,23 +549,43 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         c64.free
     );
 
-    // Step 2 (Task 5): fill windows 1..windows past RAM so whole 2 MiB blocks
-    // page out (`block_out > 0`), then verify all windows so swapped blocks
-    // page back in (`block_in > 0`).  Touch 448 pages per window so total
-    // touched pages exceed managed RAM even if only window 0 promoted first,
-    // and every window crosses all five adaptive thresholds (64..448).
+    // Step 2 (Task 5): touch 64 pages per window across 1..windows so each
+    // window crosses the first promotion threshold without flooding 4 KiB
+    // frames and fragmenting all 2 MiB windows in a 16 MiB guest.  Stop once
+    // at least `managed_blocks` windows are filled and `block_out` has moved;
+    // if `block_out` has still not moved after the first pass, touch 64 more
+    // pages in the trailing windows (crossing threshold 128) until a block
+    // pages out.
     let mut touched_per_win = [0usize; 16];
     touched_per_win[0] = 65;
+    let mut filled_windows = 1usize;
     for w in 1..windows {
-        let pages = 448usize;
-        for p in 0..pages {
+        for p in 0..64usize {
             unsafe { write_compressible_page(w0 + w * BLOCK + p * PAGE, w, p) };
         }
-        touched_per_win[w] = pages;
+        touched_per_win[w] = 64;
+        filled_windows = w + 1;
+        if filled_windows > managed_blocks
+            && read_blocks_counters().is_some_and(|c| c.block_out > c0.block_out)
+        {
+            break;
+        }
+    }
+    if read_blocks_counters().is_none_or(|c| c.block_out <= c0.block_out) {
+        let start = filled_windows.saturating_sub(4).max(1);
+        for w in start..filled_windows {
+            for p in 64..128usize {
+                unsafe { write_compressible_page(w0 + w * BLOCK + p * PAGE, w, p) };
+            }
+            touched_per_win[w] = 128;
+            if read_blocks_counters().is_some_and(|c| c.block_out > c0.block_out) {
+                break;
+            }
+        }
     }
 
-    // Verify all windows byte-for-byte (forces page-in of every swapped block).
-    for w in 0..windows {
+    // Verify all touched windows byte-for-byte (forces whole-block page-in).
+    for w in 0..filled_windows {
         for p in 0..touched_per_win[w] {
             if !unsafe { verify_compressible_page(w0 + w * BLOCK + p * PAGE, w, p) } {
                 let _ = writeln!(
