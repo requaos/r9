@@ -985,14 +985,19 @@ fn reclaim_anon_inline(target: usize) -> usize {
         // metadata floor, hold back while the pager is actively making progress
         // so user faults cannot starve `alloc_arena_64k` down to 0 frames.
         port::pageout::wake_pager();
-        if crate::pagealloc::free_frames_approx() <= PAGER_METADATA_FLOOR {
+        if crate::pagealloc::deficit_to_target() > 0
+            && crate::pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR
+        {
             let st0 = e.pager_stats();
             let mut last_passes = st0.passes;
             let mut last_out = st0.pages_out;
             let mut idle_passes = 0u64;
             for _ in 0..250 {
                 reclaimed = drain_quarantine_now();
-                if reclaimed > 0 || crate::pagealloc::free_frames_approx() > PAGER_METADATA_FLOOR {
+                if reclaimed > 0
+                    || crate::pagealloc::deficit_to_target() == 0
+                    || crate::pagealloc::free_4k_frames() > PAGER_METADATA_FLOOR
+                {
                     reclaimed = reclaimed.max(1);
                     break;
                 }

@@ -181,13 +181,23 @@ fn block_reserve_from_dtb(_dt: &DeviceTree) -> Option<usize> {
 /// frames (plan 17-02).
 const SWAP_RESERVE_FRAMES: usize = 64;
 
+/// Free 4 KiB frames (`clean + dirty`, excluding uncarved 2 MiB blocks).
+pub fn free_4k_frames() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    let (clean, dirty, _, _) = page_alloc().pool_lens();
+    (clean + dirty) as usize
+}
+
 /// Try to allocate a zeroed physical page.  Reclaims re-readable pages (and
 /// under swap pressure, anonymous pages) instead of panicking.
 pub fn allocate_physpage() -> Result<PhysAddr, PageAllocError> {
     if crate::vm::holding_kernel_vm() {
         return allocate_physpage_no_evict();
     }
-    if page_alloc().free_frames_approx() <= SWAP_RESERVE_FRAMES {
+    if page_alloc().deficit_to_target() > 0 && free_4k_frames() <= SWAP_RESERVE_FRAMES {
         let _ = crate::swap_arch::evict_for_swap_reserve(32);
     }
     let res = page_alloc().alloc_clean(zero_frame, crate::swap_arch::evict_re_readable_then_anon);
