@@ -2420,6 +2420,7 @@ impl Proc {
         if rfmem_leave(self) {
             rfmem_wait_arms();
         }
+        crate::sharedseg::wait_ops_idle_for_segments(self.segments.as_ref());
         // The log leaves the proc first, under PROC_TABLE: the evictor and
         // brk's sibling arm on another CPU reach a log through the table,
         // so once this returns nobody else can be in the old one, and they
@@ -2430,6 +2431,13 @@ impl Proc {
         let cache = crate::pagealloc::page_cache();
         let image_id = self.text_source.as_ref().map(|source| source.image_id);
         records.for_each(|rec| {
+            if rec.size == port::mem::PAGE_SIZE_2M {
+                pml4_unmap_user_2m(self.pml4_pa, rec.va);
+                if release_user_page(rec.phys as u64) {
+                    free_phys_block(rec.phys as u64);
+                }
+                return;
+            }
             pml4_unmap_user(self.pml4_pa, rec.va);
             let cached = match (cache, image_id) {
                 (Some(cache), Some(image_id)) => {
@@ -2507,6 +2515,15 @@ impl Proc {
         let mut va = start;
         while va < end {
             if let Some(rec) = self.mapping_log.remove(va) {
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    pml4_unmap_user_2m(self.pml4_pa, va);
+                    if release_user_page(rec.phys as u64) {
+                        free_phys_block(rec.phys as u64);
+                    }
+                    released += port::palloc::FRAMES_PER_BLOCK;
+                    va += port::mem::PAGE_SIZE_2M;
+                    continue;
+                }
                 pml4_unmap_user(self.pml4_pa, va);
                 if release_user_page(rec.phys as u64) {
                     free_phys_page(rec.phys as u64);
@@ -2526,11 +2543,19 @@ impl Proc {
     pub fn detach_attached_pages(&mut self, kept: &[AttachedSeg]) -> Vec<MappingRecord> {
         let mut records = Vec::new();
         for seg in kept {
-            for va in (seg.base..seg.top).step_by(PAGE_SIZE_4K) {
+            let mut va = seg.base;
+            while va < seg.top {
                 if let Some(rec) = self.mapping_log.remove(va) {
+                    if rec.size == port::mem::PAGE_SIZE_2M {
+                        pml4_unmap_user_2m(self.pml4_pa, va);
+                        records.push(rec);
+                        va += port::mem::PAGE_SIZE_2M;
+                        continue;
+                    }
                     pml4_unmap_user(self.pml4_pa, va);
                     records.push(rec);
                 }
+                va += PAGE_SIZE_4K;
             }
         }
         records
@@ -2542,7 +2567,11 @@ impl Proc {
     pub fn free_detached_pages(&mut self, records: &[MappingRecord]) {
         for rec in records {
             if release_user_page(rec.phys as u64) {
-                free_phys_page(rec.phys as u64);
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    free_phys_block(rec.phys as u64);
+                } else {
+                    free_phys_page(rec.phys as u64);
+                }
             }
         }
     }
@@ -2552,6 +2581,22 @@ impl Proc {
     /// their records into the log.
     pub fn remap_attached_pages(&mut self, records: &[MappingRecord]) -> Result<()> {
         for rec in records {
+            if rec.size == port::mem::PAGE_SIZE_2M {
+                let (created, replaced_pt) =
+                    pml4_map_user_2m(self.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
+                        .map_err(|_| "exec: attached 2m page map failed")?;
+                for c in created.into_iter().flatten() {
+                    self.mapping_tables.push(c);
+                }
+                if let Some(pt) = replaced_pt {
+                    if let Some(pos) = self.mapping_tables.iter().position(|&p| p == pt) {
+                        self.mapping_tables.swap_remove(pos);
+                    }
+                    free_phys_page(pt);
+                }
+                self.mapping_log.insert(*rec).map_err(|_| "exec: attached page record failed")?;
+                continue;
+            }
             let created = pml4_map_user(self.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
                 .map_err(|_| "exec: attached page map failed")?;
             for c in created.into_iter().flatten() {
@@ -2745,7 +2790,8 @@ impl crate::usermem::UserAddressSpace for Proc {
     }
 
     fn resident_phys(&self, page_va: usize) -> Option<u64> {
-        self.mapping_log.get(page_va).map(|m| m.phys as u64)
+        crate::maplog::lookup_mapping(&self.mapping_log, page_va)
+            .map(|m| m.phys as u64 + (page_va - m.va) as u64)
     }
 }
 
@@ -4338,7 +4384,11 @@ fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
     let log = child.mapping_log.take();
     log.for_each(|rec| {
         if release_user_page(rec.phys as u64) {
-            free_phys_page(rec.phys as u64);
+            if rec.size == port::mem::PAGE_SIZE_2M {
+                free_phys_block(rec.phys as u64);
+            } else {
+                free_phys_page(rec.phys as u64);
+            }
         }
     });
     drop(log);
@@ -4358,6 +4408,29 @@ fn unwind_unrun_child(mut child: ProcGuard, msg: &'static str) -> &'static str {
 /// maps straight into the child's table at the same VA, the sharer count
 /// records the second user, and the child's log gets the record.
 fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+    if rec.size == port::mem::PAGE_SIZE_2M {
+        let (created, replaced_pt) =
+            pml4_map_user_2m(child.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
+                .map_err(|_| "rfork: child shared 2m map failed")?;
+        for c in created.into_iter().flatten() {
+            child.mapping_tables.push(c);
+        }
+        if let Some(pt) = replaced_pt {
+            if let Some(pos) = child.mapping_tables.iter().position(|&p| p == pt) {
+                child.mapping_tables.swap_remove(pos);
+            }
+            free_phys_page(pt);
+        }
+        share_user_page(rec.phys as u64);
+        if child.mapping_log.insert(*rec).is_err() {
+            pml4_unmap_user_2m(child.pml4_pa, rec.va);
+            if release_user_page(rec.phys as u64) {
+                free_phys_block(rec.phys as u64);
+            }
+            return Err("rfork: child mapping record failed");
+        }
+        return Ok(());
+    }
     let created = pml4_map_user(child.pml4_pa, rec.va, rec.phys as u64, rec.kind.pte())
         .map_err(|_| "rfork: child shared map failed")?;
     for c in created.into_iter().flatten() {
@@ -4372,7 +4445,7 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     }
     child
         .mapping_log
-        .insert(MappingRecord::at(rec.va, rec.phys, rec.kind))
+        .insert(*rec)
         .map_err(|_| "rfork: child mapping record failed")
 }
 

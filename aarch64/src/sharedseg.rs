@@ -45,28 +45,50 @@
 //! cover is the slots, the release and the map's own bookkeeping.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 #[cfg(test)]
 use core::cell::Cell;
 
 use port::attach::SharedId;
 use port::mcslock::{IrqSpinLock, LockNode};
-use port::mem::{PAGE_SIZE_4K, PhysAddr};
+use port::mem::{PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr};
 use port::proclog::{ProcLog, Record};
 use port::smp::LockRank;
 
-use crate::fault::{map_active_user, map_kernel_alias, record_mapping};
+use crate::fault::{
+    map_active_user, map_active_user_2m, map_kernel_alias, record_mapping, record_mapping_2m,
+};
 use crate::maplog::{ArchFrames, Procs};
 use crate::pagealloc;
-use crate::proc::{PROC_TABLE, SHARED_PAGES, Proc, SegKind, unmap_user};
+use crate::proc::{
+    PROC_TABLE, Proc, ProcState, SHARED_PAGES, SegKind, Segments, unmap_user, unmap_user_2m,
+};
 use crate::vm::{Entry, PageSize, PhysPageAllocator, RootPageTableType, VmTraitImpl};
 
-/// One page of a shared segment: its offset from the segment's base and
-/// its frame.
+const BLOCK_BIT: u64 = 1 << 51;
+const FRAME_MASK: u64 = (1u64 << 48) - 1;
+const PAGE_MASK_2M: usize = PAGE_SIZE_2M - 1;
+const PROMOTE_THRESHOLDS: [u16; 5] = [64, 128, 256, 384, 448];
+
+/// One page (4 KiB) or promoted block (2 MiB) of a shared segment: its offset
+/// from the segment's base, its physical address, and whether it is a 2 MiB
+/// block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageRecord {
     pub offset: usize,
     pub frame: u64,
+    pub is_block: bool,
+}
+
+impl PageRecord {
+    pub const fn page(offset: usize, frame: u64) -> Self {
+        Self { offset, frame, is_block: false }
+    }
+
+    pub const fn block(offset: usize, frame: u64) -> Self {
+        Self { offset, frame, is_block: true }
+    }
 }
 
 impl Record for PageRecord {
@@ -75,21 +97,113 @@ impl Record for PageRecord {
     }
 
     fn words(&self) -> [u64; 2] {
-        [(self.offset >> 12) as u64, self.frame]
+        let tag = if self.is_block { BLOCK_BIT } else { 0 };
+        [(self.offset >> 12) as u64, (self.frame & FRAME_MASK) | tag]
     }
 
     fn from_words(key: u64, word: u64) -> Self {
-        PageRecord { offset: (key << 12) as usize, frame: word }
+        PageRecord {
+            offset: (key << 12) as usize,
+            frame: word & FRAME_MASK,
+            is_block: (word & BLOCK_BIT) != 0,
+        }
     }
 }
 
 /// A shared segment's page map.
 pub type PageMap = ProcLog<PageRecord, ArchFrames, Procs>;
 
-/// One shared segment: its generation in its slot and its page map.
+struct PromoState {
+    fault_counts: BTreeMap<usize, u16>,
+    promoting: BTreeMap<usize, Vec<u64>>,
+    active_ops: usize,
+}
+
+impl PromoState {
+    const fn new() -> Self {
+        Self {
+            fault_counts: BTreeMap::new(),
+            promoting: BTreeMap::new(),
+            active_ops: 0,
+        }
+    }
+}
+
+/// One shared segment: its generation in its slot, its page map, and its
+/// adaptive promotion state.
 pub struct SharedSegment {
     generation: u32,
     pages: PageMap,
+    promo: IrqSpinLock<PromoState>,
+}
+
+impl SharedSegment {
+    fn is_promoting(&self, win_off: usize) -> bool {
+        let node = LockNode::new();
+        self.promo.lock(&node).promoting.contains_key(&win_off)
+    }
+
+    fn record_window_fault(&self, win_off: usize) -> bool {
+        let node = LockNode::new();
+        let mut promo = self.promo.lock(&node);
+        let count = promo.fault_counts.entry(win_off).or_insert(0);
+        *count = count.saturating_add(1);
+        PROMOTE_THRESHOLDS.contains(count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_promoting_for_test(&self, win_off: usize) {
+        let node = LockNode::new();
+        self.promo.lock(&node).promoting.entry(win_off).or_default();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_promoting_for_test(&self, win_off: usize) {
+        let waiters = {
+            let node = LockNode::new();
+            self.promo.lock(&node).promoting.remove(&win_off).unwrap_or_default()
+        };
+        if !waiters.is_empty() {
+            crate::proc::pipe_wake(&waiters);
+        }
+    }
+}
+
+struct OpArm<'a>(&'a SharedSegment);
+
+impl<'a> OpArm<'a> {
+    fn enter(segment: &'a SharedSegment) -> Self {
+        let node = LockNode::new();
+        segment.promo.lock(&node).active_ops += 1;
+        Self(segment)
+    }
+}
+
+impl Drop for OpArm<'_> {
+    fn drop(&mut self) {
+        let node = LockNode::new();
+        let mut promo = self.0.promo.lock(&node);
+        promo.active_ops -= 1;
+    }
+}
+
+pub(crate) fn wait_ops_idle_for_segments(segments: Option<&Segments>) {
+    let Some(segments) = segments else { return };
+    for seg in &segments.attached {
+        let Some(id) = seg.segment else { continue };
+        let Some(shared) = segment(id) else { continue };
+        loop {
+            let active = {
+                let node = LockNode::new();
+                shared.promo.lock(&node).active_ops
+            };
+            if active == 0 {
+                break;
+            }
+            port::smp::poll_shootdown_if_pending();
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// A slot in the table: the generation rises each time the slot is taken,
@@ -116,7 +230,11 @@ static SHARED_SEGMENTS: IrqSpinLock<Vec<Slot>> =
 /// carries.  No frame is taken: the first page builds the map's table.
 pub(crate) fn attach() -> Result<SharedId, &'static str> {
     // Built before the lock: no allocation under it.
-    let mut segment = Box::new(SharedSegment { generation: 0, pages: ProcLog::new() });
+    let mut segment = Box::new(SharedSegment {
+        generation: 0,
+        pages: ProcLog::new(),
+        promo: IrqSpinLock::new("segpromo", LockRank::VmShared, PromoState::new()),
+    });
     let node = LockNode::new();
     let mut slots = SHARED_SEGMENTS.lock(&node);
     let at = slots.iter().position(|slot| slot.segment.is_none()).unwrap_or(slots.len());
@@ -166,6 +284,17 @@ fn give(frame: u64) -> bool {
     false
 }
 
+/// Give one reference back on a 2 MiB block; returns the block to the block
+/// class when its last reference leaves.
+fn give_block(frame: u64) -> bool {
+    let node = LockNode::new();
+    if SHARED_PAGES.lock(&node).release(frame) {
+        let _ = pagealloc::deallocate_physblock(PhysAddr::new(frame));
+        return true;
+    }
+    false
+}
+
 /// Release a handle: with no holder left, the segment goes — its frames,
 /// then its map's — and says so, in the exit sweep's style.  The caller
 /// has taken the handle off its own list first.
@@ -193,9 +322,16 @@ pub(crate) fn release(id: SharedId) {
     let mut pages = 0;
     let mut back = 0;
     segment.pages.for_each(|record| {
-        pages += 1;
-        if give(record.frame) {
-            back += 1;
+        if record.is_block {
+            pages += port::palloc::FRAMES_PER_BLOCK;
+            if give_block(record.frame) {
+                back += port::palloc::FRAMES_PER_BLOCK;
+            }
+        } else {
+            pages += 1;
+            if give(record.frame) {
+                back += 1;
+            }
         }
     });
     drop(segment);
@@ -258,28 +394,31 @@ pub(crate) fn install_restored_page(
         let node = LockNode::new();
         SHARED_PAGES.lock(&node).share_new(frame.addr(), 2);
     }
-    match segment.pages.get_or_insert(PageRecord { offset: page, frame: frame.addr() }) {
-        Ok(found) if found.frame == frame.addr() => match settle(proc, segment, va, page, frame.addr(), kind) {
-            Ok(Settled::Mapped) | Ok(Settled::Again) => Ok(()),
-            Err(reason) => {
-                let node = LockNode::new();
-                let mut counts = SHARED_PAGES.lock(&node);
-                let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
-                if ours {
-                    counts.release(frame.addr());
+    let win_off_opt = window_bounds(proc, id, va).and_then(|(_, _, w)| w.map(|(_, off)| off));
+    match segment.pages.get_or_insert(PageRecord::page(page, frame.addr())) {
+        Ok(found) if !found.is_block && found.frame == frame.addr() => {
+            match settle(proc, segment, va, page, frame.addr(), kind, win_off_opt) {
+                Ok(Settled::Mapped) | Ok(Settled::Again) => Ok(()),
+                Err(reason) => {
+                    let node = LockNode::new();
+                    let mut counts = SHARED_PAGES.lock(&node);
+                    let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
+                    if ours {
+                        counts.release(frame.addr());
+                    }
+                    let last = counts.release(frame.addr());
+                    drop(counts);
+                    if last {
+                        let _ = pagealloc::deallocate_physpage(frame);
+                    }
+                    Err(reason)
                 }
-                let last = counts.release(frame.addr());
-                drop(counts);
-                if last {
-                    let _ = pagealloc::deallocate_physpage(frame);
-                }
-                Err(reason)
             }
-        },
+        }
         Ok(found) => {
             let node = LockNode::new();
             let mut counts = SHARED_PAGES.lock(&node);
-            let still = segment.pages.get(page) == Some(found);
+            let still = !found.is_block && segment.pages.get(page) == Some(found);
             if still {
                 counts.share(found.frame);
             }
@@ -288,7 +427,7 @@ pub(crate) fn install_restored_page(
             drop(counts);
             let _ = pagealloc::deallocate_physpage(frame);
             if still {
-                let _ = settle(proc, segment, va, page, found.frame, kind)?;
+                let _ = settle(proc, segment, va, page, found.frame, kind, win_off_opt)?;
             }
             Ok(())
         }
@@ -304,123 +443,562 @@ pub(crate) fn install_restored_page(
     }
 }
 
-/// What a touch's mapping came to.
-#[derive(PartialEq, Eq)]
-enum Settled {
-    /// The leaf is in and the record published, the page still the
-    /// segment's.
+/// Outcome of one non-blocking attempt to resolve a first touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TouchOutcome {
     Mapped,
-    /// A `segfree` passed under the mapping: it is undone, and the page is
-    /// touched again.
     Again,
 }
 
-/// The page's first touch by this process, through the segment's map.
-/// `offset` is the page's in the segment; `va` its address in this one.
-pub(crate) fn first_touch(proc: &mut Proc, va: usize, kind: SegKind, id: SharedId, offset: usize) -> Result<(), &'static str> {
+/// What a touch's mapping came to.
+#[derive(PartialEq, Eq)]
+enum Settled {
+    Mapped,
+    Again,
+}
+
+fn window_bounds(proc: &Proc, id: SharedId, va: usize) -> Option<(usize, usize, Option<(usize, usize)>)> {
+    let seg = proc
+        .segments
+        .as_ref()?
+        .attached
+        .iter()
+        .find(|s| s.segment == Some(id))?;
+    let va_win = va & !PAGE_MASK_2M;
+    let eligible = if va_win >= seg.base && va_win.checked_add(PAGE_SIZE_2M).is_some_and(|end| end <= seg.top) {
+        Some((va_win, va_win - seg.base))
+    } else {
+        None
+    };
+    Some((seg.base, seg.top, eligible))
+}
+
+fn seg_kind_for(proc: &Proc, id: SharedId) -> SegKind {
+    let ronly = proc
+        .segments
+        .as_ref()
+        .and_then(|s| s.attached.iter().find(|a| a.segment == Some(id)))
+        .is_some_and(|a| a.ronly);
+    if ronly { SegKind::AttachedReadOnly } else { SegKind::Attached }
+}
+
+/// Block `proc` if `page_va` lies inside a shared segment window currently
+/// undergoing promotion (D-05 / MEM-24).
+pub(crate) fn wait_if_promoting(proc: &Proc, page_va: usize) -> bool {
+    let Some(attached) = proc.segments.as_ref().and_then(|s| s.attached_at(page_va)) else {
+        return false;
+    };
+    let Some(id) = attached.segment else { return false };
+    let va_win = page_va & !PAGE_MASK_2M;
+    if va_win < attached.base
+        || va_win.checked_add(PAGE_SIZE_2M).is_none_or(|end| end > attached.top)
+    {
+        return false;
+    }
+    let win_off = va_win - attached.base;
+    let Some(seg) = segment(id) else { return false };
+    wait_for_promotion(proc, seg, win_off)
+}
+
+fn wait_for_promotion(proc: &Proc, seg: &SharedSegment, win_off: usize) -> bool {
+    let registered = {
+        let node = LockNode::new();
+        let mut promo = seg.promo.lock(&node);
+        if let Some(waiters) = promo.promoting.get_mut(&win_off) {
+            #[cfg(not(test))]
+            port::smp::prepare_block();
+            if !waiters.contains(&proc.pid) {
+                waiters.push(proc.pid);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !registered {
+        return false;
+    }
+    #[cfg(not(test))]
+    crate::proc::pipe_block_current();
+    true
+}
+
+pub(crate) fn first_touch_step(
+    proc: &mut Proc,
+    va: usize,
+    kind: SegKind,
+    id: SharedId,
+    offset: usize,
+) -> Result<TouchOutcome, &'static str> {
     let Some(segment) = segment(id) else { return Err("fault: segment gone") };
     let page = offset & !(PAGE_SIZE_4K - 1);
-    loop {
-        // A page another holder touched is in the map: this mapping's
-        // reference is taken only while the map still names the frame.
-        if let Some(found) = segment.pages.get(page) {
+    let bounds = window_bounds(proc, id, va);
+    let eligible_win = bounds.and_then(|(_, _, w)| w);
+    let win_off_opt = eligible_win.map(|(_, off)| off);
+
+    if let Some(win_off) = win_off_opt
+        && segment.is_promoting(win_off)
+    {
+        return Ok(TouchOutcome::Again);
+    }
+
+    if crate::maplog::lookup_mapping(&proc.mapping_log, va).is_some() {
+        return Ok(TouchOutcome::Mapped);
+    }
+
+    // 1. Existing promoted 2 MiB block covering this window.
+    if let Some((va_win, win_off)) = eligible_win
+        && let Some(found) = segment.pages.get(win_off).filter(|r| r.is_block)
+    {
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        let still = segment.pages.get(win_off) == Some(found);
+        if still {
+            counts.share(found.frame);
+        }
+        drop(counts);
+        if !still {
+            return Ok(TouchOutcome::Again);
+        }
+        return match settle_block(proc, segment, va_win, win_off, found.frame, kind)? {
+            Settled::Mapped => Ok(TouchOutcome::Mapped),
+            Settled::Again => Ok(TouchOutcome::Again),
+        };
+    }
+
+    // 2. Existing 4 KiB page another holder touched.
+    if let Some(found) = segment.pages.get(page).filter(|r| !r.is_block) {
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        let still = segment.pages.get(page) == Some(found)
+            && win_off_opt.is_none_or(|w| !segment.is_promoting(w));
+        if still {
+            counts.share(found.frame);
+        }
+        drop(counts);
+        if !still {
+            return Ok(TouchOutcome::Again);
+        }
+        return match settle(proc, segment, va, page, found.frame, kind, win_off_opt)? {
+            Settled::Mapped => Ok(TouchOutcome::Mapped),
+            Settled::Again => Ok(TouchOutcome::Again),
+        };
+    }
+
+    // 3. Swap backing.
+    if crate::swap_arch::try_page_in_shared(proc, va, kind, id, page)? {
+        return Ok(TouchOutcome::Mapped);
+    }
+    if segment.pages.get(page).is_some()
+        || win_off_opt.is_some_and(|w| segment.pages.get(w).is_some_and(|r| r.is_block))
+    {
+        return Ok(TouchOutcome::Again);
+    }
+
+    // 4. Adaptive promotion (D-14).
+    if let Some((seg_base, _, Some((va_win, win_off)))) = bounds
+        && segment.record_window_fault(win_off)
+    {
+        match promote_window(proc, segment, id, seg_base, va_win, win_off, kind)? {
+            PromoteOutcome::Promoted => return Ok(TouchOutcome::Mapped),
+            PromoteOutcome::Race => return Ok(TouchOutcome::Again),
+            PromoteOutcome::NoBlock => {}
+        }
+    }
+
+    // 5. Ordinary 4 KiB first touch.
+    let frame = crate::swap_arch::alloc_phys_page_for_fault(proc, va)?;
+    // SAFETY: the alias is one page of a frame this touch holds alone.
+    unsafe { core::slice::from_raw_parts_mut(map_kernel_alias(frame)?, PAGE_SIZE_4K).fill(0) };
+    {
+        let node = LockNode::new();
+        SHARED_PAGES.lock(&node).share_new(frame.addr(), 2);
+    }
+    let placed = segment.pages.get_or_insert(PageRecord::page(page, frame.addr()));
+    match placed {
+        Ok(found) if !found.is_block && found.frame == frame.addr() => {
+            match settle(proc, segment, va, page, frame.addr(), kind, win_off_opt) {
+                Ok(Settled::Mapped) => Ok(TouchOutcome::Mapped),
+                Ok(Settled::Again) => Ok(TouchOutcome::Again),
+                Err(reason) => {
+                    let node = LockNode::new();
+                    let mut counts = SHARED_PAGES.lock(&node);
+                    let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
+                    if ours {
+                        counts.release(frame.addr());
+                    }
+                    let last = counts.release(frame.addr());
+                    drop(counts);
+                    if last {
+                        let _ = pagealloc::deallocate_physpage(frame);
+                    }
+                    Err(reason)
+                }
+            }
+        }
+        Ok(found) => {
             let node = LockNode::new();
             let mut counts = SHARED_PAGES.lock(&node);
-            let still = segment.pages.get(page) == Some(found);
+            let still = !found.is_block && segment.pages.get(page) == Some(found);
             if still {
                 counts.share(found.frame);
             }
+            counts.release(frame.addr());
+            let last = counts.release(frame.addr());
             drop(counts);
-            // Not still: a segfree passed, and the next round allocates anew.
-            if still && settle(proc, segment, va, page, found.frame, kind)? == Settled::Mapped {
-                return Ok(());
+            debug_assert!(last, "a frame the map never named has this touch's two references only");
+            let _ = pagealloc::deallocate_physpage(frame);
+            if !still {
+                return Ok(TouchOutcome::Again);
             }
-            continue;
+            match settle(proc, segment, va, page, found.frame, kind, win_off_opt)? {
+                Settled::Mapped => Ok(TouchOutcome::Mapped),
+                Settled::Again => Ok(TouchOutcome::Again),
+            }
         }
-        if crate::swap_arch::try_page_in_shared(proc, va, kind, id, page)? {
-            return Ok(());
-        }
-        if segment.pages.get(page).is_some() {
-            continue;
-        }
-        let frame = crate::swap_arch::alloc_phys_page_for_fault(proc, va)?;
-        // Zero before the map can name it: every holder finds a zero page.
-        // SAFETY: the alias is one page of a frame this touch holds alone.
-        unsafe { core::slice::from_raw_parts_mut(map_kernel_alias(frame)?, PAGE_SIZE_4K).fill(0) };
-        {
+        Err(reason) => {
             let node = LockNode::new();
-            // The segment's reference and this mapping's, before the map
-            // can name the frame.
-            SHARED_PAGES.lock(&node).share_new(frame.addr(), 2);
+            let mut counts = SHARED_PAGES.lock(&node);
+            counts.release(frame.addr());
+            let last = counts.release(frame.addr());
+            drop(counts);
+            debug_assert!(last);
+            let _ = pagealloc::deallocate_physpage(frame);
+            Err(reason)
         }
-        let placed = segment.pages.get_or_insert(PageRecord { offset: page, frame: frame.addr() });
-        match placed {
-            Ok(found) if found.frame == frame.addr() => {
-                // This touch's frame, published now.
-                match settle(proc, segment, va, page, frame.addr(), kind) {
-                    Ok(Settled::Mapped) => return Ok(()),
-                    // The free passed and gave the segment's reference; the
-                    // undo gave this mapping's.  The page is touched again.
-                    Ok(Settled::Again) => continue,
-                    Err(reason) => {
-                        // Nothing maps the frame: the record comes out if
-                        // it is still this one's, and the references go.
-                        let node = LockNode::new();
-                        let mut counts = SHARED_PAGES.lock(&node);
-                        let ours = segment.pages.get(page) == Some(found) && segment.pages.remove(page).is_some();
-                        if ours {
-                            counts.release(frame.addr());
-                        }
-                        let last = counts.release(frame.addr());
-                        drop(counts);
-                        if last {
-                            let _ = pagealloc::deallocate_physpage(frame);
-                        }
-                        return Err(reason);
-                    }
+    }
+}
+
+/// The page's first touch by this process, through the segment's map.
+pub(crate) fn first_touch(
+    proc: &mut Proc,
+    va: usize,
+    kind: SegKind,
+    id: SharedId,
+    offset: usize,
+) -> Result<(), &'static str> {
+    let Some(seg) = segment(id) else { return Err("fault: segment gone") };
+    let eligible_win_off = window_bounds(proc, id, va).and_then(|(_, _, w)| w.map(|(_, off)| off));
+    loop {
+        match first_touch_step(proc, va, kind, id, offset)? {
+            TouchOutcome::Mapped => return Ok(()),
+            TouchOutcome::Again => {
+                if let Some(win_off) = eligible_win_off {
+                    let _ = wait_for_promotion(proc, seg, win_off);
                 }
-            }
-            Ok(found) => {
-                // Another holder's frame went in first: this one's two
-                // references go and the frame back, and this mapping takes
-                // a reference on that one — only while the map still names it.
-                let node = LockNode::new();
-                let mut counts = SHARED_PAGES.lock(&node);
-                let still = segment.pages.get(page) == Some(found);
-                if still {
-                    counts.share(found.frame);
-                }
-                counts.release(frame.addr());
-                let last = counts.release(frame.addr());
-                drop(counts);
-                debug_assert!(last, "a frame the map never named has this touch's two references only");
-                let _ = pagealloc::deallocate_physpage(frame);
-                if !still {
-                    continue;
-                }
-                if settle(proc, segment, va, page, found.frame, kind)? == Settled::Mapped {
-                    return Ok(());
-                }
-            }
-            Err(reason) => {
-                // The map could not take the record: the frame is nobody's.
-                let node = LockNode::new();
-                let mut counts = SHARED_PAGES.lock(&node);
-                counts.release(frame.addr());
-                let last = counts.release(frame.addr());
-                drop(counts);
-                debug_assert!(last);
-                let _ = pagealloc::deallocate_physpage(frame);
-                return Err(reason);
             }
         }
     }
 }
 
-/// Map `frame` at `va` with the kind's leaf, publish the record, and then
-/// the re-check: a `segfree` may have passed under the mapping.  The
-/// record still in the map, the mapping stands; gone, the mapping is
-/// undone with its reference and the touch starts again.
+enum PromoteOutcome {
+    Promoted,
+    Race,
+    NoBlock,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn promote_window(
+    proc: &mut Proc,
+    segment: &SharedSegment,
+    id: SharedId,
+    seg_base: usize,
+    va_win: usize,
+    win_off: usize,
+    kind: SegKind,
+) -> Result<PromoteOutcome, &'static str> {
+    {
+        let node = LockNode::new();
+        let mut promo = segment.promo.lock(&node);
+        if promo.promoting.contains_key(&win_off) {
+            return Ok(PromoteOutcome::Race);
+        }
+        promo.promoting.insert(win_off, Vec::new());
+    }
+
+    let wake_and_clear = |segment: &SharedSegment, reset_count: bool| {
+        let waiters = {
+            let node = LockNode::new();
+            let mut promo = segment.promo.lock(&node);
+            if reset_count {
+                promo.fault_counts.remove(&win_off);
+            }
+            promo.promoting.remove(&win_off).unwrap_or_default()
+        };
+        if !waiters.is_empty() {
+            crate::proc::pipe_wake(&waiters);
+        }
+    };
+
+    if segment.pages.get(win_off).is_some_and(|r| r.is_block) {
+        wake_and_clear(segment, true);
+        return Ok(PromoteOutcome::Race);
+    }
+
+    let Ok(block_pa_addr) = pagealloc::allocate_physblock() else {
+        port::palloc::record_no_block();
+        wake_and_clear(segment, false);
+        return Ok(PromoteOutcome::NoBlock);
+    };
+    let block_pa = block_pa_addr.addr();
+
+    let win_end = win_off + PAGE_SIZE_2M;
+    let mut old_pages: Vec<(usize, u64)> = Vec::new();
+    segment.pages.for_each(|rec| {
+        if !rec.is_block && rec.offset >= win_off && rec.offset < win_end {
+            old_pages.push((rec.offset, rec.frame));
+        }
+    });
+
+    // Clear every holder's 4 KiB leaves in the window under PROC_TABLE, leaving
+    // mapping_log intact so concurrent resident faults block in `wait_if_promoting`.
+    let seq = {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        for p in table.procs.iter().flatten() {
+            if p.state == ProcState::Moribund || !carries(p, id) || p.root_table.is_null() {
+                continue;
+            }
+            for &(off, frame) in &old_pages {
+                let pva = seg_base + off;
+                if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
+                    // SAFETY: `p.root_table` is live under `PROC_TABLE`; per-CPU
+                    // TTBR0_EL1 switching isolates this walk from sibling CPUs.
+                    unsafe {
+                        let _ = (*p.root_table).with_user_leaf_with_size_mut(pva, |slot, sz| {
+                            if sz == PageSize::Page4K
+                                && slot.valid()
+                                && slot.phys_addr().addr() == frame
+                            {
+                                core::ptr::write_volatile(slot, Entry::empty());
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        port::smp::request_epoch()
+    };
+
+    while !port::smp::epoch_passed(seq) {
+        #[cfg(not(test))]
+        crate::proc::kproc_sleep_ms(1);
+        #[cfg(test)]
+        break;
+    }
+
+    // Copy every resident 4 KiB page into the fresh 2 MiB block through the
+    // boot-mapped swap alias + one 4 KiB heap bounce buffer (zero kernel stack
+    // bloat, zero page-table allocations).
+    let mut bounce = alloc::vec![0u8; PAGE_SIZE_4K];
+    for &(off, frame) in &old_pages {
+        let sub = off - win_off;
+        let copied = pagealloc::with_swap_alias(PhysAddr::new(frame), |src| {
+            // SAFETY: `src` maps the 4 KiB frozen source frame.
+            unsafe { core::ptr::copy_nonoverlapping(src, bounce.as_mut_ptr(), PAGE_SIZE_4K) };
+        })
+        .is_some();
+        if copied {
+            let _ = pagealloc::with_swap_alias(PhysAddr::new(block_pa + sub as u64), |dst| {
+                // SAFETY: `dst` maps the exclusive 4 KiB sub-frame of `block_pa`.
+                unsafe { core::ptr::copy_nonoverlapping(bounce.as_ptr(), dst, PAGE_SIZE_4K) };
+            });
+        }
+    }
+
+    {
+        let node = LockNode::new();
+        SHARED_PAGES.lock(&node).share_new(block_pa, 2);
+    }
+    let mut to_quarantine: Vec<u64> = Vec::new();
+    for &(off, frame) in &old_pages {
+        let node = LockNode::new();
+        let mut counts = SHARED_PAGES.lock(&node);
+        if segment.pages.remove(off).is_some() && counts.release(frame) {
+            to_quarantine.push(frame);
+        }
+    }
+    if segment.pages.get_or_insert(PageRecord::block(win_off, block_pa)).is_err() {
+        {
+            let node = LockNode::new();
+            let mut counts = SHARED_PAGES.lock(&node);
+            counts.release(block_pa);
+            let _ = counts.release(block_pa);
+        }
+        let _ = pagealloc::deallocate_physblock(PhysAddr::new(block_pa));
+        let q_seq = port::smp::request_epoch();
+        for frame in to_quarantine {
+            crate::swap_arch::quarantine_frame(frame, q_seq);
+        }
+        wake_and_clear(segment, false);
+        return Err("promote: page map insert failed");
+    }
+
+    let promoter_pid = proc.pid;
+    let mut old_mapping_frames: Vec<u64> = Vec::new();
+    let mut old_l3s: Vec<u64> = Vec::new();
+
+    for &(off, frame) in &old_pages {
+        let pva = seg_base + off;
+        if proc.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
+            proc.mapping_log.remove(pva);
+            old_mapping_frames.push(frame);
+        }
+    }
+    let block_entry = kind.entry().with_phys_addr(PhysAddr::new(block_pa));
+    match map_active_user_2m(va_win, block_entry) {
+        Ok(replaced_l3) => {
+            if let Some(l3) = replaced_l3 {
+                old_l3s.push(l3.addr());
+            }
+            if let Err(err) = record_mapping_2m(proc, va_win, PhysAddr::new(block_pa), kind) {
+                unmap_user_2m(proc.root_table, va_win);
+                let _ = give_block(block_pa);
+                let q_seq = port::smp::request_epoch();
+                for frame in old_mapping_frames {
+                    let node = LockNode::new();
+                    if SHARED_PAGES.lock(&node).release(frame) {
+                        to_quarantine.push(frame);
+                    }
+                }
+                for frame in to_quarantine.into_iter().chain(old_l3s) {
+                    crate::swap_arch::quarantine_frame(frame, q_seq);
+                }
+                wake_and_clear(segment, true);
+                return Err(err);
+            }
+        }
+        Err(err) => {
+            let _ = give_block(block_pa);
+            let q_seq = port::smp::request_epoch();
+            for frame in old_mapping_frames {
+                let node = LockNode::new();
+                if SHARED_PAGES.lock(&node).release(frame) {
+                    to_quarantine.push(frame);
+                }
+            }
+            for frame in to_quarantine.into_iter().chain(old_l3s) {
+                crate::swap_arch::quarantine_frame(frame, q_seq);
+            }
+            wake_and_clear(segment, true);
+            return Err(err);
+        }
+    }
+
+    // Update every OTHER live holder under `OpArm` outside `PROC_TABLE`.
+    {
+        let _arm = OpArm::enter(segment);
+        let mut other_holders: Vec<(*mut Proc, SegKind)> = Vec::new();
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            for p in table.procs.iter_mut().flatten() {
+                if p.pid == promoter_pid
+                    || p.state == ProcState::Moribund
+                    || !carries(p, id)
+                    || p.root_table.is_null()
+                {
+                    continue;
+                }
+                let mut had_any = false;
+                for &(off, frame) in &old_pages {
+                    let pva = seg_base + off;
+                    if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
+                        p.mapping_log.remove(pva);
+                        old_mapping_frames.push(frame);
+                        had_any = true;
+                    }
+                }
+                if had_any {
+                    let hkind = seg_kind_for(p, id);
+                    other_holders.push((p as *mut Proc, hkind));
+                }
+            }
+        }
+        for (p_ptr, hkind) in other_holders {
+            // SAFETY: `_arm` keeps holders' page tables alive until `_arm` drops.
+            let holder_proc = unsafe { &mut *p_ptr };
+            {
+                let node = LockNode::new();
+                SHARED_PAGES.lock(&node).share(block_pa);
+            }
+            let hentry = hkind.entry().with_phys_addr(PhysAddr::new(block_pa));
+            let mapped = unsafe {
+                let mut physalloc = PhysPageAllocator {};
+                let mut vmt = VmTraitImpl {};
+                (*holder_proc.root_table).map_user_2m_replacing_l3(
+                    &mut physalloc,
+                    &mut vmt,
+                    hentry,
+                    va_win,
+                    RootPageTableType::User,
+                )
+            };
+            match mapped {
+                Ok(replaced_l3) => {
+                    if let Some(l3) = replaced_l3 {
+                        old_l3s.push(l3.addr());
+                    }
+                    if record_mapping_2m(holder_proc, va_win, PhysAddr::new(block_pa), hkind).is_err() {
+                        unmap_user_2m(holder_proc.root_table, va_win);
+                        let _ = give_block(block_pa);
+                    }
+                }
+                Err(_) => {
+                    let _ = give_block(block_pa);
+                }
+            }
+        }
+    }
+
+    let q_seq = port::smp::request_epoch();
+    for frame in old_mapping_frames {
+        let node = LockNode::new();
+        if SHARED_PAGES.lock(&node).release(frame) {
+            to_quarantine.push(frame);
+        }
+    }
+    for frame in to_quarantine {
+        crate::swap_arch::quarantine_frame(frame, q_seq);
+    }
+    for l3 in old_l3s {
+        crate::swap_arch::quarantine_frame(l3, q_seq);
+    }
+
+    port::palloc::record_block_promotion();
+    wake_and_clear(segment, true);
+    Ok(PromoteOutcome::Promoted)
+}
+
+fn settle_block(
+    proc: &mut Proc,
+    segment: &SharedSegment,
+    va_win: usize,
+    win_off: usize,
+    block_pa: u64,
+    kind: SegKind,
+) -> Result<Settled, &'static str> {
+    let pa = PhysAddr::new(block_pa);
+    if let Some(l3) = map_active_user_2m(va_win, kind.entry().with_phys_addr(pa))? {
+        crate::swap_arch::quarantine_frame(l3.addr(), port::smp::request_epoch());
+    }
+    if let Err(reason) = record_mapping_2m(proc, va_win, pa, kind) {
+        unmap_user_2m(proc.root_table, va_win);
+        return Err(reason);
+    }
+    if segment
+        .pages
+        .get(win_off)
+        .is_some_and(|found| found.is_block && found.frame == block_pa)
+    {
+        return Ok(Settled::Mapped);
+    }
+    unmap_user_2m(proc.root_table, va_win);
+    proc.mapping_log.remove(va_win);
+    give_block(block_pa);
+    Ok(Settled::Again)
+}
+
 fn settle(
     proc: &mut Proc,
     segment: &SharedSegment,
@@ -428,6 +1006,7 @@ fn settle(
     page: usize,
     frame: u64,
     kind: SegKind,
+    win_off_opt: Option<usize>,
 ) -> Result<Settled, &'static str> {
     let pa = PhysAddr::new(frame);
     map_active_user(va, kind.entry().with_phys_addr(pa))?;
@@ -439,81 +1018,88 @@ fn settle(
     if A_FREE_PASSES_UNDER.with(|armed| armed.replace(false)) {
         let node = LockNode::new();
         let mut counts = SHARED_PAGES.lock(&node);
-        if segment.pages.get(page).is_some_and(|found| found.frame == frame) && segment.pages.remove(page).is_some() {
+        if segment.pages.get(page).is_some_and(|found| !found.is_block && found.frame == frame)
+            && segment.pages.remove(page).is_some()
+        {
             counts.release(frame);
         }
     }
-    if segment.pages.get(page).is_some_and(|found| found.frame == frame) {
+    let still = segment
+        .pages
+        .get(page)
+        .is_some_and(|found| !found.is_block && found.frame == frame)
+        && win_off_opt.is_none_or(|w| !segment.is_promoting(w));
+    if still {
         return Ok(Settled::Mapped);
     }
-    // The free passed: this mapping goes, with its reference.
     unmap_user(proc.root_table, va);
     proc.mapping_log.remove(va);
     give(frame);
     Ok(Settled::Again)
 }
 
-/// `segfree` on a shared segment: the span is freed for every holder.
-/// The map's records in the span come out with the segment's references,
-/// then every holder's leaf and record go under `PROC_TABLE`, one
-/// shootdown follows, and then the mappings' references.  How many
-/// holders' mappings went.
 pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> Result<usize, &'static str> {
     let Some(segment) = segment(id) else { return Err("segfree: segment gone") };
     let (from, to) = (start - base, end - base);
     crate::swap_arch::drain_shared_span(id, from, to);
-    // The map's records in the span — a walk of the pages that exist, so
-    // a terabyte freed with ten pages in it costs ten.
-    let mut pairs: Vec<(usize, u64)> = Vec::new();
+    {
+        let node = LockNode::new();
+        let mut promo = segment.promo.lock(&node);
+        promo.fault_counts.retain(|&w, _| w + PAGE_SIZE_2M <= from || w >= to);
+    }
+    let mut pairs: Vec<(usize, u64, bool)> = Vec::new();
     segment.pages.for_each(|record| {
-        if record.offset >= from && record.offset < to {
-            pairs.push((record.offset, record.frame));
+        if record.is_block {
+            if record.offset >= from && record.offset + PAGE_SIZE_2M <= to {
+                pairs.push((record.offset, record.frame, true));
+            }
+        } else if record.offset >= from && record.offset < to {
+            pairs.push((record.offset, record.frame, false));
         }
     });
-    for &(offset, frame) in &pairs {
+    for &(offset, frame, is_block) in &pairs {
         let node = LockNode::new();
         let mut counts = SHARED_PAGES.lock(&node);
-        // The record out and the segment's reference back in one section:
-        // no touch after this takes a reference on the frame.  A holder's
-        // mapping still counts, so the frame stays until the mappings go.
         if segment.pages.remove(offset).is_some() && counts.release(frame) {
-            let _ = pagealloc::deallocate_physpage(PhysAddr::new(frame));
+            if is_block {
+                let _ = pagealloc::deallocate_physblock(PhysAddr::new(frame));
+            } else {
+                let _ = pagealloc::deallocate_physpage(PhysAddr::new(frame));
+            }
         }
     }
-    // Phase 1, the evictor's: every holder's leaf cleared and record
-    // dropped under the table's lock.
     let node = LockNode::new();
     let mut table = PROC_TABLE.lock(&node);
-    let mut mappings: Vec<u64> = Vec::new();
+    let mut mappings: Vec<(u64, bool)> = Vec::new();
     for proc in table.procs.iter_mut().flatten() {
         if !carries(proc, id) {
             continue;
         }
-        for &(offset, frame) in &pairs {
+        for &(offset, frame, is_block) in &pairs {
             let va = base + offset;
             if proc.mapping_log.get(va).is_none_or(|record| record.phys as u64 != frame) {
                 continue;
             }
-            // SAFETY: `proc.root_table` names this proc's pagealloc'd root
-            // table (the construction invariant).  PROC_TABLE (50) is held,
-            // so the proc cannot be started or swapped on another CPU; if
-            // it is the current proc on this CPU, its TTBR0 is the table
-            // map_to edits.  Clearing a leaf is the unmap; the shootdown
-            // below covers every CPU before any frame goes.
-            unsafe {
-                let mut physalloc = PhysPageAllocator {};
-                let mut vmt = VmTraitImpl {};
-                let _ = (*proc.root_table).map_to(
-                    &mut physalloc,
-                    &mut vmt,
-                    Entry::empty(),
-                    va,
-                    PageSize::Page4K,
-                    RootPageTableType::User,
-                );
+            if is_block {
+                unmap_user_2m(proc.root_table, va);
+            } else {
+                // SAFETY: `proc.root_table` names this proc's pagealloc'd root
+                // table; PROC_TABLE (50) is held.
+                unsafe {
+                    let mut physalloc = PhysPageAllocator {};
+                    let mut vmt = VmTraitImpl {};
+                    let _ = (*proc.root_table).map_to(
+                        &mut physalloc,
+                        &mut vmt,
+                        Entry::empty(),
+                        va,
+                        PageSize::Page4K,
+                        RootPageTableType::User,
+                    );
+                }
             }
             proc.mapping_log.remove(va);
-            mappings.push(frame);
+            mappings.push((frame, is_block));
         }
     }
     drop(table);
@@ -521,8 +1107,12 @@ pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> 
         port::smp::request_shootdown(None);
     }
     let freed = mappings.len();
-    for frame in mappings {
-        give(frame);
+    for (frame, is_block) in mappings {
+        if is_block {
+            give_block(frame);
+        } else {
+            give(frame);
+        }
     }
     Ok(freed)
 }
@@ -606,8 +1196,14 @@ mod tests {
         // Frames of this segment's own — slot, generation, byte offset, high
         // to low — so neither the tests running beside each other nor a
         // segment that had the slot before share a number.
-        let frame = (u64::from(id.slot) << 56) | (u64::from(id.generation) << 24) | offset as u64;
-        segment(id).expect("held").pages.get_or_insert(PageRecord { offset, frame }).expect("placed");
+        let frame = ((u64::from(id.slot) & 0xFF) << 40)
+            | ((u64::from(id.generation) & 0xFFFF) << 24)
+            | (offset as u64 & 0xFF_F000);
+        segment(id)
+            .expect("held")
+            .pages
+            .get_or_insert(PageRecord::page(offset, frame))
+            .expect("placed");
         let node = LockNode::new();
         let mut counts = SHARED_PAGES.lock(&node);
         counts.share_new(frame, 2);
@@ -679,5 +1275,45 @@ mod tests {
         for frame in frames {
             forget(frame);
         }
+    }
+
+    /// Plan 17-03 Task 4 (aarch64 host pins): `PageRecord` block encoding,
+    /// adaptive promotion thresholds (64/128/256/384/448), and the `promoting`
+    /// mark / waiter wake protocol.
+    #[test]
+    fn promotion_thresholds_block_record_and_waiter_wakeup() {
+        let rec = PageRecord::block(0x20_0000, 0x8040_0000);
+        let words = rec.words();
+        assert_eq!(PageRecord::from_words(words[0], words[1]), rec);
+        assert!(rec.is_block);
+
+        let id = attach().expect("a slot");
+        let (slot, pid) = holder("promoa64", id, 512);
+        let seg = segment(id).unwrap();
+
+        // Threshold progression: 1..63 do not trigger; 64, 128, 256, 384, 448 do.
+        for n in 1u16..=450 {
+            let hit = seg.record_window_fault(0);
+            let expected = matches!(n, 64 | 128 | 256 | 384 | 448);
+            assert_eq!(hit, expected, "fault {n}");
+        }
+
+        // Promoting mark registers waiter and wakes it on completion.
+        seg.begin_promoting_for_test(0);
+        assert!(seg.is_promoting(0));
+        let proc_ptr = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)].as_mut().unwrap();
+            core::ptr::addr_of!(*p)
+        };
+        // SAFETY: test owns this mock proc exclusively.
+        assert!(wait_if_promoting(unsafe { &*proc_ptr }, BASE));
+        seg.finish_promoting_for_test(0);
+        assert!(!seg.is_promoting(0));
+        assert!(unsafe { (*proc_ptr).wake_pending.load(core::sync::atomic::Ordering::Acquire) });
+
+        retire(slot, pid);
+        release(id);
     }
 }

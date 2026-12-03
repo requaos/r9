@@ -103,14 +103,17 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
     // Until 2026-11-28 a process that touched the page in that gap was
     // killed as if it had written its text.  Wait the eviction out, then
     // look again: the record is gone, and the page comes back in below.
-    let mut already_mapped = proc.mapping_log.get(page_va).is_some();
+    let mut already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
     if already_mapped && !leaf_present(page_va) {
+        if crate::sharedseg::wait_if_promoting(&proc, page_va) {
+            return;
+        }
         if crate::swap_arch::try_cancel_evicting(&mut proc, page_va) {
             return;
         }
         let node = LockNode::new();
         drop(proc::PROC_TABLE.lock(&node));
-        already_mapped = proc.mapping_log.get(page_va).is_some();
+        already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
     }
 
     if already_mapped {
@@ -384,6 +387,13 @@ pub(crate) fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind
         .map_err(|_| "fault: mapping record failed")
 }
 
+/// Record a 2 MiB block mapping in the proc's log.
+pub(crate) fn record_mapping_2m(proc: &mut Proc, va_win: usize, pa: PhysAddr, kind: SegKind) -> Result<(), &'static str> {
+    proc.mapping_log
+        .insert(MappingRecord::at_2m(va_win, pa.addr() as usize, kind))
+        .map_err(|_| "fault: mapping record failed")
+}
+
 /// Promote an already-mapped clean `SegKind::Data` page to `AllRw`, mark it
 /// dirty, and invalidate its VA (MEM-15, Pitfall 2).  Used by the EL0 write
 /// fault and by `ensure_user_resident(..., writable: true)` before a kernel
@@ -474,14 +484,15 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        if proc.mapping_log.get(page).is_some() {
+        if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
             if !leaf_present(page) {
+                let _ = crate::sharedseg::wait_if_promoting(proc, page);
                 let _ = crate::swap_arch::try_cancel_evicting(proc, page);
             } else {
                 let _ = vm::ensure_user_leaf_accessed(page);
             }
         }
-        let mapped = proc.mapping_log.get(page).is_some();
+        let mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
             Some(SegKind::Text) => {
@@ -591,6 +602,16 @@ pub(crate) fn map_active_user(va: usize, entry: Entry) -> Result<(), &'static st
     vm::root_page_table(RootPageTableType::User)
         .map_to(&mut physalloc, &mut vmt, entry, va, PageSize::Page4K, RootPageTableType::User)
         .map_err(|_| "fault: user map failed")
+}
+
+/// Map a 2 MiB block in the active user table at 2 MiB-aligned `va_win`,
+/// returning any replaced Level 3 table physical address for epoch quarantine.
+pub(crate) fn map_active_user_2m(va_win: usize, entry: Entry) -> Result<Option<PhysAddr>, &'static str> {
+    let mut physalloc = PhysPageAllocator {};
+    let mut vmt = VmTraitImpl {};
+    vm::root_page_table(RootPageTableType::User)
+        .map_user_2m_replacing_l3(&mut physalloc, &mut vmt, entry, va_win, RootPageTableType::User)
+        .map_err(|_| "fault: user 2m map failed")
 }
 
 /// Icache/dcache maintenance after a text page-in, on the USER VA:

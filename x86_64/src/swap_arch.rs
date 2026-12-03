@@ -254,7 +254,7 @@ fn kick_pager() {
 fn swap_snapshot() -> SwapSnapshot {
     let pool = crate::pagealloc::pool_snapshot();
     let total_pages = crate::pagealloc::total_managed_frames() as u64;
-    let free_pages = pool.clean + pool.dirty;
+    let free_pages = pool.clean + pool.dirty + (crate::pagealloc::free_blocks() as u64) * 512;
     let used_pages = total_pages.saturating_sub(free_pages);
     let (kheap_used, kheap_max) = crate::pagealloc::usage_bytes();
     let (store_st, pager_st, qlen) = match engine() {
@@ -298,6 +298,52 @@ pub(crate) fn drain_quarantine_now() -> usize {
 
 fn quarantine_len() -> usize {
     engine().map_or(0, |e| e.quarantine_len())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_QUARANTINE: core::cell::RefCell<alloc::vec::Vec<(u64, u64)>> =
+        const { core::cell::RefCell::new(alloc::vec::Vec::new()) };
+}
+
+/// Queue a freed 4 KiB frame (e.g., an old frame retired by 2 MiB promotion,
+/// MEM-24) into the epoch quarantine so it returns to `PAGE_ALLOC` only after
+/// `epoch_passed(seq)`.
+pub(crate) fn quarantine_frame(pa: u64, seq: u64) {
+    #[cfg(test)]
+    {
+        TEST_QUARANTINE.with(|q| q.borrow_mut().push((pa, seq)));
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(e) = engine() {
+            if e.quarantine_push(PhysAddr::new(pa), seq) {
+                return;
+            }
+            let _ = drain_quarantine_now();
+            if e.quarantine_push(PhysAddr::new(pa), seq) {
+                return;
+            }
+            while !port::smp::epoch_passed(seq) {
+                let _ = port::kproc::sleep_ms(1);
+            }
+        }
+        let _ = crate::pagealloc::deallocate_physpage(PhysAddr::new(pa));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_quarantine_len() -> usize {
+    TEST_QUARANTINE.with(|q| q.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn drain_test_quarantine() {
+    let frames: alloc::vec::Vec<(u64, u64)> =
+        TEST_QUARANTINE.with(|q| core::mem::take(&mut *q.borrow_mut()));
+    for (pa, _) in frames {
+        free_phys_page(pa);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,7 +1153,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     let blk = hand;
                     hand = (hand + 1) % blocks;
                     seg_pages.for_each_in_block_held(blk, |rec| {
-                        if ncand >= max_pick {
+                        if ncand >= max_pick || rec.is_block {
                             return;
                         }
                         let pa = rec.frame;

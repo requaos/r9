@@ -1395,8 +1395,8 @@ fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
 /// meet.
 fn sem_word_pa(proc: &Proc, va: u64) -> Option<u64> {
     let va = va as usize;
-    // A record is one page, and the log finds it by the page.
-    proc.mapping_log.get(va).map(|m| m.phys as u64 + (va - m.va) as u64)
+    crate::maplog::lookup_mapping(&proc.mapping_log, va)
+        .map(|m| m.phys as u64 + (va - m.va) as u64)
 }
 
 /// SEMACQUIRE(37): addr, block.  The donor's syssemacquire (9k
@@ -2478,7 +2478,7 @@ fn sys_segfree(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     };
     let mut page = span.0.start;
     while page < span.0.end {
-        if proc.mapping_log.get(page).is_some_and(|rec| {
+        if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some_and(|rec| {
             !matches!(
                 rec.kind,
                 SegKind::Bss

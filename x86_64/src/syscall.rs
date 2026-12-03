@@ -1257,7 +1257,8 @@ fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
 /// mapping_log — the wait-queue key is the word's PHYSICAL address.
 fn sem_word_pa(proc: &Proc, va: u64) -> Option<u64> {
     let page = va as usize & !(port::mem::PAGE_SIZE_4K - 1);
-    proc.mapping_log.get(page).map(|m| m.phys as u64 + (va - m.va as u64))
+    crate::maplog::lookup_mapping(&proc.mapping_log, page)
+        .map(|m| m.phys as u64 + (va - m.va as u64))
 }
 
 /// SEMACQUIRE(37): addr, block.  Fast path: decrement a positive word
@@ -2176,7 +2177,7 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     };
     let mut page = span.0.start;
     while page < span.0.end {
-        if proc.mapping_log.get(page).is_some_and(|rec| {
+        if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some_and(|rec| {
             !matches!(
                 rec.kind,
                 SegKind::Bss

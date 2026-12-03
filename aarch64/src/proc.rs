@@ -1637,6 +1637,7 @@ impl Proc {
         if rfmem_leave(self) {
             rfmem_wait_arms();
         }
+        crate::sharedseg::wait_ops_idle_for_segments(self.segments.as_ref());
         // The log leaves the proc first, under PROC_TABLE: brk's family
         // arm and the evictor on another CPU reach a log through the
         // table, so once this returns nobody else can be in the old one,
@@ -1647,6 +1648,16 @@ impl Proc {
         let cache = crate::pagealloc::page_cache();
         let image_id = self.text_source.as_ref().map(|source| source.image_id);
         records.for_each(|rec| {
+            if rec.size == port::mem::PAGE_SIZE_2M {
+                unmap_user_2m(self.root_table, rec.va);
+                if release_user_page(rec.phys as u64)
+                    && let Err(err) =
+                        pagealloc::deallocate_physblock(PhysAddr::new(rec.phys as u64))
+                {
+                    println!("proc: deallocate user block {:#x}: {err:?}", rec.phys);
+                }
+                return;
+            }
             let cached = frame_is_cached(image_id, self.pid, self.exec_gen, &rec);
             // SAFETY: self.root_table names this proc's pagealloc'd root
             // table (the construction invariant) — written through its
@@ -1721,15 +1732,28 @@ impl Proc {
     pub fn release_pages(&mut self, start: usize, end: usize) -> usize {
         crate::swap_arch::drain_proc_span(self, start, end);
         let records = self.take_records(start, end);
+        let mut released = 0usize;
         for rec in &records {
+            if rec.size == port::mem::PAGE_SIZE_2M {
+                unmap_user_2m(self.root_table, rec.va);
+                if release_user_page(rec.phys as u64)
+                    && let Err(err) =
+                        pagealloc::deallocate_physblock(PhysAddr::new(rec.phys as u64))
+                {
+                    println!("proc: deallocate user block {:#x}: {err:?}", rec.phys);
+                }
+                released += port::palloc::FRAMES_PER_BLOCK;
+                continue;
+            }
             unmap_user(self.root_table, rec.va);
             if release_user_page(rec.phys as u64)
                 && let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
             {
                 println!("proc: deallocate user page {:#x}: {err:?}", rec.phys);
             }
+            released += 1;
         }
-        records.len()
+        released
     }
 
     /// Exec's first half for the attached segments a new image leaves in
@@ -1741,7 +1765,11 @@ impl Proc {
         let mut records = Vec::new();
         for seg in kept {
             for rec in self.take_records(seg.base, seg.top) {
-                unmap_user(self.root_table, rec.va);
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    unmap_user_2m(self.root_table, rec.va);
+                } else {
+                    unmap_user(self.root_table, rec.va);
+                }
                 records.push(rec);
             }
         }
@@ -1753,10 +1781,18 @@ impl Proc {
     /// process's teardown will not see them (they are off its log).
     pub fn free_detached_pages(&mut self, records: &[MappingRecord]) {
         for rec in records {
-            if release_user_page(rec.phys as u64)
-                && let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
-            {
-                println!("proc: deallocate user page {:#x}: {err:?}", rec.phys);
+            if release_user_page(rec.phys as u64) {
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    if let Err(err) =
+                        pagealloc::deallocate_physblock(PhysAddr::new(rec.phys as u64))
+                    {
+                        println!("proc: deallocate user block {:#x}: {err:?}", rec.phys);
+                    }
+                } else if let Err(err) =
+                    pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
+                {
+                    println!("proc: deallocate user page {:#x}: {err:?}", rec.phys);
+                }
             }
         }
     }
@@ -1767,7 +1803,13 @@ impl Proc {
     pub fn remap_attached_pages(&mut self, records: &[MappingRecord]) -> Result<()> {
         for rec in records {
             let entry = rec.kind.entry().with_phys_addr(PhysAddr::new(rec.phys as u64));
-            crate::fault::map_active_user(rec.va, entry)?;
+            if rec.size == port::mem::PAGE_SIZE_2M {
+                if let Some(l3) = crate::fault::map_active_user_2m(rec.va, entry)? {
+                    crate::swap_arch::quarantine_frame(l3.addr(), port::smp::request_epoch());
+                }
+            } else {
+                crate::fault::map_active_user(rec.va, entry)?;
+            }
             self.mapping_log.insert(*rec).map_err(|_| "exec: attached page record failed")?;
         }
         Ok(())
@@ -3650,7 +3692,15 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
                 return;
             }
             if release_user_page(rec.phys as u64) {
-                if let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64)) {
+                if rec.size == port::mem::PAGE_SIZE_2M {
+                    if let Err(err) =
+                        pagealloc::deallocate_physblock(PhysAddr::new(rec.phys as u64))
+                    {
+                        println!("rfork: unwind deallocate user block {:#x}: {err:?}", rec.phys);
+                    }
+                } else if let Err(err) =
+                    pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
+                {
                     println!("rfork: unwind deallocate user page {:#x}: {err:?}", rec.phys);
                 }
             }
@@ -3721,22 +3771,41 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
     unsafe {
         let mut physalloc = PhysPageAllocator {};
         let mut vmt = VmTraitImpl {};
-        (*child.root_table)
-            .map_to(
-                &mut physalloc,
-                &mut vmt,
-                entry,
-                rec.va,
-                PageSize::Page4K,
-                RootPageTableType::User,
-            )
-            .map_err(|_| "rfork: child shared map failed")?;
+        if rec.size == port::mem::PAGE_SIZE_2M {
+            let replaced = (*child.root_table)
+                .map_user_2m_replacing_l3(
+                    &mut physalloc,
+                    &mut vmt,
+                    entry,
+                    rec.va,
+                    RootPageTableType::User,
+                )
+                .map_err(|_| "rfork: child shared 2m map failed")?;
+            if let Some(l3) = replaced {
+                let _ = pagealloc::deallocate_physpage(l3);
+            }
+        } else {
+            (*child.root_table)
+                .map_to(
+                    &mut physalloc,
+                    &mut vmt,
+                    entry,
+                    rec.va,
+                    PageSize::Page4K,
+                    RootPageTableType::User,
+                )
+                .map_err(|_| "rfork: child shared map failed")?;
+        }
     }
     share_user_page(rec.phys as u64);
     if child.mapping_log.insert(*rec).is_err() {
         // No record, no mapping and no share: the unwind walks records,
         // so a page kept without one would never be released.
-        unmap_user(child.root_table, rec.va);
+        if rec.size == port::mem::PAGE_SIZE_2M {
+            unmap_user_2m(child.root_table, rec.va);
+        } else {
+            unmap_user(child.root_table, rec.va);
+        }
         release_user_page(rec.phys as u64);
         return Err("rfork: child mapping record failed");
     }
@@ -3757,6 +3826,18 @@ pub(crate) fn unmap_user(root_table: *mut RootPageTable, va: usize) {
     unsafe {
         let _ = (*root_table)
             .map_to(&mut physalloc, &mut vmt, Entry::empty(), va, PageSize::Page4K, RootPageTableType::User);
+    }
+}
+
+/// Clear the 2 MiB Level 2 block descriptor at 2 MiB-aligned `va` in `root_table`.
+pub(crate) fn unmap_user_2m(root_table: *mut RootPageTable, va: usize) {
+    if root_table.is_null() {
+        return;
+    }
+    let mut vmt = VmTraitImpl {};
+    // SAFETY: `root_table` names a proc's pagealloc'd root table.
+    unsafe {
+        let _ = (*root_table).unmap_2m(&mut vmt, RootPageTableType::User, va);
     }
 }
 

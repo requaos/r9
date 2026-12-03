@@ -257,7 +257,7 @@ fn kick_pager() {
 fn swap_snapshot() -> SwapSnapshot {
     let pool = pagealloc::pool_snapshot();
     let total_pages = pagealloc::total_managed_frames() as u64;
-    let free_pages = pool.clean + pool.dirty;
+    let free_pages = pool.clean + pool.dirty + (pagealloc::free_blocks() as u64) * 512;
     let used_pages = total_pages.saturating_sub(free_pages);
     let (kheap_used, kheap_max) = pagealloc::usage_bytes();
     let (store_st, pager_st, qlen) = match engine() {
@@ -296,6 +296,29 @@ pub(crate) fn drain_quarantine_now() -> usize {
 
 fn quarantine_len() -> usize {
     engine().map_or(0, |e| e.quarantine_len())
+}
+
+/// Queue a retired 4 KiB frame (e.g., from 2 MiB promotion, MEM-24) into the
+/// epoch quarantine so it returns to `PAGE_ALLOC` only after `epoch_passed(seq)`.
+pub(crate) fn quarantine_frame(pa: u64, seq: u64) {
+    #[cfg(not(test))]
+    {
+        if let Some(e) = engine() {
+            if e.quarantine_push(PhysAddr::new(pa), seq) {
+                return;
+            }
+            let _ = drain_quarantine_now();
+            if e.quarantine_push(PhysAddr::new(pa), seq) {
+                return;
+            }
+            while !port::smp::epoch_passed(seq) {
+                let _ = port::kproc::sleep_ms(1);
+            }
+        }
+        let _ = pagealloc::deallocate_physpage(PhysAddr::new(pa));
+    }
+    #[cfg(test)]
+    let _ = (pa, seq);
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,7 +1143,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     let blk = hand;
                     hand = (hand + 1) % blocks;
                     seg_pages.for_each_in_block_held(blk, |rec| {
-                        if ncand >= max_pick {
+                        if ncand >= max_pick || rec.is_block {
                             return;
                         }
                         let pa = rec.frame;

@@ -137,17 +137,22 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
     let page_va = va & !(PAGE_SIZE_4K - 1);
 
     // A fault on an already-mapped page is a protection violation, except:
+    // (0) 2 MiB promotion in flight (`promoting` cleared the leaves while
+    //     keeping the records — block until promotion finishes, MEM-24),
     // (1) Pass A in flight (`evicting` cleared the leaf while keeping the
     //     record — cancel Pass A and restore the leaf, plan 17-02), or
     // (2) a kernel write to an untouched Data page promotes it to dirty.
     // If Pass B completed while we raced, `mapping_log` is now empty and we
     // fall through to page-in from swap.
-    let mut already_mapped = proc.mapping_log.get(page_va).is_some();
+    let mut already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
     if already_mapped {
+        if crate::sharedseg::wait_if_promoting(&proc, page_va) {
+            return;
+        }
         if crate::swap_arch::try_cancel_evicting(&mut proc, page_va) {
             return;
         }
-        already_mapped = proc.mapping_log.get(page_va).is_some();
+        already_mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page_va).is_some();
     }
     if already_mapped {
         if err.write && segments.classify(va) == Some(SegKind::Data) {
@@ -160,9 +165,7 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         // A write to a read-only attached segment's page is the guard
         // page of a thread stack (plan 09-05): named as what it is.
         let guard = err.write
-            && proc
-                .mapping_log
-                .get(page_va)
+            && crate::maplog::lookup_mapping(&proc.mapping_log, page_va)
                 .is_some_and(|rec| rec.kind == SegKind::AttachedReadOnly);
         let access = match (err.write, guard) {
             (true, true) => "write to a read-only segment",
@@ -211,6 +214,40 @@ pub(crate) fn map_user_leaf(proc: &mut Proc, page_va: usize, pa: u64, leaf: u64)
         proc.mapping_tables.push(c);
     }
     Ok(())
+}
+
+/// Map a 2 MiB-aligned block `pa` at 2 MiB-aligned `va_win` with `leaf`.
+/// Returns any replaced (empty) PT page PA after removing it from
+/// `proc.mapping_tables`.
+pub(crate) fn map_user_leaf_2m(
+    proc: &mut Proc,
+    va_win: usize,
+    pa: u64,
+    leaf: u64,
+) -> Result<Option<u64>, &'static str> {
+    let (created, replaced_pt) = super::pml4_map_user_2m(proc.pml4_pa, va_win, pa, leaf)
+        .map_err(|_| "fault: user 2m map failed")?;
+    for c in created.into_iter().flatten() {
+        proc.mapping_tables.push(c);
+    }
+    if let Some(pt) = replaced_pt
+        && let Some(pos) = proc.mapping_tables.iter().position(|&p| p == pt)
+    {
+        proc.mapping_tables.swap_remove(pos);
+    }
+    Ok(replaced_pt)
+}
+
+/// Record a 2 MiB block mapping in the proc's log.
+pub(crate) fn record_mapping_2m(
+    proc: &mut Proc,
+    va_win: usize,
+    pa: u64,
+    kind: SegKind,
+) -> Result<(), &'static str> {
+    proc.mapping_log
+        .insert(MappingRecord::at_2m(va_win, pa as usize, kind))
+        .map_err(|_| "fault: mapping record failed")
 }
 
 /// The cache key for an image page (text is image-shared; data is
@@ -472,10 +509,11 @@ pub(crate) fn ensure_user_resident(
     }
     let mut page = start & !(PAGE_SIZE_4K - 1);
     while page < end {
-        if proc.mapping_log.get(page).is_some() {
+        if crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some() {
+            let _ = crate::sharedseg::wait_if_promoting(proc, page);
             let _ = crate::swap_arch::try_cancel_evicting(proc, page);
         }
-        let mapped = proc.mapping_log.get(page).is_some();
+        let mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
             Some(SegKind::Text) => {
