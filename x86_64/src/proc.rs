@@ -241,6 +241,13 @@ pub(crate) const PTE_A: u64 = 1 << 5;
 /// Hardware dirty bit: the CPU sets it on the first store to a present,
 /// writable user page (MEM-15, D-15).
 pub(crate) const PTE_D: u64 = 1 << 6;
+/// Page-size bit in a Page Directory entry: maps a 2 MiB superpage directly
+/// without a Page Table (MEM-24).
+pub(crate) const PTE_PS: u64 = 1 << 7;
+/// Offset mask within one 2 MiB window.
+pub(crate) const PAGE_MASK_2M: usize = port::mem::PAGE_SIZE_2M - 1;
+/// Physical base mask of a 2 MiB PD leaf entry (bits 21..51).
+pub(crate) const PTE_2M_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
 /// The frame address inside a page-table entry (the flags are its low 12
 /// bits).
 const PTE_FRAME: u64 = 0x000f_ffff_ffff_f000;
@@ -306,6 +313,11 @@ impl MappingRecord {
     /// The record of one user page: `va` is the page's address.
     pub const fn at(va: usize, phys: usize, kind: SegKind) -> Self {
         Self { va, phys, size: PAGE_SIZE_4K, kind }
+    }
+
+    /// The record of one 2 MiB user block: `va` and `phys` are 2 MiB-aligned.
+    pub const fn at_2m(va: usize, phys: usize, kind: SegKind) -> Self {
+        Self { va, phys, size: port::mem::PAGE_SIZE_2M, kind }
     }
 }
 
@@ -619,6 +631,31 @@ pub(crate) fn free_phys_page(pa: u64) {
     }
 }
 
+/// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).
+#[cfg(not(test))]
+pub(crate) fn alloc_phys_block() -> Result<u64> {
+    let pa = crate::pagealloc::allocate_physblock()
+        .map(|p| p.addr())
+        .map_err(|_| "block alloc failed")?;
+    Ok(pa)
+}
+
+/// Return a live 2 MiB block to the block class (MEM-24).
+#[cfg(not(test))]
+pub(crate) fn free_phys_block(base: u64) {
+    if let Err(err) = crate::pagealloc::deallocate_physblock(PhysAddr::new(base)) {
+        println!("proc: deallocate block {base:#x}: {err:?}");
+    }
+}
+
+/// Convert a live 2 MiB block in place into 512 active 4 KiB frames (MEM-24).
+#[cfg(not(test))]
+pub(crate) fn demote_phys_block(base: u64) {
+    if let Err(err) = crate::pagealloc::demote_physblock(PhysAddr::new(base)) {
+        println!("proc: demote block {base:#x}: {err:?}");
+    }
+}
+
 /// Zero one full page through the alias.
 fn zero_page(pa: u64) {
     // SAFETY: pa names a freshly-allocated owned page (the seam's
@@ -657,11 +694,78 @@ pub(crate) fn alloc_phys_page() -> Result<u64> {
 
 #[cfg(test)]
 pub(crate) fn free_phys_page(pa: u64) {
+    let handled = DEMOTED_BLOCKS.with(|d| {
+        let mut list = d.borrow_mut();
+        for idx in 0..list.len() {
+            let (base, ref mut rem) = list[idx];
+            if pa >= base && pa < base + port::mem::PAGE_SIZE_2M as u64 {
+                *rem -= 1;
+                if *rem == 0 {
+                    list.swap_remove(idx);
+                    free_phys_block(base);
+                }
+                return true;
+            }
+        }
+        false
+    });
+    if handled {
+        return;
+    }
     use alloc::alloc::{Layout, dealloc};
     let layout = Layout::from_size_align(PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap();
     // SAFETY: pa was produced by this seam's alloc with this layout.
     unsafe { dealloc(pa as *mut u8, layout) };
     FRAMES_OUT.with(|out| out.set(out.get() - 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static BLOCKS_OUT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static MOCK_BLOCK_LIMIT: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static DEMOTED_BLOCKS: core::cell::RefCell<alloc::vec::Vec<(u64, usize)>> =
+        const { core::cell::RefCell::new(alloc::vec::Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn blocks_outstanding() -> usize {
+    BLOCKS_OUT.with(|out| out.get())
+}
+
+#[cfg(test)]
+pub(crate) fn set_mock_block_limit(limit: Option<usize>) {
+    MOCK_BLOCK_LIMIT.with(|l| l.set(limit));
+}
+
+#[cfg(test)]
+pub(crate) fn alloc_phys_block() -> Result<u64> {
+    use alloc::alloc::{Layout, alloc_zeroed};
+    let blocked = MOCK_BLOCK_LIMIT.with(|l| l.get().is_some_and(|cap| blocks_outstanding() >= cap));
+    if blocked {
+        return Err("block alloc failed");
+    }
+    let layout = Layout::from_size_align(port::mem::PAGE_SIZE_2M, port::mem::PAGE_SIZE_2M).unwrap();
+    // SAFETY: the layout is valid and nonzero-sized (2 MiB aligned).
+    let p = unsafe { alloc_zeroed(layout) } as u64;
+    if p == 0 {
+        return Err("block alloc failed");
+    }
+    BLOCKS_OUT.with(|out| out.set(out.get() + 1));
+    Ok(p)
+}
+
+#[cfg(test)]
+pub(crate) fn free_phys_block(base: u64) {
+    use alloc::alloc::{Layout, dealloc};
+    let layout = Layout::from_size_align(port::mem::PAGE_SIZE_2M, port::mem::PAGE_SIZE_2M).unwrap();
+    // SAFETY: base was produced by alloc_phys_block with this layout.
+    unsafe { dealloc(base as *mut u8, layout) };
+    BLOCKS_OUT.with(|out| out.set(out.get() - 1));
+}
+
+#[cfg(test)]
+pub(crate) fn demote_phys_block(base: u64) {
+    DEMOTED_BLOCKS.with(|d| d.borrow_mut().push((base, port::palloc::FRAMES_PER_BLOCK)));
 }
 
 // ---------------------------------------------------------------------------
@@ -701,7 +805,19 @@ pub(crate) fn invlpg(va: usize) {
 }
 
 #[cfg(test)]
-pub(crate) fn invlpg(_va: usize) {}
+thread_local! {
+    static LAST_INVLPG: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn invlpg(va: usize) {
+    LAST_INVLPG.with(|slot| slot.set(Some(va)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_invlpg() -> Option<usize> {
+    LAST_INVLPG.with(|slot| slot.replace(None))
+}
 
 /// Map the 4 KiB page `pa` at `va` in the table rooted at `pml4_pa`
 /// with leaf flags `leaf` (PTE_USER_*).  Allocates missing
@@ -709,7 +825,8 @@ pub(crate) fn invlpg(_va: usize) {}
 /// reachable); returns the pages the walk CREATED (intermediates the
 /// CALLER must record for the owning proc's exit free — a walk failure
 /// frees them itself, leaving no leaks).  A present-leaf replacement
-/// invalidates the VA.
+/// invalidates the VA.  Refuses to descend through a 2 MiB `PTE_PS`
+/// leaf (caller must demote first).
 pub(crate) fn pml4_map_user(
     pml4_pa: u64,
     va: usize,
@@ -725,21 +842,14 @@ pub(crate) fn pml4_map_user(
         let next = {
             let e = table_entry(table_pa, idx);
             if e & PTE_P != 0 {
+                if level == 2 && (e & PTE_PS != 0) {
+                    return Err("pml4_map_user: 2 MiB leaf present at VA");
+                }
                 e & 0x000f_ffff_ffff_f000
             } else {
                 let np = match alloc_phys_page() {
                     Ok(np) => np,
                     Err(msg) => {
-                        // A walk failure frees its own intermediates
-                        // (17-01, the WR-03 OOM-release family — this
-                        // doc's "leaving no leaks" contract, now true):
-                        // each created page is unlinked from the entry
-                        // this call wrote into its parent and freed,
-                        // innermost first.  No invlpg: the VA was
-                        // unmapped before the call, so no CPU's TLB can
-                        // hold a translation through these just-written
-                        // entries (a translation for an invalid entry is
-                        // never installed, on any CPU).
                         for l in (0..level).rev() {
                             let pidx = (va >> (39 - 9 * l)) & 0x1ff;
                             let parent = if l == 0 { pml4_pa } else { created[l - 1].unwrap() };
@@ -765,9 +875,74 @@ pub(crate) fn pml4_map_user(
     Ok(created)
 }
 
+/// Map the 2 MiB-aligned block `pa` at 2 MiB-aligned `va` in `pml4_pa` with
+/// leaf flags `leaf` (`PTE_PS` is added here).  Returns `(created, replaced_pt)`
+/// where `created` holds any newly allocated PDPT/PD tables and `replaced_pt`
+/// holds the physical address of an existing PT page that was replaced at the
+/// PD slot (the caller removes it from `mapping_tables` and frees it once no
+/// CPU can walk it).
+pub(crate) fn pml4_map_user_2m(
+    pml4_pa: u64,
+    va: usize,
+    pa: u64,
+    leaf: u64,
+) -> Result<([Option<u64>; 2], Option<u64>)> {
+    if va & PAGE_MASK_2M != 0 || pa & (PAGE_MASK_2M as u64) != 0 {
+        return Err("pml4_map_user_2m: unaligned VA or PA");
+    }
+    let mut created: [Option<u64>; 2] = [None, None];
+    let inter = PTE_P | PTE_RW | PTE_US;
+    let mut table_pa = pml4_pa;
+    for level in 0..2 {
+        let shift = 39 - 9 * level;
+        let idx = (va >> shift) & 0x1ff;
+        let next = {
+            let e = table_entry(table_pa, idx);
+            if e & PTE_P != 0 {
+                e & 0x000f_ffff_ffff_f000
+            } else {
+                let np = match alloc_phys_page() {
+                    Ok(np) => np,
+                    Err(msg) => {
+                        for l in (0..level).rev() {
+                            let pidx = (va >> (39 - 9 * l)) & 0x1ff;
+                            let parent = if l == 0 { pml4_pa } else { created[l - 1].unwrap() };
+                            set_table_entry(parent, pidx, 0);
+                            free_phys_page(created[l].unwrap());
+                        }
+                        return Err(msg);
+                    }
+                };
+                created[level] = Some(np);
+                set_table_entry(table_pa, idx, np | inter);
+                np
+            }
+        };
+        table_pa = next;
+    }
+    let pd_idx = (va >> 21) & 0x1ff;
+    let old = table_entry(table_pa, pd_idx);
+    let replaced_pt = if old & PTE_P != 0 && old & PTE_PS == 0 {
+        Some(old & PTE_FRAME)
+    } else {
+        None
+    };
+    let entry = (pa & PTE_2M_ADDR_MASK) | PTE_PS | leaf;
+    // SAFETY: `table_pa` is a live PD page and `pd_idx < 512`.
+    unsafe {
+        let slot = phys_ptr_mut(table_pa).cast::<AtomicU64>().add(pd_idx);
+        (*slot).store(entry, Ordering::Release);
+    }
+    if old & PTE_P != 0 {
+        invlpg(va);
+    }
+    Ok((created, replaced_pt))
+}
+
 /// The PML4 slots of the user half (the canonical low half, VAs below
 /// 0x0000_8000_0000_0000).  Every table under them was created by
-/// pml4_map_user and recorded in the owning proc's mapping_tables.
+/// pml4_map_user / pml4_map_user_2m and recorded in the owning proc's
+/// mapping_tables.
 const USER_PML4_SLOTS: usize = 256;
 
 /// Clear every user-half entry of the root at `pml4_pa` (the
@@ -787,8 +962,9 @@ fn unlink_user_half(pml4_pa: u64) {
     }
 }
 
-/// Clear the 4 KiB leaf at `va` (if present).  Returns true when a
-/// mapping existed (the caller's free-side bookkeeping).
+/// Clear the 4 KiB leaf at `va` (if present).  Never clears a 2 MiB `PTE_PS`
+/// leaf (use [`pml4_unmap_user_2m`] for whole-block unmap).  Returns true when
+/// a 4 KiB mapping existed.
 pub(crate) fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
     let mut table_pa = pml4_pa;
     for level in 0..3 {
@@ -796,6 +972,9 @@ pub(crate) fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
         let idx = (va >> shift) & 0x1ff;
         let e = table_entry(table_pa, idx);
         if e & PTE_P == 0 {
+            return false;
+        }
+        if level == 2 && (e & PTE_PS != 0) {
             return false;
         }
         table_pa = e & 0x000f_ffff_ffff_f000;
@@ -810,8 +989,37 @@ pub(crate) fn pml4_unmap_user(pml4_pa: u64, va: usize) -> bool {
     true
 }
 
-/// The 8-byte leaf PTE slot for `va`, or `None` when a level is absent.
-pub(crate) fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
+/// Clear the 2 MiB `PTE_PS` leaf at 2 MiB-aligned `va`.  Returns true when a
+/// 2 MiB leaf was present and cleared.
+pub(crate) fn pml4_unmap_user_2m(pml4_pa: u64, va: usize) -> bool {
+    if va & PAGE_MASK_2M != 0 {
+        return false;
+    }
+    let mut table_pa = pml4_pa;
+    for level in 0..2 {
+        let shift = 39 - 9 * level;
+        let idx = (va >> shift) & 0x1ff;
+        let e = table_entry(table_pa, idx);
+        if e & PTE_P == 0 {
+            return false;
+        }
+        table_pa = e & PTE_FRAME;
+    }
+    let pd_idx = (va >> 21) & 0x1ff;
+    let e = table_entry(table_pa, pd_idx);
+    if e & PTE_P == 0 || e & PTE_PS == 0 {
+        return false;
+    }
+    set_table_entry(table_pa, pd_idx, 0);
+    invlpg(va);
+    true
+}
+
+/// The 8-byte leaf entry slot and mapped page size (`4 KiB` or `2 MiB`) for
+/// `va`, or `None` when an upper level is absent.  If the PD entry has
+/// `PTE_PS` set, returns that PD entry slot and `PAGE_SIZE_2M` for any VA
+/// inside the 2 MiB window.
+pub(crate) fn pml4_leaf_slot_with_size(pml4_pa: u64, va: usize) -> Option<(*mut u64, usize)> {
     let mut table_pa = pml4_pa;
     for level in 0..3 {
         let shift = 39 - 9 * level;
@@ -820,23 +1028,149 @@ pub(crate) fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
         if e & PTE_P == 0 {
             return None;
         }
+        if level == 2 && (e & PTE_PS != 0) {
+            // SAFETY: `table_pa` is a live PD page and `idx < 512`.
+            let slot = unsafe { phys_ptr_mut(table_pa).cast::<u64>().add(idx) };
+            return Some((slot, port::mem::PAGE_SIZE_2M));
+        }
         table_pa = e & 0x000f_ffff_ffff_f000;
     }
     let idx = (va >> 12) & 0x1ff;
     // SAFETY: `table_pa` names a page-allocated page table (the pml4 walk
     // allocated every level) and `idx < 512`; the returned slot is the
     // 8-byte-aligned leaf entry inside that page.
-    Some(unsafe { phys_ptr_mut(table_pa).cast::<u64>().add(idx) })
+    Some((unsafe { phys_ptr_mut(table_pa).cast::<u64>().add(idx) }, PAGE_SIZE_4K))
 }
 
-/// Clear the leaf PTE at `slot` atomically (`swap(0, AcqRel)`) and return
-/// the old entry (MEM-15, T-05-34).  The caller inspects `PTE_D` before
-/// releasing `PROC_TABLE`.
+/// The 8-byte leaf PTE slot for `va`, or `None` when a level is absent.  For a
+/// VA inside a 2 MiB promoted window this returns the PD block slot; 4 KiB
+/// [`pte_swap_zero`] refuses to clear a `PTE_PS` slot.
+pub(crate) fn pml4_leaf_slot(pml4_pa: u64, va: usize) -> Option<*mut u64> {
+    pml4_leaf_slot_with_size(pml4_pa, va).map(|(slot, _)| slot)
+}
+
+/// Demote the 2 MiB `PTE_PS` leaf at 2 MiB-aligned `va` in place using a
+/// caller-supplied zeroed PT page `pt_pa`.  Populates all 512 4 KiB PTEs to
+/// the block's frames with identical permissions before atomically replacing
+/// the PD entry, then issues `invlpg(va)`.
+pub(crate) fn pml4_demote_user_2m_with_table(
+    pml4_pa: u64,
+    va: usize,
+    pt_pa: u64,
+) -> Result<()> {
+    if va & PAGE_MASK_2M != 0 {
+        return Err("demote: unaligned VA");
+    }
+    let mut table_pa = pml4_pa;
+    for level in 0..2 {
+        let shift = 39 - 9 * level;
+        let idx = (va >> shift) & 0x1ff;
+        let e = table_entry(table_pa, idx);
+        if e & PTE_P == 0 {
+            return Err("demote: missing upper table");
+        }
+        table_pa = e & PTE_FRAME;
+    }
+    let pd_idx = (va >> 21) & 0x1ff;
+    let old = table_entry(table_pa, pd_idx);
+    if old & PTE_P == 0 || old & PTE_PS == 0 {
+        return Err("demote: PD entry is not a 2 MiB leaf");
+    }
+    let base_pa = old & PTE_2M_ADDR_MASK;
+    let leaf_flags = old & (PTE_P | PTE_RW | PTE_US | PTE_A | PTE_D | PTE_NX);
+    for i in 0..512usize {
+        let frame_pa = base_pa + (i as u64) * PAGE_SIZE_4K as u64;
+        set_table_entry(pt_pa, i, (frame_pa & PTE_FRAME) | leaf_flags);
+    }
+    let new_pde = (pt_pa & PTE_FRAME) | PTE_P | PTE_RW | PTE_US;
+    // SAFETY: `table_pa` is a live PD page and `pd_idx < 512`; Release store
+    // orders all 512 PTE writes above before any CPU can walk `pt_pa`.
+    unsafe {
+        let slot = phys_ptr_mut(table_pa).cast::<AtomicU64>().add(pd_idx);
+        (*slot).store(new_pde, Ordering::Release);
+    }
+    invlpg(va);
+    Ok(())
+}
+
+/// Allocate one PT page and demote the 2 MiB leaf at `va` in place.  Returns
+/// the new PT page's physical address so the caller records it in
+/// `mapping_tables`; on OOM leaves the 2 MiB leaf untouched.
+pub(crate) fn pml4_demote_user_2m(pml4_pa: u64, va: usize) -> Result<u64> {
+    let pt_pa = alloc_phys_page()?;
+    if let Err(err) = pml4_demote_user_2m_with_table(pml4_pa, va, pt_pa) {
+        free_phys_page(pt_pa);
+        return Err(err);
+    }
+    Ok(pt_pa)
+}
+
+/// If the PD entry covering `va` points to a 4 KiB PT page whose 512 entries
+/// are all zero, unlink it from the PD, invalidate, and return its physical
+/// address for the caller to drop from `mapping_tables` and free.
+pub(crate) fn pml4_reclaim_empty_pt(pml4_pa: u64, va: usize) -> Option<u64> {
+    let mut table_pa = pml4_pa;
+    for level in 0..2 {
+        let shift = 39 - 9 * level;
+        let idx = (va >> shift) & 0x1ff;
+        let e = table_entry(table_pa, idx);
+        if e & PTE_P == 0 {
+            return None;
+        }
+        table_pa = e & PTE_FRAME;
+    }
+    let pd_idx = (va >> 21) & 0x1ff;
+    let e = table_entry(table_pa, pd_idx);
+    if e & PTE_P == 0 || e & PTE_PS != 0 {
+        return None;
+    }
+    let pt_pa = e & PTE_FRAME;
+    for i in 0..512 {
+        if table_entry(pt_pa, i) != 0 {
+            return None;
+        }
+    }
+    set_table_entry(table_pa, pd_idx, 0);
+    invlpg(va & !PAGE_MASK_2M);
+    Some(pt_pa)
+}
+
+/// Clear a 4 KiB leaf PTE at `slot` atomically and return the old entry
+/// (MEM-15, T-05-34).  Refuses to clear a 2 MiB `PTE_PS` entry (returns 0
+/// without mutating the slot) so no 4 KiB path can clear a whole 2 MiB block.
 pub(crate) fn pte_swap_zero(slot: *mut u64) -> u64 {
     // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table;
     // AtomicU64's representation is the PTE word and the table is only
     // edited under PROC_TABLE (this path) or by the owning CPU.
-    unsafe { (&*(slot as *const AtomicU64)).swap(0, Ordering::AcqRel) }
+    let atom = unsafe { &*(slot as *const AtomicU64) };
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || (cur & PTE_PS) != 0 {
+            return 0;
+        }
+        match atom.compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(old) => return old,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Clear a 2 MiB `PTE_PS` block entry at `slot` atomically and return the old
+/// entry (whole-block Pass A / promotion / whole-window unmap).  Refuses a
+/// non-`PTE_PS` entry (returns 0 without mutating the slot).
+pub(crate) fn pte_swap_zero_block(slot: *mut u64) -> u64 {
+    // SAFETY: `slot` is an 8-byte-aligned PD entry in a live page table.
+    let atom = unsafe { &*(slot as *const AtomicU64) };
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || (cur & PTE_PS) == 0 {
+            return 0;
+        }
+        match atom.compare_exchange_weak(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(old) => return old,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 /// Restore a previously swapped leaf entry (the dirty-race abort or Pass A cancel).
@@ -6111,5 +6445,111 @@ mod attach_tests {
             assert_eq!(p.state, ProcState::Ready, "pipe_wake readies a blocked kproc");
             assert!(p.wake_pending.load(Ordering::Acquire));
         }
+    }
+
+    /// Plan 17-03 Task 3 pins on mock tables (x86_64):
+    /// 1. 2 MiB leaf maps 512 pages RO or RW as its SegKind says;
+    /// 2. `pml4_leaf_slot` on an interior VA answers the PD block entry, and
+    ///    4 KiB `pte_swap_zero` / `pml4_unmap_user` never clears a `PTE_PS`
+    ///    entry (only `pte_swap_zero_block` / `pml4_unmap_user_2m` does);
+    /// 3. replacing an empty PT with a 2 MiB leaf returns the PT PA for
+    ///    reclaim, and `pml4_reclaim_empty_pt` frees an emptied PT;
+    /// 4. in-place demotion yields 512 4 KiB leaves to the same frames with
+    ///    matching permissions, clears `PTE_PS`, and issues `invlpg` in the
+    ///    window.
+    #[test]
+    fn leaf_2m_walkers_swap_zero_guard_and_in_place_demotion() {
+        let before = frames_outstanding();
+        let pml4_pa = alloc_phys_page().expect("pml4");
+        let base_va: usize = 0x0000_0020_0000_0000; // 2 MiB-aligned
+        let block_pa: u64 = 0x0000_0000_0420_0000; // 2 MiB-aligned
+
+        // First map one 4 KiB page in the window so a PT page exists, then
+        // unmap it so the PT is empty; promoting to 2 MiB returns that PT PA.
+        let created_4k = pml4_map_user(pml4_pa, base_va + 3 * PAGE_SIZE_4K, 0x10_0000, SegKind::Attached.pte())
+            .expect("initial 4k map");
+        let old_pt = created_4k[2].expect("PT created");
+        assert!(pml4_unmap_user(pml4_pa, base_va + 3 * PAGE_SIZE_4K));
+
+        // Promote with RW permissions (SegKind::Attached).
+        let (created_2m, replaced_pt) =
+            pml4_map_user_2m(pml4_pa, base_va, block_pa, SegKind::Attached.pte()).expect("map 2m rw");
+        assert_eq!(created_2m, [None, None], "PDPT and PD already existed");
+        assert_eq!(replaced_pt, Some(old_pt), "empty PT returned for reclaim");
+        free_phys_page(old_pt);
+
+        // Interior VA resolves to the PD block entry with size 2 MiB.
+        let interior = base_va + 321 * PAGE_SIZE_4K;
+        let (slot_base, sz_base) = pml4_leaf_slot_with_size(pml4_pa, base_va).expect("base slot");
+        let (slot_int, sz_int) = pml4_leaf_slot_with_size(pml4_pa, interior).expect("interior slot");
+        assert_eq!(sz_base, port::mem::PAGE_SIZE_2M);
+        assert_eq!(sz_int, port::mem::PAGE_SIZE_2M);
+        assert_eq!(slot_base, slot_int, "every page in the window shares the PD entry");
+        assert_eq!(pml4_leaf_slot(pml4_pa, interior), Some(slot_base));
+
+        let entry = pte_load(slot_base);
+        assert_ne!(entry & PTE_PS, 0);
+        assert_ne!(entry & PTE_RW, 0, "Attached is writable");
+        assert_eq!(entry & PTE_2M_ADDR_MASK, block_pa);
+
+        // 4 KiB pte_swap_zero and pml4_unmap_user refuse to nuke a 2 MiB leaf.
+        assert_eq!(pte_swap_zero(slot_int), 0, "4 KiB swap_zero must not clear PTE_PS");
+        assert_eq!(pte_load(slot_base), entry, "2 MiB leaf stays intact");
+        assert!(!pml4_unmap_user(pml4_pa, interior), "4 KiB unmap refuses PTE_PS");
+        assert_eq!(pte_load(slot_base), entry);
+        assert!(pml4_map_user(pml4_pa, interior, 0x20_0000, SegKind::Attached.pte()).is_err());
+
+        // Demote in place: yields 512 4 KiB leaves to the exact same frames.
+        take_last_invlpg();
+        let new_pt = pml4_demote_user_2m(pml4_pa, base_va).expect("demote 2m");
+        let inv = take_last_invlpg().expect("demote issues invlpg");
+        assert!(inv >= base_va && inv < base_va + port::mem::PAGE_SIZE_2M);
+
+        for i in 0..512usize {
+            let va = base_va + i * PAGE_SIZE_4K;
+            let (slot, sz) = pml4_leaf_slot_with_size(pml4_pa, va).expect("4k leaf after demote");
+            assert_eq!(sz, PAGE_SIZE_4K);
+            let e = pte_load(slot);
+            assert_eq!(e & PTE_PS, 0, "no PTE_PS on 4 KiB leaf");
+            assert_ne!(e & PTE_P, 0);
+            assert_ne!(e & PTE_RW, 0);
+            assert_eq!(e & 0x000f_ffff_ffff_f000, block_pa + (i as u64) * PAGE_SIZE_4K as u64);
+        }
+
+        // Unmap all 512 pages and reclaim the empty PT page.
+        for i in 0..512usize {
+            assert!(pml4_unmap_user(pml4_pa, base_va + i * PAGE_SIZE_4K));
+        }
+        assert_eq!(pml4_reclaim_empty_pt(pml4_pa, base_va), Some(new_pt));
+        free_phys_page(new_pt);
+
+        // Read-only 2 MiB leaf (SegKind::AttachedReadOnly) + explicit block unmap.
+        let ro_va = base_va + port::mem::PAGE_SIZE_2M;
+        let (created_ro, replaced_ro) =
+            pml4_map_user_2m(pml4_pa, ro_va, block_pa, SegKind::AttachedReadOnly.pte())
+                .expect("map 2m ro");
+        assert_eq!(created_ro, [None, None]);
+        assert_eq!(replaced_ro, None);
+        let ro_slot = pml4_leaf_slot(pml4_pa, ro_va + 7 * PAGE_SIZE_4K).expect("ro slot");
+        let ro_e = pte_load(ro_slot);
+        assert_ne!(ro_e & PTE_PS, 0);
+        assert_eq!(ro_e & PTE_RW, 0, "AttachedReadOnly clears PTE_RW");
+        let cleared = pte_swap_zero_block(ro_slot);
+        assert_eq!(cleared, ro_e);
+        assert_eq!(pte_load(ro_slot), 0);
+
+        // Map again and clear with pml4_unmap_user_2m (records invlpg).
+        let _ = pml4_map_user_2m(pml4_pa, ro_va, block_pa, SegKind::AttachedReadOnly.pte()).unwrap();
+        take_last_invlpg();
+        assert!(pml4_unmap_user_2m(pml4_pa, ro_va));
+        assert_eq!(take_last_invlpg(), Some(ro_va));
+        assert!(!pml4_unmap_user_2m(pml4_pa, ro_va));
+
+        // Clean up PDPT, PD, and PML4.
+        for table in created_4k.into_iter().take(2).flatten() {
+            free_phys_page(table);
+        }
+        free_phys_page(pml4_pa);
+        assert_eq!(frames_outstanding(), before, "no leaked mock table pages");
     }
 }

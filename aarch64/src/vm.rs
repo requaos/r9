@@ -152,7 +152,7 @@ pub enum Mair {
     Device = 1,
 }
 
-#[derive(Debug, IntoPrimitive, FromPrimitive)]
+#[derive(Debug, PartialEq, Eq, IntoPrimitive, FromPrimitive)]
 #[repr(u8)]
 pub enum AccessPermission {
     #[num_enum(default)]
@@ -717,44 +717,59 @@ impl RootPageTable {
     /// the walk is missing or is not a table.  Allocation-free: the caller
     /// must have established the walk (a prior `map_to`).
     ///
-    /// Used by the RO-text/write-protect machinery (MEM-15): promote a mapped
-    /// data page in the ACTIVE user table, and retarget the reusable kernel
-    /// zeroing alias without a full `map_to` dance.
+    /// Return the leaf entry (Level 2 2 MiB block OR Level 3 4 KiB page) and
+    /// its [`PageSize`] for `va`, allocating nothing.  Returns `None` when any
+    /// upper level is missing or is a non-table entry above Level 2.
+    pub fn leaf_entry_with_size_mut<B: VmTrait>(
+        &mut self,
+        vmt: &B,
+        pgtype: RootPageTableType,
+        va: usize,
+    ) -> Option<(&mut Entry, PageSize)> {
+        let mut table: *mut Table = self;
+        for level in [Level::Level0, Level::Level1, Level::Level2] {
+            // SAFETY: `table` starts at `self` and is replaced only by a
+            // pointer derived from a VALID table entry (checked immediately
+            // below) via the address resolver, which names the child table of
+            // the same live hierarchy.
+            let entry = unsafe { &mut (*table).entries[va_index(va, level)] };
+            if !entry.valid() {
+                return None;
+            }
+            if level == Level::Level2 && !entry.is_table(Level::Level2) {
+                return Some((entry, PageSize::Page2M));
+            }
+            if !entry.is_table(level) {
+                return None;
+            }
+            let next = level.next()?;
+            // SAFETY: `entry` is a valid table descriptor in a live hierarchy.
+            table = unsafe { &mut *vmt.resolve_entry_mut::<Table>(*entry, pgtype, va, next) };
+        }
+        // SAFETY: `table` names the level-3 table reached above; its level-3
+        // slot is the 4 KiB leaf PTE for `va`.
+        Some((unsafe { &mut (*table).entries[va_index(va, Level::Level3)] }, PageSize::Page4K))
+    }
+
+    /// Return the leaf entry for `va` (Level 2 2 MiB block or Level 3 4 KiB
+    /// page), or `None` when any upper level of the walk is missing.
+    /// Allocation-free: the caller must have established the walk.
     pub fn leaf_entry_mut(
         &mut self,
         pgtype: RootPageTableType,
         va: usize,
     ) -> Option<&mut Entry> {
-        let mut table: *mut Table = self;
-        for level in [Level::Level0, Level::Level1, Level::Level2] {
-            // SAFETY: `table` starts at `self` and is replaced only by a
-            // pointer derived from a VALID table entry (checked immediately
-            // below) via the recursive-address resolver, which names the child
-            // table of the same live hierarchy.  The reference lives only
-            // until the next loop iteration; no other handle is live.
-            let entry = unsafe { &mut (*table).entries[va_index(va, level)] };
-            if !entry.valid() || !entry.is_table(level) {
-                return None;
-            }
-            let next = level.next()?;
-            let vmt = VmTraitImpl {};
-            // SAFETY: `entry` is a valid table descriptor in a live hierarchy;
-            // resolve_entry_mut's recursive-address math names its child table.
-            table = unsafe { &mut *vmt.resolve_entry_mut::<Table>(*entry, pgtype, va, next) };
-        }
-        // SAFETY: `table` names the level-2 table reached above; its level-3
-        // slot is the leaf PTE for `va`.
-        Some(unsafe { &mut (*table).entries[va_index(va, Level::Level3)] })
+        let vmt = VmTraitImpl {};
+        self.leaf_entry_with_size_mut(&vmt, pgtype, va).map(|(slot, _)| slot)
     }
 
     /// Walk `self` (whether active or another process's user page table) using
-    /// the temp-recursive slot 511 dance and run `f` on the existing 4 KiB
-    /// leaf descriptor for `va`, allocating nothing.  Returns `None` if any
-    /// table level is missing (or in host tests).
-    pub fn with_user_leaf_mut<R>(
+    /// per-CPU `TTBR0_EL1` switching and run `f` on the existing leaf
+    /// descriptor and its [`PageSize`] for `va`, allocating nothing.
+    pub fn with_user_leaf_with_size_mut<R>(
         &mut self,
         va: usize,
-        f: impl FnOnce(&mut Entry) -> R,
+        f: impl FnOnce(&mut Entry, PageSize) -> R,
     ) -> Option<R> {
         #[cfg(test)]
         {
@@ -767,11 +782,223 @@ impl RootPageTable {
             let mut vmt = VmTraitImpl {};
             let temp = vmt.generate_temp_recursive_address(self);
             let old = vmt.replace_recursive_entry(RootPageTableType::User, temp);
-            let res = self.leaf_entry_mut(RootPageTableType::User, va).map(f);
+            let res = self
+                .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, va)
+                .map(|(slot, sz)| f(slot, sz));
             vmt.write_recursive_entry(RootPageTableType::User, old);
             port::smp::irq_restore(saved_irq);
             res
         }
+    }
+
+    /// Walk `self` (whether active or another process's user page table) using
+    /// per-CPU `TTBR0_EL1` switching and run `f` on the existing leaf
+    /// descriptor for `va`, allocating nothing.  Returns `None` if any table
+    /// level is missing (or in host tests).
+    pub fn with_user_leaf_mut<R>(
+        &mut self,
+        va: usize,
+        f: impl FnOnce(&mut Entry) -> R,
+    ) -> Option<R> {
+        self.with_user_leaf_with_size_mut(va, |slot, _| f(slot))
+    }
+
+    /// Install a Level 2 2 MiB block descriptor at 2 MiB-aligned `va` (creating
+    /// missing L1/L2 tables).  If the Level 2 slot previously held a Level 3
+    /// table descriptor (e.g., promoting an emptied 4 KiB window), returns its
+    /// physical address so the caller can free the replaced Level 3 table once
+    /// no CPU can walk it.
+    pub fn map_user_2m_replacing_l3<A: PageAllocator, B: VmTrait>(
+        &mut self,
+        page_allocator: &mut A,
+        vmtrait_impl: &mut B,
+        entry: Entry,
+        va: usize,
+        pgtype: RootPageTableType,
+    ) -> Result<Option<PhysAddr>, PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE_2M) {
+            return Err(PageTableError::PhysRangeIsNotOnPageBoundary);
+        }
+        let node = LockNode::new();
+        let _kernel_vm_guard =
+            matches!(pgtype, RootPageTableType::Kernel).then(|| KernelVmGuard::lock(&node));
+        let temp_recursive_entry = vmtrait_impl.generate_temp_recursive_address(self);
+        let old_recursive_entry =
+            vmtrait_impl.replace_recursive_entry(pgtype, temp_recursive_entry);
+
+        let result: Result<Option<PhysAddr>, PageTableError> = (|| {
+            let l2_slot = self
+                .next_mut(
+                    page_allocator,
+                    vmtrait_impl,
+                    pgtype,
+                    Level::Level0,
+                    va,
+                    old_recursive_entry,
+                    temp_recursive_entry,
+                )
+                .and_then(|t1| {
+                    t1.next_mut(
+                        page_allocator,
+                        vmtrait_impl,
+                        pgtype,
+                        Level::Level1,
+                        va,
+                        old_recursive_entry,
+                        temp_recursive_entry,
+                    )
+                })
+                .and_then(|t2| t2.entry_mut(Level::Level2, va))?;
+
+            let old = *l2_slot;
+            let replaced_l3 = if old.valid() && old.is_table(Level::Level2) {
+                Some(old.phys_addr())
+            } else {
+                None
+            };
+            // Level 2 block descriptor MUST have page_or_table = false.
+            let block_entry = entry.with_page_or_table(false);
+            vmtrait_impl.write_entry(l2_slot, block_entry);
+            Ok(replaced_l3)
+        })();
+        vmtrait_impl.write_recursive_entry(pgtype, old_recursive_entry);
+        result
+    }
+
+    /// Demote the Level 2 2 MiB block descriptor at 2 MiB-aligned `va` in place
+    /// using a caller-supplied Level 3 table frame `l3_pa`.  Populates all 512
+    /// Level 3 page entries to the block's frames with identical permissions
+    /// before performing Break-Before-Make replacement of the Level 2 slot.
+    pub fn demote_2m_with_table<B: VmTrait>(
+        &mut self,
+        vmtrait_impl: &mut B,
+        l3_pa: PhysAddr,
+        va: usize,
+        pgtype: RootPageTableType,
+    ) -> Result<(), PageTableError> {
+        if !va.is_multiple_of(PAGE_SIZE_2M) {
+            return Err(PageTableError::PhysRangeIsNotOnPageBoundary);
+        }
+        let node = LockNode::new();
+        let _kernel_vm_guard =
+            matches!(pgtype, RootPageTableType::Kernel).then(|| KernelVmGuard::lock(&node));
+        let temp_recursive_entry = vmtrait_impl.generate_temp_recursive_address(self);
+        let old_recursive_entry =
+            vmtrait_impl.replace_recursive_entry(pgtype, temp_recursive_entry);
+
+        let result: Result<(), PageTableError> = (|| {
+            let (l2_slot, sz) = self
+                .leaf_entry_with_size_mut(vmtrait_impl, pgtype, va)
+                .ok_or(PageTableError::EntryIsNotTable)?;
+            if sz != PageSize::Page2M || !l2_slot.valid() || l2_slot.is_table(Level::Level2) {
+                return Err(PageTableError::EntryIsNotTable);
+            }
+            let block_entry = *l2_slot;
+            if !vmtrait_impl.fill_demoted_l3_table(l3_pa, block_entry) {
+                return Err(PageTableError::AllocationFailed(PageAllocError::UnableToMap));
+            }
+            // ARMv8 Break-Before-Make when changing block size (2 MiB -> 4 KiB).
+            vmtrait_impl.write_entry(l2_slot, Entry::empty());
+            let l2_table = Entry::rw_kernel_data()
+                .with_phys_addr(l3_pa)
+                .with_page_or_table(true);
+            vmtrait_impl.write_entry(l2_slot, l2_table);
+            Ok(())
+        })();
+        vmtrait_impl.write_recursive_entry(pgtype, old_recursive_entry);
+        result
+    }
+
+    /// Allocate one Level 3 table frame and demote the 2 MiB block at `va` in
+    /// place.  On allocation failure leaves the Level 2 block untouched.
+    pub fn demote_2m<A: PageAllocator, B: VmTrait>(
+        &mut self,
+        page_allocator: &mut A,
+        vmtrait_impl: &mut B,
+        va: usize,
+        pgtype: RootPageTableType,
+    ) -> Result<PhysAddr, PageTableError> {
+        let l3_pa = page_allocator
+            .alloc_physpage()
+            .map_err(PageTableError::AllocationFailed)?;
+        self.demote_2m_with_table(vmtrait_impl, l3_pa, va, pgtype)?;
+        Ok(l3_pa)
+    }
+
+    /// Clear the Level 2 2 MiB block descriptor at 2 MiB-aligned `va`.  Returns
+    /// `true` if a 2 MiB block leaf was present and cleared.
+    pub fn unmap_2m<B: VmTrait>(
+        &mut self,
+        vmtrait_impl: &mut B,
+        pgtype: RootPageTableType,
+        va: usize,
+    ) -> bool {
+        if !va.is_multiple_of(PAGE_SIZE_2M) {
+            return false;
+        }
+        let node = LockNode::new();
+        let _kernel_vm_guard =
+            matches!(pgtype, RootPageTableType::Kernel).then(|| KernelVmGuard::lock(&node));
+        let temp_recursive_entry = vmtrait_impl.generate_temp_recursive_address(self);
+        let old_recursive_entry =
+            vmtrait_impl.replace_recursive_entry(pgtype, temp_recursive_entry);
+        let cleared = match self.leaf_entry_with_size_mut(vmtrait_impl, pgtype, va) {
+            Some((slot, PageSize::Page2M)) if slot.valid() => {
+                vmtrait_impl.write_entry(slot, Entry::empty());
+                true
+            }
+            _ => false,
+        };
+        vmtrait_impl.write_recursive_entry(pgtype, old_recursive_entry);
+        cleared
+    }
+
+    /// If the Level 2 entry covering `va` points to a Level 3 table whose 512
+    /// entries are all invalid, clear the Level 2 entry and return the Level 3
+    /// table's physical address for reclamation.
+    pub fn reclaim_empty_l3<B: VmTrait>(
+        &mut self,
+        vmtrait_impl: &mut B,
+        pgtype: RootPageTableType,
+        va: usize,
+    ) -> Option<PhysAddr> {
+        let node = LockNode::new();
+        let _kernel_vm_guard =
+            matches!(pgtype, RootPageTableType::Kernel).then(|| KernelVmGuard::lock(&node));
+        let temp_recursive_entry = vmtrait_impl.generate_temp_recursive_address(self);
+        let old_recursive_entry =
+            vmtrait_impl.replace_recursive_entry(pgtype, temp_recursive_entry);
+
+        let reclaimed = (|| {
+            let mut table: *mut Table = self;
+            for level in [Level::Level0, Level::Level1] {
+                // SAFETY: `table` walks valid table entries in `self`.
+                let entry = unsafe { &mut (*table).entries[va_index(va, level)] };
+                if !entry.valid() || !entry.is_table(level) {
+                    return None;
+                }
+                let next = level.next()?;
+                // SAFETY: `entry` is a valid table descriptor.
+                table = unsafe { &mut *vmtrait_impl.resolve_entry_mut::<Table>(*entry, pgtype, va, next) };
+            }
+            // SAFETY: `table` names the Level 2 table.
+            let l2_slot = unsafe { &mut (*table).entries[va_index(va, Level::Level2)] };
+            if !l2_slot.valid() || !l2_slot.is_table(Level::Level2) {
+                return None;
+            }
+            let l3_pa = l2_slot.phys_addr();
+            // SAFETY: `l2_slot` is a valid Level 2 table descriptor pointing to a Level 3 table.
+            let l3 = unsafe {
+                &*vmtrait_impl.resolve_entry_mut::<Table>(*l2_slot, pgtype, va, Level::Level3)
+            };
+            if l3.entries.iter().any(|e| e.valid()) {
+                return None;
+            }
+            vmtrait_impl.write_entry(l2_slot, Entry::empty());
+            Some(l3_pa)
+        })();
+        vmtrait_impl.write_recursive_entry(pgtype, old_recursive_entry);
+        reclaimed
     }
 }
 
@@ -825,17 +1052,19 @@ pub fn retarget_kernel_leaf(va: usize, pa: PhysAddr) -> Result<(), PageTableErro
     Ok(())
 }
 
-/// Replace the ACTIVE user table's leaf for `va` with `entry`, then
+/// Replace the ACTIVE user table's leaf for `va` with `entry`, preserving
+/// Level 2 (`page_or_table = false`) vs Level 3 (`page_or_table = true`), then
 /// invalidate the VA.  Returns false when the walk is absent.
 pub fn set_user_leaf(va: usize, entry: Entry) -> bool {
     let mut root = root_page_table(RootPageTableType::User);
-    let Some(slot) = root.leaf_entry_mut(RootPageTableType::User, va) else {
+    let vmt = VmTraitImpl {};
+    let Some((slot, size)) = root.leaf_entry_with_size_mut(&vmt, RootPageTableType::User, va) else {
         return false;
     };
-    // SAFETY: `slot` is the live level-3 descriptor for `va` in THIS CPU's
-    // active user table (the caller is inside the proc's own syscall/fault
-    // context); the volatile store is the hardware-visible PTE write.
-    unsafe { write_volatile(slot, entry.with_page_or_table(true)) };
+    let leaf = entry.with_page_or_table(size == PageSize::Page4K);
+    // SAFETY: `slot` is the live leaf descriptor for `va` in THIS CPU's
+    // active user table; the volatile store is the hardware-visible PTE write.
+    unsafe { write_volatile(slot, leaf) };
     tlbi_vae1is(va);
     true
 }
@@ -1243,6 +1472,11 @@ pub trait VmTrait {
         va: usize,
         level: Level,
     ) -> *mut T;
+
+    /// Populate a freshly allocated Level 3 table at `l3_pa` with 512 Level 3
+    /// 4 KiB page entries carrying the permissions and contiguous physical
+    /// frames of the Level 2 2 MiB `block_entry` being demoted.
+    fn fill_demoted_l3_table(&self, l3_pa: PhysAddr, block_entry: Entry) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -1311,6 +1545,21 @@ impl VmTrait for VmTraitImpl {
     ) -> *mut T {
         recursive_table_addr(pgtype, va, level) as *mut T
     }
+
+    fn fill_demoted_l3_table(&self, l3_pa: PhysAddr, block_entry: Entry) -> bool {
+        let base_pa = block_entry.phys_addr().addr();
+        pagealloc::with_swap_alias(l3_pa, |ptr| {
+            let entries = ptr.cast::<Entry>();
+            for i in 0..512usize {
+                let pa = PhysAddr::new(base_pa + (i as u64) * PAGE_SIZE_4K as u64);
+                let leaf = block_entry.with_phys_addr(pa).with_page_or_table(true);
+                // SAFETY: `ptr` maps the freshly allocated 4 KiB Level 3 table
+                // page at `l3_pa` exclusively; `i < 512` stays within the page.
+                unsafe { write_volatile(entries.add(i), leaf) };
+            }
+        })
+        .is_some()
+    }
 }
 
 #[cfg(test)]
@@ -1378,7 +1627,7 @@ mod tests {
     }
 
     struct TestPageAllocator {
-        free_pages: [PhysPage4K; 4],
+        free_pages: [PhysPage4K; 8],
         next_page_idx: usize,
     }
 
@@ -1444,6 +1693,18 @@ mod tests {
             // In tests, the "physical" address is actually a valid virtual address
             entry.phys_addr().addr() as *mut T
         }
+
+        fn fill_demoted_l3_table(&self, l3_pa: PhysAddr, block_entry: Entry) -> bool {
+            let base_pa = block_entry.phys_addr().addr();
+            let entries = l3_pa.addr() as *mut Entry;
+            for i in 0..512usize {
+                let pa = PhysAddr::new(base_pa + (i as u64) * PAGE_SIZE_4K as u64);
+                let leaf = block_entry.with_phys_addr(pa).with_page_or_table(true);
+                // SAFETY (test): `l3_pa` names a `PhysPage4K` in `TestPageAllocator`.
+                unsafe { *entries.add(i) = leaf };
+            }
+            true
+        }
     }
 
     #[test]
@@ -1466,5 +1727,103 @@ mod tests {
             .expect("error:init:mapping failed");
 
         assert_eq!(mapped_virtrange, VirtRange::with_end(KZERO + 4096, KZERO + 8 * 4096));
+    }
+
+    /// Plan 17-03 Task 3 pins on mock tables (aarch64):
+    /// 2 MiB user block leaf (RW and RO), interior `leaf_entry_with_size_mut`,
+    /// replacing an empty L3 table, in-place demotion into 512 Level 3 page
+    /// leaves to the same frames, and reclaiming an emptied L3 table.
+    #[test]
+    fn user_2m_block_leaf_and_in_place_demotion() {
+        let mut table = RootPageTable::empty();
+        let mut alloc = TestPageAllocator::new();
+        let mut vmt = TestVmTrait::new();
+
+        let base_va: usize = 0x0000_0000_4000_0000; // 2 MiB aligned
+        let block_pa = PhysAddr::new(0x0000_0000_8020_0000); // 2 MiB aligned
+
+        // Map one 4 KiB page first (allocates L1, L2, L3), then clear it.
+        table
+            .map_to(
+                &mut alloc,
+                &mut vmt,
+                Entry::rw_user_data().with_phys_addr(PhysAddr::new(0x8000_1000)),
+                base_va + 3 * PAGE_SIZE_4K,
+                PageSize::Page4K,
+                RootPageTableType::User,
+            )
+            .expect("initial 4k map");
+        let (slot4k, sz4k) = table
+            .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, base_va + 3 * PAGE_SIZE_4K)
+            .expect("4k leaf");
+        assert_eq!(sz4k, PageSize::Page4K);
+        *slot4k = Entry::empty();
+
+        // Replace the empty L3 with a 2 MiB RW user block leaf.
+        let replaced_l3 = table
+            .map_user_2m_replacing_l3(
+                &mut alloc,
+                &mut vmt,
+                Entry::rw_user_data().with_phys_addr(block_pa),
+                base_va,
+                RootPageTableType::User,
+            )
+            .expect("map 2m rw");
+        assert!(replaced_l3.is_some(), "old L3 table returned for reclaim");
+
+        // Interior VA resolves to the Level 2 block entry with size Page2M.
+        let interior = base_va + 257 * PAGE_SIZE_4K;
+        let (slot2m, sz2m) = table
+            .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, interior)
+            .expect("2m block leaf");
+        assert_eq!(sz2m, PageSize::Page2M);
+        assert!(slot2m.valid());
+        assert!(!slot2m.is_table(Level::Level2));
+        assert_eq!(slot2m.phys_addr(), block_pa);
+        assert_eq!(slot2m.access_permission(), AccessPermission::AllRw);
+
+        // Demote in place into 512 Level 3 leaves pointing at the same frames.
+        table
+            .demote_2m(&mut alloc, &mut vmt, base_va, RootPageTableType::User)
+            .expect("demote 2m");
+        for i in 0..512usize {
+            let va = base_va + i * PAGE_SIZE_4K;
+            let (slot, sz) = table
+                .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, va)
+                .expect("4k leaf after demote");
+            assert_eq!(sz, PageSize::Page4K);
+            assert!(slot.valid());
+            assert!(slot.page_or_table());
+            assert_eq!(slot.access_permission(), AccessPermission::AllRw);
+            assert_eq!(slot.phys_addr().addr(), block_pa.addr() + (i as u64) * PAGE_SIZE_4K as u64);
+        }
+
+        // Clear all 512 entries and reclaim the empty L3 table.
+        for i in 0..512usize {
+            let (slot, _) = table
+                .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, base_va + i * PAGE_SIZE_4K)
+                .unwrap();
+            *slot = Entry::empty();
+        }
+        assert!(table.reclaim_empty_l3(&mut vmt, RootPageTableType::User, base_va).is_some());
+
+        // Read-only 2 MiB block leaf and explicit unmap_2m.
+        let ro_va = base_va + PAGE_SIZE_2M;
+        let _ = table
+            .map_user_2m_replacing_l3(
+                &mut alloc,
+                &mut vmt,
+                Entry::ro_user_data().with_phys_addr(block_pa),
+                ro_va,
+                RootPageTableType::User,
+            )
+            .expect("map 2m ro");
+        let (ro_slot, ro_sz) = table
+            .leaf_entry_with_size_mut(&vmt, RootPageTableType::User, ro_va + 9 * PAGE_SIZE_4K)
+            .expect("ro 2m leaf");
+        assert_eq!(ro_sz, PageSize::Page2M);
+        assert_eq!(ro_slot.access_permission(), AccessPermission::AllRo);
+        assert!(table.unmap_2m(&mut vmt, RootPageTableType::User, ro_va));
+        assert!(table.leaf_entry_with_size_mut(&vmt, RootPageTableType::User, ro_va).is_none());
     }
 }

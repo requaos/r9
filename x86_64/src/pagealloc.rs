@@ -255,10 +255,14 @@ pub fn init_page_allocator(facts: &Facts, kernel_phys_end: u64) -> Result<(), In
 
     let max_frames = max_frames_from_facts(facts);
     let high_first = high_first_from_facts(facts);
+    let block_reserve = block_reserve_from_facts(facts);
     let alloc = alloc::boxed::Box::new(PageAlloc::new());
     alloc.init_ranges(span, used.iter().cloned(), max_frames).map_err(InitError::alloc)?;
     if high_first {
         alloc.set_high_first();
+    }
+    if let Some(blocks) = block_reserve {
+        alloc.set_block_reserve(blocks);
     }
     PAGE_ALLOC.store(alloc::boxed::Box::into_raw(alloc), Ordering::Release);
 
@@ -309,6 +313,13 @@ fn max_frames_from_facts(facts: &Facts) -> Option<usize> {
     core::str::from_utf8(facts.cmdline())
         .ok()
         .and_then(palloc::parse_max_frames_bootarg)
+}
+
+/// Parse `block_reserve=<N>` from the mb2 command line (MEM-24).
+fn block_reserve_from_facts(facts: &Facts) -> Option<usize> {
+    core::str::from_utf8(facts.cmdline())
+        .ok()
+        .and_then(palloc::parse_block_reserve_bootarg)
 }
 
 /// The live pool cardinalities for `#c/sysstat` (diagnostics only).  Takes
@@ -400,6 +411,43 @@ pub fn deallocate_physpage(pa: PhysAddr) -> Result<(), PageAllocError> {
     page_alloc().free_frame(pa)?;
     ALLOCATED_FRAMES.fetch_sub(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// Allocate one 2 MiB-aligned, zeroed block of 512 frames (MEM-24).
+pub fn allocate_physblock() -> Result<PhysAddr, PageAllocError> {
+    let pa = page_alloc().alloc_block(zero_frame)?;
+    ALLOCATED_FRAMES.fetch_add(palloc::FRAMES_PER_BLOCK, Ordering::Relaxed);
+    Ok(pa)
+}
+
+/// Return a live 2 MiB block to the block class (MEM-24).
+pub fn deallocate_physblock(base: PhysAddr) -> Result<(), PageAllocError> {
+    page_alloc().free_block(base)?;
+    ALLOCATED_FRAMES.fetch_sub(palloc::FRAMES_PER_BLOCK, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Demote a live 2 MiB block in place into 512 active 4 KiB frames (MEM-24).
+pub fn demote_physblock(base: PhysAddr) -> Result<(), PageAllocError> {
+    page_alloc().demote_block(base)
+}
+
+/// Current number of free 2 MiB blocks.
+pub fn free_blocks() -> usize {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return 0;
+    }
+    page_alloc().free_blocks()
+}
+
+/// Live 2 MiB block-class snapshot for `#c/sysstat`.
+pub fn block_stats() -> palloc::BlockStats {
+    let ptr = PAGE_ALLOC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return palloc::block_event_stats();
+    }
+    page_alloc().block_stats()
 }
 
 /// Pin `pfn` across a sleep (MEM-10, D-21).

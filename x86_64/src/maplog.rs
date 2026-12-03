@@ -121,6 +121,9 @@ pub(crate) fn kind_of(code: u64) -> SegKind {
     }
 }
 
+/// Bit 51 of the record word marks a 2 MiB superpage mapping (`PAGE_SIZE_2M`).
+const LARGE_2M_BIT: u64 = 1 << 51;
+
 impl Record for MappingRecord {
     fn page(&self) -> usize {
         self.va
@@ -133,20 +136,37 @@ impl Record for MappingRecord {
             self.va
         );
         debug_assert!(self.phys < 1usize << 48, "mapping log: {:#x} does not fit a record", self.phys);
+        let size_bit = if self.size == port::mem::PAGE_SIZE_2M { LARGE_2M_BIT } else { 0 };
         [
             (self.va >> 12) as u64,
-            (self.phys as u64) & PA_MASK | (kind_code(self.kind) << KIND_SHIFT),
+            (self.phys as u64) & PA_MASK | (kind_code(self.kind) << KIND_SHIFT) | size_bit,
         ]
     }
 
     fn from_words(key: u64, word: u64) -> Self {
+        let size = if word & LARGE_2M_BIT != 0 {
+            port::mem::PAGE_SIZE_2M
+        } else {
+            PAGE_SIZE_4K
+        };
         MappingRecord {
             va: (key << 12) as usize,
             phys: (word & PA_MASK) as usize,
-            size: PAGE_SIZE_4K,
+            size,
             kind: kind_of((word >> KIND_SHIFT) & 7),
         }
     }
+}
+
+/// Look up the mapping covering `va`: checks the exact 4 KiB page first (zero
+/// extra overhead for 4 KiB pages), then falls back to the 2 MiB window base
+/// when `va` lies inside a promoted 2 MiB block.
+pub(crate) fn lookup_mapping(log: &MappingLog, va: usize) -> Option<MappingRecord> {
+    if let Some(rec) = log.get(va) {
+        return Some(rec);
+    }
+    let base = va & !(port::mem::PAGE_SIZE_2M - 1);
+    log.get(base).filter(|rec| rec.size == port::mem::PAGE_SIZE_2M)
 }
 
 /// A proc's user mappings, by page.
@@ -185,6 +205,26 @@ mod tests {
         assert_eq!(log.len(), kinds.len());
         drop(log);
         assert_eq!(frames_outstanding(), before, "every frame goes back through the seam");
+    }
+
+    /// Plan 17-03 Task 3: a 2 MiB MappingRecord round-trips its size bit and
+    /// `lookup_mapping` resolves any interior VA of the 2 MiB window.
+    #[test]
+    fn mapping_record_2m_round_trips_and_resolves_interior_vas() {
+        let before = frames_outstanding();
+        let mut log = MappingLog::new();
+        let base_va = 0x0000_0020_0020_0000;
+        let block_pa = 0x0000_0000_0440_0000;
+        let rec = MappingRecord::at_2m(base_va, block_pa, SegKind::Attached);
+        log.insert(rec).expect("insert 2m record");
+        assert_eq!(log.get(base_va), Some(rec));
+        assert_eq!(log.get(base_va + 7 * K), None, "exact lookup only hits base");
+        assert_eq!(lookup_mapping(&log, base_va), Some(rec));
+        assert_eq!(lookup_mapping(&log, base_va + 7 * K), Some(rec));
+        assert_eq!(lookup_mapping(&log, base_va + port::mem::PAGE_SIZE_2M - 1), Some(rec));
+        assert_eq!(lookup_mapping(&log, base_va + port::mem::PAGE_SIZE_2M), None);
+        drop(log);
+        assert_eq!(frames_outstanding(), before);
     }
 
     /// The frames are the proc seam's pages: a page taken is found at its

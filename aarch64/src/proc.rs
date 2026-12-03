@@ -215,6 +215,11 @@ impl MappingRecord {
     pub const fn at(va: usize, phys: usize, kind: SegKind) -> Self {
         Self { va, phys, size: PAGE_SIZE_4K, kind }
     }
+
+    /// The record of one 2 MiB user block: `va` and `phys` are 2 MiB-aligned.
+    pub const fn at_2m(va: usize, phys: usize, kind: SegKind) -> Self {
+        Self { va, phys, size: port::mem::PAGE_SIZE_2M, kind }
+    }
 }
 
 /// A proc's user VA map (r9 owns stack-top/growth policy; text/data
