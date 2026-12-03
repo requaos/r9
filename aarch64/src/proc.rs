@@ -1710,15 +1710,20 @@ impl Proc {
         // kept whatever room the old image had taken.  The root's entries
         // go first, each flushed, and the tables after them
         // (`RootPageTable::free_user_tables`); nothing walks them between.
-        // SAFETY: `self.root_table` names this proc's pagealloc'd root table
-        // (the construction invariant), and this runs on the proc's own cpu
-        // (exit and exec do) — the one whose TTBR0 names it.
-        unsafe {
-            (*self.root_table).free_user_tables(&mut |pa| {
-                if let Err(err) = pagealloc::deallocate_physpage(pa) {
-                    println!("proc: deallocate user table {:#x}: {err:?}", pa.addr());
-                }
-            });
+        // A proc without a root has no user half: the host tests put
+        // mocks in the table without one (`test_support::mock_in_table`),
+        // and until 2026-12-03 this walk faulted on them.
+        if !self.root_table.is_null() {
+            // SAFETY: `self.root_table` names this proc's pagealloc'd root
+            // table (the construction invariant), and this runs on the
+            // proc's own cpu (exit and exec do) — the one whose TTBR0 names it.
+            unsafe {
+                (*self.root_table).free_user_tables(&mut |pa| {
+                    if let Err(err) = pagealloc::deallocate_physpage(pa) {
+                        println!("proc: deallocate user table {:#x}: {err:?}", pa.addr());
+                    }
+                });
+            }
         }
         self.segments = None;
         self.text_source = None;
