@@ -1212,14 +1212,37 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     let mut nblocks = 0usize;
     let cursor = e.next_rr_cursor();
 
-    // Pass A (part 1): private and RFMEM processes in PROC_TABLE (D-10
-    // proportional: heavy consumers >= max_res/4 first, smaller idle procs
-    // only when heavy consumers yielded no candidates).
+    // Estimate the largest resident SharedSegment (counting 512 pages per 2 MiB
+    // block) so D-10 proportional tiering never treats small idle daemons
+    // (`init`, `rc`, `paqfs`) as heavy consumers while a process holds large
+    // promoted 2 MiB shared blocks.
+    let mut seg_ids = [None::<SharedId>; 64];
+    let nsegs = sharedseg::collect_live_ids(&mut seg_ids);
+    let mut max_shared_pages = 0usize;
+    for id in seg_ids[..nsegs].iter().flatten().copied() {
+        sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+            let mut count = 0usize;
+            for blk in 0..seg_pages.block_count() {
+                seg_pages.for_each_in_block_held(blk, |rec| {
+                    count += if rec.is_block { port::palloc::FRAMES_PER_BLOCK } else { 1 };
+                });
+            }
+            if count > max_shared_pages {
+                max_shared_pages = count;
+            }
+        });
+    }
+
+    // Pass A (part 1): heavy private and RFMEM processes (`res_len >= heavy_floor`,
+    // D-10 proportional).  Small idle procs (`< heavy_floor`) only run in the
+    // fallback tier below if neither heavy private procs nor SharedSegments
+    // produced any candidates or clock clears.
+    let mut cleared_heavy = false;
     {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
         let nslots = table.procs.len();
-        let max_res = table
+        let max_proc_res = table
             .procs
             .iter()
             .flatten()
@@ -1227,13 +1250,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             .map(|p| p.mapping_log.len())
             .max()
             .unwrap_or(0);
+        let max_res = max_proc_res.max(max_shared_pages);
         let heavy_floor = (max_res / 4).max(64);
-        let mut cleared_heavy = false;
-        for tier in 0..2 {
-            if ncand > 0 || (tier == 1 && cleared_heavy) {
-                break;
-            }
-            let min_res = if tier == 0 { heavy_floor } else { 1 };
+        let tier = 0usize;
+        let min_res = heavy_floor;
+        {
             for offset in 0..nslots {
                 if ncand >= max_pick {
                     break;
@@ -1369,11 +1390,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     }
 
     // Pass A (part 2): SharedSegments (lock order VmShared(30) -> ProcTable(50) -> PageOut(57)).
+    let mut cleared_shared = false;
     if ncand < max_pick {
-        let mut seg_ids = [None::<SharedId>; 64];
-        let nsegs = sharedseg::collect_live_ids(&mut seg_ids);
         for offset in 0..nsegs {
-            if ncand >= max_pick {
+            if ncand >= max_pick && nblocks >= block_cands.len() {
                 break;
             }
             let Some(id) = seg_ids[(cursor + offset) % nsegs] else { continue };
@@ -1389,7 +1409,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 let mut hand = start;
                 let max_blocks = blocks.min(8);
                 for _ in 0..max_blocks {
-                    if ncand >= max_pick {
+                    if ncand >= max_pick && nblocks >= block_cands.len() {
                         break;
                     }
                     let blk = hand;
@@ -1423,6 +1443,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                                 }
                             }
                             if any_accessed {
+                                cleared_shared = true;
                                 return;
                             }
                             let base_vpn = (rec.offset >> 12) as u64;
@@ -1474,6 +1495,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             }
                         }
                         if any_accessed {
+                            cleared_shared = true;
                             return;
                         }
                         let vpn = (rec.offset >> 12) as u64;
@@ -1507,6 +1529,102 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 }
                 e.set_clock_hand(owner, hand);
             });
+        }
+    }
+
+    // Pass A (part 3 — fallback tier): only touch small idle procs when no
+    // heavy private consumer and no SharedSegment yielded any candidates or
+    // second-chance clears.
+    if ncand == 0 && nblocks == 0 && !cleared_heavy && !cleared_shared {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let nslots = table.procs.len();
+        for offset in 0..nslots {
+            if ncand >= max_pick {
+                break;
+            }
+            let idx = (cursor + offset) % nslots;
+            let Some(proc) = table.procs[idx].as_ref() else { continue };
+            if proc.is_kproc || proc.state == ProcState::Moribund || proc.segments.is_none() {
+                continue;
+            }
+            let res_len = proc.mapping_log.len();
+            if res_len == 0 {
+                continue;
+            }
+            let blocks = proc.mapping_log.block_count();
+            if blocks == 0 {
+                continue;
+            }
+            let Some(priv_space) = proc.private_space else { continue };
+            let start = e.clock_hand(OwnerId::Private(priv_space)) % blocks;
+            let mut hand = start;
+            let max_blocks = blocks.min(16);
+            let mut picked_this_proc = 0usize;
+            let proc_quota = (res_len / 32).clamp(2, max_pick - ncand);
+            for _ in 0..max_blocks {
+                if ncand >= max_pick || picked_this_proc >= proc_quota {
+                    break;
+                }
+                let blk = hand;
+                hand = (hand + 1) % blocks;
+                proc.mapping_log.for_each_in_block_held(blk, |rec| {
+                    if ncand >= max_pick || picked_this_proc >= proc_quota {
+                        return;
+                    }
+                    if matches!(rec.kind, SegKind::Text) {
+                        return;
+                    }
+                    if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
+                        && proc
+                            .segments
+                            .as_ref()
+                            .and_then(|s| s.attached_at(rec.va))
+                            .is_some_and(|seg| seg.shared || seg.segment.is_some())
+                    {
+                        return;
+                    }
+                    let pa = rec.phys as u64;
+                    if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
+                        return;
+                    }
+                    let Some(slot) = pml4_leaf_slot(proc.pml4_pa, rec.va) else { return };
+                    let pte = pte_load(slot);
+                    if pte & PTE_P == 0 || (pte & PTE_PA_MASK) != pa {
+                        return;
+                    }
+                    if rec.kind == SegKind::Data && (pte & PTE_D) == 0 {
+                        return;
+                    }
+                    let is_rfmem_data = matches!(rec.kind, SegKind::Data | SegKind::Bss)
+                        && proc.rfmem_family.is_some()
+                        && proc.shared_data_space.is_some();
+                    if is_rfmem_data {
+                        return;
+                    }
+                    if pte_test_and_clear_accessed(slot) {
+                        return;
+                    }
+                    let owner = OwnerId::Private(priv_space);
+                    let vpn = (rec.va >> 12) as u64;
+                    if !e.mark_evicting(owner, vpn) {
+                        return;
+                    }
+                    pte_swap_zero(slot);
+                    cands[ncand] = Some(EvictCandidate {
+                        owner,
+                        vpn,
+                        va: rec.va,
+                        pa,
+                        kind_code: kind_code(rec.kind) as u8,
+                        pid: proc.pid,
+                        is_rfmem: false,
+                    });
+                    ncand += 1;
+                    picked_this_proc += 1;
+                });
+            }
+            e.set_clock_hand(OwnerId::Private(priv_space), hand);
         }
     }
 
