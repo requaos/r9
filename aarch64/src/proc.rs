@@ -1746,6 +1746,7 @@ impl Proc {
                 continue;
             }
             unmap_user(self.root_table, rec.va);
+            self.reclaim_emptied_l3(rec.va);
             if release_user_page(rec.phys as u64)
                 && let Err(err) = pagealloc::deallocate_physpage(PhysAddr::new(rec.phys as u64))
             {
@@ -1754,6 +1755,37 @@ impl Proc {
             released += 1;
         }
         released
+    }
+
+    /// MEM-24: give back the Level 3 table that releasing `va` may have
+    /// emptied — a demoted window's is one — on the release paths alone: a
+    /// window whose leaves the pager paged out keeps its table until its
+    /// pages come back or go.  The first look takes no lock; the unlink is
+    /// made under `PROC_TABLE`, which every walker of these tables on
+    /// another CPU holds; the page goes back after the lock.  A host test
+    /// has no page tables, and nothing is reclaimed there.
+    fn reclaim_emptied_l3(&mut self, va: usize) {
+        // SAFETY: `self.root_table` names the current proc's root table (the
+        // construction invariant); the walkers take what the edit needs
+        // themselves, as `unmap_user` does.
+        let root = unsafe { &mut *self.root_table };
+        if root.with_user_l3_table_mut(va, |l3| l3.entries.iter().all(|e| !e.valid())) != Some(true) {
+            return;
+        }
+        let l3 = {
+            let node = LockNode::new();
+            let _table = PROC_TABLE.lock(&node);
+            let saved_irq = port::smp::irq_save_disable();
+            let mut vmt = VmTraitImpl {};
+            let l3 = root.reclaim_empty_l3(&mut vmt, RootPageTableType::User, va);
+            port::smp::irq_restore(saved_irq);
+            l3
+        };
+        if let Some(pa) = l3
+            && let Err(err) = pagealloc::deallocate_physpage(pa)
+        {
+            println!("proc: deallocate emptied l3 table {:#x}: {err:?}", pa.addr());
+        }
     }
 
     /// Exec's first half for the attached segments a new image leaves in

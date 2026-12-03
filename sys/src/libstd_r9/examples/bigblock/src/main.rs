@@ -17,6 +17,9 @@
 //!    `demotions`; a one-page `segfree` on page 0 of window 0 increments
 //!    `demotions` by 1, leaves pages 1..64 intact with their exact markers, and
 //!    returns zero on a fresh read of page 0.
+//! 5. The emptied table (MEM-24, on the release paths): one `memory` page
+//!    alone in a 2 MiB window of its own costs its page and a table page;
+//!    its `segdetach` returns both — read as `#c/swap`'s used user pages.
 //!
 //! Benchmark mode (`/bin/bigblock bench`) measures reading 256 MiB on 4 KiB
 //! leaves (`memory` seg) versus promoted 2 MiB leaves (`shared` seg) with
@@ -329,6 +332,20 @@ fn read_managed_frames() -> usize {
     };
     let bytes = text.lines().next().and_then(parse_u64).unwrap_or(16 << 20);
     (bytes as usize / PAGE).max(1024)
+}
+
+/// `#c/swap`'s used user pages (the `N/M user` line), 0 when it cannot be read.
+fn read_used_user_pages() -> usize {
+    let mut buf = [0u8; 1024];
+    let n = read_file(b"#c/swap\0", &mut buf);
+    let Ok(text) = core::str::from_utf8(&buf[..n]) else {
+        return 0;
+    };
+    text.lines()
+        .find(|l| l.ends_with(" user"))
+        .and_then(|l| l.split('/').next())
+        .and_then(parse_u64)
+        .unwrap_or(0) as usize
 }
 
 #[inline]
@@ -697,6 +714,45 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         "bigblock: demote ok (demotions={})",
         cd2.demotions - cd0.demotions
     );
+
+    // Step 5 (MEM-24): one `memory` page alone in a 2 MiB window of its
+    // own costs its page and a table page (and the window's upper tables,
+    // which stay); its segdetach returns the page AND the table.  Nothing
+    // else runs between the readings, so the used count moves only by what
+    // this does.
+    const TABLE_VA: usize = 0x6000_0000;
+    let used0 = read_used_user_pages();
+    let one = raw::segattach(0, b"memory\0", TABLE_VA, PAGE);
+    if one != TABLE_VA as isize {
+        let _ = writeln!(out, "bigblock: FAIL: one-page segattach gave {one}");
+        out.flush();
+        raw::exits(b"table segattach failed");
+    }
+    unsafe { ptr::write_volatile(TABLE_VA as *mut u64, 0x7AB1E_0000_0001) };
+    let used1 = read_used_user_pages();
+    let touch = used1.saturating_sub(used0);
+    if !(2..=4).contains(&touch) {
+        let _ = writeln!(out, "bigblock: FAIL: one page took {touch} frames, not 2 to 4 ({used0} {used1})");
+        out.flush();
+        raw::exits(b"table touch cost");
+    }
+    if unsafe { raw::segdetach(TABLE_VA) } < 0 {
+        let _ = writeln!(out, "bigblock: FAIL: one-page segdetach failed");
+        out.flush();
+        raw::exits(b"table segdetach failed");
+    }
+    let used2 = read_used_user_pages();
+    let back = used1.saturating_sub(used2);
+    if back != 2 {
+        let _ = writeln!(
+            out,
+            "bigblock: FAIL: segdetach returned {back} frames for a page and its table ({used0} {used1} {used2})"
+        );
+        out.flush();
+        raw::exits(b"table kept");
+    }
+    let _ = writeln!(out, "bigblock: table ok (touch={touch} back={back})");
+    out.flush();
 
     unsafe {
         let _ = raw::segdetach(raw_base as usize);

@@ -844,6 +844,50 @@ impl RootPageTable {
         }
     }
 
+    /// Walk `self` down to the Level 3 table over `va` and run `f` on it;
+    /// `None` when a level is missing or the Level 2 slot is no table (a
+    /// 2 MiB block, or nothing mapped), and in host tests.  Allocation-free.
+    /// The first look a release path takes with no lock, before it takes
+    /// `PROC_TABLE` for [`Self::reclaim_empty_l3`].
+    pub fn with_user_l3_table_mut<R>(&mut self, va: usize, f: impl FnOnce(&Table) -> R) -> Option<R> {
+        #[cfg(test)]
+        {
+            let _ = (va, f);
+            None
+        }
+        #[cfg(not(test))]
+        {
+            let saved_irq = port::smp::irq_save_disable();
+            let mut vmt = VmTraitImpl {};
+            let temp = vmt.generate_temp_recursive_address(self);
+            let old = vmt.replace_recursive_entry(RootPageTableType::User, temp);
+            let res = (|| {
+                let mut table: *mut Table = self;
+                for level in [Level::Level0, Level::Level1] {
+                    // SAFETY: `table` walks valid table entries in `self`.
+                    let entry = unsafe { &(*table).entries[va_index(va, level)] };
+                    if !entry.valid() || !entry.is_table(level) {
+                        return None;
+                    }
+                    let next = level.next()?;
+                    // SAFETY: `entry` is a valid table descriptor.
+                    table = unsafe { &mut *vmt.resolve_entry_mut::<Table>(*entry, RootPageTableType::User, va, next) };
+                }
+                // SAFETY: `table` names the Level 2 table for `va`'s window.
+                let slot = unsafe { &(*table).entries[va_index(va, Level::Level2)] };
+                if !slot.valid() || !slot.is_table(Level::Level2) {
+                    return None;
+                }
+                // SAFETY: `slot` is a valid table descriptor naming the Level 3 table.
+                let l3 = unsafe { &*vmt.resolve_entry_mut::<Table>(*slot, RootPageTableType::User, va, Level::Level3) };
+                Some(f(l3))
+            })();
+            vmt.write_recursive_entry(RootPageTableType::User, old);
+            port::smp::irq_restore(saved_irq);
+            res
+        }
+    }
+
     /// Install a Level 2 2 MiB block descriptor at 2 MiB-aligned `va` (creating
     /// missing L1/L2 tables).  If the Level 2 slot previously held a Level 3
     /// table descriptor (e.g., promoting an emptied 4 KiB window), returns its

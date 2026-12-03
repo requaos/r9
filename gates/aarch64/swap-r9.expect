@@ -98,6 +98,7 @@ proc stage_bigblock {name re} {
 stage_bigblock bb-promote {bigblock: promoted ok \(promotions=([1-9][0-9]*) free=[0-9]+\)}
 stage_bigblock bb-swap    {bigblock: swap ok \(block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) promotions=[1-9][0-9]*\)}
 stage_bigblock bb-demote  {bigblock: demote ok \(demotions=([1-9][0-9]*)\)}
+stage_bigblock bb-table   {bigblock: table ok \(touch=[0-9]+ back=2\)}
 stage_bigblock bb-pass    {bigblock: PASS}
 stage bb-prompt {% }
 

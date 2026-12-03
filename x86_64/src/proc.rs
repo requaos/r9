@@ -1135,10 +1135,10 @@ pub(crate) fn pml4_demote_user_2m(pml4_pa: u64, va: usize) -> Result<u64> {
     Ok(pt_pa)
 }
 
-/// If the PD entry covering `va` points to a 4 KiB PT page whose 512 entries
-/// are all zero, unlink it from the PD, invalidate, and return its physical
-/// address for the caller to drop from `mapping_tables` and free.
-pub(crate) fn pml4_reclaim_empty_pt(pml4_pa: u64, va: usize) -> Option<u64> {
+/// The PD page, its slot's index and the page of the 4 KiB table covering
+/// `va`, when that table exists and its 512 entries are all zero.  A 2 MiB
+/// leaf in the PD slot is no table and answers `None`.
+fn empty_pt(pml4_pa: u64, va: usize) -> Option<(u64, usize, u64)> {
     let mut table_pa = pml4_pa;
     for level in 0..2 {
         let shift = 39 - 9 * level;
@@ -1160,6 +1160,22 @@ pub(crate) fn pml4_reclaim_empty_pt(pml4_pa: u64, va: usize) -> Option<u64> {
             return None;
         }
     }
+    Some((table_pa, pd_idx, pt_pa))
+}
+
+/// Whether the 4 KiB table covering `va` exists and is empty: the first look
+/// a release path takes with no lock, before it takes `PROC_TABLE` for
+/// [`pml4_reclaim_empty_pt`].  Only the owning CPU clears its own leaves
+/// outside that lock, so a `false` here is final for the caller's purposes.
+pub(crate) fn pml4_pt_is_empty(pml4_pa: u64, va: usize) -> bool {
+    empty_pt(pml4_pa, va).is_some()
+}
+
+/// If the PD entry covering `va` points to a 4 KiB PT page whose 512 entries
+/// are all zero, unlink it from the PD, invalidate, and return its physical
+/// address for the caller to drop from `mapping_tables` and free.
+pub(crate) fn pml4_reclaim_empty_pt(pml4_pa: u64, va: usize) -> Option<u64> {
+    let (table_pa, pd_idx, pt_pa) = empty_pt(pml4_pa, va)?;
     set_table_entry(table_pa, pd_idx, 0);
     invlpg(va & !PAGE_MASK_2M);
     Some(pt_pa)
@@ -2555,6 +2571,7 @@ impl Proc {
                     continue;
                 }
                 pml4_unmap_user(self.pml4_pa, va);
+                self.reclaim_emptied_table(va);
                 if release_user_page(rec.phys as u64) {
                     free_phys_page(rec.phys as u64);
                 }
@@ -2563,6 +2580,30 @@ impl Proc {
             va += PAGE_SIZE_4K;
         }
         released
+    }
+
+    /// MEM-24: give back the 4 KiB table page that releasing `va` may have
+    /// emptied — a demoted window's is one — on the release paths alone: a
+    /// window whose leaves the pager paged out keeps its table until its
+    /// pages come back or go.  The first look takes no lock; the unlink is
+    /// made under `PROC_TABLE`, which every walker of these tables on
+    /// another CPU holds (the pager's leaf clears, the evictor's); the page
+    /// goes back after the lock, off `mapping_tables` first.
+    fn reclaim_emptied_table(&mut self, va: usize) {
+        if !pml4_pt_is_empty(self.pml4_pa, va) {
+            return;
+        }
+        let pt = {
+            let node = LockNode::new();
+            let _table = PROC_TABLE.lock(&node);
+            pml4_reclaim_empty_pt(self.pml4_pa, va)
+        };
+        if let Some(pt) = pt {
+            if let Some(pos) = self.mapping_tables.iter().position(|&p| p == pt) {
+                self.mapping_tables.swap_remove(pos);
+            }
+            free_phys_page(pt);
+        }
     }
 
     /// Exec's first half for the attached segments a new image leaves in
@@ -6338,8 +6379,8 @@ mod attach_tests {
         assert_eq!(sharers(frame), None, "the last sharer's release takes the frame");
         assert_eq!(
             frames_outstanding(),
-            out - 1,
-            "exactly one frame: the page, the log keeps its blocks while it has records"
+            out - 1 - 1,
+            "the page and the window's table with it (MEM-24); the log keeps its blocks while it has records"
         );
     }
 
@@ -6475,7 +6516,37 @@ mod attach_tests {
         let segment = proc.segments.as_mut().unwrap().attached.remove(0);
         assert_eq!(segment.base, base);
         assert_eq!(proc.release_pages(segment.base, segment.top), 3);
-        assert_eq!(frames_outstanding(), out - 3);
+        // ...and the window's table with the last of them (MEM-24).
+        assert_eq!(frames_outstanding(), out - 3 - 1);
+    }
+
+    /// MEM-24: a 4 KiB table that the release of its last page empties goes
+    /// back with the page — a demoted window's table is one — on the release
+    /// paths alone (a window whose leaves the pager paged out keeps its own
+    /// until its pages come back or go).  A table with a page left stays.
+    #[test]
+    fn release_of_a_windows_last_page_takes_its_table_back() {
+        let (mut proc, base, bare) = proc_with_segment(Class::Memory, 0, 3);
+        let tables = proc.mapping_tables.len();
+        // One page: the table keeps the other two.
+        let out = frames_outstanding();
+        assert_eq!(proc.release_pages(base, base + P), 1);
+        assert_eq!(frames_outstanding(), out - 1, "the page alone");
+        assert_eq!(proc.mapping_tables.len(), tables, "its table stays");
+        assert_eq!(leaf(&proc, base), Some(0), "the released leaf is clear");
+        assert!(leaf(&proc, base + P).is_some_and(|pte| pte & PTE_P != 0), "its neighbours stand");
+        // The last two: the table goes with them.
+        let out = frames_outstanding();
+        assert_eq!(proc.release_pages(base + P, base + 3 * P), 2);
+        assert_eq!(frames_outstanding(), out - 2 - 1, "two pages and their table");
+        assert_eq!(proc.mapping_tables.len(), tables - 1, "off the list with them");
+        assert_eq!(leaf(&proc, base + P), None, "and out of the walk: the PD entry is clear");
+        // A fresh touch builds a new table and takes a frame again.
+        proc.map_user_page(base, SegKind::Attached).expect("the next touch");
+        assert_eq!(proc.mapping_tables.len(), tables);
+        assert!(leaf(&proc, base).is_some_and(|pte| pte & PTE_P != 0));
+        proc.free_user_mappings();
+        assert_eq!(frames_outstanding(), bare, "every frame back where it started");
     }
 
     /// The failure path after an exec's free: the frames `detach` took
