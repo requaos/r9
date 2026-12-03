@@ -2402,10 +2402,9 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
                     Err(msg) => return err(proc, msg),
                 }
             }
-            // The list is the one just tested: the segment goes on it.
-            if let Some(segments) = proc.segments.as_mut() {
-                segments.attached.push(segment);
-            }
+            // The list is the one just tested: the segment goes on it, under
+            // PROC_TABLE (`sharedseg::push_attached` says why).
+            crate::sharedseg::push_attached(proc, segment);
             segment.base as u64
         }
         Err(reason) => err(proc, reason.message()),
@@ -2428,8 +2427,9 @@ fn sys_segdetach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         .and_then(|segments| segments.attached.iter().position(|segment| segment.contains(addr)));
     match at {
         Some(at) => {
-            // The list is the one just searched: the segment comes off it.
-            let segment = proc.segments.as_mut().unwrap().attached.remove(at);
+            // The list is the one just searched: the segment comes off it,
+            // under PROC_TABLE (`sharedseg::remove_attached` says why).
+            let segment = crate::sharedseg::remove_attached(proc, at);
             proc.release_pages(segment.base, segment.top);
             // A shared segment's other holders keep it; the last handle's
             // release frees it (plan 09-05b).

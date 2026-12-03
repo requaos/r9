@@ -301,6 +301,65 @@ fn carries(proc: &Proc, id: SharedId) -> bool {
     proc.segments.as_ref().is_some_and(|segments| segments.attached.iter().any(|seg| seg.segment == Some(id)))
 }
 
+/// Test seam: at each change of an attached-segment list, whether
+/// `PROC_TABLE` was taken on the changing thread at that point (a
+/// `try_lock` from inside the holder answers `None` on an MCS lock).
+#[cfg(test)]
+thread_local! {
+    static ATTACHED_CHANGE_UNDER_TABLE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn note_attached_change() {
+    let node = LockNode::new();
+    let held = PROC_TABLE.try_lock(&node).is_none();
+    ATTACHED_CHANGE_UNDER_TABLE.with(|seen| seen.set(Some(held)));
+}
+
+/// Whether the last attached-list change made on this thread found
+/// `PROC_TABLE` taken (`None` until one was made).
+#[cfg(test)]
+pub(crate) fn attached_change_under_table() -> Option<bool> {
+    ATTACHED_CHANGE_UNDER_TABLE.with(Cell::get)
+}
+
+/// Put `segment` on `proc`'s attached-segment list (`segattach`).  The list
+/// is read on other CPUs under `PROC_TABLE` — the pager's Pass A and each
+/// of its commits, through [`attached_base`] — so it changes under
+/// `PROC_TABLE` too: a reader that met a half-moved element or a buffer
+/// being let go would page a holder's page out under another's key, or
+/// miss the holder and leave its leaf on a freed frame.
+pub(crate) fn push_attached(proc: &mut Proc, segment: AttachedSeg) {
+    let Some(segments) = proc.segments.as_mut() else { return };
+    // The new list is built BEFORE the lock (nothing is allocated under
+    // it) and goes in whole; the old one is held past the lock and drops
+    // with `_old`, so no reader is ever in a buffer this CPU has let go.
+    let mut list = Vec::with_capacity(segments.attached.len() + 1);
+    list.extend_from_slice(&segments.attached);
+    list.push(segment);
+    let _old = {
+        let node = LockNode::new();
+        let _table = PROC_TABLE.lock(&node);
+        let old = core::mem::replace(&mut segments.attached, list);
+        #[cfg(test)]
+        note_attached_change();
+        old
+    };
+}
+
+/// Take the attached segment at `at` off `proc`'s list (`segdetach`), for
+/// the reason above.  Nothing is allocated or freed here: `remove` shifts
+/// the tail in place and keeps the buffer.
+pub(crate) fn remove_attached(proc: &mut Proc, at: usize) -> AttachedSeg {
+    let segments = proc.segments.as_mut().expect("the list is the one just searched");
+    let node = LockNode::new();
+    let _table = PROC_TABLE.lock(&node);
+    let segment = segments.attached.remove(at);
+    #[cfg(test)]
+    note_attached_change();
+    segment
+}
+
 /// Give one reference back under the count's lock; whether the frame is
 /// nobody's now, and so went back to the allocator.
 fn give(frame: u64) -> bool {
@@ -1787,6 +1846,61 @@ mod tests {
         proc.segments = None;
         proc.state = crate::proc::ProcState::Moribund;
         free_dead_slot(slot, pid);
+    }
+
+    /// A process in the table with its segments and no attached one, as a
+    /// syscall's `proc`: reached by pointer, the table's lock let go.
+    fn unlisted(name: &str) -> (u16, u64, *mut Proc) {
+        let (slot, pid) = mock_in_table(name);
+        let segments = Segments {
+            text: VirtRange::with_end(0x20_0000, 0x20_1000),
+            data: VirtRange::with_end(0x40_0000, 0x40_1000),
+            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
+            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
+            attached: Vec::new(),
+        };
+        let pointer = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let proc = table.procs[usize::from(slot)]
+                .as_mut()
+                .filter(|proc| proc.pid == pid)
+                .expect("the mock is in its slot");
+            proc.segments = Some(segments);
+            core::ptr::addr_of!(*proc) as *mut Proc
+        };
+        (slot, pid, pointer)
+    }
+
+    /// `segattach`'s push and `segdetach`'s removal change the list under
+    /// `PROC_TABLE`, which every reader on another CPU holds: the pager
+    /// finds a holder's base through this list in Pass A and in each of
+    /// its commits, and a holder it misses there keeps a leaf to a frame
+    /// the commit frees.
+    #[test]
+    fn an_attached_list_changes_under_proc_table() {
+        let (slot, pid, pointer) = unlisted("attached-list");
+        // SAFETY: the mock is this test's alone; no other thread touches it.
+        let proc = unsafe { &mut *pointer };
+        let first = AttachedSeg {
+            base: BASE,
+            top: BASE + P,
+            shared: false,
+            ronly: false,
+            cexec: false,
+            segment: None,
+        };
+        let second = AttachedSeg { base: BASE + P, top: BASE + 2 * P, ..first };
+        push_attached(proc, first);
+        assert_eq!(attached_change_under_table(), Some(true), "the first segment's push");
+        push_attached(proc, second);
+        assert_eq!(attached_change_under_table(), Some(true), "the second segment's push");
+        assert_eq!(remove_attached(proc, 0), first);
+        assert_eq!(attached_change_under_table(), Some(true), "the removal");
+        assert_eq!(proc.segments.as_ref().unwrap().attached, vec![second]);
+        drop(proc);
+        retire(slot, pid);
     }
 
     /// The test's own reference on a page, given back at the end: the
