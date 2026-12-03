@@ -1266,9 +1266,11 @@ fn reclaim_own_anon_pages(
 /// (not `Text`, not a `SharedSegment`, not an RFMEM-shared `Data`/`Bss` page).
 fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
     match rec.kind {
-        SegKind::Text => false,
+        // Never synchronously self-evict our own live text, stack, or TOS
+        // page (reclaim_own_anon_pages does not check PTE_A and evicting the
+        // active stack triggers an immediate text <-> stack fault ping-pong).
+        SegKind::Text | SegKind::Stack | SegKind::Tos => false,
         SegKind::Data | SegKind::Bss => proc.rfmem_family.is_none(),
-        SegKind::Stack | SegKind::Tos => true,
         SegKind::Attached | SegKind::AttachedReadOnly => proc
             .segments
             .as_ref()
@@ -1287,7 +1289,7 @@ fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
 fn pager_reclaim_clean_batch(want: usize) -> usize {
     let Some(cache) = crate::pagealloc::page_cache() else { return 0 };
     let Some(e) = engine() else { return 0 };
-    let budget = if crate::pagealloc::free_frames_approx() > 16 {
+    let budget = if crate::pagealloc::free_frames_approx() > 4 {
         let droppable = port::palloc::cache_stats().droppable as usize;
         if droppable <= RESERVE_CLEAN_FLOOR {
             return 0;

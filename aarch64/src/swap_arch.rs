@@ -1197,9 +1197,8 @@ fn reclaim_own_anon_pages(
 
 fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
     match rec.kind {
-        SegKind::Text => false,
+        SegKind::Text | SegKind::Stack | SegKind::Tos => false,
         SegKind::Data | SegKind::Bss => proc.rfmem_family.is_none(),
-        SegKind::Stack | SegKind::Tos => true,
         SegKind::Attached | SegKind::AttachedReadOnly => proc
             .segments
             .as_ref()
@@ -1215,7 +1214,7 @@ fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
 fn pager_reclaim_clean_batch(want: usize) -> usize {
     let Some(cache) = pagealloc::page_cache() else { return 0 };
     let Some(e) = engine() else { return 0 };
-    let budget = if pagealloc::free_frames_approx() > 16 {
+    let budget = if pagealloc::free_frames_approx() > 4 {
         let droppable = port::palloc::cache_stats().droppable as usize;
         if droppable <= RESERVE_CLEAN_FLOOR {
             return 0;
