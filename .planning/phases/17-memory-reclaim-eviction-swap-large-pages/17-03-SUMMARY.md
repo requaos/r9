@@ -15,7 +15,12 @@ and 113, the three CI clippy legs at the 17-02 warning counts save three
 with one clause of it amended by this plan and confirmed by the owner
 ("fine until we get block-backed swap").  Three follow-up commits made
 after the records (`51bdb92`, `f609e84`, `fbd3da8`, "After the records"
-below) are on `main`, not pushed.  The aarch64 HVF pass is the owner's.**
+below) are on `main`, not pushed.  After them the owner's performance
+reading ("The performance reading" below) left the code at `b64e1ca`
+and, with these records, `main` seventeen commits above `8383fc6`; three
+`port/src` commits wait on the branch `perf-port` for the owner's
+approval.  The aarch64 HVF pass is the
+owner's.**
 
 ## Task 1: the walkers, read on both architectures
 
@@ -441,20 +446,387 @@ kernel; `17-03-RED.log` has the counts):
 
 Neither is in CI: the swap gates have no job there.
 
+## The performance reading (2026-12-03)
+
+The owner's words on these records: "you need to prove that you didn't
+just add some slow and expensive mechanism that only introduces bugs,
+locks and latency.  Never freeing a process's intermediate page tables on
+`aarch64` is a glaring issue and cloning the whole `Segments` struct on
+every page fault sounds wrong too.  I want to keep any additional
+functionality we have added but to give it a thorough look over from a
+performance perspective trying to keep the hot-path lock-free where
+possible.  Fix the wedge while you do this because we want to resume
+Phase 9 in a nice state."
+
+Both faults named are closed on `main` — the clone (`a91ce2a`) and
+aarch64's tables (`6bd3ee3`) — and so is the wedge (`b96e251`).  The
+reading took five more costs off the hot paths, each removed where no
+lock is needed (`e0d5f0b`, `2a34694`, `38e32ff`, `d80716c`, and the pin
+counts on the branch), and met a second wedge, which the faster pager
+exposed (`af79eac`); that fix carried a liveness defect of its own, which
+a gate run found at the end of the day and `b64e1ca` closes.  On `main`
+the reading's code ends at **`b64e1ca`**: with its records seventeen
+commits above `8383fc6`, twelve of code since the follow-ups' records.  What could not be done
+without touching `port/src` is on the branch **`perf-port`** for the
+owner's word: `b64e1ca` plus three commits — `5e705f4` (a page cache
+defect), `f0deadf` (an allocation batch) and `3238567` (the lock-free
+pin counts).
+
+**The answer to the owner's question, in one table** (x86_64 under KVM,
+a debug build, the std gate's boot, nanoseconds an operation, medians of
+three runs):
+
+| Operation | before Phase 17 (`281e3f4`) | `main`'s tip (`b64e1ca`) | the branch's tip |
+|---|---|---|---|
+| `pwrite` 100 B | 1102 | 2084 | **747** |
+| `pwrite` 4 KiB | 1115 | 2088 | **780** |
+| `pwrite` 12 KiB | 2356 | 3578 | **929** |
+| `pread` 12 KiB | 26373 | 31479 | 26496 |
+| first touch, shared segment, rounds 1 / 2 | 3848 / 5396 | 2679 / 2684 | 1515 / 1832 |
+| segattach + segdetach, one page | 698 | 4004 | 1909 |
+| segattach + segdetach, shared | 269923 | 7349 | 5155 |
+| first touch, private segment, rounds 1 / 2 | 2449 / 2318 | 10129 / 9641 | 3077 / 2741 |
+| `brk` grow, rounds 1 / 2 | 1413 / 1567 | 9846 / 10075 | 1807 / 1736 |
+| rfork, exits and await, a 65,000-page parent | 588370 | 1266850 | 633438 |
+
+With the branch, a syscall over a user buffer costs less than it did
+before Phase 17 had any of this: pwrite of 100 bytes 32 % less, of 12 KiB
+61 % less.  What is left over the tree before Phase 17 is small and
+named: segattach + segdetach 1.2 µs more (the release of the segment's
+page and its table, and the attached list under `PROC_TABLE`); a private
+segment's first touch 0.4–0.6 µs a page more, and `brk`'s growth 0.2–0.4
+µs, which is the sub-block batch's last and the pool's deficit reading;
+rfork with exits 8 % more.  The shared segment's first touch is 60–66 %
+faster than before Phase 17 (the 2 MiB leaf maps seven pages in eight
+without a fault) and its attach + detach 50 times faster.
+
+### The measure
+
+`perfbench` (`430dace`) is a raw program in both images: the syscall
+floor (`nsec`), rfork with the children's exits and the parent's await
+while the parent is one image, `pwrite` and `pread` through the
+user-buffer path by size, a first touch of 4096 pages of a shared and of
+a private segment, `brk` grown over 4096 pages and shrunk back in one
+call, and segattach + segdetach of one page, private and shared.  Three
+hand-run drivers boot it (`gates/*/perfbench*.expect`); no gate runs it.
+
+Every figure on this page: x86_64 under KVM on this host, a debug build,
+a 1 GiB guest at `-smp 2`, nanoseconds an operation by the guest's own
+clock, medians of three runs; aarch64 under TCG, one run each.  The
+columns are commits, each booted through the same driver:
+
+- **K0** — `281e3f4`, the tree before plan 17-01, carrying the final
+  program alone.
+- **K1** — `8383fc6`, the pushed tip: Phase 17 as its records left it.
+- **K3** — `34eb751`: the clone, the wedge and aarch64's tables closed.
+- **K4** — `d80716c`: the four costs removed, the livelock closed.
+- **K4+B7** — K4 with the branch's sub-block batch applied (a tree: the
+  commit is `f0deadf` on `perf-port`, not on `main`).
+- **K5** — `b64e1ca`: `main`'s tip.
+- **the branch's tip** — K5 plus `5e705f4`, `f0deadf`, `3238567`.
+
+The message of `430dace` carries figures from the program's first form
+(pwrite of 100 bytes 1.26 → 2.9 µs; a shared segment's first touch 3.7 →
+20 µs a page; segattach + segdetach 0.93 → 5.0 µs); the tables supersede
+them.  Two rows are not like the others: `brk`'s shrink at K0 only
+lowered the recorded break and released nothing (its own comment said
+so), so its `0` is not a measurement; and segattach + segdetach of a
+shared segment at K0 and K1 is a console line per release, which predates
+Phase 17 and which `38e32ff` removed.  The spread between two boots of
+one tree is 5–14 per cent on a syscall (`nsec` itself 72 against 74, K4's
+1828 against K5's 2084 for a `pwrite` of 100 bytes, between commits that
+touch no syscall): the columns of one session, back to back, are the ones
+to read a difference from.
+
+### Phase 17 as pushed, and the reading's steps on `main`
+
+The std gate's boot:
+
+| Operation (ns) | K0 | K1 | K3 | K4 | K4+B7 |
+|---|---|---|---|---|---|
+| `nsec`: the syscall floor | 73 | 76 | 85 | 72 | 74 |
+| `pwrite` 100 B | 1102 | 2550 | 2195 | 1828 | 1802 |
+| `pwrite` 4 KiB | 1115 | 2730 | 2164 | 1831 | 1790 |
+| `pwrite` 12 KiB | 2356 | 4813 | 3776 | 3170 | 3035 |
+| `pread` 12 KiB | 26373 | 32227 | 30928 | 29759 | 27560 |
+| first touch, shared, round 1 | 3848 | 20926 | 18625 | 2569 | 1617 |
+| first touch, shared, round 2 | 5396 | 19529 | 19492 | 2502 | 1742 |
+| `pwrite` 100 B of a shared page | 1142 | 2939 | 2482 | 2319 | 2133 |
+| first touch, private, round 1 | 2449 | 10249 | 10218 | 9426 | 2928 |
+| first touch, private, round 2 | 2318 | 9772 | 10016 | 8959 | 2733 |
+| `brk` grow, round 1 | 1413 | 9530 | 10118 | 9318 | 1850 |
+| `brk` grow, round 2 | 1567 | 9682 | 10260 | 9422 | 1732 |
+| `brk` shrink, rounds 1 / 2 | 0 / 0 | 823 / 765 | 1206 / 1208 | 1141 / 1159 | 1021 / 1126 |
+| segattach + segdetach, one page | 698 | 4117 | 4160 | 3860 | 3670 |
+| segattach + segdetach, shared | 269923 | 305535 | 303403 | 6801 | 6392 |
+| rfork, exits and await | 588370 | 1245240 | 1222100 | 1207780 | 659653 |
+
+The swap gate's boot (200,000 managed frames, zram configured), the same
+shape:
+
+| Operation (ns) | K1 | K3 | K4 | K4+B7 | K5 | the branch's tip |
+|---|---|---|---|---|---|---|
+| `nsec` | 76 | 71 | 71 | 79 | 75 | 73 |
+| `pwrite` 100 B | 2762 | 2065 | 1751 | 1905 | 1834 | 688 |
+| `pwrite` 4 KiB | 2762 | 2074 | 1767 | 1946 | 1840 | 719 |
+| `pwrite` 12 KiB | 4985 | 3587 | 3018 | 3290 | 3189 | 852 |
+| `pread` 12 KiB | 32342 | 28565 | 27409 | 29750 | 28531 | 27203 |
+| first touch, shared, rounds 1 / 2 | 19818 / 19517 | 20033 / 21774 | 2406 / 2115 | 1535 / 1747 | 2524 / 2580 | 1789 / 1871 |
+| `pwrite` 100 B of a shared page | 3051 | 2193 | 2157 | 2319 | 2199 | 1160 |
+| first touch, private, rounds 1 / 2 | 9848 / 9330 | 9031 / 8631 | 8968 / 8503 | 3001 / 2697 | 9371 / 8952 | 3027 / 2564 |
+| `brk` grow, rounds 1 / 2 | 9482 / 9255 | 8680 / 8917 | 9135 / 8922 | 1782 / 1898 | 9015 / 9136 | 1796 / 1832 |
+| `brk` shrink, rounds 1 / 2 | 740 / 788 | 1095 / 1051 | 1162 / 1077 | 1393 / 1258 | 1122 / 1134 | 1169 / 1125 |
+| segattach + segdetach, one page | 3846 | 3570 | 3597 | 3771 | 3582 | 1880 |
+| segattach + segdetach, shared | 329916 | 284168 | 6572 | 6792 | 6610 | 4850 |
+| rfork, exits and await | 1262180 | 1106340 | 1151810 | 696146 | 1224820 | 602570 |
+
+The std boot's last three columns are in the first table (K5 and the
+branch's tip; K4+B7 is above).
+
+aarch64 under TCG, one run each:
+
+| Operation (ns) | K1 | K4 | K5 | the branch's tip |
+|---|---|---|---|---|
+| `nsec` | 1798 | 1618 | 1706 | 1564 |
+| `pwrite` 100 B / 4 KiB / 12 KiB | 26202 / 25269 / 46462 | 21781 / 21457 / 34904 | 27884 / 25449 / 44721 | 13634 / 11727 / 14982 |
+| `pread` 12 KiB | 291060 | 272492 | 272144 | 250044 |
+| first touch, shared, rounds 1 / 2 | 37139 / 36025 | 30530 / 31239 | 33821 / 33745 | 32972 / 35087 |
+| `pwrite` 100 B of a shared page | 25876 | 25743 | 30897 | 16418 |
+| first touch, private, rounds 1 / 2 | 209902 / 190925 | 179853 / 172336 | 193549 / 189689 | 173937 / 153574 |
+| `brk` shrink, rounds 1 / 2 | 1395 / 1440 | 1150 / 1143 | 1817 / 1417 | 1080 / 1082 |
+| segattach + segdetach, one page | 44421 | 48140 | 49785 | 26728 |
+| segattach + segdetach, shared | 184304 | 155142 | 154663 | 47595 |
+| rfork, exits and await | 3.47 ms | 3.17 ms | 3.29 ms | 2.93 ms |
+
+(`brk`'s growth rows on aarch64 were lost to a parse of the driver's
+capture and are not tabulated; under TCG one run's spread is about 20 per
+cent — K5 against K4 shows it.)
+
+### Where the time went
+
+On `34eb751` under KVM, the swap boot, with a TSC mark at each step of
+the user-buffer path (an instrumented tree, never committed; its marks
+cost of their own — the tree reads 2961 ns where the table's K3 reads
+2065 — so the split is the instrument's and the proportions are what is
+taken from it).  A `pwrite` of 100 bytes, 2961 ns:
+
+| Step | ns |
+|---|---|
+| validate, ×2 | 30 |
+| `ensure_user_resident`, ×2 | 564 |
+| pin, ×2 | 783 |
+| unpin, ×2 | 755 |
+| the write itself | 460 |
+| entry, dispatch and return (the rest) | 369 |
+
+The ×2 is the finding of the day.  One `pwrite` builds two `UserSlice`s:
+the buffer's, and `sargs`' — the reader of the syscall's argument block,
+40 bytes on the caller's own stack, on 35 call sites.  Until `fe37b0a`
+(plan 17-02) `sargs` was `validated_only`; with swap it became a full
+slice — validate, residency, pin, unpin — so that the stack page cannot
+be paged out under the read.  The pin is right; its cost was not seen: by
+the marks a pin and its unpin are 768 ns a slice, three quarters of it
+`PAGE_ALLOC` and a `BTreeMap` node, and so more than half of what Phase
+17 added to every syscall that takes an argument block — every one with a
+user buffer included.
+
+The rest, by the same marks and the ablations of the day:
+
+- A shared segment's first touch, 19.8 µs a page at K1: 95 per cent the
+  promotion's wait for a TLB epoch — 9.6 ms a promotion, eight
+  promotions among 504 first touches.  On q35 a sleep is one 10 ms tick
+  whatever was asked for.
+- A private segment's first touch, 4.0–4.4 µs a page at the median and
+  30 → 102 µs a page once in sixteen allocations: `alloc_clean`'s
+  sub-block batch (the branch's `f0deadf`).
+- segattach + segdetach, 5063 ns, of which the fresh `Vec` of
+  `push_attached` is 537 (A4, dropped: below).
+- With the pin and the unpin replaced by bare atomic counters on the
+  same instrumented tree (the ablation the branch's `3238567` was fixed
+  from): pwrite of 100 bytes 2961 → 1800 ns; segattach + segdetach
+  5063 → 3978 ns.
+
+### The commits on `main`, each verified alone
+
+1. `b96e251` — **the wedge before `dirtied`.**  The page fault handler
+   runs with its cpu's interrupts masked, and `first_touch`'s retry loop
+   waited there for a pin the pager holds across an epoch that only this
+   cpu's tick could pass: cpu 0 spun at 95 %, cpu 1 idle, every lock
+   free.  The first eight retries spin; every later one costs a tick
+   asleep.  Pin red before: 100 retries and 0 sleeps; green: 8 and 92.
+   No cost to a path that does not loop.
+2. `a91ce2a` — **no `Segments` clone per fault; a present leaf cancels
+   nothing under `PROC_TABLE`.**  Every fault cloned 104 bytes (a frame
+   and two heap operations for a process with an attached segment) to
+   classify one address three times; `ensure_user_resident` took
+   `PROC_TABLE` and the engine's state lock for every resident page a
+   syscall touched.  K1 → K3 on x86_64, where this is the only commit of
+   the three that touches a syscall: pwrite of 100 bytes 2550 → 2195, of
+   4 KiB 2730 → 2164, of 12 KiB 4813 → 3776; `pread` of 12 KiB 32227 →
+   30928.  The clone's own saving is not separated: a first touch's time
+   is the promotion's wait.
+3. `6bd3ee3` — **aarch64's intermediate page tables go back at exit and
+   exec.**  Forty-eight children that fork and exit left 288 frames, six
+   an image; now `leak=0`.  The walk runs once, at exit and exec, and
+   allocates a `Vec`.  `e5d864c` guards it for a proc with no root (the
+   host suite's mocks): `6bd3ee3`..`430dace` carry that suite red, its
+   filtered legs having verified them.
+4. `34eb751` — bigblock's partial segfree meets a block again when the
+   pager took it (run 67 of the wedge's proof, one in 120).
+5. `430dace` — `perfbench`.
+6. `af79eac` — **a process waiting for a frame keeps its accessed
+   pages.**  The OOM leg's livelock, found because `d80716c` made the
+   pager twice as fast: one frame passing between the probe's text page
+   and its own untouched segment page forever, 7 runs in 7 (the trace is
+   in `17-03-RED.log`).  `Proc::frame_wait` counts the proc's own waits;
+   while it is non-zero the pager's second chance leaves an accessed
+   page alone without clearing its bit, and the clean sweep skips it.
+   No lock and no cost on a path that does not wait: one relaxed load a
+   candidate in the pager and the sweep.
+7. `38e32ff` — an empty shared segment's release prints nothing:
+   segattach + segdetach of a shared segment 303 → 6.8 µs (the line cost
+   about 160 µs a release).
+8. `e0d5f0b` — a resident page costs one walk of the table: the syscalls
+   K3 → K4 by 315–370 ns (pwrite of 100 bytes 2195 → 1828 at the std
+   boot, 2065 → 1751 at the swap boot), the only one of the six commits
+   between that touches a syscall's per-page work.  The wait for a
+   promotion stays in front of every look: a promotion marks its window
+   before it clears a leaf.
+9. `2a34694` — one reading of the pool per page allocation: a private
+   segment's first touch and `brk`'s growth 790–1,060 ns a page less
+   (K3 → K4).
+10. `d80716c` — **an epoch waiter asks the other CPUs and spins before it
+    sleeps.**  Alone, at the swap boot against `2a34694`: a shared
+    segment's first touch 19635 → 2656 ns a page (round 1) and 19560 →
+    2492 (round 2); the syscalls within the noise of two boots.  By the
+    marks: the promotion's wait 9.6 ms → 127 µs, a promotion 410 µs, the
+    first touch 1.78 µs a page.  A cpu that cannot answer (interrupts
+    masked, outside a spin loop's poll) is waited for exactly as before.
+11. `b64e1ca` — **the waiter keeps its pages, not its blocks.**  The one
+    defect this reading left behind and found again.  `af79eac`'s rule
+    reached the 2 MiB block walk on both architectures: there it is
+    wrong.  A process that faults on every step of its work is waiting at
+    almost every look of the pager, and a 2 MiB leaf counts as accessed
+    when any one page of the window was — so its blocks were never aged,
+    the pager fed on the program's cold text instead (a page-in of its
+    text a line on the guest's console), and no block ever went out.  The
+    aarch64 swap gate met it once in ten runs on the tree with the pin
+    counts: `bigblock: FAIL: expected whole-block swap (block_out=0->0
+    block_in=0->0)`; then eight runs green on that tree and eight on
+    `d80716c`, main not having met it in its runs.  Forced — bigblock
+    counted as waiting at every look — the stage fails 3 runs in 3 on
+    `d80716c` and passes 3 in 3 with the fix.  (The same forcing on
+    x86_64 passes before and after, 2 and 2: its stage's block swaps did
+    not wait on the pager's look; which of its paths fed them was not
+    traced.)  A block is not a page the waiter runs next, and its
+    page-out frees 512 frames for the one page-in it answers: nothing can
+    cycle.  The block walk ages any holder's block now; the page's rule
+    is the page's still.  Pin red before: "a waiting holder's block is
+    aged: its accessed bit cleared".  Verified on the tree of the commit:
+    the x86_64 host suite 261 passed, aarch64 bare 102 and virtshell
+    118; the aarch64 swap gate ten times, the x86_64 swap gate twice
+    under KVM and once under TCG (36 stages each, the OOM leg among
+    them), std-x64 (46) and smoke-x64 (38) all PASS.
+
+### What the reading found in `port/` — the branch `perf-port`
+
+`port/src` is the owner's to approve, so none of it is on `main`.  The
+branch is `b64e1ca` plus three commits, each red first, verified together
+on its tip: 324 port tests, Miri over `palloc` (29 passed), the three
+clippy legs at baseline, and the five gates (std-x64 46, the x86_64 swap
+gate under KVM and under TCG 36 each, the aarch64 swap gate 36, smoke-x64
+38).
+
+- **`5e705f4` — a page reads back as the kind it was cached as** (a
+  defect, found by reading the page cache while measuring it).
+  `decode()` read a record's kind from the generation's low bit while
+  `insert_entry_locked` stores it in the bit above: every odd insert
+  read back as the other kind — a text page with two or more mappers
+  skipped as untouched data, a private data page flushed on every cpu as
+  shared text.  Red: `text, generation 1: left: UntouchedData, right:
+  SharedText`.  Green: 320 port tests.
+- **`f0deadf` — the sub-block batch comes straight off `dirty`.**
+  `alloc_clean`'s refill took the difference of `dirty` and
+  `pinned ∪ active` — two bitmaps the size of the machine's active frames,
+  30 µs at 9,000 active and 102 µs at 75,000 — every sixteenth allocation
+  for as long as `clean` stayed empty.  Measured at both boots: a private
+  segment's first touch 9.4 → 2.9 µs a page, `brk`'s growth 9.3 → 1.85 µs
+  a page, rfork with exits 1.21 → 0.66 ms (most of what Phase 17 had
+  added to it).
+- **`3238567` — the pin counts take no lock.**  A pin is one
+  `fetch_update`, an unpin another, `is_pinned` a load.  The counts live
+  in a table of 65,536 `AtomicU16` per 256 MiB chunk of the managed span,
+  made when the chunk's first frame is pinned (under the lock, once) and
+  never freed: 128 KiB for each chunk that has ever held a pinned frame
+  and 8 bytes for each of the rest — neither the dense `u32` per frame of
+  the whole address span that SCALE-AUDIT's M5 removed, nor a map node
+  per pin.  The tables and the managed map are published through
+  `OnceStatic`, which gains a `republish` (a store) for a re-seed.  The
+  readers under the lock ask the counts; `refill_clean_batch` takes its
+  frames straight off `dirty` as the sub-block batch does.  A count is
+  `u16`: a 65,536th holder of one frame is refused by name where the
+  map's `u32` took it.  Measured above: a `pwrite` of 100 bytes 2084 →
+  747 ns on one boot, 1834 → 688 on the other; segattach + segdetach
+  4004 → 1909 ns; on aarch64 under TCG 27884 → 13634 ns.  Miri over
+  `palloc` with `-Zmiri-ignore-leaks`: a published table is never
+  dropped, it being the kernel's for its life (and a test's allocator
+  its own).  No new `unsafe` site: `palloc` stays free of it and
+  `republish` is a store.
+
+Dropped: `push_attached`'s fresh `Vec` (A4), 537 ns on a cold path
+(segattach), where growing the list in place would need an allocation
+under `PROC_TABLE` — which the table's rule forbids — or a deferred free
+of the old buffer.
+
+### A hazard by reading, not observed (A7)
+
+The kernel's own accesses to user memory have a look-then-use gap
+against the pager.  `UserSlice::new` validates a range, makes it
+resident, and pins its pages — with no check after the pin.  Between the
+pager's `is_pinned` in Pass A and its `free_frame` in Pass B a frame can
+be pinned: `free_frame` then refuses it, the frame stays `active` for
+good (a leak), and the kernel's write through the alias is lost (the
+page's content went to zram).  A promotion clears every holder's leaves
+with no pin check at all; what protects `UserSlice` there today is the
+`wait_if_promoting` in front of `ensure_user_resident`.
+
+Not observed: no gate or run has shown either half, and the host tests
+cannot pin the pager's side (no live `PageAlloc` in x86_64's host tests).
+Per the owner's question on such a report: no corruption has been seen;
+the mechanism is as described.
+
+A fix, if the owner wants it before it is seen: `UserSlice` re-reads the
+leaf lock-free after the pin and retries ensure and pin on a miss; and
+every path that clears a leaf — the pager's Pass A at every tier, the
+inline reclaim, the clean sweep, promotion and demotion, the block Pass A
+over its 512 frames — looks for a pin again after the clear and undoes
+its own step when it finds one.  With `3238567` the second look is a
+load.
+
 ## Open
 
-1. **The swap gate's two intermittent failures** (above): the post-exit
-   reading and the wedge.  The first costs ten minutes of waiting each
-   time it lands, the second is a kernel defect by all appearances.
-2. **aarch64 never returns a process's intermediate page tables.**  By
-   reading the code: `Proc` keeps no list of them (x86_64's
-   `mapping_tables` has no counterpart), `free_user_mappings` clears the
-   leaves and nothing else, and the deferred reap frees the root page and
-   the stack's frames alone.  Not measured.
-3. **`cargo xtask test` failed twice today in its `port` leg**, on
+1. **The swap gate's post-exit reading** (above, counted): `#c/swap`
+   reads `4/2048` or `9/2048` stored after swapstress exits, about one
+   run in fifteen, on every tree since the baseline.  The shape of pages
+   the pager paged out under swapstress's fork leg and that belong to
+   processes still alive; which process owns them was not measured.  The
+   driver requires `0`.  The owner's word on the expectation is open.
+2. **The branch `perf-port`** (`5e705f4`, `f0deadf`, `3238567` on
+   `b64e1ca`): three `port/src` diffs for the owner's approval.  With
+   them a syscall over a user buffer costs less than before Phase 17.
+3. **A7, the look-then-use gap** (above): not observed; the fix design is
+   written down for the owner's decision.
+4. **`port::smp`'s parallel-test flake**: `cargo xtask test` failed in
+   its `port` leg twice on 2026-12-03 on
    `smp::tests::request_shootdown_flushes_pending_epoch_before_pre_acking_self`
-   (`pending epoch requires a full flush on the initiator`: left
-   `Some(20480)`, right `None`), green in the two runs after each time
-   and in 25 runs of that module alone: a parallel test's epoch leaking
-   into this one, the shape 17-02's record already names.
-4. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+   (`pending epoch requires a full flush on the initiator`), green in the
+   runs after each; on the branch's tree, two of four full `port` runs in
+   one sitting — while Miri and a gate were running on the host — and
+   none of the eleven runs after.  A parallel test's epoch leaking into
+   this one, the shape 17-02's record already names; not reproduced at
+   will, so no fix was guessed.
+5. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+
+Closed since the last records: the wedge before `dirtied` (`b96e251`),
+aarch64's page tables (`6bd3ee3`), the OOM leg's livelock (`af79eac`),
+and the waiter rule's reach into the block walk (`b64e1ca`).

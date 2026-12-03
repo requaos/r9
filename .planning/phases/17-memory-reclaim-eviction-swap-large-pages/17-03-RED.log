@@ -243,3 +243,187 @@ swap-r9-x64: FAIL (dirtied) — timed out
 
 Ten minutes with no further line from the program.  The other 39 runs
 reached `dirtied`, verified and exited with `0/2048`.
+
+## The performance reading's pins (2026-12-03)
+
+The wedge above is closed (`b96e251`), and so is a second wedge that the
+faster pager exposed (`af79eac`); aarch64's tables go back (`6bd3ee3`).
+Logs under `target/ap-debug/post/`.
+
+### The wedge before `dirtied` (`b96e251`): RED on the tree before
+
+x86_64 `sharedseg::tests::a_pinned_segment_is_waited_out_asleep`, a first
+touch of a second window of a segment the pager has pinned: the old loop
+answered 100 retries and 0 sleeps; with the fix, 8 retries and 92 sleeps
+over 100.  Both architectures pin the count itself
+(`again_spins_a_few_times_then_sleeps`).  The proof hunt on `b96e251`, 120
+runs of the x86_64 swap gate, met no wedge again; its run 67 showed the
+next defect (`34eb751`).
+
+### aarch64's intermediate page tables (`6bd3ee3`): RED with the free disabled
+
+bigblock's step 2 on the aarch64 swap gate (`bb-forkexit`), at the quiet
+start where no pager moves the reading:
+
+```
+48 children left 288 frames behind (497 785)
+```
+
+GREEN: `leak=0` on x86_64, which never leaked, and on aarch64 with the
+fix.
+
+### bigblock's partial segfree (`34eb751`): the run that showed it
+
+Run 67 of the wedge's proof on `b96e251` (`proof-67.out`):
+
+```
+bigblock: FAIL: partial segfree did not demote (0 -> 0)
+```
+
+### aarch64's host suite on a mock with no root (`e5d864c`): RED on `430dace`
+
+`a_family_member_leaves_under_no_arm` calls `free_user_mappings` on two
+mocks that `test_support::mock_in_table` put in the table without a root
+table (`post/fix/base-a64-bare-all.log`):
+
+```
+thread '<unnamed>' panicked at aarch64/src/proc.rs:1717:13:
+null pointer dereference occurred
+```
+
+The whole aarch64 host suite aborted, bare and virtshell alike, on
+`6bd3ee3`..`430dace`: the filtered legs that verified those four commits
+did not include this test.  GREEN on `e5d864c`: bare 99 passed, virtshell
+115 passed.
+
+### The OOM leg's livelock (`af79eac`)
+
+With the epoch wait shortened (`d80716c`) the x86_64 swap gate's OOM leg
+never reached its death string: 7 runs in 7, and with either half of that
+change alone; on main the cycle did not establish itself (6 passes).
+The instrumented guest (`post/a2/trace-a2-{1..6}.log`), each pair of
+lines one turn of the cycle — the probe's fault on its text page, then
+its wait over:
+
+```
+SCRATCH fault-before-pagerwait ... t=642 ... pass=211 out=66 in=2 ... stored=64 ...
+SCRATCH fault-pagerwait      ... t=658 ... pass=228 out=67 in=2 ... stored=65 ...
+SCRATCH fault-before-pagerwait ... t=669 ... pass=239 out=67 in=3 ... stored=64 ...
+SCRATCH fault-pagerwait      ... t=685 ... pass=256 out=68 in=3 ... stored=65 ...
+```
+
+One page-out and one page-in a turn, `stored` 64 and 65 by turns, 27
+ticks a turn, for as long as the driver waited.  Pins, x86_64's host
+suite on the tree before (`post/fix/red-x64.log`):
+
+```
+swap_arch::tests::a_waiter_keeps_its_accessed_page
+and its accessed bit is not cleared
+
+proc::tests::evictor_leaves_a_waiters_accessed_page
+assertion `left == right` failed: a waiter's accessed page stays
+  left: Dropped(Some(4194304))
+ right: Skipped
+```
+
+GREEN (`post/fix/green-x64-all.log`, `green-a64-bare-all.log`,
+`green-a64-virt-all.log`): x86_64 257 passed, aarch64 bare 99 and
+virtshell 115; the OOM leg passes under KVM and TCG.
+
+### The epoch wait (`d80716c`): RED on `2a34694`, both architectures
+
+`post/red-epoch/x64.log`, `post/red-epoch/a64.log` — the waiter slept at
+once and asked nobody:
+
+```
+an_epoch_waiter_asks_the_other_cpus_before_it_sleeps
+  left: (0, 0, true)
+ right: (2, 16384, true)
+an_epoch_waiter_answered_in_the_spin_never_sleeps
+  left: (0, 0, true)
+ right: (1, 4, false)
+```
+
+GREEN: x86_64 host suite 260 passed, aarch64 bare 102 and virtshell 118.
+
+### The page cache's kind bit (`5e705f4`, the branch `perf-port`): RED on `d80716c`
+
+`port/src/pagecache.rs` read a record's kind from the generation's low
+bit while it is stored in the bit above it: every odd insert read back as
+the other kind.  `post/fix/red-b9.log`:
+
+```
+pagecache::tests::a_page_reads_back_as_its_own_kind_at_every_generation
+text, generation 1
+  left: UntouchedData
+ right: SharedText
+```
+
+GREEN: `post/fix/green-b9.log`, 320 passed.
+
+### The waiter's rule in the block walk (`b64e1ca`)
+
+The tree with the pin counts met it once in ten runs of the aarch64 swap
+gate (`post/fix/gates/b8wt-swap64a64.out`; then eight green on that tree
+and eight on `d80716c`, `gates/summary.txt`):
+
+```
+bigblock: promoted ok (promotions=1 free=0)
+fault: text page-in va=0x10000
+fault: text page-in va=0x15000
+fault: text page-in va=0x11000
+...
+bigblock: FAIL: expected whole-block swap (block_out=0->0 block_in=0->0)
+swap-r9: FAIL (bb-swap) — bigblock faulted/failed
+```
+
+Forced — bigblock counted as waiting at every look of the pager, a
+scratch tree on `d80716c` and the same scratch on the fix — three runs
+each (`post/fix/gates/forceA-{1,2,3}-swap64a64.out`, `forceB-{1,2,3}`):
+
+```
+aarch64 TCG, d80716c forced:   FAIL (bb-swap) ×3, the same line
+aarch64 TCG, with the fix:     PASS ×3, 36 stages
+x86_64 KVM, forced:            2 PASS before, 2 PASS after
+```
+
+(`forceAx-*`, `forceBx-*`: the x86_64 swap gate.)
+
+Pin, x86_64's host suite, red on the rule as it stood
+(`post/fix/red-blk.log`):
+
+```
+swap_arch::tests::a_block_is_aged_though_its_holder_waits
+a waiting holder's block is aged: its accessed bit cleared
+```
+
+GREEN (`post/fix/green-blk-*.log`): x86_64 261 passed, aarch64 bare 102
+and virtshell 118; the aarch64 swap gate ten times, the x86_64 swap gate
+twice under KVM and once under TCG, std-x64 and smoke-x64 all PASS
+(`post/fix/gates/blk-*`).
+
+### The pin counts (`3238567`, the branch `perf-port`): RED on the tree before
+
+The pins and a test probe — this thread's entries into the critical
+section — on the allocator as it was (`post/fix/red-b8.log`):
+
+```
+palloc::tests::a_pin_an_unpin_and_is_pinned_take_no_lock
+assertion `left == right` failed: acquisitions of PAGE_ALLOC
+  left: (1, 1, 1, 2)
+ right: (0, 0, 0, 0)
+
+palloc::tests::a_frame_of_a_later_chunk_is_pinned_as_one_of_the_first
+assertion `left == right` failed: and not for the next frame of that chunk
+  left: 1
+ right: 0
+
+palloc::tests::a_frame_pinned_to_the_count_limit_is_refused_not_wrapped
+assertion `left == right` failed: past the limit
+  left: Ok(())
+ right: Err(OutOfSpace)
+```
+
+`a_reseed_drops_every_pin_of_every_chunk` passes on both trees: it holds
+what must not change.  GREEN (`post/fix/green-b8-2.log`): 324 passed, 1
+ignored.

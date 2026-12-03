@@ -871,6 +871,36 @@ clippy legs exit 0 at the baseline counts above.
 - `aarch64/` — tests, +1: the mock reached by pointer in
   `sharedseg::tests::an_attached_list_changes_under_proc_table`.
 
+**The performance reading (2026-12-03; `b96e251`..`b64e1ca`, the twelve
+commits after the follow-ups' records): zero sites in `ds/`, `port/` and
+`xtask/`; `x86_64/` +1 in tests; `aarch64/` +4 in production code.**
+Measured with the counting rule above, `fbd3da8` against `b64e1ca`, on
+every file the twelve commits changed (`b64e1ca`, the last of them — the
+block walk's second chance — adds none over `d80716c`).  Every new site
+carries its `// SAFETY:` contract; the three clippy legs exit 0 at the
+baseline counts above.  The branch `perf-port` adds none either
+(`5e705f4`..`3238567` against `b64e1ca`: `palloc` stays free of `unsafe`
+with the lock-free pin counts, and `OnceStatic::republish` in `mcslock`
+is a store).
+- `x86_64/` — production, **0**.  The fault and syscall paths lost locks
+  and clones and gained none: no `Segments` clone per fault and no
+  `PROC_TABLE` for a present leaf (`a91ce2a`), one walk of the table in
+  `ensure_user_resident` (`e0d5f0b`), one reading of the pool
+  (`2a34694`), and the epoch waiter's ask and spin (`d80716c`) over the
+  existing `send_shootdown_ipi`.  A waiter's accessed page is read through
+  the existing `pml4_leaf_slot`/`pte_load` wrappers (`af79eac`).
+- `x86_64/` — tests, **+1**: `proc::tests::evictor_leaves_a_waiters_accessed_page`
+  sets a mock leaf's accessed bit by pointer (`fetch_or` on the slot).
+- `aarch64/` — production, **+4**:
+  - `proc.rs` (+2): `free_user_mappings`' deref of the proc's root table
+    for `free_user_tables` (`6bd3ee3`; behind a null test since
+    `e5d864c`, the idiom `check_and_clear_af_on_proc` uses), and
+    `evict_user_frame`'s walk of a waiter's leaf through
+    `with_user_leaf_mut` (`af79eac`).
+  - `vm.rs` (+2): `RootPageTable::take_user_tables`' Level 1 and Level 2
+    table derefs through the recursive slot (`6bd3ee3`).
+- `aarch64/` — tests, **0**.
+
 The lint contract's R7 (its module documentation) keeps the heap-backed store out
 of every kernel crate's production code.
 

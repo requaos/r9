@@ -504,6 +504,34 @@ aarch64 in its smoke gate.
     page: `release_pages` looks with no lock, unlinks under
     `PROC_TABLE`, and frees the page after it.  A window whose leaves
     the pager paged out keeps its table until its pages come back or go.
+  - The hot paths after the performance reading (2026-12-03): no page
+    fault clones `Segments` (the ranges are read once through a
+    reference); a resident user page costs one walk of the table in
+    `ensure_user_resident`, and a present leaf is never asked about an
+    eviction under `PROC_TABLE` (Pass A clears the leaf when it marks a
+    page, so a leaf that stands is not being evicted); a page allocation
+    reads the pool's deficit once; and a wait for a TLB epoch sends the
+    shootdown IPI to every other online CPU and spins up to 16,384 turns
+    before it sleeps a tick — on q35 a sleep is one 10 ms tick whatever
+    was asked for, and a promotion's wait was 95 per cent of a shared
+    segment's first touch.
+  - A process waiting for a frame keeps its accessed pages:
+    `Proc::frame_wait` counts the proc's own waits (the fault's slow
+    path, the inline reclaim); while it is non-zero the pager's second
+    chance leaves an accessed page alone without clearing its bit, and
+    the clean sweep skips it.  A waiter cannot touch its pages, so aging
+    them made its whole working set look cold and the pager spent its
+    frames on the very page-in the waiter was blocked on (the
+    `swapstress oom` livelock, `af79eac`).  The rule is for pages: a 2 MiB
+    block is aged whatever its holder is doing (`b64e1ca`), since its
+    page-out frees 512 frames for the one page-in it answers, and a
+    process that faults on every step is waiting at almost every look of
+    the pager — under the rule its blocks were never aged and the pager
+    fed on its cold text instead.
+  - aarch64 returns a process's intermediate page tables at exit and
+    exec (`RootPageTable::free_user_tables`: the root's entries first,
+    each flushed, then the tables), as x86_64's `mapping_tables` long
+    did.
 - **TCP and UDP over IPv6** (09-06): every socket is built in both
   families from the conv's 16-byte addresses — tcp's connect and its
   listen pop, udp's bind, write, receive and headers-mode prefix — so a
