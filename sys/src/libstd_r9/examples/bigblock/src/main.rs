@@ -18,9 +18,11 @@
 //!    `demotions` by 1, leaves pages 1..64 intact with their exact markers, and
 //!    returns zero on a fresh read of page 0.
 //!
-//! Benchmark mode (`/bin/bigblock bench`) measures scanning 256 MiB with a 4 KiB
-//! stride (16 passes = 1,048,576 page touches) on 4 KiB leaves (`memory` seg)
-//! versus promoted 2 MiB leaves (`shared` seg) using `nsec(2)`.
+//! Benchmark mode (`/bin/bigblock bench`) measures reading 256 MiB on 4 KiB
+//! leaves (`memory` seg) versus promoted 2 MiB leaves (`shared` seg) with
+//! `nsec(2)`, two ways: a stride scan (one word per 4 KiB page, 16 passes —
+//! every access a TLB miss) and a dense scan (one word per 64-byte line, 4
+//! passes — the whole 256 MiB read through, one TLB miss per page).
 
 #![no_std]
 #![no_main]
@@ -359,10 +361,39 @@ unsafe fn verify_compressible_page(addr: usize, win: usize, page: usize) -> bool
     true
 }
 
+/// The benchmark's windows: 256 MiB.
+const BENCH_WINDOWS: usize = 128;
+
+/// Sum of one word every `stride` bytes over the benchmark's windows.
+fn scan(base: usize, stride: usize) -> u64 {
+    let mut sum = 0u64;
+    for w in 0..BENCH_WINDOWS {
+        for off in (0..BLOCK).step_by(stride) {
+            sum = sum.wrapping_add(unsafe { ptr::read_volatile((base + w * BLOCK + off) as *const u64) });
+        }
+    }
+    sum
+}
+
+/// `passes` scans at `stride`: their nanoseconds and their sum.
+fn time_scans(base: usize, stride: usize, passes: usize) -> (u64, u64) {
+    let start = nsec();
+    let mut sum = 0u64;
+    for _ in 0..passes {
+        sum = sum.wrapping_add(scan(base, stride));
+    }
+    (nsec().saturating_sub(start), sum)
+}
+
 fn run_bench(out: &mut Out) {
-    const WINDOWS: usize = 128; // 256 MiB
-    const SEG_LEN: usize = (WINDOWS + 1) * BLOCK;
-    const PASSES: usize = 16;
+    const SEG_LEN: usize = (BENCH_WINDOWS + 1) * BLOCK;
+    /// The stride scan: one word per 4 KiB page, 16 passes — every access a
+    /// TLB miss, whichever leaf maps the page.
+    const STRIDE_PASSES: usize = 16;
+    /// The dense scan: one word per 64-byte line, 4 passes (1 GiB read) —
+    /// the whole 256 MiB read through, one TLB miss per page.
+    const DENSE_PASSES: usize = 4;
+    const LINE: usize = 64;
 
     // 1. 4 KiB baseline (`memory` segment never promotes).
     let raw_4k = raw::segattach(0, b"memory\0", 0, SEG_LEN);
@@ -371,23 +402,14 @@ fn run_bench(out: &mut Out) {
         raw::exits(b"bench segattach 4k failed");
     }
     let base_4k = ((raw_4k as usize) + BLOCK - 1) & !(BLOCK - 1);
-    for w in 0..WINDOWS {
+    for w in 0..BENCH_WINDOWS {
         for p in 0..512usize {
             let addr = base_4k + w * BLOCK + p * PAGE;
             unsafe { ptr::write_volatile(addr as *mut u64, ((w << 9) | p) as u64) };
         }
     }
-    let t0 = nsec();
-    let mut sum_4k = 0u64;
-    for _ in 0..PASSES {
-        for w in 0..WINDOWS {
-            for p in 0..512usize {
-                let addr = base_4k + w * BLOCK + p * PAGE;
-                sum_4k = sum_4k.wrapping_add(unsafe { ptr::read_volatile(addr as *const u64) });
-            }
-        }
-    }
-    let dt_4k_ns = nsec().saturating_sub(t0);
+    let (dt_4k_ns, sum_4k) = time_scans(base_4k, PAGE, STRIDE_PASSES);
+    let (dense_4k_ns, dense_sum_4k) = time_scans(base_4k, LINE, DENSE_PASSES);
     unsafe {
         let _ = raw::segdetach(raw_4k as usize);
     }
@@ -400,36 +422,31 @@ fn run_bench(out: &mut Out) {
         raw::exits(b"bench segattach 2m failed");
     }
     let base_2m = ((raw_2m as usize) + BLOCK - 1) & !(BLOCK - 1);
-    for w in 0..WINDOWS {
+    for w in 0..BENCH_WINDOWS {
         for p in 0..512usize {
             let addr = base_2m + w * BLOCK + p * PAGE;
             unsafe { ptr::write_volatile(addr as *mut u64, ((w << 9) | p) as u64) };
         }
     }
     let after = read_blocks_counters().unwrap_or_default();
-    let t1 = nsec();
-    let mut sum_2m = 0u64;
-    for _ in 0..PASSES {
-        for w in 0..WINDOWS {
-            for p in 0..512usize {
-                let addr = base_2m + w * BLOCK + p * PAGE;
-                sum_2m = sum_2m.wrapping_add(unsafe { ptr::read_volatile(addr as *const u64) });
-            }
-        }
-    }
-    let dt_2m_ns = nsec().saturating_sub(t1);
+    let (dt_2m_ns, sum_2m) = time_scans(base_2m, PAGE, STRIDE_PASSES);
+    let (dense_2m_ns, dense_sum_2m) = time_scans(base_2m, LINE, DENSE_PASSES);
     unsafe {
         let _ = raw::segdetach(raw_2m as usize);
     }
 
     let _ = writeln!(
         out,
-        "bigblock: bench 256MiB passes={} 4k_us={} 2m_us={} promotions={} sum_match={}",
-        PASSES,
+        "bigblock: bench 256MiB passes={} 4k_us={} 2m_us={} promotions={} sum_match={} dense_passes={} dense_4k_us={} dense_2m_us={} dense_sum_match={}",
+        STRIDE_PASSES,
         dt_4k_ns / 1000,
         dt_2m_ns / 1000,
         after.promotions.saturating_sub(before.promotions),
         sum_4k == sum_2m,
+        DENSE_PASSES,
+        dense_4k_ns / 1000,
+        dense_2m_ns / 1000,
+        dense_sum_4k == dense_sum_2m,
     );
     out.flush();
     raw::exits(b"");
