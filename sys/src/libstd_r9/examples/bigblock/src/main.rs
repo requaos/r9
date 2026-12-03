@@ -154,7 +154,7 @@ mod raw {
     }
 
     pub fn pwrite(fd: usize, buf: &[u8], offset: usize) -> isize {
-        unsafe { sys4(nr::PWRITE, fd, buf.as_mut_ptr() as usize, buf.len(), offset) }
+        unsafe { sys4(nr::PWRITE, fd, buf.as_ptr() as usize, buf.len(), offset) }
     }
 }
 
