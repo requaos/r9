@@ -176,10 +176,10 @@ fn block_reserve_from_dtb(_dt: &DeviceTree) -> Option<usize> {
 }
 
 /// Reserve cushion (frames) kept available for non-evicting swap metadata
-/// (`alloc_arena_64k` 16-frame zram arenas + `SwapIndex` frames) so an
-/// emergency fault reclaim never starves its own arena allocation at 0 free
-/// frames (plan 17-02).
-const SWAP_RESERVE_FRAMES: usize = 64;
+/// (`SwapIndex` 64-frame table doubling + `alloc_arena_64k` 16-frame zram
+/// arenas + handle-table frames) so an emergency fault reclaim never starves
+/// its own index/arena allocation (plan 17-02/17-03).
+const SWAP_RESERVE_FRAMES: usize = 96;
 
 /// Free 4 KiB frames (`clean + dirty`, excluding uncarved 2 MiB blocks).
 pub fn free_4k_frames() -> usize {
