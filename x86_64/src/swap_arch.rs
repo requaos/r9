@@ -1019,9 +1019,10 @@ pub(crate) fn evict_re_readable_then_anon(target: usize) -> usize {
 }
 
 /// Cushion inside `SWAP_RESERVE_FRAMES` (64) held for the background pager's
-/// non-evicting metadata (`alloc_arena_64k` = 16 frames, `SwapIndex` growth,
-/// handle-table frames) while the pager is actively swapping pages out.
-const PAGER_METADATA_FLOOR: usize = 48;
+/// non-evicting metadata (`alloc_arena_64k` = 16 frames, handle-table frames)
+/// while the pager is actively swapping pages out.  Kept below steady-state
+/// mixed-noise headroom (~39..64) so `swapstress` verification never stalls.
+const PAGER_METADATA_FLOOR: usize = 24;
 
 fn reclaim_anon_inline(target: usize) -> usize {
     let Some(e) = engine() else {
@@ -1062,7 +1063,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let mut last_passes = st0.passes;
             let mut last_out = st0.pages_out;
             let mut idle_passes = 0u64;
-            for _ in 0..40 {
+            for _ in 0..20 {
                 reclaimed = drain_quarantine_now();
                 if reclaimed > 0
                     || crate::pagealloc::deficit_to_target() == 0
@@ -1079,7 +1080,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
                 } else if st.passes > last_passes {
                     idle_passes += st.passes - last_passes;
                     last_passes = st.passes;
-                    if idle_passes >= 8 {
+                    if idle_passes >= 4 {
                         break;
                     }
                 }
@@ -1878,10 +1879,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 free_phys_block(bcand.block_pa);
             }
             freed += port::palloc::FRAMES_PER_BLOCK;
-        } else if res == PassBResult::Incompressible {
-            if sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa) {
-                freed += 1;
-            }
+        } else if res == PassBResult::Incompressible
+            && sharedseg::demote_incompressible_block(bcand.id, bcand.win_off, bcand.block_pa)
+        {
+            freed += 1;
         }
     }
     freed
