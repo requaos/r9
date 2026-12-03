@@ -176,3 +176,70 @@ no holder keeps a leaf to the freed block
 ```
 
 present leaves, naming the frame and the block the commit had just freed.
+
+## The follow-ups' pins (2026-12-03)
+
+### The attached list under `PROC_TABLE` (`f609e84`): RED on `51bdb92`
+
+`sharedseg::tests::an_attached_list_changes_under_proc_table`, on each
+architecture, with the mutation left as it was and a probe recording
+whether `PROC_TABLE` was taken at the change (`red-attached-x64.log`,
+`red-attached-a64.log`):
+
+```
+assertion `left == right` failed: the first segment's push
+  left: Some(false)
+ right: Some(true)
+```
+
+### The emptied table on the release paths (`fbd3da8`): RED on the tree before
+
+The pin, `release_of_a_windows_last_page_takes_its_table_back`
+(`red-table-x64.log`):
+
+```
+assertion `left == right` failed: two pages and their table
+  left: 6
+ right: 5
+```
+
+The leg — `/bin/bigblock` with its new step, on the kernel without the
+reclaim (`red-table-gate-x64.out`):
+
+```
+bigblock: FAIL: segdetach returned 1 frames for a page and its table (3462 3466 3465)
+```
+
+GREEN: `bigblock: table ok (touch=3 back=2)` on aarch64 TCG ×2 and x86_64
+KVM ×2, `(touch=4 back=2)` on x86_64 TCG — the tree at `fbd3da8` on both
+occasions it ran.
+
+### The swap gate's post-exit reading, counted
+
+The x86_64 KVM swap gate run to swapstress's exit reading of `#c/swap`
+and cut short there; the full gate waits for `0/` and fails on each of
+these.  Logs under `target/ap-debug/post/`.
+
+| Tree | Runs | Not `0/2048` |
+|----|----|----|
+| `51bdb92` — the kernel of `8383fc6` | 38 | 2 (`4/2048`) |
+| With `f609e84` | 31 | 2 (`4/2048` once, in the first full gate `9/2048`) |
+| With `fbd3da8` | 8 | 1 (`4/2048`, x86_64 TCG) |
+
+In every one the `user` reading is lower by the same number than in the
+runs that read `0` (761 against 765 for four, 756 for nine), and each
+later run of the same tree passed.
+
+### The wedge: swapstress before `dirtied`, on `51bdb92`
+
+Forty further runs of the baseline tree with a probe driver
+(`probe-loop.txt`); in the eleventh (`hang-dirtied-base-kvm.out`):
+
+```
+/bin/swapstress
+swapstress: start managed=4096 target=5732 (private=2866 shared=2866)
+swap-r9-x64: FAIL (dirtied) — timed out
+```
+
+Ten minutes with no further line from the program.  The other 39 runs
+reached `dirtied`, verified and exited with `0/2048`.

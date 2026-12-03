@@ -5,11 +5,11 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 17
 current_phase_name: Memory Reclaim - Eviction, Swap and Large Pages
 status: executing
-stopped_at: plan 17-03 (MEM-24, the 2 MiB block class) executed and landed on main (44e11be..5667d8f, 33 code commits unpushed above origin/main at 0d58675, plus its records), GREEN twice on x86_64 KVM+TCG and aarch64 TCG at -smp 2, 10/10 regression gates, the large-memory series to 128G; next: push word, then Phase 9 at 09-07/09-08
-last_updated: "2026-12-03T11:16:12.000Z"
+stopped_at: plan 17-03 PUSHED with its records (origin/main = 8383fc6, CI green); three follow-ups on main above it (51bdb92 the palloc lint, f609e84 the attached list under PROC_TABLE, fbd3da8 an emptied table returned on the release paths) plus their records, GREEN on fbd3da8; next: the push word for 8383fc6..HEAD, then Phase 9 at 09-07/09-08
+last_updated: "2026-12-03T16:12:00.000Z"
 last_activity: 2026-12-03
-last_activity_desc: executed and landed plan 17-03 (44e11be..5667d8f: the 2 MiB block class, 2 MiB leaves and PS-aware walkers, adaptive promotion, whole-block swap, in-place demotion, the bigblock gate leg, the aarch64 stale-leaf crash fixed in f38848a, host pins, lints cleared, the 256 MiB bench); GREEN twice on both arches, 10/10 regression gates, large-memory series to 128G; next: push word, then Phase 9 at 09-07/09-08
-state_head: 5667d8f
+last_activity_desc: pushed plan 17-03 at the owner's word (origin/main = 8383fc6, CI green) and applied the decisions: the palloc lint (51bdb92), the attached-segment list changed under PROC_TABLE on both architectures with red-first pins (f609e84), an emptied 4 KiB table returned on the release paths with a bigblock step on both swap gates (fbd3da8); met two intermittent swap-gate failures that reproduce on the baseline tree and recorded them open; next: the push word, then Phase 9 at 09-07/09-08
+state_head: fbd3da8
 progress:
   total_phases: 3
   completed_phases: 0
@@ -25,15 +25,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-25)
 
 **Core value:** The OS boots to rio on QEMU q35 at every commit.
-**Current focus:** Phase 17 executed, 3 of 3 plans (17-03 unpushed — awaiting the owner's push approval); next, at the push word: Phase 9, plans 09-07 and 09-08
+**Current focus:** Phase 17 executed and pushed, 3 of 3 plans; three follow-up commits and their records unpushed — awaiting the owner's push approval; next, at the push word: Phase 9, plans 09-07 and 09-08
 
 ## Current Position
 
 Phase: 17 (Memory Reclaim — eviction, swap and large pages), begun at the owner's word 2026-12-01;
 Phase 9 (the std) at 7 of 16, paused by the owner for it; Phase 5 approved complete 2026-12-01
-Plans: Phase 17, 3 of 3 — 17-01 done 2026-12-02 (`b660255`..`9a5429a`, pushed), 17-02 done 2026-12-02 (`c23947b`..`cd86953`, pushed with its records at `0d58675`), 17-03 done 2026-12-03 (`44e11be`..`5667d8f`, unpushed); Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
-Status: 17-03 landed on `main` (unpushed: 33 code commits and its records above `origin/main` at `0d58675`); ready for the push word, then Phase 9 at 09-07/09-08
-Last activity: 2026-12-03 — plan 17-03 (`MEM-24`: the 2 MiB block class over `SuperpageResidency`, 2 MiB user leaves and size-aware walkers on both architectures, adaptive promotion at 64/128/256/384/448 faults a window, whole-block swap through a pinned handle-table frame, in-place demotion by a cutting `segfree` or exec partition and by a zram-only incompressible page-out, the `#c/sysstat` `blocks` line and `/bin/bigblock` in the swap gates; the aarch64 TCG crash of swapstress's fork leg traced to a first touch mapping a page the pager was evicting and fixed in `f38848a`, its host pins red on `e3cc056`) landed on `main` (`44e11be`..`5667d8f`, 33 commits), GREEN twice on x86_64 KVM+TCG and aarch64 TCG at -smp 2, 10/10 regression gates, the large-memory series to 128G, `cargo xtask test` (1,534/0/4), `a64-host-tests` (97/0 + 113/0), the CI clippy legs at baseline save three `port` findings that wait for approval; the 256 MiB bench measured (a 2 MiB leaf is no faster to read on this host).
+Plans: Phase 17, 3 of 3 — 17-01 done 2026-12-02 (`b660255`..`9a5429a`, pushed), 17-02 done 2026-12-02 (`c23947b`..`cd86953`, pushed with its records at `0d58675`), 17-03 done 2026-12-03 (`44e11be`..`5667d8f`, pushed with its records at `8383fc6`; its follow-ups `51bdb92`, `f609e84`, `fbd3da8` unpushed); Phase 9, 7 of 16 (09-01 to 09-06, with 09-05b)
+Status: on `main` above `origin/main` at `8383fc6`: 17-03's three follow-up commits (`51bdb92`, `f609e84`, `fbd3da8`) and their records, awaiting the push word; then Phase 9 at 09-07/09-08
+Last activity: 2026-12-03 — plan 17-03 pushed at the owner's word (`0d58675..8383fc6`; CI on `8383fc6` green on both workflows), and the owner's decisions applied: `51bdb92` the `palloc` lint (`port` back to 43); `f609e84` the attached-segment list changed under `PROC_TABLE` on both architectures (`push_attached` builds the new list before the lock and swaps it in whole, `remove_attached` shifts in place under it; pins red on the tree before: the lock not taken at the mutation) — the owner's question answered: not lock-free, a plain `Vec` against a reader under the lock, never shown by a gate because every gate program changes the list at its tail; `fbd3da8` an emptied 4 KiB table returned on the release paths alone (`release_pages`: a look with no lock, the unlink under `PROC_TABLE`, the free after), seen by `bigblock: table ok (touch=3..4 back=2)` on both architectures' swap gates (35 stages now); on `fbd3da8`: `cargo xtask test` 1,536/0/4, `a64-host-tests` 98/0 + 114/0, the three clippy legs at the 17-02 counts, swap gates ×5 and smoke/std/aarch64 smoke PASS. Met and recorded open: the x86_64 swap gate reads `4/2048` or `9/2048` after swapstress exits about once in fifteen runs, on the baseline tree too (used pages lower by the same number each time), and once swapstress never reached `dirtied`; aarch64 by reading never frees a process's intermediate page tables (not measured); `port::smp`'s epoch pin failed twice in parallel runs.
+Before that, 2026-12-03 — plan 17-03 (`MEM-24`: the 2 MiB block class over `SuperpageResidency`, 2 MiB user leaves and size-aware walkers on both architectures, adaptive promotion at 64/128/256/384/448 faults a window, whole-block swap through a pinned handle-table frame, in-place demotion by a cutting `segfree` or exec partition and by a zram-only incompressible page-out, the `#c/sysstat` `blocks` line and `/bin/bigblock` in the swap gates; the aarch64 TCG crash of swapstress's fork leg traced to a first touch mapping a page the pager was evicting and fixed in `f38848a`, its host pins red on `e3cc056`) landed on `main` (`44e11be`..`5667d8f`, 33 commits), GREEN twice on x86_64 KVM+TCG and aarch64 TCG at -smp 2, 10/10 regression gates, the large-memory series to 128G, `cargo xtask test` (1,534/0/4), `a64-host-tests` (97/0 + 113/0), the CI clippy legs at baseline save three `port` findings that wait for approval; the 256 MiB bench measured (a 2 MiB leaf is no faster to read on this host).
 Before that, 2026-12-02 — plan 17-02 (`MEM-20`..`MEM-23`: safe `ds::lz4` @ 1,838/1,697 MiB/s, zero-IPI TLB epoch + TCG fix `dcd8600`, `kproc` primitive, `SwapIndex` + D-19 ranks 55/56/57, `Lz4ZramPool` + HW CRC32C, `PageOutEngine` + quarantine, `#c/swap`, x86_64 & aarch64 wiring + per-CPU `TTBR0_EL1` fix `cd86953`, `swapstress` + 2-CPU swap gates) landed on `main` (`c23947b`..`cd86953`), GREEN twice on x86_64 KVM+TCG and aarch64 TCG, 10/10 regression gates, `cargo xtask test` ×2 (1,520/0/4), `a64-host-tests` (92/0 + 108/0), all 3 CI clippy legs at baseline, and Miri clean over `ds::lz4` and `ds::tpht::growing`.
 Before that, 2026-12-02 — `cd9aed7..281e3f4` and plan 17-01 (`b660255..9a5429a`, MEM-19 clock sweep in the page cache) pushed.
 Before that, 2026-12-01 — Phase 17's records pushed (`d3a3335`, `ebcbaf8`; CI on `d3a3335` green,
@@ -640,9 +641,9 @@ The WINDOWS ledger (51 open, 4 waived, 17 fixed, 72 total) is frozen at `.planni
 ## Session Continuity
 
 Last session: 2026-12-03
-Stopped at: plan 17-03 landed on `main` (`44e11be`..`5667d8f`, 33 code commits unpushed above `origin/main` at `0d58675`, plus its records); ready for the push word
+Stopped at: 17-03's three follow-up commits (`51bdb92`, `f609e84`, `fbd3da8`) and their records on `main` above `origin/main` at `8383fc6`; ready for the push word
 Resume file: .planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md
-(its "Open" section is what the owner decides with the push word: `MEM-24`'s amended clause, three `port/src/palloc.rs` lints, the unwired empty-table reclaim; at the push word Phase 9 resumes at 09-07/09-08)
+(its "After the records" and "Open" sections carry the follow-ups and what is still open: the swap gate's two intermittent failures, aarch64's page tables, the `port::smp` pin; at the push word Phase 9 resumes at 09-07/09-08)
 
 ## Operator Next Steps
 

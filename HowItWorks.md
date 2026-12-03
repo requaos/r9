@@ -494,6 +494,16 @@ aarch64 in its smoke gate.
     their own leaf and record there; the pager's commits clear each
     holder's leaf as they take its record.  Without this a leaf could
     outlive its frame (plan 17-03's summary, the crash).
+  - The attached list and the emptied table (after 17-03's records): a
+    process's attached-segment list changes only under `PROC_TABLE`
+    (`sharedseg::push_attached` builds the new list before the lock and
+    swaps it in whole; `remove_attached` shifts in place under it),
+    because the pager reads it on the other CPU under that lock to find
+    a holder's base.  And a 4 KiB table that a release empties —
+    `segdetach`, `segfree`, the brk shrink — goes back with its last
+    page: `release_pages` looks with no lock, unlinks under
+    `PROC_TABLE`, and frees the page after it.  A window whose leaves
+    the pager paged out keeps its table until its pages come back or go.
 - **TCP and UDP over IPv6** (09-06): every socket is built in both
   families from the conv's 16-byte addresses — tcp's connect and its
   listen pop, udp's bind, write, receive and headers-mode prefix — so a

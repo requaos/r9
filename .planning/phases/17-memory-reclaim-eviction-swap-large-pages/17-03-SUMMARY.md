@@ -1,19 +1,21 @@
 # Plan 17-03 — The 2 MiB block class: summary
 
-**Status (2026-12-03): EXECUTED and committed on `main`, not pushed — 33
-code commits after `0d58675` (`44e11be`..`5667d8f`), plus this records
-commit.  The three `port/src` diffs of the plan (`44e11be`, `4d85b74`,
-`fd5836f`) were shown to the owner and approved before landing; the later
-commits touch the two architectures and the gate's program alone.  GREEN
-twice on both architectures (`boot-r9-swap-x64` KVM ×2 + TCG ×1;
-`boot-r9-swap` aarch64 TCG ×2) on the final commit, all ten regression
-gates green at their stage counts, the large-memory series green at
-8G/32G/100G/128G, `cargo xtask test` 1,534 passed and 0 failed, the
-aarch64 host legs 97 and 113, the three CI clippy legs at the 17-02
-warning counts save three `port` findings that wait for the owner's
-approval of a `port/src` diff.  MEM-24 ticked, with one clause of it
-amended by this plan and the owner's to confirm; awaiting owner push
-approval.  The aarch64 HVF pass is the owner's.**
+**Status (2026-12-03): EXECUTED, PUSHED and CI green — 33 code commits
+after `0d58675` (`44e11be`..`5667d8f`) and the records commit `8383fc6`;
+`origin/main` = `8383fc6` since the owner's approval.  The three
+`port/src` diffs of the plan (`44e11be`, `4d85b74`, `fd5836f`) were shown
+to the owner and approved before landing; the later commits touch the
+two architectures and the gate's program alone.  GREEN twice on both
+architectures (`boot-r9-swap-x64` KVM ×2 + TCG ×1; `boot-r9-swap`
+aarch64 TCG ×2) on the final commit, all ten regression gates green at
+their stage counts, the large-memory series green at 8G/32G/100G/128G,
+`cargo xtask test` 1,534 passed and 0 failed, the aarch64 host legs 97
+and 113, the three CI clippy legs at the 17-02 warning counts save three
+`port` findings (cleared after the records, `51bdb92`).  MEM-24 ticked,
+with one clause of it amended by this plan and confirmed by the owner
+("fine until we get block-backed swap").  Three follow-up commits made
+after the records (`51bdb92`, `f609e84`, `fbd3da8`, "After the records"
+below) are on `main`, not pushed.  The aarch64 HVF pass is the owner's.**
 
 ## Task 1: the walkers, read on both architectures
 
@@ -118,9 +120,8 @@ evicts the block — is the race closed in `f38848a` (below).
 for the window empty, and a demotion allocates each holder a new one.  The
 plan says a promoted window's table page is freed when its last entry
 leaves.  The helper that does it is built and pinned on both
-architectures; nothing calls it.  The pages go back at exit and at exec,
-with the rest of the process's tables.  Left as it stands and named
-under "Open" below.
+architectures; nothing called it.  Wired after the records, on the
+release paths alone, by the owner's choice (`fbd3da8`, below).
 
 ## Commits on `main` (ahead of `origin/main` at `0d58675`)
 
@@ -373,25 +374,87 @@ across the series, under the gate's 8 MiB.
   with its `// SAFETY:` contract under the workspace's
   `undocumented_unsafe_blocks = deny`.
 
+## After the records (2026-12-03)
+
+The owner's words on the records: the push approved (`0d58675..8383fc6`;
+`origin/main` = `8383fc6`, CI green on both workflows), the `port/src`
+lint approved, MEM-24's amendment "fine until we get block-backed swap",
+the empty table page "only on release paths", and the block class's
+value stated as "one record per 512 pages and a page-out as one unit",
+to be leaned on "without depending on it for any expected read speed
+advantage" — which is what the bench above measured.
+
+1. `51bdb92` — `style(palloc): use PhysAddr::is_multiple_of for the 2 MiB
+   block alignment checks`: the `port` clippy leg returns to its 17-02
+   baseline of 43.
+2. `f609e84` — `fix(syscall): change a process's attached-segment list
+   under PROC_TABLE`.  The owner asked whether the unlocked mutations had
+   corrupted anything, or were lock-free by design.  Neither is the case.
+   `attached` is a plain `Vec`, pushed by `segattach` and cut by
+   `segdetach` through a `ProcGuard` that holds no lock, while the pager
+   reads it on the other CPU under `PROC_TABLE` — Pass A, every commit,
+   `release`, the promotion and demotion loops.  No run showed it, and no
+   gate could have: every gate program changes the list at its tail
+   alone (appended, or the last element removed), where the worst a
+   reader sees is one element more or less.  The shapes no gate runs — a
+   push past the capacity, which frees the buffer a reader may be in; a
+   removal from the middle, which shifts an element under a reader
+   looking for an earlier one — end as `f38848a` did, with a holder missed
+   at the commit and its leaf left on a freed frame.
+   `push_attached` builds the new list before the lock and swaps it in
+   whole, the old buffer dropping after it; `remove_attached` shifts in
+   place under the lock.  The pins, red on the tree before
+   (`17-03-RED.log`), are on both architectures.
+3. `fbd3da8` — `feat(vm): an emptied 4 KiB table goes back on the
+   release paths (MEM-24)`: the empty table page, by the owner's choice
+   of the release paths.  After `release_pages` clears a 4 KiB leaf
+   (`segdetach`, `segfree`, the brk shrink), a look with no lock asks
+   whether the table over it is empty; if so the unlink is made under
+   `PROC_TABLE` and the page goes back after the lock.  `bigblock` sees
+   it on both architectures (`table ok (touch=3..4 back=2)`), and the
+   x86_64 pin counts the frame.
+
+Verified on `fbd3da8`: `cargo xtask check` and the three clippy legs exit
+0 at the 17-02 baselines (`ds` 2, `port` 43, `x86_64` 16 / `q35cpu` 32,
+`aarch64 virtshell` 49); `cargo xtask test` 1,536 passed, 0 failed,
+4 ignored; aarch64 host tests 98/0 and 114/0; the swap gates ×5 at 35
+stages, `smoke-x64`, `std-x64` and aarch64 `smoke` all PASS.  The
+follow-ups add no site in `ds/`, `port/` or `x86_64/`, and five in
+`aarch64/`'s production code and one in its tests (`UNSAFE-AUDIT.md`).
+
+**Two intermittent failures of the swap gate were met while verifying
+these, and each reproduces on the tree before them** (`8383fc6`'s
+kernel; `17-03-RED.log` has the counts):
+
+- After swapstress exits, `#c/swap` has read `4/2048` and `9/2048`
+  stored where the driver requires `0`.  About one run in fifteen, the
+  same on the baseline tree and on each of today's trees.  Each time the
+  used pages read lower by the same number (761 for 765 with four, 756
+  with nine): the shape of pages belonging to processes still alive that
+  the pager paged out under swapstress's 1.1× fork leg, not of a leaked
+  slot.  That reading is an inference from the two numbers; which
+  process owns the units was not measured.
+- Once on the baseline tree, in forty runs, swapstress stopped in its
+  first phase: `/bin/swapstress` printed `start` and never `dirtied`,
+  for the driver's 600 seconds.  A wedge under paging, on the unmodified
+  kernel; whether the guest was spinning or idle was not recorded.
+
+Neither is in CI: the swap gates have no job there.
+
 ## Open
 
-1. **`port/src/palloc.rs`, three `manual_is_multiple_of`** (`:868`,
-   `:1097`, `:1130`, all `base.addr() % BLOCK_SIZE as u64 != 0`): the fix
-   is `!base.is_multiple_of(BLOCK_SIZE as u64)`, as `port/src/mem.rs`
-   already offers.  It needs the owner's approval of a `port/src` diff.
-2. **The empty table page.**  `pml4_reclaim_empty_pt` and
-   `reclaim_empty_l3` free a table whose 512 entries are zero, and
-   nothing calls either.  A demoted window leaves one table page a holder
-   until its exit or exec.  Wiring it is a decision for the owner: where
-   (every 4 KiB unmap, or the release paths only) and at what cost.
-3. **`proc.segments.attached` is mutated outside `PROC_TABLE`** on both
-   architectures (`sys_segattach` pushes, `sys_segdetach` removes) while
-   the pager reads it under `PROC_TABLE` (`attached_base`, every Pass A
-   and every commit).  A process mutates only its own list, so the window
-   is its own `segattach`/`segdetach` against a pager pass that names it;
-   it predates this plan (09-05) and was met while reading the commit
-   path, not seen in a gate.  Not fixed here.
-4. **What the bench says** (above): the block class earns its place by
-   what it saves — a record for 512 pages, a page-out as one unit — and
-   not by read cost on this host.
-5. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+1. **The swap gate's two intermittent failures** (above): the post-exit
+   reading and the wedge.  The first costs ten minutes of waiting each
+   time it lands, the second is a kernel defect by all appearances.
+2. **aarch64 never returns a process's intermediate page tables.**  By
+   reading the code: `Proc` keeps no list of them (x86_64's
+   `mapping_tables` has no counterpart), `free_user_mappings` clears the
+   leaves and nothing else, and the deferred reap frees the root page and
+   the stack's frames alone.  Not measured.
+3. **`cargo xtask test` failed twice today in its `port` leg**, on
+   `smp::tests::request_shootdown_flushes_pending_epoch_before_pre_acking_self`
+   (`pending epoch requires a full flush on the initiator`: left
+   `Some(20480)`, right `None`), green in the two runs after each time
+   and in 25 runs of that module alone: a parallel test's epoch leaking
+   into this one, the shape 17-02's record already names.
+4. **The aarch64 HVF pass** over the swap gate: the owner's machine's.

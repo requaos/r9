@@ -847,9 +847,29 @@ under the workspace's `undocumented_unsafe_blocks = deny`.
   engine each `swap_arch.rs` serves to `engine()` (`test_engine`), which
   exists only under `cfg(test)`.
 All three CI clippy legs exit 0 at `x86_64` 16 / `q35cpu` 32 and
-`aarch64` `virtshell` 49 — the 17-02 baseline, less one.  `port` reads 46
-against 43: three `manual_is_multiple_of` findings in `port/src/palloc.rs`
-that wait for the owner's approval of that diff.
+`aarch64` `virtshell` 49 — the 17-02 baseline, less one.  `port` read 46
+against 43 at `5667d8f`: three `manual_is_multiple_of` findings in
+`port/src/palloc.rs`, cleared by the owner's approved diff `51bdb92`
+(no site changes).
+
+**Plan 17-03's follow-ups (2026-12-03; `51bdb92`..`fbd3da8`, after the
+records): zero sites in `ds/`, `port/` and `x86_64/`; `aarch64/` +5 in
+production code and +1 in tests.**  Measured with the counting rule
+above, `8383fc6` against `fbd3da8`, on the six files the three commits
+changed.  Every new site carries its `// SAFETY:` contract; the three
+clippy legs exit 0 at the baseline counts above.
+- `x86_64/` — **0**: the attached list's change under `PROC_TABLE`
+  (`sharedseg::push_attached`, `remove_attached`) and the release path's
+  table reclaim (`reclaim_emptied_table`, `pml4_pt_is_empty`, over the
+  existing `pml4_reclaim_empty_pt`) are safe code over the existing
+  walkers.
+- `aarch64/` — production, +5: `vm.rs` `with_user_l3_table_mut` (+4: the
+  walk's two table derefs, the Level 2 slot, and the Level 3 table it
+  names, through the per-CPU `TTBR0_EL1` switch, interrupts off), and
+  `proc.rs` `reclaim_emptied_l3` (+1: the current proc's root table by
+  pointer, as `unmap_user` reaches it).
+- `aarch64/` — tests, +1: the mock reached by pointer in
+  `sharedseg::tests::an_attached_list_changes_under_proc_table`.
 
 The lint contract's R7 (its module documentation) keeps the heap-backed store out
 of every kernel crate's production code.
