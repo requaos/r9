@@ -475,7 +475,13 @@ pub(crate) fn release(id: SharedId) {
     });
     drop(segment);
     crate::swap_arch::destroy_shared_seg(id);
-    port::println!("shared segment {}.{generation}: released, pages {pages}, frames back {back}", id.slot);
+    // A segment that never had a page says nothing.  Until 2026-12-03 an
+    // empty segment's release printed `pages 0, frames back 0` on every
+    // `segdetach`, and a line on the console is 160 µs (measured): almost
+    // the whole of that call.
+    if pages > 0 {
+        port::println!("shared segment {}.{generation}: released, pages {pages}, frames back {back}", id.slot);
+    }
 }
 
 /// Collect live `SharedId`s into `out` without allocating (used by pager Pass A).
