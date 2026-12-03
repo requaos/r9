@@ -1050,12 +1050,15 @@ fn reclaim_anon_inline(target: usize) -> usize {
     }
     IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
 
-    if reclaimed == 0 && proc::current().is_some_and(|cur| !cur.is_kproc) {
+    if proc::current().is_some_and(|cur| !cur.is_kproc) {
         // Wake the background pager (which can reclaim SharedSegments and
-        // other processes' anonymous pages).  If free frames are inside the
-        // metadata floor, hold back while the pager is actively making progress
-        // so user faults cannot starve `alloc_arena_64k` down to 0 frames.
-        port::pageout::wake_pager();
+        // other processes' anonymous pages).  If free 4 KiB frames are still
+        // inside the metadata floor even after inline self-reclaim, hold back
+        // until `free_4k > PAGER_METADATA_FLOOR` (or 16 idle pager passes with
+        // zero `pages_out`) so user faults never starve `alloc_arena_64k`.
+        if reclaimed == 0 || crate::pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR {
+            port::pageout::wake_pager();
+        }
         if crate::pagealloc::deficit_to_target() > 0
             && crate::pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR
         {
@@ -1063,10 +1066,9 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let mut last_passes = st0.passes;
             let mut last_out = st0.pages_out;
             let mut idle_passes = 0u64;
-            for _ in 0..20 {
-                reclaimed = drain_quarantine_now();
-                if reclaimed > 0
-                    || crate::pagealloc::deficit_to_target() == 0
+            for _ in 0..80 {
+                reclaimed = reclaimed.saturating_add(drain_quarantine_now());
+                if crate::pagealloc::deficit_to_target() == 0
                     || crate::pagealloc::free_4k_frames() > PAGER_METADATA_FLOOR
                 {
                     reclaimed = reclaimed.max(1);
@@ -1080,7 +1082,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
                 } else if st.passes > last_passes {
                     idle_passes += st.passes - last_passes;
                     last_passes = st.passes;
-                    if idle_passes >= 4 {
+                    if idle_passes >= 16 {
                         break;
                     }
                 }

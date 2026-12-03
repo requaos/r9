@@ -998,8 +998,10 @@ fn reclaim_anon_inline(target: usize) -> usize {
     }
     IN_ALLOC_RECLAIM[cpu].store(false, Ordering::Release);
 
-    if reclaimed == 0 && proc::current().is_some_and(|cur| !cur.is_kproc) {
-        port::pageout::wake_pager();
+    if proc::current().is_some_and(|cur| !cur.is_kproc) {
+        if reclaimed == 0 || pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR {
+            port::pageout::wake_pager();
+        }
         if pagealloc::deficit_to_target() > 0
             && pagealloc::free_4k_frames() <= PAGER_METADATA_FLOOR
         {
@@ -1007,10 +1009,9 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let mut last_passes = st0.passes;
             let mut last_out = st0.pages_out;
             let mut idle_passes = 0u64;
-            for _ in 0..20 {
-                reclaimed = drain_quarantine_now();
-                if reclaimed > 0
-                    || pagealloc::deficit_to_target() == 0
+            for _ in 0..80 {
+                reclaimed = reclaimed.saturating_add(drain_quarantine_now());
+                if pagealloc::deficit_to_target() == 0
                     || pagealloc::free_4k_frames() > PAGER_METADATA_FLOOR
                 {
                     reclaimed = reclaimed.max(1);
@@ -1024,7 +1025,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
                 } else if st.passes > last_passes {
                     idle_passes += st.passes - last_passes;
                     last_passes = st.passes;
-                    if idle_passes >= 4 {
+                    if idle_passes >= 16 {
                         break;
                     }
                 }
