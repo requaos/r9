@@ -139,6 +139,10 @@ pub struct SharedSegment {
     generation: u32,
     pages: PageMap,
     promo: IrqSpinLock<PromoState>,
+    /// Non-zero while a 2 MiB promotion or demotion is in flight on this
+    /// segment; Pass A pager scans skip the segment while non-zero so page-out
+    /// never races with promotion or demotion.
+    promo_in_flight: core::sync::atomic::AtomicUsize,
 }
 
 impl SharedSegment {
@@ -193,6 +197,29 @@ impl Drop for OpArm<'_> {
     }
 }
 
+/// RAII barrier preventing new Pass A pager scans from selecting pages of
+/// `segment` while a 2 MiB promotion or demotion is in flight.  Acquiring and
+/// releasing `SHARED_SEGMENTS` once after raising `promo_in_flight` guarantees
+/// any already-started Pass A scan has finished marking its `evicting` pages.
+struct PromoFlight<'a>(&'a SharedSegment);
+
+impl<'a> PromoFlight<'a> {
+    fn enter(segment: &'a SharedSegment) -> Self {
+        segment.promo_in_flight.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        {
+            let node = LockNode::new();
+            let _barrier = SHARED_SEGMENTS.lock(&node);
+        }
+        Self(segment)
+    }
+}
+
+impl Drop for PromoFlight<'_> {
+    fn drop(&mut self) {
+        self.0.promo_in_flight.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Wait until any in-flight promotion/demotion on the shared segments held by
 /// `segments` has dropped its `OpArm` (called at the top of `free_user_mappings`).
 pub(crate) fn wait_ops_idle_for_segments(segments: Option<&Segments>) {
@@ -242,6 +269,7 @@ pub(crate) fn attach() -> Result<SharedId, &'static str> {
         generation: 0,
         pages: ProcLog::new(),
         promo: IrqSpinLock::new("segpromo", LockRank::VmShared, PromoState::new()),
+        promo_in_flight: core::sync::atomic::AtomicUsize::new(0),
     });
     let node = LockNode::new();
     let mut slots = SHARED_SEGMENTS.lock(&node);
@@ -375,6 +403,22 @@ pub(crate) fn with_segment_for_pass_a<R>(id: SharedId, f: impl FnOnce(&PageMap) 
         .get(usize::from(id.slot))
         .filter(|slot| slot.generation == id.generation)
         .and_then(|slot| slot.segment.as_deref())?;
+    Some(f(&seg.pages))
+}
+
+/// Like [`with_segment_for_pass_a`], but skips the segment while a 2 MiB
+/// promotion or demotion is in flight (`promo_in_flight != 0`) so new Pass A
+/// evictions never race with promotion/demotion.
+pub(crate) fn with_segment_for_pass_a_scan<R>(id: SharedId, f: impl FnOnce(&PageMap) -> R) -> Option<R> {
+    let node = LockNode::new();
+    let table = SHARED_SEGMENTS.lock(&node);
+    let seg = table
+        .get(usize::from(id.slot))
+        .filter(|slot| slot.generation == id.generation)
+        .and_then(|slot| slot.segment.as_deref())?;
+    if seg.promo_in_flight.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+        return None;
+    }
     Some(f(&seg.pages))
 }
 
@@ -856,6 +900,11 @@ fn promote_window(
         return Ok(PromoteOutcome::NoBlock);
     };
 
+    // Exclude new Pass A pager scans on this segment and wait for any
+    // already-marked `evicting` 4 KiB pages in this window to settle.
+    let _flight = PromoFlight::enter(segment);
+    crate::swap_arch::wait_evicting_window_clear(id, win_off);
+
     // Step 2: collect every resident 4 KiB page in the window and clear every
     // holder's 4 KiB leaves under PROC_TABLE, leaving mapping_log intact so a
     // concurrent fault on a resident page blocks in `wait_if_promoting`.
@@ -895,7 +944,9 @@ fn promote_window(
         break;
     }
 
-    // Step 4: copy all resident 4 KiB pages into the zeroed 2 MiB block.
+    // Step 4: copy all resident 4 KiB pages into the zeroed 2 MiB block, and
+    // restore any 4 KiB pages of this window that were swapped out to zram
+    // before promotion so no data is silently lost.
     for &(off, frame) in &old_pages {
         let sub = off - win_off;
         // SAFETY: `frame` is a live 4 KiB shared frame frozen after `seq`, and
@@ -908,6 +959,12 @@ fn promote_window(
                 PAGE_SIZE_4K,
             );
         }
+    }
+    if let Err(err) = crate::swap_arch::restore_swapped_window_into_block(id, win_off, block_pa) {
+        free_phys_block(block_pa);
+        drop(_flight);
+        wake_and_clear(segment, false);
+        return Err(err);
     }
 
     // Publish the 2 MiB block record in `segment.pages` with 2 initial
@@ -1201,12 +1258,16 @@ fn demote_window(
         }
     };
 
+    let _flight = PromoFlight::enter(segment);
+    crate::swap_arch::wait_evicting_window_clear(id, win_off);
+
     // Re-check that `win_off` is still this 2 MiB block.
     if !segment
         .pages
         .get(win_off)
         .is_some_and(|r| r.is_block && r.frame == block_pa)
     {
+        drop(_flight);
         finish_mark(segment);
         return Ok(());
     }

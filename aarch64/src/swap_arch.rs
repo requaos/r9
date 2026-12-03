@@ -817,6 +817,74 @@ fn page_in_whole_block(
     Ok(true)
 }
 
+/// Wait until no 4 KiB page (nor the base 2 MiB block) inside `win_off..win_off+2MiB`
+/// of shared segment `id` is mid-eviction (`evicting`).
+pub(crate) fn wait_evicting_window_clear(id: SharedId, win_off: usize) {
+    let Some(e) = engine() else { return };
+    let owner = OwnerId::Shared(id);
+    let base_vpn = (win_off >> 12) as u64;
+    loop {
+        let mut any = false;
+        for i in 0..port::palloc::FRAMES_PER_BLOCK as u64 {
+            if e.is_evicting(owner, base_vpn + i) {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return;
+        }
+        #[cfg(not(test))]
+        let _ = port::kproc::sleep_ms(1);
+        #[cfg(test)]
+        return;
+    }
+}
+
+/// Restore every swapped-out 4 KiB page inside `win_off..win_off+2MiB` of
+/// shared segment `id` directly into the freshly allocated 2 MiB block at
+/// `block_pa`, removing each 4 KiB swap entry and freeing its zram slot.
+pub(crate) fn restore_swapped_window_into_block(
+    id: SharedId,
+    win_off: usize,
+    block_pa: u64,
+) -> Result<(), &'static str> {
+    let Some(e) = engine() else { return Ok(()) };
+    let owner = OwnerId::Shared(id);
+    let base_vpn = (win_off >> 12) as u64;
+    let base_pfn = (block_pa >> 12) as usize;
+    for i in 0..port::palloc::FRAMES_PER_BLOCK {
+        let vpn = base_vpn + i as u64;
+        loop {
+            match e.begin_page_in(owner, vpn) {
+                PageInLookup::NotSwapped => break,
+                PageInLookup::Busy => {
+                    #[cfg(not(test))]
+                    let _ = port::kproc::sleep_ms(1);
+                    #[cfg(test)]
+                    break;
+                }
+                PageInLookup::Swapped(handle) => {
+                    if let Err(err) = e.load_swapped_page(handle, base_pfn + i) {
+                        e.abort_page_in(owner, vpn);
+                        return Err(match err {
+                            PagerError::Corrupt => SWAP_CORRUPT_PAGE,
+                            _ => "swap: promote page-in failed",
+                        });
+                    }
+                    e.finish_page_in_swapped(owner, vpn, handle);
+                    break;
+                }
+                PageInLookup::HandleTable(_) | PageInLookup::Resident(_) => {
+                    e.abort_page_in(owner, vpn);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn alloc_phys_block_for_page_in(
     e: &PageOutEngine<ArchFramesNoEvict>,
     proc: &Proc,
@@ -939,7 +1007,7 @@ fn reclaim_anon_inline(target: usize) -> usize {
             let mut last_passes = st0.passes;
             let mut last_out = st0.pages_out;
             let mut idle_passes = 0u64;
-            for _ in 0..250 {
+            for _ in 0..40 {
                 reclaimed = drain_quarantine_now();
                 if reclaimed > 0
                     || pagealloc::deficit_to_target() == 0
@@ -956,10 +1024,11 @@ fn reclaim_anon_inline(target: usize) -> usize {
                 } else if st.passes > last_passes {
                     idle_passes += st.passes - last_passes;
                     last_passes = st.passes;
-                    if idle_passes >= 16 {
+                    if idle_passes >= 8 {
                         break;
                     }
                 }
+                port::pageout::wake_pager();
                 let _ = port::kproc::sleep_ms(2);
             }
         }
@@ -1471,7 +1540,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             }
             let Some(id) = seg_ids[(cursor + offset) % nsegs] else { continue };
             let owner = OwnerId::Shared(id);
-            sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+            sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
                 let node = LockNode::new();
                 let table = PROC_TABLE.lock(&node);
                 let blocks = seg_pages.block_count();
@@ -1845,7 +1914,7 @@ fn page_out_one_block_for_self(
     for id in order {
         let owner = OwnerId::Shared(id);
         let mut picked: Option<BlockEvictCandidate> = None;
-        sharedseg::with_segment_for_pass_a(id, |seg_pages| {
+        sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
             let node = LockNode::new();
             let table = PROC_TABLE.lock(&node);
             let blocks = seg_pages.block_count();
