@@ -1145,13 +1145,8 @@ fn promote_window(
         port::smp::request_epoch()
     };
 
-    // Step 3: wait for the epoch (zero IPIs; no CPU can write an old frame after).
-    while !port::smp::epoch_passed(seq) {
-        #[cfg(not(test))]
-        crate::proc::kproc_sleep_ms(1);
-        #[cfg(test)]
-        break;
-    }
+    // Step 3: wait for the epoch: no CPU can write an old frame after.
+    crate::smp::wait_for_epoch(seq, crate::proc::kproc_sleep_ms);
 
     // Step 4: copy all resident 4 KiB pages into the zeroed 2 MiB block, and
     // restore any 4 KiB pages of this window that were swapped out to zram
@@ -1719,12 +1714,9 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
         port::smp::request_epoch()
     };
 
-    while !port::smp::epoch_passed(seq) {
-        #[cfg(not(test))]
-        crate::proc::kproc_sleep_ms(1);
-        #[cfg(test)]
-        break;
-    }
+    // No holder can reach the block's frames through a stale leaf after
+    // the epoch; the other CPUs are asked to flush now.
+    crate::smp::wait_for_epoch(seq, crate::proc::kproc_sleep_ms);
 
     if !segment
         .pages

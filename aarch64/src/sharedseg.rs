@@ -1080,12 +1080,7 @@ fn promote_window(
         port::smp::request_epoch()
     };
 
-    while !port::smp::epoch_passed(seq) {
-        #[cfg(not(test))]
-        crate::proc::kproc_sleep_ms(1);
-        #[cfg(test)]
-        break;
-    }
+    crate::smp::wait_for_epoch(seq, crate::proc::kproc_sleep_ms);
 
     // Copy every resident 4 KiB page into the fresh 2 MiB block through the
     // boot-mapped swap alias + one 4 KiB heap bounce buffer (zero kernel stack
@@ -1665,12 +1660,9 @@ pub(crate) fn demote_incompressible_block(id: SharedId, win_off: usize, block_pa
         port::smp::request_epoch()
     };
 
-    while !port::smp::epoch_passed(seq) {
-        #[cfg(not(test))]
-        crate::proc::kproc_sleep_ms(1);
-        #[cfg(test)]
-        break;
-    }
+    // No holder can reach the block's frames through a stale leaf after
+    // the epoch; the other CPUs are asked to ack now.
+    crate::smp::wait_for_epoch(seq, crate::proc::kproc_sleep_ms);
 
     if !segment
         .pages

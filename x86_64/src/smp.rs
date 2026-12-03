@@ -33,6 +33,10 @@
 
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
+#[cfg(test)]
+use core::cell::Cell;
+#[cfg(test)]
+use std::boxed::Box;
 
 use port::smp::{self, SmpArch};
 #[cfg(not(test))]
@@ -438,6 +442,167 @@ fn arch_ticks() -> u64 {
 /// sched() consumes it under the same lock.
 fn prepare_block() {
     crate::proc::prepare_block_current();
+}
+
+/// How long [`wait_for_epoch`] spins for the answer before it sleeps: a
+/// debug build takes about 60 ns a turn on the KVM host (measured
+/// 2026-12-03), so this is a little over a millisecond.
+const EPOCH_SPINS: u32 = 1 << 14;
+
+#[cfg(test)]
+thread_local! {
+    /// `(this cpu, online cpus)` the waiter believes in; `None` = the
+    /// port's answers.
+    static EPOCH_CPUS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    /// What the last waiter did: `(asks, turns, slept)`.
+    static EPOCH_SEEN: Cell<(u32, u32, bool)> = const { Cell::new((0, 0, false)) };
+    /// Whether the epoch has passed, in place of the port's answer.
+    static EPOCH_PASSED: Cell<Option<Box<dyn FnMut(u64) -> bool>>> = const { Cell::new(None) };
+}
+
+/// This CPU and how many are online.
+#[cfg(not(test))]
+fn epoch_cpus() -> (usize, usize) {
+    (port::smp::current_cpu_id(), port::smp::num_online_cpus())
+}
+
+#[cfg(test)]
+fn epoch_cpus() -> (usize, usize) {
+    EPOCH_CPUS.with(Cell::get).unwrap_or_else(|| (port::smp::current_cpu_id(), port::smp::num_online_cpus()))
+}
+
+/// The CPUs an epoch waiter asks: every online CPU but this one.
+fn other_online_cpus() -> impl Iterator<Item = usize> {
+    let (me, n) = epoch_cpus();
+    (0..n).filter(move |cpu| *cpu != me)
+}
+
+/// Ask `cpu` to flush now: the shootdown IPI.  (A host test has no LAPIC:
+/// there this is counted alone.)
+fn ask_cpu(cpu: usize) {
+    #[cfg(not(test))]
+    port::smp::send_shootdown_ipi(cpu);
+    #[cfg(test)]
+    {
+        let _ = cpu;
+        EPOCH_SEEN.with(|seen| seen.set((seen.get().0 + 1, 0, false)));
+    }
+}
+
+/// Whether epoch `seq` has passed.
+fn epoch_passed(seq: u64) -> bool {
+    #[cfg(not(test))]
+    {
+        port::smp::epoch_passed(seq)
+    }
+    #[cfg(test)]
+    {
+        let Some(mut hook) = EPOCH_PASSED.with(Cell::take) else {
+            return port::smp::epoch_passed(seq);
+        };
+        let answer = hook(seq);
+        EPOCH_PASSED.with(|slot| slot.set(Some(hook)));
+        answer
+    }
+}
+
+#[cfg(test)]
+fn note_epoch(turns: u32, slept: bool) {
+    EPOCH_SEEN.with(|seen| seen.set((seen.get().0, turns, slept)));
+}
+
+#[cfg(not(test))]
+fn note_epoch(_turns: u32, _slept: bool) {}
+
+/// The ask is the shootdown IPI alone: its handler is
+/// `poll_shootdown_if_pending`, which needs no claim, and flushes and
+/// acks the generation `request_epoch` published.  A CPU that can take
+/// the IPI answers in microseconds; one that cannot (interrupts masked,
+/// and not in a spin loop's poll) is waited for exactly as before.
+///
+/// Until 2026-12-03 every waiter slept from its first check, and on q35
+/// (100 Hz) that is one tick, 10 ms: a shared segment's promotion paid it
+/// once a window, on the faulting thread's own path (measured: 9.6 ms of
+/// a 9.6 ms promotion, 95 per cent of a shared segment's first touch).
+///
+/// The caller holds no lock: the spin runs with this CPU's interrupts
+/// masked wherever the caller masks them, as the sleep did.
+pub(crate) fn wait_for_epoch(seq: u64, sleep: impl Fn(u64)) {
+    if seq == 0 {
+        return;
+    }
+    for cpu in other_online_cpus() {
+        ask_cpu(cpu);
+    }
+    let mut turns = 0;
+    while turns < EPOCH_SPINS {
+        if epoch_passed(seq) {
+            note_epoch(turns, false);
+            return;
+        }
+        turns += 1;
+        core::hint::spin_loop();
+    }
+    note_epoch(turns, true);
+    #[cfg(not(test))]
+    while !port::smp::epoch_passed(seq) {
+        sleep(1);
+    }
+    #[cfg(test)]
+    let _ = sleep;
+}
+
+#[cfg(test)]
+mod epoch_wait_tests {
+    use super::*;
+
+    /// This CPU `cpus.0` of `cpus.1` online; the epoch answers at the
+    /// `answered_at`-th look, or never.
+    fn arm(cpus: (usize, usize), answered_at: Option<u32>) {
+        EPOCH_CPUS.with(|slot| slot.set(Some(cpus)));
+        EPOCH_SEEN.with(|seen| seen.set((0, 0, false)));
+        EPOCH_PASSED.with(|slot| {
+            slot.set(answered_at.map(|at| {
+                let mut looks = 0;
+                Box::new(move |_seq: u64| {
+                    looks += 1;
+                    looks >= at
+                }) as Box<dyn FnMut(u64) -> bool>
+            }))
+        });
+    }
+
+    fn seen() -> (u32, u32, bool) {
+        EPOCH_SEEN.with(Cell::get)
+    }
+
+    /// Every other online CPU is asked at once, and the waiter sleeps only
+    /// after it has spun for the answer.
+    #[test]
+    fn an_epoch_waiter_asks_the_other_cpus_before_it_sleeps() {
+        arm((0, 3), None);
+        let sleeps = Cell::new(0);
+        wait_for_epoch(7, |_| sleeps.set(sleeps.get() + 1));
+        assert_eq!(seen(), (2, EPOCH_SPINS, true));
+        assert_eq!(sleeps.get(), 0, "a host test never sleeps");
+    }
+
+    /// A CPU that takes the IPI answers within the spin: no sleep.
+    #[test]
+    fn an_epoch_waiter_answered_in_the_spin_never_sleeps() {
+        arm((1, 2), Some(5));
+        wait_for_epoch(9, |_| panic!("answered: there is no sleep to take"));
+        // the fifth look is turn 4: one ask, four turns, no sleep
+        assert_eq!(seen(), (1, 4, false));
+    }
+
+    /// The trivial epoch asks for nothing.
+    #[test]
+    fn the_trivial_epoch_asks_nothing() {
+        arm((0, 3), None);
+        wait_for_epoch(0, |_| panic!("seq 0 is passed"));
+        assert_eq!(seen(), (0, 0, false));
+    }
 }
 
 /// Register the x86_64 `SmpArch` hooks with `port::smp` (SMP-02, SMP-07,

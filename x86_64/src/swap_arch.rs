@@ -2083,11 +2083,12 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
         return 0;
     }
 
-    // One zero-IPI epoch covers the entire Pass A batch (MEM-23, D-08).
+    // One epoch covers the entire Pass A batch (MEM-23, D-08): the other
+    // CPUs are asked to flush now, and the rest is waited for by the tick.
     let seq = port::smp::request_epoch();
-    while !port::smp::epoch_passed(seq) {
-        let _ = port::kproc::sleep_ms(1);
-    }
+    crate::smp::wait_for_epoch(seq, |ms| {
+        let _ = port::kproc::sleep_ms(ms);
+    });
 
     // Pass B: compress, index, commit under lock, and free frames immediately.
     let mut freed = 0usize;
