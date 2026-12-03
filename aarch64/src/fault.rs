@@ -384,14 +384,14 @@ pub(crate) fn map_kernel_alias(pa: PhysAddr) -> Result<*mut u8, &'static str> {
 pub(crate) fn record_mapping(proc: &mut Proc, page_va: usize, pa: PhysAddr, kind: SegKind) -> Result<(), &'static str> {
     proc.mapping_log
         .insert(MappingRecord::at(page_va, pa.addr() as usize, kind))
-        .map_err(|_| "fault: mapping record failed")
+        .map_err(|_| crate::swap_arch::oom_reason("fault: mapping record failed"))
 }
 
 /// Record a 2 MiB block mapping in the proc's log.
 pub(crate) fn record_mapping_2m(proc: &mut Proc, va_win: usize, pa: PhysAddr, kind: SegKind) -> Result<(), &'static str> {
     proc.mapping_log
         .insert(MappingRecord::at_2m(va_win, pa.addr() as usize, kind))
-        .map_err(|_| "fault: mapping record failed")
+        .map_err(|_| crate::swap_arch::oom_reason("fault: mapping record failed"))
 }
 
 /// Promote an already-mapped clean `SegKind::Data` page to `AllRw`, mark it
@@ -601,7 +601,7 @@ pub(crate) fn map_active_user(va: usize, entry: Entry) -> Result<(), &'static st
     let mut vmt = VmTraitImpl {};
     vm::root_page_table(RootPageTableType::User)
         .map_to(&mut physalloc, &mut vmt, entry, va, PageSize::Page4K, RootPageTableType::User)
-        .map_err(|_| "fault: user map failed")
+        .map_err(|_| crate::swap_arch::oom_reason("fault: user map failed"))
 }
 
 /// Map a 2 MiB block in the active user table at 2 MiB-aligned `va_win`,
@@ -611,7 +611,7 @@ pub(crate) fn map_active_user_2m(va_win: usize, entry: Entry) -> Result<Option<P
     let mut vmt = VmTraitImpl {};
     vm::root_page_table(RootPageTableType::User)
         .map_user_2m_replacing_l3(&mut physalloc, &mut vmt, entry, va_win, RootPageTableType::User)
-        .map_err(|_| "fault: user 2m map failed")
+        .map_err(|_| crate::swap_arch::oom_reason("fault: user 2m map failed"))
 }
 
 /// Icache/dcache maintenance after a text page-in, on the USER VA:

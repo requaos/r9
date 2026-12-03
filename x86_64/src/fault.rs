@@ -209,7 +209,7 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
 /// Map `pa` (or a cached shared frame) at `page_va` with `leaf`.
 pub(crate) fn map_user_leaf(proc: &mut Proc, page_va: usize, pa: u64, leaf: u64) -> Result<(), &'static str> {
     let created = super::pml4_map_user(proc.pml4_pa, page_va, pa, leaf)
-        .map_err(|_| "fault: user map failed")?;
+        .map_err(|_| crate::swap_arch::oom_reason("fault: user map failed"))?;
     for c in created.into_iter().flatten() {
         proc.mapping_tables.push(c);
     }
@@ -226,7 +226,7 @@ pub(crate) fn map_user_leaf_2m(
     leaf: u64,
 ) -> Result<Option<u64>, &'static str> {
     let (created, replaced_pt) = super::pml4_map_user_2m(proc.pml4_pa, va_win, pa, leaf)
-        .map_err(|_| "fault: user 2m map failed")?;
+        .map_err(|_| crate::swap_arch::oom_reason("fault: user 2m map failed"))?;
     for c in created.into_iter().flatten() {
         proc.mapping_tables.push(c);
     }
@@ -247,7 +247,7 @@ pub(crate) fn record_mapping_2m(
 ) -> Result<(), &'static str> {
     proc.mapping_log
         .insert(MappingRecord::at_2m(va_win, pa as usize, kind))
-        .map_err(|_| "fault: mapping record failed")
+        .map_err(|_| crate::swap_arch::oom_reason("fault: mapping record failed"))
 }
 
 /// The cache key for an image page (text is image-shared; data is
@@ -416,7 +416,9 @@ fn fill_page_from_source(
 /// Fails only when the log cannot get an index page; the caller then
 /// unmaps and frees the page it just mapped.
 pub(crate) fn record_mapping(proc: &mut Proc, page_va: usize, pa: u64, kind: SegKind) -> Result<(), &'static str> {
-    proc.mapping_log.insert(MappingRecord::at(page_va, pa as usize, kind))
+    proc.mapping_log
+        .insert(MappingRecord::at(page_va, pa as usize, kind))
+        .map_err(crate::swap_arch::oom_reason)
 }
 
 /// An attached segment's page (plan 09-05): a private segment's is

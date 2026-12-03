@@ -894,6 +894,20 @@ fn alloc_phys_block_for_page_in(
 static IN_ALLOC_RECLAIM: [AtomicBool; port::smp::MAX_CPUS] =
     [const { AtomicBool::new(false) }; port::smp::MAX_CPUS];
 
+/// D-13 named OOM death string when swap is active, or `fallback` when no swap
+/// engine is installed (keeps non-swap fault paths unchanged).
+pub(crate) fn oom_reason(fallback: &'static str) -> &'static str {
+    let Some(e) = engine() else {
+        return fallback;
+    };
+    let st = e.store_stats();
+    if st.zram_max_arenas == 0 || st.zram_arenas >= st.zram_max_arenas {
+        OOM_ZRAM_FULL
+    } else {
+        OOM_NOTHING_TO_PAGE
+    }
+}
+
 /// Minimum droppable clean text/image pages left resident during proactive
 /// reserve-cushion and background clean reclaim while `free > 16`.  Prevents
 /// executing code that spans two text pages from ping-pong evicting its own
