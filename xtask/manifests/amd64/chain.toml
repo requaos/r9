@@ -98,6 +98,16 @@ path = "/amd64/bin/segshare"
 source = "rust"
 from = "target/std/x86_64/segshare.aout"
 
+# A fault and syscall microbenchmark (raw program, both architectures):
+# what a demand fault costs by kind, a syscall with a user buffer, and the
+# segment calls.  Not a gate's stage: a measurement, run by hand through
+# gates/x86_64/perfbench-r9.expect (zram configured) or
+# gates/x86_64/perfbench-std-r9.expect (no swap).
+[[file]]
+path = "/amd64/bin/perfbench"
+source = "rust"
+from = "target/std/x86_64/perfbench.aout"
+
 # Phase 17 plan 17-02 swap gate workload (MEM-20..23): raw program dirtying
 # 1.4x managed frames across private heap + shared segment (half noise),
 # verifying byte-for-byte + fork aliasing + D-13 OOM death string.

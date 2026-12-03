@@ -1,0 +1,106 @@
+#!/usr/bin/expect -f
+# gates/x86_64/perfbench-std-r9.expect — runs /bin/perfbench on the chain
+# image through the std gate's boot (no swap configured, 1 GiB).  NOT a
+# gate's stage: a measurement, taken by hand — the driver for a tree whose
+# kernel has no swap gate (the tree before plan 17-02), and the "engine
+# off" column beside perfbench-r9.expect's.
+#
+#   R9_STD_DRIVER=$PWD/gates/x86_64/perfbench-std-r9.expect \
+#   R9_PERF_RUNS=3 nix run .#boot-r9-std-x64
+#
+# Boots to rc's prompt and runs the program R9_PERF_RUNS times (default 3);
+# each run prints its `perf:` lines (the program's module documentation
+# says what each measures).  Exit 0 only when every run said `perf: done`;
+# exit 1 names the failed run (a `perf: ... failed` line, a kernel fault,
+# a timeout or an early exit); exit 2 on a contract violation.
+#
+# Env (exported by nix/gates/std-r9-x64.sh):
+#   R9_ISO, R9_STD_LOG, R9_MEM, R9_QEMU, R9_MACHINE/R9_CPU/R9_ACCEL,
+#   R9_RUN_TAG, R9_PERF_RUNS
+
+set timeout 120
+
+foreach v {R9_ISO R9_STD_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "perfbench-std-r9-x64: \$$v unset — run via nix run .#boot-r9-std-x64"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64perfstd-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+
+exec rm -f $env(R9_STD_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+# match_max AFTER the spawn: set before it, the value does not reach the
+# spawned process (expect 5.45; measured 2026-11-28 on the smp-stress gate).
+match_max 262144
+log_file $env(R9_STD_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "perfbench-std-r9-x64: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION} {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            puts stderr "perfbench-std-r9-x64: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "perfbench-std-r9-x64: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "perfbench-std-r9-x64: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+
+# A line typed a character at a time: rc reads the console by the byte.
+proc slow {line} {
+    foreach ch [split $line ""] {
+        send -- $ch
+        after 15
+    }
+    send -- "\r"
+}
+
+stage boot-prompt {% }
+
+set runs [expr {[info exists env(R9_PERF_RUNS)] ? $env(R9_PERF_RUNS) : 3}]
+for {set i 1} {$i <= $runs} {incr i} {
+    set timeout 600
+    slow "/bin/perfbench"
+    expect {
+        -re {perf: done} { puts stderr "perfbench-std-r9-x64: run $i ok" }
+        -re {perf: [a-z_ /]+ failed[^\r\n]*} {
+            puts stderr "perfbench-std-r9-x64: FAIL (run $i) — $expect_out(0,string)"
+            cleanup; exit 1 }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault:} {
+            set timeout 2
+            expect -re {[^\r\n]*\r?\n} {}
+            puts stderr "perfbench-std-r9-x64: FAIL (run $i) — kernel fault: $expect_out(0,string)"
+            cleanup; exit 1 }
+        timeout { puts stderr "perfbench-std-r9-x64: FAIL (run $i) — timed out"; cleanup; exit 1 }
+        eof     { puts stderr "perfbench-std-r9-x64: FAIL (run $i) — qemu exited"; cleanup; exit 1 }
+    }
+    set timeout 30
+    expect {
+        -re {% } {}
+        timeout { puts stderr "perfbench-std-r9-x64: FAIL — no prompt after run $i"; cleanup; exit 1 }
+    }
+}
+cleanup
+exit 0
