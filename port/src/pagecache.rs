@@ -969,7 +969,11 @@ fn reclaim_hooks() -> Option<ReclaimHooks> {
 /// Decode `(pa, kind)` from a record's second word.
 fn decode(word: u64) -> Option<(PhysAddr, PageKind)> {
     let meta = word >> PA_BITS;
-    let kind = PageKind::from_bit(meta >> 1);
+    // The kind is the entry's low bit (`insert_entry_locked`); the
+    // generation sits above it.  Until 2026-12-03 this read `meta >> 1`,
+    // the generation's own low bit: every odd insert read back as the
+    // other kind.
+    let kind = PageKind::from_bit(meta);
     Some((PhysAddr::new(word & PA_MASK), kind))
 }
 
@@ -1499,6 +1503,37 @@ mod tests {
         assert_eq!(victim.rmaps, vec![entry]);
         assert_eq!(va, Some(0x5000), "the arch's address comes back with the frame");
         assert!(cache.rmap_of(key).is_empty(), "a reclaimed frame's entries go with it");
+    }
+
+    /// A page reads back as the kind it was cached as, at every generation
+    /// the insert took.  Until 2026-12-03 `decode` read the kind from the
+    /// generation's low bit instead of the kind bit: every odd insert read
+    /// back as the other kind — a text page two processes mapped was then
+    /// skipped by the evictor (`UntouchedData` with two owners), and a
+    /// private data page flushed every CPU (`SharedText` flushes all).  The
+    /// tests above passed by parity: each cache's first insert is even.
+    #[test]
+    fn a_page_reads_back_as_its_own_kind_at_every_generation() {
+        let _stats = crate::palloc::stats_test_guard();
+        let cache = cache();
+        for g in 0..4u64 {
+            let text = PageKey::new(30, g as u32);
+            let data = PageKey::new(31, g as u32);
+            if g % 2 == 0 {
+                cache.insert_text(text, pa(100 + 2 * g)).unwrap();
+                cache.register_untouched_data(data, pa(101 + 2 * g)).unwrap();
+            } else {
+                cache.register_untouched_data(data, pa(101 + 2 * g)).unwrap();
+                cache.insert_text(text, pa(100 + 2 * g)).unwrap();
+            }
+            let entry = RmapEntry { proc_slot: 1, page_va: 0x1000 * (g + 1) as usize };
+            assert_eq!(cache.claim(text, entry).expect("text hit").kind, PageKind::SharedText, "text, generation {g}");
+            assert_eq!(
+                cache.claim(data, entry).expect("data hit").kind,
+                PageKind::UntouchedData,
+                "data, generation {g}"
+            );
+        }
     }
 
     /// The miss path in one critical section: the first frame to arrive is
