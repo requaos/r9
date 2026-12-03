@@ -1289,18 +1289,31 @@ impl PageAlloc {
 
             // `clean` is empty (e.g., clean_equiv is held in `blocks_free`):
             // pull a sub-block batch from `dirty` before ever carving a block.
+            // The frames come straight off `dirty`, lowest (or highest) first;
+            // one that is pinned or active — no free frame is, but the pools
+            // are not disjoint by type — is set aside and put back before the
+            // lock goes.  Until 2026-12-03 this took the difference of `dirty`
+            // and `pinned ∪ active`, two bitmaps the size of the machine's
+            // active frames, to find sixteen: about 100 µs at 75,000 active
+            // (the KVM host, a debug build), once every sixteen allocations
+            // for as long as `clean` stays empty.
             let dirty_batch: Vec<u32> = {
                 let node = LockNode::new();
                 let mut state = self.enter(&node);
-                let mut rest = state.dirty.difference(&state.pinned.union(&state.active));
                 let high_first = state.high_first;
                 let mut batch = Vec::new();
+                let mut aside = Vec::new();
                 while batch.len() < SUB_BLOCK_REFILL_BATCH {
-                    let next = if high_first { rest.pop_last() } else { pop_first(&mut rest) };
-                    let Some(pfn) = next else { break };
-                    if state.dirty.remove(pfn) {
+                    let popped = if high_first { state.dirty.pop_last() } else { pop_first(&mut state.dirty) };
+                    let Some(pfn) = popped else { break };
+                    if state.pinned.contains(pfn) || state.active.contains(pfn) {
+                        aside.push(pfn);
+                    } else {
                         batch.push(pfn);
                     }
+                }
+                for pfn in aside.drain(..) {
+                    state.dirty.insert(pfn);
                 }
                 batch
             };
