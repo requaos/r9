@@ -29,9 +29,9 @@ use crate::proc::{
     self, MappingRecord, PROC_TABLE, PTE_2M_ADDR_MASK, PTE_A, PTE_D, PTE_P, PTE_PA_MASK, PTE_PS,
     Proc, ProcState, SegKind, alloc_phys_block, alloc_phys_page, alloc_phys_page_no_evict,
     free_phys_block, free_phys_page, invlpg, phys_ptr, phys_ptr_mut, pml4_leaf_slot,
-    pml4_leaf_slot_with_size, pml4_map_user, pml4_pd_slot, pml4_unmap_user, pte_load, pte_restore,
-    pte_swap_zero, pte_swap_zero_block, pte_test_and_clear_accessed, release_user_page,
-    share_new_user_page, share_user_page,
+    pml4_leaf_slot_with_size, pml4_map_user, pml4_pd_slot, pml4_unmap_user, pte_clear_retiring,
+    pte_load, pte_retire, pte_retire_block, pte_restore, pte_test_and_clear_accessed,
+    pte_unretire, release_user_page, share_new_user_page, share_user_page,
 };
 use crate::sharedseg;
 
@@ -92,6 +92,163 @@ impl TestEngine {
 impl Drop for TestEngine {
     fn drop(&mut self) {
         TEST_ENGINE.with(|slot| slot.set(ptr::null()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Taking a leaf (plan 17-03: the look-then-use gap)
+// ---------------------------------------------------------------------------
+
+/// A host test's hand between a taker's first look at the pins and its mark:
+/// what runs there may pin the frame it is about to take.
+#[cfg(test)]
+thread_local! {
+    static TAKE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut(u64)>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Arm the host test's hand ([`take_hook`]) until the guard drops.
+#[cfg(test)]
+pub(crate) struct TakeHook;
+
+#[cfg(test)]
+impl TakeHook {
+    pub(crate) fn new(hook: impl FnMut(u64) + 'static) -> Self {
+        TAKE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TakeHook {
+    fn drop(&mut self) {
+        TAKE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// The hand ([`TakeHook`]), at every take before its first mark.
+#[cfg(test)]
+pub(crate) fn take_hook(pa: u64) {
+    TAKE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(pa);
+        }
+    });
+}
+
+#[cfg(not(test))]
+pub(crate) fn take_hook(_pa: u64) {}
+
+/// The second look at the pins, past a full barrier from the marks: whether
+/// `pa`, or any of the 512 frames of a 2 MiB block at `pa`, holds one.
+///
+/// A pin is taken and then confirmed: the count up, then a `SeqCst` read of
+/// the leaf, and a pin whose leaf reads marked lets go of the frame.  A
+/// taker marks the leaf, barriers, and reads the counts here.  Whichever of
+/// the two reads comes second sees the other's write: a pin that read its
+/// leaf unmarked was taken before the mark, so the count is read here; a
+/// pin taken before that is not read here, and so read the mark.
+pub(crate) fn pinned_after_mark(pa: u64, block: bool) -> bool {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let frames = if block { port::palloc::FRAMES_PER_BLOCK } else { 1 };
+    (0..frames).any(|i| crate::pagealloc::is_pinned(PhysAddr::new(pa + (i * PAGE_SIZE_4K) as u64)))
+}
+
+/// A holder walk: names, for a taker, each leaf slot that may map its frame.
+type LeafWalk<'a> = &'a mut dyn FnMut(&mut dyn FnMut(*mut u64));
+
+/// Pass A's take of one candidate's leaves, under `PROC_TABLE` and after
+/// `mark_evicting`: `leaves` walks the holders and names each leaf slot that
+/// may map `pa` (`proc::PTE_RETIRING` has the protocol).  Every leaf that
+/// maps it is marked and left present, the pins are read once more, and a
+/// pin lets the whole take go: marks off, `evicting` cleared, every leaf as
+/// it stood.  With none, the marked leaves are cleared and the caller owns
+/// the candidate.  A leaf that maps the frame but is not marked when the
+/// clears come was installed after the mark pass, by a path that re-checks
+/// `evicting` and undoes itself; it is left to that path.
+pub(crate) fn take_leaves(
+    e: &PageOutEngine<ArchFramesNoEvict>,
+    owner: OwnerId,
+    vpn: u64,
+    pa: u64,
+    block: bool,
+    leaves: LeafWalk,
+) -> bool {
+    take_hook(pa);
+    if block {
+        leaves(&mut |slot| {
+            pte_retire_block(slot, pa);
+        });
+    } else {
+        leaves(&mut |slot| {
+            pte_retire(slot, pa);
+        });
+    }
+    if pinned_after_mark(pa, block) {
+        leaves(&mut pte_unretire);
+        e.clear_evicting_stay_resident(owner, vpn);
+        return false;
+    }
+    leaves(&mut |slot| {
+        pte_clear_retiring(slot);
+    });
+    true
+}
+
+/// The 4 KiB leaves of a shared segment page, one per holder that has the
+/// segment attached: the slot whatever its state (`pte_retire` picks the
+/// ones that map the frame).  With `PROC_TABLE` held.
+fn holders_leaves(
+    table: &crate::proc::ProcTable,
+    id: SharedId,
+    offset: usize,
+    on: &mut dyn FnMut(*mut u64),
+) {
+    for p in table.procs.iter().flatten() {
+        if p.state == ProcState::Moribund {
+            continue;
+        }
+        let Some(base) = sharedseg::attached_base(p, id) else { continue };
+        if let Some(slot) = pml4_leaf_slot(p.pml4_pa, base + offset) {
+            on(slot);
+        }
+    }
+}
+
+/// [`holders_leaves`] for a promoted window: the 2 MiB leaves.
+fn holders_block_leaves(
+    table: &crate::proc::ProcTable,
+    id: SharedId,
+    offset: usize,
+    on: &mut dyn FnMut(*mut u64),
+) {
+    for p in table.procs.iter().flatten() {
+        if p.state == ProcState::Moribund {
+            continue;
+        }
+        let Some(base) = sharedseg::attached_base(p, id) else { continue };
+        if let Some((slot, size)) = pml4_leaf_slot_with_size(p.pml4_pa, base + offset)
+            && size == PAGE_SIZE_2M
+        {
+            on(slot);
+        }
+    }
+}
+
+/// The leaves of an RFMEM family's page at `va`.
+fn family_leaves(
+    table: &crate::proc::ProcTable,
+    fam: u64,
+    va: usize,
+    on: &mut dyn FnMut(*mut u64),
+) {
+    for m in table.procs.iter().flatten() {
+        if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
+            continue;
+        }
+        if let Some(slot) = pml4_leaf_slot(m.pml4_pa, va) {
+            on(slot);
+        }
     }
 }
 
@@ -534,9 +691,7 @@ fn alloc_handle_table_frame() -> Option<PhysAddr> {
     let pa = alloc_phys_page_no_evict().ok()?;
     #[cfg(not(test))]
     {
-        if let Ok(pfn) = port::palloc::phys_to_pfn(PhysAddr::new(pa))
-            && crate::pagealloc::pin_frame(pfn).is_err()
-        {
+        if crate::pagealloc::pin_frame(pa).is_err() {
             free_phys_page(pa);
             return None;
         }
@@ -556,8 +711,8 @@ fn read_handle_table_frame(pa: PhysAddr, dst: &mut [u8; PAGE_SIZE_4K]) {
 
 fn free_handle_table_frame(pa: PhysAddr) {
     #[cfg(not(test))]
-    if let Ok(pfn) = port::palloc::phys_to_pfn(pa) {
-        let _ = crate::pagealloc::unpin_frame(pfn);
+    {
+        let _ = crate::pagealloc::unpin_frame(pa.addr());
     }
     free_phys_page(pa.addr());
 }
@@ -1377,19 +1532,15 @@ fn reclaim_own_shared_pages(
                         if !e.mark_evicting(owner, vpn) {
                             return;
                         }
-                        for p in table.procs.iter().flatten() {
-                            if p.state == ProcState::Moribund {
-                                continue;
-                            }
-                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
-                            let va = base + rec.offset;
-                            if let Some(slot) = pml4_leaf_slot(p.pml4_pa, va) {
-                                let pte = pte_load(slot);
-                                if pte & PTE_P != 0 && (pte & PTE_PA_MASK) == pa {
-                                    pte_swap_zero(slot);
-                                    invlpg(va);
-                                }
-                            }
+                        // The leaves of every holder; this CPU's own flushed.
+                        let mine = sharedseg::attached_base(proc, id).map(|base| base + rec.offset);
+                        if !take_leaves(e, owner, vpn, pa, false, &mut |on| {
+                            holders_leaves(&table, id, rec.offset, &mut *on)
+                        }) {
+                            return;
+                        }
+                        if let Some(va) = mine {
+                            invlpg(va);
                         }
                         cands[ncand] = Some(EvictCandidate {
                             owner,
@@ -1507,7 +1658,9 @@ fn reclaim_own_anon_pages(
                         if !e.mark_evicting(owner, vpn) {
                             return;
                         }
-                        pte_swap_zero(slot);
+                        if !take_leaves(e, owner, vpn, pa, false, &mut |on| on(slot)) {
+                            return;
+                        }
                         invlpg(rec.va);
                         cands[ncand] = Some(EvictCandidate {
                             owner,
@@ -1866,16 +2019,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             if !e.mark_evicting(owner, vpn) {
                                 return;
                             }
-                            for m in table.procs.iter().flatten() {
-                                if m.rfmem_family != Some(fam) || m.state == ProcState::Moribund {
-                                    continue;
-                                }
-                                if let Some(mslot) = pml4_leaf_slot(m.pml4_pa, rec.va) {
-                                    let mpte = pte_load(mslot);
-                                    if mpte & PTE_P != 0 && (mpte & PTE_PA_MASK) == pa {
-                                        pte_swap_zero(mslot);
-                                    }
-                                }
+                            if !take_leaves(e, owner, vpn, pa, false, &mut |on| {
+                                family_leaves(&table, fam, rec.va, &mut *on)
+                            }) {
+                                return;
                             }
                         } else {
                             if second_chance_keeps(proc, slot) {
@@ -1887,7 +2034,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             if !e.mark_evicting(owner, vpn) {
                                 return;
                             }
-                            pte_swap_zero(slot);
+                            if !take_leaves(e, owner, vpn, pa, false, &mut |on| on(slot)) {
+                                return;
+                            }
                         }
 
                         cands[ncand] = Some(EvictCandidate {
@@ -1972,20 +2121,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             if !e.mark_evicting(owner, base_vpn) {
                                 return;
                             }
-                            for p in table.procs.iter().flatten() {
-                                if p.state == ProcState::Moribund {
-                                    continue;
-                                }
-                                let Some(base) = sharedseg::attached_base(p, id) else { continue };
-                                let va = base + rec.offset;
-                                if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va)
-                                    && sz == PAGE_SIZE_2M
-                                {
-                                    let pte = pte_load(slot);
-                                    if pte & PTE_P != 0 && (pte & PTE_2M_ADDR_MASK) == pa {
-                                        pte_swap_zero_block(slot);
-                                    }
-                                }
+                            if !take_leaves(e, owner, base_vpn, pa, true, &mut |on| {
+                                holders_block_leaves(&table, id, rec.offset, &mut *on)
+                            }) {
+                                return;
                             }
                             block_cands[nblocks] = Some(BlockEvictCandidate {
                                 id,
@@ -2024,18 +2163,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         if !e.mark_evicting(owner, vpn) {
                             return;
                         }
-                        for p in table.procs.iter().flatten() {
-                            if p.state == ProcState::Moribund {
-                                continue;
-                            }
-                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
-                            let va = base + rec.offset;
-                            if let Some(slot) = pml4_leaf_slot(p.pml4_pa, va) {
-                                let pte = pte_load(slot);
-                                if pte & PTE_P != 0 && (pte & PTE_PA_MASK) == pa {
-                                    pte_swap_zero(slot);
-                                }
-                            }
+                        if !take_leaves(e, owner, vpn, pa, false, &mut |on| {
+                            holders_leaves(&table, id, rec.offset, &mut *on)
+                        }) {
+                            return;
                         }
                         cands[ncand] = Some(EvictCandidate {
                             owner,
@@ -2142,7 +2273,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     if !e.mark_evicting(owner, vpn) {
                         return;
                     }
-                    pte_swap_zero(slot);
+                    if !take_leaves(e, owner, vpn, pa, false, &mut |on| on(slot)) {
+                        return;
+                    }
                     cands[ncand] = Some(EvictCandidate {
                         owner,
                         vpn,
@@ -2281,6 +2414,17 @@ fn commit_pass_b_block(
         {
             return;
         }
+        // A holder's block leaf still in is marked before the commit's
+        // look at the pins, and cleared by that hand below.
+        take_hook(cand.block_pa);
+        holders_block_leaves(&table, cand.id, cand.win_off, &mut |slot| {
+            pte_retire_block(slot, cand.block_pa);
+        });
+        if pinned_after_mark(cand.block_pa, true) {
+            holders_block_leaves(&table, cand.id, cand.win_off, &mut pte_unretire);
+            restore_pass_b_block_held(e, &table, cand);
+            return;
+        }
         if !e.commit_evicting_to_swapped(owner, cand.base_vpn) {
             return;
         }
@@ -2297,10 +2441,8 @@ fn commit_pass_b_block(
             {
                 if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va_win)
                     && sz == PAGE_SIZE_2M
-                    && pte_load(slot) & PTE_P != 0
-                    && (pte_load(slot) & PTE_2M_ADDR_MASK) == cand.block_pa
+                    && pte_clear_retiring(slot).is_some()
                 {
-                    pte_swap_zero_block(slot);
                     invlpg(va_win);
                 }
                 p.mapping_log.remove(va_win);
@@ -2314,26 +2456,35 @@ fn commit_pass_b_block(
 }
 
 fn restore_pass_b_block(e: &PageOutEngine<ArchFramesNoEvict>, cand: &BlockEvictCandidate) {
-    let owner = OwnerId::Shared(cand.id);
     sharedseg::with_segment_for_pass_a(cand.id, |_seg_pages| {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
-        if !e.clear_evicting_stay_resident(owner, cand.base_vpn) {
-            return;
-        }
-        for p in table.procs.iter().flatten() {
-            let Some(base) = sharedseg::attached_base(p, cand.id) else { continue };
-            let va_win = base + cand.win_off;
-            if let Some(rec) = p.mapping_log.get(va_win)
-                && rec.size == PAGE_SIZE_2M
-                && rec.phys as u64 == cand.block_pa
-                && let Some(pd_slot) = pml4_pd_slot(p.pml4_pa, va_win)
-            {
-                let entry = (cand.block_pa & PTE_2M_ADDR_MASK) | PTE_PS | rec.kind.pte() | PTE_A;
-                pte_restore(pd_slot, entry);
-            }
-        }
+        restore_pass_b_block_held(e, &table, cand);
     });
+}
+
+/// [`restore_pass_b_block`] with the segment's table and `PROC_TABLE` held
+/// (a commit that lets the block go).
+fn restore_pass_b_block_held(
+    e: &PageOutEngine<ArchFramesNoEvict>,
+    table: &crate::proc::ProcTable,
+    cand: &BlockEvictCandidate,
+) {
+    if !e.clear_evicting_stay_resident(OwnerId::Shared(cand.id), cand.base_vpn) {
+        return;
+    }
+    for p in table.procs.iter().flatten() {
+        let Some(base) = sharedseg::attached_base(p, cand.id) else { continue };
+        let va_win = base + cand.win_off;
+        if let Some(rec) = p.mapping_log.get(va_win)
+            && rec.size == PAGE_SIZE_2M
+            && rec.phys as u64 == cand.block_pa
+            && let Some(pd_slot) = pml4_pd_slot(p.pml4_pa, va_win)
+        {
+            let entry = (cand.block_pa & PTE_2M_ADDR_MASK) | PTE_PS | rec.kind.pte() | PTE_A;
+            pte_restore(pd_slot, entry);
+        }
+    }
 }
 
 /// Fault-path whole-block eviction (D-06, D-10): page out ONE resident 2 MiB
@@ -2393,21 +2544,14 @@ fn page_out_one_block_for_self(
                         if !e.mark_evicting(owner, base_vpn) {
                             return;
                         }
-                        for p in table.procs.iter().flatten() {
-                            if p.state == ProcState::Moribund {
-                                continue;
-                            }
-                            let Some(base) = sharedseg::attached_base(p, id) else { continue };
-                            let va = base + rec.offset;
-                            if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va)
-                                && sz == PAGE_SIZE_2M
-                            {
-                                let pte = pte_load(slot);
-                                if pte & PTE_P != 0 && (pte & PTE_2M_ADDR_MASK) == pa {
-                                    pte_swap_zero_block(slot);
-                                    invlpg(va);
-                                }
-                            }
+                        let mine = sharedseg::attached_base(proc, id).map(|base| base + rec.offset);
+                        if !take_leaves(e, owner, base_vpn, pa, true, &mut |on| {
+                            holders_block_leaves(&table, id, rec.offset, &mut *on)
+                        }) {
+                            return;
+                        }
+                        if let Some(va) = mine {
+                            invlpg(va);
                         }
                         picked = Some(BlockEvictCandidate {
                             id,
@@ -2510,6 +2654,17 @@ fn commit_pass_b_candidate(
                 if seg_pages.get(cand.va).is_none_or(|r| r.frame != cand.pa) {
                     return;
                 }
+                // A holder's leaf still in is marked before the commit's look
+                // at the pins, and cleared by that hand below.
+                take_hook(cand.pa);
+                holders_leaves(&table, id, cand.va, &mut |slot| {
+                    pte_retire(slot, cand.pa);
+                });
+                if pinned_after_mark(cand.pa, false) {
+                    holders_leaves(&table, id, cand.va, &mut pte_unretire);
+                    restore_pass_b_shared_held(e, &table, id, cand);
+                    return;
+                }
                 if !e.commit_evicting_to_swapped(cand.owner, cand.vpn) {
                     return;
                 }
@@ -2523,10 +2678,8 @@ fn commit_pass_b_candidate(
                     if p.mapping_log.get(va).is_some_and(|r| r.phys as u64 == cand.pa) {
                         if let Some((slot, sz)) = pml4_leaf_slot_with_size(p.pml4_pa, va)
                             && sz == PAGE_SIZE_4K
-                            && pte_load(slot) & PTE_P != 0
-                            && (pte_load(slot) & PTE_PA_MASK) == cand.pa
+                            && pte_clear_retiring(slot).is_some()
                         {
-                            pte_swap_zero(slot);
                             invlpg(va);
                         }
                         p.mapping_log.remove(va);
@@ -2570,20 +2723,31 @@ fn restore_pass_b_candidate(e: &PageOutEngine<ArchFramesNoEvict>, cand: &EvictCa
             sharedseg::with_segment_for_pass_a(id, |_seg_pages| {
                 let node = LockNode::new();
                 let table = PROC_TABLE.lock(&node);
-                if !e.clear_evicting_stay_resident(cand.owner, cand.vpn) {
-                    return;
-                }
-                for p in table.procs.iter().flatten() {
-                    let Some(base) = sharedseg::attached_base(p, id) else { continue };
-                    let va = base + cand.va;
-                    if let Some(rec) = p.mapping_log.get(va)
-                        && rec.phys as u64 == cand.pa
-                        && let Some(slot) = pml4_leaf_slot(p.pml4_pa, va)
-                    {
-                        pte_restore(slot, (cand.pa & PTE_PA_MASK) | rec.kind.pte() | PTE_A);
-                    }
-                }
+                restore_pass_b_shared_held(e, &table, id, cand);
             });
+        }
+    }
+}
+
+/// [`restore_pass_b_candidate`]'s shared-segment branch with the segment's
+/// table and `PROC_TABLE` held (a commit that lets the page go).
+fn restore_pass_b_shared_held(
+    e: &PageOutEngine<ArchFramesNoEvict>,
+    table: &crate::proc::ProcTable,
+    id: SharedId,
+    cand: &EvictCandidate,
+) {
+    if !e.clear_evicting_stay_resident(cand.owner, cand.vpn) {
+        return;
+    }
+    for p in table.procs.iter().flatten() {
+        let Some(base) = sharedseg::attached_base(p, id) else { continue };
+        let va = base + cand.va;
+        if let Some(rec) = p.mapping_log.get(va)
+            && rec.phys as u64 == cand.pa
+            && let Some(slot) = pml4_leaf_slot(p.pml4_pa, va)
+        {
+            pte_restore(slot, (cand.pa & PTE_PA_MASK) | rec.kind.pte() | PTE_A);
         }
     }
 }
@@ -2750,7 +2914,10 @@ pub(crate) fn ensure_kept_private_attached_resident(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{ProcGuard, ProcState, Segments, blocks_outstanding, frames_outstanding, free_dead_slot, new_user_proc, set_mock_block_limit};
+    use crate::proc::{
+        ProcGuard, ProcState, Segments, blocks_outstanding, frames_outstanding, free_dead_slot,
+        new_user_proc, pte_swap_zero, pte_swap_zero_block, set_mock_block_limit,
+    };
     use port::attach::{Class, attach as attach_segment};
     use port::mem::VirtRange;
 
@@ -3272,7 +3439,7 @@ mod tests {
         assert_eq!(frames_outstanding(), before_frames);
     }
 
-    // --- The pager's scan, through a host test ------------------------------
+    // --- Taking a leaf: the look-then-use gap -------------------------------
 
     /// A process with one BSS page mapped, its accessed bit clear: the
     /// pager's fallback tier may take it at once.  `(va, pa, slot)`.
@@ -3294,6 +3461,24 @@ mod tests {
         let slot = pml4_leaf_slot(p.pml4_pa, va).expect("the leaf slot");
         pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Bss.pte());
         (p, va, pa, slot)
+    }
+
+    /// The pin a taker must respect: a frame pinned after its first look at
+    /// the counts and before its mark (the hand runs between the two).
+    fn pin_under_the_taker(pa: u64) -> crate::swap_arch::TakeHook {
+        TakeHook::new(move |taken| {
+            if taken == pa {
+                crate::pagealloc::test_pin(taken);
+            }
+        })
+    }
+
+    /// A leaf left by a refused take: present, mapping its frame, unmarked.
+    fn assert_leaf_stands(proc: &Proc, va: usize, pa: u64) {
+        let entry = leaf(proc, va).expect("the leaf stands");
+        assert_eq!(entry & PTE_P, PTE_P, "present");
+        assert_eq!(entry & PTE_PA_MASK, pa, "mapping its frame");
+        assert_eq!(entry & crate::proc::PTE_RETIRING, 0, "not left marked");
     }
 
     /// The control for the scan's tests: through the real scan, the pager's
@@ -3319,4 +3504,209 @@ mod tests {
         assert_eq!(frames_outstanding(), before, "the pager freed the frame");
     }
 
+    /// The look-then-use gap, at the pager's scan: a pin taken after its
+    /// first look at the counts and before its mark.  The page keeps its
+    /// leaf — present and unmarked, so a syscall reading through it neither
+    /// faults nor reads a freed frame — and its record; nothing is left
+    /// `evicting`, nothing goes out, the frame is not freed under the pin.
+    /// The pin gone, the next scan takes the page.
+    #[test]
+    fn a_page_pinned_under_the_scan_keeps_its_leaf() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let (p, va, pa, _slot) = proc_with_a_private_page("scanpin");
+        let space = p.private_space.expect("a swap space");
+        let vpn = (va >> 12) as u64;
+        {
+            let _hook = pin_under_the_taker(pa);
+            let _only = ScanOnly::new(Some(p.pid), None);
+            assert_eq!(pager_reclaim_anon_batch(1), 0, "nothing goes out under the pin");
+            assert!(crate::pagealloc::is_pinned(PhysAddr::new(pa)), "the pin is the test's, still held");
+        }
+        crate::pagealloc::test_unpin(pa);
+        assert_leaf_stands(&p, va, pa);
+        assert!(p.mapping_log.get(va).is_some(), "the record stays");
+        assert!(!eng.is_evicting(OwnerId::Private(space), vpn), "nothing is left evicting");
+        assert!(!eng.is_swapped(OwnerId::Private(space), vpn));
+
+        let _only = ScanOnly::new(Some(p.pid), None);
+        assert!(pager_reclaim_anon_batch(1) >= 1, "the pin gone, the page goes out");
+        assert!(p.mapping_log.get(va).is_none());
+        drop(_only);
+        retire_holder(p);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before);
+    }
+
+    /// The same take on a shared segment's page, through the real scan:
+    /// every holder's leaf stands under a pin, the page's record stays in
+    /// the segment, and the pin gone the scan takes the page for both.
+    #[test]
+    fn a_shared_page_pinned_under_the_scan_keeps_its_leaves() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let id = sharedseg::attach().expect("slot");
+        let mut a = test_holder("scanpinshare", id, 1);
+        let mut b = test_holder("scanpinshare2", id, 1);
+        sharedseg::first_touch(&mut a, BASE, SegKind::Attached, id, 0).expect("a's touch");
+        sharedseg::first_touch(&mut b, BASE, SegKind::Attached, id, 0).expect("b's touch");
+        let pa = a.mapping_log.get(BASE).expect("the page").phys as u64;
+        {
+            let _hook = pin_under_the_taker(pa);
+            let _only = ScanOnly::new(None, Some(id));
+            assert_eq!(pager_reclaim_anon_batch(1), 0, "nothing goes out under the pin");
+        }
+        crate::pagealloc::test_unpin(pa);
+        for p in [&a, &b] {
+            assert_leaf_stands(p, BASE, pa);
+            assert!(p.mapping_log.get(BASE).is_some(), "the holder's record stays");
+        }
+        assert_eq!(
+            sharedseg::with_segment_for_pass_a(id, |pages| pages.get(0).map(|rec| rec.frame)),
+            Some(Some(pa)),
+            "the page is still the segment's"
+        );
+        assert!(!eng.is_evicting(OwnerId::Shared(id), 0));
+        assert!(!eng.is_swapped(OwnerId::Shared(id), 0));
+
+        let _only = ScanOnly::new(None, Some(id));
+        assert!(pager_reclaim_anon_batch(1) >= 1, "the pin gone, the page goes out");
+        assert!(eng.is_swapped(OwnerId::Shared(id), 0));
+        for p in [&a, &b] {
+            assert_eq!(leaf(p, BASE), Some(0), "no holder keeps a leaf to the freed frame");
+            assert!(p.mapping_log.get(BASE).is_none(), "nor a record");
+        }
+        drop(_only);
+        retire_holder(b);
+        retire_holder(a);
+        sharedseg::release(id);
+        eng.destroy_shared_seg(id);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before);
+    }
+
+    /// A pin on any frame of a 2 MiB block holds the whole block: until
+    /// 2026-12-03 the block tier looked at the base frame alone, so a pin on
+    /// a page inside one freed 512 frames under it.  The fault path's
+    /// whole-block page-out leaves the block under such a pin — every
+    /// holder's 2 MiB leaf stands, no block is freed — and takes it once the
+    /// pin is gone.
+    #[test]
+    fn a_block_with_a_pinned_frame_inside_is_left_alone() {
+        let before = frames_outstanding();
+        let before_blocks = blocks_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let id = sharedseg::attach().expect("slot");
+        let mut a = test_holder("pinblock", id, 1);
+        for i in 0..64usize {
+            let off = i * PAGE_SIZE_4K;
+            sharedseg::first_touch(&mut a, BASE + off, SegKind::Attached, id, off).expect("a's touch");
+        }
+        let block = a.mapping_log.get(BASE).expect("the 2 MiB record").phys as u64;
+        assert_eq!(blocks_outstanding(), before_blocks + 1, "one promoted block");
+        {
+            let _hook = TakeHook::new(move |taken| {
+                if taken == block {
+                    crate::pagealloc::test_pin(block + 7 * PAGE_SIZE_4K as u64);
+                }
+            });
+            let _only = ScanOnly::new(None, Some(id));
+            assert!(
+                !page_out_one_block_for_self(&eng, &a, None),
+                "a frame inside the block is pinned: the block stays"
+            );
+            assert!(crate::pagealloc::is_pinned(PhysAddr::new(block + 7 * PAGE_SIZE_4K as u64)));
+        }
+        crate::pagealloc::test_unpin(block + 7 * PAGE_SIZE_4K as u64);
+        assert_leaf_stands(&a, BASE, block);
+        assert!(a.mapping_log.get(BASE).is_some(), "the record stays");
+        assert!(!eng.is_evicting(OwnerId::Shared(id), 0));
+        assert!(!eng.is_swapped(OwnerId::Shared(id), 0));
+        assert_eq!(blocks_outstanding(), before_blocks + 1, "the block is still held");
+
+        let _only = ScanOnly::new(None, Some(id));
+        assert!(page_out_one_block_for_self(&eng, &a, None), "the pin gone, the block goes out");
+        assert!(eng.is_swapped(OwnerId::Shared(id), 0));
+        assert!(a.mapping_log.get(BASE).is_none());
+        assert_eq!(blocks_outstanding(), before_blocks, "freed once");
+        drop(_only);
+        retire_holder(a);
+        sharedseg::release(id);
+        eng.destroy_shared_seg(id);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(blocks_outstanding(), before_blocks);
+        assert_eq!(frames_outstanding(), before);
+    }
+
+    /// The clean sweep's evictor is a taker too: a pinned page is `Skipped`
+    /// with its leaf and record as they were, and dropped once the pin is
+    /// gone.
+    #[test]
+    fn the_clean_sweep_leaves_a_pinned_page_mapped() {
+        use port::pagecache::{EvictOutcome, EvictionCandidate, PageKey, PageKind, RmapEntry};
+        let (p, va, pa, _slot) = proc_with_a_private_page("pinsweep");
+        let candidate = EvictionCandidate {
+            key: PageKey::new(7, 3),
+            pa: PhysAddr::new(pa),
+            kind: PageKind::UntouchedData,
+            rmaps: vec![RmapEntry { proc_slot: p.table_slot, page_va: va }],
+        };
+        {
+            let _hook = pin_under_the_taker(pa);
+            assert_eq!(proc::evict_user_frame(&candidate), EvictOutcome::Skipped, "pinned: left alone");
+        }
+        crate::pagealloc::test_unpin(pa);
+        assert_leaf_stands(&p, va, pa);
+        assert!(p.mapping_log.get(va).is_some(), "the record stays");
+        assert_eq!(
+            proc::evict_user_frame(&candidate),
+            EvictOutcome::Dropped(Some(va)),
+            "the pin gone, the sweep drops it"
+        );
+        assert_eq!(leaf(&p, va), Some(0));
+        assert!(p.mapping_log.get(va).is_none());
+        free_phys_page(pa);
+        retire_holder(p);
+    }
+
+    /// A commit that finds a holder's leaf still naming the frame (a state
+    /// Pass A's clear leaves only by a path this suite sets up by hand)
+    /// takes the leaf with the record — unless a pin holds the frame: then
+    /// the commit is refused, the eviction is let go and the page stays
+    /// resident, its leaf unmarked.
+    #[test]
+    fn a_commit_that_finds_a_pinned_leaf_leaves_the_page_resident() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let id = sharedseg::attach().expect("slot");
+        let mut a = test_holder("pincommit", id, 1);
+        sharedseg::first_touch(&mut a, BASE, SegKind::Attached, id, 0).expect("a's touch");
+        let pa = a.mapping_log.get(BASE).expect("the page").phys as u64;
+        let cand = page_candidate(id, 0, pa);
+        // Marked evicting with the leaf still in.
+        assert!(eng.mark_evicting(OwnerId::Shared(id), 0));
+        let _hook = pin_under_the_taker(pa);
+        assert_eq!(pass_b_shared_page(&eng, &cand), PassBResult::Canceled, "refused under the pin");
+        drop(_hook);
+        crate::pagealloc::test_unpin(pa);
+        assert_leaf_stands(&a, BASE, pa);
+        assert!(a.mapping_log.get(BASE).is_some(), "the record stays");
+        assert!(!eng.is_evicting(OwnerId::Shared(id), 0), "the eviction is let go");
+        assert!(!eng.is_swapped(OwnerId::Shared(id), 0));
+        retire_holder(a);
+        sharedseg::release(id);
+        eng.destroy_shared_seg(id);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before);
+    }
 }

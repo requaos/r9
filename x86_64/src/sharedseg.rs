@@ -60,7 +60,7 @@ use crate::proc::{
     SHARED_PAGES, SegKind, Segments, alloc_phys_block, alloc_phys_page, demote_phys_block,
     free_phys_block, free_phys_page, invlpg, phys_ptr, phys_ptr_mut,
     pml4_demote_user_2m_with_table, pml4_leaf_slot, pml4_leaf_slot_with_size, pml4_unmap_user,
-    pml4_unmap_user_2m, pte_load, pte_swap_zero, pte_swap_zero_block,
+    pml4_unmap_user_2m, pte_clear_retiring, pte_load, pte_retire, pte_swap_zero, pte_swap_zero_block, pte_unretire,
 };
 
 /// Bit 51 in `PageRecord`'s payload word marks a 2 MiB block record (MEM-24).
@@ -874,7 +874,7 @@ pub(crate) fn first_touch_step(
         match promote_window(proc, segment, id, seg_base, va_win, win_off, kind)? {
             PromoteOutcome::Promoted => return Ok(TouchOutcome::Mapped),
             PromoteOutcome::Race => return Ok(TouchOutcome::Again),
-            PromoteOutcome::NoBlock => {
+            PromoteOutcome::NoBlock | PromoteOutcome::Deferred => {
                 // Fall through to 4 KiB allocation; retries at next threshold.
             }
         }
@@ -1048,13 +1048,18 @@ enum PromoteOutcome {
     Promoted,
     Race,
     NoBlock,
+    /// A pin held an old frame of the window: the leaves were put back and
+    /// the block given back; tried again at the next threshold, as with no
+    /// block.
+    Deferred,
 }
 
 /// Promote 2 MiB window `[win_off, win_off + 2 MiB)` of `segment` into one
 /// fresh 2 MiB block (D-14, MEM-24):
 /// 1. Mark `win_off` promoting; allocate 2 MiB block (abort cleanly on OOM);
-/// 2. Under `PROC_TABLE`: clear every holder's 4 KiB leaves in the window and
-///    `request_epoch()`;
+/// 2. Under `PROC_TABLE`: take every holder's 4 KiB leaves in the window
+///    (marked, the pins looked at once more, then cleared; a pin defers the
+///    promotion) and `request_epoch()`;
 /// 3. Wait until `epoch_passed(seq)` (no CPU can write an old frame after);
 /// 4. Copy all resident 4 KiB pages into the block; replace 4 KiB `PageRecord`s
 ///    with 1 block `PageRecord`;
@@ -1114,9 +1119,14 @@ fn promote_window(
     let _flight = PromoFlight::enter(segment);
     crate::swap_arch::wait_evicting_window_clear(id, win_off);
 
-    // Step 2: collect every resident 4 KiB page in the window and clear every
+    // Step 2: collect every resident 4 KiB page in the window and take every
     // holder's 4 KiB leaves under PROC_TABLE, leaving mapping_log intact so a
     // concurrent fault on a resident page blocks in `wait_if_promoting`.
+    // The take is a taker's (`crate::swap_arch::take_leaves` has the
+    // protocol): the leaves are marked first — left present — and a pin on
+    // any old frame, taken since promotion's first look, puts them back and
+    // defers the promotion; the old frames are freed once the block holds
+    // them, so a syscall reading one through a leaf must keep that leaf.
     let win_end = win_off + PAGE_SIZE_2M;
     let mut old_pages: Vec<(usize, u64)> = Vec::new();
     segment.pages.for_each(|rec| {
@@ -1125,25 +1135,48 @@ fn promote_window(
         }
     });
 
-    let seq = {
+    let (seq, taken) = {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
-        for p in table.procs.iter().flatten() {
-            if p.state == ProcState::Moribund || !carries(p, id) {
-                continue;
-            }
-            for &(off, frame) in &old_pages {
-                let pva = seg_base + off;
-                if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame)
-                    && let Some(slot) = pml4_leaf_slot(p.pml4_pa, pva)
-                {
-                    pte_swap_zero(slot);
-                    invlpg(pva);
+        for &(_, frame) in &old_pages {
+            crate::swap_arch::take_hook(frame);
+        }
+        let each = |on: &mut dyn FnMut(*mut u64, u64)| {
+            for p in table.procs.iter().flatten() {
+                if p.state == ProcState::Moribund || !carries(p, id) {
+                    continue;
+                }
+                for &(off, frame) in &old_pages {
+                    let pva = seg_base + off;
+                    if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame)
+                        && let Some(slot) = pml4_leaf_slot(p.pml4_pa, pva)
+                    {
+                        on(slot, frame);
+                    }
                 }
             }
+        };
+        each(&mut |slot, frame| {
+            pte_retire(slot, frame);
+        });
+        let pinned = old_pages
+            .iter()
+            .any(|&(_, frame)| crate::swap_arch::pinned_after_mark(frame, false));
+        if pinned {
+            each(&mut |slot, _| pte_unretire(slot));
+        } else {
+            each(&mut |slot, _| {
+                pte_clear_retiring(slot);
+            });
         }
-        port::smp::request_epoch()
+        (port::smp::request_epoch(), !pinned)
     };
+    if !taken {
+        free_phys_block(block_pa);
+        drop(_flight);
+        wake_and_clear(segment, false);
+        return Ok(PromoteOutcome::Deferred);
+    }
 
     // Step 3: wait for the epoch: no CPU can write an old frame after.
     crate::smp::wait_for_epoch(seq, crate::proc::kproc_sleep_ms);
@@ -2200,6 +2233,67 @@ mod tests {
         retire(a);
         retire(b);
         retire(c);
+        release(id);
+        crate::swap_arch::drain_test_quarantine();
+        assert_eq!(crate::proc::blocks_outstanding(), before_blocks);
+        assert_eq!(frames_outstanding(), before_frames);
+    }
+
+    /// The look-then-use gap, at promotion: the 64th fault's take of the
+    /// window finds a pin on one of the old 4 KiB frames, taken after its
+    /// first look at the counts.  The window is not promoted: every holder's
+    /// 4 KiB leaf stands, present and unmarked, the records stay and no
+    /// block is held; the fault gets its 4 KiB page.  The pin gone, the
+    /// 128th fault promotes.
+    #[test]
+    fn a_pinned_old_page_defers_the_promotion() {
+        crate::swap_arch::drain_test_quarantine();
+        let before_frames = frames_outstanding();
+        let before_blocks = crate::proc::blocks_outstanding();
+        let id = attach().expect("a slot");
+        let mut a = holder("promopin", id, 512);
+        let mut b = holder("promopin2", id, 512);
+        for i in 0..63usize {
+            touch(&mut a, id, i * P);
+        }
+        touch(&mut b, id, 10 * P);
+        let old = a.mapping_log.get(BASE + 10 * P).expect("page 10").phys as u64;
+        assert_eq!(b.mapping_log.get(BASE + 10 * P).expect("b's page 10").phys as u64, old);
+        {
+            let _hook = crate::swap_arch::TakeHook::new(move |taken| {
+                if taken == old {
+                    crate::pagealloc::test_pin(taken);
+                }
+            });
+            touch(&mut a, id, 63 * P);
+        }
+        crate::pagealloc::test_unpin(old);
+        assert!(!segment(id).unwrap().pages.get(0).unwrap().is_block, "not promoted under the pin");
+        assert_eq!(crate::proc::blocks_outstanding(), before_blocks, "no block is held");
+        for (proc, off) in [(&a, 10 * P), (&b, 10 * P), (&a, 63 * P)] {
+            let entry = leaf(proc, BASE + off).expect("the 4 KiB leaf stands");
+            assert_eq!(entry & crate::proc::PTE_P, crate::proc::PTE_P, "present");
+            assert_eq!(entry & crate::proc::PTE_PS, 0, "still a 4 KiB leaf");
+            assert_eq!(entry & crate::proc::PTE_RETIRING, 0, "not left marked");
+            let rec = proc.mapping_log.get(BASE + off).expect("the record stands");
+            assert_eq!(entry & crate::proc::PTE_PA_MASK, rec.phys as u64, "mapping its page");
+        }
+
+        // The pin gone: the 128th fault promotes the window.
+        for i in 64..128usize {
+            touch(&mut a, id, i * P);
+        }
+        let blk_rec = segment(id).unwrap().pages.get(0).expect("the block record");
+        assert!(blk_rec.is_block, "promoted once the pin is gone");
+        for proc in [&a, &b] {
+            let pte = leaf(proc, BASE + 10 * P).expect("the 2 MiB leaf");
+            assert_ne!(pte & crate::proc::PTE_PS, 0);
+            assert_eq!(pte & crate::proc::PTE_2M_ADDR_MASK, blk_rec.frame);
+        }
+        assert_eq!(crate::proc::blocks_outstanding(), before_blocks + 1);
+
+        retire(a);
+        retire(b);
         release(id);
         crate::swap_arch::drain_test_quarantine();
         assert_eq!(crate::proc::blocks_outstanding(), before_blocks);

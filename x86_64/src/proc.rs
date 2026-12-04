@@ -244,6 +244,16 @@ pub(crate) const PTE_D: u64 = 1 << 6;
 /// Page-size bit in a Page Directory entry: maps a 2 MiB superpage directly
 /// without a Page Table (MEM-24).
 pub(crate) const PTE_PS: u64 = 1 << 7;
+/// The pager's hold on a leaf it means to clear (plan 17-03, the look-then-use
+/// gap): a software bit of the entry (bit 11 is the software's in every
+/// configuration; bit 9 would be a global page under PGE), which leaves the
+/// leaf present and mapping.  A taker marks every leaf that maps a frame
+/// before it looks at the pins once more, and clears only marked leaves; a
+/// pin confirms on an unmarked leaf only.  So a leaf a confirmed pin stands
+/// on is never made absent — the kernel reads a pinned user buffer through
+/// the proc's own tables, and a kernel-origin fault on a user address parks
+/// the kernel.
+pub(crate) const PTE_RETIRING: u64 = 1 << 11;
 /// Offset mask within one 2 MiB window.
 pub(crate) const PAGE_MASK_2M: usize = port::mem::PAGE_SIZE_2M - 1;
 /// Physical base mask of a 2 MiB PD leaf entry (bits 21..51).
@@ -1219,17 +1229,91 @@ pub(crate) fn pte_swap_zero_block(slot: *mut u64) -> u64 {
     }
 }
 
-/// Restore a previously swapped leaf entry (the dirty-race abort or Pass A cancel).
+/// The frame a present leaf entry maps at `va`: `size` is the leaf's
+/// (`PAGE_SIZE_4K`, or `PAGE_SIZE_2M` with `PTE_PS` set and the offset inside
+/// the window added back).
+pub(crate) fn leaf_maps(entry: u64, size: usize, va: usize) -> Option<u64> {
+    if entry & PTE_P == 0 {
+        return None;
+    }
+    if size == port::mem::PAGE_SIZE_2M {
+        (entry & PTE_PS != 0).then(|| (entry & PTE_2M_ADDR_MASK) + (va & PAGE_MASK_2M) as u64)
+    } else {
+        Some(entry & PTE_FRAME)
+    }
+}
+
+/// Take `slot`'s 4 KiB leaf for the pager ([`PTE_RETIRING`]): mark it if it
+/// is present and maps `pa`, and return the entry as it stood.  A leaf that
+/// is absent, a 2 MiB one, or maps another frame is not taken (`None`).
+pub(crate) fn pte_retire(slot: *mut u64, pa: u64) -> Option<u64> {
+    pte_retire_with(slot, PTE_FRAME, pa)
+}
+
+/// [`pte_retire`] for a 2 MiB `PTE_PS` entry.
+pub(crate) fn pte_retire_block(slot: *mut u64, pa: u64) -> Option<u64> {
+    pte_retire_with(slot, PTE_2M_ADDR_MASK, pa)
+}
+
+fn pte_retire_with(slot: *mut u64, frame_mask: u64, pa: u64) -> Option<u64> {
+    // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table;
+    // AtomicU64's representation is the PTE word.
+    let atom = unsafe { &*(slot as *const AtomicU64) };
+    let mut cur = atom.load(Ordering::SeqCst);
+    loop {
+        if cur & PTE_P == 0 || (frame_mask == PTE_FRAME && cur & PTE_PS != 0) || cur & frame_mask != pa {
+            return None;
+        }
+        match atom.compare_exchange_weak(cur, cur | PTE_RETIRING, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(old) => return Some(old),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Clear a leaf the pager marked ([`pte_retire`]) and return the entry that
+/// stood there.  A leaf without the mark is not this taker's and is left
+/// alone.
+pub(crate) fn pte_clear_retiring(slot: *mut u64) -> Option<u64> {
+    // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table.
+    let atom = unsafe { &*(slot as *const AtomicU64) };
+    let mut cur = atom.load(Ordering::SeqCst);
+    loop {
+        if cur & PTE_RETIRING == 0 {
+            return None;
+        }
+        match atom.compare_exchange_weak(cur, 0, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(old) => return Some(old),
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Give a marked leaf back: the mark off, the leaf as it was ([`pte_retire`]
+/// without the clear).
+pub(crate) fn pte_unretire(slot: *mut u64) {
+    // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table.
+    let atom = unsafe { &*(slot as *const AtomicU64) };
+    let mut cur = atom.load(Ordering::SeqCst);
+    while cur & PTE_RETIRING != 0 {
+        match atom.compare_exchange_weak(cur, cur & !PTE_RETIRING, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(next) => cur = next,
+        }
+    }
+}
 pub(crate) fn pte_restore(slot: *mut u64, old: u64) {
     // SAFETY: pte_swap_zero's contract; the restore publishes the exact
     // entry the hardware had before the swap.
     unsafe { (&*(slot as *const AtomicU64)).store(old, Ordering::Release) };
 }
 
-/// Load a leaf PTE atomically under `PROC_TABLE`.
+/// Load a leaf PTE atomically under `PROC_TABLE` — and once outside it: a
+/// pin's confirmation reads the leaf it pinned through this, past its pin,
+/// so the load is `SeqCst` (a plain load on x86_64 at every ordering).
 pub(crate) fn pte_load(slot: *mut u64) -> u64 {
     // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table.
-    unsafe { (&*(slot as *const AtomicU64)).load(Ordering::Acquire) }
+    unsafe { (&*(slot as *const AtomicU64)).load(Ordering::SeqCst) }
 }
 
 /// Test and atomically clear `PTE_A` (hardware Accessed bit) on `slot`
@@ -1305,25 +1389,57 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
         return EvictOutcome::Skipped;
     }
 
-    // Phase 1: atomically clear every leaf, collecting the old entries so
-    // a dirty abort can restore them all.  `(slot, old, va, table index)`.
-    let mut cleared: Vec<(*mut u64, u64, usize, usize)> = Vec::new();
+    // Phase 0: every leaf is marked — left present — before one more look at
+    // the pins (`swap_arch::take_leaves` has the protocol).  A pin taken
+    // since the sweep's first look holds the page: the marks come off and
+    // the frame stays cached.  The sweep's first look at the pins came before
+    // this function; the pin reads its leaf past its count, so whichever of
+    // the two reads came second sees the other.
+    crate::swap_arch::take_hook(page);
     for entry in &candidate.rmaps {
         let Some(proc) = table.procs.get(usize::from(entry.proc_slot)).and_then(|slot| slot.as_ref()) else {
             continue;
         };
-        let Some(slot) = pml4_leaf_slot(proc.pml4_pa, entry.page_va) else {
+        if let Some(slot) = pml4_leaf_slot(proc.pml4_pa, entry.page_va) {
+            pte_retire(slot, page);
+        }
+    }
+    if crate::swap_arch::pinned_after_mark(page, false) {
+        for entry in &candidate.rmaps {
+            let Some(proc) = table.procs.get(usize::from(entry.proc_slot)).and_then(|slot| slot.as_ref()) else {
+                continue;
+            };
+            if let Some(slot) = pml4_leaf_slot(proc.pml4_pa, entry.page_va) {
+                pte_unretire(slot);
+            }
+        }
+        return EvictOutcome::Skipped;
+    }
+    // Phase 1: clear every marked leaf, collecting the old entries so a
+    // dirty abort can restore them all.  `(slot, old, va, table index)`.
+    // A leaf that was not marked — absent, or mapping another frame — is
+    // cleared by no hand here and over nothing: the loop only puts back
+    // what it took.
+    let mut cleared: Vec<(*mut u64, u64, usize, usize)> = Vec::new();
+    let mut unmarked = false;
+    for entry in &candidate.rmaps {
+        let Some(proc) = table.procs.get(usize::from(entry.proc_slot)).and_then(|slot| slot.as_ref()) else {
+            unmarked = true;
             continue;
         };
-        let old = pte_swap_zero(slot);
-        cleared.push((slot, old, entry.page_va, usize::from(entry.proc_slot)));
+        let Some(slot) = pml4_leaf_slot(proc.pml4_pa, entry.page_va) else {
+            unmarked = true;
+            continue;
+        };
+        match pte_clear_retiring(slot) {
+            Some(old) => cleared.push((slot, old, entry.page_va, usize::from(entry.proc_slot))),
+            None => unmarked = true,
+        }
     }
     // Every record is published after its leaf, so a live record without a
     // leaf that maps this frame is not a state to evict from: put back what
     // was cleared and leave the frame cached.
-    if cleared.len() != candidate.rmaps.len()
-        || cleared.iter().any(|&(_, old, _, _)| old & PTE_P == 0 || old & PTE_FRAME != page)
-    {
+    if unmarked {
         for &(slot, old, _, _) in &cleared {
             pte_restore(slot, old);
         }
@@ -2903,6 +3019,26 @@ impl crate::usermem::UserAddressSpace for Proc {
     fn resident_phys(&self, page_va: usize) -> Option<u64> {
         crate::maplog::lookup_mapping(&self.mapping_log, page_va)
             .map(|m| m.phys as u64 + (page_va - m.va) as u64)
+    }
+
+    fn leaf_holds(&self, page_va: usize, phys: u64) -> bool {
+        let Some((slot, size)) = (self.pml4_pa != 0)
+            .then(|| pml4_leaf_slot_with_size(self.pml4_pa, page_va))
+            .flatten()
+        else {
+            // No leaf where the record says the page is: an install in
+            // flight, or a take in progress.  A host test's mock proc has
+            // records and no leaves (the syscall suite's `MockStack`): there
+            // the record stands for the leaf.
+            return cfg!(test) && self.resident_phys(page_va) == Some(phys);
+        };
+        let entry = pte_load(slot);
+        entry & PTE_RETIRING == 0 && leaf_maps(entry, size, page_va) == Some(phys)
+    }
+
+    fn wait_out_the_pager(&self) {
+        let node = port::mcslock::LockNode::new();
+        drop(PROC_TABLE.lock(&node));
     }
 }
 
@@ -4564,15 +4700,13 @@ fn rfork_share_mapping(child: &mut Proc, rec: &MappingRecord) -> Result<()> {
 /// and `copy_nonoverlapping` inside `rfork_copy_mapping` so neither the
 /// background pager nor self-reclaim can evict/recycle the source frame
 /// underneath the copy (plan 17-02).
-struct FramePin(Option<u32>);
+struct FramePin(Option<u64>);
 
 impl FramePin {
     fn pin(pa: u64) -> Self {
         #[cfg(not(test))]
-        if let Ok(pfn) = port::palloc::phys_to_pfn(PhysAddr::new(pa))
-            && crate::pagealloc::pin_frame(pfn).is_ok()
-        {
-            return Self(Some(pfn));
+        if crate::pagealloc::pin_frame(pa).is_ok() {
+            return Self(Some(pa));
         }
         #[cfg(test)]
         let _ = pa;
@@ -4583,8 +4717,8 @@ impl FramePin {
 impl Drop for FramePin {
     fn drop(&mut self) {
         #[cfg(not(test))]
-        if let Some(pfn) = self.0 {
-            let _ = crate::pagealloc::unpin_frame(pfn);
+        if let Some(pa) = self.0 {
+            let _ = crate::pagealloc::unpin_frame(pa);
         }
     }
 }

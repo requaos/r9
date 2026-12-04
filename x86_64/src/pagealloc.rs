@@ -468,19 +468,57 @@ pub fn block_stats() -> palloc::BlockStats {
     page_alloc().block_stats()
 }
 
-/// Pin `pfn` across a sleep (MEM-10, D-21).
-pub fn pin_frame(pfn: u32) -> Result<(), PageAllocError> {
-    page_alloc().pin_frame(pfn)
+/// The host tests' pin counts.  No `PageAlloc` is installed there, so the
+/// counts live in this thread's set, keyed by a frame's address: the tests'
+/// "frames" are host pointers, past `phys_to_pfn`'s bound.
+#[cfg(test)]
+thread_local! {
+    static TEST_PINS: core::cell::RefCell<alloc::collections::BTreeMap<u64, usize>> =
+        const { core::cell::RefCell::new(alloc::collections::BTreeMap::new()) };
 }
 
-/// Release one pin of `pfn` (RAII `PinGuard` Drop).
-pub fn unpin_frame(pfn: u32) -> Result<(), PageAllocError> {
-    page_alloc().unpin_frame(pfn)
+/// Hold one more pin of the frame at `pa` (a host test's).
+#[cfg(test)]
+pub(crate) fn test_pin(pa: u64) {
+    TEST_PINS.with(|pins| *pins.borrow_mut().entry(pa & !0xfff).or_default() += 1);
+}
+
+/// Give back a pin of the frame at `pa` (a host test's).
+#[cfg(test)]
+pub(crate) fn test_unpin(pa: u64) {
+    TEST_PINS.with(|pins| {
+        let mut pins = pins.borrow_mut();
+        if let Some(count) = pins.get_mut(&(pa & !0xfff)) && *count > 0 {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&(pa & !0xfff));
+            }
+        }
+    });
+}
+
+/// The pins this thread's host test holds, counted per holder.
+#[cfg(test)]
+pub(crate) fn test_pins_held() -> usize {
+    TEST_PINS.with(|pins| pins.borrow().values().sum())
+}
+
+/// Pin the frame at `pa` across a sleep (MEM-10, D-21).
+#[cfg(not(test))]
+pub fn pin_frame(pa: u64) -> Result<(), PageAllocError> {
+    page_alloc().pin_frame(palloc::phys_to_pfn(PhysAddr::new(pa))?)
+}
+
+/// Release one pin of the frame at `pa` (RAII `PinGuard` Drop).
+#[cfg(not(test))]
+pub fn unpin_frame(pa: u64) -> Result<(), PageAllocError> {
+    page_alloc().unpin_frame(palloc::phys_to_pfn(PhysAddr::new(pa))?)
 }
 
 /// Whether a physical page is pinned.  A load: it takes no lock, so it is
 /// legal wherever it is called (under `PAGE_CACHE`, Rank 20, as the pager
 /// calls it page by page).
+#[cfg(not(test))]
 pub fn is_pinned(pa: PhysAddr) -> bool {
     let ptr = PAGE_ALLOC.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -490,6 +528,28 @@ pub fn is_pinned(pa: PhysAddr) -> bool {
         Ok(pfn) => page_alloc().is_pinned(pfn),
         Err(_) => false,
     }
+}
+
+/// Pin the frame at `pa` across a sleep (MEM-10, D-21): the host tests'
+/// count.
+#[cfg(test)]
+pub fn pin_frame(pa: u64) -> Result<(), PageAllocError> {
+    test_pin(pa);
+    Ok(())
+}
+
+/// Release one pin of the frame at `pa` (RAII `PinGuard` Drop): the host
+/// tests' count.
+#[cfg(test)]
+pub fn unpin_frame(pa: u64) -> Result<(), PageAllocError> {
+    test_unpin(pa);
+    Ok(())
+}
+
+/// Whether a physical page is pinned (a host test's count).
+#[cfg(test)]
+pub fn is_pinned(pa: PhysAddr) -> bool {
+    TEST_PINS.with(|pins| pins.borrow().get(&(pa.addr() & !0xfff)).is_some_and(|&count| count > 0))
 }
 
 /// Zero one dirty frame through the kernel's map of RAM (the KZERO alias

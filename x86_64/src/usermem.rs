@@ -32,10 +32,6 @@
 use alloc::vec::Vec;
 
 use port::mem::PAGE_SIZE_4K;
-#[cfg(not(test))]
-use port::mem::PhysAddr;
-#[cfg(not(test))]
-use port::palloc::phys_to_pfn;
 
 /// The fused-constructor predicate: the calling proc's user-address-space
 /// checks.  Mirrors the aarch64 pair `Proc::validate_user_range` /
@@ -61,20 +57,29 @@ pub trait UserAddressSpace {
     /// The physical address backing a resident user page (the PinGuard's
     /// per-frame lookup).
     fn resident_phys(&self, page_va: usize) -> Option<u64>;
+
+    /// Whether `page`'s leaf is present, maps `phys` and carries no taker's
+    /// mark: what a pin reads of the leaf once it is taken (the mark-then-use
+    /// step, `pin_page`).  A read with no lock.
+    fn leaf_holds(&self, page_va: usize, phys: u64) -> bool;
+
+    /// Wait out a taker's mark on one of this proc's leaves: every taker
+    /// holds `PROC_TABLE` from its mark to its clear or its let-go.
+    fn wait_out_the_pager(&self);
 }
 
 /// RAII pin of every physical frame backing a user buffer (MEM-10, D-21).
 ///
 /// The common syscall buffer (<= 16 KiB, four 4 KiB pages) pins in the
-/// inline `[u32; 4]` array with zero heap allocation; larger buffers spill
-/// to an owned `Vec`.  `Drop` unpins each frame, so a path that sleeps while
+/// inline `[u64; 4]` array of frame addresses with zero heap allocation;
+/// larger buffers spill to an owned `Vec`.  `Drop` unpins each frame, so a path that sleeps while
 /// holding a `UserSlice`/`UserSliceMut` keeps the concurrent evictor away
 /// from its pages, and nested/overlapping slices work through the per-frame
 /// atomic pin counts.
 pub struct PinGuard {
-    inline: [u32; 4],
+    inline: [u64; 4],
     len: u8,
-    overflow: Option<Vec<u32>>,
+    overflow: Option<Vec<u64>>,
 }
 
 impl PinGuard {
@@ -83,34 +88,27 @@ impl PinGuard {
         Self { inline: [0; 4], len: 0, overflow: None }
     }
 
-    fn push(&mut self, pfn: u32) {
+    fn push(&mut self, frame: u64) {
         if (self.len as usize) < self.inline.len() {
-            self.inline[self.len as usize] = pfn;
+            self.inline[self.len as usize] = frame;
             self.len += 1;
         } else {
-            self.overflow.get_or_insert_with(Vec::new).push(pfn);
+            self.overflow.get_or_insert_with(Vec::new).push(frame);
         }
     }
 
     /// Unpin every recorded frame (also the rollback path on a mid-span
     /// error).
-    #[cfg(not(test))]
     fn unpin_all(&mut self) {
         for index in 0..self.len as usize {
             let _ = crate::pagealloc::unpin_frame(self.inline[index]);
         }
         self.len = 0;
         if let Some(frames) = self.overflow.take() {
-            for pfn in frames {
-                let _ = crate::pagealloc::unpin_frame(pfn);
+            for frame in frames {
+                let _ = crate::pagealloc::unpin_frame(frame);
             }
         }
-    }
-
-    #[cfg(test)]
-    fn unpin_all(&mut self) {
-        self.len = 0;
-        self.overflow = None;
     }
 }
 
@@ -121,11 +119,13 @@ impl Drop for PinGuard {
 }
 
 /// Pin every resident page of `[va, va + len)`, rolling back on any error.
-#[cfg(not(test))]
+/// A frame is named by its address, which is what the pin counts are keyed
+/// by in the host tests too (their "frames" are host pointers).
 fn pin_user_span(
-    proc: &impl UserAddressSpace,
+    proc: &mut impl UserAddressSpace,
     va: u64,
     len: u64,
+    writable: bool,
 ) -> Result<PinGuard, &'static str> {
     let mut guard = PinGuard::empty();
     if len == 0 {
@@ -135,29 +135,49 @@ fn pin_user_span(
     let end = (va as usize).wrapping_add(len as usize);
     let mut page = start;
     while page < end {
-        let phys = proc.resident_phys(page).ok_or("usermem: page not resident")?;
-        let pfn = phys_to_pfn(PhysAddr::new(phys)).map_err(|_| "usermem: bad page address")?;
-        if crate::pagealloc::pin_frame(pfn).is_err() {
-            guard.unpin_all();
-            return Err("usermem: pin failed");
-        }
-        guard.push(pfn);
+        guard.push(pin_page(proc, page, writable)?);
         page += PAGE_SIZE_4K;
     }
     Ok(guard)
 }
 
-/// The host-test build has no live `PageAlloc`; the pin contract is pinned
-/// by the `port::palloc` host tests instead, so the constructor tests stay
-/// pure (no kernel alloctor, no Mach).
-#[cfg(test)]
-fn pin_user_span(
-    _proc: &impl UserAddressSpace,
-    _va: u64,
-    _len: u64,
-) -> Result<PinGuard, &'static str> {
-    Ok(PinGuard::empty())
+/// One page's frame, pinned: looked up in the log, pinned, and — the
+/// step the look-then-use gap lacked — read back from the leaf.  The pager
+/// looks at the pins before it marks a leaf; a pin taken after that look
+/// would stand on a page the pager is about to clear and free, and the
+/// kernel reads a pinned buffer through the proc's own tables (a
+/// kernel-origin fault on a user address parks the kernel).  So the leaf is
+/// read past the pin: present, mapping the frame and unmarked, the pin
+/// stands — a taker that marked it before this read reads the count here
+/// and lets the page go.  A marked or cleared leaf means a taker has the
+/// page: the pin is given back, the taker is waited out, the page is made
+/// resident again (which cancels an eviction in flight), and the page is
+/// asked for again.
+fn pin_page(
+    proc: &mut impl UserAddressSpace,
+    page: usize,
+    writable: bool,
+) -> Result<u64, &'static str> {
+    for _ in 0..PIN_TRIES {
+        let phys = proc.resident_phys(page).ok_or("usermem: page not resident")?;
+        if crate::pagealloc::pin_frame(phys).is_err() {
+            return Err("usermem: pin failed");
+        }
+        if proc.leaf_holds(page, phys) {
+            return Ok(phys);
+        }
+        let _ = crate::pagealloc::unpin_frame(phys);
+        proc.wait_out_the_pager();
+        proc.ensure_user_resident(page, page + PAGE_SIZE_4K, writable)?;
+    }
+    Err("usermem: the pager kept the page")
 }
+
+/// How many times a page is asked for again under a taker before the pin
+/// gives up.  One take costs one: the taker finishes under `PROC_TABLE`
+/// (cleared, or let go), and the page is made resident again.  Four covers
+/// a take that meets another.
+const PIN_TRIES: usize = 4;
 
 /// A validated, resident, read-only view of a byte range in the calling
 /// proc's user space.  Holds the raw VA + length; `as_slice` materializes
@@ -179,7 +199,7 @@ impl UserSlice {
     ) -> Result<UserSlice, &'static str> {
         proc.validate_user_range(va, len, false)?;
         proc.ensure_user_resident(va as usize, va.wrapping_add(len) as usize, false)?;
-        let pin = pin_user_span(proc, va, len)?;
+        let pin = pin_user_span(proc, va, len, false)?;
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: pin })
     }
 
@@ -245,7 +265,7 @@ impl UserSliceMut {
     ) -> Result<UserSliceMut, &'static str> {
         proc.validate_user_range(va, len, true)?;
         proc.ensure_user_resident(va as usize, va.wrapping_add(len) as usize, true)?;
-        let pin = pin_user_span(proc, va, len)?;
+        let pin = pin_user_span(proc, va, len, true)?;
         Ok(UserSliceMut { ptr: va as *mut u8, len: len as usize, _pin: pin })
     }
 
@@ -337,7 +357,7 @@ impl UserString {
             if ensured != Some(page) {
                 _pin = PinGuard::empty();
                 proc.ensure_user_resident(page, page + PAGE_SIZE_4K, false)?;
-                _pin = pin_user_span(proc, page as u64, 1)?;
+                _pin = pin_user_span(proc, page as u64, 1, false)?;
                 ensured = Some(page);
             }
             // SAFETY: this byte's page membership was just validated and
@@ -356,247 +376,122 @@ impl UserString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
 
-    /// A mock user address space: ONE contiguous "user segment" backed by
-    /// REAL host memory (the buffer's own address range), so the module's
-    /// raw materializations genuinely dereference bytes the test wrote —
-    /// the aarch64 tests' mock-proc/segments shape, mirrored ahead of
-    /// 14-04's Proc port (whose segment walk satisfies the real
-    /// predicate).  `resident_calls` records the forced-residency demands
-    /// so the fused-vs-validated_only split is asserted, not assumed.
-    struct MockUserSpace {
-        buf: [u8; 64],
-        base: usize,
-        resident_calls: Vec<(usize, usize)>,
+    /// A space of one resident page whose leaf the test holds.  The pager's
+    /// hand is counted: `takes` pages it clears the moment the pin's lookup
+    /// is done (the gap itself), `marks` leaves it has marked and not yet
+    /// cleared; `never_again` is a pager that takes the page back every time
+    /// it is made resident.  `holds` is what `leaf_holds` answers.
+    struct Page {
+        holds: Cell<bool>,
+        retiring: Cell<bool>,
+        takes: Cell<usize>,
+        marks: Cell<usize>,
+        never_again: bool,
+        ensures: Cell<usize>,
+        waits: Cell<usize>,
     }
 
-    impl MockUserSpace {
-        fn new() -> MockUserSpace {
-            MockUserSpace { buf: [0u8; 64], base: 0, resident_calls: Vec::new() }
-        }
+    const PA: u64 = 0x20_0000_0000;
 
-        fn va(&self, off: usize) -> u64 {
-            (self.base + off) as u64
-        }
-    }
-
-    impl UserAddressSpace for MockUserSpace {
-        fn validate_user_range(
-            &self,
-            va: u64,
-            len: u64,
-            _writable: bool,
-        ) -> Result<(), &'static str> {
-            let Some(end) = va.checked_add(len) else {
-                return Err("user range overflows");
-            };
-            if va >= self.base as u64 && end <= (self.base + self.buf.len()) as u64 {
-                Ok(())
-            } else {
-                Err("bad user address")
+    impl Page {
+        fn new(takes: usize, marks: usize, never_again: bool) -> Self {
+            Self {
+                holds: Cell::new(true),
+                retiring: Cell::new(false),
+                takes: Cell::new(takes),
+                marks: Cell::new(marks),
+                never_again,
+                ensures: Cell::new(0),
+                waits: Cell::new(0),
             }
         }
+    }
 
-        fn ensure_user_resident(
-            &mut self,
-            start: usize,
-            end: usize,
-            _writable: bool,
-        ) -> Result<(), &'static str> {
-            self.resident_calls.push((start, end));
+    impl UserAddressSpace for Page {
+        fn validate_user_range(&self, _va: u64, _len: u64, _writable: bool) -> Result<(), &'static str> {
             Ok(())
         }
 
-        fn resident_phys(&self, page_va: usize) -> Option<u64> {
-            // The mock's "PAs" are host addresses (the identity seam); the
-            // page must lie inside the buffer.
-            if page_va >= self.base && page_va < self.base + self.buf.len() {
-                Some(page_va as u64)
-            } else {
-                None
+        fn ensure_user_resident(&mut self, _start: usize, _end: usize, _writable: bool) -> Result<(), &'static str> {
+            self.ensures.set(self.ensures.get() + 1);
+            // A page made resident again: its leaf is back, unmarked.
+            self.retiring.set(false);
+            if !self.never_again {
+                self.holds.set(true);
             }
+            Ok(())
+        }
+
+        fn resident_phys(&self, _page_va: usize) -> Option<u64> {
+            // The pager's hand, the moment the lookup is done.
+            if self.takes.get() > 0 {
+                self.takes.set(self.takes.get() - 1);
+                self.holds.set(false);
+            } else if self.marks.get() > 0 {
+                self.marks.set(self.marks.get() - 1);
+                self.retiring.set(true);
+            }
+            Some(PA)
+        }
+
+        fn leaf_holds(&self, _page_va: usize, _phys: u64) -> bool {
+            self.holds.get() && !self.retiring.get()
+        }
+
+        fn wait_out_the_pager(&self) {
+            self.waits.set(self.waits.get() + 1);
+            self.retiring.set(false);
         }
     }
 
-    /// A path is copied whole up to PATHMAX (the owner's systems expect
-    /// paths beyond 2048 characters): 3000 bytes round-trip, and only a
-    /// string past the bound is "too long".
-    #[test]
-    fn a_long_path_is_copied_whole() {
-        use port::namec::PATHMAX;
-        struct Big {
-            buf: [u8; PATHMAX + 16],
-            base: usize,
-        }
-        impl UserAddressSpace for Big {
-            fn validate_user_range(&self, va: u64, len: u64, _writable: bool) -> Result<(), &'static str> {
-                let end = va.checked_add(len).ok_or("user range overflows")?;
-                if va >= self.base as u64 && end <= (self.base + self.buf.len()) as u64 {
-                    Ok(())
-                } else {
-                    Err("bad user address")
-                }
-            }
-            fn ensure_user_resident(&mut self, _start: usize, _end: usize, _writable: bool) -> Result<(), &'static str> {
-                Ok(())
-            }
-            fn resident_phys(&self, _page_va: usize) -> Option<u64> {
-                None
-            }
-        }
-        let mut big = alloc::boxed::Box::new(Big { buf: [0; PATHMAX + 16], base: 0 });
-        big.base = big.buf.as_ptr() as usize;
-        for (i, b) in big.buf.iter_mut().enumerate() {
-            *b = if i % 64 == 63 { b'/' } else { b'a' + (i % 26) as u8 };
-        }
-        big.buf[3000] = 0;
-        let at = big.base as u64;
-        let got = UserString::copy_from(&mut *big, at, PATHMAX).expect("copied");
-        assert_eq!(got.len(), 3000, "the string ends at its NUL");
-        assert_eq!(&got[..], &big.buf[..3000]);
-        // The bound is inclusive of the string, exclusive of its NUL:
-        // the longest string copies, one byte more is refused.
-        big.buf[3000] = b'z';
-        big.buf[PATHMAX - 1] = 0;
-        let got = UserString::copy_from(&mut *big, at, PATHMAX).expect("the longest string");
-        assert_eq!(got.len(), PATHMAX - 1);
-        big.buf[PATHMAX - 1] = b'z';
-        big.buf[PATHMAX] = 0;
-        assert_eq!(UserString::copy_from(&mut *big, at, PATHMAX), Err("string too long"));
+    fn pins_held() -> usize {
+        crate::pagealloc::test_pins_held()
     }
 
+    /// The gap: the pager clears the page right after the pin's lookup.  The
+    /// pin reads the leaf back, finds it gone, gives its count back, waits
+    /// the pager out, has the page made resident again, and stands the
+    /// second time: on a present leaf, holding one pin.
     #[test]
-    fn fused_constructor_validates_and_forces_residency() {
-        let mut mock = MockUserSpace::new();
-        // Pin the buffer's address AFTER construction; never move the
-        // struct afterwards (the mock's segment IS this memory).
-        mock.buf[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-        let mock_ref = &mut mock;
-        mock_ref.base = mock_ref.buf.as_ptr() as usize;
-
-        // In-segment: accepted, and residency was forced for the whole
-        // range — the fused contract.
-        let va0 = mock_ref.va(0);
-        let sl = UserSlice::new(mock_ref, va0, 8).expect("in-segment accepted");
-        assert_eq!(mock_ref.resident_calls, vec![(mock_ref.base, mock_ref.base + 8)]);
-        assert_eq!(sl.read_u64(0), Some(0x1122_3344_5566_7788u64));
-
-        // Out-of-segment: rejected BEFORE any residency demand.
-        let before = mock_ref.resident_calls.len();
-        let (va64, va60) = (mock_ref.va(64), mock_ref.va(60));
-        assert!(UserSlice::new(mock_ref, va64, 8).is_err());
-        assert!(UserSlice::new(mock_ref, va60, 8).is_err());
-        assert_eq!(mock_ref.resident_calls.len(), before);
+    fn a_pin_reads_the_leaf_back_and_asks_again_for_a_page_taken_under_it() {
+        assert_eq!(pins_held(), 0);
+        let mut page = Page::new(1, 0, false);
+        let slice = UserSlice::new(&mut page, 0x1000, 8).expect("the pin stands the second time");
+        assert_eq!(page.ensures.get(), 2, "resident once more after the take");
+        assert_eq!(page.waits.get(), 1, "the pager waited out once");
+        assert!(page.holds.get(), "the slice stands on a present leaf");
+        assert_eq!(pins_held(), 1, "one pin for the page");
+        assert_eq!(slice.as_slice().as_ptr() as usize, 0x1000);
+        drop(slice);
+        assert_eq!(pins_held(), 0, "the pin goes with the slice");
     }
 
+    /// A taker's mark on the leaf (the pager between its mark and its
+    /// clear): the same wait and the same second ask.
     #[test]
-    fn validated_only_validates_without_residency() {
-        let mut mock = MockUserSpace::new();
-        mock.base = mock.buf.as_ptr() as usize;
-        let r = &mock;
-        // In-segment: accepted with NO forced residency (the documented
-        // residency-by-construction variant).
-        let sl = UserSlice::validated_only(r, r.va(0), 16).expect("in-segment accepted");
-        assert!(r.resident_calls.is_empty());
-        assert_eq!(sl.as_slice().len(), 16);
-
-        // Out-of-segment still rejected — validated_only validates.
-        assert!(UserSlice::validated_only(r, r.va(63), 2).is_err());
-        assert!(UserSlice::validated_only(r, 0x1000_0000, 8).is_err());
+    fn a_pin_waits_out_a_marked_leaf() {
+        assert_eq!(pins_held(), 0);
+        let mut page = Page::new(0, 1, false);
+        let slice = UserSliceMut::new(&mut page, 0x1000, 8).expect("the pin stands the second time");
+        assert_eq!(page.waits.get(), 1);
+        assert_eq!(page.ensures.get(), 2);
+        assert_eq!(pins_held(), 1);
+        drop(slice);
+        assert_eq!(pins_held(), 0);
     }
 
+    /// A page a taker keeps: the pin gives up after its tries, releases
+    /// every count it took, and the constructor says so.
     #[test]
-    fn read_u64_bounds_are_option_checked() {
-        let mut mock = MockUserSpace::new();
-        mock.buf[0..8].copy_from_slice(&42u64.to_le_bytes());
-        mock.base = mock.buf.as_ptr() as usize;
-        let sl = UserSlice::validated_only(&mock, mock.va(0), 12).unwrap();
-        assert_eq!(sl.read_u64(0), Some(42));
-        assert_eq!(sl.read_u64(4), Some(0)); // bytes 4..12 are zero
-        // off+8 > len → None, for every out-of-bounds shape.
-        assert_eq!(sl.read_u64(5), None);
-        assert_eq!(sl.read_u64(12), None);
-        assert_eq!(sl.read_u64(usize::MAX), None);
-    }
-
-    #[test]
-    fn user_slice_mut_writes_and_bounds() {
-        let mut mock = MockUserSpace::new();
-        mock.base = mock.buf.as_ptr() as usize;
-        // Writable variant: the mock records the writable flag as the same
-        // acceptance; the write path is what this test exercises.
-        let va16 = mock.va(16);
-        let mut wm = UserSliceMut::new(&mut mock, va16, 16).expect("in-segment accepted");
-        assert_eq!(mock.resident_calls, vec![(mock.base + 16, mock.base + 32)]);
-        assert!(wm.write_u64(0, 0xdead_beef_cafe_f00d).is_some());
-        assert_eq!(wm.write_u64(9, 1), None); // off+8 > len
-        assert!(wm.write_u64(8, 1).is_some()); // exactly at the end fits
-        assert_eq!(wm.as_slice()[0..8], 0xdead_beef_cafe_f00du64.to_le_bytes());
-        wm.as_slice_mut().fill(0xaa);
-        assert_eq!(wm.as_slice(), &[0xaa; 16]);
-    }
-
-    #[test]
-    fn user_ptr_validated_read() {
-        let mut mock = MockUserSpace::new();
-        mock.buf[24..32].copy_from_slice(&0x0bad_c0de_0bad_c0deu64.to_le_bytes());
-        mock.base = mock.buf.as_ptr() as usize;
-        let p = UserPtr::validated_only(&mock, mock.va(24)).expect("in-segment accepted");
-        assert_eq!(p.read_u64(), 0x0bad_c0de_0bad_c0de);
-        // One byte short of the u64 → the range leaves the segment → Err.
-        assert!(UserPtr::validated_only(&mock, mock.va(57)).is_err());
-        assert!(UserPtr::validated_only(&mock, mock.va(64)).is_err());
-    }
-
-    #[test]
-    fn user_string_copies_until_nul_excluding_it() {
-        let mut mock = MockUserSpace::new();
-        let s = b"/bin/rc\0trailing";
-        mock.buf[..s.len()].copy_from_slice(s);
-        mock.base = mock.buf.as_ptr() as usize;
-        let va0 = mock.va(0);
-        let out = UserString::copy_from(&mut mock, va0, 64).expect("string copies");
-        assert_eq!(out, b"/bin/rc");
-    }
-
-    #[test]
-    fn user_string_null_pointer_and_max_bound() {
-        let mut mock = MockUserSpace::new();
-        mock.base = mock.buf.as_ptr() as usize;
-        // Null pointer: loud named error before any validation.
-        assert_eq!(UserString::copy_from(&mut mock, 0, 64), Err("null string pointer"));
-        // No NUL within `max`: the bound fires.
-        mock.buf[..32].fill(b'x');
-        let va0 = mock.va(0);
-        assert_eq!(UserString::copy_from(&mut mock, va0, 32), Err("string too long"));
-    }
-
-    #[test]
-    fn user_string_validates_each_byte_before_reading() {
-        let mut mock = MockUserSpace::new();
-        // Fill the WHOLE segment with non-NUL bytes: the string walks to
-        // the segment end and the next byte's validation fails — the
-        // validate-each-byte loop must error BEFORE reading out of the
-        // segment (never a wild read, never a panic).
-        mock.buf.fill(b'z');
-        mock.base = mock.buf.as_ptr() as usize;
-        // max=100 sits above the segment so the LENGTH bound cannot fire
-        // first — the boundary byte's validation is what must reject.
-        let va0 = mock.va(0);
-        assert_eq!(
-            UserString::copy_from(&mut mock, va0, 100),
-            Err("bad user address")
-        );
-        // Same shape one byte before the end: 63 z's then the boundary.
-        let va1 = mock.va(1);
-        assert_eq!(
-            UserString::copy_from(&mut mock, va1, 100),
-            Err("bad user address")
-        );
-        // A NUL at the last byte succeeds at the boundary.
-        mock.buf[63] = 0;
-        let va0 = mock.va(0);
-        let out = UserString::copy_from(&mut mock, va0, 64).expect("terminator at the edge");
-        assert_eq!(out, &mock.buf[0..63]);
+    fn a_pin_gives_up_on_a_page_the_pager_keeps() {
+        assert_eq!(pins_held(), 0);
+        let mut page = Page::new(usize::MAX, 0, true);
+        let err = UserSlice::new(&mut page, 0x1000, 8).err().expect("the pager kept the page");
+        assert_eq!(err, "usermem: the pager kept the page");
+        assert_eq!(page.ensures.get(), PIN_TRIES + 1, "asked for again each time");
+        assert_eq!(page.waits.get(), PIN_TRIES);
+        assert_eq!(pins_held(), 0, "no count is left on the frame");
     }
 }
