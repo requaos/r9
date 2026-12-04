@@ -49,7 +49,9 @@ shared: a descriptor is the family's.
   table alone, five rounds, then the runtime's own cleanup and the table
   back.
 - **The rest of the contract** (`thread/r9.rs`): `available_parallelism`
-  is an error — the kernel names no processor count; `current_os_id` the
+  is an error — the kernel names no processor count (until 2026-12-04,
+  `b2aebff`: `#c/sysstat`'s lines, the note under *Findings for the kernel*);
+  `current_os_id` the
   pid from `#c/pid`; `sleep` the kernel's `sleep(2)` in int-sized
   milliseconds; `yield_now` `sleep(0)`.  The stack is 2 MiB when none is
   asked for.
@@ -229,7 +231,21 @@ answering `brk: segments overlap` — with its aarch64 twin.  It is left for
 the owner's word because it changes the `brk` every program makes, and no
 plan of this phase needs it.
 
-**No processor count.**  The plan named `#c/sysstat` for
+> **2026-12-04, later — answered**, at the owner's decisions on the file ("move the
+> evictor stats to `#c/swap` so `wc -l` works, let's keep it 12 like harvey and
+> follow plan 9's lead on it being writable and for a write to reset the
+> count"), in two commits on `main`, not pushed: `bb3e85c` — `#c/sysstat` is Plan 9's
+> (cons(3)) on both architectures, one line per processor, ten numbers in fields
+> twelve wide, 0666, a write resetting every processor's counts, raised at each
+> cpu's interrupt, syscall, page fault, pick and TLB flush; the four named
+> memory-counter lines are the last lines of `#c/swap`.  `b2aebff` — the backend
+> answers the file's line count, read in pieces through the floors, and the leg's
+> sixteenth check finds the counts restarted after a write (its parallelism check
+> requires 2 at -smp 2).  Load, idle % and interrupt % stand at 0 until Phase 8's
+> SMP-14 (`REQUIREMENTS.md`), which defines when.  The limits and the open list
+> below are as they were written.
+
+**No processor count — answered 2026-12-04, the note above.**  The plan named `#c/sysstat` for
 `available_parallelism`.  r9's `#c/sysstat` is the evictor's counters and
 the pool's, not Plan 9's one line per processor; no file of `#c` names the
 count.  The backend answers the documented error
@@ -284,7 +300,8 @@ the plan named.
   fns, two unsafe impls); the audit's rule — a new floor is the owner's
   approval — and the plan's own task list ("`rt`/`tls` floors") say
   otherwise, and `Thread::new` cannot be in a file that forbids `unsafe`.
-- **`available_parallelism`** is an error, not `#c/sysstat` (above).
+- **`available_parallelism`** is an error, not `#c/sysstat` (above) — until 2026-12-04,
+  when it began to answer `#c/sysstat`'s lines (`b2aebff`); no longer a limit.
 - **The kernel host test is two tests** — the plan's one, in `exec.rs`,
   and the fork's half in `proc.rs`'s attach tests, where the helpers are.
 - **The leg is untimed.**  `std::time::Instant` comes with plan 09-10:
@@ -317,7 +334,8 @@ the plan named.
 - STD-04's tick is the owner's, after plan 09-09 gives `std::sync` its park.
 - The kernel finding above — fixed 2026-12-04 (the note under *Findings
   for the kernel*): the family's break refuses.
-- A processor count the kernel names, for `available_parallelism`.
+- A processor count the kernel names, for `available_parallelism` — answered
+  2026-12-04 (`bb3e85c`, `b2aebff`; the note under *Findings for the kernel*).
 - aarch64: the backend is x86_64's alone (the trampoline's assembly) until
   plan 09-14.
 - The push: every commit of Phase 9 since `697211a` rides with the next
