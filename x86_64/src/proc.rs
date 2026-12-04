@@ -1801,14 +1801,18 @@ fn rfmem_leave(proc: &mut Proc) -> bool {
 /// ([`rfmem_arm_enter`]) waits the joins in flight out.
 static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
 
-/// The joins in flight: an attach by a family member (`sys_segattach`),
-/// which tests the member's own break against its list of segments — and
-/// an arm moves every member's.  So a join and an arm never overlap:
-/// whichever comes second waits for the first.  Until 2026-12-04 neither
-/// waited: a handler runs without the process table's lock, so on two
-/// CPUs a segment attached between an arm's test and its mapping was
-/// mapped over.  Found beside plan 09-08's kernel finding, by reading;
-/// not seen in a guest.
+/// The joins in flight: the two ways a member's mappings, its break and
+/// its list of segments are read as a whole or made to grow — a fork by
+/// a member (`rfork_clone`) and an attach by one (`sys_segattach`).  An
+/// arm moves all three, so a join and an arm never overlap: whichever
+/// comes second waits for the first.  Until 2026-12-04 neither waited: a
+/// handler runs without the process table's lock, so on two CPUs a
+/// segment attached between an arm's test and its mapping was mapped
+/// over, and a child cloned across an arm carried the new break without
+/// the grown pages (zeros where the family wrote) or the old break with
+/// them (its next break would have mapped the growth again, into every
+/// member, on fresh zero pages).  Found beside plan 09-08's kernel
+/// finding, by reading; neither was seen in a guest.
 static FAMILY_JOINS: AtomicUsize = AtomicUsize::new(0);
 
 /// An arm's entry, before the family is read: the count goes up under the
@@ -1856,8 +1860,8 @@ pub(crate) fn gate_tests_alone() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// A join's entry, for a member: held from before the member's mappings
-/// are read (the attach's test) to after they are settled (the segment
-/// on the list).  A process
+/// are read (the attach's test, the fork's copy) to after they are
+/// settled (the segment on the list, the child in the family).  A process
 /// outside every family takes no gate: no arm can hold it — an arm takes
 /// a family's members — so the callers ask for a member's alone.
 pub fn rfmem_join_enter() -> FamilyJoin {
@@ -4687,6 +4691,12 @@ fn push_wait_record(parent: &mut Proc, pid: u64, msg: &[u8]) {
 /// resumes through the CURFRAME/trap_return path.  Returns the child
 /// pid (the parent's wire result).
 pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64) -> Result<u64> {
+    // A member's fork is a join (`FAMILY_JOINS`): the gate is held from
+    // before the parent's mappings and break are read, to after the child
+    // is in the family — no arm moves either meanwhile.  The parent that
+    // founds a family takes none: it is in no family until the copy is
+    // done, so no arm holds it.
+    let _join = parent.rfmem_family.is_some().then(rfmem_join_enter);
     let nowait = flag & RFNOWAIT != 0;
     let name = {
         core::str::from_utf8(&parent.name).unwrap_or("fork")
@@ -6945,6 +6955,53 @@ mod attach_tests {
         retire(child_pid, bare);
     }
 
+    /// A fork by a family member waits for an arm in flight.  The fork
+    /// reads the parent's mappings and its break, and an arm moves both: a
+    /// child cloned across an arm could carry the new break without the
+    /// grown pages (pages of zeros where the family wrote), or the old
+    /// break with them (its next break would map the growth again, into
+    /// every member, on fresh zero pages).  So a join and an arm never
+    /// overlap: whichever comes second waits for the first.  The forker
+    /// is a thread of its own — the member's own CPU.
+    #[test]
+    fn a_fork_by_a_member_waits_for_a_family_arm() {
+        let _alone = gate_tests_alone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u64>();
+        let armed = Arc::new(AtomicBool::new(false));
+        let forked = Arc::new(AtomicBool::new(false));
+        let forker = {
+            let armed = armed.clone();
+            let forked = forked.clone();
+            std::thread::spawn(move || {
+                let (mut parent, _base, bare) = proc_with_segment(Class::Memory, 0, 1);
+                let frame = crate::dat::Ureg::zeroed();
+                let first = rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT)
+                    .expect("the first fork makes the family");
+                ready_tx
+                    .send(parent.rfmem_family.expect("a family"))
+                    .expect("the test thread is waiting");
+                while !armed.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                let second = rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT)
+                    .expect("the fork under the arm");
+                forked.store(true, Ordering::Release);
+                retire(second, bare);
+                retire(first, bare);
+                parent.free_user_mappings();
+            })
+        };
+        let family = ready_rx.recv().expect("the forker reports its family");
+        let arm = rfmem_family_members(family);
+        assert_eq!(arm.members().len(), 2, "the arm holds the family");
+        armed.store(true, Ordering::Release);
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!forked.load(Ordering::Acquire), "the fork waits for the arm in flight");
+        drop(arm);
+        forker.join().expect("the fork goes on once the arm is gone");
+        assert!(forked.load(Ordering::Acquire), "and is made");
+    }
+
     /// An attach by a family member waits for an arm in flight.  The attach
     /// tests the member's own break, and an arm moves every member's: a
     /// segment attached between an arm's test and its mapping would be
@@ -7036,9 +7093,10 @@ mod attach_tests {
     }
 
     /// And the other way round: an arm's entry waits for a join in flight.
-    /// The attach above waits for an arm because an arm never starts
-    /// inside it — a break arriving on another CPU while a member attaches
-    /// a segment waits, and then tests the list the attach completed.
+    /// The fork and the attach above wait for an arm because an arm never
+    /// starts inside them — a break arriving on another CPU while a fork
+    /// copies the mappings waits for the copy, and then maps into a family
+    /// the child has joined.
     #[test]
     fn an_arm_waits_for_a_join_in_flight() {
         let _alone = gate_tests_alone();

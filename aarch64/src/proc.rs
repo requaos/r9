@@ -678,14 +678,18 @@ fn rfmem_leave(proc: &mut Proc) -> bool {
 /// ([`rfmem_arm_enter`]) waits the joins in flight out.
 static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
 
-/// The joins in flight: an attach by a family member (`sys_segattach`),
-/// which tests the member's own break against its list of segments — and
-/// an arm moves every member's.  So a join and an arm never overlap:
-/// whichever comes second waits for the first.  Until 2026-12-04 neither
-/// waited: a handler runs without the process table's lock, so on two
-/// CPUs a segment attached between an arm's test and its mapping was
-/// mapped over.  Found beside plan 09-08's kernel finding (x86_64's), by
-/// reading; not seen in a guest.
+/// The joins in flight: the two ways a member's mappings, its break and
+/// its list of segments are read as a whole or made to grow — a fork by
+/// a member (`rfork_clone`) and an attach by one (`sys_segattach`).  An
+/// arm moves all three, so a join and an arm never overlap: whichever
+/// comes second waits for the first.  Until 2026-12-04 neither waited: a
+/// handler runs without the process table's lock, so on two CPUs a
+/// segment attached between an arm's test and its mapping was mapped
+/// over, and a child cloned across an arm carried the new break without
+/// the grown pages (zeros where the family wrote) or the old break with
+/// them (its next break would have mapped the growth again, into every
+/// member, on fresh zero pages).  Found beside plan 09-08's kernel
+/// finding (x86_64's), by reading; neither was seen in a guest.
 static FAMILY_JOINS: AtomicUsize = AtomicUsize::new(0);
 
 /// An arm's entry, before the family is read: the count goes up under the
@@ -733,8 +737,8 @@ pub(crate) fn gate_tests_alone() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// A join's entry, for a member: held from before the member's mappings
-/// are read (the attach's test) to after they are settled (the segment
-/// on the list).  A process
+/// are read (the attach's test, the fork's copy) to after they are
+/// settled (the segment on the list, the child in the family).  A process
 /// outside every family takes no gate: no arm can hold it — an arm takes
 /// a family's members — so the callers ask for a member's alone.
 pub fn rfmem_join_enter() -> FamilyJoin {
@@ -3865,6 +3869,12 @@ fn push_wait_record(parent: &mut Proc, pid: u64, msg: &[u8]) {
 /// COPY (pgrpcpy); RFCNAMEG gives the child a fresh EMPTY group (the
 /// newns wipe).  slash/dot are value-dup'd (donor incref shape).
 pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u64> {
+    // A member's fork is a join (`FAMILY_JOINS`): the gate is held from
+    // before the parent's mappings and break are read, to after the child
+    // is in the family — no arm moves either meanwhile.  The parent that
+    // founds a family takes none: it is in no family until the copy is
+    // done, so no arm holds it.
+    let _join = parent.rfmem_family.is_some().then(rfmem_join_enter);
     let nowait = flag & port::rfork::RFNOWAIT != 0;
     let name = {
         let n = parent.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
