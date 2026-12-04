@@ -1171,7 +1171,7 @@ the first two clean readings made again, PASS; every reading one high,
 eight and the FAIL in 145 s.
 
 **`port::smp`'s flake is the test's own (the branch `smp-port`,
-`1b091ba`; `port/src`, for the owner's approval).** The test read the
+`1b091ba`; landed as `a137ec8`).** The test read the
 initiator's LAST flush and required a full one.  An initiator waiting
 for the claim polls, and a poll services whatever generation stands —
 the epoch first, then another test's single page — so the last flush is
@@ -1194,6 +1194,15 @@ and 32 warnings, aarch64 49, port 43) — after `4e10cac`, two call sites
 that lent the settle a `&mut` it no longer takes; `cargo xtask test` 55
 legs, 1,554 passed, 0 failed, 4 ignored.
 
+**Pushed (`a137ec8`).** At the owner's word ("I approve the diff, please
+push") the branch's diff landed on `main` as `a137ec8`, its content the
+branch's to the line, and the seven commits went up: `origin/main` =
+`a137ec8`.  Verified there before the push: the five legs (`cargo xtask
+test` 1,555 passed, 0 failed, 4 ignored; the clippy legs at the counts of
+`6fd3f24`), and the smoke gate (38 stages).  CI on `a137ec8`: both
+workflows green — `xtask` 10 of 10, `gates` 22 of 22, `quick-gate-tcg`
+and the `tests` job among them, the two that were red on `71aa5f6`.
+
 **Still open.** (1) CI on `71aa5f6`: the `xtask` workflow's `tests` job
 and the `gates` workflow's `quick-gate-tcg` are red, and their logs want
 admin rights this token lacks.  Reproduced here in part, and by timing.  The
@@ -1211,7 +1220,8 @@ three TCG guests beside, its capture holding no "kept the page" — and on
 driver's fixed port 5670.  A slower runner lengthens every window
 the nine commits opened — the sweep's, for the mark the fork's first cut
 met, which the pushed tip carries — and that is the most this host can
-say.  The push of the tip will. (2) bigblock's table step
+say.  On `a137ec8` it passed.  Which of the seven commits closed it is
+not known; the mark the sweep left is the guess. (2) bigblock's table step
 reads the pool under the pager and loses its eight attempts in one
 loaded TCG run of about twenty — four of seventy-two on `299597f`, six
 of the first cut, one of the final tree: older than today's changes, and
@@ -1226,32 +1236,23 @@ HVF pass: the owner's machine's.
 
 ## Open
 
-1. **CI on `71aa5f6`**: two jobs red, their logs wanting admin rights this
-   token lacks — `xtask`'s `tests` (most likely the port leg: `port::smp`'s
-   own test, fixed on the branch `smp-port`; it died at 83 seconds, where a
-   pass takes about 150, and `port` is the first leg) and `gates`'
-   `quick-gate-tcg` (the drawterm quick gate under TCG; not reproduced here
-   in eight passes, one of them under a load; two at once fail each other
-   on the driver's fixed port 5670).  The push of the tip will say.
-2. **The branch `smp-port`** (`1b091ba`, on `299597f`; it rebases clean on
-   the tip): `port/src/smp.rs` — a test's reading, a second test, two
-   thread-local hooks — for the owner's approval.
-3. **bigblock's table step** reads the pool under the pager and loses its
+1. **bigblock's table step** reads the pool under the pager and loses its
    eight attempts in one loaded TCG run of about twenty (four of
    seventy-two on `299597f`, before any of today's changes).  The gate
    program's question.
-4. **`pin_page` of a syscall** pins before it looks, as the fork's arms did:
+2. **`pin_page` of a syscall** pins before it looks, as the fork's arms did:
    the same shape, in a window of about a hundred nanoseconds between
    `ensure_user_resident` and the count, and the pager's commit comes
    hundreds after its take.  Not seen outside the fork in any hunt.  The
    same look first would cost a syscall one leaf walk for each of its two
    pinned pages; an option for the owner, not built.
-5. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
-6. With bring-home declined, a page the pager takes from a process beside a
+3. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+4. With bring-home declined, a page the pager takes from a process beside a
    heavy one stays in zram until its owner touches it — as it was.
 
 Closed since the last records: the fork's copy arm and the share arm
 (observed on both architectures, and fixed by look, pin, look again), the
 mark the clean sweep left on a leaf it gave back, the swap gate's reading
-spoiled by a bystander, `gap-port` (landed as `299597f`), and — on its
-branch — `port::smp`'s parallel-test flake, the test's own.
+spoiled by a bystander, `gap-port` (landed as `299597f`), `port::smp`'s
+parallel-test flake (the test's own, landed as `a137ec8`), and CI's two
+red jobs on `71aa5f6` (green on `a137ec8`).

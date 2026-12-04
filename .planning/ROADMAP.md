@@ -178,7 +178,7 @@ Plans:
 
 - [ ] **Phase 8: SMP Scale-Out and Deferred Verification** - more than two CPUs under soak, the full arm64 HVF series, WINDOWS items closed
 - [ ] **Phase 9: Milestone STD - libstd_r9 Native Standard Library** - `std` fs, net, thread, sync, process, alloc, time, env over Plan 9 syscalls
-- [ ] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** *(3 of 3 plans executed 2026-12-03 and pushed — 17-03 at `8383fc6`; its follow-ups and the performance reading pushed at the owner's word, `origin/main` = `dabb942`; and A7 with the post-exit reading and the gate program's steadings pushed 2026-12-04, `origin/main` = `71aa5f6`; five commits above it — the fork's arms look, pin and look again, over a mark the sweep left, and a gate reading made again — are unpushed, awaiting the owner's push word, and `port/src/smp.rs` waits on the branch `smp-port` for the owner's approval; `.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md`)* - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
+- [ ] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** *(3 of 3 plans executed 2026-12-03 and pushed — 17-03 at `8383fc6`; its follow-ups and the performance reading pushed at the owner's word, `origin/main` = `dabb942`; and A7 with the post-exit reading and the gate program's steadings, then the fork's arms look, pin and look again over a mark the sweep left, a gate reading made again and `port::smp`'s test, pushed 2026-12-04 at the owner's words, `origin/main` = `a137ec8`, CI green on both workflows; `.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md`)* - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
 
 #### Phase 8: SMP Scale-Out and Deferred Verification
 **Goal**: r9 runs on more than two CPUs without deadlock or fault, and the verification the owner deferred to the SMP work is closed.
@@ -254,7 +254,7 @@ Plans:
   4. `#c/swap` reads the donor's status block, `start` kicks the pager, and a boot token sizes the pool.
   5. A frame the pager clears is not overwritten until every CPU has passed the epoch; an explicit unmap still flushes first.
   6. A 2 MiB window of a shared segment takes an aligned block at its 64th fault, one leaf for every holder, on both architectures; it leaves and returns to swap as one unit.
-**Plans:** 3/3 executed and pushed (eight commits after the performance reading unpushed — awaiting the owner's push word)
+**Plans:** 3/3 executed and pushed (with every follow-up to date, `origin/main` = `a137ec8`, CI green on both workflows)
 
 Plans:
 - [x] 17-01-PLAN.md — The clock sweep in the page cache (`MEM-19`, done 2026-12-02; `b660255`, `25f97d7`, `67b4107`)
@@ -387,7 +387,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
 | 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 7/16 | Paused for Phase 17 (09-01..09-06 + 09-05b done; resumes at 09-07/09-08) | - |
-| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6` and, at the owner's word, to `dabb942` with its follow-ups and the performance reading and to `71aa5f6` with A7 and the gate's steadings; five commits above it unpushed — awaiting the push word) | - |
+| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6` and, at the owner's word, to `dabb942` with its follow-ups and the performance reading and to `71aa5f6` with A7 and the gate's steadings and to `a137ec8` with the fork's arms over a mark the sweep left; CI green on both workflows) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |
