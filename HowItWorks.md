@@ -277,6 +277,13 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   passed to the final crate only, and `xtask/src/elf2aout.rs` — the ELF's
   code and read-only data from INITTEXT as the text, the data on the 2 MiB
   boundary the kernel maps it at.
+  cargo hands rustc `--cap-lints allow` for every crate `-Zbuild-std`
+  rebuilds, so the build runs the xtask binary as `RUSTC_WRAPPER` and
+  takes the cap off the `std` crate's command alone: the overlay's
+  `#![forbid(unsafe_code)]` and std's own crate attributes are enforced
+  (until plan 09-07's repair they were declarations).  The SAFETY-comment
+  rule — clippy's lint, which cannot reach there — is a `cargo xtask
+  test` check over the overlay (`xtask/src/overlay_lints.rs`).
 - **The image**: a manifest `rust` entry with no `replaces` is a new
   member (`xtask/manifests/amd64/chain.toml`, `/amd64/bin/rhello`); the
   assembler builds what such an entry names before the bake, and the

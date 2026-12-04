@@ -1,10 +1,11 @@
 # Plan 09-07 — std::fs, std::io and paths over Plan 9 files: summary
 
 **Status (2026-12-04): EXECUTED and committed on `main`, not pushed —
-two commits after `697211a` (`3ec83fc` the backend, `68df1f0` the leg)
-and this plan's records.  No kernel file changed.  STD-02 carries a
-Progress note on its line and is not ticked: the tick is the owner's,
-as STD-K05's was.**
+two commits after `697211a` (`3ec83fc` the backend, `68df1f0` the leg),
+this plan's records (`c343c05`), and the repair its verification forced
+(`056bf9c`, the overlay's lint locks).  No kernel file changed.  STD-02
+carries a Progress note on its line and is not ticked: the tick is the
+owner's, as STD-K05's was.**
 
 ## What was built
 
@@ -254,9 +255,39 @@ scratch worktree; nothing of it is committed):
 What stands: the audit's counts are greps, and they are right — no
 `unsafe` is in a file that forbids it; the three casts are a policy of
 std's own (for Miri's strict mode and CHERI), not a defect on this
-machine.  UNSAFE-AUDIT's userland section carries the correction.  The
-repair is its own commit after these records: the cap lifted for the
-crate `std` alone, and the overlay clean under it.
+machine.  UNSAFE-AUDIT's userland section carries the correction.
+
+The repair is `056bf9c`, its own commit after these records, before
+plan 09-08 adds to the floors:
+
+- **rustc's lints, enforced by the build.**  `cargo xtask std` sets
+  `RUSTC_WRAPPER` to the xtask binary, and the wrapper drops
+  `--cap-lints allow` from the `std` crate's command alone
+  (`xtask/src/std_build.rs`: `uncapped`, `wrap_rustc`, two tests); every
+  other crate's command is passed on as cargo wrote it.  With it the
+  probe is `error: usage of an `unsafe` block` — the level defined by
+  the file's own `#![forbid(unsafe_code)]` — and a deliberate
+  integer-to-pointer cast in `raw.rs` is `error: strict provenance
+  disallows casting integer`.
+- **the SAFETY rule, by `cargo xtask test`** (`xtask/src/overlay_lints.rs`,
+  six tests): a file that holds `unsafe` is one of the five named floors,
+  a floor that holds none fails, every other file forbids `unsafe`, and
+  every `unsafe` block, function, impl, trait or extern block has a
+  `// SAFETY:` comment above it, or a `# Safety` section.
+- **the overlay clean under the lifted cap** (no warning from `std`):
+  `argv` and the key table's values are pointers now, not addresses cast
+  back; the allocator's new span is converted by
+  `ptr::with_exposed_provenance_mut` (memory no pointer of this program
+  has seen, as std's xous, solid and motor backends convert what their
+  kernels hand back); the five unknown lints are gone;
+  `(&raw const _end).addr()` needed no `unsafe` block; the `GlobalAlloc`
+  impl and its four methods have their comments where the rule reads
+  them; `r9err.rs` imports `Ordering` once; `raw.rs` allows dead code at
+  the module and says why (its wrappers are built ahead of the plans
+  that call them, and a raw program includes the file by path).
+- **verified**: the std gate's 64 stages under KVM and under TCG, the
+  smoke gate's 38 under KVM, `cargo xtask test` 1,563 passed, 0 failed,
+  4 ignored (eight new), the commit built from a clean worktree.
 
 ## Open
 
@@ -267,10 +298,15 @@ crate `std` alone, and the overlay clean under it.
   the backend again in plan 09-13, and aarch64 is plan 09-14's.
 - The three kernel findings: the owner's to weigh (a `port/src` diff
   needs approval).
-- The overlay's lint locks (the section above): the repair follows these
-  records as its own commit, before plan 09-08 adds to the floors.
-- `rustfmt --check` (the repository's `rustfmt.toml`) is clean on every
-  Rust file this plan touched; the two backends it can reach only in the
-  built overlay (`target/std-overlay/library/std/src/sys/`), whose copies
-  are byte-equal to the tree's.
 - rhello's unused-import warning (`BufRead`) predates this plan.
+- **Formatting — a correction (2026-12-04).**  This list first said
+  `rustfmt --check` was clean on every file the plan touched.  That
+  check had not run: `rustfmt` was not on the shell's PATH, and a command
+  that fails was counted as zero diffs.  Run for real — the devshell's
+  `rustfmt`, the repository's `rustfmt.toml`: every line the plan wrote
+  is clean; four files it touched carry drift that predates the plan, on
+  lines the plan did not write, the same counts at `697211a` —
+  `xtask/src/std_overlay.rs` 7, `xtask/src/std_build.rs` 5,
+  `io/error/r9.rs` 1, `pal/r9/rt.rs` 1 — and were left alone.  (The
+  repository's repo-wide `cargo fmt --check` is a recorded deferred
+  item.)
