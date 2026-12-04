@@ -2087,6 +2087,11 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(class) = Class::from_name(&class_name) else {
         return err(proc, AttachError::BadArg.message());
     };
+    // A member's attach is a join (`proc::FAMILY_JOINS`): the gate is held
+    // over the test and the push — no arm moves the family's breaks
+    // between them, so the test's break is the one the arm left.  A
+    // process outside every family takes none.
+    let _join = proc.rfmem_family.is_some().then(proc::rfmem_join_enter);
     // The ranges through a reference: the list is read here and the match
     // below takes the process mutably.  (Until 2026-12-03 each attach
     // cloned the whole `Segments`.)

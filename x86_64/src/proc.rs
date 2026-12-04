@@ -1796,7 +1796,84 @@ fn rfmem_leave(proc: &mut Proc) -> bool {
 /// until the arm is done.  An arm never waits on the member — it runs on
 /// its own CPU through frame allocations and the table's lock, neither of
 /// which the waiting member holds — so the wait ends.
+///
+/// An arm never overlaps a join either ([`FAMILY_JOINS`]): its entry
+/// ([`rfmem_arm_enter`]) waits the joins in flight out.
 static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
+
+/// The joins in flight: an attach by a family member (`sys_segattach`),
+/// which tests the member's own break against its list of segments — and
+/// an arm moves every member's.  So a join and an arm never overlap:
+/// whichever comes second waits for the first.  Until 2026-12-04 neither
+/// waited: a handler runs without the process table's lock, so on two
+/// CPUs a segment attached between an arm's test and its mapping was
+/// mapped over.  Found beside plan 09-08's kernel finding, by reading;
+/// not seen in a guest.
+static FAMILY_JOINS: AtomicUsize = AtomicUsize::new(0);
+
+/// An arm's entry, before the family is read: the count goes up under the
+/// registry's lock, and only when no join is in flight.  The two entries
+/// (`rfmem_join_enter`) each read the other's count and raise their own
+/// under that one lock, so no arm starts inside a join and no join inside
+/// an arm.  A spinner holds nothing the side it waits for needs, and
+/// services a remote TLB shootdown (as `rfmem_wait_arms` does), so that
+/// side ends.
+fn rfmem_arm_enter() {
+    loop {
+        {
+            let node = LockNode::new();
+            let _families = RFMEM_FAMILIES.lock(&node);
+            if FAMILY_JOINS.load(Ordering::Acquire) == 0 {
+                FAMILY_ARMS.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+        port::smp::poll_shootdown_if_pending();
+        core::hint::spin_loop();
+    }
+}
+
+/// A join in flight: made by [`rfmem_join_enter`]; dropping it lowers
+/// [`FAMILY_JOINS`].
+pub struct FamilyJoin(());
+
+impl Drop for FamilyJoin {
+    fn drop(&mut self) {
+        FAMILY_JOINS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The tests that hold an arm or a join, one at a time: the two counts
+/// are the kernel's one pair, and a test that reads them reads its own
+/// alone only while no other test holds one.
+#[cfg(test)]
+static GATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The tests' lock (`GATE_TESTS`), held for the test's body.
+#[cfg(test)]
+pub(crate) fn gate_tests_alone() -> std::sync::MutexGuard<'static, ()> {
+    GATE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A join's entry, for a member: held from before the member's mappings
+/// are read (the attach's test) to after they are settled (the segment
+/// on the list).  A process
+/// outside every family takes no gate: no arm can hold it — an arm takes
+/// a family's members — so the callers ask for a member's alone.
+pub fn rfmem_join_enter() -> FamilyJoin {
+    loop {
+        {
+            let node = LockNode::new();
+            let _families = RFMEM_FAMILIES.lock(&node);
+            if FAMILY_ARMS.load(Ordering::Acquire) == 0 {
+                FAMILY_JOINS.fetch_add(1, Ordering::AcqRel);
+                return FamilyJoin(());
+            }
+        }
+        port::smp::poll_shootdown_if_pending();
+        core::hint::spin_loop();
+    }
+}
 
 /// Wait until no brk arm is in flight (a leaving RFMEM member, after
 /// `rfmem_leave`).  A spin, the way the kernel's locks wait: nothing an
@@ -1817,6 +1894,16 @@ fn rfmem_wait_arms() {
 /// born shared — one fresh zeroed page per VA mapped into every
 /// member's table and refcounted at the member count.
 ///
+/// The family's test comes first: the break is refused when the grown
+/// range meets an attached segment of ANY member.  The caller's own test
+/// (`sys_brk_`) sees the caller's list alone, and the std's spawn lets
+/// the spawner's copies of its stack segments go as soon as the fork
+/// returns — the children's copies stay.  Until 2026-12-04 the growth was
+/// mapped into such a sibling in place (plan 09-08's kernel finding: its
+/// record changed kind under it, its page was never freed, and its byte
+/// read back as zero).  Taken under the arm, so no join (a sibling's
+/// attach) can add a segment between this test and the mapping.
+///
 /// Failure hygiene: a mid-arm failure (OOM) unmaps everything this call
 /// mapped and releases the published refcounts — the family is left
 /// exactly as at entry.
@@ -1825,6 +1912,9 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     // lives (FAMILY_ARMS), and no longer.
     let arm = rfmem_family_members(family);
     let members = arm.members();
+    if arm.break_meets_a_member_segment(old_end, new_end) {
+        return Err("brk: segments overlap");
+    }
     if members.len() < 2 {
         if let Some(&m) = members.first() {
             // 17-02 (the churn gate's contention-leg finding): a family
@@ -1999,6 +2089,26 @@ impl FamilyArm {
     pub fn members(&self) -> &[*mut Proc] {
         &self.members
     }
+
+    /// Whether a break grown from `old_end` to `addr` would run into an
+    /// attached segment of any member: the family's test.  Under the
+    /// process table's lock, where the lists change (`sharedseg.rs`) and
+    /// where the members were found; a member with no segments (none
+    /// can: a member is an image's) meets nothing.
+    pub fn break_meets_a_member_segment(&self, old_end: usize, addr: usize) -> bool {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        table
+            .procs
+            .iter()
+            .flatten()
+            .filter(|p| self.members.contains(&(ptr::addr_of!(**p) as *mut Proc)))
+            .any(|p| {
+                p.segments.as_ref().is_some_and(|segments| {
+                    port::attach::break_meets_segment(&segments.attached, old_end, addr)
+                })
+            })
+    }
 }
 
 impl Drop for FamilyArm {
@@ -2009,10 +2119,11 @@ impl Drop for FamilyArm {
 
 /// The proc's family siblings as raw Proc pointers (sys_brk_'s growth
 /// arm edits every member), held for an arm's life.  The count goes up
-/// BEFORE the family is read — the order `rfmem_leave` depends on
-/// (FAMILY_ARMS).  PROC_TABLE-brief.
+/// under the registry's lock before the family is read — the order
+/// `rfmem_leave` depends on (FAMILY_ARMS) — and no join is in flight
+/// then (`rfmem_arm_enter`).  PROC_TABLE-brief.
 pub fn rfmem_family_members(family: u64) -> FamilyArm {
-    FAMILY_ARMS.fetch_add(1, Ordering::AcqRel);
+    rfmem_arm_enter();
     let node = LockNode::new();
     let pids: Vec<u64> = {
         let families = RFMEM_FAMILIES.lock(&node);
@@ -5312,6 +5423,7 @@ mod tests {
     /// 09-02's audit, hazard 2).
     #[test]
     fn a_family_member_leaves_under_no_arm() {
+        let _alone = gate_tests_alone();
         let mut parent = new_user_proc("armparent").expect("construction succeeds");
         let frame = crate::dat::Ureg::zeroed();
         let child_pid = rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT)
@@ -6766,6 +6878,187 @@ mod attach_tests {
         }
         retire(child_pid, bare);
         assert_eq!(sharers(data_pa), Some(1), "the child's exit leaves the data page the parent's");
+    }
+
+    /// A family's break is refused over a sibling's segment (the kernel
+    /// finding of plan 09-08).  The caller's test sees the caller's list
+    /// alone, and the std's spawn lets the spawner's copies of its stack
+    /// segments go as soon as the fork returns — the child's copies stay.
+    /// Until 2026-12-04 a family break that met only a sibling's segment
+    /// mapped the growth into that sibling in place: its record changed
+    /// kind under it, its page was never freed, and its byte read back as
+    /// zero.
+    #[test]
+    fn a_family_break_is_refused_over_a_siblings_segment() {
+        let _alone = gate_tests_alone();
+        let frame = crate::dat::Ureg::zeroed();
+        let (mut parent, _base, bare) = proc_with_segment(Class::Memory, 0, 1);
+        // A segment on the page above the break: a stack, placed where
+        // the heap grew next.
+        let at = 0x40_2000;
+        let segments = parent.segments.clone().unwrap();
+        let segment = attach(&segments.image_ranges(), &[], Class::Memory, 0, at, P, usize::MAX)
+            .expect("it attaches");
+        parent.segments.as_mut().unwrap().attached.push(segment);
+        let page = parent.map_user_page(at, SegKind::Attached).expect("a page");
+        // SAFETY: the frame was mapped for this test's parent a line
+        // above; one byte is written inside it.
+        unsafe { phys_ptr_mut(page).write(0xa5) };
+        // The fork copies the segment for the child, on frames of its own.
+        let child_pid = rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT)
+            .expect("the shared-memory fork");
+        let family = parent.rfmem_family.expect("the fork made a family");
+        // The spawner's copies go, as `spawn` lets them go.
+        let pos =
+            parent.segments.as_ref().unwrap().attached.iter().position(|s| s.contains(at)).unwrap();
+        let gone = crate::sharedseg::remove_attached(&mut parent, pos);
+        parent.release_pages(gone.base, gone.top);
+        let old_end = parent.segments.as_ref().unwrap().bss.0.end;
+        assert_eq!(old_end, at, "the break is the segment's base");
+        assert!(
+            !port::attach::break_meets_segment(
+                &parent.segments.as_ref().unwrap().attached,
+                old_end,
+                at + P
+            ),
+            "the caller's own list names nothing there"
+        );
+        let held = frames_outstanding();
+
+        // The family's break to the far side of the page.
+        let out = rfmem_brk_set(family, old_end, at + P);
+
+        assert_eq!(out.unwrap_err(), "brk: segments overlap", "the sibling's segment refuses it");
+        with_child(child_pid, |child| {
+            let rec = child.mapping_log.get(at).expect("the child's segment page stays");
+            assert_eq!(rec.kind, SegKind::Attached, "still the segment's");
+            assert_eq!(child.segments.as_ref().unwrap().bss.0.end, at, "the child's break stays");
+            // SAFETY: the child's segment frame, named by its own record
+            // under the table's lock; one byte is read inside it.
+            unsafe {
+                assert_eq!(phys_ptr(rec.phys as u64).read(), 0xa5, "the copy holds the byte");
+            }
+        });
+        assert_eq!(parent.segments.as_ref().unwrap().bss.0.end, at, "the caller's break stays");
+        assert!(parent.mapping_log.get(at).is_none(), "nothing was mapped into the caller");
+        assert_eq!(frames_outstanding(), held, "a refused break takes no frame");
+        retire(child_pid, bare);
+    }
+
+    /// An attach by a family member waits for an arm in flight.  The attach
+    /// tests the member's own break, and an arm moves every member's: a
+    /// segment attached between an arm's test and its mapping would be
+    /// mapped over.  So the attach takes the gate a fork takes.  The
+    /// attach is made the way the kernel takes it — through the
+    /// dispatcher, from an argument block the process's log names (as
+    /// `syscall.rs`'s tests' mock stack does).
+    #[test]
+    fn an_attach_by_a_member_waits_for_a_family_arm() {
+        let _alone = gate_tests_alone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u64>();
+        let armed = Arc::new(AtomicBool::new(false));
+        let attached = Arc::new(AtomicBool::new(false));
+        let attacher = {
+            let armed = armed.clone();
+            let attached = attached.clone();
+            std::thread::spawn(move || {
+                let (mut proc, _base, bare) = proc_with_segment(Class::Memory, 0, 1);
+                let frame = crate::dat::Ureg::zeroed();
+                let child_pid = rfork_clone(&mut proc, &frame, RFPROC | RFMEM | RFNOWAIT)
+                    .expect("the fork makes a family");
+                ready_tx
+                    .send(proc.rfmem_family.expect("a family"))
+                    .expect("the test thread is waiting");
+                // The argument block (attr, class, va, len) at SP+8 upward,
+                // and the class's name behind it.
+                let block: &'static mut [u8; 256] =
+                    alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 256]));
+                let sp = block.as_ptr() as usize;
+                block[64..71].copy_from_slice(b"memory\0");
+                for (i, slot) in [0u64, (sp + 64) as u64, 0, P as u64].into_iter().enumerate() {
+                    block[8 + 8 * i..16 + 8 * i].copy_from_slice(&slot.to_le_bytes());
+                }
+                let page = sp & !(P - 1);
+                proc.mapping_log
+                    .insert(MappingRecord::at(page, page, SegKind::Stack))
+                    .expect("the block's record");
+                proc.segments.as_mut().unwrap().stack = VirtRange::with_end(sp, sp + 256);
+                while !armed.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                let mut regs = crate::dat::Ureg::zeroed();
+                regs.bp = 30; // SEGATTACH (`syscall.rs`'s number)
+                regs.sp = sp as u64;
+                crate::syscall::dispatch_proc(regs.bp, &mut regs, &mut proc);
+                attached.store(true, Ordering::Release);
+                let base = regs.ax as usize;
+                let errstr = &proc.errstr;
+                let n = errstr.iter().position(|&b| b == 0).unwrap_or(ERRMAX);
+                assert!(
+                    base > 0x3000_0000 && base < crate::exec::USTOP,
+                    "the kernel placed the segment: {base:#x} ({})",
+                    core::str::from_utf8(&errstr[..n]).unwrap_or("")
+                );
+                assert_eq!(
+                    proc.segments.as_ref().unwrap().attached.len(),
+                    2,
+                    "the segment is on the list"
+                );
+                // The record goes before the mappings: the block is a host
+                // buffer, not a frame.
+                proc.mapping_log.remove(page);
+                let at = proc
+                    .segments
+                    .as_ref()
+                    .unwrap()
+                    .attached
+                    .iter()
+                    .position(|segment| segment.base == base)
+                    .expect("the attached segment is on the list");
+                let gone = crate::sharedseg::remove_attached(&mut proc, at);
+                proc.release_pages(gone.base, gone.top);
+                retire(child_pid, bare);
+                proc.free_user_mappings();
+                // SAFETY: the leaked block is this thread's alone, and no
+                // record names it any more.
+                drop(unsafe { alloc::boxed::Box::from_raw(block) });
+            })
+        };
+        let family = ready_rx.recv().expect("the attacher reports its family");
+        let arm = rfmem_family_members(family);
+        assert_eq!(arm.members().len(), 2, "the arm holds the family");
+        armed.store(true, Ordering::Release);
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!attached.load(Ordering::Acquire), "the attach waits for the arm in flight");
+        drop(arm);
+        attacher.join().expect("the attach goes on once the arm is gone, and is made");
+        assert!(attached.load(Ordering::Acquire));
+    }
+
+    /// And the other way round: an arm's entry waits for a join in flight.
+    /// The attach above waits for an arm because an arm never starts
+    /// inside it — a break arriving on another CPU while a member attaches
+    /// a segment waits, and then tests the list the attach completed.
+    #[test]
+    fn an_arm_waits_for_a_join_in_flight() {
+        let _alone = gate_tests_alone();
+        let frame = crate::dat::Ureg::zeroed();
+        let (mut parent, _base, bare) = proc_with_segment(Class::Memory, 0, 1);
+        let child_pid = rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT)
+            .expect("the fork makes a family");
+        let family = parent.rfmem_family.expect("a family");
+        // The join, as a fork's or an attach's would hold it.
+        let join = rfmem_join_enter();
+        let taker = std::thread::spawn(move || rfmem_family_members(family).members().len());
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!taker.is_finished(), "the arm waits for the join in flight");
+        drop(join);
+        assert_eq!(
+            taker.join().expect("the arm goes on once the join is gone"),
+            2,
+            "and then holds the family"
+        );
+        retire(child_pid, bare);
     }
 
     /// A shared segment is shared WHOLE, the pages nobody has touched

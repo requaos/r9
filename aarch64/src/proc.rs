@@ -673,7 +673,84 @@ fn rfmem_leave(proc: &mut Proc) -> bool {
 /// An arm never waits on the member — it runs on its own CPU through
 /// frame allocations and the table's lock, neither of which the waiting
 /// member holds — so the wait ends.
+///
+/// An arm never overlaps a join either ([`FAMILY_JOINS`]): its entry
+/// ([`rfmem_arm_enter`]) waits the joins in flight out.
 static FAMILY_ARMS: AtomicUsize = AtomicUsize::new(0);
+
+/// The joins in flight: an attach by a family member (`sys_segattach`),
+/// which tests the member's own break against its list of segments — and
+/// an arm moves every member's.  So a join and an arm never overlap:
+/// whichever comes second waits for the first.  Until 2026-12-04 neither
+/// waited: a handler runs without the process table's lock, so on two
+/// CPUs a segment attached between an arm's test and its mapping was
+/// mapped over.  Found beside plan 09-08's kernel finding (x86_64's), by
+/// reading; not seen in a guest.
+static FAMILY_JOINS: AtomicUsize = AtomicUsize::new(0);
+
+/// An arm's entry, before the family is read: the count goes up under the
+/// registry's lock, and only when no join is in flight.  The two entries
+/// (`rfmem_join_enter`) each read the other's count and raise their own
+/// under that one lock, so no arm starts inside a join and no join inside
+/// an arm.  A spinner holds nothing the side it waits for needs, and
+/// services a remote TLB shootdown (as `rfmem_wait_arms` does), so that
+/// side ends.
+fn rfmem_arm_enter() {
+    loop {
+        {
+            let node = LockNode::new();
+            let _families = RFMEM_FAMILIES.lock(&node);
+            if FAMILY_JOINS.load(Ordering::Acquire) == 0 {
+                FAMILY_ARMS.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+        port::smp::poll_shootdown_if_pending();
+        core::hint::spin_loop();
+    }
+}
+
+/// A join in flight: made by [`rfmem_join_enter`]; dropping it lowers
+/// [`FAMILY_JOINS`].
+pub struct FamilyJoin(());
+
+impl Drop for FamilyJoin {
+    fn drop(&mut self) {
+        FAMILY_JOINS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The tests that hold an arm or a join, one at a time: the two counts
+/// are the kernel's one pair, and a test that reads them reads its own
+/// alone only while no other test holds one.
+#[cfg(test)]
+static GATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The tests' lock (`GATE_TESTS`), held for the test's body.
+#[cfg(test)]
+pub(crate) fn gate_tests_alone() -> std::sync::MutexGuard<'static, ()> {
+    GATE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A join's entry, for a member: held from before the member's mappings
+/// are read (the attach's test) to after they are settled (the segment
+/// on the list).  A process
+/// outside every family takes no gate: no arm can hold it — an arm takes
+/// a family's members — so the callers ask for a member's alone.
+pub fn rfmem_join_enter() -> FamilyJoin {
+    loop {
+        {
+            let node = LockNode::new();
+            let _families = RFMEM_FAMILIES.lock(&node);
+            if FAMILY_ARMS.load(Ordering::Acquire) == 0 {
+                FAMILY_JOINS.fetch_add(1, Ordering::AcqRel);
+                return FamilyJoin(());
+            }
+        }
+        port::smp::poll_shootdown_if_pending();
+        core::hint::spin_loop();
+    }
+}
 
 /// Wait until no brk arm is in flight (a leaving RFMEM member, after
 /// `rfmem_leave`).  A spin, the way the kernel's locks wait.  The loop
@@ -705,6 +782,16 @@ fn rfmem_wait_arms() {
 /// exactly 2048 demand bss page-ins, so x86_64's eager one-member
 /// mapping is deliberately NOT ported — aarch64 demand-faults Bss.
 ///
+/// The family's test comes first: the break is refused when the grown
+/// range meets an attached segment of ANY member.  The caller's own test
+/// (`sys_brk_`) sees the caller's list alone, and the std's spawn lets
+/// the spawner's copies of its stack segments go as soon as the fork
+/// returns — the children's copies stay.  Until 2026-12-04 the growth was
+/// mapped into such a sibling in place (plan 09-08's kernel finding, on
+/// x86_64: its record changed kind under it, its page was never freed,
+/// and its byte read back as zero).  Taken under the arm, so no join (a
+/// sibling's attach) can add a segment between this test and the mapping.
+///
 /// Failure hygiene: a mid-arm failure (OOM) unmaps everything this call
 /// mapped and releases the published refcounts (the last release frees)
 /// — the family is left exactly as at entry.
@@ -713,6 +800,9 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
     // lives (FAMILY_ARMS), and no longer.
     let arm = rfmem_family_members(family);
     let members = arm.members();
+    if arm.break_meets_a_member_segment(old_end, new_end) {
+        return Err("brk: segments overlap");
+    }
     if members.len() < 2 {
         if let Some(&m) = members.first() {
             // SAFETY: `m` is a member of a live arm (FAMILY_ARMS): a
@@ -882,6 +972,26 @@ impl FamilyArm {
     pub fn members(&self) -> &[*mut Proc] {
         &self.members
     }
+
+    /// Whether a break grown from `old_end` to `addr` would run into an
+    /// attached segment of any member: the family's test.  Under the
+    /// process table's lock, where the lists change (`sharedseg.rs`) and
+    /// where the members were found; a member with no segments meets
+    /// nothing.
+    pub fn break_meets_a_member_segment(&self, old_end: usize, addr: usize) -> bool {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        table
+            .procs
+            .iter()
+            .flatten()
+            .filter(|p| self.members.contains(&(ptr::addr_of!(**p) as *mut Proc)))
+            .any(|p| {
+                p.segments.as_ref().is_some_and(|segments| {
+                    port::attach::break_meets_segment(&segments.attached, old_end, addr)
+                })
+            })
+    }
 }
 
 impl Drop for FamilyArm {
@@ -892,12 +1002,14 @@ impl Drop for FamilyArm {
 
 /// The proc's family siblings as raw Proc pointers (sys_brk_'s growth
 /// arm edits every member), held for an arm's life.  The count goes up
-/// BEFORE the family is read — the order `rfmem_leave` depends on
-/// (FAMILY_ARMS).  PROC_TABLE-brief; the caller's mutation discipline
-/// (rfmem_brk_set's add-above-the-break / unwound-before-break-move
-/// invariants) is what makes the raw edits sound under SMP.
+/// under the registry's lock before the family is read — the order
+/// `rfmem_leave` depends on (FAMILY_ARMS) — and no join is in flight
+/// then (`rfmem_arm_enter`).  PROC_TABLE-brief; the caller's mutation
+/// discipline (rfmem_brk_set's add-above-the-break /
+/// unwound-before-break-move invariants) is what makes the raw edits
+/// sound under SMP.
 pub fn rfmem_family_members(family: u64) -> FamilyArm {
-    FAMILY_ARMS.fetch_add(1, Ordering::AcqRel);
+    rfmem_arm_enter();
     let node = LockNode::new();
     let pids: Vec<u64> = {
         let families = RFMEM_FAMILIES.lock(&node);
@@ -5218,7 +5330,7 @@ mod parent_ref_tests {
 #[cfg(test)]
 mod family_arm_tests {
     use super::test_support::mock_in_table;
-    use super::{FAMILY_ARMS, LockNode, PROC_TABLE, rfmem_family_members};
+    use super::{FAMILY_ARMS, LockNode, PROC_TABLE, gate_tests_alone, rfmem_family_members};
 
     /// A family of this test's own, far from the allocator's.
     const FAMILY: u64 = 0x5a5a_0003;
@@ -5240,6 +5352,7 @@ mod family_arm_tests {
 
     #[test]
     fn a_family_member_leaves_under_no_arm() {
+        let _alone = gate_tests_alone();
         let (a_slot, a_pid) = mock_in_table("arm-a");
         let (b_slot, b_pid) = mock_in_table("arm-b");
         join_family(a_slot, a_pid);
@@ -5326,6 +5439,152 @@ mod family_arm_tests {
         assert_eq!(FAMILY_ARMS.load(core::sync::atomic::Ordering::Acquire), 0);
         super::test_support::set_state(b_slot, b_pid, super::ProcState::Moribund);
         super::test_support::set_state(a_slot, a_pid, super::ProcState::Moribund);
+    }
+}
+
+/// The family gate (the brk fix of plan 09-08's kernel finding): a
+/// family's break is refused over a sibling's segment, and a join and an
+/// arm never overlap.  Mocks in a family of this test's own — the sites
+/// that take the gate (`rfork_clone`, `sys_segattach`) are exercised by
+/// x86_64's tests, through its dispatcher.
+#[cfg(test)]
+mod family_gate_tests {
+    use super::test_support::{mock_in_table, set_state};
+    use super::{
+        FAMILY_JOINS, LockNode, PAGE_SIZE_4K, PROC_TABLE, ProcState, Segments, VirtRange,
+        gate_tests_alone, rfmem_brk_set, rfmem_family_members, rfmem_join_enter,
+    };
+    use port::attach::{Class, attach};
+
+    /// Families of this module's own, far from the allocator's — one per
+    /// test, as the tests run beside each other.
+    const BREAK_FAMILY: u64 = 0x5a5a_0004;
+    const JOIN_FAMILY: u64 = 0x5a5a_0005;
+    const ARM_FAMILY: u64 = 0x5a5a_0006;
+
+    /// Put a table-resident mock in the family, the way rfork_join does.
+    fn join_family(family: u64, slot: u16, pid: u64) {
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let p = table.procs[usize::from(slot)]
+                .as_mut()
+                .filter(|p| p.pid == pid)
+                .expect("the member is in its slot");
+            p.rfmem_family = Some(family);
+        }
+        let node = LockNode::new();
+        super::RFMEM_FAMILIES.lock(&node).push((family, pid));
+    }
+
+    /// A family's break is refused over a sibling's segment.  The caller's
+    /// test (`sys_brk_`) sees the caller's list alone, and the std's spawn
+    /// lets the spawner's copies of its stack segments go as soon as the
+    /// fork returns — the children's copies stay.  Until 2026-12-04 the
+    /// growth was mapped into such a sibling in place (x86_64 showed it:
+    /// its record changed kind under it and its byte read back as zero).
+    #[test]
+    fn a_family_break_is_refused_over_a_siblings_segment() {
+        let _alone = gate_tests_alone();
+        let (a_slot, a_pid) = mock_in_table("gate-a");
+        let (b_slot, b_pid) = mock_in_table("gate-b");
+        join_family(BREAK_FAMILY, a_slot, a_pid);
+        join_family(BREAK_FAMILY, b_slot, b_pid);
+        // The break, and a segment on the page above it.
+        let at = 0x40_2000;
+        let mut image = Segments {
+            text: VirtRange::with_end(0x20_0000, 0x20_1000),
+            data: VirtRange::with_end(0x40_0000, 0x40_1000),
+            bss: VirtRange::with_end(0x40_1000, at),
+            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
+            attached: Vec::new(),
+        };
+        let segment =
+            attach(&image.image_ranges(), &[], Class::Memory, 0, at, PAGE_SIZE_4K, usize::MAX)
+                .expect("it attaches");
+        image.attached.push(segment);
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let b = table.procs[usize::from(b_slot)]
+                .as_mut()
+                .filter(|p| p.pid == b_pid)
+                .expect("the sibling is in its slot");
+            b.segments = Some(image);
+        }
+
+        let out = rfmem_brk_set(BREAK_FAMILY, at, at + PAGE_SIZE_4K);
+
+        assert_eq!(out.unwrap_err(), "brk: segments overlap", "the sibling's segment refuses it");
+        {
+            let node = LockNode::new();
+            let table = PROC_TABLE.lock(&node);
+            let b = table
+                .procs
+                .iter()
+                .flatten()
+                .find(|p| p.pid == b_pid)
+                .expect("the sibling is in its slot");
+            let segments = b.segments.as_ref().expect("the sibling's segments stay");
+            assert_eq!(segments.bss.0.end, at, "the sibling's break stays");
+            assert_eq!(segments.attached.len(), 1, "and its segment");
+            assert!(b.mapping_log.is_empty(), "nothing was mapped into the sibling");
+        }
+        set_state(a_slot, a_pid, ProcState::Moribund);
+        set_state(b_slot, b_pid, ProcState::Moribund);
+    }
+    /// A join waits for an arm in flight: a member's fork or attach —
+    /// which read the mappings, the break and the list an arm moves —
+    /// does not start inside one.
+    #[test]
+    fn a_join_waits_for_an_arm_in_flight() {
+        let _alone = gate_tests_alone();
+        let (a_slot, a_pid) = mock_in_table("gate-join-a");
+        let (b_slot, b_pid) = mock_in_table("gate-join-b");
+        join_family(JOIN_FAMILY, a_slot, a_pid);
+        join_family(JOIN_FAMILY, b_slot, b_pid);
+        let arm = rfmem_family_members(JOIN_FAMILY);
+        let joiner = std::thread::spawn(|| {
+            let _join = rfmem_join_enter();
+            FAMILY_JOINS.load(core::sync::atomic::Ordering::Acquire)
+        });
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!joiner.is_finished(), "the join waits for the arm in flight");
+        drop(arm);
+        assert_eq!(
+            joiner.join().expect("the join goes on once the arm is gone"),
+            1,
+            "and is then in flight"
+        );
+        set_state(a_slot, a_pid, ProcState::Moribund);
+        set_state(b_slot, b_pid, ProcState::Moribund);
+    }
+
+    /// And the other way round: an arm waits for a join in flight — a
+    /// break arriving on another CPU while a fork copies the mappings
+    /// waits for the copy, and then maps into a family the child has
+    /// joined.
+    #[test]
+    fn an_arm_waits_for_a_join_in_flight() {
+        let _alone = gate_tests_alone();
+        let (a_slot, a_pid) = mock_in_table("gate-arm-a");
+        let (b_slot, b_pid) = mock_in_table("gate-arm-b");
+        join_family(ARM_FAMILY, a_slot, a_pid);
+        join_family(ARM_FAMILY, b_slot, b_pid);
+        // The join, as a fork's or an attach's would hold it.
+        let join = rfmem_join_enter();
+        let taker = std::thread::spawn(|| rfmem_family_members(ARM_FAMILY).members().len());
+        std::thread::sleep(core::time::Duration::from_millis(80));
+        assert!(!taker.is_finished(), "the arm waits for the join in flight");
+        drop(join);
+        assert_eq!(
+            taker.join().expect("the arm goes on once the join is gone"),
+            2,
+            "and then holds the family"
+        );
+        set_state(a_slot, a_pid, ProcState::Moribund);
+        set_state(b_slot, b_pid, ProcState::Moribund);
     }
 }
 
