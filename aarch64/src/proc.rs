@@ -561,28 +561,34 @@ pub(crate) fn evict_user_frame(candidate: &EvictionCandidate) -> EvictOutcome {
     if kept {
         return EvictOutcome::Skipped;
     }
+    // Phase 0: every leaf is marked — left valid — before one more look at
+    // the pins (`swap_arch::ENTRY_RETIRING` has the protocol).  A pin taken
+    // since the sweep's first look holds the page: the marks come off and
+    // the frame stays cached.  The sweep's first look at the pins came
+    // before this function; the pin reads its leaf past its count, so
+    // whichever of the two reads came second sees the other.
+    for entry in &candidate.rmaps {
+        let Some(proc) = table.procs.get(usize::from(entry.proc_slot)).and_then(|slot| slot.as_ref()) else {
+            continue;
+        };
+        crate::swap_arch::leaf_retire(proc, entry.page_va, pa);
+    }
+    if crate::swap_arch::pinned_after_mark(pa, false) {
+        for entry in &candidate.rmaps {
+            let Some(proc) = table.procs.get(usize::from(entry.proc_slot)).and_then(|slot| slot.as_ref()) else {
+                continue;
+            };
+            crate::swap_arch::leaf_unretire(proc, entry.page_va);
+        }
+        return EvictOutcome::Skipped;
+    }
     for entry in &candidate.rmaps {
         let Some(proc) = table.procs.get_mut(usize::from(entry.proc_slot)).and_then(|slot| slot.as_mut()) else {
             continue;
         };
-        // SAFETY: `proc.root_table` names this proc's pagealloc'd root
-        // table (the construction invariant).  PROC_TABLE (50) is held,
-        // so the proc cannot be started or swapped on another CPU; if
-        // it is the current proc on this CPU, its TTBR0 is the table map_to
-        // edits.  Clearing a leaf is the unmap; the evictor shoots the
-        // TLB down before freeing the frame.
-        unsafe {
-            let mut physalloc = PhysPageAllocator {};
-            let mut vmt = VmTraitImpl {};
-            let _ = (*proc.root_table).map_to(
-                &mut physalloc,
-                &mut vmt,
-                Entry::empty(),
-                entry.page_va,
-                PageSize::Page4K,
-                RootPageTableType::User,
-            );
-        }
+        // Clearing a leaf is the unmap; the evictor shoots the TLB down
+        // before freeing the frame.
+        crate::swap_arch::leaf_clear_retiring(proc, entry.page_va);
         // The record was published after its leaf; it goes now that the
         // leaf is gone.
         proc.mapping_log.remove(entry.page_va);
@@ -4000,15 +4006,13 @@ fn rfork_share_text(
 /// page back, and a mapping that gets no record is unmapped first.
 /// RAII frame pin holding a parent page resident across `allocate_physpage()`
 /// and `copy_page` inside `rfork_copy_mapping` (plan 17-02).
-struct FramePin(Option<u32>);
+struct FramePin(Option<u64>);
 
 impl FramePin {
     fn pin(pa: u64) -> Self {
         #[cfg(not(test))]
-        if let Ok(pfn) = port::palloc::phys_to_pfn(PhysAddr::new(pa))
-            && pagealloc::pin_frame(pfn).is_ok()
-        {
-            return Self(Some(pfn));
+        if pagealloc::pin_frame(pa).is_ok() {
+            return Self(Some(pa));
         }
         #[cfg(test)]
         let _ = pa;
@@ -4019,8 +4023,8 @@ impl FramePin {
 impl Drop for FramePin {
     fn drop(&mut self) {
         #[cfg(not(test))]
-        if let Some(pfn) = self.0 {
-            let _ = pagealloc::unpin_frame(pfn);
+        if let Some(pa) = self.0 {
+            let _ = pagealloc::unpin_frame(pa);
         }
     }
 }

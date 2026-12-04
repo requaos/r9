@@ -843,7 +843,7 @@ pub(crate) fn first_touch_step(
         match promote_window(proc, segment, id, seg_base, va_win, win_off, kind)? {
             PromoteOutcome::Promoted => return Ok(TouchOutcome::Mapped),
             PromoteOutcome::Race => return Ok(TouchOutcome::Again),
-            PromoteOutcome::NoBlock => {}
+            PromoteOutcome::NoBlock | PromoteOutcome::Deferred => {}
         }
     }
 
@@ -990,6 +990,10 @@ enum PromoteOutcome {
     Promoted,
     Race,
     NoBlock,
+    /// A pin held an old frame of the window: the leaves were put back and
+    /// the block given back; tried again at the next threshold, as with no
+    /// block.
+    Deferred,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1050,35 +1054,51 @@ fn promote_window(
         }
     });
 
-    // Clear every holder's 4 KiB leaves in the window under PROC_TABLE, leaving
-    // mapping_log intact so concurrent resident faults block in `wait_if_promoting`.
-    let seq = {
+    // Take every holder's 4 KiB leaves in the window under PROC_TABLE,
+    // leaving mapping_log intact so concurrent resident faults block in
+    // `wait_if_promoting`.  The take is a taker's (`swap_arch::ENTRY_RETIRING`
+    // has the protocol): the leaves are marked first — left valid — and a
+    // pin on any old frame, taken since promotion's first look, puts them
+    // back and defers the promotion; the old frames are freed once the block
+    // holds them, so a syscall reading one through a leaf must keep that
+    // leaf.
+    let (seq, taken) = {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
-        for p in table.procs.iter().flatten() {
-            if p.state == ProcState::Moribund || !carries(p, id) || p.root_table.is_null() {
-                continue;
-            }
-            for &(off, frame) in &old_pages {
-                let pva = seg_base + off;
-                if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
-                    // SAFETY: `p.root_table` is live under `PROC_TABLE`; per-CPU
-                    // TTBR0_EL1 switching isolates this walk from sibling CPUs.
-                    unsafe {
-                        let _ = (*p.root_table).with_user_leaf_with_size_mut(pva, |slot, sz| {
-                            if sz == PageSize::Page4K
-                                && slot.valid()
-                                && slot.phys_addr().addr() == frame
-                            {
-                                core::ptr::write_volatile(slot, Entry::empty());
-                            }
-                        });
+        let each = |on: &mut dyn FnMut(&Proc, usize, u64)| {
+            for p in table.procs.iter().flatten() {
+                if p.state == ProcState::Moribund || !carries(p, id) || p.root_table.is_null() {
+                    continue;
+                }
+                for &(off, frame) in &old_pages {
+                    let pva = seg_base + off;
+                    if p.mapping_log.get(pva).is_some_and(|r| r.phys as u64 == frame) {
+                        on(p, pva, frame);
                     }
                 }
             }
+        };
+        each(&mut |p, pva, frame| {
+            crate::swap_arch::leaf_retire(p, pva, frame);
+        });
+        let pinned = old_pages
+            .iter()
+            .any(|&(_, frame)| crate::swap_arch::pinned_after_mark(frame, false));
+        if pinned {
+            each(&mut |p, pva, _| crate::swap_arch::leaf_unretire(p, pva));
+        } else {
+            each(&mut |p, pva, _| {
+                crate::swap_arch::leaf_clear_retiring(p, pva);
+            });
         }
-        port::smp::request_epoch()
+        (port::smp::request_epoch(), !pinned)
     };
+    if !taken {
+        let _ = pagealloc::deallocate_physblock(PhysAddr::new(block_pa));
+        drop(_flight);
+        wake_and_clear(segment, false);
+        return Ok(PromoteOutcome::Deferred);
+    }
 
     crate::smp::wait_for_epoch(seq, crate::proc::kproc_sleep_ms);
 

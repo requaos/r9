@@ -24,24 +24,24 @@
 
 use alloc::vec::Vec;
 
-use port::mem::{PAGE_SIZE_4K, PhysAddr};
-use port::palloc::phys_to_pfn;
+use port::mem::PAGE_SIZE_4K;
+use port::mcslock::LockNode;
 
 use crate::fault;
-use crate::proc::Proc;
+use crate::proc::{PROC_TABLE, Proc};
 
 /// RAII pin of every physical frame backing a user buffer (MEM-10, D-21).
 ///
 /// The common syscall buffer (<= 16 KiB, four 4 KiB pages) pins in the
-/// inline `[u32; 4]` array with zero heap allocation; larger buffers spill
-/// to an owned `Vec`.  `Drop` unpins each frame, so a path that sleeps while
+/// inline `[u64; 4]` array of frame addresses with zero heap allocation;
+/// larger buffers spill to an owned `Vec`.  `Drop` unpins each frame, so a path that sleeps while
 /// holding a `UserSlice`/`UserSliceMut` keeps the concurrent evictor away
 /// from its pages, and nested/overlapping slices work through the per-frame
 /// atomic pin counts.
 pub struct PinGuard {
-    inline: [u32; 4],
+    inline: [u64; 4],
     len: u8,
-    overflow: Option<Vec<u32>>,
+    overflow: Option<Vec<u64>>,
 }
 
 impl PinGuard {
@@ -50,12 +50,12 @@ impl PinGuard {
         Self { inline: [0; 4], len: 0, overflow: None }
     }
 
-    fn push(&mut self, pfn: u32) {
+    fn push(&mut self, frame: u64) {
         if (self.len as usize) < self.inline.len() {
-            self.inline[self.len as usize] = pfn;
+            self.inline[self.len as usize] = frame;
             self.len += 1;
         } else {
-            self.overflow.get_or_insert_with(Vec::new).push(pfn);
+            self.overflow.get_or_insert_with(Vec::new).push(frame);
         }
     }
 
@@ -67,8 +67,8 @@ impl PinGuard {
         }
         self.len = 0;
         if let Some(frames) = self.overflow.take() {
-            for pfn in frames {
-                let _ = crate::pagealloc::unpin_frame(pfn);
+            for frame in frames {
+                let _ = crate::pagealloc::unpin_frame(frame);
             }
         }
     }
@@ -81,7 +81,13 @@ impl Drop for PinGuard {
 }
 
 /// Pin every resident page of `[va, va + len)`, rolling back on any error.
-fn pin_user_span(proc: &Proc, va: u64, len: u64) -> Result<PinGuard, &'static str> {
+/// A frame is named by its address.
+fn pin_user_span(
+    proc: &mut Proc,
+    va: u64,
+    len: u64,
+    writable: bool,
+) -> Result<PinGuard, &'static str> {
     let mut guard = PinGuard::empty();
     if len == 0 {
         return Ok(guard);
@@ -90,21 +96,53 @@ fn pin_user_span(proc: &Proc, va: u64, len: u64) -> Result<PinGuard, &'static st
     let end = (va as usize).wrapping_add(len as usize);
     let mut page = start;
     while page < end {
-        let record = proc
-            .mapping_log
-            .get(page)
-            .ok_or("usermem: page not resident")?;
-        let pfn = phys_to_pfn(PhysAddr::new(record.phys as u64))
-            .map_err(|_| "usermem: bad page address")?;
-        if crate::pagealloc::pin_frame(pfn).is_err() {
-            guard.unpin_all();
-            return Err("usermem: pin failed");
-        }
-        guard.push(pfn);
+        guard.push(pin_page(proc, page, writable)?);
         page += PAGE_SIZE_4K;
     }
     Ok(guard)
 }
+
+/// One page's frame, pinned: looked up in the log, pinned, and — the step
+/// the look-then-use gap lacked — read back from the leaf.  The pager looks
+/// at the pins before it marks a leaf; a pin taken after that look would
+/// stand on a page the pager is about to clear and free, and the kernel
+/// reads a pinned buffer through the proc's own tables (a kernel-origin
+/// fault on a user address parks the kernel).  So the leaf is read past the
+/// pin: valid, mapping the frame and unmarked, the pin stands — a taker
+/// that marked it before this read reads the count here and lets the page
+/// go.  A marked or cleared leaf means a taker has the page: the pin is
+/// given back, the taker is waited out, the page is made resident again
+/// (which cancels an eviction in flight), and the page is asked for again.
+/// (x86_64's `usermem::pin_page` is the pair.)
+fn pin_page(proc: &mut Proc, page: usize, writable: bool) -> Result<u64, &'static str> {
+    for _ in 0..PIN_TRIES {
+        // A 2 MiB record names the block: the page's frame is inside it.
+        let phys = proc
+            .mapping_log
+            .get(page)
+            .map(|rec| rec.phys as u64 + (page - rec.va) as u64)
+            .ok_or("usermem: page not resident")?;
+        if crate::pagealloc::pin_frame(phys).is_err() {
+            return Err("usermem: pin failed");
+        }
+        if fault::leaf_holds(proc, page, phys) {
+            return Ok(phys);
+        }
+        let _ = crate::pagealloc::unpin_frame(phys);
+        // Wait out a taker's mark: every taker holds `PROC_TABLE` from its
+        // mark to its clear or its let-go.
+        let node = LockNode::new();
+        drop(PROC_TABLE.lock(&node));
+        fault::ensure_user_resident(proc, page, page + PAGE_SIZE_4K, writable)?;
+    }
+    Err("usermem: the pager kept the page")
+}
+
+/// How many times a page is asked for again under a taker before the pin
+/// gives up.  One take costs one: the taker finishes under `PROC_TABLE`
+/// (cleared, or let go), and the page is made resident again.  Four covers
+/// a take that meets another.
+const PIN_TRIES: usize = 4;
 
 /// A validated, resident, read-only view of a byte range in the calling
 /// proc's user space.  Holds the raw VA + length; `as_slice` materializes
@@ -122,7 +160,7 @@ impl UserSlice {
     pub fn new(proc: &mut Proc, va: u64, len: u64) -> Result<UserSlice, &'static str> {
         proc.validate_user_range(va, len, false)?;
         fault::ensure_user_resident(proc, va as usize, va.wrapping_add(len) as usize, false)?;
-        let pin = pin_user_span(proc, va, len)?;
+        let pin = pin_user_span(proc, va, len, false)?;
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: pin })
     }
 
@@ -178,7 +216,7 @@ impl UserSliceMut {
     pub fn new(proc: &mut Proc, va: u64, len: u64) -> Result<UserSliceMut, &'static str> {
         proc.validate_user_range(va, len, true)?;
         fault::ensure_user_resident(proc, va as usize, va.wrapping_add(len) as usize, true)?;
-        let pin = pin_user_span(proc, va, len)?;
+        let pin = pin_user_span(proc, va, len, true)?;
         Ok(UserSliceMut { ptr: va as *mut u8, len: len as usize, _pin: pin })
     }
 
@@ -265,7 +303,7 @@ impl UserString {
             if ensured != Some(page) {
                 _pin = PinGuard::empty();
                 crate::fault::ensure_user_resident(proc, page, page + PAGE_SIZE_4K, false)?;
-                _pin = pin_user_span(proc, page as u64, 1)?;
+                _pin = pin_user_span(proc, page as u64, 1, false)?;
                 ensured = Some(page);
             }
             // SAFETY: this byte's page membership was just validated, forced

@@ -188,6 +188,39 @@ pub(crate) fn leaf_present(page_va: usize) -> bool {
         .is_some_and(|leaf| leaf.valid())
 }
 
+/// Whether the current proc's leaf for `page_va` is valid, maps `phys` and
+/// carries no taker's mark (`swap_arch::ENTRY_RETIRING`): what a pin reads
+/// of the leaf once it is taken.  The walk reads the live TTBR0, as
+/// [`leaf_present`]; the leaf itself is read `SeqCst`, past the pin's own
+/// count, so that a taker which marked it before this read reads that count.
+pub(crate) fn leaf_holds(proc: &Proc, page_va: usize, phys: u64) -> bool {
+    let vmt = VmTraitImpl {};
+    let mut root = vm::root_page_table(RootPageTableType::User);
+    let Some((slot, size)) = root.leaf_entry_with_size_mut(&vmt, RootPageTableType::User, page_va)
+    else {
+        // No leaf where the record says the page is: an install in flight,
+        // or a take in progress.  A host test's mock proc has records and
+        // no leaves (no walk there at all): the record stands for the leaf.
+        let resident = proc
+            .mapping_log
+            .get(page_va)
+            .map(|rec| rec.phys as u64 + (page_va - rec.va) as u64);
+        return cfg!(test) && resident == Some(phys);
+    };
+    // SAFETY: `Entry` is `#[repr(transparent)]` over its `u64`, so the slot
+    // is an `AtomicU64` of the same size and alignment; the read is 8 bytes.
+    let bits = unsafe {
+        (&*(slot as *const Entry as *const core::sync::atomic::AtomicU64))
+            .load(core::sync::atomic::Ordering::SeqCst)
+    };
+    let leaf = Entry(bits);
+    if !leaf.valid() || bits & crate::swap_arch::ENTRY_RETIRING != 0 {
+        return false;
+    }
+    let inside = if size == PageSize::Page2M { page_va & (port::mem::PAGE_SIZE_2M - 1) } else { 0 };
+    leaf.phys_addr().addr() + inside as u64 == phys
+}
+
 /// Demand-page text/data from the proc's image byte source (MEM-15/MEM-16).
 ///
 /// Text is SHARED through `palloc.hash` and mapped read-only at EL0 and EL1;
