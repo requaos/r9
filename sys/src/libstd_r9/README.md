@@ -43,7 +43,9 @@ sys/src/libstd_r9/
 2. `cargo rustc -Zbuild-std=std,panic_abort
    -Zbuild-std-features=compiler-builtins-mem` builds `std` from that
    copy (`__CARGO_TESTS_ONLY_SRC_ROOT`) and the program against it, with
-   the linker script passed to the final crate only.
+   the linker script passed to the final crate only, and with the xtask
+   binary as `RUSTC_WRAPPER` — which takes cargo's lint cap off the `std`
+   crate's command (see "Unsafe").
 3. `xtask/src/elf2aout.rs` converts the ELF to the Plan 9 `a.out` the
    kernel loads (`target/std/<arch>/<name>.aout`).
 
@@ -72,7 +74,29 @@ kernel refuses today: they answer with the kernel's words.  There is no
 type's descriptor its own way.  The example `fstest` is the gate's leg
 (32 checks), run against a `ramfs` the gate mounts on `/tmp`.
 
-**Unsafe.**  The policy is the kernel's (Phase 9's D-08): the floor
-modules are `raw` (the syscall wrappers) and `rt` (the entry point; the
-thread start joins it), each block commented and listed in
-`UNSAFE-AUDIT.md`; `tls` joins them with the thread plan.
+**Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
+enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the
+entry point; the thread start joins it) and the allocator's — hold every
+`unsafe` under a `SAFETY:` comment; every other overlay file says
+`#![forbid(unsafe_code)]`.  Two locks hold that, because the overlay is
+compiled inside a crate cargo rebuilds and cargo caps the lints of every
+such crate with `--cap-lints allow`:
+
+- **rustc's own lints.**  `cargo xtask std` puts the xtask binary between
+  cargo and rustc (`RUSTC_WRAPPER`) and takes the cap off the `std`
+  crate's command alone (`xtask/src/std_build.rs`).  A file's
+  `#![forbid(unsafe_code)]` fails the build when it is broken, and std's
+  own crate attributes (`#![deny(fuzzy_provenance_casts)]` among them)
+  reach the overlay.  Until plan 09-07's repair these attributes were
+  declarations the compiler never read
+  (`09-07-SUMMARY.md`, "Found while verifying").
+- **the SAFETY comments.**  clippy's `undocumented_unsafe_blocks` is the
+  kernel's rule, and it is not a rustc lint; no clippy run reads a crate
+  cargo rebuilds, so `cargo xtask test` reads the overlay instead
+  (`xtask/src/overlay_lints.rs`): every `unsafe` block, function, impl,
+  trait or extern block has a `// SAFETY:` comment above it — or, a
+  function, an impl or a trait, a `# Safety` section in its documentation
+  — and a file that holds `unsafe` is one of the floors it names.
+
+Every site is listed in `UNSAFE-AUDIT.md`; a new floor module is the
+owner's approval, as in `port/`.

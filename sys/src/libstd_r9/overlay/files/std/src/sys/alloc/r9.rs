@@ -7,10 +7,11 @@
 //!
 //! A floor module (Phase 9's D-08): the two allocator traits are `unsafe`,
 //! and the break is moved under live memory — the kernel's `globalalloc`
-//! in the userland's shape.
+//! in the userland's shape.  Every `unsafe` below is under its `SAFETY:`
+//! comment, as the kernel's rule has it (`xtask`'s `overlay_lints` reads
+//! this file for it).
 
 #![allow(static_mut_refs)]
-#![deny(undocumented_unsafe_blocks)]
 
 use crate::alloc::{GlobalAlloc, Layout, System};
 use crate::ptr;
@@ -41,9 +42,8 @@ fn init_break() {
     if BREAK.load(Acquire) != 0 {
         return;
     }
-    // SAFETY: `_end` is a link-time constant the linker script defines;
-    // reading it is the one unsafe operation here.
-    let end = unsafe { (&raw const _end).addr() };
+    // `_end` is a link-time constant the linker script defines.
+    let end = (&raw const _end).addr();
     let page = (end + 0xfff) & !0xfff;
     let _ = BREAK.compare_exchange(0, page, Release, Acquire);
 }
@@ -57,7 +57,10 @@ fn grow(size: usize) -> (*mut u8, usize) {
         // the new one is above it and page-aligned, as `brk` requires.
         Some(top) if unsafe { raw::brk(top) } == 0 => {
             BREAK.store(top, Release);
-            (base as *mut u8, top - base)
+            // The span the break just made is memory no pointer of this
+            // program has seen: it is named by the address `brk` answered,
+            // as std's other backends name what their kernels hand back.
+            (ptr::with_exposed_provenance_mut(base), top - base)
         }
         _ => (ptr::null_mut(), 0),
     }
@@ -118,37 +121,50 @@ impl Drop for Lock {
     }
 }
 
+// SAFETY: the impl keeps the trait's contract.  The spans it hands out are
+// dlmalloc's, over a break that only grows, and each is live for one owner
+// at a time: the lock is held across every call into dlmalloc, so no two
+// of them ever touch its state at once.
 #[stable(feature = "alloc_system_type", since = "1.28.0")]
 unsafe impl GlobalAlloc for System {
+    // SAFETY: the caller upholds the trait's contract — `layout` has a
+    // non-zero size no larger than `isize::MAX`.
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _lock = lock();
         // SAFETY: DLMALLOC access is guaranteed to be safe because the lock gives us unique and non-reentrant access.
         // Calling malloc() is safe because preconditions on this function match the trait method preconditions.
-        let _lock = lock();
         unsafe { DLMALLOC.malloc(layout.size(), layout.align()) }
     }
 
+    // SAFETY: the caller upholds the trait's contract — `layout` has a
+    // non-zero size no larger than `isize::MAX`.
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let _lock = lock();
         // SAFETY: DLMALLOC access is guaranteed to be safe because the lock gives us unique and non-reentrant access.
         // Calling calloc() is safe because preconditions on this function match the trait method preconditions.
-        let _lock = lock();
         unsafe { DLMALLOC.calloc(layout.size(), layout.align()) }
     }
 
+    // SAFETY: the caller upholds the trait's contract — `ptr` is a span
+    // this allocator returned for a block of `layout`'s size.
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _lock = lock();
         // SAFETY: DLMALLOC access is guaranteed to be safe because the lock gives us unique and non-reentrant access.
         // Calling free() is safe because preconditions on this function match the trait method preconditions.
-        let _lock = lock();
         unsafe { DLMALLOC.free(ptr, layout.size(), layout.align()) }
     }
 
+    // SAFETY: the caller upholds the trait's contract — `ptr` is a live
+    // span this allocator returned for `layout`, and `new_size` is not
+    // zero.
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _lock = lock();
         // SAFETY: DLMALLOC access is guaranteed to be safe because the lock gives us unique and non-reentrant access.
         // Calling realloc() is safe because preconditions on this function match the trait method preconditions.
-        let _lock = lock();
         unsafe { DLMALLOC.realloc(ptr, layout.size(), layout.align(), new_size) }
     }
 }

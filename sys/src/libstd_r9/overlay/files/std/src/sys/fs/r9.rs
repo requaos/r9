@@ -42,8 +42,11 @@ use crate::time::Duration;
 // What std's own `fs` layer needs and the kernel gives as it is.
 pub use crate::sys::fs::common::{Dir, exists, remove_dir_all};
 
-// What no Plan 9 file has, in upstream's own words for it.
-#[expect(dead_code)]
+// What no Plan 9 file has, in upstream's own words for it.  Of that file
+// the rest is unused here, and its own `common::Dir` import is too (the
+// name is re-exported above, by the arm's own path): both expectations are
+// checked, and a nightly that changes either says so.
+#[expect(dead_code, unused_imports)]
 #[path = "unsupported.rs"]
 mod unsupported_fs;
 pub use unsupported_fs::{FileTimes, link, readlink, symlink};

@@ -5,8 +5,6 @@
 //! A floor module (Phase 9's D-08): the entry point is module assembly,
 //! and the seed block is read through raw pointers.
 
-#![deny(undocumented_unsafe_blocks)]
-
 use crate::ffi::OsString;
 
 use super::{ARGV, ARGC};
@@ -58,7 +56,7 @@ unsafe fn c_str(p: *const u8) -> &'static [u8] {
 /// seeded at the top of the stack and `init` remembered.
 pub(crate) fn arguments() -> Vec<OsString> {
     let argc = ARGC.load(crate::sync::atomic::Ordering::Relaxed);
-    let argv = ARGV.load(crate::sync::atomic::Ordering::Relaxed) as *const *const u8;
+    let argv = ARGV.load(crate::sync::atomic::Ordering::Relaxed);
     let mut out = Vec::with_capacity(argc.max(0) as usize);
     for i in 0..argc {
         // SAFETY: the kernel seeded `argc` pointers behind `argv`, each to

@@ -13,8 +13,8 @@
 #![forbid(unsafe_code)]
 
 use crate::sync::Mutex;
+use crate::sync::atomic::AtomicI32;
 use crate::sync::atomic::Ordering::Relaxed;
-use crate::sync::atomic::{AtomicI32, Ordering};
 
 /// The most messages the table holds; slot 0 is the shared one.
 pub const TABLE_LEN: usize = 1024;

@@ -18,6 +18,7 @@
 //! `a.out`.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -85,6 +86,63 @@ pub fn is_raw(root_source: &str) -> bool {
     root_source.lines().any(|line| line.trim_start().starts_with("#![no_std]"))
 }
 
+/// The environment variable that turns this binary into cargo's rustc
+/// wrapper: `build` sets it (with `RUSTC_WRAPPER`) on its cargo, cargo
+/// re-enters the binary for every crate it compiles, and `main` asks for
+/// it before anything else.
+pub const WRAPPER_ENV: &str = "R9_XTASK_RUSTC_WRAPPER";
+
+/// The one crate whose lints this build reads.
+pub const LINTED_CRATE: &str = "std";
+
+/// cargo hands rustc `--cap-lints allow` for every crate that is not a
+/// workspace member — the ones `-Zbuild-std` rebuilds among them — and
+/// under that cap no lint fires from any source.  The overlay is compiled
+/// inside `std`, so its `#![forbid(unsafe_code)]` and std's own
+/// `#![deny(fuzzy_provenance_casts)]` were declarations from plan 09-01
+/// until plan 09-07's verification built a deliberate `unsafe` block under
+/// the first (`09-07-LINTCAP.log`).  So `build` puts this binary between
+/// cargo and rustc, and the wrapper takes the cap off one crate's command
+/// — the one the overlay is in; every other command is passed on as cargo
+/// wrote it.
+///
+/// `args` are rustc's, as cargo hands them after rustc's own path.
+pub fn uncapped(args: &[OsString]) -> Option<Vec<OsString>> {
+    let name = args.windows(2).position(|pair| pair[0] == "--crate-name")? + 1;
+    if args[name].to_str() != Some(LINTED_CRATE) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut capped = false;
+    for arg in args {
+        if capped {
+            capped = false;
+        } else if arg == "--cap-lints" {
+            capped = true;
+        } else if !arg.to_string_lossy().starts_with("--cap-lints=") {
+            out.push(arg.clone());
+        }
+    }
+    Some(out)
+}
+
+/// The wrapper's one step, the process behind `WRAPPER_ENV`: rustc on
+/// `args`, and its exit code (101 when rustc itself cannot be run).
+pub fn wrap_rustc(args: &[OsString]) -> i32 {
+    let Some((rustc, args)) = args.split_first() else {
+        return 2;
+    };
+    let uncapped = uncapped(args);
+    let args = uncapped.as_deref().unwrap_or(args);
+    match Command::new(rustc).args(args).status() {
+        Ok(status) => status.code().unwrap_or(101),
+        Err(err) => {
+            eprintln!("xtask: cannot run {}: {err}", rustc.to_string_lossy());
+            101
+        }
+    }
+}
+
 /// Build the example `program` for `arch`: with `std`, or raw (see the
 /// module's head).
 pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Result<Built, Box<dyn std::error::Error>> {
@@ -122,7 +180,11 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
     let build_std = if raw { "core" } else { "std,panic_abort" };
     let target_dir = workspace.join("target/std").join(arch_dir(arch));
     let mut cmd = Command::new(env_or("CARGO", "cargo"));
-    cmd.current_dir(&example)
+    // This binary as cargo's rustc wrapper: the lints of `LINTED_CRATE`
+    // read (the cap, `uncapped`).
+    cmd.env("RUSTC_WRAPPER", std::env::current_exe()?)
+        .env(WRAPPER_ENV, "1")
+        .current_dir(&example)
         .env("__CARGO_TESTS_ONLY_SRC_ROOT", &overlay)
         .env("CARGO_TARGET_DIR", &target_dir)
         .args([
@@ -195,6 +257,54 @@ mod tests {
         assert!(is_raw("#![no_std]\n"));
         assert!(!is_raw("//! It says #![no_std] nowhere that counts.\nfn main() {}\n"));
         assert!(!is_raw(""));
+    }
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// cargo's rustc command, shortened to what the wrapper reads: the
+    /// crate's name among its flags and the cap in cargo's form (two
+    /// arguments).
+    fn cargo_command(crate_name: &str) -> Vec<OsString> {
+        let mut args = os(&["--edition=2021", "--crate-name"]);
+        args.push(crate_name.into());
+        args.extend(os(&["--crate-type", "lib", "--cap-lints", "allow", "--emit=metadata,link"]));
+        args
+    }
+
+    /// The cap comes off the linted crate's command and nothing else
+    /// changes; every other crate's command is not the wrapper's to touch.
+    #[test]
+    fn the_cap_comes_off_the_linted_crates_command_alone() {
+        let command = uncapped(&cargo_command(LINTED_CRATE)).expect("the linted crate is uncapped");
+        assert_eq!(
+            command,
+            os(&[
+                "--edition=2021",
+                "--crate-name",
+                "std",
+                "--crate-type",
+                "lib",
+                "--emit=metadata,link"
+            ])
+        );
+        for name in ["core", "alloc", "std_detect", "stdx", "rhello", ""] {
+            assert_eq!(uncapped(&cargo_command(name)), None, "`{name}` is not the linted crate");
+        }
+    }
+
+    /// The cap is found by its flag, never by its value: `allow` is a
+    /// word anywhere else, and the one-argument form is cargo's to change to.
+    #[test]
+    fn the_cap_is_found_by_its_flag() {
+        let bare = os(&["--crate-name", "std", "-C", "allow", "--crate-type", "lib"]);
+        let mut args =
+            os(&["--crate-name", "std", "-C", "allow", "--cap-lints=warn", "--crate-type", "lib"]);
+        assert_eq!(uncapped(&args), Some(bare.clone()));
+        args.extend(os(&["--cap-lints"]));
+        assert_eq!(uncapped(&args), Some(bare));
+        assert_eq!(uncapped(&os(&["--crate-type", "lib", "--cap-lints", "allow"])), None);
     }
 
     #[test]

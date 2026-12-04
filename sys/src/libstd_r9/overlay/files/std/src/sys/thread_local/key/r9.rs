@@ -6,10 +6,9 @@
 //! one thread and one table, behind `std`'s own mutex: no unsafe operation
 //! in this module, only the key protocol's `unsafe fn` signatures.
 
-#![deny(undocumented_unsafe_code)]
-
+use crate::ptr::null_mut;
 use crate::sync::Mutex;
-use crate::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use crate::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
 pub type Key = usize;
 pub type Dtor = unsafe extern "C" fn(*mut u8);
@@ -22,11 +21,13 @@ static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
 /// table grows as keys are made, so the cap is a bound, not a cost.
 pub const KEY_CAP: usize = 256;
 
-/// The one table: values as addresses (integers, until a thread's table is
-/// its own), index = key.
-static VALUES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The one table: values as the pointers they are (until a thread's table
+/// is its own), index = key; a key never set holds none.  An atomic is the
+/// pointer that makes the table `Send` behind the mutex with no
+/// `unsafe impl` of this module's own.
+static VALUES: Mutex<Vec<AtomicPtr<u8>>> = Mutex::new(Vec::new());
 
-fn with<R>(f: impl FnOnce(&mut Vec<usize>) -> R) -> R {
+fn with<R>(f: impl FnOnce(&mut Vec<AtomicPtr<u8>>) -> R) -> R {
     let mut values = VALUES.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut values)
 }
@@ -38,7 +39,7 @@ pub fn create(_dtor: Option<Dtor>) -> Key {
     assert!(key < KEY_CAP, "r9: out of thread-local keys");
     with(|values| {
         if values.len() <= key {
-            values.resize(key + 1, 0);
+            values.resize_with(key + 1, || AtomicPtr::new(null_mut()));
         }
     });
     key
@@ -51,9 +52,9 @@ pub fn create(_dtor: Option<Dtor>) -> Key {
 pub unsafe fn set(key: Key, value: *mut u8) {
     with(|values| {
         if values.len() <= key {
-            values.resize(key + 1, 0);
+            values.resize_with(key + 1, || AtomicPtr::new(null_mut()));
         }
-        values[key] = value as usize;
+        values[key].store(value, Relaxed);
     });
 }
 
@@ -61,7 +62,7 @@ pub unsafe fn set(key: Key, value: *mut u8) {
 ///
 /// `key` must come from `create`.
 pub unsafe fn get(key: Key) -> *mut u8 {
-    with(|values| values.get(key).copied().unwrap_or(0)) as *mut u8
+    with(|values| values.get(key).map_or(null_mut(), |value| value.load(Relaxed)))
 }
 
 /// # Safety
@@ -69,8 +70,8 @@ pub unsafe fn get(key: Key) -> *mut u8 {
 /// `key` must come from `create` and no longer be in use on any thread.
 pub unsafe fn destroy(key: Key) {
     with(|values| {
-        if let Some(slot) = values.get_mut(key) {
-            *slot = 0;
+        if let Some(slot) = values.get(key) {
+            slot.store(null_mut(), Relaxed);
         }
     });
 }

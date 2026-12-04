@@ -112,6 +112,8 @@ pub fn getpid() -> u32 {
     text.trim().parse().unwrap_or(0)
 }
 
+// Not called yet: the thread plan (09-08) wires `std`'s page size to it.
+#[allow(dead_code)]
 pub fn page_size() -> usize {
     4096
 }

@@ -20,8 +20,13 @@
 //!
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
+//!
+//! A floor built ahead of the plans that call it: a wrapper std does not
+//! call yet is dead code to rustc here (and called by a raw program that
+//! includes this file by path), so the module allows it; every `unsafe`
+//! is under its `SAFETY:` comment, as `xtask`'s `overlay_lints` checks.
 
-#![deny(undocumented_unsafe_blocks)]
+#![allow(dead_code)]
 
 /// Syscall numbers (Harvey sys/src/libc/9syscall/sys.h), as r9's
 /// `DISPATCH` table indexes them.

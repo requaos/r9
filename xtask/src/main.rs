@@ -87,6 +87,12 @@ impl RustupState {
 }
 
 fn main() {
+    // `cargo xtask std` re-enters this binary as cargo's rustc wrapper
+    // (`xtask::std_build::WRAPPER_ENV`): answered before anything else.
+    if env::var_os(xtask::std_build::WRAPPER_ENV).is_some() {
+        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        process::exit(xtask::std_build::wrap_rustc(&args));
+    }
     let matches = clap::Command::new("xtask")
         .version("0.1.0")
         .author("The r9 Authors")

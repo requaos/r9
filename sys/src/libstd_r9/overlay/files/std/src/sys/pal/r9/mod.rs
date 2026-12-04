@@ -1,10 +1,18 @@
 //! The r9 platform layer: Plan 9 syscalls through `raw`, the entry point
 //! in `rt`, and the pieces of `std::sys::pal` every other backend module
-//! reaches.  (The lock is `deny(undocumented_unsafe_code)`, not `forbid`:
-//! `init` and `cleanup` are `unsafe fn` by std's signature, and their
-//! bodies hold no unsafe operation.)
-
-#![deny(undocumented_unsafe_code)]
+//! reaches.
+//!
+//! The unsafe policy is the kernel's (Phase 9's D-08), and it is held
+//! where the compiler can hold it.  rustc's own lints are enforced by
+//! `std_build`, which lifts cargo's lint cap for the crate `std`: a file
+//! that may hold no `unsafe` says `#![forbid(unsafe_code)]`, and std's own
+//! crate attributes (`#![deny(fuzzy_provenance_casts)]` among them) reach
+//! the overlay.  The kernel's other rule — every `unsafe` under a
+//! `SAFETY:` comment — is clippy's lint, which no clippy run reads in a
+//! crate cargo rebuilds: `xtask`'s `overlay_lints` holds the overlay to it
+//! by reading the files, in `cargo xtask test`.  `init` and `cleanup` are
+//! `unsafe fn` by std's signature, and their bodies hold no unsafe
+//! operation.
 
 pub mod os;
 pub mod r9err;
@@ -14,21 +22,23 @@ pub(crate) mod rt;
 use crate::ffi::OsString;
 use crate::io;
 use crate::path::{Path, PathBuf};
-use crate::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
+use crate::ptr::null_mut;
+use crate::sync::atomic::{AtomicIsize, AtomicPtr, Ordering::Relaxed};
 use crate::sys::FromInner;
 use crate::sys::os_str::Buf;
 
 // The kernel's `[argc][argv…]` block, as `init` received it: the arguments
-// are read once, lazily, by `rt::arguments`.
+// are read once, lazily, by `rt::arguments`.  The pointer is kept a
+// pointer, not an address: no integer stands between `init` and the read.
 static ARGC: AtomicIsize = AtomicIsize::new(0);
-static ARGV: AtomicUsize = AtomicUsize::new(0);
+static ARGV: AtomicPtr<*const u8> = AtomicPtr::new(null_mut());
 
 /// # Safety
 ///
 /// Must be called only once, during runtime initialization.
 pub unsafe fn init(argc: isize, argv: *const *const u8, _sigpipe: u8) {
     ARGC.store(argc, Relaxed);
-    ARGV.store(argv as usize, Relaxed);
+    ARGV.store(argv.cast_mut(), Relaxed);
     r9err::init();
 }
 

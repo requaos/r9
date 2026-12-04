@@ -964,15 +964,16 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`) | — | deny undocumented blocks |
-| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read | 3 | 1 (`c_str`) | 1 `global_asm!` | deny undocumented blocks |
-| `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 6 | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | deny undocumented blocks |
-| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | `deny(undocumented_unsafe_code)`: no such lint (the correction below) |
-| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 (1 is the `Dtor` type) | — | `deny(undocumented_unsafe_code)`: no such lint (the correction below) |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read | 3 | 1 (`c_str`) | 1 `global_asm!` | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
+| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | the same |
+| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 | — | the same |
 | `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
-(21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below) —
+(21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
+the repair of 2026-12-04, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -989,8 +990,9 @@ under that cap no lint fires from any source: a probe with a deliberate `unsafe`
 `fs/r9.rs` (which says `#![forbid(unsafe_code)]`) and an undocumented one in `raw.rs`
 (which says `#![deny(undocumented_unsafe_blocks)]`) built clean.  So since plan 09-01 the
 locks in the last column have been declarations, counted here by grep and never read by
-the compiler.  Two defects lie under that: `undocumented_unsafe_blocks` is a feature-gated
-lint, `unknown lint` in a crate that has not enabled it — and
+the compiler.  Two defects lie under that: `undocumented_unsafe_blocks` is not a
+rustc lint at all — it is clippy's (the kernel's lint legs'
+`clippy::undocumented_unsafe_blocks`), and rustc answers `unknown lint` to it — and
 `undocumented_unsafe_code`, the name in two files above, is no lint at all (the
 paragraph's "or `…_unsafe_code`" was wrong).  What the cap hid, by one build with it
 lifted: three errors by std's own `#![deny(fuzzy_provenance_casts)]`
@@ -1000,6 +1002,55 @@ lints, two unused imports, an unnecessary `unsafe` block, and the floors built a
 their plans).  The counts in this section are right as counts.  The repair — the cap
 lifted for the crate `std` and the overlay clean under it — is the commit after these
 records.
+
+**Repaired, 2026-12-04 (the commit after `c343c05`).**  Two locks, because the overlay
+is compiled inside a crate cargo rebuilds:
+
+- **rustc's own lints, enforced by the build.**  `cargo xtask std` sets
+  `RUSTC_WRAPPER` to the xtask binary and `R9_XTASK_RUSTC_WRAPPER=1` on its cargo; cargo
+  re-enters the binary for every crate it compiles, and the wrapper drops
+  `--cap-lints allow` from the `std` crate's command alone
+  (`xtask/src/std_build.rs`: `uncapped`, `wrap_rustc`, two tests).  Every other crate's
+  command is passed on as cargo wrote it.  The proof, both ways on the same probe: on
+  `68df1f0` a deliberate `unsafe` block appended to `fs/r9.rs` built clean; with the
+  repair it is `error: usage of an `unsafe` block`, the level defined by the file's own
+  `#![forbid(unsafe_code)]`.  A deliberate integer-to-pointer cast in `raw.rs` is
+  likewise `error: strict provenance disallows casting integer`, by std's own
+  `#![deny(fuzzy_provenance_casts)]`.
+- **the SAFETY comments, by `cargo xtask test`.**  clippy's rule cannot reach the
+  overlay, so `xtask/src/overlay_lints.rs` reads it: a file that holds `unsafe` is one
+  of the five named floors or fails; a floor that holds none fails; every other file
+  says `#![forbid(unsafe_code)]` or fails; every `unsafe` block, function, impl, trait
+  or extern block has a `// SAFETY:` comment above it — or, a function, an impl or a
+  trait, a `# Safety` section — or fails.  Six tests: the rule's cases, and the tree.
+
+What the lifted cap showed, and what was done (the overlay builds with no warning from
+`std` now):
+
+- the three casts.  `rt.rs` kept `argv` as an address in an atomic and cast it back:
+  it is an `AtomicPtr` now, a pointer throughout.  The key table kept its values as
+  addresses: they are `AtomicPtr<u8>`s now.  The allocator's new span has no pointer
+  to come from — it is memory the kernel's `brk` named by address — so `grow` converts
+  it with `ptr::with_exposed_provenance_mut`, as std's other backends do with what
+  their kernels hand back (xous, solid, motor); the cast is named, not hidden.
+- the five unknown lints are gone (`alloc/r9.rs`, `raw.rs`, `rt.rs` said
+  `undocumented_unsafe_blocks`; `pal/r9/mod.rs`, `thread_local/key/r9.rs` said
+  `undocumented_unsafe_code`); the rule is the test's.
+- `alloc/r9.rs`: `(&raw const _end).addr()` needed no `unsafe` block (5 blocks, not 6);
+  the `GlobalAlloc` impl and its four methods had no `SAFETY:` comment above them —
+  the comments stood inside the bodies, a line away from the blocks they explained.
+  They stand where the rule reads them now.
+- `r9err.rs` imported `Ordering` twice; `fs/r9.rs` mounts upstream's
+  `fs/unsupported.rs` by path, whose own `common::Dir` import is unused here (the
+  module's `#[expect(dead_code, unused_imports)]` names both).
+- `raw.rs` allows dead code at the module, said why: its wrappers are built ahead of
+  the plans that call them, and a raw program includes the file by path and calls what
+  `std` does not yet (so `#[expect]` would be unfulfilled there).  `pal/r9/os.rs`'s
+  `page_size` is the same case, one item: allowed, with the plan that wires it.
+
+The first paragraph of this section stands as it was written, for the record of what
+was believed; its "so the build enforces it" is true since this repair and was not
+before.
 
 ### Exit-sweep delta — a dead process's table slot is used again (Phase 9, 2026-11-30; `09-02`)
 
@@ -1112,9 +1163,9 @@ not move — no kernel byte changed (the plan touched no file under `port/`, `x8
   `fstat`, `wstat` and `fwstat` needed.  `raw.rs` 12 → 22 blocks, 8 → 9 unsafe fns; the
   floor gains no module.
 - **The two new backends hold none**: `sys/fs/r9.rs` (`File`, `OpenOptions`, the stat(5)
-  decoder, `ReadDir`, the `wstat` family, the copy; `#![forbid(unsafe_code)]` — as
-  everywhere in the overlay, a declaration the build does not read: the correction in
-  the userland section above, found while this plan was verified) and
+  decoder, `ReadDir`, the `wstat` family, the copy; `#![forbid(unsafe_code)]`, which the
+  build has read since the repair the userland section records — at this plan's
+  verification it did not) and
   `sys/io/is_terminal/r9.rs` (the console by `fd2path`; the same lock).  Where a path comes
   back from the kernel as bytes, it is an `OsString` by the crate's own safe conversion
   (`OsString::from_inner(Buf::from_inner(bytes))`), where `from_encoded_bytes_unchecked`
