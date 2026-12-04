@@ -60,6 +60,58 @@ proc slow {line} {
     send -- "\r"
 }
 
+# A post-exit reading of #c/swap, made again while a process beside the gate
+# still holds stored pages.  The churn driver's child can be starved under
+# the gate program's pressure and run out only once the program has exited
+# — its exit line lands a moment after the prompt does — and its units go
+# with it.  (Twice in about a hundred and thirty loaded runs of the x86_64 gate:
+# `9/2048 swap` with `zram: bytes=0 arenas=0`, then `process 75 exited`,
+# where the driver waited its whole timeout for a reading that was not
+# coming.  Not seen of this one; the same churn, the same reading.)  A reading
+# that is not 0/N waits for the churn's next exit and is made again; eight,
+# and the reading stands.
+proc clean_swap {name} {
+    global expect_out
+    set timeout 900
+    for {set attempt 0} {$attempt < 8} {incr attempt} {
+        slow "cat '#c/swap'"
+        expect {
+            -re {\m0/([0-9]+) swap} {
+                puts stderr "swap-r9: stage ok — $name"
+                set timeout 900
+                return
+            }
+            -re {\m([1-9][0-9]*)/([0-9]+) swap} {
+                set used $expect_out(1,string)
+                set total $expect_out(2,string)
+                puts stderr "swap-r9: $name attempt $attempt: $used/$total swap; made again"
+            }
+            -re {KERNEL PANIC|panicked at|sync exception from EL1} {
+                puts stderr "swap-r9: FAIL ($name) — kernel panic/fault"
+                cleanup; exit 1
+            }
+            eof     { puts stderr "swap-r9: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+            timeout { puts stderr "swap-r9: FAIL ($name) — timed out"; cleanup; exit 1 }
+        }
+        # The rest of that reading, and its prompt, go first; then the
+        # churn's next exit, if it has one to print.
+        expect {
+            -re {% } {}
+            eof { puts stderr "swap-r9: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+            timeout { puts stderr "swap-r9: FAIL ($name) — timed out"; cleanup; exit 1 }
+        }
+        set timeout 10
+        expect {
+            -re {churngate: heap exit [0-9]+ [0-9]+} {}
+            timeout {}
+            eof { puts stderr "swap-r9: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        }
+        set timeout 900
+    }
+    puts stderr "swap-r9: FAIL ($name) — eight readings, the last $used/$total swap"
+    cleanup; exit 1
+}
+
 stage palloc-cap "palloc: managed_frames=$maxf"
 stage zram-boot  {swap: zram=[0-9]+ bytes \([0-9]+ arenas, [0-9]+ pages cap\)}
 stage kproc-boot {kproc: pager pid=[0-9]+}
@@ -104,8 +156,7 @@ stage_bigblock bb-pass    {bigblock: PASS}
 stage bb-prompt {% }
 
 # Post-bigblock #c/swap: MUST return to 0 stored pages and 0 zram arenas.
-slow "cat '#c/swap'"
-stage bb-clean-swap {0/([0-9]+) swap}
+clean_swap bb-clean-swap
 stage bb-clean-zram {zram: bytes=0 arenas=0}
 stage bb-swap-prompt {% }
 
@@ -137,8 +188,7 @@ stage_no_fault stress-ok {swapstress: PASS}
 stage post-prompt {% }
 
 # Post-exit #c/swap: MUST show 0 stored pages and 0 zram arenas (plan 17-02 Task 10).
-slow "cat '#c/swap'"
-stage clean-swap  {0/([0-9]+) swap}
+clean_swap clean-swap
 stage clean-zram  {zram: bytes=0 arenas=0}
 stage clean-pager {pager: passes=[0-9]+ out=([1-9][0-9]*) in=([1-9][0-9]*) incompressible=([1-9][0-9]*)}
 stage swap-prompt {% }
