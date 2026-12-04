@@ -797,39 +797,53 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
 
     // Step 5 (MEM-24): one `memory` page alone in a 2 MiB window of its
     // own costs its page and a table page (and the window's upper tables,
-    // which stay); its segdetach returns the page AND the table.  Nothing
-    // else runs between the readings, so the used count moves only by what
-    // this does.
+    // which stay); its segdetach returns the page AND the table.  Only
+    // this moves the used count between the readings — unless the pager
+    // does: it runs under this guest's pressure, and under a loaded host
+    // it freed frames between two readings in five runs of about a hundred
+    // and sixty under three guests beside (`one page took 0 frames, not 2
+    // to 4 (3488 2980)`: a block's; `segdetach returned 1 frames`), each
+    // a pass at the step's own moment.  So an attempt whose counts are off
+    // is made again, up to eight times, as Step 3's attempts are; the
+    // readings of each are kept.
     const TABLE_VA: usize = 0x6000_0000;
-    let used0 = read_used_user_pages();
-    let one = raw::segattach(0, b"memory\0", TABLE_VA, PAGE);
-    if one != TABLE_VA as isize {
-        let _ = writeln!(out, "bigblock: FAIL: one-page segattach gave {one}");
-        out.flush();
-        raw::exits(b"table segattach failed");
-    }
-    unsafe { ptr::write_volatile(TABLE_VA as *mut u64, 0x7AB1E_0000_0001) };
-    let used1 = read_used_user_pages();
-    let touch = used1.saturating_sub(used0);
-    if !(2..=4).contains(&touch) {
-        let _ = writeln!(out, "bigblock: FAIL: one page took {touch} frames, not 2 to 4 ({used0} {used1})");
-        out.flush();
-        raw::exits(b"table touch cost");
-    }
-    if unsafe { raw::segdetach(TABLE_VA) } < 0 {
-        let _ = writeln!(out, "bigblock: FAIL: one-page segdetach failed");
-        out.flush();
-        raw::exits(b"table segdetach failed");
-    }
-    let used2 = read_used_user_pages();
-    let back = used1.saturating_sub(used2);
-    if back != 2 {
+    let mut table_ok = false;
+    let (mut touch, mut back) = (0usize, 0usize);
+    for attempt in 0..8 {
+        let used0 = read_used_user_pages();
+        let one = raw::segattach(0, b"memory\0", TABLE_VA, PAGE);
+        if one != TABLE_VA as isize {
+            let _ = writeln!(out, "bigblock: FAIL: one-page segattach gave {one}");
+            out.flush();
+            raw::exits(b"table segattach failed");
+        }
+        unsafe { ptr::write_volatile(TABLE_VA as *mut u64, 0x7AB1E_0000_0001) };
+        let used1 = read_used_user_pages();
+        touch = used1.saturating_sub(used0);
+        if unsafe { raw::segdetach(TABLE_VA) } < 0 {
+            let _ = writeln!(out, "bigblock: FAIL: one-page segdetach failed");
+            out.flush();
+            raw::exits(b"table segdetach failed");
+        }
+        let used2 = read_used_user_pages();
+        back = used1.saturating_sub(used2);
+        if (2..=4).contains(&touch) && back == 2 {
+            table_ok = true;
+            break;
+        }
         let _ = writeln!(
             out,
-            "bigblock: FAIL: segdetach returned {back} frames for a page and its table ({used0} {used1} {used2})"
+            "bigblock: table attempt {attempt}: touch={touch} (2 to 4 due), back={back} (2 due), used {used0} {used1} {used2}; made again"
         );
         out.flush();
-        raw::exits(b"table kept");
+    }
+    if !table_ok {
+        let _ = writeln!(
+            out,
+            "bigblock: FAIL: eight attempts at the table step, the last touch={touch} (2 to 4 due), back={back} (2 due)"
+        );
+        out.flush();
+        raw::exits(b"table cost");
     }
     let _ = writeln!(out, "bigblock: table ok (touch={touch} back={back})");
     out.flush();
