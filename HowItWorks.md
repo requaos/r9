@@ -239,17 +239,17 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
-  files placed path-for-path over a copy of the pinned `library/`, and twelve
-  exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
+  files placed path-for-path over a copy of the pinned `library/`, and
+  fourteen exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
   selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
   arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
   the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
-  bytes, key-based thread-locals, descriptors 0–2 for the standard
-  streams, the `[argc][argv…]` block for the arguments.  Threads, time,
-  the network, processes and `sync` are still `std`'s `unsupported`
-  backends: the plans that follow (09-08 to 09-12).
+  bytes, key-based thread-locals with a table per thread, descriptors 0–2
+  for the standard streams, the `[argc][argv…]` block for the arguments.
+  Time, the network, processes and `sync` are still `std`'s `unsupported`
+  backends: the plans that follow (09-09 to 09-12).
 - **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
   read and written by `pread` and `pwrite` at offset −1 (the stream) and
   moved by `seek`; `OpenOptions` keeps std's meanings against the
@@ -270,6 +270,26 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   chain's own `/tmp` is paqfs, which has no create.
 - **The entry point** (`pal/r9/rt.rs`): module assembly, the first byte of
   the text segment (0x200028), calling the C `main` rustc generates.
+- **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`, plan 09-08): a thread is a
+  process the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT)` — the heap and
+  the statics shared by physical page (the kernel moves every member's
+  break together when one grows it), no wait record to the parent.  Its
+  stack is a `memory` segment the kernel places at the top of the heap's
+  room, a read-only page below it as the guard; the fork copies both, and
+  the spawner lets its own copies go.  The child returns from the `rfork`
+  on a copy of the spawner's stack, and a naked trampoline switches it to
+  its own with a packet in a register.  A join is that packet on the
+  shared heap: the joiner parks on the kernel's rendezvous (symmetric —
+  whichever comes second wakes the first), and the thread's last step says
+  it is done, freeing the packet if nobody waits.  Thread-locals: a
+  256-slot table per thread, found through the pointer in the top eight
+  bytes of the thread's own Tos page (the kernel writes nothing there; two
+  host tests pin it), the family's destructors in one list and run at a
+  thread's exit.  Until plan 09-09 `std`'s mutexes are single-threaded
+  ones — threads must not contend on them — and a panicking thread dies
+  alone.  The gate's leg is `/bin/thrtest` (fifteen checks); its last is a
+  detached thread descending past its guard: the kernel names its death by
+  the pid the program printed, and the family goes on to pass.
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named

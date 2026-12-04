@@ -1,0 +1,21 @@
+# Plan 09-08 — the RED (IG-V01), 2026-12-04T19:58Z
+# the overlay as it stood at 5df928b: sys/thread's dispatch had no r9 arm, so std's thread backend was the `unsupported` one (its `Thread::new` answers UNSUPPORTED_PLATFORM)
+# kernel: main at 5df928b, as the gate's nix build makes it; image: the chain with the plan's manifest entry (/bin/thrtest)
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-08/thr-scratch.expect: the prompt, then `/bin/thrtest`
+
+## the guest's lines (the capture)
+process 3 exited: ""
+% /bin/thrtest
+thrtest: FAIL spawn-join: operation not supported on this platform
+process 6 exited: "1"
+% QEMU: Terminated
+
+## the driver's stages
+% thr-scratch: stage ok — boot-prompt
+process 6 exitethr-scratch: stage ok — thrtest-end
+% thr-scratch: stage ok — thrtest-prompt
+CAPTURE: process 3 exited: ""
+CAPTURE: % /bin/thrtest
+CAPTURE: thrtest: FAIL spawn-join: operation not supported on this platform
+CAPTURE: process 6 exited: "1"
+scratch done
