@@ -2962,7 +2962,12 @@ fn sched_loop() -> ! {
         // deferred moribund reap, 05-22) — the hand-off swtch already
         // moved this CPU off the dead kstack.
         reap_moribund();
-        match pick_next() {
+        let picked = pick_next();
+        if picked.is_some() {
+            // A context switch (`#c/sysstat`): this cpu takes a proc to run.
+            port::smp::count(port::smp::CpuEvent::ContextSwitch);
+        }
+        match picked {
             // SAFETY: sched_context() is seeded (its own per-CPU
             // discipline); ctx names the picked proc's PROC_TABLE-resident
             // saved context — the pointer escaped the lock with the proc

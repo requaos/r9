@@ -3,7 +3,7 @@
 # plan 17-02, MEM-20..23, D-01..D-13).
 #
 # Boots virt at `-smp 2` with `palloc_max_frames=4096 zram=8M` and drives
-# `/bin/swapstress` + `#c/swap` + `#c/sysstat` through gates/aarch64/swap-r9.expect.
+# `/bin/swapstress` + `#c/swap` through gates/aarch64/swap-r9.expect.
 #
 # usage: nix run .#boot-r9-swap   (from the r9 repo root)
 

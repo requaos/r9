@@ -644,7 +644,10 @@ fn trap(frame: &mut TrapFrame) {
     let esr = EsrEl1::read();
     let far = FAR_EL1.get();
 
-    if dispatch_irq(frame) {
+    let irq = dispatch_irq(frame);
+    if irq {
+        // An interrupt taken (`#c/sysstat`).
+        port::smp::count(port::smp::CpuEvent::Interrupt);
         // Note-delivery boundary (IRQ return path): the tick may
         // have preempted mid-trap — the proc about to return to EL0 is the
         // CURRENT one and its frame is this CPU's PerCpu cur_frame's, not

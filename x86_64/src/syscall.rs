@@ -189,6 +189,7 @@ static DISPATCH: [Option<Handler>; 55] = {
 /// Returns true when the frame now holds a restored user context
 /// (a successful NOTED), which must leave through the IRETQ tail.
 pub fn dispatch(frame: &mut Ureg) -> bool {
+    port::smp::count(port::smp::CpuEvent::Syscall);
     let Some(mut p) = proc::current() else {
         // A SYSCALL with no current process is a kernel-orchestration
         // bug (the exec bootstrap execs before any ring 3 exists),

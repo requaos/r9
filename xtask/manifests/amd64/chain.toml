@@ -145,7 +145,7 @@ from = "target/std/x86_64/swapstress.aout"
 
 # Phase 17 plan 17-03 2 MiB block-class leg (MEM-24): raw program exercising
 # adaptive promotion (64th fault), whole-block swap out/in, and partial-segfree
-# in-place demotion through #c/sysstat's `blocks` counters.
+# in-place demotion through #c/swap's `blocks` counters.
 [[file]]
 path = "/amd64/bin/bigblock"
 source = "rust"

@@ -3891,7 +3891,12 @@ pub(crate) fn sched_loop() -> ! {
         // moved this CPU off the dead kstack onto the boot table
         // (leave_proc_table).
         reap_moribund();
-        match pick_next() {
+        let picked = pick_next();
+        if picked.is_some() {
+            // A context switch (`#c/sysstat`): this cpu takes a proc to run.
+            port::smp::count(port::smp::CpuEvent::ContextSwitch);
+        }
+        match picked {
             // SAFETY: sched_context() is seeded (its own per-CPU
             // discipline); ctx names the picked proc's
             // PROC_TABLE-resident saved context (a mid-syscall block's

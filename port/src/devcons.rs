@@ -267,7 +267,7 @@ const FILES: [(&[u8], u64, u32); 12] = [
     (b"pid", QID_PID, 0o444),
     (b"random", QID_RANDOM, 0o444),
     (b"urandom", QID_URANDOM, 0o444),
-    (b"sysstat", QID_SYSSTAT, 0o444),
+    (b"sysstat", QID_SYSSTAT, 0o666),
     (b"bintime", QID_BINTIME, 0o444),
     (b"swap", QID_SWAP, 0o664),
 ];
@@ -288,7 +288,7 @@ pub fn set_pid_hook(hook: fn() -> u64) {
     *guard = Some(hook);
 }
 
-/// The arch frame pools' cardinalities, for `#c/sysstat` (MEM-15
+/// The arch frame pools' cardinalities, for `#c/swap` (MEM-15
 /// diagnostics: a pressure run can show the pool was genuinely exhausted and
 /// how much reclaim returned to it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -317,7 +317,7 @@ fn pool_snapshot() -> Option<PoolSnapshot> {
     hook.map(|hook| hook())
 }
 
-/// The arch-side 2 MiB block-class stats hook (`#c/sysstat`, MEM-24).
+/// The arch-side 2 MiB block-class stats hook (`#c/swap`, MEM-24).
 static BLOCK_HOOK: Lock<Option<fn() -> crate::palloc::BlockStats>> = Lock::new("consblocks", None);
 
 /// Register the arch-side 2 MiB block-class stats hook.  A second
@@ -506,20 +506,75 @@ fn pid_len() -> u64 {
     pid_content().map(|c| c.len() as u64).unwrap_or(0)
 }
 
-/// The `#c/sysstat` line: the lock-free evictor counters (MEM-07, D-17) and
-/// the `palloc.hash` contents (MEM-16 diagnostics).
+/// The width of a `#c/sysstat` number's field, the donor's `NUMSIZE`
+/// (portdat.h): the number right-aligned one short of it, then a space
+/// (devcons.c's `readnum`).
+const NUMSIZE: usize = 12;
+
+/// One number in a `#c/sysstat` field.
+fn readnum(out: &mut alloc::vec::Vec<u8>, val: u64) {
+    out.extend_from_slice(alloc::format!("{:>width$} ", val, width = NUMSIZE - 1).as_bytes());
+}
+
+/// Plan 9's `#c/sysstat` (cons(3)): one line per processor, ten numbers —
+/// the processor's index, its context switches, interrupts, system calls
+/// and page faults, TLB faults, TLB purges, the load average, the idle
+/// time and the interrupt time.  The counts are the processor's own
+/// (`smp::count`), from boot or from the last write (`write`, which
+/// resets them).  Four stand at 0: TLB faults (both architectures' TLBs
+/// are hardware's), and the load and the two times, which are not
+/// accounted until Phase 8 (SMP-14, the owner's word of 2026-12-04).
+fn sysstat_cpus(out: &mut alloc::vec::Vec<u8>) {
+    for id in 0..crate::smp::num_online_cpus() {
+        let Some(counts) = crate::smp::cpu_counts(id) else { break };
+        for value in [
+            id as u64,
+            counts.context_switches,
+            counts.interrupts,
+            counts.syscalls,
+            counts.page_faults,
+            0,
+            counts.tlb_purges,
+            0,
+            0,
+            0,
+        ] {
+            readnum(out, value);
+        }
+        out.push(b'\n');
+    }
+}
+
+/// The `#c/sysstat` content: Plan 9's, and nothing else — one line per
+/// processor — so that a line count is the processor count, as Plan 9's
+/// own `cpurc` takes it (`NPROC = `{wc -l </dev/sysstat}`).  Until
+/// 2026-12-04 the file held four named lines of r9's own and named no
+/// processor; they are `#c/swap`'s now (`memory_counters`).
 fn sysstat_content() -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    sysstat_cpus(&mut out);
+    out
+}
+
+/// r9's memory counters, the last lines of `#c/swap`: the lock-free
+/// evictor counters (MEM-07, D-17), the `palloc.hash` contents (MEM-16
+/// diagnostics), the pool (with the arch's hook) and the 2 MiB blocks
+/// (MEM-24).  Read by name — `bigblock` finds `blocks free=`, the gates
+/// find `evictor:` — so where they stand in the file is free.
+fn memory_counters(out: &mut alloc::vec::Vec<u8>) {
     let stats = crate::palloc::evictor_stats();
-    let mut out = alloc::format!(
-        "evictor: dropped_text={} dropped_data={} pinned_skipped={} evict_calls={} reclaimed={} free_failures={}\n",
-        stats.dropped_text,
-        stats.dropped_data,
-        stats.pinned_skipped,
-        stats.evict_calls,
-        stats.reclaimed,
-        stats.free_failures
-    )
-    .into_bytes();
+    out.extend_from_slice(
+        alloc::format!(
+            "evictor: dropped_text={} dropped_data={} pinned_skipped={} evict_calls={} reclaimed={} free_failures={}\n",
+            stats.dropped_text,
+            stats.dropped_data,
+            stats.pinned_skipped,
+            stats.evict_calls,
+            stats.reclaimed,
+            stats.free_failures
+        )
+        .as_bytes(),
+    );
     let cache = crate::palloc::cache_stats();
     out.extend_from_slice(
         alloc::format!(
@@ -559,7 +614,6 @@ fn sysstat_content() -> alloc::vec::Vec<u8> {
         )
         .as_bytes(),
     );
-    out
 }
 
 /// The sysstat file's current length (for stat/dir listings).
@@ -617,10 +671,12 @@ fn swap_hooks() -> Option<SwapHooks> {
 }
 
 /// Render the `#c/swap` status text: donor's seven lines first, then r9's
-/// compressed pool and pager lines (MEM-22, D-03).
+/// compressed pool and pager lines (MEM-22, D-03), then r9's memory
+/// counters (`memory_counters`), which `#c/sysstat` held until it took
+/// Plan 9's shape (2026-12-04).
 fn swap_content() -> alloc::vec::Vec<u8> {
     let snap = swap_hooks().map(|h| (h.snapshot)()).unwrap_or_default();
-    alloc::format!(
+    let mut out = alloc::format!(
         "{} memory\n4096 pagesize\n{} kernel\n{}/{} user\n{}/{} swap\n{}/{} kernel malloc\n0/0 kernel draw\nzram: bytes={} arenas={}\npager: passes={} out={} in={} incompressible={} full={} quarantine={} epoch={}\n",
         snap.total_mem_bytes,
         snap.kernel_pages,
@@ -640,7 +696,9 @@ fn swap_content() -> alloc::vec::Vec<u8> {
         snap.quarantine_len,
         snap.epoch_seq,
     )
-    .into_bytes()
+    .into_bytes();
+    memory_counters(&mut out);
+    out
 }
 
 fn swap_len() -> u64 {
@@ -684,8 +742,9 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
 }
 
 /// Open a walked devcons chan.  The root dir opens OREAD only; user, pid,
-/// random, urandom, sysstat and bintime are read-only (0444);
-/// cons/null/hostowner open for read or write.
+/// random, urandom and bintime are read-only (0444); cons, null, hostowner
+/// and sysstat (0666, the donor's: a write resets its counts) open for
+/// read or write.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
@@ -694,11 +753,10 @@ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> 
         || c.qid.path == QID_PID
         || c.qid.path == QID_RANDOM
         || c.qid.path == QID_URANDOM
-        || c.qid.path == QID_SYSSTAT
         || c.qid.path == QID_BINTIME)
         && mode != crate::dat::OREAD
     {
-        return Err("devcons: user/pid/random/urandom/sysstat/bintime are read-only");
+        return Err("devcons: user/pid/random/urandom/bintime are read-only");
     }
     let mut nc = crate::dat::Chan::new(c.dev, c.qid, mode);
     nc.path = c.path.clone();
@@ -908,9 +966,9 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
             n as u64
         }
         QID_SYSSTAT => {
-            // The read-only evictor counter file (MEM-07, D-17): rebuilt
-            // per call from the lock-free `port::palloc::evictor_stats()`
-            // snapshot, honouring `off` so `cat #c/sysstat` reaches EOF.
+            // Plan 9's per-processor counts (cons(3)), rebuilt per call
+            // from the per-cpu counters (`smp::cpu_counts`), honouring
+            // `off` so `cat #c/sysstat` reaches EOF.
             let content = sysstat_content();
             let start = (off as usize).min(content.len());
             let avail = &content[start..];
@@ -959,7 +1017,14 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
         QID_CONS => Ok(write_bytes(buf) as u64),
         QID_NULL => Ok(buf.len() as u64),
         QID_USER => Err("devcons: user is read-only"),
-        QID_SYSSTAT => Err("devcons: sysstat is read-only"),
+        // cons(3): "Writing anything to sysstat resets all of the counts on
+        // all processors" (devcons.c's Qsysstat arm: the six counts; the
+        // load is the donor's to keep).  A count raised on its cpu as the
+        // zero lands is the donor's race too: a statistic, nothing more.
+        QID_SYSSTAT => {
+            crate::smp::reset_cpu_counts();
+            Ok(buf.len() as u64)
+        }
         QID_BINTIME => Err("devcons: bintime is read-only"),
         QID_RANDOM | QID_URANDOM => Err("devcons: random/urandom are read-only"),
         QID_HOSTOWNER => {
@@ -1758,7 +1823,12 @@ pub(crate) mod tests {
         )
     }
 
-    /// Parse the three counters out of `#c/sysstat`.
+    /// The tests that touch the kernel's one table of per-cpu counts, one
+    /// at a time: a test's deltas are its own only while no other test
+    /// raises a count or resets the table.
+    static COUNT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Parse the three counters out of `#c/swap`'s `evictor:` line.
     fn sysstat_counters(text: &str) -> (u64, u64, u64) {
         let (mut text_n, mut data_n, mut pinned_n) = (0, 0, 0);
         for word in text.split_whitespace() {
@@ -1773,10 +1843,142 @@ pub(crate) mod tests {
         (text_n, data_n, pinned_n)
     }
 
-    /// MEM-07/D-17: `#c/sysstat` is a read-only file formatting the
-    /// lock-free evictor counters, honouring offsets and EOF.
+    /// `#c/sysstat` is Plan 9's whole (cons(3)): one line per processor
+    /// and nothing else, so a line count is the processor count; each
+    /// line ten numbers in fixed-width fields, the first the processor's
+    /// index, the rest that processor's own counts.
     #[test]
-    fn sysstat_reports_evictor_counters_read_only() {
+    fn sysstat_holds_one_line_per_processor_and_nothing_else() {
+        let _alone = COUNT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use crate::smp::{CpuEvent, count, cpu_counts, test_hooks};
+        // Three processors, and counts of their own (deltas: the counts
+        // are the kernel's one table).
+        test_hooks::set_online_mask(0b111);
+        let events = [
+            (1, CpuEvent::Syscall),
+            (2, CpuEvent::Syscall),
+            (2, CpuEvent::Syscall),
+            (2, CpuEvent::Interrupt),
+        ];
+        let before: Vec<_> =
+            (0..3).map(|id| cpu_counts(id).expect("the processor's counts")).collect();
+        for (cpu, event) in events {
+            test_hooks::set_cpu_id(cpu);
+            count(event);
+        }
+        test_hooks::set_cpu_id(0);
+
+        let content = super::sysstat_content();
+        let text = core::str::from_utf8(&content).expect("ASCII sysstat");
+        let mut lines = text.lines();
+        for id in 0..3u64 {
+            let line = lines.next().expect("a line per processor");
+            assert_eq!(
+                line.len(),
+                10 * super::NUMSIZE,
+                "ten fields of {}: {line:?}",
+                super::NUMSIZE
+            );
+            let numbers: Vec<u64> = line
+                .split(' ')
+                .filter(|field| !field.is_empty())
+                .map(|field| field.parse().expect("a number"))
+                .collect();
+            assert_eq!(numbers.len(), 10, "ten numbers: {line:?}");
+            assert_eq!(numbers[0], id, "the first is the processor's index");
+            let after = cpu_counts(id as usize).expect("the processor's counts");
+            let before = before[id as usize];
+            assert_eq!(numbers[1], after.context_switches - before.context_switches);
+            assert_eq!(numbers[2], after.interrupts - before.interrupts);
+            assert_eq!(numbers[3], after.syscalls - before.syscalls);
+            assert_eq!(numbers[4], after.page_faults - before.page_faults);
+            assert_eq!(numbers[6], after.tlb_purges - before.tlb_purges);
+        }
+        assert!(lines.next().is_none(), "nothing else: {text:?}");
+        assert_eq!(text.lines().count(), 3, "a line count is the processor count");
+        assert!(text.ends_with('\n'));
+        assert_eq!(super::sysstat_len(), content.len() as u64, "the length is the content's");
+        assert_eq!(cpu_counts(0).map(|c| c.syscalls), Some(before[0].syscalls));
+        assert_eq!(
+            cpu_counts(1).map(|c| c.syscalls),
+            Some(before[1].syscalls + 1),
+            "a count lands on the cpu it happened on"
+        );
+    }
+
+    /// cons(3): the file is 0666, and writing anything to it resets the
+    /// counts on all processors (the donor's write arm).
+    #[test]
+    fn sysstat_opens_for_writing_and_a_write_resets_the_counts() {
+        let _alone = COUNT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use crate::smp::{CpuEvent, count, cpu_counts, test_hooks};
+        assert_eq!(
+            super::FILES
+                .iter()
+                .find(|(_, qid, _)| *qid == super::QID_SYSSTAT)
+                .map(|(_, _, mode)| *mode),
+            Some(0o666),
+            "the donor's mode"
+        );
+        // Two processors, with every count raised once.
+        test_hooks::set_online_mask(0b11);
+        for (cpu, event) in [
+            (0, CpuEvent::ContextSwitch),
+            (0, CpuEvent::PageFault),
+            (0, CpuEvent::Syscall),
+            (0, CpuEvent::Interrupt),
+            (0, CpuEvent::TlbPurge),
+            (1, CpuEvent::Syscall),
+        ] {
+            test_hooks::set_cpu_id(cpu);
+            count(event);
+        }
+        test_hooks::set_cpu_id(0);
+        assert_eq!(cpu_counts(0).map(|c| c.tlb_purges), Some(1), "a count raised is read");
+        let raised = super::sysstat_content();
+        assert!(raised.starts_with(
+            &alloc::format!("{:>width$} ", 0, width = super::NUMSIZE - 1).into_bytes()
+        ));
+        let one = alloc::format!("{:>width$} ", 1, width = super::NUMSIZE - 1);
+        assert!(
+            core::str::from_utf8(&raised).expect("ASCII sysstat").contains(one.as_str()),
+            "a count of one is on the wire"
+        );
+
+        let root = root_chan();
+        let chan = super::walk(&root, b"sysstat").expect("#c/sysstat exists");
+        assert!(super::open(&chan, crate::dat::OWRITE).is_ok(), "0666: OWRITE opens");
+        assert!(super::open(&chan, crate::dat::ORDWR).is_ok(), "0666: ORDWR opens");
+        let mut writer = super::open(&chan, crate::dat::OWRITE).expect("OWRITE on #c/sysstat");
+        assert_eq!(
+            super::write(&mut writer, b"reset").expect("the write"),
+            5,
+            "a write answers its count"
+        );
+
+        for id in [0usize, 1] {
+            assert_eq!(
+                cpu_counts(id),
+                Some(crate::smp::CpuCounts::default()),
+                "processor {id}'s counts are zero"
+            );
+        }
+        let mut reader = super::open(&chan, crate::dat::OREAD).expect("OREAD on #c/sysstat");
+        let mut buf = [0u8; 64];
+        let n = super::read(&mut reader, &mut buf, 0).expect("read #c/sysstat");
+        let line = core::str::from_utf8(&buf[..n as usize]).expect("ASCII sysstat");
+        assert!(
+            line.starts_with(&alloc::format!("{:>width$} ", 0, width = super::NUMSIZE - 1)),
+            "{line:?}"
+        );
+        assert!(!line.contains(one.as_str()), "no count of one is left: {line:?}");
+    }
+
+    /// MEM-07/D-17: `#c/swap`'s last lines are r9's memory counters — the
+    /// lock-free evictor counters among them — honouring offsets and EOF;
+    /// `#c/sysstat` no longer carries them.
+    #[test]
+    fn swap_reports_the_memory_counters() {
         let _stats = crate::palloc::stats_test_guard();
         let before = crate::palloc::evictor_stats();
         crate::palloc::record_evict_text();
@@ -1787,29 +1989,56 @@ pub(crate) mod tests {
         assert_eq!(after.dropped_data, before.dropped_data + 1);
         assert_eq!(after.pinned_skipped, before.pinned_skipped + 1);
 
+        // The whole file: it must stay inside what `bigblock` and
+        // `swapstress` read it into (1024 bytes).
         let root = root_chan();
-        let chan = super::walk(&root, b"sysstat").expect("#c/sysstat exists");
-        let mut open = super::open(&chan, crate::dat::OREAD).expect("OREAD on #c/sysstat");
-        let mut buf = [0u8; 512];
-        let n = super::read(&mut open, &mut buf, 0).expect("read #c/sysstat");
-        let text = core::str::from_utf8(&buf[..n as usize]).expect("ASCII sysstat");
-        assert!(text.starts_with("evictor: dropped_text="), "format: {text:?}");
-        assert!(text.ends_with('\n'), "the line ends with a newline");
+        let chan = super::walk(&root, b"swap").expect("#c/swap exists");
+        let mut open = super::open(&chan, crate::dat::OREAD).expect("OREAD on #c/swap");
+        let mut buf = [0u8; 1024];
+        let mut n = 0;
+        loop {
+            let got =
+                super::read(&mut open, &mut buf[n..], (n as u64).into()).expect("read #c/swap");
+            if got == 0 {
+                break;
+            }
+            n += got as usize;
+            assert!(n < buf.len(), "#c/swap outgrew a 1024-byte reader");
+        }
+        let text = core::str::from_utf8(&buf[..n]).expect("ASCII swap");
+        let mut lines = text.lines();
+        assert!(
+            lines.by_ref().take(7).all(|line| !line.contains(':')),
+            "the donor's seven lines first"
+        );
+        assert!(lines.next().expect("zram").starts_with("zram: "));
+        assert!(lines.next().expect("pager").starts_with("pager: "));
+        assert!(lines.next().expect("evictor").starts_with("evictor: dropped_text="));
+        assert!(lines.next().expect("palloc.hash").starts_with("palloc.hash: "));
+        let last = lines.next().expect("blocks");
+        assert!(last.starts_with("blocks free="), "the blocks line is last: {last:?}");
+        assert!(lines.next().is_none(), "nothing after the blocks line");
+        assert!(text.ends_with('\n'), "the file ends with a newline");
         assert_eq!(
             sysstat_counters(text),
             (after.dropped_text, after.dropped_data, after.pinned_skipped),
             "the file reflects evictor_stats()"
         );
+        assert_eq!(super::swap_len(), n as u64, "the length is the content's");
 
         // Offset discipline: the tail past offset 9.
         let mut chan2 = super::open(&chan, crate::dat::OREAD).expect("second OREAD");
-        let mut tail = [0u8; 512];
+        let mut tail = [0u8; 1024];
         let m = super::read(&mut chan2, &mut tail, 9).expect("offset read");
         assert_eq!(&tail[..m as usize], &text.as_bytes()[9..]);
 
-        // Read-only: OWRITE is refused and `write` errors.
-        assert!(super::open(&chan, crate::dat::OWRITE).is_err(), "OWRITE is refused");
-        assert!(super::write(&mut open, b"x").is_err(), "write is refused");
+        // And `#c/sysstat` carries none of it now.
+        let chan = super::walk(&root, b"sysstat").expect("#c/sysstat exists");
+        let mut open = super::open(&chan, crate::dat::OREAD).expect("OREAD on #c/sysstat");
+        let mut sb = [0u8; 1024];
+        let n = super::read(&mut open, &mut sb, 0).expect("read #c/sysstat");
+        let text = core::str::from_utf8(&sb[..n as usize]).expect("ASCII sysstat");
+        assert!(!text.contains("evictor"), "#c/sysstat holds no named line: {text:?}");
         let mut sb = [0u8; 512];
         assert!(super::stat(&chan, &mut sb).is_ok(), "stat works");
     }
@@ -2199,14 +2428,15 @@ pub(crate) mod tests {
         let n1 = super::read(&mut c, &mut first, u64::MAX).expect("first chunk");
         assert_eq!(n1, 40);
         let mut rest = [0u8; 512];
-        let n2 = super::read(&mut c, &mut rest, u64::MAX).expect("second chunk");
-        assert!(n2 > 0);
-        let n3 = super::read(&mut c, &mut rest, u64::MAX).expect("eof read");
-        assert_eq!(n3, 0, "streaming read reaches EOF");
-
         let mut full = Vec::new();
         full.extend_from_slice(&first[..n1 as usize]);
-        full.extend_from_slice(&rest[..n2 as usize]);
+        loop {
+            let n = super::read(&mut c, &mut rest, u64::MAX).expect("a chunk");
+            if n == 0 {
+                break;
+            }
+            full.extend_from_slice(&rest[..n as usize]);
+        }
         let text = core::str::from_utf8(&full).expect("valid utf8");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "268435456 memory");
@@ -2221,6 +2451,10 @@ pub(crate) mod tests {
             lines[8],
             "pager: passes=7 out=50 in=8 incompressible=2 full=0 quarantine=1 epoch=99"
         );
+        // Then r9's memory counters (their numbers are the palloc's).
+        assert!(lines[9].starts_with("evictor: "), "{}", lines[9]);
+        assert!(lines[10].starts_with("palloc.hash: "), "{}", lines[10]);
+        assert!(lines.last().expect("lines").starts_with("blocks free="), "{lines:?}");
 
         // Explicit offset read matches substring.
         let mut mid = [0u8; 20];

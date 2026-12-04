@@ -170,6 +170,103 @@ pub fn num_online_cpus() -> usize {
     }
 }
 
+/// A cpu's counts, as `#c/sysstat` prints them: totals since boot or
+/// since the last write to the file (cons(3)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuCounts {
+    /// Context switches: the times this cpu took a proc to run.
+    pub context_switches: u64,
+    /// Interrupts: the times this cpu took one.
+    pub interrupts: u64,
+    /// System calls: the times this cpu entered one.
+    pub syscalls: u64,
+    /// Page faults: the times this cpu took one.
+    pub page_faults: u64,
+    /// TLB purges: the flushes of this cpu's TLB, a shootdown's included.
+    pub tlb_purges: u64,
+}
+
+/// One cpu's counts.  Each is raised by the cpu it happens on — a relaxed
+/// add to its own slot: nothing reads a count ordered against the event
+/// it counts, and a reader takes no lock.
+#[derive(Debug)]
+pub struct CpuCounters {
+    context_switches: AtomicU64,
+    interrupts: AtomicU64,
+    syscalls: AtomicU64,
+    page_faults: AtomicU64,
+    tlb_purges: AtomicU64,
+}
+
+impl CpuCounters {
+    const fn new() -> CpuCounters {
+        CpuCounters {
+            context_switches: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
+            syscalls: AtomicU64::new(0),
+            page_faults: AtomicU64::new(0),
+            tlb_purges: AtomicU64::new(0),
+        }
+    }
+
+    /// The counts so far.
+    fn counts(&self) -> CpuCounts {
+        CpuCounts {
+            context_switches: self.context_switches.load(Ordering::Relaxed),
+            interrupts: self.interrupts.load(Ordering::Relaxed),
+            syscalls: self.syscalls.load(Ordering::Relaxed),
+            page_faults: self.page_faults.load(Ordering::Relaxed),
+            tlb_purges: self.tlb_purges.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The cpus' counts, by cpu index (`current_cpu_id`).
+pub static CPU_COUNTERS: [CpuCounters; MAX_CPUS] = [const { CpuCounters::new() }; MAX_CPUS];
+
+/// An event `#c/sysstat` counts, on the cpu it happens on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuEvent {
+    ContextSwitch,
+    Interrupt,
+    Syscall,
+    PageFault,
+    TlbPurge,
+}
+
+/// Raise the calling cpu's count of `event` (the architecture's entry
+/// points: an interrupt taken, a syscall entered, a page fault, a proc
+/// taken to run, a TLB flushed).  An index past the table raises nothing.
+pub fn count(event: CpuEvent) {
+    let Some(counters) = CPU_COUNTERS.get(current_cpu_id()) else { return };
+    let slot = match event {
+        CpuEvent::ContextSwitch => &counters.context_switches,
+        CpuEvent::Interrupt => &counters.interrupts,
+        CpuEvent::Syscall => &counters.syscalls,
+        CpuEvent::PageFault => &counters.page_faults,
+        CpuEvent::TlbPurge => &counters.tlb_purges,
+    };
+    slot.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A cpu's counts, for `#c/sysstat` (none for an index no cpu has).
+pub fn cpu_counts(id: usize) -> Option<CpuCounts> {
+    CPU_COUNTERS.get(id).map(CpuCounters::counts)
+}
+
+/// Zero every cpu's counts: a write to `#c/sysstat` (cons(3)).  Every
+/// slot, the offline ones too — a count raised on its cpu as the zero
+/// lands is lost to the statistic, as it is in the donor.
+pub fn reset_cpu_counts() {
+    for counters in &CPU_COUNTERS {
+        counters.context_switches.store(0, Ordering::Relaxed);
+        counters.interrupts.store(0, Ordering::Relaxed);
+        counters.syscalls.store(0, Ordering::Relaxed);
+        counters.page_faults.store(0, Ordering::Relaxed);
+        counters.tlb_purges.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Save the IRQ state and mask interrupts — `IrqSpinLock`'s entry half
 /// (`port/src/mcslock.rs`).
 pub fn irq_save_disable() -> usize {

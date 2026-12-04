@@ -201,7 +201,7 @@ pub fn parse_block_reserve_bootarg(cmdline: &str) -> Option<usize> {
         .and_then(|value| value.parse::<usize>().ok())
 }
 
-/// Lock-free evictor counters served by `#c/sysstat` (D-17).
+/// Lock-free evictor counters served by `#c/swap` (D-17).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvictorStats {
     pub dropped_text: u64,
@@ -215,7 +215,7 @@ pub struct EvictorStats {
     pub free_failures: u64,
 }
 
-/// Lock-free `palloc.hash` accounting served by `#c/sysstat` beside the
+/// Lock-free `palloc.hash` accounting served by `#c/swap` beside the
 /// evictor counters (MEM-16 diagnostics): the page cache records every
 /// insert, lookup and eviction here so a live run can distinguish an empty
 /// cache from a non-droppable one.
@@ -235,7 +235,7 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
-/// Lock-free 2 MiB block-class counters served by `#c/sysstat` (MEM-24).
+/// Lock-free 2 MiB block-class counters served by `#c/swap` (MEM-24).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockStats {
     pub free: u64,
@@ -1092,7 +1092,7 @@ impl PageAlloc {
     }
 
     /// Combined snapshot of free/reserve blocks and monotonic block-class
-    /// event counters for `#c/sysstat`.
+    /// event counters for `#c/swap`.
     pub fn block_stats(&self) -> BlockStats {
         let mut stats = block_event_stats();
         let node = LockNode::new();

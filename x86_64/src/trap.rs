@@ -983,6 +983,7 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
     if vector == crate::platform::q35::lapic::SPURIOUS_VECTOR {
         return;
     }
+    port::smp::count(port::smp::CpuEvent::Interrupt);
     // Set by the tick/resched arms; serviced after the EOI below.
     let mut resched = false;
     match vector {

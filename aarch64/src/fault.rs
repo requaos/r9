@@ -37,6 +37,7 @@ use crate::{exec, pagealloc};
 /// resolved (the restore path erets back into EL0) or kills the process and
 /// parks (unresolvable).
 pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
+    port::smp::count(port::smp::CpuEvent::PageFault);
     // Decode the fault class: IFSC for instruction aborts (a fetch), DFSC +
     // WnR (write-not-read) for data aborts.  trap() already matched the EC,
     // so construct the ISS decoders directly; unknown status encodings are

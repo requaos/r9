@@ -511,6 +511,7 @@ fn send_shootdown_ipi(_cpu: usize) {}
 /// Inner-shareable (`is` suffix) so the invalidation reaches the other
 /// CPU's TLB — the shootdown IPI's local half.
 fn local_tlb_flush(va: Option<usize>) {
+    port::smp::count(port::smp::CpuEvent::TlbPurge);
     match va {
         Some(va) => {
             // SAFETY: dsb ishst + tlbi vae1is + dsb ish + isb is the

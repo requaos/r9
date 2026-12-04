@@ -27,7 +27,8 @@
 #     the kernel prints each once, when it happens (QEMU keeps 2 GiB of RAM
 #     below 4 GiB at every size from 8 GiB up and puts the rest above, so
 #     the frames above 4 GiB are the machine's own high RAM);
-#   * `cat '#c/sysstat'`: the pool's cardinalities, for the record;
+#   * `cat '#c/swap'`: the memory counters and the pool's cardinalities, for
+#     the record (they were `#c/sysstat`'s until it took Plan 9's shape);
 #   * the kernel heap's cursor at the last exit (`churngate: heap exit
 #     <used> <total>`): below three quarters of the arena, and written to
 #     the result file so the wrapper can compare it across sizes — it must
@@ -236,8 +237,8 @@ if {$load} {
 # checked in the whole-capture pass below: the kernel prints each once,
 # when it first happens, and on a machine whose boot already reaches past
 # the first gibibyte the line is on the wire before the prompt.)
-send "cat '#c/sysstat'\r"
-stage sysstat-prompt {% }
+send "cat '#c/swap'\r"
+stage counters-prompt {% }
 send "echo LARGE_MEMORY_OK\r"
 stage done-echoed   {LARGE_MEMORY_OK}   ;# occurrence 1: the typed echo
 stage done-response {LARGE_MEMORY_OK}   ;# occurrence 2: the OUTPUT

@@ -199,6 +199,7 @@ static DISPATCH: [Option<Handler>; 55] = {
 /// result to frame.x0 (the restore tail's `ldp x0` pop propagates it to
 /// user R0).
 pub fn dispatch(frame: &mut TrapFrame) {
+    port::smp::count(port::smp::CpuEvent::Syscall);
     let Some(mut proc) = proc::current() else {
         // An SVC with no current process is a kernel-orchestration bug
         // (dev_exec execs /init before any EL0 exists), never a user error.

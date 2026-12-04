@@ -18,7 +18,7 @@
 # gates/aarch64/mem-pressure.expect asserts `palloc: managed_frames=2048`,
 # drives a BOUNDED `hseq 1 44000 | hsort` burst (R9_PRESSURE_LINES) and a
 # byte-identical re-fault from Harvey's rc shell,
-# reads `cat '#c/sysstat'` (served read-only by port/src/devcons.rs from
+# reads `cat '#c/swap'`'s memory counters (served by port/src/devcons.rs from
 # port::palloc::evictor_stats()), and requires dropped_text > 0,
 # dropped_data > 0, evict_calls > 0, reclaimed > 0, free_failures == 0 and
 # MEM_PRESSURE_OK.  pinned_skipped is reported but not asserted: no

@@ -24,8 +24,9 @@
 #   * re-fault: re-run `cat /lib/namespace` and require its known line —
 #     the evicted binary/data pages fault back byte-identically through
 #     palloc.hash.
-#   * `cat '#c/sysstat'` (read-only, served by port/src/devcons.rs from
-#     port::palloc::evictor_stats()) → parse
+#   * `cat '#c/swap'` (its last lines are r9's memory counters, served by
+#     port/src/devcons.rs from port::palloc::evictor_stats(); they were
+#     `#c/sysstat`'s until that file took Plan 9's shape, 2026-12-04) → parse
 #     `evictor: dropped_text=<T> dropped_data=<D> pinned_skipped=<P>
 #      evict_calls=<C> reclaimed=<R> free_failures=<F>` and require
 #     T > 0, D > 0, C > 0, R > 0 and F == 0 — the live evictor ran,
@@ -191,16 +192,16 @@ if {![string match "*bind -c #e /env*" $rf]} {
 }
 puts stderr "mem-pressure-r9: stage ok — re-fault (known line intact after pressure)"
 
-# --- 4. read #c/sysstat and assert the live-evictor result ------------
-send "cat '#c/sysstat'\r"
-stage sysstat-prompt {% }
+# --- 4. read #c/swap and assert the live-evictor result -----------------
+send "cat '#c/swap'\r"
+stage counters-prompt {% }
 set ss [strip_echoed_line $expect_out(buffer)]
 if {![regexp {evictor: dropped_text=(\d+) dropped_data=(\d+) pinned_skipped=(\d+) evict_calls=(\d+) reclaimed=(\d+) free_failures=(\d+)} $ss -> t d p c r f]} {
-    puts stderr "mem-pressure-r9: #c/sysstat did not print the evictor line (got: $ss)"
+    puts stderr "mem-pressure-r9: #c/swap did not print the evictor line (got: $ss)"
     cleanup
     exit 1
 }
-puts stderr "mem-pressure-r9: sysstat — dropped_text=$t dropped_data=$d pinned_skipped=$p evict_calls=$c reclaimed=$r free_failures=$f"
+puts stderr "mem-pressure-r9: counters — dropped_text=$t dropped_data=$d pinned_skipped=$p evict_calls=$c reclaimed=$r free_failures=$f"
 # The pool was genuinely exhausted (evict_calls > 0), the live evictor
 # reclaimed re-readable text AND untouched data, and every reclaimed frame
 # reached PAGE_ALLOC (free_failures == 0).  pinned_skipped is reported but

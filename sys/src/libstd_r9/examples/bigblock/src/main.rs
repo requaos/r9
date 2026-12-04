@@ -3,8 +3,9 @@
 //! x86_64 and aarch64.
 //!
 //! Default mode (`/bin/bigblock`) proves the full sequence of Tasks 4, 5, and 6
-//! through `#c/sysstat`'s `blocks` counters:
-//! 1. Reads `#c/sysstat` and requires the `blocks free= ...` line (RED on 17-02).
+//! through `#c/swap`'s `blocks` counters:
+//! 1. Reads `#c/swap` and requires the `blocks free= ...` line (RED on 17-02; the
+//!    line was `#c/sysstat`'s until that file took Plan 9's shape, 2026-12-04).
 //! 2. A process's tables die with it: 48 children that fork and exit at
 //!    once (after 16 that warm what they share) leave no frame behind —
 //!    `#c/swap`'s used user pages, before and after.
@@ -303,7 +304,7 @@ fn parse_u64(s: &str) -> Option<u64> {
 
 fn read_blocks_counters() -> Option<BlockCounters> {
     let mut buf = [0u8; 1024];
-    let n = read_file(b"#c/sysstat\0", &mut buf);
+    let n = read_file(b"#c/swap\0", &mut buf);
     let text = core::str::from_utf8(&buf[..n]).ok()?;
     let line = text.lines().find(|l| l.starts_with("blocks "))?;
     let mut c = BlockCounters::default();
@@ -489,9 +490,9 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         }
     }
 
-    // Step 0: require the `#c/sysstat` `blocks` line (RED on Plan 17-02 kernel).
+    // Step 0: require `#c/swap`'s `blocks` line (RED on Plan 17-02 kernel).
     let Some(c0) = read_blocks_counters() else {
-        let _ = writeln!(out, "bigblock: FAIL: no blocks line in #c/sysstat");
+        let _ = writeln!(out, "bigblock: FAIL: no blocks line in #c/swap");
         out.flush();
         raw::exits(b"no blocks line");
     };

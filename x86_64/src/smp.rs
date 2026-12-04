@@ -398,6 +398,7 @@ fn send_shootdown_ipi(cpu: usize) {
 /// page (`invlpg`), `None` reloads CR3 (a full flush of non-global
 /// entries — the boot tables carry no global pages).
 fn local_tlb_flush(va: Option<usize>) {
+    port::smp::count(port::smp::CpuEvent::TlbPurge);
     match va {
         Some(va) => {
             // SAFETY: invlpg invalidates the TLB entry for the page

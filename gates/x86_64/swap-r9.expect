@@ -208,10 +208,11 @@ stage oom-d13   {out of memory: nothing to page}
 stage oom-reap  {swapstress: oom child reaped:}
 stage oom-prompt {% }
 
-# Record #c/sysstat as well (including the 2 MiB blocks line).
-slow "cat '#c/sysstat'"
-stage sysstat-out {evictor: dropped_text=[0-9]+ dropped_data=[0-9]+ pinned_skipped=[0-9]+ evict_calls=[0-9]+ reclaimed=[0-9]+ free_failures=0}
-stage sysstat-blocks {blocks free=[0-9]+ reserve=[0-9]+ promotions=([1-9][0-9]*) demotions=([1-9][0-9]*) block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) no_block=[0-9]+}
+# Record #c/swap's memory counters as well (including the 2 MiB blocks
+# line; they were #c/sysstat's until that file took Plan 9's shape).
+slow "cat '#c/swap'"
+stage counters-out {evictor: dropped_text=[0-9]+ dropped_data=[0-9]+ pinned_skipped=[0-9]+ evict_calls=[0-9]+ reclaimed=[0-9]+ free_failures=0}
+stage counters-blocks {blocks free=[0-9]+ reserve=[0-9]+ promotions=([1-9][0-9]*) demotions=([1-9][0-9]*) block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) no_block=[0-9]+}
 stage done-prompt {% }
 
 cleanup

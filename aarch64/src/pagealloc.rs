@@ -333,7 +333,7 @@ pub fn free_blocks() -> usize {
     page_alloc().free_blocks()
 }
 
-/// Live 2 MiB block-class snapshot for `#c/sysstat`.
+/// Live 2 MiB block-class snapshot for `#c/swap`.
 #[cfg(dev_exec)]
 pub fn block_stats() -> palloc::BlockStats {
     let ptr = PAGE_ALLOC.load(Ordering::Acquire);
@@ -367,7 +367,7 @@ pub fn is_pinned(pa: PhysAddr) -> bool {
     }
 }
 
-/// The live pool cardinalities for `#c/sysstat` (diagnostics only).  Takes
+/// The live pool cardinalities for `#c/swap` (diagnostics only).  Takes
 /// `PAGE_ALLOC` briefly, so callers must not hold it.
 pub fn pool_snapshot() -> port::devcons::PoolSnapshot {
     let (clean, dirty, active, pinned) = page_alloc().pool_lens();

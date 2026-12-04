@@ -336,7 +336,7 @@ impl Round {
 
 /// The floor of the young rounds: a block whose coldest entry was touched
 /// within its last seven sweeps (an entry touched goes to 15 and is aged
-/// once a sweep) is skipped.  A constant to tune; `#c/sysstat` keeps the
+/// once a sweep) is skipped.  A constant to tune; `#c/swap` keeps the
 /// counters that tune it.
 const YOUNG_BELOW: u8 = 8;
 

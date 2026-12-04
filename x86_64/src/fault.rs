@@ -119,6 +119,7 @@ pub(crate) fn is_kernel_address(cr2: u64) -> bool {
 /// the fault resolved (the iretq tail retries the instruction) or kills
 /// the offending process and parks.
 pub fn user_fault(frame: &mut Ureg, cr2: u64) {
+    port::smp::count(port::smp::CpuEvent::PageFault);
     let err = PfError::decode(frame.ecode);
     let va = cr2 as usize;
 
