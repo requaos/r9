@@ -1,0 +1,75 @@
+# Plan 09-07 — the overlay's lint locks were never enforced: the evidence, 2026-12-04T18:45Z
+# tree: 68df1f0 in a scratch worktree (target/ap-debug/wt-0907-lint), the overlay sources with two probes appended:
+#   fs/r9.rs (line 27: #![forbid(unsafe_code)]):  fn lint_probe_forbid() -> isize { unsafe { 0 } }
+#   pal/r9/raw.rs (line 24: #![deny(undocumented_unsafe_blocks)]):  pub fn lint_probe_deny() -> isize { unsafe { 0 } }   (no SAFETY comment)
+
+## 1. the build with both probes: rc 0
+98:   Compiling std v0.0.0 (<wt>/target/std-overlay/library/std)
+124:== std: rhello built — <wt>/target/std/x86_64/rhello.aout
+125:lint probe build rc=0
+
+## 2. what cargo hands rustc (cargo rustc … -v, an empty target dir): the build-std crates are capped, the program is not
+alloc                    --cap-lints allow
+build_script_build       --cap-lints allow
+cfg_if                   --cap-lints allow
+compiler_builtins        --cap-lints allow
+core                     --cap-lints allow
+dlmalloc                 --cap-lints allow
+hashbrown                --cap-lints allow
+libc                     --cap-lints allow
+panic_abort              --cap-lints allow
+panic_unwind             --cap-lints allow
+proc_macro               --cap-lints allow
+rhello                   no cap
+rustc_demangle           --cap-lints allow
+rustc_literal_escaper    --cap-lints allow
+rustc_std_workspace_alloc --cap-lints allow
+rustc_std_workspace_core --cap-lints allow
+std                      --cap-lints allow
+std_detect               --cap-lints allow
+unwind                   --cap-lints allow
+
+## 3. rustc alone: one file with #![forbid(unsafe_code)] and #![deny(undocumented_unsafe_blocks)] over an unsafe block (errors = lines starting with error)
+   no cap:                                                          2
+   --cap-lints warn:                                                0
+   --cap-lints allow:                                               0
+   --cap-lints allow, with -F unsafe_code -F undocumented_unsafe_blocks on the command line:   0
+   and: rustc -W help on this toolchain lists no lint with "undocumented"; clippy-driver -W help lists clippy::undocumented-unsafe-blocks
+
+## 4. one build with the cap lifted for the crate std alone (a scratch wrapper that drops --cap-lints allow from that crate's command)
+63:warning: `xtask` (bin "xtask") generated 4 warnings
+64:    Finished `dev` profile [optimized + debuginfo] target(s) in 0.13s
+68:warning: unknown lint: `undocumented_unsafe_blocks`
+76:warning: unknown lint: `undocumented_unsafe_code`
+82:warning: unused import: `Ordering`
+90:warning: unknown lint: `undocumented_unsafe_blocks`
+96:warning: unknown lint: `undocumented_unsafe_blocks`
+102:warning: unused import: `crate::sys::fs::common::Dir`
+108:warning: unknown lint: `undocumented_unsafe_code`
+114:error: strict provenance disallows casting integer `usize` to pointer `*mut u8`
+115:   --> sys/alloc/r9.rs:60:14
+122:   --> lib.rs:248:9
+132:error: strict provenance disallows casting integer `usize` to pointer `*const *const u8`
+145:error: strict provenance disallows casting integer `usize` to pointer `*mut u8`
+158:warning: unnecessary `unsafe` block
+166:warning: function `page_size` is never used
+167:   --> sys/pal/r9/os.rs:115:8
+174:warning: constant `OTRUNC` is never used
+180:warning: function `sys0` is never used
+186:warning: function `rfork` is never used
+187:   --> sys/pal/r9/raw.rs:258:15
+192:warning: function `await_child` is never used
+193:   --> sys/pal/r9/raw.rs:268:8
+198:warning: function `segattach` is never used
+199:   --> sys/pal/r9/raw.rs:280:8
+204:warning: function `segdetach` is never used
+205:   --> sys/pal/r9/raw.rs:293:15
+210:warning: function `segfree` is never used
+211:   --> sys/pal/r9/raw.rs:306:15
+216:warning: constant `RFORK` is never used
+222:warning: constant `SEGATTACH` is never used
+228:warning: constant `SEGDETACH` is never used
+234:warning: constant `SEGFREE` is never used
+240:warning: constant `AWAIT` is never used
+246:warning: `std` (lib) generated 21 warnings
+247:error: could not compile `std` (lib) due to 3 previous errors; 21 warnings emitted

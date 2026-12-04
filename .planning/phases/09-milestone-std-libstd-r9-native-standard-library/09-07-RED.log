@@ -1,0 +1,21 @@
+# Plan 09-07 — the RED (IG-V01), 2026-12-04T17:31Z
+# the overlay as it stood at 697211a: none of the plan's files applied, so std's fs backend was the `unsupported` one
+# kernel: main at 697211a, as the gate's nix build makes it; image: the chain with the plan's two manifest entries (/bin/fstest, /bin/ramfs)
+# q35 at -smp 2, 1024M, KVM; the driver gates/x86_64/std-r9.expect cut after the prompt, then `ramfs` and `/bin/fstest` (the scratch fs-scratch.expect)
+# (the example's first check at that tree asked for the kernel's words "file does not exist"; the kernel's own are "namec: does not exist" — corrected at GREEN)
+
+## the guest's lines (the capture)
+% ramfs
+% /bin/fstest
+fstest: open /tmp/no-such-file: operation not supported on this platform
+fstest: FAIL open-missing: kind Unsupported, want NotFound
+
+## the driver's stages
+clock: 2026-12-04 17:31:16 UTC read once from the mc146818 RTC (epoch 1796405476), anchstd-r9-x64: stage ok — clock-epoch
+ioapic: id 0 std-r9-x64: stage ok — clock-nsec
+std-r9-x64: stage ok — clock-bintime
+% std-r9-x64: stage ok — boot-prompt
+% std-r9-x64: stage ok — scratch-ramfs-prompt
+std-r9-x64: stage ok — scratch-fstest-end
+% std-r9-x64: stage ok — scratch-fstest-prompt
+== std PASS — capture retained at /home/req/code/r9/target/ap-debug/p9-07/red.log

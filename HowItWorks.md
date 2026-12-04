@@ -239,7 +239,7 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
-  files placed path-for-path over a copy of the pinned `library/`, and nine
+  files placed path-for-path over a copy of the pinned `library/`, and twelve
   exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
   selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
@@ -248,8 +248,26 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals, descriptors 0–2 for the standard
   streams, the `[argc][argv…]` block for the arguments.  Threads, time,
-  files, the network, processes and `sync` are still `std`'s `unsupported`
-  backends: the plans that follow (09-07 to 09-12).
+  the network, processes and `sync` are still `std`'s `unsupported`
+  backends: the plans that follow (09-08 to 09-12).
+- **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
+  read and written by `pread` and `pwrite` at offset −1 (the stream) and
+  moved by `seek`; `OpenOptions` keeps std's meanings against the
+  kernel's open-or-create (`.create(true)` opens and creates only on
+  not-found, `.truncate(true)` creates, `.create_new(true)` creates with
+  OEXCL; an append handle seeks to the end before each write).
+  `Metadata`, `FileType` and the permissions are the stat(5) record
+  decoded in the overlay (41 fixed bytes, then four strings by a 16-bit
+  length), and a directory is read by `pread` of whole records — a
+  `DirEntry` carries its own.  `canonicalize` is an open, `fd2path(2)`
+  and a lexical clean kept only when the cleaned name is the same file
+  (the records' `dev` and `qid` equal), because `..` through a mount is
+  the file server's; `getcwd` opens `.` and asks its name.  `IsTerminal`
+  is an `fd2path` of `/dev/cons`.  rename, permission and time changes
+  are refused — no device of the kernel implements `wstat` — and the
+  errors' kinds are read off the kernel's words.  The gate's leg is
+  `/bin/fstest` (thirty-two checks) over ramfs, mounted on `/tmp`: the
+  chain's own `/tmp` is paqfs, which has no create.
 - **The entry point** (`pal/r9/rt.rs`): module assembly, the first byte of
   the text segment (0x200028), calling the C `main` rustc generates.
 - **The build** (`cargo xtask std`): the overlay applied to

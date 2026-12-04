@@ -201,7 +201,7 @@ Plans:
   3. `std::thread` spawns and joins threads across CPUs, and `Mutex` contention sleeps and wakes through `rendezvous`.
   4. The `std` test suite passes on r9 under multi-CPU, with `std::process`, `env`, `time` and `alloc` covered.
   5. The prerequisites hold: a boot forks more processes than the table holds without "proc: table full"; `nsec()` answers on x86_64 and `#c/bintime` serves; `segattach`, `segdetach` and `segfree` answer with the donor's semantics; TCP and UDP over IPv6 connect (STD-K01 to STD-K05; the owner's decisions of 2026-11-29).
-**Plans:** 7/16 plans executed (09-05b, lazily shared segments — the sixteenth, executed 2026-12-01; 09-06, IPv6 for TCP and UDP, executed 2026-12-01)
+**Plans:** 8/16 plans executed (09-05b, lazily shared segments — the sixteenth, executed 2026-12-01; 09-06, IPv6 for TCP and UDP, executed 2026-12-01; 09-07, `std::fs` over Plan 9 files, executed 2026-12-04)
 
 Plans:
 **Wave 1 — the committed shape**
@@ -226,7 +226,8 @@ Plans:
   *Executed (2026-12-01), committed on `main` and not pushed: `25c4adc` the address bridge — three helpers, and every v4-only site of tcp and udp in both families — with the bracketed dial text and findlocalip's loopback family (a second defect the leg found: with 127.0.0.1 added before ::1 a v6 connect bound 127.0.0.1 and timed out); `df227e8` a connect that fails before any handshake leaves the conv Idle (the owner: "don't inherit the bug from the donor"); `ae1bb97` the leg, typed rc in both net gates over ::1 on the loopback — the venue the plan measured, no slirp prefix.  The boot gates skipped at the owner's word; the leg green once per arch on the plan's kernel; host legs green.  Summary in `09-06-SUMMARY.md`; the RED kept in `09-06-RED.log`.*
 
 **Wave 3 — the std backends on x86_64** *(blocked on Wave 2)*
-- [ ] 09-07-PLAN.md — `std::fs`, `std::io` and paths over Plan 9 files (`STD-02`)
+- [x] 09-07-PLAN.md — `std::fs`, `std::io` and paths over Plan 9 files (`STD-02`)
+  *Executed (2026-12-04), committed on `main` and not pushed: `3ec83fc` the backend — `fs/r9.rs` over open, create, pread and pwrite, seek, stat, remove and fd2path (File, OpenOptions, Metadata from the stat(5) record, ReadDir, canonicalize by the file's identity), ten wrappers in the raw floor, getcwd and chdir, the error kinds read off the kernel's words, `IsTerminal` through a crate-private `Console` (no `std::os::fd` yet), the applier at twelve dispatch edits; `68df1f0` the leg — the example `fstest`, thirty-two checks over ramfs (a new Harvey member of the chain image, mounted on /tmp), eighteen stages in the std gate (sixty-four).  RED kept (`09-07-RED.log`: the backend `unsupported`), GREEN twice under KVM and once under TCG on the final sources; the smoke and swap gates green on the changed image; `cargo xtask test` 1,555/0/4.  Three kernel findings recorded, none fixed: a file server's error string does not reach the program (and every refused reply is a console line — 216 in the leg); `fd2path` loses the device of a name walked from a device root; `..` through a mount is the server's.  STD-02 carries a Progress note; its tick is the owner's.  Summary in `09-07-SUMMARY.md`.*
 - [ ] 09-08-PLAN.md — `std::thread` and thread-local storage over `rfork` and the Tos page (`STD-04`)
 - [ ] 09-09-PLAN.md — `std::sync` on `rendezvous` (`STD-04`)
 - [ ] 09-10-PLAN.md — `std::time` over the TSC and `#c/bintime` (`STD-06`)
@@ -386,7 +387,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
-| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 7/16 | Paused for Phase 17 (09-01..09-06 + 09-05b done; resumes at 09-07/09-08) | - |
+| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 8/16 | In progress (09-01..09-07 + 09-05b done; next 09-08) | - |
 | 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6` and, at the owner's word, to `dabb942` with its follow-ups and the performance reading and to `71aa5f6` with A7 and the gate's steadings and to `a137ec8` with the fork's arms over a mark the sweep left; CI green on both workflows) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |

@@ -964,15 +964,15 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: four naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers) | 5 (4 naked, `brk`; 8 since `09-05`) | — | deny undocumented blocks |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`) | — | deny undocumented blocks |
 | `pal/r9/rt.rs` — the entry point in module assembly, the seed block read | 3 | 1 (`c_str`) | 1 `global_asm!` | deny undocumented blocks |
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 6 | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | deny undocumented blocks |
-| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | deny undocumented unsafe code |
-| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 (1 is the `Dtor` type) | — | deny undocumented unsafe code |
-| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs` | 0 | 0 | — | forbid unsafe code |
+| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | `deny(undocumented_unsafe_code)`: no such lint (the correction below) |
+| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 (1 is the `Dtor` type) | — | `deny(undocumented_unsafe_code)`: no such lint (the correction below) |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
-(21 and 18 since plan `09-05`, below) —
+(21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -980,6 +980,26 @@ hold no unsafe block — and the allocator's took its place, as `globalalloc` is
 floor in `port/`.  The error table (`r9err.rs`) was built the same way.  Every
 block carries its `SAFETY:` comment; the two allocator impls carry theirs on the
 `impl`.  A new floor module among these is the owner's approval, as in `port/`.
+
+**Correction, 2026-12-04 (plan 09-07's verification — `09-07-SUMMARY.md`, "Found while
+verifying").**  The paragraph above says the build enforces these attributes.  It does
+not.  cargo compiles every crate `-Zbuild-std` rebuilds with `--cap-lints allow` (the
+rustc commands `cargo rustc … -v` prints carry it — `std`, `core` and `alloc` alike), and
+under that cap no lint fires from any source: a probe with a deliberate `unsafe` block in
+`fs/r9.rs` (which says `#![forbid(unsafe_code)]`) and an undocumented one in `raw.rs`
+(which says `#![deny(undocumented_unsafe_blocks)]`) built clean.  So since plan 09-01 the
+locks in the last column have been declarations, counted here by grep and never read by
+the compiler.  Two defects lie under that: `undocumented_unsafe_blocks` is a feature-gated
+lint, `unknown lint` in a crate that has not enabled it — and
+`undocumented_unsafe_code`, the name in two files above, is no lint at all (the
+paragraph's "or `…_unsafe_code`" was wrong).  What the cap hid, by one build with it
+lifted: three errors by std's own `#![deny(fuzzy_provenance_casts)]`
+(`library/std/src/lib.rs:248`) against the overlay's integer-to-pointer casts
+(`alloc/r9.rs:60`, `rt.rs:61`, `thread_local/key/r9.rs:64`) and 21 warnings (the unknown
+lints, two unused imports, an unnecessary `unsafe` block, and the floors built ahead of
+their plans).  The counts in this section are right as counts.  The repair — the cap
+lifted for the crate `std` and the overlay clean under it — is the commit after these
+records.
 
 ### Exit-sweep delta — a dead process's table slot is used again (Phase 9, 2026-11-30; `09-02`)
 
@@ -1075,6 +1095,35 @@ Measured with the comment-stripping scan on `328e0f9` and `e3a4b2e`, before and 
   NUL-terminated text) and one `global_asm!` entry, every block with its SAFETY comment;
   the workspace's deny cannot reach an example crate, and the floor's own deny is a lint
   only the compiler's crates know.  It compiles inside no kernel count.
+
+### Filesystem delta — `std::fs` over Plan 9 files (Phase 9, 2026-12-04; `09-07`)
+
+Measured by the table's grep counts on the tree with plan 09-07; the kernel's counts do
+not move — no kernel byte changed (the plan touched no file under `port/`, `x86_64/` or
+`aarch64/`).
+
+- **The overlay's floor** (`pal/r9/raw.rs`): ten blocks, each with its `SAFETY:` comment —
+  `chdir`, `create`, `remove` and `wstat` (safe: a name is checked here to be NUL-terminated
+  with no NUL inside it, through the one helper `name` that `open` and `segattach` use now
+  too), `fd2path`, `stat` and `fstat` (safe: a buffer and its size, the size checked to be
+  an int's), `fwstat` and `dup` (safe), and `seek` (safe: the new offset is written through
+  a `&mut u64` the wrapper owns for the call).  One more naked wrapper, `sys3` — an
+  `unsafe fn` with no block, the three-argument trap that `create`, `fd2path`, `stat`,
+  `fstat`, `wstat` and `fwstat` needed.  `raw.rs` 12 → 22 blocks, 8 → 9 unsafe fns; the
+  floor gains no module.
+- **The two new backends hold none**: `sys/fs/r9.rs` (`File`, `OpenOptions`, the stat(5)
+  decoder, `ReadDir`, the `wstat` family, the copy; `#![forbid(unsafe_code)]` — as
+  everywhere in the overlay, a declaration the build does not read: the correction in
+  the userland section above, found while this plan was verified) and
+  `sys/io/is_terminal/r9.rs` (the console by `fd2path`; the same lock).  Where a path comes
+  back from the kernel as bytes, it is an `OsString` by the crate's own safe conversion
+  (`OsString::from_inner(Buf::from_inner(bytes))`), where `from_encoded_bytes_unchecked`
+  would have been the unsafe one; a record is decoded by indexing a fixed buffer under a
+  length check.
+- **The example** (`sys/src/libstd_r9/examples/fstest`, the gate's leg) is a program with
+  `std`, not a floor: it holds no `unsafe` at all.
+- **The overlay's totals**: 31 unsafe blocks, 19 unsafe fns, 2 unsafe impls, 1 extern block,
+  1 `global_asm!` (21 and 18 before the plan).
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,
