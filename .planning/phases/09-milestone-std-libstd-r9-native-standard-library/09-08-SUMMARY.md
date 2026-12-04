@@ -175,8 +175,30 @@ any commit, each worth knowing; the last by reading, after the guest):
 
 ## Findings for the kernel
 
+> **2026-12-04, later — the family-break finding below is fixed**, at the
+> owner's word ("I want the `brk` fix"), in two commits on `main`, not
+> pushed: `7878330` the refusal and the attach's gate, `f191db9` the fork's gate.
+> The family's break takes its test over every member's attached segments
+> now, under the arm, and refuses with `brk: segments overlap` (the
+> finding's "small fix", aarch64's twin with it).  Beside it, two races of
+> the same arm were found by reading — a handler runs without
+> `PROC_TABLE` — and closed with one gate: a sibling's `segattach` could
+> land between an arm's test and its mapping, and a sibling's
+> `rfork(RFMEM)` could clone the parent's break and its mapping log at
+> different instants of an arm (the child left with the new break and no
+> grown pages, or the old break with them).  An arm and a join (a member's
+> fork or attach) now exclude each other: a second count, `FAMILY_JOINS`,
+> and two entries that read the other's count and raise their own under
+> the family registry's lock.  Tests: x86_64's four (a real fork; the
+> attach through the dispatcher, from an argument block the log names),
+> aarch64's three (mocks in a family); each of the six was red before its
+> fix.  Verified from clean worktrees at both commits: the kernel host
+> suites (x86_64 272, aarch64 108 and 124), `cargo xtask test` 1,569
+> passed, and the guest gates — the std gate under KVM and TCG, the swap
+> gate, the smoke gate.  Not pushed.
+
 **A family's break maps over a sibling's attached segment — observed, not
-fixed.**  `sys_brk_` checks the caller's attached segments alone
+fixed** (at this summary's writing; see the note above).  `sys_brk_` checks the caller's attached segments alone
 (`break_meets_segment`, plan 09-05: the break cannot grow into an attached
 segment), then `rfmem_brk_set` maps the growth pages into every family
 member through `pml4_map_user`, which replaces a present leaf in place.  A
@@ -293,8 +315,8 @@ the plan named.
 ## Open
 
 - STD-04's tick is the owner's, after plan 09-09 gives `std::sync` its park.
-- The kernel finding above, and whether the family's break should refuse
-  or the sibling's segment should move.
+- The kernel finding above — fixed 2026-12-04 (the note under *Findings
+  for the kernel*): the family's break refuses.
 - A processor count the kernel names, for `available_parallelism`.
 - aarch64: the backend is x86_64's alone (the trampoline's assembly) until
   plan 09-14.

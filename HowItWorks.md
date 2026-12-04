@@ -328,7 +328,12 @@ aarch64 in its smoke gate.
   page cache's reverse map are asserted empty at the reap
   (`PageCache::rmap_count_for`).  A child's parent is named by slot and
   pid (`ParentRef`), never a pointer, and an RFMEM family is read under
-  an arm count (`FAMILY_ARMS`), not through member pointers.  x86_64's
+  an arm count (`FAMILY_ARMS`), not through member pointers.  Since
+  2026-12-04 an arm and a join — a family member's fork or `segattach`,
+  which read what an arm moves — exclude each other (`FAMILY_JOINS`, the
+  two entries under the family registry's lock), and a family's break
+  takes its test over every member's attached segments before it maps.
+  x86_64's
   `kstack::free` zeroes a returned stack slot and releases it in every
   build.  aarch64 gives each table slot a fixed window of kernel VA for
   its stack (`aarch64/src/kstack.rs`: `MAX_PROCS` windows of 32 KiB,
