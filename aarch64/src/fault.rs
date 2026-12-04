@@ -113,7 +113,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         if crate::sharedseg::wait_if_promoting(&proc, page_va) {
             return;
         }
-        if crate::swap_arch::try_cancel_evicting(&mut proc, page_va) {
+        if crate::swap_arch::try_cancel_evicting(&proc, page_va) {
             return;
         }
         let node = LockNode::new();
