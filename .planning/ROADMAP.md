@@ -178,7 +178,7 @@ Plans:
 
 - [ ] **Phase 8: SMP Scale-Out and Deferred Verification** - more than two CPUs under soak, the full arm64 HVF series, WINDOWS items closed
 - [ ] **Phase 9: Milestone STD - libstd_r9 Native Standard Library** - `std` fs, net, thread, sync, process, alloc, time, env over Plan 9 syscalls
-- [ ] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** *(3 of 3 plans executed 2026-12-03 and pushed — 17-03 at `8383fc6`; its follow-ups and the performance reading (to `b64e1ca`) are unpushed, awaiting the owner's push approval, and three `port/src` commits wait on the branch `perf-port` for the owner's approval; `.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md`)* - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
+- [ ] **Phase 17: Memory Reclaim — Eviction, Swap and Large Pages** *(3 of 3 plans executed 2026-12-03 and pushed — 17-03 at `8383fc6`; its follow-ups and the performance reading pushed at the owner's word, `origin/main` = `dabb942`; eight commits above it — A7 closed, the swap gate's post-exit reading fixed, the gate program's two steadings, a test's own defect — are unpushed, awaiting the owner's push word, and two lines of `port/src` wait on the branch `gap-port` for the owner's approval; `.planning/phases/17-memory-reclaim-eviction-swap-large-pages/17-03-SUMMARY.md`)* - the clock sweep in the page cache, anonymous swap to compressed RAM through a kernel pager under a zero-IPI epoch, `#c/swap`, and 2 MiB blocks for dense shared segments
 
 #### Phase 8: SMP Scale-Out and Deferred Verification
 **Goal**: r9 runs on more than two CPUs without deadlock or fault, and the verification the owner deferred to the SMP work is closed.
@@ -254,7 +254,7 @@ Plans:
   4. `#c/swap` reads the donor's status block, `start` kicks the pager, and a boot token sizes the pool.
   5. A frame the pager clears is not overwritten until every CPU has passed the epoch; an explicit unmap still flushes first.
   6. A 2 MiB window of a shared segment takes an aligned block at its 64th fault, one leaf for every holder, on both architectures; it leaves and returns to swap as one unit.
-**Plans:** 3/3 executed and pushed (17-03's three follow-up commits unpushed — awaiting the owner's push approval)
+**Plans:** 3/3 executed and pushed (eight commits after the performance reading unpushed — awaiting the owner's push word)
 
 Plans:
 - [x] 17-01-PLAN.md — The clock sweep in the page cache (`MEM-19`, done 2026-12-02; `b660255`, `25f97d7`, `67b4107`)
@@ -387,7 +387,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
 | 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 7/16 | Paused for Phase 17 (09-01..09-06 + 09-05b done; resumes at 09-07/09-08) | - |
-| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6`; its follow-ups and the performance reading to `b64e1ca` unpushed — awaiting push approval) | - |
+| 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6` and, at the owner's word, to `dabb942` with its follow-ups and the performance reading; eight commits above `dabb942` unpushed — awaiting the push word) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
 | 12. Stage P3 - Track P Complex Userland | v3.3 | 0/TBD | Not started | - |

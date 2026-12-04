@@ -1,25 +1,31 @@
 # Plan 17-03 — The 2 MiB block class: summary
 
-**Status (2026-12-03): EXECUTED, PUSHED and CI green — 33 code commits
-after `0d58675` (`44e11be`..`5667d8f`) and the records commit `8383fc6`;
-`origin/main` = `8383fc6` since the owner's approval.  The three
-`port/src` diffs of the plan (`44e11be`, `4d85b74`, `fd5836f`) were shown
-to the owner and approved before landing; the later commits touch the
-two architectures and the gate's program alone.  GREEN twice on both
-architectures (`boot-r9-swap-x64` KVM ×2 + TCG ×1; `boot-r9-swap`
-aarch64 TCG ×2) on the final commit, all ten regression gates green at
-their stage counts, the large-memory series green at 8G/32G/100G/128G,
-`cargo xtask test` 1,534 passed and 0 failed, the aarch64 host legs 97
-and 113, the three CI clippy legs at the 17-02 warning counts save three
-`port` findings (cleared after the records, `51bdb92`).  MEM-24 ticked,
-with one clause of it amended by this plan and confirmed by the owner
-("fine until we get block-backed swap").  Three follow-up commits made
-after the records (`51bdb92`, `f609e84`, `fbd3da8`, "After the records"
-below) are on `main`, not pushed.  After them the owner's performance
-reading ("The performance reading" below) left the code at `b64e1ca`
-and, with these records, `main` seventeen commits above `8383fc6`; three
-`port/src` commits wait on the branch `perf-port` for the owner's
-approval.  The aarch64 HVF pass is the
+**Status (2026-12-03): EXECUTED and PUSHED — 33 code commits after `0d58675`
+(`44e11be`..`5667d8f`) and the records commit `8383fc6`; the three
+`port/src` diffs of the plan (`44e11be`, `4d85b74`, `fd5836f`) were shown to
+the owner and approved before landing, and the later commits touch the two
+architectures and the gate's program alone.  GREEN twice on both
+architectures (`boot-r9-swap-x64` KVM ×2 + TCG ×1; `boot-r9-swap` aarch64
+TCG ×2) on the final commit, all ten regression gates green at their stage
+counts, the large-memory series green at 8G/32G/100G/128G, `cargo xtask
+test` 1,534 passed and 0 failed, the aarch64 host legs 97 and 113, the
+three CI clippy legs at the 17-02 warning counts save three `port` findings
+(cleared after the records, `51bdb92`).  Then, at the owner's word of 2026-12-03
+("I approve the diffs and the push"), the twenty commits above it — the three
+`port/src` commits of the performance reading ("The performance reading"
+below) among them — so `origin/main` = `dabb942`.  CI on `dabb942`: the
+`gates` workflow green; the `xtask` workflow red in its `tests` job alone
+("Open", below).  On `main`, not pushed, eight commits above it: the fallback
+tier's quota panic (`5012d63`), the look-then-use gap on x86_64 (`d36ad34`)
+and on aarch64 (`6fd3f24`) — A7 closed —, the pager's heavy floor through a
+fork (`aa46221`) and a batch whose deficit is gone by its commit
+(`39adde4`) — the swap gate's post-exit reading —, the gate program's
+two steadings, bigblock's wait for the pager's block (`3fbba68`) and its
+table step made again (`e2c9a44`), and a test's own defect (`0ca2896`).
+One `port/src` diff waits on the branch
+`gap-port` for the owner's approval: the pin counts' orderings.  MEM-24
+ticked, with one clause of it amended by this plan and confirmed by the
+owner ("fine until we get block-backed swap").  The aarch64 HVF pass is the
 owner's.**
 
 ## Task 1: the walkers, read on both architectures
@@ -728,14 +734,17 @@ The rest, by the same marks and the ablations of the day:
     under KVM and once under TCG (36 stages each, the OOM leg among
     them), std-x64 (46) and smoke-x64 (38) all PASS.
 
-### What the reading found in `port/` — the branch `perf-port`
+### What the reading found in `port/` — landed (`aab81ce`, `55fd3ed`, `dabb942`)
 
-`port/src` is the owner's to approve, so none of it is on `main`.  The
-branch is `b64e1ca` plus three commits, each red first, verified together
-on its tip: 324 port tests, Miri over `palloc` (29 passed), the three
-clippy legs at baseline, and the five gates (std-x64 46, the x86_64 swap
-gate under KVM and under TCG 36 each, the aarch64 swap gate 36, smoke-x64
-38).
+`port/src` is the owner's to approve, so the three commits stood on the
+branch `perf-port` until the owner's word of 2026-12-03 ("I approve the
+diffs and the push"), and went to `origin/main` with the stack around them,
+rebased: `5e705f4` is `aab81ce`, `f0deadf` is `55fd3ed` and `3238567` is
+`dabb942` (the bullets below keep the branch's names).  Each red first,
+verified together on the branch's tip: 324 port tests, Miri over `palloc`
+(29 passed), the three clippy legs at baseline, and the five gates (std-x64
+46, the x86_64 swap gate under KVM and under TCG 36 each, the aarch64 swap
+gate 36, smoke-x64 38).
 
 - **`5e705f4` — a page reads back as the kind it was cached as** (a
   defect, found by reading the page cache while measuring it).
@@ -778,55 +787,325 @@ Dropped: `push_attached`'s fresh `Vec` (A4), 537 ns on a cold path
 under `PROC_TABLE` — which the table's rule forbids — or a deferred free
 of the old buffer.
 
-### A hazard by reading, not observed (A7)
+### A7, the look-then-use gap: closed (`5012d63`, `d36ad34`, `6fd3f24`)
 
-The kernel's own accesses to user memory have a look-then-use gap
-against the pager.  `UserSlice::new` validates a range, makes it
-resident, and pins its pages — with no check after the pin.  Between the
-pager's `is_pinned` in Pass A and its `free_frame` in Pass B a frame can
-be pinned: `free_frame` then refuses it, the frame stays `active` for
-good (a leak), and the kernel's write through the alias is lost (the
-page's content went to zram).  A promotion clears every holder's leaves
-with no pin check at all; what protects `UserSlice` there today is the
-`wait_if_promoting` in front of `ensure_user_resident`.
+The kernel's own accesses to user memory had a look-then-use gap against
+the pager: `UserSlice::new` made a range resident and pinned its pages
+with no look after the pin, and a taker looked for pins before it cleared
+a leaf.  Between the pager's look and its clear a pin could arrive: the
+frame went to zram with the kernel's write lost, and stayed `active` for
+good; a promotion cleared every holder's leaves with no look at all.
+Never observed — no gate or run showed either half — and the owner's word
+was "fix the gap".
 
-Not observed: no gate or run has shown either half, and the host tests
-cannot pin the pager's side (no live `PageAlloc` in x86_64's host tests).
-Per the owner's question on such a report: no corruption has been seen;
-the mechanism is as described.
+The finding that shaped the fix: the kernel dereferences user pointers
+through the process's own tables, and a kernel-origin fault on a user
+address parks the kernel (`trap.rs`: "Synchronous exception … dump once,
+then park").  So clear, check and restore is not a protocol — a confirmed
+pin's leaf would be absent for a moment — and the take became *mark, look,
+clear*.  A taker marks every leaf that maps the frame with a software bit
+and leaves it present (`PTE_RETIRING`, bit 11, on x86_64; `ENTRY_RETIRING`,
+bit 55, on aarch64: software's in every configuration), fences, and reads
+the pin counts.  A pin: it marks off, keeps the page resident and takes
+nothing.  None: it clears the marked leaves only.  A pin counts up, then
+reads its leaf back — present, mapping the frame, unmarked — and stands;
+otherwise it unpins, takes the process table as a barrier (every taker
+holds it from its mark to its clear or its let-go), makes the page resident
+again and retries, four times, then `usermem: the pager kept the page`.
+With a taker and a pin on the two CPUs, the taker's mark is ordered against
+the pin's count by the table barrier, and each reads the other's write or
+the other's step: one of the two always sees the other first.
 
-A fix, if the owner wants it before it is seen: `UserSlice` re-reads the
-leaf lock-free after the pin and retries ensure and pin on a miss; and
-every path that clears a leaf — the pager's Pass A at every tier, the
-inline reclaim, the clean sweep, promotion and demotion, the block Pass A
-over its 512 frames — looks for a pin again after the clear and undoes
-its own step when it finds one.  With `3238567` the second look is a
-load.
+The sites: the heavy tier's private and RFMEM pages, the shared tier's
+4 KiB pages and whole blocks, the fallback tier, the inline reclaim
+(`reclaim_own_anon_pages`, `reclaim_own_shared_pages`,
+`page_out_one_block_for_self`), the commit closures of shared pages and
+blocks, the clean sweep's `evict_user_frame`, and a window's promotion
+(`promote_window`: a pinned old page defers it, `PromoteOutcome::Deferred`).
+The block tier reads the pins of all 512 frames; it read the base frame's
+only.  The pins are keyed by frame address; the host suite's mock processes
+have records and no leaves, so there a record stands for a leaf under
+`cfg!(test)`.
+
+Found on the way: the fallback tier's per-process quota clamped
+`(res_len / 32)` into `(2, max_pick - ncand)` and asked `min > max` when
+one pick was left — a panic the control test of the new scan seams met at
+once (`5012d63`, both architectures, the test kept).
+
+Pins: on x86_64 five scan tests red first on the tree before (a pinned
+page kept its leaf; a pinned block was left alone; the clean sweep and a
+commit each left a pinned page resident), and the promotion's deferral red
+("not promoted under the pin"); on aarch64 the take through `take_leaves`
+and `evict_user_frame`.  The suites 262 and 102 at `6fd3f24`; the five
+lint legs at baseline; the six gates on `6fd3f24` (smoke-x64 38, the x86_64
+swap gate 36 under KVM and 36 under TCG, std-x64 46, the aarch64 swap gate
+36, smoke 30), and smoke-x64 with the x86_64 swap gate again on `5012d63`
+alone and on `d36ad34` alone.
+
+**The orderings (the branch `gap-port`, `2c6b71d`, for approval).**  The
+argument above stands on one total order of the taker's mark and fence and
+the pin's count-up and look.  On the hardware it holds as the code stands
+— the count-up is a locked instruction on x86_64, a store-release beside
+`ldar` on aarch64 — and in the memory model `holds` loaded `Acquire` while
+`count_up` was `AcqRel`; the argument wants `SeqCst` on both.  Two lines
+in `port/src/palloc.rs`; 30 `palloc` tests and Miri over the pin tests (27
+passed, seed 0, 821 s, `-Zmiri-ignore-leaks`).
+
+Residuals, by reading: the fork's copy arm pins a source frame without
+the confirming look (the worst case a frame the pager cannot free, never
+corruption); a pin taken on a frame in the nanoseconds of its freed window
+can make one later free refuse (one leaked frame); a demotion keeps frames.
+
+
+### The swap gate's post-exit reading: a fork window in the pager (`aa46221`)
+
+`#c/swap` after swapstress exits read `4/2048` or `7/2048` instead of
+`0/2048`, about one run in fifteen on every tree ("Open", before).  The
+owner's word: "swapstress should have consistent exits, so this smells like
+an issue, I think it should exit 0".  swapstress itself does: it exits 0
+in every run, and the pages left were other processes'.  Measured in three
+steps:
+
+1. *Whose pages.*  swapstress releases every unit of its own (a hunt of
+   sixteen with the owners of the stored units printed at each reading,
+   `post/resid-a`); the pages left were `rc`'s and `paqfs`'s — three and
+   four of their cold stack pages (`0x7fff_ffff_e4000` and below), taken in
+   the last moments of swapstress's run.
+2. *Which tier.*  Not the fallback tier: a summary printed whenever it took
+   a page showed nothing in thirty runs, one of which read `4/2048`
+   (`post/fix/fallback-hunt`).  The heavy tier took them, under three guests
+   beside: `part1 took 3 from pid=5 name=rc res=103 heavy_floor=102 …
+   largest log pid=76 res=409`, and `4 from pid=4 name=paqfs res=129
+   heavy_floor=84 … largest log pid=76 res=336` — three runs of sixty, each
+   of them a `7/2048` or `4/2048` reading.  `dabb942` under two guests: one
+   of forty.
+3. *Why then.*  The lines land between `swapstress: verified 5732 pages` and
+   `fork child verified 64 pages`: inside Step B's `rfork(RFPROC)`.  A fork
+   without RFMEM is an eager page-for-page copy, and under pressure each
+   copy's frame comes from the parent's own pages (D-10's self-reclaim): the
+   parent's log falls from about 2,576 to 336 as the copy goes, while the
+   child's, which is what those pages became, counts for nothing until the
+   fork is done.  A pager pass in that window sees the largest log at
+   336–409 pages, makes a floor of 84–102, and `rc` (103 resident pages) and
+   `paqfs` (129) stand above it.
+
+The fix: `rfork_clone` marks the copy in flight, per CPU, with its pid and
+what the process had resident when the copy began (`swap_arch::FORK_IN_FLIGHT`,
+held to the child's enqueue); a pass under the mark keeps a quarter of that
+in its heavy floor, counts the forking process heavy whatever it holds now,
+and holds its fallback tier while the fork began with more than the table
+shows.  A fork that began small, or none, changes nothing.  Red on x86_64:
+with the fork in flight and the forker out of pages, the fallback tier took
+the bystander's page (1 where 0 was due); green, and the fork done, the
+bystander's page is the fallback tier's as before.  aarch64 has the same
+scan and no leaf for a mock's page on the host: its pins are the floor's
+arithmetic (red: `(84, false)` for the fork window) and the mark's
+mechanics.  Host suites 263 and 104; the gates on `aa46221`: smoke-x64 38,
+the x86_64 swap gate 36 under KVM and 36 under TCG, std-x64 46, smoke 30;
+the aarch64 swap gate once in five alone (a flake of its own, "The gate
+program's two steadings", below).
+
+Measured in the gate, three guests beside, sixty runs on `aa46221` with a
+print whenever the heavy tier took a page from a process with fewer than
+512 pages (`post/fix/fallback-hunt-{fixa,fixb,fixc}`): fifty-nine read
+`0/2048`, and both takes inside a fork were the forker's own pages —
+`part1 took 4 from pid=76 name=swapstress res=484 heavy_floor=815
+fork_entry=3261`, and once 13 at `fork_entry=3263` — never a bystander's.
+The sixtieth (`fixc` run 18) read `4/2048`, with
+no fork in flight: `part1 took 4 from pid=4 name=paqfs res=129
+heavy_floor=104 fork_entry=0 largest log pid=76 res=417`, between `fork
+child verified 64 pages` and `process 77 exited`.  The second window.
+
+### The second window: the fork's child exits (`39adde4`)
+
+The fork's child exits as soon as it has verified its pages.  Its records
+go as it releases them, and its frames count for the pool again only when
+the epoch quarantine drains; in between the largest log is the parent's
+(about 400 pages), the heavy floor about a hundred, and `rc` and `paqfs`
+stand above it.  Pass A marked their pages, the epoch was waited for —
+which is when the quarantine drains — and Pass B paged them out for a
+deficit that was gone.
+
+The rule: *a batch whose deficit is gone by its commit takes nothing*.  One
+reading of `deficit_to_target()` after `wait_for_epoch`; when it is 0,
+every candidate and block Pass A marked is restored as a refused commit
+restores it (`restore_pass_b_candidate`, `restore_pass_b_block`) and the
+pass returns 0.  No lock and no state are new — the reading is the pool's,
+taken for a read as the pager's loop takes it at the head of every pass.  A
+faulter waiting the while gets its frame at its next poll from the pool, as
+it does whenever no deficit stands.  A deficit that shrank but stands is
+answered by the whole batch, as before.
+
+Red on x86_64 (`post/fix/RED-pressure-x64.log`: `nothing goes out: left 1,
+right 0`): with the pressure marked gone through a test seam, a scan over a
+private page returns 0; its leaf stands with its accessed bit, as a refused
+commit leaves it; its record stays; nothing is left `evicting` and nothing
+is swapped; the next scan is the page's second chance and the one after
+pages it out.  (The pin's tail asked the very next scan to take the page
+the first time: wrong, and corrected before the commit.)  aarch64 has the
+same guard; its host has no page tables and no scan over a mock's page, so
+its pin is the seam (`a_batch_s_pressure_is_the_test_s_word`).  Host
+suites x86_64 264, aarch64 105; the six gates on `39adde4`: smoke-x64 38,
+the x86_64 swap gate 36 under KVM and 36 under TCG, std-x64 46, the aarch64
+swap gate 36, smoke 30.
+
+Measured as before, sixty runs with a print at every commit — the deficit
+at the batch's entry and at its commit, the batch's size and its private
+candidates' pids (`post/fix/fallback-hunt-{pga,pgb,pgc}`,
+`pg-tally.py`): fifty-eight runs read `0/2048`; two died earlier, at
+bigblock's Step 5 ("The gate program's two steadings").  The guard fired in
+67 of 5,273 commits, about once a run, each time with a deficit of 1 to 523
+at entry and 9,158 marked pages put back in all.  In no run did a committed
+batch hold a page of `rc` or `paqfs`.  In one run (`pgc` 17) the batch held
+exactly the pages of the window: `part1 took 4 from pid=4 name=paqfs
+res=129 heavy_floor=99 fork_entry=0 largest log pid=76 res=397`, then
+`passB entry=383 commit=0 ncand=9` — `rc`'s three pages, `paqfs`'s four,
+the parent's two — then `process 77 exited`.  All nine went back; the
+reading was `0/2048`.  Without the guard that is the `7/2048`.
+
+**Not taken: the pager bringing zram home (the branch `bring-home`,
+`064c5a2`, kept and not landed).**  Built first, as the direct way to a
+quiet reading: with memory plentiful and nothing to reclaim, the pager
+decompressed up to a batch of stored pages into frames of their own and
+parked each as `Resident(pa)` — the shape an RFMEM sibling's page-in leaves
+— for its owner's next touch, which maps it without decompressing.  It did
+what it was for: nineteen of twenty runs read `0/2048` with `bytes=0
+arenas=0`.  The twentieth read `18446744073709551615/2048 swap`: a slot
+freed twice.  A release (`drain_span`, `destroy_owner`) drains `swapped`
+with no look at `paging_in`, so it freed a unit's slot while the pager was
+between `begin_page_in` and `park_resident`, whose `aliases.release` then
+freed it again (`SwapAliases::release` answers `true` for a handle it does
+not know): the inline-fill counter wrapped.  An arena slot reallocated in
+between would have lost its unit; none was seen.  Three defects beside it: a
+stale shared count on a fresh frame (a `share_anchor` assertion, one run in
+eight under TCG, not once in seven with the counts shadowed and every free
+checked); bigblock's frame accounting under a pager that never parks while
+anything is stored (`segdetach returned 16 frames for a page and its
+table`); and by reading, the `Resident` arm's RFMEM branch takes a
+private-space unit of a process in an RFMEM family and leaves a count of one
+behind.  A parked page is also one the pager cannot take back.  Declined on
+the owner's standard — a mechanism is to be shown not "slow and expensive",
+and to bring only "bugs, locks and latency" — this one brought a double
+free and unmakeable frames, for a reading.
+
+### The gate program's two steadings (`3fbba68`, `e2c9a44`)
+
+Neither is the kernel's; both are the gate's program reading counters while
+the pager runs under the guest's own pressure.
+
+**bigblock waits, within a bound, for the pager's block (`3fbba68`).**  The
+aarch64 swap gate under TCG failed at `bb-swap` — `bigblock: FAIL: expected
+whole-block swap (block_out=0->0 block_in=0->0)` — on `dabb942` three runs
+in eight beside another guest and green in CI's one run, and on `aa46221`
+one in five alone.  An instrumented tree prints the mechanism: the first
+five promotions of Step 2 assemble their blocks out of free 4 KiB frames
+(3,198 free, then 2,686, 2,174, 1,662, 1,150; no free block, no deficit, so
+no page-out), and every promotion after that answers `NoBlock`
+(`pagealloc::allocate_physblock` fails, and a window's promotion pages
+nothing out for itself), while the program's touches drive the pool down.
+The pager clears a block's accessed bits on one pass and takes the block on
+the next, once a deficit exists: when the deficit appeared one window
+before the last (451 free, a deficit of 163) five blocks went out in time;
+when it appeared at the last window (409 free, a deficit of 205) the
+counters were read before the pager's second pass.  The edge is about forty
+frames wide, and it closed when `6bd3ee3` began to return the page tables
+of the 48 forked children (about 290 frames), which had made the pressure a
+window early: ten of ten had passed on the strength of it.  Step 2 now
+waits for the pager's first block before it reads the counters, for at most
+three seconds; the bound keeps a missing page-out a failure and not a hang.
+Green: the aarch64 swap gate under TCG, two guests at a time, sixteen of
+sixteen (block_out 2 to 5, promotions 5 to 6); the x86_64 gates on the same
+tree (the swap gate 36 under KVM and 36 under TCG, smoke 38, std 46).
+
+**bigblock's table step is made again (`e2c9a44`).**  Step 5 (MEM-24)
+reads the used count, attaches one `memory` page in a 2 MiB window of its
+own, touches it, and reads again: the page and its table page, two to four
+frames with the window's upper tables; the detach is to return the page and
+the table, exactly two.  Its comment held that nothing else moves the count
+between the readings; under a loaded host the pager does — it frees what it
+paged out as the quarantine drains — in three runs of about a hundred on
+`6fd3f24` under three guests (`one page took 0 frames, not 2 to 4 (3477
+3470)`, `segdetach returned 6 frames for a page and its table (3478 3481
+3475)`), none in forty on `dabb942` under two, and in two of the sixty on
+`39adde4` (`(3488 2980)`: a block's frames; `segdetach returned 1 frames
+… (3478 3481 3480)`).  An attempt whose counts are off is made again, up to
+eight times, each attempt's readings kept in the log; the pass line is as
+before.  The retry forced once in a scratch tree, the first attempt refused
+on purpose (`post/fix/gates/tableforce-swap64.out`): `table attempt 0:
+touch=3 (2 to 4 due), back=2 (2 due), used 3014 3017 3015); made again`,
+then `table ok (touch=2 back=2)`, the gate's 36 stages.  The six gates on
+`e2c9a44` from a clean checkout: smoke-x64 38, the x86_64 swap gate 36
+under KVM and 36 under TCG, std-x64 46, the aarch64 swap gate 36, smoke
+30.  And the final tree under three guests beside, sixty runs of the x86_64
+swap gate (`post/fix/fallback-hunt-t5{a,b,c}`): sixty at `0/2048`, no
+failed stage, the step needing no second attempt in them.
+
+### The test leg: an epoch test answered by its neighbours (`0ca2896`)
+
+`cargo xtask test` went red on the final tree with one test, on a quiet
+host: `smp::epoch_wait_tests::an_epoch_waiter_asks_the_other_cpus_before_it_sleeps`
+(`(2, 10141, false)` for `(2, 16384, true)`) — the test `d80716c` brought,
+seen twice before under a load and passed over as one.  It is the test's
+own: its "never answers" arm was no hook, and with no hook the port
+answers from its own epoch, which is every test's — the scans of other
+tests request theirs while this one spins, and once seven had been
+requested epoch 7 had passed.  Most likely CI's red `tests` job on
+`dabb942` too.  Never is a hook that answers false, and the test requests
+seven epochs first so that the port's answer would have been "passed":
+red on the tree before with `(2, 0, false)`.  `port::smp`'s own
+parallel-test flake ("Open") is its sibling in shape and is not this one.
+
+**Verification of the code tip** (`0ca2896`; its difference from `e2c9a44`
+is inside a test module): the six gates as above; `check` and the three
+clippy legs at the counts of `6fd3f24` (x86_64 16 and 32 warnings, aarch64
+49, port 43); `cargo xtask test` 1,552 passed, 0 failed, 4 ignored; the
+host suites x86_64 264 and aarch64 105.
+
+perfbench at the std gate's boot (x86_64 KVM, debug builds, medians of
+three runs, two boots of each tree back to back; `post/perf-pb{1,2}-{base,tip}.txt`):
+pwrite 100 B 609 and 605 on `dabb942` against 711 and 691 on the tip — the
+pin's read of its leaf back, one walk of the table for each of a syscall's
+two pinned pages: about 95 ns, 15 per cent, on a small-buffer syscall, and
+no lock (still 36 per cent under the 1,102 before Phase 17); pwrite 4 KiB
+653 and 658 against 709 and 693; every other line within the spread of two
+boots of one tree (a shared segment's first touch: 1,444 and 1,614 on one
+tree).  Not built: the pin could take its leaf's slot from the walk
+`ensure_user_resident` already makes — one load in place of a walk.
 
 ## Open
 
-1. **The swap gate's post-exit reading** (above, counted): `#c/swap`
-   reads `4/2048` or `9/2048` stored after swapstress exits, about one
-   run in fifteen, on every tree since the baseline.  The shape of pages
-   the pager paged out under swapstress's fork leg and that belong to
-   processes still alive; which process owns them was not measured.  The
-   driver requires `0`.  The owner's word on the expectation is open.
-2. **The branch `perf-port`** (`5e705f4`, `f0deadf`, `3238567` on
-   `b64e1ca`): three `port/src` diffs for the owner's approval.  With
-   them a syscall over a user buffer costs less than before Phase 17.
-3. **A7, the look-then-use gap** (above): not observed; the fix design is
-   written down for the owner's decision.
-4. **`port::smp`'s parallel-test flake**: `cargo xtask test` failed in
-   its `port` leg twice on 2026-12-03 on
+1. **CI on `dabb942`**: the `xtask` workflow's `tests` job red; its log wants
+   admin rights this token lacks.  Most likely the epoch test of `0ca2896`
+   ("The test leg", above), which failed here on a quiet host on a tree
+   built on `dabb942`; the push of these commits will say.
+2. **The branch `gap-port`** (`2c6b71d`, on `6fd3f24`): the pin counts'
+   `SeqCst`, two lines in `port/src/palloc.rs`, for the owner's approval.
+   It rebases clean on the tip (`palloc.rs` is untouched above `dabb942`).
+3. **`port::smp`'s parallel-test flake**: `cargo xtask test` failed in its
+   `port` leg twice on 2026-12-03 on
    `smp::tests::request_shootdown_flushes_pending_epoch_before_pre_acking_self`
    (`pending epoch requires a full flush on the initiator`), green in the
-   runs after each; on the branch's tree, two of four full `port` runs in
-   one sitting — while Miri and a gate were running on the host — and
-   none of the eleven runs after.  A parallel test's epoch leaking into
-   this one, the shape 17-02's record already names; not reproduced at
-   will, so no fix was guessed.
-5. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+   runs after each; on the `perf-port` tree, two of four full `port` runs in
+   one sitting — while Miri and a gate were running on the host — and none
+   of the eleven runs after.  A parallel test's epoch leaking into this one,
+   the shape 17-02's record already names.  The x86_64 test taken for its
+   sibling was
+   its own defect (`0ca2896`); whether this one is too — a parallel test's
+   epoch under its hands — is not yet read.  Not reproduced at will, so no
+   fix was guessed.
+4. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+5. **By reading, not observed**: the fork's copy arm pins without the
+   confirming look; a pin in a frame's freed window; and with bring-home
+   declined, a page the pager takes from a process beside a heavy one stays
+   in zram until its owner touches it — as it was.
 
-Closed since the last records: the wedge before `dirtied` (`b96e251`),
-aarch64's page tables (`6bd3ee3`), the OOM leg's livelock (`af79eac`),
-and the waiter rule's reach into the block walk (`b64e1ca`).
+Closed since the last records: A7 (the three commits above), the swap
+gate's post-exit reading (`aa46221`, `39adde4`: of the hundred and twenty
+loaded runs on trees with both, the hundred and eighteen that reached the
+reading read `0/2048`, and the other two died at the gate program's Step 5
+before it was steadied), the aarch64 gate's whole-block
+flake (`3fbba68`), bigblock's table step under a loaded host (`e2c9a44`),
+the epoch waiter's test (`0ca2896`), the
+wedge before `dirtied` (`b96e251`), aarch64's page tables (`6bd3ee3`),
+the OOM leg's livelock (`af79eac`), and the waiter rule's reach into the
+block walk (`b64e1ca`).

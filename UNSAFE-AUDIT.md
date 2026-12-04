@@ -1076,6 +1076,33 @@ Measured with the comment-stripping scan on `328e0f9` and `e3a4b2e`, before and 
   the workspace's deny cannot reach an example crate, and the floor's own deny is a lint
   only the compiler's crates know.  It compiles inside no kernel count.
 
+### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
+A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,
+`aa46221`, `39adde4`, with the gate program's `3fbba68` and `e2c9a44` and a
+test's `0ca2896`, which hold none)
+
+- **No production `unsafe` is new in `port/`, `ds/`, `xtask` or the gate's
+  program**, and no `unsafe fn` in either kernel.  What moved is the takers'
+  step on the leaf: *mark, look, clear*.
+- x86_64: `proc.rs` gains three blocks — `pte_retire_with` (the mark: a bit
+  set in a leaf that stays present), `pte_clear_retiring` (the clear of the
+  marked leaves) and `pte_unretire` (its undo, as a refused commit's) — each
+  a cast of an 8-byte-aligned leaf entry in a live page table to an
+  `AtomicU64`, each with its SAFETY comment.  `swap_arch.rs` holds what it
+  held.
+- aarch64: `fault.rs` gains one (`leaf_holds`: a leaf read under the mark),
+  and the clear of marked leaves stands in `swap_arch.rs` in place of the
+  one `proc.rs` and `sharedseg.rs` each had (`leaf_retire_sized`,
+  `leaf_clear_retiring_sized`, `leaf_unretire_sized`): 43 → 42, 18 → 19,
+  15 → 14, 2 → 3.
+- The fork mark (`aa46221`) and the pressure-gone guard (`39adde4`) are
+  plain atomics, a thread-local test seam and one call into the pool: none.
+- Counted by a comment-stripping scan of `unsafe` tokens outside the
+  `cfg(test)` modules, `dabb942` against the code tip `0ca2896`: x86_64 `proc.rs` 48 →
+  51 and every other file as it was; aarch64 as above; `port/src/palloc.rs`,
+  `pageout.rs`, `swap.rs` 0 → 0.  In tests: x86_64's suite gained the scan
+  pins over mock leaves (264 passed), aarch64's the seam's pin (105).
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

@@ -417,6 +417,26 @@ aarch64 in its smoke gate.
     `#c/swap` serves the donor's 7-line status block plus `zram:` and `pager:`
     lines, accepts idempotent `"start"`, and refuses decimal fds after an
     `iseve()` check.
+- **The take** (17-03, after its records: `d36ad34`, `6fd3f24`, `aa46221`,
+  `39adde4`): the kernel's own accesses to user memory pin frames, and the
+  pager's take had a look-then-use gap against them.  A taker now *marks,
+  looks, clears*: it sets a software bit in every leaf that maps the frame
+  and leaves it present (`PTE_RETIRING`, bit 11, on x86_64; `ENTRY_RETIRING`,
+  bit 55, on aarch64), fences, and reads the pin counts; a pin it finds, it
+  lets go (the mark off, the page resident); none, it clears the marked
+  leaves only.  A pin counts up, then reads its leaf back — present, mapping
+  the frame, unmarked — and stands; otherwise it unpins, takes `PROC_TABLE`
+  as a barrier (every taker holds it from its mark to its clear or its
+  let-go), makes the page resident again and retries, four times.  The
+  sites are every tier's Pass A, the inline reclaim, the clean sweep, the
+  commit closures, and a window's promotion (a pinned old page defers it).
+  Two rules of a pass keep the small processes' pages where they are.  A
+  fork in flight keeps a quarter of what the forking process began with in
+  the heavy floor and holds the fallback tier: an eager fork copies
+  page-for-page out of the parent's own pages, and the parent's log falls
+  as the copy goes.  And a batch whose deficit is gone by its commit takes
+  nothing — one reading of the deficit after the epoch wait, and every
+  marked leaf goes back as a refused commit leaves it.
 - **The 2 MiB block class** (17-03, `MEM-24`, D-06/D-14): a dense shared
   segment runs on 2 MiB pages, built as allocation and not as a collapse —
   nothing waits for 512 four-KiB pages to happen to be contiguous.

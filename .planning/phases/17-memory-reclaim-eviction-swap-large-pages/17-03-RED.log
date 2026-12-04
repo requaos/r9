@@ -427,3 +427,231 @@ assertion `left == right` failed: past the limit
 `a_reseed_drops_every_pin_of_every_chunk` passes on both trees: it holds
 what must not change.  GREEN (`post/fix/green-b8-2.log`): 324 passed, 1
 ignored.
+
+## After the records: A7 closed, the fork window, the second window (2026-12-03)
+
+### The fallback quota (`5012d63`): red — the control test of the scan seams, on the tree before
+
+`the_scan_takes_an_unpinned_private_page` is the control the scan's pins
+stand on: through the real scan, the fallback tier takes a small process's
+page.  On the tree before, it met the tier's quota first
+(`post/fix/red-gap-x64-one.log`):
+
+```
+swap_arch::tests::the_scan_takes_an_unpinned_private_page
+panicked at x86_64/src/swap_arch.rs:2190:45:
+min > max. min = 2, max = 1
+```
+
+`(res_len / 32).clamp(2, max_pick - ncand)` with one pick left.  The quota
+never exceeds the picks left now, on both architectures; the test stayed.
+
+### The take on x86_64 (`d36ad34`): red on the tree before
+
+The scan through its real seams (`post/fix/RED-gap-x64-scan.log`: six
+passed, five failed):
+
+```
+a_page_pinned_under_the_scan_keeps_its_leaf
+  nothing goes out under the pin: left 1, right 0
+a_shared_page_pinned_under_the_scan_keeps_its_leaves
+  nothing goes out under the pin: left 1, right 0
+a_block_with_a_pinned_frame_inside_is_left_alone
+  a frame inside the block is pinned: the block stays
+the_clean_sweep_leaves_a_pinned_page_mapped
+  pinned: left alone: left Dropped(Some(268447744)), right Skipped
+a_commit_that_finds_a_pinned_leaf_leaves_the_page_resident
+  refused under the pin: left SwappedOut, right Canceled
+```
+
+The promotion (`post/fix/RED-gap-x64-promote.log`):
+
+```
+sharedseg::tests::a_pinned_old_page_defers_the_promotion
+not promoted under the pin
+```
+
+The pin (`post/fix/RED-gap-x64-pin.log`):
+
+```
+a_pin_reads_the_leaf_back_and_asks_again_for_a_page_taken_under_it
+  resident once more after the take: left 1, right 2
+a_pin_waits_out_a_marked_leaf                   left 0, right 1
+a_pin_gives_up_on_a_page_the_pager_keeps            the pager kept the page
+```
+
+GREEN (`post/fix/green-gap-B-x64-all.log`, `green-gap-C-a64.log`): x86_64
+262 passed, aarch64 102.
+
+### The fork window (`aa46221`): red on the tree before
+
+x86_64 — the scan over two processes with the fork marked in flight and
+the forker out of pages (`post/fix/RED-fork-x64.log`):
+
+```
+a_fork_in_flight_keeps_the_pager_off_the_bystanders
+  nothing more while the fork lasts: left 1, right 0
+```
+
+The fallback tier took the bystander's page.  aarch64 — the floor's
+arithmetic (`post/fix/RED-fork-a64.log`):
+
+```
+a_fork_in_flight_raises_the_floor_and_holds_the_fallback
+  the fork window: left (84, false), right (644, true)
+```
+
+GREEN (`post/fix/green-fork-x64-all.log`, `green-fork-a64-all.log`):
+x86_64 263 passed, aarch64 104.
+
+### Bring-home (the branch `bring-home`, not landed): its pin, red on a stub
+
+```
+a_compressed_page_comes_home_when_memory_is_plentiful
+  the one unit comes home: left 0, right 1
+```
+
+(`post/fix/RED-home-x64.log`.)  Green on the branch; the branch declined
+for what the gates found under it ("Not taken", in the summary).
+
+### The swap gate's post-exit reading: red in the gate, and green after
+
+The reading, on `6fd3f24` with a print at every page the heavy tier took
+from a process with fewer than 512 pages (`post/fix/fallback-hunt-{a,b,c}`,
+three guests beside): three runs of sixty read `7/2048`, `7/2048` and
+`4/2048`, and each held its print:
+
+```
+SCRATCH part1 took 3 from pid=5 name=rc res=103 heavy_floor=102
+  largest log pid=76 res=409 ncand=3
+SCRATCH part1 took 4 from pid=4 name=paqfs res=129 heavy_floor=84
+  largest log pid=77 res=2576 ncand=7
+```
+
+The same print in `aa46221`, the same three guests
+(`post/fix/fallback-hunt-{fixa,fixb,fixc}`): fifty-nine runs of sixty read
+`0/2048`, and both takes inside a fork were the forker's own pages —
+`part1 took 4 from pid=76 name=swapstress res=484 heavy_floor=815
+fork_entry=3261`, and once 13 at `fork_entry=3263`.  The sixtieth (`fixc`
+run 18) read `4/2048` with no fork in flight:
+
+```
+SCRATCH part1 took 4 from pid=4 name=paqfs res=129 heavy_floor=104
+  fork_entry=0 largest log pid=76 res=417 ncand=4
+```
+
+between `fork child verified 64 pages` and `process 77 exited`.  The second
+window, next.
+
+### The second window (`39adde4`): red on the tree before
+
+x86_64 — the scan over a private page with the pressure marked gone
+(`post/fix/RED-pressure-x64.log`):
+
+```
+a_batch_whose_pressure_is_gone_by_its_commit_takes_nothing
+  nothing goes out: left 1, right 0
+```
+
+GREEN (`post/fix/green-pressure-x64-all.log`, `green-pressure-a64-all.log`):
+x86_64 264 passed, aarch64 105.
+
+In the gate, three guests beside, on `39adde4` with a print at every
+commit — the deficit at the batch's entry and at its commit, and the
+batch's pids (`post/fix/fallback-hunt-{pga,pgb,pgc}`, `pg-tally.py`): the
+pass at the window, `pgc` run 17:
+
+```
+SCRATCH part1 took 4 from pid=4 name=paqfs res=129 heavy_floor=99
+  fork_entry=0 largest log pid=76 res=397 ncand=7
+SCRATCH part1 took 2 from pid=76 name=swapstress res=397 heavy_floor=99
+  fork_entry=0 largest log pid=76 res=397 ncand=9
+SCRATCH passB entry=383 commit=0 ncand=9 nblocks=0
+  who=[(5, false), (5, false), (5, false), (4, false), (4, false), (4, false), (4, false), (76, false), (76, false)]
+process 77 exited: ""
+...
+0/2048 swap
+```
+
+Fifty-eight runs read `0/2048`; the guard fired 67 times in 5,273 commits;
+no committed batch held a page of `rc` or `paqfs`.  Two runs died earlier,
+at bigblock's Step 5 (next).
+
+### The aarch64 gate's whole-block swap (`3fbba68`): red on the pushed tip
+
+```
+bigblock: FAIL: expected whole-block swap (block_out=0->0 block_in=0->0)
+error: swap-r9 FAILED (capture: .../swap-r9.log)
+```
+
+`dabb942` under TCG beside another guest: three of eight
+(`post/fix/a64base/summary.txt`, runs 2, 5 and 7).  `aa46221` alone: one of
+five (`post/fix/a64rep/summary.txt`, run 4).  The instrumented tree, with
+the pool's readings at every window, failed two of six the same way and
+printed why (`post/fix/a64scr2`): every promotion after the fifth answered
+`NoBlock`, and the deficit came at the last window — 409 free against a
+target of 614 — where a passing run had had it one window earlier (451
+free) and five blocks out.
+
+Green with the wait: sixteen of sixteen, two guests at a time
+(`post/fix/bbfix/summary.txt`):
+
+```
+A1 rc=0 bigblock: swap ok (block_out=4 block_in=2 promotions=6)
+...
+B8 rc=0 bigblock: swap ok (block_out=3 block_in=2 promotions=5)
+```
+
+### bigblock's table step (`e2c9a44`): red under a loaded host
+
+```
+bigblock: FAIL: one page took 0 frames, not 2 to 4 (3488 2980)
+bigblock: FAIL: segdetach returned 1 frames for a page and its table (3478 3481 3480)
+swap-r9-x64 FAIL (bb-table) — bigblock faulted/failed
+```
+
+(`post/fix/fallback-hunt-pga/run-5.out`, `fallback-hunt-pgb/run-3.out`, on
+`39adde4` under three guests; before them three of about a hundred on
+`6fd3f24` — `(3477 3470)`, `(3513 3513)`, `returned 6 frames … (3478 3481
+3475)` — and none of forty on `dabb942` under two.)  In the second of the
+two a `SCRATCH passB` print lands on the step's own line: a pager pass at
+the moment of the reading.
+
+Green with the step made again.  The retry forced once in a scratch tree,
+the first attempt refused on purpose (`post/fix/gates/tableforce-swap64.out`):
+
+```
+bigblock: table attempt 0: touch=3 (2 to 4 due), back=2 (2 due), used 3014 3017 3015); made again
+bigblock: table ok (touch=2 back=2)
+== swap-r9-x64 PASS
+```
+
+And the final tree under three guests beside, sixty runs
+(`post/fix/fallback-hunt-t5{a,b,c}`): sixty at `0/2048`, no failed stage,
+no second attempt needed.
+
+### The epoch waiter's test (`0ca2896`): red on a quiet host, and pinned
+
+`cargo xtask test` on the tree at `e2c9a44`, the host quiet
+(`post/fix/tip-test.log`):
+
+```
+test smp::epoch_wait_tests::an_epoch_waiter_asks_the_other_cpus_before_it_sleeps ... FAILED
+assertion `left == right` failed
+  left: (2, 10141, false)
+ right: (2, 16384, true)
+```
+
+The test's own: "never answers" was no hook, and the port answered from its
+own epoch, which other tests' scans raise.  Pinned by requesting seven
+epochs first — red on the tree before (`post/fix/RED-epoch-x64.log`):
+
+```
+  left: (2, 0, false)
+ right: (2, 16384, true)
+```
+
+Green (`post/fix/GREEN-epoch-x64.log`, `green-epoch-x64-all.log`): the two
+waiter tests, and the x86_64 suite 264 passed.  `cargo xtask test` on the
+tip (`post/fix/tip2-test.log`): 55 legs, 1,552 passed, 0 failed, 4 ignored;
+`check` and the three clippy legs at the counts of `6fd3f24`.
