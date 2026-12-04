@@ -1102,6 +1102,17 @@ test's `0ca2896`, which hold none)
   51 and every other file as it was; aarch64 as above; `port/src/palloc.rs`,
   `pageout.rs`, `swap.rs` 0 → 0.  In tests: x86_64's suite gained the scan
   pins over mock leaves (264 passed), aarch64's the seam's pin (105).
+- **2026-12-04, after the push** — `299597f` (two orderings), `0d6fd0c`
+  (what `pte_clear_retiring` returns), `9ce923b` (the fork's arms:
+  `proc::pin_source`, which reads the leaf through `leaf_holds` and holds
+  no `unsafe` of its own; `try_cancel_evicting` takes `&Proc`; `FramePin`
+  is the host tests' own count), `7971304` (two expect drivers), `4e10cac`
+  (two call sites): none new, in either kernel or `port/`.  The same scan,
+  `0ca2896` against `4e10cac`:
+  x86_64 `proc.rs` 51, `swap_arch.rs` 11, `pagealloc.rs` 2, `usermem.rs` 7;
+  aarch64 `proc.rs` 42, `swap_arch.rs` 19, `fault.rs` 3;
+  `port/src/{palloc,pageout,swap,smp}.rs` 0 — every one as it was.  In
+  tests: x86_64's suite 266, aarch64's 105.
 
 ## ds/ and crypto/ (Phase 3)
 

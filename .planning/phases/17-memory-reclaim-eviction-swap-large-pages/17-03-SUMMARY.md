@@ -1072,40 +1072,186 @@ boots of one tree (a shared segment's first touch: 1,444 and 1,614 on one
 tree).  Not built: the pin could take its leaf's slot from the walk
 `ensure_user_resident` already makes — one load in place of a walk.
 
+### The fork's arms: look, pin, look again (`299597f`, `0d6fd0c`, `9ce923b`) (2026-12-04)
+
+The owner's word: "please push and approve the gap-port. For completeness
+before we resume phase 9, can we look at `port::smp`'s own parallel-test
+flake and just sort out if 'fork's copy arm pins without the confirming
+look'".  The nine commits were pushed (`origin/main` = `71aa5f6`), the
+branch `gap-port` landed as `299597f` (six gates, five legs; Miri over the
+pin tests 27 passed), and the reading of "Open" 5 became an observation.
+
+**The leak, observed.** `rfork_copy_mapping` pinned the parent's frame
+and looked at the mapping record alone.  A pin taken after the pager's
+look at the counts stood on a page the pager was about to commit: Pass B
+removed the record, and `free_phys_page` — which never frees a pinned
+frame — refused it: `proc: deallocate page …: NotAllocated`.  Nothing
+freed it after.  In the x86_64 swap gate on `299597f`, under TCG, three
+guests beside: 68 runs reached swapstress and 16 refused 28 frees, five
+at most in a run (`post/fix/leak-t{a..i}`).  An instrumented tree printed
+ten of them (`leak-scratch.py`: the call site, the pin state, the fork
+mark): each the pager's own Pass B free (`swap_arch.rs:2461`), a fork in
+flight, the frame pinned at the print in eight.  swapstress forks
+without RFMEM, so the arm was the copy arm.
+
+**aarch64, worse and silent.** Its `swap_arch::free_phys_page` drops the
+result.  With a print put in (a scratch tree): 24 gates on `299597f`
+refused 575 frees in 15 of them, eight to eighty-six in a run, every one
+the pager's Pass B free (`swap_arch.rs:2343`), the frame pinned at the
+print in 546 of the 575 (`post/fix/leak-ab{1,2,3}`).
+
+The bytes were right in both: a pinned frame is not handed out again,
+the parent's page comes back from zram, and the children verified their
+pages.  A frame lost to the pool, and no more seen.  The share arm
+(RFMEM) had the same window and worse at the end of it — it maps the
+frame into the child's table, and the commit then frees a frame the
+child maps — read, not seen: no gate program forks with RFMEM under a
+pager busy at its commit.
+
+**The first cut met a mark the sweep had left (`0d6fd0c`).** With the
+copy arm reading its leaf back, an ordinary fork failed: `rc: try again:
+rfork: the pager kept the page`, on KVM and TCG.  The leaf stood —
+present, mapping its frame, `evicting=false swapped=false` — with
+`PTE_RETIRING` set and no taker in flight.  The clean sweep's two aborts
+(a holder's leaf not there to clear, a leaf the CPU has dirtied) put
+back what `pte_clear_retiring` returned, and that was the entry with the
+mark still in it; from `d36ad34` on.  From then on `leaf_holds` was false
+for that leaf: no syscall's pin and no fork's stood on the page, and each
+of the pin's four tries waited the pager out for a taker that was not
+there.  In 553 saved logs no syscall printed it; the fork's confirming
+look found it at once.  On the pushed tip it is the same: a syscall's
+pin on such a leaf fails after four tries.  The clear returns the entry
+as it stood before the mark.  aarch64's sweep has no such abort (its
+let-go is `leaf_unretire`, and its restores build fresh entries); it has
+no host pin of its own for lack of leaves, and no twin by reading.
+
+**The first cut still leaked (`9ce923b`).** With the look after the pin
+alone, the gate refused nine frees in 66 runs (`leak-k{a,b,c}`), none
+with the mark left.  A second scratch kept the last 32,768 frame events
+(`leak2-scratch.py`): thirteen refusals in nine of 71 runs, every one
+the same shape — a frame swapstress had faulted back in, then the fork's
+pin taken and given back, then the pager's free refused; the frame
+active, nobody's.  The pager keeps the record until it frees the frame,
+and the arm meets such pages throughout the commit: a pin taken on a
+leaf that does not stand is one the arm gives back a moment later, and
+the commit's free lands inside that moment.  So the arms read the leaf
+before the pin as well: a leaf that does not stand is the pager's, and
+no pin is taken on it — the pager is waited out, the page is settled by
+`try_cancel_evicting` (which never wrote the proc: `&Proc` now), and it
+is asked for again.  On the final tree, 72 runs, 70 reaching
+swapstress: no refused free (`leak-n{a,b,c}`); aarch64, 16 gates: none
+(`leak-aa{1,2}`).
+
+Red on the trees before: the old arm, "the page is the pager's no
+longer" (`post/fix/RED-forkpin-x64.log`); the pin before the first
+look, two pins taken for the one page (`RED-lookfirst-x64.log`); the
+sweep's two aborts, the leaf given back does not hold a pin
+(`RED-mark-x64.log`, `RED-mark2-x64.log`).  `FramePin` is the host
+tests' own pin count now.  A page nobody wants costs two reads of the
+record and two leaf walks; no lock.
+
+**An amend before the gates.** The first amend of `9ce923b` did not
+build the kernel: a test-only counter sat outside `cfg(test)` in
+`pagealloc.rs`, and the host suites, a `cfg(test)` build, could not see
+it.  The gates did, at once; it was amended again after six green gates.
+The order is the invariant's, not a formality.
+
+**A reading made again (`7971304`).** Twice in about 140 loaded runs the
+gate's post-bigblock reading of `#c/swap` was `9/2048 swap` with `zram:
+bytes=0 arenas=0`, and `process 75 exited` landed after it: the churn
+driver's child, starved under the gate program's pressure, runs out once
+the program has exited, and its units go with it.  The driver waited its
+whole timeout for a reading that was not coming.  Once on the first cut
+(`leak-lc/run-23`), once on the final tree (`leak-nc/run-17`); none in
+the seventy-two runs of `299597f`; no fault of the kernel's — a
+bystander alive at the reading.  The drivers (x86_64, aarch64) read
+again after the churn's next exit, eight times, then fail at once; the
+patterns are anchored at a word.  Forced on a scratch kernel: each of
+the first two clean readings made again, PASS; every reading one high,
+eight and the FAIL in 145 s.
+
+**`port::smp`'s flake is the test's own (the branch `smp-port`,
+`1b091ba`; `port/src`, for the owner's approval).** The test read the
+initiator's LAST flush and required a full one.  An initiator waiting
+for the claim polls, and a poll services whatever generation stands —
+the epoch first, then another test's single page — so the last flush is
+another test's page: `Some(20480)` for `None` (0x5000, the page
+`smp_shootdown_poll_flushes_target_va_and_acks` injects), twice in four
+full `port` runs under load and in none of eleven quiet.  The hooks keep
+the first flush that carried the thread's ack to or past an epoch it is
+armed with; that is the flush the property is about, whichever poll made
+it.  The interleaving is a test of its own now, made to happen, on cpus
+of its own (the first sets its remote's ack back to zero at its start):
+red under the old reading (`post/fix/RED-smp-port2.log`).  Under three
+TCG guests beside: ten full `port` suites (325 passed each) and thirty
+runs of the smp tests, green.
+
+**Verification of the tip.** The six gates at `9ce923b` (smoke-x64 38,
+swap-x64 36 KVM and 36 TCG, std 46, swap-a64 36, smoke-a64 30); the
+host suites x86_64 266, aarch64 105; the hunts above.  The six gates again at `4e10cac` — the same six, green (38, 36, 36, 46, 36, 30);
+`check` and the three clippy legs at the counts of `6fd3f24` (x86_64 16
+and 32 warnings, aarch64 49, port 43) — after `4e10cac`, two call sites
+that lent the settle a `&mut` it no longer takes; `cargo xtask test` 55
+legs, 1,554 passed, 0 failed, 4 ignored.
+
+**Still open.** (1) CI on `71aa5f6`: the `xtask` workflow's `tests` job
+and the `gates` workflow's `quick-gate-tcg` are red, and their logs want
+admin rights this token lacks.  Reproduced here in part, and by timing.  The
+`tests` job died at 83 seconds on `71aa5f6`, where a pass takes about
+150: its first leg is `port`, and the one flake of the port suite under a
+load is `port::smp`'s own test — failed here twice in four loaded runs
+and in none of eleven quiet; the branch above fixes it.  `quick-gate-tcg`
+is the drawterm quick gate under TCG (`cargo xtask gate --arch x86-64
+--accel tcg`: the q35cpu kernel to rio, and a control); it failed on CI
+seven and a half minutes in, where the pass on `dabb942` took eleven.
+Here it passed on `dabb942` twice, on `299597f` four times — once under
+three TCG guests beside, its capture holding no "kept the page" — and on
+`7971304` twice (the tip's code, before its two call sites;
+`post/fix/ci-quick-seq.txt`); two at once fail each other on the
+driver's fixed port 5670.  A slower runner lengthens every window
+the nine commits opened — the sweep's, for the mark the fork's first cut
+met, which the pushed tip carries — and that is the most this host can
+say.  The push of the tip will. (2) bigblock's table step
+reads the pool under the pager and loses its eight attempts in one
+loaded TCG run of about twenty — four of seventy-two on `299597f`, six
+of the first cut, one of the final tree: older than today's changes, and
+a gate program's question.  (3) `pin_page` of a syscall pins before it
+looks, as the fork's arms did: the same shape, in a window of about a
+hundred nanoseconds between `ensure_user_resident` and the count, and the
+pager's commit comes hundreds after its take.  Not seen outside the
+fork in any hunt.  The same look first would cost a syscall one leaf
+walk for each of its two pinned pages (the 95 ns of "The performance
+reading", again); an option for the owner, not built.  (4) The aarch64
+HVF pass: the owner's machine's.
+
 ## Open
 
-1. **CI on `dabb942`**: the `xtask` workflow's `tests` job red; its log wants
-   admin rights this token lacks.  Most likely the epoch test of `0ca2896`
-   ("The test leg", above), which failed here on a quiet host on a tree
-   built on `dabb942`; the push of these commits will say.
-2. **The branch `gap-port`** (`2c6b71d`, on `6fd3f24`): the pin counts'
-   `SeqCst`, two lines in `port/src/palloc.rs`, for the owner's approval.
-   It rebases clean on the tip (`palloc.rs` is untouched above `dabb942`).
-3. **`port::smp`'s parallel-test flake**: `cargo xtask test` failed in its
-   `port` leg twice on 2026-12-03 on
-   `smp::tests::request_shootdown_flushes_pending_epoch_before_pre_acking_self`
-   (`pending epoch requires a full flush on the initiator`), green in the
-   runs after each; on the `perf-port` tree, two of four full `port` runs in
-   one sitting — while Miri and a gate were running on the host — and none
-   of the eleven runs after.  A parallel test's epoch leaking into this one,
-   the shape 17-02's record already names.  The x86_64 test taken for its
-   sibling was
-   its own defect (`0ca2896`); whether this one is too — a parallel test's
-   epoch under its hands — is not yet read.  Not reproduced at will, so no
-   fix was guessed.
-4. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
-5. **By reading, not observed**: the fork's copy arm pins without the
-   confirming look; a pin in a frame's freed window; and with bring-home
-   declined, a page the pager takes from a process beside a heavy one stays
-   in zram until its owner touches it — as it was.
+1. **CI on `71aa5f6`**: two jobs red, their logs wanting admin rights this
+   token lacks — `xtask`'s `tests` (most likely the port leg: `port::smp`'s
+   own test, fixed on the branch `smp-port`; it died at 83 seconds, where a
+   pass takes about 150, and `port` is the first leg) and `gates`'
+   `quick-gate-tcg` (the drawterm quick gate under TCG; not reproduced here
+   in eight passes, one of them under a load; two at once fail each other
+   on the driver's fixed port 5670).  The push of the tip will say.
+2. **The branch `smp-port`** (`1b091ba`, on `299597f`; it rebases clean on
+   the tip): `port/src/smp.rs` — a test's reading, a second test, two
+   thread-local hooks — for the owner's approval.
+3. **bigblock's table step** reads the pool under the pager and loses its
+   eight attempts in one loaded TCG run of about twenty (four of
+   seventy-two on `299597f`, before any of today's changes).  The gate
+   program's question.
+4. **`pin_page` of a syscall** pins before it looks, as the fork's arms did:
+   the same shape, in a window of about a hundred nanoseconds between
+   `ensure_user_resident` and the count, and the pager's commit comes
+   hundreds after its take.  Not seen outside the fork in any hunt.  The
+   same look first would cost a syscall one leaf walk for each of its two
+   pinned pages; an option for the owner, not built.
+5. **The aarch64 HVF pass** over the swap gate: the owner's machine's.
+6. With bring-home declined, a page the pager takes from a process beside a
+   heavy one stays in zram until its owner touches it — as it was.
 
-Closed since the last records: A7 (the three commits above), the swap
-gate's post-exit reading (`aa46221`, `39adde4`: of the hundred and twenty
-loaded runs on trees with both, the hundred and eighteen that reached the
-reading read `0/2048`, and the other two died at the gate program's Step 5
-before it was steadied), the aarch64 gate's whole-block
-flake (`3fbba68`), bigblock's table step under a loaded host (`e2c9a44`),
-the epoch waiter's test (`0ca2896`), the
-wedge before `dirtied` (`b96e251`), aarch64's page tables (`6bd3ee3`),
-the OOM leg's livelock (`af79eac`), and the waiter rule's reach into the
-block walk (`b64e1ca`).
+Closed since the last records: the fork's copy arm and the share arm
+(observed on both architectures, and fixed by look, pin, look again), the
+mark the clean sweep left on a leaf it gave back, the swap gate's reading
+spoiled by a bystander, `gap-port` (landed as `299597f`), and — on its
+branch — `port::smp`'s parallel-test flake, the test's own.

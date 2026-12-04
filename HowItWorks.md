@@ -436,7 +436,17 @@ aarch64 in its smoke gate.
   page-for-page out of the parent's own pages, and the parent's log falls
   as the copy goes.  And a batch whose deficit is gone by its commit takes
   nothing — one reading of the deficit after the epoch wait, and every
-  marked leaf goes back as a refused commit leaves it.
+  marked leaf goes back as a refused commit leaves it.  Two more of the
+  same day after (`0d6fd0c`, `9ce923b`).  A leaf the clean sweep gives back
+  is given back without the mark: the clear returns the entry as it stood
+  before it, and a pin stands on the page again.  And the fork's arms take
+  a source page as a syscall's pin does, with the leaf read before the pin
+  as well (`proc::pin_source`, both architectures): the pager keeps a
+  page's record until it frees the frame, and a pin taken on a leaf the
+  pager has cleared is one the arm gives back at once — a moment the
+  commit's free can land inside, and the frame is nobody's.  Until then a
+  fork under a pager busy at its commit lost frames — on aarch64, hundreds
+  in a gate, silently.
 - **The 2 MiB block class** (17-03, `MEM-24`, D-06/D-14): a dense shared
   segment runs on 2 MiB pages, built as allocation and not as a collapse —
   nothing waits for 512 four-KiB pages to happen to be contiguous.

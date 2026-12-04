@@ -655,3 +655,128 @@ Green (`post/fix/GREEN-epoch-x64.log`, `green-epoch-x64-all.log`): the two
 waiter tests, and the x86_64 suite 264 passed.  `cargo xtask test` on the
 tip (`post/fix/tip2-test.log`): 55 legs, 1,552 passed, 0 failed, 4 ignored;
 `check` and the three clippy legs at the counts of `6fd3f24`.
+
+## After the push (2026-12-04): the fork's arms, a mark left on a leaf, a reading made again
+
+### The fork's copy arm: the leak, in the gate
+
+x86_64 on `299597f`, under TCG with three guests beside — 72 runs, 68
+reaching swapstress, 28 refused frees in 16 of them (`post/fix/leak-t{a..i}`;
+the print is a scratch tree's, `leak-scratch.py`):
+
+```
+proc: deallocate page 0xb8bb000: NotAllocated SCRATCH at x86_64/src/swap_arch.rs:2461 pid=2; pinned=true; forks=(3184, [0, 76, 0, 0, …
+```
+
+aarch64 on `299597f`, whose free drops the result, with a print put in —
+24 gates, 575 refused frees in 15, eight to eighty-six in a run
+(`post/fix/leak-ab{1,2,3}`):
+
+```
+a64: deallocate page 0x42f3a000: NotAllocated SCRATCH at aarch64/src/swap_arch.rs:2343 pinned=true
+```
+
+### The fork's first cut (`7fc7e16`, since amended): what it met
+
+With the copy arm reading its leaf back, an ordinary fork failed, on KVM and
+on TCG:
+
+```
+rc: try again: rfork: the pager kept the page
+```
+
+The leaf stood and mapped its frame with `PTE_RETIRING` set and no taker in
+flight.  The clean sweep's two aborts had put back the entry the clear
+returned, the mark still in it.
+
+### A mark the sweep left (`0d6fd0c`): red on the tree before
+
+```
+evictor_gives_a_leaf_back_without_the_takers_mark
+  the dirty leaf is given back as the process's own      (post/fix/RED-mark-x64.log)
+  a's cleared leaf is given back as a's own               (post/fix/RED-mark2-x64.log)
+```
+
+Green (`GREEN-mark-x64.log`, `green-mark-x64-all.log`): the seven evictor
+tests; the x86_64 suite 265 passed.
+
+### The arms confirm their pin (`9ce923b`): red on the tree before, twice
+
+The old arm (`post/fix/RED-forkpin-x64.log`):
+
+```
+the_fork_copy_arm_confirms_its_pin
+the page is the pager's no longer
+```
+
+The pin before the first look (`post/fix/RED-lookfirst-x64.log`):
+
+```
+assertion `left == right` failed: the pins the arm took
+  left: 2
+ right: 1
+```
+
+The first cut — the look after the pin alone — still refused nine frees in
+66 runs (`post/fix/leak-k{a,b,c}`).  A second scratch kept the frame's last
+events (`leak2-scratch.py`; `leak-l{a,b,c}`: thirteen in nine of 71), and
+every one had this shape:
+
+```
+SCRATCH refused cand pid=76 va=0x7ffffe63e000 pa=0xb884000 is_rfmem=false kind=5 evicting=false swapped=true rec_now=Some(None) state m/a/c/d=true/true/false/false pinned=false
+    SCRATCH ev kind=1 pid=76 line=1532      a frame swapstress had faulted back in
+    SCRATCH ev kind=5 pid=76 line=4725      the arm's pin, on a leaf the pager had cleared
+    SCRATCH ev kind=6 pid=76 line=4738      given back
+    SCRATCH ev kind=4 pid=2 line=2463       the pager's free, refused inside that moment
+```
+
+Green: the final tree, 72 runs under the same three guests, no refused free
+(`leak-n{a,b,c}`); aarch64, 16 gates, none (`leak-aa{1,2}`).
+
+### A reading made again (`7971304`): in the gate, and forced
+
+```
+cat '#c/swap'
+707/4096 user
+9/2048 swap
+zram: bytes=0 arenas=0
+process 75 exited: ""
+churngate: heap exit 1585152 33554432
+…
+swap-r9-x64: FAIL (bb-clean-swap) — timed out
+```
+
+(`post/fix/leak-lc/run-23.out`, on the first cut; `leak-nc/run-17.out`, on
+the final tree: ten minutes apart in the waiting.)  Forced on a scratch kernel
+whose reading stands one high (`read-scratch.py`):
+
+```
+swap-r9-x64: bb-clean-swap attempt 0: 1/2048 swap; made again
+swap-r9-x64: bb-clean-swap attempt 1: 1/2048 swap; made again
+swap-r9-x64: stage ok — bb-clean-swap
+== swap-r9-x64 PASS
+```
+
+and on every reading:
+
+```
+swap-r9-x64: bb-clean-swap attempt 7: 1/2048 swap; made again
+swap-r9-x64: FAIL (bb-clean-swap) — eight readings, the last 1/2048 swap
+```
+
+in 145 seconds, the gate's whole run (`post/fix/gates/read{twice,always}-swap64tcg.out`).
+
+### `port::smp`'s test (the branch `smp-port`): red under the old reading
+
+The interleaving made to happen — another initiator holds the claim, the
+epoch is flushed whole, then the other's page — read the old way
+(`post/fix/RED-smp-port2.log`):
+
+```
+assertion `left == right` failed: pending epoch requires a full flush on the initiator
+  left: Some(20480)
+ right: None
+```
+
+Green: ten full `port` suites and thirty runs of the smp tests under three
+TCG guests beside (`post/fix/smpport-stress.txt`).
