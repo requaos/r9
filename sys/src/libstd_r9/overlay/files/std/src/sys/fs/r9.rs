@@ -1,0 +1,807 @@
+//! `std::fs` for r9 (plan 09-07, STD-02): Plan 9 files through the closed
+//! syscall list, directly — `open`, `create`, `pread`, `pwrite`, `seek`,
+//! `stat`, `fstat`, `remove`, `dup`, `fd2path` — with no POSIX layer
+//! between (IG-L01).  What the kernel gives is what this file uses:
+//!
+//!   * a descriptor's I/O is `pread(2)` and `pwrite(2)` at an offset, -1
+//!     meaning the descriptor's own offset, advanced by the call;
+//!   * `stat(2)` and `fstat(2)` write a stat(5) wire record — 41 fixed
+//!     bytes, then the name, uid, gid and muid, each with its length —
+//!     decoded here: the kernel has no `Dir`, and needs none;
+//!   * a read of a directory returns whole stat(5) records, so `read_dir`
+//!     is `pread` at growing offsets and a decode of each record, and
+//!     every entry carries its own metadata without a second call;
+//!   * `create(2)` is the kernel's open-or-create: a name that exists is
+//!     opened — emptied, unless OEXCL made the create refuse it — and a
+//!     name that does not is made;
+//!   * `remove(2)` takes a file and an empty directory alike;
+//!   * `wstat(2)` is every change to a name — rename, mode, times — and
+//!     r9's kernel refuses it for every device today, so those answer with
+//!     the kernel's words.
+//!
+//! Not here, because the kernel has none: hard and symbolic links, a
+//! truncate of an open descriptor (OTRUNC is an open's bit), file locks,
+//! and an append open mode (an append handle seeks to the end before each
+//! of its writes instead).
+
+#![forbid(unsafe_code)]
+
+use crate::ffi::OsString;
+use crate::fmt;
+use crate::fs::TryLockError;
+use crate::hash::Hash;
+use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
+use crate::path::{Component, Path, PathBuf};
+use crate::sys::fs::common::NOT_FILE_ERROR;
+use crate::sys::os_str::Buf;
+use crate::sys::pal::{cvt, fd2path, named, raw, unsupported, unsupported_err};
+use crate::sys::time::{SystemTime, UNIX_EPOCH};
+use crate::sys::{AsInner, FromInner};
+use crate::time::Duration;
+
+// What std's own `fs` layer needs and the kernel gives as it is.
+pub use crate::sys::fs::common::{Dir, exists, remove_dir_all};
+
+// What no Plan 9 file has, in upstream's own words for it.
+#[expect(dead_code)]
+#[path = "unsupported.rs"]
+mod unsupported_fs;
+pub use unsupported_fs::{FileTimes, link, readlink, symlink};
+
+/// The fixed part of a stat(5) record: `size[2] type[2] dev[4] qid.type[1]
+/// qid.vers[4] qid.path[8] mode[4] atime[4] mtime[4] length[8]`, all
+/// little-endian; the name, uid, gid and muid follow, each `len[2]` and its
+/// bytes.  The kernel's own `seek` reads the length at 33 the same way.
+const FIXED: usize = 41;
+
+/// Where the fixed part's fields sit.
+const MODE: usize = 21;
+const ATIME: usize = 25;
+const MTIME: usize = 29;
+const LENGTH: usize = 33;
+
+/// The most one record can be: the fixed part, a name as long as the
+/// kernel's longest, and the three owner names.
+const STAT_MAX: usize = raw::PATHMAX + 128;
+
+/// What one directory read asks for.
+const DIR_READ: usize = 8 * 1024;
+
+/// stat(5)'s mode bits beyond the permissions.  DMDIR makes the entry a
+/// directory.  DMAPPEND and DMEXCL — a file that is append-only, or open
+/// by one at a time — are a file server's, kept whole in the permission
+/// word and named by its `Debug`; no `OpenOptions` here can ask for them,
+/// the kernel defining neither as an open's bit or a create's (plan
+/// 09-07's recorded limit).  DMWRITE is what `readonly()` reads.
+const DMDIR: u32 = raw::DMDIR as u32;
+const DMAPPEND: u32 = 0x4000_0000;
+const DMEXCL: u32 = 0x2000_0000;
+const DMWRITE: u32 = 0o200;
+
+/// `b[at..at + 2]` as the little-endian length it is.
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+/// The bytes as an `OsString`: r9's encoding is bytes without restriction.
+fn os_string(bytes: &[u8]) -> OsString {
+    OsString::from_inner(Buf::from_inner(bytes.to_vec()))
+}
+
+/// A name with its `..` resolved — where the resolution is the same file.
+///
+/// The kernel keeps a name as it was walked, `..` elements and all, and
+/// Plan 9 has no symbolic links, so a `..` is most often the lexical
+/// parent.  Not always: the kernel's `..` is the file server's, and a
+/// server's root is its own parent, so a `..` that climbs out of a mount
+/// point stays inside it (`/tmp/..` is `/tmp` when a file server is
+/// mounted there).  The lexical name is kept only when it opens the same
+/// file — the stat(5) record's device and qid say so; otherwise the
+/// kernel's own name is, since that one walks again to this file.
+pub(crate) fn resolved(name: PathBuf) -> PathBuf {
+    let clean = cleaned(&name);
+    match (identity(&name), identity(&clean)) {
+        (Some(walked), Some(lexical)) if walked == lexical => clean,
+        _ => name,
+    }
+}
+
+/// The name with every `..` taken as the lexical parent.
+fn cleaned(name: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in name.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// A file's identity, as far as the kernel and one file server know it:
+/// the record's device (`dev[4]`) and qid (`qid.type[1] qid.vers[4]
+/// qid.path[8]`), the 17 bytes after the size and the type.
+fn identity(p: &Path) -> Option<[u8; 17]> {
+    named(p, &|name| {
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::stat(name, &mut buf))?;
+        let mut id = [0u8; 17];
+        id.copy_from_slice(&record(&buf[..n])?.0[4..21]);
+        Ok(id)
+    })
+    .ok()
+}
+
+/// A stat(5) record starting at `b`'s first byte: its fixed part, its name
+/// and the record's whole length; `InvalidData` when what is there is not
+/// one whole record — too short for the fixed part, a size that ends
+/// before the fixed part or past the buffer, a name that runs past the end.
+fn record(b: &[u8]) -> io::Result<(&[u8; FIXED], &[u8], usize)> {
+    const NOT_ONE: io::Error =
+        io::const_error!(io::ErrorKind::InvalidData, "not one whole stat record");
+    if b.len() < FIXED {
+        return Err(NOT_ONE);
+    }
+    let whole = 2 + u16_at(b, 0) as usize;
+    if whole < FIXED || whole > b.len() {
+        return Err(NOT_ONE);
+    }
+    let name = FIXED + 2;
+    let name_len = u16_at(b, FIXED) as usize;
+    if name + name_len > whole {
+        return Err(NOT_ONE);
+    }
+    Ok((b[..FIXED].try_into().unwrap(), &b[name..name + name_len], whole))
+}
+
+/// What a file is, as the fixed part of its stat(5) record: kept as it
+/// came, so that every field of it stays reachable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FileAttr {
+    stat: [u8; FIXED],
+}
+
+impl FileAttr {
+    /// The record at `b`'s start, which must be one whole record.
+    fn of(b: &[u8]) -> io::Result<FileAttr> {
+        Ok(FileAttr { stat: *record(b)?.0 })
+    }
+
+    fn u32_at(&self, at: usize) -> u32 {
+        u32::from_le_bytes(self.stat[at..at + 4].try_into().unwrap())
+    }
+
+    pub fn size(&self) -> u64 {
+        u64::from_le_bytes(self.stat[LENGTH..FIXED].try_into().unwrap())
+    }
+
+    pub fn perm(&self) -> FilePermissions {
+        FilePermissions { mode: self.u32_at(MODE) }
+    }
+
+    pub fn file_type(&self) -> FileType {
+        FileType { mode: self.u32_at(MODE) }
+    }
+
+    /// The time the record gives in its field `at`: stat(5)'s times are
+    /// seconds since the epoch — a file server counts the guest's clock,
+    /// and the kernel's devices say zero of both.
+    fn time(&self, at: usize) -> io::Result<SystemTime> {
+        // The time backend's own arithmetic, the epoch and the seconds since it.
+        UNIX_EPOCH
+            .checked_add_duration(&Duration::from_secs(self.u32_at(at) as u64))
+            .ok_or_else(|| io::const_error!(io::ErrorKind::InvalidData, "a file time past the clock's range"))
+    }
+
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        self.time(MTIME)
+    }
+
+    pub fn accessed(&self) -> io::Result<SystemTime> {
+        self.time(ATIME)
+    }
+
+    /// stat(5) has no creation time.
+    pub fn created(&self) -> io::Result<SystemTime> {
+        unsupported()
+    }
+}
+
+/// A mode word for `Debug`: its flags named, then the permission bits.
+struct Mode(u32);
+
+impl fmt::Debug for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for name in [(DMDIR, "DMDIR"), (DMAPPEND, "DMAPPEND"), (DMEXCL, "DMEXCL")] {
+            if self.0 & name.0 != 0 {
+                f.write_str(name.1)?;
+                f.write_str("|")?;
+            }
+        }
+        write!(f, "0o{:o}", self.0 & 0o777)
+    }
+}
+
+/// A file's kind, off its mode word.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileType {
+    mode: u32,
+}
+
+impl FileType {
+    pub fn is_dir(&self) -> bool {
+        self.mode & DMDIR != 0
+    }
+
+    /// Plan 9 has one other kind of entry, the file.
+    pub fn is_file(&self) -> bool {
+        self.mode & DMDIR == 0
+    }
+
+    /// Plan 9 has no symbolic links.
+    pub fn is_symlink(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Debug for FileType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileType").field("mode", &Mode(self.mode)).finish()
+    }
+}
+
+/// A file's mode word: the permission bits `readonly()` reads, and the
+/// rest as the file server set them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FilePermissions {
+    mode: u32,
+}
+
+impl FilePermissions {
+    /// Nobody may write it.
+    pub fn readonly(&self) -> bool {
+        self.mode & DMWRITE == 0
+    }
+
+    pub fn set_readonly(&mut self, readonly: bool) {
+        if readonly {
+            self.mode &= !0o222;
+        } else {
+            self.mode |= 0o222;
+        }
+    }
+}
+
+impl fmt::Debug for FilePermissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilePermissions").field("mode", &Mode(self.mode)).finish()
+    }
+}
+
+/// A directory being read: its descriptor, where the next read starts, and
+/// what the last read returned that is not decoded yet.
+pub struct ReadDir {
+    fd: usize,
+    at: u64,
+    /// The directory's own name: each entry's path is under it.
+    root: PathBuf,
+    buf: Box<[u8]>,
+    pos: usize,
+    end: usize,
+    /// Set once a read or a decode failed: the error is yielded once, and
+    /// the iterator ends.
+    done: bool,
+}
+
+impl fmt::Debug for ReadDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // This will only be called from std::fs::ReadDir, which will add a "ReadDir()" frame.
+        // Thus the result is e g 'ReadDir("/tmp")'
+        fmt::Debug::fmt(&*self.root, f)
+    }
+}
+
+impl Iterator for ReadDir {
+    type Item = io::Result<DirEntry>;
+
+    fn next(&mut self) -> Option<io::Result<DirEntry>> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if self.pos == self.end {
+                // A directory read from `at`: its records whole, and 0 the end.
+                match cvt(raw::pread(self.fd, &mut self.buf, self.at as usize)) {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        self.pos = 0;
+                        self.end = n;
+                    }
+                    Err(err) => {
+                        self.done = true;
+                        return Some(Err(err));
+                    }
+                }
+            }
+            match record(&self.buf[self.pos..self.end]) {
+                // The directory's own entry, and its parent's, are not entries.
+                Ok((stat, name, whole)) if name == &b"."[..] || name == &b".."[..] => {
+                    self.pos += whole;
+                    self.at += whole as u64;
+                }
+                Ok((stat, name, whole)) => {
+                    let path = self.root.join(os_string(name));
+                    self.pos += whole;
+                    self.at += whole as u64;
+                    return Some(Ok(DirEntry { path, stat: FileAttr { stat: *stat } }));
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        let _ = raw::close(self.fd);
+    }
+}
+
+/// One entry of a directory, as its own record told it.
+pub struct DirEntry {
+    path: PathBuf,
+    stat: FileAttr,
+}
+
+impl DirEntry {
+    pub fn path(&self) -> PathBuf {
+        self.path.clone()
+    }
+
+    pub fn file_name(&self) -> OsString {
+        self.path.file_name().unwrap_or_default().to_os_string()
+    }
+
+    /// The entry's record, read with the directory: no second call.
+    pub fn metadata(&self) -> io::Result<FileAttr> {
+        Ok(self.stat)
+    }
+
+    pub fn file_type(&self) -> io::Result<FileType> {
+        Ok(self.stat.file_type())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenOptions {
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+    create: bool,
+    create_new: bool,
+    /// The permission bits a name made here takes (a unix `OpenOptions`'s
+    /// `mode`, 0o666 as there).
+    perm: u32,
+}
+
+impl OpenOptions {
+    pub fn new() -> OpenOptions {
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+            perm: 0o666,
+        }
+    }
+
+    pub fn read(&mut self, read: bool) {
+        self.read = read;
+    }
+
+    pub fn write(&mut self, write: bool) {
+        self.write = write;
+    }
+
+    pub fn append(&mut self, append: bool) {
+        self.append = append;
+    }
+
+    pub fn truncate(&mut self, truncate: bool) {
+        self.truncate = truncate;
+    }
+
+    pub fn create(&mut self, create: bool) {
+        self.create = create;
+    }
+
+    pub fn create_new(&mut self, create_new: bool) {
+        self.create_new = create_new;
+    }
+
+    /// The open's access mode, after the two checks every platform's
+    /// `OpenOptions` makes of its flags: an access mode must be asked for,
+    /// and a create or a truncate needs one that can write.
+    fn access(&self) -> io::Result<usize> {
+        const NO_ACCESS: io::Error = io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "must specify at least one of read, write, or append access"
+        );
+        const CANNOT_WRITE: io::Error = io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "creating or truncating a file requires write or append access"
+        );
+        match (self.read, self.write, self.append) {
+            (true, false, false) => Ok(raw::OREAD),
+            (false, true, false) => Ok(raw::OWRITE),
+            (true, true, false) => Ok(raw::ORDWR),
+            (false, _, true) => Ok(raw::OWRITE),
+            (true, _, true) => Ok(raw::ORDWR),
+            (false, false, false) => {
+                Err(if self.create || self.create_new || self.truncate { CANNOT_WRITE } else { NO_ACCESS })
+            }
+        }
+    }
+
+    fn check_creation(&self) -> io::Result<()> {
+        const CANNOT_WRITE: io::Error = io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "creating or truncating a file requires write or append access"
+        );
+        match (self.write, self.append) {
+            (true, false) => {}
+            (false, false) if self.truncate || self.create || self.create_new => return Err(CANNOT_WRITE),
+            (_, true) if self.truncate && !self.create_new => return Err(CANNOT_WRITE),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// An open file: its descriptor, and whether its writes append.
+pub struct File {
+    fd: usize,
+    /// `OpenOptions::append`: r9 has no append open mode, so the handle
+    /// seeks to the end before each of its writes — and so needs a file
+    /// that can be seeked.
+    append: bool,
+}
+
+impl File {
+    pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
+        let mode = opts.access()?;
+        opts.check_creation()?;
+        named(path, &|name| {
+            let fd = if opts.create_new {
+                cvt(raw::create(name, mode | raw::OEXCL, opts.perm as usize))?
+            } else if opts.truncate {
+                // The kernel's create: a name that is there is opened emptied, one that is not is made.
+                cvt(raw::create(name, mode, opts.perm as usize))?
+            } else if !opts.create {
+                cvt(raw::open(name, mode))?
+            } else {
+                // Made if absent, opened as it is if there: a plain open first.
+                match cvt(raw::open(name, mode)) {
+                    Ok(fd) => fd,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        cvt(raw::create(name, mode, opts.perm as usize))?
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            Ok(File { fd, append: opts.append })
+        })
+    }
+
+    pub fn file_attr(&self) -> io::Result<FileAttr> {
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::fstat(self.fd, &mut buf))?;
+        FileAttr::of(&buf[..n])
+    }
+
+    /// Plan 9 has no sync: a write has not returned before the file server
+    /// answered it.
+    pub fn fsync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn datasync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    // Plan 9 has no file locks.
+    pub fn lock(&self) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn lock_shared(&self) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn try_lock(&self) -> Result<(), TryLockError> {
+        Err(TryLockError::Error(unsupported_err()))
+    }
+
+    pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
+        Err(TryLockError::Error(unsupported_err()))
+    }
+
+    pub fn unlock(&self) -> io::Result<()> {
+        unsupported()
+    }
+
+    /// OTRUNC is an open's bit: an open descriptor cannot be truncated.
+    pub fn truncate(&self, _size: u64) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        cvt(raw::pread(self.fd, buf, raw::STREAM))
+    }
+
+    pub fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        crate::io::default_read_vectored(|b| self.read(b), bufs)
+    }
+
+    #[inline]
+    pub fn is_read_vectored(&self) -> bool {
+        false
+    }
+
+    pub fn read_buf(&self, cursor: BorrowedCursor<'_>) -> io::Result<()> {
+        crate::io::default_read_buf(|b| self.read(b), cursor)
+    }
+
+    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        if self.append {
+            self.seek(SeekFrom::End(0))?;
+        }
+        cvt(raw::pwrite(self.fd, buf, raw::STREAM))
+    }
+
+    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        crate::io::default_write_vectored(|b| self.write(b), bufs)
+    }
+
+    #[inline]
+    pub fn is_write_vectored(&self) -> bool {
+        false
+    }
+
+    pub fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
+        let (off, base) = match pos {
+            SeekFrom::Start(n) => {
+                let off = i64::try_from(n).map_err(|_| {
+                    io::const_error!(io::ErrorKind::InvalidInput, "cannot cast `u64` offset to `i64`")
+                })?;
+                (off, 0)
+            }
+            SeekFrom::End(n) => (n, 2),
+            SeekFrom::Current(n) => (n, 1),
+        };
+        let mut at = 0u64;
+        cvt(raw::seek(&mut at, self.fd, off, base))?;
+        Ok(at)
+    }
+
+    pub fn size(&self) -> Option<io::Result<u64>> {
+        Some(self.file_attr().map(|m| m.size()))
+    }
+
+    pub fn tell(&self) -> io::Result<u64> {
+        self.seek(SeekFrom::Current(0))
+    }
+
+    /// `dup(2)`: the same open file, its offset shared.
+    pub fn duplicate(&self) -> io::Result<File> {
+        cvt(raw::dup(self.fd, -1)).map(|fd| File { fd, append: self.append })
+    }
+
+    /// The mode word of this file's record, changed through `fwstat(2)`.
+    pub fn set_permissions(&self, perm: FilePermissions) -> io::Result<()> {
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::fstat(self.fd, &mut buf))?;
+        record(&buf[..n])?;
+        buf[MODE..MODE + 4].copy_from_slice(&perm.mode.to_le_bytes());
+        cvt(raw::fwstat(self.fd, &buf[..n])).map(|_| ())
+    }
+
+    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
+        unsupported()
+    }
+
+    /// The descriptor itself: `IsTerminal` asks `fd2path(2)` its name.
+    pub(crate) fn descriptor(&self) -> usize {
+        self.fd
+    }
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File").field("fd", &self.fd).finish()
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = raw::close(self.fd);
+    }
+}
+
+/// A directory made by `create(2)`, DMDIR in the permission word.  Asked
+/// for exclusively: `create(2)` alone opens a directory that exists, where
+/// a `mkdir` refuses it.
+#[derive(Debug, Default)]
+pub struct DirBuilder {}
+
+impl DirBuilder {
+    pub fn new() -> DirBuilder {
+        DirBuilder {}
+    }
+
+    pub fn mkdir(&self, p: &Path) -> io::Result<()> {
+        named(p, &|name| cvt(raw::create(name, raw::OREAD | raw::OEXCL, raw::DMDIR | 0o755)).map(|_| ()))
+    }
+}
+
+/// The directory `p` opened for reading, after a look that it is one: a
+/// file's bytes would otherwise be taken for records.
+pub fn readdir(p: &Path) -> io::Result<ReadDir> {
+    let fd = named(p, &|name| cvt(raw::open(name, raw::OREAD)))?;
+    let mut buf = [0u8; STAT_MAX];
+    let n = match cvt(raw::fstat(fd, &mut buf)) {
+        Ok(n) => n,
+        Err(err) => {
+            raw::close(fd);
+            return Err(err);
+        }
+    };
+    let is_dir = match FileAttr::of(&buf[..n]) {
+        Ok(attr) => attr.file_type().is_dir(),
+        Err(err) => {
+            raw::close(fd);
+            return Err(err);
+        }
+    };
+    if !is_dir {
+        raw::close(fd);
+        return Err(io::const_error!(io::ErrorKind::NotADirectory, "not a directory"));
+    }
+    Ok(ReadDir {
+        fd,
+        at: 0,
+        root: p.to_path_buf(),
+        buf: vec![0u8; DIR_READ].into_boxed_slice(),
+        pos: 0,
+        end: 0,
+        done: false,
+    })
+}
+
+/// The record `stat(2)` gives `name`, with `edit` applied to it in place,
+/// back through `wstat(2)`.
+fn wstat(name: &[u8], edit: impl FnOnce(&mut [u8])) -> io::Result<()> {
+    let mut buf = [0u8; STAT_MAX];
+    let n = cvt(raw::stat(name, &mut buf))?;
+    record(&buf[..n])?;
+    edit(&mut buf[..n]);
+    cvt(raw::wstat(name, &buf[..n])).map(|_| ())
+}
+
+/// `remove(2)`: a file.
+pub fn unlink(p: &Path) -> io::Result<()> {
+    remove(p)
+}
+
+/// `remove(2)`: a directory, which must be empty — the file server says so
+/// if it is not.
+pub fn rmdir(p: &Path) -> io::Result<()> {
+    remove(p)
+}
+
+fn remove(p: &Path) -> io::Result<()> {
+    named(p, &|name| cvt(raw::remove(name)).map(|_| ()))
+}
+
+/// A rename is `wstat(2)` with the new name in the record's name slot: the
+/// rest of the record as it was, and the size said again.  r9's kernel
+/// refuses `wstat` for every device today — the refusal is the answer, and
+/// the kind `Unsupported`.
+pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+    let Some(last) = new.file_name() else {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "cannot rename to a path without a last element"
+        ));
+    };
+    let last = last.as_encoded_bytes();
+    named(old, &|old| {
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::stat(old, &mut buf))?;
+        let (_, was, whole) = record(&buf[..n])?;
+        let mut edited = Vec::with_capacity(whole - was.len() + last.len());
+        edited.extend_from_slice(&buf[..FIXED]);
+        edited.extend_from_slice(&(last.len() as u16).to_le_bytes());
+        edited.extend_from_slice(last);
+        // uid, gid and muid, as they were.
+        edited.extend_from_slice(&buf[FIXED + 2 + was.len()..whole]);
+        let size = u16::try_from(edited.len() - 2)
+            .map_err(|_| io::const_error!(io::ErrorKind::InvalidInput, "the new name is too long"))?;
+        edited[..2].copy_from_slice(&size.to_le_bytes());
+        cvt(raw::wstat(old, &edited)).map(|_| ())
+    })
+}
+
+/// The mode word of `p`'s record, changed through `wstat(2)`.
+pub fn set_perm(p: &Path, perm: FilePermissions) -> io::Result<()> {
+    named(p, &|name| {
+        wstat(name, |record| record[MODE..MODE + 4].copy_from_slice(&perm.mode.to_le_bytes()))
+    })
+}
+
+pub fn set_times(_p: &Path, _times: FileTimes) -> io::Result<()> {
+    unsupported()
+}
+
+pub fn set_times_nofollow(_p: &Path, _times: FileTimes) -> io::Result<()> {
+    unsupported()
+}
+
+pub fn stat(p: &Path) -> io::Result<FileAttr> {
+    named(p, &|name| {
+        let mut buf = [0u8; STAT_MAX];
+        let n = cvt(raw::stat(name, &mut buf))?;
+        FileAttr::of(&buf[..n])
+    })
+}
+
+/// Plan 9 has no symbolic links: every stat is of the file itself.
+pub fn lstat(p: &Path) -> io::Result<FileAttr> {
+    stat(p)
+}
+
+/// The name the kernel opened, by `fd2path(2)` — after the unions and the
+/// mounts — with its `..` resolved where that is the same file.  The name
+/// is opened for reading to be asked, so one that will not open for
+/// reading cannot be canonicalized.
+pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
+    let fd = named(p, &|name| cvt(raw::open(name, raw::OREAD)))?;
+    let name = fd2path(fd);
+    raw::close(fd);
+    name.map(resolved)
+}
+
+/// The contents copied, and the permission bits with them as Plan 9's `cp`
+/// carries them: in the `create`.  A destination made here takes them
+/// exactly; one that was there keeps its own unless `wstat(2)` takes these
+/// — and r9's kernel refuses it for every device today, which is no
+/// failure of the copy (`cp` goes on past the same refusal).
+pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+    let mut reader = crate::fs::File::open(from)?;
+    let meta = reader.metadata()?;
+    if !meta.is_file() {
+        return Err(NOT_FILE_ERROR);
+    }
+    let perm = meta.as_inner().perm().mode & 0o777;
+    let opts = OpenOptions { write: true, create: true, truncate: true, perm, ..OpenOptions::new() };
+    let mut writer = crate::fs::File::from_inner(File::open(to, &opts)?);
+    let copied = io::copy(&mut reader, &mut writer)?;
+    match writer.set_permissions(meta.permissions()) {
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+        other => other?,
+    }
+    Ok(copied)
+}

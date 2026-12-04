@@ -22,13 +22,27 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
         _ if msg.contains("interrupted") => ErrorKind::Interrupted,
         _ if msg.contains("does not exist") || msg.contains("not found") => ErrorKind::NotFound,
         _ if msg.contains("permission denied") || msg.contains("not owner") => ErrorKind::PermissionDenied,
-        _ if msg.contains("already exist") => ErrorKind::AlreadyExists,
+        _ if msg.contains("already exist") || msg.contains("file exists") => {
+            ErrorKind::AlreadyExists
+        }
         _ if msg.contains("closed pipe") => ErrorKind::BrokenPipe,
-        _ if msg.contains("is a directory") => ErrorKind::IsADirectory,
+        // A directory opened for writing, by the kernel's mount device and by a file server.
+        _ if msg.contains("is a directory") || msg.contains("directory opens") => {
+            ErrorKind::IsADirectory
+        }
         _ if msg.contains("not a directory") => ErrorKind::NotADirectory,
         _ if msg.contains("no space") => ErrorKind::StorageFull,
         _ if msg.contains("out of memory") || msg.contains("no free") => ErrorKind::OutOfMemory,
         _ if msg.contains("bad arg") || msg.contains("invalid") => ErrorKind::InvalidInput,
+        // seek(2)'s refusals.
+        _ if msg.contains("negative offset") => ErrorKind::InvalidInput,
+        _ if msg.contains("stream device") => ErrorKind::NotSeekable,
+        // A directory that still holds entries cannot be removed.
+        _ if msg.contains("not empty") => ErrorKind::DirectoryNotEmpty,
+        // What no device of r9's kernel does: wstat (every device today), create (paqfs, among others).
+        _ if msg.contains("not implement") || msg.contains("has no create") => {
+            ErrorKind::Unsupported
+        }
         _ if msg.contains("timeout") || msg.contains("timed out") => ErrorKind::TimedOut,
         _ if msg.contains("connection refused") => ErrorKind::ConnectionRefused,
         _ if msg.contains("connection reset") => ErrorKind::ConnectionReset,

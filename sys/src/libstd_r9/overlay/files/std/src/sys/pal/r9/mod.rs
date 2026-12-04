@@ -11,8 +11,12 @@ pub mod r9err;
 pub mod raw;
 pub(crate) mod rt;
 
+use crate::ffi::OsString;
 use crate::io;
+use crate::path::{Path, PathBuf};
 use crate::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
+use crate::sys::FromInner;
+use crate::sys::os_str::Buf;
 
 // The kernel's `[argc][argv…]` block, as `init` received it: the arguments
 // are read once, lazily, by `rt::arguments`.
@@ -63,4 +67,25 @@ pub fn cvt(r: isize) -> io::Result<usize> {
 /// The last error's table slot, for `io::Error::last_os_error()`.
 pub fn errno() -> i32 {
     r9err::last()
+}
+
+/// `f` over a path's bytes NUL-terminated, the form every syscall that
+/// takes a name wants (`raw`'s wrappers check it); a NUL inside the path is
+/// the error it is on every platform.
+pub(crate) fn named<T>(path: &Path, f: &dyn Fn(&[u8]) -> io::Result<T>) -> io::Result<T> {
+    crate::sys::helpers::run_path_with_cstr(path, &|name| f(name.to_bytes_with_nul()))
+}
+
+/// The name `fd2path(2)` gives descriptor `fd`: what the kernel opened —
+/// after the unions and the mounts — written back NUL-terminated into a
+/// buffer of the kernel's longest name, and kept as the kernel keeps it,
+/// `..` elements included (`fs::resolved` resolves those).  The kernel's
+/// name for the root is the empty string: to this crate's callers it is `/`.
+pub(crate) fn fd2path(fd: usize) -> io::Result<PathBuf> {
+    let mut buf = [0u8; raw::PATHMAX];
+    cvt(raw::fd2path(fd, &mut buf))?;
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    // r9's `OsStr` is bytes without restriction, so the name is an encoding by construction.
+    let name = PathBuf::from(OsString::from_inner(Buf::from_inner(buf[..n].to_vec())));
+    Ok(if name.as_os_str().is_empty() { PathBuf::from("/") } else { name })
 }

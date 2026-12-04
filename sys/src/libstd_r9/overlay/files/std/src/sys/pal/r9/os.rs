@@ -2,18 +2,25 @@
 
 #![forbid(unsafe_code)]
 
-use super::{raw, unsupported};
+use super::{cvt, fd2path, named, raw, unsupported};
 use crate::ffi::{OsStr, OsString};
 use crate::marker::PhantomData;
 use crate::path::{self, PathBuf};
 use crate::{fmt, io};
 
+/// The working directory's name.  Plan 9 has no syscall for it: `.` is
+/// opened and `fd2path(2)` asked what it opened (the donor's `getwd` does
+/// the same).
 pub fn getcwd() -> io::Result<PathBuf> {
-    unsupported()
+    let fd = cvt(raw::open(b".\0", raw::OREAD))?;
+    let path = fd2path(fd);
+    raw::close(fd);
+    path.map(crate::sys::fs::resolved)
 }
 
-pub fn chdir(_: &path::Path) -> io::Result<()> {
-    unsupported()
+/// `chdir(2)`.
+pub fn chdir(path: &path::Path) -> io::Result<()> {
+    named(path, &|name| cvt(raw::chdir(name)).map(|_| ()))
 }
 
 pub struct SplitPaths<'a>(!, PhantomData<&'a ()>);

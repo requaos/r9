@@ -6,8 +6,9 @@ libc — for programs that run on r9 as Plan 9 `a.out`.
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and nine exact-string edits to
-`std`'s dispatch files, each selecting an r9 arm.  The backends speak
+over `std`'s own tree (`overlay/files/`), and twelve exact-string edits to
+`std`'s dispatch files, each selecting an r9 arm (the nine of plan 09-01,
+the three of plan 09-07).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -19,7 +20,9 @@ sys/src/libstd_r9/
 │   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point),
 │   │                            mod.rs, os.rs, r9err.rs (the error table)
 │   ├── alloc/r9.rs              dlmalloc over brk_
+│   ├── fs/r9.rs                 std::fs: files, directories, stat(5) records
 │   ├── io/error/r9.rs           io::Error from errstr
+│   ├── io/is_terminal/r9.rs     IsTerminal: the console by fd2path
 │   ├── random/r9.rs             #c/urandom
 │   ├── thread_local/key/r9.rs   key-based TLS (one thread, until the thread plan)
 │   ├── stdio/r9.rs              descriptors 0, 1, 2
@@ -54,6 +57,20 @@ the image, boots it at `-smp 2` and requires the program's lines.
 overlay (`pal/r9/rt.rs`): the kernel enters at `_start` with the Tos
 pointer in AX and the `[argc][argv…]` block at SP, and `_start` calls the
 C `main` rustc generates.
+
+**Files (plan 09-07, STD-02).**  `std::fs`, `std::io` and paths work over
+Plan 9 files: `fs/r9.rs` speaks `open`, `create`, `pread`, `pwrite`,
+`seek`, `stat`, `fstat`, `remove`, `dup` and `fd2path` directly, decodes
+the stat(5) record itself (the kernel has no `Dir`), and lists a directory
+by reading its records at growing offsets.  A name's `..` is resolved
+only where the resolved name opens the same file (through a mount point
+the file server's `..` is not the lexical parent).  `rename`,
+`set_permissions` and `set_times` are `wstat`, which every device of the
+kernel refuses today: they answer with the kernel's words.  There is no
+`std::os::fd` on r9 yet — it comes with the plan that first needs
+`OwnedFd` (pipes and sockets); until then `IsTerminal` reaches each
+type's descriptor its own way.  The example `fstest` is the gate's leg
+(32 checks), run against a `ramfs` the gate mounts on `/tmp`.
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08): the floor
 modules are `raw` (the syscall wrappers) and `rt` (the entry point; the

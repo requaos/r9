@@ -10,12 +10,13 @@
 //! itself: every wrapper is a naked function.
 //!
 //! This is the one module that names a syscall.  Everything it offers the
-//! rest of the overlay is safe to call — the buffers are slices, the path
-//! is checked here — except the four that change what an address means:
-//! `brk`, which moves the break under live memory and is the allocator's
-//! to reason about; `rfork`, which returns in two processes; and
-//! `segdetach` and `segfree`, which take mappings and their contents away
-//! (Phase 9's D-08: the floor modules are `raw`, `rt` and the allocator's).
+//! rest of the overlay is safe to call — the buffers are slices, a name is
+//! checked here to be NUL-terminated with no NUL inside — except the four
+//! that change what an address means: `brk`, which moves the break under
+//! live memory and is the allocator's to reason about; `rfork`, which
+//! returns in two processes; and `segdetach` and `segfree`, which take
+//! mappings and their contents away (Phase 9's D-08: the floor modules are
+//! `raw`, `rt` and the allocator's).
 //!
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
@@ -37,10 +38,38 @@ mod nr {
     pub const AWAIT: usize = 47;
     pub const PREAD: usize = 50;
     pub const PWRITE: usize = 51;
+    // The file system's (plan 09-07, STD-02): the name space, descriptors
+    // and the stat(5) record.
+    pub const CHDIR: usize = 3;
+    pub const DUP: usize = 5;
+    pub const CREATE: usize = 22;
+    pub const FD2PATH: usize = 23;
+    pub const REMOVE: usize = 25;
+    pub const SEEK: usize = 39;
+    pub const STAT: usize = 42;
+    pub const FSTAT: usize = 43;
+    pub const WSTAT: usize = 44;
+    pub const FWSTAT: usize = 45;
 }
 
 /// Plan 9 ERRMAX: the most an error or exit message carries, NUL included.
 pub const ERRMAX: usize = 128;
+
+/// The kernel's longest name (`PATHMAX`, `port/src/namec.rs`): no path
+/// reaches further, and no name `fd2path(2)` writes back does either.
+pub const PATHMAX: usize = 16 * 1024;
+
+// Open modes (`port/src/dat.rs`, the donor's): three access modes, then the
+// bits that change what an open or a create does.
+pub const OREAD: usize = 0;
+pub const OWRITE: usize = 1;
+pub const ORDWR: usize = 2;
+/// An existing file is opened emptied.
+pub const OTRUNC: usize = 16;
+/// `create(2)`: the name must not exist — it is refused, not opened.
+pub const OEXCL: usize = 4096;
+/// `create(2)`'s permission word: the name is made a directory.
+pub const DMDIR: usize = 0x8000_0000;
 
 // The wire itself.  Each wrapper pushes its arguments below a copy of its
 // return address, so that at the `syscall` the kernel finds the
@@ -104,6 +133,27 @@ unsafe extern "C" fn sys2(nr: usize, a0: usize, a1: usize) -> isize {
     )
 }
 
+/// The trap with three arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with three arguments.
+#[unsafe(naked)]
+unsafe extern "C" fn sys3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push qword ptr [rsp + 32]",
+        "mov rbp, rdi",
+        "syscall",
+        "add rsp, 32",
+        "pop rbp",
+        "ret",
+    )
+}
+
 /// The trap with four arguments.
 ///
 /// # Safety
@@ -124,6 +174,22 @@ unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize)
         "pop rbp",
         "ret",
     )
+}
+
+/// A name as the kernel takes it: NUL-terminated, with no NUL inside.
+fn name(path: &[u8]) -> &[u8] {
+    debug_assert!(
+        path.last() == Some(&0) && !path[..path.len().saturating_sub(1)].contains(&0),
+        "r9 raw: a name must end in one NUL and hold no other"
+    );
+    path
+}
+
+/// A buffer's size as the kernel takes it: an int, so at most 32 bits.
+fn size(buf: &[u8]) -> usize {
+    let n = buf.len().min(u32::MAX as usize);
+    debug_assert!(n == buf.len(), "r9 raw: a size past 32 bits");
+    n
 }
 
 /// The offset that means "streaming": use and advance the file offset.
@@ -156,13 +222,9 @@ pub fn errstr(buf: &mut [u8]) {
 
 /// `open(2)` of a path given NUL-terminated, with no NUL inside.
 pub fn open(path: &[u8], mode: usize) -> isize {
-    debug_assert!(
-        path.last() == Some(&0) && !path[..path.len().saturating_sub(1)].contains(&0),
-        "r9 raw::open: the path must end in one NUL and hold no other"
-    );
-    // SAFETY: OPEN takes two arguments, the path in this process's memory
+    // SAFETY: OPEN takes two arguments, the name in this process's memory
     // (NUL-terminated, as checked) and the mode.
-    unsafe { sys2(nr::OPEN, path.as_ptr() as usize, mode) }
+    unsafe { sys2(nr::OPEN, name(path).as_ptr() as usize, mode) }
 }
 
 /// `close(2)`.
@@ -216,10 +278,6 @@ pub fn await_child(buf: &mut [u8]) -> isize {
 /// `len` bytes at `va` (0 lets the kernel place it); its base, or -1
 /// with `errstr` set.  The pages fill with zeros at their first touch.
 pub fn segattach(attr: usize, class: &[u8], va: usize, len: usize) -> isize {
-    debug_assert!(
-        class.last() == Some(&0) && !class[..class.len().saturating_sub(1)].contains(&0),
-        "r9 raw::segattach: the class must end in one NUL and hold no other"
-    );
     debug_assert!(len <= u32::MAX as usize, "r9 raw::segattach: a length past 32 bits");
     // SAFETY: SEGATTACH takes four arguments; the class is in this
     // process's memory, NUL-terminated as checked.
@@ -268,4 +326,94 @@ pub fn pwrite(fd: usize, buf: &[u8], off: usize) -> isize {
     // SAFETY: PWRITE takes four arguments; the slice is readable for `n`
     // bytes, exactly the length passed.
     unsafe { sys4(nr::PWRITE, fd, buf.as_ptr() as usize, n, off) }
+}
+
+// The file system's.
+
+/// `chdir(2)`: the working directory set to `path`.
+pub fn chdir(path: &[u8]) -> isize {
+    // SAFETY: CHDIR takes one argument, the name in this process's memory,
+    // NUL-terminated as checked.
+    unsafe { sys1(nr::CHDIR, name(path).as_ptr() as usize) }
+}
+
+/// `dup(2)`: descriptor `old` open again at `new`, which is -1 for the
+/// lowest free slot; `new`, or -1 with `errstr` set.
+pub fn dup(old: usize, new: i32) -> isize {
+    // SAFETY: DUP takes two arguments, two descriptors; the second goes as
+    // the int it is.
+    unsafe { sys2(nr::DUP, old, new as u32 as usize) }
+}
+
+/// `create(2)`: `path` opened — made first if nothing is there — in `mode`,
+/// a new name taking `perm` as its mode (DMDIR making it a directory); its
+/// descriptor, or -1 with `errstr` set.  A name that exists is opened
+/// emptied, unless `mode` carries OEXCL: then it is refused.
+pub fn create(path: &[u8], mode: usize, perm: usize) -> isize {
+    debug_assert!(
+        mode <= u32::MAX as usize && perm <= u32::MAX as usize,
+        "r9 raw::create: an int past 32 bits"
+    );
+    // SAFETY: CREATE takes three arguments: the name in this process's
+    // memory, NUL-terminated as checked, and two ints.
+    unsafe { sys3(nr::CREATE, name(path).as_ptr() as usize, mode, perm) }
+}
+
+/// `fd2path(2)`: the name of descriptor `fd` into `buf`, NUL-terminated by
+/// the kernel and cut to `buf.len() − 1` bytes of it; 0, or -1 with
+/// `errstr` set.
+pub fn fd2path(fd: usize, buf: &mut [u8]) -> isize {
+    // SAFETY: FD2PATH takes three arguments: the descriptor, a writable
+    // buffer and its size; the slice is writable for exactly `size` bytes.
+    unsafe { sys3(nr::FD2PATH, fd, buf.as_mut_ptr() as usize, size(buf)) }
+}
+
+/// `remove(2)`: `path` goes — a file, or a directory that is empty.
+pub fn remove(path: &[u8]) -> isize {
+    // SAFETY: REMOVE takes one argument, the name in this process's memory,
+    // NUL-terminated as checked.
+    unsafe { sys1(nr::REMOVE, name(path).as_ptr() as usize) }
+}
+
+/// `seek(2)`: the descriptor's offset set to `off` from `base` — 0 the
+/// start, 1 the current offset, 2 the end — and the new offset written
+/// through `rv`; 0, or -1 with `errstr` set.
+pub fn seek(rv: &mut u64, fd: usize, off: i64, base: usize) -> isize {
+    // SAFETY: SEEK takes four arguments: the slot the new offset is written
+    // through — `rv` is exactly those 8 bytes — the descriptor, the offset
+    // and the base.
+    unsafe { sys4(nr::SEEK, rv as *mut u64 as usize, fd, off as usize, base) }
+}
+
+/// `stat(2)`: the stat(5) record of `path` into `buf`; its length, or -1
+/// with `errstr` set.
+pub fn stat(path: &[u8], buf: &mut [u8]) -> isize {
+    // SAFETY: STAT takes three arguments: the name in this process's
+    // memory, NUL-terminated as checked, a writable buffer and its size.
+    unsafe { sys3(nr::STAT, name(path).as_ptr() as usize, buf.as_mut_ptr() as usize, size(buf)) }
+}
+
+/// `fstat(2)`: the same, of an open descriptor.
+pub fn fstat(fd: usize, buf: &mut [u8]) -> isize {
+    // SAFETY: FSTAT takes three arguments: the descriptor, a writable
+    // buffer and its size.
+    unsafe { sys3(nr::FSTAT, fd, buf.as_mut_ptr() as usize, size(buf)) }
+}
+
+/// `wstat(2)`: the stat(5) record `stat` — whole, as `stat(2)` wrote it
+/// and edited — applied to `path`: its name, mode and times are what may
+/// change; the device's count, or -1 with `errstr` set.  r9's kernel
+/// refuses it for every device today.
+pub fn wstat(path: &[u8], stat: &[u8]) -> isize {
+    // SAFETY: WSTAT takes three arguments: the name in this process's
+    // memory, NUL-terminated as checked, and the record, readable for
+    // exactly the length passed.
+    unsafe { sys3(nr::WSTAT, name(path).as_ptr() as usize, stat.as_ptr() as usize, size(stat)) }
+}
+
+/// `fwstat(2)`: the same, of an open descriptor.
+pub fn fwstat(fd: usize, stat: &[u8]) -> isize {
+    // SAFETY: FWSTAT takes three arguments: the descriptor and the record,
+    // readable for exactly the length passed.
+    unsafe { sys3(nr::FWSTAT, fd, stat.as_ptr() as usize, size(stat)) }
 }

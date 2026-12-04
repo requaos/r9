@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: nine exact-string
+//! r9's `std` is upstream `std` with a small overlay: twelve exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -30,7 +30,9 @@ pub struct Edit {
     pub replacement: &'static str,
 }
 
-/// The nine edits, as `09-RESEARCH.md` §1 records them.
+/// The edits: the nine of plan 09-01, as `09-RESEARCH.md` §1 records them,
+/// and the three of plan 09-07 (`std::fs`, and `std::io`'s two dispatches —
+/// two of them in one file, around distinct anchors).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -80,6 +82,26 @@ pub const EDITS: &[Edit] = &[
         anchor: "    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
         replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
     },
+    // The file system (plan 09-07, STD-02).
+    Edit {
+        file: "src/sys/fs/mod.rs",
+        anchor: "    target_os = \"vexos\" => {\n        mod vexos;\n        use vexos as imp;\n    }\n    _ => {\n        mod unsupported;\n        use unsupported as imp;\n    }\n}",
+        replacement: "    target_os = \"vexos\" => {\n        mod vexos;\n        use vexos as imp;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        use r9 as imp;\n        pub(crate) use r9::resolved;\n    }\n    _ => {\n        mod unsupported;\n        use unsupported as imp;\n    }\n}",
+    },
+    // `IoSlice`: r9's reads and writes take one buffer a call, so the
+    // slice-backed form upstream keeps for such targets is r9's arm too —
+    // upstream's own file, by path (as `fs/vexos.rs` reuses `unsupported.rs`).
+    Edit {
+        file: "src/sys/io/mod.rs",
+        anchor: "        target_os = \"uefi\" => {\n            mod uefi;\n            pub use uefi::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod is_terminal {",
+        replacement: "        target_os = \"uefi\" => {\n            mod uefi;\n            pub use uefi::*;\n        }\n        target_os = \"r9\" => {\n            #[path = \"unsupported.rs\"]\n            mod r9;\n            pub use r9::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod is_terminal {",
+    },
+    // `IsTerminal`: the console by its name.
+    Edit {
+        file: "src/sys/io/mod.rs",
+        anchor: "        target_os = \"motor\" => {\n            mod motor;\n            pub use motor::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod kernel_copy;",
+        replacement: "        target_os = \"motor\" => {\n            mod motor;\n            pub use motor::*;\n        }\n        target_os = \"r9\" => {\n            mod r9;\n            pub use r9::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod kernel_copy;",
+    },
     // The arguments.
     Edit {
         file: "src/sys/args/mod.rs",
@@ -113,7 +135,7 @@ pub fn library_src(sysroot: &Path) -> PathBuf {
     sysroot.join("lib/rustlib/src/rust/library")
 }
 
-/// Apply the nine edits to the `library/std/` under `dst` (a copy).  A
+/// Apply the edits to the `library/std/` under `dst` (a copy).  A
 /// file that already holds an edit's result is left alone, so a copy made
 /// over an earlier one keeps what cargo has built.
 pub fn apply_edits(dst: &Path) -> Result<(), AnchorError> {
@@ -237,14 +259,16 @@ mod tests {
         dir
     }
 
-    /// A tree whose every edited file holds its anchor once, between two
-    /// other lines.
+    /// A tree whose every edited file holds its anchors once each, between
+    /// two other lines.
     fn tree_with_anchors(name: &str) -> PathBuf {
         let dir = temp_tree(name);
         for edit in EDITS {
             let path = dir.join("std").join(edit.file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, format!("before\n{}after\n", edit.anchor)).unwrap();
+            let anchors =
+                EDITS.iter().filter(|e| e.file == edit.file).map(|e| e.anchor).collect::<Vec<_>>();
+            fs::write(&path, format!("before\n{}after\n", anchors.join("between\n"))).unwrap();
         }
         dir
     }
@@ -280,14 +304,29 @@ mod tests {
     }
 
     #[test]
-    fn the_nine_edits_are_the_researchs() {
-        assert_eq!(EDITS.len(), 9);
+    fn the_edits_are_the_plans() {
+        // Plan 09-01's nine, and plan 09-07's three.
+        assert_eq!(EDITS.len(), 12);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
-        // Every edited file is distinct: two anchors never share a file.
-        let mut files: Vec<&str> = EDITS.iter().map(|e| e.file).collect();
-        files.sort();
-        files.dedup();
-        assert_eq!(files.len(), EDITS.len());
+        // No anchor is inside another edit's anchor of the same file, and
+        // none contains a replacement there: every edit still finds its
+        // anchor exactly once after the others of its file were applied.
+        for (i, a) in EDITS.iter().enumerate() {
+            for (j, b) in EDITS.iter().enumerate() {
+                if i != j && a.file == b.file {
+                    assert!(
+                        !a.anchor.contains(b.anchor) && !b.anchor.contains(a.anchor),
+                        "{}: two anchors of one file overlap",
+                        a.file
+                    );
+                    assert!(
+                        !a.anchor.contains(&b.replacement),
+                        "{}: an anchor contains another edit's result",
+                        a.file
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -299,10 +338,12 @@ mod tests {
             "std/src/sys/pal/r9/rt.rs",
             "std/src/sys/alloc/r9.rs",
             "std/src/sys/io/error/r9.rs",
+            "std/src/sys/io/is_terminal/r9.rs",
             "std/src/sys/random/r9.rs",
             "std/src/sys/thread_local/key/r9.rs",
             "std/src/sys/stdio/r9.rs",
             "std/src/sys/args/r9.rs",
+            "std/src/sys/fs/r9.rs",
         ] {
             assert!(files.join(rel).is_file(), "the overlay lacks {rel}");
         }
