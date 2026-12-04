@@ -649,9 +649,14 @@ impl PinCounts {
         &table.counts[(pfn & (PIN_CHUNK_FRAMES as u32 - 1)) as usize]
     }
 
-    /// Whether `pfn` holds a pin: a load, at any rank.
+    /// Whether `pfn` holds a pin: a load, at any rank.  `SeqCst`, as the
+    /// count up is: a taker of a leaf reads the counts past a barrier from
+    /// its mark, and a pin reads its leaf back past its count (x86_64's
+    /// `PTE_RETIRING` has the protocol), and the argument that one of the
+    /// two reads always sees the other's write stands on these and the
+    /// leaf's two having one total order.
     fn holds(&self, pfn: u32) -> bool {
-        self.table(pfn).is_some_and(|table| Self::count(table, pfn).load(Ordering::Acquire) != 0)
+        self.table(pfn).is_some_and(|table| Self::count(table, pfn).load(Ordering::SeqCst) != 0)
     }
 
     /// How many frames hold a pin.
@@ -660,10 +665,11 @@ impl PinCounts {
     }
 
     /// One more holder of `pfn`.  The 0 -> 1 count makes the frame a
-    /// pinned one; the limit leaves it as it is.
+    /// pinned one; the limit leaves it as it is.  `SeqCst` for [`Self::holds`]'s
+    /// reason.
     fn count_up(&self, table: &'static PinChunk, pfn: u32) -> Result<(), PageAllocError> {
         match Self::count(table, pfn)
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
         {
             Ok(0) => {
                 self.total.fetch_add(1, Ordering::Relaxed);
