@@ -681,6 +681,23 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> ! {
         }
     }
 
+    // The pager pages a whole block out two passes after a deficit appears
+    // — the accessed bit is cleared on one pass and read on the next — and
+    // the deficit of these touches comes late: 409 frames free against a
+    // target of 614 at the last window, in three of eight runs of the
+    // aarch64 gate under TCG beside another guest, where the counters were
+    // read before the pager's second pass and nothing had gone out as a
+    // block.  (Until 2026-12-03 the page tables of the 48 children above
+    // never came back, and their frames made the pressure a window early.)
+    // The pressure is this program's own: the reading waits for the
+    // pager's, within a bound, as Step 3's attempts are bounded.
+    let deadline = nsec() + 3_000_000_000;
+    while read_blocks_counters().is_none_or(|c| c.block_out <= c0.block_out) {
+        if nsec() > deadline {
+            break;
+        }
+    }
+
     // Verify all touched windows byte-for-byte (forces whole-block page-in).
     for w in 0..filled_windows {
         for p in 0..touched_per_win[w] {
