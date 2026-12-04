@@ -24,7 +24,9 @@
 //!   * the ids: eight threads, eight `ThreadId`s, none the main thread's;
 //!     a thread spawns a grandchild, a process of its own;
 //!   * sleep and yield; 64 threads one after another; a detached thread;
-//!     `available_parallelism` answering;
+//!   * `#c/sysstat`, which is Plan 9's (cons(3)): one line per processor,
+//!     `available_parallelism` answering the lines, and a write resetting
+//!     every processor's counts;
 //!   * the guard: a detached thread on a 16 KiB stack writes its pid,
 //!     waits for the main thread's line, and descends past its foot.  The
 //!     kernel names its death — the gate matches that line by the pid —
@@ -305,18 +307,62 @@ fn detached() -> R {
     Ok(())
 }
 
-/// The count of processors it may run on, or the kernel's not knowing it.
+/// `#c/sysstat` as cons(3) has it: ten numbers a line, a line a processor.
+fn sysstat() -> Result<Vec<[u64; 10]>, String> {
+    let text = std::fs::read_to_string("#c/sysstat").map_err(|e| format!("#c/sysstat: {e}"))?;
+    text.lines()
+        .map(|line| {
+            let numbers: Vec<u64> = line
+                .split_whitespace()
+                .map(|field| field.parse().map_err(|_| format!("not a number: {field}")))
+                .collect::<Result<_, String>>()?;
+            numbers
+                .try_into()
+                .map_err(|numbers: Vec<u64>| format!("{} numbers, want ten", numbers.len()))
+        })
+        .collect()
+}
+
+/// The count of processors it may run on: `#c/sysstat`'s lines.  Plan 9's
+/// `cpurc` counts them with `wc -l`; `available_parallelism` reads the
+/// same file, and answers the same number.
 fn parallelism() -> R {
-    match thread::available_parallelism() {
-        Ok(n) => {
-            println!("thrtest: available_parallelism answers {}", n.get());
-            want(n.get() >= 1, "no processor to run on")
-        }
-        Err(e) => {
-            println!("thrtest: available_parallelism cannot know: {e}");
-            Ok(())
-        }
+    let lines = sysstat()?;
+    let n = thread::available_parallelism().map_err(|e| format!("available_parallelism: {e}"))?;
+    println!(
+        "thrtest: available_parallelism = {} (#c/sysstat holds {} lines)",
+        n.get(),
+        lines.len()
+    );
+    want(
+        !lines.is_empty() && n.get() == lines.len(),
+        format!("the answer is {}, the file holds {} lines", n.get(), lines.len()),
+    )
+}
+
+/// A write to `#c/sysstat` resets every processor's counts (cons(3)).
+/// Before it the system calls count this program's; after it only the
+/// write's own close and this check's read — a write is counted as it
+/// enters, and zeroes its own count.
+fn sysstat_reset() -> R {
+    const SYSCALLS: usize = 3;
+    let total = |lines: &[[u64; 10]]| -> u64 { lines.iter().map(|line| line[SYSCALLS]).sum() };
+    let before = sysstat()?;
+    want(total(&before) > 0, "no system call was counted")?;
+    std::fs::write("#c/sysstat", b"reset").map_err(|e| format!("a write to #c/sysstat: {e}"))?;
+    let after = sysstat()?;
+    println!(
+        "thrtest: after a write #c/sysstat counts {} system calls (it counted {})",
+        total(&after),
+        total(&before)
+    );
+    for (id, line) in after.iter().enumerate() {
+        want(line[0] == id as u64, format!("line {id} names processor {}", line[0]))?;
     }
+    want(
+        total(&after) > 0 && total(&after) <= 16,
+        format!("{} system calls after the reset, want this check's own", total(&after)),
+    )
 }
 
 /// The guard page: a detached thread on a 16 KiB stack publishes its pid,
@@ -356,7 +402,7 @@ fn guard_death() -> R {
 }
 
 fn main() {
-    let checks: [(&str, fn() -> R); 15] = [
+    let checks: [(&str, fn() -> R); 16] = [
         ("spawn-join", spawn_join),
         ("shared-heap", shared_heap),
         ("name", name),
@@ -371,6 +417,7 @@ fn main() {
         ("sequential", sequential),
         ("detached", detached),
         ("parallelism", parallelism),
+        ("sysstat-reset", sysstat_reset),
         ("guard-death", guard_death),
     ];
     for (name, check) in checks {

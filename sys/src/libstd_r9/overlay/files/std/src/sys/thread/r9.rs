@@ -30,9 +30,11 @@
 //!   thread killed while it holds the allocator's lock leaves the family's
 //!   heap locked — nothing under that lock can fault but a stack's guard;
 //! * name a thread to the kernel: the child has the spawning process's
-//!   name, which the kernel's own lines carry;
-//! * count the processors: the kernel names none (`available_parallelism`
-//!   says so).
+//!   name, which the kernel's own lines carry.
+//!
+//! The processors: `available_parallelism` reads `#c/sysstat`, which is
+//! Plan 9's (cons(3)) since 2026-12-04 — one line per processor, ten
+//! numbers each, and nothing else — and answers the number of lines.
 
 #![forbid(unsafe_code)]
 
@@ -40,6 +42,7 @@ use crate::io;
 use crate::num::NonZero;
 use crate::sys::pal::os;
 use crate::sys::pal::rt;
+use crate::sys::pal::{cvt, raw};
 use crate::time::Duration;
 
 /// The thread itself is the `rt` floor's: `Thread::new` is `unsafe` by
@@ -47,9 +50,47 @@ use crate::time::Duration;
 pub use crate::sys::pal::rt::{DEFAULT_MIN_STACK_SIZE, Thread};
 
 pub fn available_parallelism() -> io::Result<NonZero<usize>> {
-    // The kernel names no processor count: r9's `#c/sysstat` is the
-    // evictor's counters, not Plan 9's one line per processor.
-    Err(io::Error::UNKNOWN_THREAD_COUNT)
+    // Plan 9's `#c/sysstat` (cons(3)): one line per processor, ten numbers
+    // each, and nothing else — so its lines are its processors, as the
+    // donor's own `cpurc` counts them.  The whole file is read in pieces
+    // (a processor's line is 121 bytes, and a machine may have more of
+    // them than one buffer); the descriptor is closed on every road out.
+    let fd = cvt(raw::open(b"#c/sysstat\0", raw::OREAD))?;
+    let read = || -> io::Result<crate::vec::Vec<u8>> {
+        let mut text = crate::vec::Vec::new();
+        let mut piece = [0u8; 512];
+        loop {
+            let n = cvt(raw::pread(fd, &mut piece, text.len()))?;
+            if n == 0 {
+                return Ok(text);
+            }
+            text.extend_from_slice(&piece[..n]);
+        }
+    };
+    let text = read();
+    let _ = raw::close(fd);
+    processors_in(&text?).ok_or(io::Error::UNKNOWN_THREAD_COUNT)
+}
+
+/// The processors `#c/sysstat` names: its lines, each ten numbers and
+/// nothing else.  `None` for a text that is not that shape — no line, a
+/// line that is not ten numbers, a file that does not end its last line.
+pub(crate) fn processors_in(text: &[u8]) -> Option<NonZero<usize>> {
+    let mut lines = 0usize;
+    for line in text.strip_suffix(b"\n")?.split(|&b| b == b'\n') {
+        let mut numbers = 0usize;
+        for field in line.split(|&b| b == b' ').filter(|field| !field.is_empty()) {
+            if !field.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            numbers += 1;
+        }
+        if numbers != 10 {
+            return None;
+        }
+        lines += 1;
+    }
+    NonZero::new(lines)
 }
 
 pub fn current_os_id() -> Option<u64> {

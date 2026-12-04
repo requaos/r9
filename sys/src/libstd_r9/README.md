@@ -85,9 +85,11 @@ its Tos page; a join is a rendezvous on a packet of the shared heap.
 Until plan 09-09 gives `std`'s mutexes a park, threads must not contend
 on them (two threads printing at once meet on the standard output's
 lock), and a thread that panics dies alone while its joiner waits.
-`available_parallelism` answers an error: the kernel names no processor
-count.  The example `thrtest` is the gate's leg (15 checks, a guard-page
-death named by pid among them).
+`available_parallelism` reads `#c/sysstat` — Plan 9's file (cons(3))
+since 2026-12-04: one line per processor, ten numbers each, and nothing
+else, a write resetting the counts — and answers the number of lines.  The
+example `thrtest` is the gate's leg (16 checks, a guard-page death named
+by pid among them).
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

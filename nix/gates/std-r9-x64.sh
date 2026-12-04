@@ -35,10 +35,12 @@
 #     std: 32 checks of std::fs, std::io and paths over that tree and the
 #     kernel's devices (/dev, /env), IsTerminal by fd2path;
 #   * `/bin/thrtest` — the image's fifth r9-built member, its third with
-#     std — carries the thread leg (plan 09-08, STD-04): 15 checks of
+#     std — carries the thread leg (plan 09-08, STD-04): 16 checks of
 #     `std::thread` and thread-local storage over rfork(RFPROC|RFMEM|RFNOWAIT)
 #     and the Tos page — spawn, join, a thread-local per thread and its
-#     destructor at its exit, a thread's thread — and a detached thread
+#     destructor at its exit, a thread's thread; `#c/sysstat`, Plan 9's
+#     (cons(3)), two lines at -smp 2 and `available_parallelism` answering
+#     2, a write resetting the counts — and a detached thread
 #     descending past its guard page: the kernel names its death by the
 #     pid, and the family goes on to pass;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at

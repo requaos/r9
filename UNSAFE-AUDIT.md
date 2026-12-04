@@ -809,7 +809,7 @@ under the workspace's `undocumented_unsafe_blocks = deny`.
   the five files the plan changed — `palloc.rs` and `superpage.rs` (the
   block class over `SuperpageResidency`), `pageout.rs` and `swapindex.rs`
   (the whole-block swap and its handle-table entry), `devcons.rs` (the
-  `blocks` line of `#c/sysstat`); no fifth floor module.
+  `blocks` line of `#c/swap`, `#c/sysstat`'s until 2026-12-04); no fifth floor module.
 - `x86_64/` — production, +10:
   - `proc.rs` (+5): `pml4_leaf_slot_with_size` (+2: the page-directory
     slot of a `PTE_PS` entry and the page-table slot, each an address
@@ -1215,7 +1215,8 @@ these are the counts the rule reads.  The floors are the five they were; what mo
   four more words for the kernel's (`SG_RONLY`, `RFPROC`, `RFMEM`, `RFNOWAIT`).
 - **`sys/thread/r9.rs` holds none**: it re-exports `rt::Thread` and
   `DEFAULT_MIN_STACK_SIZE`, and holds the backend's safe functions — `available_parallelism`
-  (an error: the kernel names no processor count), `current_os_id`, `sleep`, `yield_now`.
+  (it reads `#c/sysstat`, Plan 9's file since 2026-12-04, and counts its lines; the read is
+  `raw`'s), `current_os_id`, `sleep`, `yield_now`.
   `#![forbid(unsafe_code)]`.
 - **The kernel** (`x86_64`): two host tests, five blocks in test code and nothing else —
   `the_seed_leaves_the_tos_page_top_to_userland` (`exec.rs`: one, the Tos page read through

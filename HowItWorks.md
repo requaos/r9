@@ -465,8 +465,11 @@ aarch64 in its smoke gate.
     inactive user table walks switch only the calling CPU's private `TTBR0_EL1`
     so every user root table's slot 511 remains permanently self-recursive.
     `#c/swap` serves the donor's 7-line status block plus `zram:` and `pager:`
-    lines, accepts idempotent `"start"`, and refuses decimal fds after an
-    `iseve()` check.
+    lines and r9's memory counters (`evictor:`, `palloc.hash:`,
+    `palloc.pool:`, `blocks` — `#c/sysstat`'s until 2026-12-04, when that
+    file took Plan 9's shape: a line per processor, ten numbers, 0666, a
+    write resetting the counts), accepts idempotent `"start"`, and
+    refuses decimal fds after an `iseve()` check.
 - **The take** (17-03, after its records: `d36ad34`, `6fd3f24`, `aa46221`,
   `39adde4`): the kernel's own accesses to user memory pin frames, and the
   pager's take had a look-then-use gap against them.  A taker now *marks,
@@ -512,7 +515,7 @@ aarch64 in its smoke gate.
     one while a frame is free in any pool and carves one when none is.
     Managed frames, the low water and the high-water target count a block
     as 512; `block_reserve=<n>` (default 64, 128 MiB) is what the pool
-    reports and `#c/sysstat` prints.
+    reports and `#c/swap` prints.
   - The leaf: x86_64 `pml4_map_user_2m` writes `pa | PTE_PS | flags` into
     the page-directory entry; `pml4_leaf_slot_with_size` answers that entry
     with `PAGE_SIZE_2M` for any address of the window; `pte_swap_zero`
@@ -564,7 +567,7 @@ aarch64 in its smoke gate.
     anything and, when one cannot be had, answers `out of memory` and
     frees nothing.  `free_block` is not called: the frames are 4 KiB frames
     again and the window is a block once its last one is freed.
-  - `#c/sysstat` prints `blocks free= reserve= promotions= demotions=
+  - `#c/swap` prints `blocks free= reserve= promotions= demotions=
     block_out= block_in= no_block=`.
   - The leaf against the pager: a first touch of a page or a window the
     pager is evicting cancels the eviction and restores the leaves Pass A
