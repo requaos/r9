@@ -212,7 +212,7 @@ fn append() -> R {
             TEXT.len() + 11,
             WHOLE.len()
         ),
-    );
+    )?;
     let text = go(fs::read_to_string(FILE))?;
     want(text == WHOLE, format!("`{text}` came back, want `{WHOLE}`"))
 }
