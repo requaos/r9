@@ -1,0 +1,386 @@
+//! `thrtest` — `std::thread` and thread-local storage (plan 09-08,
+//! STD-04), the std gate's thread leg.
+//!
+//! Every check is a step in one sequence and names itself:
+//! `thrtest: ok <name>`.  The first failure ends the program —
+//! `thrtest: FAIL <name>: <what>`, exit 1 — and `thrtest: PASS <n> checks`
+//! is the last line.  The gate requires that line with its count, so a
+//! check that did not run cannot pass unseen.
+//!
+//! What a thread is here: an `rfork(RFPROC|RFMEM|RFNOWAIT)` process — the
+//! family's heap shared, the descriptor group shared, a stack of its own
+//! behind a read-only guard page — with a thread-local table of its own,
+//! reached through its Tos page.  The checks are what that promises:
+//!
+//!   * spawn and join: a value comes back through the join; a span of the
+//!     heap the main thread allocated is filled by the thread and read by
+//!     the main thread after the join; `Builder`'s name and stack size
+//!     hold;
+//!   * thread-local storage: what the spawning thread set does not leak
+//!     into the thread, and the thread's does not leak back; a spawn hook
+//!     carries one across on purpose; eight threads count in their own
+//!     tables and in one shared atomic; each thread's destructor runs
+//!     once at its exit;
+//!   * the ids: eight threads, eight `ThreadId`s, none the main thread's;
+//!     a thread spawns a grandchild, a process of its own;
+//!   * sleep and yield; 64 threads one after another; a detached thread;
+//!     `available_parallelism` answering;
+//!   * the guard: a detached thread on a 16 KiB stack writes its pid,
+//!     waits for the main thread's line, and descends past its foot.  The
+//!     kernel names its death — the gate matches that line by the pid —
+//!     and the family goes on: the heap answers, the program passes.
+//!
+//! Threads print nothing: until the sync primitives park (plan 09-09)
+//! `std`'s mutexes are single-threaded ones, and two threads at the
+//! console would meet on the standard output's lock.  A check's failure
+//! inside a thread comes back through its join.
+//!
+//! No clock: `std::time::Instant` comes with plan 09-10, so no check is
+//! timed — a wait that must end is bounded by yields, and names that.
+
+#![feature(thread_spawn_hook)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::fmt::Display;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// One check's outcome: `Err` is what the gate reads.
+type R = Result<(), String>;
+
+/// How many yields a wait may take before it is a failure.
+const YIELDS: usize = 20_000_000;
+
+thread_local! {
+    /// A counter each thread keeps in its own table.
+    static HITS: Cell<u64> = const { Cell::new(0) };
+    /// Built at its first use in each thread — the thread registers a
+    /// destructor for it then.
+    static LABEL: RefCell<String> = RefCell::new(String::new());
+    /// Dropped at each thread's exit.
+    static GUARD: Guard = Guard;
+    /// What the spawn hook carries from the spawning thread.
+    static INHERITED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How many thread-local guards were dropped, by every thread together.
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// The counter eight threads count in together.
+static SHARED: AtomicUsize = AtomicUsize::new(0);
+/// The detached thread's last word.
+static DONE: AtomicUsize = AtomicUsize::new(0);
+/// The guard thread's pid, then the main thread's go-ahead.
+static GUARD_PID: AtomicUsize = AtomicUsize::new(0);
+static GO: AtomicUsize = AtomicUsize::new(0);
+
+/// A thread-local whose drop is counted: one per thread that made one.
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// `Ok` when `ok`, else the reason.
+fn want(ok: bool, reason: impl Display) -> R {
+    if ok { Ok(()) } else { Err(reason.to_string()) }
+}
+
+/// A spawn through the builder, its refusal as a check's outcome (the
+/// plain `thread::spawn` panics on one).
+fn spawn<T, F>(f: F) -> Result<thread::JoinHandle<T>, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    thread::Builder::new().spawn(f).map_err(|e: io::Error| e.to_string())
+}
+
+/// A join.  (A thread that panics dies alone — the profile aborts — and
+/// its joiner waits; the gate's timeout names the stage.)
+fn join<T>(handle: thread::JoinHandle<T>) -> Result<T, String> {
+    handle.join().map_err(|_| "the thread panicked".to_string())
+}
+
+/// Stack each level takes: 64 bytes of its own frame, never optimised
+/// away.  A large `n` descends until the stack's guard page refuses.
+#[inline(never)]
+fn descend(n: usize) -> usize {
+    let frame = [0u8; 64];
+    std::hint::black_box(&frame);
+    if n == 0 { 0 } else { 1 + descend(n - 1) }
+}
+
+fn spawn_join() -> R {
+    let got = join(spawn(|| 6 * 7)?)?;
+    want(got == 42, format!("{got} came back through the join, want 42"))
+}
+
+/// A span of the shared heap: the main thread allocates it, the thread
+/// fills it, the main thread reads it after the join.
+fn shared_heap() -> R {
+    let span: &'static mut [u32] = Box::leak(vec![0u32; 16 * 1024].into_boxed_slice());
+    let len = span.len();
+    let filled = join(spawn(move || {
+        for (i, at) in span.iter_mut().enumerate() {
+            *at = i as u32 * 3;
+        }
+        span
+    })?)?;
+    let bad = (0..len).find(|&i| filled[i] != i as u32 * 3);
+    want(bad.is_none(), format!("slot {bad:?} did not take the thread's write"))
+}
+
+fn name() -> R {
+    let got = join(
+        thread::Builder::new()
+            .name("named".into())
+            .spawn(|| thread::current().name().map(str::to_owned))
+            .map_err(|e| e.to_string())?,
+    )?;
+    want(got.as_deref() == Some("named"), format!("{got:?} is the thread's name, want \"named\""))
+}
+
+/// The spawn hook's documented use: a thread-local carried across.
+fn tls_inherit() -> R {
+    INHERITED.with(|x| x.set(123));
+    thread::add_spawn_hook(|_| {
+        let value = INHERITED.with(|x| x.get());
+        move || INHERITED.with(|x| x.set(value))
+    });
+    let got = join(spawn(|| {
+        let seen = INHERITED.with(|x| x.get());
+        INHERITED.with(|x| x.set(7));
+        seen
+    })?)?;
+    want(got == 123, format!("the thread read {got}, want the spawning thread's 123"))?;
+    let mine = INHERITED.with(|x| x.get());
+    want(mine == 123, format!("the main thread's became {mine}"))
+}
+
+/// A thread-local built in each thread: the thread's is new, and stays
+/// the thread's.
+fn tls_own() -> R {
+    LABEL.with(|l| l.borrow_mut().push_str("main"));
+    let (empty, theirs) = join(spawn(|| {
+        let empty = LABEL.with(|l| l.borrow().is_empty());
+        LABEL.with(|l| l.borrow_mut().push_str("thread"));
+        (empty, LABEL.with(|l| l.borrow().clone()))
+    })?)?;
+    want(empty, "the thread found the main thread's label in its own")?;
+    want(theirs == "thread", format!("the thread's label is {theirs:?}, want \"thread\""))?;
+    let mine = LABEL.with(|l| l.borrow().clone());
+    want(mine == "main", format!("the main thread's label is {mine:?}, want \"main\""))
+}
+
+/// Eight threads at once: each counts a hundred times in its own
+/// thread-local and a hundred times in the shared atomic.
+fn eight() -> R {
+    SHARED.store(0, Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        handles.push(spawn(|| {
+            for round in 0..100 {
+                HITS.with(|h| h.set(h.get() + 1));
+                SHARED.fetch_add(1, Ordering::SeqCst);
+                if round == 50 {
+                    // A pause, so the eight run interleaved.
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            HITS.with(|h| h.get())
+        })?);
+    }
+    let mut total = 0;
+    for handle in handles {
+        let hits = join(handle)?;
+        want(hits == 100, format!("a thread counted {hits} in its own table, want 100"))?;
+        total += hits;
+    }
+    let shared = SHARED.load(Ordering::SeqCst);
+    want(
+        shared == 800 && total == 800,
+        format!("the shared counter is {shared} and the eight tables' sum {total}, want 800"),
+    )?;
+    let main = HITS.with(|h| h.get());
+    want(main == 0, format!("the main thread's counter is {main}, want 0"))
+}
+
+/// Eight threads: eight ids, and none is the main thread's.
+fn ids() -> R {
+    let mut seen = HashSet::new();
+    seen.insert(thread::current().id());
+    for _ in 0..8 {
+        let id = join(spawn(|| thread::current().id())?)?;
+        if !seen.insert(id) {
+            return Err(format!("ThreadId {id:?} came back twice"));
+        }
+    }
+    Ok(())
+}
+
+/// Each thread that made a thread-local guard has it dropped at its exit,
+/// once.
+fn tls_dtors() -> R {
+    DROPPED.store(0, Ordering::SeqCst);
+    for _ in 0..8 {
+        join(spawn(|| GUARD.with(|_| ()))?)?;
+        // One at a time: each thread's exit is the join's return.
+        let dropped = DROPPED.load(Ordering::SeqCst);
+        want(dropped >= 1, "a thread exited without dropping its guard")?;
+    }
+    let dropped = DROPPED.load(Ordering::SeqCst);
+    want(dropped == 8, format!("{dropped} guards dropped, want 8"))
+}
+
+/// A thread's thread: a process of its own, neither the thread's nor the
+/// main thread's pid.
+fn nested() -> R {
+    let main = std::process::id();
+    let (child, grandchild) = join(spawn(|| -> Result<(u32, u32), String> {
+        let me = std::process::id();
+        let it = join(spawn(std::process::id).map_err(|what| format!("the spawn: {what}"))?)
+            .map_err(|what| format!("the join: {what}"))?;
+        Ok((me, it))
+    })?)??;
+    want(
+        child != main && grandchild != child && grandchild != main,
+        format!("main {main}, the thread {child}, its thread {grandchild}"),
+    )
+}
+
+/// `Builder::stack_size`: a descent of some 320 KiB on a stack asked for
+/// to the byte — 524,388, which the backend rounds up to its page, so the
+/// thread's stack top is aligned whichever way the size was given.
+fn stack_size() -> R {
+    let got = join(
+        thread::Builder::new()
+            .stack_size(512 * 1024 + 100)
+            .spawn(|| descend(4000))
+            .map_err(|e| e.to_string())?,
+    )?;
+    want(got == 4000, format!("the descent returned {got}, want 4000"))
+}
+
+fn sleep_yield() -> R {
+    thread::yield_now();
+    thread::sleep(Duration::from_millis(20));
+    thread::yield_now();
+    Ok(())
+}
+
+/// 64 threads one after another, each joined before the next.
+fn sequential() -> R {
+    for i in 1..=64u64 {
+        let got = join(spawn(move || i + 100)?)?;
+        if got != i + 100 {
+            return Err(format!("thread {i} returned {got}, want {}", i + 100));
+        }
+    }
+    Ok(())
+}
+
+/// A thread whose handle is dropped runs to its end all the same.
+fn detached() -> R {
+    DONE.store(0, Ordering::SeqCst);
+    drop(spawn(|| {
+        for _ in 0..100 {
+            std::hint::black_box(());
+            thread::yield_now();
+        }
+        DONE.store(1, Ordering::SeqCst);
+    })?);
+    let mut yields = 0;
+    while DONE.load(Ordering::SeqCst) == 0 {
+        yields += 1;
+        want(yields < YIELDS, "the detached thread never finished")?;
+        thread::yield_now();
+    }
+    // Its exit path runs on after its last store.
+    thread::sleep(Duration::from_millis(10));
+    Ok(())
+}
+
+/// The count of processors it may run on, or the kernel's not knowing it.
+fn parallelism() -> R {
+    match thread::available_parallelism() {
+        Ok(n) => {
+            println!("thrtest: available_parallelism answers {}", n.get());
+            want(n.get() >= 1, "no processor to run on")
+        }
+        Err(e) => {
+            println!("thrtest: available_parallelism cannot know: {e}");
+            Ok(())
+        }
+    }
+}
+
+/// The guard page: a detached thread on a 16 KiB stack publishes its pid,
+/// waits for the main thread's line, and descends past the stack's foot.
+/// The kernel's line names the death, and the family goes on.
+fn guard_death() -> R {
+    GUARD_PID.store(0, Ordering::SeqCst);
+    GO.store(0, Ordering::SeqCst);
+    drop(
+        thread::Builder::new()
+            .stack_size(16 * 1024)
+            .spawn(|| {
+                GUARD_PID.store(std::process::id() as usize, Ordering::SeqCst);
+                while GO.load(Ordering::SeqCst) == 0 {
+                    thread::yield_now();
+                }
+                descend(usize::MAX)
+            })
+            .map_err(|e| e.to_string())?,
+    );
+    let mut yields = 0;
+    while GUARD_PID.load(Ordering::SeqCst) == 0 {
+        yields += 1;
+        want(yields < YIELDS, "the guard thread never told its pid")?;
+        thread::yield_now();
+    }
+    // The gate reads the pid here; the kernel's line follows this one.
+    let pid = GUARD_PID.load(Ordering::SeqCst);
+    println!("thrtest: the guard thread is pid {pid}");
+    GO.store(1, Ordering::SeqCst);
+    // The fault is a few frames on; a sleep lets the kernel's line out
+    // before the next of this program's.
+    thread::sleep(Duration::from_millis(20));
+    // The family lives on: the heap answers.
+    let sum: u64 = (0..2048u64).collect::<Vec<_>>().into_iter().sum();
+    want(sum == 2047 * 1024, "the heap did not answer after the death")
+}
+
+fn main() {
+    let checks: [(&str, fn() -> R); 15] = [
+        ("spawn-join", spawn_join),
+        ("shared-heap", shared_heap),
+        ("name", name),
+        ("tls-inherit", tls_inherit),
+        ("tls-own", tls_own),
+        ("eight", eight),
+        ("ids", ids),
+        ("tls-dtors", tls_dtors),
+        ("nested", nested),
+        ("stack-size", stack_size),
+        ("sleep-yield", sleep_yield),
+        ("sequential", sequential),
+        ("detached", detached),
+        ("parallelism", parallelism),
+        ("guard-death", guard_death),
+    ];
+    for (name, check) in checks {
+        match check() {
+            Ok(()) => println!("thrtest: ok {name}"),
+            Err(what) => {
+                println!("thrtest: FAIL {name}: {what}");
+                std::process::exit(1);
+            }
+        }
+    }
+    println!("thrtest: PASS {} checks", checks.len());
+}

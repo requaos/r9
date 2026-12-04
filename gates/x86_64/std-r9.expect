@@ -62,7 +62,26 @@
 #      walked from a device root loses its device (`#c/pid` is `/pid`).
 #      The stages are the program's own lines; the whole-capture pass
 #      counts its 32 `ok` lines and refuses a `FAIL`.
-#   4d. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
+#   4d. std::thread and thread-local storage (plan 09-08, STD-04):
+#      /bin/thrtest, the image's fifth r9-built member (its third with
+#      std), runs 15 named checks — a thread is an rfork(RFPROC|RFMEM|
+#      RFNOWAIT) process: a value through a join; a span of the shared
+#      heap filled by a thread and read by the main thread after the join;
+#      Builder's name and stack size; a thread-local carried across by a
+#      spawn hook and none leaking either way; eight threads counting in
+#      their own tables and in one shared atomic, each with its own
+#      ThreadId; a destructor per thread at its exit; a thread's thread;
+#      sleep and yield; 64 threads one after another; a detached thread;
+#      available_parallelism answering that the kernel names no processor
+#      count.  Last, the guard: a detached thread on a 16 KiB stack
+#      publishes its pid, waits for the program's line, and descends past
+#      the stack's foot — the kernel names its death on its own line,
+#      matched BY THE PID the program printed, and the family goes on to
+#      pass.  (That line says "unresolvable addr", not the fatal marker
+#      "unresolvable fault".)  The kernel prints an exit line per thread,
+#      so its lines stand between the program's.  The whole-capture pass
+#      counts the 15 `ok` lines and refuses a `FAIL`.
+#   4e. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
 #      kernel this image boots (the churn profile, which the flake's
@@ -82,10 +101,11 @@
 #
 # Markers: PRESENCE assertions in step order within a leg (the clock's two
 # are the kernel's own boot lines; each leg's lines
-# are the program's own; the typed command never contains them), and two
-# COUNTS over the whole capture: fstest's 32 `ok` lines, and the sweep's
-# 2,176 `spawn` lines, each alone on its line (the definition's echo
-# carries the words inside a longer line, and is not counted).
+# are the program's own; the typed command never contains them), and three
+# COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 15, and
+# the sweep's 2,176 `spawn` lines, each alone on its line (the
+# definition's echo carries the words inside a longer line, and is not
+# counted).
 #
 # Env (exported by nix/gates/std-r9-x64.sh — the flake app):
 #   R9_QEMU      default qemu-system-x86_64
@@ -148,6 +168,21 @@ proc cleanup {} {
 proc stage {name re} {
     expect {
         -re $re { puts stderr "std-r9-x64: stage ok — $name" }
+        timeout { puts stderr "std-r9-x64: TIMEOUT at stage: $name"; cleanup; exit 1 }
+        eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: $name"; cleanup; exit 1 }
+    }
+}
+
+# A stage that captures: the first group of what it matched.  expect keeps
+# its capture array in the frame that called `expect`, so the take happens
+# in here, under `global expect_out` (as swap-r9.expect's stages do).
+proc stage_take {name re} {
+    global expect_out
+    expect {
+        -re $re {
+            puts stderr "std-r9-x64: stage ok — $name"
+            return $expect_out(1,string)
+        }
         timeout { puts stderr "std-r9-x64: TIMEOUT at stage: $name"; cleanup; exit 1 }
         eof { puts stderr "std-r9-x64: qemu exited (EOF) at stage: $name"; cleanup; exit 1 }
     }
@@ -313,6 +348,38 @@ stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
 stage fs-pass {fstest: PASS 32 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 stage fs-prompt {% }
 
+# --- 4d. std::thread and thread-local storage (plan 09-08, STD-04) -----
+# A thread is a process the std forks with RFMEM: the kernel prints a line
+# at each thread's exit, so its lines stand between the program's.  The
+# guard thread's death is named by the kernel, by the pid the program
+# printed the line before — the two stages take the pid from the first.
+slow "/bin/thrtest"
+set timeout 600                    ;# 98 forks of a std program, TCG-sized
+stage thr-join {thrtest: ok spawn-join}
+stage thr-heap {thrtest: ok shared-heap}
+stage thr-name {thrtest: ok name}
+stage thr-tls-inherit {thrtest: ok tls-inherit}
+stage thr-tls-own {thrtest: ok tls-own}
+stage thr-eight {thrtest: ok eight}
+stage thr-ids {thrtest: ok ids}
+stage thr-dtors {thrtest: ok tls-dtors}
+stage thr-nested {thrtest: ok nested}
+stage thr-stack {thrtest: ok stack-size}
+stage thr-sleep {thrtest: ok sleep-yield}
+stage thr-sequential {thrtest: ok sequential}
+stage thr-detached {thrtest: ok detached}
+stage thr-parallelism {thrtest: available_parallelism cannot know: the number of hardware threads is not known for the target platform}
+# The number is anchored at its end: a `[0-9]+` alone matches the first
+# digit of a pid that is still arriving over the console (measured: `1`
+# taken for `104`, and the kernel's full-pid line never matched).
+set guard_pid [stage_take thr-guard-pid {thrtest: the guard thread is pid ([0-9]+)\r}]
+stage thr-guard-kill "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ write to a read-only segment pid=$guard_pid name=thrtest"
+stage thr-guard-dead "process $guard_pid exited: \"fault\""
+stage thr-guard-ok {thrtest: ok guard-death}
+stage thr-pass {thrtest: PASS 15 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage thr-prompt {% }
+
 # --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
 # rc's function `f` forks twice at every level and prints `spawn` at each
 # leaf; its argument list loses one word per level.  Eleven words are
@@ -363,6 +430,18 @@ if {[string first "fstest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: fs ok — 32 checks over a 9P-served /tmp and the kernel's devices, none failed"
+# thrtest's count, the same way: each of its 15 checks printed its `ok`
+# line, and none printed a FAIL.
+set thr_okd [regexp -all {(?:^|\n)thrtest: ok [a-z-]+\r*\n} $whole]
+if {$thr_okd != 15} {
+    puts stderr "std-r9-x64: FAILED — $thr_okd thrtest ok lines in the capture, want 15 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "thrtest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a thrtest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: threads ok — 15 checks over rfork and the Tos page, none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -373,5 +452,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (15 checks; a guard page's kill named by its pid), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

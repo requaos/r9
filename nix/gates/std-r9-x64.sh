@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # nix/gates/std-r9-x64.sh — the std gate: programs written with ordinary
-# Rust `std` run on r9 (Phase 9, STD-01, STD-K05 and STD-02).
+# Rust `std` run on r9 (Phase 9, STD-01, STD-K05, STD-02 and STD-04).
 #
 # The chain image — the one every x86_64 shell gate boots — carries
 # /amd64/bin/rhello, an r9-built member (xtask/manifests/amd64/chain.toml;
@@ -34,6 +34,13 @@
 #     `/bin/fstest`, the image's fourth r9-built member, its second with
 #     std: 32 checks of std::fs, std::io and paths over that tree and the
 #     kernel's devices (/dev, /env), IsTerminal by fd2path;
+#   * `/bin/thrtest` — the image's fifth r9-built member, its third with
+#     std — carries the thread leg (plan 09-08, STD-04): 15 checks of
+#     `std::thread` and thread-local storage over rfork(RFPROC|RFMEM|RFNOWAIT)
+#     and the Tos page — spawn, join, a thread-local per thread and its
+#     destructor at its exit, a thread's thread — and a detached thread
+#     descending past its guard page: the kernel names its death by the
+#     pid, and the family goes on to pass;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -125,7 +132,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — and /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — and /bin/thrtest — std::thread and thread-locals (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 

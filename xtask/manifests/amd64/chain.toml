@@ -108,6 +108,15 @@ path = "/amd64/bin/fstest"
 source = "rust"
 from = "target/std/x86_64/fstest.aout"
 
+# std::thread and thread-local storage (Phase 9, plan 09-08, STD-04): the
+# image's fifth r9-built member, its third with std — spawn and join over
+# rfork(RFPROC|RFMEM|RFNOWAIT), thread-locals per thread, a guard-page
+# death named while the family lives.  Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/thrtest"
+source = "rust"
+from = "target/std/x86_64/thrtest.aout"
+
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
 # segment calls.  Not a gate's stage: a measurement, run by hand through
