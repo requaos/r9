@@ -964,16 +964,16 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
-| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read | 3 | 1 (`c_str`) | 1 `global_asm!` | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of) | 3 (17 since `09-08`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | the same |
-| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy` | 0 | 3 | — | the same |
-| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`) | 0 | 0 | — | forbid unsafe code |
+| `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
-the repair of 2026-12-04, below) —
+the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -981,6 +981,17 @@ hold no unsafe block — and the allocator's took its place, as `globalalloc` is
 floor in `port/`.  The error table (`r9err.rs`) was built the same way.  Every
 block carries its `SAFETY:` comment; the two allocator impls carry theirs on the
 `impl`.  A new floor module among these is the owner's approval, as in `port/`.
+
+**Since plan `09-08` (2026-12-04) the floors are five, as they were.**  The `tls` floor the
+paragraph above says was not needed is needed now: a table per thread is reached through a
+raw pointer in the Tos page, so `thread_local/key/r9.rs` holds ten blocks.  The thread
+backend's raw half — the fork, the stack's two segments, the packet a join is made of and the
+handshake on it, the thread's first instructions on its own stack — is in `rt`, a floor the
+plan names; `Thread::new` is defined there too, for the reason `pal/r9/mod.rs` is a floor
+(it is an `unsafe fn` by std's own signature, every backend's is), and `sys/thread/r9.rs`
+re-exports it and says `#![forbid(unsafe_code)]` — the split the plan drew (its floors:
+"`rt`/`tls`").  No floor was added.  The first draft of the plan made `thread/r9.rs` a sixth
+one; the rule here is why it does not.
 
 **Correction, 2026-12-04 (plan 09-07's verification — `09-07-SUMMARY.md`, "Found while
 verifying").**  The paragraph above says the build enforces these attributes.  It does
@@ -1046,7 +1057,8 @@ What the lifted cap showed, and what was done (the overlay builds with no warnin
 - `raw.rs` allows dead code at the module, said why: its wrappers are built ahead of
   the plans that call them, and a raw program includes the file by path and calls what
   `std` does not yet (so `#[expect]` would be unfulfilled there).  `pal/r9/os.rs`'s
-  `page_size` is the same case, one item: allowed, with the plan that wires it.
+  `page_size` was the same case, one item: allowed, with the plan that wires it — plan
+  `09-08` wired it, and its allow is gone.
 
 The first paragraph of this section stands as it was written, for the record of what
 was believed; its "so the build enforces it" is true since this repair and was not
@@ -1175,6 +1187,65 @@ not move — no kernel byte changed (the plan touched no file under `port/`, `x8
   `std`, not a floor: it holds no `unsafe` at all.
 - **The overlay's totals**: 31 unsafe blocks, 19 unsafe fns, 2 unsafe impls, 1 extern block,
   1 `global_asm!` (21 and 18 before the plan).
+
+### Thread delta — `std::thread` and thread-locals over `rfork` and the Tos page (Phase 9, 2026-12-04; `09-08`)
+
+Measured on the tree with plan 09-08 by the scanner that holds the overlay to its rule
+(`xtask/src/overlay_lints.rs`: `sites`, `undocumented`, `findings` — the last empty), so
+these are the counts the rule reads.  The floors are the five they were; what moved:
+
+- **`pal/r9/rt.rs`** (3 → 17 blocks, 1 → 5 unsafe fns, + 2 unsafe impls): the thread
+  backend's raw half.  `spawn` — the stack segment and its guard by `segattach`, three
+  unwinds of the packet on a refusal, `rfork(RFPROC|RFMEM|RFNOWAIT)`, the trampoline's call
+  in the child, the spawner's two `segdetach`s (8 blocks); the naked trampoline
+  `r9_thread_start` and its entry `thread_entry` (2 unsafe fns, 1 block); the packet's
+  `free` (an unsafe fn and its block); `JoinPacket::enter`, `exit`, `join` and its `Drop`
+  (4 blocks); `Thread::new`, `unsafe` by std's signature with no operation (the case
+  `pal/r9/mod.rs` is a floor for); and `Send` and `Sync` for the join packet, whose bytes
+  are the family's shared heap.  Each under its `SAFETY:` comment or `# Safety` section.
+- **`thread_local/key/r9.rs`** (0 → 10 blocks, 3 → 4 unsafe fns): the table each thread
+  finds through the pointer in the top of its own Tos page (`USTACKTOP - 8`, a safe fn
+  returning the slot's address, converted with `ptr::with_exposed_provenance_mut` — the
+  kernel's own address, as the allocator's new span is).  `table` (read, write),
+  `reset`, `set`, `get`, `destroy_tls` (3), `run_dtors`; the key protocol's three unsafe
+  fns and `run_dtors`.  `register_dtor` needed no `unsafe` at all: the list is an
+  `AtomicPtr` and the pushes compare-exchange.  `destroy_tls` is a safe fn: it acts on
+  the calling thread's own table, and a second call finds none.
+- **`pal/r9/raw.rs`** (22 → 24 blocks): `sleep` and `rendezvous`, safe, two blocks; and
+  four more words for the kernel's (`SG_RONLY`, `RFPROC`, `RFMEM`, `RFNOWAIT`).
+- **`sys/thread/r9.rs` holds none**: it re-exports `rt::Thread` and
+  `DEFAULT_MIN_STACK_SIZE`, and holds the backend's safe functions — `available_parallelism`
+  (an error: the kernel names no processor count), `current_os_id`, `sleep`, `yield_now`.
+  `#![forbid(unsafe_code)]`.
+- **The kernel** (`x86_64`): two host tests, five blocks in test code and nothing else —
+  `the_seed_leaves_the_tos_page_top_to_userland` (`exec.rs`: one, the Tos page read through
+  the kernel alias) and `an_rfmem_fork_keeps_the_tos_page_and_a_memory_segment_the_childs_own`
+  (`proc.rs`: four, a byte written and read in each of the parent's frames, the child's and
+  the parent's again).  No path that runs changed: the kernel's unsafe surface outside
+  `#[cfg(test)]` is what it was.
+- **The example** (`sys/src/libstd_r9/examples/thrtest`, the gate's leg) is a program with
+  `std`, not a floor: it holds no `unsafe` at all (the span a thread fills is `Box::leak`'d
+  to the thread and returned through the join).
+- **The overlay's totals**: 56 unsafe blocks, 24 unsafe fns, 4 unsafe impls, 1 extern block,
+  1 `global_asm!` (30, 19 and 2 before the plan).
+
+What the backend rests on, in the kernel: a `memory` segment is copied for an `rfork` child
+and never shared (a thread's stack is its own); the Tos page is a fresh copy (a thread's
+thread-local pointer is its own); under RFMEM a data page is the parent's frame (the heap is
+the family's); the kernel moves every family member's break together when one grows the
+heap, the growth pages born shared.  The two tests pin the first three.
+
+What it leaves open (none of it corruption observed; each is a limit of this plan, to the
+plan's summary): `std`'s mutexes and condition variables stay single-threaded until plan
+09-09, so threads must not contend on them (the standard output's lock and the error
+table's among them); a thread that panics dies alone and its joiner waits (the profile
+aborts); a thread killed holding the allocator's spin lock leaves the family's heap locked
+(nothing under that lock can fault but a stack's guard); and a kernel finding for the owner,
+read from the code: the family's break arm checks the caller's attached segments alone, so a
+sibling's attached segment above the family's break would be mapped over, page by page, by
+a growth.  The thread stacks hang from the top of the heap's room — `USTOP` less their
+size, some 128 TiB above any heap a machine could back — so no thread of this backend
+reaches it.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,

@@ -1277,4 +1277,51 @@ mod tests {
             "a plain fd must survive exec"
         );
     }
+
+    /// The top eight bytes of the Tos page — `[USTACKTOP - 8, USTACKTOP)`,
+    /// above the 88-byte Tos struct — are userland's own (Phase 9's D-03:
+    /// a thread of the std keeps the pointer to its thread-local table
+    /// there, plan 09-08).  What the seed writes into that page is the
+    /// argument block below the struct and, of the struct, one field:
+    /// cyclefreq.  Pinned: after an exec nothing above the struct is
+    /// written, and no byte of the struct but that field.
+    #[test]
+    fn the_seed_leaves_the_tos_page_top_to_userland() {
+        let mut guard = crate::proc::new_user_proc("t-tos").expect("proc");
+        let mut frame = Ureg::zeroed();
+        let bin = fake_aout();
+        let tos = exec_replace(
+            &mut *guard,
+            ByteBacking::Mnt { file: alloc::sync::Arc::new(bin) },
+            "t-tos",
+            &[b"t-tos".as_slice()],
+            &mut frame,
+        )
+        .expect("the image installs");
+        assert_eq!(tos as usize, seed_tos_va());
+        // The struct's end and the page's: eight bytes apart, the slot.
+        assert_eq!(seed_tos_va() + TOS_SIZE, USTACKTOP - 8);
+        let page = USTACKTOP - PAGE_SIZE_4K;
+        let pa = guard.resident_phys(page).expect("the Tos page is mapped");
+        // SAFETY: `pa` is the seed page `resident_phys` names for this
+        // proc — the alias `write_stack_bytes` writes through — and one
+        // page is read, its own length.
+        let bytes = unsafe { core::slice::from_raw_parts(crate::proc::phys_ptr(pa), PAGE_SIZE_4K) };
+        assert!(
+            bytes[PAGE_SIZE_4K - 8..].iter().all(|&b| b == 0),
+            "the seed wrote above the Tos struct"
+        );
+        let at = seed_tos_va() - page;
+        for i in 0..TOS_SIZE {
+            if (TOS_CYCLEFREQ..TOS_CYCLEFREQ + 8).contains(&i) {
+                continue;
+            }
+            assert_eq!(bytes[at + i], 0, "Tos byte {i} is written at exec; cyclefreq alone is");
+        }
+        // The one write: the TSC's rate, at Tos offset 40.
+        let freq = u64::from_le_bytes(
+            bytes[at + TOS_CYCLEFREQ..at + TOS_CYCLEFREQ + 8].try_into().unwrap(),
+        );
+        assert_eq!(freq, crate::platform::q35::timer::tsc_hz().unwrap_or(0));
+    }
 }

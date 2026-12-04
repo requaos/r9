@@ -6,9 +6,9 @@ libc — for programs that run on r9 as Plan 9 `a.out`.
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and twelve exact-string edits to
+over `std`'s own tree (`overlay/files/`), and fourteen exact-string edits to
 `std`'s dispatch files, each selecting an r9 arm (the nine of plan 09-01,
-the three of plan 09-07).  The backends speak
+the three of plan 09-07, the two of plan 09-08).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -17,14 +17,16 @@ reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-li
 ```
 sys/src/libstd_r9/
 ├── overlay/files/std/src/sys/   the r9 backends, path-for-path with std's tree
-│   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point),
-│   │                            mod.rs, os.rs, r9err.rs (the error table)
+│   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point; a
+│   │                            thread's spawn and join), mod.rs, os.rs,
+│   │                            r9err.rs (the error table)
 │   ├── alloc/r9.rs              dlmalloc over brk_
 │   ├── fs/r9.rs                 std::fs: files, directories, stat(5) records
 │   ├── io/error/r9.rs           io::Error from errstr
 │   ├── io/is_terminal/r9.rs     IsTerminal: the console by fd2path
 │   ├── random/r9.rs             #c/urandom
-│   ├── thread_local/key/r9.rs   key-based TLS (one thread, until the thread plan)
+│   ├── thread/r9.rs             std::thread (the shape; the raw half is rt.rs)
+│   ├── thread_local/key/r9.rs   key-based TLS: a table per thread
 │   ├── stdio/r9.rs              descriptors 0, 1, 2
 │   └── args/r9.rs               the [argc][argv…] block
 ├── targets/                     the target specs (x86_64 now; aarch64 with plan 09-14)
@@ -74,13 +76,29 @@ kernel refuses today: they answer with the kernel's words.  There is no
 type's descriptor its own way.  The example `fstest` is the gate's leg
 (32 checks), run against a `ramfs` the gate mounts on `/tmp`.
 
+**Threads (plan 09-08, STD-04).**  `std::thread` and `thread_local!`
+work: a thread is a process the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT)`
+— the family shares its heap and its statics; each thread has a stack of
+its own (a `memory` segment with a read-only guard page below it) and a
+thread-local table of its own, found through the pointer in the top of
+its Tos page; a join is a rendezvous on a packet of the shared heap.
+Until plan 09-09 gives `std`'s mutexes a park, threads must not contend
+on them (two threads printing at once meet on the standard output's
+lock), and a thread that panics dies alone while its joiner waits.
+`available_parallelism` answers an error: the kernel names no processor
+count.  The example `thrtest` is the gate's leg (15 checks, a guard-page
+death named by pid among them).
+
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the
-entry point; the thread start joins it) and the allocator's — hold every
-`unsafe` under a `SAFETY:` comment; every other overlay file says
-`#![forbid(unsafe_code)]`.  Two locks hold that, because the overlay is
-compiled inside a crate cargo rebuilds and cargo caps the lints of every
-such crate with `--cap-lints allow`:
+entry point; a thread's spawn, its packet and the join), the allocator's,
+`pal/r9/mod.rs` and `thread_local/key/r9.rs` (the table per thread) —
+hold every `unsafe` under a `SAFETY:` comment; every other overlay file
+says `#![forbid(unsafe_code)]`, `thread/r9.rs` among them (`Thread::new`
+is `unsafe` by std's own signature, so `Thread` is defined in `rt` and
+re-exported).  A new floor is the owner's approval.  Two locks hold that,
+because the overlay is compiled inside a crate cargo rebuilds and cargo
+caps the lints of every such crate with `--cap-lints allow`:
 
 - **rustc's own lints.**  `cargo xtask std` puts the xtask binary between
   cargo and rustc (`RUSTC_WRAPPER`) and takes the cap off the `std`

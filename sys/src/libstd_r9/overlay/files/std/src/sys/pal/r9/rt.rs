@@ -1,13 +1,26 @@
-//! The entry point of every r9 user program, and the kernel's seed block
-//! read back.  It lives in `std`, so a program links nothing but `std` and
-//! its own code.  (The thread backend's first instructions join it here.)
+//! The entry point of every r9 user program, the kernel's seed block read
+//! back, and — since plan 09-08 — the raw half of the thread backend: the
+//! fork, the packet a join is made of, and the thread's first instructions
+//! on the stack of its own.  It lives in `std`, so a program links nothing
+//! but `std` and its own code.
 //!
 //! A floor module (Phase 9's D-08): the entry point is module assembly,
-//! and the seed block is read through raw pointers.
+//! and the seed block, the Tos page's slot and the packet are reached
+//! through raw pointers.  Every `unsafe` is under its `SAFETY:` comment.
 
+use crate::boxed::Box;
 use crate::ffi::OsString;
+use crate::io;
+use crate::mem::ManuallyDrop;
+use crate::ptr::{self, null_mut};
+use crate::sync::atomic::AtomicUsize;
+use crate::sync::atomic::Ordering::AcqRel;
+use crate::thread::ThreadInit;
 
-use super::{ARGV, ARGC};
+use super::os;
+use super::raw;
+use super::{ARGC, ARGV, cvt};
+use crate::sys::thread_local::key;
 
 // The entry point, the first byte of the text segment (0x200028, the
 // kernel's INITTEXT), alone in its section: `.text` is 16-byte aligned
@@ -35,6 +48,290 @@ core::arch::global_asm!(
     "syscall",
     ".size _start, . - _start",
 );
+
+// Threads (plan 09-08, Phase 9's D-03).  A thread is a process the std
+// forks with RFMEM: the family shares its heap and its statics, so a
+// packet on the heap is one object in the spawning thread and the thread.
+// What is raw in it lives here; `sys::thread::r9` holds the rest and no
+// `unsafe`.
+
+/// The packet's state, one word the thread and its joiner exchange.
+const RUNNING: usize = 0;
+const WAITING: usize = 1;
+const DONE: usize = 2;
+const DETACHED: usize = 3;
+
+/// What the spawning thread and the thread share for the join: the
+/// thread's start-up box until the thread takes it (then null), its entry,
+/// and the state.
+struct Packet {
+    state: AtomicUsize,
+    init: *mut ThreadInit,
+    start: fn(JoinPacket) -> !,
+}
+
+/// A thread as its joiner holds it: the packet, opaque.  In the thread
+/// itself, the same handle is its own — its entry's tail takes it.
+pub(crate) struct JoinPacket(*mut Packet);
+
+// SAFETY: the packet is the family's shared memory — every member reaches
+// the same bytes — and holds nothing that belongs to the thread holding
+// the handle: the start-up box is the spawned thread's, taken before any
+// handle exists.
+unsafe impl Send for JoinPacket {}
+
+// SAFETY: as `Send`; a shared handle may mark the packet detached, and the
+// state word is an atomic.
+unsafe impl Sync for JoinPacket {}
+
+impl Packet {
+    /// The packet and the start-up box it still holds, back to the heap.
+    ///
+    /// # Safety
+    ///
+    /// `packet` came from `Box::into_raw` in `spawn`, and neither the
+    /// thread nor a joiner will reach it again: the caller is the last of
+    /// them, or the spawn never happened.  The start-up box is the
+    /// thread's once the thread took it, and is not freed here.
+    unsafe fn free(packet: *mut Packet) {
+        // SAFETY: as the contract says.  The thread clears the field
+        // before it takes the box, under the handshake the caller waited
+        // for.
+        unsafe {
+            if !(*packet).init.is_null() {
+                drop(Box::from_raw((*packet).init));
+            }
+            drop(Box::from_raw(packet));
+        }
+    }
+}
+
+/// The stack a thread gets when none is asked for: 2 MiB, the unix targets'.
+pub const DEFAULT_MIN_STACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// No thread on less: the runtime's start-up and the kernel's own uses of
+/// the stack come out of it before the closure's first frame.
+const MIN_STACK_SIZE: usize = 16 * 1024;
+
+/// The thread backend's `Thread` (`sys::thread::r9` re-exports it): a
+/// thread as its joiner holds it — the packet — and, dropped without a
+/// join, detached.
+pub struct Thread(JoinPacket);
+
+impl Thread {
+    /// # Safety
+    ///
+    /// unsafe: see `thread::Builder::spawn_unchecked` for the requirements
+    /// — the closure is `Send` and lives for `'static`, and so is what it
+    /// returns.  The fork returns into code built for both of its returns.
+    pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
+        // Page-rounded: the stack's top is the base plus this, and a call
+        // needs it 16-byte aligned.  (The kernel rounds the segment's end
+        // up by itself; the top handed to the trampoline is this arithmetic.)
+        let stack = stack.max(MIN_STACK_SIZE).next_multiple_of(os::page_size());
+        Ok(Thread(spawn(stack, init, thread_start)?))
+    }
+
+    /// Wait for the thread to end, and free what the join shared.
+    pub fn join(self) {
+        self.0.join();
+    }
+}
+
+/// The thread's body: the runtime's start-up on the thread's own
+/// thread-locals, the closure, and the thread's last step — which never
+/// returns.
+fn thread_start(packet: JoinPacket) -> ! {
+    let start = packet.enter();
+    start();
+    packet.exit()
+}
+
+/// A thread's first instructions on the stack of its own.
+///
+/// The child of a spawn's `rfork` returns on a copy of the spawning
+/// thread's stack, inside [`spawn`], which calls this with the top of the
+/// new stack, the entry and the packet.  It switches to the new stack and
+/// calls the entry, which never returns: a thread ends in `exits`.  The
+/// old stack is left whole — the return address this call pushed there is
+/// never taken.
+///
+/// # Safety
+///
+/// `top` must be the top of a stack the calling process may write, with
+/// room for one call, and `entry` must never return.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn r9_thread_start(
+    top: usize,
+    entry: unsafe extern "C" fn(*mut Packet) -> !,
+    packet: *mut Packet,
+) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, rdi", // the new stack
+        "mov rdi, rdx", // the packet: the entry's one argument
+        "call rsi",     // never returns
+        "ud2",
+    )
+}
+
+/// A thread: the stack is a `memory` segment the kernel places (the first
+/// hole below USTOP, the top of the heap's room) with a read-only page
+/// attached below it, the guard; the fork is `rfork(RFPROC|RFMEM|RFNOWAIT)`
+/// — a new process, the data segment and bss shared, no wait record to
+/// the parent.  The fork copies the two segments for the child, and the
+/// spawner lets its own copies go at once; the kernel frees the child's at
+/// its exit.
+///
+/// To the caller, the child's handle.  In the child there is no return:
+/// it is switched to its own stack and `start` runs with the handle.
+pub(crate) fn spawn(
+    stack: usize,
+    init: Box<ThreadInit>,
+    start: fn(JoinPacket) -> !,
+) -> io::Result<JoinPacket> {
+    let page = os::page_size();
+    let packet = Box::into_raw(Box::new(Packet {
+        state: AtomicUsize::new(RUNNING),
+        init: Box::into_raw(init),
+        start,
+    }));
+    let base = match cvt(raw::segattach(0, b"memory\0", 0, stack)) {
+        Ok(base) => base,
+        Err(err) => {
+            // SAFETY: the spawn never happened: this process is the packet's last.
+            unsafe { Packet::free(packet) };
+            return Err(err);
+        }
+    };
+    if raw::segattach(raw::SG_RONLY, b"memory\0", base - page, page) != (base - page) as isize {
+        // SAFETY: the segment was attached a line ago and nothing of this
+        // process's is in it.
+        unsafe { raw::segdetach(base) };
+        // SAFETY: no thread was made: this process is the packet's last.
+        unsafe { Packet::free(packet) };
+        return Err(cvt(-1).unwrap_err());
+    }
+    // The fork.  It returns here twice: in this process with the child's
+    // pid, and in the child with 0, on the child's copy of this stack.
+    // SAFETY: both returns are built for — the child takes the branch
+    // below and never comes back, the parent lets its copies of the two
+    // segments go and keeps the packet — and no lock is held across the
+    // call (the allocator's and the standard streams' are free), so the
+    // child inherits none taken.
+    let pid = unsafe { raw::rfork(raw::RFPROC | raw::RFMEM | raw::RFNOWAIT) };
+    if pid == 0 {
+        // The child: to its own stack, with the packet in a register.
+        // SAFETY: the fork mapped the child's copies of the stack and its
+        // guard at the same addresses, so `base + stack` is the top of a
+        // stack this process may write; the entry never returns.
+        unsafe { r9_thread_start(base + stack, thread_entry, packet) };
+    }
+    // The spawner's copies go: the child's are its own.
+    // SAFETY: no pointer into the segment was taken on this side.
+    unsafe { raw::segdetach(base) };
+    // SAFETY: as above.
+    unsafe { raw::segdetach(base - page) };
+    if pid == -1 {
+        // SAFETY: the spawn failed: this process is the packet's last.
+        unsafe { Packet::free(packet) };
+        return Err(cvt(-1).unwrap_err());
+    }
+    Ok(JoinPacket(packet))
+}
+
+/// The trampoline's entry: the thread's own start, with its handle.
+///
+/// # Safety
+///
+/// The trampoline alone calls it, on the thread `spawn` forked, with the
+/// packet `spawn` made for that thread.
+unsafe extern "C" fn thread_entry(packet: *mut Packet) -> ! {
+    // SAFETY: the packet is this thread's — `spawn` passed it in a
+    // register from memory the fork made this process's own — and its
+    // `start` is the function the spawner named, which takes the handle.
+    unsafe { ((*packet).start)(JoinPacket(packet)) }
+}
+
+impl JoinPacket {
+    /// The thread's start-up, before its first thread-local: the table the
+    /// fork's copy of the Tos page names is the spawner's, so the thread's
+    /// starts empty; then the runtime's entry, which the thread calls once.
+    pub(crate) fn enter(&self) -> Box<dyn FnOnce() + Send> {
+        key::reset();
+        // SAFETY: the start-up box is this thread's, taken here once: the
+        // field says so before it is.
+        unsafe { Box::from_raw(ptr::replace(&mut (*self.0).init, null_mut())).init() }
+    }
+
+    /// The thread's last step, after its last code: its thread-locals'
+    /// destructors, the join's last word, and `exits` — with the empty
+    /// message, as a thread that ended has nothing to say.
+    pub(crate) fn exit(self) -> ! {
+        // The handle is consumed without its drop: the packet is freed
+        // here, once, if at all.
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the handle is this thread's, and no joiner frees the
+        // packet before the state says `DONE` — the line below is the
+        // last that reads it.
+        unsafe {
+            key::destroy_tls();
+            match (*this.0).state.swap(DONE, AcqRel) {
+                WAITING => {
+                    raw::rendezvous(this.0 as usize, 0);
+                }
+                DETACHED => Packet::free(this.0),
+                _ => {}
+            }
+            raw::exits(b"");
+        }
+    }
+
+    /// Wait for the thread to end, and free what the join shared.
+    ///
+    /// The handle is consumed without its drop: the packet is freed here,
+    /// once.
+    pub(crate) fn join(self) {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the handle is consumed here, so no other joiner exists;
+        // the packet is live until the last line frees it — the thread
+        // leaves it alone once the state says `DONE`.
+        unsafe {
+            let packet = this.0;
+            if (*packet).state.swap(WAITING, AcqRel) == RUNNING {
+                // The thread has not ended: it finds `WAITING` and
+                // rendezvouses.  (It may have parked first: the kernel's
+                // rendezvous is symmetric.)
+                raw::rendezvous(packet as usize, 0);
+            }
+            Packet::free(packet);
+        }
+    }
+}
+
+impl Drop for JoinPacket {
+    fn drop(&mut self) {
+        // SAFETY: the handle is being dropped; the packet is live until
+        // the thread's last step or this one, whichever comes last, frees
+        // it — the state word decides which.
+        unsafe {
+            if (*self.0).state.swap(DETACHED, AcqRel) == DONE {
+                Packet::free(self.0);
+            }
+        }
+    }
+}
+
+/// `sleep(2)` for the thread backend: at most `ms` milliseconds.  A note
+/// ends a sleep early, and nothing of `std`'s waits on one.
+pub(crate) fn sleep_ms(ms: u32) {
+    let _ = raw::sleep(ms);
+}
+
+/// `yield`: the kernel's `sleep(0)`.
+pub(crate) fn yield_now() {
+    let _ = raw::sleep(0);
+}
 
 /// The bytes of the NUL-terminated string at `p`, without the NUL.
 ///

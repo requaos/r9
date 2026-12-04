@@ -6709,6 +6709,65 @@ mod attach_tests {
         );
     }
 
+    /// The std's thread backend rests on two facts of a shared-memory
+    /// fork (plan 09-08, Phase 9's D-03): the child's Tos page is a copy
+    /// of the parent's — a frame of its own, so a thread keeps a thread-
+    /// local pointer of its own at the page's top — and so is a `memory`
+    /// segment (a thread's stack), while a data page is the parent's
+    /// frame.  With RFMEM the whole data segment and bss are shared; the
+    /// Tos page and an attached `memory` segment are not.
+    #[test]
+    fn an_rfmem_fork_keeps_the_tos_page_and_a_memory_segment_the_childs_own() {
+        let frame = crate::dat::Ureg::zeroed();
+        let (mut parent, base, bare) = proc_with_segment(Class::Memory, 0, 1);
+        // The parent's data page, resident: what RFMEM shares.
+        let data = parent.segments.as_ref().unwrap().data.0.start;
+        let data_pa = parent.map_user_page(data, SegKind::Data).expect("a data page");
+        // The Tos page, where exec seeds it: the top page of the stack.
+        let tos_page = crate::exec::USTACKTOP - P;
+        let tos_pa = parent.map_user_page(tos_page, SegKind::Stack).expect("the Tos page");
+        let stack_pa = parent.mapping_log.get(base).expect("the segment's page").phys as u64;
+        // A byte in each of the three: the Tos page's top slot, the
+        // segment's first byte, the data page's first.
+        // SAFETY: the three frames were mapped for this test's parent a
+        // few lines above, and one byte is written inside each.
+        unsafe {
+            phys_ptr_mut(tos_pa).add(P - 8).write(0x5a);
+            phys_ptr_mut(stack_pa).write(0xa5);
+            phys_ptr_mut(data_pa).write(0x37);
+        }
+        let child_pid =
+            rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT).expect("the shared-memory fork");
+        with_child(child_pid, |child| {
+            let tos = child.mapping_log.get(tos_page).expect("the child has the Tos page");
+            assert_eq!(tos.kind, SegKind::Stack);
+            assert_ne!(tos.phys as u64, tos_pa, "the child's Tos page is a frame of its own");
+            let stack = child.mapping_log.get(base).expect("the child has the segment's page");
+            assert_eq!(stack.kind, SegKind::Attached);
+            assert_ne!(stack.phys as u64, stack_pa, "under RFMEM too a memory segment is copied");
+            let shared = child.mapping_log.get(data).expect("the child has the data page");
+            assert_eq!(shared.phys as u64, data_pa, "a data page is the parent's frame");
+            assert_eq!(sharers(data_pa), Some(2), "counted for the child");
+            // SAFETY: the child's three frames, named by its own records
+            // under the table's lock; one byte is read inside each.
+            unsafe {
+                assert_eq!(phys_ptr(tos.phys as u64).add(P - 8).read(), 0x5a, "the Tos copy holds the bytes");
+                assert_eq!(phys_ptr(stack.phys as u64).read(), 0xa5, "the segment copy holds them");
+                assert_eq!(phys_ptr(shared.phys as u64).read(), 0x37, "the shared page is one");
+            }
+            // The child writes its slot: a thread installing its table.
+            // SAFETY: the child's own Tos frame; one byte inside it.
+            unsafe { phys_ptr_mut(tos.phys as u64).add(P - 8).write(0xc3) };
+        });
+        // SAFETY: the parent's Tos frame, its record's still; one byte is
+        // read inside it.
+        unsafe {
+            assert_eq!(phys_ptr(tos_pa).add(P - 8).read(), 0x5a, "the parent's slot is its own");
+        }
+        retire(child_pid, bare);
+        assert_eq!(sharers(data_pa), Some(1), "the child's exit leaves the data page the parent's");
+    }
+
     /// A shared segment is shared WHOLE, the pages nobody has touched
     /// included ("remain untouched across a fork", segattach(2); plan
     /// 09-05): the segment is one object with one page map (plan 09-05b),

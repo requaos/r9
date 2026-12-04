@@ -50,6 +50,10 @@ mod nr {
     pub const CREATE: usize = 22;
     pub const FD2PATH: usize = 23;
     pub const REMOVE: usize = 25;
+    // The thread backend's (plan 09-08, STD-04): the wait and the
+    // rendezvous a join is made of.
+    pub const SLEEP: usize = 17;
+    pub const RENDEZVOUS: usize = 34;
     pub const SEEK: usize = 39;
     pub const STAT: usize = 42;
     pub const FSTAT: usize = 43;
@@ -75,6 +79,17 @@ pub const OTRUNC: usize = 16;
 pub const OEXCL: usize = 4096;
 /// `create(2)`'s permission word: the name is made a directory.
 pub const DMDIR: usize = 0x8000_0000;
+
+// `segattach(2)`'s and `rfork(2)`'s words (`port/src/attach.rs`,
+// `port/src/rfork.rs`; the donor's libc.h).
+/// `segattach(2)`: the segment maps read-only — a stack's guard page.
+pub const SG_RONLY: usize = 0o40;
+/// `rfork(2)`: a new process.
+pub const RFPROC: usize = 1 << 4;
+/// `rfork(2)`: the data segment and bss are the parent's pages.
+pub const RFMEM: usize = 1 << 5;
+/// `rfork(2)`: the child posts no wait record to the parent.
+pub const RFNOWAIT: usize = 1 << 6;
 
 // The wire itself.  Each wrapper pushes its arguments below a copy of its
 // return address, so that at the `syscall` the kernel finds the
@@ -276,6 +291,26 @@ pub fn await_child(buf: &mut [u8]) -> isize {
     // SAFETY: AWAIT takes two arguments, a writable buffer and its size;
     // the slice is writable for exactly `n` bytes.
     unsafe { sys2(nr::AWAIT, buf.as_mut_ptr() as usize, n) }
+}
+
+/// `sleep(2)`: at most `ms` milliseconds, and a yield when it is 0.  A
+/// note that arrives while the caller sleeps ends it early: -1 with
+/// `errstr` set; 0 at the deadline.
+pub fn sleep(ms: u32) -> isize {
+    // SAFETY: SLEEP takes one argument, the count in milliseconds as the
+    // int it is.
+    unsafe { sys1(nr::SLEEP, ms as usize) }
+}
+
+/// `rendezvous(2)`: a process of the caller's rendezvous group parked on
+/// `tag` is handed `value` and its own stored value returns; with nobody
+/// parked there the caller parks on the tag until a peer comes, and the
+/// value the peer left returns.  The kernel's one refusal is a bad
+/// argument block, which this wrapper never gives it.
+pub fn rendezvous(tag: usize, value: usize) -> usize {
+    // SAFETY: RENDEZVOUS takes two arguments, both full-width words; the
+    // result is the peer's value, never -1 (see above).
+    unsafe { sys2(nr::RENDEZVOUS, tag, value) as usize }
 }
 
 /// `segattach(2)`: a new segment of `class` — `memory` or `shared`,

@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: twelve exact-string
+//! r9's `std` is upstream `std` with a small overlay: fourteen exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -31,8 +31,10 @@ pub struct Edit {
 }
 
 /// The edits: the nine of plan 09-01, as `09-RESEARCH.md` §1 records them,
-/// and the three of plan 09-07 (`std::fs`, and `std::io`'s two dispatches —
-/// two of them in one file, around distinct anchors).
+/// the three of plan 09-07 (`std::fs`, and `std::io`'s two dispatches —
+/// two of them in one file, around distinct anchors), and the two of plan
+/// 09-08 (`std::thread`, and the thread-locals' guard — the key arm above
+/// gained its `destroy_tls` with them).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -74,7 +76,14 @@ pub const EDITS: &[Edit] = &[
     Edit {
         file: "src/sys/thread_local/mod.rs",
         anchor: "        _ => {}\n    }\n}",
-        replacement: "        target_os = \"r9\" => {\n            mod racy;\n            mod r9;\n            pub(super) use racy::LazyKey;\n            pub(super) use r9::{Key, get, set};\n            use r9::{create, destroy};\n        }\n        _ => {}\n    }\n}",
+        replacement: "        target_os = \"r9\" => {\n            mod racy;\n            mod r9;\n            pub(super) use racy::LazyKey;\n            pub(crate) use r9::{destroy_tls, reset};\n            pub(super) use r9::{Key, get, set};\n            use r9::{create, destroy};\n        }\n        _ => {}\n    }\n}",
+    },
+    // The thread-locals' guard (plan 09-08, STD-04): `std` is the only
+    // runtime, so a thread's entry runs the destructors itself.
+    Edit {
+        file: "src/sys/thread_local/mod.rs",
+        anchor: "        any(\n            target_os = \"hermit\",\n            target_os = \"xous\",\n        ) => {",
+        replacement: "        any(\n            target_os = \"hermit\",\n            target_os = \"xous\",\n            target_os = \"r9\",\n        ) => {",
     },
     // The standard streams.
     Edit {
@@ -101,6 +110,12 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/io/mod.rs",
         anchor: "        target_os = \"motor\" => {\n            mod motor;\n            pub use motor::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod kernel_copy;",
         replacement: "        target_os = \"motor\" => {\n            mod motor;\n            pub use motor::*;\n        }\n        target_os = \"r9\" => {\n            mod r9;\n            pub use r9::*;\n        }\n        _ => {\n            mod unsupported;\n            pub use unsupported::*;\n        }\n    }\n}\n\nmod kernel_copy;",
+    },
+    // Threads (plan 09-08, STD-04).
+    Edit {
+        file: "src/sys/thread/mod.rs",
+        anchor: "        pub use unsupported::{current_os_id, set_name};\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::{Thread, available_parallelism, current_os_id, set_name, sleep, yield_now, DEFAULT_MIN_STACK_SIZE};\n    }\n}",
+        replacement: "        pub use unsupported::{current_os_id, set_name};\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::{Thread, available_parallelism, current_os_id, sleep, yield_now, DEFAULT_MIN_STACK_SIZE};\n\n        #[expect(dead_code)]\n        mod unsupported;\n        pub use unsupported::set_name;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::{Thread, available_parallelism, current_os_id, set_name, sleep, yield_now, DEFAULT_MIN_STACK_SIZE};\n    }\n}",
     },
     // The arguments.
     Edit {
@@ -305,8 +320,8 @@ mod tests {
 
     #[test]
     fn the_edits_are_the_plans() {
-        // Plan 09-01's nine, and plan 09-07's three.
-        assert_eq!(EDITS.len(), 12);
+        // Plan 09-01's nine, plan 09-07's three, and plan 09-08's two.
+        assert_eq!(EDITS.len(), 14);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its
@@ -341,6 +356,7 @@ mod tests {
             "std/src/sys/io/is_terminal/r9.rs",
             "std/src/sys/random/r9.rs",
             "std/src/sys/thread_local/key/r9.rs",
+            "std/src/sys/thread/r9.rs",
             "std/src/sys/stdio/r9.rs",
             "std/src/sys/args/r9.rs",
             "std/src/sys/fs/r9.rs",
