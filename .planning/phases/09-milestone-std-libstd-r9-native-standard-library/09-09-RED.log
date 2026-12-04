@@ -1,0 +1,66 @@
+# Plan 09-09 — the RED (IG-V01), 2026-12-04T22:38Z
+# the overlay as it stood on main at 7b3dec1: sys/sync's dispatches have no r9 arm, so std's Mutex, RwLock, Condvar, Once and Parker are the
+#   `no_threads` and `unsupported` ones — a Mutex is a Cell that asserts nobody else holds it; a Condvar's wait panics; park is a no-op
+# kernel: the supply of plan 09-07 (target/ap-debug/supply-kernel-x64-0907; the sync leg reads no kernel change since); image: the chain with the
+#   plan's manifest entry (/bin/synctest), built by cargo xtask image over the overlay as it stands
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-09/sync-scratch.expect: the prompt, then `/bin/synctest`
+
+## the guest's lines, read (the kernel's lines land mid-line in the capture; the raw tail follows, and it is the authority)
+% /bin/synctest
+synctest: 8 threads, one family
+synctest: ok mutex-uncontended
+synctest: ok rwlock-uncontended
+synctest: ok once-uncontended
+process 7 exited: ""   (and 8, 9, 10, 11, 13, 12, 14: the eight threads of the mutex check, each at its join)
+synctest: ok mutex-contended
+thread '<unnamed>' (15) panicked at .../sys/src/sys/sync/condvar/no_threads.rs:20:9:
+condvar wait not supported
+process 15 exited: "rust: abort"
+thread '<unnamed>' (N) panicked at .../sys/src/sys/sync/mutex/no_threads.rs:19:9:   [the main thread; the kernel's "process 15 exited" line split its header, and its number is lost with it]
+thread panicked while processing panic. aborting.                            [the message line ("cannot recursively acquire mutex") never printed]
+process 6 exited: "rust: abort"                                               [the main thread: 7 to 14 were the mutex check's, 15 the waiter]
+% 
+
+## what it says
+- The three uncontended checks pass: a `Cell` lock locks, a `Cell` RwLock reads and writes, an Once runs once.
+- `mutex-contended` passes BY TIMING, not because the lock holds: `no_threads`'s `lock` is `assert_eq!(locked.replace(true), false)` — a thread
+  that meets another's hold panics ("cannot recursively acquire mutex"); none of the eight met it in this boot (80,000 raises, the hold a few
+  instructions, two CPUs).
+- `condvar-wake` is where it ends: the waiter panics in `Condvar::wait` ("condvar wait not supported", condvar/no_threads.rs:20) HOLDING the pair's
+  mutex, and dies ("rust: abort").  The main thread's next lock of that pair meets it held: mutex/no_threads.rs:19, and its panic printing panics
+  ("thread panicked while processing panic. aborting."); it dies too.  The program ends with no `synctest: PASS` and no `synctest: FAIL` — the
+  driver's stage `synctest-end` times out at its bound.
+- Six checks never ran: condvar-wake, condvar-timeout, rwlock-contended, once-contended, mpsc, park-unpark.
+
+## the raw tail of the capture (as the wire held it)
+% /bin/synctest
+synctest: 8 threads, one family
+synctest: ok mutex-uncontended
+synctest: ok rwlock-uncontended
+synctest: ok once-uncontended
+process 7 exited: ""
+churngate: heap exit 1845248 33554432
+process 8 exited: ""
+churngate: heap exit 1845248 33554432
+process 9 exited: ""
+churngate: heap exit 1845248 33554432
+process 10 exited: ""
+churngate: heap exit 1845248 33554432
+process 11 exited: ""
+churngate: heap exit 1847296 33554432
+process 13 exited: ""
+churngate: heap exit 1847296 33554432
+process 12 exited: ""
+process 14 exited: ""
+churngate: heap exit 1847296 33554432
+churngate: heap exit 1847296 33554432
+synctest: ok mutex-contended
+thread '<unnamed>' (15) panicked at /home/req/code/r9/target/std-overlay/library/std/src/sys/sync/condvar/no_threads.rs:20:9:
+condvar wait not supported
+panicked at process 15 exited: "rust: abort"
+/home/req/code/r9/target/std-overlay/library/std/src/sys/sync/mutex/no_threads.rschurngate: heap exit 1847424 33554432
+:19:9:
+thread panicked while processing panic. aborting.
+process 6 exited: "rust: abort"
+churngate: heap exit 1847424 33554432
+% 

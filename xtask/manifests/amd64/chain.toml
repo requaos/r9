@@ -117,6 +117,14 @@ path = "/amd64/bin/thrtest"
 source = "rust"
 from = "target/std/x86_64/thrtest.aout"
 
+# std::sync over threads (plan 09-09, STD-04): eight threads under one
+# Mutex, a RwLock, a Once, a Condvar (woken and timed out), a channel and
+# park/unpark.  Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/synctest"
+source = "rust"
+from = "target/std/x86_64/synctest.aout"
+
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
 # segment calls.  Not a gate's stage: a measurement, run by hand through
