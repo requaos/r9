@@ -522,7 +522,7 @@ fn restore_proc_leaf_2m(proc: &Proc, va_win: usize, block_pa: u64, kind: SegKind
 // Fault path: cancel Pass A, page-in swapped pages, bounded self-reclaim
 // ---------------------------------------------------------------------------
 
-pub(crate) fn try_cancel_evicting(proc: &mut Proc, page_va: usize) -> bool {
+pub(crate) fn try_cancel_evicting(proc: &Proc, page_va: usize) -> bool {
     let Some(e) = engine() else { return false };
     // Lock-free fast path: a valid leaf is not being evicted (Pass A clears
     // it when it marks the page, under `PROC_TABLE`).  Every syscall that

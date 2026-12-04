@@ -4033,16 +4033,69 @@ impl Drop for FramePin {
     }
 }
 
+/// How many times a source page is asked for again under the pager before
+/// the fork gives up, as a syscall's pin asks again (`usermem::PIN_TRIES`).
+const FORK_PIN_TRIES: usize = 4;
+
+/// A source page of the fork — copied into the child, or shared with it —
+/// with its frame pinned and the pin confirmed, as a syscall's pin confirms
+/// its own (`usermem::pin_page`): the leaf read back valid, mapping the
+/// frame and unmarked, and read before the pin as well.  x86_64's
+/// `proc::pin_source` is the pair, and carries the finding: a pin taken
+/// after the pager's look at the counts stood on a page the pager was about
+/// to commit, and the frame was lost to the pool for the pin.
+///
+/// A marked or cleared leaf means the pager has the page: the pager is
+/// waited out (every taker holds `PROC_TABLE` from its mark to its clear or
+/// its let-go), the page is made resident again by the fault path's own
+/// settle, and it is asked for again.  No pin is taken on such a leaf: the
+/// pager's commit keeps the record until it frees the frame, and a pin
+/// taken in that window is one this arm gives back a moment later — a
+/// moment the commit's free can land inside.  `Ok(None)`: the record is
+/// gone — the pager committed the page, and the alias arm takes it after
+/// the walk.  (A host test's mock has a record and no leaf: there the
+/// record stands for the leaf, as in `fault::leaf_holds`.)
+fn pin_source(parent: &Proc, rec: &MappingRecord) -> Result<Option<FramePin>> {
+    for _ in 0..FORK_PIN_TRIES {
+        // A stale record is not pinned for: the frame may be another's by now.
+        if parent.mapping_log.get(rec.va) != Some(*rec) {
+            return Ok(None);
+        }
+        if !crate::fault::leaf_holds(parent, rec.va, rec.phys as u64) {
+            // Wait out a taker's mark: every taker holds `PROC_TABLE` from
+            // its mark to its clear or its let-go.
+            let node = LockNode::new();
+            drop(PROC_TABLE.lock(&node));
+            crate::swap_arch::try_cancel_evicting(parent, rec.va);
+            continue;
+        }
+        let pin = FramePin::pin(rec.phys as u64);
+        if parent.mapping_log.get(rec.va) != Some(*rec) {
+            return Ok(None);
+        }
+        if crate::fault::leaf_holds(parent, rec.va, rec.phys as u64) {
+            return Ok(Some(pin));
+        }
+        drop(pin);
+        let node = LockNode::new();
+        drop(PROC_TABLE.lock(&node));
+        crate::swap_arch::try_cancel_evicting(parent, rec.va);
+    }
+    Err("rfork: the pager kept the page")
+}
+
 fn rfork_copy_mapping(
     parent: &Proc,
     child: &mut Proc,
     rec: &MappingRecord,
     text_copy: &mut crate::textcopy::TextCopy,
 ) -> Result<()> {
-    let _src_pin = FramePin::pin(rec.phys as u64);
-    if parent.mapping_log.get(rec.va) != Some(*rec) {
+    // The source is pinned with its leaf confirmed BEFORE the page is taken
+    // (`pin_source`); a record the pager has committed by then is skipped here
+    // — `swap_arch::fork_alias_swapped` aliases it right after the walk.
+    let Some(_src_pin) = pin_source(parent, rec)? else {
         return Ok(());
-    }
+    };
     // Whether the parent's data page is still an untouched (cacheable,
     // droppable) page: a written page takes a private RW copy, an
     // untouched one keeps the RO/write-protect state and joins the cache.
@@ -4194,11 +4247,10 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
         let result = if rec.kind == SegKind::Text {
             rfork_share_text(parent, child, &rec, &mut text_copy)
         } else if attached_shared || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss)) {
-            let _pin = FramePin::pin(rec.phys as u64);
-            if parent.mapping_log.get(rec.va) != Some(rec) {
-                Ok(())
-            } else {
-                rfork_share_mapping(child, &rec)
+            match pin_source(parent, &rec) {
+                Err(msg) => Err(msg),
+                Ok(None) => Ok(()),
+                Ok(Some(_pin)) => rfork_share_mapping(child, &rec),
             }
         } else {
             rfork_copy_mapping(parent, child, &rec, &mut text_copy)

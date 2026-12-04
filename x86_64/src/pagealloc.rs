@@ -475,11 +475,14 @@ pub fn block_stats() -> palloc::BlockStats {
 thread_local! {
     static TEST_PINS: core::cell::RefCell<alloc::collections::BTreeMap<u64, usize>> =
         const { core::cell::RefCell::new(alloc::collections::BTreeMap::new()) };
+    /// How many pins this thread's host tests have taken, held or given back.
+    static TEST_PINS_TAKEN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 /// Hold one more pin of the frame at `pa` (a host test's).
 #[cfg(test)]
 pub(crate) fn test_pin(pa: u64) {
+    TEST_PINS_TAKEN.with(|n| n.set(n.get() + 1));
     TEST_PINS.with(|pins| *pins.borrow_mut().entry(pa & !0xfff).or_default() += 1);
 }
 
@@ -501,6 +504,12 @@ pub(crate) fn test_unpin(pa: u64) {
 #[cfg(test)]
 pub(crate) fn test_pins_held() -> usize {
     TEST_PINS.with(|pins| pins.borrow().values().sum())
+}
+
+/// How many pins this thread's host tests have taken.
+#[cfg(test)]
+pub(crate) fn test_pins_taken() -> u64 {
+    TEST_PINS_TAKEN.with(|n| n.get())
 }
 
 /// Pin the frame at `pa` across a sleep (MEM-10, D-21).

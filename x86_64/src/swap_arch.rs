@@ -724,14 +724,16 @@ fn free_handle_table_frame(pa: PhysAddr) {
 /// If `page_va` is still in `proc.mapping_log` (4 KiB or 2 MiB block) with an
 /// absent hardware leaf (Pass A in flight), cancel `evicting` under
 /// `PROC_TABLE(50) -> PageOut(57)` and restore the hardware leaf PTE(s).
-pub(crate) fn try_cancel_evicting(proc: &mut Proc, page_va: usize) -> bool {
+/// The fault path's settle, and the fork's (`proc::pin_source`): the proc
+/// is read, never written.
+pub(crate) fn try_cancel_evicting(proc: &Proc, page_va: usize) -> bool {
     let Some(e) = engine() else { return false };
     try_cancel_evicting_with(e, proc, page_va)
 }
 
 fn try_cancel_evicting_with(
     e: &PageOutEngine<ArchFramesNoEvict>,
-    proc: &mut Proc,
+    proc: &Proc,
     page_va: usize,
 ) -> bool {
     // Lock-free fast path: a present leaf is not being evicted (Pass A
@@ -3239,7 +3241,7 @@ mod tests {
         assert_eq!(sz0, PAGE_SIZE_2M);
         assert_ne!(pte_swap_zero_block(slot0), 0);
         assert!(pml4_leaf_slot_with_size(p.pml4_pa, BASE).is_none(), "PD entry cleared");
-        assert!(try_cancel_evicting_with(&eng, &mut p, BASE + 7 * PAGE_SIZE_4K));
+        assert!(try_cancel_evicting_with(&eng, &p, BASE + 7 * PAGE_SIZE_4K));
         let (slot0_restored, sz0_restored) =
             pml4_leaf_slot_with_size(p.pml4_pa, BASE + 7 * PAGE_SIZE_4K).expect("w0 restored");
         assert_eq!(sz0_restored, PAGE_SIZE_2M);
@@ -3674,6 +3676,56 @@ mod tests {
         drop(eng);
         drain_test_quarantine();
         assert_eq!(frames_outstanding(), before, "the pager freed the frame");
+    }
+
+    /// The fork's copy arm confirms its pin, as a syscall's pin does.  The
+    /// pager had this page in Pass A — evicting, its leaf cleared, its
+    /// record still in the log — when the arm came to it.  Until 2026-12-04
+    /// the arm pinned the frame after the pager's look at the counts and
+    /// copied: Pass B then committed the page and refused the frame to the
+    /// pool for the pin, and nothing freed it after — in the swap gate
+    /// under TCG, 28 frames in 68 runs, inside swapstress's fork (`proc:
+    /// deallocate page …: NotAllocated`, the pager's own print).  Now the
+    /// pager is waited out, the page is made resident again, and no pin is
+    /// taken until its leaf stands: the copy is taken from a leaf that
+    /// stands, under the one pin.  (A pin taken on the cleared leaf and
+    /// given back at once still met the commit's free: nine frames in 69
+    /// runs with the look after the pin alone.)
+    #[test]
+    fn the_fork_copy_arm_confirms_its_pin() {
+        let before = frames_outstanding();
+        let pins_before = crate::pagealloc::test_pins_taken();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let (p, va, pa, slot) = proc_with_a_private_page("forksrc");
+        let space = p.private_space.expect("a swap space");
+        let vpn = (va >> 12) as u64;
+        // Pass A, as the pager leaves a page: evicting, its leaf cleared.
+        assert!(eng.mark_evicting(OwnerId::Private(space), vpn));
+        assert!(pte_retire(slot, pa).is_some());
+        assert!(pte_clear_retiring(slot).is_some());
+        assert_eq!(leaf(&p, va), Some(0), "cleared");
+
+        let mut child = new_user_proc("forkchild").expect("the child");
+        let rec = p.mapping_log.get(va).expect("the record");
+        crate::proc::rfork_copy_mapping(&p, &mut child, &rec).expect("the copy arm");
+
+        let copied = child.mapping_log.get(va).expect("the child has its copy");
+        assert_ne!(copied.phys as u64, pa);
+        assert!(!eng.is_evicting(OwnerId::Private(space), vpn), "the page is the pager's no longer");
+        assert_leaf_stands(&p, va, pa);
+        assert!(!crate::pagealloc::is_pinned(PhysAddr::new(pa)), "the arm's pin is gone with it");
+        // One pin, taken on the leaf that stands: none on the one the pager
+        // had cleared.  A pin taken there is one the arm gives back at once,
+        // and the pager's commit frees the frame inside that moment.
+        assert_eq!(crate::pagealloc::test_pins_taken() - pins_before, 1, "the pins the arm took");
+
+        retire_holder(child);
+        retire_holder(p);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before, "every frame came back");
     }
 
     /// A fork in flight keeps the pager off the processes beside it.  The

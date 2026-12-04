@@ -4708,37 +4708,88 @@ struct FramePin(Option<u64>);
 
 impl FramePin {
     fn pin(pa: u64) -> Self {
-        #[cfg(not(test))]
         if crate::pagealloc::pin_frame(pa).is_ok() {
-            return Self(Some(pa));
+            Self(Some(pa))
+        } else {
+            Self(None)
         }
-        #[cfg(test)]
-        let _ = pa;
-        Self(None)
     }
 }
 
 impl Drop for FramePin {
     fn drop(&mut self) {
-        #[cfg(not(test))]
         if let Some(pa) = self.0 {
             let _ = crate::pagealloc::unpin_frame(pa);
         }
     }
 }
 
+/// How many times a source page is asked for again under the pager before
+/// the fork gives up, as a syscall's pin asks again (`usermem::PIN_TRIES`).
+const FORK_PIN_TRIES: usize = 4;
+
+/// A source page of the fork — copied into the child, or shared with it —
+/// with its frame pinned and the pin confirmed, as a syscall's pin confirms
+/// its own (`usermem::pin_page`): the leaf read back present, mapping the
+/// frame and unmarked.  The leaf is read before the pin as well.
+///
+/// Until 2026-12-04 the arms pinned the frame and looked at the record
+/// alone.  A pin taken after the pager's look at the counts stood on a page
+/// the pager was about to commit: Pass B removed the record and refused the
+/// frame to the pool for the pin, and nothing freed it after — in the swap
+/// gate under TCG, 28 frames in 68 runs, every printed one the pager's
+/// commit while swapstress's fork was in flight (`proc: deallocate page …:
+/// NotAllocated`).  The bytes were right (a pinned frame is not handed out
+/// again) and the parent's page came back from zram: a frame lost, no more.
+///
+/// A marked or cleared leaf means the pager has the page: the pager is
+/// waited out (every taker holds `PROC_TABLE` from its mark to its clear or
+/// its let-go), the page is made resident again by the fault path's own
+/// settle, and it is asked for again.  No pin is taken on such a leaf: the
+/// pager's commit keeps the record until it frees the frame, and a pin
+/// taken in that window is one this arm gives back a moment later — a
+/// moment the commit's free can land inside.  With the look after the pin
+/// alone, the swap gate under TCG still refused nine frees in 69 runs, each
+/// a pin the pager's commit met as the arm gave it back.  `Ok(None)`: the
+/// record is gone — the pager committed the page, and the alias arm takes
+/// it after the walk.
+fn pin_source(parent: &Proc, rec: &MappingRecord) -> Result<Option<FramePin>> {
+    use crate::usermem::UserAddressSpace as _;
+    for _ in 0..FORK_PIN_TRIES {
+        // A stale record is not pinned for: the frame may be another's by now.
+        if parent.mapping_log.get(rec.va) != Some(*rec) {
+            return Ok(None);
+        }
+        if !parent.leaf_holds(rec.va, rec.phys as u64) {
+            parent.wait_out_the_pager();
+            crate::swap_arch::try_cancel_evicting(parent, rec.va);
+            continue;
+        }
+        let pin = FramePin::pin(rec.phys as u64);
+        if parent.mapping_log.get(rec.va) != Some(*rec) {
+            return Ok(None);
+        }
+        if parent.leaf_holds(rec.va, rec.phys as u64) {
+            return Ok(Some(pin));
+        }
+        drop(pin);
+        parent.wait_out_the_pager();
+        crate::swap_arch::try_cancel_evicting(parent, rec.va);
+    }
+    Err("rfork: the pager kept the page")
+}
+
 /// The copy arm of the fork, for one parent mapping (always for
 /// Text/Stack/Tos; for Data/Bss without RFMEM): the parent's bytes copy
 /// through the two pages' kernel aliases into the child's fresh page, which
 /// maps into the child's table at the same VA with the same segment kind.
-fn rfork_copy_mapping(parent: &Proc, child: &mut Proc, rec: &MappingRecord) -> Result<()> {
-    // Pin `rec.phys` BEFORE `alloc_phys_page()` and re-check `parent.mapping_log`:
-    // if the pager already moved this page to swap before we pinned it, skip it
-    // here — `swap_arch::fork_alias_swapped` aliases it right after the walk.
-    let _src_pin = FramePin::pin(rec.phys as u64);
-    if parent.mapping_log.get(rec.va) != Some(*rec) {
+pub(crate) fn rfork_copy_mapping(parent: &Proc, child: &mut Proc, rec: &MappingRecord) -> Result<()> {
+    // The source is pinned with its leaf confirmed BEFORE `alloc_phys_page()`
+    // (`pin_source`); a record the pager has committed by then is skipped here
+    // — `swap_arch::fork_alias_swapped` aliases it right after the walk.
+    let Some(_src_pin) = pin_source(parent, rec)? else {
         return Ok(());
-    }
+    };
     let pa = alloc_phys_page().map_err(|_| "rfork: page alloc failed")?;
     // (The fresh page is pre-zeroed by the seam; the full-page copy
     // overwrites every byte.)
@@ -4820,11 +4871,10 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &Ureg, flag: u64) -> R
                 .is_some_and(|seg| seg.shared);
         let result =
             if attached_shared || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss)) {
-                let _pin = FramePin::pin(rec.phys as u64);
-                if parent.mapping_log.get(rec.va) != Some(rec) {
-                    Ok(())
-                } else {
-                    rfork_share_mapping(child, &rec)
+                match pin_source(parent, &rec) {
+                    Err(msg) => Err(msg),
+                    Ok(None) => Ok(()),
+                    Ok(Some(_pin)) => rfork_share_mapping(child, &rec),
                 }
             } else {
                 rfork_copy_mapping(parent, child, &rec)
