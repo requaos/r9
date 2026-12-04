@@ -956,6 +956,10 @@ pub mod test_hooks {
         static FLUSH_COUNT: Cell<u64> = const { Cell::new(0) };
         static LAST_FLUSH_VA: Cell<Option<usize>> = const { Cell::new(None) };
         static SHOOTDOWN_IPI_COUNT: Cell<u64> = const { Cell::new(0) };
+        /// The epoch this thread's flushes are judged against, and the VA of
+        /// the first flush that carried its ack to or past it.
+        static EPOCH_ARM: Cell<Option<u64>> = const { Cell::new(None) };
+        static FIRST_PAST: Cell<Option<Option<usize>>> = const { Cell::new(None) };
     }
 
     /// The per-thread cpu-id override (None: the default arch's, cpu 0).
@@ -1000,6 +1004,28 @@ pub mod test_hooks {
     pub fn record_flush(va: Option<usize>) {
         FLUSH_COUNT.with(|c| c.set(c.get() + 1));
         LAST_FLUSH_VA.with(|c| c.set(va));
+        // A flush is recorded before the ack it earns, so the ack still stands
+        // where it was: a flush that carries it to or past the armed epoch is
+        // the one to judge, and the first such is kept.
+        if let Some(epoch) = EPOCH_ARM.with(Cell::get)
+            && FIRST_PAST.with(Cell::get).is_none()
+        {
+            let ack = SHOOTDOWN_ACK[super::current_cpu_id()].load(Ordering::Relaxed);
+            if ack < epoch && epoch <= SHOOTDOWN_SEQ.load(Ordering::Relaxed) {
+                FIRST_PAST.with(|c| c.set(Some(va)));
+            }
+        }
+    }
+    /// Arm this thread with an epoch: the first flush to carry its ack to or
+    /// past it is kept.
+    pub fn arm_epoch(epoch: u64) {
+        EPOCH_ARM.with(|c| c.set(Some(epoch)));
+        FIRST_PAST.with(|c| c.set(None));
+    }
+    /// The VA of the flush that carried this thread's ack to or past the armed
+    /// epoch (`None` inside: a full flush); `None` outside: none has yet.
+    pub fn flush_past_the_epoch() -> Option<Option<usize>> {
+        FIRST_PAST.with(Cell::get)
     }
     pub fn flush_count() -> u64 {
         FLUSH_COUNT.with(|c| c.get())
@@ -1423,6 +1449,14 @@ mod tests {
         // cpu 37 has not flushed yet.  Cpu 37 then immediately starts an eager
         // single-page shootdown: it must full-flush its own TLB for the
         // pending epoch before advancing SHOOTDOWN_ACK[37] past `epoch_seq`.
+        //
+        // The flush to judge is the one that carried cpu 37's ack to the
+        // epoch, not its last: the tests run in parallel on shared
+        // generations, and after the epoch's flush a poll flushes whatever
+        // another test has asked for since — a single page.  (Until
+        // 2026-12-04 this read the last flush, and in a full parallel run
+        // that was another test's page, twice in a while: `Some(20480)`
+        // for `None`.)
         test_hooks::set_cpu_id(36);
         test_hooks::set_online_mask((1 << 36) | (1 << 37));
         test_hooks::set_ack(37, 0);
@@ -1435,10 +1469,11 @@ mod tests {
         let initiator = std::thread::spawn(move || {
             test_hooks::set_cpu_id(37);
             test_hooks::set_online_mask((1 << 36) | (1 << 37));
+            test_hooks::arm_epoch(epoch_seq);
             start_b.wait();
             let flushes_before = test_hooks::flush_count();
             let eager_seq = request_shootdown(Some(0x7000));
-            (eager_seq, test_hooks::flush_count() - flushes_before, test_hooks::last_flush_va())
+            (eager_seq, test_hooks::flush_count() - flushes_before, test_hooks::flush_past_the_epoch())
         });
 
         start.wait();
@@ -1446,10 +1481,73 @@ mod tests {
             poll_shootdown_if_pending();
             std::thread::yield_now();
         }
-        let (eager_seq, local_flushes, last_va) = initiator.join().expect("initiator thread");
+        let (eager_seq, local_flushes, past) = initiator.join().expect("initiator thread");
         assert!(eager_seq > epoch_seq);
         assert!(local_flushes >= 1, "initiator must flush pending epoch before pre-acking itself");
-        assert_eq!(last_va, None, "pending epoch requires a full flush on the initiator");
+        assert_eq!(
+            past,
+            Some(None),
+            "the flush that carried the initiator's ack past the epoch must be a full flush"
+        );
+        assert!(epoch_passed(epoch_seq));
+    }
+
+    /// An initiator that waits: another holds the claim from before cpu 39
+    /// starts, and a cpu waiting for the claim polls, servicing whatever
+    /// generation stands — the epoch first, then the other's page.  The
+    /// epoch's flush is a whole one, the page's is the page's own, and cpu
+    /// 39's round comes last, on a claim it takes cleanly.  This is the
+    /// interleaving that broke the test above, made to happen.  (Its own
+    /// pair of cpus: the test above sets its remote's ack back to zero at
+    /// its start, and these two must not read each other's.)
+    #[test]
+    fn an_initiator_waiting_for_the_claim_flushes_the_pending_epoch_whole() {
+        use std::sync::{Arc, Barrier};
+        test_hooks::set_cpu_id(38);
+        test_hooks::set_online_mask((1 << 38) | (1 << 39));
+        test_hooks::set_ack(39, 0);
+
+        let epoch_seq = request_epoch();
+        assert!(!epoch_passed(epoch_seq));
+
+        test_hooks::claim_shootdown();
+        let start = Arc::new(Barrier::new(2));
+        let start_b = Arc::clone(&start);
+        let initiator = std::thread::spawn(move || {
+            test_hooks::set_cpu_id(39);
+            test_hooks::set_online_mask((1 << 38) | (1 << 39));
+            test_hooks::arm_epoch(epoch_seq);
+            start_b.wait();
+            let flushes_before = test_hooks::flush_count();
+            let eager_seq = request_shootdown(Some(0x7000));
+            (eager_seq, test_hooks::flush_count() - flushes_before, test_hooks::flush_past_the_epoch())
+        });
+
+        start.wait();
+        // Cpu 39, spinning for the claim, flushes for the epoch...
+        while !epoch_passed(epoch_seq) {
+            std::thread::yield_now();
+        }
+        // ...and then the other initiator's page comes, and cpu 39 flushes
+        // that page alone.
+        let other_seq = test_hooks::inject_shootdown(Some(0x5000));
+        poll_shootdown_if_pending();
+        while !epoch_passed(other_seq) {
+            std::thread::yield_now();
+        }
+        test_hooks::release_shootdown();
+        while !initiator.is_finished() {
+            poll_shootdown_if_pending();
+            std::thread::yield_now();
+        }
+        let (eager_seq, local_flushes, past) = initiator.join().expect("initiator thread");
+        assert!(eager_seq > other_seq);
+        assert!(local_flushes >= 2, "the epoch's full flush, then the other initiator's page");
+        assert_eq!(
+            past,
+            Some(None),
+            "the flush that carried the initiator's ack past the epoch must be a full flush"
+        );
         assert!(epoch_passed(epoch_seq));
     }
 }
