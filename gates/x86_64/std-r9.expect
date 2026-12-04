@@ -1,5 +1,6 @@
 #!/usr/bin/env expect
-# std-r9.expect — the std gate's driver (Phase 9, STD-01 and STD-K05).
+# std-r9.expect — the std gate's driver (Phase 9, STD-01, STD-K05 and
+# STD-02).
 #
 # Boots the composed CHAIN ISO — the image every x86_64 shell gate boots,
 # now carrying /amd64/bin/rhello, an r9-built member — under
@@ -36,7 +37,32 @@
 #      path that reached the kernel.  `/bin/rhello read` and
 #      `/bin/rhello readline` now each read the line typed AFTER them and
 #      print its length and bytes.
-#   4. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
+#   4c. std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02):
+#      /bin/ramfs, run bare, mounts an in-memory 9P file server on /tmp —
+#      the chain's own /tmp is a directory of paqfs, which has no create —
+#      and /bin/fstest, the image's fourth r9-built member (its second
+#      with std), runs 32 named checks against that tree and the kernel's
+#      devices: a file created, written, read back, appended to, seeked in
+#      and stat'd; create without truncate and File::create's truncation;
+#      create_new and a second mkdir refused as `create: file exists`;
+#      a directory listed, and one of 200 files listed across several
+#      directory reads; 100 KiB past one 9P message each way; fs::copy;
+#      rename refused with the kernel's words (every device refuses
+#      wstat); canonicalize with `..` resolved; a file and a directory
+#      removed; /dev listed with its twelve files, /dev/pid read and equal
+#      to the pid; a file of /env (#e) created, written, read, stat'd and
+#      removed; the standard streams the console (IsTerminal by fd2path);
+#      vectored reads and writes; the working directory read and changed;
+#      temp_dir.  The refusals carry the kind read off the kernel's words:
+#      a NUL in a name, no access mode asked for, File::create over a
+#      directory, hard_link, read_dir of a file, canonicalize of a name
+#      that is not there.  Two findings of the plan for the kernel are
+#      pinned as the kernel has them: `..` through a mount point is the
+#      file server's (`/tmp/..` stays the kernel's own name), and a name
+#      walked from a device root loses its device (`#c/pid` is `/pid`).
+#      The stages are the program's own lines; the whole-capture pass
+#      counts its 32 `ok` lines and refuses a `FAIL`.
+#   4d. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
 #      kernel this image boots (the churn profile, which the flake's
@@ -56,10 +82,10 @@
 #
 # Markers: PRESENCE assertions in step order within a leg (the clock's two
 # are the kernel's own boot lines; each leg's lines
-# are the program's own; the typed command never contains them), and one
-# COUNT: the sweep's 2,176 `spawn` lines, each alone on its line, counted
-# over the whole capture (the definition's echo carries the words inside a
-# longer line, and is not counted).
+# are the program's own; the typed command never contains them), and two
+# COUNTS over the whole capture: fstest's 32 `ok` lines, and the sweep's
+# 2,176 `spawn` lines, each alone on its line (the definition's echo
+# carries the words inside a longer line, and is not counted).
 #
 # Env (exported by nix/gates/std-r9-x64.sh — the flake app):
 #   R9_QEMU      default qemu-system-x86_64
@@ -260,6 +286,33 @@ stage segshare-exited {process [0-9]+ exited: ""}
 stage segshare-signals {shared segment [0-9]+\.[0-9]+: released, pages 1, frames back 1}
 stage segshare-prompt {% }
 
+# --- 4c. std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02) --
+# ramfs, run bare, mounts itself on /tmp and says nothing; fstest then
+# runs its checks there and on the kernel's devices (/dev, bound from #c,
+# and /env, bound from #e).  The kernel prints a line of its own when a
+# file server refuses (devmnt: server error: ...), so whole lines may
+# stand between the program's.
+slow "ramfs"
+stage fs-ramfs-prompt {% }
+slow "/bin/fstest"
+stage fs-missing {fstest: open /tmp/no-such-file: namec: does not exist \(os error [0-9]+\)}
+stage fs-truncate {fstest: ok create-truncates}
+stage fs-exists {fstest: create_new /tmp/fstest\.txt: create: file exists \(os error [0-9]+\)}
+stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD only \(os error [0-9]+\)}
+stage fs-listing {fstest: /tmp holds: fstest\.d/ fstest\.txt}
+stage fs-many {fstest: /tmp/fstest\.d listed 200 files across its directory reads}
+stage fs-not-empty {fstest: remove_dir /tmp/fstest\.full: devmnt: server error \(os error [0-9]+\)}
+stage fs-rename {fstest: rename /tmp/fstest\.txt: wstat: device does not implement wstat \(os error [0-9]+\)}
+stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
+stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
+stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
+stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner null pid random swap sysstat time urandom user}
+stage fs-env {fstest: /env/fstest is a file of 8 bytes, modified 0 s after the epoch}
+stage fs-terminal {fstest: the standard streams are the console}
+stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
+stage fs-pass {fstest: PASS 32 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+stage fs-prompt {% }
+
 # --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
 # rc's function `f` forks twice at every level and prints `spawn` at each
 # leaf; its argument list loses one word per level.  Eleven words are
@@ -298,6 +351,18 @@ foreach bad {"WATCHDOG:" "panic" "lock rank" "unresolvable fault" "proc: table f
     }
 }
 puts stderr "std-r9-x64: post-pass ok — no WATCHDOG/panic/lock-rank/unresolvable-fault/table-full in the capture"
+# fstest's count: each of its 32 checks printed its `ok` line (each alone
+# on a line of the capture), and none printed a FAIL.
+set fs_okd [regexp -all {(?:^|\n)fstest: ok [a-z-]+\r*\n} $whole]
+if {$fs_okd != 32} {
+    puts stderr "std-r9-x64: FAILED — $fs_okd fstest ok lines in the capture, want 32 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "fstest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a fstest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: fs ok — 32 checks over a 9P-served /tmp and the kernel's devices, none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -308,5 +373,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

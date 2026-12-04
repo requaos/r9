@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# nix/gates/std-r9-x64.sh — the std gate: a program written with ordinary
-# Rust `std` runs on r9 (Phase 9, STD-01 and STD-K05).
+# nix/gates/std-r9-x64.sh — the std gate: programs written with ordinary
+# Rust `std` run on r9 (Phase 9, STD-01, STD-K05 and STD-02).
 #
 # The chain image — the one every x86_64 shell gate boots — carries
 # /amd64/bin/rhello, an r9-built member (xtask/manifests/amd64/chain.toml;
@@ -28,6 +28,12 @@
 #     the child's writes are the parent's, the child's segfree frees the
 #     page for the parent too, and the kernel says what each segment gave
 #     back at its last handle's release;
+#   * `/bin/ramfs` — a Harvey binary, the writable venue (plan 09-07,
+#     STD-02): run bare, it mounts an in-memory 9P file server on /tmp,
+#     where the chain's own /tmp (paqfs) has no create — and
+#     `/bin/fstest`, the image's fourth r9-built member, its second with
+#     std: 32 checks of std::fs, std::io and paths over that tree and the
+#     kernel's devices (/dev, /env), IsTerminal by fd2path;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -119,12 +125,12 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — and /bin/segshare — a raw program on the lazily shared segment (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — and /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
 mkdir -p "$R9_GATE_OUT"
-echo "== step 1/3: assembling image chain (cargo xtask image --arch x86-64 --image chain; the assembler builds rhello first)"
+echo "== step 1/3: assembling image chain (cargo xtask image --arch x86-64 --image chain; the assembler builds the rust members first)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image chain ) \
 	|| err "chain image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
 IMAGE_PAQ="$R9_ROOT/target/images/x86_64/chain.paq"

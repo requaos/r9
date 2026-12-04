@@ -98,6 +98,16 @@ path = "/amd64/bin/segshare"
 source = "rust"
 from = "target/std/x86_64/segshare.aout"
 
+# std::fs, std::io and paths over Plan 9 files (Phase 9, plan 09-07,
+# STD-02): the first std member after rhello — File, OpenOptions,
+# metadata, directory listings, removal and canonicalize over the 9P
+# tree and the kernel's devices, IsTerminal by fd2path.  Built by the
+# same step as rhello.
+[[file]]
+path = "/amd64/bin/fstest"
+source = "rust"
+from = "target/std/x86_64/fstest.aout"
+
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
 # segment calls.  Not a gate's stage: a measurement, run by hand through
@@ -161,6 +171,21 @@ mode = "0755"
 path = "/boot/paqfs"
 source = "harvey"
 from = "amd64/bin/paqfs"
+mode = "0755"
+
+# The std gate's writable venue (Phase 9, plan 09-07, STD-02): run bare,
+# ramfs mounts an in-memory 9P file server on /tmp.  The chain's own /tmp
+# is a directory of paqfs, which has no create (`rc: can't open: namec:
+# device has no create`, measured 2026-11-28), and std::fs's leg needs a
+# 9P-served directory it can create in, write to and remove from.  A
+# Harvey binary at a Harvey path, as the services and auth images stage
+# it (there as /amd64/bin/hramfs: a name of their own to keep).  It is
+# no member of Harvey's chain bake, so `cargo xtask image --image chain
+# --compare-reference` names it `added`: an r9 venue member, deliberately.
+[[file]]
+path = "/amd64/bin/ramfs"
+source = "harvey"
+from = "amd64/bin/ramfs"
 mode = "0755"
 
 [[dir]]
