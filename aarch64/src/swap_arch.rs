@@ -1949,7 +1949,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             let mut hand = start;
             let max_blocks = blocks.min(16);
             let mut picked_this_proc = 0usize;
-            let proc_quota = (res_len / 32).clamp(2, max_pick - ncand);
+            // Never above the picks left (the heavy tier's form): the
+            // bound may be one short of filled when this process comes, and
+            // a clamp there asked min > max.
+            let proc_quota = (res_len / 32).max(2).min(max_pick - ncand);
             for _ in 0..max_blocks {
                 if ncand >= max_pick || picked_this_proc >= proc_quota {
                     break;

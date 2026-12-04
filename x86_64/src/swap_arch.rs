@@ -95,6 +95,57 @@ impl Drop for TestEngine {
     }
 }
 
+/// A host test's hold on the pager's scan ([`ScanOnly`]): the processes and
+/// the one segment it may visit.
+#[cfg(test)]
+thread_local! {
+    static SCAN_ONLY: core::cell::Cell<Option<(Option<u64>, Option<SharedId>)>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// While the guard lives, a scan on this thread visits only the process
+/// `pid` and the segment `seg` (either may be `None`: nothing of that kind);
+/// with none, every scan is loose.
+/// The host suite's processes share one table, so a scan left loose would
+/// take their pages under their own tests.
+#[cfg(test)]
+pub(crate) struct ScanOnly;
+
+#[cfg(test)]
+impl ScanOnly {
+    pub(crate) fn new(pid: Option<u64>, seg: Option<SharedId>) -> Self {
+        SCAN_ONLY.with(|hold| hold.set(Some((pid, seg))));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScanOnly {
+    fn drop(&mut self) {
+        SCAN_ONLY.with(|hold| hold.set(None));
+    }
+}
+
+#[cfg(test)]
+fn scan_takes_pid(pid: u64) -> bool {
+    SCAN_ONLY.with(|hold| hold.get().is_none_or(|(only, _)| only == Some(pid)))
+}
+
+#[cfg(not(test))]
+fn scan_takes_pid(_pid: u64) -> bool {
+    true
+}
+
+#[cfg(test)]
+fn scan_takes_seg(id: SharedId) -> bool {
+    SCAN_ONLY.with(|hold| hold.get().is_none_or(|(_, only)| only == Some(id)))
+}
+
+#[cfg(not(test))]
+fn scan_takes_seg(_id: SharedId) -> bool {
+    true
+}
+
 // ---------------------------------------------------------------------------
 // 64 KiB (16-frame) zram arena table over non-contiguous PageAlloc frames
 // ---------------------------------------------------------------------------
@@ -1679,6 +1730,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     let nsegs = sharedseg::collect_live_ids(&mut seg_ids);
     let mut max_shared_pages = 0usize;
     for id in seg_ids[..nsegs].iter().flatten().copied() {
+        if !scan_takes_seg(id) {
+            continue;
+        }
         sharedseg::with_segment_for_pass_a(id, |seg_pages| {
             let node = LockNode::new();
             let _table = PROC_TABLE.lock(&node);
@@ -1723,6 +1777,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 }
                 let idx = (cursor + offset) % nslots;
                 let Some(proc) = table.procs[idx].as_ref() else { continue };
+                if !scan_takes_pid(proc.pid) {
+                    continue;
+                }
                 if proc.is_kproc || proc.state == ProcState::Moribund || proc.segments.is_none() {
                     continue;
                 }
@@ -1859,6 +1916,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                 break;
             }
             let Some(id) = seg_ids[(cursor + offset) % nsegs] else { continue };
+            if !scan_takes_seg(id) {
+                continue;
+            }
             let owner = OwnerId::Shared(id);
             if sharedseg::with_segment_for_pass_a_scan(id, |seg_pages| {
                 let node = LockNode::new();
@@ -2011,6 +2071,9 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             }
             let idx = (cursor + offset) % nslots;
             let Some(proc) = table.procs[idx].as_ref() else { continue };
+            if !scan_takes_pid(proc.pid) {
+                continue;
+            }
             if proc.is_kproc || proc.state == ProcState::Moribund || proc.segments.is_none() {
                 continue;
             }
@@ -2027,7 +2090,10 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             let mut hand = start;
             let max_blocks = blocks.min(16);
             let mut picked_this_proc = 0usize;
-            let proc_quota = (res_len / 32).clamp(2, max_pick - ncand);
+            // Never above the picks left (the heavy tier's form): the
+            // bound may be one short of filled when this process comes, and
+            // a clamp there asked min > max.
+            let proc_quota = (res_len / 32).max(2).min(max_pick - ncand);
             for _ in 0..max_blocks {
                 if ncand >= max_pick || picked_this_proc >= proc_quota {
                     break;
@@ -2298,6 +2364,9 @@ fn page_out_one_block_for_self(
     }
 
     for id in order {
+        if !scan_takes_seg(id) {
+            continue;
+        }
         let owner = OwnerId::Shared(id);
         for _attempt in 0..8 {
             let mut picked: Option<BlockEvictCandidate> = None;
@@ -3202,4 +3271,52 @@ mod tests {
         assert_eq!(blocks_outstanding(), before_blocks);
         assert_eq!(frames_outstanding(), before_frames);
     }
+
+    // --- The pager's scan, through a host test ------------------------------
+
+    /// A process with one BSS page mapped, its accessed bit clear: the
+    /// pager's fallback tier may take it at once.  `(va, pa, slot)`.
+    fn proc_with_a_private_page(name: &str) -> (ProcGuard, usize, u64, *mut u64) {
+        let mut p = new_user_proc(name).expect("proc");
+        let base = 0x1000_0000usize;
+        p.segments = Some(Segments {
+            text: VirtRange::with_end(base, base + 0x1000),
+            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
+            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
+            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+            attached: Vec::new(),
+        });
+        let va = base + 0x3000;
+        let pa = alloc_phys_page().expect("a frame");
+        crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Bss).expect("the record");
+        crate::proc::fault::map_user_leaf(&mut p, va, pa, SegKind::Bss.pte()).expect("the leaf");
+        let slot = pml4_leaf_slot(p.pml4_pa, va).expect("the leaf slot");
+        pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Bss.pte());
+        (p, va, pa, slot)
+    }
+
+    /// The control for the scan's tests: through the real scan, the pager's
+    /// fallback tier takes a small process's page, clears its leaf, drops
+    /// its record and frees its frame.
+    #[test]
+    fn the_scan_takes_an_unpinned_private_page() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let (p, va, pa, _slot) = proc_with_a_private_page("scanplain");
+        let _only = ScanOnly::new(Some(p.pid), None);
+        let space = p.private_space.expect("a swap space");
+        assert!(pager_reclaim_anon_batch(1) >= 1, "the page went out");
+        assert_eq!(leaf(&p, va), Some(0), "its leaf is cleared");
+        assert!(p.mapping_log.get(va).is_none(), "and its record");
+        assert!(eng.is_swapped(OwnerId::Private(space), (va >> 12) as u64));
+        drop(_only);
+        retire_holder(p);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before, "the pager freed the frame");
+    }
+
 }
