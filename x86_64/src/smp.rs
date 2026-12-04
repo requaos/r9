@@ -557,17 +557,24 @@ mod epoch_wait_tests {
     use super::*;
 
     /// This CPU `cpus.0` of `cpus.1` online; the epoch answers at the
-    /// `answered_at`-th look, or never.
+    /// `answered_at`-th look, or never.  Never is a hook of its own: with
+    /// no hook the port answers, and its epoch is every test's — until
+    /// 2026-12-03 the waiter that was to spin unanswered was let out at
+    /// about its ten-thousandth turn whenever seven epochs had been
+    /// requested beside it.
     fn arm(cpus: (usize, usize), answered_at: Option<u32>) {
         EPOCH_CPUS.with(|slot| slot.set(Some(cpus)));
         EPOCH_SEEN.with(|seen| seen.set((0, 0, false)));
         EPOCH_PASSED.with(|slot| {
-            slot.set(answered_at.map(|at| {
-                let mut looks = 0;
-                Box::new(move |_seq: u64| {
-                    looks += 1;
-                    looks >= at
-                }) as Box<dyn FnMut(u64) -> bool>
+            slot.set(Some(match answered_at {
+                Some(at) => {
+                    let mut looks = 0;
+                    Box::new(move |_seq: u64| {
+                        looks += 1;
+                        looks >= at
+                    }) as Box<dyn FnMut(u64) -> bool>
+                }
+                None => Box::new(|_seq: u64| false),
             }))
         });
     }
@@ -577,10 +584,15 @@ mod epoch_wait_tests {
     }
 
     /// Every other online CPU is asked at once, and the waiter sleeps only
-    /// after it has spun for the answer.
+    /// after it has spun for the answer.  The port's own epoch is no
+    /// answer here: seven have been requested first, as the scans of other
+    /// tests request theirs while this one spins.
     #[test]
     fn an_epoch_waiter_asks_the_other_cpus_before_it_sleeps() {
         arm((0, 3), None);
+        for _ in 0..7 {
+            let _ = port::smp::request_epoch();
+        }
         let sleeps = Cell::new(0);
         wait_for_epoch(7, |_| sleeps.set(sleeps.get() + 1));
         assert_eq!(seen(), (2, EPOCH_SPINS, true));
