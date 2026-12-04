@@ -7,7 +7,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use port::attach::SharedId;
 use port::devcons::{SwapHooks, SwapSnapshot};
@@ -1032,6 +1032,94 @@ fn alloc_phys_block_for_page_in(
 static IN_ALLOC_RECLAIM: [AtomicBool; port::smp::MAX_CPUS] =
     [const { AtomicBool::new(false) }; port::smp::MAX_CPUS];
 
+/// The fork in flight on each CPU: its process's pid, and how many pages
+/// that process had resident when the copy began.  A fork copies its
+/// parent's pages page for page, and under pressure each copy's frame comes
+/// from the parent's own pages (D-10's self-reclaim), so the parent's log
+/// falls as the copy goes — while the child's, which is what those pages
+/// became, counts for nothing until the fork is done.  A pass inside that
+/// window (seen on x86_64; the scan is the same here) found the largest
+/// log at 336 pages, made a heavy floor of 84, and paged out the cold
+/// stack pages of `rc` (103 resident) and `paqfs` (129).
+/// [`pager_reclaim_anon_batch`] reads these under `PROC_TABLE`; the fork
+/// enters before its first step that takes the table, and leaves after
+/// its last.
+#[cfg(not(test))]
+static FORK_IN_FLIGHT: [AtomicU64; port::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; port::smp::MAX_CPUS];
+#[cfg(not(test))]
+static FORK_ENTRY_RES: [AtomicUsize; port::smp::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; port::smp::MAX_CPUS];
+
+/// A fork's mark: `rfork_clone` holds it around the copy, so it is
+/// cleared on every way out.  A host test's is its thread's own (the
+/// suite's threads share the table and fork under one another).
+pub(crate) struct ForkInFlight {
+    #[cfg_attr(test, allow(dead_code))]
+    cpu: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORK: core::cell::Cell<(u64, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+impl ForkInFlight {
+    pub(crate) fn enter(pid: u64, entry_res: usize) -> Self {
+        let cpu = current_core_id().min(port::smp::MAX_CPUS - 1);
+        #[cfg(test)]
+        TEST_FORK.with(|fork| fork.set((pid, entry_res)));
+        #[cfg(not(test))]
+        {
+            FORK_ENTRY_RES[cpu].store(entry_res, Ordering::Relaxed);
+            FORK_IN_FLIGHT[cpu].store(pid, Ordering::Release);
+        }
+        Self { cpu }
+    }
+}
+
+impl Drop for ForkInFlight {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        TEST_FORK.with(|fork| fork.set((0, 0)));
+        #[cfg(not(test))]
+        FORK_IN_FLIGHT[self.cpu].store(0, Ordering::Release);
+    }
+}
+
+/// The most any fork in flight began with (0 with none), and the pids of
+/// those in flight (0 where none).
+fn forks_in_flight() -> (usize, [u64; port::smp::MAX_CPUS]) {
+    let mut pids = [0u64; port::smp::MAX_CPUS];
+    #[cfg(test)]
+    {
+        let (pid, entry_res) = TEST_FORK.with(|fork| fork.get());
+        pids[0] = pid;
+        return (if pid == 0 { 0 } else { entry_res }, pids);
+    }
+    #[cfg(not(test))]
+    {
+        let mut entry_res = 0;
+        for (cpu, pid) in pids.iter_mut().enumerate() {
+            *pid = FORK_IN_FLIGHT[cpu].load(Ordering::Acquire);
+            if *pid != 0 {
+                entry_res = entry_res.max(FORK_ENTRY_RES[cpu].load(Ordering::Relaxed));
+            }
+        }
+        (entry_res, pids)
+    }
+}
+
+/// A pass's heavy floor, and whether its fallback tier waits: a quarter of
+/// the larger of what the table shows and what a fork in flight began
+/// with, and at least 64 pages; the tier waits while such a fork began
+/// with more than the table shows (its pages are going into the child,
+/// which counts for nothing until it is done, and the small processes
+/// beside it are not the heavy consumer's stand-in).
+fn pass_floor(table_res: usize, fork_entry_res: usize) -> (usize, bool) {
+    ((table_res.max(fork_entry_res) / 4).max(64), fork_entry_res > table_res)
+}
+
 /// D-13 named OOM death string when swap is active, or `fallback` when no swap
 /// engine is installed (keeps non-swap fault paths unchanged).
 pub(crate) fn oom_reason(fallback: &'static str) -> &'static str {
@@ -1809,6 +1897,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     // D-10 proportional); smaller idle procs run only in part 3 below if neither
     // heavy private procs nor SharedSegments yielded work.
     let mut cleared_heavy = false;
+    let fork_dominates;
     {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
@@ -1821,8 +1910,13 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             .map(|p| p.mapping_log.len())
             .max()
             .unwrap_or(0);
-        let max_res = max_proc_res.max(max_shared_pages);
-        let heavy_floor = (max_res / 4).max(64);
+        // A fork's pages go into its child as the copy goes, and the
+        // child's count for nothing until it is done: the floor keeps a
+        // quarter of what the fork began with, and the forking process
+        // stays heavy whatever it holds now.
+        let (fork_entry_res, forkers) = forks_in_flight();
+        let (heavy_floor, dominates) = pass_floor(max_proc_res.max(max_shared_pages), fork_entry_res);
+        fork_dominates = dominates;
         let tier = 0usize;
         let min_res = heavy_floor;
         let priv_pick = if nsegs > 0 { (max_pick / 2).max(1) } else { max_pick };
@@ -1837,7 +1931,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     continue;
                 }
                 let res_len = proc.mapping_log.len();
-                if res_len < min_res {
+                if res_len < min_res && !forkers.contains(&proc.pid) {
                     continue;
                 }
                 let blocks = proc.mapping_log.block_count();
@@ -2069,8 +2163,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     }
 
     // Pass A (part 3 — fallback tier): only touch small idle procs when no
-    // heavy private consumer and no SharedSegment yielded candidates or clears.
-    if ncand == 0 && nblocks == 0 && !cleared_heavy && !cleared_shared {
+    // heavy private consumer and no SharedSegment yielded candidates or clears
+    // — nor while a fork that began with more than the table shows is in
+    // flight (`pass_floor`).  A fork that began small leaves the tier as
+    // it was.
+    if ncand == 0 && nblocks == 0 && !cleared_heavy && !cleared_shared && !fork_dominates {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
         let nslots = table.procs.len();
@@ -2833,6 +2930,41 @@ mod tests {
             pid: 0,
             is_rfmem: false,
         }
+    }
+
+    /// The floor a fork in flight keeps.  x86_64 pins the whole scan over
+    /// two processes; the aarch64 host has no leaf for a mock's page, so
+    /// this is the floor's arithmetic and the mark's mechanics.  In the
+    /// fork window the table showed 336 pages: the floor was 84, and `rc`
+    /// (103) and `paqfs` (129) stood above it.  With what the fork began
+    /// with it is 644 and the fallback tier waits; a fork that began
+    /// small, or none, changes nothing.
+    #[test]
+    fn a_fork_in_flight_raises_the_floor_and_holds_the_fallback() {
+        assert_eq!(pass_floor(336, 0), (84, false), "no fork: the table's own");
+        assert_eq!(pass_floor(336, 2_576), (644, true), "the fork window");
+        assert_eq!(pass_floor(2_576, 2_576), (644, false), "the fork done: the child counts");
+        assert_eq!(pass_floor(336, 300), (84, false), "a fork that began small");
+        assert_eq!(pass_floor(1_000, 0), (250, false));
+        assert_eq!(pass_floor(10, 0), (64, false), "the least floor");
+        assert_eq!(pass_floor(10, 100), (64, true));
+    }
+
+    #[test]
+    fn a_fork_mark_is_its_thread_s_and_goes_with_its_guard() {
+        let (entry_res, pids) = forks_in_flight();
+        assert_eq!(entry_res, 0);
+        assert!(pids.iter().all(|&pid| pid == 0));
+        {
+            let _fork = ForkInFlight::enter(76, 2_576);
+            let (entry_res, pids) = forks_in_flight();
+            assert_eq!(entry_res, 2_576);
+            assert!(pids.contains(&76));
+            assert!(!pids.contains(&5));
+        }
+        let (entry_res, pids) = forks_in_flight();
+        assert_eq!(entry_res, 0);
+        assert!(!pids.contains(&76));
     }
 
     /// The engine's side of the fix on this architecture (the leaf is the

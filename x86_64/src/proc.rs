@@ -4581,6 +4581,10 @@ pub fn rfork_clone(parent: &mut Proc, frame: &Ureg, flag: u64) -> Result<u64> {
         core::str::from_utf8(&parent.name).unwrap_or("fork")
     };
     let mut child = new_user_proc(name)?;
+    // The copy is in flight from here to the child's enqueue: the pager
+    // keeps the heavy floor the fork began with meanwhile
+    // (`swap_arch::FORK_IN_FLIGHT`).
+    let _fork = crate::swap_arch::ForkInFlight::enter(parent.pid, parent.mapping_log.len());
 
     // Everything from here is fallible, and the child is already
     // PROC_TABLE-resident.  A mid-copy Err that just returned would

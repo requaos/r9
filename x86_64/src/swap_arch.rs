@@ -6,7 +6,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use port::attach::SharedId;
 use port::devcons::{SwapHooks, SwapSnapshot};
@@ -252,17 +252,17 @@ fn family_leaves(
     }
 }
 
-/// A host test's hold on the pager's scan ([`ScanOnly`]): the processes and
-/// the one segment it may visit.
+/// A host test's hold on the pager's scan ([`ScanOnly`]): the processes
+/// and the one segment it may visit.
 #[cfg(test)]
 thread_local! {
-    static SCAN_ONLY: core::cell::Cell<Option<(Option<u64>, Option<SharedId>)>> =
+    static SCAN_ONLY: core::cell::Cell<Option<([Option<u64>; 2], Option<SharedId>)>> =
         const { core::cell::Cell::new(None) };
 }
 
 /// While the guard lives, a scan on this thread visits only the process
-/// `pid` and the segment `seg` (either may be `None`: nothing of that kind);
-/// with none, every scan is loose.
+/// `pid` and the segment `seg` (either may be `None`: nothing of that kind;
+/// [`ScanOnly::two`] names two processes); with none, every scan is loose.
 /// The host suite's processes share one table, so a scan left loose would
 /// take their pages under their own tests.
 #[cfg(test)]
@@ -271,7 +271,11 @@ pub(crate) struct ScanOnly;
 #[cfg(test)]
 impl ScanOnly {
     pub(crate) fn new(pid: Option<u64>, seg: Option<SharedId>) -> Self {
-        SCAN_ONLY.with(|hold| hold.set(Some((pid, seg))));
+        Self::two(pid, None, seg)
+    }
+
+    pub(crate) fn two(a: Option<u64>, b: Option<u64>, seg: Option<SharedId>) -> Self {
+        SCAN_ONLY.with(|hold| hold.set(Some(([a, b], seg))));
         Self
     }
 }
@@ -285,7 +289,7 @@ impl Drop for ScanOnly {
 
 #[cfg(test)]
 fn scan_takes_pid(pid: u64) -> bool {
-    SCAN_ONLY.with(|hold| hold.get().is_none_or(|(only, _)| only == Some(pid)))
+    SCAN_ONLY.with(|hold| hold.get().is_none_or(|(only, _)| only.contains(&Some(pid))))
 }
 
 #[cfg(not(test))]
@@ -1295,6 +1299,84 @@ fn alloc_phys_block_for_page_in(
 static IN_ALLOC_RECLAIM: [AtomicBool; port::smp::MAX_CPUS] =
     [const { AtomicBool::new(false) }; port::smp::MAX_CPUS];
 
+/// The fork in flight on each CPU: its process's pid, and how many pages
+/// that process had resident when the copy began.  A fork copies its
+/// parent's pages page for page, and under pressure each copy's frame comes
+/// from the parent's own pages (D-10's self-reclaim), so the parent's log
+/// falls as the copy goes — while the child's, which is what those pages
+/// became, counts for nothing until the fork is done.  A pass inside that
+/// window found the largest log at 336 pages, made a heavy floor of 84,
+/// and paged out the cold stack pages of `rc` (103 resident) and `paqfs`
+/// (129): the swap gate's post-exit reading of `4/2048` and `7/2048`,
+/// about one run in fifteen.  [`pager_reclaim_anon_batch`] reads these
+/// under `PROC_TABLE`; the fork enters before its first step that takes
+/// the table, and leaves after its last.
+#[cfg(not(test))]
+static FORK_IN_FLIGHT: [AtomicU64; port::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; port::smp::MAX_CPUS];
+#[cfg(not(test))]
+static FORK_ENTRY_RES: [AtomicUsize; port::smp::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; port::smp::MAX_CPUS];
+
+/// A fork's mark: `rfork_clone` holds it around the copy, so it is
+/// cleared on every way out.  A host test's is its thread's own (the
+/// suite's threads share the table and fork under one another).
+pub(crate) struct ForkInFlight {
+    #[cfg_attr(test, allow(dead_code))]
+    cpu: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORK: core::cell::Cell<(u64, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+impl ForkInFlight {
+    pub(crate) fn enter(pid: u64, entry_res: usize) -> Self {
+        let cpu = current_core_id().min(port::smp::MAX_CPUS - 1);
+        #[cfg(test)]
+        TEST_FORK.with(|fork| fork.set((pid, entry_res)));
+        #[cfg(not(test))]
+        {
+            FORK_ENTRY_RES[cpu].store(entry_res, Ordering::Relaxed);
+            FORK_IN_FLIGHT[cpu].store(pid, Ordering::Release);
+        }
+        Self { cpu }
+    }
+}
+
+impl Drop for ForkInFlight {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        TEST_FORK.with(|fork| fork.set((0, 0)));
+        #[cfg(not(test))]
+        FORK_IN_FLIGHT[self.cpu].store(0, Ordering::Release);
+    }
+}
+
+/// The most any fork in flight began with (0 with none), and the pids of
+/// those in flight (0 where none).
+fn forks_in_flight() -> (usize, [u64; port::smp::MAX_CPUS]) {
+    let mut pids = [0u64; port::smp::MAX_CPUS];
+    #[cfg(test)]
+    {
+        let (pid, entry_res) = TEST_FORK.with(|fork| fork.get());
+        pids[0] = pid;
+        return (if pid == 0 { 0 } else { entry_res }, pids);
+    }
+    #[cfg(not(test))]
+    {
+        let mut entry_res = 0;
+        for (cpu, pid) in pids.iter_mut().enumerate() {
+            *pid = FORK_IN_FLIGHT[cpu].load(Ordering::Acquire);
+            if *pid != 0 {
+                entry_res = entry_res.max(FORK_ENTRY_RES[cpu].load(Ordering::Relaxed));
+            }
+        }
+        (entry_res, pids)
+    }
+}
+
 /// D-13 named OOM death string when swap is active, or `fallback` when no swap
 /// engine is installed (keeps non-swap fault paths unchanged).
 pub(crate) fn oom_reason(fallback: &'static str) -> &'static str {
@@ -1906,6 +1988,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     // fallback tier below if neither heavy private procs nor SharedSegments
     // produced any candidates or clock clears.
     let mut cleared_heavy = false;
+    let fork_dominates;
     {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
@@ -1918,8 +2001,14 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
             .map(|p| p.mapping_log.len())
             .max()
             .unwrap_or(0);
-        let max_res = max_proc_res.max(max_shared_pages);
-        let heavy_floor = (max_res / 4).max(64);
+        // A fork's pages go into its child as the copy goes, and the
+        // child's count for nothing until it is done: the floor keeps a
+        // quarter of what the fork began with, and the forking process
+        // stays heavy whatever it holds now.
+        let (fork_entry_res, forkers) = forks_in_flight();
+        let table_res = max_proc_res.max(max_shared_pages);
+        fork_dominates = fork_entry_res > table_res;
+        let heavy_floor = (table_res.max(fork_entry_res) / 4).max(64);
         let tier = 0usize;
         let min_res = heavy_floor;
         let priv_pick = if nsegs > 0 { (max_pick / 2).max(1) } else { max_pick };
@@ -1937,7 +2026,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     continue;
                 }
                 let res_len = proc.mapping_log.len();
-                if res_len < min_res {
+                if res_len < min_res && !forkers.contains(&proc.pid) {
                     continue;
                 }
                 let blocks = proc.mapping_log.block_count();
@@ -2191,8 +2280,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
 
     // Pass A (part 3 — fallback tier): only touch small idle procs when no
     // heavy private consumer and no SharedSegment yielded any candidates or
-    // second-chance clears.
-    if ncand == 0 && nblocks == 0 && !cleared_heavy && !cleared_shared {
+    // second-chance clears — nor while a fork that began with more than
+    // the table shows is in flight: its pages are going into the child,
+    // and the small processes beside it are not the heavy consumer's
+    // stand-in.  A fork that began small leaves the tier as it was.
+    if ncand == 0 && nblocks == 0 && !cleared_heavy && !cleared_shared && !fork_dominates {
         let node = LockNode::new();
         let table = PROC_TABLE.lock(&node);
         let nslots = table.procs.len();
@@ -3502,6 +3594,50 @@ mod tests {
         drop(eng);
         drain_test_quarantine();
         assert_eq!(frames_outstanding(), before, "the pager freed the frame");
+    }
+
+    /// A fork in flight keeps the pager off the processes beside it.  The
+    /// copy's frames come from the forking process's own pages, so its log
+    /// falls as the copy goes, and the child's counts for nothing until the
+    /// fork is done: a pass in that window made its heavy floor from what
+    /// was left — 336 pages, a floor of 84 — and `rc` (103 pages) and
+    /// `paqfs` (129) stood above it.  Here the fork began with 4,000 pages
+    /// and the forker holds one: its page goes, the bystander's keeps its
+    /// leaf and its record while the fork lasts, and the fork done the
+    /// floor is the table's own again.
+    #[test]
+    fn a_fork_in_flight_keeps_the_pager_off_the_bystanders() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let (forker, fva, _fpa, _slot) = proc_with_a_private_page("forker");
+        let (bystander, bva, bpa, _) = proc_with_a_private_page("bystander");
+        let f_space = forker.private_space.expect("a swap space");
+        let b_space = bystander.private_space.expect("a swap space");
+        let f_vpn = (fva >> 12) as u64;
+        let b_vpn = (bva >> 12) as u64;
+        let _only = ScanOnly::two(Some(forker.pid), Some(bystander.pid), None);
+        {
+            let _fork = ForkInFlight::enter(forker.pid, 4_000);
+            assert!(pager_reclaim_anon_batch(1) >= 1, "the forker's page goes out");
+            assert!(forker.mapping_log.get(fva).is_none(), "and it is the forker's that went");
+            assert!(eng.is_swapped(OwnerId::Private(f_space), f_vpn));
+            assert_leaf_stands(&bystander, bva, bpa);
+            assert!(bystander.mapping_log.get(bva).is_some(), "the bystander's record stays");
+            assert!(!eng.is_swapped(OwnerId::Private(b_space), b_vpn));
+            assert_eq!(pager_reclaim_anon_batch(1), 0, "nothing more while the fork lasts");
+            assert_leaf_stands(&bystander, bva, bpa);
+            assert!(bystander.mapping_log.get(bva).is_some());
+        }
+        assert!(pager_reclaim_anon_batch(1) >= 1, "the fork done, the bystander's page is the fallback tier's");
+        assert!(bystander.mapping_log.get(bva).is_none());
+        assert!(eng.is_swapped(OwnerId::Private(b_space), b_vpn));
+        retire_holder(forker);
+        retire_holder(bystander);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before, "the pager freed both frames");
     }
 
     /// The look-then-use gap, at the pager's scan: a pin taken after its
