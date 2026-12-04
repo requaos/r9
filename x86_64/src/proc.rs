@@ -1271,9 +1271,9 @@ fn pte_retire_with(slot: *mut u64, frame_mask: u64, pa: u64) -> Option<u64> {
     }
 }
 
-/// Clear a leaf the pager marked ([`pte_retire`]) and return the entry that
-/// stood there.  A leaf without the mark is not this taker's and is left
-/// alone.
+/// Clear a leaf the pager marked ([`pte_retire`]) and return the entry as it
+/// stood before the mark — what a restore gives back.  A leaf without the
+/// mark is not this taker's and is left alone.
 pub(crate) fn pte_clear_retiring(slot: *mut u64) -> Option<u64> {
     // SAFETY: `slot` is an 8-byte-aligned leaf entry in a live page table.
     let atom = unsafe { &*(slot as *const AtomicU64) };
@@ -1283,7 +1283,7 @@ pub(crate) fn pte_clear_retiring(slot: *mut u64) -> Option<u64> {
             return None;
         }
         match atom.compare_exchange_weak(cur, 0, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(old) => return Some(old),
+            Ok(old) => return Some(old & !PTE_RETIRING),
             Err(next) => cur = next,
         }
     }
@@ -6118,6 +6118,56 @@ mod tests {
         assert!(a.mapping_log.get(va).is_some(), "the record stays");
 
         a.free_user_mappings();
+    }
+
+    /// A leaf the sweep gives back — the dirty abort, or a take called off
+    /// for a holder whose leaf was not there — is the leaf the process had:
+    /// no taker's mark left on it, so a pin confirms on it.  (Until
+    /// 2026-12-04 the aborts put back the entry the clear returned, mark
+    /// and all: no pin stood on that page afterwards, and every one of its
+    /// four tries waited the pager out for a taker that was not there.)
+    #[test]
+    fn evictor_gives_a_leaf_back_without_the_takers_mark() {
+        use crate::usermem::UserAddressSpace as _;
+
+        // The dirty abort: the process wrote the page between the sweep's
+        // choice and its clear.
+        let mut a = new_user_proc("evict-giveback-dirty").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let va = 0x0040_0000usize;
+        map_frame(&mut a, va, frame, SegKind::Data);
+        let slot = pml4_leaf_slot(a.pml4_pa, va).expect("the leaf slot");
+        // SAFETY: `pml4_leaf_slot` names the 8-byte-aligned leaf slot in a
+        // table page the seam allocated for this proc; `AtomicU64` has the
+        // same layout as the entry (pte_swap_zero's own contract).
+        unsafe { (&*(slot as *const AtomicU64)).fetch_or(PTE_D, Ordering::SeqCst) };
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::UntouchedData, vec![entry(&a, va)])),
+            EvictOutcome::DirtyRestored
+        );
+        assert!(a.leaf_holds(va, frame as u64), "the dirty leaf is given back as the process's own");
+
+        a.free_user_mappings();
+
+        // A take called off: a's leaf was cleared when b's turned out not to
+        // be there.  What was cleared goes back the same way.
+        let mut a = new_user_proc("evict-giveback-a").expect("construction succeeds");
+        let mut b = new_user_proc("evict-giveback-b").expect("construction succeeds");
+        let frame = alloc_phys_page().expect("a frame");
+        let (va_a, va_b) = (0x0040_0000usize, 0x0040_1000);
+        map_frame(&mut a, va_a, frame, SegKind::Text);
+        b.mapping_log.insert(MappingRecord::at(va_b, frame as usize, SegKind::Text)).expect("the record");
+        assert_eq!(
+            evict_user_frame(&candidate(frame, PageKind::SharedText, vec![entry(&a, va_a), entry(&b, va_b)])),
+            EvictOutcome::Skipped
+        );
+        assert!(a.leaf_holds(va_a, frame as u64), "a's cleared leaf is given back as a's own");
+        assert!(a.mapping_log.get(va_a).is_some(), "the record stays");
+
+        // a's walk frees `frame`; b never mapped it.
+        b.mapping_log.remove(va_b);
+        a.free_user_mappings();
+        b.free_user_mappings();
     }
 
     /// A process blocked waiting for a frame keeps a page it has accessed:
