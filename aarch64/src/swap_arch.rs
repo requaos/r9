@@ -1087,6 +1087,31 @@ impl Drop for ForkInFlight {
     }
 }
 
+/// Whether the frames a batch was asked for are still wanting at its
+/// commit ([`pager_reclaim_anon_batch`]): none is now.  A host test says so
+/// itself (`test_pressure_gone`): the host has no allocator.
+#[cfg(test)]
+thread_local! {
+    static TEST_PRESSURE: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+/// A host test's word on the pressure: gone, or (the default) still there.
+#[cfg(test)]
+pub(crate) fn test_pressure_gone(gone: bool) {
+    TEST_PRESSURE.with(|p| p.set(if gone { Some(0) } else { None }));
+}
+
+fn pressure_gone() -> bool {
+    #[cfg(test)]
+    {
+        return TEST_PRESSURE.with(|p| p.get() == Some(0));
+    }
+    #[cfg(not(test))]
+    {
+        crate::pagealloc::deficit_to_target() == 0
+    }
+}
+
 /// The most any fork in flight began with (0 with none), and the pids of
 /// those in flight (0 where none).
 fn forks_in_flight() -> (usize, [u64; port::smp::MAX_CPUS]) {
@@ -2270,6 +2295,25 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
         let _ = port::kproc::sleep_ms(ms);
     });
 
+    // The frames this batch was asked for may have come back while the
+    // epoch was waited for: a process's exit or a segment's release
+    // returns thousands in that time, and while they go back the largest
+    // log can be a few hundred pages — swapstress's parent, as the fork's
+    // child exits — a floor the small processes stand above.  Then nothing
+    // is paged out: every leaf Pass A marked goes back as it stood.  A
+    // faulter waiting the while gets its frame from the pool at its next
+    // poll, as it does whenever no deficit stands.  A deficit that shrank
+    // but stands is answered by the whole batch, as before.
+    if pressure_gone() {
+        for cand in cands[..ncand].iter().flatten() {
+            restore_pass_b_candidate(e, cand);
+        }
+        for bcand in block_cands[..nblocks].iter().flatten() {
+            restore_pass_b_block(e, bcand);
+        }
+        return 0;
+    }
+
     let mut freed = 0usize;
     for cand in cands[..ncand].iter().flatten() {
         let mut refs_to_release = 0usize;
@@ -2965,6 +3009,19 @@ mod tests {
         let (entry_res, pids) = forks_in_flight();
         assert_eq!(entry_res, 0);
         assert!(!pids.contains(&76));
+    }
+
+    /// A batch whose pressure is gone by its commit takes nothing.  x86_64
+    /// pins it over a page; this host has no page tables and no scan over a
+    /// mock's page, so here is the word a test holds over the pressure:
+    /// it stands unless a test says it is gone, and stands again after.
+    #[test]
+    fn a_batch_s_pressure_is_the_test_s_word() {
+        assert!(!pressure_gone(), "the pressure stands");
+        test_pressure_gone(true);
+        assert!(pressure_gone(), "gone: the batch takes nothing");
+        test_pressure_gone(false);
+        assert!(!pressure_gone(), "and it stands again");
     }
 
     /// The engine's side of the fix on this architecture (the leaf is the

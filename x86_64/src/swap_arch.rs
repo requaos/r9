@@ -1354,6 +1354,31 @@ impl Drop for ForkInFlight {
     }
 }
 
+/// Whether the frames a batch was asked for are still wanting at its
+/// commit ([`pager_reclaim_anon_batch`]): none is now.  A host test says so
+/// itself (`test_pressure_gone`): the host has no allocator.
+#[cfg(test)]
+thread_local! {
+    static TEST_PRESSURE: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+/// A host test's word on the pressure: gone, or (the default) still there.
+#[cfg(test)]
+pub(crate) fn test_pressure_gone(gone: bool) {
+    TEST_PRESSURE.with(|p| p.set(if gone { Some(0) } else { None }));
+}
+
+fn pressure_gone() -> bool {
+    #[cfg(test)]
+    {
+        return TEST_PRESSURE.with(|p| p.get() == Some(0));
+    }
+    #[cfg(not(test))]
+    {
+        crate::pagealloc::deficit_to_target() == 0
+    }
+}
+
 /// The most any fork in flight began with (0 with none), and the pids of
 /// those in flight (0 where none).
 fn forks_in_flight() -> (usize, [u64; port::smp::MAX_CPUS]) {
@@ -2395,6 +2420,25 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
     crate::smp::wait_for_epoch(seq, |ms| {
         let _ = port::kproc::sleep_ms(ms);
     });
+
+    // The frames this batch was asked for may have come back while the
+    // epoch was waited for: a process's exit or a segment's release
+    // returns thousands in that time, and while they go back the largest
+    // log can be a few hundred pages — swapstress's parent, as the fork's
+    // child exits — a floor the small processes stand above.  Then nothing
+    // is paged out: every leaf Pass A marked goes back as it stood.  A
+    // faulter waiting the while gets its frame from the pool at its next
+    // poll, as it does whenever no deficit stands.  A deficit that shrank
+    // but stands is answered by the whole batch, as before.
+    if pressure_gone() {
+        for cand in cands[..ncand].iter().flatten() {
+            restore_pass_b_candidate(e, cand);
+        }
+        for bcand in block_cands[..nblocks].iter().flatten() {
+            restore_pass_b_block(e, bcand);
+        }
+        return 0;
+    }
 
     // Pass B: compress, index, commit under lock, and free frames immediately.
     let mut freed = 0usize;
@@ -3589,6 +3633,42 @@ mod tests {
         assert!(p.mapping_log.get(va).is_none(), "and its record");
         assert!(eng.is_swapped(OwnerId::Private(space), (va >> 12) as u64));
         drop(_only);
+        retire_holder(p);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before, "the pager freed the frame");
+    }
+
+    /// A batch whose pressure is gone by its commit takes nothing.  The
+    /// frames come back while the epoch is waited for — a process's exit,
+    /// a segment's release — and in that time the largest log can be a few
+    /// hundred pages, with the small processes above the floor it makes:
+    /// swapstress's fork child exiting made a floor of 104 and cost `paqfs`
+    /// four pages (once in sixty runs with the fork's mark in place).  The
+    /// leaf goes back as a refused commit puts it — accessed, so the page
+    /// has its second chance — the record stays, nothing is paged out; the
+    /// pressure back, the page goes.
+    #[test]
+    fn a_batch_whose_pressure_is_gone_by_its_commit_takes_nothing() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let (p, va, pa, _slot) = proc_with_a_private_page("pressure");
+        let space = p.private_space.expect("a swap space");
+        let vpn = (va >> 12) as u64;
+        let _only = ScanOnly::new(Some(p.pid), None);
+        test_pressure_gone(true);
+        assert_eq!(pager_reclaim_anon_batch(1), 0, "nothing goes out");
+        test_pressure_gone(false);
+        assert_leaf_stands(&p, va, pa);
+        assert_ne!(leaf(&p, va).unwrap_or(0) & PTE_A, 0, "back as a refused commit leaves it");
+        assert!(p.mapping_log.get(va).is_some(), "the record stays");
+        assert!(!eng.is_evicting(OwnerId::Private(space), vpn), "nothing left evicting");
+        assert!(!eng.is_swapped(OwnerId::Private(space), vpn));
+        assert_eq!(pager_reclaim_anon_batch(1), 0, "its second chance");
+        assert!(pager_reclaim_anon_batch(1) >= 1, "the pressure back, the page goes out");
+        assert!(p.mapping_log.get(va).is_none());
         retire_holder(p);
         drop(_engine);
         drop(eng);
