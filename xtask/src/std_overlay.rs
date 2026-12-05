@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: fourteen exact-string
+//! r9's `std` is upstream `std` with a small overlay: nineteen exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -34,7 +34,8 @@ pub struct Edit {
 /// the three of plan 09-07 (`std::fs`, and `std::io`'s two dispatches —
 /// two of them in one file, around distinct anchors), and the two of plan
 /// 09-08 (`std::thread`, and the thread-locals' guard — the key arm above
-/// gained its `destroy_tls` with them).
+/// gained its `destroy_tls` with them), and the five of plan 09-09 (`std::sync`'s
+/// futex-shaped primitives).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -122,6 +123,34 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/args/mod.rs",
         anchor: "    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
         replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    _ => {\n        mod unsupported;\n        pub use unsupported::*;\n    }\n}",
+    },
+    // The sync primitives (plan 09-09, STD-04): upstream's futex-shaped
+    // Mutex, Condvar, RwLock, Once and Parker, over `pal/r9/futex.rs` —
+    // the parking on the kernel's rendezvous.
+    Edit {
+        file: "src/sys/sync/mutex/mod.rs",
+        anchor: "        target_os = \"hermit\",\n    ) => {\n        mod futex;\n        pub use futex::Mutex;",
+        replacement: "        target_os = \"hermit\",\n        target_os = \"r9\",\n    ) => {\n        mod futex;\n        pub use futex::Mutex;",
+    },
+    Edit {
+        file: "src/sys/sync/condvar/mod.rs",
+        anchor: "        target_os = \"hermit\",\n    ) => {\n        mod futex;\n        pub use futex::Condvar;",
+        replacement: "        target_os = \"hermit\",\n        target_os = \"r9\",\n    ) => {\n        mod futex;\n        pub use futex::Condvar;",
+    },
+    Edit {
+        file: "src/sys/sync/rwlock/mod.rs",
+        anchor: "       target_os = \"motor\",\n    ) => {\n        mod futex;\n        pub use futex::RwLock;",
+        replacement: "       target_os = \"motor\",\n        target_os = \"r9\",\n    ) => {\n        mod futex;\n        pub use futex::RwLock;",
+    },
+    Edit {
+        file: "src/sys/sync/once/mod.rs",
+        anchor: "        target_os = \"hermit\",\n    ) => {\n        mod futex;\n        pub use futex::{Once, OnceState};",
+        replacement: "        target_os = \"hermit\",\n        target_os = \"r9\",\n    ) => {\n        mod futex;\n        pub use futex::{Once, OnceState};",
+    },
+    Edit {
+        file: "src/sys/sync/thread_parking/mod.rs",
+        anchor: "        target_os = \"hermit\",\n    ) => {\n        mod futex;\n        pub use futex::Parker;",
+        replacement: "        target_os = \"hermit\",\n        target_os = \"r9\",\n    ) => {\n        mod futex;\n        pub use futex::Parker;",
     },
 ];
 
@@ -320,8 +349,9 @@ mod tests {
 
     #[test]
     fn the_edits_are_the_plans() {
-        // Plan 09-01's nine, plan 09-07's three, and plan 09-08's two.
-        assert_eq!(EDITS.len(), 14);
+        // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, and plan
+        // 09-09's five.
+        assert_eq!(EDITS.len(), 19);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its

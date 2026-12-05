@@ -12,18 +12,27 @@
 //! crate cargo rebuilds: `xtask`'s `overlay_lints` holds the overlay to it
 //! by reading the files, in `cargo xtask test`.  `init` and `cleanup` are
 //! `unsafe fn` by std's signature, and their bodies hold no unsafe
-//! operation.
+//! operation.  The one unsafe thing in this file is `Locked`, the spin
+//! lock the sync backend's waiter table stands on: no lock of `std` can
+//! be under `std`'s own locks.
 
+pub mod futex;
 pub mod os;
 pub mod r9err;
 pub mod raw;
 pub(crate) mod rt;
+// The futex's waiter queue: plain memory, and so tested on the host too
+// (`xtask`'s `futex_waiters`, which compiles the file by path).
+mod waiters;
 
+use crate::cell::UnsafeCell;
 use crate::ffi::OsString;
 use crate::io;
 use crate::path::{Path, PathBuf};
 use crate::ptr::null_mut;
-use crate::sync::atomic::{AtomicIsize, AtomicPtr, Ordering::Relaxed};
+use crate::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicPtr, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
+};
 use crate::sys::FromInner;
 use crate::sys::os_str::Buf;
 
@@ -98,4 +107,51 @@ pub(crate) fn fd2path(fd: usize) -> io::Result<PathBuf> {
     // r9's `OsStr` is bytes without restriction, so the name is an encoding by construction.
     let name = PathBuf::from(OsString::from_inner(Buf::from_inner(buf[..n].to_vec())));
     Ok(if name.as_os_str().is_empty() { PathBuf::from("/") } else { name })
+}
+
+/// A spin lock over `T`, for the platform layer's own tables (`futex`'s
+/// waiter table): a spin, because the table is what `std`'s locks sleep
+/// through — nothing here can wait on one of them — and its sections hold
+/// no syscall and no other lock, only memory.  A spinner yields the
+/// processor now and then, so a holder that was descheduled gets it back.
+pub(crate) struct Locked<T> {
+    held: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+/// How many spins a waiter for `Locked` takes between two yields.
+const YIELDS: u32 = 1024;
+
+// SAFETY: `data` is reached only between `lock`'s acquire and the release
+// after its closure returns — one thread at a time — and `T: Send` keeps
+// what crosses that way fit to cross threads.
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    pub const fn new(data: T) -> Locked<T> {
+        Locked { held: AtomicBool::new(false), data: UnsafeCell::new(data) }
+    }
+
+    /// `f` over the data, alone: every other caller of `lock` waits
+    /// outside until it returns.
+    pub fn lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut spins = 0u32;
+        while self.held.swap(true, Acquire) {
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins % YIELDS == 0 {
+                crate::sys::thread::yield_now();
+            }
+        }
+        struct Held<'a, T>(&'a Locked<T>);
+        impl<T> Drop for Held<'_, T> {
+            fn drop(&mut self) {
+                self.0.held.store(false, Release);
+            }
+        }
+        let _held = Held(self);
+        // SAFETY: the lock is held and is released only after `f` returns
+        // (on unwind too), so this is the one reach of `data` there is.
+        f(unsafe { &mut *self.data.get() })
+    }
 }

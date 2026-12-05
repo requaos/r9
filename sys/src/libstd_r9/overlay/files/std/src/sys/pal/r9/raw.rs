@@ -54,6 +54,10 @@ mod nr {
     // rendezvous a join is made of.
     pub const SLEEP: usize = 17;
     pub const RENDEZVOUS: usize = 34;
+    // The sync backend's (plan 09-09, STD-04): a timed park is woken by a
+    // note, and a note is answered through these two.
+    pub const NOTIFY: usize = 28;
+    pub const NOTED: usize = 29;
     pub const SEEK: usize = 39;
     pub const STAT: usize = 42;
     pub const FSTAT: usize = 43;
@@ -90,6 +94,15 @@ pub const RFPROC: usize = 1 << 4;
 pub const RFMEM: usize = 1 << 5;
 /// `rfork(2)`: the child posts no wait record to the parent.
 pub const RFNOWAIT: usize = 1 << 6;
+
+// `noted(2)`'s actions (the donor's libc.h).
+/// `noted(2)`: the code the note found goes on.
+pub const NCONT: usize = 0;
+/// `noted(2)`: the note's default action — the process ends with it.
+pub const NDFLT: usize = 1;
+/// The note a timed park's waker posts to the waiter (plan 09-09): the one
+/// `note_handler` answers `NCONT`.
+pub const WAKE_NOTE: &[u8] = b"r9std: wake";
 
 // The wire itself.  Each wrapper pushes its arguments below a copy of its
 // return address, so that at the `syscall` the kernel finds the
@@ -311,6 +324,71 @@ pub fn rendezvous(tag: usize, value: usize) -> usize {
     // SAFETY: RENDEZVOUS takes two arguments, both full-width words; the
     // result is the peer's value, never -1 (see above).
     unsafe { sys2(nr::RENDEZVOUS, tag, value) as usize }
+}
+
+// Notes: the sync backend's timed park is woken by a note (plan 09-09).
+
+/// `notify(2)`: this process's notes are handed to `note_handler`, the
+/// floor's one — the sync backend's own wake note is answered "go on", and
+/// every other note gets its default action, as it would with no handler.
+/// A handler is never taken back: a wake note still on its way must find
+/// one.  Whether the kernel took it.
+pub fn notify() -> bool {
+    // SAFETY: NOTIFY takes one argument, the handler's address — a
+    // function of this program's text, which is what the kernel asks.
+    unsafe { sys1(nr::NOTIFY, note_handler as *const () as usize) == 0 }
+}
+
+/// `noted(2)`: how the handler answers the note it was given — `NCONT` to
+/// go on where the note found the code, `NDFLT` for the note's default
+/// action.  Neither returns to a handler in the kernel's keeping: the
+/// frame the handler runs on has no return.  A refusal (-1) does return.
+fn noted(action: usize) -> isize {
+    // SAFETY: NOTED takes one argument, the action as the int it is.
+    unsafe { sys1(nr::NOTED, action) }
+}
+
+/// The handler in the kernel's call form (`deliver_notes`): Plan 9's, not
+/// the C ABI's — the first argument (the saved registers) rides in BP, and
+/// the second argument's home is at SP+16.  So the note's address goes
+/// where the C ABI keeps its first argument, the stack is aligned as that
+/// ABI wants it, and the Rust half is called; it never returns.
+///
+/// # Safety
+///
+/// Never called from Rust: the kernel enters it with the frame
+/// `deliver_notes` built — the note's address at SP+16, and the stack
+/// below it the thread's own to run a call on.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn note_handler() -> ! {
+    core::arch::naked_asm!(
+        "mov rdi, qword ptr [rsp + 16]", // the note's text: the second argument
+        "and rsp, -16",
+        // The call never returns: what stands after it is only for form.
+        "call {}",
+        "ud2",
+        sym note_taken,
+    );
+}
+
+/// What the handler does with a note: the sync backend's wake note is
+/// answered `NCONT` — the code the note found goes on, and nothing else
+/// happens — and any other note is given `NDFLT`, the process's default,
+/// which ends it with the note's message.
+extern "C" fn note_taken(note: *const u8) -> ! {
+    // SAFETY: the kernel wrote the note at this address before it entered
+    // the handler — `ERRMAX` bytes, ending in a NUL (`deliver_notes`).
+    let bytes = unsafe { core::slice::from_raw_parts(note, ERRMAX) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(ERRMAX);
+    let ours = &bytes[..end] == WAKE_NOTE;
+    if noted(if ours { NCONT } else { NDFLT }) != 0 {
+        // NOTED refused (the kernel's "not notified": the handler called
+        // from nowhere it knows).  The frame has no return, so this is
+        // the only way on.
+        exits(b"r9std: note handler: noted refused");
+    }
+    unreachable!("noted(NCONT) resumes the interrupted code and does not return")
 }
 
 /// `segattach(2)`: a new segment of `class` — `memory` or `shared`,
