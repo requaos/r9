@@ -964,17 +964,18 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
-| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of) | 3 (17 since `09-08`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`; 31 since `09-11`: `exec` and `pipe`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`; 11 since `09-11`: `exec`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of; since `09-11` a child's fork and exec) | 3 (17 since `09-08`; 19 since `09-11`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
-| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
+| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 (4 since `09-11`: `setenv` and `unsetenv`, by std's signature) | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
-| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`) | 0 | 0 | — | forbid unsafe code |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`), `process/r9.rs` and its `waitmsg.rs`, `env/r9.rs`, `pipe/r9.rs` (since `09-11`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
 the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below;
-60 blocks, 25 fns and 5 impls since plan `09-09`, below) —
+60 blocks, 25 fns and 5 impls since plan `09-09`, below; 66 blocks and 28 fns since
+plan `09-11`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -1317,6 +1318,49 @@ panics — the kernel's words in the message — when the file cannot be opened,
 process at its 32 descriptors cannot; `Instant::now` panics in the same way if the kernel
 publishes a rate of 0; and the wall clock is as right as the RTC's whole second, measured
 against the host's clock at 0.3 to 1.3 s behind it, until something sets the time.
+
+### Process delta — `std::process`, `std::env` and pipes over a fork and an exec (Phase 9, 2026-12-05; `09-11`)
+
+Measured on the tree with plan 09-11 by the same scanner (`sites`, `undocumented` — the
+last empty; `cargo xtask test`, below).  The floors are the five they were; what moved:
+
+- **`pal/r9/raw.rs`** (29 → 31 blocks, 10 → 11 unsafe fns): the two calls a spawn stands
+  on.  `exec`, the unsafe fn: its second argument is an array of pointers into this
+  process's memory that the kernel reads — the caller vouches for it (`rt::Exec` builds
+  it and keeps it alive for the call; its contract is a `# Safety` section).  `pipe`, safe:
+  one argument, a writable array of two descriptors (a block).
+- **`pal/r9/rt.rs`** (17 → 19 blocks, 5 unsafe fns — unchanged): the raw half of a spawn,
+  where the thread backend's is.  `fork_child`, safe: `rfork(RFPROC|RFFDG|RFNAMEG|RFENVG|RFNOTEG|RFREND)`
+  returns twice (a block) — the child's return goes at once into the closure it is given,
+  which never returns and touches no lock and no heap; `Exec::exec`, safe: the call the
+  image was built for (a block) — it returns only when the exec failed.  Between the fork
+  and the exec the child is the unix backend's child: raw syscalls on memory the parent
+  built before the fork.
+- **`pal/r9/mod.rs`** (1 block — unchanged, 2 → 4 unsafe fns): `setenv` and `unsetenv`,
+  `unsafe fn` by std's signature (edition 2024 made the two so for the unix backend's
+  array); neither body holds an unsafe operation — a variable is a file the environment's
+  lock serialises — and each carries a `# Safety` section that says so.  (The scanner
+  found them without one first: `cargo xtask test` would have refused the tree.)
+- **`process/r9.rs`, `process/r9/waitmsg.rs`, `env/r9.rs` and `pipe/r9.rs` hold none**
+  (`#![forbid(unsafe_code)]`): the builder, the waiter thread and its slot, the wait
+  message read back, `/env` and the pipes are plain memory over `raw`'s calls.  The wait
+  message is compiled on the host too (`xtask/tests/process_waitmsg.rs`, seven checks,
+  the kernel's own `quote_status` copied as the oracle).
+- **The kernel**: no byte changed by the std half.  (The plan's kernel half — the exec's
+  note reset moved above its close-on-exec sweep, so a kill posted at once after a spawn
+  is not dropped — is shown to the owner as a diff first, as `port`'s rule is;
+  `09-11-SUMMARY.md` says where it stands.)
+- **The example** (`sys/src/libstd_r9/examples/proctest`, the gate's leg) is a program with
+  `std`, not a floor: it holds no `unsafe` at all.
+- **The overlay's totals**: 66 unsafe blocks, 28 unsafe fns, 5 unsafe impls, 1 extern
+  block, 1 `global_asm!` (62 and 25 before the plan).
+
+What it leaves open (none of it corruption observed; each is a limit of this plan, to the
+plan's summary): the child between its fork and its exec runs on a copy of a stack another
+thread (the waiter) was running on a moment before, as the unix backend's child does; a
+kill posted at once after the spawn can be dropped by the kernel's exec, which resets its
+notes after its close-on-exec sweep; and a spawn costs the fork's eager copy of the
+parent's image — 7 ms and more with every page the parent has touched.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,

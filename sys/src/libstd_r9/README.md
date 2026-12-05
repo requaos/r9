@@ -6,9 +6,10 @@ libc — for programs that run on r9 as Plan 9 `a.out`.
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and nineteen exact-string edits to
-`std`'s dispatch files, each selecting an r9 arm (the nine of plan 09-01,
-the three of plan 09-07, the two of plan 09-08, the five of plan 09-09).  The backends speak
+over `std`'s own tree (`overlay/files/`), and twenty-four exact-string
+edits to `std`'s dispatch files, each selecting an r9 arm (the nine of
+plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
+plan 09-09, the one of plan 09-10, the four of plan 09-11).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -18,9 +19,10 @@ reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-li
 sys/src/libstd_r9/
 ├── overlay/files/std/src/sys/   the r9 backends, path-for-path with std's tree
 │   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point; a
-│   │                            thread's spawn and join), futex.rs (std's
-│   │                            futex over rendezvous), waiters.rs (its queue),
-│   │                            mod.rs, os.rs, r9err.rs (the error table)
+│   │                            thread's spawn and join; a child's fork and
+│   │                            exec), futex.rs (std's futex over rendezvous),
+│   │                            waiters.rs (its queue), mod.rs, os.rs,
+│   │                            r9err.rs (the error table)
 │   ├── alloc/r9.rs              dlmalloc over brk_
 │   ├── fs/r9.rs                 std::fs: files, directories, stat(5) records
 │   ├── io/error/r9.rs           io::Error from errstr
@@ -28,6 +30,11 @@ sys/src/libstd_r9/
 │   ├── random/r9.rs             #c/urandom
 │   ├── thread/r9.rs             std::thread (the shape; the raw half is rt.rs)
 │   ├── thread_local/key/r9.rs   key-based TLS: a table per thread
+│   ├── time/r9.rs               Instant and SystemTime (plan 09-10)
+│   ├── process/r9.rs            std::process: Command, Child, ExitStatus
+│   │                            (waitmsg.rs: the wait message read back)
+│   ├── env/r9.rs                std::env: /env, a file a variable
+│   ├── pipe/r9.rs               io::pipe(): two descriptors
 │   ├── stdio/r9.rs              descriptors 0, 1, 2
 │   └── args/r9.rs               the [argc][argv…] block
 ├── targets/                     the target specs (x86_64 now; aarch64 with plan 09-14)
@@ -119,10 +126,38 @@ backend's shape — upstream computes the remaining `Duration` from
 tick rounds it.  The example `timetest` is the gate's leg (9 checks: each
 clock measured across a 100 ms sleep, `recv_timeout`, `park_timeout`).
 
+**Processes, the environment and pipes (plan 09-11, STD-05).**
+`std::process`, `std::env` and `std::io::pipe` work.  A child is a fork and
+an exec (`process/r9.rs`; the raw half is `pal/r9/rt.rs`): the parent builds
+the child's paths, environment, argv and stream descriptors before the
+fork, and the child, between the fork and the exec, touches no lock and no
+heap — it dup's its streams onto 0, 1 and 2, closes every other descriptor,
+sets its directory, writes its environment and execs.  It is forked
+`RFPROC|RFFDG|RFNAMEG|RFENVG|RFNOTEG|RFREND`: its descriptor table, name
+space and environment group are copies, so a child never alters its
+parent's.  Whether the exec took is learned through a pipe with one end
+opened close-on-exec through `#d`, as the donor's libthread `procexec`
+learns it: the kernel's sweep closes it — end of file there is an exec
+that took, a byte the step that failed and the kernel's `errstr`.  `await`
+answers only the process that forked, and every `std::thread` is a
+process, so each child is forked by a waiter thread of its own, which
+awaits it and puts the status where the `Child` finds it.  A status is the
+exit message (D-06): empty is the code 0, a decimal the code, anything
+else a message (`process/r9/waitmsg.rs`, compiled on the host too:
+`xtask/tests/process_waitmsg.rs`).  `Child::kill` writes the note `kill` to
+`/proc/<pid>/note`; one window of that is the kernel's, and the module's
+doc has the measurement.  `Command::output()` drains two pipes with two
+threads.  `std::env` is `/env`: a variable is a file, read whole (a NUL
+inside it a space, as every Plan 9 program reads it) and written by a
+create.  `current_exe()` is `argv[0]` as the exec spelled it.  The example
+`proctest` is the gate's leg (13 checks), run after the exit sweep.
+
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the
-entry point; a thread's spawn, its packet and the join), the allocator's,
-`pal/r9/mod.rs` and `thread_local/key/r9.rs` (the table per thread) —
+entry point; a thread's spawn, its packet and the join; a child's fork and
+exec), the allocator's, `pal/r9/mod.rs` (and its `setenv` and `unsetenv`,
+`unsafe fn` by std's signature, as `init` and `cleanup` are) and
+`thread_local/key/r9.rs` (the table per thread) —
 hold every `unsafe` under a `SAFETY:` comment; every other overlay file
 says `#![forbid(unsafe_code)]`, `thread/r9.rs` among them (`Thread::new`
 is `unsafe` by std's own signature, so `Thread` is defined in `rt` and

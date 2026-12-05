@@ -240,16 +240,16 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  twenty exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
-  selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
+  twenty-four exact-string edits to `std`'s dispatch files, each a
+  `cfg_select!` arm selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
   arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
   the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals with a table per thread, descriptors 0–2
   for the standard streams, the `[argc][argv…]` block for the arguments.
-  The network and processes are still `std`'s `unsupported` backends:
-  the plans that follow (09-11 and 09-12).
+  The network is still `std`'s `unsupported` backend: the plan that
+  follows (09-12).
 - **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
   read and written by `pread` and `pwrite` at offset −1 (the stream) and
   moved by `seek`; `OpenOptions` keeps std's meanings against the
@@ -331,6 +331,34 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   arithmetic, and a channel's `recv_timeout` and `park_timeout`.  What
   a sleep is worth is the kernel's tick's, not the clocks': see **The
   wall clock** below for the two findings this plan left the kernel.
+- **Processes, the environment and pipes** (`process/r9.rs`,
+  `env/r9.rs`, `pipe/r9.rs`, plan 09-11): a child is a fork and an exec.
+  `spawn` builds everything in the parent — the program's name and argv,
+  the directory, the environment to write, the streams' descriptors — and
+  a waiter thread forks the child (`rfork(RFPROC|RFFDG|RFNAMEG|RFENVG|RFNOTEG|RFREND)`
+  through `pal/r9/rt.rs`): between the fork and the exec the child touches
+  no lock and no heap, dup's its streams onto 0, 1 and 2, closes every
+  other descriptor, sets its directory, writes its environment and execs.
+  Whether the exec took comes back through a pipe whose write end the child
+  holds close-on-exec — `open("#d/N", OWRITE|OCEXEC)`, the protocol of the
+  donor's libthread `procexec`: the kernel's sweep closes it, so end of file
+  is an exec that took and a byte names the step that failed with the
+  kernel's `errstr`.  `await(2)` answers only the process that forked and
+  every thread is a process, so the waiter thread is the one that awaits
+  the child, and it puts the status in a slot the `Child` reads from any
+  thread — exact for `try_wait`, and no record left for nobody.  A status
+  is the exit message (D-06): empty is the code 0, a decimal the code,
+  anything else a message, read back by `process/r9/waitmsg.rs` (compiled
+  on the host too, `xtask/tests/process_waitmsg.rs`).  `Child::kill` writes
+  the note `kill` to `/proc/<pid>/note`, and the child ends with that text
+  as its exit message.  `std::env` is `/env`: a variable is a file, read
+  whole and written by a create, in the environment group the fork copied.
+  `io::pipe()` is `pipe(2)`: two 4 KiB queues.  A thread's stack is attached
+  with `SG_CEXEC`, so an exec'ing child releases every thread's stack.
+  The gate's leg is `/bin/proctest` (thirteen checks), run after the exit
+  sweep; a kernel line per exec (`exec: releasing N attached segment(s)`)
+  and one window of the kill — a note the exec's reset drops — are the
+  plan's two findings for the kernel (`09-11-SUMMARY.md`).
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
