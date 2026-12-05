@@ -1977,8 +1977,17 @@ pub(crate) mod tests {
     /// MEM-07/D-17: `#c/swap`'s last lines are r9's memory counters — the
     /// lock-free evictor counters among them — honouring offsets and EOF;
     /// `#c/sysstat` no longer carries them.
+    ///
+    /// The file is generated afresh at every read, and this reads it three
+    /// times (whole, its length, at an offset).  The three are of one
+    /// content only because the stub hooks are installed HERE — not left
+    /// to a sibling's `Once`, which fired between two of the reads in 19
+    /// of 80 runs of the binary on 2026-12-05, an all-zero snapshot being
+    /// 43 bytes the shorter — and because every host test that moves a
+    /// counter the file prints holds `stats_test_guard()` for its length.
     #[test]
     fn swap_reports_the_memory_counters() {
+        install_swap_hooks_once();
         let _stats = crate::palloc::stats_test_guard();
         let before = crate::palloc::evictor_stats();
         crate::palloc::record_evict_text();

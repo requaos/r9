@@ -2048,6 +2048,10 @@ mod tests {
     #[test]
     fn whole_block_swap_out_page_in_cancel_corrupt_and_destroy() {
         let _guard = HW_TEST_LOCK.lock().unwrap();
+        // Pins B, D and E below count into `palloc`'s block counters,
+        // which `#c/swap` prints: a test that moves them holds the
+        // counters' guard for its length, as the page cache's tests do.
+        let _stats = crate::palloc::stats_test_guard();
         // 512 source frames + 512 destination frames + 4 handle-table frames.
         reset_hw(1030);
         let mut engine = make_engine(16 * ARENA_BYTES);
