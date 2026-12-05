@@ -12,6 +12,34 @@
 //! ("short control request" on an empty write, "unknown control request"
 //! on an unrecognized verb).
 //!
+//! THE BLOCK SHAPE (the 2026-12-05 lost-wake fix): every blocking loop
+//! here probes, drives, re-probes, then registers its waker and blocks.
+//! smoltcp's wakers are one-shot and edge-fired by the producer alone
+//! (`WakerRegistration::wake` takes the waker; socket/tcp.rs fires it on
+//! received data and on a state change, socket/udp.rs and socket/icmp.rs
+//! on a received packet and on each packet their device takes) — nothing
+//! re-fires one for what a socket already holds.  So a delivery another
+//! CPU's drive lands BETWEEN a loop's re-probe and its registration wakes
+//! nobody, and with no timer pending the tick's sweep never comes: the
+//! reader sleeps on what is there (observed in a held guest — a TCP read
+//! parked with the peer's FIN received and the buffer empty).  The rule
+//! is the classic order, register and THEN look, both under the waker's
+//! own STACK lock: what lands after that critical section fires the
+//! waker just registered, and the arch's wake_pending makes the block
+//! return at once.  The look is each loop's own predicate — the one its
+//! top acts on — so a true answer is answered and never asked again
+//! (`ready` means the loop runs instead of sleeping).  Two exceptions,
+//! both because the library has no predicate to ask: a packet socket's
+//! `can_send` counts slots and knows nothing of the payload ring's room
+//! (its send waker fires only when the device takes a packet), so the
+//! icmp, icmp6 and udp writes ask by doing the send itself under the
+//! lock — sent, and the loop is done; not, and it sleeps; and the udp
+//! read asks two more under its table lock — a datagram queued for the
+//! conv already (a drain on another CPU queues one and wakes the conv's
+//! waiters, none registered yet), and one on the feeding socket that the
+//! drain will move.  The listen open in devip.rs drives after its arming
+//! and pops the pool again.
+//!
 //! THE PANIC-BOUNDARY RULE (contract §11): every smoltcp call site
 //! validates FIRST and maps failure onto a devip error string — a kernel
 //! panic from a ctl write or a packet is a gate red (V5).  Concretely:
@@ -824,17 +852,24 @@ pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                     t.table_mut(Proto::Icmp)[id].waiters.register(pid);
                 }
                 stack::register_net_waiter(pid);
+                let mut sent = false;
                 {
                     let node = LockNode::new();
                     let mut g = stack::STACK.lock(&node);
                     if let Some(core) = g.core_mut(sel) {
                         super::ICMP_TX_SLOTS[id].arm(pid);
-                        core.sockets
-                            .get_mut::<icmp::Socket>(h)
-                            .register_send_waker(&crate::devip_waker::waker_for(&super::ICMP_TX_SLOTS[id]));
+                        let s = core.sockets.get_mut::<icmp::Socket>(h);
+                        s.register_send_waker(&crate::devip_waker::waker_for(
+                            &super::ICMP_TX_SLOTS[id],
+                        ));
+                        // The question is the send itself, under the waker's lock (THE BLOCK SHAPE).
+                        sent = s.send_slice(&msg, IpAddress::Ipv4(dst)).is_ok();
                     }
                 }
                 stack::drive_stack();
+                if sent {
+                    break;
+                }
                 (hks.block)();
             }
         }
@@ -895,6 +930,7 @@ pub(crate) fn icmp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
         // D-05 leg 3 — a read IS local activity; the drive is idle-cheap
         // when nothing is pending).
         stack::drive_stack();
+        let mut ready = false;
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
@@ -934,13 +970,18 @@ pub(crate) fn icmp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
                     super::ICMP_RX_SLOTS[id].arm(pid);
-                    core.sockets
-                        .get_mut::<icmp::Socket>(h)
-                        .register_recv_waker(&crate::devip_waker::waker_for(&super::ICMP_RX_SLOTS[id]));
+                    let s = core.sockets.get_mut::<icmp::Socket>(h);
+                    s.register_recv_waker(&crate::devip_waker::waker_for(
+                        &super::ICMP_RX_SLOTS[id],
+                    ));
+                    // The question, under the waker's own lock (THE BLOCK SHAPE).
+                    ready = s.can_recv();
                 }
             }
         }
-        (hooks.unwrap().block)();
+        if !ready {
+            (hooks.unwrap().block)();
+        }
     }
 }
 
@@ -1259,6 +1300,7 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
         // wakeup-loss-free shape).  The recv waker arms the socket that
         // FEEDS this conv — a spawned conv's datagrams arrive on its
         // announcer's socket.
+        let mut ready;
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
@@ -1267,10 +1309,14 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
             }
             let hks = hooks.unwrap();
             let pid = (hks.current)();
-            let (sock, announcer, own_sel) = {
+            // THE BLOCK SHAPE, asked under this one table lock: is a
+            // datagram this conv's already — a drain on another CPU may
+            // have queued one since the loop's last look — or waiting on
+            // the socket that feeds it?
+            let (sock, announcer, own_sel, queued) = {
                 let c = &mut t.table_mut(Proto::Udp)[id];
                 c.waiters.register(pid);
-                (c.sock, c.announcer, c.sel)
+                (c.sock, c.announcer, c.sel, !c.dataq.is_empty())
             };
             stack::register_net_waiter(pid);
             // The feeding socket AND its core — a spawned conv's feed is
@@ -1279,18 +1325,36 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 Some(aid) => (t.table(Proto::Udp)[aid].sock, t.table(Proto::Udp)[aid].sel),
                 None => (sock, own_sel),
             };
+            // udp_rx_drain empties a feeding socket into the conv queues
+            // only while its announcer is an announced conv out of headers
+            // mode (the drain's own test), and it runs under this lock:
+            // asked here, the two halves below are one moment's answer.
+            // A socket the drain passes over — an announcer's slot since
+            // given to another conv — keeps what it holds, and a question
+            // that said "ready" of it would never let this reader sleep:
+            // of such a socket the answer is no.
+            let drainable = match announcer {
+                Some(aid) => {
+                    let a = &t.table(Proto::Udp)[aid];
+                    a.state == conv::ConvState::Announced && a.headers == 0
+                }
+                None => true,
+            };
+            ready = queued;
             if let Some(h) = feed {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(feed_sel) {
                     super::UDP_RX_SLOTS[id].arm(pid);
-                    core.sockets
-                        .get_mut::<udp::Socket>(h)
-                        .register_recv_waker(&crate::devip_waker::waker_for(&super::UDP_RX_SLOTS[id]));
+                    let s = core.sockets.get_mut::<udp::Socket>(h);
+                    s.register_recv_waker(&crate::devip_waker::waker_for(&super::UDP_RX_SLOTS[id]));
+                    ready = ready || (drainable && s.can_recv());
                 }
             }
         }
-        (hooks.unwrap().block)();
+        if !ready {
+            (hooks.unwrap().block)();
+        }
     }
 }
 
@@ -1497,17 +1561,24 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                     t.table_mut(Proto::Udp)[id].waiters.register(pid);
                 }
                 stack::register_net_waiter(pid);
+                let mut sent = false;
                 {
                     let node = LockNode::new();
                     let mut g = stack::STACK.lock(&node);
                     if let Some(core) = g.core_mut(sel) {
                         super::UDP_TX_SLOTS[id].arm(pid);
-                        core.sockets
-                            .get_mut::<udp::Socket>(h)
-                            .register_send_waker(&crate::devip_waker::waker_for(&super::UDP_TX_SLOTS[id]));
+                        let s = core.sockets.get_mut::<udp::Socket>(h);
+                        s.register_send_waker(&crate::devip_waker::waker_for(
+                            &super::UDP_TX_SLOTS[id],
+                        ));
+                        // The question is the send itself, under the waker's lock (THE BLOCK SHAPE).
+                        sent = s.send_slice(payload, meta).is_ok();
                     }
                 }
                 stack::drive_stack();
+                if sent {
+                    break;
+                }
                 (hks.block)();
             }
         }
@@ -1890,17 +1961,29 @@ pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                     t.table_mut(Proto::Icmp6)[id].waiters.register(pid);
                 }
                 stack::register_net_waiter(pid);
+                let mut sent = false;
                 {
                     let node = LockNode::new();
                     let mut g = stack::STACK.lock(&node);
                     if let Some(core) = g.core_mut(sel) {
                         super::ICMP6_TX_SLOTS[id].arm(pid);
-                        core.sockets
-                            .get_mut::<icmp::Socket>(h)
-                            .register_send_waker(&crate::devip_waker::waker_for(&super::ICMP6_TX_SLOTS[id]));
+                        let s = core.sockets.get_mut::<icmp::Socket>(h);
+                        s.register_send_waker(&crate::devip_waker::waker_for(
+                            &super::ICMP6_TX_SLOTS[id],
+                        ));
+                        // The question is the send itself, under the waker's lock (THE BLOCK SHAPE).
+                        sent = s
+                            .send_slice(
+                                &msg,
+                                IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from(dst6)),
+                            )
+                            .is_ok();
                     }
                 }
                 stack::drive_stack();
+                if sent {
+                    break;
+                }
                 (hks.block)();
             }
         }
@@ -1955,6 +2038,7 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
         }
         // Flush pending work before blocking (D-05 leg 3's read side).
         stack::drive_stack();
+        let mut ready = false;
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
@@ -1986,13 +2070,18 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
                     super::ICMP6_RX_SLOTS[id].arm(pid);
-                    core.sockets
-                        .get_mut::<icmp::Socket>(h)
-                        .register_recv_waker(&crate::devip_waker::waker_for(&super::ICMP6_RX_SLOTS[id]));
+                    let s = core.sockets.get_mut::<icmp::Socket>(h);
+                    s.register_recv_waker(&crate::devip_waker::waker_for(
+                        &super::ICMP6_RX_SLOTS[id],
+                    ));
+                    // The question, under the waker's own lock (THE BLOCK SHAPE).
+                    ready = s.can_recv();
                 }
             }
         }
-        (hooks.unwrap().block)();
+        if !ready {
+            (hooks.unwrap().block)();
+        }
     }
 }
 
@@ -2319,6 +2408,7 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
         }
         let hks = hooks.unwrap();
         let pid = (hks.current)();
+        let mut ready = false;
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
@@ -2330,14 +2420,17 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
                     super::TCP_RX_SLOTS[id].arm(pid);
-                    core.sockets
-                        .get_mut::<tcp::Socket>(h)
-                        .register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                    let s = core.sockets.get_mut::<tcp::Socket>(h);
+                    s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                    // The handshake over, or refused (THE BLOCK SHAPE).
+                    ready = matches!(s.state(), tcp::State::Established | tcp::State::Closed);
                 }
             }
         }
         stack::register_net_waiter(pid);
-        (hks.block)();
+        if !ready {
+            (hks.block)();
+        }
     }
 }
 
@@ -2634,6 +2727,7 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
         // Flush pending loopback work before blocking (the D-05 leg-3
         // read side), then re-probe via the loop.
         stack::drive_stack();
+        let mut ready = false;
         {
             let node = LockNode::new();
             let mut t = conv::TABLES.lock(&node);
@@ -2679,13 +2773,16 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
                     super::TCP_RX_SLOTS[id].arm(pid);
-                    core.sockets
-                        .get_mut::<tcp::Socket>(h)
-                        .register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                    let s = core.sockets.get_mut::<tcp::Socket>(h);
+                    s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                    // Data, or the end of file — the loop's two (THE BLOCK SHAPE).
+                    ready = s.can_recv() || !s.may_recv();
                 }
             }
         }
-        (hooks.unwrap().block)();
+        if !ready {
+            (hooks.unwrap().block)();
+        }
     }
 }
 
@@ -2793,6 +2890,7 @@ pub(crate) fn tcp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                 }
                 let hks = hooks.unwrap();
                 let pid = (hks.current)();
+                let mut ready = false;
                 {
                     let node = LockNode::new();
                     let mut t = conv::TABLES.lock(&node);
@@ -2804,14 +2902,19 @@ pub(crate) fn tcp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                         let mut g = stack::STACK.lock(&node);
                         if let Some(core) = g.core_mut(sel) {
                             super::TCP_TX_SLOTS[id].arm(pid);
-                            core.sockets
-                                .get_mut::<tcp::Socket>(h)
-                                .register_send_waker(&crate::devip_waker::waker_for(&super::TCP_TX_SLOTS[id]));
+                            let s = core.sockets.get_mut::<tcp::Socket>(h);
+                            s.register_send_waker(&crate::devip_waker::waker_for(
+                                &super::TCP_TX_SLOTS[id],
+                            ));
+                            // The question, under the waker's own lock (THE BLOCK SHAPE).
+                            ready = s.may_send() && s.can_send();
                         }
                     }
                 }
                 stack::register_net_waiter(pid);
-                (hks.block)();
+                if !ready {
+                    (hks.block)();
+                }
             }
         }
     }

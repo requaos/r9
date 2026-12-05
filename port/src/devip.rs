@@ -840,6 +840,13 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
         // drive's wake drain readies this pid, and the block below
         // returns immediately to a pop that succeeds.
         stack::drive_stack();
+        // And the pop again AFTER the arming (proto.rs's THE BLOCK SHAPE):
+        // a handshake another CPU's drive completed between the pop at
+        // the loop's top and the arming fired no waker of ours — the pool
+        // holds it, and nothing would say so.
+        if let Some(nc) = tcp_listen_pop(c, id, mode)? {
+            return Ok(nc);
+        }
         (hooks.unwrap().block)();
     }
 }

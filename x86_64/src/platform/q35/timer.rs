@@ -317,16 +317,23 @@ pub fn tick() {
         // The net-deadline sweep (08-04, D-05's timer leg — D-10 wires it
         // on x86_64, the aarch64 platform/virt/timer.rs precedent
         // verbatim): the poll_at-armed one-shot deadline rides the
-        // existing tick (the 100 Hz q35 slice here — 1 ms on aarch64; the
-        // sweep is deadline-driven, not rate-driven) — on expiry the
-        // devip waiters wake and drive the stack from their WOKEN SYSCALL
-        // context (poll NEVER runs in IRQ/tick context — the
-        // no-alloc-in-IRQ and mcslock-LEAF invariants).  Without this
-        // call, retransmit/keepalive/connect-timeout timers never fire
-        // under full park on this venue (the 18-07 record's adjacent
-        // latent defect).
+        // existing tick (the sweep is deadline-driven, not rate-driven)
+        // — on expiry the devip waiters wake and drive the stack from
+        // their WOKEN SYSCALL context (poll NEVER runs in IRQ/tick
+        // context — the no-alloc-in-IRQ and mcslock-LEAF invariants).
+        // Without this call, retransmit/keepalive/connect-timeout timers
+        // never fire under full park on this venue (the 18-07 record's
+        // adjacent latent defect).  The deadline is armed in the stack's
+        // own clock — MILLISECONDS (its clock is `millis()` since
+        // 2026-11-29) — so the sweep is handed that clock too.  Until
+        // 2026-12-05 it was handed the tick count (ten milliseconds each
+        // here): the 2026-11-29 fix corrected the clock the stack reads
+        // and left this number, so a deadline was seen passed ten times
+        // late — observed in a held guest (TICKS 48,442 against an
+        // unswept 113,600, the guest 484 s up).  aarch64's tick is 1 ms,
+        // so its tick count is that clock already.
         #[cfg(dev_ip)]
-        port::devip::stack::tick_check(prev + 1);
+        port::devip::stack::tick_check(millis());
     }
     // The console-RX sweep, cfg-keyed (aarch64's rx_irq echo/buffer
     // split re-keyed to the tick-polled 16550): the bring-up profile
