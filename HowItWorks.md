@@ -325,10 +325,12 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   epoch is one time.  Each panics only when its clock is not there to be
   read: a published rate of 0, or a `#c/bintime` that will not open (a
   process out of its 32 descriptors).  The counter's rate is checked
-  where it is used: the gate's leg is `/bin/timetest` (nine checks) —
+  where it is used: the gate's leg is `/bin/timetest` (eleven checks) —
   the shortest of five 100 ms sleeps as each clock read it (a sleep can
   only be long: the host's doing), each clock never going back, the
-  arithmetic, and a channel's `recv_timeout` and `park_timeout`.  What
+  arithmetic, and a channel's `recv_timeout` and `park_timeout` — and,
+  for the kernel's half of the plan, `#c/bintime`'s three writes and
+  what they refuse (eleven checks).  What
   a sleep is worth is the kernel's tick's, not the clocks': see **The
   wall clock** below for the two findings this plan left the kernel.
 - **The build** (`cargo xtask std`): the overlay applied to
@@ -392,10 +394,20 @@ aarch64 in its smoke gate.
   is 24 bytes — nanoseconds, ticks, the tick rate — in the processor's
   native byte order (the owner's D-11; the donor's manual page alone
   says big-endian), whole numbers only, a read leaving the offset alone;
-  the three writes of cons(3) — set the time, trim it over a period,
-  set the frequency — are plan 09-10's (D-12, D-15), whose kernel half
-  is shown to the owner as a diff before it is applied
-  (`09-10-SUMMARY.md`).  Each architecture registers a clock hook and
+  the three writes of cons(3) are served since plan 09-10 (D-12, D-15):
+  a set, a trim over a period, the clock's rate — the hostowner's, asked
+  at the write-open and again at the write.  Behind both architectures'
+  clocks is `port/src/tod.rs` (the donor's `port/tod.c`): an anchor, the
+  counter's rate and a trim, five atomics under a seqlock's version —
+  read from anywhere without a lock, moved under one — so a reading is
+  always one whole state.  A trim is exact nanoseconds of the fast
+  clock, and one replaced before its period ends keeps the part of it
+  already gone; a rate change keeps the reading and carries a trim on at
+  its own slope; what is no command, a rate of zero or a time before
+  the epoch is refused with the donor's `Ebadtimectl` (the donor passes
+  a letter it does not know by in silence).  The rate the kernel's tick
+  and `tos->cyclefreq` go by stays the timer module's.  Each
+  architecture registers a clock hook and
   proves at boot that the file answers and advances.  aarch64's clock
   was already there (the PL031 RTC and the generic timer).  What the
   clocks are worth, measured against the host's clock when

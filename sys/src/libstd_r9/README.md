@@ -112,12 +112,17 @@ read once): no syscall, about 20–40 ns under KVM.  `SystemTime::now` is
 `#c/bintime`'s nanoseconds since the epoch — the file opened, read once
 from its start and closed, three syscalls, about 5 µs — in the unix
 shape (seconds signed, so the day before the epoch is one `SystemTime`).
+The file takes the donor's three writes since the same plan (cons(3): a
+set, a trim over a period, the clock's rate — the hostowner's), through
+`std::fs`'s `OpenOptions`, read and write.
 Each panics only when its clock is not there to be read: a rate of 0,
 or a `#c/bintime` that will not open.  A timed wait keeps the sync
 backend's shape — upstream computes the remaining `Duration` from
 `Instant`, the kernel sleeps it — so a timeout is still as long as the
-tick rounds it.  The example `timetest` is the gate's leg (9 checks: each
-clock measured across a 100 ms sleep, `recv_timeout`, `park_timeout`).
+tick rounds it.  The example `timetest` is the gate's leg (11 checks:
+each clock measured across a 100 ms sleep, `recv_timeout`,
+`park_timeout`, and the kernel's three writes to `#c/bintime` with what
+they refuse).
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

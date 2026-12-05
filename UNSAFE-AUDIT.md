@@ -1303,9 +1303,15 @@ moved:
   nanoseconds — a `u128` multiply and divide by the rate, read once into a `OnceLock` —
   and `SystemTime` is `#c/bintime`'s first eight bytes through `raw`'s `open`, `pread`
   and `close`.  The arithmetic is `Duration`'s and the unix backend's `Timespec`, ported.
-- **The kernel**: no byte changed by the std half.  (The plan's kernel half —
-  `#c/bintime`'s three writes — is shown to the owner as a diff first, as `port`'s rule
-  is; `09-10-SUMMARY.md` says where it stands.)
+- **The kernel** (the plan's other half, `#c/bintime`'s three writes): no
+  unsafe block, function or impl added anywhere.  `port/src/tod.rs` is new
+  and holds none (declared under `port`'s per-module `forbid`, as every
+  port module is): five atomics and the writers' `Lock`, the arithmetic
+  in `i128`.  `port/src/devcons.rs` gains the write path and its second
+  clock hook over the locks it had.  `x86_64/src/platform/q35/rtc.rs`
+  and `aarch64/src/platform/virt/rtc.rs` read their state through `tod`
+  now; the one unsafe either file had (the port I/O, the register read)
+  is what it was.  port's, x86_64's and aarch64's counts stand.
 - **The example** (`sys/src/libstd_r9/examples/timetest`, the gate's leg) is a program
   with `std`, not a floor: it holds no `unsafe` at all.
 - **The overlay's totals**: 62 unsafe blocks, 25 unsafe fns, 5 unsafe impls, 1 extern
