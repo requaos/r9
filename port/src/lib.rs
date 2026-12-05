@@ -155,6 +155,13 @@ pub mod pgrp;
 pub mod rendez;
 #[forbid(unsafe_code)]
 pub mod rfork;
+// tod (plan 09-10, STD-06; the owner's D-12 and D-15): the time of day —
+// the wall clock's state, read without a lock from anywhere and written
+// under one by the boot's anchor and `#c/bintime`'s three writes (the
+// donor's port/tod.c).  Safe code only: five atomics under a seqlock's
+// version, both architectures' clocks over the one arithmetic.
+#[forbid(unsafe_code)]
+pub mod tod;
 // sched (Phase 5, 05-08, SMP-11, D-23/D-25/D-26): the portable per-CPU
 // work-stealing scheduler run queues — cache-line-aligned
 // IrqSpinLock<VecDeque<u64>> queues at LockRank::RunQueue (60), local FIFO

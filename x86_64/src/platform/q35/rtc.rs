@@ -9,9 +9,10 @@
 //! — and every later nanosecond is anchor + tsc_ns: sub-second resolution
 //! from the counter the timer module already calibrated, and no drift
 //! between the two clocks within a boot (one second of it at most, at the
-//! anchor: the RTC's granularity).  Nothing in the kernel sets the time
-//! (the plan's prohibition), so the anchor is written here and nowhere
-//! else.
+//! anchor: the RTC's granularity).  The state is `port::tod`'s (plan
+//! 09-10), so the anchor moves two ways: here, once at boot, and by the
+//! hostowner's writes to `#c/bintime` — a set, a trim over a period, the
+//! clock's rate (`adjust`).
 //!
 //! The register decoding is pure and unit-tested: BCD or binary and 12 or
 //! 24 hours per status register B, the century from register 0x32 when it
@@ -19,10 +20,9 @@
 //! validated.  The port I/O is this module's unsafe; the TSC read is
 //! cpu::rdtsc's.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 #[cfg(not(test))]
 use port::println;
+use port::tod::{Adjust, Tod};
 
 use crate::cpu;
 use crate::pio;
@@ -220,16 +220,11 @@ fn read_registers() -> Option<Registers> {
     None
 }
 
-/// The anchor: epoch_ns − tsc_ns at the one read (0 = no clock).
-static ANCHOR_NS: AtomicU64 = AtomicU64::new(0);
-/// The TSC rate the anchor was taken at, in Hz.
-static FAST_HZ: AtomicU64 = AtomicU64::new(0);
-
-/// Nanoseconds of TSC count at `hz` (u128 arithmetic: the product
-/// overflows u64 within minutes at a modern rate).
-fn tsc_ns(tsc: u64, hz: u64) -> u64 {
-    (u128::from(tsc) * 1_000_000_000 / u128::from(hz)) as u64
-}
+/// The clock's state (`port::tod`, plan 09-10): the one RTC read's epoch
+/// anchored against the TSC at the rate the timer measured, and the
+/// three writes of `#c/bintime` — read from anywhere without a lock,
+/// under the writers' lock to move.
+static TOD: Tod = Tod::new();
 
 /// Read the RTC once and anchor the epoch to the TSC.  Runs at boot, right
 /// after the timer's init (the TSC rate must be known), before userland
@@ -249,10 +244,7 @@ pub fn init() {
         println!("clock: the mc146818 RTC's registers name no valid time: {registers:?}");
         return;
     };
-    let anchor = secs.saturating_mul(1_000_000_000).saturating_sub(tsc_ns(cpu::rdtsc(), hz));
-    // The rate first: the anchor's non-zero value is what publishes the clock.
-    FAST_HZ.store(hz, Ordering::Release);
-    ANCHOR_NS.store(anchor, Ordering::Release);
+    TOD.publish(cpu::rdtsc(), hz, secs.saturating_mul(1_000_000_000));
     let (year, month, day, hour, minute, second) = civil_from_secs(secs);
     println!(
         "clock: {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC read once from the mc146818 RTC (epoch {secs}), anchored to the TSC at {hz} Hz"
@@ -269,12 +261,7 @@ pub fn init() {
 /// anchor plus the TSC's nanoseconds since.  None when the clock could
 /// not be had.
 pub fn nsec_epoch() -> Option<u64> {
-    let anchor = ANCHOR_NS.load(Ordering::Acquire);
-    let hz = FAST_HZ.load(Ordering::Acquire);
-    if anchor == 0 || hz == 0 {
-        return None;
-    }
-    Some(anchor + tsc_ns(cpu::rdtsc(), hz))
+    TOD.get(cpu::rdtsc()).map(|(nsec, _)| nsec)
 }
 
 /// `#c/bintime`'s reading (plan 09-04): nanoseconds since the epoch, the
@@ -283,17 +270,23 @@ pub fn nsec_epoch() -> Option<u64> {
 /// synchronized").  None without a clock.
 #[allow(dead_code)] // registered as devcons's clock hook by exec_prologue (dev_exec)
 pub fn bintime() -> Option<port::devcons::BinTime> {
-    let anchor = ANCHOR_NS.load(Ordering::Acquire);
-    let hz = FAST_HZ.load(Ordering::Acquire);
-    if anchor == 0 || hz == 0 {
-        return None;
-    }
     let ticks = cpu::rdtsc();
-    Some(port::devcons::BinTime { nsec: anchor + tsc_ns(ticks, hz), ticks, hz })
+    let Some((nsec, hz)) = TOD.get(ticks) else {
+        return None;
+    };
+    Some(port::devcons::BinTime { nsec, ticks, hz })
+}
+
+/// `#c/bintime`'s writes reach the clock here (plan 09-10): the TSC now,
+/// and the command, to `tod`.
+#[allow(dead_code)] // registered as devcons's clock adjust hook by exec_prologue (dev_exec)
+pub fn adjust(adjust: Adjust) -> Result<(), &'static str> {
+    TOD.adjust(cpu::rdtsc(), adjust)
 }
 
 #[cfg(test)]
-mod tests {    use super::*;
+mod tests {
+    use super::*;
 
     /// A reading in the shape QEMU's RTC gives (24-hour, BCD, no century
     /// register) for a stated civil time.
@@ -429,17 +422,5 @@ mod tests {    use super::*;
         assert_eq!(decode(&registers), None, "1969 by the century register");
         // February 29 in a leap year stands.
         assert!(decode(&bcd(0x24, 0x02, 0x29, 0x12, 0x00, 0x00)).is_some());
-    }
-
-    /// The scaling is exact where it should be and never overflows.
-    #[test]
-    fn tsc_nanoseconds_scale_without_overflow() {
-        assert_eq!(tsc_ns(0, 2_400_000_000), 0);
-        assert_eq!(tsc_ns(2_400_000_000, 2_400_000_000), 1_000_000_000);
-        assert_eq!(tsc_ns(1_200_000_000, 2_400_000_000), 500_000_000);
-        // A decade of a 10 GHz counter, scaled in u128: the count times a
-        // thousand million is ten million million times u64's range, and
-        // the nanosecond result fits.
-        assert_eq!(tsc_ns(10_000_000_000 * 315_360_000, 10_000_000_000), 315_360_000_000_000_000);
     }
 }

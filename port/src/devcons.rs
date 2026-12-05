@@ -209,9 +209,10 @@ pub(crate) const QID_SYSSTAT: u64 = 10;
 /// arch-side clock hook.  Unlike
 /// the other files, a read does not move the chan's offset (cons(3): "reads
 /// and writes do not affect the offset"), so no seek back to zero is ever
-/// needed.  Read-only here (0444): the donor's three writes (set the time,
-/// trim it, set the frequency) are not served — the RTC is read once at
-/// boot and nothing sets the time.
+/// needed.  The donor's three writes — set the time, trim it over a
+/// period, set the clock's rate — are the file's since plan 09-10 (the
+/// owner's D-12 and D-15): `bintime_write`, through the clock's other
+/// hook (`tod`).
 pub(crate) const QID_BINTIME: u64 = 11;
 /// One `#c/bintime` record: three 8-byte numbers.
 const BINTIME_LEN: u64 = 24;
@@ -268,7 +269,7 @@ const FILES: [(&[u8], u64, u32); 12] = [
     (b"random", QID_RANDOM, 0o444),
     (b"urandom", QID_URANDOM, 0o444),
     (b"sysstat", QID_SYSSTAT, 0o666),
-    (b"bintime", QID_BINTIME, 0o444),
+    (b"bintime", QID_BINTIME, 0o664),
     (b"swap", QID_SWAP, 0o664),
 ];
 
@@ -369,6 +370,23 @@ pub fn set_clock_hook(hook: ClockHook) {
     *guard = Some(hook);
 }
 
+/// The arch-side clock's other half (plan 09-10): apply one of
+/// `#c/bintime`'s three writes to the clock — `Err` with the kernel's
+/// words when it cannot.  Registered once at boot beside the reading
+/// hook; a write with none registered errors loudly.
+pub type ClockAdjustHook = fn(crate::tod::Adjust) -> crate::Result<()>;
+
+static CLOCK_ADJUST_HOOK: Lock<Option<ClockAdjustHook>> = Lock::new("consclockset", None);
+
+/// Register the arch-side clock's write hook.  A second registration is a
+/// boot bug.
+pub fn set_clock_adjust_hook(hook: ClockAdjustHook) {
+    let node = LockNode::new();
+    let mut guard = CLOCK_ADJUST_HOOK.lock(&node);
+    assert!(guard.is_none(), "devcons: clock adjust hook registered twice");
+    *guard = Some(hook);
+}
+
 /// The record of one reading, in the processor's native byte order — the
 /// owner's decision of 2026-11-30: the byte order is the processor's, and
 /// both of r9's are little-endian (x86_64 has no other; aarch64 runs
@@ -407,6 +425,32 @@ fn bintime_read(buf: &mut [u8]) -> crate::Result<u64> {
     };
     buf[..n].copy_from_slice(&record[..n]);
     Ok(n as u64)
+}
+
+/// The binary time is the hostowner's to write (the donor's file is 0664,
+/// eve's): what a write-open and a write both ask.  r9's open path holds
+/// no file mode against the user, so the rule is asked here — the
+/// hostowner file's precedent, `iseve` first — and again at the write,
+/// which may come through a descriptor opened to read.
+pub(crate) const EBINTIMEPERM: &str = "devcons: bintime is the hostowner's to write";
+
+/// A write to `#c/bintime` (plan 09-10; the donor's `writebintime`): one
+/// of the three commands of cons(3), in the processor's native byte
+/// order — `'n'` and eight bytes set the time, `'d'` and twelve trim it
+/// over a period, `'f'` and eight set the clock's rate — handed to the
+/// clock's hook.  What the command took is what the write answers (what
+/// stands after it is not the file's), and the offset is not moved, as a
+/// read does not move it.
+fn bintime_write(buf: &[u8]) -> crate::Result<u64> {
+    if !iseve()? {
+        return Err(EBINTIMEPERM);
+    }
+    let (adjust, taken) = crate::tod::parse(buf)?;
+    let node = LockNode::new();
+    let hook = *CLOCK_ADJUST_HOOK.lock(&node);
+    let hook = hook.ok_or(crate::tod::ENOCLOCK)?;
+    hook(adjust)?;
+    Ok(taken as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -706,10 +750,8 @@ fn swap_len() -> u64 {
 }
 
 fn parse_decimal_fd(buf: &[u8]) -> Option<u32> {
-    let trimmed = buf
-        .iter()
-        .copied()
-        .take_while(|&b| b != b'\n' && b != b'\r' && b != b' ' && b != b'\t');
+    let trimmed =
+        buf.iter().copied().take_while(|&b| b != b'\n' && b != b'\r' && b != b' ' && b != b'\t');
     let mut saw = false;
     let mut val: u32 = 0;
     for b in trimmed {
@@ -733,8 +775,11 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
     let Some((_, qid, _)) = FILES.iter().find(|(n, _, _)| *n == name) else {
         return Err("devcons: name not found");
     };
-    let mut nc =
-        crate::dat::Chan::new(crate::dat::DEV_CONS, crate::dat::Qid { path: *qid, vers: 0, typ: QTFILE }, 0);
+    let mut nc = crate::dat::Chan::new(
+        crate::dat::DEV_CONS,
+        crate::dat::Qid { path: *qid, vers: 0, typ: QTFILE },
+        0,
+    );
     nc.path = c.path.clone();
     nc.path.push(b'/');
     nc.path.extend_from_slice(name);
@@ -742,9 +787,10 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
 }
 
 /// Open a walked devcons chan.  The root dir opens OREAD only; user, pid,
-/// random, urandom and bintime are read-only (0444); cons, null, hostowner
-/// and sysstat (0666, the donor's: a write resets its counts) open for
-/// read or write.
+/// random and urandom are read-only (0444); bintime (0664) opens to read
+/// for anyone and to write for the hostowner alone; cons, null,
+/// hostowner and sysstat (0666, the donor's: a write resets its counts)
+/// open for read or write.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
@@ -752,11 +798,13 @@ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> 
     if (c.qid.path == QID_USER
         || c.qid.path == QID_PID
         || c.qid.path == QID_RANDOM
-        || c.qid.path == QID_URANDOM
-        || c.qid.path == QID_BINTIME)
+        || c.qid.path == QID_URANDOM)
         && mode != crate::dat::OREAD
     {
-        return Err("devcons: user/pid/random/urandom/bintime are read-only");
+        return Err("devcons: user/pid/random/urandom are read-only");
+    }
+    if c.qid.path == QID_BINTIME && mode != crate::dat::OREAD && !iseve()? {
+        return Err(EBINTIMEPERM);
     }
     let mut nc = crate::dat::Chan::new(c.dev, c.qid, mode);
     nc.path = c.path.clone();
@@ -806,7 +854,13 @@ fn user_len() -> u64 {
 /// 41-byte fixed part + FOUR length-prefixed strings — name, uid, gid,
 /// muid: libc's statcheck walks FOUR and rejects a record that ends early,
 /// convM2D.c; uid/gid/muid glenda).
-fn write_stat_record(sb: &mut [u8], name: &[u8], qid: u64, mode: u32, length: u64) -> crate::Result<u64> {
+fn write_stat_record(
+    sb: &mut [u8],
+    name: &[u8],
+    qid: u64,
+    mode: u32,
+    length: u64,
+) -> crate::Result<u64> {
     let need = 41 + (2 + name.len()) + 3 * (2 + 6); // uid/gid/muid = "glenda"
     if sb.len() < need {
         return Err("devcons: stat buffer too small");
@@ -1011,7 +1065,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
 /// effects; no in-tree writer exists, and an eve writing a foreign
 /// name makes the base foreign — fail-closed); consctl flips the input
 /// mode; the root dir
-/// refuses.
+/// refuses; bintime takes one of cons(3)'s three commands (the
+/// hostowner's) and moves no offset.
 pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
     match c.qid.path {
         QID_CONS => Ok(write_bytes(buf) as u64),
@@ -1025,7 +1080,9 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             crate::smp::reset_cpu_counts();
             Ok(buf.len() as u64)
         }
-        QID_BINTIME => Err("devcons: bintime is read-only"),
+        // The binary time (plan 09-10): the donor's three writes, the
+        // hostowner's.
+        QID_BINTIME => bintime_write(buf),
         QID_RANDOM | QID_URANDOM => Err("devcons: random/urandom are read-only"),
         QID_HOSTOWNER => {
             // The donor hostownerwrite gate + bound (sysauth.c:148-165,
@@ -1306,9 +1363,7 @@ pub fn set_cons_hooks(hooks: ConsHooks) {
 
 fn cons_hooks() -> crate::Result<ConsHooks> {
     let node = LockNode::new();
-    CONS_HOOKS
-        .lock(&node)
-        .ok_or("devcons: cons read path not initialized (no hooks)")
+    CONS_HOOKS.lock(&node).ok_or("devcons: cons read path not initialized (no hooks)")
 }
 
 /// The cooked-mode special bytes (the donor's switch; BACKSPACE/DELETE/
@@ -1641,7 +1696,8 @@ pub fn set_random_hooks(hooks: RandomHooks) {
 /// The once-at-seed marker guard (the ATTACH_PRINTED idiom in devip.rs):
 /// `devcons: random seeded` prints exactly once, at the first read's
 /// seed.
-static RANDOM_SEEDED_PRINTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static RANDOM_SEEDED_PRINTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Mix one jitter sample-pair into the key (two samples, decorrelated
 /// across different key words with a rotate — CNTPCT advances between
@@ -1750,8 +1806,8 @@ fn random_read(buf: &mut [u8]) -> u64 {
 pub(crate) mod tests {
     use std::sync::{Mutex, Once};
 
-    use crate::dat::{Chan, Qid};
     use super::{QTDIR, QTFILE};
+    use crate::dat::{Chan, Qid};
 
     static SEAM_LOCK: Mutex<()> = Mutex::new(());
     static TEST_USER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -1816,11 +1872,7 @@ pub(crate) mod tests {
 
     /// A resolved #c/root dir chan (for the listing pin).
     fn root_chan() -> Chan {
-        Chan::new(
-            crate::dat::DEV_CONS,
-            Qid { path: 0, vers: 0, typ: QTDIR },
-            0,
-        )
+        Chan::new(crate::dat::DEV_CONS, Qid { path: 0, vers: 0, typ: QTDIR }, 0)
     }
 
     /// The tests that touch the kernel's one table of per-cpu counts, one
@@ -2136,10 +2188,7 @@ pub(crate) mod tests {
         }
         let err = super::write(&mut hostowner_chan(), b"norbert\n")
             .expect_err("a non-eve hostowner write must refuse");
-        assert!(
-            err.contains("requires the hostowner"),
-            "the Eperm-class refusal, got {err:?}"
-        );
+        assert!(err.contains("requires the hostowner"), "the Eperm-class refusal, got {err:?}");
         // The store is UNCHANGED — the gate fires before any mutation.
         {
             let node = crate::mcslock::LockNode::new();
@@ -2201,10 +2250,7 @@ pub(crate) mod tests {
         install_user_hooks_once();
         set_stub_user(b"glenda");
         clear_stub_hostowner(); // the empty static defaults the base to glenda -> eve
-        assert_eq!(
-            super::write(&mut hostowner_chan(), b"bootes\n").expect("the eve write"),
-            7
-        );
+        assert_eq!(super::write(&mut hostowner_chan(), b"bootes\n").expect("the eve write"), 7);
         {
             let node = crate::mcslock::LockNode::new();
             let stored = super::HOSTOWNER.lock(&node);
@@ -2240,7 +2286,11 @@ pub(crate) mod tests {
         let len_bytes: [u8; 8] = listing[name_at - 10..name_at - 2]
             .try_into()
             .expect("the 8 length bytes before the name's length prefix");
-        assert_eq!(u64::from_le_bytes(len_bytes), 7, "the user record's length is the user byte count");
+        assert_eq!(
+            u64::from_le_bytes(len_bytes),
+            7,
+            "the user record's length is the user byte count"
+        );
         set_stub_user(b"glenda");
     }
 
@@ -2297,9 +2347,17 @@ pub(crate) mod tests {
         // (little-endian) — and as this test's host does, or the pin
         // would say nothing: the ticks count's least significant byte
         // first.
-        assert_eq!(u16::from_ne_bytes([1, 2]), 0x0201, "the host is little-endian, as r9's processors are");
+        assert_eq!(
+            u16::from_ne_bytes([1, 2]),
+            0x0201,
+            "the host is little-endian, as r9's processors are"
+        );
         assert_eq!(&buf[8..16], &[8, 7, 6, 5, 4, 3, 2, 1]);
-        assert_eq!(&buf[16..24], &[0x00, 0x18, 0x0d, 0x8f, 0, 0, 0, 0], "2.4 GHz (0x8f0d1800), least significant byte first");
+        assert_eq!(
+            &buf[16..24],
+            &[0x00, 0x18, 0x0d, 0x8f, 0, 0, 0, 0],
+            "2.4 GHz (0x8f0d1800), least significant byte first"
+        );
     }
 
     /// Reads do not affect the offset (cons(3)): two reads through the
@@ -2315,7 +2373,11 @@ pub(crate) mod tests {
             let n = super::read(&mut c, &mut buf, u64::MAX).expect("read #c/bintime");
             assert_eq!(n, 24);
             assert_eq!(c.offset, 0, "read {read} left the offset alone");
-            assert_eq!(native64(&buf[8..16]), STUB_CLOCK.ticks, "read {read} starts at the record's start");
+            assert_eq!(
+                native64(&buf[8..16]),
+                STUB_CLOCK.ticks,
+                "read {read} starts at the record's start"
+            );
         }
         let mut c = bintime_chan();
         let n = super::read(&mut c, &mut buf, 100).expect("a read at an offset");
@@ -2340,24 +2402,138 @@ pub(crate) mod tests {
         assert_eq!(super::read(&mut c, &mut buf, 0).unwrap(), 24);
     }
 
-    /// Read-only (0444): OWRITE is refused at open, a write errors (the
-    /// donor's set-time write is not served), stat reports the record's
-    /// length, and the directory listing carries the file.
-    #[test]
-    fn bintime_is_read_only_and_listed() {
+    /// The commands the stub clock was handed, in order.
+    static STUB_ADJUSTS: Mutex<Vec<crate::tod::Adjust>> = Mutex::new(Vec::new());
+
+    /// The stub clock's write hook: it records the command and answers
+    /// that it was done.
+    fn stub_adjust(adjust: crate::tod::Adjust) -> crate::Result<()> {
+        STUB_ADJUSTS.lock().unwrap_or_else(|p| p.into_inner()).push(adjust);
+        Ok(())
+    }
+
+    /// Install the stub clock's hooks ONCE: the reading's and the
+    /// writing's (each asserts on a second registration).
+    fn install_clock_hooks_once() {
         install_clock_hook_once();
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| super::set_clock_adjust_hook(stub_adjust));
+    }
+
+    fn stub_adjusts() -> std::sync::MutexGuard<'static, Vec<crate::tod::Adjust>> {
+        STUB_ADJUSTS.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A `#c/bintime` command record: a letter and its numbers, each as a
+    /// program on this processor writes it.
+    fn record(letter: u8, numbers: &[&[u8]]) -> alloc::vec::Vec<u8> {
+        let mut buf = alloc::vec![letter];
+        for number in numbers {
+            buf.extend_from_slice(number);
+        }
+        buf
+    }
+
+    /// A walked `#c/bintime` chan.
+    fn bintime_walked() -> Chan {
         let root = root_chan();
-        let walked = super::walk(&root, b"bintime").expect("#c/bintime exists");
+        super::walk(&root, b"bintime").expect("#c/bintime exists")
+    }
+
+    /// The three commands reach the clock whole, each answering what it
+    /// took; what stands after a command is not the file's; and the
+    /// offset is not the write's, as it is not the read's.
+    #[test]
+    fn bintime_writes_reach_the_clock() {
+        install_clock_hooks_once();
+        install_user_hooks_once();
+        let _seam = seam_guard();
+        set_stub_user(b"glenda");
+        let mut c =
+            super::open(&bintime_walked(), crate::dat::OWRITE).expect("OWRITE on #c/bintime");
+        stub_adjusts().clear();
+        let n = record(b'n', &[&1_700_000_000_123_456_789u64.to_ne_bytes()]);
+        assert_eq!(super::write(&mut c, &n), Ok(9));
+        let mut longer = record(b'd', &[&(-1_000_000_000i64).to_ne_bytes(), &2u32.to_ne_bytes()]);
+        longer.extend_from_slice(b"after");
+        assert_eq!(super::write(&mut c, &longer), Ok(13));
+        let f = record(b'f', &[&2_496_000_000u64.to_ne_bytes()]);
+        assert_eq!(super::write(&mut c, &f), Ok(9));
+        assert_eq!(
+            *stub_adjusts(),
+            [
+                crate::tod::Adjust::Nanoseconds(1_700_000_000_123_456_789),
+                crate::tod::Adjust::Drift { delta: -1_000_000_000, period: 2 },
+                crate::tod::Adjust::Frequency(2_496_000_000),
+            ]
+        );
+        assert_eq!(c.offset, 0, "a write does not move the offset");
+        // A read through the same chan still answers the record: the file
+        // is read and written through one descriptor.
+        let mut buf = [0u8; 24];
+        assert_eq!(super::read(&mut c, &mut buf, u64::MAX).expect("read #c/bintime"), 24);
+    }
+
+    /// What is no command is refused with the donor's words and reaches
+    /// no clock: a record too short for its letter, a letter that is none
+    /// of the three, a rate of zero, a time before the epoch.
+    #[test]
+    fn bintime_refuses_what_is_no_command() {
+        install_clock_hooks_once();
+        install_user_hooks_once();
+        let _seam = seam_guard();
+        set_stub_user(b"glenda");
+        let mut c =
+            super::open(&bintime_walked(), crate::dat::OWRITE).expect("OWRITE on #c/bintime");
+        stub_adjusts().clear();
+        for bad in [
+            alloc::vec![],
+            alloc::vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0],
+            record(b'n', &[]),
+            record(b'n', &[&0u16.to_ne_bytes()]),
+            record(b'd', &[&0u64.to_ne_bytes()]),
+            record(b'f', &[&0u64.to_ne_bytes()]),
+            record(b'n', &[&(i64::MIN as u64).to_ne_bytes()]),
+        ] {
+            assert_eq!(super::write(&mut c, &bad), Err(crate::tod::EBADTIMECTL), "{bad:?}");
+        }
+        assert!(stub_adjusts().is_empty(), "nothing reached the clock");
+    }
+
+    /// The write-open is the hostowner's (the donor's file is 0664, eve's)
+    /// — refused at open, and at the write for a descriptor opened to
+    /// read — while anyone may read; and the directory listing and the
+    /// stat record carry the file, its length and its mode.
+    #[test]
+    fn bintime_is_the_hostowners_to_write_and_listed() {
+        install_clock_hooks_once();
+        install_user_hooks_once();
+        let _seam = seam_guard();
+        set_stub_user(b"nobody");
+        let walked = bintime_walked();
         assert_eq!(walked.qid.path, crate::devcons::QID_BINTIME);
-        assert!(super::open(&walked, crate::dat::OWRITE).is_err(), "OWRITE is refused");
-        let mut open = super::open(&walked, crate::dat::OREAD).expect("OREAD");
-        let set_time = [b'n', 0, 0, 0, 0, 0, 0, 0, 1];
-        assert!(super::write(&mut open, &set_time).is_err(), "a write is refused");
+        assert_eq!(super::open(&walked, crate::dat::OWRITE).err(), Some(super::EBINTIMEPERM));
+        assert_eq!(super::open(&walked, crate::dat::ORDWR).err(), Some(super::EBINTIMEPERM));
+        stub_adjusts().clear();
+        let mut read_only = super::open(&walked, crate::dat::OREAD).expect("OREAD for anyone");
+        let n = record(b'n', &[&1u64.to_ne_bytes()]);
+        assert_eq!(super::write(&mut read_only, &n), Err(super::EBINTIMEPERM));
+        assert!(stub_adjusts().is_empty(), "nothing reached the clock");
+
+        set_stub_user(b"glenda");
+        let mut hostowner =
+            super::open(&walked, crate::dat::OWRITE).expect("the hostowner's OWRITE");
+        assert_eq!(super::write(&mut hostowner, &n), Ok(9));
+        assert_eq!(*stub_adjusts(), [crate::tod::Adjust::Nanoseconds(1)]);
+
         let mut sb = [0u8; 512];
         super::stat(&walked, &mut sb).expect("stat");
-        // The stat record's length field: bytes 33..41 (StatWriter's layout).
+        // The stat record's fields (StatWriter's layout): the length at
+        // 33..41, the mode four-byte-word before the two time words.
         let length = u64::from_le_bytes(sb[33..41].try_into().expect("eight bytes"));
+        let mode = u32::from_le_bytes(sb[21..25].try_into().expect("four bytes"));
         assert_eq!(length, 24);
+        assert_eq!(mode, 0o664);
         let mut c = root_chan();
         let mut buf = [0u8; 2048];
         let n = super::read(&mut c, &mut buf, 0).expect("root listing");
