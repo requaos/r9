@@ -20,9 +20,10 @@
 //!     and no reader ever sees the value half written;
 //!   * a Once eight threads call: the body runs once;
 //!   * a channel: eight threads send, the receiver gets every value; an
-//!     empty open channel answers `Empty`, a closed one `Disconnected`
-//!     (the timed receive reads `Instant`, which is plan 09-10's, so it
-//!     joins this leg there);
+//!     empty open channel answers `Empty`, a closed one `Disconnected`;
+//!     a timed receive — the clock is plan 09-10's — answers `Timeout` on
+//!     an empty channel, is answered by a value, and answers
+//!     `Disconnected` on a closed one;
 //!   * park and unpark between the main thread and a thread.
 //!
 //! Threads print nothing until this plan's locks are in: the standard
@@ -30,8 +31,9 @@
 //! before their check.  A failure inside a thread comes back through its
 //! join.
 //!
-//! No clock: `std::time::Instant` comes with plan 09-10, so a timed wait
-//! is checked by its answer (`timed_out`), never by the time it took.
+//! No clock is read here: a timed wait is checked by its answer
+//! (`timed_out`, `Timeout`), never by the time it took — that is
+//! `timetest`'s (plan 09-10).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, RwLock, mpsc};
@@ -310,6 +312,41 @@ fn mpsc_every_value_once() -> R {
     }
 }
 
+/// A channel's timed receive — the clock is plan 09-10's.  An empty open
+/// channel answers `Timeout`, never `Disconnected`; a value sent while a
+/// longer wait is on is received; and a channel that is closed and empty
+/// answers `Disconnected`.  (How long each waited is `timetest`'s.)
+fn mpsc_recv_timeout() -> R {
+    let (tx, rx) = mpsc::channel::<u64>();
+    match rx.recv_timeout(Duration::from_millis(50)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err("an empty open channel reported a disconnect".into());
+        }
+        Ok(value) => return Err(format!("an empty channel gave {value}")),
+    }
+    let sender = {
+        let tx = tx.clone();
+        thread::spawn(move || -> R {
+            thread::sleep(Duration::from_millis(10));
+            tx.send(7).map_err(|_| "the receiver is gone".to_string())
+        })
+    };
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(7) => {}
+        other => return Err(format!("a value sent 10 ms in answered {other:?}")),
+    }
+    sender.join().map_err(|_| "the sender died".to_string())??;
+    drop(tx);
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err("a closed empty channel waited its timeout out".to_string())
+        }
+        Ok(value) => Err(format!("a closed channel gave {value}")),
+    }
+}
+
 /// The main thread unparks a thread that parked.
 fn park_unpark() -> R {
     let parked = Arc::new(AtomicBool::new(false));
@@ -336,7 +373,7 @@ fn park_unpark() -> R {
 
 fn main() {
     println!("synctest: {THREADS} threads, one family");
-    let checks: [(&str, fn() -> R); 11] = [
+    let checks: [(&str, fn() -> R); 12] = [
         ("mutex-uncontended", mutex_uncontended),
         ("rwlock-uncontended", rwlock_uncontended),
         ("once-uncontended", once_uncontended),
@@ -347,6 +384,7 @@ fn main() {
         ("rwlock-contended", rwlock_contended),
         ("once-contended", once_contended),
         ("mpsc", mpsc_every_value_once),
+        ("mpsc-recv-timeout", mpsc_recv_timeout),
         ("park-unpark", park_unpark),
     ];
     for (name, check) in checks {

@@ -1,6 +1,6 @@
 #!/usr/bin/env expect
-# std-r9.expect — the std gate's driver (Phase 9, STD-01, STD-K05 and
-# STD-02).
+# std-r9.expect — the std gate's driver (Phase 9, STD-01, STD-K05,
+# STD-02, STD-04 and STD-06).
 #
 # Boots the composed CHAIN ISO — the image every x86_64 shell gate boots,
 # now carrying /amd64/bin/rhello, an r9-built member — under
@@ -83,7 +83,7 @@
 #      so its lines stand between the program's.  The whole-capture pass
 #      counts the 16 `ok` lines and refuses a `FAIL`.
 #   4e. std::sync (plan 09-09, STD-04): /bin/synctest, the image's sixth
-#      r9-built member (its fourth with std), runs 11 named checks over
+#      r9-built member (its fourth with std), runs 12 named checks over
 #      upstream's futex-shaped locks, compiled as they are on a parking of
 #      r9's own: a waiter sleeps in rendezvous on a tag only it uses, and a
 #      waker finds it in a queue keyed by the futex's address — a Mutex
@@ -94,12 +94,27 @@
 #      a RwLock under eight readers and two writers: every write lands and
 #      no reader sees the table half written; a Once eight threads call;
 #      a channel of eight senders: every value once, and the empty and the
-#      closed answers; park and unpark.  The kernel prints an exit line
-#      per thread, so its lines stand between the program's.  The
-#      whole-capture pass counts the 11 `ok` lines and refuses a `FAIL`.
+#      closed answers; and
+#      a timed receive on a channel: `Timeout` on an empty one, a value
+#      received, `Disconnected` on a closed one.  The kernel prints an exit
+#      line per thread, so its lines stand between the program's.  The
+#      whole-capture pass counts the 12 `ok` lines and refuses a `FAIL`.
 #      (A lost wake here is a stage's TIMEOUT, never a wrong line: the
 #      queue's own checks are `xtask`'s `futex_waiters`, on the host.)
-#   4f. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
+#   4f. std::time (plan 09-10, STD-06): /bin/timetest, the image's seventh
+#      r9-built member (its fifth with std), runs 9 named checks on the
+#      kernel's two clocks: `Instant` is the processor's time-stamp counter
+#      at the rate the kernel publishes in the Tos (`tos->cyclefreq`), and
+#      `SystemTime` is `#c/bintime`'s nanoseconds since the epoch — the
+#      shortest of five 100 ms sleeps measured by each clock, `Instant`
+#      never going back (across threads too), each clock's arithmetic,
+#      `elapsed`, the wall clock past 2020, and what a clock makes work:
+#      a channel's `recv_timeout` and `park_timeout`.  The gate judges the
+#      readings itself: each clock's shortest sleep within its bounds (80
+#      to 120 ms under KVM; the late bound is looser under TCG, below) and
+#      the wall clock's seconds.  The whole-capture pass counts the 9 `ok`
+#      lines and refuses a `FAIL`.
+#   4g. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
 #      kernel this image boots (the churn profile, which the flake's
@@ -117,11 +132,12 @@
 # and `$*(2-)` among them (measured 2026-11-30).  This is also why the leg
 # is a typed function and not a shell loop: a loop needs `i=0`.
 #
-# Markers: PRESENCE assertions in step order within a leg (the clock's two
-# are the kernel's own boot lines; each leg's lines
-# are the program's own; the typed command never contains them), and four
+# Markers: PRESENCE assertions in step order within a leg (the clock's
+# three are the kernel's own boot lines; each leg's lines
+# are the program's own; the typed command never contains them), and five
 # COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16,
-# synctest's 11, and the sweep's 2,176 `spawn` lines, each alone on its line (the
+# synctest's 12, timetest's 9, and the sweep's 2,176 `spawn` lines, each
+# alone on its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).
 #
@@ -238,7 +254,8 @@ stage clock-epoch {clock: 20(2[1-9]|[3-9][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9
 stage clock-nsec {clock: nsec\(\) answers [1-9][0-9]+}
 # And #c/bintime through the file's own read path: two records two
 # milliseconds apart, advancing together (the kernel reads it at boot as
-# a program would — until a std program can, plan 09-10).
+# a program would — and a std program does, since plan 09-10: the time
+# leg's `SystemTime` is this file's first eight bytes).
 stage clock-bintime {clock: #c/bintime answers [0-9]+ ns, [0-9]+ ticks at [0-9]+ Hz, then [0-9]+ ns and [0-9]+ ticks two milliseconds on — advancing}
 set timeout 600
 
@@ -424,12 +441,79 @@ stage sync-condvar-wake-timed {synctest: ok condvar-wake-timed}
 stage sync-rwlock-contended {synctest: ok rwlock-contended}
 stage sync-once-contended {synctest: ok once-contended}
 stage sync-mpsc {synctest: ok mpsc}
+stage sync-mpsc-recv-timeout {synctest: ok mpsc-recv-timeout}
 stage sync-park-unpark {synctest: ok park-unpark}
-stage sync-pass {synctest: PASS 11 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+stage sync-pass {synctest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
 stage sync-prompt {% }
 
-# --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
+# --- 4f. std::time (plan 09-10, STD-06) -----------------------------------
+# The kernel's two clocks through the std: Instant is the TSC at the rate
+# the kernel publishes in the Tos, and SystemTime is #c/bintime's
+# nanoseconds since the epoch.  Each check's `ok` line is a stage, and the
+# gate judges the readings itself — the shortest of five 100 ms sleeps as
+# each clock read it, and the wall clock's seconds.  The kernel prints a
+# line at each thread's exit, so its lines stand between the program's.
+slow "/bin/timetest"
+set timeout 600                    ;# ten sleeps and 2,000 clock reads, TCG-sized
+# The bounds on a 100 ms sleep, read by a clock.  A sleep ends at a tick
+# boundary (`sys_sleep` arms ticks + ms/10), so it is up to one tick —
+# 10 ms — SHORT of its length; and the host may keep the guest's processor
+# from waking it longer, which is the host's doing and not the clock's.
+# The program measures the shortest of five, which a late sleep cannot
+# lengthen.  Measured 91.5-100.8 ms over 15 guests of an idle host, both
+# accelerators, both clocks.  The early bound, 80, says the clock is not
+# fast; the late bound says it is not slow: 120 under KVM (the plan's
+# ±20 ms), and 133 under TCG, where a shared runner's load can hold each
+# of five sleeps a little.
+proc sleep_ok {ms} {
+    global R9_ACCEL
+    set late [expr {$R9_ACCEL eq "kvm" ? 120 : 133}]
+    return [expr {double($ms) >= 80.0 && double($ms) <= double($late)}]
+}
+proc sleep_late {} {
+    global R9_ACCEL
+    return [expr {$R9_ACCEL eq "kvm" ? 120 : 133}]
+}
+# The number is anchored at both ends: `as ` before the list, and
+# `: shortest <reading>` after it — a reading still arriving is not taken.
+set by_instant [stage_take time-instant-sleeps {timetest: measured five 100 ms sleeps as (?:[0-9]+\.[0-9] ){4}[0-9]+\.[0-9] ms by Instant: shortest ([0-9]+\.[0-9])\r}]
+if {![sleep_ok $by_instant]} {
+    puts stderr "std-r9-x64: FAILED — the shortest of five 100 ms sleeps measured $by_instant ms by Instant: want 80.0 to [sleep_late] under $R9_ACCEL"
+    cleanup
+    exit 1
+}
+stage time-instant-advances {timetest: ok instant-advances}
+stage time-instant-monotone {timetest: ok instant-never-goes-back}
+stage time-instant-arith {timetest: ok instant-arith-is-durations}
+stage time-instant-elapsed {timetest: ok instant-elapsed}
+# The wall clock's seconds since the epoch, judged here as the program
+# judged them: 2020-01-01 (1,577,836,800) or later, before 2100
+# (4,102,444,801).
+set wall [stage_take time-wall-clock {timetest: measured SystemTime is ([0-9]+) s past the epoch}]
+if {$wall < 1577836800 || $wall >= 4102444801} {
+    puts stderr "std-r9-x64: FAILED — SystemTime is $wall s past the epoch: want 1577836800 (2020) or later, before 4102444801 (2100)"
+    cleanup
+    exit 1
+}
+stage time-systemtime-past-2020 {timetest: ok systemtime-past-2020}
+set by_system [stage_take time-systemtime-sleeps {timetest: measured five 100 ms sleeps as (?:[0-9]+\.[0-9] ){4}[0-9]+\.[0-9] ms by SystemTime: shortest ([0-9]+\.[0-9])\r}]
+if {![sleep_ok $by_system]} {
+    puts stderr "std-r9-x64: FAILED — the shortest of five 100 ms sleeps measured $by_system ms by SystemTime: want 80.0 to [sleep_late] under $R9_ACCEL"
+    cleanup
+    exit 1
+}
+stage time-systemtime-advances {timetest: ok systemtime-advances}
+stage time-systemtime-arith {timetest: ok systemtime-arith}
+stage time-recv-timeout {timetest: ok recv-timeout}
+stage time-park-timeout {timetest: ok park-timeout}
+# What each clock costs: said for the record (the capture keeps it).
+stage time-costs {timetest: measured Instant::now is [0-9]+ ns and SystemTime::now is [0-9]+ ns}
+stage time-pass {timetest: PASS 9 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage time-prompt {% }
+
+# --- 4g. the exit sweep (plan 09-02, STD-K01) ----------------------------
 # rc's function `f` forks twice at every level and prints `spawn` at each
 # leaf; its argument list loses one word per level.  Eleven words are
 # 2**11 = 2,048 leaves and seven more are 128: 2,176 processes born and
@@ -491,18 +575,31 @@ if {[string first "thrtest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: threads ok — 16 checks over rfork and the Tos page, none failed"
-# synctest's count, the same way: each of its 11 checks printed its `ok`
+# synctest's count, the same way: each of its 12 checks printed its `ok`
 # line, and none printed a FAIL.
 set sync_okd [regexp -all {(?:^|\n)synctest: ok [a-z-]+\r*\n} $whole]
-if {$sync_okd != 11} {
-    puts stderr "std-r9-x64: FAILED — $sync_okd synctest ok lines in the capture, want 11 (a check that did not run prints none)"
+if {$sync_okd != 12} {
+    puts stderr "std-r9-x64: FAILED — $sync_okd synctest ok lines in the capture, want 12 (a check that did not run prints none)"
     exit 1
 }
 if {[string first "synctest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a synctest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: sync ok — 11 checks over the futex-shaped locks on rendezvous, none failed"
+puts stderr "std-r9-x64: sync ok — 12 checks over the futex-shaped locks on rendezvous, none failed"
+# timetest's count, the same way: each of its 9 checks printed its `ok`
+# line, and none printed a FAIL.  (A name here holds digits too —
+# `systemtime-past-2020` — where the other legs' do not.)
+set time_okd [regexp -all {(?:^|\n)timetest: ok [a-z0-9-]+\r*\n} $whole]
+if {$time_okd != 9} {
+    puts stderr "std-r9-x64: FAILED — $time_okd timetest ok lines in the capture, want 9 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "timetest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a timetest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: time ok — 9 checks over the TSC and #c/bintime (a 100 ms sleep measured $by_instant ms by Instant and $by_system ms by SystemTime, the shortest of five), none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -513,5 +610,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (11 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks (9 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0
