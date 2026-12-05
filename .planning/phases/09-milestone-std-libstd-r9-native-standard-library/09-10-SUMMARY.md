@@ -3,7 +3,8 @@
 **Status (2026-12-05): EXECUTED at the owner's word ("good to push, then
 proceed with the plan"), in two halves.**
 
-- **The std half is committed on `main`, not pushed**: `efac712` the std's
+- **The std half is committed on `main`, pushed 2026-12-05 at the owner's
+  second word, with its records `d8d22e2` and the race's fix `5682158`**: `efac712` the std's
   own warnings (found in the pushed 09-09), `e486e00` the RED (the example
   and its manifest entry), `f162930` the backend, `5f4e1f5` the leg,
   `60a6cca` the overlay's README, HowItWorks and UNSAFE-AUDIT.  RED kept
@@ -30,8 +31,9 @@ proceed with the plan"), in two halves.**
 **The tick of STD-06 waits for that word**: the std's two clocks work and
 are gated; the writes the owner added to this plan are proven and not
 applied.  Four facts of the kernel were measured in the course of it and
-are recorded below, none fixed — three of the kernel's clock and tick, one
-a host test that races.
+are recorded below — three of the kernel's clock and tick, none fixed; the
+fourth, a host test that raced, was fixed at the owner's word the same day
+(`5682158`).
 
 ## What was built
 
@@ -243,6 +245,23 @@ own clock unless said, and is the owner's to weigh.
    counters are held (as evicting tests hold the stats lock), or assert
    the text's own lines and not the file's length twice.
 
+   **Fixed at the owner's word the same day (`5682158`) — and the cause
+   was not a counter moved but the hooks.**  The test never installed the
+   stub swap hooks itself, so what it read was the stubs' snapshot or the
+   all-zero default's (43 bytes the shorter: 482 − 439) by whether a
+   sibling test's `install_swap_hooks_once()` had fired yet.  The file is
+   read three times (whole, its length, at an offset), and the `Once`
+   landing between two of the reads failed the test at three of its
+   assertions by turn — the length, the offset read, and "nothing after
+   the blocks line", where the streaming read had set the end of one
+   content behind another.  Red in 19 of 80 runs of `port`'s test binary
+   on the unfixed tree.  The fix is the test's own line, the install
+   first; 0 red of 300 runs after.  Found beside it by reading:
+   `pageout`'s whole-block test counts into the block counters the file
+   prints (twice out, once in) without the guard the page cache's tests
+   hold — 0 to 2 keeps the digits, so it would have torn the offset read
+   and not the length; it holds `stats_test_guard()` now.
+
 ## Limits, recorded
 
 None of these is corruption observed; each is a limit until the plan
@@ -304,11 +323,13 @@ named.
 - **The kernel half's word**: `plan-09-10-bintime-writes` (`1063cd7`,
   `8dfdd66`, `1aa6afc`), `09-10-TOD-DIFF.patch` — and with it STD-06's
   tick.
-- The four findings above: which to fix, and in what order.  The first
-  two are one place each (`sys_sleep`'s deadline; `tick()`'s re-arm).
-- **The push**: everything since `a137ec8`'s successor — the five commits
-  of this plan's std half — rides with the next push word; `origin/main`
-  is `b80c395`, its CI green on both workflows.
+- The three findings above that stand: which to fix, and in what order.
+  The first two are one place each (`sys_sleep`'s deadline; `tick()`'s
+  re-arm); the fourth is fixed (`5682158`).
+- **The push is made** (2026-12-05, the owner's word for the race's fix):
+  the five commits of this plan's std half, its records and the fix are on
+  `origin`; the kernel half's branch is not pushed and waits for its word.
+  The push before it, `b80c395`, was CI green on both workflows.
 - aarch64: the std is plan 09-14's.
 - Plan 09-11 (`std::process`, `std::env`, pipes and stdio) and 09-12
   (`std::net`) are what remain `unsupported`.
