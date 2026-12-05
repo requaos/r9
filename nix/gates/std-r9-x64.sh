@@ -43,6 +43,14 @@
 #     2, a write resetting the counts — and a detached thread
 #     descending past its guard page: the kernel names its death by the
 #     pid, and the family goes on to pass;
+#   * `/bin/synctest` — the image's sixth r9-built member, its fourth with
+#     std — carries the sync leg (plan 09-09, STD-04): 11 checks of
+#     `std::sync` over upstream's futex-shaped locks, parked in the kernel's
+#     rendezvous — Mutex, RwLock, Once and Condvar uncontended and under
+#     eight or ten threads, a timed wait answered by a notify and one that
+#     times out, a channel of eight senders, park and unpark; the queue a
+#     waker picks from is checked on the host (xtask's `futex_waiters`),
+#     so here a lost waiter is a stage's TIMEOUT and nothing else;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -134,7 +142,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — and /bin/thrtest — std::thread and thread-locals (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — and /bin/synctest — std::sync (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 

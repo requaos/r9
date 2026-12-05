@@ -82,7 +82,24 @@
 #      "unresolvable fault".)  The kernel prints an exit line per thread,
 #      so its lines stand between the program's.  The whole-capture pass
 #      counts the 16 `ok` lines and refuses a `FAIL`.
-#   4e. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
+#   4e. std::sync (plan 09-09, STD-04): /bin/synctest, the image's sixth
+#      r9-built member (its fourth with std), runs 11 named checks over
+#      upstream's futex-shaped locks, compiled as they are on a parking of
+#      r9's own: a waiter sleeps in rendezvous on a tag only it uses, and a
+#      waker finds it in a queue keyed by the futex's address — a Mutex
+#      locks and unlocks; a RwLock reads and writes; a Once runs once;
+#      eight threads raise one counter under one Mutex 80,000 times; a
+#      Condvar waiter woken by a notify, a wait that times out, and a timed
+#      wait a notify answers before its deadline (the wake note's path);
+#      a RwLock under eight readers and two writers: every write lands and
+#      no reader sees the table half written; a Once eight threads call;
+#      a channel of eight senders: every value once, and the empty and the
+#      closed answers; park and unpark.  The kernel prints an exit line
+#      per thread, so its lines stand between the program's.  The
+#      whole-capture pass counts the 11 `ok` lines and refuses a `FAIL`.
+#      (A lost wake here is a stage's TIMEOUT, never a wrong line: the
+#      queue's own checks are `xtask`'s `futex_waiters`, on the host.)
+#   4f. the exit sweep (plan 09-02, STD-K01): one rc function forks twice at
 #      every level and prints a line at each leaf, so the boot sees 2,176
 #      forks of echo — 128 more than the 2,048 process-table slots of the
 #      kernel this image boots (the churn profile, which the flake's
@@ -102,9 +119,9 @@
 #
 # Markers: PRESENCE assertions in step order within a leg (the clock's two
 # are the kernel's own boot lines; each leg's lines
-# are the program's own; the typed command never contains them), and three
-# COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16, and
-# the sweep's 2,176 `spawn` lines, each alone on its line (the
+# are the program's own; the typed command never contains them), and four
+# COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16,
+# synctest's 11, and the sweep's 2,176 `spawn` lines, each alone on its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).
 #
@@ -386,6 +403,32 @@ stage thr-pass {thrtest: PASS 16 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited:
 set timeout 120
 stage thr-prompt {% }
 
+# --- 4e. std::sync (plan 09-09, STD-04) ----------------------------------
+# Upstream's futex-shaped locks over the kernel's rendezvous: every waiter
+# sleeps on a tag only it uses, and the queue a waker picks from is plain
+# memory under one spin lock.  The kernel prints a line at each thread's
+# exit, so its lines stand between the program's; each stage is one of
+# the program's own lines.  A waiter nobody wakes is a TIMEOUT here, and
+# the first line missing names the check that hung.
+slow "/bin/synctest"
+set timeout 600                    ;# 30 threads and 80,000 contended raises, TCG-sized
+stage sync-mutex-uncontended {synctest: ok mutex-uncontended}
+stage sync-rwlock-uncontended {synctest: ok rwlock-uncontended}
+stage sync-once-uncontended {synctest: ok once-uncontended}
+stage sync-mutex-contended {synctest: ok mutex-contended}
+# Anchored at the line's end: `condvar-wake` is the head of the timed
+# check's name too.
+stage sync-condvar-wake {synctest: ok condvar-wake\r}
+stage sync-condvar-timeout {synctest: ok condvar-timeout}
+stage sync-condvar-wake-timed {synctest: ok condvar-wake-timed}
+stage sync-rwlock-contended {synctest: ok rwlock-contended}
+stage sync-once-contended {synctest: ok once-contended}
+stage sync-mpsc {synctest: ok mpsc}
+stage sync-park-unpark {synctest: ok park-unpark}
+stage sync-pass {synctest: PASS 11 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage sync-prompt {% }
+
 # --- 5. the exit sweep (plan 09-02, STD-K01) -----------------------------
 # rc's function `f` forks twice at every level and prints `spawn` at each
 # leaf; its argument list loses one word per level.  Eleven words are
@@ -448,6 +491,18 @@ if {[string first "thrtest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: threads ok — 16 checks over rfork and the Tos page, none failed"
+# synctest's count, the same way: each of its 11 checks printed its `ok`
+# line, and none printed a FAIL.
+set sync_okd [regexp -all {(?:^|\n)synctest: ok [a-z-]+\r*\n} $whole]
+if {$sync_okd != 11} {
+    puts stderr "std-r9-x64: FAILED — $sync_okd synctest ok lines in the capture, want 11 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "synctest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a synctest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: sync ok — 11 checks over the futex-shaped locks on rendezvous, none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -458,5 +513,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (15 checks; a guard page's kill named by its pid), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (11 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0
