@@ -2,32 +2,34 @@
 
 **Status (2026-12-05): EXECUTED at the owner's word ("Fix the race in
 devcons::tests::swap_reports_the_memory_counters and push, then begin
-09-11"), in two halves.**
+09-11"), in two halves — and both LANDED the same day, at the owner's word
+on them ("I approve the kernel change … I approve the push of all
+committed work").**
 
-- **The std half is committed on `main` and NOT pushed**: `2218ff2` the RED
-  (the example and its manifest entry), `c4f3834` the backend, `88ff58e`
-  the leg, `c4ccc9a` the overlay's README, HowItWorks and UNSAFE-AUDIT.
-  RED kept (`09-11-RED.log`), GREEN under KVM and under TCG on the
-  committed sources: the std gate's 137 stages, `cargo xtask test` 1,585
-  passed, 0 failed, 4 ignored, the backend alone and the tip each from a
-  clean worktree.
-- **The kernel half — the exec's note reset before its close-on-exec
-  sweep, on both architectures — is built, proven and committed on its
-  own branch, `plan-09-11-exec-note-reset`, and is NOT on `main`**:
-  `a277368` the kernel (`x86_64/src/exec.rs`, `aarch64/src/exec.rs`:
-  five statements moved), `1e786c4` the leg (proctest's fourteenth check,
-  twenty kills posted at once; 139 stages), `d99f628` the docs.  It
-  touches `x86_64/` and `aarch64/`, so it is shown as a diff first —
-  `09-11-EXEC-NOTE-DIFF.patch`, the branch's whole difference from
-  `main` — and lands at the owner's word.  Its RED is kept
-  (`09-11-KERNEL-RED.log`: on the kernel of `main` the check fails in
-  three boots of three — the child sleeps its 3 s and exits 0) and its
-  GREEN was taken on the branch (below).
+- **The std half is on `main`**: `2218ff2` the RED (the example and its
+  manifest entry), `c4f3834` the backend, `88ff58e` the leg, `c4ccc9a` the
+  overlay's README, HowItWorks and UNSAFE-AUDIT.  RED kept
+  (`09-11-RED.log`), GREEN under KVM and under TCG on the committed
+  sources: the std gate's 137 stages, `cargo xtask test` 1,585 passed, 0
+  failed, 4 ignored, the backend alone and the tip each from a clean
+  worktree.
+- **The kernel half is on `main` too**: the branch's own three commits —
+  `a277368` the kernel (`x86_64/src/exec.rs`, `aarch64/src/exec.rs`: five
+  statements moved), `1e786c4` the leg (proctest's `kill-at-once`),
+  `d99f628` the docs — with `main`'s records commit (`fc31c42`) replayed
+  below them, so they keep the hashes these records named when they were
+  a diff (`09-11-EXEC-NOTE-DIFF.patch` is kept).  Its RED is kept
+  (`09-11-KERNEL-RED.log`: on the kernel before it, the check fails in
+  three boots of three) and its GREEN was taken on the branch.
+- **What the owner asked of two decisions is in the leg since `388d7df`**:
+  two checks more, sixteen in all — a child born with descriptors 0, 1
+  and 2 alone spawns and awaits a child of its own; a status's message
+  reaches a file — and a stage that has rc send a program's stdout to a
+  file.
 
-**STD-05 carries a Progress note, not its tick**: `std::process`,
-`std::env`, `std::io`'s pipes and stdio work and are gated; `Child::kill`
-has one window on the kernel of `main` — a kill posted at once after the
-spawn is dropped more often than not — which the kernel half closes.
+**STD-05 is ticked** (2026-12-05): `std::process`, `std::env`, `std::io`'s
+pipes and stdio work on x86_64, and the kill's window is closed.  aarch64
+is plan 09-14's.
 
 ## What was built
 
@@ -132,9 +134,54 @@ aarch64's comment on it says).  No `unsafe` added or moved.
 
 With it `spawn`'s end of file means what the unix backend's does: the
 exec is committed, and a kill posted on that news is delivered to the new
-image.  `process/r9.rs`'s "A kill" says so on the branch, and
-`proctest`'s fourteenth check, `kill-at-once`, posts twenty kills at once,
-each of which must be the child's end.
+image.  `process/r9.rs`'s "A kill" says so, and `proctest`'s fourteenth
+check, `kill-at-once`, posts twenty kills at once, each of which must be
+the child's end.
+
+## Landed at the owner's word, and what the owner asked (2026-12-05)
+
+The owner's word: "I approve the kernel change. I think requiring
+`Display` to see a status message, as long as the value can be piped to a
+file for logging if invoked with the stdio/stderr piped to a file
+captures the status's message. if a child only keeping descriptors 0, 1
+and 2 works functionally and does not prevent a child from creating its
+own child fork/exec. NUL interpretation as a space char in env vars seems
+reasonable. I approve the push of all committed work. I approved the
+plan 09-10 kernel diff as well."
+
+- **The kernel half landed** (decision 5): `main` was replayed onto the
+  branch, so `a277368`, `1e786c4` and `d99f628` stand on `main` as they
+  stood on it.
+- **Decisions 1 and 2 were accepted with a condition each, and each
+  condition holds** — a check in the leg since `388d7df`:
+  - *A status's message can be piped to a file.*  A program that prints
+    its child's status, spawned with each stream a file of its own
+    (`Stdio::from(File)`), leaves its line in each file — `status: exit
+    status: 7`, and for a killed child `status: exit message: kill`: a
+    message that is no code reaches a file as a code does.  From the
+    shell the same: the program run as
+    `proctest --child of quick 7 > /tmp/proctest-rc-status`, and the file
+    holds the line (a stage).
+  - *A child keeping descriptors 0, 1 and 2 can create a child of its
+    own.*  A std child — born with 0, 1 and 2 alone — spawns, awaits and
+    reports a child of its own: the line its child wrote comes up through
+    it, and the code two forks down is its own (the child mode
+    `of <mode> …`).
+- **Decisions 3 and 4 stand as built**: a NUL inside an environment
+  value reads as a space; what a failed spawn is.
+- **Plan 09-10's kernel half landed with it**, at the same word —
+  `09-10-SUMMARY.md`.
+- **The tree with both halves on it, verified before the push**:
+  `cargo xtask check`, `clippy` and `test` (1,598 passed, 0 failed, 4
+  ignored — the thirteen of `#c/bintime`'s writes among them); the std
+  gate's 146 stages under KVM (the kill 0 ms, the longest of twenty at
+  once 1 ms) and under TCG (3 ms and 4 ms) — timetest's eleven checks and
+  proctest's sixteen in one boot; x86_64's smoke gate and its swap gate
+  under KVM; aarch64's smoke gate under TCG.  The two commits the landing
+  cut by hand — `60dce53`, plan 09-10's kernel cherry-picked, and `fb67103`, its
+  leg with the gate's driver merged by hand — were each built alone from
+  a clean worktree: `cargo xtask check` clean, and the std gate's 139 and
+  141 stages under KVM.
 
 ## The design, and why
 
@@ -231,9 +278,9 @@ weigh.
    and none posted after the child said it was asleep (10 of 10 ended
    with `kill`, each within 1 ms).  On the scratch kernel with the reset
    moved above the sweep: `30 of 30` at once, `10 of 10` at 200 µs, `10 of
-   10` after the line, no dropped note.  *The fix is the kernel half:* five
-   statements moved, on both architectures; its leg is `kill-at-once`,
-   red on `main`'s kernel in three boots of three.
+   10` after the line, no dropped note.  *The fix is the kernel half,
+   landed:* five statements moved, on both architectures; its leg is
+   `kill-at-once`, red on the kernel before it in three boots of three.
 2. **A spawn costs the fork's eager copy** — measured, KVM, `-smp 2`, the
    medians of 50 or 200 spawns of a child that exits at once (`quick 0`):
 
@@ -294,16 +341,17 @@ Each is a choice the plan made and the owner may reverse.
    is a spawn error, in the kernel's words.  One that fails after is the
    child's death, and `spawn` has answered `Ok`: the child's status says
    what killed it, as a unix child's does past the point of no return.
-5. **The kernel half's word**: `plan-09-11-exec-note-reset` (`a277368`,
-   `1e786c4`, `d99f628`), `09-11-EXEC-NOTE-DIFF.patch` — and with it
-   `kill-at-once` in the leg, and STD-05's tick.
+5. **The kernel half's word**: given 2026-12-05 — landed (above).
+
+**The owner's answers (2026-12-05)**: 1 and 2 accepted with a condition
+each, both conditions checked in the leg; 3 accepted ("seems
+reasonable"); 4 not spoken to, and it stands as built; 5 given.
 
 ## Limits, recorded
 
-- **The kill's window on `main`'s kernel** (finding 1) until the kernel
-  half's word: a kill posted within about 200 µs of `spawn`'s answer can
-  be dropped.  A kill posted later ends a child within 1 ms (0–3 ms in
-  the gates).
+- **A kill posted at once after the spawn** ends the child since the
+  kernel half landed: twenty of twenty in the leg, the longest 1 ms under
+  KVM and 4 ms under TCG.
 - **A child may catch the note `kill`** and live, as any Plan 9 program
   may; nothing of r9's makes a child proof against it.
 - **No `std::os::fd` on r9 yet** (09-07's limit stands): a pipe's ends
@@ -352,13 +400,11 @@ Each is a choice the plan made and the owner may reverse.
 
 ## Open
 
-- **The kernel half's word**: `plan-09-11-exec-note-reset` (`a277368`,
-  `1e786c4`, `d99f628`), `09-11-EXEC-NOTE-DIFF.patch` — and with it
-  STD-05's tick.  Plan 09-10's kernel half's word stands beside it
-  (`plan-09-10-bintime-writes`, `09-10-TOD-DIFF.patch`).
 - Findings 2 and 3: what a spawn costs, and the console line per exec.
-- **The push**: nothing of this plan is on `origin` — the RED, the
-  backend, the leg, the docs and these records wait for a word.  The
-  push before them, `16403c9`, was CI green on both workflows.
-- Decisions 1 to 4.
+- **The push is made** at the owner's word ("I approve the push of all
+  committed work"), in the push these records ride in: `main`, with both
+  kernel halves on it, and the two branches.  CI is read after it.
+- aarch64: the std is plan 09-14's; the kernel half's aarch64 side stands
+  on the workspace's checks and aarch64's smoke gate, with no std program
+  on it yet.
 - Next: plan 09-12 (`std::net`).

@@ -12,14 +12,18 @@ proceed with the plan"), in two halves.**
   backend), GREEN under KVM and under TCG on the committed sources: the
   std gate's 115 stages, `cargo xtask test` 1,578 passed, 0 failed, 4
   ignored, every commit alone from a clean worktree.
-- **The kernel half — `#c/bintime`'s three writes (D-12, D-15) — is built,
-  proven and committed on its own branch, `plan-09-10-bintime-writes`, and
-  is NOT on `main`**: `1063cd7` the kernel (`port/src/tod.rs`, the
-  console device's writes, both architectures' clocks), `8dfdd66` the leg
-  (timetest's two checks on the writes; 117 stages), `1aa6afc` the docs.
-  It touches `port/`, `x86_64/` and `aarch64/`, so it is shown as a diff
-  first — `09-10-TOD-DIFF.patch`, the branch's whole difference from
-  `main`, which applies to it cleanly — and lands at the owner's word.
+- **The kernel half — `#c/bintime`'s three writes (D-12, D-15) — is on
+  `main` since 2026-12-05**, landed at the owner's word ("I approved the
+  plan 09-10 kernel diff as well") as `60dce53`, `fb67103` and `0386e26`,
+  the branch's three commits cherry-picked over plan 09-11's halves and
+  verified with them on one tree before the push.  It was built, proven
+  and shown as a diff from its own branch, `plan-09-10-bintime-writes`:
+  `1063cd7` the kernel (`port/src/tod.rs`, the console device's writes,
+  both architectures' clocks), `8dfdd66` the leg (timetest's two checks on
+  the writes; 117 stages), `1aa6afc` the docs.  It touches `port/`,
+  `x86_64/` and `aarch64/`, so it was shown as a diff first —
+  `09-10-TOD-DIFF.patch`, the branch's whole difference from the `main`
+  of its day — before it landed.
   Its RED is kept (`09-10-KERNEL-RED.log`: the write-open fails, "devcons:
   user/pid/random/urandom/bintime are read-only") and its GREEN was taken
   on the branch: `cargo xtask check` and `clippy` over every
@@ -28,9 +32,14 @@ proceed with the plan"), in two halves.**
   ignored, aarch64's smoke gate under TCG with its clock self-test
   reading `#c/bintime` advancing.
 
-**The tick of STD-06 waits for that word**: the std's two clocks work and
-are gated; the writes the owner added to this plan are proven and not
-applied.  Four facts of the kernel were measured in the course of it and
+**STD-06's time half is complete; the line is not ticked.**  The std's
+two clocks work and are gated, and the writes the owner added to this
+plan are applied and gated with them (timetest's eleven checks).  The
+line's other half — the allocator's large buffers through `segattach` —
+was never built (dlmalloc lives on `brk_` alone, plan 09-01), and is
+named in REQUIREMENTS.md as the line's one open item: the owner's to
+build, or to retire if the kernel's growing `brk` makes it needless.
+Four facts of the kernel were measured in the course of it and
 are recorded below — three of the kernel's clock and tick, none fixed; the
 fourth, a host test that raced, was fixed at the owner's word the same day
 (`5682158`).
@@ -320,16 +329,17 @@ named.
 
 ## Open
 
-- **The kernel half's word**: `plan-09-10-bintime-writes` (`1063cd7`,
-  `8dfdd66`, `1aa6afc`), `09-10-TOD-DIFF.patch` — and with it STD-06's
-  tick.
+- **The kernel half is landed** (2026-12-05): `60dce53`, `fb67103`,
+  `0386e26` on `main`.  What keeps STD-06 unticked is its allocator half:
+  large buffers through `segattach` were never built — the owner's to
+  build, or to retire.
 - The three findings above that stand: which to fix, and in what order.
   The first two are one place each (`sys_sleep`'s deadline; `tick()`'s
   re-arm); the fourth is fixed (`5682158`).
-- **The push is made** (2026-12-05, the owner's word for the race's fix):
-  the five commits of this plan's std half, its records and the fix are on
-  `origin`; the kernel half's branch is not pushed and waits for its word.
-  The push before it, `b80c395`, was CI green on both workflows.
+- **The push is made**: the std half and its records went to `origin`
+  2026-12-05 at the owner's word for the race's fix (`16403c9`, CI green
+  on both workflows); the kernel half, landed, goes with plan 09-11's
+  records at the owner's word "I approve the push of all committed work".
 - aarch64: the std is plan 09-14's.
-- Plan 09-11 (`std::process`, `std::env`, pipes and stdio) and 09-12
-  (`std::net`) are what remain `unsupported`.
+- Plan 09-11 (`std::process`, `std::env`, pipes and stdio) is done;
+  09-12 (`std::net`) is what remains `unsupported`.
