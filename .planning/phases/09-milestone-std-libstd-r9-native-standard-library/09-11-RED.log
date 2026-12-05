@@ -1,0 +1,60 @@
+# Plan 09-11 — the RED (IG-V01), 2026-12-05T12:00Z
+# the overlay as it stood on main at 16403c9: sys/process, sys/pipe and sys/env have no r9 arm, so std's
+#   Command, io::pipe and env are the `unsupported` ones — spawn answers "operation not supported on this
+#   platform", and pal::os::current_exe is `unsupported()` too; the example's first check names the first of
+#   these it meets
+# kernel: this tree's own, built through the flake (nix build .#kernel-x64: no kernel byte changes in this
+#   plan — every syscall the backend stands on is read in the kernel before its first line); image: the chain
+#   with the plan's manifest entry (/bin/proctest), built by cargo xtask image over the overlay as it stands
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-11/proc-scratch.expect: the prompt, then
+#   `/bin/proctest`
+# the kernel's own lines at this boot: timer: 2496134600 Hz (pit 1193182 Hz reference), TscDeadline mode, armed;
+#   clock: 2026-12-05 12:00:13 UTC read once from the mc146818 RTC (epoch 1796472013), anchored to the TSC at
+#   2496134600 Hz; #c/bintime answers 1796472013006694478 ns, 797548712 ticks, advancing; the first exec's own
+#   line — exec: entering ring 3 pc=0x2054fa sp=0x7fffffffef78 path=/boot/boot argv=[boot]
+
+## the guest's lines, read (the kernel's lines land mid-line in the capture; the raw tail follows, and it is the authority)
+% /bin/proctest
+proctest: processes, the environment and pipes
+proctest: FAIL spawn-piped: current_exe: operation not supported on this platform
+process 6 exited: "1"
+%
+
+## what it says
+- The first check, `spawn-piped`, asks first where the program is: `std::env::current_exe()` is
+  `sys::pal::os::current_exe`'s `unsupported()`, and the check ends there with its words, exit 1 —
+  one clean line, by design: the check takes the program's name before it touches a stream or a
+  variable, so the RED is a refusal read and not a panic.
+- What stands behind that first refusal, read in the overlay as it is: `sys/process/mod.rs`'s
+  `cfg_select!` has no `target_os = "r9"` arm, so `Command::spawn` is `process/unsupported.rs`'s —
+  the same `unsupported()` — and `sys/pipe/mod.rs`'s and `sys/env/mod.rs`'s arms are the unsupported
+  ones too: `io::pipe()` answers the refusal, `env::set_var` panics ("failed to set environment
+  variable", the public wrapper's words over the backend's refusal) and `env::vars_os` panics ("not
+  supported on this platform").
+- Thirteen checks never ran: a child with every stream piped (its arguments, environment and
+  directory its own; its code 7 read back; the parent's environment and directory unchanged), a
+  child on the inherited streams, `env_clear`, two children waited in the order opposite to their
+  exit, `try_wait` and a kill, a program that is not there, a directory that is not there, a child
+  that keeps no sibling's pipe end open, 200 KiB on each of two pipes, the pipe round trip, the
+  environment as `/env`, a key with a slash, and `current_exe` as `argv[0]`.
+- What stands behind the backend, read in the kernel before this plan's first line (nothing of it
+  is changed by the plan): `rfork(2)` takes Harvey's flag set (`port/src/rfork.rs`; RFPROC|RFMEM|
+  RFNOWAIT since plan 09-08, and RFFDG, RFNAMEG, RFENVG, RFNOTEG and RFREND unexercised by the std);
+  `exec(2)` takes a real argv, a NULL-terminated array of pointers (`x86_64/src/syscall.rs:316
+  copy_exec_args`), and closes every descriptor whose open mode carried OCEXEC
+  (`x86_64/src/exec.rs:511 close_on_exec_fds`) — a copy of any descriptor with the mark is one open
+  away, `open("#d/N", mode|OCEXEC)` (`port/src/devdup.rs`; the donor's procexec binds #| to reach
+  its pipe's ends, which r9's device makes a fresh pipe per attach); `pipe(2)` writes two 32-bit
+  descriptors back; `await(2)` hands over ANY child's record as `{pid} 0 0 0 {msg}` with the message
+  %q-quoted when it is empty or holds a byte at or below a space or a quote (`syscall.rs:
+  quote_status`), and "await: no children" at once when none is live; an exited process is Moribund
+  at once and `/proc/<pid>/status` says "devproc: no such process", its slot going back only once
+  the parent has its record; `/proc/<pid>/note` posts a note; the descriptor table holds 32.
+
+## the raw tail of the capture (target/ap-debug/p9-11/red-kvm.log, the last guest lines)
+% /bin/proctest
+proctest: processes, the environment and pipes
+proctest: FAIL spawn-piped: current_exe: operation not supported on this platform
+process 6 exited: "1"
+churngate: heap exit 1845248 33554432
+%

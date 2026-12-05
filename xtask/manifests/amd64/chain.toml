@@ -133,6 +133,14 @@ path = "/amd64/bin/timetest"
 source = "rust"
 from = "target/std/x86_64/timetest.aout"
 
+# std::process, std::env, pipes and stdio (plan 09-11, STD-05): a child
+# forked and exec'd, its code read back from await, /env, and pipes.
+# Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/proctest"
+source = "rust"
+from = "target/std/x86_64/proctest.aout"
+
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
 # segment calls.  Not a gate's stage: a measurement, run by hand through
