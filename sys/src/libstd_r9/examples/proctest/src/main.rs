@@ -25,8 +25,10 @@
 //!   * two children waited in the order opposite to their exit: each
 //!     waiter gets its own child's record — `await(2)` hands over any
 //!     child's;
-//!   * `try_wait` sees a live child and a killed one ends at once; the
-//!     status once read is the one answered again;
+//!   * `try_wait` sees a live child, and a kill ends one that is running
+//!     with the note as its exit; the status once read is the one
+//!     answered again, and a child that went by itself is nothing to
+//!     kill;
 //!   * a program that is not there, and a directory that is not there,
 //!     fail the spawn itself — with the kernel's "does not exist" a
 //!     `NotFound`;
@@ -41,7 +43,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{BufRead, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -162,7 +164,10 @@ fn child(mode: &str, args: &[String]) -> i32 {
             let _ = std::io::stdin().lock().read_to_end(&mut sink);
             0
         }
+        // Says it is asleep first: the parent's kill is posted once that
+        // line is read (`try_wait_and_kill`).
         "sleep" => {
+            eprintln!("asleep");
             thread::sleep(Duration::from_millis(SLEEP_MS));
             0
         }
@@ -315,15 +320,29 @@ fn two_children_reverse_order() -> R {
     Ok(())
 }
 
-/// `try_wait` on a live child is `None`; a killed one ends at once, with
-/// a status that is no success; the status read once is the one answered
-/// again, and a second kill is nothing.
+/// `try_wait` sees a live child, and a kill ends one that is running:
+/// the sleeper says so on its stderr before it sleeps, and the kill is
+/// posted once that line is read.  It ends with the note's text as its
+/// exit, in no time against the sleeper's length; the status once read is
+/// the one answered again; a kill after the wait is nothing to do.
+///
+/// A kill posted at once after the spawn is not what is checked.  A
+/// kernel whose exec resets its notes after its close-on-exec sweep
+/// drops one that lands between the two — and the sweep is what ends the
+/// spawn — which is the kernel's to order (the backend's module doc
+/// has the measurement).
 fn try_wait_and_kill() -> R {
     let mut child = child_cmd("sleep")?
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
+    let mut errors = BufReader::new(child.stderr.take().expect("the sleeper's stderr is piped"));
+    let mut line = String::new();
+    errors.read_line(&mut line).map_err(|e| format!("the sleeper's first line: {e}"))?;
+    if line.trim() != "asleep" {
+        return Err(format!("the sleeper said {line:?} first, wanted `asleep`"));
+    }
     if let Some(status) = child.try_wait().map_err(|e| format!("try_wait: {e}"))? {
         return Err(format!("the sleeper had gone: {status:?}"));
     }
@@ -337,11 +356,30 @@ fn try_wait_and_kill() -> R {
     if status.success() {
         return Err(format!("a killed child's exit is a success: {status:?}"));
     }
+    if format!("{status}") != "exit message: kill" {
+        return Err(format!(
+            "a killed child's exit does not name the kill: `{status}` ({status:?})"
+        ));
+    }
     let again = child.try_wait().map_err(|e| format!("try_wait after wait: {e}"))?;
     if again != Some(status) {
         return Err(format!("try_wait after the wait answered {again:?}, the wait {status:?}"));
     }
     child.kill().map_err(|e| format!("kill after the wait: {e}"))?;
+    // A child that went by itself is nothing to kill either: one that
+    // has exited — its record taken, and not read here — answers so.
+    let mut gone = child_cmd("quick")?
+        .arg("0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn of the child that goes by itself: {e}"))?;
+    thread::sleep(Duration::from_millis(200));
+    gone.kill().map_err(|e| format!("kill of a child that went by itself: {e}"))?;
+    let its = gone.wait().map_err(|e| format!("wait of the child that went by itself: {e}"))?;
+    if its.code() != Some(0) {
+        return Err(format!("the child that went by itself exited {its:?}, wanted the code 0"));
+    }
     println!(
         "proctest: measured kill to wait {} ms; the killed child's exit {status:?}, `{status}`",
         took.as_millis()

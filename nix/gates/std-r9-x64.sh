@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # nix/gates/std-r9-x64.sh — the std gate: programs written with ordinary
-# Rust `std` run on r9 (Phase 9, STD-01, STD-K05, STD-02, STD-04 and
-# STD-06).
+# Rust `std` run on r9 (Phase 9, STD-01, STD-K05, STD-02, STD-04,
+# STD-05 and STD-06).
 #
 # The chain image — the one every x86_64 shell gate boots — carries
 # /amd64/bin/rhello, an r9-built member (xtask/manifests/amd64/chain.toml;
@@ -62,10 +62,23 @@
 #     read it (80 to 120 ms under KVM; the late bound 133 under TCG, where
 #     a shared runner's load can hold every sleep), and the wall clock's
 #     seconds past 2020;
+#   * `/bin/proctest` — the image's eighth r9-built member, its sixth with
+#     std — carries the process leg (plan 09-11, STD-05), run after the
+#     sweep: 13 checks of `std::process`, `std::env` and pipes over a fork
+#     and an exec — a child with every stream piped, a variable set and
+#     one removed, and a directory of its own; a child writing on the
+#     console it inherits; env_clear(); two children waited in the order
+#     opposite to their exits; try_wait on a live child and a kill note
+#     ending one that is running (the kernel's `note` line and the child's
+#     exit message are stages, and the driver judges the time measured);
+#     two failed spawns in the kernel's words; a child keeping no pipe
+#     end but its own; output() draining 200 KiB from each of two pipes;
+#     io::pipe(); `std::env` over /env; current_exe();
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
-#     profile) — and each prints its line: a slot is used again.
+#     profile) — and each prints its line: a slot is used again — and
+#     proctest's thirteen spawns then run on that table.
 #
 # The leg asks the host for a boot and nothing more (the lesson of the
 # large-memory job, 2026-11-29).
@@ -153,7 +166,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — and /bin/timetest — std::time (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — the exit sweep of 2,176 forks — and /bin/proctest — std::process, std::env and pipes (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 

@@ -120,6 +120,26 @@
 #      kernel this image boots (the churn profile, which the flake's
 #      kernel-x64 carries) — and every one of them runs: no slot runs out.
 #
+#   4h. std::process, std::env and pipes (plan 09-11, STD-05): /bin/proctest,
+#      the image's eighth r9-built member (its sixth with std), runs 13
+#      named checks AFTER the sweep — on a table whose slots the sweep has
+#      just used again: a child forked and exec'd with every stream piped,
+#      a variable set and one removed, and a directory of its own; a child
+#      writing on the console it inherits; env_clear(); two children
+#      waited in the order opposite to their exits; try_wait on a live
+#      child and a kill ending one that is running — the kernel's two lines
+#      for it are stages (the note delivered to a child with no handler,
+#      and the child's exit message the note's text) and the gate judges
+#      the time the program measured; a program that is not there and a
+#      directory that is not there failing the spawn itself; a child
+#      keeping no pipe end but its own; output() draining 200 KiB from
+#      each of two pipes; io::pipe(); std::env over /env; current_exe().
+#      Each check's `ok` line is a stage.  (A kill posted at once after
+#      the spawn is not among them: the kernel's exec drops a note queued
+#      between its close-on-exec sweep and its note reset — plan 09-11's
+#      records have the measurement.)  The whole-capture pass counts the
+#      13 `ok` lines and refuses a `FAIL`.
+#
 # Lines are typed SLOWLY, a character at a time, and none contains `=`
 # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
 # error of the shell's own — `rc: #d/0: token '=b': syntax error` — in one
@@ -136,8 +156,8 @@
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and five
 # COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16,
-# synctest's 12, timetest's 9, and the sweep's 2,176 `spawn` lines, each
-# alone on its line (the
+# synctest's 12, timetest's 9, proctest's 13, and the sweep's 2,176
+# `spawn` lines, each alone on its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).
 #
@@ -528,6 +548,54 @@ slow {f a a a a a a a a a a a;f a a a a a a a}
 stage spawn-loop {% }
 set timeout 120
 
+# --- 4h. std::process, std::env and pipes (plan 09-11, STD-05) ----------
+# A child is a fork and an exec: the backend's waiter thread forks it, it
+# dup's its streams, closes every other descriptor, sets its directory and
+# environment in groups of its own, and execs; the exec's close-on-exec
+# sweep of the status descriptor ends the spawn, and the waiter awaits the
+# child.  The kernel prints a line at each thread's and process's exit
+# (and one per exec that releases attached segments — a std child's
+# thread stacks are attached close-on-exec), so its lines stand between
+# the program's; each stage is one of the program's own lines, or the
+# kernel's line for a child the program named.
+slow "/bin/proctest"
+set timeout 600                    ;# thirteen spawns and 400 KiB through pipes, TCG-sized
+stage proc-banner {proctest: processes, the environment and pipes}
+stage proc-spawn-piped {proctest: ok spawn-piped}
+# The second child inherits the console: its line is on the wire itself.
+stage proc-inherited-line {proctest: the child wrote this on the console it inherited}
+stage proc-spawn-inherits {proctest: ok spawn-inherits-stdio}
+stage proc-env-clear {proctest: ok env-clear}
+stage proc-two-children {proctest: ok two-children-reverse-order}
+# The kill: the note is delivered to a child with no handler for it (the
+# std installs none until the sync backend's first timed park), and the
+# child ends with the note's text as its exit message.  The pid is
+# anchored at both ends, as the time leg's readings are.
+set killed_pid [stage_take proc-kill-note {note: pid ([0-9]+) has no notify handler}]
+stage proc-killed-exit "process $killed_pid exited: \"kill\""
+set kill_ms [stage_take proc-kill-ms {proctest: measured kill to wait ([0-9]+) ms; the killed child's exit .*, `exit message: kill`\r}]
+if {$kill_ms >= 1500} {
+    puts stderr "std-r9-x64: FAILED — a kill took $kill_ms ms to the child's exit: want under 1500"
+    cleanup
+    exit 1
+}
+stage proc-try-wait-kill {proctest: ok try-wait-and-kill}
+# The two failed spawns, in the kernel's own words as the spawn answers
+# them: a program that is not there, and a directory that is not there.
+stage proc-spawn-missing {proctest: measured a missing program spawns as namec: does not exist \(os error [0-9]+\)\r}
+stage proc-spawn-missing-ok {proctest: ok spawn-missing}
+stage proc-bad-dir {proctest: measured a missing directory spawns as .*\{ kind: NotFound, error: "the child's directory: namec: does not exist" .*\}\r}
+stage proc-spawn-bad-dir {proctest: ok spawn-bad-dir}
+stage proc-no-sibling-leak {proctest: ok no-sibling-pipe-leak}
+stage proc-flood {proctest: ok flood-two-pipes}
+stage proc-pipe-roundtrip {proctest: ok pipe-roundtrip}
+stage proc-env-roundtrip {proctest: ok env-roundtrip}
+stage proc-env-slash {proctest: ok env-refuses-slash}
+stage proc-current-exe {proctest: ok current-exe-is-argv0}
+stage proc-pass {proctest: PASS 13 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage proc-prompt {% }
+
 # --- 6. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
 set timeout 30
@@ -600,6 +668,21 @@ if {[string first "timetest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: time ok — 9 checks over the TSC and #c/bintime (a 100 ms sleep measured $by_instant ms by Instant and $by_system ms by SystemTime, the shortest of five), none failed"
+# proctest's count, the same way: each of its 13 checks printed its `ok`
+# line, and none printed a FAIL.  (A name here holds digits too —
+# `current-exe-is-argv0`.)  The kernel prints its `note: pid N has no
+# notify handler` line at the kill: the capture keeps it, and the stage
+# above read the pid from it.
+set proc_okd [regexp -all {(?:^|\n)proctest: ok [a-z0-9-]+\r*\n} $whole]
+if {$proc_okd != 13} {
+    puts stderr "std-r9-x64: FAILED — $proc_okd proctest ok lines in the capture, want 13 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "proctest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a proctest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: process ok — 13 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit), none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -610,5 +693,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks (9 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks (9 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own and a kill note ended a running one, std::env was /env and io::pipe() carried its bytes (13 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0
