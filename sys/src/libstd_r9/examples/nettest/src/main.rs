@@ -42,6 +42,7 @@ use std::net::{
     Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream, ToSocketAddrs,
     UdpSocket,
 };
+use std::sync::Barrier;
 use std::thread;
 use std::time::Duration;
 
@@ -459,9 +460,10 @@ fn udp_datagram_at_once() -> R {
     Ok(())
 }
 
-/// Eight datagrams sent before any is read all arrive, in order — the
-/// kernel's socket holds eight.  Thirty-two sent the same way are
-/// measured: what arrived before the sender's last one.
+/// Eight datagrams sent before any is read all arrive, in order.  Then
+/// thirty-two are sent the same way — the reader waits at a barrier until
+/// every one is written — and what arrived is measured: the sender's last
+/// datagram, after a pause, ends the count.
 fn udp_burst() -> R {
     let (a, b, a_at, b_at) = udp_pair("127.0.0.1:0").map_err(|err| e("bind", err))?;
     let mut buf = [0u8; 64];
@@ -478,16 +480,23 @@ fn udp_burst() -> R {
             ));
         }
     }
-    // The sender's last datagram carries 0xff; it goes out after a pause,
-    // by which the reader has taken every datagram the socket held.
+    // On the heap: a thread is forked with RFMEM, which shares the heap
+    // and the statics and copies the stack — a barrier on this stack
+    // would be one barrier here and another in the thread, and each would
+    // wait for the other for ever.
+    let all_sent = Box::new(Barrier::new(2));
     let measured = thread::scope(|threads| -> R {
-        threads.spawn(|| {
+        let all_sent = &all_sent;
+        threads.spawn(move || {
             for i in 0..32u8 {
                 a.send_to(&[i; 16], b_at).expect("nettest: the burst's send_to");
             }
+            all_sent.wait();
             thread::sleep(Duration::from_millis(500));
             a.send_to(&[0xff; 16], b_at).expect("nettest: the burst's last send_to");
         });
+        // Nothing is read until every datagram is written.
+        all_sent.wait();
         let mut arrived = 0usize;
         loop {
             let (n, _) = match b.recv_from(&mut buf) {

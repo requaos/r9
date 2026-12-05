@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: twenty-four exact-string
+//! r9's `std` is upstream `std` with a small overlay: twenty-six exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -37,7 +37,8 @@ pub struct Edit {
 /// gained its `destroy_tls` with them), the five of plan 09-09 (`std::sync`'s
 /// futex-shaped primitives), the one of plan 09-10 (`std::time`), and the
 /// four of plan 09-11 (`std::process`, `std::io`'s pipes — and `std::env`'s
-/// arm with the module its iterator lives in).
+/// arm with the module its iterator lives in), and the two of plan 09-12
+/// (`std::net`'s conversations, and the host's name).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -183,6 +184,19 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/env/mod.rs",
         anchor: "cfg_select! {\n    target_family = \"unix\" => {\n        mod unix;\n        pub use unix::*;\n    }\n",
         replacement: "cfg_select! {\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    target_family = \"unix\" => {\n        mod unix;\n        pub use unix::*;\n    }\n",
+    },
+    // The network (plan 09-12, STD-03): TCP and UDP over the kernel's
+    // conversations.
+    Edit {
+        file: "src/sys/net/connection/mod.rs",
+        anchor: "    target_os = \"uefi\" => {\n        mod uefi;\n        pub use uefi::*;\n    }\n",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    target_os = \"uefi\" => {\n        mod uefi;\n        pub use uefi::*;\n    }\n",
+    },
+    // The host's name.
+    Edit {
+        file: "src/sys/net/hostname/mod.rs",
+        anchor: "    all(target_os = \"windows\", not(target_vendor = \"win7\")) => {\n        mod windows;\n        pub use windows::hostname;\n    }\n",
+        replacement: "    all(target_os = \"windows\", not(target_vendor = \"win7\")) => {\n        mod windows;\n        pub use windows::hostname;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::hostname;\n    }\n",
     },
 ];
 
@@ -382,8 +396,9 @@ mod tests {
     #[test]
     fn the_edits_are_the_plans() {
         // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
-        // 09-09's five, and plan 09-10's one.
-        assert_eq!(EDITS.len(), 24);
+        // 09-09's five, plan 09-10's one, plan 09-11's four, and plan
+        // 09-12's two.
+        assert_eq!(EDITS.len(), 26);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its
@@ -429,6 +444,8 @@ mod tests {
             "std/src/sys/process/r9/waitmsg.rs",
             "std/src/sys/pipe/r9.rs",
             "std/src/sys/env/r9.rs",
+            "std/src/sys/net/connection/r9.rs",
+            "std/src/sys/net/hostname/r9.rs",
         ] {
             assert!(files.join(rel).is_file(), "the overlay lacks {rel}");
         }
