@@ -141,6 +141,15 @@ path = "/amd64/bin/proctest"
 source = "rust"
 from = "target/std/x86_64/proctest.aout"
 
+# std::net over the kernel's /net conversations (plan 09-12, STD-03): a
+# TCP listener and client over IPv4 and IPv6, UDP datagrams with the
+# 52-byte header, and what has no verb refused.  Built by the same step
+# as rhello.
+[[file]]
+path = "/amd64/bin/nettest"
+source = "rust"
+from = "target/std/x86_64/nettest.aout"
+
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
 # segment calls.  Not a gate's stage: a measurement, run by hand through

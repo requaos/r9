@@ -1,0 +1,102 @@
+# Plan 09-12 — the RED (IG-V01), 2026-12-05T16:32Z
+# the overlay as it stood on main at f9dbfd3: sys/net has no r9 file at all — sys/net/connection/mod.rs's
+#   cfg_select! has no target_os = "r9" arm, so TcpStream, TcpListener, UdpSocket and lookup_host are
+#   connection/unsupported.rs's, every one of them `sys::pal::unsupported()` ("operation not supported on
+#   this platform"), and sys/net/hostname/mod.rs's arm is hostname/unsupported.rs's; the example's first
+#   check names it
+# kernel: this tree's own, built through the flake (nix build .#kernel-x64 → the store path
+#   /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip; no kernel byte changes in this plan —
+#   every file and verb the backend stands on is read in the kernel before its first line); image: the
+#   chain with the plan's manifest entry (/bin/nettest), built by cargo xtask image over the overlay as
+#   it stands (62 members, sha256 4b27d615f9bdc679b3b7b409c6fbea3d3dfc529bb520dd15403b522ab03b475b,
+#   chain.stage Sat Dec  5 16:31:55 GMT 2026)
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-12/net-scratch.expect: the prompt,
+#   the venue, then `/bin/nettest`
+# the venue, the first thing this plan's first guest showed: the chain image — the one every std gate
+#   boots — has no `bind` command and nothing attaches #I at /net, so /net is an empty directory there
+#   (`bind -a '#I' /net` is "can't exec"; `cat /net/ipifc/clone` is "does not exist").  The kernel's
+#   device answers by its own name, so the driver sets the loopback venue through #I0: the medium's
+#   first conversation cloned (`cat '#I0/ipifc/clone'`, which prints 0 and no newline), then one ctl
+#   write to each open of `#I0/ipifc/0/ctl` — the net-smoke fixture's own shape — and the self table
+#   read back.  Each line goes as one write: typed a character at a time, rc answered "token '=':
+#   syntax error" to `echo x=$x` and waited for more after a backquote assignment — the console's
+#   mis-delivery already on record (plan 09-01's first finding), met again here, not fixed.
+# the kernel's own lines at this boot: timer: 2496159000 Hz (pit 1193182 Hz reference), TscDeadline
+#   mode, armed; clock: 2026-12-05 16:31:56 UTC read once from the mc146818 RTC (epoch 1796488316),
+#   anchored to the TSC at 2496159000 Hz; #c/bintime answers 1796488316007172215 ns, 825049727 ticks,
+#   advancing; the first exec's own line — exec: entering ring 3 pc=0x2054fa sp=0x7fffffffef78
+#   path=/boot/boot argv=[boot]
+
+## the venue, as the guest printed it (the kernel's lines land mid-line in the capture; the raw tail follows)
+% cat '#I0/ipifc/clone'
+#I0: devip attached
+0process 6 exited: ""
+churngate: heap exit 1581888 33554432
+% echo bind loopback > '#I0/ipifc/0/ctl'
+devip: medium loopback bound
+process 7 exited: ""
+churngate: heap exit 1585152 33554432
+% echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'
+process 8 exited: ""
+churngate: heap exit 1585280 33554432
+% echo add ::1 /128 > '#I0/ipifc/0/ctl'
+process 9 exited: ""
+churngate: heap exit 1585280 33554432
+% cat '#I0/ipselftab'
+127.0.0.1                                     1 6u
+ffff:ffff:ffff:ffff:ffff:ffff:7fff:ffff       1 6b
+127.0.0.0                                     1 6b
+255.255.255.255                               1 6b
+::1                                           1 6u
+process 10 exited: ""
+churngate: heap exit 1585280 33554432
+
+## the guest's lines, read (the raw tail follows, and it is the authority)
+% /bin/nettest
+nettest: std::net over /net conversations
+nettest: FAIL tcp-echo-v4: bind: operation not supported on this platform
+process 11 exited: "1"
+%
+
+## what it says
+- The first check, `tcp-echo-v4`, begins as every socket does — `TcpListener::bind("127.0.0.1:0")` —
+  and the check ends there with the backend's words, exit 1: one clean line, by design: the program
+  takes a listener before it connects anything, so the RED is a refusal read and not a panic.
+- What stands behind that first refusal, read in the overlay as it is: `sys/net/connection/mod.rs`
+  selects `unsupported` for r9 (its `_` arm), so `TcpListener::bind` is `connection/unsupported.rs`'s
+  `unsupported()`; `TcpStream::connect`, `UdpSocket::bind`, `lookup_host` and `hostname` are the same.
+  The public `std::net` types compile — they are the same wrappers over the backend — and answer at
+  run time.
+- Fourteen checks never ran: TCP over IPv4 and over IPv6 in lockstep with the addresses mirrored and
+  `shutdown(Write)` the peer's end of file; a write past the kernel's send buffer; one listener
+  taking two connections in turn; a clone of a stream; a refused connect in the kind; the options the
+  kernel has and the refusals of what it has no verb for; UDP over IPv4 and over IPv6 with the
+  sender's address; a connected socket and its filter; a truncated datagram and the whole one after
+  it; eight datagrams in order and a burst of 32 measured; UDP's refusals; a name refused and a
+  literal resolved.
+- The host's name is not among them: `std::net::hostname` is unstable upstream (`gethostname`,
+  issue 135142), so a program written with ordinary std cannot call it.  The backend's `hostname`
+  is built (the plan's task), and nothing in the tree reaches it.
+- What stands behind the backend, read in the kernel before this plan's first line (nothing of it is
+  changed by the plan): a conversation lives while any of its ctl, data or err files is open
+  (`devip/conv.rs`: `inuse`, `conv_open`, `conv_close` — the last close closes a TCP one gracefully
+  and the FIN goes after the queued bytes); the clone's descriptor is the ctl, and a read of ctl is
+  the conversation's number in plain decimal; a ctl write is cut at 63 bytes and split on blanks;
+  `connect <ip>!<port>` blocks until the handshake answers — "connection refused", or "connection
+  timed out" at the bridge's own 120 s — and a failure before the handshake returns the conversation
+  to Idle; `announce <port>` takes any address, `announce <addr>!<port>` only the machine's own (an
+  unspecified address cannot be named); the `listen` open hands back the NEW conversation's ctl and
+  the peer is in its `remote`; `local` and `remote` read `%I!%d`: v4 as a dotted quad, IPnoaddr as
+  `::`; TCP reads answer "interrupted" to a pending note at the block arm, and a UDP read, a TCP
+  write, a connect and an accept have no such check; UDP's `headers` mode prefixes every datagram
+  with the 52-byte header, the ports big-endian and v4 mapped into 16 bytes; the socket holds eight
+  packets; the TCP socket is built without Nagle and without delayed ACKs; there is no non-blocking
+  mode, no poll and no peek.
+
+## the raw tail of the capture (target/ap-debug/p9-12/red-kvm.log, the last guest lines)
+% /bin/nettest
+nettest: std::net over /net conversations
+nettest: FAIL tcp-echo-v4: bind: operation not supported on this platform
+process 11 exited: "1"
+churngate: heap exit 1586688 33554432
+%
