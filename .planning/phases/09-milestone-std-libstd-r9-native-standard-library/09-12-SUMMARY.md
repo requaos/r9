@@ -2,24 +2,24 @@
 
 2026-12-05.  `std::net` works on r9: `TcpStream`, `TcpListener` and `UdpSocket` are
 conversations of the kernel's ip device (ip(3)), reached through the floors and nothing
-else.  The plan is in three pieces, and only the first is on `main`:
+else.  The plan was executed in three pieces and landed whole the same day, at the owner's
+word ("Please land the kernel fix"); all of it is on `main`, and none of it is pushed:
 
-- **The std half** — the RED (`354033e`), then the backend (`2e0376e`), on
-  `main` and not pushed.
-- **The kernel half** (`b9da6f6`, the branch `plan-09-12-devip-lost-wake`, not on
-  `main`): the plan found two defects in the kernel, each observed in a held guest before
-  it was touched.  `port`'s rule is that a kernel change is shown as a diff and lands at
-  the owner's word; the diff is `09-12-DEVIP-LOST-WAKE-DIFF.patch` (it applies to
-  `main`'s tree), the readings `09-12-KERNEL-RED.log`.  **It waits for the word.**
-- **The leg** (`55d9489`, the branch `plan-09-12-net-leg` — the kernel branch with the
-  backend's commit cherry-picked and the leg on top): the std gate's 4i and the docs.  It
-  lands after the kernel half, because on `main`'s kernel nettest's fifteen checks do not
-  always end (K1 below: by the image, one boot in two, in three and in fourteen — and for
-  the hunt image, five in ten).
+- **The std half** — the RED (`354033e`), then the backend (`1be878c`).
+- **The kernel half** (`b9da6f6`): the plan found two defects in the kernel, each observed in a
+  held guest before it was touched.  `port`'s rule is that a kernel change is shown as a diff
+  and lands at the owner's word; the diff is `09-12-DEVIP-LOST-WAKE-DIFF.patch` (it applied
+  to `main`'s tree before the landing), the readings `09-12-KERNEL-RED.log`.
+- **The leg** (`6e1e3fa`): the std gate's 4i and the docs.  It lands after the kernel half,
+  because on the kernel before it nettest's fifteen checks do not always end (K1 below: by
+  the image, one boot in two, in three and in fourteen — and for the hunt image, five in
+  ten).
 
-Nothing here is marked finished.  STD-03 stays unticked and the roadmap's 09-12 unchecked
-until the kernel half and the leg are on `main`: the records say what is built and
-verified, and where each piece waits.
+The landing kept the kernel commit's hash (`main` was replayed onto its branch) and the
+RED's; the backend, the records and the leg have new ones (`2e0376e` became `1be878c`,
+`6546356` became the records' commit, `55d9489` became `6e1e3fa`).  STD-03 is ticked and the
+roadmap's 09-12 checked on the landed tip, verified from a clean worktree (Verification, the
+last paragraph).
 
 ## What was built
 
@@ -229,7 +229,7 @@ where `main` slept.  It was never committed.
 
 ## Verification
 
-**The std half (`2e0376e`)**: `cargo xtask check`, `clippy` and `test` green (the
+**The std half (`2e0376e` before the landing, `1be878c` on `main`)**: `cargo xtask check`, `clippy` and `test` green (the
 host suites 1,598 passed, 0 failed, 4 ignored; the overlay's lints clean); the image built
 with the std and without a warning; the std gate's 146 stages under KVM; nettest's fifteen
 checks in 12 boots of 12 under the kernel branch's first build.  On `main`'s own kernel the
@@ -260,11 +260,15 @@ same program passes and, in about one boot of ten, a read sleeps past its wake �
   waited for 103 s of ticks).  On `main`'s kernel the same reading was
   `NET_DEADLINE = 113600`, `STACK_DEBT = 0`.
 
-**The leg (`55d9489`)**, in the integration worktree: the std gate's 174 stages under
+**The leg (`55d9489` on its branch, `6e1e3fa` on `main`)**, in the integration worktree: the std gate's 174 stages under
 KVM in 2 runs and under TCG in 1 (146 before the leg; 28 added — the venue's 8, the
 banner, the fifteen checks, the two measurements read by shape, the pass and the prompt),
 the time to live 255 and 8 of the burst's 32 in each; `cargo xtask check`, `clippy` and
 `test` green (1,598 passed, 0 failed, 4 ignored).
+
+**The landed tip (`6e1e3fa`)**, from a clean worktree at `main`'s tip: `cargo xtask check`, `clippy`
+and `test` green (1,598 passed, 0 failed, 4 ignored), and the std gate's 174 stages under KVM
+twice and TCG once — the time to live 255 and 8 of the burst's 32 in each.
 
 **Not run**: CI — nothing of the plan is pushed.
 
@@ -355,11 +359,11 @@ owner's to change or the std's to document; **the owner's call**.
 
 ## Open
 
-- **The kernel half waits for the owner's word**, and the leg after it.  At the word:
-  `git rebase plan-09-12-devip-lost-wake main` lands the kernel commit with its hash and
-  replays `main`'s commits on top; then the leg's commit is cherry-picked onto `main`, the
-  std gate run there under KVM and TCG, and all of it pushed at a word of its own —
-  nothing of the plan is pushed today.
+- **Landed (2026-12-05) at the owner's word ("Please land the kernel fix"), not pushed.**  `git rebase
+  plan-09-12-devip-lost-wake main` kept the kernel commit's hash and replayed `main`'s
+  commits on top; the leg's commit was cherry-picked onto `main`; the landed tip ran the std
+  gate there under KVM twice and TCG once from a clean worktree.  A push needs a word of its
+  own.
 - Not measured: a note posted to a thread blocked in a TCP read (whether `pread` answers
   "interrupted" as the code says); the conversation cap at its limit; a UDP listener read
   through spawned convs.
