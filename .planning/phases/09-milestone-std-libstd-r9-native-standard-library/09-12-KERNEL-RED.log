@@ -1,0 +1,133 @@
+# Plan 09-12 — the kernel's two findings, as a held guest showed them (2026-12-05)
+#
+# The guest: q35, -smp 2, 1024M, KVM; the chain image with nettest and its debug
+# markers; the kernel = main's own (the store path in kernel-path.txt: no kernel byte
+# changed).  The loopback venue through #I0.  The driver (net-hold.expect) holds the
+# guest when a stage's 45 s pass without nettest's next line, until /tmp/r9go exists;
+# QEMU ran under target/ap-debug/qemu-gdb-wrapper.sh (a gdb stub on /tmp/ss-gdb.sock);
+# the readings were taken with gdb 17.2 from the store and netdump.py / socks.py.
+#
+# The tallies before any fix, each a count of boots in which nettest did not end:
+#   the marker-free image      1 hang in 2  (the other boot was the copy_from_slice
+#                                            panic in the test, since fixed)
+#   the coarse-marker image    1 hang in 3
+#   the fine-marker image      1 hang in 14  (hold-c boot 8 — the reading below)
+#   the hunt image (1 MiB echo, what the hunt series boots from then on)
+#                              5 hangs in 10
+# Two checks of the kernel's hung: tcp-echo-v4 (twice — at its start, and after round 16)
+# and tcp-try-clone (the reading below).  (A third, udp-burst, was the test's own: a
+# barrier lent to a scoped thread from the stack the fork copies.)
+#
+# FINDING K1 — a lost wake in devip's blocking loops.
+#   pid 16, the server thread of tcp-try-clone, is in tcp_read_data, on the rendezvous,
+#   with the peer's FIN received and its buffer empty: state=CloseWait rx_len=0 rx_fin=true.
+#   The loop's own EOF arm would answer at once.  Every such loop ran
+#       probe -> drive -> RE-PROBE -> register the waker -> block
+#   and smoltcp 0.14.0's wakers are one-shot and edge-fired by the producer alone
+#   (socket/tcp.rs fires rx_waker at 2246 on received data and at 1429 on a state
+#   change; socket/udp.rs at 532 on a datagram; WakerRegistration::wake TAKES the
+#   waker).  The FIN landed on the other CPU between this read's re-probe and its
+#   register_recv_waker: it fired a waker slot that was empty, and nothing re-fires
+#   one for what the socket already holds.
+#
+# FINDING K2 — x86_64's net sweep was handed the tick count against a deadline in
+#   milliseconds (why nothing rescued the sleeper above).
+#   NET_DEADLINE = 113600   the stack's clock is timer::millis() since 2026-11-29
+#                           (instant_to_ticks = at.total_millis())
+#   TICKS       = 48442     read at 12:39:26 EST, 484 s after the 12:31:13 boot —
+#                           the 100 Hz tick count, ten milliseconds each
+#   x86_64/src/platform/q35/timer.rs:  port::devip::stack::tick_check(prev + 1);
+#   tick_check(now) returns while now < deadline: passed 1136 s after boot, ten
+#   times late.  In this guest the deadline had been due 370 s before the reading,
+#   three TimeWait sockets whose Close timer expired at 113.6 s (expires_at micros
+#   113600000) were still in the linger list, and pid 16 — in NET_WAITERS the whole
+#   time (STACK_DEBT = 0: no wake recorded) — was never swept.  The 2026-11-29 fix
+#   corrected the clock the stack reads and left the number the sweep is handed.
+#   aarch64's tick is 1 ms, so its tick count is that clock already.
+#
+# Under the fix, read the same way (a quiet guest 30 s after nettest passed): the
+# sweep has seen the deadline pass and recorded the debt — STACK_DEBT = 1, with
+# NET_DEADLINE = 10340 on the first tree that carried the fix and = 0x2846 (10310)
+# on the committed one (the lines are at the end of this file), where main's kernel
+# would have waited for 103 s of ticks.  And the hunt series ends 24 boots of 24.
+#
+# ----------------------------------------------------------------------------
+## the guest's last lines before it was held (the capture, its line endings trimmed)
+nettest: ok tcp-two-in-turn
+process 15 exited: ""
+
+churngate: heap exit 2938880 33554432
+
+net-hold: HUNG — holding the guest until /tmp/r9go exists
+== rc=1 iso in /home/req/code/r9/target/ap-debug/p9-04/run.xyJwG3
+
+# ----------------------------------------------------------------------------
+## the processes (netdump.py through the stub; the frames nearest sp are the live
+## ones — a reused kernel stack keeps older ones above)
+pid 16 slot 5 Blocked   kproc=false blk_kernel=true wake_pending=0 family=core::option sleep_until=0 alarm_at=0 name='��\x00�S�\x00'
+    user pc=0x21ec83 sp=0x7ffffeffebb8 (std::sys::pal::r9::raw::sys4 + 15 in section .text of /home/req/code/r9/target/std/x86_64/x86_64-unknown-r9/de)
+    kernel stack from saved sp 0xffffffff86e2f6b8 (the frames nearest sp are the live ones; a reused stack keeps older ones above):
+          +0 x86_64::proc::sched + 561 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +112 port::smp::rank_watch::release + 48 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +176 <smoltcp::socket::tcp::Socket>::recv_slice + 98 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +256 port::devip::proto::tcp_read_data + 1637 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +432 x86_64::proc::pipe_current_pid in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +464 x86_64::proc::current_fd_resolve + 160 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +472 x86_64::proc::pipe_wake in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +480 x86_64::proc::note_pending in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +528 <ds::tpht::flattened::FlattenedTphtShard<2, ds::tpht::NoProbe, port::framestore::FrameStore<x86_64::maplog::ArchFrames>>>::lookup::<<ds::tpht::growing::Table<2, port::framestore
+        +544 x86_64::proc::pipe_block_current in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +552 x86_64::proc::note_pending in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +672 <port::globalalloc::global::GlobalQuickAlloc as core::alloc::global::GlobalAlloc>::alloc + 39 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/k
+        +768 port::devip::read + 4182 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +816 <port::dat::Chan>::op_clone + 88 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +880 <port::proclog::ProcLog<x86_64::proc::MappingRecord, x86_64::maplog::ArchFrames, x86_64::maplog::Procs>>::get + 187 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz
+        +896 <port::palloc::PageAlloc>::pin_frame + 44 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+        +976 <ds::tpht::growing::GrowingTpht<2, port::framestore::FrameStore<x86_64::maplog::ArchFrames>>>::lookup + 134 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-ke
+       +1152 <x86_64::proc::Proc>::fd_op_ref + 237 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +1232 <x86_64::proc::Proc as x86_64::usermem::UserAddressSpace>::leaf_holds + 16 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +1296 x86_64::usermem::pin_user_span::<x86_64::proc::Proc> + 956 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +1456 x86_64::syscall::sys_pread + 1433 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +1552 <port::proclog::ProcLog<x86_64::proc::MappingRecord, x86_64::maplog::ArchFrames, x86_64::maplog::Procs>>::get + 187 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz
+       +1568 <port::palloc::PageAlloc>::pin_frame + 44 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +1752 <port::proclog::ProcLog<x86_64::proc::MappingRecord, x86_64::maplog::ArchFrames, x86_64::maplog::Procs>>::get + 187 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz
+       +1768 <port::palloc::PageAlloc>::pin_frame + 44 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +2048 x86_64::syscall::entry + 492 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+       +2160 x86_64::trap::syscallentry + 156 in section .text of /nix/store/c3d1davsfmirs3gd2bdvfrq0kyx0vz4h-r9-kernel-x64-wip/kernel-x64.elf
+    wait_records len=0
+    (rgrp: No symbol 'port::mcslock::Lock' in current context)
+
+== devip conversations
+
+## the conversations and the waiter set
+tcp    0 inuse=1 Announced  l=127.0.0.1!33706 r=any!0 headers=0 sock=0(none) sel=Loopback announcer=core::option::Op dataq=0 hangup=core:: waiters=[16]
+tcp    1 inuse=0 Idle       l=any!0 r=any!0 headers=0 sock=0(none) sel=Loopback announcer=core::option::Op dataq=0 hangup=core:: waiters=[]
+tcp    2 inuse=1 Connected  l=127.0.0.1!33706 r=127.0.0.1!59283 headers=0 sock=1(some: handle below) sel=Loopback announcer=core::option::Op dataq=0 hangup=core:: waiters=[16]
+  NET_WAITERS   pids=[16] dropped=0
+  PENDING_WAKES pids=[] dropped=0
+  NET_DEADLINE=0x1bbc0  STACK_DEBT=0
+
+# ----------------------------------------------------------------------------
+## the sockets (socks.py; lines cut at 170 columns)
+linger (4): [130, 128, 0, 131]
+handle 0: Tcp
+   raw rx_waker: smoltcp::socket::waker::WakerRegistration {waker: core::opti
+   tcp state=TimeWait rx_len=0 tx_len=0 rx_fin=true rx_waker=core: tx_waker=core:
+      timer=smoltcp::socket::tcp::Timer::Close{expires_at: smoltcp::time::Instant {micros: 113600000}}
+      local_seq_no=smoltcp::wire::tcp::SeqNumber (473381515)
+      remote_seq_no=smoltcp::wire::tcp::SeqNumber (811828848)
+      remote_last_seq=smoltcp::wire::tcp::SeqNumber (473381515)
+      remote_last_ack=core::option::Option<smoltcp::wire::tcp::SeqNumber>::Some(smoltcp::wire::tcp::SeqNumber (811828848))
+      tuple=core::option::Option<smoltcp::socket::tcp::Tuple>::Some(smoltcp::socket::tcp::Tuple {local: smoltcp::wire::ip::Endpoint {addr: smoltcp::wire
+handle 1: Tcp
+   raw rx_waker: smoltcp::socket::waker::WakerRegistration {waker: core::opti
+   tcp state=CloseWait rx_len=0 tx_len=0 rx_fin=true rx_waker=core: tx_waker=core:
+      timer=smoltcp::socket::tcp::Timer::Idle{keep_alive_at: core::option::Option<smoltcp::time::Instant>::None}
+      local_seq_no=smoltcp::wire::tcp::SeqNumber (-52921132)
+
+# ----------------------------------------------------------------------------
+## the committed kernel, read the same way after nettest passed and 30 s of quiet
+## (k2-read.sh; k2-final-kernel.netdump.out)
+  NET_WAITERS   pids=[] dropped=0
+  PENDING_WAKES pids=[] dropped=0
+  NET_DEADLINE=0x2846  STACK_DEBT=1
