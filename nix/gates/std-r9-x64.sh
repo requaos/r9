@@ -54,10 +54,13 @@
 #     the host (xtask's `futex_waiters`), so here a lost waiter is a
 #     stage's TIMEOUT and nothing else;
 #   * `/bin/timetest` — the image's seventh r9-built member, its fifth with
-#     std — carries the time leg (plan 09-10, STD-06): 9 checks of
+#     std — carries the time leg (plan 09-10, STD-06): 11 checks of
 #     `std::time` on the kernel's two clocks — `Instant` is the time-stamp
 #     counter at the rate the kernel publishes in the Tos, `SystemTime` is
-#     `#c/bintime`'s nanoseconds since the epoch.  The driver judges the
+#     `#c/bintime`'s nanoseconds since the epoch — and of the kernel's
+#     three writes to that file (cons(3): a set, a trim over a period,
+#     the clock's rate; the clock left where it was found).  The driver
+#     judges the
 #     readings itself: the shortest of five 100 ms sleeps as each clock
 #     read it (80 to 120 ms under KVM; the late bound 133 under TCG, where
 #     a shared runner's load can hold every sleep), and the wall clock's
