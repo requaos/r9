@@ -203,7 +203,12 @@ until the plan named.
   long as the kernel's tick rounds it (10 ms on x86_64), and no shorter
   wait than a tick is meaningful.  A timed park's wake is a note, so
   the first timed wait of a thread installs the floor's one handler.
-  `recv_timeout` and every `Instant` are ahead.
+  `recv_timeout` and every `Instant` are ahead.  *(Lifted by plan 09-10,
+  2026-12-05: `Instant` is the TSC at the rate the kernel publishes in the
+  Tos, and `recv_timeout` works; the timed park keeps this backend's shape
+  — the `Duration` that remains is computed from `Instant` upstream and
+  slept as one `sleep(2)` — so a timeout is still as long as the tick
+  rounds it, and its wake is still a note.)*
 - **A waiter that dies between queueing and its syscall leaves its
   node.**  Nothing of the image sends a thread a note, but a fault or
   the console's interrupt in that window would: the next waker of that
@@ -255,7 +260,8 @@ until the plan named.
   (`RFFDG` against the shared group that is built) is the owner's to
   settle.
 - Plan 09-10: `std::time` — and with it `recv_timeout`, `Instant`, and
-  whether a timed park stays a note.
+  whether a timed park stays a note.  *(Done 2026-12-05,
+  `09-10-SUMMARY.md`: the timed park stays a note.)*
 - aarch64: the backend is x86_64's alone until plan 09-14.
 - The push: every commit of Phase 9 since `697211a` rides with the next
   push word.

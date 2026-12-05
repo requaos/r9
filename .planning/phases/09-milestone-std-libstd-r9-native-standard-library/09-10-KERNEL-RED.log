@@ -1,0 +1,37 @@
+# Plan 09-10 — the kernel half's RED (IG-V01), 2026-12-05T05:29Z
+# the kernel as it stands on main at b80c395 (the supply of plan 09-09, target/ap-debug/p9-09/supply-kernel2: no
+#   kernel byte differs from that commit): #c/bintime is 0444 and its write answers "devcons: bintime is read-only"
+#   (plan 09-04: "the donor's three writes are not served"); image: the chain of the kernel half's branch, whose
+#   timetest carries the two checks of the writes (8dfdd66)
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-10/time-scratch.expect: the prompt, then `/bin/timetest`
+# the kernel's own lines at this boot (the rate tos->cyclefreq carries; the RTC read once; #c/bintime answering)
+
+## the kernel's lines
+timer: 2496155500 Hz (pit 1193182 Hz reference), TscDeadline mode, armed
+clock: 2026-12-05 05:29:20 UTC read once from the mc146818 RTC (epoch 1796448560), anchored to the TSC at 2496155500 Hz
+clock: nsec() answers 1796448560000569256
+clock: #c/bintime answers 1796448560007282073 ns, 1156725930 ticks at 2496155500 Hz, then 1796448560009283816 ns and 1161722592 ticks two milliseconds on — advancing
+
+## the guest's lines, from the typed command to the process's exit (the kernel's exit lines stand between the program's)
+% /bin/timetest
+
+timetest: two clocks, the TSC and #c/bintime
+timetest: measured five 100 ms sleeps as 95.2 101.6 101.4 102.0 101.6 ms by Instant: shortest 95.2
+timetest: ok instant-advances
+timetest: ok instant-never-goes-back
+process 7 exited: ""
+
+timetest: ok instant-arith-is-durations
+churngate: heap exit 2365952 33554432
+
+timetest: ok instant-elapsed
+timetest: measured SystemTime is 1796448560 s past the epoch (SystemTime { tv_sec: 1796448560, tv_nsec: 784943958 })
+timetest: ok systemtime-past-2020
+timetest: measured five 100 ms sleeps as 101.1 101.9 101.9 101.3 101.6 ms by SystemTime: shortest 101.1
+timetest: ok systemtime-advances
+timetest: ok systemtime-arith
+timetest: FAIL bintime-writes: open #c/bintime to read and write: devcons: user/pid/random/urandom/bintime are read-only (os error 1)
+process 6 exited: "1"
+
+# The nine checks of the std half pass, as on main; the first of the kernel half's two fails at its first step — the
+#   open for writing — and the program exits 1: the two checks that prove the writes could not run.
