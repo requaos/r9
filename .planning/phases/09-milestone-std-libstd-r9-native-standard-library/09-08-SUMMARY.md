@@ -258,6 +258,9 @@ turn the answer into the count.
 None of these is corruption observed; each is a limit of this plan until
 the plan named.
 
+> **2026-12-04, later — the first limit below is lifted**, by plan 09-09 (`7d742c7`): the locks park
+> in the kernel's rendezvous (`09-09-SUMMARY.md`).  The rest of the list stands.
+
 - **No park (09-09).**  `std`'s `Mutex`, `RwLock`, `Condvar` and `Once`
   are the single-threaded ones, shared by the family as statics: two
   threads that contend on one meet an assert, and the second dies alone.
@@ -331,7 +334,9 @@ the plan named.
 
 ## Open
 
-- STD-04's tick is the owner's, after plan 09-09 gives `std::sync` its park.
+- STD-04's tick is the owner's — plan 09-09 gave `std::sync` its park (2026-12-04, `7d742c7`); what
+  the line leaves is the descriptor group's wording, `RFFDG` against the shared group that is
+  built.
 - The kernel finding above — fixed 2026-12-04 (the note under *Findings
   for the kernel*): the family's break refuses.
 - A processor count the kernel names, for `available_parallelism` — answered
