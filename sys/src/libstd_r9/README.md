@@ -6,9 +6,9 @@ libc — for programs that run on r9 as Plan 9 `a.out`.
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and fourteen exact-string edits to
+over `std`'s own tree (`overlay/files/`), and nineteen exact-string edits to
 `std`'s dispatch files, each selecting an r9 arm (the nine of plan 09-01,
-the three of plan 09-07, the two of plan 09-08).  The backends speak
+the three of plan 09-07, the two of plan 09-08, the five of plan 09-09).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -18,8 +18,9 @@ reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-li
 sys/src/libstd_r9/
 ├── overlay/files/std/src/sys/   the r9 backends, path-for-path with std's tree
 │   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point; a
-│   │                            thread's spawn and join), mod.rs, os.rs,
-│   │                            r9err.rs (the error table)
+│   │                            thread's spawn and join), futex.rs (std's
+│   │                            futex over rendezvous), waiters.rs (its queue),
+│   │                            mod.rs, os.rs, r9err.rs (the error table)
 │   ├── alloc/r9.rs              dlmalloc over brk_
 │   ├── fs/r9.rs                 std::fs: files, directories, stat(5) records
 │   ├── io/error/r9.rs           io::Error from errstr
@@ -81,15 +82,28 @@ work: a thread is a process the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT)`
 — the family shares its heap and its statics; each thread has a stack of
 its own (a `memory` segment with a read-only guard page below it) and a
 thread-local table of its own, found through the pointer in the top of
-its Tos page; a join is a rendezvous on a packet of the shared heap.
-Until plan 09-09 gives `std`'s mutexes a park, threads must not contend
-on them (two threads printing at once meet on the standard output's
-lock), and a thread that panics dies alone while its joiner waits.
+its Tos page; a join is a rendezvous on a packet of the shared heap; a
+thread that panics dies alone while its joiner waits.
 `available_parallelism` reads `#c/sysstat` — Plan 9's file (cons(3))
 since 2026-12-04: one line per processor, ten numbers each, and nothing
 else, a write resetting the counts — and answers the number of lines.  The
 example `thrtest` is the gate's leg (16 checks, a guard-page death named
 by pid among them).
+
+**Sync (plan 09-09, STD-04).**  `std::sync` works: the mutexes, the
+condition variables, `Once`, the channels and the thread parker are
+upstream's futex-shaped locks, compiled as they are over
+`pal/r9/futex.rs`.  A waiter sleeps in the kernel's rendezvous on a tag
+only it uses — the kernel's rendezvous is symmetric, so a shared tag
+would pair two waiters — and a waker finds it in a queue keyed by the
+futex's address (`pal/r9/waiters.rs`: plain memory under one spin lock).
+A timed park is a `sleep(2)` its waker ends with a note to
+`/proc/<pid>/note`, answered by the floor's one handler; no clock is read,
+so a timeout is as long as the kernel's tick rounds it, and
+`std::time::Instant` comes with plan 09-10.  The queue is tested on the
+host (`xtask/tests/futex_waiters.rs` compiles the file by path), because
+in a guest a waiter the queue drops is only a hang.  The example
+`synctest` is the gate's leg (11 checks).
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

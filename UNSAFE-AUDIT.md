@@ -964,16 +964,17 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of) | 3 (17 since `09-08`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
-| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature) | 0 | 2 | — | the same |
+| `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
-| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`) | 0 | 0 | — | forbid unsafe code |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
-the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below) —
+the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below;
+60 blocks, 25 fns and 5 impls since plan `09-09`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -1247,6 +1248,42 @@ sibling's attached segment above the family's break would be mapped over, page b
 a growth.  The thread stacks hang from the top of the heap's room — `USTOP` less their
 size, some 128 TiB above any heap a machine could back — so no thread of this backend
 reaches it.
+
+### Sync delta — `std::sync` over the kernel's rendezvous (Phase 9, 2026-12-04; `09-09`)
+
+Measured on the tree with plan 09-09 by the same scanner (`sites`, `undocumented` — the
+last empty).  The floors are the five they were; what moved:
+
+- **`pal/r9/raw.rs`** (24 → 27 blocks, 9 → 10 unsafe fns): the notes' three.  `notify`,
+  safe: the kernel is told the handler's address (a block); `noted`, safe: the action as
+  the int it is (a block); `note_taken`, the handler's body in Rust — the kernel's message
+  read as `ERRMAX` bytes ending in a NUL, which `deliver_notes` writes before it enters the
+  handler (a block).  The naked `note_handler` is the unsafe fn: the kernel enters it with
+  the `Ureg*` in BP and the message's address at SP+16, it moves the message to the first
+  argument and calls `note_taken`; its contract is a `# Safety` section.
+- **`pal/r9/mod.rs`** (0 → 1 block, + 1 unsafe impl): `Locked`, the spin lock the sync
+  backend's waiter queue stands on — no lock of `std` can be under `std`'s own locks.  Its
+  `lock` hands the data behind it to the caller's closure (a block), released on the
+  closure's return; `Sync` for `Locked<T>` where `T: Send`, the data reached only between
+  that acquire and its release.
+- **`pal/r9/futex.rs` and `pal/r9/waiters.rs` hold none** (`#![forbid(unsafe_code)]`): the
+  futex and its queue are plain memory over `raw`'s `rendezvous`, `sleep`, `notify`,
+  `noted`, `open`, `pwrite` and `close`.  The queue is compiled on the host too
+  (`xtask/tests/futex_waiters.rs`, seven checks: it was red on the removal that dropped
+  the waiters behind a woken one).
+- **The kernel**: no byte changed.
+- **The example** (`sys/src/libstd_r9/examples/synctest`, the gate's leg) is a program with
+  `std`, not a floor: it holds no `unsafe` at all.
+- **The overlay's totals**: 60 unsafe blocks, 25 unsafe fns, 5 unsafe impls, 1 extern block,
+  1 `global_asm!` (56, 24 and 4 before the plan).
+
+What it leaves open (none of it corruption observed; each is a limit of this plan, to the
+plan's summary): the waiter queue's nodes come from the family's heap, so a thread killed
+holding `Locked` — nothing under it can fault but a stack's guard — leaves every lock of
+the family asleep for good; a waiter that dies between its queueing and its syscall — a
+fault, or the console's interrupt — leaves its node, and the next waker of that futex
+takes it and parks on a tag nobody will come to; and a thread that panics still dies
+alone.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,

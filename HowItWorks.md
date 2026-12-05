@@ -240,7 +240,7 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  fourteen exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
+  nineteen exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
   selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
@@ -248,8 +248,8 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals with a table per thread, descriptors 0–2
   for the standard streams, the `[argc][argv…]` block for the arguments.
-  Time, the network, processes and `sync` are still `std`'s `unsupported`
-  backends: the plans that follow (09-09 to 09-12).
+  Time, the network and processes are still `std`'s `unsupported`
+  backends: the plans that follow (09-10 to 09-12).
 - **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
   read and written by `pread` and `pwrite` at offset −1 (the stream) and
   moved by `seek`; `OpenOptions` keeps std's meanings against the
@@ -285,11 +285,32 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   256-slot table per thread, found through the pointer in the top eight
   bytes of the thread's own Tos page (the kernel writes nothing there; two
   host tests pin it), the family's destructors in one list and run at a
-  thread's exit.  Until plan 09-09 `std`'s mutexes are single-threaded
-  ones — threads must not contend on them — and a panicking thread dies
-  alone.  The gate's leg is `/bin/thrtest` (fifteen checks); its last is a
+  thread's exit.  A panicking thread dies alone.  The gate's leg is
+  `/bin/thrtest` (sixteen checks); its last is a
   detached thread descending past its guard: the kernel names its death by
   the pid the program printed, and the family goes on to pass.
+- **Sync** (`pal/r9/futex.rs`, `pal/r9/waiters.rs`, plan 09-09): `std`'s
+  mutexes, condition variables, `Once`, the channels and the thread parker
+  are upstream's futex-shaped locks, compiled as they are over a futex of
+  r9's own.  The kernel's `rendezvous(2)` is symmetric — of two callers
+  on one tag the first sleeps and the second wakes it — so no tag is
+  shared: every waiter sleeps on a tag only it uses (a counter's; the
+  join's are heap addresses), and a waker finds its waiter in a queue
+  keyed by the futex's address — plain memory under one spin lock
+  (`Locked`, the floor's one unsafe thing), a FIFO of heap nodes a wake
+  takes the first unpicked of.  A waiter queues before its last look at
+  the futex and a waker changes the futex before it looks at the queue,
+  both through the lock, so no wake is lost between them; a waker that
+  arrives before its waiter's syscall parks on the tag, and the waiter
+  wakes it.  A timed park cannot be rendezvous, which no note interrupts:
+  the waiter sleeps its timeout and the waker posts it a note
+  (`/proc/<pid>/note`), the floor's one handler answering "go on".  No
+  clock is read (plan 09-10), so a timeout is one `sleep(2)` as long as
+  the kernel's tick rounds it.  The queue is compiled on the host too
+  (`xtask/tests/futex_waiters.rs`): a node owns the rest of its queue, and
+  a removal that did not put the rest back once left threads parked in
+  the kernel with no node to wake them.  The gate's leg is
+  `/bin/synctest` (eleven checks).
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
