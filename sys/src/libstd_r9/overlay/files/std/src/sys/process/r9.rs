@@ -68,15 +68,14 @@
 //! as its exit message.  Nothing makes a child proof against catching the
 //! note, as nothing does on Plan 9.
 //!
-//! One window is the kernel's to close, and this kernel has it open: a
-//! kill posted at once after the spawn can be dropped.  The exec's
-//! close-on-exec sweep is what ends the spawn, and the exec resets its
-//! note machinery after that sweep (`x86_64/src/exec.rs`:
-//! `exec_replace` — the donor's `sysexec` clears the queue too), so a
-//! note queued in between is dropped with the old image's.  Measured
-//! there: 23 of 40 kills posted at once were lost, none posted 200 µs
-//! or later (`proctest`'s kill check has its sleeper say it is asleep
-//! first).  The order is the kernel's to change.
+//! One window was the kernel's, and the kernel closed it (plan 09-11's
+//! kernel half): the exec's close-on-exec sweep is what ends the spawn,
+//! and the exec used to reset its note machinery after that sweep
+//! (`x86_64/src/exec.rs`: `exec_replace` — the donor's `sysexec` clears
+//! the queue too), so a kill posted at once was dropped with the old
+//! image's notes — 23 of 40 measured.  The reset now stands before the
+//! sweep, on both architectures, and `proctest`'s `kill-at-once` check
+//! posts twenty kills at once, each the child's end.
 
 #![forbid(unsafe_code)]
 
@@ -695,8 +694,8 @@ impl Process {
     /// even be read — and a kill asked for after the wait is answered as
     /// done, as the unix backend answers it.
     ///
-    /// Posted at once after the spawn, it can be dropped by the exec
-    /// (this module's "A kill").
+    /// Posted at once after the spawn, it is the child's end (this
+    /// module's "A kill").
     pub fn kill(&mut self) -> io::Result<()> {
         if self.status.is_some() || self.slot.exited().is_some() {
             return Ok(());

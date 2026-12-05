@@ -356,9 +356,13 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   `io::pipe()` is `pipe(2)`: two 4 KiB queues.  A thread's stack is attached
   with `SG_CEXEC`, so an exec'ing child releases every thread's stack.
   The gate's leg is `/bin/proctest` (thirteen checks), run after the exit
-  sweep; a kernel line per exec (`exec: releasing N attached segment(s)`)
-  and one window of the kill — a note the exec's reset drops — are the
-  plan's two findings for the kernel (`09-11-SUMMARY.md`).
+  sweep.  A kill posted at once after the spawn is the child's end since
+  the plan's kernel half: the exec resets its note machinery before its
+  close-on-exec sweep (it stood after it, and dropped 23 of 40 such
+  kills with the old image's notes), and `proctest`'s fourteenth check
+  posts twenty.  A kernel line per exec
+  (`exec: releasing N attached segment(s)`) and what a spawn costs are
+  the plan's findings for the kernel (`09-11-SUMMARY.md`).
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named

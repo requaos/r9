@@ -1346,10 +1346,11 @@ last empty; `cargo xtask test`, below).  The floors are the five they were; what
   message read back, `/env` and the pipes are plain memory over `raw`'s calls.  The wait
   message is compiled on the host too (`xtask/tests/process_waitmsg.rs`, seven checks,
   the kernel's own `quote_status` copied as the oracle).
-- **The kernel**: no byte changed by the std half.  (The plan's kernel half — the exec's
-  note reset moved above its close-on-exec sweep, so a kill posted at once after a spawn
-  is not dropped — is shown to the owner as a diff first, as `port`'s rule is;
-  `09-11-SUMMARY.md` says where it stands.)
+- **The kernel** (the plan's kernel half, this branch — shown to the owner as a diff
+  first, as `port`'s rule is): `x86_64/src/exec.rs` and `aarch64/src/exec.rs` move five
+  statements, the exec's note reset, from after the close-on-exec sweep to right before
+  it, where nothing above can still fail.  No `unsafe` was added or moved: the two files
+  hold the blocks they held.
 - **The example** (`sys/src/libstd_r9/examples/proctest`, the gate's leg) is a program with
   `std`, not a floor: it holds no `unsafe` at all.
 - **The overlay's totals**: 66 unsafe blocks, 28 unsafe fns, 5 unsafe impls, 1 extern
@@ -1357,9 +1358,8 @@ last empty; `cargo xtask test`, below).  The floors are the five they were; what
 
 What it leaves open (none of it corruption observed; each is a limit of this plan, to the
 plan's summary): the child between its fork and its exec runs on a copy of a stack another
-thread (the waiter) was running on a moment before, as the unix backend's child does; a
-kill posted at once after the spawn can be dropped by the kernel's exec, which resets its
-notes after its close-on-exec sweep; and a spawn costs the fork's eager copy of the
+thread (the waiter) was running on a moment before, as the unix backend's child does; and
+a spawn costs the fork's eager copy of the
 parent's image — 7 ms and more with every page the parent has touched.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:

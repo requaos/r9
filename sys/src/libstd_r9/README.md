@@ -145,12 +145,14 @@ awaits it and puts the status where the `Child` finds it.  A status is the
 exit message (D-06): empty is the code 0, a decimal the code, anything
 else a message (`process/r9/waitmsg.rs`, compiled on the host too:
 `xtask/tests/process_waitmsg.rs`).  `Child::kill` writes the note `kill` to
-`/proc/<pid>/note`; one window of that is the kernel's, and the module's
-doc has the measurement.  `Command::output()` drains two pipes with two
-threads.  `std::env` is `/env`: a variable is a file, read whole (a NUL
+`/proc/<pid>/note`, and a kill posted at once after the spawn is the
+child's end: the kernel's exec resets its note machinery before its
+close-on-exec sweep (plan 09-11's kernel half; the module's doc has the
+measurement that moved it).  `Command::output()` drains two pipes with
+two threads.  `std::env` is `/env`: a variable is a file, read whole (a NUL
 inside it a space, as every Plan 9 program reads it) and written by a
 create.  `current_exe()` is `argv[0]` as the exec spelled it.  The example
-`proctest` is the gate's leg (13 checks), run after the exit sweep.
+`proctest` is the gate's leg (14 checks), run after the exit sweep.
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the
