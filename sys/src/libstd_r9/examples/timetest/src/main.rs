@@ -1,5 +1,6 @@
 //! `timetest` — `std::time` on the TSC and `#c/bintime` (plan 09-10,
-//! STD-06), the std gate's time leg.
+//! STD-06), the std gate's time leg: the std's two clocks, and the
+//! kernel's three writes to the file that is one of them.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `timetest: ok <name>`.  The first failure ends the program —
@@ -21,11 +22,19 @@
 //!     hold;
 //!   * what a clock makes work: a channel's `recv_timeout` ends by its
 //!     deadline and is answered by a value before it, and
-//!     `park_timeout` returns.
+//!     `park_timeout` returns;
+//!   * `#c/bintime`'s writes — the kernel's half of the plan (the owner's
+//!     D-12 and D-15; cons(3)), the hostowner's: opened for reading and
+//!     writing, a set moves the clock, a trim brings it back evenly over
+//!     its period, the clock's rate is the file's to change and to put
+//!     back; what is no command is refused with the donor's words.  The
+//!     clock is left where it was found, to a few milliseconds.
 //!
 //! Lines that begin `timetest: measured` are readings for the gate and
 //! for the record — what each clock costs — not checks.
 
+use std::fs::File;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -53,9 +62,22 @@ const SLEEPS: u32 = 5;
 const PAST_2020: Duration = Duration::from_secs(1_577_836_800);
 const BEFORE_2100: Duration = Duration::from_secs(4_102_444_801);
 
+/// `#c/bintime`: the kernel's binary time, read as `SystemTime` reads it
+/// and written with its three commands.
+const BINTIME: &str = "#c/bintime";
+
+/// How far the clock may stand from where its file says it should.  Both
+/// clocks here are the TSC's own, so between a command and the reading
+/// stands only the tick's wake (a sleep is up to one tick longer than it
+/// was asked to be), and this is three ticks.
+const WRITE_TOLERANCE: Duration = Duration::from_millis(30);
+
+/// The set, the trim and the rate change, each a second or two wide.
+const STEP: i128 = 2_000_000_000;
+
 fn main() {
     println!("timetest: two clocks, the TSC and #c/bintime");
-    let checks: [(&str, fn() -> R); 9] = [
+    let checks: [(&str, fn() -> R); 11] = [
         ("instant-advances", instant_advances),
         ("instant-never-goes-back", instant_never_goes_back),
         ("instant-arith-is-durations", instant_arith_is_durations),
@@ -63,6 +85,8 @@ fn main() {
         ("systemtime-past-2020", systemtime_past_2020),
         ("systemtime-advances", systemtime_advances),
         ("systemtime-arith", systemtime_arith),
+        ("bintime-writes", bintime_writes),
+        ("bintime-refuses", bintime_refuses),
         ("recv-timeout", recv_timeout),
         ("park-timeout", park_timeout),
     ];
@@ -260,6 +284,183 @@ fn systemtime_arith() -> R {
     }
     if UNIX_EPOCH.checked_sub(Duration::from_secs(u64::MAX)).is_some() {
         return Err("the epoch gives more seconds than a time can hold".into());
+    }
+    Ok(())
+}
+
+/// `#c/bintime` opened for reading and writing, as the hostowner (the
+/// file is 0664, eve's: another user's write-open is refused).
+fn bintime_file() -> Result<File, String> {
+    File::options()
+        .read(true)
+        .write(true)
+        .open(BINTIME)
+        .map_err(|e| format!("open {BINTIME} to read and write: {e}"))
+}
+
+/// The clock's nanoseconds since the epoch.
+fn nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).expect("the clock is past the epoch").as_nanos() as u64
+}
+
+/// One command record: a letter and its numbers, each as this processor
+/// writes an integer.
+fn command(letter: u8, numbers: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(1 + numbers.len());
+    record.push(letter);
+    record.extend_from_slice(numbers);
+    record
+}
+
+/// How far the clock stands from where it would have stood untouched
+/// since (`true0`, `i0`), in nanoseconds: positive, it is ahead.
+fn offset_ns(true0: SystemTime, since: Instant) -> i128 {
+    let untouched = true0 + since.elapsed();
+    match SystemTime::now().duration_since(untouched) {
+        Ok(ahead) => ahead.as_nanos() as i128,
+        Err(behind) => -(behind.duration().as_nanos() as i128),
+    }
+}
+
+/// Is `got` within `WRITE_TOLERANCE` of `want`, both in nanoseconds?
+fn near(got: i128, want: i128) -> bool {
+    (got - want).abs() <= WRITE_TOLERANCE.as_nanos() as i128
+}
+
+fn ms_of(nanos: i128) -> f64 {
+    nanos as f64 / 1_000_000.0
+}
+
+/// The three writes (cons(3)), each measured by the clock it moves
+/// against `Instant`, which it does not.
+fn bintime_writes() -> R {
+    let mut file = bintime_file()?;
+    // The record first: the rate the clock reports is its own.
+    let mut record = [0u8; 24];
+    file.read_exact(&mut record).map_err(|e| format!("read {BINTIME}: {e}"))?;
+    let hz = u64::from_ne_bytes(record[16..24].try_into().expect("eight bytes"));
+    let (true0, since) = (SystemTime::now(), Instant::now());
+
+    // A set: two seconds on, at once.
+    let set = nanos(true0) as i128 + STEP;
+    file.write_all(&command(b'n', &(set as u64).to_ne_bytes()))
+        .map_err(|e| format!("a set: {e}"))?;
+    let got = offset_ns(true0, since);
+    println!(
+        "timetest: measured a set of two seconds stands {:.1} ms from the clock it moved",
+        ms_of(got)
+    );
+    if !near(got, STEP) {
+        return Err(format!("a set of two seconds moved the clock by {} ms", ms_of(got)));
+    }
+
+    // A trim: the two seconds come back evenly over two — a nanosecond
+    // back for each that passes.  Half a second in, half a second of
+    // them is gone.
+    file.write_all(&command(
+        b'd',
+        &[(-STEP as i64).to_ne_bytes().as_slice(), 2u32.to_ne_bytes().as_slice()].concat(),
+    ))
+    .map_err(|e| format!("a trim: {e}"))?;
+    let trim = Instant::now();
+    thread::sleep(Duration::from_millis(500));
+    let gone = trim.elapsed().as_nanos() as i128;
+    let got = offset_ns(true0, since);
+    let want = STEP - gone;
+    println!(
+        "timetest: measured {:.1} ms into a trim of two seconds over two the clock stands {:.1} ms on",
+        gone as f64 / 1_000_000.0,
+        ms_of(got)
+    );
+    if !near(got, want) {
+        return Err(format!(
+            "{:.1} ms into the trim the clock stands {} ms on, want {}",
+            gone as f64 / 1e6,
+            ms_of(got),
+            ms_of(want)
+        ));
+    }
+    // The period gone: the clock is where it was found.
+    thread::sleep(Duration::from_millis(1_600));
+    let got = offset_ns(true0, since);
+    println!(
+        "timetest: measured after its period the trim left the clock {:.1} ms from where it was found",
+        ms_of(got)
+    );
+    if !near(got, 0) {
+        return Err(format!(
+            "after the trim the clock stands {} ms from where it was found",
+            ms_of(got)
+        ));
+    }
+
+    // The rate: at twice its rate the clock runs at half speed, and at
+    // its own rate again it runs with `Instant`.
+    file.write_all(&command(b'f', &(hz * 2).to_ne_bytes()))
+        .map_err(|e| format!("the rate: {e}"))?;
+    let (clock0, rate) = (SystemTime::now(), Instant::now());
+    thread::sleep(Duration::from_millis(200));
+    let (by_clock, by_instant) = (
+        SystemTime::now().duration_since(clock0).expect("ahead").as_nanos() as i128,
+        rate.elapsed().as_nanos() as i128,
+    );
+    file.write_all(&command(b'f', &hz.to_ne_bytes())).map_err(|e| format!("the rate back: {e}"))?;
+    println!(
+        "timetest: measured at twice its rate the clock ran {:.1} ms in {:.1} ms",
+        ms_of(by_clock),
+        ms_of(by_instant)
+    );
+    if !near(by_clock, by_instant / 2) {
+        return Err(format!(
+            "at twice its rate the clock ran {} ms in {} ms",
+            ms_of(by_clock),
+            ms_of(by_instant)
+        ));
+    }
+    let (clock0, rate) = (SystemTime::now(), Instant::now());
+    thread::sleep(Duration::from_millis(200));
+    let (by_clock, by_instant) = (
+        SystemTime::now().duration_since(clock0).expect("ahead").as_nanos() as i128,
+        rate.elapsed().as_nanos() as i128,
+    );
+    if !near(by_clock, by_instant) {
+        return Err(format!(
+            "at its own rate the clock ran {} ms in {} ms",
+            ms_of(by_clock),
+            ms_of(by_instant)
+        ));
+    }
+
+    // The clock back where it was found.
+    let back = true0 + since.elapsed();
+    file.write_all(&command(b'n', &nanos(back).to_ne_bytes()))
+        .map_err(|e| format!("the clock back: {e}"))?;
+    let got = offset_ns(true0, since);
+    println!(
+        "timetest: measured the clock was put back {:.1} ms from where it was found",
+        ms_of(got)
+    );
+    if got.abs() > 5_000_000 {
+        return Err(format!("the clock was put back {} ms from where it was found", ms_of(got)));
+    }
+    Ok(())
+}
+
+/// What is no command is refused with the donor's words (`Ebadtimectl`),
+/// and the clock does not move.
+fn bintime_refuses() -> R {
+    let mut file = bintime_file()?;
+    for (what, bad) in [
+        ("no record at all", command(b'\0', &[])),
+        ("a letter that is no command", command(b'x', &0u64.to_ne_bytes())),
+        ("a record too short for its letter", command(b'n', &0u32.to_ne_bytes())),
+        ("a rate of zero", command(b'f', &0u64.to_ne_bytes())),
+    ] {
+        match file.write(&bad) {
+            Err(e) if e.to_string().starts_with("bad time control message") => {}
+            Err(e) => return Err(format!("{what} was refused as {e}, not with the donor's words")),
+            Ok(n) => return Err(format!("{what} was taken ({n} bytes)")),
+        }
     }
     Ok(())
 }
