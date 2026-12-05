@@ -969,7 +969,7 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 (4 since `09-11`: `setenv` and `unsetenv`, by std's signature) | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
-| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`), `process/r9.rs` and its `waitmsg.rs`, `env/r9.rs`, `pipe/r9.rs` (since `09-11`) | 0 | 0 | — | forbid unsafe code |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`), `process/r9.rs` and its `waitmsg.rs`, `env/r9.rs`, `pipe/r9.rs` (since `09-11`), `net/connection/r9.rs` and `net/hostname/r9.rs` (since `09-12`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
@@ -1367,6 +1367,34 @@ plan's summary): the child between its fork and its exec runs on a copy of a sta
 thread (the waiter) was running on a moment before, as the unix backend's child does; and
 a spawn costs the fork's eager copy of the
 parent's image — 7 ms and more with every page the parent has touched.
+
+### Network delta — `std::net` over the kernel's conversations (Phase 9, 2026-12-05; `09-12`)
+
+Measured on the tree with plan 09-12 by the same scanner (`sites`, `undocumented` — the
+last empty; `cargo xtask test`, below).  The floors are the five they were and none of
+them moved: the plan's two files are not floors.
+
+- **`net/connection/r9.rs` and `net/hostname/r9.rs` hold none**
+  (`#![forbid(unsafe_code)]`): a socket is two or three descriptors and plain memory —
+  the destination a UDP socket is connected to is three atomics — over `raw`'s `open`,
+  `read`, `write`, `seek` and `close`, which were there.  `hostname` reads
+  `#c/sysname` the same way.
+- **The example** (`sys/src/libstd_r9/examples/nettest`, the gate's leg) is a program
+  with `std`, not a floor: it holds no `unsafe` at all.
+- **The overlay's totals**: 66 unsafe blocks, 28 unsafe fns, 5 unsafe impls, 1 extern
+  block, 1 `global_asm!` — as they were after plan 09-11.
+- **The kernel** (the plan's kernel half, shown as a diff and landed at the owner's
+  word, as `port`'s rule is: `port/src/devip/proto.rs`, `port/src/devip.rs` and
+  `x86_64/src/platform/q35/timer.rs`): no `unsafe` was added or moved — the loops that
+  block in devip register their waker and look under the one lock, three of them ask by
+  doing the send itself, and the sweep is handed `millis()`.  The three files hold the
+  blocks they held.
+
+What it leaves open (none of it corruption observed; each is a limit of this plan, to
+the plan's summary): a scoped thread's borrow of a local of the stack it was spawned
+from is a copy — the fork copies the stack while it shares the heap — which upstream
+`std::thread::scope` does not mean; and no socket has a timeout, non-blocking mode or
+a resolved name.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,

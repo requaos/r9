@@ -9,7 +9,8 @@ and has never heard of), a set of r9 backend files placed path-for-path
 over `std`'s own tree (`overlay/files/`), and twenty-four exact-string
 edits to `std`'s dispatch files, each selecting an r9 arm (the nine of
 plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
-plan 09-09, the one of plan 09-10, the four of plan 09-11).  The backends speak
+plan 09-09, the one of plan 09-10, the four of plan 09-11, the two of
+plan 09-12).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -35,6 +36,9 @@ sys/src/libstd_r9/
 │   │                            (waitmsg.rs: the wait message read back)
 │   ├── env/r9.rs                std::env: /env, a file a variable
 │   ├── pipe/r9.rs               io::pipe(): two descriptors
+│   ├── net/connection/r9.rs    std::net: a socket is a conversation of the
+│   │                            kernel's ip device (plan 09-12)
+│   ├── net/hostname/r9.rs      the host's name: #c/sysname
 │   ├── stdio/r9.rs              descriptors 0, 1, 2
 │   └── args/r9.rs               the [argc][argv…] block
 ├── targets/                     the target specs (x86_64 now; aarch64 with plan 09-14)
@@ -80,13 +84,18 @@ the file server's `..` is not the lexical parent).  `rename`,
 `set_permissions` and `set_times` are `wstat`, which every device of the
 kernel refuses today: they answer with the kernel's words.  There is no
 `std::os::fd` on r9 yet — it comes with the plan that first needs
-`OwnedFd` (pipes and sockets); until then `IsTerminal` reaches each
+`OwnedFd` (pipes came without it, and so did the network's sockets);
+until then `IsTerminal` reaches each
 type's descriptor its own way.  The example `fstest` is the gate's leg
 (32 checks), run against a `ramfs` the gate mounts on `/tmp`.
 
 **Threads (plan 09-08, STD-04).**  `std::thread` and `thread_local!`
 work: a thread is a process the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT)`
-— the family shares its heap and its statics; each thread has a stack of
+— the family shares its heap and its statics, and the fork copies the
+stack a thread is spawned from: a `thread::scope`'s thread borrows the
+heap and the statics as upstream means it to, and a local of the
+spawner's stack only as a copy it never sees (nettest's burst measured
+it — a barrier on that stack was two); each thread has a stack of
 its own (a `memory` segment with a read-only guard page below it) and a
 thread-local table of its own, found through the pointer in the top of
 its Tos page; a join is a rendezvous on a packet of the shared heap; a
@@ -160,6 +169,32 @@ create.  `current_exe()` is `argv[0]` as the exec spelled it.  The example
 `proctest` is the gate's leg (16 checks), run after the exit sweep; among
 them, a child born with descriptors 0, 1 and 2 alone spawning a child of
 its own, and a status's message reaching a file its stream was sent to.
+
+**The network (plan 09-12, STD-03).**  `std::net` works over the kernel's
+conversations (ip(3)): a socket is a conversation of the kernel's ip
+device, reached through the floors and nothing else.  `/net`'s protocol
+directory when the name space has it, and the kernel's own `#I0` when it
+does not — the chain image has no `bind` and attaches nothing at `/net`,
+so a program that finds no `/net` is not refused for it.  A conversation
+is made by opening `clone` read-write (its descriptor is the ctl, and a
+read of it is the conversation's number in decimal); a TCP stream keeps
+the data file alone and opens the ctl by its number for the verbs it
+needs.  A listener is `announce`, and `accept` opens `N/listen`; a
+connect is `connect <ip>!<port>`, the write answering when the handshake
+does.  A UDP socket is announced in `headers` mode, each datagram
+carrying the kernel's 52-byte header; `connect` is the std's own (three
+atomics), `recv` is not answered another sender's datagram, and
+`send_to` goes wherever it is told.  What has no verb on the kernel is
+refused as `Unsupported` with the reason in the message, never accepted
+and never ignored: non-blocking (there is no mode and no poll), the
+timeouts, a connect's deadline shorter than the kernel's 120 s, peek,
+linger on, the read half of a shutdown, a listener for v6 alone,
+broadcast and the multicast knobs.  No name is resolved: the kernel has
+no resolver, a literal address never asks, and `(hostname, port)` is
+refused.  `std::net::hostname` — unstable upstream — reads `#c/sysname`
+and answers `r9` while the kernel has no such file.  The example
+`nettest` is the gate's leg (15 checks), after the process leg, on a
+loopback venue the gate sets through `#I0` first.
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

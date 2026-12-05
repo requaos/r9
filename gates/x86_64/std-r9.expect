@@ -1,6 +1,6 @@
 #!/usr/bin/env expect
 # std-r9.expect — the std gate's driver (Phase 9, STD-01, STD-K05,
-# STD-02, STD-04 and STD-06).
+# STD-02, STD-03, STD-04, STD-05 and STD-06).
 #
 # Boots the composed CHAIN ISO — the image every x86_64 shell gate boots,
 # now carrying /amd64/bin/rhello, an r9-built member — under
@@ -156,6 +156,34 @@
 #      check's `ok` line is a stage.  The whole-capture pass counts the 16
 #      `ok` lines and refuses a `FAIL`.
 #
+#   4i. `/bin/nettest` — the image's ninth r9-built member, its seventh
+#      with std — carries the network leg (plan 09-12, STD-03): 15 checks
+#      of `std::net` over the kernel's conversations, but the venue
+#      first.  The chain image has no `bind` and attaches nothing at
+#      /net, so the kernel's ip device is reached by its own name:
+#      ipifc's first conversation is cloned (`cat '#I0/ipifc/clone'`,
+#      which prints `0` and no newline — the kernel's line at the
+#      device's first use is the stage), and one ctl write to each of
+#      three opens of `#I0/ipifc/0/ctl` binds the loopback medium and
+#      adds 127.0.0.1/8 and ::1 (each prints nothing but its prompt and
+#      the kernel's exit lines; the kernel's "medium loopback bound" line
+#      is the first one's stage).  `#I0/ipselftab` is read back, ::1
+#      among its lines.  Then the checks: the echoes over v4 and v6 in
+#      lockstep with the addresses mirrored and `shutdown(Write)` the
+#      peer's end of file; 64 KiB through a write to a reader that only
+#      drains; one listener taking two connections in turn; a clone; the
+#      refused connect; the options the kernel has; a datagram truncated
+#      and the whole one after it; eight in flight and a burst of
+#      thirty-two measured behind a barrier on the heap — a thread is
+#      forked with RFMEM, which shares the heap and the statics and
+#      copies the stack, so a barrier on this stack would be two.  Each
+#      check's `ok` line is a stage, and the two measurements' lines are
+#      stages read by shape — the time to live as the kernel builds the
+#      stream, and how many of the burst arrived before any was read:
+#      the numbers are the kernel's to give, and the gate prints them.
+#      The whole-capture pass counts the 15 `ok` lines and refuses a
+#      `FAIL`.
+#
 # Lines are typed SLOWLY, a character at a time, and none contains `=`
 # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
 # error of the shell's own — `rc: #d/0: token '=b': syntax error` — in one
@@ -170,10 +198,10 @@
 #
 # Markers: PRESENCE assertions in step order within a leg (the clock's
 # three are the kernel's own boot lines; each leg's lines
-# are the program's own; the typed command never contains them), and six
-# COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16,
-# synctest's 12, timetest's 11, proctest's 16, and the sweep's 2,176
-# `spawn` lines, each alone on its line (the
+# are the program's own; the typed command never contains them), and
+# seven COUNTS over the whole capture: fstest's 32 `ok` lines,
+# thrtest's 16, synctest's 12, timetest's 11, proctest's 16, nettest's
+# 15, and the sweep's 2,176 `spawn` lines, each alone on its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).
 #
@@ -640,6 +668,50 @@ slow "cat /tmp/proctest-rc-status"
 stage proc-rc-file {status: exit status: 7\r}
 stage proc-rc-file-prompt {% }
 
+# --- 4i. std::net (plan 09-12, STD-03) -----------------------------------
+# The venue, through the kernel's device names (the header's 4i).  The
+# clone's number comes with no newline, and each command is a process of
+# rc's, so the kernel's lines stand between: each stage after a command
+# is the kernel's own line, or the prompt that ends the command.
+slow "cat '#I0/ipifc/clone'"
+stage net-venue-clone {#I0: devip attached}
+stage net-venue-clone-prompt {% }
+slow "echo bind loopback > '#I0/ipifc/0/ctl'"
+stage net-venue-loopback {devip: medium loopback bound}
+stage net-venue-loopback-prompt {% }
+slow "echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'"
+stage net-venue-v4 {% }
+slow "echo add ::1 /128 > '#I0/ipifc/0/ctl'"
+stage net-venue-v6 {% }
+slow "cat '#I0/ipselftab'"
+stage net-venue-selftab {\n::1 +1 6u}
+stage net-venue-selftab-prompt {% }
+# The fifteen checks, each line a stage, and the two measurements read by
+# shape (the numbers are the kernel's; the pass prints them).
+slow "/bin/nettest"
+set timeout 600                    ;# 64 KiB of lockstep echo and a burst, TCG-sized
+stage net-banner {nettest: std::net over /net conversations}
+stage net-tcp-echo-v4 {nettest: ok tcp-echo-v4}
+stage net-tcp-echo-v6 {nettest: ok tcp-echo-v6}
+stage net-tcp-blocked-write {nettest: ok tcp-blocked-write}
+stage net-tcp-two-in-turn {nettest: ok tcp-two-in-turn}
+stage net-tcp-try-clone {nettest: ok tcp-try-clone}
+stage net-tcp-refused {nettest: ok tcp-refused}
+set net_ttl [stage_take net-ttl {nettest: measured a stream's time to live as the kernel builds it: ([0-9]+)\r}]
+stage net-tcp-options {nettest: ok tcp-options}
+stage net-tcp-refuses-what-has-no-verb {nettest: ok tcp-refuses-what-has-no-verb}
+stage net-udp-roundtrip-v4 {nettest: ok udp-roundtrip-v4}
+stage net-udp-roundtrip-v6 {nettest: ok udp-roundtrip-v6}
+stage net-udp-connected {nettest: ok udp-connected}
+stage net-udp-datagram-at-once {nettest: ok udp-datagram-at-once}
+set net_burst [stage_take net-burst {nettest: measured a burst of 32 datagrams sent before any was read: ([0-9]+) arrived\r}]
+stage net-udp-burst {nettest: ok udp-burst}
+stage net-udp-refuses-what-has-no-verb {nettest: ok udp-refuses-what-has-no-verb}
+stage net-lookup-refuses-names {nettest: ok lookup-refuses-names}
+stage net-pass {nettest: PASS 15 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage net-prompt {% }
+
 # --- 6. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
 set timeout 30
@@ -727,6 +799,20 @@ if {[string first "proctest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: process ok — 16 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit; the longest of twenty posted at once, $at_once_ms ms; a child of a child's line and code came up; a status's message reached a file three ways), none failed"
+# nettest's count, the same way: each of its 15 checks printed its `ok`
+# line, and none printed a FAIL.  (Names here hold digits too —
+# `tcp-echo-v4`.)  The two measurements' numbers were read by the stages
+# above; they are the kernel's, and the pass prints what they were.
+set net_okd [regexp -all {(?:^|\n)nettest: ok [a-z0-9-]+\r*\n} $whole]
+if {$net_okd != 15} {
+    puts stderr "std-r9-x64: FAILED — $net_okd nettest ok lines in the capture, want 15 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "nettest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a nettest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: net ok — 15 checks over the kernel's conversations through #I0 (the time to live as the kernel builds a stream, $net_ttl; of a burst of 32 datagrams sent before any was read, $net_burst arrived), none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -737,5 +823,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

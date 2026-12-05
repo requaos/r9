@@ -240,16 +240,16 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  twenty-four exact-string edits to `std`'s dispatch files, each a
+  twenty-six exact-string edits to `std`'s dispatch files, each a
   `cfg_select!` arm selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
   arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
   the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals with a table per thread, descriptors 0–2
-  for the standard streams, the `[argc][argv…]` block for the arguments.
-  The network is still `std`'s `unsupported` backend: the plan that
-  follows (09-12).
+  for the standard streams, the `[argc][argv…]` block for the arguments,
+  and a socket as a conversation of the kernel's ip device (the network
+  bullet below, plan 09-12).
 - **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
   read and written by `pread` and `pwrite` at offset −1 (the stream) and
   moved by `seek`; `OpenOptions` keeps std's meanings against the
@@ -369,6 +369,48 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   kernel line per exec (`exec: releasing N attached segment(s)`) and
   what a spawn costs are the plan's findings for the kernel
   (`09-11-SUMMARY.md`).
+- **The network** (`net/connection/r9.rs` and `net/hostname/r9.rs`,
+  plan 09-12): `std::net` works over the kernel's conversations (ip(3)),
+  and a socket is one — `TcpStream`, `TcpListener` and `UdpSocket` each
+  hold the descriptors of a conversation of the kernel's ip device,
+  reached through the floors and nothing else.  `/net/<protocol>/clone`
+  when the name space has it, and the kernel's own `#I0` when it does not
+  (the chain image has no `bind` and attaches nothing at `/net`, so a
+  program that finds no `/net` is not refused for it).  `clone` opened
+  read-write makes a conversation, its descriptor is the ctl, and a read
+  of the ctl is the conversation's number in decimal; a stream keeps the
+  data file alone and opens the ctl by its number for the verbs it needs
+  (`shutdown`, `ttl`).  A listener is `announce <port>` and `accept`
+  opens `N/listen`, which hands back the new conversation's ctl; a
+  connect is `connect <ip>!<port>`, the write answering when the
+  handshake does — "connection refused" in the kind, "connection timed
+  out" at the kernel's own 120 s; the last descriptor going closes the
+  conversation, for TCP gracefully.  The kernel builds its TCP without
+  Nagle's algorithm and without delayed acknowledgements, so `nodelay`
+  is true and always was.  A UDP socket is announced in `headers` mode,
+  each datagram carrying the kernel's 52-byte header (the ports
+  big-endian, v4 mapped into 16 bytes); `connect` is the std's own — the
+  destination in three atomics, published release and read acquire —
+  `recv` is not answered another sender's datagram, and `send_to` goes
+  wherever it is told.  What has no verb on the kernel is refused as
+  `Unsupported` with the reason in the message, never accepted and never
+  ignored: non-blocking (there is no mode and no poll), the timeouts (a
+  TCP read answers a posted note with "interrupted", so a read timeout is
+  buildable and is not built), a connect's deadline shorter than the
+  kernel's, peek, linger on, the read half of a shutdown, a listener
+  that takes v6 alone, broadcast and the multicast knobs.  No name is
+  resolved: the kernel has no resolver, and a literal address never
+  asks.  `std::net::hostname` — unstable upstream — reads `#c/sysname`
+  and answers `r9` while the kernel has no such file.  The gate's leg is
+  `/bin/nettest` (fifteen checks), after the process leg, on a loopback
+  venue the gate sets through `#I0` first.  The plan found two defects in
+  the kernel, each observed in a held guest before it was touched
+  (`09-12-SUMMARY.md`): devip's blocking loops registered smoltcp's
+  one-shot waker after their last look, so a delivery on another CPU in
+  between woke nobody (a TCP read slept on a FIN it had); and x86_64's
+  net sweep was handed the tick count against a deadline in
+  milliseconds, so it came ten times late.  Both are the plan's kernel
+  half, landed at the owner's word.
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named

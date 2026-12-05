@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # nix/gates/std-r9-x64.sh — the std gate: programs written with ordinary
-# Rust `std` run on r9 (Phase 9, STD-01, STD-K05, STD-02, STD-04,
-# STD-05 and STD-06).
+# Rust `std` run on r9 (Phase 9, STD-01, STD-K05, STD-02, STD-03,
+# STD-04, STD-05 and STD-06).
 #
 # The chain image — the one every x86_64 shell gate boots — carries
 # /amd64/bin/rhello, an r9-built member (xtask/manifests/amd64/chain.toml;
@@ -83,6 +83,22 @@
 #     two failed spawns in the kernel's words; a child keeping no pipe
 #     end but its own; output() draining 200 KiB from each of two pipes;
 #     io::pipe(); `std::env` over /env; current_exe();
+#   * `/bin/nettest` — the image's ninth r9-built member, its seventh with
+#     std — carries the network leg (plan 09-12, STD-03): 15 checks of
+#     `std::net` over the kernel's conversations — TcpListener, TcpStream
+#     and UdpSocket through #I, on a venue the gate sets first because the
+#     chain image attaches nothing at /net (ipifc's first conversation
+#     cloned, the loopback medium bound, 127.0.0.1/8 and ::1 added) — the
+#     echoes over v4 and v6 in lockstep with `shutdown(Write)` the peer's
+#     end of file, 64 KiB through a write to a reader that only drains,
+#     one listener taking two connections in turn, a clone, the refused
+#     connect, the options the kernel has, a datagram truncated and the
+#     whole one after it, eight in flight and a burst of thirty-two
+#     measured behind a barrier on the heap (a thread's rfork copies the
+#     stack it was spawned from), and the refusals: a socket's verb the
+#     kernel has no word for, and a name where an address belongs —
+#     each `ok` line a stage; the time to live and the burst's count are
+#     the kernel's to give, read by shape and printed with the pass;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -175,7 +191,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — the exit sweep of 2,176 forks — and /bin/proctest — std::process, std::env and pipes (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — and /bin/nettest — std::net over the kernel's conversations (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
