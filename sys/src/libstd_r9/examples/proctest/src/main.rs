@@ -29,6 +29,9 @@
 //!     with the note as its exit; the status once read is the one
 //!     answered again, and a child that went by itself is nothing to
 //!     kill;
+//!   * a kill posted at once after the spawn is the child's end every
+//!     time (the kernel half of this plan: the exec's note reset before
+//!     its close-on-exec sweep);
 //!   * a program that is not there, and a directory that is not there,
 //!     fail the spawn itself — with the kernel's "does not exist" a
 //!     `NotFound`;
@@ -78,6 +81,7 @@ fn main() {
         ("env-clear", env_clear),
         ("two-children-reverse-order", two_children_reverse_order),
         ("try-wait-and-kill", try_wait_and_kill),
+        ("kill-at-once", kill_at_once),
         ("spawn-missing", spawn_missing),
         ("spawn-bad-dir", spawn_bad_dir),
         ("no-sibling-pipe-leak", no_sibling_pipe_leak),
@@ -326,11 +330,9 @@ fn two_children_reverse_order() -> R {
 /// exit, in no time against the sleeper's length; the status once read is
 /// the one answered again; a kill after the wait is nothing to do.
 ///
-/// A kill posted at once after the spawn is not what is checked.  A
-/// kernel whose exec resets its notes after its close-on-exec sweep
-/// drops one that lands between the two — and the sweep is what ends the
-/// spawn — which is the kernel's to order (the backend's module doc
-/// has the measurement).
+/// A kill posted at once after the spawn is the next check's
+/// (`kill_at_once`): the kernel resets its notes before its close-on-exec
+/// sweep, so the note is the new image's or its death.
 fn try_wait_and_kill() -> R {
     let mut child = child_cmd("sleep")?
         .stdout(Stdio::null())
@@ -383,6 +385,44 @@ fn try_wait_and_kill() -> R {
     println!(
         "proctest: measured kill to wait {} ms; the killed child's exit {status:?}, `{status}`",
         took.as_millis()
+    );
+    Ok(())
+}
+
+/// A kill posted at once after the spawn ends the child — the kernel
+/// half of plan 09-11: the exec resets its note machinery before its
+/// close-on-exec sweep, so the note is not dropped with the old image's
+/// (after the sweep, 23 of 40 posted at once were).  The child never
+/// gets to sleep its length: twenty kills, each the child's end within
+/// the kill's budget.
+fn kill_at_once() -> R {
+    const ROUNDS: u32 = 20;
+    let mut longest = Duration::ZERO;
+    for _ in 0..ROUNDS {
+        let mut child = child_cmd("sleep")?
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn: {e}"))?;
+        child.kill().map_err(|e| format!("kill at once: {e}"))?;
+        let started = Instant::now();
+        let status = child.wait().map_err(|e| format!("wait after the kill at once: {e}"))?;
+        let took = started.elapsed();
+        if format!("{status}") != "exit message: kill" {
+            return Err(format!(
+                "a kill posted at once was not the child's end: `{status}` ({status:?}) after {took:?}"
+            ));
+        }
+        longest = longest.max(took);
+    }
+    if longest > KILL_BUDGET {
+        return Err(format!(
+            "the longest of {ROUNDS} kills at once took {longest:?}, more than the {KILL_BUDGET:?} allowed"
+        ));
+    }
+    println!(
+        "proctest: measured {ROUNDS} kills posted at once, the longest to the wait {} ms",
+        longest.as_millis()
     );
     Ok(())
 }

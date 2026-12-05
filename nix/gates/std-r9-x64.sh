@@ -64,13 +64,16 @@
 #     seconds past 2020;
 #   * `/bin/proctest` — the image's eighth r9-built member, its sixth with
 #     std — carries the process leg (plan 09-11, STD-05), run after the
-#     sweep: 13 checks of `std::process`, `std::env` and pipes over a fork
+#     sweep: 14 checks of `std::process`, `std::env` and pipes over a fork
 #     and an exec — a child with every stream piped, a variable set and
 #     one removed, and a directory of its own; a child writing on the
 #     console it inherits; env_clear(); two children waited in the order
 #     opposite to their exits; try_wait on a live child and a kill note
 #     ending one that is running (the kernel's `note` line and the child's
 #     exit message are stages, and the driver judges the time measured);
+#     and twenty kills posted at once after the spawn, each the child's
+#     end — plan 09-11's kernel half: the exec resets its note machinery
+#     before its close-on-exec sweep;
 #     two failed spawns in the kernel's words; a child keeping no pipe
 #     end but its own; output() draining 200 KiB from each of two pipes;
 #     io::pipe(); `std::env` over /env; current_exe();
