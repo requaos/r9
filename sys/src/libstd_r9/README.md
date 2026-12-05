@@ -98,12 +98,26 @@ only it uses — the kernel's rendezvous is symmetric, so a shared tag
 would pair two waiters — and a waker finds it in a queue keyed by the
 futex's address (`pal/r9/waiters.rs`: plain memory under one spin lock).
 A timed park is a `sleep(2)` its waker ends with a note to
-`/proc/<pid>/note`, answered by the floor's one handler; no clock is read,
-so a timeout is as long as the kernel's tick rounds it, and
-`std::time::Instant` comes with plan 09-10.  The queue is tested on the
+`/proc/<pid>/note`, answered by the floor's one handler; the backend reads
+no clock, so a timeout is as long as the kernel's tick rounds it (the
+deadline itself is `Instant`'s, plan 09-10).  The queue is tested on the
 host (`xtask/tests/futex_waiters.rs` compiles the file by path), because
 in a guest a waiter the queue drops is only a hang.  The example
-`synctest` is the gate's leg (11 checks).
+`synctest` is the gate's leg (12 checks).
+
+**Time (plan 09-10, STD-06).**  `std::time` works on the kernel's two
+clocks.  `Instant::now` reads the processor's time-stamp counter and
+scales it by the rate the kernel publishes in the Tos (`tos->cyclefreq`,
+read once): no syscall, about 20–40 ns under KVM.  `SystemTime::now` is
+`#c/bintime`'s nanoseconds since the epoch — the file opened, read once
+from its start and closed, three syscalls, about 5 µs — in the unix
+shape (seconds signed, so the day before the epoch is one `SystemTime`).
+Each panics only when its clock is not there to be read: a rate of 0,
+or a `#c/bintime` that will not open.  A timed wait keeps the sync
+backend's shape — upstream computes the remaining `Duration` from
+`Instant`, the kernel sleeps it — so a timeout is still as long as the
+tick rounds it.  The example `timetest` is the gate's leg (9 checks: each
+clock measured across a 100 ms sleep, `recv_timeout`, `park_timeout`).
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

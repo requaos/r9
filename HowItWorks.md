@@ -240,7 +240,7 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  nineteen exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
+  twenty exact-string edits to `std`'s dispatch files, each a `cfg_select!` arm
   selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
@@ -248,8 +248,8 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals with a table per thread, descriptors 0–2
   for the standard streams, the `[argc][argv…]` block for the arguments.
-  Time, the network and processes are still `std`'s `unsupported`
-  backends: the plans that follow (09-10 to 09-12).
+  The network and processes are still `std`'s `unsupported` backends:
+  the plans that follow (09-11 and 09-12).
 - **The files** (`sys/fs/r9.rs`, plan 09-07): a `File` is a descriptor
   read and written by `pread` and `pwrite` at offset −1 (the stream) and
   moved by `seek`; `OpenOptions` keeps std's meanings against the
@@ -304,13 +304,33 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   arrives before its waiter's syscall parks on the tag, and the waiter
   wakes it.  A timed park cannot be rendezvous, which no note interrupts:
   the waiter sleeps its timeout and the waker posts it a note
-  (`/proc/<pid>/note`), the floor's one handler answering "go on".  No
-  clock is read (plan 09-10), so a timeout is one `sleep(2)` as long as
-  the kernel's tick rounds it.  The queue is compiled on the host too
+  (`/proc/<pid>/note`), the floor's one handler answering "go on".  The
+  futex reads no clock: `std` computes a timeout's remaining time from
+  `Instant` and the futex sleeps it as one `sleep(2)`, as long as the
+  kernel's tick rounds it (under **Time**, what a tick is worth).  The
+  queue is compiled on the host too
   (`xtask/tests/futex_waiters.rs`): a node owns the rest of its queue, and
   a removal that did not put the rest back once left threads parked in
   the kernel with no node to wake them.  The gate's leg is
-  `/bin/synctest` (eleven checks).
+  `/bin/synctest` (twelve checks; the twelfth is a channel's timed
+  receive, the three answers).
+- **Time** (`sys/time/r9.rs`, plan 09-10): `std::time` stands on the
+  kernel's two clocks.  `Instant::now` is the processor's time-stamp
+  counter (`rdtsc`, `pal/r9/raw.rs`) scaled by the rate the kernel
+  publishes in the Tos (`tos->cyclefreq`, read once into a `OnceLock`):
+  no syscall, about 20–40 ns under KVM.  `SystemTime::now` is
+  `#c/bintime`'s first eight bytes, nanoseconds since the epoch — the
+  file opened, read once from its start and closed, three syscalls,
+  about 5 µs — in the unix shape (seconds signed), so the day before the
+  epoch is one time.  Each panics only when its clock is not there to be
+  read: a published rate of 0, or a `#c/bintime` that will not open (a
+  process out of its 32 descriptors).  The counter's rate is checked
+  where it is used: the gate's leg is `/bin/timetest` (nine checks) —
+  the shortest of five 100 ms sleeps as each clock read it (a sleep can
+  only be long: the host's doing), each clock never going back, the
+  arithmetic, and a channel's `recv_timeout` and `park_timeout`.  What
+  a sleep is worth is the kernel's tick's, not the clocks': see **The
+  wall clock** below for the two findings this plan left the kernel.
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
@@ -372,10 +392,27 @@ aarch64 in its smoke gate.
   is 24 bytes — nanoseconds, ticks, the tick rate — in the processor's
   native byte order (the owner's D-11; the donor's manual page alone
   says big-endian), whole numbers only, a read leaving the offset alone;
-  writes are a feature for plan 09-10 (D-12, D-15).  Each architecture
-  registers a clock hook and proves at boot that the file answers and
-  advances.  aarch64's clock was already there (the PL031 RTC and the
-  generic timer).
+  the three writes of cons(3) — set the time, trim it over a period,
+  set the frequency — are plan 09-10's (D-12, D-15), whose kernel half
+  is shown to the owner as a diff before it is applied
+  (`09-10-SUMMARY.md`).  Each architecture registers a clock hook and
+  proves at boot that the file answers and advances.  aarch64's clock
+  was already there (the PL031 RTC and the generic timer).  What the
+  clocks are worth, measured against the host's clock when
+  `std::time` was built on them (plan 09-10): the nanosecond clock
+  (`nsec()`, and so `Instant` and `SystemTime`) runs at the host's
+  rate to within the measurement's half per cent, but stands a whole
+  second behind it — the anchor takes the RTC's second without the
+  fraction of it already gone, and in QEMU the emulated second's
+  boundary is itself a little late (0.3–1.3 s behind, over fourteen
+  boots); and the kernel's tick is not worth its 10 ms: `sleep(N)`
+  wakes at a tick boundary, so it returns up to one tick early, and
+  under KVM the TSC-deadline tick is re-armed from the handler's entry
+  rather than from the last deadline, so each tick is longer by its
+  own interrupt latency (ten ticks 101.1–101.5 ms; fifty took 504–507
+  ms of the host's clock).  Nothing sets the clock or re-arms the tick
+  differently yet; both are the owner's to weigh (`09-10-SUMMARY.md`,
+  "Findings for the kernel").
 - **Attached segments** (09-05): `segattach`(30), `segdetach`(31) and
   `segfree`(32) on both architectures, by the owner's D-04.  The
   arithmetic — the classes `memory` and `shared`, `SG_RONLY` and

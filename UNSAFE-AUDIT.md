@@ -964,12 +964,12 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of) | 3 (17 since `09-08`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
-| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`) | 0 | 0 | — | forbid unsafe code |
+| `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`) | 0 | 0 | — | forbid unsafe code |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
@@ -1284,6 +1284,39 @@ the family asleep for good; a waiter that dies between its queueing and its sysc
 fault, or the console's interrupt — leaves its node, and the next waker of that futex
 takes it and parks on a tag nobody will come to; and a thread that panics still dies
 alone.
+
+### Time delta — `std::time` on the TSC and `#c/bintime` (Phase 9, 2026-12-04; `09-10`)
+
+Measured on the tree with plan 09-10 by the same scanner (`sites`, `undocumented` — the
+last empty; `cargo xtask test`, 1,578 passed).  The floors are the five they were; what
+moved:
+
+- **`pal/r9/raw.rs`** (27 → 29 blocks, 10 unsafe fns — unchanged): the two reads a clock
+  is.  `rdtsc`, safe: the counter's reading — `core::arch::x86_64::_rdtsc`, which needs
+  no privilege and touches no memory (the kernel never sets CR4.TSD); `cyclefreq`, safe:
+  the eight bytes the kernel writes at `tos->cyclefreq` at every exec, read through a
+  pointer made from the address (a block): the kernel maps the stack's top page for the
+  process's life and writes the word before the program runs, so it is aligned,
+  initialised and this process's own.  Both are `x86_64`'s by a `cfg` on the
+  architecture, as the note handler is.
+- **`sys/time/r9.rs` holds none** (`#![forbid(unsafe_code)]`): `Instant` is the counter's
+  nanoseconds — a `u128` multiply and divide by the rate, read once into a `OnceLock` —
+  and `SystemTime` is `#c/bintime`'s first eight bytes through `raw`'s `open`, `pread`
+  and `close`.  The arithmetic is `Duration`'s and the unix backend's `Timespec`, ported.
+- **The kernel**: no byte changed by the std half.  (The plan's kernel half —
+  `#c/bintime`'s three writes — is shown to the owner as a diff first, as `port`'s rule
+  is; `09-10-SUMMARY.md` says where it stands.)
+- **The example** (`sys/src/libstd_r9/examples/timetest`, the gate's leg) is a program
+  with `std`, not a floor: it holds no `unsafe` at all.
+- **The overlay's totals**: 62 unsafe blocks, 25 unsafe fns, 5 unsafe impls, 1 extern
+  block, 1 `global_asm!` (60 before the plan).
+
+What it leaves open (none of it corruption observed; each is a limit of this plan, to the
+plan's summary): `SystemTime::now` takes a descriptor for the length of its read and
+panics — the kernel's words in the message — when the file cannot be opened, which a
+process at its 32 descriptors cannot; `Instant::now` panics in the same way if the kernel
+publishes a rate of 0; and the wall clock is as right as the RTC's whole second, measured
+against the host's clock at 0.3 to 1.3 s behind it, until something sets the time.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,
