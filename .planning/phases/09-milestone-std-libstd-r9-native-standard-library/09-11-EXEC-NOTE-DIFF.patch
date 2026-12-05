@@ -1,0 +1,412 @@
+diff --git a/HowItWorks.md b/HowItWorks.md
+index 0e43117..e21ebf1 100644
+--- a/HowItWorks.md
++++ b/HowItWorks.md
+@@ -356,9 +356,13 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
+   `io::pipe()` is `pipe(2)`: two 4 KiB queues.  A thread's stack is attached
+   with `SG_CEXEC`, so an exec'ing child releases every thread's stack.
+   The gate's leg is `/bin/proctest` (thirteen checks), run after the exit
+-  sweep; a kernel line per exec (`exec: releasing N attached segment(s)`)
+-  and one window of the kill — a note the exec's reset drops — are the
+-  plan's two findings for the kernel (`09-11-SUMMARY.md`).
++  sweep.  A kill posted at once after the spawn is the child's end since
++  the plan's kernel half: the exec resets its note machinery before its
++  close-on-exec sweep (it stood after it, and dropped 23 of 40 such
++  kills with the old image's notes), and `proctest`'s fourteenth check
++  posts twenty.  A kernel line per exec
++  (`exec: releasing N attached segment(s)`) and what a spawn costs are
++  the plan's findings for the kernel (`09-11-SUMMARY.md`).
+ - **The build** (`cargo xtask std`): the overlay applied to
+   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
+   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
+diff --git a/UNSAFE-AUDIT.md b/UNSAFE-AUDIT.md
+index 390e9e4..1826970 100644
+--- a/UNSAFE-AUDIT.md
++++ b/UNSAFE-AUDIT.md
+@@ -1346,10 +1346,11 @@ last empty; `cargo xtask test`, below).  The floors are the five they were; what
+   message read back, `/env` and the pipes are plain memory over `raw`'s calls.  The wait
+   message is compiled on the host too (`xtask/tests/process_waitmsg.rs`, seven checks,
+   the kernel's own `quote_status` copied as the oracle).
+-- **The kernel**: no byte changed by the std half.  (The plan's kernel half — the exec's
+-  note reset moved above its close-on-exec sweep, so a kill posted at once after a spawn
+-  is not dropped — is shown to the owner as a diff first, as `port`'s rule is;
+-  `09-11-SUMMARY.md` says where it stands.)
++- **The kernel** (the plan's kernel half, this branch — shown to the owner as a diff
++  first, as `port`'s rule is): `x86_64/src/exec.rs` and `aarch64/src/exec.rs` move five
++  statements, the exec's note reset, from after the close-on-exec sweep to right before
++  it, where nothing above can still fail.  No `unsafe` was added or moved: the two files
++  hold the blocks they held.
+ - **The example** (`sys/src/libstd_r9/examples/proctest`, the gate's leg) is a program with
+   `std`, not a floor: it holds no `unsafe` at all.
+ - **The overlay's totals**: 66 unsafe blocks, 28 unsafe fns, 5 unsafe impls, 1 extern
+@@ -1357,9 +1358,8 @@ last empty; `cargo xtask test`, below).  The floors are the five they were; what
+ 
+ What it leaves open (none of it corruption observed; each is a limit of this plan, to the
+ plan's summary): the child between its fork and its exec runs on a copy of a stack another
+-thread (the waiter) was running on a moment before, as the unix backend's child does; a
+-kill posted at once after the spawn can be dropped by the kernel's exec, which resets its
+-notes after its close-on-exec sweep; and a spawn costs the fork's eager copy of the
++thread (the waiter) was running on a moment before, as the unix backend's child does; and
++a spawn costs the fork's eager copy of the
+ parent's image — 7 ms and more with every page the parent has touched.
+ 
+ ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
+diff --git a/aarch64/src/exec.rs b/aarch64/src/exec.rs
+index 29905f7..1129dcc 100644
+--- a/aarch64/src/exec.rs
++++ b/aarch64/src/exec.rs
+@@ -555,6 +555,20 @@ pub fn exec_replace(
+     // the table.  libthread's procexec depends on it: its exec-status
+     // pipe write end is opened OWRITE|OCEXEC, and the parent's status
+     // read only sees EOF when the exec'ed child's copy closes here.
++    // Donor sysexec clears the note machinery (9front sysproc.c:
++    // freenotes + notify=nil + noteureg=nil): a stale handler VA would
++    // redirect note delivery into the NEW image, and queued
++    // notes named the old image's context.  It stands right before the
++    // close-on-exec sweep and after everything that can still fail, as
++    // x86_64's exec.rs has it (plan 09-11, which says why at length):
++    // the sweep is how a parent learns an exec took, and a note posted
++    // on that news must outlive this exec.
++    proc.notify_handler = None;
++    proc.note_queue.clear();
++    proc.note_ureg = 0;
++    proc.notified = false;
++    proc.last_note_len = 0;
++
+     close_on_exec_fds(proc);
+ 
+     // FREE second: unmap every current user mapping from the (active) root
+@@ -570,16 +584,6 @@ pub fn exec_replace(
+             crate::sharedseg::release(id);
+         }
+     }
+-    // Donor sysexec clears the note machinery (9front sysproc.c:
+-    // freenotes + notify=nil + noteureg=nil): a stale handler VA would
+-    // redirect note delivery into the NEW image, and queued
+-    // notes named the old image's context.
+-    proc.notify_handler = None;
+-    proc.note_queue.clear();
+-    proc.note_ureg = 0;
+-    proc.notified = false;
+-    proc.last_note_len = 0;
+-
+     // SEED third: fresh seed-stack + Tos pages, new segment records, new
+     // byte source.  A failure HERE is post-free: returning
+     // -1 would eret into a trap frame whose pc/sp name freed text pages,
+diff --git a/gates/x86_64/std-r9.expect b/gates/x86_64/std-r9.expect
+index 630eca9..f2b79f1 100644
+--- a/gates/x86_64/std-r9.expect
++++ b/gates/x86_64/std-r9.expect
+@@ -121,7 +121,7 @@
+ #      kernel-x64 carries) — and every one of them runs: no slot runs out.
+ #
+ #   4h. std::process, std::env and pipes (plan 09-11, STD-05): /bin/proctest,
+-#      the image's eighth r9-built member (its sixth with std), runs 13
++#      the image's eighth r9-built member (its sixth with std), runs 14
+ #      named checks AFTER the sweep — on a table whose slots the sweep has
+ #      just used again: a child forked and exec'd with every stream piped,
+ #      a variable set and one removed, and a directory of its own; a child
+@@ -134,11 +134,15 @@
+ #      directory that is not there failing the spawn itself; a child
+ #      keeping no pipe end but its own; output() draining 200 KiB from
+ #      each of two pipes; io::pipe(); std::env over /env; current_exe().
+-#      Each check's `ok` line is a stage.  (A kill posted at once after
+-#      the spawn is not among them: the kernel's exec drops a note queued
+-#      between its close-on-exec sweep and its note reset — plan 09-11's
+-#      records have the measurement.)  The whole-capture pass counts the
+-#      13 `ok` lines and refuses a `FAIL`.
++#      keeping no pipe end but its own; output() draining 200 KiB from
++#      each of two pipes; io::pipe(); std::env over /env; current_exe();
++#      and — the kernel half of this plan, on the branch — a kill posted
++#      at once after the spawn, twenty times over: the exec resets its
++#      note machinery before its close-on-exec sweep, so the note is not
++#      dropped with the old image's (after it, 23 of 40 were; the gate
++#      judges the longest time).  Each check's `ok` line is a stage.
++#      The whole-capture pass counts the 14 `ok` lines and refuses a
++#      `FAIL`.
+ #
+ # Lines are typed SLOWLY, a character at a time, and none contains `=`
+ # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
+@@ -156,7 +160,7 @@
+ # three are the kernel's own boot lines; each leg's lines
+ # are the program's own; the typed command never contains them), and five
+ # COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16,
+-# synctest's 12, timetest's 9, proctest's 13, and the sweep's 2,176
++# synctest's 12, timetest's 9, proctest's 14, and the sweep's 2,176
+ # `spawn` lines, each alone on its line (the
+ # definition's echo carries the words inside a longer line, and is not
+ # counted).
+@@ -580,6 +584,18 @@ if {$kill_ms >= 1500} {
+     exit 1
+ }
+ stage proc-try-wait-kill {proctest: ok try-wait-and-kill}
++# A kill posted at once after the spawn, twenty times over (plan 09-11's
++# kernel half: the exec resets its note machinery BEFORE its
++# close-on-exec sweep, so a note the parent posts when the sweep ends the
++# spawn is not dropped with the old image's — after it, 23 of 40 were).
++# The program judges each child's end; the gate judges the longest time.
++set at_once_ms [stage_take proc-kill-at-once {proctest: measured [0-9]+ kills posted at once, the longest to the wait ([0-9]+) ms\r}]
++if {$at_once_ms >= 1500} {
++    puts stderr "std-r9-x64: FAILED — the longest of the kills at once took $at_once_ms ms to the child's exit: want under 1500"
++    cleanup
++    exit 1
++}
++stage proc-kill-at-once-ok {proctest: ok kill-at-once}
+ # The two failed spawns, in the kernel's own words as the spawn answers
+ # them: a program that is not there, and a directory that is not there.
+ stage proc-spawn-missing {proctest: measured a missing program spawns as namec: does not exist \(os error [0-9]+\)\r}
+@@ -592,7 +608,7 @@ stage proc-pipe-roundtrip {proctest: ok pipe-roundtrip}
+ stage proc-env-roundtrip {proctest: ok env-roundtrip}
+ stage proc-env-slash {proctest: ok env-refuses-slash}
+ stage proc-current-exe {proctest: ok current-exe-is-argv0}
+-stage proc-pass {proctest: PASS 13 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
++stage proc-pass {proctest: PASS 14 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+ set timeout 120
+ stage proc-prompt {% }
+ 
+@@ -668,21 +684,21 @@ if {[string first "timetest: FAIL" $whole] >= 0} {
+     exit 1
+ }
+ puts stderr "std-r9-x64: time ok — 9 checks over the TSC and #c/bintime (a 100 ms sleep measured $by_instant ms by Instant and $by_system ms by SystemTime, the shortest of five), none failed"
+-# proctest's count, the same way: each of its 13 checks printed its `ok`
++# proctest's count, the same way: each of its 14 checks printed its `ok`
+ # line, and none printed a FAIL.  (A name here holds digits too —
+ # `current-exe-is-argv0`.)  The kernel prints its `note: pid N has no
+ # notify handler` line at the kill: the capture keeps it, and the stage
+ # above read the pid from it.
+ set proc_okd [regexp -all {(?:^|\n)proctest: ok [a-z0-9-]+\r*\n} $whole]
+-if {$proc_okd != 13} {
+-    puts stderr "std-r9-x64: FAILED — $proc_okd proctest ok lines in the capture, want 13 (a check that did not run prints none)"
++if {$proc_okd != 14} {
++    puts stderr "std-r9-x64: FAILED — $proc_okd proctest ok lines in the capture, want 14 (a check that did not run prints none)"
+     exit 1
+ }
+ if {[string first "proctest: FAIL" $whole] >= 0} {
+     puts stderr "std-r9-x64: FAILED — a proctest check failed in the capture"
+     exit 1
+ }
+-puts stderr "std-r9-x64: process ok — 13 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit), none failed"
++puts stderr "std-r9-x64: process ok — 14 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit; the longest of twenty posted at once, $at_once_ms ms), none failed"
+ # The sweep's count: every fork printed its line (each alone on a line of
+ # the capture).  The console ends a line with CR CR LF, and Tcl's file
+ # channel has translated it to a newline by the time it is read (the
+@@ -693,5 +709,5 @@ if {$spawned != 2176} {
+     exit 1
+ }
+ puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
+-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks (9 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own and a kill note ended a running one, std::env was /env and io::pipe() carried its bytes (13 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
++puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks (9 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes (14 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+ exit 0
+diff --git a/nix/gates/std-r9-x64.sh b/nix/gates/std-r9-x64.sh
+index b0ba2ed..25d2b79 100644
+--- a/nix/gates/std-r9-x64.sh
++++ b/nix/gates/std-r9-x64.sh
+@@ -64,13 +64,16 @@
+ #     seconds past 2020;
+ #   * `/bin/proctest` — the image's eighth r9-built member, its sixth with
+ #     std — carries the process leg (plan 09-11, STD-05), run after the
+-#     sweep: 13 checks of `std::process`, `std::env` and pipes over a fork
++#     sweep: 14 checks of `std::process`, `std::env` and pipes over a fork
+ #     and an exec — a child with every stream piped, a variable set and
+ #     one removed, and a directory of its own; a child writing on the
+ #     console it inherits; env_clear(); two children waited in the order
+ #     opposite to their exits; try_wait on a live child and a kill note
+ #     ending one that is running (the kernel's `note` line and the child's
+ #     exit message are stages, and the driver judges the time measured);
++#     and twenty kills posted at once after the spawn, each the child's
++#     end — plan 09-11's kernel half: the exec resets its note machinery
++#     before its close-on-exec sweep;
+ #     two failed spawns in the kernel's words; a child keeping no pipe
+ #     end but its own; output() draining 200 KiB from each of two pipes;
+ #     io::pipe(); `std::env` over /env; current_exe();
+diff --git a/sys/src/libstd_r9/README.md b/sys/src/libstd_r9/README.md
+index 8679176..7ae4e72 100644
+--- a/sys/src/libstd_r9/README.md
++++ b/sys/src/libstd_r9/README.md
+@@ -145,12 +145,14 @@ awaits it and puts the status where the `Child` finds it.  A status is the
+ exit message (D-06): empty is the code 0, a decimal the code, anything
+ else a message (`process/r9/waitmsg.rs`, compiled on the host too:
+ `xtask/tests/process_waitmsg.rs`).  `Child::kill` writes the note `kill` to
+-`/proc/<pid>/note`; one window of that is the kernel's, and the module's
+-doc has the measurement.  `Command::output()` drains two pipes with two
+-threads.  `std::env` is `/env`: a variable is a file, read whole (a NUL
++`/proc/<pid>/note`, and a kill posted at once after the spawn is the
++child's end: the kernel's exec resets its note machinery before its
++close-on-exec sweep (plan 09-11's kernel half; the module's doc has the
++measurement that moved it).  `Command::output()` drains two pipes with
++two threads.  `std::env` is `/env`: a variable is a file, read whole (a NUL
+ inside it a space, as every Plan 9 program reads it) and written by a
+ create.  `current_exe()` is `argv[0]` as the exec spelled it.  The example
+-`proctest` is the gate's leg (13 checks), run after the exit sweep.
++`proctest` is the gate's leg (14 checks), run after the exit sweep.
+ 
+ **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
+ enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the
+diff --git a/sys/src/libstd_r9/examples/proctest/src/main.rs b/sys/src/libstd_r9/examples/proctest/src/main.rs
+index 80c58b4..e640155 100644
+--- a/sys/src/libstd_r9/examples/proctest/src/main.rs
++++ b/sys/src/libstd_r9/examples/proctest/src/main.rs
+@@ -29,6 +29,9 @@
+ //!     with the note as its exit; the status once read is the one
+ //!     answered again, and a child that went by itself is nothing to
+ //!     kill;
++//!   * a kill posted at once after the spawn is the child's end every
++//!     time (the kernel half of this plan: the exec's note reset before
++//!     its close-on-exec sweep);
+ //!   * a program that is not there, and a directory that is not there,
+ //!     fail the spawn itself — with the kernel's "does not exist" a
+ //!     `NotFound`;
+@@ -78,6 +81,7 @@ fn main() {
+         ("env-clear", env_clear),
+         ("two-children-reverse-order", two_children_reverse_order),
+         ("try-wait-and-kill", try_wait_and_kill),
++        ("kill-at-once", kill_at_once),
+         ("spawn-missing", spawn_missing),
+         ("spawn-bad-dir", spawn_bad_dir),
+         ("no-sibling-pipe-leak", no_sibling_pipe_leak),
+@@ -326,11 +330,9 @@ fn two_children_reverse_order() -> R {
+ /// exit, in no time against the sleeper's length; the status once read is
+ /// the one answered again; a kill after the wait is nothing to do.
+ ///
+-/// A kill posted at once after the spawn is not what is checked.  A
+-/// kernel whose exec resets its notes after its close-on-exec sweep
+-/// drops one that lands between the two — and the sweep is what ends the
+-/// spawn — which is the kernel's to order (the backend's module doc
+-/// has the measurement).
++/// A kill posted at once after the spawn is the next check's
++/// (`kill_at_once`): the kernel resets its notes before its close-on-exec
++/// sweep, so the note is the new image's or its death.
+ fn try_wait_and_kill() -> R {
+     let mut child = child_cmd("sleep")?
+         .stdout(Stdio::null())
+@@ -387,6 +389,44 @@ fn try_wait_and_kill() -> R {
+     Ok(())
+ }
+ 
++/// A kill posted at once after the spawn ends the child — the kernel
++/// half of plan 09-11: the exec resets its note machinery before its
++/// close-on-exec sweep, so the note is not dropped with the old image's
++/// (after the sweep, 23 of 40 posted at once were).  The child never
++/// gets to sleep its length: twenty kills, each the child's end within
++/// the kill's budget.
++fn kill_at_once() -> R {
++    const ROUNDS: u32 = 20;
++    let mut longest = Duration::ZERO;
++    for _ in 0..ROUNDS {
++        let mut child = child_cmd("sleep")?
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .spawn()
++            .map_err(|e| format!("spawn: {e}"))?;
++        child.kill().map_err(|e| format!("kill at once: {e}"))?;
++        let started = Instant::now();
++        let status = child.wait().map_err(|e| format!("wait after the kill at once: {e}"))?;
++        let took = started.elapsed();
++        if format!("{status}") != "exit message: kill" {
++            return Err(format!(
++                "a kill posted at once was not the child's end: `{status}` ({status:?}) after {took:?}"
++            ));
++        }
++        longest = longest.max(took);
++    }
++    if longest > KILL_BUDGET {
++        return Err(format!(
++            "the longest of {ROUNDS} kills at once took {longest:?}, more than the {KILL_BUDGET:?} allowed"
++        ));
++    }
++    println!(
++        "proctest: measured {ROUNDS} kills posted at once, the longest to the wait {} ms",
++        longest.as_millis()
++    );
++    Ok(())
++}
++
+ /// A program that is not there fails the spawn, as `NotFound`.
+ fn spawn_missing() -> R {
+     let err = Command::new("/bin/no-such-progtest")
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
+index 2864c72..ac13802 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
+@@ -68,15 +68,14 @@
+ //! as its exit message.  Nothing makes a child proof against catching the
+ //! note, as nothing does on Plan 9.
+ //!
+-//! One window is the kernel's to close, and this kernel has it open: a
+-//! kill posted at once after the spawn can be dropped.  The exec's
+-//! close-on-exec sweep is what ends the spawn, and the exec resets its
+-//! note machinery after that sweep (`x86_64/src/exec.rs`:
+-//! `exec_replace` — the donor's `sysexec` clears the queue too), so a
+-//! note queued in between is dropped with the old image's.  Measured
+-//! there: 23 of 40 kills posted at once were lost, none posted 200 µs
+-//! or later (`proctest`'s kill check has its sleeper say it is asleep
+-//! first).  The order is the kernel's to change.
++//! One window was the kernel's, and the kernel closed it (plan 09-11's
++//! kernel half): the exec's close-on-exec sweep is what ends the spawn,
++//! and the exec used to reset its note machinery after that sweep
++//! (`x86_64/src/exec.rs`: `exec_replace` — the donor's `sysexec` clears
++//! the queue too), so a kill posted at once was dropped with the old
++//! image's notes — 23 of 40 measured.  The reset now stands before the
++//! sweep, on both architectures, and `proctest`'s `kill-at-once` check
++//! posts twenty kills at once, each the child's end.
+ 
+ #![forbid(unsafe_code)]
+ 
+@@ -695,8 +694,8 @@ impl Process {
+     /// even be read — and a kill asked for after the wait is answered as
+     /// done, as the unix backend answers it.
+     ///
+-    /// Posted at once after the spawn, it can be dropped by the exec
+-    /// (this module's "A kill").
++    /// Posted at once after the spawn, it is the child's end (this
++    /// module's "A kill").
+     pub fn kill(&mut self) -> io::Result<()> {
+         if self.status.is_some() || self.slot.exited().is_some() {
+             return Ok(());
+diff --git a/x86_64/src/exec.rs b/x86_64/src/exec.rs
+index 7aa1b34..7f8f0ed 100644
+--- a/x86_64/src/exec.rs
++++ b/x86_64/src/exec.rs
+@@ -560,6 +560,26 @@ pub fn exec_replace(
+         );
+     }
+ 
++    // Donor sysexec clears the note machinery: a stale handler VA
++    // would redirect note delivery into the NEW image, and queued
++    // notes named the old image's context.  It stands right before the
++    // close-on-exec sweep and after everything that can still fail:
++    // above, an error returns with the old image and its notes intact;
++    // from here the exec ends only in the new image or in death.
++    //
++    // BEFORE the sweep, not after it (plan 09-11): the sweep is how a
++    // parent learns an exec took — a descriptor the child holds
++    // close-on-exec (libthread's procexec; the std's spawn) ends its
++    // pipe there — and a note posted on that news, a `kill` above all,
++    // must outlive this exec.  With the reset after the sweep, 23 of 40
++    // kills posted at once were dropped with the old image's notes
++    // (measured, KVM): the parent's note landed between the two.
++    proc.notify_handler = None;
++    proc.note_queue.clear();
++    proc.note_ureg = 0;
++    proc.notified = false;
++    proc.last_note_len = 0;
++
+     close_on_exec_fds(proc);
+ 
+     // FREE second: unmap every current user mapping from the (active)
+@@ -576,15 +596,6 @@ pub fn exec_replace(
+             crate::sharedseg::release(id);
+         }
+     }
+-    // Donor sysexec clears the note machinery: a stale handler VA
+-    // would redirect note delivery into the NEW image, and queued
+-    // notes named the old image's context.
+-    proc.notify_handler = None;
+-    proc.note_queue.clear();
+-    proc.note_ureg = 0;
+-    proc.notified = false;
+-    proc.last_note_len = 0;
+-
+     // SEED third.  A failure HERE is post-free: the process dies
+     // loudly via the exit tail (the parent reaps the wait record like
+     // any other death).

@@ -1,0 +1,163 @@
+# Plan 09-11 — the kernel half's RED (IG-V01), 2026-12-05
+# the kernel as it stands on main (built through the flake before any commit of this plan — no kernel byte differs at the
+#   tip of the std half: nix build .#kernel-x64, /nix/store/6rnmzw8pcykgvyydcdhdhf1vrs1qqgd0-r9-kernel-x64-wip); image: the chain of
+#   the kernel half's branch, whose proctest carries the fourteenth check, kill-at-once (twenty kills posted at once after the
+#   spawn, each to be the child's end)
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-11/proc-scratch.expect: the prompt, then `/bin/proctest` —
+#   three boots, the same image and the same kernel
+# the kernel's own lines at each boot (the rate tos->cyclefreq carries; the RTC read once; #c/bintime answering)
+
+## the kernel's lines, per boot
+boot 1: timer: 2496134260 Hz (pit 1193182 Hz reference), TscDeadline mode, armed
+boot 1: clock: 2026-12-05 13:38:49 UTC read once from the mc146818 RTC (epoch 1796477929), anchored to the TSC at 2496134260 Hz
+boot 1: clock: #c/bintime answers 1796477929006443249 ns, 867580845 ticks at 2496134260 Hz, then 1796477929008444981 ns and 872577435 ticks two milliseconds on — advancing
+
+boot 2: timer: 2496081380 Hz (pit 1193182 Hz reference), TscDeadline mode, armed
+boot 2: clock: 2026-12-05 13:38:54 UTC read once from the mc146818 RTC (epoch 1796477934), anchored to the TSC at 2496081380 Hz
+boot 2: clock: #c/bintime answers 1796477934006411498 ns, 740411305 ticks at 2496081380 Hz, then 1796477934008413154 ns and 745407601 ticks two milliseconds on — advancing
+
+boot 3: timer: 2496071320 Hz (pit 1193182 Hz reference), TscDeadline mode, armed
+boot 3: clock: 2026-12-05 13:38:59 UTC read once from the mc146818 RTC (epoch 1796477939), anchored to the TSC at 2496071320 Hz
+boot 3: clock: #c/bintime answers 1796477939007240080 ns, 766887196 ticks at 2496071320 Hz, then 1796477939009241873 ns and 771883813 ticks two milliseconds on — advancing
+
+## the guest's lines, each boot from the typed command to the process's exit (the kernel's lines stand between the program's)
+### boot 1
+% /bin/proctest
+proctest: processes, the environment and pipes
+exec: releasing 2 attached segment(s), keeping 0
+process 8 exited: "7"
+process 7 exited: ""
+proctest: ok spawn-piped
+exec: releasing 2 attached segment(s), keeping 0
+proctest: the child wrote this on the console it inherited
+process 10 exited: ""
+proctest: ok spawn-inherits-stdio
+process 9 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 12 exited: ""
+process 13 exited: ""
+process 11 exited: ""
+proctest: ok env-clear
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: "1"
+process 14 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: "2"
+proctest: ok two-children-reverse-order
+process 16 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 19 has no notify handler
+process 19 exited: "kill"
+process 18 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+proctest: measured kill to wait 0 ms; the killed child's exit ExitStatus(ExitStatus { code: None, message: Some("kill") }), `exit message: kill`
+proctest: ok try-wait-and-kill
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 23 has no notify handler
+process 23 exited: "kill"
+process 22 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 25 has no notify handler
+process 25 exited: "kill"
+process 24 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+proctest: FAIL kill-at-once: a kill posted at once was not the child's end: `exit status: 0` (ExitStatus(ExitStatus { code: Some(0), message: None })) after 3.056327404s
+process 26 exited: ""
+process 6 exited: "1"
+
+### boot 2
+% /bin/proctest
+proctest: processes, the environment and pipes
+exec: releasing 2 attached segment(s), keeping 0
+process 8 exited: "7"
+process 7 exited: ""
+proctest: ok spawn-piped
+exec: releasing 2 attached segment(s), keeping 0
+proctest: the child wrote this on the console it inherited
+process 10 exited: ""
+proctest: ok spawn-inherits-stdio
+process 9 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 12 exited: ""
+process 13 exited: ""
+process 11 exited: ""
+proctest: ok env-clear
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: "1"
+process 14 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: "2"
+proctest: ok two-children-reverse-order
+process 16 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 19 has no notify handler
+process 19 exited: "kill"
+process 18 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+proctest: measured kill to wait 0 ms; the killed child's exit ExitStatus(ExitStatus { code: None, message: Some("kill") }), `exit message: kill`
+proctest: ok try-wait-and-kill
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 23 has no notify handler
+process 23 exited: "kill"
+process 22 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+proctest: FAIL kill-at-once: a kill posted at once was not the child's end: `exit status: 0` (ExitStatus(ExitStatus { code: Some(0), message: None })) after 3.048916121s
+process 24 exited: ""
+process 6 exited: "1"
+
+### boot 3
+% /bin/proctest
+proctest: processes, the environment and pipes
+exec: releasing 2 attached segment(s), keeping 0
+process 8 exited: "7"
+process 7 exited: ""
+proctest: ok spawn-piped
+exec: releasing 2 attached segment(s), keeping 0
+proctest: the child wrote this on the console it inherited
+process 10 exited: ""
+proctest: ok spawn-inherits-stdio
+process 9 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 12 exited: ""
+process 13 exited: ""
+process 11 exited: ""
+proctest: ok env-clear
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: "1"
+process 14 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: "2"
+proctest: ok two-children-reverse-order
+process 16 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 19 has no notify handler
+process 19 exited: "kill"
+process 18 exited: ""
+sched: switch 6->20
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+proctest: measured kill to wait 0 ms; the killed child's exit ExitStatus(ExitStatus { code: None, message: Some("kill") }), `exit message: kill`
+proctest: ok try-wait-and-kill
+exec: releasing 2 attached segment(s), keeping 0
+note: pid 23 has no notify handler
+process 23 exited: "kill"
+process 22 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+proctest: FAIL kill-at-once: a kill posted at once was not the child's end: `exit status: 0` (ExitStatus(ExitStatus { code: Some(0), message: None })) after 3.052605468s
+process 24 exited: ""
+process 6 exited: "1"
+
+# The five checks before it pass in every boot, as on main (the fifth of them — the kill of a child that said it is
+#   asleep — ends the child in 0 ms).  kill-at-once fails in all three, at its first lost kill: in boot 1 two kills
+#   posted at once were their children's end (pids 23 and 25, each `exited: "kill"`) before the third was lost; in boots
+#   2 and 3 one (pid 23) before the second.  A lost one: the child ran its 3 s and exited 0, the note dropped by its
+#   exec's note reset (09-11-SUMMARY.md, finding 1: 23 of 40 measured, each with the kernel's own line on a scratch
+#   kernel that printed the drop).
