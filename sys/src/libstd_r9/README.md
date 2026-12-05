@@ -157,7 +157,9 @@ measurement that moved it).  `Command::output()` drains two pipes with
 two threads.  `std::env` is `/env`: a variable is a file, read whole (a NUL
 inside it a space, as every Plan 9 program reads it) and written by a
 create.  `current_exe()` is `argv[0]` as the exec spelled it.  The example
-`proctest` is the gate's leg (14 checks), run after the exit sweep.
+`proctest` is the gate's leg (16 checks), run after the exit sweep; among
+them, a child born with descriptors 0, 1 and 2 alone spawning a child of
+its own, and a status's message reaching a file its stream was sent to.
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

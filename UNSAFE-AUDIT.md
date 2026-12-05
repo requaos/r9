@@ -1352,8 +1352,8 @@ last empty; `cargo xtask test`, below).  The floors are the five they were; what
   message read back, `/env` and the pipes are plain memory over `raw`'s calls.  The wait
   message is compiled on the host too (`xtask/tests/process_waitmsg.rs`, seven checks,
   the kernel's own `quote_status` copied as the oracle).
-- **The kernel** (the plan's kernel half, this branch — shown to the owner as a diff
-  first, as `port`'s rule is): `x86_64/src/exec.rs` and `aarch64/src/exec.rs` move five
+- **The kernel** (the plan's kernel half, landed 2026-12-05 at the owner's word after
+  the diff was shown, as `port`'s rule is): `x86_64/src/exec.rs` and `aarch64/src/exec.rs` move five
   statements, the exec's note reset, from after the close-on-exec sweep to right before
   it, where nothing above can still fail.  No `unsafe` was added or moved: the two files
   hold the blocks they held.

@@ -357,14 +357,18 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   whole and written by a create, in the environment group the fork copied.
   `io::pipe()` is `pipe(2)`: two 4 KiB queues.  A thread's stack is attached
   with `SG_CEXEC`, so an exec'ing child releases every thread's stack.
-  The gate's leg is `/bin/proctest` (thirteen checks), run after the exit
+  The gate's leg is `/bin/proctest` (sixteen checks), run after the exit
   sweep.  A kill posted at once after the spawn is the child's end since
-  the plan's kernel half: the exec resets its note machinery before its
-  close-on-exec sweep (it stood after it, and dropped 23 of 40 such
-  kills with the old image's notes), and `proctest`'s fourteenth check
-  posts twenty.  A kernel line per exec
-  (`exec: releasing N attached segment(s)`) and what a spawn costs are
-  the plan's findings for the kernel (`09-11-SUMMARY.md`).
+  the plan's kernel half, landed at the owner's word: the exec resets its
+  note machinery before its close-on-exec sweep (it stood after it, and
+  dropped 23 of 40 such kills with the old image's notes), and one check
+  posts twenty.  Two more answer what the owner asked of a child keeping
+  descriptors 0, 1 and 2 alone: such a child spawns and awaits a child of
+  its own, and a status's message reaches a file — each stream sent to
+  one by the spawner, and the program run from rc with `> file`.  A
+  kernel line per exec (`exec: releasing N attached segment(s)`) and
+  what a spawn costs are the plan's findings for the kernel
+  (`09-11-SUMMARY.md`).
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named

@@ -32,6 +32,12 @@
 //!   * a kill posted at once after the spawn is the child's end every
 //!     time (the kernel half of this plan: the exec's note reset before
 //!     its close-on-exec sweep);
+//!   * a child born with descriptors 0, 1 and 2 alone spawns a child of
+//!     its own: what the grandchild wrote comes up through it, and the
+//!     code two forks down is its own;
+//!   * a status's message reaches a file: a program that prints its
+//!     child's status, spawned with each stream a file, leaves the line
+//!     in each — for a message that is no code, a killed child's, too;
 //!   * a program that is not there, and a directory that is not there,
 //!     fail the spawn itself — with the kernel's "does not exist" a
 //!     `NotFound`;
@@ -46,9 +52,10 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -82,6 +89,8 @@ fn main() {
         ("two-children-reverse-order", two_children_reverse_order),
         ("try-wait-and-kill", try_wait_and_kill),
         ("kill-at-once", kill_at_once),
+        ("grandchild", grandchild),
+        ("status-to-a-file", status_to_a_file),
         ("spawn-missing", spawn_missing),
         ("spawn-bad-dir", spawn_bad_dir),
         ("no-sibling-pipe-leak", no_sibling_pipe_leak),
@@ -175,6 +184,68 @@ fn child(mode: &str, args: &[String]) -> i32 {
             thread::sleep(Duration::from_millis(SLEEP_MS));
             0
         }
+        // A child's own child.  This process was born with descriptors 0,
+        // 1 and 2 alone; it spawns `--child <mode> …` as the program above
+        // it spawns one, waits, passes its child's streams up, writes one
+        // line on each of its own — its child's status, as `Display`
+        // writes it — and ends with its child's code (a status that is no
+        // code ends it with 0).  `of killed` is the sleeper, killed once
+        // it says it is asleep.
+        "of" => {
+            let Some((mode, rest)) = args.split_first() else {
+                eprintln!("proctest: `of` wants the mode of the child it spawns");
+                return 8;
+            };
+            let killed = mode == "killed";
+            let mut cmd = match child_cmd(if killed { "sleep" } else { mode.as_str() }) {
+                Ok(cmd) => cmd,
+                Err(e) => {
+                    eprintln!("proctest: {e}");
+                    return 9;
+                }
+            };
+            let mut child = match cmd
+                .args(rest)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    eprintln!("proctest: a child of a child did not spawn: {e}");
+                    return 9;
+                }
+            };
+            let waited = if killed {
+                match asleep_line(child.stderr.take().expect("the sleeper's stderr is piped")) {
+                    Ok(()) => child.kill().and_then(|_| child.wait()),
+                    Err(what) => {
+                        eprintln!("proctest: {what}");
+                        std::process::exit(9);
+                    }
+                }
+            } else {
+                let stdout = child.stdout.take().expect("the child's stdout is piped");
+                let stderr = child.stderr.take().expect("the child's stderr is piped");
+                match read_text(stdout) {
+                    Ok(text) => print!("{text}"),
+                    Err(what) => eprintln!("proctest: {what}"),
+                }
+                match read_text(stderr) {
+                    Ok(text) => eprint!("{text}"),
+                    Err(what) => eprintln!("proctest: {what}"),
+                }
+                child.wait()
+            };
+            let status = waited.unwrap_or_else(|e| {
+                eprintln!("proctest: a child of a child was not waited for: {e}");
+                std::process::exit(9);
+            });
+            println!("status: {status}");
+            eprintln!("status on stderr: {status}");
+            status.code().unwrap_or(0)
+        }
         // Alternating 4 KiB on the two streams: one reader at a time
         // would wait on a full pipe for ever.
         "flood" => {
@@ -218,6 +289,25 @@ fn read_text(mut stream: impl Read) -> Result<String, String> {
     let mut text = String::new();
     stream.read_to_string(&mut text).map_err(|e| format!("reading a stream: {e}"))?;
     Ok(text)
+}
+
+/// The sleeper's first line on its stderr, read a byte at a time; `Err`
+/// when it is not `asleep`.
+fn asleep_line(mut stderr: impl Read) -> R {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        stderr.read_exact(&mut byte).map_err(|e| format!("the sleeper's first line: {e}"))?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&line).trim().to_string();
+    if line != "asleep" {
+        return Err(format!("the sleeper said {line:?} first, wanted `asleep`"));
+    }
+    Ok(())
 }
 
 /// A spawn with every stream piped, a variable set and one removed, and a
@@ -339,12 +429,7 @@ fn try_wait_and_kill() -> R {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
-    let mut errors = BufReader::new(child.stderr.take().expect("the sleeper's stderr is piped"));
-    let mut line = String::new();
-    errors.read_line(&mut line).map_err(|e| format!("the sleeper's first line: {e}"))?;
-    if line.trim() != "asleep" {
-        return Err(format!("the sleeper said {line:?} first, wanted `asleep`"));
-    }
+    asleep_line(child.stderr.take().expect("the sleeper's stderr is piped"))?;
     if let Some(status) = child.try_wait().map_err(|e| format!("try_wait: {e}"))? {
         return Err(format!("the sleeper had gone: {status:?}"));
     }
@@ -423,6 +508,87 @@ fn kill_at_once() -> R {
     println!(
         "proctest: measured {ROUNDS} kills posted at once, the longest to the wait {} ms",
         longest.as_millis()
+    );
+    Ok(())
+}
+
+/// A child born with descriptors 0, 1 and 2 alone spawns a child of its
+/// own: what the grandchild wrote comes up through it, the line it adds
+/// is its child's status as `Display` writes it, and the code two forks
+/// down is its own.
+fn grandchild() -> R {
+    let of = |args: &[&str]| -> Result<std::process::Output, String> {
+        child_cmd("of")?
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("spawn a child that spawns a child: {e}"))
+    };
+    let said = of(&["say"])?;
+    let text = String::from_utf8_lossy(&said.stdout).into_owned();
+    let wanted =
+        "proctest: the child wrote this on the console it inherited\nstatus: exit status: 0\n";
+    if !said.status.success() || text != wanted {
+        return Err(format!(
+            "a child of a child wrote {text:?}, the child of it exiting {}",
+            said.status
+        ));
+    }
+    let said = of(&["quick", "7"])?;
+    let text = String::from_utf8_lossy(&said.stdout).into_owned();
+    if (said.status.code(), text.as_str()) != (Some(7), "status: exit status: 7\n") {
+        return Err(format!("a grandchild's 7 came up as `{}` over {text:?}", said.status));
+    }
+    println!("proctest: measured a grandchild's line and its code come up through its parent");
+    Ok(())
+}
+
+/// A status's message reaches a file.  A program that prints its child's
+/// status is spawned with each of its streams a file of its own, and each
+/// file holds its line: for a code, and for a message that is no code —
+/// a killed child's.
+fn status_to_a_file() -> R {
+    const OUT: &str = "/tmp/proctest-status-out";
+    const ERR: &str = "/tmp/proctest-status-err";
+    // One run: the program with each stream a fresh file, and the files
+    // read back.
+    let run = |args: &[&str]| -> Result<(ExitStatus, String, String), String> {
+        let out = File::create(OUT).map_err(|e| format!("create {OUT}: {e}"))?;
+        let err = File::create(ERR).map_err(|e| format!("create {ERR}: {e}"))?;
+        let status = child_cmd("of")?
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .status()
+            .map_err(|e| format!("spawn with the streams as files: {e}"))?;
+        let out = fs::read_to_string(OUT).map_err(|e| format!("read {OUT} back: {e}"))?;
+        let err = fs::read_to_string(ERR).map_err(|e| format!("read {ERR} back: {e}"))?;
+        Ok((status, out, err))
+    };
+    let (status, out, err) = run(&["killed"])?;
+    let killed = ("status: exit message: kill\n", "status on stderr: exit message: kill\n");
+    if !status.success() || (out.as_str(), err.as_str()) != killed {
+        return Err(format!(
+            "a killed child's status reached the files as {out:?} and {err:?}, the program exiting {status}"
+        ));
+    }
+    let (status, out, err) = run(&["quick", "7"])?;
+    let seven = ("status: exit status: 7\n", "status on stderr: exit status: 7\n");
+    if (status.code(), out.as_str(), err.as_str()) != (Some(7), seven.0, seven.1) {
+        return Err(format!(
+            "a child's 7 reached the files as {out:?} and {err:?}, the program exiting {status}"
+        ));
+    }
+    for path in [OUT, ERR] {
+        let _ = fs::remove_file(path);
+    }
+    println!(
+        "proctest: measured a status's line in a file: {} and {}",
+        killed.0.trim(),
+        killed.1.trim()
     );
     Ok(())
 }

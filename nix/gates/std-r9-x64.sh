@@ -67,7 +67,7 @@
 #     seconds past 2020;
 #   * `/bin/proctest` — the image's eighth r9-built member, its sixth with
 #     std — carries the process leg (plan 09-11, STD-05), run after the
-#     sweep: 14 checks of `std::process`, `std::env` and pipes over a fork
+#     sweep: 16 checks of `std::process`, `std::env` and pipes over a fork
 #     and an exec — a child with every stream piped, a variable set and
 #     one removed, and a directory of its own; a child writing on the
 #     console it inherits; env_clear(); two children waited in the order
@@ -75,8 +75,11 @@
 #     ending one that is running (the kernel's `note` line and the child's
 #     exit message are stages, and the driver judges the time measured);
 #     and twenty kills posted at once after the spawn, each the child's
-#     end — plan 09-11's kernel half: the exec resets its note machinery
-#     before its close-on-exec sweep;
+#     end — plan 09-11's kernel half, landed 2026-12-05: the exec resets
+#     its note machinery before its close-on-exec sweep; a child born with
+#     descriptors 0, 1 and 2 alone spawns and awaits a child of its own;
+#     and a status's message reaches a file — each stream sent to one by
+#     the spawner, and the program run from rc with `> file`;
 #     two failed spawns in the kernel's words; a child keeping no pipe
 #     end but its own; output() draining 200 KiB from each of two pipes;
 #     io::pipe(); `std::env` over /env; current_exe();

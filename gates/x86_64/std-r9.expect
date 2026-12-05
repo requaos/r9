@@ -127,7 +127,7 @@
 #      kernel-x64 carries) — and every one of them runs: no slot runs out.
 #
 #   4h. std::process, std::env and pipes (plan 09-11, STD-05): /bin/proctest,
-#      the image's eighth r9-built member (its sixth with std), runs 14
+#      the image's eighth r9-built member (its sixth with std), runs 16
 #      named checks AFTER the sweep — on a table whose slots the sweep has
 #      just used again: a child forked and exec'd with every stream piped,
 #      a variable set and one removed, and a directory of its own; a child
@@ -142,13 +142,19 @@
 #      each of two pipes; io::pipe(); std::env over /env; current_exe().
 #      keeping no pipe end but its own; output() draining 200 KiB from
 #      each of two pipes; io::pipe(); std::env over /env; current_exe();
-#      and — the kernel half of this plan, on the branch — a kill posted
-#      at once after the spawn, twenty times over: the exec resets its
+#      and a kill posted at once after the spawn, twenty times over (the
+#      kernel half of this plan, landed 2026-12-05: the exec resets its
 #      note machinery before its close-on-exec sweep, so the note is not
-#      dropped with the old image's (after it, 23 of 40 were; the gate
-#      judges the longest time).  Each check's `ok` line is a stage.
-#      The whole-capture pass counts the 14 `ok` lines and refuses a
-#      `FAIL`.
+#      dropped with the old image's — after it, 23 of 40 were; the gate
+#      judges the longest time).  Two more answer what the owner asked of
+#      a child keeping descriptors 0, 1 and 2 alone: such a child spawns
+#      and awaits a child of its own, the code two forks down its own; and
+#      a status's message reaches a file — a program that prints its
+#      child's status is spawned with each stream a file, and each file
+#      holds its line, a killed child's message as a code's (rc is asked
+#      the same: the program run with `> file`, the file `cat`).  Each
+#      check's `ok` line is a stage.  The whole-capture pass counts the 16
+#      `ok` lines and refuses a `FAIL`.
 #
 # Lines are typed SLOWLY, a character at a time, and none contains `=`
 # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
@@ -166,7 +172,7 @@
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and six
 # COUNTS over the whole capture: fstest's 32 `ok` lines, thrtest's 16,
-# synctest's 12, timetest's 11, proctest's 14, and the sweep's 2,176
+# synctest's 12, timetest's 11, proctest's 16, and the sweep's 2,176
 # `spawn` lines, each alone on its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).
@@ -605,6 +611,9 @@ if {$at_once_ms >= 1500} {
     exit 1
 }
 stage proc-kill-at-once-ok {proctest: ok kill-at-once}
+# What the owner asked of a child keeping descriptors 0, 1 and 2 alone.
+stage proc-grandchild {proctest: ok grandchild}
+stage proc-status-to-a-file {proctest: ok status-to-a-file}
 # The two failed spawns, in the kernel's own words as the spawn answers
 # them: a program that is not there, and a directory that is not there.
 stage proc-spawn-missing {proctest: measured a missing program spawns as namec: does not exist \(os error [0-9]+\)\r}
@@ -617,9 +626,19 @@ stage proc-pipe-roundtrip {proctest: ok pipe-roundtrip}
 stage proc-env-roundtrip {proctest: ok env-roundtrip}
 stage proc-env-slash {proctest: ok env-refuses-slash}
 stage proc-current-exe {proctest: ok current-exe-is-argv0}
-stage proc-pass {proctest: PASS 14 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+stage proc-pass {proctest: PASS 16 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
 stage proc-prompt {% }
+# The same from the shell: rc opens the file, the program's stdout is it,
+# and a status's message is what the file holds.  (The program's line on
+# stderr — `status on stderr: …` — is another text, so the stage can only
+# be the file's.)
+slow "/bin/proctest --child of quick 7 > /tmp/proctest-rc-status"
+set timeout 120
+stage proc-rc-file-prompt {% }
+slow "cat /tmp/proctest-rc-status"
+stage proc-rc-file {status: exit status: 7\r}
+stage proc-rc-file-prompt {% }
 
 # --- 6. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
@@ -693,21 +712,21 @@ if {[string first "timetest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: time ok — 11 checks over the TSC and #c/bintime, its three writes among them (a 100 ms sleep measured $by_instant ms by Instant and $by_system ms by SystemTime, the shortest of five), none failed"
-# proctest's count, the same way: each of its 14 checks printed its `ok`
+# proctest's count, the same way: each of its 16 checks printed its `ok`
 # line, and none printed a FAIL.  (A name here holds digits too —
 # `current-exe-is-argv0`.)  The kernel prints its `note: pid N has no
 # notify handler` line at the kill: the capture keeps it, and the stage
 # above read the pid from it.
 set proc_okd [regexp -all {(?:^|\n)proctest: ok [a-z0-9-]+\r*\n} $whole]
-if {$proc_okd != 14} {
-    puts stderr "std-r9-x64: FAILED — $proc_okd proctest ok lines in the capture, want 14 (a check that did not run prints none)"
+if {$proc_okd != 16} {
+    puts stderr "std-r9-x64: FAILED — $proc_okd proctest ok lines in the capture, want 16 (a check that did not run prints none)"
     exit 1
 }
 if {[string first "proctest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a proctest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: process ok — 14 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit; the longest of twenty posted at once, $at_once_ms ms), none failed"
+puts stderr "std-r9-x64: process ok — 16 checks over forked and exec'd children, /env and pipes (a kill took $kill_ms ms to the child's exit; the longest of twenty posted at once, $at_once_ms ms; a child of a child's line and code came up; a status's message reached a file three ways), none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -718,5 +737,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes (14 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0
