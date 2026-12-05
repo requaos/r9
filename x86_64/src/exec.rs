@@ -560,6 +560,26 @@ pub fn exec_replace(
         );
     }
 
+    // Donor sysexec clears the note machinery: a stale handler VA
+    // would redirect note delivery into the NEW image, and queued
+    // notes named the old image's context.  It stands right before the
+    // close-on-exec sweep and after everything that can still fail:
+    // above, an error returns with the old image and its notes intact;
+    // from here the exec ends only in the new image or in death.
+    //
+    // BEFORE the sweep, not after it (plan 09-11): the sweep is how a
+    // parent learns an exec took — a descriptor the child holds
+    // close-on-exec (libthread's procexec; the std's spawn) ends its
+    // pipe there — and a note posted on that news, a `kill` above all,
+    // must outlive this exec.  With the reset after the sweep, 23 of 40
+    // kills posted at once were dropped with the old image's notes
+    // (measured, KVM): the parent's note landed between the two.
+    proc.notify_handler = None;
+    proc.note_queue.clear();
+    proc.note_ureg = 0;
+    proc.notified = false;
+    proc.last_note_len = 0;
+
     close_on_exec_fds(proc);
 
     // FREE second: unmap every current user mapping from the (active)
@@ -576,15 +596,6 @@ pub fn exec_replace(
             crate::sharedseg::release(id);
         }
     }
-    // Donor sysexec clears the note machinery: a stale handler VA
-    // would redirect note delivery into the NEW image, and queued
-    // notes named the old image's context.
-    proc.notify_handler = None;
-    proc.note_queue.clear();
-    proc.note_ureg = 0;
-    proc.notified = false;
-    proc.last_note_len = 0;
-
     // SEED third.  A failure HERE is post-free: the process dies
     // loudly via the exit tail (the parent reaps the wait record like
     // any other death).

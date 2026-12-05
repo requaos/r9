@@ -555,6 +555,20 @@ pub fn exec_replace(
     // the table.  libthread's procexec depends on it: its exec-status
     // pipe write end is opened OWRITE|OCEXEC, and the parent's status
     // read only sees EOF when the exec'ed child's copy closes here.
+    // Donor sysexec clears the note machinery (9front sysproc.c:
+    // freenotes + notify=nil + noteureg=nil): a stale handler VA would
+    // redirect note delivery into the NEW image, and queued
+    // notes named the old image's context.  It stands right before the
+    // close-on-exec sweep and after everything that can still fail, as
+    // x86_64's exec.rs has it (plan 09-11, which says why at length):
+    // the sweep is how a parent learns an exec took, and a note posted
+    // on that news must outlive this exec.
+    proc.notify_handler = None;
+    proc.note_queue.clear();
+    proc.note_ureg = 0;
+    proc.notified = false;
+    proc.last_note_len = 0;
+
     close_on_exec_fds(proc);
 
     // FREE second: unmap every current user mapping from the (active) root
@@ -570,16 +584,6 @@ pub fn exec_replace(
             crate::sharedseg::release(id);
         }
     }
-    // Donor sysexec clears the note machinery (9front sysproc.c:
-    // freenotes + notify=nil + noteureg=nil): a stale handler VA would
-    // redirect note delivery into the NEW image, and queued
-    // notes named the old image's context.
-    proc.notify_handler = None;
-    proc.note_queue.clear();
-    proc.note_ureg = 0;
-    proc.notified = false;
-    proc.last_note_len = 0;
-
     // SEED third: fresh seed-stack + Tos pages, new segment records, new
     // byte source.  A failure HERE is post-free: returning
     // -1 would eret into a trap frame whose pc/sp name freed text pages,
