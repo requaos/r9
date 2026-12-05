@@ -21,6 +21,11 @@
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
 //!
+//! Two things in here name no syscall: the clocks (plan 09-10) — the
+//! processor's counter and the rate the kernel writes in the Tos — which
+//! are the floor's because they are what the kernel hands the process,
+//! read at addresses and instructions only a floor should name.
+//!
 //! A floor built ahead of the plans that call it: a wrapper std does not
 //! call yet is dead code to rustc here (and called by a raw program that
 //! includes this file by path), so the module allows it; every `unsafe`
@@ -389,6 +394,46 @@ extern "C" fn note_taken(note: *const u8) -> ! {
         exits(b"r9std: note handler: noted refused");
     }
     unreachable!("noted(NCONT) resumes the interrupted code and does not return")
+}
+
+// The clocks (plan 09-10, STD-06): the TSC for `Instant`, at the rate the
+// kernel publishes in the Tos.
+
+/// The top of the user stack, the kernel's own (`USTACKTOP`,
+/// `x86_64/src/exec.rs`): exclusive, so the stack's top page is the one
+/// below it.
+const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
+
+/// `tos->cyclefreq`: where the kernel writes the TSC's rate at every
+/// exec.  Harvey's `Tos` is 88 bytes, which the kernel places 16-aligned
+/// at the very top of the stack's seed page — 96 bytes below `USTACKTOP`
+/// (`exec.rs`: `seed_tos_va`) — and `cyclefreq` follows its 40-byte `prof`
+/// struct (`TOS_CYCLEFREQ`): `USTACKTOP - 96 + 40`.  The time leg's rate
+/// check against `sleep` is what holds this address to the kernel's.
+const TOS_CYCLEFREQ: usize = USTACKTOP - 96 + 40;
+
+/// The processor's time-stamp counter, for `Instant`: it counts at the
+/// rate `cyclefreq` names, on every processor alike.  x86_64's counter
+/// and instruction; aarch64 reads its own with plan 09-14.
+#[cfg(target_arch = "x86_64")]
+pub fn rdtsc() -> u64 {
+    // SAFETY: RDTSC needs no privilege and touches no memory — the kernel
+    // never sets CR4.TSD (`cpu::rdtsc`'s contract, x86_64/src/cpu.rs).
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// `tos->cyclefreq`: the TSC's rate in Hz as the kernel measured it at
+/// boot — CPUID's answer only while a PIT measurement agrees with it, so
+/// it is trusted under TCG too (`timer::tsc_hz`) — or 0 when the kernel
+/// has none.  The kernel writes it at exec and never again.
+#[cfg(target_arch = "x86_64")]
+pub fn cyclefreq() -> u64 {
+    // SAFETY: the kernel maps the stack's top page for the process's life
+    // and writes these eight bytes at every exec, before the program runs
+    // (`x86_64/src/exec.rs`: `write_stack_bytes(proc, tos_va +
+    // TOS_CYCLEFREQ, …)`): the word is aligned, initialised, and this
+    // process's own.
+    unsafe { core::ptr::with_exposed_provenance::<u64>(TOS_CYCLEFREQ).read() }
 }
 
 /// `segattach(2)`: a new segment of `class` — `memory` or `shared`,

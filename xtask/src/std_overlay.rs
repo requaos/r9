@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: nineteen exact-string
+//! r9's `std` is upstream `std` with a small overlay: twenty exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -151,6 +151,11 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/sync/thread_parking/mod.rs",
         anchor: "        target_os = \"hermit\",\n    ) => {\n        mod futex;\n        pub use futex::Parker;",
         replacement: "        target_os = \"hermit\",\n        target_os = \"r9\",\n    ) => {\n        mod futex;\n        pub use futex::Parker;",
+    },
+    Edit {
+        file: "src/sys/time/mod.rs",
+        anchor: "cfg_select! {\n    target_os = \"hermit\" => {\n        mod hermit;\n        use hermit as imp;\n    }\n",
+        replacement: "cfg_select! {\n    target_os = \"r9\" => {\n        mod r9;\n        use r9 as imp;\n    }\n    target_os = \"hermit\" => {\n        mod hermit;\n        use hermit as imp;\n    }\n",
     },
 ];
 
@@ -349,9 +354,9 @@ mod tests {
 
     #[test]
     fn the_edits_are_the_plans() {
-        // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, and plan
-        // 09-09's five.
-        assert_eq!(EDITS.len(), 19);
+        // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
+        // 09-09's five, and plan 09-10's one.
+        assert_eq!(EDITS.len(), 20);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its
@@ -390,6 +395,9 @@ mod tests {
             "std/src/sys/stdio/r9.rs",
             "std/src/sys/args/r9.rs",
             "std/src/sys/fs/r9.rs",
+            "std/src/sys/pal/r9/futex.rs",
+            "std/src/sys/pal/r9/waiters.rs",
+            "std/src/sys/time/r9.rs",
         ] {
             assert!(files.join(rel).is_file(), "the overlay lacks {rel}");
         }
