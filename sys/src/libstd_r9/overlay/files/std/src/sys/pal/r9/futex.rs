@@ -109,7 +109,7 @@ fn wait_rendezvous(futex: &Atomic<u32>, expected: u32) -> bool {
     if futex.load(Relaxed) != expected && leave(addr, tag) {
         return true;
     }
-    drop(raw::rendezvous(tag, WAITING));
+    let _ = raw::rendezvous(tag, WAITING);
     drop(TABLE.lock(|table| table.take(addr, tag)));
     true
 }
@@ -148,14 +148,16 @@ fn post(pid: u32) {
     if fd < 0 {
         return;
     }
-    drop(raw::pwrite(fd as usize, raw::WAKE_NOTE, 0));
-    drop(raw::close(fd as usize));
+    let _ = raw::pwrite(fd as usize, raw::WAKE_NOTE, 0);
+    let _ = raw::close(fd as usize);
 }
 
 /// Wake the waiter a waker picked.
 fn wake(addr: usize, picked: Picked) {
     match picked.timed {
-        None => drop(raw::rendezvous(picked.tag, WOKEN)),
+        None => {
+            let _ = raw::rendezvous(picked.tag, WOKEN);
+        }
         Some(pid) => {
             post(pid);
             TABLE.lock(|table| table.posted(addr, picked.tag));
@@ -179,7 +181,7 @@ enum Out {
 fn wait_note(futex: &Atomic<u32>, expected: u32, timeout: Duration) -> bool {
     let addr = from_ref(futex).addr();
     // The handler goes in before the node a waker reads the pid from.
-    drop(raw::notify());
+    let _ = raw::notify();
     let tag = queue(addr, Park::Note { pid: os::getpid(), posted: false });
     if futex.load(Relaxed) != expected && leave(addr, tag) {
         return true;
@@ -211,12 +213,14 @@ fn wait_note(futex: &Atomic<u32>, expected: u32, timeout: Duration) -> bool {
             Out::Noted => {
                 // One yield: the kernel hands a thread its notes at a
                 // syscall's return, and the note was out before `posted`.
-                drop(raw::sleep(0));
+                let _ = raw::sleep(0);
                 return true;
             }
             // The waker takes the lock again when its note is out: give it
             // the processor till then.
-            Out::Posting => drop(raw::sleep(0)),
+            Out::Posting => {
+                let _ = raw::sleep(0);
+            }
         }
     }
 }

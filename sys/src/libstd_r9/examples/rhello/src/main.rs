@@ -43,7 +43,7 @@ fn main() {
     eprintln!("stderr works too");
     for mode in ["read", "readline"] {
         if args.iter().any(|a| a == mode) {
-            use std::io::{BufRead, Read};
+            use std::io::Read;
             let mut buf = [0u8; 64];
             let mut line = String::new();
             let n = if mode == "read" {
