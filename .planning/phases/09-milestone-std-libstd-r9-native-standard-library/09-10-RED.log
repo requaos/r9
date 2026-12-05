@@ -1,0 +1,41 @@
+# Plan 09-10 — the RED (IG-V01), 2026-12-05T03:52Z
+# the overlay as it stood on main at b80c395: sys/time's dispatch has no r9 arm, so std's Instant and SystemTime are the
+#   `unsupported` ones — now() panics ("time not implemented on this platform"); Duration arithmetic alone works
+# kernel: the supply of plan 09-09 (target/ap-debug/p9-09/supply-kernel2; no kernel change since — the TSC rate is
+#   published at tos->cyclefreq and #c/bintime is served since plan 09-04); image: the chain with the plan's manifest
+#   entry (/bin/timetest), built by cargo xtask image over the overlay as it stands
+# q35 at -smp 2, 1024M, KVM; the scratch driver target/ap-debug/p9-10/time-scratch.expect: the prompt, then `/bin/timetest`
+# the kernel's own lines at this boot: timer: 2496132640 Hz (pit 1193182 Hz reference), TscDeadline mode — the rate
+#   tos->cyclefreq carries; clock: 2026-12-05 03:52:47 UTC read once from the mc146818 RTC; #c/bintime answers
+#   1796442767006782475 ns at 2496132640 Hz, advancing
+
+## the guest's lines, read (the kernel's lines land mid-line in the capture; the raw tail follows, and it is the authority)
+% /bin/timetest
+timetest: two clocks, the TSC and #c/bintime
+thread 'main' (6) panicked at .../sys/src/sys/time/unsupported.rs:13:9:
+time not implemented on this platform
+process 6 exited: "rust: abort"
+%
+
+## what it says
+- The first check, `instant-advances`, is the first line of std that asks for the time: `Instant::now()` is
+  `sys/time/unsupported.rs`'s, and it panics.  The profile aborts, so the program dies there: no `timetest: PASS` and no
+  `timetest: FAIL`, and the driver's stage `timetest-end` times out at its bound.
+- Nine checks never ran: the four on Instant (its rate against sleep, its never going back across threads, its arithmetic,
+  elapsed), the three on SystemTime (past 2020, its rate, its arithmetic), and the two a clock makes work (a channel's
+  recv_timeout and park_timeout).
+- What stands behind the backend, read in the kernel before this plan's first line: the timer resolves the TSC rate at
+  boot against the PIT and exec writes it into every process's Tos (`x86_64/src/exec.rs`: TOS_CYCLEFREQ, offset 40 of
+  the 88-byte struct 16-aligned at the top of the stack's seed page); RDTSC is unprivileged (the kernel never sets
+  CR4.TSD, `cpu::rdtsc`'s contract); `#c/bintime` answers 24 bytes — nanoseconds since the epoch, the TSC's count and
+  its rate — on both architectures since plan 09-04, read-only.
+
+## the raw tail of the capture (as the wire held it)
+% /bin/timetest
+timetest: two clocks, the TSC and #c/bintime
+
+thread 'main' (6) panicked at /home/req/code/r9/target/std-overlay/library/std/src/sys/time/unsupported.rs:13:9:
+time not implemented on this platform
+process 6 exited: "rust: abort"
+churngate: heap exit 1843200 33554432
+% 
