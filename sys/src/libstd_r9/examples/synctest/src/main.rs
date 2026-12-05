@@ -14,13 +14,15 @@
 //!     and writes, a Once runs once;
 //!   * contention: eight threads raise one counter under one Mutex, ten
 //!     thousand times each — the count is eighty thousand;
-//!   * a Condvar: a waiter woken by a notify, and a wait that times out;
+//!   * a Condvar: a waiter woken by a notify, a wait that times out, and
+//!     a timed wait a notify answers (the wake note's path);
 //!   * a RwLock under eight readers and two writers: every write lands,
 //!     and no reader ever sees the value half written;
 //!   * a Once eight threads call: the body runs once;
-//!   * a channel: eight threads send, the receiver gets every value; a
-//!     receive on an empty channel times out, and on a closed one says
-//!     so;
+//!   * a channel: eight threads send, the receiver gets every value; an
+//!     empty open channel answers `Empty`, a closed one `Disconnected`
+//!     (the timed receive reads `Instant`, which is plan 09-10's, so it
+//!     joins this leg there);
 //!   * park and unpark between the main thread and a thread.
 //!
 //! Threads print nothing until this plan's locks are in: the standard
@@ -154,6 +156,45 @@ fn condvar_timeout() -> R {
     if timed_out { Ok(()) } else { Err("did not time out".into()) }
 }
 
+/// A timed wait that a notify answers: it comes back woken, not timed
+/// out.  This is the wake note's path — a timed park is woken by a note,
+/// and no other check posts one.
+fn condvar_wake_timed() -> R {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let ready = Arc::new(AtomicBool::new(false));
+    let waiter = {
+        let pair = pair.clone();
+        let ready = ready.clone();
+        thread::spawn(move || -> R {
+            let (lock, cvar) = &*pair;
+            let signalled = lock.lock().map_err(|e| e.to_string())?;
+            ready.store(true, Ordering::Release);
+            // The lock is held from the flag to the wait, so the main
+            // thread's notify cannot come before this wait.
+            let (signalled, result) =
+                cvar.wait_timeout(signalled, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+            if !*signalled {
+                return Err("the wait came back before the notify".into());
+            }
+            if result.timed_out() {
+                return Err("the wait timed out though it was notified".into());
+            }
+            Ok(())
+        })
+    };
+    let mut yields = 0;
+    while !ready.load(Ordering::Acquire) {
+        thread::yield_now();
+        yields += 1;
+        if yields > YIELDS {
+            return Err("the waiter never took the lock".into());
+        }
+    }
+    *pair.0.lock().map_err(|e| e.to_string())? = true;
+    pair.1.notify_one();
+    waiter.join().map_err(|_| "the waiter died".to_string())?
+}
+
 /// Eight readers and two writers: every element of the table holds the
 /// same number, always, and ends at the writers' count.
 fn rwlock_contended() -> R {
@@ -227,7 +268,7 @@ fn once_contended() -> R {
 }
 
 /// A channel: eight senders, every value once; an empty open channel
-/// times out and a closed one says so.
+/// answers `Empty` and a closed one `Disconnected`.
 fn mpsc_every_value_once() -> R {
     let (tx, rx) = mpsc::channel::<u64>();
     let handles: Vec<_> = (0..THREADS)
@@ -254,17 +295,18 @@ fn mpsc_every_value_once() -> R {
     if count != 4_000 || sum != want {
         return Err(format!("{count} values, sum {sum}: want 4,000, {want}"));
     }
-    match rx.recv_timeout(Duration::from_millis(20)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+    match rx.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {}
+        Err(mpsc::TryRecvError::Disconnected) => {
             return Err("an empty open channel reported a disconnect".into());
         }
         Ok(value) => return Err(format!("an empty channel gave {value}")),
     }
     drop(tx);
-    match rx.recv_timeout(Duration::from_millis(20)) {
-        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
-        _ => Err("a closed channel did not report its disconnect".into()),
+    match rx.try_recv() {
+        Err(mpsc::TryRecvError::Disconnected) => Ok(()),
+        Ok(value) => Err(format!("a closed channel gave {value}")),
+        Err(mpsc::TryRecvError::Empty) => Err("a closed channel reported itself open".to_string()),
     }
 }
 
@@ -294,13 +336,14 @@ fn park_unpark() -> R {
 
 fn main() {
     println!("synctest: {THREADS} threads, one family");
-    let checks: [(&str, fn() -> R); 10] = [
+    let checks: [(&str, fn() -> R); 11] = [
         ("mutex-uncontended", mutex_uncontended),
         ("rwlock-uncontended", rwlock_uncontended),
         ("once-uncontended", once_uncontended),
         ("mutex-contended", mutex_contended),
         ("condvar-wake", condvar_wake),
         ("condvar-timeout", condvar_timeout),
+        ("condvar-wake-timed", condvar_wake_timed),
         ("rwlock-contended", rwlock_contended),
         ("once-contended", once_contended),
         ("mpsc", mpsc_every_value_once),
