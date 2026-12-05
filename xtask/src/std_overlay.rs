@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: twenty exact-string
+//! r9's `std` is upstream `std` with a small overlay: twenty-four exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -34,8 +34,10 @@ pub struct Edit {
 /// the three of plan 09-07 (`std::fs`, and `std::io`'s two dispatches —
 /// two of them in one file, around distinct anchors), and the two of plan
 /// 09-08 (`std::thread`, and the thread-locals' guard — the key arm above
-/// gained its `destroy_tls` with them), and the five of plan 09-09 (`std::sync`'s
-/// futex-shaped primitives).
+/// gained its `destroy_tls` with them), the five of plan 09-09 (`std::sync`'s
+/// futex-shaped primitives), the one of plan 09-10 (`std::time`), and the
+/// four of plan 09-11 (`std::process`, `std::io`'s pipes — and `std::env`'s
+/// arm with the module its iterator lives in).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -156,6 +158,31 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/time/mod.rs",
         anchor: "cfg_select! {\n    target_os = \"hermit\" => {\n        mod hermit;\n        use hermit as imp;\n    }\n",
         replacement: "cfg_select! {\n    target_os = \"r9\" => {\n        mod r9;\n        use r9 as imp;\n    }\n    target_os = \"hermit\" => {\n        mod hermit;\n        use hermit as imp;\n    }\n",
+    }, // Processes (plan 09-11, STD-05): a fork and an exec over the kernel's
+    // own calls.  The arm is r9's own module, so `output` is r9's too (the
+    // one `process/mod.rs` defines is for unix, windows and motor).
+    Edit {
+        file: "src/sys/process/mod.rs",
+        anchor: "cfg_select! {\n    target_family = \"unix\" => {\n        mod unix;\n        use unix as imp;\n    }\n",
+        replacement: "cfg_select! {\n    target_os = \"r9\" => {\n        mod r9;\n        use r9 as imp;\n    }\n    target_family = \"unix\" => {\n        mod unix;\n        use unix as imp;\n    }\n",
+    },
+    // Pipes.
+    Edit {
+        file: "src/sys/pipe/mod.rs",
+        anchor: "    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::{Pipe, pipe};\n    }\n",
+        replacement: "    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::{Pipe, pipe};\n    }\n    target_os = \"motor\" => {\n        mod motor;\n        pub use motor::{Pipe, pipe};\n    }\n",
+    },
+    // The environment: r9's arm, and the module its iterator is
+    // (`common`), which upstream compiles for the platforms that have one.
+    Edit {
+        file: "src/sys/env/mod.rs",
+        anchor: "#[cfg(any(\n    target_family = \"unix\",\n    target_os = \"hermit\",\n",
+        replacement: "#[cfg(any(\n    target_family = \"unix\",\n    target_os = \"r9\",\n    target_os = \"hermit\",\n",
+    },
+    Edit {
+        file: "src/sys/env/mod.rs",
+        anchor: "cfg_select! {\n    target_family = \"unix\" => {\n        mod unix;\n        pub use unix::*;\n    }\n",
+        replacement: "cfg_select! {\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::*;\n    }\n    target_family = \"unix\" => {\n        mod unix;\n        pub use unix::*;\n    }\n",
     },
 ];
 
@@ -356,7 +383,7 @@ mod tests {
     fn the_edits_are_the_plans() {
         // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
         // 09-09's five, and plan 09-10's one.
-        assert_eq!(EDITS.len(), 20);
+        assert_eq!(EDITS.len(), 24);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its
@@ -398,6 +425,10 @@ mod tests {
             "std/src/sys/pal/r9/futex.rs",
             "std/src/sys/pal/r9/waiters.rs",
             "std/src/sys/time/r9.rs",
+            "std/src/sys/process/r9.rs",
+            "std/src/sys/process/r9/waitmsg.rs",
+            "std/src/sys/pipe/r9.rs",
+            "std/src/sys/env/r9.rs",
         ] {
             assert!(files.join(rel).is_file(), "the overlay lacks {rel}");
         }

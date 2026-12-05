@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{cvt, fd2path, named, raw, unsupported};
+use super::{cvt, fd2path, named, raw};
 use crate::ffi::{OsStr, OsString};
 use crate::marker::PhantomData;
 use crate::path::{self, PathBuf};
@@ -55,8 +55,15 @@ impl fmt::Display for JoinPathsError {
 
 impl crate::error::Error for JoinPathsError {}
 
+/// The program as the exec named it: `argv[0]`, the first of the block
+/// the kernel seeded (`args`).  Plan 9 keeps no link from a process to its
+/// file — `/proc/<pid>/args` is this same record, space-joined, and a
+/// space in a name would lose the ends — so the name is the one the
+/// caller of `exec(2)` gave, relative or short as it was.
 pub fn current_exe() -> io::Result<PathBuf> {
-    unsupported()
+    crate::sys::args::args().next().map(PathBuf::from).ok_or_else(|| {
+        io::const_error!(io::ErrorKind::Uncategorized, "the program was given no name")
+    })
 }
 
 pub fn temp_dir() -> PathBuf {

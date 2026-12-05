@@ -26,7 +26,7 @@ pub(crate) mod rt;
 mod waiters;
 
 use crate::cell::UnsafeCell;
-use crate::ffi::OsString;
+use crate::ffi::{OsStr, OsString};
 use crate::io;
 use crate::path::{Path, PathBuf};
 use crate::ptr::null_mut;
@@ -34,6 +34,7 @@ use crate::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicPtr, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
 };
 use crate::sys::FromInner;
+use crate::sys::env;
 use crate::sys::os_str::Buf;
 
 // The kernel's `[argc][argv…]` block, as `init` received it: the arguments
@@ -55,6 +56,28 @@ pub unsafe fn init(argc: isize, argv: *const *const u8, _sigpipe: u8) {
 ///
 /// Must be called only once, during runtime cleanup.
 pub unsafe fn cleanup() {}
+
+/// `std::env::set_var`'s and `remove_var`'s backend half: `unsafe fn` by
+/// std's signature, as `init` and `cleanup` are — the unix backend's
+/// writes an array every thread may be reading.  Here a variable is a file
+/// the environment's own lock serialises, and neither body holds an unsafe
+/// operation; the work is `sys::env::r9`'s, which forbids `unsafe`.
+///
+/// # Safety
+///
+/// Nothing of the caller's: the signature is std's, and the file is the
+/// kernel's to write.
+pub unsafe fn setenv(key: &OsStr, value: &OsStr) -> io::Result<()> {
+    env::set(key, value)
+}
+
+/// # Safety
+///
+/// Nothing of the caller's, as `setenv`'s: a removal is a file the kernel
+/// removes.
+pub unsafe fn unsetenv(name: &OsStr) -> io::Result<()> {
+    env::unset(name)
+}
 
 pub fn unsupported<T>() -> io::Result<T> {
     Err(unsupported_err())

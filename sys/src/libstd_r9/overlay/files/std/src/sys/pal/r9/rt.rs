@@ -1,8 +1,10 @@
 //! The entry point of every r9 user program, the kernel's seed block read
 //! back, and — since plan 09-08 — the raw half of the thread backend: the
 //! fork, the packet a join is made of, and the thread's first instructions
-//! on the stack of its own.  It lives in `std`, so a program links nothing
-//! but `std` and its own code.
+//! on the stack of its own; and — since plan 09-11 — the raw half of the
+//! process backend: the fork a child is made by and the exec that makes
+//! it its own image.  It lives in `std`, so a program links nothing but
+//! `std` and its own code.
 //!
 //! A floor module (Phase 9's D-08): the entry point is module assembly,
 //! and the seed block, the Tos page's slot and the packet are reached
@@ -16,6 +18,7 @@ use crate::ptr::{self, null_mut};
 use crate::sync::atomic::AtomicUsize;
 use crate::sync::atomic::Ordering::AcqRel;
 use crate::thread::ThreadInit;
+use crate::vec::Vec;
 
 use super::os;
 use super::raw;
@@ -181,7 +184,10 @@ unsafe extern "C" fn r9_thread_start(
 /// — a new process, the data segment and bss shared, no wait record to
 /// the parent.  The fork copies the two segments for the child, and the
 /// spawner lets its own copies go at once; the kernel frees the child's at
-/// its exit.
+/// its exit.  Both carry `SG_CEXEC` (plan 09-11): a process this family
+/// forks to exec — the child of a `Command` — inherits a copy of every
+/// thread's stack with the address space, and the exec releases them all,
+/// as it does not a segment attached without the attribute.
 ///
 /// To the caller, the child's handle.  In the child there is no return:
 /// it is switched to its own stack and `start` runs with the handle.
@@ -196,7 +202,7 @@ pub(crate) fn spawn(
         init: Box::into_raw(init),
         start,
     }));
-    let base = match cvt(raw::segattach(0, b"memory\0", 0, stack)) {
+    let base = match cvt(raw::segattach(raw::SG_CEXEC, b"memory\0", 0, stack)) {
         Ok(base) => base,
         Err(err) => {
             // SAFETY: the spawn never happened: this process is the packet's last.
@@ -204,7 +210,8 @@ pub(crate) fn spawn(
             return Err(err);
         }
     };
-    if raw::segattach(raw::SG_RONLY, b"memory\0", base - page, page) != (base - page) as isize {
+    let guard = raw::SG_RONLY | raw::SG_CEXEC;
+    if raw::segattach(guard, b"memory\0", base - page, page) != (base - page) as isize {
         // SAFETY: the segment was attached a line ago and nothing of this
         // process's is in it.
         unsafe { raw::segdetach(base) };
@@ -347,6 +354,105 @@ unsafe fn c_str(p: *const u8) -> &'static [u8] {
     }
     // SAFETY: `p` is valid for the `n` bytes before the terminator.
     unsafe { crate::slice::from_raw_parts(p, n) }
+}
+
+// Processes (plan 09-11, STD-05).  What is raw in a spawn lives here, as
+// the thread's does; `sys::process::r9` holds the rest and no `unsafe`.
+
+/// The flags a child is forked under (`port/src/rfork.rs`): a process of
+/// its own, with a copy of the descriptor table (what it dup's onto 0, 1
+/// and 2 is its own doing), of the name space (its directory) and of the
+/// environment group (the variables it writes), in a note group and a
+/// rendezvous group of its own.
+const PROCESS_FORK: usize =
+    raw::RFPROC | raw::RFFDG | raw::RFNAMEG | raw::RFENVG | raw::RFNOTEG | raw::RFREND;
+
+/// The image an `exec(2)` replaces this process with: the program and its
+/// arguments, each NUL-terminated, and the kernel's array over them — a
+/// NULL-terminated array of pointers, one to each argument's own bytes
+/// (`x86_64/src/syscall.rs`: `copy_exec_args`).  Made here, where every
+/// pointer is into the block it names and nothing moves afterwards, so
+/// that the exec below is safe to call.
+pub(crate) struct Exec {
+    program: Vec<u8>,
+    /// Read through `argv` alone: every pointer there names a string here.
+    #[expect(dead_code, reason = "the strings `argv` points into: keeping them is what it is for")]
+    args: Vec<Vec<u8>>,
+    argv: Vec<usize>,
+}
+
+impl Exec {
+    /// The program and the arguments as a spawn spells them.  A name the
+    /// kernel could not read whole is refused here, before any fork: one
+    /// too long, or one with a NUL inside — where the kernel would stop.
+    pub(crate) fn new<'a>(
+        program: &[u8],
+        args: impl IntoIterator<Item = &'a [u8]>,
+    ) -> io::Result<Exec> {
+        if program.len() >= raw::PATHMAX {
+            return Err(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "the program's name is too long"
+            ));
+        }
+        let program = terminated(program)?;
+        let args: Vec<Vec<u8>> = args.into_iter().map(terminated).collect::<io::Result<_>>()?;
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.extend(args.iter().map(|arg| arg.as_ptr() as usize));
+        argv.push(0);
+        Ok(Exec { program, args, argv })
+    }
+
+    /// `exec(2)`: this process becomes the image.  It returns only when
+    /// the exec failed — `false`, the reason in `errstr(2)`, the old image
+    /// intact; on success nothing here returns, the process being the new
+    /// image's from the kernel's own return.
+    pub(crate) fn exec(&self) -> bool {
+        // SAFETY: EXEC takes the program and the argv.  `program` ends in
+        // one NUL and holds no other, as every name the kernel takes does;
+        // `argv` is this image's own array — every element but the last a
+        // pointer into a string of this image's, alive here and unmoved
+        // since they were made, each NUL-terminated, and the last NULL.
+        unsafe { raw::exec(&self.program, self.argv.as_ptr() as *const *const u8) == 0 }
+    }
+}
+
+/// The bytes with one NUL after them, or the error of a NUL inside.
+fn terminated(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if bytes.contains(&0) {
+        return Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "a name or an argument of the spawn holds a NUL"
+        ));
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    out.push(0);
+    Ok(out)
+}
+
+/// The fork of a process spawn: the parent gets the child's pid, and the
+/// child — a copy of this process, in the groups `PROCESS_FORK` names —
+/// runs `child`, which never returns: the spawn's dup's its streams, sets
+/// its directory and its environment, and execs.
+///
+/// What crosses is a closure, and it runs in the child's copy: a lock
+/// another thread held at the fork is held by nobody there, so the child
+/// must touch no lock and no heap of the parent's.  That is a discipline
+/// and not a safety property — the copy is a whole address space, and
+/// nothing safe in it is made unsafe by being a copy.
+pub(crate) fn fork_child(child: impl FnOnce() -> !) -> io::Result<u32> {
+    // SAFETY: RFORK returns twice under RFPROC — in the parent with the
+    // child's pid, in the child with 0, on a copy of this stack — and the
+    // child's return goes into `child`, which never returns.
+    let pid = unsafe { raw::rfork(PROCESS_FORK) };
+    if pid == 0 {
+        child();
+    }
+    if pid == -1 {
+        return Err(cvt(pid).unwrap_err());
+    }
+    Ok(pid as u32)
 }
 
 /// The arguments of the process, from the `[argc][argv…]` block the kernel

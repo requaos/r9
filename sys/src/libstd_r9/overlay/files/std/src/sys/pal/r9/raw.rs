@@ -11,12 +11,13 @@
 //!
 //! This is the one module that names a syscall.  Everything it offers the
 //! rest of the overlay is safe to call — the buffers are slices, a name is
-//! checked here to be NUL-terminated with no NUL inside — except the four
-//! that change what an address means: `brk`, which moves the break under
-//! live memory and is the allocator's to reason about; `rfork`, which
-//! returns in two processes; and `segdetach` and `segfree`, which take
-//! mappings and their contents away (Phase 9's D-08: the floor modules are
-//! `raw`, `rt` and the allocator's).
+//! checked here to be NUL-terminated with no NUL inside — except the five
+//! that change what an address means or who is running: `brk`, which moves
+//! the break under live memory and is the allocator's to reason about;
+//! `rfork`, which returns in two processes; `exec`, which takes an array of
+//! pointers the kernel reads in this process's memory; and `segdetach` and
+//! `segfree`, which take mappings and their contents away (Phase 9's D-08:
+//! the floor modules are `raw`, `rt` and the allocator's).
 //!
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
@@ -68,6 +69,10 @@ mod nr {
     pub const FSTAT: usize = 43;
     pub const WSTAT: usize = 44;
     pub const FWSTAT: usize = 45;
+    // The processes', the pipes' and the environment's (plan 09-11,
+    // STD-05): the image replaced, and a pipe's two descriptors.
+    pub const EXEC: usize = 7;
+    pub const PIPE: usize = 21;
 }
 
 /// Plan 9 ERRMAX: the most an error or exit message carries, NUL included.
@@ -86,6 +91,10 @@ pub const ORDWR: usize = 2;
 pub const OTRUNC: usize = 16;
 /// `create(2)`: the name must not exist — it is refused, not opened.
 pub const OEXCL: usize = 4096;
+/// `open(2)`: the descriptor leaves the table at `exec(2)` — Plan 9's
+/// close-on-exec.  The kernel keeps the mark on the chan and sweeps it in
+/// the exec (`x86_64/src/exec.rs`: `close_on_exec_fds`).
+pub const OCEXEC: usize = 32;
 /// `create(2)`'s permission word: the name is made a directory.
 pub const DMDIR: usize = 0x8000_0000;
 
@@ -93,12 +102,28 @@ pub const DMDIR: usize = 0x8000_0000;
 // `port/src/rfork.rs`; the donor's libc.h).
 /// `segattach(2)`: the segment maps read-only — a stack's guard page.
 pub const SG_RONLY: usize = 0o40;
+/// `segattach(2)`: the segment is detached when the process execs — a
+/// thread's stack and its guard, which an exec'd image has no thread for
+/// (`port/src/attach.rs`; released in `x86_64/src/exec.rs`).
+pub const SG_CEXEC: usize = 0o100;
 /// `rfork(2)`: a new process.
 pub const RFPROC: usize = 1 << 4;
 /// `rfork(2)`: the data segment and bss are the parent's pages.
 pub const RFMEM: usize = 1 << 5;
 /// `rfork(2)`: the child posts no wait record to the parent.
 pub const RFNOWAIT: usize = 1 << 6;
+// The rest of the flag set (`port/src/rfork.rs`; Harvey's bits): a set bit
+// gives the child a group of its own, a clear one shares the parent's.
+/// `rfork(2)`: the child's descriptor table is a copy.
+pub const RFFDG: usize = 1 << 2;
+/// `rfork(2)`: the child's name space is a copy.
+pub const RFNAMEG: usize = 1 << 0;
+/// `rfork(2)`: the child's environment group is a copy.
+pub const RFENVG: usize = 1 << 1;
+/// `rfork(2)`: the child is in a note group of its own.
+pub const RFNOTEG: usize = 1 << 3;
+/// `rfork(2)`: the child is in a rendezvous group of its own.
+pub const RFREND: usize = 1 << 13;
 
 // `noted(2)`'s actions (the donor's libc.h).
 /// `noted(2)`: the code the note found goes on.
@@ -309,6 +334,36 @@ pub fn await_child(buf: &mut [u8]) -> isize {
     // SAFETY: AWAIT takes two arguments, a writable buffer and its size;
     // the slice is writable for exactly `n` bytes.
     unsafe { sys2(nr::AWAIT, buf.as_mut_ptr() as usize, n) }
+}
+
+// Processes, pipes and the environment (plan 09-11, STD-05).
+
+/// `exec(2)`: this process becomes `path`, run with `argv` — a NULL-terminated
+/// array of pointers, each to a NUL-terminated string: a real argv, as the
+/// kernel reads it (`x86_64/src/syscall.rs`: `copy_exec_args`).  Returns only
+/// on failure: -1 with `errstr` set, the old image intact.
+///
+/// # Safety
+///
+/// `path` is checked here as every name is; `argv` is the caller's to
+/// vouch for — it must point into this process's memory, at an array whose
+/// every element but the last points at a NUL-terminated string in this
+/// process's memory and whose last is NULL, all of it alive at the call —
+/// and the kernel reads through every one of them.
+pub unsafe fn exec(path: &[u8], argv: *const *const u8) -> isize {
+    // SAFETY: EXEC takes two arguments: the name in this process's memory,
+    // NUL-terminated as checked, and the array the caller vouches for.
+    unsafe { sys2(nr::EXEC, name(path).as_ptr() as usize, argv as usize) }
+}
+
+/// `pipe(2)`: a fresh pipe, its two descriptors into `fds` — `[0]` the end
+/// read, `[1]` the end written; 0, or -1 with `errstr` set.  The kernel
+/// writes two 32-bit words through the one pointer it takes, and the array
+/// is exactly that long.
+pub fn pipe(fds: &mut [u32; 2]) -> isize {
+    // SAFETY: PIPE takes one argument, a writable array of two 32-bit
+    // descriptors; the array is writable for exactly its 8 bytes.
+    unsafe { sys1(nr::PIPE, fds.as_mut_ptr() as usize) }
 }
 
 /// `sleep(2)`: at most `ms` milliseconds, and a yield when it is 0.  A
