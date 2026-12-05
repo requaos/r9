@@ -811,6 +811,9 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // devcons's clock hook (plan 09-04): #c/bintime reports the RTC's
     // epoch and the TSC from one counter read.
     port::devcons::set_clock_hook(platform::q35::rtc::bintime);
+    // ...and its other half (plan 09-10): the hostowner's writes to
+    // #c/bintime — a set, a trim, the clock's rate.
+    port::devcons::set_clock_adjust_hook(platform::q35::rtc::adjust);
     // Its proof at boot, through the file's own read path.
     clock_selftest();
     // devcons's current-user hooks (18-02, AUTH-03): #c/user serves the

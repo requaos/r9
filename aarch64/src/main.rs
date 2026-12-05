@@ -912,6 +912,9 @@ pub(crate) fn exec_prologue_with_bootargs(
     // devcons's clock hook (plan 09-04): #c/bintime reports the PL031's
     // epoch and the generic timer's count from one counter read.
     port::devcons::set_clock_hook(platform::rtc::bintime);
+    // ...and its other half (plan 09-10): the hostowner's writes to
+    // #c/bintime — a set, a trim, the clock's rate.
+    port::devcons::set_clock_adjust_hook(platform::rtc::adjust);
     // Its proof at boot, through the file's own read path.
     clock_selftest();
     // devcons's current-user hooks (20-01, the x86_64 18-02 AUTH-03
