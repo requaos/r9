@@ -1515,6 +1515,27 @@ test's `0ca2896`, which hold none)
   `port/src/{palloc,pageout,swap,smp}.rs` 0 — every one as it was.  In
   tests: x86_64's suite 266, aarch64's 105.
 
+### Console delta — the two print paths (2026-12-06; the backport plan's Initiative 1)
+
+The kernel's console — the print lock, `print!`/`println!` and the byte sink — left
+`port/src/devcons.rs` for `port/src/console.rs`, and gained `iprint!`/`iprintln!` for
+interrupt, exception-dump and panic context: interrupts masked for the call's whole
+length, the thread-context print lock never taken, the interrupt path's own lock only
+ever tried (once without a clock, for at most 100 ms with one — then the report prints
+anyway).  The new module is declared `#[forbid(unsafe_code)]` in `port/src/lib.rs` as
+every port module but the floors is, and holds no `unsafe` token; no floor was added,
+and `devcons.rs` keeps the device and none either.
+
+The architectures changed calls and comments only: `enter_interrupt`/`leave_interrupt`
+around each `dispatch_irq`, the handler-proper prints, both panic handlers' and both
+exception dumps' lines through `iprint!`, and each `main.rs`'s clock registration.
+A comment-stripping scan of `unsafe` tokens before the `cfg(test)` modules, `1db2f52`
+against the code tip: 318 over the branch's 28 source files on each side, every file
+as it was — x86_64 `trap.rs` 31, `pci.rs` 25, `main.rs` 21, `smp.rs` 12, `lapic.rs` 13,
+`timer.rs` 6; aarch64 `trap.rs` 14, `main.rs` 11, `pci.rs` 7; riscv64's `runtime.rs`
+3; `port/src/{console,devcons,allocator,lib}.rs` and the x86_64 and aarch64
+`runtime.rs` 0.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so
