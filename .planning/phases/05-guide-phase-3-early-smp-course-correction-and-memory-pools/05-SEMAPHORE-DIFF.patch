@@ -1,0 +1,1005 @@
+diff --git a/UNSAFE-AUDIT.md b/UNSAFE-AUDIT.md
+index dce6150..06404fa 100644
+--- a/UNSAFE-AUDIT.md
++++ b/UNSAFE-AUDIT.md
+@@ -1396,6 +1396,27 @@ from is a copy — the fork copies the stack while it shares the heap — which
+ `std::thread::scope` does not mean; and no socket has a timeout, non-blocking mode or
+ a resolved name.
+ 
++### Semaphore delta — the word as an atomic, and `semrace` (CI's quick gate at three cores, 2026-12-06)
++
++The kernel's two semaphore calls, on both architectures (`x86_64/src/syscall.rs`,
++`aarch64/src/syscall.rs`), took the donor's `cmpswap` in place of a load, a test and a
++store.  The word is user memory that several processors change at once, so each
++architecture gained one unsafe block — `sem_word`, a shared reference to an
++`AtomicI32` over the pinned four-byte slice (both calls already refuse an address that
++is not four-aligned) — and nothing else: the three accesses it replaces were safe on
++their own and were not one operation together.  The block carries its SAFETY comment;
++the workspace's deny holds it, and `cargo xtask clippy`'s warning sets are the tree's
++own.  No floor was added: both modules were floors already.
++
++- **The example** (`sys/src/libstd_r9/examples/semrace`, the gate's leg) is a raw
++  program as `perfbench` is — a program, not a floor: the wire's naked stubs (four an
++  architecture), one unsafe fn (`rfork`), twelve blocks (the calls into the wire, two
++  `from_utf8_unchecked` over the kernel's own text, the argument array's reads), every
++  block with its SAFETY comment; one `global_asm!` entry.  It compiles inside no
++  kernel count.
++- **The kernel's other change** (`sem_wake` on both architectures, the test in
++  `x86_64/src/proc.rs`): no unsafe token.
++
+ ### Allocator delta — `std::alloc`'s large buffers in one shared segment (Phase 9, 2026-12-06; `09-17`)
+ 
+ Measured on the tree with plan 09-17 by the same scanner (`sites`, `undocumented` — the
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index f67be5b..796402f 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -1074,15 +1074,26 @@ pub fn sem_deregister_waiter(pa: u64, pid: u64) {
+ /// sys_semrelease's wake half: ready up to `delta` waiters registered on
+ /// the word's PA (registration order — the donor semwakeup's list walk).
+ /// Entries are consumed as they are picked: a woken waiter that loses
+-/// the unit race re-registers on its next block (the register → check →
+-/// block ordering is wakeup-loss-free by construction — the
+-/// prepare_block/wake_pending contract, SMP-03: a releaser on another
+-/// CPU either publishes wake_pending (consumed by the waiter's block()
+-/// under PROC_TABLE) or sees the waiter Blocked and readies + enqueues
+-/// it).  A stale entry (a pid that exited mid-wait —
+-/// possible only via a note kill of a blocked acquirer, which this era's
+-/// uninterruptible semacquire never takes; kept as hygiene) is pruned
+-/// without effect (a Moribund/absent pid is never Blocked).
++/// the unit race re-registers on its next block, and a picked waiter is
++/// told on either side of its sleep — the register → check → block
++/// ordering is wakeup-loss-free by construction (the
++/// prepare_block/wake_pending contract, SMP-03): one already Blocked is
++/// readied and enqueued, and one still running (registered, its attempt
++/// made, not yet in block()) has wake_pending published, which its
++/// block() consumes under PROC_TABLE.
++///
++/// Until 2026-12-06 this loop looked only for Blocked processes (the
++/// x86_64 port carried the same line): a waiter picked between its
++/// failed attempt and its block() lost its registration and was told
++/// nothing — it slept for good, the unit beside it in the word
++/// (`semrace`'s `not-finished`, and rio never posting its service on
++/// x86_64: CI's quick gate under TCG).
++///
++/// A stale entry (a pid that exited mid-wait — possible only via a note
++/// kill of a blocked acquirer, which this era's uninterruptible
++/// semacquire never takes; kept as hygiene) finds nothing to ready: an
++/// absent pid is nothing to the loop, and a Moribund one is past its
++/// last block.
+ pub fn sem_wake(pa: u64, delta: u64) {
+     if delta == 0 {
+         return;
+@@ -1107,7 +1118,7 @@ pub fn sem_wake(pa: u64, delta: u64) {
+     }
+     let mut table = PROC_TABLE.lock(&node);
+     for p in table.procs.iter_mut().flatten() {
+-        if p.state == ProcState::Blocked && picked.contains(&p.pid) {
++        if picked.contains(&p.pid) {
+             wake_locked(p);
+         }
+     }
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index b174e24..954e679 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -31,6 +31,8 @@
+ use alloc::collections::VecDeque;
+ use alloc::vec::Vec;
+ 
++use core::sync::atomic::{AtomicI32, Ordering};
++
+ use port::attach::{AttachError, Class, attach};
+ use port::dat::{
+     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
+@@ -1360,33 +1362,46 @@ fn sys_brk_(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     }
+ }
+ 
+-/// Read the semaphore word (a user `int` — 4 bytes, little-endian on
+-/// aarch64, the native word order).
+-fn sem_word_read(word: &UserSliceMut) -> i32 {
+-    i32::from_le_bytes(word.as_slice()[..4].try_into().expect("sem word is 4 bytes"))
++/// The semaphore word (a user `int` — 4 bytes, little-endian on
++/// aarch64, the native word order) as the atomic it is: several
++/// processors change one word at once (an RFMEM family contending on
++/// libc's `Lock`), and both syscalls below refuse an address that is
++/// not four-aligned.
++fn sem_word(word: &UserSliceMut) -> &AtomicI32 {
++    // SAFETY: the slice is exactly four bytes at a four-aligned address
++    // (the syscalls' check) while `word` is pinned, and an atomic is made
++    // to be shared.
++    unsafe { &*word.as_slice().as_ptr().cast::<AtomicI32>() }
+ }
+ 
+-/// Write the semaphore word.
+-fn sem_word_write(word: &mut UserSliceMut, val: i32) {
+-    word.as_slice_mut()[..4].copy_from_slice(&val.to_le_bytes());
++/// Read the semaphore word.
++fn sem_word_read(word: &UserSliceMut) -> i32 {
++    sem_word(word).load(Ordering::SeqCst)
+ }
+ 
+-/// The donor's canacquire: decrement a positive word, else fail.
+-/// The word lives in USER memory (the RFMEM-shared page is the cross-proc
+-/// synchronization point): the load and store are each single aligned
+-/// 32-bit accesses, which cannot tear on aarch64.  The check-then-
+-/// decrement pair is the donor syssemacquire shape; a contended word
+-/// additionally rides the kernel's register → check → block retry loop
+-/// below, which re-reads the word on every iteration (SMP-03: the
+-/// blocker's wake_pending/arm pairing is in sys_semacquire's loop and
+-/// proc::block()).
++/// The donor's canacquire (sysproc.c): `while((value=*addr) > 0)
++/// if(cmpswap(addr, value, value-1)) return 1; return 0;` — the
++/// compare-and-swap alone takes the unit, so two readers of one unit
++/// cannot both take it.  A contended word additionally rides the
++/// register → check → block retry loop below, which reads the word
++/// afresh on every iteration (SMP-03: the blocker's wake_pending/arm
++/// pairing is in sys_semacquire's loop and proc::block()).
++///
++/// Until 2026-12-06 this was a load, a test and a store — the donor's
++/// three lines without its `cmpswap` (the x86_64 port's shape, found
++/// there first: CI's quick gate under TCG, `GATE-FAIL rio-not-serving`,
++/// and `semrace`'s counts).
+ fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
+-    let val = sem_word_read(word);
+-    if val <= 0 {
+-        return false;
++    let word = sem_word(word);
++    loop {
++        let val = word.load(Ordering::SeqCst);
++        if val <= 0 {
++            return false;
++        }
++        if word.compare_exchange(val, val - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
++            return true;
++        }
+     }
+-    sem_word_write(word, val - 1);
+-    true
+ }
+ 
+ /// Translate a resident user VA to its physical address via the proc's
+@@ -1485,7 +1500,7 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     if addr & 3 != 0 {
+         return err(proc, "bad arg in system call");
+     }
+-    let mut word = match UserSliceMut::new(proc, addr, 4) {
++    let word = match UserSliceMut::new(proc, addr, 4) {
+         Ok(w) => w,
+         Err(_) => return err(proc, "bad arg in system call"),
+     };
+@@ -1497,7 +1512,9 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         return err(proc, "bad arg in system call");
+     };
+     let new = value + delta;
+-    sem_word_write(&mut word, new);
++    // The donor's release is a cmpswap add (`while(!cmpswap(addr, value,
++    // value+delta))`): two releases on two processors must both land.
++    sem_word(&word).fetch_add(delta, Ordering::SeqCst);
+     proc::sem_wake(pa, delta as u64);
+     new as u64
+ }
+diff --git a/gates/x86_64/std-r9.expect b/gates/x86_64/std-r9.expect
+index 838d604..bd31467 100644
+--- a/gates/x86_64/std-r9.expect
++++ b/gates/x86_64/std-r9.expect
+@@ -101,6 +101,20 @@
+ #      whole-capture pass counts the 12 `ok` lines and refuses a `FAIL`.
+ #      (A lost wake here is a stage's TIMEOUT, never a wrong line: the
+ #      queue's own checks are `xtask`'s `futex_waiters`, on the host.)
++#   4e2. semacquire(2) and semrelease(2) under contention (found 2026-12-06,
++#      CI's quick gate under TCG): /bin/semrace, a RAW program, runs four
++#      processes on one semaphore word for 2,000 acquire/release cycles
++#      each, and three counts are its answer — the word back at 1, nobody
++#      ever two inside (overlap), all four finished.  The kernel's
++#      canacquire was a load, a test and a store where the donor's is a
++#      cmpswap, so two processes took one unit; and its wake skipped a
++#      waiter that had not slept yet, so a process slept for good.  In a
++#      held guest rio's C pool had handed one block to two threads, and
++#      this program on that kernel, pinned and loaded, answered `word 2
++#      overlap 21800 finished 3 of 4`, `word 1 finished 1 of 4`, and
++#      once a wedge; with both fixed it passed every run.  The races
++#      need a starved processor and are not looked for here: the leg
++#      holds the program to its counts.  Its stages are its own lines.
+ #   4f. std::time (plan 09-10, STD-06): /bin/timetest, the image's seventh
+ #      r9-built member (its fifth with std), runs 11 named checks on the
+ #      kernel's two clocks: `Instant` is the processor's time-stamp counter
+@@ -236,7 +250,8 @@
+ # 15, alloctest's 12, and the sweep's 2,176 `spawn` lines, each alone on
+ # its line (the
+ # definition's echo carries the words inside a longer line, and is not
+-# counted).
++# counted).  semrace's stages are presence assertions too, with one
++# refusal over the capture: no `semrace: FAIL` line.
+ #
+ # Env (exported by nix/gates/std-r9-x64.sh — the flake app):
+ #   R9_QEMU      default qemu-system-x86_64
+@@ -544,6 +559,19 @@ stage sync-pass {synctest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exite
+ set timeout 120
+ stage sync-prompt {% }
+ 
++# --- 4e2. semacquire and semrelease under contention ---------------------
++# Four processes on one semaphore word (libc `Lock`'s two calls).  With
++# exclusion holding, every pass of the word is a context switch, and a
++# process left asleep is the `finished` count.  The stages are the
++# program's own lines: its start, its three counts, its PASS.
++slow "/bin/semrace"
++set timeout 600                    ;# 8,000 handoffs, TCG-sized
++stage semrace-begin {semrace: 4 processes, 2000 cycles each, one word}
++stage semrace-counts {semrace: word 1 held 0 overlap 0 acquires 8000 releases 8000 finished 4 of 4 in [0-9]+ ns}
++stage semrace-pass {semrace: PASS\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
++set timeout 120
++stage semrace-prompt {% }
++
+ # --- 4f. std::time (plan 09-10, STD-06) -----------------------------------
+ # The kernel's two clocks through the std: Instant is the TSC at the rate
+ # the kernel publishes in the Tos, and SystemTime is #c/bintime's
+@@ -838,6 +866,13 @@ if {[string first "synctest: FAIL" $whole] >= 0} {
+     exit 1
+ }
+ puts stderr "std-r9-x64: sync ok — 12 checks over the futex-shaped locks on rendezvous, none failed"
++# semrace's refusal: its stages are presence assertions, and a FAIL line
++# anywhere in the capture is one.
++if {[string first "semrace: FAIL" $whole] >= 0} {
++    puts stderr "std-r9-x64: FAILED — a semrace count failed in the capture"
++    exit 1
++}
++puts stderr "std-r9-x64: semrace ok — the word, who is inside, and that everyone finished"
+ # timetest's count, the same way: each of its 11 checks printed its `ok`
+ # line, and none printed a FAIL.  (A name here holds digits too —
+ # `systemtime-past-2020` — where the other legs' do not.)
+@@ -904,5 +939,5 @@ if {$spawned != 2176} {
+     exit 1
+ }
+ puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
+-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
++puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+ exit 0
+diff --git a/nix/gates/std-r9-x64.sh b/nix/gates/std-r9-x64.sh
+index 9bc037b..ac59f6f 100644
+--- a/nix/gates/std-r9-x64.sh
++++ b/nix/gates/std-r9-x64.sh
+@@ -207,7 +207,7 @@ echo "== gate output:  $R9_GATE_OUT"
+ echo "== kernel:       $R9_KERNEL"
+ echo "== iso-builder:  $R9_ISO_BUILDER"
+ echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
+-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment (the chain image's r9-built members)"
++echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — and /bin/semrace — semacquire and semrelease under contention (the chain image's r9-built members)"
+ 
+ # --- step 1: the chain image, with its r9-built member ----------------
+ 
+diff --git a/sys/src/libstd_r9/examples/semrace/Cargo.lock b/sys/src/libstd_r9/examples/semrace/Cargo.lock
+new file mode 100644
+index 0000000..499751c
+--- /dev/null
++++ b/sys/src/libstd_r9/examples/semrace/Cargo.lock
+@@ -0,0 +1,7 @@
++# This file is automatically @generated by Cargo.
++# It is not intended for manual editing.
++version = 4
++
++[[package]]
++name = "semrace"
++version = "0.1.0"
+diff --git a/sys/src/libstd_r9/examples/semrace/Cargo.toml b/sys/src/libstd_r9/examples/semrace/Cargo.toml
+new file mode 100644
+index 0000000..7304096
+--- /dev/null
++++ b/sys/src/libstd_r9/examples/semrace/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "semrace"
++version = "0.1.0"
++edition = "2024"
++publish = false
++
++# A workspace of its own, as every r9-built program's: the kernel's
++# workspace builds its members with the kernel's target spec (cargo
++# xtask std builds this one).
++[workspace]
++
++[profile.dev]
++panic = "abort"
++opt-level = 1
+diff --git a/sys/src/libstd_r9/examples/semrace/src/main.rs b/sys/src/libstd_r9/examples/semrace/src/main.rs
+new file mode 100644
+index 0000000..e95ed65
+--- /dev/null
++++ b/sys/src/libstd_r9/examples/semrace/src/main.rs
+@@ -0,0 +1,495 @@
++//! `semrace` — semacquire(2) and semrelease(2) under contention (a raw
++//! `#![no_std]` program for x86_64 and aarch64).
++//!
++//! Four processes share one semaphore word through `rfork(RFPROC|RFMEM)`
++//! and each acquires it and releases it CYCLES times.  A releaser that
++//! comes back for the word at once meets the process its own release just
++//! woke — two readers of one unit, on two processors.  What the kernel
++//! does in that meeting is not sampled: three counts are the whole run's
++//! answer.
++//!
++//!   * the word: it starts at 1 and must end at 1.  One unit goes per
++//!     release and one acquire takes one: a second process let through
++//!     on the same unit leaves the word a unit richer, and an increment
++//!     lost between two releases leaves it poorer.
++//!   * who is inside: a counter raised after each acquire and lowered
++//!     before each release.  Two processes between the two is `overlap`.
++//!   * that everyone finishes: a process left asleep on a release meant
++//!     for it is `not-finished`.
++//!
++//! Every line begins `semrace: `.  The last is `semrace: PASS` or
++//! `semrace: FAIL <count>: <the kernel's words>` or `semrace: FAIL <what>
++//! [<what>…]` (the counts that were wrong), and the exit message names a
++//! failure.
++//!
++//!   semrace [cycles [processes]]     defaults: 2000 4
++//!
++//! A run's length is its handoffs: with exclusion holding, every pass of
++//! the word from one process to another is a context switch — on the
++//! TCG gate's two starved processors about a millisecond each, so the
++//! default is a few seconds there and a blink under KVM.
++
++#![no_std]
++#![no_main]
++
++use core::ffi::CStr;
++use core::fmt::Write as _;
++use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
++
++/// Syscall numbers (Harvey sys/src/libc/9syscall/sys.h), as r9's `DISPATCH`
++/// table indexes them.
++mod nr {
++    pub const EXITS: usize = 8;
++    pub const RFORK: usize = 19;
++    pub const ERRSTR: usize = 41;
++    pub const PWRITE: usize = 51;
++    pub const NSEC: usize = 53;
++    pub const SEMACQUIRE: usize = 37;
++    pub const SEMRELEASE: usize = 38;
++}
++
++/// The wire itself: each wrapper puts its arguments in 8-byte slots below a
++/// copy of its return address, where the kernel finds them (x86_64: the
++/// number in BP, the slots at user SP+8 upward; aarch64: `svc #0`, the slots
++/// at SP+8 upward).
++#[cfg(target_arch = "x86_64")]
++mod wire {
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys0(n: usize) -> isize {
++        core::arch::naked_asm!(
++            "push rbp",
++            "push qword ptr [rsp + 8]",
++            "mov rbp, rdi",
++            "syscall",
++            "add rsp, 8",
++            "pop rbp",
++            "ret",
++        )
++    }
++
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys1(n: usize, a0: usize) -> isize {
++        core::arch::naked_asm!(
++            "push rbp",
++            "push rsi",
++            "push qword ptr [rsp + 16]",
++            "mov rbp, rdi",
++            "syscall",
++            "add rsp, 16",
++            "pop rbp",
++            "ret",
++        )
++    }
++
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys2(n: usize, a0: usize, a1: usize) -> isize {
++        core::arch::naked_asm!(
++            "push rbp",
++            "push rdx",
++            "push rsi",
++            "push qword ptr [rsp + 24]",
++            "mov rbp, rdi",
++            "syscall",
++            "add rsp, 24",
++            "pop rbp",
++            "ret",
++        )
++    }
++
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys4(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
++        core::arch::naked_asm!(
++            "push rbp",
++            "push r8",
++            "push rcx",
++            "push rdx",
++            "push rsi",
++            "push qword ptr [rsp + 40]",
++            "mov rbp, rdi",
++            "syscall",
++            "add rsp, 40",
++            "pop rbp",
++            "ret",
++        )
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++mod wire {
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys0(n: usize) -> isize {
++        core::arch::naked_asm!("svc #0", "ret")
++    }
++
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys1(n: usize, a0: usize) -> isize {
++        core::arch::naked_asm!(
++            "sub sp, sp, #16",
++            "str x1, [sp, #8]",
++            "svc #0",
++            "add sp, sp, #16",
++            "ret",
++        )
++    }
++
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys2(n: usize, a0: usize, a1: usize) -> isize {
++        core::arch::naked_asm!(
++            "sub sp, sp, #32",
++            "str x1, [sp, #8]",
++            "str x2, [sp, #16]",
++            "svc #0",
++            "add sp, sp, #32",
++            "ret",
++        )
++    }
++
++    #[unsafe(naked)]
++    pub unsafe extern "C" fn sys4(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
++        core::arch::naked_asm!(
++            "sub sp, sp, #48",
++            "str x1, [sp, #8]",
++            "str x2, [sp, #16]",
++            "str x3, [sp, #24]",
++            "str x4, [sp, #32]",
++            "svc #0",
++            "add sp, sp, #48",
++            "ret",
++        )
++    }
++}
++
++/// What the program says to the kernel.
++mod raw {
++    use super::{nr, wire};
++    use core::sync::atomic::AtomicI32;
++
++    pub const ERRMAX: usize = 128;
++    pub const STREAM: usize = usize::MAX;
++
++    pub fn nsec() -> i64 {
++        // SAFETY: NSEC takes no argument.
++        unsafe { wire::sys0(nr::NSEC) as i64 }
++    }
++
++    pub fn exits(msg: &[u8]) -> ! {
++        let mut buf = [0u8; ERRMAX];
++        let n = msg.len().min(ERRMAX - 1);
++        buf[..n].copy_from_slice(&msg[..n]);
++        // SAFETY: EXITS takes the message's address; the buffer outlives the
++        // call (the kernel does not return from it).
++        unsafe {
++            wire::sys1(nr::EXITS, buf.as_ptr() as usize);
++        }
++        let _ = &buf;
++        unreachable!("exits returned")
++    }
++
++    pub fn errstr(buf: &mut [u8]) {
++        // SAFETY: ERRSTR takes the buffer's address and length.
++        unsafe {
++            wire::sys2(nr::ERRSTR, buf.as_mut_ptr() as usize, buf.len());
++        }
++    }
++
++    /// # Safety
++    /// `rfork` returns in two processes.
++    pub unsafe fn rfork(flag: usize) -> isize {
++        unsafe { wire::sys1(nr::RFORK, flag) }
++    }
++
++    /// `semacquire(addr, 1)`: 1 once a unit is taken, -1 on an error.
++    pub fn semacquire(word: &AtomicI32) -> isize {
++        // SAFETY: SEMACQUIRE takes the word's address (four-aligned) and
++        // the blocking flag.
++        unsafe { wire::sys2(nr::SEMACQUIRE, word as *const AtomicI32 as usize, 1) }
++    }
++
++    /// `semrelease(addr, 1)`: the word's new value, -1 on an error.
++    pub fn semrelease(word: &AtomicI32) -> isize {
++        // SAFETY: SEMRELEASE takes the word's address (four-aligned) and
++        // the delta.
++        unsafe { wire::sys2(nr::SEMRELEASE, word as *const AtomicI32 as usize, 1) }
++    }
++
++    pub fn pwrite(fd: usize, buf: &[u8], offset: usize) -> isize {
++        // SAFETY: PWRITE takes four words; the slice is readable for its
++        // whole length.
++        unsafe { wire::sys4(nr::PWRITE, fd, buf.as_ptr() as usize, buf.len(), offset) }
++    }
++}
++
++use raw::{errstr, exits, nsec, pwrite, rfork, semacquire, semrelease};
++
++const RFPROC: usize = 1 << 4;
++const RFMEM: usize = 1 << 5;
++const RFNOWAIT: usize = 1 << 6;
++
++/// The most processes one run may have.
++const MAX_PROCS: usize = 16;
++/// How long the others may take after the parent's own cycles, at the
++/// least (ns); above that the limit is a multiple of the parent's time,
++/// since each of them has the same cycles to run.
++const LIMIT_NS: i64 = 10_000_000_000;
++/// Turns of the critical section: a few microseconds, long enough that a
++/// second process let in meets the first there.
++const SPIN: usize = 2_000;
++
++/// The semaphore: one unit, in the data segment, shared under RFMEM.
++static WORD: AtomicI32 = AtomicI32::new(1);
++/// How many processes are between acquire and release.
++static HELD: AtomicI32 = AtomicI32::new(0);
++/// How often a process found another inside.
++static OVERLAP: AtomicU32 = AtomicU32::new(0);
++/// How many processes finished their cycles.
++static DONE: AtomicU32 = AtomicU32::new(0);
++/// Acquires and releases per process.
++static ACQUIRES: [AtomicU32; MAX_PROCS] = const { [const { AtomicU32::new(0) }; MAX_PROCS] };
++static RELEASES: [AtomicU32; MAX_PROCS] = const { [const { AtomicU32::new(0) }; MAX_PROCS] };
++
++#[cfg(target_arch = "x86_64")]
++core::arch::global_asm!(
++    ".section .text._start, \"ax\", @progbits",
++    ".globl _start",
++    ".type _start, @function",
++    "_start:",
++    "mov rdi, [rsp]",
++    "lea rsi, [rsp + 8]",
++    "and rsp, -16",
++    "call main",
++    "xor esi, esi",
++    "push rsi",
++    "push rsi",
++    "mov ebp, 8",
++    "syscall",
++    ".size _start, . - _start",
++);
++
++#[cfg(target_arch = "aarch64")]
++core::arch::global_asm!(
++    ".section .text._start, \"ax\", @progbits",
++    ".globl _start",
++    ".type _start, @function",
++    "_start:",
++    "ldr x0, [sp]",
++    "add x1, sp, #8",
++    "mov x2, sp",
++    "bic x2, x2, #15",
++    "mov sp, x2",
++    "bl main",
++    "sub sp, sp, #16",
++    "str xzr, [sp, #8]",
++    "mov x0, #8",
++    "svc #0",
++    ".size _start, . - _start",
++);
++
++#[panic_handler]
++fn panic(_: &core::panic::PanicInfo) -> ! {
++    exits(b"semrace panicked")
++}
++
++struct Out {
++    buf: [u8; 256],
++    len: usize,
++}
++
++impl Out {
++    const fn new() -> Self {
++        Self { buf: [0; 256], len: 0 }
++    }
++
++    fn flush(&mut self) {
++        if self.len > 0 {
++            let _ = pwrite(1, &self.buf[..self.len], raw::STREAM);
++            self.len = 0;
++        }
++    }
++}
++
++impl core::fmt::Write for Out {
++    fn write_str(&mut self, s: &str) -> core::fmt::Result {
++        for byte in s.bytes() {
++            self.buf[self.len] = byte;
++            self.len += 1;
++            if byte == b'\n' || self.len == self.buf.len() {
++                self.flush();
++            }
++        }
++        Ok(())
++    }
++}
++
++/// Say a failed call with the kernel's words (the caller names the count
++/// it failed).
++fn refused(out: &mut Out, what: &str) {
++    let mut buf = [0u8; raw::ERRMAX];
++    errstr(&mut buf);
++    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
++    // SAFETY: the kernel writes UTF-8 error strings, NUL-terminated.
++    let words = unsafe { core::str::from_utf8_unchecked(&buf[..n]) };
++    let _ = write!(out, "semrace: FAIL {what}: {words}\n");
++    out.flush();
++}
++
++/// One process's cycles: take the word, count who is inside, give it back.
++fn contender(me: usize, cycles: u32, out: &mut Out) -> bool {
++    for _ in 0..cycles {
++        match semacquire(&WORD) {
++            1 => {}
++            // With block set the kernel answers 1 or -1; a 0 is a refusal
++            // without words.
++            _ => {
++                refused(out, "semacquire");
++                return false;
++            }
++        }
++        ACQUIRES[me].fetch_add(1, Ordering::Relaxed);
++        if HELD.fetch_add(1, Ordering::SeqCst) != 0 {
++            OVERLAP.fetch_add(1, Ordering::Relaxed);
++        }
++        for _ in 0..SPIN {
++            core::hint::spin_loop();
++        }
++        HELD.fetch_sub(1, Ordering::SeqCst);
++        if semrelease(&WORD) < 0 {
++            refused(out, "semrelease");
++            return false;
++        }
++        RELEASES[me].fetch_add(1, Ordering::Relaxed);
++    }
++    DONE.fetch_add(1, Ordering::SeqCst);
++    true
++}
++
++/// A decimal argument, or `None`.
++fn number(text: &[u8]) -> Option<u32> {
++    let mut n: u32 = 0;
++    if text.is_empty() {
++        return None;
++    }
++    for &c in text {
++        if !c.is_ascii_digit() {
++            return None;
++        }
++        n = n.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
++    }
++    Some(n)
++}
++
++/// One argument's bytes, up to its NUL.
++fn arg_text(p: usize) -> &'static [u8] {
++    // SAFETY: the kernel's argument strings are NUL-terminated and live
++    // for the program.
++    unsafe { CStr::from_ptr(p as *const core::ffi::c_char) }.to_bytes()
++}
++
++/// The counts that were wrong, spaced, for the last line.
++fn wrong(list: &mut [u8; 96], len: &mut usize, what: &str) {
++    let words = what.as_bytes();
++    if *len + 1 + words.len() > list.len() {
++        return;
++    }
++    if *len > 0 {
++        list[*len] = b' ';
++        *len += 1;
++    }
++    list[*len..*len + words.len()].copy_from_slice(words);
++    *len += words.len();
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn main(argc: usize, argv: *const usize) {
++    let mut out = Out::new();
++    // SAFETY: argument `i` is read only when argc says it exists, and the
++    // kernel's argument array is live for the program.
++    let arg = |i: usize| number(arg_text(unsafe { *argv.add(i) }));
++    let cycles = if argc > 1 { arg(1) } else { None }.unwrap_or(2_000);
++    let procs =
++        if argc > 2 { arg(2) } else { None }.unwrap_or(4).clamp(2, MAX_PROCS as u32) as usize;
++
++    let _ = write!(out, "semrace: {procs} processes, {cycles} cycles each, one word\n");
++    out.flush();
++
++    let start = nsec();
++    for me in 1..procs {
++        // SAFETY: the child takes the `pid == 0` branch and leaves without
++        // returning across this call's frame.
++        match unsafe { rfork(RFPROC | RFMEM | RFNOWAIT) } {
++            0 => {
++                if !contender(me, cycles, &mut Out::new()) {
++                    exits(b"semrace failed");
++                }
++                exits(b"");
++            }
++            pid if pid < 0 => {
++                refused(&mut out, "rfork");
++                exits(b"semrace failed");
++            }
++            _ => {}
++        }
++    }
++    if !contender(0, cycles, &mut out) {
++        exits(b"semrace failed");
++    }
++
++    // Everyone else, one after the other at worst: each has the same
++    // cycles as the parent ran, so eight times the parent's whole run
++    // tells a process left asleep from a slow machine.
++    let mine = nsec() - start;
++    let limit = LIMIT_NS.max(8 * mine);
++    let mut nanos = mine;
++    while DONE.load(Ordering::SeqCst) < procs as u32 {
++        nanos = nsec() - start;
++        if nanos > limit {
++            break;
++        }
++        core::hint::spin_loop();
++    }
++
++    let done = DONE.load(Ordering::SeqCst);
++    let word = WORD.load(Ordering::SeqCst);
++    let held = HELD.load(Ordering::SeqCst);
++    let overlap = OVERLAP.load(Ordering::Relaxed);
++    let acquires: u64 =
++        ACQUIRES[..procs].iter().map(|c| u64::from(c.load(Ordering::Relaxed))).sum();
++    let releases: u64 =
++        RELEASES[..procs].iter().map(|c| u64::from(c.load(Ordering::Relaxed))).sum();
++
++    let mut list = [0u8; 96];
++    let mut len = 0usize;
++    if done < procs as u32 {
++        wrong(&mut list, &mut len, "not-finished");
++    }
++    if word != 1 {
++        wrong(&mut list, &mut len, "word");
++    }
++    if held != 0 {
++        wrong(&mut list, &mut len, "held");
++    }
++    if overlap != 0 {
++        wrong(&mut list, &mut len, "overlap");
++    }
++    if acquires != u64::from(cycles) * procs as u64 {
++        wrong(&mut list, &mut len, "acquires");
++    }
++    if releases != acquires {
++        wrong(&mut list, &mut len, "releases");
++    }
++
++    let _ = write!(
++        out,
++        "semrace: word {word} held {held} overlap {overlap} acquires {acquires} releases {releases} \
++         finished {done} of {procs} in {nanos} ns\n"
++    );
++    if len > 0 {
++        // SAFETY: `wrong` copied UTF-8 text and nothing else into the list.
++        let counts = unsafe { core::str::from_utf8_unchecked(&list[..len]) };
++        let _ = write!(out, "semrace: FAIL {counts}\n");
++        out.flush();
++        exits(b"semrace failed");
++    }
++    let _ = write!(out, "semrace: PASS\n");
++    out.flush();
++    exits(b"");
++}
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index fab7b0b..2e1d2da 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -2185,11 +2185,20 @@ pub fn sem_deregister_waiter(pa: u64, pid: u64) {
+ 
+ /// sys_semrelease's wake half: ready up to `delta` waiters registered
+ /// on the word's PA (registration order).  Entries are consumed as
+-/// they are picked — the register→check→block ordering is
+-/// wakeup-loss-free (the prepare_block/wake_pending contract, SMP-03:
+-/// a releaser on another CPU either publishes wake_pending — consumed
+-/// by the waiter's sched() under PROC_TABLE — or sees the waiter
+-/// Blocked and readies + enqueues it).
++/// they are picked, and a picked waiter is told on either side of its
++/// sleep — the register→check→block ordering is wakeup-loss-free (the
++/// prepare_block/wake_pending contract, SMP-03, as cons_input_wake,
++/// tick_timeouts and rendez_wake keep it): one already Blocked is
++/// readied and enqueued, and one still running (registered, its attempt
++/// made, not yet in sched()) has wake_pending published, which its
++/// sched() consumes under PROC_TABLE.
++///
++/// Until 2026-12-06 this loop looked only for Blocked processes.  A
++/// waiter picked between its failed attempt and its sched() lost its
++/// registration and was told nothing: it slept for good.  A word's last
++/// release meeting such a waiter left the unit beside a sleeping
++/// process that nothing would wake (rio never posting its service: the
++/// quick gate's other red under TCG; `semrace`'s `not-finished`).
+ pub fn sem_wake(pa: u64, delta: u64) {
+     if delta == 0 {
+         return;
+@@ -2214,7 +2223,7 @@ pub fn sem_wake(pa: u64, delta: u64) {
+     }
+     let mut table = PROC_TABLE.lock(&node);
+     for p in table.procs.iter_mut().flatten() {
+-        if p.state == ProcState::Blocked && picked.contains(&p.pid) {
++        if picked.contains(&p.pid) {
+             wake_locked(p);
+         }
+     }
+@@ -5783,6 +5792,36 @@ mod tests {
+         assert_eq!(sem_waiters_for(b), Vec::<u64>::new());
+     }
+ 
++    /// A picked waiter that has not slept yet is told, not skipped: the
++    /// pick consumed its registration, so the flag is all that brings its
++    /// sched() back.  Until 2026-12-06 the wake looked only for Blocked
++    /// processes, and such a waiter slept for good (semrace's
++    /// `not-finished`, and rio never posting its service).
++    #[test]
++    fn sem_wake_flags_a_waiter_that_has_not_slept_yet() {
++        let pa = 0x9e00_0000;
++        let mut waiter = new_user_proc("semwake").expect("the table never fills");
++        waiter.state = ProcState::Running;
++        waiter.wake_pending.store(false, Ordering::Release);
++        sem_register_waiter(pa, waiter.pid);
++        sem_wake(pa, 1);
++        assert_eq!(sem_waiters_for(pa), Vec::<u64>::new(), "the pick consumed the registration");
++        assert!(
++            waiter.wake_pending.load(Ordering::Acquire),
++            "and the waiter is told: its sched() will not park"
++        );
++        assert!(
++            matches!(waiter.state, ProcState::Running),
++            "a running process is not readied, only told"
++        );
++        // Retire it so it never counts as a live proc.
++        waiter.free_user_mappings();
++        waiter.state = ProcState::Moribund;
++        let entry = waiter.take_reap_record();
++        drop(waiter);
++        reap(entry);
++    }
++
+     /// new_user_proc through the host seam: the PML4, the kstack
+     /// window mapping, and the cons preopen all construct (the
+     /// mapping machinery's host-exercised proof — the "PAs" are host
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index b78dea3..9ef2d23 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -24,6 +24,8 @@ use alloc::string::String;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
++use core::sync::atomic::{AtomicI32, Ordering};
++
+ use port::attach::{AttachError, Class, attach};
+ use port::dat::{
+     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
+@@ -1226,32 +1228,50 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     }
+ }
+ 
+-/// Read the semaphore word (a user `int` — 4 bytes, little-endian).
+-fn sem_word_read(word: &UserSliceMut) -> i32 {
+-    i32::from_le_bytes(word.as_slice()[..4].try_into().expect("sem word is 4 bytes"))
++/// The semaphore word (a user `int` — 4 bytes, little-endian) as the
++/// atomic it is: several processors change one word at once (an RFMEM
++/// family contending on libc's `Lock`), and both syscalls below refuse
++/// an address that is not four-aligned.
++fn sem_word(word: &UserSliceMut) -> &AtomicI32 {
++    // SAFETY: the slice is exactly four bytes at a four-aligned address
++    // (the syscalls' check) while `word` is pinned, and an atomic is made
++    // to be shared.
++    unsafe { &*word.as_slice().as_ptr().cast::<AtomicI32>() }
+ }
+ 
+-/// Write the semaphore word.
+-fn sem_word_write(word: &mut UserSliceMut, val: i32) {
+-    word.as_slice_mut()[..4].copy_from_slice(&val.to_le_bytes());
++/// Read the semaphore word.
++fn sem_word_read(word: &UserSliceMut) -> i32 {
++    sem_word(word).load(Ordering::SeqCst)
+ }
+ 
+-/// The donor's canacquire: decrement a positive word, else fail.
+-/// The word lives in USER memory (the RFMEM-shared page is the
+-/// cross-proc synchronization point): the load and store are each
+-/// single aligned 32-bit accesses, which cannot tear on x86_64.  The
+-/// check-then-decrement pair is the donor syssemacquire shape; a
+-/// contended word additionally rides the kernel's register → check →
+-/// block retry loop below, which re-reads the word on every iteration
+-/// (SMP-03: the blocker's wake_pending/arm pairing is in
+-/// sys_semacquire's loop and proc::sched()).
++/// The donor's canacquire (sysproc.c): `while((value=*addr) > 0)
++/// if(cmpswap(addr, value, value-1)) return 1; return 0;` — the
++/// compare-and-swap alone takes the unit, so two readers of one unit
++/// cannot both take it.  A contended word additionally rides the
++/// register → check → block retry loop below, which reads the word
++/// afresh on every iteration (SMP-03: the blocker's wake_pending/arm
++/// pairing is in sys_semacquire's loop and proc::sched()).
++///
++/// Until 2026-12-06 this was a load, a test and a store — the donor's
++/// three lines without its `cmpswap`.  Two processors in the kernel
++/// together (a releaser back for its word at once, and the process its
++/// release had just woken) read the same unit and both answered 1.
++/// libc's `Lock` then stood at one holder and a spare unit for good:
++/// every later `lock()` passed while another process was inside, and
++/// rio's C pool handed one block to two threads (CI's quick gate under
++/// TCG, `GATE-FAIL rio-not-serving`).  `semrace` counts it: the word
++/// ends a unit rich, and two processes are inside at once.
+ fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
+-    let val = sem_word_read(word);
+-    if val <= 0 {
+-        return false;
++    let word = sem_word(word);
++    loop {
++        let val = word.load(Ordering::SeqCst);
++        if val <= 0 {
++            return false;
++        }
++        if word.compare_exchange(val, val - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
++            return true;
++        }
+     }
+-    sem_word_write(word, val - 1);
+-    true
+ }
+ 
+ /// Translate a resident user VA to its physical address via the proc's
+@@ -1331,7 +1351,7 @@ fn sys_semrelease(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     if addr & 3 != 0 {
+         return err(proc, "bad arg in system call");
+     }
+-    let mut word = match UserSliceMut::new(proc, addr, 4) {
++    let word = match UserSliceMut::new(proc, addr, 4) {
+         Ok(w) => w,
+         Err(_) => return err(proc, "bad arg in system call"),
+     };
+@@ -1343,7 +1363,9 @@ fn sys_semrelease(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         return err(proc, "bad arg in system call");
+     };
+     let new = value + delta;
+-    sem_word_write(&mut word, new);
++    // The donor's release is a cmpswap add (`while(!cmpswap(addr, value,
++    // value+delta))`): two releases on two processors must both land.
++    sem_word(&word).fetch_add(delta, Ordering::SeqCst);
+     proc::sem_wake(pa, delta as u64);
+     new as u64
+ }
+diff --git a/xtask/manifests/amd64/chain.toml b/xtask/manifests/amd64/chain.toml
+index bc82345..1029f77 100644
+--- a/xtask/manifests/amd64/chain.toml
++++ b/xtask/manifests/amd64/chain.toml
+@@ -125,6 +125,15 @@ path = "/amd64/bin/synctest"
+ source = "rust"
+ from = "target/std/x86_64/synctest.aout"
+ 
++# semacquire(2) and semrelease(2) under contention (raw program, both
++# architectures): four processes on one semaphore word, and three counts —
++# the word, who is inside, that everyone finishes.  Built by the same step
++# as rhello.
++[[file]]
++path = "/amd64/bin/semrace"
++source = "rust"
++from = "target/std/x86_64/semrace.aout"
++
+ # std::time on the TSC and #c/bintime (plan 09-10, STD-06): Instant at the
+ # rate the kernel publishes, SystemTime from the binary time, and the
+ # timed waits they make work.  Built by the same step as rhello.

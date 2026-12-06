@@ -184,3 +184,52 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   #21).  Owner: the x86_64 live-leg slice.
   status: acknowledged
 
+# CI's quick-gate-tcg at three cores (2026-12-06) — the semaphores' two
+# defects, read out of a held guest:
+
+- **`semacquire` took its unit with a load, a test and a store, and
+  `semrelease` added the same way — where the donor's `canacquire` is a
+  `cmpswap` loop and its release a cmpswap add — and `sem_wake` skipped a
+  waiter that had not slept yet.**  The shape: CI's `quick-gate-tcg` red
+  at `GATE-FAIL rio-not-serving`, four runs of nineteen with the gate
+  pinned to cores 0-2 under TCG, never at other pins or under KVM; in
+  the captures rio dead with a user fault in the C library's pool
+  (`listdelete` on a block whose links are its own poison), or no word
+  from rio at all.  A held guest — a scratch kernel parking the faulting
+  CPU in the fault path, the guest read through the gdb stub — showed the
+  six processes of rio's family mapping the same frames on all 53 pages
+  of the data and the heap, the pool's lock at one holder with a spare
+  unit in its semaphore, and the block it was asked to unlink lying
+  inside a thread's live stack: one memory, and two threads inside the
+  pool.  The mechanism (the donor is Harvey's `sys/src/9/port/sysproc.c`:
+  "the value is only accessed with cmpswap"): two processors in the
+  kernel together, a releaser back for its word at once and the process
+  its release just woke, read one unit and both answer 1; the lock stands
+  open for good, every later `lock()` passing while another process is
+  inside.  The second half, seen standing alone once the first was fixed:
+  the wake consumes the registrations it picks and then looked only for
+  Blocked processes, so a waiter picked between its failed attempt and
+  its `sched()` slept for good, the unit beside it in the word — and a
+  word's last release meeting such a waiter leaves rio never posting its
+  service.  The kernel's other wakers (`cons_input_wake`,
+  `tick_timeouts`, `rendez_wake`) call `wake_locked` whatever the state,
+  as `sem_wake`'s own comment promised.  The same lines on aarch64.
+  Fix: the branch `sem-cas` (`274f268` the compare-and-swap and the atomic add, `7f59f71` the wake and its unit test, `9df00c3` `semrace` and the std gate's leg, `b0c6823` the audit's delta and two comments),
+  cut from `main` at `d0b30d2`, none of it on `main`: one diff for the
+  owner's word (`05-SEMAPHORE-DIFF.patch`).
+  Pinned first: `semrace`, a raw program — four processes on one
+  semaphore word and three counts (the word, who is inside, that
+  everyone finished) — on `main`'s kernel four runs of four red under
+  the same pin and load (`overlap 954`; three times `word 1` with a
+  process never finishing), with the first fix alone the counts exact
+  and a process left asleep three runs of three, and with both thirteen
+  of thirteen green; the unit test
+  `sem_wake_flags_a_waiter_that_has_not_slept_yet` is red with the old
+  condition.  CI's own command at cores 0-2 under TCG on the branch:
+  16 of 16 green (207 to 230 s each) (four of nineteen red on `main`'s kernel in the same
+  shape).  Verified from a clean worktree at `9df00c3`, the tip's code (`b0c6823` on it is docs and two comments) — the host suite 1600 passed, CI's quick gate under KVM green, the std gate's 203 stages under TCG green.
+  Owner: the word on the diff.  aarch64 carries both lines with no test
+  of its own (its host tests build no process, and the arm64 image has
+  no std examples); its kernel builds and its host tests pass on both
+  cfg legs.
+  status: fixed on `sem-cas`, awaiting the owner's word — not on `main`
