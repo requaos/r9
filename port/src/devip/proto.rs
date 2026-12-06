@@ -677,18 +677,24 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
                 // (the guest gate's 127.0.0.1 or ::1).  NEVER an
                 // unspecified Some (smoltcp errors Unaddressable on it).
                 let local = IpListenEndpoint { addr: local_of(&laddr), port: lport };
-                s.connect(
-                    core.iface.context(),
-                    IpEndpoint { addr: ip_of(&raddr), port: rport },
-                    local,
-                )
-                .map_err(|e| match e {
+                let remote = IpEndpoint { addr: ip_of(&raddr), port: rport };
+                s.connect(core.iface.context(), remote, local).map_err(|e| match e {
                     tcp::ConnectError::InvalidState => "connection in use",
                     // Remote port 0 / unspecified remote / no source
                     // address: the donor's observable outcome for those
                     // inputs is a SYN that never resolves → Etimedout.
                     tcp::ConnectError::Unaddressable => "connection timed out",
                 })?;
+                // This connection takes its four-tuple over from any
+                // lingering socket that still holds it
+                // (`tcp_evict_lingering`).
+                let evicted = tcp_evict_lingering(core, local.addr, lport, &remote.addr, rport);
+                if evicted != 0 {
+                    super::netlog::netlog_dbg!(
+                        super::netlog::LOG_TCP,
+                        "devip: tcp {id} connect took its four-tuple over from {evicted} lingering socket(s)"
+                    );
+                }
                 let h = core.sockets.add(s);
                 drop(g);
                 let node = LockNode::new();
@@ -703,6 +709,53 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
         }
         _ => Err("connect not supported"),
     }
+}
+
+/// A connection takes its four-tuple over from the lingering sockets that
+/// still hold it.  A closed conversation's tcp socket lingers in the core
+/// for the close handshake's end (`conv_close`), and smoltcp hands a
+/// segment to the FIRST socket whose four-tuple matches — so a connection
+/// made on that tuple again had its SYN, and the peer's answer, swallowed
+/// by the old socket for the rest of the old one's ten seconds, and the
+/// connect answered at its fourth retransmission: fifteen seconds a port
+/// (read in a held guest, 2026-12-05).  The port picker cannot see them:
+/// `lport_in_use` reads conversations, and a lingering socket has none
+/// (the donor's picker reads a TimeWait conversation, which stays
+/// allocated until it ages out).  A lingering socket belongs to no
+/// conversation, so it is removed outright — an abort would send an RST
+/// into the new connection's own socket.  Either side's socket may be the
+/// one lingering: one connection's two endpoints are the new one's,
+/// whichever way round (the guest's stall was the peer's — the server,
+/// which closed first — and the first form of this looked one way round).
+/// The local address is compared only when the conv recorded one (smoltcp
+/// picks the source otherwise).  Returns how many left.  Caller holds the
+/// STACK lock of the core the new socket's `sel` names.
+fn tcp_evict_lingering(
+    core: &mut stack::StackCore,
+    laddr: Option<IpAddress>,
+    lport: u16,
+    raddr: &IpAddress,
+    rport: u16,
+) -> usize {
+    let mut evicted = 0;
+    let mut i = 0;
+    while i < core.linger.len() {
+        let h = core.linger[i];
+        let s = core.sockets.get::<tcp::Socket>(h);
+        let same = s.local_endpoint().zip(s.remote_endpoint()).is_some_and(|(l, r)| {
+            let is_local = |a: IpAddress| laddr.is_none_or(|x| x == a);
+            (l.port == lport && is_local(l.addr) && r.addr == *raddr && r.port == rport)
+                || (r.port == lport && is_local(r.addr) && l.addr == *raddr && l.port == rport)
+        });
+        if same {
+            core.sockets.remove(h);
+            core.linger.swap_remove(i);
+            evicted += 1;
+        } else {
+            i += 1;
+        }
+    }
+    evicted
 }
 
 /// The demux entry (contract §12.4's address-class demux): 127/8 and

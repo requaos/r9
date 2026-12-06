@@ -1960,6 +1960,202 @@ fn tcp_conv_close_lingers_the_socket_until_closed() {
 }
 
 // ---------------------------------------------------------------------------
+// Pin: a connection on a four-tuple a LINGERING socket still holds takes
+// the tuple over — from either side's socket.  smoltcp hands a segment to
+// the first socket whose four-tuple matches, and a closed conversation's
+// socket lingers for the close handshake's end (ten seconds in TimeWait)
+// with no conversation left for the port picker to see — so a local port
+// handed out again had every SYN of its new connection swallowed by the
+// old socket, and the connect answered at its fourth retransmission
+// (fifteen seconds per reused port, read in a held guest).  The connect
+// evicts the lingering sockets outright: nothing owns them, and an abort
+// would send an RST into the new connection's own socket.  The old socket
+// may be either side's: on the loopback both ends are this kernel's, and
+// one connection's two endpoints are the new one's, whichever way round
+// (the guest's stall was the called side's — the server, which closed
+// first; the first form of the fix looked one way round, so the first of
+// these two pins passed and the guest kept stalling).
+// ---------------------------------------------------------------------------
+
+/// Connect conv `id` to `remote_port` on `remote` FROM local port
+/// `lport` (the dial's local half stands in for the picker's hand-out),
+/// with the scripted peer's answer from inside the park.  Bounded: a
+/// connect whose answer is swallowed parks for ever under the stub block,
+/// so a thread of the pin moves the stub clock past the connect's deadline
+/// two seconds in — unless the connect is done by then.
+fn connect_from_local_port(
+    id: usize,
+    remote: Ipv4Address,
+    lport: u16,
+    remote_port: u16,
+) -> Result<(), String> {
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if !done2.load(Ordering::SeqCst) {
+            set_ticks(120_001);
+        }
+    });
+    set_on_block(move || {
+        let syn = tx_tcp(tx_count() - 1);
+        assert!(syn.syn && syn.ack.is_none(), "pin (tuple): the SYN left before the park's answer");
+        push_rx(tcp4_frame(
+            remote,
+            GUEST,
+            remote_port,
+            syn.sport,
+            PEER_ISN + 500,
+            Some(syn.seq + 1),
+            TcpControl::Syn,
+            &[],
+        ));
+    });
+    let dial = format!("connect {remote}!{remote_port} {lport}");
+    let answer =
+        proto::ctl_write(Proto::Tcp, id, &dial.into_bytes()).map(|_| ()).map_err(|e| e.to_string());
+    done.store(true, Ordering::SeqCst);
+    answer
+}
+
+/// The sockets left in the linger list and in the set.
+fn sockets_left() -> (usize, usize) {
+    let g = stack::enter_stack();
+    let core = g.core.as_ref().expect("pin (tuple): stack installed");
+    (core.linger.len(), core.sockets.iter().count())
+}
+
+#[test]
+fn tcp_connect_on_a_lingering_four_tuple_takes_the_tuple_over() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    // A connection, then its close: the FIN leaves, the peer ACKs it and
+    // closes too, and THIS side's socket parks in TimeWait.
+    let (id, _guard) = alloc_tcp_conv();
+    let isn = scripted_connect(id, 1250);
+    crate::devip::conv::conv_close(Proto::Tcp, id);
+    let fin = tx_tcp(tx_count() - 1);
+    assert!(fin.fin, "pin (tuple): the last close emits the FIN");
+    push_rx(tcp4_frame(
+        PEER,
+        GUEST,
+        1250,
+        fin.sport,
+        PEER_ISN + 1,
+        Some(isn + 2),
+        TcpControl::Fin,
+        &[],
+    ));
+    stack::drive_stack();
+    let handle = {
+        let g = stack::enter_stack();
+        let core = g.core.as_ref().expect("pin (tuple): stack installed");
+        assert_eq!(core.linger.len(), 1, "pin (tuple): the closed conversation's socket lingers");
+        let h = core.linger[0];
+        assert_eq!(
+            core.sockets.get::<tcp::Socket>(h).state(),
+            tcp::State::TimeWait,
+            "pin (tuple): in TimeWait"
+        );
+        h
+    };
+    // The local port again: the picker sees conversations alone, and the
+    // lingering socket has none.
+    let (id2, _guard2) = alloc_tcp_conv();
+    let answer = connect_from_local_port(id2, PEER, fin.sport, 1250);
+    let (lingering, in_set) = sockets_left();
+    assert!(
+        lingering == 0 && in_set == 1,
+        "pin (tuple): the lingering socket left the linger list — lingering={lingering} in_set={in_set} the connect answered {answer:?}"
+    );
+    assert_eq!(answer, Ok(()), "pin (tuple): the connect succeeds on the taken-over tuple");
+    assert_eq!(tcp_sock_state(id2), Some(tcp::State::Established), "pin (tuple): established");
+    let _ = handle;
+}
+
+#[test]
+fn tcp_connect_takes_the_four_tuple_over_from_the_peer_side_too() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    // The OTHER side's lingering socket, on the loopback (the guest's
+    // venue, where one kernel holds both ends): the caller at the guest's
+    // own address called from `peer_port`, the called side closed first,
+    // and ITS socket parks in TimeWait with the two endpoints a new call
+    // FROM `peer_port` has the other way round.  (At a remote peer the
+    // lingering socket is the peer's kernel's, not this one's.)
+    let peer_port = 49152u16;
+    let server = add_tcp_socket();
+    {
+        let mut g = stack::enter_stack();
+        let core = g.core.as_mut().expect("pin (tuple): stack installed");
+        core.sockets.get_mut::<tcp::Socket>(server).listen(1251).expect("pin (tuple): listen");
+    }
+    let base = tx_count();
+    push_rx(tcp4_frame(GUEST, GUEST, peer_port, 1251, PEER_ISN, None, TcpControl::Syn, &[]));
+    stack::drive_stack();
+    let syn_ack = (base..tx_count())
+        .map(tx_tcp)
+        .find(|l| l.syn && l.ack.is_some())
+        .expect("pin (tuple): the SYN-ACK left");
+    push_rx(tcp4_frame(
+        GUEST,
+        GUEST,
+        peer_port,
+        1251,
+        PEER_ISN + 1,
+        Some(syn_ack.seq + 1),
+        TcpControl::None,
+        &[],
+    ));
+    stack::drive_stack();
+    {
+        let mut g = stack::enter_stack();
+        let core = g.core.as_mut().expect("pin (tuple): stack installed");
+        let s = core.sockets.get_mut::<tcp::Socket>(server);
+        assert_eq!(
+            s.state(),
+            tcp::State::Established,
+            "pin (tuple): the incoming call established"
+        );
+        s.close();
+        core.linger.push(server);
+    }
+    stack::drive_stack();
+    push_rx(tcp4_frame(
+        GUEST,
+        GUEST,
+        peer_port,
+        1251,
+        PEER_ISN + 1,
+        Some(syn_ack.seq + 2),
+        TcpControl::Fin,
+        &[],
+    ));
+    stack::drive_stack();
+    {
+        let g = stack::enter_stack();
+        let core = g.core.as_ref().expect("pin (tuple): stack installed");
+        assert_eq!(
+            core.sockets.get::<tcp::Socket>(server).state(),
+            tcp::State::TimeWait,
+            "pin (tuple): the called side's socket parks in TimeWait"
+        );
+        assert_eq!(core.linger, std::vec![server], "pin (tuple): it lingers");
+    }
+    // A new call from the caller's old port to the port that was
+    // listened on: the two endpoints, the other way round.
+    let (id, _guard) = alloc_tcp_conv();
+    let answer = connect_from_local_port(id, GUEST, peer_port, 1251);
+    let (lingering, in_set) = sockets_left();
+    assert!(
+        lingering == 0 && in_set == 1,
+        "pin (tuple): the other side's lingering socket left the linger list — lingering={lingering} in_set={in_set} the connect answered {answer:?}"
+    );
+    assert_eq!(answer, Ok(()), "pin (tuple): the connect succeeds on the taken-over tuple");
+    assert_eq!(tcp_sock_state(id), Some(tcp::State::Established), "pin (tuple): established");
+}
+
+// ---------------------------------------------------------------------------
 // Pin: CR-06 — the tcp gc under clone pressure force-HANGS-UP stale convs
 // (the donor's tcpgc → localclose: qhangup + wake, slot ownership
 // unchanged) and the cloner gets Enodev; an in-use slot is NEVER reset and
