@@ -4433,20 +4433,27 @@ pub fn proc_list_live() -> Vec<u64> {
         .collect()
 }
 
-/// devproc's per-pid info hook: the status/args data.
-pub fn proc_info(pid: u64) -> Option<port::devproc::ProcInfo> {
+/// devproc's per-pid info hook: the status/args data, LENT — the name
+/// and the arguments are this proc's own, good only inside the call
+/// (PROC_TABLE is held meanwhile), so a `ps` line copies them out and
+/// clones nothing.  False for a missing or Moribund pid (the donor's
+/// Eprocdied shape — devproc maps it to "no such process").
+pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) -> bool {
     let node = LockNode::new();
     let table = PROC_TABLE.lock(&node);
-    let p = table.procs.iter().flatten().find(|p| p.pid == pid)?;
+    let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
+        return false;
+    };
     if p.state == ProcState::Moribund {
-        return None;
+        return false;
     }
-    Some(port::devproc::ProcInfo {
-        name: p.name.clone(),
+    lend(port::devproc::ProcInfo {
+        name: &p.name,
         state: state_name(p.state),
-        args: p.argv.clone(),
+        args: &p.argv,
         pri: p.pri,
-    })
+    });
+    true
 }
 
 /// devproc's ctl hook: record the "pri N" write on the ADDRESSED pid.
@@ -7810,5 +7817,55 @@ mod name_tests {
             assert_eq!(name.len(), KNAMELEN - 1, "the name reads whole, not as \"?\"");
             assert!(name.bytes().all(|b| b == b'a'), "and it is the bytes before the character");
         });
+    }
+}
+
+/// devproc's info hook lends what the process keeps — the other half of
+/// the adapted Initiative 2, a `ps` line that clones nothing.
+#[cfg(test)]
+mod proc_info_tests {
+    use super::{ProcState, new_user_proc, proc_info, reap};
+
+    /// The whole name, the arguments as exec recorded them, the state and
+    /// the recorded priority are lent inside the call; a pid that is not
+    /// live lends nothing.
+    #[test]
+    fn the_info_hook_lends_the_name_and_the_arguments() {
+        let mut p = new_user_proc("a-long-program-name").expect("construction succeeds");
+        p.argv = b"a-long-program-name\0-one\0-two\0".to_vec();
+        p.pri = 10;
+        let pid = p.pid;
+        let mut lent: Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, &'static str, u32)> = None;
+        assert!(
+            proc_info(pid, &mut |info| {
+                lent = Some((info.name.to_vec(), info.args.to_vec(), info.state, info.pri));
+            }),
+            "a live pid is found"
+        );
+        assert_eq!(
+            lent,
+            Some((
+                b"a-long-program-name".to_vec(),
+                b"a-long-program-name\0-one\0-two\0".to_vec(),
+                "Ready",
+                10,
+            )),
+            "the whole name, the arguments, the state and the priority, as they are kept"
+        );
+        p.state = ProcState::Moribund;
+        assert!(
+            !proc_info(pid, &mut |_| panic!("a Moribund pid lends nothing")),
+            "a Moribund pid is not live"
+        );
+        assert!(
+            !proc_info(u64::MAX - 1, &mut |_| panic!("a missing pid lends nothing")),
+            "a missing pid is not live"
+        );
+
+        // Retire it, so it never counts as a live one for another test.
+        p.free_user_mappings();
+        let entry = p.take_reap_record();
+        drop(p);
+        reap(entry);
     }
 }

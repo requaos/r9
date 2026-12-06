@@ -37,7 +37,13 @@
 //! crosses via injected hooks — the same dependency inversion as the
 //! note-post hook (and devcons's `Console::set_uart`): the arch
 //! side registers a ProcHooks set once at boot, and the reads/writes
-//! call it.
+//! call it.  The info hook LENDS: it hands a pid's name and arguments
+//! to a callback for the call's duration (the arch side holds its table
+//! meanwhile), and the status and args files are served part by part
+//! into the caller's buffer — a stat counts the parts, a read copies
+//! them — so a `ps` line allocates nothing on the heap (until
+//! 2026-12-06 each stat and read cloned the name and the arguments and
+//! built the line).
 //!
 //! Like devroot, the dat.rs `Dev` trait is NOT implemented here (its
 //! skeleton is non-constructible as written — see devroot.rs's header);
@@ -96,26 +102,34 @@ pub fn set_post_hook(hook: PostHook) {
     *guard = Some(hook);
 }
 
-/// The per-pid status/args data the arch side serves: the proc
-/// name (the whole name the arch side keeps), the donor-statename state string, the
-/// exec-recorded argv (NUL-joined; empty for a never-exec'd proc), and
-/// the recorded ctl priority.
-pub struct ProcInfo {
-    pub name: alloc::vec::Vec<u8>,
+/// The per-pid status/args data the arch side LENDS for one call: the
+/// proc name (the whole name the arch side keeps), the donor-statename
+/// state string, the exec-recorded argv (NUL-joined; empty for a
+/// never-exec'd proc), and the recorded ctl priority.  The slices are
+/// the arch side's own, good only inside the call that lends them —
+/// its table is held meanwhile — so what is served copies them out and
+/// clones nothing.
+pub struct ProcInfo<'a> {
+    pub name: &'a [u8],
     pub state: &'static str,
-    pub args: alloc::vec::Vec<u8>,
+    pub args: &'a [u8],
     pub pri: u32,
 }
 
+/// The arch side's info hook: lends a pid's `ProcInfo` to the callback
+/// and answers whether the pid is live.  The callback must take a
+/// `ProcInfo` of any lifetime, since the arch side chooses it.
+pub type ProcInfoHook = for<'a> fn(u64, &'a mut (dyn for<'i> FnMut(ProcInfo<'i>) + 'a)) -> bool;
+
 /// The arch-side proc-table hooks (the note-post hook's
 /// siblings): `list` returns the LIVE (non-Moribund) pids (the root
-/// listing's content); `info` returns a pid's status/args data (None =
-/// no such live process); `set_pri` records a ctl priority write;
-/// `set_private` records the donor's privatemem flag.
+/// listing's content); `info` lends a pid's status/args data and
+/// answers false for no such live process; `set_pri` records a ctl
+/// priority write; `set_private` records the donor's privatemem flag.
 #[derive(Clone, Copy)]
 pub struct ProcHooks {
     pub list: fn() -> alloc::vec::Vec<u64>,
-    pub info: fn(u64) -> Option<ProcInfo>,
+    pub info: ProcInfoHook,
     pub set_pri: fn(u64, u32) -> Result<()>,
     /// Record the "private" ctl verb on the addressed pid (the donor's
     /// p->privatemem = 1; the /proc mem exclusions ride the donor's
@@ -143,6 +157,14 @@ fn proc_hooks() -> Result<ProcHooks> {
     (*PROC_HOOKS.lock(&node)).ok_or("devproc: proc hooks not registered")
 }
 
+/// Lend `pid`'s status/args data to `lend` (the arch side's `info`
+/// hook).  The slices die with the call.  A missing or dead pid is the
+/// loud "no such process" (the donor's Eprocdied shape).
+fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
+    let hooks = proc_hooks()?;
+    if (hooks.info)(pid, lend) { Ok(()) } else { Err("devproc: no such process") }
+}
+
 /// The Qid path encoding (the module header's scheme): the root is 0; a
 /// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.
 fn dir_qid(pid: u64) -> Qid {
@@ -152,18 +174,20 @@ fn file_qid(pid: u64, slot: u64) -> Qid {
     Qid { path: pid * 8 + slot, vers: 0, typ: QTFILE }
 }
 
-/// A pid rendered as decimal ASCII (the root listing's entry names and
-/// the pid dir's stat name).
-fn dec(mut v: u64) -> alloc::vec::Vec<u8> {
-    let mut nbuf = alloc::vec::Vec::new();
-    if v == 0 {
-        nbuf.push(b'0');
-    }
-    while v > 0 {
-        nbuf.insert(0, b'0' + (v % 10) as u8);
+/// `v` in decimal ASCII, written from the end of `buf` (a u64 is at most
+/// twenty digits); the digits written — the listing's entry names, the
+/// pid dir's stat name and the status line's two priorities, none of
+/// which touches the heap.
+fn dec_into(buf: &mut [u8; 20], mut v: u64) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
         v /= 10;
+        if v == 0 {
+            return &buf[i..];
+        }
     }
-    nbuf
 }
 
 /// attach: the `/proc` root chan (r9 serves one proc tree this era, so the
@@ -254,7 +278,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     if c.qid.typ == QTDIR {
         // The per-pid directory's name is the pid (decimal).
         let pid = c.qid.path / 8;
-        return write_stat_record(sb, &dec(pid), c.qid, 0x8000_0000 | 0o555, 0);
+        let mut nbuf = [0u8; 20];
+        return write_stat_record(sb, dec_into(&mut nbuf, pid), c.qid, 0x8000_0000 | 0o555, 0);
     }
     let pid = c.qid.path / 8;
     let slot = c.qid.path % 8;
@@ -262,8 +287,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         return Err("devproc: stat of unknown file");
     };
     let length = match slot {
-        SLOT_STATUS => status_line(pid)?.len() as u64,
-        SLOT_ARGS => args_text(pid)?.len() as u64,
+        SLOT_STATUS => Served::Status.length(pid)?,
+        SLOT_ARGS => Served::Args.length(pid)?,
         _ => 0,
     };
     write_stat_record(sb, name, c.qid, *mode, length)
@@ -303,46 +328,107 @@ fn write_stat_record(
     Ok(w.finish())
 }
 
-/// The status line's bytes (shared by the status read and stat):
-/// ≥12 whitespace-separated fields in devproc.c's order — name, user,
-/// state, six zero-filled time fields, zero-filled memory (KB), basepri,
-/// pri (ps.c's tokenizer contract; the zero-filled fields are the
-/// no-analog arms).  The line ends with a newline
-/// (whitespace to the tokenizer).
-fn status_line(pid: u64) -> Result<alloc::vec::Vec<u8>> {
-    let hooks = proc_hooks()?;
-    let Some(info) = (hooks.info)(pid) else {
-        return Err("devproc: no such process");
-    };
-    let mut line = alloc::vec::Vec::new();
-    line.extend_from_slice(&info.name);
-    line.extend_from_slice(b" glenda ");
-    line.extend_from_slice(info.state.as_bytes());
-    line.extend_from_slice(b" 0 0 0 0 0 0 0 ");
-    line.extend_from_slice(&dec(u64::from(info.pri)));
-    line.push(b' ');
-    line.extend_from_slice(&dec(u64::from(info.pri)));
-    line.push(b'\n');
-    Ok(line)
+/// What the status and args files' contents are handed to, part by part:
+/// a stat counts them, a read copies them.  Neither assembles the whole,
+/// so neither allocates.
+trait PartSink {
+    fn part(&mut self, part: &[u8]);
 }
 
-/// The args file's bytes: the exec-recorded argv (NUL-joined on
-/// the proc) space-joined at the read — the donor procargs's shape (the
-/// %q quoting is a no-measured-caller era limit).  Empty for a
-/// never-exec'd pid (ps.c's Noargs arm prints just the name).
-fn args_text(pid: u64) -> Result<alloc::vec::Vec<u8>> {
-    let hooks = proc_hooks()?;
-    let Some(info) = (hooks.info)(pid) else {
-        return Err("devproc: no such process");
-    };
-    let mut out = alloc::vec::Vec::new();
-    for (i, arg) in info.args.split(|&b| b == 0).filter(|a| !a.is_empty()).enumerate() {
-        if i > 0 {
-            out.push(b' ');
-        }
-        out.extend_from_slice(arg);
+/// The parts' whole length (a stat's length field).
+struct Len(usize);
+
+impl PartSink for Len {
+    fn part(&mut self, part: &[u8]) {
+        self.0 += part.len();
     }
-    Ok(out)
+}
+
+/// The parts copied into `buf` from byte `skip` of the whole, each after
+/// the last (the pread convention: nothing at or past the end).
+struct At<'a> {
+    skip: u64,
+    buf: &'a mut [u8],
+    filled: usize,
+}
+
+impl PartSink for At<'_> {
+    fn part(&mut self, part: &[u8]) {
+        let skip = self.skip.min(part.len() as u64) as usize;
+        self.skip -= skip as u64;
+        let rest = &part[skip..];
+        let n = rest.len().min(self.buf.len() - self.filled);
+        self.buf[self.filled..self.filled + n].copy_from_slice(&rest[..n]);
+        self.filled += n;
+    }
+}
+
+/// The status line's parts in order (the stat's length and the read
+/// share them): ≥12 whitespace-separated fields in devproc.c's order —
+/// name, user, state, six zero-filled time fields, zero-filled memory
+/// (KB), basepri, pri (ps.c's tokenizer contract; the zero-filled fields
+/// are the no-analog arms).  The line ends with a newline (whitespace to
+/// the tokenizer).
+fn status_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
+    with_info(pid, &mut |info| {
+        sink.part(info.name);
+        sink.part(b" glenda ");
+        sink.part(info.state.as_bytes());
+        sink.part(b" 0 0 0 0 0 0 0 ");
+        let mut nbuf = [0u8; 20];
+        sink.part(dec_into(&mut nbuf, u64::from(info.pri)));
+        sink.part(b" ");
+        sink.part(dec_into(&mut nbuf, u64::from(info.pri)));
+        sink.part(b"\n");
+    })
+}
+
+/// The args file's parts: the exec-recorded argv (NUL-joined on the
+/// proc) space-joined — the donor procargs's shape (the %q quoting is a
+/// no-measured-caller era limit).  Empty for a never-exec'd pid (ps.c's
+/// Noargs arm prints just the name).
+fn args_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
+    with_info(pid, &mut |info| {
+        for (i, arg) in info.args.split(|&b| b == 0).filter(|a| !a.is_empty()).enumerate() {
+            if i > 0 {
+                sink.part(b" ");
+            }
+            sink.part(arg);
+        }
+    })
+}
+
+/// The two files whose content is lent at each call, by slot: what a
+/// stat reports and what a read serves.
+#[derive(Clone, Copy)]
+enum Served {
+    Status,
+    Args,
+}
+
+impl Served {
+    fn parts(self, pid: u64, sink: &mut dyn PartSink) -> Result<()> {
+        match self {
+            Self::Status => status_parts(pid, sink),
+            Self::Args => args_parts(pid, sink),
+        }
+    }
+
+    /// The content's length (the stat's length field; the pid dir's
+    /// listing).
+    fn length(self, pid: u64) -> Result<u64> {
+        let mut count = Len(0);
+        self.parts(pid, &mut count)?;
+        Ok(count.0 as u64)
+    }
+
+    /// The content from byte `off` into `buf`, as much as it takes (the
+    /// pread convention; EOF = 0 at or past the end).
+    fn read_at(self, pid: u64, buf: &mut [u8], off: u64) -> Result<u64> {
+        let mut into = At { skip: off, buf, filled: 0 };
+        self.parts(pid, &mut into)?;
+        Ok(into.filled as u64)
+    }
 }
 
 /// Serve `content` at `off` into `buf` (the pread convention; EOF = 0 at
@@ -371,14 +457,10 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         let mut listing = alloc::vec::Vec::new();
         for pid in (hooks.list)() {
             let start = listing.len();
-            listing.resize(start + 41 + (2 + dec(pid).len()) + 3 * (2 + 6), 0);
-            write_stat_record(
-                &mut listing[start..],
-                &dec(pid),
-                dir_qid(pid),
-                0x8000_0000 | 0o555,
-                0,
-            )?;
+            let mut nbuf = [0u8; 20];
+            let name = dec_into(&mut nbuf, pid);
+            listing.resize(start + 41 + (2 + name.len()) + 3 * (2 + 6), 0);
+            write_stat_record(&mut listing[start..], name, dir_qid(pid), 0x8000_0000 | 0o555, 0)?;
         }
         serve_at(&listing, buf, off)
     } else if c.qid.typ == QTDIR {
@@ -387,8 +469,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         let mut listing = alloc::vec::Vec::new();
         for (name, slot, mode) in PID_FILES {
             let length = match slot {
-                SLOT_STATUS => status_line(pid)?.len() as u64,
-                SLOT_ARGS => args_text(pid)?.len() as u64,
+                SLOT_STATUS => Served::Status.length(pid)?,
+                SLOT_ARGS => Served::Args.length(pid)?,
                 _ => 0,
             };
             let start = listing.len();
@@ -398,8 +480,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         serve_at(&listing, buf, off)
     } else {
         match c.qid.path % 8 {
-            SLOT_STATUS => serve_at(&status_line(c.qid.path / 8)?, buf, off),
-            SLOT_ARGS => serve_at(&args_text(c.qid.path / 8)?, buf, off),
+            SLOT_STATUS => Served::Status.read_at(c.qid.path / 8, buf, off)?,
+            SLOT_ARGS => Served::Args.read_at(c.qid.path / 8, buf, off)?,
             SLOT_NOTE => return Err("devproc: note files are write-only"),
             SLOT_CTL => return Err("devproc: ctl files are write-only"),
             _ => return Err("devproc: read of unknown file"),

@@ -95,13 +95,15 @@ fn hook_list() -> Vec<u64> {
     PROCS.lock().unwrap().iter().map(|p| p.pid).collect()
 }
 
-fn hook_info(pid: u64) -> Option<ProcInfo> {
-    PROCS.lock().unwrap().iter().find(|p| p.pid == pid).map(|p| ProcInfo {
-        name: p.name.as_bytes().to_vec(),
-        state: p.state,
-        args: p.argv.clone(),
-        pri: p.pri,
-    })
+/// Lend the fake table's entry (the arch hook's contract: the slices are
+/// good only inside the call); false for a pid that is not there.
+fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
+    let procs = PROCS.lock().unwrap();
+    let Some(p) = procs.iter().find(|p| p.pid == pid) else {
+        return false;
+    };
+    lend(ProcInfo { name: p.name.as_bytes(), state: p.state, args: &p.argv, pri: p.pri });
+    true
 }
 
 fn hook_set_pri(pid: u64, pri: u32) -> port::Result<()> {
