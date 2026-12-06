@@ -1477,6 +1477,31 @@ of spans keeps 1,024 buffers alive at once and the rest are the heap's; a layout
 above the page is the heap's; and a child forked to exec allocates nothing between its
 fork and its exec, as every plan before it has had it.
 
+### Entry delta — `_start` exits with what `main` returned (2026-12-06; the backport plan's Initiative 3)
+
+Found by `wc`'s port, the first program whose `main` returns its code — a core's
+`ExitCode`, given back by the shell — instead of calling `process::exit`.  On the locked
+toolchain `std::rt::lang_start_internal` RETURNS the code to the C `main` rustc generates
+(it hands the code to the C runtime on the targets that have one), and the entry's
+fallthrough was `exits(nil)`: the guest said `process N exited: ""` for `/bin/rhello 7`,
+the std gate's `rhello-code-exited` (red first).  No program had met it since `09-01` —
+each exited through `process::exit`, and a zero code spells the same empty message either
+way.  Observed: a wrong status (a failing command read as success to rc), never
+corruption.
+
+- **`pal/r9/rt.rs`**: 18 unsafe blocks, 4 unsafe fns, 2 unsafe impls — each as it was —
+  and one `unsafe` attribute more, `#[unsafe(no_mangle)]` on
+  `r9_main_returned(code: i32) -> !`, which holds no unsafe operation: it gives the code
+  to `os::exit`, the function `process::exit` already stood on.  The `global_asm!` is the
+  one it was, two instructions longer — `mov edi, eax` and a call, in place of the
+  `exits(nil)` the fallthrough spelled (`xor esi, esi; push rsi; push rsi; mov ebp, 8;
+  syscall`).  The stack is as `main` left it — the C ABI's callee restored it, 16 bytes
+  aligned — so the second call is made as the first was, and it never returns.
+- **The floors** are the five they were.  **The kernel**: no byte changed.
+- **The gate**: `rhello-code-exited`, and `wc`'s legs pin the failing exit end to end —
+  `process N exited: "1"` for a file that is not there and for an unknown letter, and
+  `echo $status` answering `1`.
+
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,
 `aa46221`, `39adde4`, with the gate program's `3fbba68` and `e2c9a44` and a

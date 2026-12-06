@@ -29,9 +29,11 @@ use crate::sys::thread_local::key;
 // kernel's INITTEXT), alone in its section: `.text` is 16-byte aligned
 // and the entry must be the segment's very first byte.  The kernel
 // enters with the Tos pointer in AX and the `[argc][argv…]` block at SP;
-// `main` is the C symbol rustc generates for `fn main`, which runs the
-// runtime's start-up (`std::rt::lang_start` is private) and never
-// returns.
+// `main` is the C symbol rustc generates for `fn main` (`std::rt::lang_start`
+// is private).  It comes back with `main`'s code: the runtime's start-up
+// does not exit by itself, it hands the code to the C runtime on the
+// targets that have one.  So `_start` gives the code to
+// [`r9_main_returned`], which exits with it and never returns.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".section .text._start, \"ax\", @progbits",
@@ -42,15 +44,26 @@ core::arch::global_asm!(
     "lea rsi, [rsp + 8]",       // argv
     "and rsp, -16",
     "call main",
-    // main never returns (the runtime exits); if it did: exits(nil),
-    // number 8 in BP with a zero pointer in the first argument slot.
-    "xor esi, esi",
-    "push rsi",
-    "push rsi",
-    "mov ebp, 8",
-    "syscall",
+    // main's code is in AX, and the stack as the call left it, 16 bytes
+    // aligned: the exit takes the code, and never returns.
+    "mov edi, eax",
+    "call r9_main_returned",
     ".size _start, . - _start",
 );
+
+/// `_start`'s last call, with what the C `main` returned: `main`'s code,
+/// which the runtime's start-up hands back.  `exit` spells it in the exit
+/// message.  Never returns.
+///
+/// Until 2026-12-06 the entry fell through to `exits(nil)` here, whatever
+/// `main` had returned: a program whose `main` returned — `fn main() ->
+/// ExitCode` — exited with the empty message, which reads as success.  No
+/// program had returned its code before `wc`'s port, the first written as
+/// a core and a shell.
+#[unsafe(no_mangle)]
+extern "C" fn r9_main_returned(code: i32) -> ! {
+    os::exit(code)
+}
 
 // Threads (plan 09-08, Phase 9's D-03).  A thread is a process the std
 // forks with RFMEM: the family shares its heap and its statics, so a
