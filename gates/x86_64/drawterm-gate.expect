@@ -71,7 +71,22 @@
 # R9_SMOKE_LOG's directory and the run's own scratch files.
 
 set timeout 600                    ;# per boot stage, TCG-sized
-match_max 1048576
+# The match buffer, as the DEFAULT (-d).  Without -d a size set here
+# reaches no spawn this driver makes (expect 5.45: it sets the current
+# spawn's, and there is none yet) and each spawn keeps the 2000 default —
+# a window of 6001 chars whose oldest third is dropped whenever it is two
+# thirds full and more has come (expIRead).  The fast-fail `expect_before'
+# below makes every later `expect' read qemu's stream as well, the
+# drawterm ones included; so once the kernel has printed about four
+# kilobytes behind rc's serial prompt while this driver waits on
+# drawterm, that prompt is gone before the serial prompt stage looks, and
+# the stage says `no-session' with the prompt sitting in its own capture.
+# That was CI's quick gate under TCG (2026-12-06: the gate pinned to one
+# core here, red in every capture of 4,131 chars or more after cpurc:
+# DONE and in none under 2,500 — a starved vCPU takes a due tick at once
+# and each is a `sched: switch' line).  With -d the spawn reports
+# 1048576.
+match_max -d 1048576
 
 # --- required env (loud, BEFORE any spawn) -----------------------------
 set gate_mode [expr {[info exists env(GATE_MODE)] ? $env(GATE_MODE) : "session"}]

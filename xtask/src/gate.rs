@@ -995,4 +995,36 @@ mod tests {
              before the spawn and aborts the driver"
         );
     }
+
+    /// The driver's match buffer is set as the DEFAULT (`match_max -d`),
+    /// before its spawns.  Without `-d` a size set before a spawn reaches
+    /// no spawn (expect 5.45) and each keeps the 2000 default — a window
+    /// of 6001 chars whose oldest third is dropped once it is two thirds
+    /// full.  The fast-fail `expect_before` makes the drawterm-side
+    /// `expect`s read qemu's stream too, and under TCG on a starved
+    /// runner the kernel's `sched: switch` lines slid rc's serial prompt
+    /// out of that window: `GATE-FAIL no-session` with the prompt in the
+    /// stage's own capture (CI's quick gate, 2026-12-06; red here with
+    /// the gate pinned to one core, two runs of three).  Static, like the
+    /// guard above: the committed driver is the literal the gate runs.
+    #[test]
+    fn driver_sets_its_match_buffer_as_the_default() {
+        const DRIVER: &str = include_str!("../../gates/x86_64/drawterm-gate.expect");
+        let set = DRIVER
+            .find("match_max -d 1048576")
+            .expect("the driver sets its match buffer as the default");
+        let spawn = DRIVER.find("spawn $QEMU").expect("the qemu spawn line is present");
+        assert!(
+            set < spawn,
+            "the default must be set before the first spawn (set at {set}, spawn at {spawn})"
+        );
+        let bare = DRIVER
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with("match_max") && !trimmed.contains(" -d ")
+            })
+            .count();
+        assert_eq!(bare, 0, "every match_max in the driver must set the default (-d)");
+    }
 }
