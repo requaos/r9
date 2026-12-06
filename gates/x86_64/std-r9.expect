@@ -64,14 +64,18 @@
 #      counts its 32 `ok` lines and refuses a `FAIL`.
 #   4d. std::thread and thread-local storage (plan 09-08, STD-04):
 #      /bin/thrtest, the image's fifth r9-built member (its third with
-#      std), runs 16 named checks — a thread is an rfork(RFPROC|RFMEM|
-#      RFNOWAIT) process: a value through a join; a span of the shared
+#      std), runs 20 named checks — a thread is an rfork(RFPROC|RFMEM|
+#      RFNOWAIT|RFSTACK) process: a value through a join; a span of the shared
 #      heap filled by a thread and read by the main thread after the join;
 #      Builder's name and stack size; a thread-local carried across by a
 #      spawn hook and none leaking either way; eight threads counting in
 #      their own tables and in one shared atomic, each with its own
 #      ThreadId; a destructor per thread at its exit; a thread's thread;
-#      sleep and yield; 64 threads one after another; a detached thread;
+#      `thread::scope` — a scoped thread writes and reads a local of the
+#      frame the scope stands in, the main thread's, a spawned thread's
+#      and a grandchild's (the fork shares the spawner's stack pages:
+#      RFSTACK, plan 09-16); sleep and yield; 64 threads one after
+#      another; a detached thread;
 #      `#c/sysstat` — Plan 9's file (cons(3)) at -smp 2: two lines of ten
 #      numbers, `available_parallelism` answering 2, and a write resetting
 #      the counts.  Last, the guard: a detached thread on a 16 KiB stack
@@ -232,7 +236,7 @@
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and
 # eight COUNTS over the whole capture: fstest's 32 `ok` lines,
-# thrtest's 16, synctest's 12, timetest's 11, proctest's 16, nettest's
+# thrtest's 20, synctest's 12, timetest's 11, proctest's 16, nettest's
 # 15, alloctest's 12, and the sweep's 2,176 `spawn` lines, each alone on
 # its line (the
 # definition's echo carries the words inside a longer line, and is not
@@ -496,6 +500,10 @@ stage thr-eight {thrtest: ok eight}
 stage thr-ids {thrtest: ok ids}
 stage thr-dtors {thrtest: ok tls-dtors}
 stage thr-nested {thrtest: ok nested}
+stage thr-scope-write {thrtest: ok scope-write}
+stage thr-scope-read {thrtest: ok scope-read}
+stage thr-scope-thread {thrtest: ok scope-thread}
+stage thr-scope-nested {thrtest: ok scope-nested}
 stage thr-stack {thrtest: ok stack-size}
 stage thr-sleep {thrtest: ok sleep-yield}
 stage thr-sequential {thrtest: ok sequential}
@@ -513,7 +521,7 @@ set guard_pid [stage_take thr-guard-pid {thrtest: the guard thread is pid ([0-9]
 stage thr-guard-kill "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ write to a read-only segment pid=$guard_pid name=thrtest"
 stage thr-guard-dead "process $guard_pid exited: \"fault\""
 stage thr-guard-ok {thrtest: ok guard-death}
-stage thr-pass {thrtest: PASS 16 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+stage thr-pass {thrtest: PASS 20 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
 stage thr-prompt {% }
 
@@ -814,18 +822,18 @@ if {[string first "fstest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: fs ok — 32 checks over a 9P-served /tmp and the kernel's devices, none failed"
-# thrtest's count, the same way: each of its 16 checks printed its `ok`
+# thrtest's count, the same way: each of its 20 checks printed its `ok`
 # line, and none printed a FAIL.
 set thr_okd [regexp -all {(?:^|\n)thrtest: ok [a-z-]+\r*\n} $whole]
-if {$thr_okd != 16} {
-    puts stderr "std-r9-x64: FAILED — $thr_okd thrtest ok lines in the capture, want 16 (a check that did not run prints none)"
+if {$thr_okd != 20} {
+    puts stderr "std-r9-x64: FAILED — $thr_okd thrtest ok lines in the capture, want 20 (a check that did not run prints none)"
     exit 1
 }
 if {[string first "thrtest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a thrtest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: threads ok — 16 checks over rfork and the Tos page, none failed"
+puts stderr "std-r9-x64: threads ok — 20 checks over rfork, RFSTACK and the Tos page, none failed"
 # synctest's count, the same way: each of its 12 checks printed its `ok`
 # line, and none printed a FAIL.
 set sync_okd [regexp -all {(?:^|\n)synctest: ok [a-z-]+\r*\n} $whole]
@@ -904,5 +912,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

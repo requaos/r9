@@ -23,6 +23,12 @@
 //!     once at its exit;
 //!   * the ids: eight threads, eight `ThreadId`s, none the main thread's;
 //!     a thread spawns a grandchild, a process of its own;
+//!   * `thread::scope`: a scoped thread reads and writes a local of the
+//!     frame the scope stands in — the spawning thread's stack, which
+//!     the fork shares with the thread (`rfork(RFSTACK)`, plan 09-16;
+//!     until then the thread had a copy made at the fork) — from the
+//!     main thread's frame, from a spawned thread's, and across two
+//!     spawns;
 //!   * sleep and yield; 64 threads one after another; a detached thread;
 //!   * `#c/sysstat`, which is Plan 9's (cons(3)): one line per processor,
 //!     `available_parallelism` answering the lines, and a write resetting
@@ -46,7 +52,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -74,6 +80,8 @@ static DROPPED: AtomicUsize = AtomicUsize::new(0);
 static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// The detached thread's last word.
 static DONE: AtomicUsize = AtomicUsize::new(0);
+/// What a scoped thread last read on the frame that lent it.
+static SEEN: AtomicU32 = AtomicU32::new(0);
 /// The guard thread's pid, then the main thread's go-ahead.
 static GUARD_PID: AtomicUsize = AtomicUsize::new(0);
 static GO: AtomicUsize = AtomicUsize::new(0);
@@ -255,6 +263,106 @@ fn nested() -> R {
     )
 }
 
+/// `thread::scope`: the thread writes a local of the main thread's frame
+/// — a stack atomic, lent for the scope — and the main thread reads its
+/// last write after the scope.
+fn scope_write() -> R {
+    let cell = AtomicU32::new(0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 1..=10u32 {
+                cell.store(i, Ordering::SeqCst);
+                thread::yield_now();
+            }
+        });
+    });
+    let got = cell.load(Ordering::SeqCst);
+    want(
+        got == 10,
+        format!("the scoped thread's last write left {got} in the main thread's frame, want 10"),
+    )
+}
+
+/// `thread::scope` the other way: the main thread writes its frame AFTER
+/// the spawn, and the thread reads it while the scope lives.
+fn scope_read() -> R {
+    let cell = AtomicU32::new(0);
+    SEEN.store(0, Ordering::SeqCst);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            // The main thread's write is a moment in coming: read until it
+            // arrives, and give up after a bounded number of yields.
+            for _ in 0..200_000 {
+                let got = cell.load(Ordering::SeqCst);
+                if got != 0 {
+                    SEEN.store(got, Ordering::SeqCst);
+                    break;
+                }
+                thread::yield_now();
+            }
+        });
+        for _ in 0..1000 {
+            thread::yield_now();
+        }
+        cell.store(7, Ordering::SeqCst);
+    });
+    let seen = SEEN.load(Ordering::SeqCst);
+    want(
+        seen == 7,
+        format!(
+            "the scoped thread read {seen} in the main thread's frame, want the 7 written after the spawn"
+        ),
+    )
+}
+
+/// The same on a spawned thread's own frame: its stack is an attached
+/// segment, not the main thread's stack segment.
+fn scope_thread() -> R {
+    let got = join(
+        spawn(|| {
+            let cell = AtomicU32::new(0);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    for i in 1..=10u32 {
+                        cell.store(i, Ordering::SeqCst);
+                        thread::yield_now();
+                    }
+                });
+            });
+            cell.load(Ordering::SeqCst)
+        })
+        .map_err(|what| format!("the spawn: {what}"))?,
+    )
+    .map_err(|what| format!("the join: {what}"))?;
+    want(
+        got == 10,
+        format!("on a spawned thread the scoped thread's last write left {got}, want 10"),
+    )
+}
+
+/// A grandchild: a scoped thread's scoped thread writes the main
+/// thread's frame — two forks away, the second from a stack of its own.
+fn scope_nested() -> R {
+    let cell = AtomicU32::new(0);
+    thread::scope(|outer| {
+        outer.spawn(|| {
+            thread::scope(|inner| {
+                inner.spawn(|| {
+                    for i in 1..=10u32 {
+                        cell.store(i, Ordering::SeqCst);
+                        thread::yield_now();
+                    }
+                });
+            });
+        });
+    });
+    let got = cell.load(Ordering::SeqCst);
+    want(
+        got == 10,
+        format!("the grandchild's last write left {got} in the main thread's frame, want 10"),
+    )
+}
+
 /// `Builder::stack_size`: a descent of some 320 KiB on a stack asked for
 /// to the byte — 524,388, which the backend rounds up to its page, so the
 /// thread's stack top is aligned whichever way the size was given.
@@ -402,7 +510,7 @@ fn guard_death() -> R {
 }
 
 fn main() {
-    let checks: [(&str, fn() -> R); 16] = [
+    let checks: [(&str, fn() -> R); 20] = [
         ("spawn-join", spawn_join),
         ("shared-heap", shared_heap),
         ("name", name),
@@ -412,6 +520,10 @@ fn main() {
         ("ids", ids),
         ("tls-dtors", tls_dtors),
         ("nested", nested),
+        ("scope-write", scope_write),
+        ("scope-read", scope_read),
+        ("scope-thread", scope_thread),
+        ("scope-nested", scope_nested),
         ("stack-size", stack_size),
         ("sleep-yield", sleep_yield),
         ("sequential", sequential),
