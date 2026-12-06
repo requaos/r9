@@ -17,10 +17,65 @@
 //! stands in — the dependency-inversion idiom keeps the port crate
 //! arch-free).
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Mutex;
 
 use port::dat::{OREAD, OWRITE};
 use port::devproc::{self, ProcHooks, ProcInfo};
+
+// ---------------------------------------------------------------------------
+// A counting global allocator: per-thread, so parallel tests cannot pollute
+// the count (aead_tlv.rs's).  A status or args file's stat and read leave it
+// unchanged: the arch side lends the name and the arguments, and devproc
+// copies them into the caller's buffer.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn bump() {
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
+
+fn allocations() -> usize {
+    ALLOCATIONS.try_with(Cell::get).unwrap_or(0)
+}
+
+struct CountingAllocator;
+
+// SAFETY: every method forwards to `System`, the allocator this wrapper
+// replaces, with the same layout and pointer contract; the counter is a
+// thread-local `Cell`, which never allocates.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        bump();
+        // SAFETY: `layout` is forwarded unchanged to `System::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr`/`layout` are the pair `alloc` returned to us.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        bump();
+        // SAFETY: `ptr`/`layout` come from this allocator and `new_size` is
+        // forwarded unchanged to `System::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        bump();
+        // SAFETY: `layout` is forwarded unchanged to `System::alloc_zeroed`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 /// The fake proc table (the arch PROC_TABLE's stand-in).  `argv` is the
 /// exec-recorded NUL-joined shape (proc.rs's Proc.argv); pid 4 never
@@ -221,4 +276,77 @@ fn devproc_root_status_args_ctl_and_note_surface() {
         &[(2u64, b"interrupt".to_vec())],
         "the note posts to the ADDRESSED pid (T-04-17)"
     );
+
+    // -- What a status or args file serves is the whole, read at any offset in
+    //    any buffer size, and nothing past the end; a pid that is not there is
+    //    the loud error at stat and at read.  (The contract the reads must
+    //    keep while they stop building their content.)
+    let mut piece = [0u8; 64];
+    for (file, whole) in [
+        (b"status".as_slice(), "rc glenda Running 0 0 0 0 0 0 0 10 10\n"),
+        (b"args".as_slice(), "rc -i"),
+    ] {
+        let mut at = |off: u64, len: usize| -> Vec<u8> {
+            let mut o = devproc::open(&devproc::walk(&d, file).unwrap(), OREAD).unwrap();
+            let n = devproc::read(&mut o, &mut piece[..len], off).unwrap() as usize;
+            piece[..n].to_vec()
+        };
+        // In pieces of varying sizes from every offset reached: each piece
+        // is the whole's tail, as far as the buffer takes it.
+        let mut glued = Vec::new();
+        let mut off = 0usize;
+        for len in [1usize, 2, 5, 13, 64].into_iter().cycle() {
+            let got = at(off as u64, len);
+            if got.is_empty() {
+                break;
+            }
+            assert!(got.len() <= len, "no more than the buffer takes");
+            assert_eq!(
+                got.as_slice(),
+                &whole.as_bytes()[off..off + got.len()],
+                "{file:?} from {off}"
+            );
+            glued.extend_from_slice(&got);
+            off += got.len();
+        }
+        assert_eq!(glued, whole.as_bytes(), "{file:?}: read in pieces, it is the whole");
+        assert!(at(off as u64 + 1, 64).is_empty(), "past the end is EOF");
+        assert!(at(1 << 40, 64).is_empty(), "and far past it");
+        // The streaming offset (u64::MAX) advances by what each read served.
+        let mut o = devproc::open(&devproc::walk(&d, file).unwrap(), OREAD).unwrap();
+        let mut streamed = Vec::new();
+        loop {
+            let n = devproc::read(&mut o, &mut piece[..3], u64::MAX).unwrap() as usize;
+            if n == 0 {
+                break;
+            }
+            streamed.extend_from_slice(&piece[..n]);
+        }
+        assert_eq!(streamed, whole.as_bytes(), "{file:?}: streamed, it is the whole");
+    }
+    let gone = devproc::walk(&root, b"99").expect("walk a pid that is not there");
+    let gone = devproc::walk(&gone, b"status").unwrap();
+    let mut sb = [0u8; 256];
+    assert!(devproc::stat(&gone, &mut sb).is_err(), "the stat of a missing pid's status errors");
+    let mut gone = devproc::open(&gone, OREAD).unwrap();
+    let mut served = [0u8; 256];
+    assert!(devproc::read(&mut gone, &mut served, 0).is_err(), "its read errors");
+
+    // -- A `ps` line costs no heap traffic: the arch side lends the name and
+    //    the arguments, and the stat and the read copy them into the caller's
+    //    buffer (until 2026-12-06 a stat cloned both and built the line to
+    //    take its length, and a read built it again).
+    for (file, what) in [(b"status".as_slice(), "status"), (b"args".as_slice(), "args")] {
+        let c = devproc::walk(&d, file).expect("walk the file");
+        let before = allocations();
+        devproc::stat(&c, &mut sb).expect("the file stats");
+        assert_eq!(allocations() - before, 0, "a {what} file's stat allocates nothing");
+        let mut o = devproc::open(&c, OREAD).expect("the file opens");
+        let before = allocations();
+        let n = devproc::read(&mut o, &mut served, u64::MAX).expect("the file reads");
+        assert_eq!(allocations() - before, 0, "a {what} file's read allocates nothing");
+        // The stat record's length field (StatWriter's order: 33 bytes in).
+        let length = u64::from_le_bytes(sb[33..41].try_into().unwrap());
+        assert_eq!(n, length, "the stat's length is what the read serves");
+    }
 }
