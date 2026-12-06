@@ -245,7 +245,9 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
   arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
-  the heap, `errstr` interned for `io::Error`, `#c/urandom` for random
+  the heap — and, for a layout of two mebibytes or more, whole pages of
+  one shared segment (the allocator bullet below, plan 09-17) — `errstr`
+  interned for `io::Error`, `#c/urandom` for random
   bytes, key-based thread-locals with a table per thread, descriptors 0–2
   for the standard streams, the `[argc][argv…]` block for the arguments,
   and a socket as a conversation of the kernel's ip device (the network
@@ -411,6 +413,32 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   net sweep was handed the tick count against a deadline in
   milliseconds, so it came ten times late.  Both are the plan's kernel
   half, landed at the owner's word.
+- **The allocator** (`alloc/r9.rs`, plan 09-17): a layout of two
+  mebibytes or more is whole pages of one segment of the `shared` class,
+  `segattach(2)`'d with `SG_CEXEC` at a process's first allocation —
+  before it has a thread, since the kernel shows an attached segment to
+  the process that attaches it and to the forks made after it, and a
+  thread is a fork.  The class is one page map for every holder: a
+  thread shares the buffers as it shares the heap, and a fork made to
+  exec copies none of them (`SG_CEXEC` releases the segment in the child
+  at its exec, and the new image attaches its own).  A table of 1,024
+  spans under the allocator's lock cuts the segment — taken at the tail
+  or at the first free span that holds the size, grown over a free
+  neighbour or the tail, cut with the pages cut off given back, a free
+  joined to its neighbours and, at the end, to the tail — and a span's
+  pages go back to the kernel by `segfree(2)` outside the lock, the span
+  marked so that nothing takes it meanwhile.  The kernel hands the pages
+  back zeroed, so `alloc_zeroed` has nothing to write unless the kernel
+  would not take a span.  Everything else is dlmalloc over the break, as
+  before, and the heap serves what the segment cannot: a layout aligned
+  above the page, and the buffer past the table.  What it costs is
+  measured, not argued: the break maps a growth eagerly and never gives
+  a page back, and a fork copies the pages resident — a spawn with
+  64 MiB of large buffers alive cost sixteen times one without
+  (twelve under TCG) and now costs the same.  The gate's leg is
+  `/bin/alloctest` (twelve checks), after the network leg; its readings
+  of the kernel's frames are `#c/swap`'s `user` line, which counts every
+  frame not free, a page-table page with its page.
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named

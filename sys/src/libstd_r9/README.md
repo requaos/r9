@@ -24,7 +24,8 @@ sys/src/libstd_r9/
 │   │                            exec), futex.rs (std's futex over rendezvous),
 │   │                            waiters.rs (its queue), mod.rs, os.rs,
 │   │                            r9err.rs (the error table)
-│   ├── alloc/r9.rs              dlmalloc over brk_
+│   ├── alloc/r9.rs              dlmalloc over brk_; a process's large buffers
+│   │                            in one shared segment
 │   ├── fs/r9.rs                 std::fs: files, directories, stat(5) records
 │   ├── io/error/r9.rs           io::Error from errstr
 │   ├── io/is_terminal/r9.rs     IsTerminal: the console by fd2path
@@ -195,6 +196,22 @@ refused.  `std::net::hostname` — unstable upstream — reads `#c/sysname`
 and answers `r9` while the kernel has no such file.  The example
 `nettest` is the gate's leg (15 checks), after the process leg, on a
 loopback venue the gate sets through `#I0` first.
+
+**The allocator (plan 09-17, STD-06).**  A layout of two mebibytes or
+more is whole pages of one `shared` segment the std attaches at a
+process's first allocation, with `SG_CEXEC`; everything else is dlmalloc
+over the break, as it was.  What the segment gives: a page is taken at
+its first touch and a freed buffer's go back to the kernel at once
+(`segfree(2)`); a buffer grows and is cut in place; every thread — each
+a fork made after the attach — has the segment in its page tables; and a
+fork made to exec copies none of its pages (a spawn with 64 MiB of large
+buffers alive costs what one without does; over the break it cost
+sixteen times that).  A child forked to exec allocates nothing between
+its fork and its exec, so the arena stays its parent's until the new
+image attaches its own.  The heap serves what the segment cannot: a
+layout aligned above the page, and the buffer past the table of spans
+(1,024 alive at once).  The example `alloctest` is the gate's leg (12
+checks), after the network leg.
 
 **Unsafe.**  The policy is the kernel's (Phase 9's D-08), and it is
 enforced.  The floor modules — `raw` (the syscall wrappers), `rt` (the

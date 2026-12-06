@@ -966,7 +966,7 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 |---|---|---|---|---|
 | `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`; 31 since `09-11`: `exec` and `pipe`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`; 11 since `09-11`: `exec`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of; since `09-11` a child's fork and exec) | 3 (17 since `09-08`; 19 since `09-11`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
-| `alloc/r9.rs` — dlmalloc over `brk`, the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`), 1 extern block (`_end`) | the same |
+| `alloc/r9.rs` — dlmalloc over `brk` and, since `09-17`, a process's large buffers in one shared segment: the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary; 12 since `09-17`) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`; 3 since `09-17`: `Sync` for the arena's cell), 1 extern block (`_end`) | the same |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 (4 since `09-11`: `setenv` and `unsetenv`, by std's signature) | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
 | `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`), `process/r9.rs` and its `waitmsg.rs`, `env/r9.rs`, `pipe/r9.rs` (since `09-11`), `net/connection/r9.rs` and `net/hostname/r9.rs` (since `09-12`) | 0 | 0 | — | forbid unsafe code |
@@ -975,13 +975,13 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
 the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below;
 60 blocks, 25 fns and 5 impls since plan `09-09`, below; 66 blocks and 28 fns since
-plan `09-11`, below) —
+plan `09-11`, below; 73 blocks and 6 impls since plan `09-17`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
 hold no unsafe block — and the allocator's took its place, as `globalalloc` is a
 floor in `port/`.  The error table (`r9err.rs`) was built the same way.  Every
-block carries its `SAFETY:` comment; the two allocator impls carry theirs on the
+block carries its `SAFETY:` comment; the allocator impls carry theirs on the
 `impl`.  A new floor module among these is the owner's approval, as in `port/`.
 
 **Since plan `09-08` (2026-12-04) the floors are five, as they were.**  The `tls` floor the
@@ -1395,6 +1395,32 @@ the plan's summary): a scoped thread's borrow of a local of the stack it was spa
 from is a copy — the fork copies the stack while it shares the heap — which upstream
 `std::thread::scope` does not mean; and no socket has a timeout, non-blocking mode or
 a resolved name.
+
+### Allocator delta — `std::alloc`'s large buffers in one shared segment (Phase 9, 2026-12-06; `09-17`)
+
+Measured on the tree with plan 09-17 by the same scanner (`sites`, `undocumented` — the
+last empty; `cargo xtask test`, below).  The floors are the five they were and none was
+added: the plan's one overlay file is the allocator's floor, which grew.
+
+- **`alloc/r9.rs`**: 12 unsafe blocks (5 before), 4 unsafe fns (`GlobalAlloc`'s methods,
+  as before), 3 unsafe impls (2 before), 1 extern block (`_end`).  The seven blocks: the
+  arena's bookkeeping behind the lock (`&mut *ARENA.0.get()`); `segfree` of a span; the
+  carries of a buffer's bytes into its new place (a copy within the arena, a malloc on
+  the heap's side of a resize and its copy, and the heap's block grown into the arena's,
+  its copy and its free); and the impl is `Sync` for the arena's cell, reached through
+  `arena` alone under the allocator's lock.
+- **The example** (`sys/src/libstd_r9/examples/alloctest`, the gate's leg) is a program
+  with `std`, not a floor: it holds no `unsafe` at all.
+- **The overlay's totals**: 73 unsafe blocks, 28 unsafe fns, 6 unsafe impls, 1 extern
+  block, 1 `global_asm!` — 66 blocks and 5 impls after plan 09-12.
+- **The kernel**: no kernel byte changed.  The arena is `segattach` and `segfree` as the
+  kernel has them (the attached-segment delta below, `09-05`).
+
+What it leaves open (none of it corruption observed; each is a limit of this plan, to the
+plan's summary): the unit is the page, so a large buffer is rounded up to one; the table
+of spans keeps 1,024 buffers alive at once and the rest are the heap's; a layout aligned
+above the page is the heap's; and a child forked to exec allocates nothing between its
+fork and its exec, as every plan before it has had it.
 
 ### Memory-reclaim delta (Phase 17, 2026-12-03; `17-03` after its records:
 A7, the fork window, the second window — `5012d63`, `d36ad34`, `6fd3f24`,
