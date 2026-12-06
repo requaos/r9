@@ -382,9 +382,17 @@ jobs:
   # assembler + q35cpu kernel + rio assertion developers run locally,
   # under explicit TCG because the runner is KVM-less.  120 min bounds the
   # two driver legs (rio, then control-noG) at TCG scale.
+  #
+  # When the job is red its gate's captures are uploaded (the owner's word,
+  # 2026-12-06): the driver's logs, and nothing else of the gate's run
+  # directory.  `actions: write` is the one permission beyond the workflow's
+  # `contents: read`; no secret is passed.
   quick-gate-tcg:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install nix (flakes enabled)
@@ -393,3 +401,29 @@ jobs:
           extra-conf: experimental-features = nix-command flakes
       - name: quick gate (explicit TCG)
         run: nix develop -c cargo xtask gate --arch x86-64 --accel tcg
+      # The driver's logs by name — never `target/gate/<run>/` whole: the
+      # password file stands there until the gate takes it away, and a return
+      # before that leaves it (T-01-58).  A capture is copied for the upload
+      # only once it carries the driver's redaction record (`redact_capture`,
+      # on every exit path the driver takes); one without it is named here
+      # and left where it is.
+      - name: The gate's captures (a red gate)
+        if: failure()
+        run: |
+          mkdir -p target/gate-captures
+          for log in target/gate/*/rio.log target/gate/*/control-noG.log target/gate/*/force-no-rio.log; do
+            [ -f "$log" ] || continue
+            if grep -q 'redaction contract held' "$log"; then
+              cp "$log" "target/gate-captures/$(basename "$log")"
+              echo "captured: $log ($(wc -c < "$log") bytes)"
+            else
+              echo "::warning::$log carries no redaction record and is not uploaded (T-01-58)"
+            fi
+          done
+      - name: Upload the gate's captures
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quick-gate-tcg-captures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/gate-captures/*.log
+          if-no-files-found: warn

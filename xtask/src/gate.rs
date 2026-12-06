@@ -1027,4 +1027,85 @@ mod tests {
             .count();
         assert_eq!(bare, 0, "every match_max in the driver must set the default (-d)");
     }
+
+    /// CI's quick gate uploads its captures when its job is red, and the
+    /// upload names the driver's logs and nothing else of the gate's run
+    /// directory: the password file stands there until the gate takes it
+    /// away, and a return before that leaves it (T-01-58).  The logs are
+    /// copied under a directory of their own once they carry the driver's
+    /// redaction record, and that directory alone is uploaded.  Static,
+    /// like the guard above: the committed workflow is what CI runs.
+    #[test]
+    fn the_quick_gate_uploads_its_captures_and_never_the_password_file() {
+        const WORKFLOW: &str = include_str!("../../.github/workflows/gates.yml");
+        const LOGS: &str =
+            "target/gate/*/rio.log target/gate/*/control-noG.log target/gate/*/force-no-rio.log";
+        let rest =
+            WORKFLOW.split("\n  quick-gate-tcg:\n").nth(1).expect("the job is in the workflow");
+        let job: Vec<&str> = rest.split("\n\n").next().expect("the job's block").lines().collect();
+        let code: Vec<&str> =
+            job.iter().copied().filter(|line| !line.trim_start().starts_with('#')).collect();
+        assert!(
+            code.contains(&"      actions: write"),
+            "the job grants the upload its one permission"
+        );
+        assert!(
+            !job.iter().any(|line| line.contains("dt-password")),
+            "nothing in the job names the password file"
+        );
+        // A step's block: the lines indented deeper than its own `- `, up to the next step's.
+        let step = |name: &str| -> Vec<&str> {
+            let at = code
+                .iter()
+                .position(|line| line.trim_start() == format!("- name: {name}"))
+                .unwrap_or_else(|| panic!("the step {name:?} is in the job"));
+            code[at + 1..]
+                .iter()
+                .take_while(|line| line.len() > line.trim_start().len() + 6)
+                .copied()
+                .collect()
+        };
+        let copy = step("The gate's captures (a red gate)");
+        let named = format!("for log in {LOGS}; do");
+        for line in [
+            "if: failure()",
+            "mkdir -p target/gate-captures",
+            named.as_str(),
+            "if grep -q 'redaction contract held' \"$log\"; then",
+        ] {
+            assert!(
+                copy.iter().any(|l| l.trim() == line),
+                "the copy step carries {line:?}: {copy:?}"
+            );
+        }
+        // The run directory is named once and by its three logs alone — never as a directory.
+        let run_dir: Vec<&str> = code
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| line.contains("target/gate/"))
+            .collect();
+        assert_eq!(
+            run_dir,
+            vec![named.as_str()],
+            "the run directory is named once, its three logs by name"
+        );
+        let upload = step("Upload the gate's captures");
+        assert!(
+            upload.iter().any(|l| l.trim() == "if: failure()"),
+            "the upload runs only when the job is red: {upload:?}"
+        );
+        let pinned = upload
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("uses: actions/upload-artifact@"))
+            .expect("the upload is actions/upload-artifact");
+        let sha = pinned.split_whitespace().next().expect("a pin follows the action's name");
+        assert!(
+            sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "the action is pinned by its full commit sha (T-01-80): {sha}"
+        );
+        assert!(
+            upload.iter().any(|l| l.trim() == "path: target/gate-captures/*.log"),
+            "the upload takes the copies' directory alone: {upload:?}"
+        );
+    }
 }
