@@ -287,3 +287,120 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   that can be met today.
   Owner: the two words of 2026-12-06 above; the landing awaits a word.
   status: OPEN — built and verified on the branch `proc-names-parity`; not on `main`.
+
+# `docs/upstream_backport_plan.md`, Initiative 1 as the tree has it (2026-12-06) — the console's two
+# print paths, `print!` for a thread and `iprint!` for an interrupt handler:
+
+- **one console lock served a thread's `print!` and an interrupt handler's print alike.**  The plan
+  (the owner's, untracked) would split `PRINTLOCK` from `IPRINTLOCK` upstream's way; as the tree
+  had it, the whole-call lock of the two-CPU fix was taken by every `println!` — a thread's and an
+  interrupt handler's (the tick's line in a `not(dev_exec)` kernel, the unhandled-IRQ line, a
+  wedge's dump, the panic handler's) — and a handler interrupting the lock's holder waited for a
+  lock its owner could not come back to release.  Shown in real guests by a scratch kernel, never
+  committed (a handler printing inside a print): x86_64 q35cpu at `-smp 2` under KVM ended the
+  wire at `scratch: before the boom ` (55 bytes) through `println!`, and the panic's own lines
+  came out through `iprint!` (130 bytes); aarch64 virt at `-smp 2` under TCG, 558 against 634
+  bytes.  No gate has met it: `virtio-net: link` never appears in a capture, and no `iprint` fires
+  in a dev_exec gate's normal operation.  Observed: a wedged console, never corruption.
+  Fix: the branch `console-iprint`, six commits over `main` at `1db2f52` — `9705013` the console's
+  pins, red first (a report is not silenced by a print in progress, four printers do not
+  interleave, the interrupt path masks interrupts for its whole length and tries its lock once
+  without a clock or for at most 100 ms with one, a print in an interrupt handler panics, a
+  nested handler is left when the outermost one returns); `847b8eb` the two paths —
+  `port/src/console.rs`: `PRINTLOCK` for thread context, held across the whole formatted call;
+  `IPRINTLOCK` for interrupt, exception-dump and panic context, only ever tried, and printed
+  under when it is not had; a depth of interrupt context per CPU (`enter_interrupt` and
+  `leave_interrupt`) and `printlock()` refusing it; a clock each architecture sets
+  (`ConsoleClock`: the TSC and the counter timer); the device cut to its qid (`devcons.rs`), and
+  the call sites of the three architectures moved — `1ac845a` x86_64's handler marked and its
+  IRQ-context lines through `iprint!` (the panic handler's and the exception dump's too);
+  `26a2bcd` aarch64's; `517dbd0` riscv64's panic handler; `6b18f02` HowItWorks and UNSAFE-AUDIT's
+  Console delta (318 unsafe tokens over 28 kernel files on each side, every file as it was).  A
+  decision kept: a print in the scheduler's continuation (`sched: switch`, a wedge's dump) stays
+  `print!` — it runs past `leave_interrupt()`, on the scheduler's stack, a thread's to the
+  tripwire.
+  Verified twice over, each pass from the tip `6b18f02`: every commit built four ways (24 of 24);
+  `cargo xtask check`; clippy's warning sets `main`'s in all four kernel configurations; rustfmt's
+  drift counts unchanged; the host suite 1,618 passed, 0 failed, 4 ignored (`main`: 1,611, the
+  seven pins' difference); aarch64's host tests 109 and 125 (`main`'s); `boot-test --config
+  q35cpu` and `--config virtpanic`; CI's quick gate under KVM and TCG (179 s and 182 s; 179 s and
+  185 s); the std gate under KVM and TCG (183 s and 201 s; 112 s and 203 s); and the thirteen
+  flake gates (x86_64's smoke, net-smoke, auth, tier1, services, mem-pressure, churn, stress;
+  aarch64's smoke, net-smoke, cpu, tier1, mem-pressure), in each pass.
+  Not done: the `tick N` lines were not seen through the IRQ path's `iprint` in a boot-test
+  capture (the default x86_64 profile is red on `main`, the entry above; q35cpu is a dev_exec
+  kernel).
+  Owner: the word of 2026-12-06 that asked for the plan; the landing awaits a word.
+  status: OPEN — built and verified on the branch `console-iprint`; not on `main`; the diff is
+  `05-CONSOLE-IPRINT-DIFF.patch` (29 files, +856 and −195).
+
+# `docs/upstream_backport_plan.md`, Initiative 3 as the tree has it (2026-12-06) — the
+# host-testable userland: `cmdlib`, the `test-user` leg, and `wc` as the first port:
+
+- **the layout is the tree's, not the plan's**: no `user/` crate — each program is a workspace
+  of its own under `sys/src/libstd_r9/examples/` (a std crate is never a member of the kernel's
+  workspace, whose sweeps compile every member with the kernel's target spec), its core
+  `src/lib.rs` and its shell `src/main.rs`.  Built on the branch `user-cmdlib`, six commits over
+  `main` at `08f67dd`: `58a8c85` the cores' pins and the `test-user` leg of `cargo xtask test`,
+  red first on stubs; `445602c` the cores — `cmdlib` (`ArgParser` over `ARGBEGIN`, `ARGF` and
+  `EARGF`; `tokenize`; `quote` and `quote_rc`, each pinned against Harvey's C: 21 pins, 0.00 s)
+  and `rhello::run` (8 pins); then four findings, each red first:
+- **the std entry dropped what `main` returned.**  `_start` calls the C `main` rustc generates,
+  and its fallthrough was `exits(nil)` under a comment that `main` never returns — never true on
+  the locked toolchain, where `std::rt::lang_start_internal` RETURNS the code.  A program whose
+  `main` returned exited with the empty message, whatever it returned: a failing command read as
+  success to rc.  No program had met it since `09-01` — each exited through `process::exit` —
+  until rhello was split into a core and a shell that returns the core's `ExitCode`:
+  `/bin/rhello 7` went out with `""`, the std gate's `rhello-code-exited` red.  Observed: a wrong
+  status, never corruption.  Fixed in the overlay's entry (`87d82cb`: the code to
+  `r9_main_returned`, which hands it to `os::exit`; one `unsafe` attribute, no unsafe operation;
+  UNSAFE-AUDIT's entry delta).  Green: the std gate under KVM twice and TCG twice, and `wc`'s two
+  failing exits (`"1"`) reaching rc's `$status`.
+- **a port's shell was under no unit test.**  The leg ran `cargo test --lib` alone; `wc`'s shell
+  as first written did not compile — twice (`io::File` is `fs::File`; `writeln!` needs `Write`)
+  — while its 14 pins were green, and an image build found it.  The leg now builds each listed
+  shell for the host (`cargo build --bin`; `USER_SHELLS`), its red shown on that shell.
+- **the chain image's provenance refused `wc` as a new member**: the Harvey tree has
+  `amd64/bin/wc`, though the chain image never staged it (the images that use one — `net`,
+  `smpstress`, `services` — are other manifests).  It stands in (`replaces`), and the assembler
+  now builds a stand-in under `target/std/` before the bake as it builds a new member
+  (`3b97ae3`; `std_programs` built new members alone, so on a clean tree the stand-in's artifact
+  was missing where the provenance check reads its bytes).  The chain image gains a `wc` and no
+  gate's `wc` changes.
+- **`cargo rustc … -- -Clink-arg` refuses extra arguments for a library and a binary** — the
+  first std gate run with rhello split failed at the image's assembly; the build names the
+  binary (`fd560e8`).
+- **`wc`'s counts are Harvey's own, read off the C.**  The first draft's rule — one bad rune a
+  byte — was a misreading of one line of `bgetrune.c`: `chartorune` answers Runeerror consuming
+  one byte, but `Bgetrune` then "pushes back nothing" — the lead says how long a sequence is and
+  those bytes are taken whether they spell a rune or not, so a sequence that spells none is ONE
+  bad rune, and a sequence the input ends inside is nothing.  A space is `isspacerune`'s
+  (Unicode 6.2.0's tables: two characters more than today's white space, U+180E and U+FEFF);
+  the report is the C's `line + 1`; a file that cannot be opened is `perror`'s line.  Checked
+  against an oracle of Harvey's own `wc`, `Bgetrune`, `chartorune`, `fullrune`, `isspacerune`
+  with its table and `_runebsearch`, copied verbatim out of the sources and compiled for the
+  host (scratch, not in the tree): the Rust `count` and the C's over 1,546,149 inputs — every
+  scalar value between two letters, every lead byte before chosen followings, every pair of
+  bytes, 400,000 random — with no difference.
+- **also found, not fixed: `cargo xtask image --arch x86-64 --image chain --compare-reference` is
+  red on `main`** by one member — `added: amd64/bin/ramfs`, staged by plan 09-07 (`68df1f0`,
+  2026-12-04) after D-29's reference bake was baked; the bake's `chain.members` has no ramfs.
+  Not this branch's: `wc` is reported among the fifteen r9-built members, no difference of its
+  own.  (The reference bake was not realised on this host; it is now.)
+  Verified: each of the four commits `cargo xtask check` and xtask's tests in turn (290, 290,
+  290, 291 passed); at the tip's tree, before the commits, the std gate under KVM twice and TCG
+  twice (227 stages each, twenty of them `wc`'s), `boot-test --config q35cpu` twice and the quick
+  gate under KVM; from a clean worktree at `d9f3acd` the host suite 1,664 passed, 0 failed, 4
+  ignored (`main`: 1,611; the test-user leg last: `cmdlib` 21 pins, `rhello` 8 with its shell
+  built, `wc` 14 with its shell built), the std gate's 227 stages under KVM and the quick gate
+  under TCG.  The tip is `7386ffd` — `d9f3acd`'s commit with its message alone amended (one
+  sentence of clippy's result made exact), the tree the same.  clippy's diagnostics on xtask
+  `main`'s (39 and 39; none new — the four in `image.rs` are `main`'s own); rustfmt's drift
+  counts `main`'s in the two xtask files that had some (`image.rs` 59 and 59, `std_build.rs` 5
+  and 5).
+  No kernel file is on the branch (21 files: `xtask/`, the examples, the overlay's entry, the std
+  gate's driver, HowItWorks and UNSAFE-AUDIT), so there is no patch file:
+  `git diff main...user-cmdlib`.
+  Owner: the word of 2026-12-06 that asked for the plan; the landing awaits a word.
+  status: OPEN — built and verified on the branch `user-cmdlib` (the tip `7386ffd`); not on
+  `main`.

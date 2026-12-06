@@ -1,0 +1,1640 @@
+diff --git a/HowItWorks.md b/HowItWorks.md
+index 8806c5a..2cc3863 100644
+--- a/HowItWorks.md
++++ b/HowItWorks.md
+@@ -72,7 +72,7 @@ The EC-0x15 SVC path is real now: `trap()` routes to `syscall::dispatch(frame)`
+ 
+ - **The measured table** (`aarch64/src/syscall.rs`): `static DISPATCH: [Option<fn>; 55]` over Harvey's frozen `sys.h` numbers 0–54.  The implemented set is exactly the 04-01 donor trace ({pwrite(51), open(14), pread(50), close(4), exits(8)}) plus the D-14 named core's EXEC(7) — zero guessed syscalls (the trace carries no brk_(24)/segbrk(12), so they stay None).  A None entry prints `syscall N unimplemented` and returns -1 — loud, never wedged (D-14).
+ - **The user-pointer boundary (T-04-11 → T-p64-01, 261103-p64):** every user-VA argument — the Sargs block itself, buffers, path strings, the argv array and each pointed-to string — goes through the **`usermem` module** (`aarch64/src/usermem.rs`): `UserSlice`/`UserSliceMut`/`UserPtr`/`UserString` constructors FUSE `Proc::validate_user_range` (segment membership) with `fault::ensure_user_resident` (the 05-06 cold-buffer zero-page-in), so no call site can ever forget residency again; the raw slice/pointer materializations live ONLY inside usermem behind per-site SAFETY comments (the calling proc's TTBR0 is live in its syscall context).  **Model rule (locked):** this is the Plan 9 per-process route — each proc runs on its own root table with the kernel mapped, so a syscall accesses the caller's user VAs directly in-process; r9 has NO Linux-style separate-paging user/kernel split and no copy_from_user-class bounce layer, and none may be introduced (UserString's bounded NUL scan into an owned Vec is terminator semantics, not a paging model).  Two documented `validated_only` constructor variants preserve the pre-usermem validate-without-residency shape exactly where it existed (the Sargs block — resident by construction, the stub wrote through it — and NOTED's saved-ureg window — forced resident at delivery); UNSAFE-AUDIT.md flags the class.  Strings are copied out byte-wise with a bound (ERRMAX); EXEC's argv is bounded at 32 args × 128 bytes.
+-- **Devices (D-15):** fd 0/1/2 are devcons chans preopened at proc construction.  devcons writes go byte-verbatim through the Console MCS lock + PL011 polled TX (`port::devcons::write_bytes` — no `\n`-cooking on the device path, so user-visible markers originate from the EL0 binary's own pwrite); reads drain a lock-free PL011 RX ring filled by the INTID-33 handler under `cfg(dev_exec)` (the Phase-3 echo stays under `cfg(not(dev_exec))`), returning 0 on empty — no blocking console-read this phase.  The timer tick's `println!` is `cfg(not(dev_exec))`-gated (Pitfall 3): no IRQ-context code ever takes the Console lock once syscalls can print.  devroot chans read via the paqfs reader's `read_at`; OPEN resolves devroot names (component-wise walk from the root) plus the literal `cons`/`#c/cons`; pread/pwrite offset -1 is the streaming channel offset (Pitfall 7 — Harvey libc `write()` IS `pwrite(fd, buf, n, -1)`).
++- **Devices (D-15):** fd 0/1/2 are devcons chans preopened at proc construction.  devcons writes go byte-verbatim through the Console MCS lock + PL011 polled TX (`port::devcons::write_bytes` — no `\n`-cooking on the device path, so user-visible markers originate from the EL0 binary's own pwrite); reads drain a lock-free PL011 RX ring filled by the INTID-33 handler under `cfg(dev_exec)` (the Phase-3 echo stays under `cfg(not(dev_exec))`), returning 0 on empty — no blocking console-read this phase.  The timer tick's line is `cfg(not(dev_exec))`-gated (Pitfall 3), and since 2026-12-06 it is an `iprint!` ([console](#console)): no IRQ-context code ever takes the print lock once syscalls can print.  devroot chans read via the paqfs reader's `read_at`; OPEN resolves devroot names (component-wise walk from the root) plus the literal `cons`/`#c/cons`; pread/pwrite offset -1 is the streaming channel offset (Pitfall 7 — Harvey libc `write()` IS `pwrite(fd, buf, n, -1)`).
+ - **EXEC** (`exec::exec_replace`, Plan 9 sysexec semantics): PARSE the new image's a.out header + the seed-fit precheck FIRST (any failure → -1/errstr with the old image intact), FREE the old user mappings second (each leaf entry cleared before its phys page returns to the allocator — a stale translation can never point at a recycled page), SEED third (fresh seed-stack + Tos pages, new segment records and byte source), then REWRITE THE LIVE TRAP FRAME in place (`seed_el0_entry`: R0 = tos, SP → new stack, PC = new entry, PSR = 0, LR = 0).  The dispatch return erets into the new image; success never returns to the old one.  The proc keeps its pid, kernel stack, root table, and fd table (fds survive exec).  The handler returns the new tos_va so dispatch's `frame.x0 = result` writeback agrees with the seeded x0 by construction.
+ - **EXITS** copies the optional message first, frees the proc's user pages + root-table page + kstack pages (the mapping log + the construction-recorded `kstack_pas`), marks Moribund, prints `process N exited: "msg"`; when no non-Moribund proc remains it prints `all user processes exited` and parks in the clean wfi halt (04-07 turns this into a reschedule).  The kstack/root-table free runs last — the handler executes on that kstack until the park, safe because nothing allocates afterwards in the single-process era.
+ - **SC#2 execution gate:** `cargo xtask boot-test --arch aarch64 --config virtexec` asserts the ordered chain banner → `exec: entering EL0 pc=0x…` → `init: r9 EL0 alive` → `hello aarch64 harvey` (the committed Phase-2 bisect binary, sha256-pinned in the staging supply chain, printed via the real EL0 svc path) → `all user processes exited`, with an always-on negative scan (`panic`/`Unhandled interrupt` fails any non-panic profile).  The consolidated evidence log lives in Harvey at `.planning/phases/04-r9-userspace-exec-harvey-r9-abi/04-06-sc2-boot.log`.
+@@ -826,6 +826,14 @@ aarch64 in its smoke gate.
+ 
+ `port` is where all the shared subsytems are defined.
+ 
++### console
++
++`console.rs` is the kernel's two print paths and the lock each takes: `print!`/`println!` for THREAD context and `iprint!`/`iprintln!` for INTERRUPT, exception-dump and PANIC context — Plan 9's `iprint`, in the shape the donor `r9os/r9` keeps it (backported 2026-12-06 from the owner's backport plan, Initiative 1, as the tree had it).  One lock, `PRINTLOCK`, is held across a WHOLE formatted call: the default `fmt::Write` calls `write_str` once a piece (each literal and each formatted argument), and with the lock taken a piece two CPUs' lines interleave mid-line — first seen when the x86_64 `-smp 2` boot began running processes on both CPUs, and every gate marker is a line.  The other, `IPRINTLOCK`, belongs to `iprint!` and is only ever TRIED — once without a clock, for at most `IPRINT_WAIT_US` (100 ms) with one — then the report prints anyway; `iprint!` masks interrupts for its whole length, never takes `PRINTLOCK`, and allocates nothing.  So a CPU wedged inside a `print!` (it holds `PRINTLOCK` for good) cannot silence another CPU's panic, and a CPU that panics INSIDE a `print!` still reports — through one lock its own report waited on that holder for good (seen in a guest on both architectures: with the panic handler through `println!`, the wire ends at the half line; through `iprint!`, `panicked at …` and the message follow it).  The lock order: both are leaves (a uart's `putb` takes no lock above its own register access) and the uart cell's lock is held for the copy of a reference alone — no path holds one print lock while taking the other.
++
++Three rules.  **No `Display` or `Debug` implementation prints**: `print!` does not re-enter (a `print!` made while formatting inside a `print!` waits on `PRINTLOCK` for its own holder; the panic handler prints through `iprint!`, so a formatting panic is still reported).  **`print!` in an interrupt handler is a panic**: each architecture marks its handler — `port::console::enter_interrupt` at `dispatch_irq`'s start and `leave_interrupt` after the EOI, before `preempt()`, which may switch away — and from the mark to the EOI the path is `iprint!`: the stray-interrupt line, the tick's line, virtio-net's four, the panic handler, the exception dump.  The mark is a depth (an aarch64 entry from EL1 leaves the interrupt mask as it found it, so one handler can be taken inside another): one relaxed add and one relaxed subtract an interrupt, on a slot only its own CPU touches.  The scheduler's continuation (`sched: switch`, the wedge dumps) runs past `leave_interrupt`, on the scheduler stack with interrupts masked and locks taken — thread context to the tripwire, and it keeps `print!`.  **An `iprint!` in a live interrupt handler stays short** — under 80 bytes (a byte is 87 µs at 115200 baud), since interrupts are masked for its whole length; multi-line dumps belong to fatal traps and panics, where nothing is left to delay.
++
++`ConsoleClock` (`set_clock`, a publish-once cell like `port::smp`'s hooks) is the architecture's monotonic microseconds or `None` — the TSC at the rate the timer was armed with on x86_64, CNTPCT_EL0 over CNTFRQ_EL0 on aarch64's virt — read without a lock; `None` (before the timer's init, after one that failed loudly, on any other platform) makes `iprint!`'s wait one try.  Seven pins at the crate root (`console_tests.rs`, over a fake uart that tags every byte with its writer): a report through a wedged print, four printers' 800 lines whole (the pin has teeth: the trait's default, a lock a piece, tears them), the interrupt path masked for its length and restoring the caller's state, one try without a clock, the bounded wait (a 1 kHz clock: a try a read, the bound to the read), the tripwire, and its depth.
++
+ ### devcons
+ 
+ ### fdt
+diff --git a/UNSAFE-AUDIT.md b/UNSAFE-AUDIT.md
+index be96ec5..2b57eac 100644
+--- a/UNSAFE-AUDIT.md
++++ b/UNSAFE-AUDIT.md
+@@ -1515,6 +1515,27 @@ test's `0ca2896`, which hold none)
+   `port/src/{palloc,pageout,swap,smp}.rs` 0 — every one as it was.  In
+   tests: x86_64's suite 266, aarch64's 105.
+ 
++### Console delta — the two print paths (2026-12-06; the backport plan's Initiative 1)
++
++The kernel's console — the print lock, `print!`/`println!` and the byte sink — left
++`port/src/devcons.rs` for `port/src/console.rs`, and gained `iprint!`/`iprintln!` for
++interrupt, exception-dump and panic context: interrupts masked for the call's whole
++length, the thread-context print lock never taken, the interrupt path's own lock only
++ever tried (once without a clock, for at most 100 ms with one — then the report prints
++anyway).  The new module is declared `#[forbid(unsafe_code)]` in `port/src/lib.rs` as
++every port module but the floors is, and holds no `unsafe` token; no floor was added,
++and `devcons.rs` keeps the device and none either.
++
++The architectures changed calls and comments only: `enter_interrupt`/`leave_interrupt`
++around each `dispatch_irq`, the handler-proper prints, both panic handlers' and both
++exception dumps' lines through `iprint!`, and each `main.rs`'s clock registration.
++A comment-stripping scan of `unsafe` tokens before the `cfg(test)` modules, `1db2f52`
++against the code tip: 318 over the branch's 28 source files on each side, every file
++as it was — x86_64 `trap.rs` 31, `pci.rs` 25, `main.rs` 21, `smp.rs` 12, `lapic.rs` 13,
++`timer.rs` 6; aarch64 `trap.rs` 14, `main.rs` 11, `pci.rs` 7; riscv64's `runtime.rs`
++3; `port/src/{console,devcons,allocator,lib}.rs` and the x86_64 and aarch64
++`runtime.rs` 0.
++
+ ## ds/ and crypto/ (Phase 3)
+ 
+ Both crates take `[lints] workspace = true`, so
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index 69872fd..096daec 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -408,6 +408,9 @@ pub extern "C" fn main9(dtb_va: usize) {
+         platform::gic::enable(smp::SGI_RESCHED as u32, 0xA0);
+         platform::gic::enable(smp::SGI_SHOOTDOWN as u32, 0xA0);
+         platform::timer::init(&dt);
++        // The console's clock (2026-12-06, port::console): from here an
++        // `iprint!` bounds its wait for its lock by the generic counter.
++        port::console::set_clock(&CONSOLE_CLOCK);
+         // PL011 RX: SPI 1 -> INTID 32+1 -- an SPI, so enable() writes its
+         // ITARGETSR cpu0 target.  Arm the UART's RXIM|RTIM path first.
+         platform::pl011::init_rx();
+@@ -442,8 +445,8 @@ pub extern "C" fn main9(dtb_va: usize) {
+         // entered through trap_return with the seeded forkret-shaped frame
+         // (swtch never enters EL0).  Without dev_exec the virt idle loop
+         // stands: wfi wakes on each tick; trap()'s IRQ branch erets back
+-        // here.  It prints nothing, which is what makes tick()'s println
+-        // from IRQ context safe against the Console lock (see timer.rs).
++        // here.  It prints nothing (the tick's own line goes through
++        // `iprint!` since 2026-12-06: port::console).
+         //
+         // Under dev_exec the unmask moves to just before the first
+         // EL0 entry (exec_bootstrap) — the exec orchestration is a
+@@ -654,12 +657,25 @@ pub extern "C" fn secondary_main(cpu_id: usize) -> ! {
+ 
+ mod runtime;
+ 
++/// The console's clock (`port::console`): what an `iprint!` bounds its
++/// wait for its lock by — the generic counter (CNTPCT_EL0) in
++/// microseconds at CNTFRQ_EL0, the counter `#c/bintime` reads.
++#[cfg(platform = "virt")]
++static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
++
++#[cfg(platform = "virt")]
++fn console_now_us() -> Option<u64> {
++    let hz = u128::from(platform::timer::raw_counter_freq());
++    // u128: a counter a few hours up, times a million, overflows u64.
++    (hz > 0).then(|| (u128::from(platform::timer::raw_counter()) * 1_000_000 / hz) as u64)
++}
++
+ /// The cons echo sink — the cooked-mode input echo
+ /// writes byte-exact through the device-write path (write_bytes's
+ /// Console-lock precedent; devcons never calls it under the INPUT lock).
+ #[cfg(all(dev_exec, platform = "virt"))]
+ fn cons_echo(bytes: &[u8]) {
+-    port::devcons::write_bytes(bytes);
++    port::console::write_bytes(bytes);
+ }
+ 
+ /// The pid-1 entry path.  dev_bootchain configs (e.g. the
+diff --git a/aarch64/src/platform/raspi3b/devcons.rs b/aarch64/src/platform/raspi3b/devcons.rs
+index d183f77..c1399c4 100644
+--- a/aarch64/src/platform/raspi3b/devcons.rs
++++ b/aarch64/src/platform/raspi3b/devcons.rs
+@@ -3,7 +3,7 @@
+ use super::uartmini::MiniUart;
+ use core::cell::SyncUnsafeCell;
+ use core::mem::MaybeUninit;
+-use port::devcons::Console;
++use port::console::Console;
+ use port::fdt::DeviceTree;
+ #[cfg(not(test))]
+ use port::println;
+@@ -65,7 +65,7 @@ pub fn init(dt: &DeviceTree) {
+ /// write side still works if ever called: bytes go out through the Console
+ /// MCS lock like the virt variant.
+ pub fn cons_write(buf: &[u8]) -> u64 {
+-    port::devcons::write_bytes(buf) as u64
++    port::console::write_bytes(buf) as u64
+ }
+ 
+ /// devcons device read — raspi has no console-RX ring this phase (the
+diff --git a/aarch64/src/platform/raspi3b/uartmini.rs b/aarch64/src/platform/raspi3b/uartmini.rs
+index 062e8f9..71fa836 100644
+--- a/aarch64/src/platform/raspi3b/uartmini.rs
++++ b/aarch64/src/platform/raspi3b/uartmini.rs
+@@ -1,5 +1,5 @@
+ use port::Result;
+-use port::devcons::Uart;
++use port::console::Uart;
+ use port::fdt::DeviceTree;
+ use port::mem::{PhysRange, VirtRange};
+ 
+diff --git a/aarch64/src/platform/raspi3b/uartpl011.rs b/aarch64/src/platform/raspi3b/uartpl011.rs
+index 549214e..d0b788c 100644
+--- a/aarch64/src/platform/raspi3b/uartpl011.rs
++++ b/aarch64/src/platform/raspi3b/uartpl011.rs
+@@ -8,7 +8,7 @@ use crate::registers::{
+ use super::mailbox;
+ use crate::vm;
+ use port::Result;
+-use port::devcons::Uart;
++use port::console::Uart;
+ use port::fdt::DeviceTree;
+ use port::mem::{PhysRange, VirtRange};
+ 
+diff --git a/aarch64/src/platform/virt/devcons.rs b/aarch64/src/platform/virt/devcons.rs
+index 1bd5dcd..a3dc365 100644
+--- a/aarch64/src/platform/virt/devcons.rs
++++ b/aarch64/src/platform/virt/devcons.rs
+@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use super::pl011::Pl011Uart;
+-use port::devcons::Console;
++use port::console::Console;
+ use port::fdt::DeviceTree;
+ #[cfg(not(test))]
+ use port::println;
+@@ -47,7 +47,7 @@ pub fn init(dt: &DeviceTree) {
+ /// because the timer tick never prints under dev_exec (timer.rs
+ /// gates it), so no IRQ-context code contends while this runs.
+ pub fn cons_write(buf: &[u8]) -> u64 {
+-    port::devcons::write_bytes(buf) as u64
++    port::console::write_bytes(buf) as u64
+ }
+ 
+ /// devcons device read: drain the PL011 RX ring into `buf`,
+diff --git a/aarch64/src/platform/virt/pci.rs b/aarch64/src/platform/virt/pci.rs
+index 78192f6..8dffbf4 100644
+--- a/aarch64/src/platform/virt/pci.rs
++++ b/aarch64/src/platform/virt/pci.rs
+@@ -38,6 +38,8 @@ use crate::param::KZERO;
+ #[cfg(dev_ether)]
+ use crate::vm::{Entry, RootPageTableType, VaMapping};
+ 
++#[cfg(dev_ether)]
++use port::iprintln;
+ #[cfg(not(test))]
+ use port::println;
+ 
+@@ -932,7 +934,7 @@ pub fn virtio_net_irq() {
+                     Some(Err(msg)) => {
+                         state.faults += 1;
+                         if state.faults == 1 {
+-                            println!("virtio-net: device fault: {msg}");
++                            iprintln!("virtio-net: device fault: {msg}");
+                         }
+                         break;
+                     }
+@@ -993,7 +995,9 @@ pub fn virtio_net_irq() {
+                             // recycle the page below, skip the ingress.
+                             state.faults += 1;
+                             if state.faults == 1 {
+-                                println!("virtio-net: device fault: rx frame {frame_len} over cap");
++                                iprintln!(
++                                    "virtio-net: device fault: rx frame {frame_len} over cap"
++                                );
+                             }
+                         } else {
+                             // SAFETY: the page is mapped at KZERO+PA,
+@@ -1023,7 +1027,7 @@ pub fn virtio_net_irq() {
+                     Some(Err(msg)) => {
+                         state.faults += 1;
+                         if state.faults == 1 {
+-                            println!("virtio-net: device fault: {msg}");
++                            iprintln!("virtio-net: device fault: {msg}");
+                         }
+                         RxStep::Stop
+                     }
+@@ -1099,7 +1103,7 @@ pub fn virtio_net_irq() {
+         // trail, not the hot path.
+         state.link_reported = true;
+         let status = io::read_reg16(&state.devcfg, 6);
+-        println!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
++        iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
+     }
+ }
+ 
+diff --git a/aarch64/src/platform/virt/pl011.rs b/aarch64/src/platform/virt/pl011.rs
+index 74525ce..2b859ea 100644
+--- a/aarch64/src/platform/virt/pl011.rs
++++ b/aarch64/src/platform/virt/pl011.rs
+@@ -5,7 +5,7 @@ use crate::regblock::RegBlock;
+ use crate::registers::{UART0_CR, UART0_DR, UART0_FR, UART0_ICR, UART0_IMSC, UART0_LCRH};
+ use crate::vm;
+ use port::Result;
+-use port::devcons::Uart;
++use port::console::Uart;
+ use port::fdt::DeviceTree;
+ use port::mem::PhysRange;
+ #[cfg(dev_exec)]
+diff --git a/aarch64/src/platform/virt/timer.rs b/aarch64/src/platform/virt/timer.rs
+index f8b4b45..92dce00 100644
+--- a/aarch64/src/platform/virt/timer.rs
++++ b/aarch64/src/platform/virt/timer.rs
+@@ -12,6 +12,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
+ use aarch64_cpu::registers::{CNTFRQ_EL0, CNTP_CTL_EL0, CNTP_TVAL_EL0, CNTPCT_EL0, Readable, Writeable};
+ use port::fdt::DeviceTree;
+ 
++#[cfg(not(dev_exec))]
++use port::iprintln;
+ #[cfg(not(test))]
+ use port::println;
+ 
+@@ -136,11 +138,12 @@ fn watchdog_threshold_ticks() -> u64 {
+ /// preempt() runs on BOTH CPUs — a proc Running at EL0 on CPU 1 is
+ /// preempted by CPU 1's own tick.
+ ///
+-/// Forward note: printing from IRQ context is safe ONLY because post-boot
+-/// nothing else holds the Console lock (main9's idle loop is wfi and prints
+-/// nothing).  Under dev_exec that invariant ends — main9's exec orchestration
+-/// prints after unmask_irq, and userland-era syscalls print from trap
+-/// context — so the tick print is gated off there.
++/// The tick's line is an `iprint!` (2026-12-06, port::console): it takes
++/// the interrupt path's own tried lock, never the print lock, so it rests
++/// on no "nothing else holds the Console lock" invariant — which the SMP
++/// bring-up's prints after unmask_irq never kept.  It stays gated off
++/// under dev_exec — userland-era syscalls print from trap context, and
++/// the wire stays quiet.
+ /// The tick itself keeps re-arming in every config.
+ ///
+ /// The tick is the preemption source: `dispatch_irq` (trap.rs) calls
+@@ -156,7 +159,10 @@ fn watchdog_threshold_ticks() -> u64 {
+ /// preempting.  The `sched: switch` marker (pick_next) is the deliberate
+ /// IRQ-context console print: syscalls run IRQ-masked, so no
+ /// Console-lock holder can be interrupted by a print on the SAME CPU
+-/// (and the Console lock serializes cross-CPU).
++/// (and the Console lock serializes cross-CPU).  It runs past
++/// `dispatch_irq`'s `leave_interrupt` (2026-12-06, port::console): the
++/// scheduler's continuation is thread context to the print tripwire,
++/// and keeps `print!`.
+ pub fn tick() {
+     arm();
+     // SMP-12: the per-CPU progress heartbeat — every CPU's tick, every
+@@ -170,7 +176,7 @@ pub fn tick() {
+     let n = if cpu0 { TICKS.fetch_add(1, Ordering::Relaxed) } else { TICKS.load(Ordering::Relaxed) };
+     #[cfg(not(dev_exec))]
+     if cpu0 && n % PRINT_EVERY == 0 {
+-        println!("tick {}", n / PRINT_EVERY);
++        iprintln!("tick {}", n / PRINT_EVERY);
+     }
+     #[cfg(dev_exec)]
+     if cpu0 {
+diff --git a/aarch64/src/runtime.rs b/aarch64/src/runtime.rs
+index f6b31b3..906c5ba 100644
+--- a/aarch64/src/runtime.rs
++++ b/aarch64/src/runtime.rs
+@@ -6,13 +6,17 @@ use alloc::alloc::Layout;
+ use core::panic::PanicInfo;
+ 
+ #[cfg(not(test))]
+-use port::println;
++use port::iprintln;
+ 
+ // TODO
+ //  - Add qemu integration test
+ #[panic_handler]
+ pub fn panic(info: &PanicInfo) -> ! {
+-    println!("{}\n", info);
++    // Through `iprint!` (2026-12-06): the panicking CPU may hold the
++    // print lock itself (a panic inside a `print!`) or another may be
++    // wedged inside one — either way a `print!` here would wait for its
++    // own holder and the report never reach the wire.
++    iprintln!("{}\n", info);
+ 
+     #[allow(clippy::empty_loop)]
+     loop {}
+diff --git a/aarch64/src/trap.rs b/aarch64/src/trap.rs
+index c0233c2..c0f891c 100644
+--- a/aarch64/src/trap.rs
++++ b/aarch64/src/trap.rs
+@@ -8,6 +8,7 @@ use crate::registers::EsrEl1;
+ use crate::syscall;
+ use aarch64_cpu::registers::FAR_EL1;
+ use aarch64_cpu::registers::Readable;
++use port::iprintln;
+ use port::println;
+ 
+ #[cfg(not(test))]
+@@ -425,6 +426,12 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
+         return false;
+     }
+ 
++    // Inside the handler (port::console): from here to the EOI a `print!`
++    // would wait on the print lock against a CPU wedged inside one — it
++    // is a panic, and the path here is `iprint!`.  A depth, not a flag:
++    // an EL1h entry leaves the interrupt mask as it found it, so one
++    // handler can be taken inside another.
++    port::console::enter_interrupt();
+     let raw = platform::gic::ack();
+     // GICv2's GICC_IAR carries an SGI's SOURCE CPUID at [12:10] — an SGI 0
+     // sent by CPU 1 reads raw 0x400, not 0 — so dispatch on the masked
+@@ -472,11 +479,15 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
+             platform::virt::pci::virtio_net_irq()
+         }
+         platform::gic::SPURIOUS_INTID => {} // spurious: acked, no EOI
+-        _ => println!("unhandled IRQ {intid} (raw {raw:#x})"),
++        _ => iprintln!("unhandled IRQ {intid} (raw {raw:#x})"),
+     }
+     if intid != platform::gic::SPURIOUS_INTID {
+         platform::gic::eoi(raw);
+     }
++    // Cleared before anything that may leave the handler: preempt() may
++    // switch away, and the scheduler's continuation is thread context —
++    // its prints take the print lock like any other.
++    port::console::leave_interrupt();
+     if resched {
+         crate::proc::preempt(user_interrupted);
+     }
+@@ -696,19 +707,23 @@ fn trap(frame: &mut TrapFrame) {
+             fault::kill_current_process();
+         }
+         SyncRoute::KernelHalt => {
+-            println!("{:#?}", frame);
++            // Every line is an `iprint!` (2026-12-06): this CPU may hold
++            // the print lock itself — a fault inside a `print!` — where a
++            // `print!` would wait for its own holder and the dump never
++            // reach the wire.
++            iprintln!("{:#?}", frame);
+             // ESR/FAR print from the live trap() locals — outside the
+             // frame — so the panic profile's x0..x30 row-count gate is
+             // untouched.
+-            println!("esr_el1: {esr:#?}");
+-            println!("far_el1: {far:#018x}");
+-            println!("Unhandled interrupt");
++            iprintln!("esr_el1: {esr:#?}");
++            iprintln!("far_el1: {far:#018x}");
++            iprintln!("Unhandled interrupt");
+             // Deterministic clean halt: the full register state is on
+             // the console, then the marker, then park in wfi -- a
+             // wedge-free stop that doesn't burn the host on a spin.
+             // Applies to every platform; raspi's dump path gains the same
+             // marker.
+-            println!("kernel halted");
++            iprintln!("kernel halted");
+             // The dump-and-halt parks via the consolidated primitive.
+             park_forever()
+         }
+diff --git a/port/src/allocator.rs b/port/src/allocator.rs
+index a8904ff..0d04c09 100644
+--- a/port/src/allocator.rs
++++ b/port/src/allocator.rs
+@@ -671,7 +671,9 @@ impl QuickFit {
+             spins += 1;
+             if spins > 100_000 {
+                 let n = slots[i as usize];
+-                crate::println!("allocator: unlink spin — free-list cycle (slot {} addr {} size {} align {})", i, n.addr, n.size, n.align);
++                // The heap's lock is held, interrupts masked, a wake from
++                // an interrupt on this path: a report, not a print.
++                crate::iprintln!("allocator: unlink spin — free-list cycle (slot {} addr {} size {} align {})", i, n.addr, n.size, n.align);
+                 panic!("allocator: free-list cycle detected");
+             }
+             let (matches, next) = {
+diff --git a/port/src/console.rs b/port/src/console.rs
+new file mode 100644
+index 0000000..ae61f66
+--- /dev/null
++++ b/port/src/console.rs
+@@ -0,0 +1,351 @@
++//! console — the kernel's two print paths and the lock each takes.
++//!
++//! `print!` and `println!` are for THREAD context.  One lock
++//! ([`PRINTLOCK`]) is held across the whole formatted call: the default
++//! `fmt::Write` calls `write_str` once a piece (each literal and each
++//! formatted argument), and with the lock taken a piece two CPUs' lines
++//! interleave mid-line — first seen when the x86_64 `-smp 2` boot began
++//! running processes on both CPUs (`process 2 exited: "fault: text
++//! page-in va=` — two lines in one), and every gate marker is a line.
++//!
++//! `iprint!` and `iprintln!` are for INTERRUPT, exception-dump and PANIC
++//! context — Plan 9's `iprint`, in the shape the donor `r9os/r9` keeps
++//! it (backported 2026-12-06: `docs/upstream_backport_plan.md`,
++//! Initiative 1 as the tree has it).  They mask interrupts, never touch
++//! [`PRINTLOCK`], and try [`IPRINTLOCK`] — once without a clock, for at
++//! most [`IPRINT_WAIT_US`] with one — then print anyway.  So a CPU
++//! wedged inside a `print!` (holding `PRINTLOCK` for good) cannot
++//! silence another CPU's panic report, and an interrupt handler cannot
++//! deadlock against the CPU it preempted mid-print.
++//!
++//! # Three rules
++//!
++//! * **No `Display` or `Debug` implementation prints.**  `print!` does
++//!   not re-enter: a `print!` made while formatting inside a `print!`
++//!   waits on `PRINTLOCK` for its own holder, for good.  (The panic
++//!   handler prints through `iprint!`, so a formatting panic is still
++//!   reported.)
++//! * **`print!` in an interrupt handler panics** ("print in interrupt
++//!   context"): it would wait on `PRINTLOCK` against the CPU it
++//!   preempted mid-print.  An architecture marks its handler —
++//!   [`enter_interrupt`] and [`leave_interrupt`] around the dispatch —
++//!   and `iprint!` is the path there.
++//! * **An `iprint!` in a live interrupt handler stays short** — under 80
++//!   bytes (about 7 ms on a 115200-baud line, where a byte is 87 µs),
++//!   since interrupts are masked for its whole length.  Multi-line
++//!   dumps belong to fatal traps and panics, where nothing is left to
++//!   delay.
++//!
++//! The lock order is fixed: [`PRINTLOCK`] and [`IPRINTLOCK`] are leaves
++//! (a uart's `putb` takes nothing above its own register access), and
++//! the uart cell's lock is held for the copy of a reference alone.  No
++//! path holds one print lock while taking the other.
++
++use core::fmt;
++use core::sync::atomic::{AtomicU32, Ordering};
++
++use crate::Result;
++use crate::mcslock::{Lock, LockGuard, LockNode, OnceStatic};
++use crate::smp;
++
++const BACKSPACE: u8 = b'H' - b'@';
++
++/// The console's byte sink.  `putb` takes no lock above its own
++/// register access and never prints: both print locks are leaves.
++pub trait Uart: Sync {
++    fn putb(&self, b: u8);
++}
++
++/// The registered uart: a SHARED `&'static dyn Uart` (putb is a `&self`
++/// method) — no `&'static mut` ever enters the console.  Set once at
++/// boot; each print copies the reference out and lets go of the cell at
++/// once, so neither print lock is ever held across this one.
++static UART: Lock<Option<&'static dyn Uart>> = Lock::new("cons-uart", None);
++
++/// The thread-context print lock, held across a whole formatted call.
++static PRINTLOCK: Lock<()> = Lock::new("cons", ());
++
++/// The interrupt- and panic-context print lock.  Only ever tried: a
++/// waiter queues nothing it could be left holding.
++static IPRINTLOCK: Lock<()> = Lock::new("iprint", ());
++
++/// How long the interrupt path keeps trying its lock while another CPU
++/// holds it, before printing anyway: the donor's 100 ms.
++pub const IPRINT_WAIT_US: u64 = 100_000;
++
++/// How many interrupt handlers deep the calling CPU is — the `print!`
++/// tripwire.  A depth, not a flag: an architecture that leaves the
++/// interrupt mask as it found it (aarch64, from EL1) takes one handler
++/// inside another, and the CPU is out of interrupt context when the
++/// outermost one has left.  Raised by the architecture's entry
++/// ([`enter_interrupt`]), one slot a CPU, read without a lock.
++static IN_INTERRUPT: [AtomicU32; smp::MAX_CPUS] = [const { AtomicU32::new(0) }; smp::MAX_CPUS];
++
++/// The architecture's monotonic microseconds, for the interrupt path's
++/// bounded wait: `None` until the counter exists, and then the wait is
++/// one try.
++#[derive(Clone, Copy)]
++pub struct ConsoleClock(pub fn() -> Option<u64>);
++
++/// Registered once at boot, like the SMP hooks (`port::smp`); read
++/// without a lock, so the interrupt path takes none for it.
++static CLOCK: OnceStatic<ConsoleClock> = OnceStatic::new();
++
++/// Register the arch-side clock.  A second registration is a boot bug.
++pub fn set_clock(clock: &'static ConsoleClock) {
++    CLOCK.publish(clock);
++}
++
++fn clock() -> Option<u64> {
++    #[cfg(test)]
++    if let Some(now) = test_hooks::clock_override() {
++        return now();
++    }
++    CLOCK.get().and_then(|clock| (clock.0)())
++}
++
++/// The registered uart, copied out from under its cell's lock.
++fn uart() -> Option<&'static dyn Uart> {
++    let node = LockNode::new();
++    *UART.lock(&node)
++}
++
++/// Mark the calling CPU as inside an interrupt handler: around the
++/// dispatch, and cleared before anything that may leave it (a
++/// reschedule).
++pub fn enter_interrupt() {
++    if let Some(depth) = IN_INTERRUPT.get(smp::current_cpu_id()) {
++        depth.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++/// The calling CPU's interrupt handler is done — one level of it.
++pub fn leave_interrupt() {
++    if let Some(depth) = IN_INTERRUPT.get(smp::current_cpu_id()) {
++        depth.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
++/// Whether the calling CPU is inside an interrupt handler.
++pub fn in_interrupt() -> bool {
++    IN_INTERRUPT.get(smp::current_cpu_id()).is_some_and(|depth| depth.load(Ordering::Relaxed) != 0)
++}
++
++/// Console is what should be used in almost all cases, as it ensures
++/// threadsafe use of the console.
++pub struct Console;
++
++impl Console {
++    /// Register the uart.  Called once at boot, before the second CPU
++    /// starts; a failed registration leaves nothing to print to.  The
++    /// uart is built first: the cell's lock is held for one store.
++    pub fn set_uart<F>(uart_fn: F)
++    where
++        F: FnOnce() -> Result<&'static dyn Uart>,
++    {
++        let uart = uart_fn().ok();
++        let node = LockNode::new();
++        *UART.lock(&node) = uart;
++    }
++
++    /// One piece under the print lock.  Prefer `print!`: a line printed
++    /// a piece at a time interleaves with another CPU's.
++    pub fn putstr(&mut self, s: &str) {
++        let node = LockNode::new();
++        let _held = printlock(&node);
++        write_all(uart(), s.as_bytes());
++    }
++}
++
++/// The console's byte sink once a print lock is held.  Every piece of a
++/// formatted line goes through this, so one lock covers the WHOLE line.
++struct Locked<'a> {
++    uart: Option<&'a dyn Uart>,
++}
++
++impl fmt::Write for Locked<'_> {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        write_all(self.uart, s.as_bytes());
++        Ok(())
++    }
++}
++
++fn write_all(uart: Option<&dyn Uart>, bytes: &[u8]) {
++    if let Some(uart) = uart {
++        for &b in bytes {
++            putb(uart, b);
++        }
++    }
++}
++
++/// Take the thread-context print lock — not from an interrupt handler.
++fn printlock(node: &LockNode) -> LockGuard<'_, ()> {
++    assert!(
++        !in_interrupt(),
++        "print in interrupt context — the interrupt and panic path is iprint!"
++    );
++    PRINTLOCK.lock(node)
++}
++
++impl fmt::Write for Console {
++    /// One console lock across the whole formatted output.  The default
++    /// `write_fmt` calls `write_str` once per piece (each literal and
++    /// each formatted argument); with the lock taken per piece, two
++    /// CPUs' lines interleave mid-line.
++    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
++        let node = LockNode::new();
++        let _held = printlock(&node);
++        fmt::write(&mut Locked { uart: uart() }, args)
++    }
++
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        self.putstr(s);
++        Ok(())
++    }
++}
++
++/// Thread context: the whole of `args` under [`PRINTLOCK`], interrupts
++/// unmasked.  Panics in an interrupt handler.
++pub fn print(args: fmt::Arguments) {
++    use fmt::Write;
++    let mut cons: Console = Console {};
++    cons.write_fmt(args).unwrap();
++}
++
++/// Interrupt, exception-dump and panic context: interrupts masked,
++/// [`IPRINTLOCK`] tried and never required, [`PRINTLOCK`] never taken.
++pub fn iprint(args: fmt::Arguments) {
++    let saved = smp::irq_save_disable();
++    let node = LockNode::new();
++    let held = iprint_can_lock(&node);
++    let _ = fmt::write(&mut Locked { uart: uart() }, args);
++    drop(held);
++    smp::irq_restore(saved);
++}
++
++/// [`IPRINTLOCK`] when it is free, or when it frees itself within
++/// [`IPRINT_WAIT_US`]; `None` when neither — the caller prints anyway.
++/// One try without a clock.
++fn iprint_can_lock(node: &LockNode) -> Option<LockGuard<'_, ()>> {
++    if let Some(held) = try_iprintlock(node) {
++        return Some(held);
++    }
++    let started = clock()?;
++    while clock().is_some_and(|now| now.saturating_sub(started) < IPRINT_WAIT_US) {
++        if let Some(held) = try_iprintlock(node) {
++            return Some(held);
++        }
++    }
++    None
++}
++
++fn try_iprintlock(node: &LockNode) -> Option<LockGuard<'_, ()>> {
++    #[cfg(test)]
++    test_hooks::count_try();
++    IPRINTLOCK.try_lock(node)
++}
++
++/// Write bytes VERBATIM to the console uart under [`PRINTLOCK`] — the
++/// devcons DEVICE write path, called from syscall context.  Unlike the
++/// kernel print path there is no `\n`→`\r\n` cooking: device writes are
++/// byte-exact (the 9front devcons conswrite shape), which is what lets
++/// user-visible marker strings originate from the EL0 binary's own
++/// pwrite path rather than from a kernel print on its behalf.  Returns
++/// the number of bytes written.
++pub fn write_bytes(buf: &[u8]) -> usize {
++    let node = LockNode::new();
++    let _held = printlock(&node);
++    let Some(uart) = uart() else {
++        // Console never initialised (pre-devcons::init) — the write goes
++        // nowhere, but a syscall-era caller always has a registered uart.
++        return 0;
++    };
++    for &b in buf {
++        uart.putb(b);
++    }
++    buf.len()
++}
++
++#[macro_export]
++macro_rules! println {
++    () => ($crate::print!("\n"));
++    ($($arg:tt)*) => ($crate::print!("{}\n", format_args!($($arg)*)));
++}
++
++#[macro_export]
++macro_rules! print {
++    ($($args:tt)*) => {{
++        $crate::console::print(format_args!($($args)*))
++    }};
++}
++
++/// The interrupt and panic path's `println!`.
++#[macro_export]
++macro_rules! iprintln {
++    () => ($crate::iprint!("\n"));
++    ($($arg:tt)*) => ($crate::iprint!("{}\n", format_args!($($arg)*)));
++}
++
++/// The interrupt and panic path's `print!`.
++#[macro_export]
++macro_rules! iprint {
++    ($($args:tt)*) => {{
++        $crate::console::iprint(format_args!($($args)*))
++    }};
++}
++
++fn putb(uart: &dyn Uart, b: u8) {
++    if b == b'\n' {
++        uart.putb(b'\r');
++    } else if b == BACKSPACE {
++        uart.putb(b);
++        uart.putb(b' ');
++    }
++    uart.putb(b);
++}
++
++#[cfg(test)]
++pub(crate) mod test_hooks {
++    use super::{IPRINTLOCK, PRINTLOCK};
++    use core::cell::Cell;
++    use core::sync::atomic::{AtomicUsize, Ordering};
++
++    use crate::mcslock::{LockGuard, LockNode};
++
++    thread_local! {
++        /// This thread's fake clock; `None`: none registered.
++        static CLOCK: Cell<Option<fn() -> Option<u64>>> = const { Cell::new(None) };
++    }
++
++    /// The tries of `IPRINTLOCK` the interrupt path has made, all
++    /// threads together.
++    pub static TRIES: AtomicUsize = AtomicUsize::new(0);
++
++    /// A fake clock for this thread.
++    pub fn set_clock(now: Option<fn() -> Option<u64>>) {
++        CLOCK.with(|clock| clock.set(now));
++    }
++
++    pub(super) fn clock_override() -> Option<fn() -> Option<u64>> {
++        CLOCK.with(Cell::get)
++    }
++
++    pub(super) fn count_try() {
++        TRIES.fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// A lock node that outlives the function, for a guard a test holds.
++    fn node() -> &'static LockNode {
++        Box::leak(Box::new(LockNode::new()))
++    }
++
++    /// Hold the thread-context print lock, as a wedged printer would.
++    pub fn hold_printlock() -> LockGuard<'static, ()> {
++        PRINTLOCK.lock(node())
++    }
++
++    /// Hold the interrupt path's lock, as a wedged CPU mid-report would.
++    pub fn hold_iprintlock() -> LockGuard<'static, ()> {
++        IPRINTLOCK.lock(node())
++    }
++}
+diff --git a/port/src/console_tests.rs b/port/src/console_tests.rs
+new file mode 100644
+index 0000000..9bffff8
+--- /dev/null
++++ b/port/src/console_tests.rs
+@@ -0,0 +1,313 @@
++//! The console's pins (the backport plan's Initiative 1, as the tree has
++//! it).  Homed at the crate root like the port's other test modules — the
++//! fakes need std — and one test at a time: the console and its locks are
++//! the crate's own statics, and each test reads only the bytes its own
++//! threads wrote (the fake uart tags every byte with its writer).
++//!
++//! Red first on `main`'s console (`9705013`): a report — what the panic
++//! handler prints through — never reached the wire while a printer held
++//! the console lock, because both took the same lock.
++
++use core::cell::Cell;
++use core::fmt;
++use core::sync::atomic::Ordering;
++use std::sync::mpsc;
++use std::sync::{Condvar, Mutex, OnceLock};
++use std::time::Duration;
++
++use crate::console::{self, IPRINT_WAIT_US, test_hooks as console_hooks};
++use crate::smp::test_hooks as smp_hooks;
++
++/// One test at a time.
++static ONE: Mutex<()> = Mutex::new(());
++/// The fake uart's bytes, each with the tag of the thread that wrote it.
++static OUT: Mutex<Vec<(u8, u8)>> = Mutex::new(Vec::new());
++static FAKE: FakeUart = FakeUart;
++static INSTALLED: OnceLock<()> = OnceLock::new();
++
++/// The tags a test's threads write under.
++const PRINTERS: u8 = 1;
++const REPORT: u8 = 2;
++const PROBE: u8 = 3;
++
++/// Where the wedged printer parks — inside `putb`, holding the print
++/// lock — until the test lets it go.
++struct Wedge {
++    released: Mutex<bool>,
++    go: Condvar,
++    inside: Mutex<bool>,
++}
++
++impl Wedge {
++    fn new() -> Self {
++        Wedge { released: Mutex::new(false), go: Condvar::new(), inside: Mutex::new(false) }
++    }
++}
++
++static WEDGE: OnceLock<Wedge> = OnceLock::new();
++thread_local! {
++    static IS_WEDGED: Cell<bool> = const { Cell::new(false) };
++    /// This thread's tag; a thread with none writes where no test looks.
++    static TAG: Cell<u8> = const { Cell::new(0) };
++    /// The least interrupt-mask depth any of this thread's bytes went out at.
++    static LEAST_MASKED: Cell<usize> = const { Cell::new(usize::MAX) };
++    /// The reads of the 1 kHz fake clock.
++    static READS: Cell<u64> = const { Cell::new(0) };
++}
++
++struct FakeUart;
++
++impl console::Uart for FakeUart {
++    fn putb(&self, b: u8) {
++        if IS_WEDGED.with(Cell::get) {
++            let w = WEDGE.get_or_init(Wedge::new);
++            *w.inside.lock().unwrap() = true;
++            let mut released = w.released.lock().unwrap();
++            while !*released {
++                released = w.go.wait(released).unwrap();
++            }
++        }
++        // Give the other printers their turn between pieces.
++        std::thread::yield_now();
++        let depth = smp_hooks::irq_depth();
++        LEAST_MASKED.with(|least| {
++            if depth < least.get() {
++                least.set(depth);
++            }
++        });
++        OUT.lock().unwrap().push((TAG.with(Cell::get), b));
++    }
++}
++
++fn install() {
++    INSTALLED.get_or_init(|| {
++        console::Console::set_uart(|| Ok(&FAKE));
++    });
++}
++
++/// The bytes the threads tagged `tag` wrote since `from`.
++fn wire_since(from: usize, tag: u8) -> Vec<u8> {
++    OUT.lock().unwrap()[from..].iter().filter(|(by, _)| *by == tag).map(|(_, b)| *b).collect()
++}
++
++fn written() -> usize {
++    OUT.lock().unwrap().len()
++}
++
++fn on_the_wire(wire: &[u8], text: &[u8]) -> bool {
++    wire.windows(text.len()).any(|window| window == text)
++}
++
++fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
++    ONE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// A CPU wedged inside a print holds the print lock for good.  A report
++/// from another CPU — a panic's — must still reach the wire: it takes the
++/// interrupt path's own lock and never the print lock.
++#[test]
++fn a_report_is_not_silenced_by_a_print_in_progress() {
++    let _one = one_at_a_time();
++    install();
++    let w = WEDGE.get_or_init(Wedge::new);
++    *w.released.lock().unwrap() = false;
++    *w.inside.lock().unwrap() = false;
++    let from = written();
++
++    // The wedged printer: inside `putb` and parked there, the lock held.
++    let printer = std::thread::spawn(move || {
++        TAG.with(|t| t.set(PRINTERS));
++        IS_WEDGED.with(|c| c.set(true));
++        console::print(format_args!("wedged printer {} {}\n", 1, 2));
++        IS_WEDGED.with(|c| c.set(false));
++    });
++    {
++        let deadline = std::time::Instant::now() + Duration::from_secs(10);
++        while !*w.inside.lock().unwrap() {
++            assert!(std::time::Instant::now() < deadline, "the printer reached its first byte");
++            std::thread::sleep(Duration::from_millis(1));
++        }
++    }
++
++    // The report, from another thread: what the panic handler prints.
++    let (done, done_rx) = mpsc::channel();
++    let token = "REPORT-5d3c8a91-reached-the-wire";
++    let reporter = std::thread::spawn(move || {
++        TAG.with(|t| t.set(REPORT));
++        report(format_args!("{token}\n"));
++        done.send(()).unwrap();
++    });
++    let reached = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
++
++    // Let the wedged printer finish, whatever came of the report.
++    *w.released.lock().unwrap() = true;
++    w.go.notify_all();
++    printer.join().unwrap();
++    reporter.join().unwrap();
++    assert!(reached, "a report reached the wire while a print was in progress");
++    let wire = wire_since(from, REPORT);
++    assert!(on_the_wire(&wire, token.as_bytes()), "the report is on the wire: {wire:?}");
++}
++
++/// What a panic prints through.
++fn report(args: fmt::Arguments) {
++    console::iprint(args);
++}
++
++/// Four printers, each formatting a line of several pieces: every line on
++/// the wire is one printer's whole line — the print lock is held across
++/// the whole formatted call.
++#[test]
++fn four_printers_do_not_interleave() {
++    let _one = one_at_a_time();
++    install();
++    let from = written();
++    let printers: Vec<_> = (0..4u64)
++        .map(|id| {
++            std::thread::spawn(move || {
++                TAG.with(|t| t.set(PRINTERS));
++                for n in 0..200u64 {
++                    console::print(format_args!("[cpu {id}] val={:#x} n={n}\n", id * 0x1000 + n));
++                }
++            })
++        })
++        .collect();
++    for printer in printers {
++        printer.join().unwrap();
++    }
++    let wire = String::from_utf8(wire_since(from, PRINTERS)).unwrap();
++    let lines: Vec<&str> = wire.split("\r\n").filter(|line| !line.is_empty()).collect();
++    assert_eq!(lines.len(), 800, "one line a print");
++    for line in lines {
++        let Some(rest) = line.strip_prefix("[cpu ") else {
++            panic!("a line torn or malformed: {line:?}");
++        };
++        let mut parts = rest.split(' ');
++        let cpu = parts.next().and_then(|c| c.strip_suffix(']'));
++        let val =
++            parts.next().and_then(|p| p.strip_prefix("val=")).and_then(|v| v.strip_prefix("0x"));
++        let n = parts.next().and_then(|p| p.strip_prefix("n="));
++        let (Some(cpu), Some(val), Some(n), None) = (cpu, val, n, parts.next()) else {
++            panic!("a line torn or malformed: {line:?}");
++        };
++        let (Ok(cpu), Ok(val), Ok(n)) =
++            (cpu.parse::<u64>(), u64::from_str_radix(val, 16), n.parse::<u64>())
++        else {
++            panic!("a line torn or malformed: {line:?}");
++        };
++        assert_eq!(val, cpu * 0x1000 + n, "one printer's pieces in one line: {line:?}");
++    }
++}
++
++/// The interrupt path masks interrupts for its whole length, and leaves
++/// the caller's state as it found it.
++#[test]
++fn the_interrupt_path_masks_interrupts_for_its_whole_length() {
++    let _one = one_at_a_time();
++    install();
++    TAG.with(|t| t.set(PROBE));
++    console_hooks::set_clock(None);
++    let text = "masked-9e2f-for-its-whole-length";
++    console::iprint(format_args!("{text}\n"));
++    assert!(LEAST_MASKED.with(Cell::get) >= 1, "every byte went out with interrupts masked");
++    assert_eq!(smp_hooks::irq_depth(), 0, "the caller's interrupt state is restored");
++    assert!(on_the_wire(&wire_since(0, PROBE), text.as_bytes()), "and it printed");
++}
++
++/// Another CPU holds the interrupt path's lock and there is no clock to
++/// wait by: one try, and the report prints anyway.
++#[test]
++fn without_a_clock_the_interrupt_path_tries_its_lock_once() {
++    let _one = one_at_a_time();
++    install();
++    TAG.with(|t| t.set(PROBE));
++    console_hooks::set_clock(None);
++    let _wedged = console_hooks::hold_iprintlock();
++    let from = written();
++    let tries = console_hooks::TRIES.load(Ordering::Relaxed);
++    let text = "anyway-7c31-without-a-clock";
++    console::iprint(format_args!("{text}\n"));
++    assert_eq!(console_hooks::TRIES.load(Ordering::Relaxed) - tries, 1, "one try");
++    assert!(on_the_wire(&wire_since(from, PROBE), text.as_bytes()), "and it printed anyway");
++}
++
++/// The 1 kHz clock: a millisecond a read.
++fn fake_clock() -> Option<u64> {
++    let read = READS.with(|reads| {
++        let read = reads.get();
++        reads.set(read + 1);
++        read
++    });
++    Some(read * 1_000)
++}
++
++/// Another CPU holds the interrupt path's lock for good: the report
++/// waits the bound — no longer — and prints anyway.
++#[test]
++fn the_interrupt_path_gives_up_its_lock_after_the_bound() {
++    let _one = one_at_a_time();
++    install();
++    TAG.with(|t| t.set(PROBE));
++    READS.with(|reads| reads.set(0));
++    console_hooks::set_clock(Some(fake_clock));
++    let _wedged = console_hooks::hold_iprintlock();
++    let from = written();
++    let tries = console_hooks::TRIES.load(Ordering::Relaxed);
++    let text = "anyway-4b20-after-the-bound";
++    console::iprint(format_args!("{text}\n"));
++    console_hooks::set_clock(None);
++    let reads = READS.with(Cell::get);
++    // The first read starts the wait; then one a try, the last past the bound.
++    let waits = IPRINT_WAIT_US / 1_000;
++    assert!(
++        (waits + 1..=waits + 3).contains(&reads),
++        "the wait was the bound: {reads} reads of a 1 kHz clock"
++    );
++    assert_eq!(
++        console_hooks::TRIES.load(Ordering::Relaxed) - tries,
++        waits as usize,
++        "a try a read"
++    );
++    assert!(on_the_wire(&wire_since(from, PROBE), text.as_bytes()), "and it printed anyway");
++}
++
++/// A `print!` in an interrupt handler would wait on the print lock
++/// against the CPU it preempted mid-print: it is a panic instead, and the
++/// panic prints through the other path.  One handler taken inside
++/// another and left again: the outer one is still entered.
++#[test]
++#[should_panic(expected = "print in interrupt context")]
++fn a_print_in_an_interrupt_handler_panics() {
++    let _one = one_at_a_time();
++    install();
++    // This CPU's depth alone: every other test prints on CPU 0.
++    smp_hooks::set_cpu_id(9);
++    console::enter_interrupt();
++    console::enter_interrupt();
++    console::leave_interrupt();
++    console::print(format_args!("{}\n", "from a handler"));
++}
++
++/// An architecture that leaves the interrupt mask as it found it
++/// (aarch64, from EL1) takes one handler inside another: the mark is a
++/// depth, and the CPU is back in thread context when the OUTERMOST one
++/// has left.
++#[test]
++fn a_nested_handler_is_left_when_the_outermost_one_returns() {
++    let _one = one_at_a_time();
++    install();
++    smp_hooks::set_cpu_id(10);
++    assert!(!console::in_interrupt());
++    console::enter_interrupt();
++    console::enter_interrupt();
++    console::leave_interrupt();
++    assert!(console::in_interrupt(), "the outer handler is still entered");
++    console::leave_interrupt();
++    assert!(!console::in_interrupt(), "out of the handler");
++    // And the tripwire agrees: this print is a thread-context one.
++    TAG.with(|t| t.set(PROBE));
++    let text = "after-the-outermost-8a13";
++    let from = written();
++    console::print(format_args!("{text}\n"));
++    assert!(on_the_wire(&wire_since(from, PROBE), text.as_bytes()));
++}
+diff --git a/port/src/devcons.rs b/port/src/devcons.rs
+index b8364e3..96fb7b1 100644
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ -1,6 +1,4 @@
+-use crate::Result;
+ use crate::mcslock::{Lock, LockNode};
+-use core::fmt;
+ 
+ const fn ctrl(b: u8) -> u8 {
+     b - b'@'
+@@ -17,134 +15,6 @@ const CTLP: u8 = ctrl(b'P');
+ #[allow(dead_code)]
+ const CTLU: u8 = ctrl(b'U');
+ 
+-pub trait Uart {
+-    fn putb(&self, b: u8);
+-}
+-
+-/// The registered uart is a SHARED &'static dyn Uart (putb is
+-/// a &self method) — no `&'static mut` ever enters the console.
+-static CONS: Lock<Option<&'static dyn Uart>> = Lock::new("cons", None);
+-
+-/// Console is what should be used in almost all cases, as it ensures threadsafe
+-/// use of the console.
+-pub struct Console;
+-
+-impl Console {
+-    pub fn set_uart<F>(uart_fn: F)
+-    where
+-        F: FnOnce() -> Result<&'static dyn Uart>,
+-    {
+-        let node = LockNode::new();
+-        let mut cons = CONS.lock(&node);
+-        *cons = uart_fn().ok();
+-    }
+-
+-    pub fn putstr(&mut self, s: &str) {
+-        // XXX: Just for testing.
+-
+-        let node = LockNode::new();
+-        let uart_guard = CONS.lock(&node);
+-        if let Some(uart) = uart_guard.as_deref() {
+-            for b in s.bytes() {
+-                putb(uart, b);
+-            }
+-        }
+-    }
+-}
+-
+-/// The console's byte sink once the CONS lock is held.  `Console`'s
+-/// `write_fmt` writes every piece of a formatted line through this, so
+-/// one lock covers the WHOLE line.
+-struct Locked<'a> {
+-    uart: Option<&'a dyn Uart>,
+-}
+-
+-impl fmt::Write for Locked<'_> {
+-    fn write_str(&mut self, s: &str) -> fmt::Result {
+-        if let Some(uart) = self.uart {
+-            for b in s.bytes() {
+-                putb(uart, b);
+-            }
+-        }
+-        Ok(())
+-    }
+-}
+-
+-impl fmt::Write for Console {
+-    /// One console lock across the whole formatted output.  The default
+-    /// `write_fmt` calls `write_str` once per piece (each literal and
+-    /// each formatted argument); with the lock taken per piece, two
+-    /// CPUs' lines interleave mid-line.  First seen when the x86_64
+-    /// `-smp 2` boot began running processes on both CPUs
+-    /// (`process 2 exited: "fault: text page-in va=` — two lines in
+-    /// one), and every gate marker is a line.
+-    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+-        let node = LockNode::new();
+-        let uart_guard = CONS.lock(&node);
+-        fmt::write(&mut Locked { uart: uart_guard.as_deref() }, args)
+-    }
+-
+-    fn write_str(&mut self, s: &str) -> fmt::Result {
+-        self.putstr(s);
+-        Ok(())
+-    }
+-}
+-
+-pub fn print(args: fmt::Arguments) {
+-    // XXX: Just for testing.
+-    use fmt::Write;
+-    let mut cons: Console = Console {};
+-    cons.write_fmt(args).unwrap();
+-}
+-
+-/// Write bytes VERBATIM to the console uart under the CONS MCS lock — the
+-/// devcons DEVICE write path, called from syscall context.
+-/// Unlike the kernel print path there is no `\n`→`\r\n` cooking: device
+-/// writes are byte-exact (the 9front devcons conswrite shape), which is
+-/// what lets user-visible marker strings originate from the EL0 binary's
+-/// own pwrite path rather than from a kernel print on its behalf.
+-///
+-/// Locking: this shares the kernel print path's
+-/// lock, so no IRQ-context code may ever take it once syscalls can write —
+-/// the timer tick's println is cfg(not(dev_exec))-gated off for exactly
+-/// that reason.  Returns the number of bytes written.
+-pub fn write_bytes(buf: &[u8]) -> usize {
+-    let node = LockNode::new();
+-    let uart_guard = CONS.lock(&node);
+-    let Some(uart) = uart_guard.as_deref() else {
+-        // Console never initialised (pre-devcons::init) — the write goes
+-        // nowhere, but a syscall-era caller always has a registered uart.
+-        return 0;
+-    };
+-    for &b in buf {
+-        uart.putb(b);
+-    }
+-    buf.len()
+-}
+-
+-#[macro_export]
+-macro_rules! println {
+-    () => ($crate::print!("\n"));
+-    ($($arg:tt)*) => ($crate::print!("{}\n", format_args!($($arg)*)));
+-}
+-
+-#[macro_export]
+-macro_rules! print {
+-    ($($args:tt)*) => {{
+-        $crate::devcons::print(format_args!($($args)*))
+-    }};
+-}
+-
+-fn putb(uart: &dyn Uart, b: u8) {
+-    if b == b'\n' {
+-        uart.putb(b'\r');
+-    } else if b == BACKSPACE {
+-        uart.putb(b);
+-        uart.putb(b' ');
+-    }
+-    uart.putb(b);
+-}
+-
+ // ---------------------------------------------------------------------------
+ // The registry-facing device surface — attach/walk/open/
+ // read/write/stat as free functions, the established port idiom
+@@ -1069,7 +939,7 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
+ /// hostowner's) and moves no offset.
+ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
+     match c.qid.path {
+-        QID_CONS => Ok(write_bytes(buf) as u64),
++        QID_CONS => Ok(crate::console::write_bytes(buf) as u64),
+         QID_NULL => Ok(buf.len() as u64),
+         QID_USER => Err("devcons: user is read-only"),
+         // cons(3): "Writing anything to sysstat resets all of the counts on
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index 9445fba..a065773 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -36,6 +36,8 @@ pub mod bitmapalloc;
+ #[forbid(unsafe_code)]
+ pub mod chan;
+ #[forbid(unsafe_code)]
++pub mod console;
++#[forbid(unsafe_code)]
+ pub mod dat;
+ #[forbid(unsafe_code)]
+ pub mod devcons;
+@@ -268,6 +270,11 @@ mod devcap_tests;
+ // alloc/std while port::devssl keeps its unsafe-free forbid attribute.
+ #[cfg(test)]
+ mod devssl_tests;
++// The console's pins live at the crate root for the same reason: the
++// fake uart, the wedged printer's parked thread and the fake clock need
++// std while port::console keeps its unsafe-free forbid attribute.
++#[cfg(test)]
++mod console_tests;
+ 
+ pub type Result<T> = core::result::Result<T, &'static str>;
+ 
+diff --git a/riscv64/src/platform/nezha/devcons.rs b/riscv64/src/platform/nezha/devcons.rs
+index 4b1e1f6..7e298fc 100644
+--- a/riscv64/src/platform/nezha/devcons.rs
++++ b/riscv64/src/platform/nezha/devcons.rs
+@@ -3,7 +3,7 @@
+ use core::mem::MaybeUninit;
+ 
+ use crate::uart16550::Uart16550;
+-use port::{devcons::Console, fdt::DeviceTree};
++use port::{console::Console, fdt::DeviceTree};
+ 
+ pub fn init(dt: &DeviceTree) {
+     let uart0_reg = dt
+diff --git a/riscv64/src/platform/virt/devcons.rs b/riscv64/src/platform/virt/devcons.rs
+index 557b08c..cec296b 100644
+--- a/riscv64/src/platform/virt/devcons.rs
++++ b/riscv64/src/platform/virt/devcons.rs
+@@ -4,7 +4,7 @@ use core::cell::SyncUnsafeCell;
+ use core::mem::MaybeUninit;
+ 
+ use crate::uart16550::Uart16550;
+-use port::{devcons::Console, fdt::DeviceTree};
++use port::{console::Console, fdt::DeviceTree};
+ 
+ pub fn init(dt: &DeviceTree) {
+     let ns16550a_reg = dt
+diff --git a/riscv64/src/runtime.rs b/riscv64/src/runtime.rs
+index 9556c4d..20e80f3 100644
+--- a/riscv64/src/runtime.rs
++++ b/riscv64/src/runtime.rs
+@@ -6,18 +6,21 @@ use alloc::alloc::Layout;
+ use core::arch::asm;
+ use core::panic::PanicInfo;
+ 
+-use port::{print, println};
++use port::{iprint, iprintln};
+ 
+ #[unsafe(no_mangle)]
+ extern "C" fn eh_personality() {}
+ 
+ #[panic_handler]
+ fn panic(info: &PanicInfo) -> ! {
+-    print!("Panic: ");
++    // Through `iprint!` (2026-12-06): the panicking CPU may hold the
++    // print lock itself (a panic inside a `print!`), where a `print!`
++    // here would wait for its own holder.
++    iprint!("Panic: ");
+     if let Some(p) = info.location() {
+-        println!("line {}, file {}: {}", p.line(), p.file(), info.message());
++        iprintln!("line {}, file {}: {}", p.line(), p.file(), info.message());
+     } else {
+-        println!("no information available.");
++        iprintln!("no information available.");
+     }
+     abort();
+ }
+diff --git a/riscv64/src/uart16550.rs b/riscv64/src/uart16550.rs
+index 594d02f..c836004 100644
+--- a/riscv64/src/uart16550.rs
++++ b/riscv64/src/uart16550.rs
+@@ -2,7 +2,7 @@ use core::convert::TryInto;
+ use core::fmt::Error;
+ use core::fmt::Write;
+ 
+-use port::devcons::Uart;
++use port::console::Uart;
+ use port::fdt::RegBlock;
+ 
+ pub struct Uart16550 {
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index b9b8540..3481f5c 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -58,6 +58,7 @@ extern crate alloc;
+ #[cfg(not(test))]
+ core::arch::global_asm!(include_str!("l.S"), options(att_syntax));
+ 
++use port::iprintln;
+ use port::println;
+ 
+ use core::sync::atomic::Ordering;
+@@ -224,7 +225,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
+         Err(_) => None,
+     };
+ 
+-    // The console: COM1 16550 into port::devcons (the tolerant probe
++    // The console: COM1 16550 into port::console (the tolerant probe
+     // prints loudly if the uart is missing).
+     platform::devcons::init();
+ 
+@@ -324,6 +325,9 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
+     // no userland exists yet — and the epoch anchored to the counter
+     // (plan 09-04: nsec() and #c/bintime answer from it from here on).
+     platform::q35::rtc::init();
++    // The console's clock (2026-12-06, port::console): from here an
++    // `iprint!` bounds its wait for its lock by the TSC.
++    port::console::set_clock(&CONSOLE_CLOCK);
+ 
+     // The IOAPIC: MADT-driven (base + GSI base + the IntSrcOverride
+     // fold — D-06, zero hardcoded GSIs), every RTE masked for a known
+@@ -680,7 +684,7 @@ const BOOT_ENTRY: &[u8] = b"/amd64/init";
+ /// the INPUT lock drops (the INPUT→Console non-nesting rule).
+ #[cfg(dev_exec)]
+ fn cons_echo(bytes: &[u8]) {
+-    port::devcons::write_bytes(bytes);
++    port::console::write_bytes(bytes);
+ }
+ 
+ /// The exec-bootstrap prologue's outputs (17-02's split): the stashed
+@@ -699,6 +703,19 @@ pub(crate) struct ExecPrologue {
+ /// prints): the mb2 module stash reconciliation, the port-device hook
+ /// registrations, the ROOT env seed, and the devroot mount with its
+ /// root attach.  Runs entirely in the IF=0 boot window.
++/// The console's clock (`port::console`): what an `iprint!` bounds its
++/// wait for its lock by.  The TSC in microseconds at the rate the timer
++/// was armed with — the counter `#c/bintime` reads; `None` before the
++/// timer is armed and after an init that failed loudly, when the wait
++/// is one try.
++static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
++
++fn console_now_us() -> Option<u64> {
++    let hz = u128::from(platform::q35::timer::tsc_hz().filter(|hz| *hz > 0)?);
++    // u128: a counter a few hours up, times a million, overflows u64.
++    Some((u128::from(cpu::rdtsc()) * 1_000_000 / hz) as u64)
++}
++
+ /// One `#c/bintime` record — (nanoseconds since the epoch, ticks, Hz) —
+ /// read the way a program reads it: the file walked, opened and read
+ /// through the console device's own path (plan 09-04).
+diff --git a/x86_64/src/platform/q35/devcons.rs b/x86_64/src/platform/q35/devcons.rs
+index 8aa3e97..be6d7e0 100644
+--- a/x86_64/src/platform/q35/devcons.rs
++++ b/x86_64/src/platform/q35/devcons.rs
+@@ -1,7 +1,7 @@
+ // Racy to start.
+ 
+ use core::cell::SyncUnsafeCell;
+-use port::devcons::{Console, Uart};
++use port::console::{Console, Uart};
+ #[cfg(not(test))]
+ use port::println;
+ 
+diff --git a/x86_64/src/platform/q35/lapic.rs b/x86_64/src/platform/q35/lapic.rs
+index 20d77ba..359be27 100644
+--- a/x86_64/src/platform/q35/lapic.rs
++++ b/x86_64/src/platform/q35/lapic.rs
+@@ -30,6 +30,8 @@ use core::ptr::{read_volatile, write_volatile};
+ 
+ use crate::cpu;
+ 
++#[cfg(not(test))]
++use port::iprintln;
+ #[cfg(not(test))]
+ use port::println;
+ 
+@@ -257,7 +259,7 @@ impl Lapic {
+                     core::hint::spin_loop();
+                 }
+                 #[cfg(not(test))]
+-                println!(
++                iprintln!(
+                     "lapic: ICR delivery-status stuck (dest {apic_id:#x}, word {delivery:#x})"
+                 );
+             }
+diff --git a/x86_64/src/platform/q35/pci.rs b/x86_64/src/platform/q35/pci.rs
+index 50e82a1..89226e9 100644
+--- a/x86_64/src/platform/q35/pci.rs
++++ b/x86_64/src/platform/q35/pci.rs
+@@ -39,6 +39,8 @@ use port::virtio::{self, CommonCfg, PciCfg, Ring, RingMem};
+ 
+ use super::acpi::{Acpi, McfgEntry};
+ 
++#[cfg(dev_ether)]
++use port::iprintln;
+ #[cfg(not(test))]
+ use port::println;
+ 
+@@ -1446,7 +1448,7 @@ pub fn virtio_net_irq() {
+                     Some(Err(msg)) => {
+                         state.faults += 1;
+                         if state.faults == 1 {
+-                            println!("virtio-net: device fault: {msg}");
++                            iprintln!("virtio-net: device fault: {msg}");
+                         }
+                         break;
+                     }
+@@ -1507,7 +1509,9 @@ pub fn virtio_net_irq() {
+                             // recycle the page below, skip the ingress.
+                             state.faults += 1;
+                             if state.faults == 1 {
+-                                println!("virtio-net: device fault: rx frame {frame_len} over cap");
++                                iprintln!(
++                                    "virtio-net: device fault: rx frame {frame_len} over cap"
++                                );
+                             }
+                         } else {
+                             // SAFETY: the page is driver-owned (kaddr
+@@ -1536,7 +1540,7 @@ pub fn virtio_net_irq() {
+                     Some(Err(msg)) => {
+                         state.faults += 1;
+                         if state.faults == 1 {
+-                            println!("virtio-net: device fault: {msg}");
++                            iprintln!("virtio-net: device fault: {msg}");
+                         }
+                         RxStep::Stop
+                     }
+@@ -1609,7 +1613,7 @@ pub fn virtio_net_irq() {
+         // the hot path.
+         state.link_reported = true;
+         let status = mmio_read16(state.devcfg + 6);
+-        println!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
++        iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
+     }
+ }
+ 
+diff --git a/x86_64/src/platform/q35/timer.rs b/x86_64/src/platform/q35/timer.rs
+index 2c44376..2f15b62 100644
+--- a/x86_64/src/platform/q35/timer.rs
++++ b/x86_64/src/platform/q35/timer.rs
+@@ -12,6 +12,8 @@
+ use core::cell::SyncUnsafeCell;
+ use core::sync::atomic::{AtomicU64, Ordering};
+ 
++#[cfg(not(dev_exec))]
++use port::iprintln;
+ #[cfg(not(test))]
+ use port::println;
+ 
+@@ -265,11 +267,10 @@ pub fn tsc_hz() -> Option<u64> {
+ ///   per-CPU current_proc can name a proc now Running on a sibling, the
+ ///   05-22 double-run tear class) on BOTH CPUs.
+ ///
+-/// Printing from IRQ context is safe only because post-boot nothing
+-/// else holds the Console lock (the aarch64 timer.rs doctrine: the
+-/// idle loop prints nothing).  Under dev_exec that invariant ENDS —
+-/// syscall context takes the Console MCS lock (devcons writes), so the
+-/// tick println is cfg-gated OFF there (Pitfall 8, the aarch64
++/// The tick's line is an `iprint!` (2026-12-06, port::console): it takes
++/// the interrupt path's own tried lock, never the print lock, so it rests
++/// on no "post-boot nothing else holds the Console lock" invariant.  It
++/// stays cfg-gated OFF under dev_exec (Pitfall 8, the aarch64
+ /// exec-profile precedent): the tick's dev_exec arms are the timeout
+ /// sweep and the preemption instead, and the wire stays quiet.
+ pub fn tick() {
+@@ -304,7 +305,7 @@ pub fn tick() {
+     };
+     #[cfg(not(dev_exec))]
+     if cpu0 && prev % PRINT_EVERY == 0 {
+-        println!("tick {}", prev / PRINT_EVERY);
++        iprintln!("tick {}", prev / PRINT_EVERY);
+     }
+     // The exec-profile arms (the aarch64 tick's dev_exec block, re-keyed):
+     // the timeout sweep (alarm expiry + sleep wakes) — CPU 0 only, on the
+diff --git a/x86_64/src/runtime.rs b/x86_64/src/runtime.rs
+index e1085c0..9af80e9 100644
+--- a/x86_64/src/runtime.rs
++++ b/x86_64/src/runtime.rs
+@@ -4,15 +4,19 @@ extern crate alloc;
+ 
+ use alloc::alloc::Layout;
+ use core::panic::PanicInfo;
+-use port::println;
++use port::iprintln;
+ 
+ #[panic_handler]
+ pub fn panic(info: &PanicInfo) -> ! {
+     // LOUD (the aarch64 runtime shape): a silent panic loop once hid a
+     // failed bootfs mount behind a motionless serial line (14-05
+     // bring-up) — the panic message IS the boot's diagnosis, on the
+-    // same wire every gate asserts.
+-    println!("{info}\n");
++    // same wire every gate asserts.  Through `iprint!` (2026-12-06): the
++    // panicking CPU may hold the print lock itself (a panic inside a
++    // `print!`) or another may be wedged inside one — either way a
++    // `print!` here would wait for its own holder and the report never
++    // reach the wire.
++    iprintln!("{info}\n");
+     #[allow(clippy::empty_loop)]
+     loop {}
+ }
+diff --git a/x86_64/src/smp.rs b/x86_64/src/smp.rs
+index 8338693..d559dc0 100644
+--- a/x86_64/src/smp.rs
++++ b/x86_64/src/smp.rs
+@@ -40,6 +40,8 @@ use std::boxed::Box;
+ 
+ use port::smp::{self, SmpArch};
+ #[cfg(not(test))]
++use port::iprintln;
++#[cfg(not(test))]
+ use port::println;
+ 
+ use crate::cpu;
+@@ -378,7 +380,7 @@ fn send_resched_ipi(cpu: usize) {
+         Some(id) => lapic::send_ipi(id, RESCHED_VECTOR),
+         None => {
+             #[cfg(not(test))]
+-            println!("smp: resched ipi to unregistered cpu {cpu} skipped")
++            iprintln!("smp: resched ipi to unregistered cpu {cpu} skipped")
+         }
+     }
+ }
+diff --git a/x86_64/src/trap.rs b/x86_64/src/trap.rs
+index b28839a..86b4bac 100644
+--- a/x86_64/src/trap.rs
++++ b/x86_64/src/trap.rs
+@@ -910,18 +910,21 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
+     // forever (observed live at 13-03 bring-up: a 6 MiB serial storm
+     // from one #GP) — the dump-and-park is the aarch64 trap() doctrine,
+     // and the boot-test gate then fails with a small readable capture
+-    // instead of a log flood.
+-    crate::println!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
++    // instead of a log flood.  Every line is an `iprint!` (2026-12-06):
++    // this CPU may itself hold the print lock — a fault inside a
++    // `print!`, an NMI landing inside a handler — where a `print!` would
++    // wait for its own holder and the dump never reach the wire.
++    crate::iprintln!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
+     match vector {
+         2 => {}
+         8 => {}
+-        _ => crate::println!("frame: {trap_frame:#x?}"),
++        _ => crate::iprintln!("frame: {trap_frame:#x?}"),
+     }
+     // The table this CPU was translating through, and whose proc it was
+     // running: a kernel fault on a mapped address is nearly always the
+     // wrong root page in CR3.
+     let pid = crate::proc::current().map(|p| p.pid).unwrap_or(0);
+-    crate::println!("cpu {} cr3={:#x} pid {}", port::smp::current_cpu_id(), crate::proc::read_cr3(), pid);
++    crate::iprintln!("cpu {} cr3={:#x} pid {}", port::smp::current_cpu_id(), crate::proc::read_cr3(), pid);
+     // A fault on the guard page below a kernel stack names its cause
+     // (kstack.rs): the current proc ran off the bottom of its stack.
+     // The first fault's own frame push lands in the guard page too, so
+@@ -935,16 +938,16 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
+             v
+         };
+         match crate::proc::current() {
+-            Some(p) if crate::kstack::is_guard(cr2 as usize) => crate::println!(
++            Some(p) if crate::kstack::is_guard(cr2 as usize) => crate::iprintln!(
+                 "kernel stack overflow: pid {} ({}) ran off the bottom of its kernel stack (guard page {cr2:#x})",
+                 p.pid,
+                 p.name_str()
+             ),
+-            _ if vector == 14 => crate::println!("faulting address {cr2:#x}"),
++            _ if vector == 14 => crate::iprintln!("faulting address {cr2:#x}"),
+             _ => {}
+         }
+     }
+-    crate::println!("kernel halted");
++    crate::iprintln!("kernel halted");
+     loop {
+         // SAFETY: hlt faults nowhere and parks until an interrupt; the
+         // interrupt path iretq's back here (an exception at boot is
+@@ -984,6 +987,10 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
+         return;
+     }
+     port::smp::count(port::smp::CpuEvent::Interrupt);
++    // Inside the handler (port::console): from here to the EOI a `print!`
++    // would wait on the print lock against a CPU wedged inside one — it
++    // is a panic, and the path here is `iprint!`.
++    port::console::enter_interrupt();
+     // Set by the tick/resched arms; serviced after the EOI below.
+     let mut resched = false;
+     match vector {
+@@ -1015,9 +1022,13 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
+         v if crate::platform::q35::pci::virtio_irq_vector() == Some(v) => {
+             crate::platform::q35::pci::virtio_net_irq();
+         }
+-        _ => crate::println!("unhandled IRQ {vector}"),
++        _ => crate::iprintln!("unhandled IRQ {vector}"),
+     }
+     crate::platform::q35::lapic::eoi();
++    // Cleared before anything that may leave the handler: preempt() may
++    // switch away, and the scheduler's continuation is thread context —
++    // its prints take the print lock like any other.
++    port::console::leave_interrupt();
+     if resched {
+         // preempt() gates internally on the flag (SMP-03): only a
+         // ring-3 interruption on THIS CPU reschedules.
