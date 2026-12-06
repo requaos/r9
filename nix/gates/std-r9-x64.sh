@@ -207,7 +207,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — and /bin/semrace — semacquire and semrelease under contention (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 

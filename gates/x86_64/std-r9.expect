@@ -105,6 +105,20 @@
 #      whole-capture pass counts the 12 `ok` lines and refuses a `FAIL`.
 #      (A lost wake here is a stage's TIMEOUT, never a wrong line: the
 #      queue's own checks are `xtask`'s `futex_waiters`, on the host.)
+#   4e2. semacquire(2) and semrelease(2) under contention (found 2026-12-06,
+#      CI's quick gate under TCG): /bin/semrace, a RAW program, runs four
+#      processes on one semaphore word for 2,000 acquire/release cycles
+#      each, and three counts are its answer — the word back at 1, nobody
+#      ever two inside (overlap), all four finished.  The kernel's
+#      canacquire was a load, a test and a store where the donor's is a
+#      cmpswap, so two processes took one unit; and its wake skipped a
+#      waiter that had not slept yet, so a process slept for good.  In a
+#      held guest rio's C pool had handed one block to two threads, and
+#      this program on that kernel, pinned and loaded, answered `word 2
+#      overlap 21800 finished 3 of 4`, `word 1 finished 1 of 4`, and
+#      once a wedge; with both fixed it passed every run.  The races
+#      need a starved processor and are not looked for here: the leg
+#      holds the program to its counts.  Its stages are its own lines.
 #   4f. std::time (plan 09-10, STD-06): /bin/timetest, the image's seventh
 #      r9-built member (its fifth with std), runs 11 named checks on the
 #      kernel's two clocks: `Instant` is the processor's time-stamp counter
@@ -240,7 +254,8 @@
 # 15, alloctest's 12, and the sweep's 2,176 `spawn` lines, each alone on
 # its line (the
 # definition's echo carries the words inside a longer line, and is not
-# counted).
+# counted).  semrace's stages are presence assertions too, with one
+# refusal over the capture: no `semrace: FAIL` line.
 #
 # Env (exported by nix/gates/std-r9-x64.sh — the flake app):
 #   R9_QEMU      default qemu-system-x86_64
@@ -552,6 +567,19 @@ stage sync-pass {synctest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exite
 set timeout 120
 stage sync-prompt {% }
 
+# --- 4e2. semacquire and semrelease under contention ---------------------
+# Four processes on one semaphore word (libc `Lock`'s two calls).  With
+# exclusion holding, every pass of the word is a context switch, and a
+# process left asleep is the `finished` count.  The stages are the
+# program's own lines: its start, its three counts, its PASS.
+slow "/bin/semrace"
+set timeout 600                    ;# 8,000 handoffs, TCG-sized
+stage semrace-begin {semrace: 4 processes, 2000 cycles each, one word}
+stage semrace-counts {semrace: word 1 held 0 overlap 0 acquires 8000 releases 8000 finished 4 of 4 in [0-9]+ ns}
+stage semrace-pass {semrace: PASS\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage semrace-prompt {% }
+
 # --- 4f. std::time (plan 09-10, STD-06) -----------------------------------
 # The kernel's two clocks through the std: Instant is the TSC at the rate
 # the kernel publishes in the Tos, and SystemTime is #c/bintime's
@@ -846,6 +874,13 @@ if {[string first "synctest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: sync ok — 12 checks over the futex-shaped locks on rendezvous, none failed"
+# semrace's refusal: its stages are presence assertions, and a FAIL line
+# anywhere in the capture is one.
+if {[string first "semrace: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a semrace count failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: semrace ok — the word, who is inside, and that everyone finished"
 # timetest's count, the same way: each of its 11 checks printed its `ok`
 # line, and none printed a FAIL.  (A name here holds digits too —
 # `systemtime-past-2020` — where the other legs' do not.)
@@ -912,5 +947,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

@@ -125,6 +125,15 @@ path = "/amd64/bin/synctest"
 source = "rust"
 from = "target/std/x86_64/synctest.aout"
 
+# semacquire(2) and semrelease(2) under contention (raw program, both
+# architectures): four processes on one semaphore word, and three counts —
+# the word, who is inside, that everyone finishes.  Built by the same step
+# as rhello.
+[[file]]
+path = "/amd64/bin/semrace"
+source = "rust"
+from = "target/std/x86_64/semrace.aout"
+
 # std::time on the TSC and #c/bintime (plan 09-10, STD-06): Instant at the
 # rate the kernel publishes, SystemTime from the binary time, and the
 # timed waits they make work.  Built by the same step as rhello.
