@@ -85,7 +85,7 @@ The single-process exec path is now a small preemptive multi-process system: per
 - **Tick round-robin (D-13):** `proc::preempt()` from the timer tick acts only when the current proc is Running (i.e. the IRQ interrupted EL0); `reschedule()` then stashes the live frame (CURFRAME) into the current proc, marks it Ready, and installs the next Ready proc — current pointer + CURKSTACK + CURFRAME + TTBR0 as one PROC_TABLE-locked step — printing one `sched: switch old->new` marker per switch (marker-not-order evidence).  The trap tail's CURFRAME reload returns to the NEW process: IRQ-from-EL0 + return-to-a-different-process is exercised, not deferred to Phase 5.
 - **swtch (rewritten):** the pre-existing aarch64 swtch.S was never called and could not round-trip (it pushed x19..x30 in the same order it popped them — on a descending stack every register resumed from a different slot — and sourced SPSR/ELR from stack garbage via a trailing eret).  It is now a symmetric struct save/restore against `swtch::Context` ending in `ret`, used ONLY for kernel-context (blocked mid-syscall) switches; EL0 entry/exit never rides swtch.
 - **Blocking syscalls (the machinery 04-08's notes and Phase 5's real init stand on):** AWAIT marks the proc Blocked and `proc::sched()` swtch'es into the scheduler context (`sched_loop` on the legacy interrupt stack, seeded on first use).  The sched loop's `pick_next` applies the same locked CURKSTACK + CURFRAME + TTBR0 + current swap BEFORE resuming a proc, then resumes a blocked-mid-syscall proc via swtch (its saved `Proc.context`) or any other Ready proc via `trap::trap_return(frame)` — the only EL0 entry.  Nothing Ready → wfi with IRQs briefly unmasked; the post-wfi re-scan dispatches.
-- **RFORK(19)** (`proc::rfork_clone`): donor sysrfork flag validation (rejects (RFFDG|RFCFDG), (RFNAMEG|RFCNAMEG), (RFENVG|RFCENVG) together, and RFMEM|RFNOWAIT without RFPROC); RFPROC required, supported bits ⊆ {RFPROC, RFMEM, RFFDG, RFNOWAIT, RFREND}, everything else a loud -1 errstr.  The child gets a fresh proc (new kstack + root table), an EAGER page-for-page copy of every user mapping (no COW, no shared writable pages — T-04-15; the donor's RFMEM share-semantics is deliberately not honoured), a dup'd fd table (fresh Chan values — `Chan::dup`), mirrored segment records + paqfs byte source, and a copy of the parent's live frame on its own kstack with x0=0 (donor forkchild).  Parent's wire result is the child pid.
+- **RFORK(19)** (`proc::rfork_clone`): donor sysrfork flag validation (rejects (RFFDG|RFCFDG), (RFNAMEG|RFCNAMEG), (RFENVG|RFCENVG) together, and RFMEM|RFNOWAIT without RFPROC); RFPROC required, supported bits ⊆ {RFPROC, RFMEM, RFFDG, RFNOWAIT, RFREND, and r9's own RFSTACK since plan 09-16}, everything else a loud -1 errstr.  The child gets a fresh proc (new kstack + root table), the parent's user mappings — each a fresh eager copy (no COW: T-04-15) except that under `RFMEM` the data and bss pages are shared (plan 09-05), a `shared`-class segment is shared by every fork (plan 09-05b) and under `RFSTACK` so are the stack pages (below) — a dup'd fd table (fresh Chan values — `Chan::dup`), mirrored segment records + paqfs byte source, and a copy of the parent's live frame on its own kstack with the first argument register 0 (donor forkchild; under `RFSTACK` its stack pointer is the call's second argument instead).  Parent's wire result is the child pid.
 - **AWAIT(47)/EXITS wait records:** EXITS (unless the child was rfork'd RFNOWAIT) posts a wait record into the parent's PROC_TABLE slot queue and wakes a Blocked parent (Blocked → Ready); AWAIT consumes records in post order and formats the Plan-9-shaped `{pid} 0 0 0 "{msg}"` message into the validated user buffer, blocking via `sched()` when a child is still live and erroring `no children` otherwise.  EXITS of the last active proc keeps the 04-06 all-exited marker + clean wfi halt; otherwise it frees (kstack LAST — the swtch save writes only the table-resident context, never the freed stack) and hands off to the sched loop.
 - **Arg-width discipline (donor-faithful):** 7c materialises int/uint-width arguments with a 32-bit store into the 8-byte slot, leaving the upper half as stack garbage — the donor's `va_arg` reads only the slot's low half for a 4-byte type (9front arm64/include/u.h: `sizeof(mode)==4` selects `((mode*)list)[-2]`), so handlers mask int-width args to 32 bits (await's buflen, errstr's n, rfork's flag, the fd args, open's mode).  Caught by the first virtmulti run: await's buflen arrived as `0x7fff0000007f`.  ERRSTR(41) joined the dispatch table for libc's `%r` (rerrstr calls it twice) — a measured caller, not a guessed one.  **`long` is 32-bit in Plan 9 C on every arch (7c `SZ_LONG=4`; only `vlong` is 64-bit), so pread/pwrite's `long n` is masked too (05-01)** — the D-15 stacksmoke's deep recursion left pointer garbage in the reused stack pages and the unmasked n read as a ~128 TiB write, failing validation and silently dropping print() output; shallow stacks never saw it (fresh demand-paged pages are zeroed).
 - **virtmulti profile:** `aarch64/lib/config_virtmulti.toml` is byte-identical KERNEL config to virtexec (same `dev = ["exec"]` cfg, same initrd); only the xtask assertion set differs, selected by config NAME (documented beside the BootTestStep selection idiom).  The staged init rforks child A (exec /hello) + child B (exec /smokefork) and awaits both; smokefork verifies /hello's R_MAGIC header via open/pread/close (fd-ops smoke) then rforks + awaits its own child.  Assertions: banner → exec entry → init print (ordered), then the five smoke markers EACH AT LEAST ONCE + ≥ 1 `sched: switch` line (unordered, D-13), then all-exited — plus the always-on negative scan.
@@ -272,15 +272,19 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   chain's own `/tmp` is paqfs, which has no create.
 - **The entry point** (`pal/r9/rt.rs`): module assembly, the first byte of
   the text segment (0x200028), calling the C `main` rustc generates.
-- **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`, plan 09-08): a thread is a
-  process the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT)` — the heap and
-  the statics shared by physical page (the kernel moves every member's
-  break together when one grows it), no wait record to the parent.  Its
-  stack is a `memory` segment the kernel places at the top of the heap's
-  room, a read-only page below it as the guard; the fork copies both, and
-  the spawner lets its own copies go.  The child returns from the `rfork`
-  on a copy of the spawner's stack, and a naked trampoline switches it to
-  its own with a packet in a register.  A join is that packet on the
+- **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`, plan 09-08; `RFSTACK`,
+  plan 09-16): a thread is a process the std forks with
+  `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — the heap and the statics shared
+  by physical page (the kernel moves every member's break together when
+  one grows it), no wait record to the parent, and (r9's own flag) the
+  spawning thread's stack pages shared too, so a `thread::scope`'s thread
+  reads the frame that lent it what it borrowed.  Its stack is a `memory`
+  segment the kernel places at the top of the heap's room, a read-only
+  page below it as the guard; the fork copies both, and the spawner lets
+  its own copies go.  The child does not return from the `rfork`: the
+  kernel starts it on its own stack's top — the `rfork`'s second argument
+  — at the entry the spawn named, with the packet in a register.  A join
+  is that packet on the
   shared heap: the joiner parks on the kernel's rendezvous (symmetric —
   whichever comes second wakes the first), and the thread's last step says
   it is done, freeing the packet if nobody waits.  Thread-locals: a
@@ -288,7 +292,8 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   bytes of the thread's own Tos page (the kernel writes nothing there; two
   host tests pin it), the family's destructors in one list and run at a
   thread's exit.  A panicking thread dies alone.  The gate's leg is
-  `/bin/thrtest` (sixteen checks); its last is a
+  `/bin/thrtest` (twenty checks, four of them a scoped thread writing and
+  reading its spawner's frame); its last is a
   detached thread descending past its guard: the kernel names its death by
   the pid the program printed, and the family goes on to pass.
 - **Sync** (`pal/r9/futex.rs`, `pal/r9/waiters.rs`, plan 09-09): `std`'s

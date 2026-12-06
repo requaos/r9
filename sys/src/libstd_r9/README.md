@@ -90,16 +90,20 @@ until then `IsTerminal` reaches each
 type's descriptor its own way.  The example `fstest` is the gate's leg
 (32 checks), run against a `ramfs` the gate mounts on `/tmp`.
 
-**Threads (plan 09-08, STD-04).**  `std::thread` and `thread_local!`
-work: a thread is a process the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT)`
-— the family shares its heap and its statics, and the fork copies the
-stack a thread is spawned from: a `thread::scope`'s thread borrows the
-heap and the statics as upstream means it to, and a local of the
-spawner's stack only as a copy it never sees (nettest's burst measured
-it — a barrier on that stack was two); each thread has a stack of
-its own (a `memory` segment with a read-only guard page below it) and a
-thread-local table of its own, found through the pointer in the top of
-its Tos page; a join is a rendezvous on a packet of the shared heap; a
+**Threads (plan 09-08, STD-04; the spawner's stack shared since plan
+09-16).**  `std::thread` and `thread_local!` work: a thread is a process
+the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — `RFSTACK` is
+r9's own — the family shares its heap and its statics, and the spawning
+thread's stack pages are the thread's too: a `thread::scope`'s thread
+borrows the heap, the statics and the locals of the spawner's stack as
+upstream means it to (until plan 09-16 the fork copied that stack, and a
+local was a copy the thread never saw — nettest's burst measured it, a
+barrier on that stack was two; thrtest's four scope checks measure it the
+other way now); each thread has a stack of its own (a `memory` segment
+with a read-only guard page below it, which the kernel starts the thread
+on) and a thread-local table of its own, found through the pointer in the
+top of its Tos page — the one page of the spawner's stack that stays its
+own copy; a join is a rendezvous on a packet of the shared heap; a
 thread that panics dies alone while its joiner waits.
 `available_parallelism` reads `#c/sysstat` — Plan 9's file (cons(3))
 since 2026-12-04: one line per processor, ten numbers each, and nothing

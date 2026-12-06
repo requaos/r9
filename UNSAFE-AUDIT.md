@@ -964,8 +964,8 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`; 31 since `09-11`: `exec` and `pipe`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`; 11 since `09-11`: `exec`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
-| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of; since `09-11` a child's fork and exec) | 3 (17 since `09-08`; 19 since `09-11`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`; 31 since `09-11`: `exec` and `pipe`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`; 11 since `09-11`: `exec`; 12 since `09-16`: the naked `rfork_stack`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of; since `09-11` a child's fork and exec; since `09-16` the fork that starts a thread on the stack of its own) | 3 (17 since `09-08`; 19 since `09-11`; 18 since `09-16`: the trampoline's block went with it) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature; 4 since `09-16`: the naked trampoline is gone) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
 | `alloc/r9.rs` — dlmalloc over `brk` and, since `09-17`, a process's large buffers in one shared segment: the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary; 12 since `09-17`) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`; 3 since `09-17`: `Sync` for the arena's cell), 1 extern block (`_end`) | the same |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 (4 since `09-11`: `setenv` and `unsetenv`, by std's signature) | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
@@ -975,7 +975,7 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
 the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below;
 60 blocks, 25 fns and 5 impls since plan `09-09`, below; 66 blocks and 28 fns since
-plan `09-11`, below; 73 blocks and 6 impls since plan `09-17`, below) —
+plan `09-11`, below; 65 blocks and 28 fns since plan `09-16`, below; 72 blocks and 6 impls since plan `09-17`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -1394,7 +1394,39 @@ What it leaves open (none of it corruption observed; each is a limit of this pla
 the plan's summary): a scoped thread's borrow of a local of the stack it was spawned
 from is a copy — the fork copies the stack while it shares the heap — which upstream
 `std::thread::scope` does not mean; and no socket has a timeout, non-blocking mode or
-a resolved name.
+a resolved name.  (The first is closed by the thread-stack delta below; the second
+stands.)
+
+### Thread-stack delta — a thread on the spawner's stack (`RFSTACK`; Phase 9, 2026-12-05; `09-16`)
+
+Measured on the tree with plan 09-16 by the same scanner (`sites`, `undocumented` — the
+last empty; `cargo xtask test`, below).  The floors are the five they were; two of them
+moved, and by one construct each.
+
+- **`pal/r9/raw.rs`** (31 blocks — unchanged, 11 → 12 unsafe fns): `rfork_stack`, the
+  naked `unsafe extern "C"` fn a thread's fork stands on — the trap with the flag and
+  the stack pointer the child starts on, the entry and the packet in two registers the
+  child keeps.  A naked fn holds a `naked_asm!` and no unsafe block; its contract is a
+  `# Safety` section.  Its number and arguments take the wire form of the five wrappers
+  below it: the number in `rbp`, the arguments on the stack after the return address.
+- **`pal/r9/rt.rs`** (19 → 18 blocks, 5 → 4 unsafe fns, 2 unsafe impls — unchanged):
+  the raw half of a spawn.  The naked trampoline `r9_thread_start` and its block in the
+  child's return are gone — the kernel starts the child on its own stack — and the
+  spawn's call is `raw::rfork_stack` (the one block); `thread_entry` stays the unsafe
+  fn the child enters.
+- **The example** (`sys/src/libstd_r9/examples/thrtest`, the gate's leg) is a program
+  with `std`, not a floor: it holds no `unsafe` at all; its four checks are plain.
+- **The overlay's totals**: one unsafe block fewer and the unsafe fns net unchanged —
+  66 blocks and 28 fns before the plan, 65 and 28 with it alone; 72 unsafe blocks, 28
+  unsafe fns, 6 unsafe impls, 1 extern block and 1 `global_asm!` on the tree with the
+  allocator's delta (`09-17`, next) too.
+- **The kernel** (the plan's kernel half, on its branch and shown as a diff for the
+  owner's word, as `port`'s rule is: `port/src/rfork.rs`, `x86_64/src/syscall.rs`,
+  `x86_64/src/proc.rs`, `x86_64/src/swap_arch.rs`, `x86_64/src/exec.rs` and the three
+  aarch64 files beside them): `RFSTACK` is one flag bit more in each arch's supported
+  mask and a second argument read off the wire; the fork's walk shares the stack pages
+  where it copied them, and two tests pin it.  No `unsafe` was added or moved in any
+  of them.
 
 ### Allocator delta — `std::alloc`'s large buffers in one shared segment (Phase 9, 2026-12-06; `09-17`)
 
@@ -1412,7 +1444,9 @@ added: the plan's one overlay file is the allocator's floor, which grew.
 - **The example** (`sys/src/libstd_r9/examples/alloctest`, the gate's leg) is a program
   with `std`, not a floor: it holds no `unsafe` at all.
 - **The overlay's totals**: 73 unsafe blocks, 28 unsafe fns, 6 unsafe impls, 1 extern
-  block, 1 `global_asm!` — 66 blocks and 5 impls after plan 09-12.
+  block, 1 `global_asm!` — 66 blocks and 5 impls after plan 09-12, and 72 blocks on a
+  tree with the thread-stack delta (`09-16`, above) too, the one block it took out of
+  `rt.rs`.
 - **The kernel**: no kernel byte changed.  The arena is `segattach` and `segfree` as the
   kernel has them (the attached-segment delta below, `09-05`).
 
