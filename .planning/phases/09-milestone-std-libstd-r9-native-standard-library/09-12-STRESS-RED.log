@@ -1,0 +1,154 @@
+# Plan 09-12 — the stress after the landing: three defects in devip, as the guests were held and read and as their host pins ran red (2026-12-05)
+
+Guests: the chain image with the scratch program tcpstress (never a member of the image),
+q35, -smp 2, 1024M, KVM, the loopback venue bound through #I0 by the driver.  A boot that
+went silent was HELD under the gdb stub (net-stress-hold.expect under qemu-gdb-wrapper.sh)
+and read with gdb 17.2 from the store: netdump.py (every process and where a blocked one
+sits, the conversations, the waiter sets) and socks-all.py / a tuples reading (every live
+socket).  The lines below are copied from those readings; nothing is typed from memory.
+The host pins: cargo test -p port --lib -- devip_tests::<name>, on the tree before each fix.
+
+The kernels are named by what each had: main's kernel with K1 and K2 fixed (b9da6f6's tree),
+and the fixes stacked on it (194987d the first, 12440e3 the second, 8ba6085 the third).
+
+## S1 — a connect on a reused local port lost its four-tuple to a lingering socket
+
+### The guest (the tuple hunt, tup-new-4: main's kernel with K1 and K2 fixed)
+
+    tcp sockets by state: {'TimeWait': 378, 'SynSent': 1, 'Listen': 128}
+    socket 128: SynSent local_port=61863 remote_port=65535 timer=smoltcp::socket::tcp::Timer::Retransmit{expires_at: smoltcp::time::Instant {micros: 15610000}} local=
+       lingering sockets of the peer side on these two ports (local=65535 remote=61863): 1 [364]
+          socket 364: state=TimeWait local_port=65535 remote_port=61863 timer=smoltcp::socket::tcp::Timer::Close{expires_at: smoltcp::time::Instant {micros: 10600000}}
+
+    (socket 128: the client, SynSent, its retransmission timer armed for 15.61 s; socket 364:
+    the server's socket of the connection before, TimeWait on the same pair the other way
+    round, closing at 10.60 s: the SYN and three retransmissions (1 + 2 + 4 + 8 s) went to
+    it, and the fourth retransmission landed once it had aged out.)
+
+### The pin, red on the tree before the fix (fix-red.log)
+
+    pin (tuple) DEBUG: lingering handle SocketHandle(0) the new conv's socket None the set [("SocketHandle(0)", "TimeWait")]
+    thread 'devip_tests::tcp_connect_on_a_lingering_four_tuple_takes_the_tuple_over' (633845) panicked at port/src/devip_tests.rs:2039:5:
+    pin (tuple): the lingering socket left the linger list ? lingering=true in_set=1 parked=1465265 the connect answered Err("connection timed out")
+    test devip_tests::tcp_connect_on_a_lingering_four_tuple_takes_the_tuple_over ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 342 filtered out; finished in 2.00s
+
+### The second pin, red on the FIRST form of the fix — it looked one way round (fix1b-red.log)
+
+    test devip_tests::tcp_connect_on_a_lingering_four_tuple_takes_the_tuple_over ... ok
+    test devip_tests::tcp_connect_takes_the_four_tuple_over_from_the_peer_side_too ... FAILED
+    thread 'devip_tests::tcp_connect_takes_the_four_tuple_over_from_the_peer_side_too' (720861) panicked at port/src/devip_tests.rs:2136:5:
+    pin (tuple): the other side's lingering socket left the linger list ? lingering=1 in_set=2 the connect answered Ok(())
+    test result: FAILED. 73 passed; 1 failed; 0 ignored; 0 measured; 270 filtered out; finished in 0.01s
+
+## S2 — a wake reached one waiter of a conversation, not every
+
+### The guest (`two`, 300 rounds, on the kernel with S1 fixed: two boots, both at round 0)
+
+    tm-new-two-1.log: tcpstress: FAIL two i=0: a reader never returned (first: false, second: true)
+    tm-new-two-2.log: tcpstress: FAIL two i=0: a reader never returned (first: false, second: true)
+
+### The pin, red on the tree before the fix (fix2-red.log)
+
+    thread 'devip_tests::a_socket_wake_reaches_every_waiter_of_the_conv' (650651) panicked at port/src/devip_tests.rs:728:5:
+      left: [12]
+     right: [11, 12]
+    test devip_tests::a_socket_wake_reaches_every_waiter_of_the_conv ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 343 filtered out; finished in 0.00s
+
+## S3 — a connect whose peer had closed already slept to its deadline
+
+### The plain series on the kernel with S1 and S2 fixed (fixes2-eph-series.out: 19 passed, 1 hung of 20)
+
+    run 9 HANG rc=1 last: tcpstress: ephemeral i=6500 t=17350ms connect=[4643/1856/1/0/0/0] read=[4053/2444/3/0/0/0]
+    SUMMARY fixes2-eph kernel=/nix/store/fz3ln065apamrh6jmzchl64d7ra9z3m7-r9-kernel-x64-6e03665 args=(20000 ephemeral) pass=19 failed=0 hung=1 bad=0 of 20
+
+    the capture's last progress line (fixes2-eph-9.log):
+    tcpstress: ephemeral i=6500 t=17350ms connect=[4643/1856/1/0/0/0] read=[4053/2444/3/0/0/0]
+
+    and once before, on the first form of S1's fix, at i=9500 (fix1-eph-1.log):
+    tcpstress: ephemeral i=9500 t=26213ms connect=[7703/1797/0/0/0/0] read=[4289/5211/0/0/0/0]
+
+### The held guest (the hold loop's boot 5, on the kernel with S1 and S2 fixed; netdump.py)
+
+    pid 11 slot 4 Blocked   kproc=false blk_kernel=true wake_pending=0 family=core::option sleep_until=0 alarm_at=0 name='S?\x00?T?\x00?S'
+            +256 port::devip::proto::connect_proto + 8901 in section .text
+    pid 12 slot 5 Blocked   kproc=false blk_kernel=true wake_pending=0 family=core::option sleep_until=0 alarm_at=0 name='?\x00?S?\x00?S?'
+            +256 port::devip::listen_open + 1705 in section .text
+    tcp    0 inuse=1 Announced  l=127.0.0.1!52504 r=any!0 headers=0 sock=0(none) sel=Loopback announcer=core::option::Op dataq=0 hangup=core:: waiters=[12]
+    tcp    1 inuse=1 Connecting l=127.0.0.1!35454 r=127.0.0.1!51274 headers=0 sock=1(some: handle below) sel=Loopback announcer=core::option::Op dataq=0 hangup=core:: waiters=[11]
+      NET_WAITERS   pids=[11, 12] dropped=0
+      PENDING_WAKES pids=[] dropped=0
+      NET_DEADLINE=0xffffffffffffffff  STACK_DEBT=0
+
+### The same guest's sockets (socks-all.py: 130 live — 128 Listen, and these two)
+
+    storages: ptr=0xffffffff859f6000 cap=-1 len=4054   [alloc::raw_vec::RawVec<smoltcp::iface::socket_set::SocketStorage, alloc::alloc::Global> {inner: al
+    linger (1): [1412]
+    handle 1412: Tcp
+       tcp state=FinWait2 rx_len=0 tx_len=0 rx_fin=false rx_waker=core: tx_waker=core:
+    handle 1429: Tcp
+       tcp state=CloseWait rx_len=777 tx_len=0 rx_fin=true rx_waker=core: tx_waker=core:
+
+    local_seq_no=smoltcp::wire::tcp::SeqNumber (-1056933480)
+    remote_seq_no=smoltcp::wire::tcp::SeqNumber (-258692181)
+    remote_last_ack=core::option::Option<smoltcp::wire::tcp::SeqNumber>::Some(smoltcp::wire::tcp::SeqNumber (-258692181))
+    local_seq_no=smoltcp::wire::tcp::SeqNumber (-258692181)
+    remote_seq_no=smoltcp::wire::tcp::SeqNumber (-1056934257)
+    remote_last_ack=core::option::Option<smoltcp::wire::tcp::SeqNumber>::Some(smoltcp::wire::tcp::SeqNumber (-1056933480))
+
+    (1412, the server's socket of one connection: FinWait2, in the linger list; 1429, its
+    client's: CloseWait, 777 bytes received and unread, the FIN in.  Their sequence numbers
+    are each other's: 1429's remote_seq_no is 777 short of 1412's local_seq_no.  The client,
+    pid 11, sits in tcp_connect_wait on conv 1 with this socket; the server thread, pid 12,
+    is in its NEXT accept, on conv 0's next port.)
+
+    A reading withdrawn at this point: the set's `len=4054` was taken for thirty leaked
+    accept pools.  smoltcp's set keeps the holes of removed sockets for reuse (socket_set.rs:
+    `add` takes the first empty slot, `remove` leaves one); 4,054 was the TimeWait population's
+    high-water mark, and the live sockets were 130.
+
+### The pin, red on the tree before the fix (fix3-red.log)
+
+    test devip_tests::the_handshake_is_over_in_every_state_past_established ... ok
+    thread 'devip_tests::tcp_connect_returns_when_the_peer_closed_before_the_connect_did' (887120) panicked at port/src/devip_tests.rs:1873:5:
+      left: Err("connection timed out")
+     right: Ok(())
+    test devip_tests::tcp_connect_returns_when_the_peer_closed_before_the_connect_did ... FAILED
+        devip_tests::tcp_connect_returns_when_the_peer_closed_before_the_connect_did
+    test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 345 filtered out; finished in 2.00s
+
+## After the third fix: the hold loop on the three-fix kernel (fixes4-eph-hold.out)
+
+    SUMMARY fixes4-eph-hold kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 pass=40 failed=0 of 40 boots ? no hang
+    hold loop rc=0
+    (forty boots of 20,000 ephemeral connects, each under the gdb stub and held if it went
+    silent: none did.  Before the fix, two boots of twenty-five went silent.)
+
+## The three-fix tip (8ba6085), verified from a clean worktree (fixes-verify.out)
+
+    tree: 8ba6085, clean
+    host suite: passed=1603 failed=0 ignored=4 (lines=57)
+    devip host tests: test result: ok. 77 passed; 0 failed; 0 ignored; 0 measured; 270 filtered out; finished in 0.00s
+    kernel build rc=0 path=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 warnings=0
+    SUMMARY fixes-two kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(300 two) pass=6 failed=0 hung=0 bad=0 of 6
+    SUMMARY fixes-close kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(20000 close) pass=6 failed=0 hung=0 bad=0 of 6
+    SUMMARY fixes-eph kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(20000 ephemeral) pass=2 failed=0 hung=0 bad=0 of 2
+    SUMMARY fixes-ping kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(200000 ping) pass=3 failed=0 hung=0 bad=0 of 3
+    SUMMARY fixes-flood kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(2000 flood) pass=2 failed=0 hung=0 bad=0 of 2
+    SUMMARY fixes-udp kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(200000 udp) pass=3 failed=0 hung=0 bad=0 of 3
+    SUMMARY fixes-tcg-two kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(60 two) pass=2 failed=0 hung=0 bad=0 of 2
+    SUMMARY fixes-tcg-close kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(3000 close) pass=1 failed=0 hung=0 bad=0 of 1
+    SUMMARY fixes-tcg-eph kernel=/nix/store/r595aglmn7kbdmz2g3cwc62cxn26kfnv-r9-kernel-x64-8ba6085 args=(3000 ephemeral) pass=1 failed=0 hung=0 bad=0 of 1
+    stress: FAIL lines=0, series with a hang or no capture=0
+    gates done: 17 green of 18
+    std gate: 116 stages ok
+    run 1 rc=0 232s lines=895 cpus=8-11 verdict: GATE PASS quick x86_64 run=958854-1796524933 
+    verify rc=0
+
+    the std gate of that batch was killed by a cleanup meant for another worktree's gate (the
+    same driver's name in a process pattern); run alone after it (gate-std-rerun.log):
+    std-r9-x64: ALL STAGES PASS ? a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's $status), std::fs, std
+    gate rc=0
+    stages ok (lines holding it, as the other counts): 174
+

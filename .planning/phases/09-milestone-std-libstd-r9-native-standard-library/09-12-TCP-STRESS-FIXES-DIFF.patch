@@ -1,0 +1,941 @@
+diff --git a/port/src/devip.rs b/port/src/devip.rs
+index bc55c2b..a4a7fd1 100644
+--- a/port/src/devip.rs
++++ b/port/src/devip.rs
+@@ -817,7 +817,7 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
+                 let mut g = stack::STACK.lock(&node);
+                 if let Some(core) = g.core_mut(sel) {
+                     for &h in pool.members() {
+-                        TCP_RX_SLOTS[id].arm(pid);
++                        TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
+                         core.sockets
+                             .get_mut::<smoltcp::socket::tcp::Socket>(h)
+                             .register_recv_waker(&crate::devip_waker::waker_for(&TCP_RX_SLOTS[id]));
+@@ -887,7 +887,10 @@ fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
+         let s = core.sockets.get::<smoltcp::socket::tcp::Socket>(h);
+         let re = s.remote_endpoint().ok_or("devip: listen pop without a peer")?;
+         let le = s.local_endpoint().ok_or("devip: listen pop without a local endpoint")?;
+-        let established = s.state() == smoltcp::socket::tcp::State::Established;
++        // The handshake over, whatever the caller has done since (a
++        // caller that closed at once leaves CloseWait — still a
++        // connection that was established; the connect's wait's rule).
++        let established = proto::tcp_handshake_over(s.state());
+         // Either family (plan 09-06): until it a v6 incoming call was
+         // "bad ip address syntax".
+         let ip16 = crate::devip::proto::ip16;
+diff --git a/port/src/devip/proto.rs b/port/src/devip/proto.rs
+index c09caf7..5a7cde0 100644
+--- a/port/src/devip/proto.rs
++++ b/port/src/devip/proto.rs
+@@ -677,18 +677,24 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
+                 // (the guest gate's 127.0.0.1 or ::1).  NEVER an
+                 // unspecified Some (smoltcp errors Unaddressable on it).
+                 let local = IpListenEndpoint { addr: local_of(&laddr), port: lport };
+-                s.connect(
+-                    core.iface.context(),
+-                    IpEndpoint { addr: ip_of(&raddr), port: rport },
+-                    local,
+-                )
+-                .map_err(|e| match e {
++                let remote = IpEndpoint { addr: ip_of(&raddr), port: rport };
++                s.connect(core.iface.context(), remote, local).map_err(|e| match e {
+                     tcp::ConnectError::InvalidState => "connection in use",
+                     // Remote port 0 / unspecified remote / no source
+                     // address: the donor's observable outcome for those
+                     // inputs is a SYN that never resolves → Etimedout.
+                     tcp::ConnectError::Unaddressable => "connection timed out",
+                 })?;
++                // This connection takes its four-tuple over from any
++                // lingering socket that still holds it
++                // (`tcp_evict_lingering`).
++                let evicted = tcp_evict_lingering(core, local.addr, lport, &remote.addr, rport);
++                if evicted != 0 {
++                    super::netlog::netlog_dbg!(
++                        super::netlog::LOG_TCP,
++                        "devip: tcp {id} connect took its four-tuple over from {evicted} lingering socket(s)"
++                    );
++                }
+                 let h = core.sockets.add(s);
+                 drop(g);
+                 let node = LockNode::new();
+@@ -705,6 +711,53 @@ fn connect_proto(p: Proto, id: usize) -> Result<()> {
+     }
+ }
+ 
++/// A connection takes its four-tuple over from the lingering sockets that
++/// still hold it.  A closed conversation's tcp socket lingers in the core
++/// for the close handshake's end (`conv_close`), and smoltcp hands a
++/// segment to the FIRST socket whose four-tuple matches — so a connection
++/// made on that tuple again had its SYN, and the peer's answer, swallowed
++/// by the old socket for the rest of the old one's ten seconds, and the
++/// connect answered at its fourth retransmission: fifteen seconds a port
++/// (read in a held guest, 2026-12-05).  The port picker cannot see them:
++/// `lport_in_use` reads conversations, and a lingering socket has none
++/// (the donor's picker reads a TimeWait conversation, which stays
++/// allocated until it ages out).  A lingering socket belongs to no
++/// conversation, so it is removed outright — an abort would send an RST
++/// into the new connection's own socket.  Either side's socket may be the
++/// one lingering: one connection's two endpoints are the new one's,
++/// whichever way round (the guest's stall was the peer's — the server,
++/// which closed first — and the first form of this looked one way round).
++/// The local address is compared only when the conv recorded one (smoltcp
++/// picks the source otherwise).  Returns how many left.  Caller holds the
++/// STACK lock of the core the new socket's `sel` names.
++fn tcp_evict_lingering(
++    core: &mut stack::StackCore,
++    laddr: Option<IpAddress>,
++    lport: u16,
++    raddr: &IpAddress,
++    rport: u16,
++) -> usize {
++    let mut evicted = 0;
++    let mut i = 0;
++    while i < core.linger.len() {
++        let h = core.linger[i];
++        let s = core.sockets.get::<tcp::Socket>(h);
++        let same = s.local_endpoint().zip(s.remote_endpoint()).is_some_and(|(l, r)| {
++            let is_local = |a: IpAddress| laddr.is_none_or(|x| x == a);
++            (l.port == lport && is_local(l.addr) && r.addr == *raddr && r.port == rport)
++                || (r.port == lport && is_local(r.addr) && l.addr == *raddr && l.port == rport)
++        });
++        if same {
++            core.sockets.remove(h);
++            core.linger.swap_remove(i);
++            evicted += 1;
++        } else {
++            i += 1;
++        }
++    }
++    evicted
++}
++
+ /// The demux entry (contract §12.4's address-class demux): 127/8 and
+ /// ::1 → the loopback core; everything else → the ether core when bound,
+ /// else the loopback core (the single-core fallback — the 08-04/08-05
+@@ -857,7 +910,7 @@ pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
+                     let node = LockNode::new();
+                     let mut g = stack::STACK.lock(&node);
+                     if let Some(core) = g.core_mut(sel) {
+-                        super::ICMP_TX_SLOTS[id].arm(pid);
++                        super::ICMP_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp, id));
+                         let s = core.sockets.get_mut::<icmp::Socket>(h);
+                         s.register_send_waker(&crate::devip_waker::waker_for(
+                             &super::ICMP_TX_SLOTS[id],
+@@ -969,7 +1022,7 @@ pub(crate) fn icmp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                 let node = LockNode::new();
+                 let mut g = stack::STACK.lock(&node);
+                 if let Some(core) = g.core_mut(sel) {
+-                    super::ICMP_RX_SLOTS[id].arm(pid);
++                    super::ICMP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp, id));
+                     let s = core.sockets.get_mut::<icmp::Socket>(h);
+                     s.register_recv_waker(&crate::devip_waker::waker_for(
+                         &super::ICMP_RX_SLOTS[id],
+@@ -1345,7 +1398,7 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                 let node = LockNode::new();
+                 let mut g = stack::STACK.lock(&node);
+                 if let Some(core) = g.core_mut(feed_sel) {
+-                    super::UDP_RX_SLOTS[id].arm(pid);
++                    super::UDP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Udp, id));
+                     let s = core.sockets.get_mut::<udp::Socket>(h);
+                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::UDP_RX_SLOTS[id]));
+                     ready = ready || (drainable && s.can_recv());
+@@ -1566,7 +1619,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
+                     let node = LockNode::new();
+                     let mut g = stack::STACK.lock(&node);
+                     if let Some(core) = g.core_mut(sel) {
+-                        super::UDP_TX_SLOTS[id].arm(pid);
++                        super::UDP_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Udp, id));
+                         let s = core.sockets.get_mut::<udp::Socket>(h);
+                         s.register_send_waker(&crate::devip_waker::waker_for(
+                             &super::UDP_TX_SLOTS[id],
+@@ -1966,7 +2019,7 @@ pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
+                     let node = LockNode::new();
+                     let mut g = stack::STACK.lock(&node);
+                     if let Some(core) = g.core_mut(sel) {
+-                        super::ICMP6_TX_SLOTS[id].arm(pid);
++                        super::ICMP6_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp6, id));
+                         let s = core.sockets.get_mut::<icmp::Socket>(h);
+                         s.register_send_waker(&crate::devip_waker::waker_for(
+                             &super::ICMP6_TX_SLOTS[id],
+@@ -2069,7 +2122,7 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                 let node = LockNode::new();
+                 let mut g = stack::STACK.lock(&node);
+                 if let Some(core) = g.core_mut(sel) {
+-                    super::ICMP6_RX_SLOTS[id].arm(pid);
++                    super::ICMP6_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp6, id));
+                     let s = core.sockets.get_mut::<icmp::Socket>(h);
+                     s.register_recv_waker(&crate::devip_waker::waker_for(
+                         &super::ICMP6_RX_SLOTS[id],
+@@ -2321,9 +2374,24 @@ fn tcp_socket(ttl: u32) -> tcp::Socket<'static> {
+ }
+ 
+ 
++/// The handshake is over: the connection WAS established, whatever it has
++/// done since.  The connect's wait ends on every one of these states — a
++/// peer that writes and closes before the connect looks again leaves the
++/// socket CloseWait, which is no longer `Established` (plan 09-12's
++/// stress: the connect slept on it to its deadline).  The four others are
++/// no connection (`Closed`, `Listen`) or a handshake still in flight.
++pub(crate) fn tcp_handshake_over(state: tcp::State) -> bool {
++    !matches!(
++        state,
++        tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
++    )
++}
++
+ /// The P-K blocking connect wait (the donor's connectctlmsg sleep on
+-/// c->cr until Connected/failed): probe the socket state → Established
+-/// maps Connected; Closed mid-handshake maps Econrefused (the donor's
++/// c->cr until Connected/failed): probe the socket state → the handshake
++/// over (Established, and every state past it — see
++/// [`tcp_handshake_over`]) maps Connected; Closed mid-handshake maps
++/// Econrefused (the donor's
+ /// localclose(s, Econrefused) on RST-to-SYN); the bridge deadline maps
+ /// Etimedout (the donor's retransmit-exhaustion arm — smoltcp retransmits
+ /// forever, so the deadline is ours).  The wait is the seam's
+@@ -2356,11 +2424,14 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
+                 let node = LockNode::new();
+                 let g = stack::STACK.lock(&node);
+                 match g.core_ref(sel) {
+-                    Some(core) => match core.sockets.get::<tcp::Socket>(h).state() {
+-                        tcp::State::Established => Probe::Established,
+-                        tcp::State::Closed => Probe::Closed,
+-                        _ => Probe::Progress,
+-                    },
++                    Some(core) => {
++                        let s = core.sockets.get::<tcp::Socket>(h);
++                        match s.state() {
++                            tcp::State::Closed => Probe::Closed,
++                            _ if tcp_handshake_over(s.state()) => Probe::Established,
++                            _ => Probe::Progress,
++                        }
++                    }
+                     None => Probe::Closed,
+                 }
+             }
+@@ -2419,11 +2490,11 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
+                 let node = LockNode::new();
+                 let mut g = stack::STACK.lock(&node);
+                 if let Some(core) = g.core_mut(sel) {
+-                    super::TCP_RX_SLOTS[id].arm(pid);
++                    super::TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
+                     let s = core.sockets.get_mut::<tcp::Socket>(h);
+                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                     // The handshake over, or refused (THE BLOCK SHAPE).
+-                    ready = matches!(s.state(), tcp::State::Established | tcp::State::Closed);
++                    ready = tcp_handshake_over(s.state()) || s.state() == tcp::State::Closed;
+                 }
+             }
+         }
+@@ -2772,7 +2843,7 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                 let node = LockNode::new();
+                 let mut g = stack::STACK.lock(&node);
+                 if let Some(core) = g.core_mut(sel) {
+-                    super::TCP_RX_SLOTS[id].arm(pid);
++                    super::TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
+                     let s = core.sockets.get_mut::<tcp::Socket>(h);
+                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                     // Data, or the end of file — the loop's two (THE BLOCK SHAPE).
+@@ -2901,7 +2972,7 @@ pub(crate) fn tcp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
+                         let node = LockNode::new();
+                         let mut g = stack::STACK.lock(&node);
+                         if let Some(core) = g.core_mut(sel) {
+-                            super::TCP_TX_SLOTS[id].arm(pid);
++                            super::TCP_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
+                             let s = core.sockets.get_mut::<tcp::Socket>(h);
+                             s.register_send_waker(&crate::devip_waker::waker_for(
+                                 &super::TCP_TX_SLOTS[id],
+diff --git a/port/src/devip/stack.rs b/port/src/devip/stack.rs
+index d81bd26..ca90d2d 100644
+--- a/port/src/devip/stack.rs
++++ b/port/src/devip/stack.rs
+@@ -23,10 +23,12 @@
+ //!   The RX-IRQ leg WAKES a devip waiter; the woken SYSCALL context drives.
+ //! - Wake ALWAYS after guard drop: the waker bridge fires mid-poll with the
+ //!   STACK lock held (14 < 90, so recording into PENDING_WAKES under STACK
+-//!   is a legal rank nesting), and the arch wake hook takes PROC_TABLE — so
+-//!   the bridge only RECORDS into `PENDING_WAKES` (`note_wake`);
+-//!   `drive_stack` drains the set after the STACK guard drops (netif.rs's
+-//!   "IRQ-side wake call happens AFTER the guard drops" rule, verbatim).
++//!   is a legal rank nesting; PENDING_CONVS is lock-free), and the arch
++//!   wake hook takes PROC_TABLE — so the bridge only RECORDS
++//!   (`note_wake`: a pid into `PENDING_WAKES`, or the conv into
++//!   `PENDING_CONVS`); `drive_stack` drains both after the STACK guard
++//!   drops (netif.rs's "IRQ-side wake call happens AFTER the guard drops"
++//!   rule, verbatim).
+ //! - No allocation in IRQ context: the tick sweep's `tick_check` touches
+ //!   only atomics and the fixed-capacity waiter set; socket/frame storage
+ //!   is allocated at conv/bind time in syscall context.
+@@ -60,8 +62,9 @@
+ //!
+ //! The seam's wake precision comes from the per-socket waker bridge
+ //! (`crate::devip_waker`): smoltcp's one-shot wakers fire mid-poll into
+-//! `PENDING_WAKES`; convs re-arm + re-register after EVERY wake and re-check
+-//! `can_recv`/`can_send` (spurious-wake discipline, P-C).
++//! `PENDING_CONVS` (a conv's slot: every waiter of the conv wakes) or, for
++//! a pid-only slot, `PENDING_WAKES`; convs re-arm + re-register after EVERY
++//! wake and re-check `can_recv`/`can_send` (spurious-wake discipline, P-C).
+ 
+ #![forbid(unsafe_code)]
+ 
+@@ -303,11 +306,56 @@ static NET_WAITERS: IrqSpinLock<WaitSet> =
+ static PENDING_WAKES: IrqSpinLock<WaitSet> =
+     IrqSpinLock::new("pending_wakes", LockRank::NetIrq, WaitSet::new());
+ 
++/// "No conv" in a `WakeSlot`: a pid-only slot (the test statics).
++pub const NO_CONV: u64 = u64::MAX;
++
++/// A conv as a `WakeSlot` names it: the protocol's table index above the
++/// conv's id.
++pub(crate) fn conv_key(p: super::conv::Proto, id: usize) -> u64 {
++    debug_assert!(id < super::conv::NCONV);
++    (p.index() << 32) | id as u64
++}
++
++/// The convs whose socket wakers fired mid-poll: one bit per conv, a word
++/// per protocol's table.  Lock-free — recorded mid-poll with STACK held,
++/// so there is no lock to nest — and swapped whole by the drain
++/// (`drain_pending_convs`).
++static PENDING_CONVS: [AtomicU64; super::conv::Proto::ALL.len()] =
++    [const { AtomicU64::new(0) }; super::conv::Proto::ALL.len()];
++const _: () = assert!(super::conv::NCONV <= 64);
++
+ /// The waker bridge's record entry (called from `devip_waker`'s vtable,
+ /// mid-poll with the STACK lock held — recording only, never the hook).
+-pub(crate) fn note_wake(pid: u64) {
+-    let node = LockNode::new();
+-    PENDING_WAKES.lock(&node).register(pid);
++/// A pid-only slot's wake is the pid's; a conv's slot names the conv, and
++/// the wake is the conv's — EVERY waiter of it: the slot holds the last
++/// waiter to block, and a pid-only wake left the others asleep (two
++/// readers on one conversation, the first never returned — 2026-12-05).
++pub(crate) fn note_wake(pid: u64, conv: u64) {
++    if conv == NO_CONV {
++        let node = LockNode::new();
++        PENDING_WAKES.lock(&node).register(pid);
++    } else {
++        let table = (conv >> 32) as usize;
++        let id = (conv & 0xffff_ffff) as usize;
++        PENDING_CONVS[table].fetch_or(1u64 << id, Ordering::Release);
++    }
++}
++
++/// Wake every waiter of each conv whose socket waker fired — after the
++/// STACK guard drops (the hook takes PROC_TABLE; `wake_conv` takes TABLES
++/// a chunk at a time and never holds it across the hook).  A conv with no
++/// registered waiter has nothing to wake; its bit clears all the same.
++pub(crate) fn drain_pending_convs() {
++    for (table, bits) in PENDING_CONVS.iter().enumerate() {
++        let mut pending = bits.swap(0, Ordering::AcqRel);
++        while pending != 0 {
++            let id = pending.trailing_zeros() as usize;
++            pending &= pending - 1;
++            if let Some(p) = super::conv::Proto::from_index(table as u64) {
++                super::conv::wake_conv(p, id);
++            }
++        }
++    }
+ }
+ 
+ /// Register a blocked devip waiter (the conv's block path registers BEFORE
+@@ -670,6 +718,7 @@ pub fn drive_stack() {
+     // Wake AFTER the guard drops — never the wake hook while the lock is
+     // held (the hook takes PROC_TABLE).
+     drain_and_wake(&PENDING_WAKES);
++    drain_pending_convs();
+     if DRIVE_PRINT.load(Ordering::Relaxed) {
+         let n = DRIVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+         crate::println!("devip: drive ok {n}");
+@@ -720,6 +769,9 @@ pub(crate) fn install_test_stack(core: StackCore) {
+         let node = LockNode::new();
+         PENDING_WAKES.lock(&node).clear();
+     }
++    for bits in PENDING_CONVS.iter() {
++        bits.store(0, Ordering::Release);
++    }
+     {
+         let node = LockNode::new();
+         NET_WAITERS.lock(&node).clear();
+diff --git a/port/src/devip/waker.rs b/port/src/devip/waker.rs
+index 6b40163..0d7b13f 100644
+--- a/port/src/devip/waker.rs
++++ b/port/src/devip/waker.rs
+@@ -15,42 +15,56 @@
+ //!
+ //! - smoltcp wakers are one-per-direction, woken ONCE, spurious-allowed
+ //!   (0.14 docs, socket pages).  The CONV — not the waker — owns the waiter
+-//!   set: it arms a per-socket `WakeSlot` with the blocked reader's pid,
+-//!   registers a fresh waker, and RE-ARMS + RE-REGISTERS after EVERY wake,
+-//!   re-checking `can_recv`/`can_send` on each wake (spurious-wake
+-//!   discipline).
++//!   set: the blocking loop registers its pid on the conv, arms the conv's
++//!   `WakeSlot` with its pid AND THE CONV, registers a fresh waker, and
++//!   RE-ARMS + RE-REGISTERS after EVERY wake, re-checking
++//!   `can_recv`/`can_send` on each wake (spurious-wake discipline).
++//! - A wake reaches EVERY waiter of the conv, never the one pid last
++//!   armed: the slot names the last waiter to block, and with two readers
++//!   on one conversation the second arming displaced the first — the wake
++//!   reached the second alone and the first slept on through data and the
++//!   peer's close (2026-12-05).  `stack::note_wake` records the conv;
++//!   `conv::wake_conv` drains the conv's waiter set after the guard drops.
+ //! - `will_wake` (same vtable + same slot pointer) makes a re-registration
+ //!   for the same slot a cheap no-clone.
+ //! - Wake AFTER guard drop: the vtable's wake NEVER calls the arch wake
+ //!   hook directly — it fires mid-`poll` with the seam's STACK cell held,
+-//!   and the hook takes PROC_TABLE.  It pushes the pid into the seam's
+-//!   pending-wake set (`stack::note_wake`); `drive_stack` drains the set
+-//!   after the guard drops (the netif wake-after-drop discipline).
++//!   and the hook takes PROC_TABLE.  It records the wake in the seam's
++//!   pending sets (`stack::note_wake`: a pid for a pid-only slot, the conv
++//!   otherwise); `drive_stack` drains them after the guard drops (the
++//!   netif wake-after-drop discipline).
+ //!
+-//! The wakee-pid slot invariant (the UNSAFE-AUDIT.md entry's wording): the
++//! The wakee-slot invariant (the UNSAFE-AUDIT.md entry's wording): the
+ //! slot is WRITTEN BEFORE REGISTRATION, READ AT WAKE, and NEVER OUTLIVES
+ //! the conv.
+ 
+ use core::sync::atomic::{AtomicU64, Ordering};
+ use core::task::{RawWaker, RawWakerVTable, Waker};
+ 
+-/// A per-socket wakee slot: the pid to wake when the socket's waker fires.
+-/// The owning conv arms it BEFORE registering the waker built from it;
+-/// the vtable's wake reads it.  Slots live in conv-table storage (statics)
+-/// or test statics — the `&'static` bound on `waker_for` is the
++/// A per-conv wakee slot: what a socket's waker names when it fires — the
++/// last pid armed, and the conv whose waiters the wake reaches.  The
++/// owning conv's blocking loop arms it BEFORE registering the waker built
++/// from it; the vtable's wake reads it.  Slots live in conv-table storage
++/// (statics) or test statics — the `&'static` bound on `waker_for` is the
+ /// never-outlives-the-conv invariant made mechanical.
+ pub struct WakeSlot {
+     pid: AtomicU64,
++    /// The conv, as `stack::conv_key` writes it; `stack::NO_CONV`
++    /// alone wakes the pid only (the test statics).
++    conv: AtomicU64,
+ }
+ 
+ impl WakeSlot {
+     pub const fn new() -> WakeSlot {
+-        WakeSlot { pid: AtomicU64::new(0) }
++        WakeSlot { pid: AtomicU64::new(0), conv: AtomicU64::new(crate::devip::stack::NO_CONV) }
+     }
+ 
+-    /// Arm the slot with the pid to wake (0 = nobody).  Release-publishes
+-    /// BEFORE the registration that exposes it to the wake path.
+-    pub fn arm(&self, pid: u64) {
++    /// Arm the slot: the pid (0 = nobody) and the conv whose waiters a
++    /// wake reaches.  Release-publishes BEFORE the registration that
++    /// exposes it to the wake path — the conv first, the pid last, so a
++    /// wake reading the pid sees the conv that goes with it.
++    pub fn arm(&self, pid: u64, conv: u64) {
++        self.conv.store(conv, Ordering::Release);
+         self.pid.store(pid, Ordering::Release);
+     }
+ }
+@@ -61,16 +75,19 @@ impl Default for WakeSlot {
+     }
+ }
+ 
+-/// The vtable's shared wake path: read the slot, and when it names a proc,
+-/// push the pid into the seam's pending-wake set.  NEVER the wake hook
+-/// directly (see the module header — wake-after-drop).
+-fn fire(data: *const ()) -> Option<u64> {
++/// The vtable's shared wake path: read the slot — its pid and its conv —
++/// and record the wake in the seam's pending sets.  NEVER the wake hook
++/// directly (see the module header — wake-after-drop).  `None` when the
++/// slot names no proc.
++fn fire(data: *const ()) -> Option<(u64, u64)> {
+     // SAFETY: the RawWaker contract — `data` names a WakeSlot that is live
+     // for the waker's whole registration lifetime (the conv owns both; the
+     // slot is armed before registration and the registration is dropped by
+     // smoltcp's one-shot wake before the conv can go away).
+-    let pid = unsafe { &*(data as *const WakeSlot) }.pid.load(Ordering::Acquire);
+-    if pid != 0 { Some(pid) } else { None }
++    let slot = unsafe { &*(data as *const WakeSlot) };
++    let pid = slot.pid.load(Ordering::Acquire);
++    let conv = slot.conv.load(Ordering::Acquire);
++    (pid != 0).then_some((pid, conv))
+ }
+ 
+ /// # Safety
+@@ -85,8 +102,8 @@ unsafe fn rw_clone(data: *const ()) -> RawWaker {
+ /// # Safety
+ /// RawWaker vtable fn: same `data` contract as `rw_clone`.
+ unsafe fn rw_wake(data: *const ()) {
+-    if let Some(pid) = fire(data) {
+-        crate::devip::stack::note_wake(pid);
++    if let Some((pid, conv)) = fire(data) {
++        crate::devip::stack::note_wake(pid, conv);
+     }
+ }
+ 
+@@ -95,8 +112,8 @@ unsafe fn rw_wake(data: *const ()) {
+ /// `rw_wake` — the seam's one-shot discipline lives in the conv's
+ /// re-registration, not in the vtable.
+ unsafe fn rw_wake_by_ref(data: *const ()) {
+-    if let Some(pid) = fire(data) {
+-        crate::devip::stack::note_wake(pid);
++    if let Some((pid, conv)) = fire(data) {
++        crate::devip::stack::note_wake(pid, conv);
+     }
+ }
+ 
+@@ -111,9 +128,9 @@ unsafe fn rw_drop(_data: *const ()) {}
+ static RW_VTABLE: RawWakerVTable =
+     RawWakerVTable::new(rw_clone, rw_wake, rw_wake_by_ref, rw_drop);
+ 
+-/// Build a `Waker` that wakes the pid recorded in `slot` (via the seam's
+-/// pending-wake set).  Wakers are recreated per registration, never
+-/// shared — the conv re-arms the slot and rebuilds after EVERY wake.
++/// Build a `Waker` that wakes the waiters of the conv recorded in `slot`
++/// (via the seam's pending sets).  Wakers are recreated per registration,
++/// never shared — the conv re-arms the slot and rebuilds after EVERY wake.
+ pub fn waker_for(slot: &'static WakeSlot) -> Waker {
+     let raw = RawWaker::new(slot as *const WakeSlot as *const (), &RW_VTABLE);
+     // SAFETY: RW_VTABLE's contract holds for every Waker built here: the
+diff --git a/port/src/devip_tests.rs b/port/src/devip_tests.rs
+index ea1d606..08468e7 100644
+--- a/port/src/devip_tests.rs
++++ b/port/src/devip_tests.rs
+@@ -390,7 +390,7 @@ fn push_rx(frame: Vec<u8>) {
+ fn register_rx_tcp(handle: SocketHandle) {
+     let mut g = stack::enter_stack();
+     let core = g.core.as_mut().expect("pin: stack installed");
+-    SLOT_RX.arm(STUB_PID);
++    SLOT_RX.arm(STUB_PID, stack::NO_CONV);
+     core.sockets
+         .get_mut::<tcp::Socket>(handle)
+         .register_recv_waker(&devip_waker::waker_for(&SLOT_RX));
+@@ -400,7 +400,7 @@ fn register_rx_tcp(handle: SocketHandle) {
+ fn register_rx_udp(handle: SocketHandle) {
+     let mut g = stack::enter_stack();
+     let core = g.core.as_mut().expect("pin: stack installed");
+-    SLOT_RX.arm(STUB_PID);
++    SLOT_RX.arm(STUB_PID, stack::NO_CONV);
+     core.sockets
+         .get_mut::<udp::Socket>(handle)
+         .register_recv_waker(&devip_waker::waker_for(&SLOT_RX));
+@@ -410,7 +410,7 @@ fn register_rx_udp(handle: SocketHandle) {
+ fn register_tx_tcp(handle: SocketHandle) {
+     let mut g = stack::enter_stack();
+     let core = g.core.as_mut().expect("pin: stack installed");
+-    SLOT_TX.arm(STUB_PID_TX);
++    SLOT_TX.arm(STUB_PID_TX, stack::NO_CONV);
+     core.sockets
+         .get_mut::<tcp::Socket>(handle)
+         .register_send_waker(&devip_waker::waker_for(&SLOT_TX));
+@@ -676,6 +676,58 @@ fn waker_bridge_fires_on_rx_close_and_buffer_space() {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Pin (a2) — a socket's wake reaches EVERY waiter of its conv.  The conv —
++// not the waker — owns the waiter set (the bridge's contract), but the
++// slot named ONE pid: the last waiter to block.  With two readers on one
++// conversation the second arming displaced the first, the wake reached the
++// second alone, and the first slept on through data and the peer's close
++// (observed 2026-12-05: two readers on one stream, the first never
++// returned, two boots of two).
++// ---------------------------------------------------------------------------
++
++#[test]
++fn a_socket_wake_reaches_every_waiter_of_the_conv() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++
++    let (handle, local_isn, remote_isn) = establish_tcp(49152, 1234);
++    assert_eq!(take_wake_log(), Vec::<u64>::new());
++
++    // Two waiters on one tcp conv: a second reader on the same data file.
++    // The conv's own slot is armed by the LAST to block.
++    let (id, _guard) = alloc_tcp_conv();
++    {
++        let node = crate::mcslock::LockNode::new();
++        let mut t = crate::devip::conv::TABLES.lock(&node);
++        let c = &mut t.table_mut(Proto::Tcp)[id];
++        c.waiters.register(11);
++        c.waiters.register(12);
++    }
++    {
++        let mut g = stack::enter_stack();
++        let core = g.core.as_mut().expect("pin: stack installed");
++        crate::devip::TCP_RX_SLOTS[id].arm(12, stack::conv_key(Proto::Tcp, id));
++        core.sockets
++            .get_mut::<tcp::Socket>(handle)
++            .register_recv_waker(&crate::devip_waker::waker_for(&crate::devip::TCP_RX_SLOTS[id]));
++    }
++    push_rx(tcp4_frame(
++        PEER,
++        GUEST,
++        1234,
++        49152,
++        remote_isn + 1,
++        Some(local_isn + 1),
++        TcpControl::Psh,
++        b"hello",
++    ));
++    stack::drive_stack();
++    let mut woken = take_wake_log();
++    woken.sort_unstable();
++    assert_eq!(woken, std::vec![11, 12], "pin (a2): the wake reached both waiters of the conv");
++}
++
+ // ---------------------------------------------------------------------------
+ // Pin (b) — the lost-wakeup shape: register → scripted wake → re-register
+ // cycles never lose a wake; a quiet drive never consumes the waker.
+@@ -1755,6 +1807,151 @@ fn tcp_connect_deadline_expiry_maps_etimedout() {
+     assert_eq!(tcp_sock_state(id), None, "pin (timeout): the half-open socket is gone");
+ }
+ 
++// ---------------------------------------------------------------------------
++// Pin: a connect whose peer closes before it returns (plan 09-12's stress:
++// the server writes and closes at once).  The handshake was over, and the
++// connect's look asked for `Established` alone — a socket the peer had
++// already closed (CloseWait, the bytes unread) was "progress", and the
++// connect slept to its deadline.  Held guest: the client in
++// tcp_connect_wait, its socket CloseWait with 777 bytes, the called side
++// FinWait2 and its next listener announced on another port.
++// ---------------------------------------------------------------------------
++
++/// Connect conv `id` to `remote_port` on the scripted peer, whose answer
++/// from inside the park is the whole exchange at once: the SYN-ACK, its
++/// `payload` bytes and its FIN, driven there — the server that wrote and
++/// closed before the connect looked again.  Bounded: under a connect that
++/// waits for `Established` alone the socket is CloseWait for ever, so a
++/// thread of the pin moves the stub clock past the connect's deadline two
++/// seconds in — unless the connect is done by then.
++fn connect_peer_closes_at_once(id: usize, remote_port: u16, payload: &[u8]) -> Result<(), String> {
++    let done = std::sync::Arc::new(AtomicBool::new(false));
++    let done2 = done.clone();
++    std::thread::spawn(move || {
++        std::thread::sleep(std::time::Duration::from_secs(2));
++        if !done2.load(Ordering::SeqCst) {
++            set_ticks(120_001);
++        }
++    });
++    let payload = payload.to_vec();
++    set_on_block(move || {
++        let syn = tx_tcp(tx_count() - 1);
++        assert!(
++            syn.syn && syn.ack.is_none(),
++            "pin (closed-at-once): the SYN left before the park's answer"
++        );
++        let ack = Some(syn.seq + 1);
++        push_rx(tcp4_frame(
++            PEER,
++            GUEST,
++            remote_port,
++            syn.sport,
++            PEER_ISN,
++            ack,
++            TcpControl::Syn,
++            &[],
++        ));
++        push_rx(tcp4_frame(
++            PEER,
++            GUEST,
++            remote_port,
++            syn.sport,
++            PEER_ISN + 1,
++            ack,
++            TcpControl::None,
++            &payload,
++        ));
++        push_rx(tcp4_frame(
++            PEER,
++            GUEST,
++            remote_port,
++            syn.sport,
++            PEER_ISN + 1 + payload.len() as i32,
++            ack,
++            TcpControl::Fin,
++            &[],
++        ));
++        stack::drive_stack();
++        // The premise, in the park: the handshake done, the bytes in and
++        // the peer's FIN — the socket is past Established.
++        let state = tcp_sock_state(id);
++        assert_eq!(
++            state,
++            Some(tcp::State::CloseWait),
++            "pin (closed-at-once): the peer's bytes and FIN landed — {state:?}"
++        );
++    });
++    let dial = format!("connect {PEER}!{remote_port}");
++    let answer =
++        proto::ctl_write(Proto::Tcp, id, &dial.into_bytes()).map(|_| ()).map_err(|e| e.to_string());
++    done.store(true, Ordering::SeqCst);
++    answer
++}
++
++#[test]
++fn tcp_connect_returns_when_the_peer_closed_before_the_connect_did() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++    let (id, _guard) = alloc_tcp_conv();
++    let payload: Vec<u8> = (0..777u32).map(|i| i as u8).collect();
++    let answer = connect_peer_closes_at_once(id, 1260, &payload);
++    assert_eq!(
++        answer,
++        Ok(()),
++        "pin (closed-at-once): the connect returns — the handshake was over, whatever the peer has done since"
++    );
++    let snap = tcp_conv_snapshot(id);
++    assert_eq!(snap.0, ConvState::Connected, "pin (closed-at-once): Connected at the file level");
++    assert!(
++        snap.7,
++        "pin (closed-at-once): the bridge observed the establishment (CurrEstab bookkeeping)"
++    );
++    assert!(!snap.5, "pin (closed-at-once): no reason hung on the conv");
++    assert_eq!(
++        tcp_sock_state(id),
++        Some(tcp::State::CloseWait),
++        "pin (closed-at-once): the socket is kept, the peer's close in it"
++    );
++    // The bytes the peer wrote are the read's, and its FIN the read's end.
++    let mut got = alloc::vec![0u8; payload.len()];
++    let n = proto::tcp_read_data(id, &mut got).expect("pin (closed-at-once): the read");
++    assert_eq!(
++        &got[..n as usize],
++        &payload[..],
++        "pin (closed-at-once): the peer's bytes, in order"
++    );
++    assert_eq!(
++        proto::tcp_read_data(id, &mut got),
++        Ok(0),
++        "pin (closed-at-once): the end of the stream"
++    );
++}
++
++#[test]
++fn the_handshake_is_over_in_every_state_past_established() {
++    for s in [
++        tcp::State::Established,
++        tcp::State::FinWait1,
++        tcp::State::FinWait2,
++        tcp::State::CloseWait,
++        tcp::State::Closing,
++        tcp::State::TimeWait,
++        tcp::State::LastAck,
++    ] {
++        assert!(
++            proto::tcp_handshake_over(s),
++            "pin (handshake-over): {s:?} is a connection that was established"
++        );
++    }
++    for s in [tcp::State::Closed, tcp::State::Listen, tcp::State::SynSent, tcp::State::SynReceived]
++    {
++        assert!(
++            !proto::tcp_handshake_over(s),
++            "pin (handshake-over): {s:?} is no established connection"
++        );
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Pin: the P-A accept pool at the conv level (announce → SYNs → listen pop).
+ // ---------------------------------------------------------------------------
+@@ -1959,6 +2156,202 @@ fn tcp_conv_close_lingers_the_socket_until_closed() {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Pin: a connection on a four-tuple a LINGERING socket still holds takes
++// the tuple over — from either side's socket.  smoltcp hands a segment to
++// the first socket whose four-tuple matches, and a closed conversation's
++// socket lingers for the close handshake's end (ten seconds in TimeWait)
++// with no conversation left for the port picker to see — so a local port
++// handed out again had every SYN of its new connection swallowed by the
++// old socket, and the connect answered at its fourth retransmission
++// (fifteen seconds per reused port, read in a held guest).  The connect
++// evicts the lingering sockets outright: nothing owns them, and an abort
++// would send an RST into the new connection's own socket.  The old socket
++// may be either side's: on the loopback both ends are this kernel's, and
++// one connection's two endpoints are the new one's, whichever way round
++// (the guest's stall was the called side's — the server, which closed
++// first; the first form of the fix looked one way round, so the first of
++// these two pins passed and the guest kept stalling).
++// ---------------------------------------------------------------------------
++
++/// Connect conv `id` to `remote_port` on `remote` FROM local port
++/// `lport` (the dial's local half stands in for the picker's hand-out),
++/// with the scripted peer's answer from inside the park.  Bounded: a
++/// connect whose answer is swallowed parks for ever under the stub block,
++/// so a thread of the pin moves the stub clock past the connect's deadline
++/// two seconds in — unless the connect is done by then.
++fn connect_from_local_port(
++    id: usize,
++    remote: Ipv4Address,
++    lport: u16,
++    remote_port: u16,
++) -> Result<(), String> {
++    let done = std::sync::Arc::new(AtomicBool::new(false));
++    let done2 = done.clone();
++    std::thread::spawn(move || {
++        std::thread::sleep(std::time::Duration::from_secs(2));
++        if !done2.load(Ordering::SeqCst) {
++            set_ticks(120_001);
++        }
++    });
++    set_on_block(move || {
++        let syn = tx_tcp(tx_count() - 1);
++        assert!(syn.syn && syn.ack.is_none(), "pin (tuple): the SYN left before the park's answer");
++        push_rx(tcp4_frame(
++            remote,
++            GUEST,
++            remote_port,
++            syn.sport,
++            PEER_ISN + 500,
++            Some(syn.seq + 1),
++            TcpControl::Syn,
++            &[],
++        ));
++    });
++    let dial = format!("connect {remote}!{remote_port} {lport}");
++    let answer =
++        proto::ctl_write(Proto::Tcp, id, &dial.into_bytes()).map(|_| ()).map_err(|e| e.to_string());
++    done.store(true, Ordering::SeqCst);
++    answer
++}
++
++/// The sockets left in the linger list and in the set.
++fn sockets_left() -> (usize, usize) {
++    let g = stack::enter_stack();
++    let core = g.core.as_ref().expect("pin (tuple): stack installed");
++    (core.linger.len(), core.sockets.iter().count())
++}
++
++#[test]
++fn tcp_connect_on_a_lingering_four_tuple_takes_the_tuple_over() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++    // A connection, then its close: the FIN leaves, the peer ACKs it and
++    // closes too, and THIS side's socket parks in TimeWait.
++    let (id, _guard) = alloc_tcp_conv();
++    let isn = scripted_connect(id, 1250);
++    crate::devip::conv::conv_close(Proto::Tcp, id);
++    let fin = tx_tcp(tx_count() - 1);
++    assert!(fin.fin, "pin (tuple): the last close emits the FIN");
++    push_rx(tcp4_frame(
++        PEER,
++        GUEST,
++        1250,
++        fin.sport,
++        PEER_ISN + 1,
++        Some(isn + 2),
++        TcpControl::Fin,
++        &[],
++    ));
++    stack::drive_stack();
++    let handle = {
++        let g = stack::enter_stack();
++        let core = g.core.as_ref().expect("pin (tuple): stack installed");
++        assert_eq!(core.linger.len(), 1, "pin (tuple): the closed conversation's socket lingers");
++        let h = core.linger[0];
++        assert_eq!(
++            core.sockets.get::<tcp::Socket>(h).state(),
++            tcp::State::TimeWait,
++            "pin (tuple): in TimeWait"
++        );
++        h
++    };
++    // The local port again: the picker sees conversations alone, and the
++    // lingering socket has none.
++    let (id2, _guard2) = alloc_tcp_conv();
++    let answer = connect_from_local_port(id2, PEER, fin.sport, 1250);
++    let (lingering, in_set) = sockets_left();
++    assert!(
++        lingering == 0 && in_set == 1,
++        "pin (tuple): the lingering socket left the linger list — lingering={lingering} in_set={in_set} the connect answered {answer:?}"
++    );
++    assert_eq!(answer, Ok(()), "pin (tuple): the connect succeeds on the taken-over tuple");
++    assert_eq!(tcp_sock_state(id2), Some(tcp::State::Established), "pin (tuple): established");
++    let _ = handle;
++}
++
++#[test]
++fn tcp_connect_takes_the_four_tuple_over_from_the_peer_side_too() {
++    let _serial = fresh_scripted_stack();
++    set_guest_addr();
++    // The OTHER side's lingering socket, on the loopback (the guest's
++    // venue, where one kernel holds both ends): the caller at the guest's
++    // own address called from `peer_port`, the called side closed first,
++    // and ITS socket parks in TimeWait with the two endpoints a new call
++    // FROM `peer_port` has the other way round.  (At a remote peer the
++    // lingering socket is the peer's kernel's, not this one's.)
++    let peer_port = 49152u16;
++    let server = add_tcp_socket();
++    {
++        let mut g = stack::enter_stack();
++        let core = g.core.as_mut().expect("pin (tuple): stack installed");
++        core.sockets.get_mut::<tcp::Socket>(server).listen(1251).expect("pin (tuple): listen");
++    }
++    let base = tx_count();
++    push_rx(tcp4_frame(GUEST, GUEST, peer_port, 1251, PEER_ISN, None, TcpControl::Syn, &[]));
++    stack::drive_stack();
++    let syn_ack = (base..tx_count())
++        .map(tx_tcp)
++        .find(|l| l.syn && l.ack.is_some())
++        .expect("pin (tuple): the SYN-ACK left");
++    push_rx(tcp4_frame(
++        GUEST,
++        GUEST,
++        peer_port,
++        1251,
++        PEER_ISN + 1,
++        Some(syn_ack.seq + 1),
++        TcpControl::None,
++        &[],
++    ));
++    stack::drive_stack();
++    {
++        let mut g = stack::enter_stack();
++        let core = g.core.as_mut().expect("pin (tuple): stack installed");
++        let s = core.sockets.get_mut::<tcp::Socket>(server);
++        assert_eq!(
++            s.state(),
++            tcp::State::Established,
++            "pin (tuple): the incoming call established"
++        );
++        s.close();
++        core.linger.push(server);
++    }
++    stack::drive_stack();
++    push_rx(tcp4_frame(
++        GUEST,
++        GUEST,
++        peer_port,
++        1251,
++        PEER_ISN + 1,
++        Some(syn_ack.seq + 2),
++        TcpControl::Fin,
++        &[],
++    ));
++    stack::drive_stack();
++    {
++        let g = stack::enter_stack();
++        let core = g.core.as_ref().expect("pin (tuple): stack installed");
++        assert_eq!(
++            core.sockets.get::<tcp::Socket>(server).state(),
++            tcp::State::TimeWait,
++            "pin (tuple): the called side's socket parks in TimeWait"
++        );
++        assert_eq!(core.linger, std::vec![server], "pin (tuple): it lingers");
++    }
++    // A new call from the caller's old port to the port that was
++    // listened on: the two endpoints, the other way round.
++    let (id, _guard) = alloc_tcp_conv();
++    let answer = connect_from_local_port(id, GUEST, peer_port, 1251);
++    let (lingering, in_set) = sockets_left();
++    assert!(
++        lingering == 0 && in_set == 1,
++        "pin (tuple): the other side's lingering socket left the linger list — lingering={lingering} in_set={in_set} the connect answered {answer:?}"
++    );
++    assert_eq!(answer, Ok(()), "pin (tuple): the connect succeeds on the taken-over tuple");
++    assert_eq!(tcp_sock_state(id), Some(tcp::State::Established), "pin (tuple): established");
++}
++
+ // ---------------------------------------------------------------------------
+ // Pin: CR-06 — the tcp gc under clone pressure force-HANGS-UP stale convs
+ // (the donor's tcpgc → localclose: qhangup + wake, slot ownership

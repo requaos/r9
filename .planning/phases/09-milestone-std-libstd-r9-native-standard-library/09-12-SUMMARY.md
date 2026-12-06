@@ -272,6 +272,109 @@ twice and TCG once — the time to live 255 and 8 of the burst's 32 in each.
 
 **Not run**: CI — nothing of the plan is pushed.
 
+## The stress after the landing (2026-12-05)
+
+At the owner's word ("if there is still a hang in the TCP-read site I would like it fixed")
+the kernel's TCP was stressed past what the leg shows, and **three defects were found where
+the fifteen checks see none**.  Each was read in a held guest before it was touched; each has
+a host pin that was red on the tree before its fix; the three fixes are three commits on the
+branch `plan-09-12-tcp-stress-fixes` (`194987d`, `12440e3`, `8ba6085`, over `main`'s
+`b327747`), shown to the owner as one diff — `09-12-TCP-STRESS-FIXES-DIFF.patch`, five files,
+all under `port/`, applying to `main`'s tree — and **none of them is on `main` or pushed**:
+`port`'s rule is that a kernel change lands at the owner's word.  The readings and the red
+runs are `09-12-STRESS-RED.log`, its lines copied from the raw files.
+
+**The stress.**  `tcpstress` is a scratch program (`target/`, never a member of the image):
+six modes on the loopback venue, each ending in one `PASS` line or a `FAIL` that names the
+iteration — a boot that ends in neither is a hang.  `close`: n connections, the server
+writing and closing at once, the client reading to its end.  `ephemeral`: as `close`, with a
+listener of its own per connection, so no four-tuple repeats while an old one lingers.
+`ping`: n round trips on one connection.  `flood`: n chunks of 64 KiB through blocking
+writes.  `two`: n rounds of two readers blocked on one stream, then data and the peer's
+close — both must return.  `udp`: n datagram round trips.  The guest is `-smp 2` under KVM,
+with TCG legs as CI runs them; a boot that went silent was held under the gdb stub and read.
+
+### S1 — a connect on a reused local port lost its four-tuple to a lingering socket (observed)
+
+One connect in about 350 took 15.3 s where the rest took under a millisecond, on the kernel
+with K1 fixed.  The local-port picker reads the conversation table, and a closed
+conversation's socket is gone from it — it lingers in the core for ten seconds in TimeWait.
+A port handed out again in that time made a four-tuple the old socket still held, and
+smoltcp hands a segment to the first socket whose four-tuple matches: the old one dropped the
+bare SYN ("expecting an ACK"): the new connection's SYN and three retransmissions (1 + 2 + 4 +
+8 s) went that way, and the fourth landed once the old socket had aged out.  **The fix:** the connect removes the lingering sockets of its own
+four-tuple from the set and the linger list — nothing owns them — matching the tuple in
+*either* orientation.  The first form looked one way round: its pin passed (that side closing
+first) and the guest went on stalling — seven connects of 2,300 past ten seconds at 107 s —
+because on the loopback the socket that lingers is the called side's, a remote peer's would
+be in its own kernel, and the first pin had modelled a remote peer.  A second pin scripts the
+called side.  **Not covered:** a remote peer that closed first keeps its socket in its own
+kernel, where no connect of ours reaches it; every gate's venue is the loopback.
+
+### S2 — a wake reached one waiter of a conversation, not every (observed)
+
+A single reader is clean: 40,000 connects, writes, closes and reads over two boots; 600,000
+round trips over three; 256 MiB of blocking writes over two; 600,000 datagrams over three —
+every read under ten milliseconds.  Two readers on one stream are not: in two boots of two the
+first never returned (`two`, at round 0: "a reader never returned (first: false, second:
+true)").  The bridge's contract says the conversation owns its waiter set, but the wake went
+to the one pid a `WakeSlot` holds — the last waiter to arm it; the second reader displaced the
+first and slept.  **The fix:** a slot carries the conversation's key beside the pid, the bridge
+records the conversation as it fires, and `drive_stack` wakes every waiter of each recorded
+conversation once the guard has dropped; each of the ten arming sites names its conversation.
+**What it costs:** a reader and a writer blocked on one socket now wake each other, and the
+one with nothing to do drives, re-probes and sleeps again.
+
+### S3 — a connect whose peer had closed already slept to its deadline (observed)
+
+On the kernel with S1 and S2 fixed, `ephemeral` went silent in **two boots of twenty-five** —
+at i=6500 of one and i=16500 of another, one connect in about 240,000 (and once before, on
+the first form of S1's fix, at i=9500): no FAIL, the driver's timeout.  Held guest: the client
+in `tcp_connect_wait`; its socket CloseWait with the server's 777 bytes unread and its FIN in;
+the server's socket FinWait2 in the linger list; the server thread in its next accept, on the
+next listener's port.  The wait ended on `Established` (or `Closed`) alone.  On the loopback
+the called side is woken by the SYN and runs on the other processor, and rarely its write and
+its close land before the connect looks again: the socket is past `Established`, the look
+called that "progress", no later segment ever comes, and the connect slept to its own
+deadline — "connection timed out" at 120 s, the stream's bytes in the socket all the while.
+**The fix:** the handshake's being over is a fact the connection keeps — `tcp_handshake_over`
+is every state but Closed, Listen, SynSent and SynReceived; the connect's two looks use it,
+and so does the accept pop's bookkeeping.  **Not covered:** a socket that reached Closed
+*after* the handshake (the peer's reset inside the same window) is still read as the refusal;
+not observed.
+
+**A reading withdrawn.**  The first reading of S3's guest counted 4,054 sockets in the core's
+set against one listener's 128 and said thirty accept pools had leaked.  It was wrong:
+smoltcp's set keeps the holes of removed sockets for reuse, and 4,054 was the TimeWait
+population's high-water mark.  The dump prints live sockets alone — 130 — and the two that
+mattered were among them: the FinWait2 and the CloseWait, their sequence numbers each other's.
+
+### Verification of the three (tip `8ba6085`, from a clean worktree)
+
+- CI's legs green; the host suites 1,603 passed, 0 failed, 4 ignored (five pins more than
+  `main`'s 1,598); the devip host tests 77 passed; clippy's warnings as sets identical to
+  `main`'s on the three legs (100, 132, 116); no rustfmt drift line added; the kernel built
+  with 0 warnings.
+- **The stress on that kernel:** under KVM `two` 6 boots of 6 (300 rounds each), `close` 6 of
+  6 (20,000 each), `ephemeral` 2 of 2, `ping` 3 of 3 (200,000 each), `flood` 2 of 2, `udp` 3
+  of 3; under TCG `two` 2 of 2, `close` 1 of 1, `ephemeral` 1 of 1 — no FAIL line, no boot
+  that did not end.
+- **The hold loop:** `ephemeral`, 20,000 connects a boot, every boot under the gdb stub and
+  to be held and read if it went silent — **40 boots of 40 passed, none held** (800,000
+  connects), against two silent boots of twenty-five before S3's fix.
+- 18 gates green (17 in the batch; the std gate in it was killed by a cleanup meant for
+  another worktree's — the same driver's name in a process pattern — and passed alone after
+  it, 174 stages); the quick gate as CI's job runs it: PASS in 232 s.
+
+**Method, learned here.**  A pin passes by orientation (S1): a model of one side of a
+connection proves that side; the loopback has both in one kernel, and a pin must script each.
+A "hang" read before its deadline (S3): both captures were taken inside the 120 s the connect
+would have waited — the defect ends in a FAIL line the driver's shorter timeout never let it
+print.  A dump prints what its filter keeps: a count that disagrees with a listing is the
+listing's fault until the reader has read the filter.  And a full host suite is not a filtered
+one — the RFSTACK plan's kernel half, verified the same evening by filters, had two test
+faults that only `cargo xtask test` whole found.
+
 ## The std gap: a scoped thread cannot share its spawner's stack
 
 *Observed, deterministically.*  nettest's burst check put a `Barrier` on the main thread's
@@ -292,6 +395,11 @@ wrong answers, silently.  The test puts its barrier on the heap; the overlay's R
 the rule in its Threads paragraph.  Closing it in the backend would mean copying the
 scope's borrows or the spawner's stack sharing — the kernel's RFMEM semantics are the
 owner's to change or the std's to document; **the owner's call**.
+
+*Closed the same day at the owner's word ("The std gap needs to be closed in the kernel"):
+plan 09-16, `RFSTACK` — the fork shares the spawning thread's stack pages and starts the
+child on the stack of its own.  The kernel half is on its branch with its diff
+(`09-16-SUMMARY.md`), waiting for the word to land.*
 
 ## Decisions taken (each reversible)
 
@@ -317,6 +425,9 @@ owner's to change or the std's to document; **the owner's call**.
    and the burst's count are the kernel's to give.
 8. **STD-06 stays unticked for its allocator half** (carried from plan 09-10: large
    buffers through `segattach` were never built — the owner's to build or retire).
+9. **The three stress fixes wait on their branch** (above).  They are kernel changes, and
+   each was shown red first; the diff is one file in this directory.  Landed together at the
+   owner's word, they keep their hashes.
 
 ## Limits, recorded
 
@@ -356,6 +467,9 @@ owner's to change or the std's to document; **the owner's call**.
   and count a pass only from a fresh capture that holds the banner.
 - The std gap of a scoped thread's stack.
 - The RED log's misattribution of the `=` (corrected above).
+- **S1, S2 and S3** — three defects past the leg's fifteen checks, each with a pin that was
+  red first — and what they taught (the section above): a pin passes by orientation; a hang
+  read before its deadline; a count against a listing.
 
 ## Open
 
@@ -367,6 +481,13 @@ owner's to change or the std's to document; **the owner's call**.
 - Not measured: a note posted to a thread blocked in a TCP read (whether `pread` answers
   "interrupted" as the code says); the conversation cap at its limit; a UDP listener read
   through spawned convs.
+- **The three stress fixes are on `plan-09-12-tcp-stress-fixes`, not on `main`** (`194987d`,
+  `12440e3`, `8ba6085`; the diff `09-12-TCP-STRESS-FIXES-DIFF.patch` applies to `main`'s
+  tree): the owner's word lands them.  Until then `main`'s kernel still has S1 (one connect
+  in about 350 stalls 15 s), S2 (two readers on one stream) and S3 (one connect in about
+  240,000 sleeps 120 s) — none of them in a gate's path.
+- Not covered by the fixes: a remote peer's lingering socket on a reused local port; a
+  socket that reached Closed after its handshake, read as the refusal.
 - The owner's: the std gap's disposition; STD-06's allocator half; the aarch64 HVF pass;
   CI's `quick-gate-tcg`, red three times on 2026-12-05 on `f9dbfd3` and green twice
   locally under TCG, its logs behind admin rights.
