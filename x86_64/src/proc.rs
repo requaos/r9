@@ -2187,11 +2187,20 @@ pub fn sem_deregister_waiter(pa: u64, pid: u64) {
 
 /// sys_semrelease's wake half: ready up to `delta` waiters registered
 /// on the word's PA (registration order).  Entries are consumed as
-/// they are picked — the register→check→block ordering is
-/// wakeup-loss-free (the prepare_block/wake_pending contract, SMP-03:
-/// a releaser on another CPU either publishes wake_pending — consumed
-/// by the waiter's sched() under PROC_TABLE — or sees the waiter
-/// Blocked and readies + enqueues it).
+/// they are picked, and a picked waiter is told on either side of its
+/// sleep — the register→check→block ordering is wakeup-loss-free (the
+/// prepare_block/wake_pending contract, SMP-03, as cons_input_wake,
+/// tick_timeouts and rendez_wake keep it): one already Blocked is
+/// readied and enqueued, and one still running (registered, its attempt
+/// made, not yet in sched()) has wake_pending published, which its
+/// sched() consumes under PROC_TABLE.
+///
+/// Until 2026-12-06 this loop looked only for Blocked processes.  A
+/// waiter picked between its failed attempt and its sched() lost its
+/// registration and was told nothing: it slept for good.  A word's last
+/// release meeting such a waiter left the unit beside a sleeping
+/// process that nothing would wake (rio never posting its service: the
+/// quick gate's other red under TCG; `semrace`'s `not-finished`).
 pub fn sem_wake(pa: u64, delta: u64) {
     if delta == 0 {
         return;
@@ -2216,7 +2225,7 @@ pub fn sem_wake(pa: u64, delta: u64) {
     }
     let mut table = PROC_TABLE.lock(&node);
     for p in table.procs.iter_mut().flatten() {
-        if p.state == ProcState::Blocked && picked.contains(&p.pid) {
+        if picked.contains(&p.pid) {
             wake_locked(p);
         }
     }
@@ -5884,6 +5893,36 @@ mod tests {
         assert_eq!(sem_waiters_for(b), vec![72], "the first-registered waiter is woken first");
         sem_wake(b, 5);
         assert_eq!(sem_waiters_for(b), Vec::<u64>::new());
+    }
+
+    /// A picked waiter that has not slept yet is told, not skipped: the
+    /// pick consumed its registration, so the flag is all that brings its
+    /// sched() back.  Until 2026-12-06 the wake looked only for Blocked
+    /// processes, and such a waiter slept for good (semrace's
+    /// `not-finished`, and rio never posting its service).
+    #[test]
+    fn sem_wake_flags_a_waiter_that_has_not_slept_yet() {
+        let pa = 0x9e00_0000;
+        let mut waiter = new_user_proc("semwake").expect("the table never fills");
+        waiter.state = ProcState::Running;
+        waiter.wake_pending.store(false, Ordering::Release);
+        sem_register_waiter(pa, waiter.pid);
+        sem_wake(pa, 1);
+        assert_eq!(sem_waiters_for(pa), Vec::<u64>::new(), "the pick consumed the registration");
+        assert!(
+            waiter.wake_pending.load(Ordering::Acquire),
+            "and the waiter is told: its sched() will not park"
+        );
+        assert!(
+            matches!(waiter.state, ProcState::Running),
+            "a running process is not readied, only told"
+        );
+        // Retire it so it never counts as a live proc.
+        waiter.free_user_mappings();
+        waiter.state = ProcState::Moribund;
+        let entry = waiter.take_reap_record();
+        drop(waiter);
+        reap(entry);
     }
 
     /// new_user_proc through the host seam: the PML4, the kstack

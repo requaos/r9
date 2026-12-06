@@ -1074,15 +1074,26 @@ pub fn sem_deregister_waiter(pa: u64, pid: u64) {
 /// sys_semrelease's wake half: ready up to `delta` waiters registered on
 /// the word's PA (registration order — the donor semwakeup's list walk).
 /// Entries are consumed as they are picked: a woken waiter that loses
-/// the unit race re-registers on its next block (the register → check →
-/// block ordering is wakeup-loss-free by construction — the
-/// prepare_block/wake_pending contract, SMP-03: a releaser on another
-/// CPU either publishes wake_pending (consumed by the waiter's block()
-/// under PROC_TABLE) or sees the waiter Blocked and readies + enqueues
-/// it).  A stale entry (a pid that exited mid-wait —
-/// possible only via a note kill of a blocked acquirer, which this era's
-/// uninterruptible semacquire never takes; kept as hygiene) is pruned
-/// without effect (a Moribund/absent pid is never Blocked).
+/// the unit race re-registers on its next block, and a picked waiter is
+/// told on either side of its sleep — the register → check → block
+/// ordering is wakeup-loss-free by construction (the
+/// prepare_block/wake_pending contract, SMP-03): one already Blocked is
+/// readied and enqueued, and one still running (registered, its attempt
+/// made, not yet in block()) has wake_pending published, which its
+/// block() consumes under PROC_TABLE.
+///
+/// Until 2026-12-06 this loop looked only for Blocked processes (the
+/// x86_64 port carried the same line): a waiter picked between its
+/// failed attempt and its block() lost its registration and was told
+/// nothing — it slept for good, the unit beside it in the word
+/// (`semrace`'s `not-finished`, and rio never posting its service on
+/// x86_64: CI's quick gate under TCG).
+///
+/// A stale entry (a pid that exited mid-wait — possible only via a note
+/// kill of a blocked acquirer, which this era's uninterruptible
+/// semacquire never takes; kept as hygiene) finds nothing to ready: an
+/// absent pid is nothing to the loop, and a Moribund one is past its
+/// last block.
 pub fn sem_wake(pa: u64, delta: u64) {
     if delta == 0 {
         return;
@@ -1107,7 +1118,7 @@ pub fn sem_wake(pa: u64, delta: u64) {
     }
     let mut table = PROC_TABLE.lock(&node);
     for p in table.procs.iter_mut().flatten() {
-        if p.state == ProcState::Blocked && picked.contains(&p.pid) {
+        if picked.contains(&p.pid) {
             wake_locked(p);
         }
     }
