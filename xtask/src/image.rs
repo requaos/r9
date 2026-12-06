@@ -2091,13 +2091,16 @@ pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The example programs a manifest's new `rust` members name — their
-/// artifacts under `target/std/` — for `xtask::std_build` to build before
-/// the bake (Phase 9, STD-K05).
+/// The example programs a manifest's `rust` entries name — their artifacts
+/// under `target/std/` — for `xtask::std_build` to build before the bake
+/// (Phase 9, STD-K05): a new member's, and a stand-in's (`replaces`, as
+/// `wc`'s port stands in for Harvey's), since the provenance check reads
+/// the artifact's bytes.  An artifact from somewhere else (`probe/…`) is
+/// not the assembler's to build.
 pub fn std_programs(manifest: &Manifest) -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
     for file in &manifest.file {
-        if file.source != Source::Rust || file.replaces.is_some() {
+        if file.source != Source::Rust {
             continue;
         }
         let Some(from) = file.from.as_deref() else { continue };
@@ -3019,9 +3022,11 @@ replaces = \"amd64/bin/other\"
         assert!(err.contains("duplicate image path /amd64/bin/rhello"), "{err}");
     }
 
-    /// The new `rust` members' programs are what the assembler builds first.
+    /// The programs the assembler builds first: a new member's, and a
+    /// stand-in's when its artifact is an std build's — never an artifact
+    /// from somewhere else.
     #[test]
-    fn std_programs_are_the_new_rust_members_under_target_std() {
+    fn std_programs_are_the_std_builds_members_new_or_standing_in() {
         let text = "\
 schema = 1
 arch = \"amd64\"
@@ -3038,13 +3043,19 @@ source = \"rust\"
 from = \"target/std/x86_64/rhello.aout\"
 
 [[file]]
+path = \"/amd64/bin/wc\"
+source = \"rust\"
+from = \"target/std/x86_64/wc.aout\"
+replaces = \"amd64/bin/wc\"
+
+[[file]]
 path = \"/amd64/bin/ps\"
 source = \"rust\"
 from = \"probe/ps.aout\"
 replaces = \"amd64/bin/ps\"
 ";
         let manifest = parse_manifest(text).unwrap();
-        assert_eq!(std_programs(&manifest), vec!["rhello".to_string()]);
+        assert_eq!(std_programs(&manifest), vec!["rhello".to_string(), "wc".to_string()]);
     }
 
     /// The reference comparison reports an r9-built member and does not
