@@ -110,7 +110,7 @@ set stress_stage_timeout 2700        ;# the burst-wait budget (the
 set overall_budget 3600              ;# whole-sequence wall clock; a
 				     ;# stall IS the finding — the
 				     ;# budget fails it loud
-match_max 65536
+match_max -d 65536                  ;# -d: the default every spawn takes — a size set here without it reaches none (expect 5.45, measured 2026-12-06)
 
 # --- gate data (single-source-as-data; the committed reduced shape) ----
 # The 16-08 deferred recommendation VERBATIM: rounds=1/burstn=8 on

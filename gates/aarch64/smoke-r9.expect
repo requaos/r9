@@ -69,7 +69,7 @@
 # on a contract violation (missing env).
 
 set timeout 600                    ;# TCG-sized, PER STAGE
-match_max 65536
+match_max -d 65536                  ;# -d: the default every spawn takes — a size set here without it reaches none (expect 5.45, measured 2026-12-06)
 # NOTE: log_user stays ON — expect 5.45 writes NOTHING to log_file when
 # log_user is 0 (measured: the capture file was created empty).
 # The wire echo on the driver's stdout is the app's visible progress;

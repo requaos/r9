@@ -1108,4 +1108,58 @@ mod tests {
             "the upload takes the copies' directory alone: {upload:?}"
         );
     }
+
+    /// Every driver sets its match buffer where it reaches a spawn.  A
+    /// bare `match_max` set before the first spawn reaches none (expect
+    /// 5.45.4: the spawn starts at the 2000 default — measured
+    /// 2026-11-28, and again 2026-12-06: `spawn cat` reporting 2000,
+    /// 65536 with `-d`, 65536 set after it), so a line before the first
+    /// spawn sets the default (`-d`) and a bare one follows a spawn.
+    /// Fifteen drivers stood on the wrong side of that rule until
+    /// 2026-12-06 — the buffer each named never reached a spawn, and none
+    /// had gone red on it: every `expect` met its pattern inside the
+    /// default window.  Static, like the guard above.
+    #[test]
+    fn every_driver_sets_its_match_buffer_where_it_reaches_a_spawn() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gates");
+        let mut drivers = Vec::new();
+        for arch in ["x86_64", "aarch64"] {
+            for entry in fs::read_dir(root.join(arch)).expect("the architecture's gates read") {
+                let path = entry.expect("an entry reads").path();
+                if path.extension().is_some_and(|ext| ext == "expect") {
+                    drivers.push(path);
+                }
+            }
+        }
+        drivers.sort();
+        assert!(drivers.len() >= 26, "the drivers the sweep of 2026-12-06 counted: {drivers:?}");
+        for driver in drivers {
+            let name = driver.strip_prefix(&root).unwrap().display().to_string();
+            let lines: Vec<String> = fs::read_to_string(&driver)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .lines()
+                .map(str::trim_start)
+                .map(str::to_owned)
+                .collect();
+            let first_spawn = lines
+                .iter()
+                .position(|line| line.starts_with("spawn "))
+                .unwrap_or_else(|| panic!("{name}: no spawn"));
+            let buffers: Vec<(usize, &str)> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.starts_with("match_max"))
+                .map(|(i, line)| (i, line.as_str()))
+                .collect();
+            assert!(!buffers.is_empty(), "{name}: no match_max");
+            for (i, line) in buffers {
+                assert!(
+                    line.contains(" -d ") || i > first_spawn,
+                    "{name}:{}: a bare match_max before the first spawn reaches no spawn — set \
+                     the default with -d, or set it after the spawn",
+                    i + 1
+                );
+            }
+        }
+    }
 }

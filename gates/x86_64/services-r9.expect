@@ -67,7 +67,7 @@
 # on a contract violation (missing env).
 
 set timeout 900                    ;# per stage, TCG-sized (the sweep's bounded spins + daemon starts)
-match_max 1048576                  ;# the full sweep's output rides one buffer window
+match_max -d 1048576               ;# the full sweep's output rides one buffer window; -d: the default every spawn takes — a size set here without it reaches none (expect 5.45, measured 2026-12-06)
 # NOTE: log_user stays ON — expect 5.45 writes NOTHING to log_file when
 # log_user is 0 (measured on the aarch64 gate: the capture file would
 # be empty).  The wire echo on the driver's stdout is the app's visible

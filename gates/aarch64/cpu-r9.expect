@@ -39,7 +39,7 @@
 # stage on stderr; exit 2 on a missing env contract.
 
 set timeout 600
-match_max 65536
+match_max -d 65536                  ;# -d: the default every spawn takes — a size set here without it reaches none (expect 5.45, measured 2026-12-06)
 
 foreach v {R9_KERNEL R9_DTB R9_INITRD R9_CPU_LOG} {
     if {![info exists env($v)]} {

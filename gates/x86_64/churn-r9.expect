@@ -71,7 +71,7 @@ set stage_timeout 2700             ;# per stage — the churn loop spans
 					     ;# mid-loop; 2700s is the
 					     ;# soak budget shape
 set overall_budget 3600              ;# whole-sequence wall clock
-match_max 65536
+match_max -d 65536                  ;# -d: the default every spawn takes — a size set here without it reaches none (expect 5.45, measured 2026-12-06)
 
 # --- gate data (single-source-as-data, the netsoak shape) -------------
 # The exact-count contract: the fixture's committed N (1400 — the #44
