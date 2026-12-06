@@ -272,7 +272,14 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   `/bin/fstest` (thirty-two checks) over ramfs, mounted on `/tmp`: the
   chain's own `/tmp` is paqfs, which has no create.
 - **The entry point** (`pal/r9/rt.rs`): module assembly, the first byte of
-  the text segment (0x200028), calling the C `main` rustc generates.
+  the text segment (0x200028), calling the C `main` rustc generates.  It
+  comes back with `main`'s code — the runtime's start-up hands the code to
+  the C runtime on the targets that have one — and the entry gives it to
+  `os::exit`, which spells it in the exit message.  Until 2026-12-06 the
+  entry fell through to `exits(nil)` there: a program whose `main`
+  returned exited with the empty message, whatever it had returned (no
+  program had; each exited through `process::exit`, and `wc`'s port found
+  it).
 - **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`, plan 09-08; `RFSTACK`,
   plan 09-16): a thread is a process the std forks with
   `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — the heap and the statics shared
@@ -445,11 +452,41 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   `/bin/alloctest` (twelve checks), after the network leg; its readings
   of the kernel's frames are `#c/swap`'s `user` line, which counts every
   frame not free, a page-table page with its page.
+- **A port's shape** (2026-12-06, the backport plan's Initiative 3): a
+  userland tool is a pure core and a thin shell.  The core is
+  `src/lib.rs` — ordinary `std` over the readers and writers it is
+  handed, nothing of the process's own read there: no argument vector,
+  stream, pid or control file, no syscall — with its unit tests beside
+  it; the shell is `src/main.rs`, the program's own arguments and
+  streams read and given to one `run(…) -> Result<ExitCode, _>`.  So the
+  tests run where they are written, with the host's std, in
+  milliseconds: `cargo xtask test-user` is a leg of `cargo xtask test`
+  (`xtask/src/testuser.rs`), one `cargo test --lib` a listed core and
+  one `cargo build --bin` a listed shell — the shell is not under the
+  unit tests, and one that did not compile was first found by an image
+  build.  `examples/cmdlib` is the first core, a library alone:
+  `ArgParser` (`ARGBEGIN`, `ARGF`, `EARGF`), `tokenize`, `quote` and
+  `quote_rc`, each pinned against Harvey's C.  `examples/wc` is the
+  first tool: its counts are Harvey's own `wc`'s — the lead byte says
+  how long a sequence is and those bytes are taken whether they spell a
+  rune or not, so a sequence that spells none is one bad rune; a
+  sequence the input ends inside is nothing; a space is `isspacerune`'s
+  (Unicode 6.2.0's tables: two characters more than today's white
+  space) — checked against that C compiled for the host over every
+  scalar value, every lead byte and every byte pair, and 400,000 random
+  inputs, with no difference.  Its pins are the host's; its legs in the
+  std gate are the guest's, and since the shell returns the core's
+  `ExitCode`, they are the entry's too.  A call r9 alone has — a raw
+  syscall, a control file — stays in the shell or in a module of its own
+  behind `cfg(target_os = "r9")`, handed to `run` the way the streams
+  are.
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
   by `__CARGO_TESTS_ONLY_SRC_ROOT`), the link layout `ld/x86_64-r9-user.ld`
-  passed to the final crate only, and `xtask/src/elf2aout.rs` — the ELF's
+  passed to the final crate only — `--bin <program>`: the arguments after
+  `--` reach one target, and a port is a library and a binary — and
+  `xtask/src/elf2aout.rs` — the ELF's
   code and read-only data from INITTEXT as the text, the data on the 2 MiB
   boundary the kernel maps it at.
   cargo hands rustc `--cap-lints allow` for every crate `-Zbuild-std`
@@ -463,7 +500,14 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   member (`xtask/manifests/amd64/chain.toml`, `/amd64/bin/rhello`); the
   assembler builds what such an entry names before the bake, and the
   provenance check requires it to be an std build's artifact under
-  `target/std/`.
+  `target/std/`.  A `rust` entry with `replaces` stands in for a Harvey
+  tool (`/amd64/bin/wc`, the first): the Harvey tree has a file at the
+  path, so a new member there is refused; the stand-in is built by the
+  same step when its artifact is under `target/std/`, and its bytes must
+  differ from the Harvey artifact's.  The chain image never staged
+  Harvey's `wc` — the images that use one (`net`, `smpstress`,
+  `services`) are other manifests — so it gains a `wc` and no gate's
+  `wc` changes.
 
 ## userland — what the std needs from the kernel (Phase 9, plans 09-02 to 09-05)
 

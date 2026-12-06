@@ -15,6 +15,8 @@
 # 9's D-07): a `rust` entry with no `replaces`, staged from the std build.
 # /amd64/bin/segtest (plan 09-05, STD-K03) is its second: a RAW program —
 # no std, its own entry — built by the same step and staged the same way.
+# /amd64/bin/wc (2026-12-06) is the first to stand in for a Harvey tool: a
+# `rust` entry with `replaces`, built by the same step (the entry below).
 #
 # Every file maps to the tree file with the same sha256 (identical relative path
 # first, then identical basename, then the lexically first); an unmatched entry fails
@@ -195,6 +197,21 @@ from = "target/std/x86_64/swapstress.aout"
 path = "/amd64/bin/bigblock"
 source = "rust"
 from = "target/std/x86_64/bigblock.aout"
+
+# Plan 9's word count (2026-12-06, the backport plan's Initiative 3): the
+# first userland port as a pure core and a thin shell — a library over the
+# readers and writers it is handed, its pins run on the host (`cargo xtask
+# test-user`), and the shell that gives it the process's own.  Built by
+# the same step as rhello.  It stands in for Harvey's wc — the Harvey tree
+# has a file at the path, so the entry names it in `replaces` (HARN-05) —
+# which this image never staged: the image gains a wc, and no gate's wc
+# changes (the images that use one stage Harvey's: net, smpstress,
+# services).
+[[file]]
+path = "/amd64/bin/wc"
+source = "rust"
+from = "target/std/x86_64/wc.aout"
+replaces = "amd64/bin/wc"
 
 [[file]]
 path = "/amd64/bin/rc"

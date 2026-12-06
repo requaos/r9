@@ -62,6 +62,21 @@
 #      walked from a device root loses its device (`#c/pid` is `/pid`).
 #      The stages are the program's own lines; the whole-capture pass
 #      counts its 32 `ok` lines and refuses a `FAIL`.
+#   4c2. Plan 9's word count (2026-12-06, the backport plan's Initiative
+#      3): /bin/wc, the image's first userland port as a pure core and a
+#      thin shell — a library over the readers and writers it is handed,
+#      its pins run on the host by `cargo xtask test-user` (14 checks,
+#      every count what Harvey's own `wc` counts), and a shell that
+#      returns the core's ExitCode from main, the shape every port of the
+#      plan takes.  So its stages are the entry's too: until this day
+#      `_start` dropped what main returned and exited with the empty
+#      message, and a failing command read as success to rc (the port
+#      found it: `rhello 7`, its code now returned, went out with "").
+#      The counts of a pipe and of two files made in the ramfs /tmp, each
+#      in seven columns with the blank before the first cut; a `total`
+#      line; a letter choosing its column; a file that is not there —
+#      said as the C says it, the rest counted, the exit 1 reaching rc's
+#      $status; and an unknown letter's usage with the same exit.
 #   4d. std::thread and thread-local storage (plan 09-08, STD-04):
 #      /bin/thrtest, the image's fifth r9-built member (its third with
 #      std), runs 20 named checks — a thread is an rfork(RFPROC|RFMEM|
@@ -498,6 +513,50 @@ stage fs-terminal {fstest: the standard streams are the console}
 stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
 stage fs-pass {fstest: PASS 32 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 stage fs-prompt {% }
+
+# --- 4c2. Plan 9's word count (2026-12-06, the backport plan's Initiative 3) --
+# /bin/wc is the first userland port as a pure core and a thin shell: a
+# library over the readers and writers it is handed, its pins run on the
+# host (`cargo xtask test-user`: 14 checks, every count what Harvey's own
+# `wc` counts), and a shell that returns the core's ExitCode from main —
+# the shape every port of the plan takes.  So these stages are also the
+# entry's: until this day `_start` dropped what main returned and exited
+# with the empty message, and a failing command read as success to rc.
+# A count's line is matched past a line end, never by its digits alone
+# (the kernel's lines carry numbers too); its form is the C's — each
+# count in seven columns, the blank before the first cut.  The files are
+# made in the ramfs /tmp.
+slow "echo one two | /bin/wc"
+stage wc-stdin {(\r|\n)+[ ]+1[ ]+2[ ]+8\r}
+stage wc-stdin-prompt {% }
+slow "echo -n hello > /tmp/wc-one"
+stage wc-made-one {% }
+slow "echo -n 'a b' > /tmp/wc-two"
+stage wc-made-two {% }
+slow "/bin/wc /tmp/wc-one /tmp/wc-two"
+stage wc-one {(\r|\n)+[ ]+0[ ]+1[ ]+5 /tmp/wc-one\r}
+stage wc-two {(\r|\n)+[ ]+0[ ]+2[ ]+3 /tmp/wc-two\r}
+stage wc-total {(\r|\n)+[ ]+0[ ]+3[ ]+8 total\r}
+stage wc-files-prompt {% }
+slow "/bin/wc -w /tmp/wc-one"
+stage wc-letter {(\r|\n)+[ ]+1 /tmp/wc-one\r}
+stage wc-letter-prompt {% }
+# A file that is not there: said as the C says it (the name, the error),
+# the rest counted — and the exit's code 1, what main returned, to rc.
+slow "/bin/wc /tmp/wc-none /tmp/wc-one"
+stage wc-missing {(\r|\n)+/tmp/wc-none: [^\r\n]+\r}
+stage wc-after-missing {(\r|\n)+[ ]+0[ ]+1[ ]+5 /tmp/wc-one\r}
+stage wc-total-after-missing {(\r|\n)+[ ]+0[ ]+1[ ]+5 total\r}
+stage wc-failed {process [0-9]+ exited: "1"}
+stage wc-failed-prompt {% }
+slow {echo $status}
+stage wc-status {echo \$status\r+\n(?:[^\n]*\n)*?1\r+\n}
+stage wc-status-prompt {% }
+# An unknown letter: the usage, nothing counted, and the same exit.
+slow "/bin/wc -q"
+stage wc-usage {(\r|\n)+Usage: wc \[-lwrbc\] \[file ...\]\r}
+stage wc-usage-exited {process [0-9]+ exited: "1"}
+stage wc-usage-prompt {% }
 
 # --- 4d. std::thread and thread-local storage (plan 09-08, STD-04) -----
 # A thread is a process the std forks with RFMEM: the kernel prints a line
@@ -947,5 +1006,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

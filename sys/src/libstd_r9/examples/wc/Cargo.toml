@@ -1,0 +1,20 @@
+[package]
+name = "wc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own: a std crate must never be a member of the
+# kernel's workspace, whose build and clippy sweeps compile every member
+# with the kernel's target spec (cargo xtask std builds this one).
+[workspace]
+
+[dependencies]
+# Plan 9's option letters (`ARGBEGIN`): the five of `wc [-lwrbc]`.  The
+# core is its own crate, so its pins run where it is written, and `wc`
+# reads it as `r9_cmdlib`, the name of its package.
+r9-cmdlib = { path = "../cmdlib" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

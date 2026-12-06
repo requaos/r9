@@ -11,7 +11,11 @@
 //! own.  This leg runs each core's unit tests with the host's std, one
 //! command a crate (`cargo test --lib --manifest-path …`): a boot of the
 //! guest is minutes, these are milliseconds — the backport plan's
-//! Initiative 3 (2026-12-06), the template of the userland ports.
+//! Initiative 3 (2026-12-06), the template of the userland ports.  And it
+//! builds each shell for the host (`cargo build --bin …`): the shell is
+//! not under the unit tests, and one that does not compile was first
+//! found by an image build, minutes in (`wc`'s, twice wrong while its 14
+//! pins were green).
 //!
 //! The cores are listed here, not globbed: a crate that lost its core, or
 //! its tests, fails the leg by name instead of shrinking it into a silent
@@ -29,21 +33,36 @@ use crate::Result;
 pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 
 /// The crates whose pure core the leg tests, one command each.
-pub const USER_CORES: &[&str] = &["cmdlib", "rhello"];
+pub const USER_CORES: &[&str] = &["cmdlib", "rhello", "wc"];
+
+/// The cores with a shell (`src/main.rs`), built for the host: a crate
+/// that is a library alone (`cmdlib`) has none to build.
+pub const USER_SHELLS: &[&str] = &["rhello", "wc"];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
 pub const CORE_SECONDS_LIMIT: f64 = 1.0;
+
+/// What one command of the leg is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The core's unit tests: judged by their result lines.
+    Tests,
+    /// The shell, built for the host: judged by its status alone.
+    Shell,
+}
 
 /// The exact command the leg runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
     /// The cargo program the leg was handed.
     pub program: PathBuf,
-    /// `test --lib --manifest-path … --target-dir …`.
+    /// `test --lib --manifest-path … --target-dir …`, or `build --bin …`.
     pub args: Vec<String>,
-    /// The core the command tests, for the leg's report.
+    /// The core the command is about, for the leg's report.
     pub core: &'static str,
+    /// Which of the leg's two commands it is.
+    pub kind: Kind,
 }
 
 /// The outcome of one leg: its status and the output used to count tests.
@@ -71,37 +90,43 @@ pub fn target_dir(workspace: &Path) -> PathBuf {
 }
 
 /// The commands the leg runs (a pure function: no environment, no spawn):
-/// one a listed core, in order.
+/// a core's tests, then its shell if it has one, a core at a time.
 pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
-    USER_CORES
-        .iter()
-        .map(|core| {
-            let manifest = workspace.join(EXAMPLES).join(core).join("Cargo.toml");
-            CommandSpec {
-                program: cargo.to_path_buf(),
-                args: vec![
-                    "test".to_string(),
-                    "--lib".to_string(),
-                    "--manifest-path".to_string(),
-                    manifest.display().to_string(),
-                    "--target-dir".to_string(),
-                    target_dir(workspace).display().to_string(),
-                ],
-                core,
-            }
-        })
-        .collect()
+    let mut specs = Vec::with_capacity(USER_CORES.len() + USER_SHELLS.len());
+    let mut leg = |core: &'static str, args: &[&str], kind| {
+        let manifest = workspace.join(EXAMPLES).join(core).join("Cargo.toml");
+        let mut args = args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
+        args.extend([
+            "--manifest-path".to_string(),
+            manifest.display().to_string(),
+            "--target-dir".to_string(),
+            target_dir(workspace).display().to_string(),
+        ]);
+        specs.push(CommandSpec { program: cargo.to_path_buf(), args, core, kind });
+    };
+    for core in USER_CORES {
+        leg(core, &["test", "--lib"], Kind::Tests);
+        if USER_SHELLS.contains(core) {
+            leg(core, &["build", "--bin", core], Kind::Shell);
+        }
+    }
+    specs
 }
 
 /// Refuse before anything runs when a listed core is missing.
 ///
 /// A listed-but-absent crate would otherwise shrink the leg into a silent
 /// pass, so this names the first missing path and returns before any leg
-/// runs (T-04-51).
+/// runs (T-04-51).  A core needs its manifest and its `src/lib.rs`; a
+/// shell, its `src/main.rs`.
 pub fn preflight(workspace: &Path) -> Result<()> {
     for core in USER_CORES {
         let dir = workspace.join(EXAMPLES).join(core);
-        for rel in ["Cargo.toml", "src/lib.rs"] {
+        let mut wanted = vec!["Cargo.toml", "src/lib.rs"];
+        if USER_SHELLS.contains(core) {
+            wanted.push("src/main.rs");
+        }
+        for rel in wanted {
             let path = dir.join(rel);
             if !path.exists() {
                 return Err(format!(
@@ -166,7 +191,8 @@ pub fn check_leg_output(spec: &CommandSpec, stdout: &str) -> Result<LegReport> {
 /// Run every leg through `runner`, stopping at the first spawn error,
 /// non-zero status, zero-test leg or slow leg, so no leg's status is
 /// dropped or masked by a later one (T-04-52, T-04-39).  Each leg's
-/// verdict is said on the way: the core, its tests, their time.
+/// verdict is said on the way: a core's tests and their time, or its
+/// shell built.
 pub fn run_specs(
     specs: &[CommandSpec],
     runner: &mut dyn FnMut(&CommandSpec) -> Result<LegOutcome>,
@@ -181,8 +207,16 @@ pub fn run_specs(
             )
             .into());
         }
-        let report = check_leg_output(spec, &outcome.stdout)?;
-        println!("test-user: {}: {} tests in {:.2}s", spec.core, report.passed, report.seconds);
+        match spec.kind {
+            Kind::Tests => {
+                let report = check_leg_output(spec, &outcome.stdout)?;
+                println!(
+                    "test-user: {}: {} tests in {:.2}s",
+                    spec.core, report.passed, report.seconds
+                );
+            }
+            Kind::Shell => println!("test-user: {}: the shell builds for the host", spec.core),
+        }
     }
     Ok(())
 }
@@ -242,37 +276,61 @@ mod tests {
         )
     }
 
-    /// Every core the leg names has its own command, with its manifest.
+    /// Every core the leg names has its own command, with its manifest,
+    /// and a shell has the command that builds it.
     #[test]
     fn testuser_specs_name_every_listed_core() {
         let cargo = Path::new("/usr/bin/cargo");
         let ws = Path::new("/w");
         let specs = command_specs(cargo, ws);
-        assert_eq!(specs.len(), USER_CORES.len(), "one command a core: {specs:?}");
-        assert!(specs.len() >= 2, "the two pilots at least: {USER_CORES:?}");
-        for (spec, core) in specs.iter().zip(USER_CORES) {
+        assert_eq!(
+            specs.len(),
+            USER_CORES.len() + USER_SHELLS.len(),
+            "a command a core and a shell: {specs:?}"
+        );
+        assert!(specs.len() >= 3, "the two pilots and the port at least: {USER_CORES:?}");
+        for spec in &specs {
             assert_eq!(spec.program, PathBuf::from(cargo), "every spec runs the cargo it is given");
-            assert_eq!(spec.core, *core);
-            let manifest = ws.join(EXAMPLES).join(core).join("Cargo.toml").display().to_string();
+            assert!(USER_CORES.contains(&spec.core), "{} is a listed core", spec.core);
+            if spec.kind == Kind::Shell {
+                assert!(
+                    USER_SHELLS.contains(&spec.core),
+                    "{}: a shell's command, only for a listed shell",
+                    spec.core
+                );
+            }
+            let manifest =
+                ws.join(EXAMPLES).join(spec.core).join("Cargo.toml").display().to_string();
             assert_eq!(
-                spec.args,
+                &spec.args[spec.args.len() - 4..],
                 [
-                    "test",
-                    "--lib",
                     "--manifest-path",
                     manifest.as_str(),
                     "--target-dir",
-                    target_dir(ws).display().to_string().as_str(),
+                    target_dir(ws).display().to_string().as_str()
                 ],
-                "the core's unit tests, built under the tree's target"
+                "every command is the crate's, under the tree's target"
             );
+        }
+        // A core's tests: its unit tests alone; its shell: the one binary.
+        for core in USER_CORES {
+            let tests = specs.iter().find(|s| s.core == *core && s.kind == Kind::Tests).unwrap();
+            assert_eq!(&tests.args[..2], ["test", "--lib"], "{core}: the core's unit tests");
+            match specs.iter().find(|s| s.core == *core && s.kind == Kind::Shell) {
+                Some(shell) => {
+                    assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
+                }
+                None => assert_eq!(*core, "cmdlib", "{core}: a library alone has no shell"),
+            }
         }
     }
 
-    /// The list names the two pilots, where the tree keeps them.
+    /// The list names the two pilots and the first port, where the tree
+    /// keeps them.
     #[test]
     fn testuser_lists_the_pilots() {
-        assert_eq!(USER_CORES, &["cmdlib", "rhello"][..]);
+        assert_eq!(USER_CORES, &["cmdlib", "rhello", "wc"][..]);
+        assert_eq!(USER_SHELLS, &["rhello", "wc"][..]);
         assert_eq!(EXAMPLES, "sys/src/libstd_r9/examples");
         assert_eq!(target_dir(Path::new("/w")), PathBuf::from("/w/target/test-user"));
     }
@@ -283,6 +341,9 @@ mod tests {
         for core in USER_CORES {
             write(&dir, &format!("{EXAMPLES}/{core}/Cargo.toml"));
             write(&dir, &format!("{EXAMPLES}/{core}/src/lib.rs"));
+            if USER_SHELLS.contains(core) {
+                write(&dir, &format!("{EXAMPLES}/{core}/src/main.rs"));
+            }
         }
         preflight(&dir).expect("every listed core present must pass");
 
@@ -292,7 +353,42 @@ mod tests {
         assert!(err.starts_with("test-user:"), "carries the test-user prefix: {err}");
         assert!(err.contains(gone), "names the core {gone}: {err}");
         assert!(err.contains("src/lib.rs"), "names what is missing: {err}");
+
+        // A shell's file: the library alone is never asked for one.
+        write(&dir, &format!("{EXAMPLES}/{gone}/src/lib.rs"));
+        let shell = USER_SHELLS[0];
+        fs::remove_file(dir.join(EXAMPLES).join(shell).join("src").join("main.rs")).unwrap();
+        let err =
+            preflight(&dir).expect_err("a shell without its file must be refused").to_string();
+        assert!(err.contains(shell), "names the core {shell}: {err}");
+        assert!(err.contains("src/main.rs"), "names what is missing: {err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A shell's command is judged by its status alone: cargo's lines are
+    /// not result lines, and no test is asked of it.
+    #[test]
+    fn testuser_a_shell_leg_is_judged_by_its_status_alone() {
+        let specs = command_specs(Path::new("/usr/bin/cargo"), Path::new("/w"));
+        let tests: Vec<_> = specs.iter().filter(|s| s.kind == Kind::Tests).cloned().collect();
+        let built = "   Compiling wc v0.1.0 (…)\n    Finished dev [optimized] profile\n";
+        let err = run_specs(&tests, &mut |_| {
+            Ok(LegOutcome { status_ok: true, stdout: built.to_string() })
+        })
+        .expect_err("a tests leg that ran no tests is an error")
+        .to_string();
+        assert!(err.contains("ran no tests"), "{err}");
+        run_specs(&specs, &mut |spec| {
+            Ok(LegOutcome {
+                status_ok: true,
+                stdout: if spec.kind == Kind::Tests {
+                    report(3, "0.00")
+                } else {
+                    built.to_string()
+                },
+            })
+        })
+        .expect("a shell that builds is fine with nothing counted");
     }
 
     #[test]
@@ -396,7 +492,11 @@ mod tests {
     fn testuser_uses_the_program_it_is_given() {
         let cargo = PathBuf::from("/nix/store/abc-cargo/bin/cargo");
         let specs = command_specs(&cargo, Path::new("/w"));
-        assert_eq!(specs.len(), USER_CORES.len(), "a spec a core: {specs:?}");
+        assert_eq!(
+            specs.len(),
+            USER_CORES.len() + USER_SHELLS.len(),
+            "a spec a core and a shell: {specs:?}"
+        );
         for spec in &specs {
             assert_eq!(spec.program, cargo, "every spec runs the cargo it is given");
         }
