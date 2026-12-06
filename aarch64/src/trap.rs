@@ -8,6 +8,7 @@ use crate::registers::EsrEl1;
 use crate::syscall;
 use aarch64_cpu::registers::FAR_EL1;
 use aarch64_cpu::registers::Readable;
+use port::iprintln;
 use port::println;
 
 #[cfg(not(test))]
@@ -425,6 +426,12 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         return false;
     }
 
+    // Inside the handler (port::console): from here to the EOI a `print!`
+    // would wait on the print lock against a CPU wedged inside one — it
+    // is a panic, and the path here is `iprint!`.  A depth, not a flag:
+    // an EL1h entry leaves the interrupt mask as it found it, so one
+    // handler can be taken inside another.
+    port::console::enter_interrupt();
     let raw = platform::gic::ack();
     // GICv2's GICC_IAR carries an SGI's SOURCE CPUID at [12:10] — an SGI 0
     // sent by CPU 1 reads raw 0x400, not 0 — so dispatch on the masked
@@ -472,11 +479,15 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
             platform::virt::pci::virtio_net_irq()
         }
         platform::gic::SPURIOUS_INTID => {} // spurious: acked, no EOI
-        _ => println!("unhandled IRQ {intid} (raw {raw:#x})"),
+        _ => iprintln!("unhandled IRQ {intid} (raw {raw:#x})"),
     }
     if intid != platform::gic::SPURIOUS_INTID {
         platform::gic::eoi(raw);
     }
+    // Cleared before anything that may leave the handler: preempt() may
+    // switch away, and the scheduler's continuation is thread context —
+    // its prints take the print lock like any other.
+    port::console::leave_interrupt();
     if resched {
         crate::proc::preempt(user_interrupted);
     }
@@ -696,19 +707,23 @@ fn trap(frame: &mut TrapFrame) {
             fault::kill_current_process();
         }
         SyncRoute::KernelHalt => {
-            println!("{:#?}", frame);
+            // Every line is an `iprint!` (2026-12-06): this CPU may hold
+            // the print lock itself — a fault inside a `print!` — where a
+            // `print!` would wait for its own holder and the dump never
+            // reach the wire.
+            iprintln!("{:#?}", frame);
             // ESR/FAR print from the live trap() locals — outside the
             // frame — so the panic profile's x0..x30 row-count gate is
             // untouched.
-            println!("esr_el1: {esr:#?}");
-            println!("far_el1: {far:#018x}");
-            println!("Unhandled interrupt");
+            iprintln!("esr_el1: {esr:#?}");
+            iprintln!("far_el1: {far:#018x}");
+            iprintln!("Unhandled interrupt");
             // Deterministic clean halt: the full register state is on
             // the console, then the marker, then park in wfi -- a
             // wedge-free stop that doesn't burn the host on a spin.
             // Applies to every platform; raspi's dump path gains the same
             // marker.
-            println!("kernel halted");
+            iprintln!("kernel halted");
             // The dump-and-halt parks via the consolidated primitive.
             park_forever()
         }

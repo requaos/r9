@@ -12,6 +12,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use aarch64_cpu::registers::{CNTFRQ_EL0, CNTP_CTL_EL0, CNTP_TVAL_EL0, CNTPCT_EL0, Readable, Writeable};
 use port::fdt::DeviceTree;
 
+#[cfg(not(dev_exec))]
+use port::iprintln;
 #[cfg(not(test))]
 use port::println;
 
@@ -136,11 +138,12 @@ fn watchdog_threshold_ticks() -> u64 {
 /// preempt() runs on BOTH CPUs — a proc Running at EL0 on CPU 1 is
 /// preempted by CPU 1's own tick.
 ///
-/// Forward note: printing from IRQ context is safe ONLY because post-boot
-/// nothing else holds the Console lock (main9's idle loop is wfi and prints
-/// nothing).  Under dev_exec that invariant ends — main9's exec orchestration
-/// prints after unmask_irq, and userland-era syscalls print from trap
-/// context — so the tick print is gated off there.
+/// The tick's line is an `iprint!` (2026-12-06, port::console): it takes
+/// the interrupt path's own tried lock, never the print lock, so it rests
+/// on no "nothing else holds the Console lock" invariant — which the SMP
+/// bring-up's prints after unmask_irq never kept.  It stays gated off
+/// under dev_exec — userland-era syscalls print from trap context, and
+/// the wire stays quiet.
 /// The tick itself keeps re-arming in every config.
 ///
 /// The tick is the preemption source: `dispatch_irq` (trap.rs) calls
@@ -156,7 +159,10 @@ fn watchdog_threshold_ticks() -> u64 {
 /// preempting.  The `sched: switch` marker (pick_next) is the deliberate
 /// IRQ-context console print: syscalls run IRQ-masked, so no
 /// Console-lock holder can be interrupted by a print on the SAME CPU
-/// (and the Console lock serializes cross-CPU).
+/// (and the Console lock serializes cross-CPU).  It runs past
+/// `dispatch_irq`'s `leave_interrupt` (2026-12-06, port::console): the
+/// scheduler's continuation is thread context to the print tripwire,
+/// and keeps `print!`.
 pub fn tick() {
     arm();
     // SMP-12: the per-CPU progress heartbeat — every CPU's tick, every
@@ -170,7 +176,7 @@ pub fn tick() {
     let n = if cpu0 { TICKS.fetch_add(1, Ordering::Relaxed) } else { TICKS.load(Ordering::Relaxed) };
     #[cfg(not(dev_exec))]
     if cpu0 && n % PRINT_EVERY == 0 {
-        println!("tick {}", n / PRINT_EVERY);
+        iprintln!("tick {}", n / PRINT_EVERY);
     }
     #[cfg(dev_exec)]
     if cpu0 {

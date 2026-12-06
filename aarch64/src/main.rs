@@ -408,6 +408,9 @@ pub extern "C" fn main9(dtb_va: usize) {
         platform::gic::enable(smp::SGI_RESCHED as u32, 0xA0);
         platform::gic::enable(smp::SGI_SHOOTDOWN as u32, 0xA0);
         platform::timer::init(&dt);
+        // The console's clock (2026-12-06, port::console): from here an
+        // `iprint!` bounds its wait for its lock by the generic counter.
+        port::console::set_clock(&CONSOLE_CLOCK);
         // PL011 RX: SPI 1 -> INTID 32+1 -- an SPI, so enable() writes its
         // ITARGETSR cpu0 target.  Arm the UART's RXIM|RTIM path first.
         platform::pl011::init_rx();
@@ -442,8 +445,8 @@ pub extern "C" fn main9(dtb_va: usize) {
         // entered through trap_return with the seeded forkret-shaped frame
         // (swtch never enters EL0).  Without dev_exec the virt idle loop
         // stands: wfi wakes on each tick; trap()'s IRQ branch erets back
-        // here.  It prints nothing, which is what makes tick()'s println
-        // from IRQ context safe against the Console lock (see timer.rs).
+        // here.  It prints nothing (the tick's own line goes through
+        // `iprint!` since 2026-12-06: port::console).
         //
         // Under dev_exec the unmask moves to just before the first
         // EL0 entry (exec_bootstrap) — the exec orchestration is a
@@ -653,6 +656,19 @@ pub extern "C" fn secondary_main(cpu_id: usize) -> ! {
 }
 
 mod runtime;
+
+/// The console's clock (`port::console`): what an `iprint!` bounds its
+/// wait for its lock by — the generic counter (CNTPCT_EL0) in
+/// microseconds at CNTFRQ_EL0, the counter `#c/bintime` reads.
+#[cfg(platform = "virt")]
+static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
+
+#[cfg(platform = "virt")]
+fn console_now_us() -> Option<u64> {
+    let hz = u128::from(platform::timer::raw_counter_freq());
+    // u128: a counter a few hours up, times a million, overflows u64.
+    (hz > 0).then(|| (u128::from(platform::timer::raw_counter()) * 1_000_000 / hz) as u64)
+}
 
 /// The cons echo sink — the cooked-mode input echo
 /// writes byte-exact through the device-write path (write_bytes's

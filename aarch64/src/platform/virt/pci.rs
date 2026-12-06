@@ -38,6 +38,8 @@ use crate::param::KZERO;
 #[cfg(dev_ether)]
 use crate::vm::{Entry, RootPageTableType, VaMapping};
 
+#[cfg(dev_ether)]
+use port::iprintln;
 #[cfg(not(test))]
 use port::println;
 
@@ -932,7 +934,7 @@ pub fn virtio_net_irq() {
                     Some(Err(msg)) => {
                         state.faults += 1;
                         if state.faults == 1 {
-                            println!("virtio-net: device fault: {msg}");
+                            iprintln!("virtio-net: device fault: {msg}");
                         }
                         break;
                     }
@@ -993,7 +995,9 @@ pub fn virtio_net_irq() {
                             // recycle the page below, skip the ingress.
                             state.faults += 1;
                             if state.faults == 1 {
-                                println!("virtio-net: device fault: rx frame {frame_len} over cap");
+                                iprintln!(
+                                    "virtio-net: device fault: rx frame {frame_len} over cap"
+                                );
                             }
                         } else {
                             // SAFETY: the page is mapped at KZERO+PA,
@@ -1023,7 +1027,7 @@ pub fn virtio_net_irq() {
                     Some(Err(msg)) => {
                         state.faults += 1;
                         if state.faults == 1 {
-                            println!("virtio-net: device fault: {msg}");
+                            iprintln!("virtio-net: device fault: {msg}");
                         }
                         RxStep::Stop
                     }
@@ -1099,7 +1103,7 @@ pub fn virtio_net_irq() {
         // trail, not the hot path.
         state.link_reported = true;
         let status = io::read_reg16(&state.devcfg, 6);
-        println!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
+        iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
     }
 }
 
