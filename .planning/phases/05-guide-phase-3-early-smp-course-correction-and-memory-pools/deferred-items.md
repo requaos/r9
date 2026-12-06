@@ -285,8 +285,11 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   default captures nothing; virtshell panics "config carries no initrd image", its image being
   delivered Harvey-side).  The plan names `boot-test` among its gates; the q35cpu form is the one
   that can be met today.
-  Owner: the two words of 2026-12-06 above; the landing awaits a word.
-  status: OPEN — built and verified on the branch `proc-names-parity`; not on `main`.
+  Owner: the two words of 2026-12-06 above, and the word that landed it (2026-12-06, "land any completed work from the three backport branches into main so we don't strand any efforts").
+  status: FIXED — on `main` 2026-12-06 at the owner's word, the branch's five commits onto the published
+  tip as `724f12a`..`95c98b2` (patch-ids equal); the landing's tip verified from a clean worktree (every commit built four
+  ways, clippy's sets `main`'s, the host suite 1,613 passed, 0 failed, 4 ignored, the quick gate and the std gate under KVM and TCG, the
+  thirteen flake gates); not pushed
 
 # `docs/upstream_backport_plan.md`, Initiative 1 as the tree has it (2026-12-06) — the console's two
 # print paths, `print!` for a thread and `iprint!` for an interrupt handler:
@@ -330,9 +333,12 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   Not done: the `tick N` lines were not seen through the IRQ path's `iprint` in a boot-test
   capture (the default x86_64 profile is red on `main`, the entry above; q35cpu is a dev_exec
   kernel).
-  Owner: the word of 2026-12-06 that asked for the plan; the landing awaits a word.
-  status: OPEN — built and verified on the branch `console-iprint`; not on `main`; the diff is
-  `05-CONSOLE-IPRINT-DIFF.patch` (29 files, +856 and −195).
+  Owner: the word of 2026-12-06 that asked for the plan, and the word that landed it (2026-12-06, "land any completed work from the three backport branches into main so we don't strand any efforts").
+  status: FIXED — on `main` 2026-12-06 at the owner's word, the branch's six commits onto the name landing's
+  tip as `4553d98`..`ab2dcfb` (patch-ids equal); the landing's tip verified from a clean worktree (every commit built four
+  ways, clippy's sets the tip it went onto's, the host suite 1,620 passed, 0 failed, 4 ignored, the quick gate and the std gate under KVM
+  and TCG, the thirteen flake gates); not pushed; the diff shown was `05-CONSOLE-IPRINT-DIFF.patch` (29
+  files, +856 and −195)
 
 # `docs/upstream_backport_plan.md`, Initiative 3 as the tree has it (2026-12-06) — the
 # host-testable userland: `cmdlib`, the `test-user` leg, and `wc` as the first port:
@@ -401,6 +407,9 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   No kernel file is on the branch (21 files: `xtask/`, the examples, the overlay's entry, the std
   gate's driver, HowItWorks and UNSAFE-AUDIT), so there is no patch file:
   `git diff main...user-cmdlib`.
-  Owner: the word of 2026-12-06 that asked for the plan; the landing awaits a word.
-  status: OPEN — built and verified on the branch `user-cmdlib` (the tip `7386ffd`); not on
-  `main`.
+  Owner: the word of 2026-12-06 that asked for the plan, and the word that landed it (2026-12-06, "land any completed work from the three backport branches into main so we don't strand any efforts").
+  status: FIXED — on `main` 2026-12-06 at the owner's word, the branch's six commits onto the console
+  landing's tip as `7530ed8`..`4720e9d` (patch-ids equal); the landing's tip verified from a clean worktree (every commit
+  built four ways, the host suite 1,673 passed, 0 failed, 4 ignored with the test-user leg last (`cmdlib` 21, `rhello` 8, `wc` 14; the shells of `rhello` and `wc` built for the host),
+  the std gate's 227 stages under KVM twice (179 s and 131 s) and TCG twice (215 s and 212 s), twenty of them `wc`'s in each, the quick gate under KVM and TCG, the thirteen flake gates); not pushed.
+  Its `--compare-reference` finding stays open.
