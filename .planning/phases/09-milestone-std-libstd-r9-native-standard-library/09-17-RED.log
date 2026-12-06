@@ -1,0 +1,669 @@
+Plan 09-17 — the RED on main's allocator: the leg's checks alone, and every check in order
+=====================================================================================
+
+The tree: b327747 (main) with the leg program — the committed one, byte for byte — and
+its manifest member alone; the overlay is main's (the allocator of the break).  The
+kernel: main's (r9-kernel-x64-6e1e3fa).
+The driver boots the chain ISO, waits for rc's prompt and runs /bin/alloctest <check>.
+Each entry is the typed line through the program's exit line, as the console gave it but
+for the kernel's `churngate: heap exit` line at each exit, dropped.
+
+RED tree: b327747; overlay diff lines vs HEAD: 0
+RED image rc=0 56s
+
+== RED KVM fork-cost
+% /bin/alloctest fork-cost
+alloctest: std::alloc's large buffers over a shared segment
+exec: releasing 2 attached segment(s), keeping 0
+devcons: random seeded
+process 9 exited: ""
+process 8 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 11 exited: ""
+process 10 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 13 exited: ""
+process 12 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: ""
+process 14 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: ""
+process 16 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 19 exited: ""
+process 18 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 23 exited: ""
+process 22 exited: ""
+sched: switch 7->24
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+process 24 exited: ""
+sched: switch 7->26
+sched: switch 26->27
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+process 26 exited: ""
+sched: switch 28->29
+exec: releasing 2 attached segment(s), keeping 0
+process 29 exited: ""
+process 28 exited: ""
+sched: switch 30->31
+exec: releasing 2 attached segment(s), keeping 0
+process 31 exited: ""
+process 30 exited: ""
+sched: switch 7->32
+sched: switch 32->33
+exec: releasing 2 attached segment(s), keeping 0
+process 33 exited: ""
+process 32 exited: ""
+sched: switch 34->35
+exec: releasing 2 attached segment(s), keeping 0
+process 35 exited: ""
+process 34 exited: ""
+sched: switch 7->36
+sched: switch 36->37
+exec: releasing 2 attached segment(s), keeping 0
+process 37 exited: ""
+process 36 exited: ""
+sched: switch 38->39
+exec: releasing 2 attached segment(s), keeping 0
+process 39 exited: ""
+process 38 exited: ""
+sched: switch 40->41
+exec: releasing 2 attached segment(s), keeping 0
+process 41 exited: ""
+process 40 exited: ""
+sched: switch 42->43
+exec: releasing 2 attached segment(s), keeping 0
+process 43 exited: ""
+alloctest: measured the median of 9 spawns at 102.342478ms with 64 MiB of large buffers alive and 6.559261ms without, 15.6 times
+alloctest: FAIL fork-cost: a spawn with the buffers alive took 102.342478ms and one without 6.559261ms: 15.6 times
+process 42 exited: ""
+
+== RED KVM released
+% /bin/alloctest released
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a 32 MiB buffer freed gave back 0 of the 8330 pages it took (the kernel's user pages 810, 9140, 9140)
+alloctest: FAIL released: the pages of a freed buffer stayed the kernel's: 810, 9140, 9140
+process 7 exited: "1"
+
+== RED KVM above-stacks
+% /bin/alloctest above-stacks
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a large buffer at 0x402a20 and a thread's stack at 0x7ffffeffef3f
+alloctest: FAIL above-stacks: a large buffer at 0x402a20 is not above a thread's stack at 0x7ffffeffef3f
+process 8 exited: ""
+
+== RED KVM realloc-grow
+% /bin/alloctest realloc-grow
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a 4 MiB buffer grown to 8 MiB stands at 0x401d00, then at 0x801d10
+alloctest: FAIL realloc-grow: a 4 MiB buffer grown to 8 MiB moved from 0x401d00 to 0x801d10
+process 7 exited: "1"
+
+== RED KVM realloc-shrink
+% /bin/alloctest realloc-shrink
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a 4 MiB buffer cut to 3 MiB stands at 0x401d00, then at 0x401d00, and gave back 0 pages (the kernel's user pages 1891 then 1892)
+alloctest: FAIL realloc-shrink: the pages cut off stayed: user pages 1891 then 1892
+process 7 exited: "1"
+
+== RED KVM table-full
+% /bin/alloctest table-full
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured 1025 large buffers: the kernel's user pages 811 before, 208706 with every buffer reserved untouched, 208696 with one byte of each written (0 for their pages), and 208686 once freed (10 given back)
+alloctest: FAIL table-full: reserving 1025 buffers untouched cost the kernel 207895 frames from 811
+process 7 exited: "1"
+
+== RED KVM threads
+% /bin/alloctest threads
+alloctest: std::alloc's large buffers over a shared segment
+process 9 exited: ""
+sched: switch 7->11
+sched: switch 10->10
+process 10 exited: ""
+process 11 exited: ""
+process 12 exited: ""
+alloctest: ok threads
+alloctest: PASS 1 checks
+process 8 exited: ""
+
+== RED KVM every check, in order
+% /bin/alloctest 
+alloctest: std::alloc's large buffers over a shared segment
+exec: releasing 2 attached segment(s), keeping 0
+devcons: random seeded
+process 9 exited: ""
+process 8 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 11 exited: ""
+process 10 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 13 exited: ""
+process 12 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: ""
+process 14 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: ""
+process 16 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 19 exited: ""
+process 18 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 23 exited: ""
+process 22 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+process 24 exited: ""
+sched: switch 7->26
+sched: switch 26->27
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+process 26 exited: ""
+sched: switch 7->28
+sched: switch 28->29
+exec: releasing 2 attached segment(s), keeping 0
+process 29 exited: ""
+process 28 exited: ""
+sched: switch 7->30
+sched: switch 30->31
+exec: releasing 2 attached segment(s), keeping 0
+process 31 exited: ""
+process 30 exited: ""
+sched: switch 7->32
+sched: switch 32->33
+exec: releasing 2 attached segment(s), keeping 0
+process 33 exited: ""
+process 32 exited: ""
+sched: switch 7->34
+sched: switch 34->35
+exec: releasing 2 attached segment(s), keeping 0
+process 35 exited: ""
+process 34 exited: ""
+sched: switch 36->37
+exec: releasing 2 attached segment(s), keeping 0
+process 37 exited: ""
+process 36 exited: ""
+sched: switch 7->38
+sched: switch 38->39
+exec: releasing 2 attached segment(s), keeping 0
+process 39 exited: ""
+process 38 exited: ""
+sched: switch 40->41
+exec: releasing 2 attached segment(s), keeping 0
+process 41 exited: ""
+process 40 exited: ""
+sched: switch 42->43
+exec: releasing 2 attached segment(s), keeping 0
+process 43 exited: ""
+alloctest: measured the median of 9 spawns at 104.034847ms with 64 MiB of large buffers alive and 6.627817ms without, 15.7 times
+alloctest: FAIL fork-cost: a spawn with the buffers alive took 104.034847ms and one without 6.627817ms: 15.7 times
+process 42 exited: ""
+
+== RED TCG fork-cost
+% /bin/alloctest fork-cost
+alloctest: std::alloc's large buffers over a shared segment
+sched: switch 8->8
+exec: releasing 2 attached segment(s), keeping 0
+devcons: random seeded
+process 9 exited: ""
+process 8 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 11 exited: ""
+process 10 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 13 exited: ""
+process 12 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: ""
+process 14 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: ""
+process 16 exited: ""
+sched: switch 18->19
+exec: releasing 2 attached segment(s), keeping 0
+process 19 exited: ""
+process 18 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 23 exited: ""
+process 22 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+process 24 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+process 26 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 29 exited: ""
+process 28 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 31 exited: ""
+process 30 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 33 exited: ""
+process 32 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 35 exited: ""
+process 34 exited: ""
+sched: switch 36->36
+exec: releasing 2 attached segment(s), keeping 0
+process 37 exited: ""
+process 36 exited: ""
+sched: switch 38->38
+exec: releasing 2 attached segment(s), keeping 0
+process 39 exited: ""
+process 38 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 41 exited: ""
+process 40 exited: ""
+sched: switch 42->42
+exec: releasing 2 attached segment(s), keeping 0
+process 43 exited: ""
+alloctest: measured the median of 9 spawns at 1.256622834s with 64 MiB of large buffers alive and 101.269315ms without, 12.4 times
+alloctest: FAIL fork-cost: a spawn with the buffers alive took 1.256622834s and one without 101.269315ms: 12.4 times
+process 42 exited: ""
+
+== RED TCG released
+% /bin/alloctest released
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a 32 MiB buffer freed gave back 0 of the 8330 pages it took (the kernel's user pages 810, 9140, 9140)
+alloctest: FAIL released: the pages of a freed buffer stayed the kernel's: 810, 9140, 9140
+process 7 exited: "1"
+
+== RED TCG above-stacks
+% /bin/alloctest above-stacks
+alloctest: std::alloc's large buffers over a shared segment
+sched: switch 7->7
+alloctest: measured a large buffer at 0x402c00 and a thread's stack at 0x7ffffeffef3f
+alloctest: FAIL above-stacks: a large buffer at 0x402c00 is not above a thread's stack at 0x7ffffeffef3f
+process 8 exited: ""
+
+== RED TCG realloc-grow
+% /bin/alloctest realloc-grow
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a 4 MiB buffer grown to 8 MiB stands at 0x401d00, then at 0x801d10
+alloctest: FAIL realloc-grow: a 4 MiB buffer grown to 8 MiB moved from 0x401d00 to 0x801d10
+process 7 exited: "1"
+
+== RED TCG realloc-shrink
+% /bin/alloctest realloc-shrink
+alloctest: std::alloc's large buffers over a shared segment
+alloctest: measured a 4 MiB buffer cut to 3 MiB stands at 0x401d00, then at 0x401d00, and gave back 0 pages (the kernel's user pages 1891 then 1892)
+alloctest: FAIL realloc-shrink: the pages cut off stayed: user pages 1891 then 1892
+process 7 exited: "1"
+
+== RED TCG table-full
+% /bin/alloctest table-full
+alloctest: std::alloc's large buffers over a shared segment
+sched: switch 7->7
+sched: switch 7->7
+sched: switch 7->7
+sched: switch 7->7
+sched: switch 7->7
+sched: switch 7->7
+alloctest: measured 1025 large buffers: the kernel's user pages 811 before, 209135 with every buffer reserved untouched, 208281 with one byte of each written (0 for their pages), and 208067 once freed (214 given back)
+alloctest: FAIL table-full: reserving 1025 buffers untouched cost the kernel 208324 frames from 811
+process 7 exited: "1"
+
+== RED TCG threads
+% /bin/alloctest threads
+sched: switch 4->7
+alloctest: std::alloc's large buffers over a shared segment
+sched: switch 7->7
+sched: switch 7->10
+sched: switch 10->7
+sched: switch 7->10
+sched: switch 10->7
+sched: switch 7->10
+sched: switch 10->7
+sched: switch 7->10
+sched: switch 10->7
+sched: switch 7->10
+sched: switch 9->9
+sched: switch 9->9
+sched: switch 9->9
+sched: switch 9->9
+sched: switch 9->9
+sched: switch 9->9
+sched: switch 9->9
+sched: switch 10->7
+sched: switch 9->9
+sched: switch 7->10
+process 9 exited: ""
+process 10 exited: ""
+sched: switch 7->7
+process 11 exited: ""
+sched: switch 7->7
+sched: switch 8->8
+process 12 exited: ""
+alloctest: ok threads
+alloctest: PASS 1 checks
+process 8 exited: ""
+
+== RED TCG every check, in order
+% /bin/alloctest 
+alloctest: std::alloc's large buffers over a shared segment
+exec: releasing 2 attached segment(s), keeping 0
+devcons: random seeded
+process 9 exited: ""
+process 8 exited: ""
+sched: switch 10->10
+exec: releasing 2 attached segment(s), keeping 0
+process 11 exited: ""
+process 10 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 13 exited: ""
+process 12 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: ""
+process 14 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: ""
+process 16 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 19 exited: ""
+process 18 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 23 exited: ""
+process 22 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+process 24 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+process 26 exited: ""
+sched: switch 28->28
+exec: releasing 2 attached segment(s), keeping 0
+process 29 exited: ""
+process 28 exited: ""
+sched: switch 30->30
+exec: releasing 2 attached segment(s), keeping 0
+process 31 exited: ""
+process 30 exited: ""
+sched: switch 32->32
+exec: releasing 2 attached segment(s), keeping 0
+process 33 exited: ""
+process 32 exited: ""
+sched: switch 34->34
+exec: releasing 2 attached segment(s), keeping 0
+process 35 exited: ""
+process 34 exited: ""
+sched: switch 36->36
+exec: releasing 2 attached segment(s), keeping 0
+process 37 exited: ""
+process 36 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 39 exited: ""
+process 38 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 41 exited: ""
+process 40 exited: ""
+sched: switch 42->42
+exec: releasing 2 attached segment(s), keeping 0
+process 43 exited: ""
+alloctest: measured the median of 9 spawns at 1.256276144s with 64 MiB of large buffers alive and 102.270902ms without, 12.3 times
+alloctest: FAIL fork-cost: a spawn with the buffers alive took 1.256276144s and one without 102.270902ms: 12.3 times
+process 42 exited: ""
+
+== The first form of the fork's cost, kept for what it showed
+-------------------------------------------------------------------------------------
+The check was written to measure a spawn with 64 MiB of large buffers alive and then,
+the buffers dropped, without — and it ran last in the order.  On main it PASSED at a
+ratio of 1.0: the break never gives a page back, so the 64 MiB stayed resident after the
+drop and both medians held the copy (131 ms each under KVM).  The check now runs FIRST,
+while nothing large is resident, and measures the spawn without the buffers before any
+is allocated.
+
+== the first form of fork-cost, run LAST in the order — on main both medians held the copy
+% /bin/alloctest fork-cost
+alloctest: std::alloc's large buffers over a shared segment
+sched: switch 7->8
+sched: switch 8->9
+exec: releasing 2 attached segment(s), keeping 0
+devcons: random seeded
+process 9 exited: ""
+process 8 exited: ""
+sched: switch 10->11
+exec: releasing 2 attached segment(s), keeping 0
+process 11 exited: ""
+process 10 exited: ""
+sched: switch 12->13
+exec: releasing 2 attached segment(s), keeping 0
+process 13 exited: ""
+process 12 exited: ""
+sched: switch 7->14
+sched: switch 14->15
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: ""
+process 14 exited: ""
+sched: switch 16->17
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: ""
+process 16 exited: ""
+sched: switch 18->19
+exec: releasing 2 attached segment(s), keeping 0
+process 19 exited: ""
+process 18 exited: ""
+sched: switch 7->20
+sched: switch 20->21
+exec: releasing 2 attached segment(s), keeping 0
+process 21 exited: ""
+process 20 exited: ""
+sched: switch 7->22
+exec: releasing 2 attached segment(s), keeping 0
+process 23 exited: ""
+process 22 exited: ""
+sched: switch 24->25
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+process 24 exited: ""
+sched: switch 7->26
+sched: switch 26->27
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+process 26 exited: ""
+sched: switch 28->29
+exec: releasing 2 attached segment(s), keeping 0
+process 29 exited: ""
+process 28 exited: ""
+sched: switch 7->30
+sched: switch 30->31
+exec: releasing 2 attached segment(s), keeping 0
+process 31 exited: ""
+process 30 exited: ""
+sched: switch 32->33
+exec: releasing 2 attached segment(s), keeping 0
+process 33 exited: ""
+process 32 exited: ""
+sched: switch 7->34
+sched: switch 34->35
+exec: releasing 2 attached segment(s), keeping 0
+process 35 exited: ""
+process 34 exited: ""
+sched: switch 7->36
+sched: switch 36->37
+exec: releasing 2 attached segment(s), keeping 0
+process 37 exited: ""
+process 36 exited: ""
+sched: switch 7->38
+sched: switch 38->39
+exec: releasing 2 attached segment(s), keeping 0
+process 39 exited: ""
+process 38 exited: ""
+sched: switch 40->41
+exec: releasing 2 attached segment(s), keeping 0
+process 41 exited: ""
+process 40 exited: ""
+sched: switch 42->43
+exec: releasing 2 attached segment(s), keeping 0
+process 43 exited: ""
+alloctest: measured the median of 9 spawns at 130.660766ms with 64 MiB of large buffers alive and 131.3487ms without, 1.0 times
+alloctest: ok fork-cost
+alloctest: PASS 1 checks
+process 42 exited: ""
+
+== the first form of fork-cost under TCG
+% /bin/alloctest fork-cost
+alloctest: std::alloc's large buffers over a shared segment
+exec: releasing 2 attached segment(s), keeping 0
+devcons: random seeded
+process 9 exited: ""
+process 8 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 11 exited: ""
+process 10 exited: ""
+sched: switch 12->12
+exec: releasing 2 attached segment(s), keeping 0
+process 13 exited: ""
+process 12 exited: ""
+sched: switch 14->14
+exec: releasing 2 attached segment(s), keeping 0
+process 15 exited: ""
+process 14 exited: ""
+sched: switch 16->16
+exec: releasing 2 attached segment(s), keeping 0
+process 17 exited: ""
+process 16 exited: ""
+sched: switch 18->18
+exec: releasing 2 attached segment(s), keeping 0
+process 19 exited: ""
+process 18 exited: ""
+exec: releasing 2 attached segment(s), keeping 0
+sched: switch 20->7
+sched: switch 7->20
+process 21 exited: ""
+process 20 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 23 exited: ""
+process 22 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 25 exited: ""
+process 24 exited: ""
+sched: switch 26->26
+exec: releasing 2 attached segment(s), keeping 0
+process 27 exited: ""
+process 26 exited: ""
+sched: switch 28->28
+exec: releasing 2 attached segment(s), keeping 0
+process 29 exited: ""
+process 28 exited: ""
+sched: switch 30->30
+exec: releasing 2 attached segment(s), keeping 0
+process 31 exited: ""
+process 30 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 33 exited: ""
+process 32 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 35 exited: ""
+process 34 exited: ""
+sched: switch 7->7
+exec: releasing 2 attached segment(s), keeping 0
+process 37 exited: ""
+process 36 exited: ""
+sched: switch 38->38
+exec: releasing 2 attached segment(s), keeping 0
+process 39 exited: ""
+process 38 exited: ""
+sched: switch 40->40
+exec: releasing 2 attached segment(s), keeping 0
+process 41 exited: ""
+process 40 exited: ""
+sched: switch 42->42
+exec: releasing 2 attached segment(s), keeping 0
+process 43 exited: ""
+alloctest: measured the median of 9 spawns at 1.650972827s with 64 MiB of large buffers alive and 1.563410444s without, 1.1 times
+alloctest: ok fork-cost
+alloctest: PASS 1 checks
+process 42 exited: ""
+
+== The same series an hour before, with the program before rustfmt laid it out
+-------------------------------------------------------------------------------------
+Each check's own line (the measured line and the verdict).
+
+KVM fork-cost:
+    alloctest: measured the median of 9 spawns at 104.151413ms with 64 MiB of large buffers alive and 6.494903ms without, 16.0 times
+    alloctest: FAIL fork-cost: a spawn with the buffers alive took 104.151413ms and one without 6.494903ms: 16.0 times
+
+KVM released:
+    alloctest: measured a 32 MiB buffer freed gave back 0 of the 8330 pages it took (the kernel's user pages 810, 9140, 9140)
+    alloctest: FAIL released: the pages of a freed buffer stayed the kernel's: 810, 9140, 9140
+
+KVM above-stacks:
+    alloctest: measured a large buffer at 0x402a20 and a thread's stack at 0x7ffffeffef3f
+    alloctest: FAIL above-stacks: a large buffer at 0x402a20 is not above a thread's stack at 0x7ffffeffef3f
+
+KVM realloc-grow:
+    alloctest: measured a 4 MiB buffer grown to 8 MiB stands at 0x401d00, then at 0x801d10
+    alloctest: FAIL realloc-grow: a 4 MiB buffer grown to 8 MiB moved from 0x401d00 to 0x801d10
+
+KVM realloc-shrink:
+    alloctest: measured a 4 MiB buffer cut to 3 MiB stands at 0x401d00, then at 0x401d00, and gave back 0 pages (the kernel's user pages 1891 then 1892)
+    alloctest: FAIL realloc-shrink: the pages cut off stayed: user pages 1891 then 1892
+
+KVM table-full:
+    alloctest: measured 1025 large buffers: the kernel's user pages 811 before, 208718 with every buffer reserved untouched, 208721 with one byte of each written (3 for their pages), and 208702 once freed (19 given back)
+    alloctest: FAIL table-full: reserving 1025 buffers untouched cost the kernel 207907 frames from 811
+
+TCG fork-cost:
+    alloctest: measured the median of 9 spawns at 1.275581685s with 64 MiB of large buffers alive and 103.253099ms without, 12.4 times
+    alloctest: FAIL fork-cost: a spawn with the buffers alive took 1.275581685s and one without 103.253099ms: 12.4 times
+
+TCG released:
+    alloctest: measured a 32 MiB buffer freed gave back 0 of the 8330 pages it took (the kernel's user pages 810, 9140, 9140)
+    alloctest: FAIL released: the pages of a freed buffer stayed the kernel's: 810, 9140, 9140
+
+TCG above-stacks:
+    alloctest: measured a large buffer at 0x402b90 and a thread's stack at 0x7ffffeffef3f
+    alloctest: FAIL above-stacks: a large buffer at 0x402b90 is not above a thread's stack at 0x7ffffeffef3f
+
+TCG realloc-grow:
+    alloctest: measured a 4 MiB buffer grown to 8 MiB stands at 0x401d00, then at 0x801d10
+    alloctest: FAIL realloc-grow: a 4 MiB buffer grown to 8 MiB moved from 0x401d00 to 0x801d10
+
+TCG realloc-shrink:
+    alloctest: measured a 4 MiB buffer cut to 3 MiB stands at 0x401d00, then at 0x401d00, and gave back 0 pages (the kernel's user pages 1891 then 1892)
+    alloctest: FAIL realloc-shrink: the pages cut off stayed: user pages 1891 then 1892
+
+TCG table-full:
+    alloctest: measured 1025 large buffers: the kernel's user pages 811 before, 209108 with every buffer reserved untouched, 208275 with one byte of each written (0 for their pages), and 208074 once freed (201 given back)
+    alloctest: FAIL table-full: reserving 1025 buffers untouched cost the kernel 208297 frames from 811
+

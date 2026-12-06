@@ -1,0 +1,31 @@
+# Plan 09-16 — the RED: `thread::scope` on a std that copies the spawner's stack
+#
+# 2026-12-05.  thrtest's four scope checks, on the tree with the kernel half
+# (RFSTACK in both kernels, the exec seed capped under the Tos page) and the
+# std as it was: `spawn` forks `rfork(RFPROC|RFMEM|RFNOWAIT)` and the child
+# runs on a copy of the spawner's stack.  The std gate (`nix run .#boot-r9-std-x64`,
+# under KVM), leg 4d: the nine checks before the scope's pass, and the first
+# scope check ends the program — the thread's write went to a copy.
+#
+# Below: the gate's own lines and the program's, from the first thrtest line to
+# the gate's timeout at the stage that never came (this is the gate's log,
+# interleaved as the console gave it).
+#
+thrtest: ok spawn-join
+std-r9-x64: stage ok — thr-join
+thrtest: ok shared-heap
+std-r9-x64: stage ok — thr-heap
+thrtest: ok namestd-r9-x64: stage ok — thr-name
+thrtest: ok tls-inherit
+std-r9-x64: stage ok — thr-tls-inherit
+thrtest: ok tls-ownstd-r9-x64: stage ok — thr-tls-own
+thrtest: ok eight
+std-r9-x64: stage ok — thr-eight
+thrtest: ok ids
+procestd-r9-x64: stage ok — thr-ids
+thrtest: ok tls-dtors
+std-r9-x64: stage ok — thr-dtors
+thrtest: ok nestedstd-r9-x64: stage ok — thr-nested
+thrtest: FAIL scope-write: the scoped thread's last write left 0 in the main thread's frame, want 10
+% std-r9-x64: TIMEOUT at stage: thr-scope-write
+error: std FAILED (the driver named the stage on stderr; capture: /home/req/code/r9/target/ap-debug/wt-rfstack/target/gates/std-r9-x64/std-r9-x64.log)

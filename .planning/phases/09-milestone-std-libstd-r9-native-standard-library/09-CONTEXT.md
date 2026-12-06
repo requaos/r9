@@ -282,6 +282,18 @@ dev_churn in CI, we can run that locally as needed".)*  The question
 2026-12-01) are a local step when a change touches the waiter sets, not
 a CI job.
 
+**D-20 — The std gap is closed in the kernel: `RFSTACK`.**  *(The owner,
+2026-12-05: "The std gap needs to be closed in the kernel.")*  A scoped
+thread's borrow of a local of the stack it was spawned from was a copy:
+a thread is a fork, and the fork copied the stack while it shared the
+heap and the statics.  `RFSTACK` (r9's own, `1 << 19`) shares the parent's
+stack pages with the child — the Tos page excepted, on x86_64 — and starts
+the child on the stack pointer of its second argument; a page shared this
+way is never paged out while either holds it.  Plan 09-16, placed after the
+suite's plans and executed before them: its four commits are on the branch
+`plan-09-16-rfstack`, and its kernel half is one diff for the owner's word
+(`09-16-RFSTACK-DIFF.patch`), as `port`'s rule is.
+
 ## Specific Ideas
 
 - **The committed slice first (STD-01).**  `sys/src/libstd_r9/` holds the

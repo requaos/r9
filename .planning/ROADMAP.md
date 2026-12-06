@@ -202,7 +202,7 @@ Plans:
   3. `std::thread` spawns and joins threads across CPUs, and `Mutex` contention sleeps and wakes through `rendezvous`.
   4. The `std` test suite passes on r9 under multi-CPU, with `std::process`, `env`, `time` and `alloc` covered.
   5. The prerequisites hold: a boot forks more processes than the table holds without "proc: table full"; `nsec()` answers on x86_64 and `#c/bintime` serves; `segattach`, `segdetach` and `segfree` answer with the donor's semantics; TCP and UDP over IPv6 connect (STD-K01 to STD-K05; the owner's decisions of 2026-11-29).
-**Plans:** 9/16 plans executed (09-05b, lazily shared segments — the sixteenth, executed 2026-12-01; 09-06, IPv6 for TCP and UDP, executed 2026-12-01; 09-07, `std::fs` over Plan 9 files, executed 2026-12-04; 09-08, `std::thread` and thread-local storage over `rfork` and the Tos page, executed 2026-12-04)
+**Plans:** 15/18 plans executed (09-05b, lazily shared segments — the sixteenth, executed 2026-12-01; 09-06, IPv6 for TCP and UDP, executed 2026-12-01; 09-07, `std::fs` over Plan 9 files, executed 2026-12-04; 09-08, `std::thread` and thread-local storage over `rfork` and the Tos page, executed 2026-12-04; 09-09 to 09-12, executed 2026-12-04 and 2026-12-05; 09-16, `RFSTACK` — the seventeenth, placed 2026-12-05, executed on its branch; 09-17, `std::alloc`'s large buffers in one shared segment — the eighteenth, placed 2026-12-05, executed 2026-12-06)
 
 Plans:
 **Wave 1 — the committed shape**
@@ -249,6 +249,10 @@ Plans:
 - [ ] 09-13-PLAN.md — The std test suite on r9, x86_64 (`STD-07`)
 - [ ] 09-14-PLAN.md — aarch64: the std's second proof (`STD-01`, `STD-04`, `STD-07`)
   *Carries aarch64's gate leg for the segattach family (D-13, 2026-11-30).*
+- [x] 09-16-PLAN.md — `RFSTACK`: a thread runs on the stack pages of the thread that spawned it (`STD-04`)
+  *Placed 2026-12-05 at the owner's word ("The std gap needs to be closed in the kernel") — after the suite's plans were written, and before them — and executed the same day on the branch `plan-09-16-rfstack`, none of it on `main`: `82d8a08` the kernel half (`RFSTACK`, r9's own, shares the parent's Stack-kind pages with the child, the Tos page excepted, and starts it on the stack pointer of its second argument; a page shared this way is never paged out while either holds it; x86_64's exec seed under the Tos page), `ec706d4` the leg (thrtest's four scope checks, red first: `09-16-RED.log`), `d700082` the std half (`raw::rfork_stack`, the trampoline gone), `569d43f` the documents. Verified from a clean worktree at the tip: the std gate's 178 stages under KVM twice and TCG once, thrtest's twenty checks; 1,602 host tests; aarch64's host tests on both cfg legs; the 18 gates. The kernel half is shown as one diff for the owner's word (`09-16-RFSTACK-DIFF.patch`, `09-16-SUMMARY.md`); it lands by `git rebase plan-09-16-rfstack main`, over plan 09-17's commits.*
+- [x] 09-17-PLAN.md — `std::alloc`'s large buffers in one shared segment (`STD-06`)
+  *Placed 2026-12-05 beside plan 09-16 and executed 2026-12-06 at the owner's word ("Build the STD-06 allocator half"), on `main` and not pushed: `fa0d0d0` the floor and the leg — a layout of two mebibytes or more is whole pages of one `shared` segment with `SG_CEXEC`, attached once at a process's first allocation; a table of 1,024 spans under the allocator's lock; `segfree(2)` outside it; dlmalloc over the break for the rest and for what the segment cannot serve; `/bin/alloctest`, twelve checks, fork-cost first — and `c49fa64` the documents (UNSAFE-AUDIT's delta, HowItWorks, the README).  RED first: six of the checks red on `main`'s allocator under KVM and TCG (`09-17-RED.log`); GREEN from a clean worktree: the std gate's 199 stages under KVM twice and TCG once, 1,598 host tests, the 18 gates, both swap gates.  STD-06 ticked (`09-17-SUMMARY.md`).*
 - [ ] 09-15-PLAN.md — The phase's records and the owner's stop
 
 **Open questions**: How `std` is built for the r9 target (custom target JSON with `-Zbuild-std` against the pinned nightly versus another mechanism) is a planning decision. `elf2aout` lands here, not in Phase 15, because the Phase 9 gate cannot be met without it; Phase 15 runs the same tool natively. Landing site `sys/src/libstd_r9/` does not exist at HEAD.
@@ -397,7 +401,7 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 6. Guide Phase 4 - Distributed 9P Extensions and Service Discovery | v3.1 | 0/TBD | Not started | - |
 | 7. Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync | v3.1 | 0/TBD | Not started | - |
 | 8. SMP Scale-Out and Deferred Verification | v3.2 | 0/TBD | Not started | - |
-| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 13/16 | In progress (09-01..09-12 + 09-05b done; next 09-13) | - |
+| 9. Milestone STD - libstd_r9 Native Standard Library | v3.2 | 15/18 | In progress (09-01..09-12, 09-05b, 09-16 and 09-17 done; next 09-13) | - |
 | 17. Memory Reclaim — Eviction, Swap and Large Pages | v3.2 | 3/3 | Executed (17-01, 17-02 done 2026-12-02, 17-03 done and pushed 2026-12-03 at `8383fc6` and, at the owner's word, to `dabb942` with its follow-ups and the performance reading and to `71aa5f6` with A7 and the gate's steadings and to `a137ec8` with the fork's arms over a mark the sweep left; CI green on both workflows) | - |
 | 10. Stage P1 - Track P Kernel Devices | v3.3 | 0/TBD | Not started | - |
 | 11. Stage P2 - Track P Base CLI | v3.3 | 0/TBD | Not started | - |
