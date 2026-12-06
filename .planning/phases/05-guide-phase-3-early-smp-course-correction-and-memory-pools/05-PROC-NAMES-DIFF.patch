@@ -1,0 +1,932 @@
+diff --git a/HowItWorks.md b/HowItWorks.md
+index 8806c5a..7372374 100644
+--- a/HowItWorks.md
++++ b/HowItWorks.md
+@@ -173,7 +173,8 @@ Gate evidence (Harvey `.planning/phases/05-shell-boot-one-command-integration/05
+ 
+ The kernel-side surface the milestone needs is complete: devproc serves ps(1)'s data source (D-09), init's `pri 10` write lands, the dispatch table is closed against the 05-03 measured set, and the Harvey expect driver now asserts the full scripted sweep interactively.
+ 
+-- **devproc beyond the note slice** (`port/src/devproc.rs`): the `/proc` root is a directory now — a read emits one stat(5) wire entry per LIVE (non-Moribund) pid, named by the decimal pid (ps's `chdir("/proc")` + `open(".")` + dirreadall shape); a pid dir lists `args/ctl/note/status`; `status` emits 12 whitespace-separated fields in devproc.c's order (name user state + six zero time fields + zero memory + basepri + pri — the field COUNT and order are ps.c's tokenizer contract, zero-filled where r9 has no analog, per the plan's sanction); `args` serves the argv the kernel RECORDED AT EXEC (proc.rs's `Proc.argv` — NUL-joined, ARGV_CAP 256, a documented truncation rule; install_image fills it at EVERY exec, so both the bootstrap and exec_replace paths record; a never-exec'd pid reads EMPTY, never garbage), space-joined at the read per the donor's procargs (the %q quoting is a no-measured-caller era limit); `ctl` accepts `pri N` — parsed and RECORDED on the proc (`Proc.pri`; accepting+storing is the plan's honest degradation: no scheduler priority exists this era), an unknown verb errors loudly; the 04-08 note path is byte-identical (Pitfall 5 — virtnotes stays green).  The qid scheme is re-encoded `pid*8 + slot` (documented, never-collide; qids are transient kernel internals).  Proc-table data crosses via the injected `ProcHooks` (list/info/set_pri — the set_post_hook dependency-inversion idiom; registered at boot under dev_exec).  rfork inherits `pri`, NOT `argv` (a fork child's args are empty until its own exec — the plan's truthful-args contract).
++- **devproc beyond the note slice** (`port/src/devproc.rs`): the `/proc` root is a directory now — a read emits one stat(5) wire entry per LIVE (non-Moribund) pid, named by the decimal pid (ps's `chdir("/proc")` + `open(".")` + dirreadall shape); a pid dir lists `args/ctl/note/status`; `status` emits 12 whitespace-separated fields in devproc.c's order (name user state + six zero time fields + zero memory + basepri + pri — the field COUNT and order are ps.c's tokenizer contract, zero-filled where r9 has no analog, per the plan's sanction); `args` serves the argv the kernel RECORDED AT EXEC (proc.rs's `Proc.argv` — NUL-joined, ARGV_CAP 256, a documented truncation rule; install_image fills it at EVERY exec, so both the bootstrap and exec_replace paths record; a never-exec'd pid reads EMPTY, never garbage), space-joined at the read per the donor's procargs (the %q quoting is a no-measured-caller era limit); `ctl` accepts `pri N` — parsed and RECORDED on the proc (`Proc.pri`; accepting+storing is the plan's honest degradation: no scheduler priority exists this era), an unknown verb errors loudly; the 04-08 note path is byte-identical (Pitfall 5 — virtnotes stays green).  The qid scheme is re-encoded `pid*8 + slot` (documented, never-collide; qids are transient kernel internals).  Proc-table data crosses via the injected `ProcHooks` (list/info/set_pri/set_private — the set_post_hook dependency-inversion idiom; registered at boot under dev_exec).  `info` LENDS (2026-12-06): it hands a pid's name and arguments to a callback as slices of the process's own, good only inside the call (the arch side holds its table meanwhile), and `status` and `args` are served part by part into the caller's buffer — a stat counts the parts, a read copies them — so a `ps` line's stat and read allocate nothing on the heap (each used to clone the name and the arguments and build the line).  rfork inherits `pri`, NOT `argv` (a fork child's args are empty until its own exec — the plan's truthful-args contract).
++- **The process name is one rule on both architectures** (the owner's word of 2026-12-06: names do not go back to a fixed field): the executed file's last element, kept whole up to `KNAMELEN = port::namec::PATHMAX` (16 KiB, a path element's bound) in a `Vec<u8>`, read through `Proc::name_str()`; a name past the bound is cut on a character boundary, so it still reads as itself.  A fork copies the parent's name into its child — one allocation of the name's length, one of a fork's eleven allocations and 64 of its 44,804 bytes for a 64-byte name (the host harness, 2026-12-06), so nothing is built around it.  Until that day aarch64 still held Plan 9's `[u8; 28]` and cut every longer name at 27 characters, where x86_64 had held the path bound since 2026-11-27 (`5f0b9c5`), and both cut at the bound by the byte.
+ - **`#c/pid`** (devcons's Qpid — the phase's deferred item, this plan's wiring): a read returns the OPERATING proc's pid as decimal ASCII via a devproc-style injected current-pid hook — libc's getpid() resolves, so init's `#p/N/ctl` "pri 10" write names the REAL pid and the designed-degradation warning is GONE from the boot log.
+ - **namec's `.` accept** (the ps wiring): `.` is the donor devwalk's Accept arm, AFTER the mount consultation — ps's `open(".")` from the chdir'd `/proc` resolves to the devproc union head.
+ - **Two gate-surfaced fixes** (the iterate-discipline's yield): (1) **mount-table fid aliasing** — namec's redirects bare-dup'd the mount table's DEV_MNT chan, SHARING its server-side fid, so `ls /bin`'s open+close of the redirect Tclunked the TABLE's fid and every later walk from it (ps's exec) Rerror'd; the redirects (the final-component arm, the `.` arm, sys_create's dot arm) now fid-CLONE via `devmnt::clone_chan` (the zero-name Twalk idiom — the donor mntwalk's nwname==0 arm), with a host regression pin (`devmnt_mount_redirect_clones_the_table_fid`).  (2) **the stat-record muid** — the devices' stat(5) records carried THREE strings (name/uid/gid); libc's dirreadall runs statcheck on every record, which walks FOUR (…/muid) and rejects the short record, failing ps's `/proc` read with "empty directory" — devproc's records now carry muid (glenda), and the host test's parser asserts the exact four-string consumption.  (The same three-string shape is latent in devcons/devroot/devenv/devsrv/devdup listings — no dirreadall consumer yet; deferred.)
+diff --git a/aarch64/src/fault.rs b/aarch64/src/fault.rs
+index 044f58d..2fb51c5 100644
+--- a/aarch64/src/fault.rs
++++ b/aarch64/src/fault.rs
+@@ -769,11 +769,7 @@ fn unresolvable(frame: &TrapFrame, class: u8, far: u64, access: &str) -> ! {
+     // dump follows (the wedge autopsy's shape): a wild read's family
+     // tree is the second fact.
+     let who = proc::current()
+-        .map(|p| {
+-            let n = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
+-            let name = core::str::from_utf8(&p.name[..n]).unwrap_or("?");
+-            alloc::format!("pid={} name={}", p.pid, name)
+-        })
++        .map(|p| alloc::format!("pid={} name={}", p.pid, p.name_str()))
+         .unwrap_or_else(|| alloc::format!("pid=? name=?"));
+     println!(
+         "user fault: unresolvable class={class} addr={far:#x} pc={:#x} {access} {who}",
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index fa6bba3..1a78ab2 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -93,8 +93,14 @@ use crate::vm::{
+     VmTraitImpl,
+ };
+ 
+-/// Plan 9 KNAMELEN (27 + NUL).
+-pub const KNAMELEN: usize = 28;
++/// The longest process name kept: the last element of the executed
++/// file, which is a path element, so it is bounded like one
++/// (`port::namec::PATHMAX`) — the same bound on both architectures.
++/// Until 2026-12-06 the name was Plan 9's fixed KNAMELEN field, 27
++/// characters, and `ps`, `#p/N/status` and the kernel's own reports cut
++/// a longer file name short.  A name past the bound is cut on a
++/// character boundary, so it still reads as itself.
++pub const KNAMELEN: usize = port::namec::PATHMAX;
+ /// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
+ pub const ERRMAX: usize = 128;
+ /// Proc table size — how many processes may EXIST at once.  A dead
+@@ -1227,7 +1233,7 @@ pub struct Proc {
+     /// sweep took the last one out (`free_dead_slot`), with every
+     /// reverse-map entry of that one already removed.
+     pub table_slot: u16,
+-    pub name: [u8; KNAMELEN],
++    pub name: Vec<u8>,
+     pub state: ProcState,
+     /// The cross-CPU wake flag (SMP-03, D-22, Pitfall 4): a waker
+     /// publishes `true` (Release) inside its PROC_TABLE critical section
+@@ -1495,7 +1501,7 @@ impl Proc {
+         let mut proc = Proc {
+             pid,
+             table_slot,
+-            name: [0; KNAMELEN],
++            name: Vec::new(),
+             state: ProcState::Ready,
+             wake_pending: AtomicBool::new(false),
+             on_cpu: AtomicBool::new(false),
+@@ -1574,11 +1580,17 @@ impl Proc {
+         proc
+     }
+ 
++    /// Set the name, whole up to `KNAMELEN`.  Past the bound the cut
++    /// steps back to a character boundary, so the name still reads as
++    /// itself.
+     pub fn set_name(&mut self, name: &str) {
+-        let bytes = name.as_bytes();
+-        let n = bytes.len().min(KNAMELEN - 1);
+-        self.name[..n].copy_from_slice(&bytes[..n]);
+-        self.name[n] = 0;
++        self.name.clear();
++        self.name.extend_from_slice(&name.as_bytes()[..name.floor_char_boundary(KNAMELEN)]);
++    }
++
++    /// The process's name as a string (a non-UTF-8 byte reads as "?").
++    pub fn name_str(&self) -> &str {
++        core::str::from_utf8(&self.name).unwrap_or("?")
+     }
+ 
+     /// Which swap [`SpaceId`] owns a page of `kind` in this process (`Data`/`Bss`
+@@ -3062,8 +3074,7 @@ pub(crate) fn dump_proc_states() {
+         if p.state == ProcState::Moribund {
+             continue;
+         }
+-        let n = p.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
+-        let name = core::str::from_utf8(&p.name[..n]).unwrap_or("?");
++        let name = p.name_str();
+         // The parent pid + the exec-recorded argv (the spawn topology
+         // distinguishes a libthread proccreate child from a
+         // fork+exec'd command).  The parent is a ParentRef — a pid and a
+@@ -3559,25 +3570,29 @@ pub fn proc_list_live() -> Vec<u64> {
+         .collect()
+ }
+ 
+-/// devproc's per-pid info hook: the status/args data — name,
+-/// donor-statename state, the exec-recorded argv (NUL-joined; empty for
+-/// a never-exec'd proc), the recorded ctl priority.  None for a missing
+-/// or Moribund pid (the donor's Eprocdied shape — devproc maps it to
+-/// "no such process").
+-pub fn proc_info(pid: u64) -> Option<port::devproc::ProcInfo> {
++/// devproc's per-pid info hook: the status/args data, LENT — the
++/// name, the donor-statename state, the exec-recorded argv (NUL-joined;
++/// empty for a never-exec'd proc) and the recorded ctl priority.  The
++/// name and the arguments are this proc's own, good only inside the
++/// call (PROC_TABLE is held meanwhile), so a `ps` line copies them out
++/// and clones nothing.  False for a missing or Moribund pid (the
++/// donor's Eprocdied shape — devproc maps it to "no such process").
++pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) -> bool {
+     let node = LockNode::new();
+     let table = PROC_TABLE.lock(&node);
+-    let p = table.procs.iter().flatten().find(|p| p.pid == pid)?;
++    let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
++        return false;
++    };
+     if p.state == ProcState::Moribund {
+-        return None;
++        return false;
+     }
+-    let name_len = p.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
+-    Some(port::devproc::ProcInfo {
+-        name: p.name[..name_len].to_vec(),
++    lend(port::devproc::ProcInfo {
++        name: &p.name,
+         state: state_name(p.state),
+-        args: p.argv.clone(),
++        args: &p.argv,
+         pri: p.pri,
+-    })
++    });
++    true
+ }
+ 
+ /// devproc's ctl hook: record the "pri N" write on the ADDRESSED
+@@ -3909,10 +3924,7 @@ pub fn rfork_clone(
+     // done, so no arm holds it.
+     let _join = parent.rfmem_family.is_some().then(rfmem_join_enter);
+     let nowait = flag & port::rfork::RFNOWAIT != 0;
+-    let name = {
+-        let n = parent.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
+-        core::str::from_utf8(&parent.name[..n]).unwrap_or("fork")
+-    };
++    let name = core::str::from_utf8(&parent.name).unwrap_or("fork");
+     let mut child = new_user_proc(name)?;
+     // The copy is in flight from here to the child's enqueue: the pager
+     // keeps the heavy floor the fork began with meanwhile
+@@ -6134,3 +6146,112 @@ mod attach_tests {
+         }
+     }
+ }
++
++/// The process name's bound (the owner's word of 2026-12-06 — names do not
++/// go back to a fixed field, and both architectures hold the path bound;
++/// `docs/upstream_backport_plan.md`, Initiative 2 as the tree has it):
++/// x86_64's rule since 2026-11-27 (`5f0b9c5`) — as long as a path element,
++/// cut on a character boundary where it is cut at all.  Until 2026-12-06
++/// aarch64 still held Plan 9's field, 27 characters and a NUL, and cut
++/// every longer name short.
++#[cfg(test)]
++mod name_tests {
++    use super::{LockNode, PROC_TABLE, test_support::mock_in_table};
++
++    /// A table-resident mock's name, as `name_str` reads it and in bytes;
++    /// the mock is taken out of the table again before the answer returns.
++    fn kept_name(name: &str) -> (alloc::string::String, usize) {
++        let (slot, pid) = mock_in_table(name);
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        let read = {
++            let p = table.procs[usize::from(slot)]
++                .as_ref()
++                .filter(|p| p.pid == pid)
++                .expect("the mock is in its slot");
++            (p.name_str().to_owned(), p.name.len())
++        };
++        table.procs[usize::from(slot)] = None;
++        read
++    }
++
++    /// Plan 9's field cut this name at 27 characters.
++    #[test]
++    fn a_name_longer_than_the_old_field_is_kept_whole() {
++        let long = "a-program-whose-name-outgrows-plan-9s-old-field";
++        assert_eq!(kept_name(long).0, long, "the whole name, not its first 27 characters");
++    }
++
++    /// A name of exactly the bound is kept whole; past the bound the cut
++    /// steps back to a character boundary, so the name still reads as
++    /// itself.
++    #[test]
++    fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
++        let bound = port::namec::PATHMAX;
++        let exact = kept_name(&"b".repeat(bound));
++        assert_eq!(exact, ("b".repeat(bound), bound), "a name of exactly the bound is kept whole");
++
++        // The bound's last byte and the one after it are one two-byte character.
++        let straddling = format!("{}\u{e9}", "a".repeat(bound - 1));
++        let (name, len) = kept_name(&straddling);
++        assert_eq!(len, bound - 1, "the character that straddles the bound goes whole");
++        assert_eq!(name.len(), bound - 1, "the name reads whole, not as \"?\"");
++        assert!(name.bytes().all(|b| b == b'a'), "and it is the bytes before the character");
++    }
++}
++
++/// devproc's info hook lends what the process keeps — the other half of
++/// the adapted Initiative 2, a `ps` line that clones nothing.
++#[cfg(test)]
++mod proc_info_tests {
++    use super::{
++        LockNode, PROC_TABLE, ProcState, proc_info,
++        test_support::{mock_in_table, set_state},
++    };
++
++    /// The whole name, the arguments as exec recorded them, the state and
++    /// the recorded priority are lent inside the call; a pid that is not
++    /// live lends nothing.
++    #[test]
++    fn the_info_hook_lends_the_name_and_the_arguments() {
++        let (slot, pid) = mock_in_table("a-long-program-name");
++        {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            let p = table.procs[usize::from(slot)].as_mut().expect("the mock is in its slot");
++            p.argv = b"a-long-program-name\0-one\0-two\0".to_vec();
++            p.pri = 10;
++        }
++        let mut lent: Option<(Vec<u8>, Vec<u8>, &'static str, u32)> = None;
++        assert!(
++            proc_info(pid, &mut |info| {
++                lent = Some((info.name.to_vec(), info.args.to_vec(), info.state, info.pri));
++            }),
++            "a live pid is found"
++        );
++        assert_eq!(
++            lent,
++            Some((
++                b"a-long-program-name".to_vec(),
++                b"a-long-program-name\0-one\0-two\0".to_vec(),
++                "Ready",
++                10,
++            )),
++            "the whole name, the arguments, the state and the priority, as they are kept"
++        );
++        set_state(slot, pid, ProcState::Moribund);
++        assert!(
++            !proc_info(pid, &mut |_| panic!("a Moribund pid lends nothing")),
++            "a Moribund pid is not live"
++        );
++        assert!(
++            !proc_info(u64::MAX - 1, &mut |_| panic!("a missing pid lends nothing")),
++            "a missing pid is not live"
++        );
++
++        // Take the mock out of the table again.
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        table.procs[usize::from(slot)] = None;
++    }
++}
+diff --git a/port/src/devproc.rs b/port/src/devproc.rs
+index 08db693..ac308ea 100644
+--- a/port/src/devproc.rs
++++ b/port/src/devproc.rs
+@@ -37,7 +37,13 @@
+ //! crosses via injected hooks — the same dependency inversion as the
+ //! note-post hook (and devcons's `Console::set_uart`): the arch
+ //! side registers a ProcHooks set once at boot, and the reads/writes
+-//! call it.
++//! call it.  The info hook LENDS: it hands a pid's name and arguments
++//! to a callback for the call's duration (the arch side holds its table
++//! meanwhile), and the status and args files are served part by part
++//! into the caller's buffer — a stat counts the parts, a read copies
++//! them — so a `ps` line allocates nothing on the heap (until
++//! 2026-12-06 each stat and read cloned the name and the arguments and
++//! built the line).
+ //!
+ //! Like devroot, the dat.rs `Dev` trait is NOT implemented here (its
+ //! skeleton is non-constructible as written — see devroot.rs's header);
+@@ -96,26 +102,34 @@ pub fn set_post_hook(hook: PostHook) {
+     *guard = Some(hook);
+ }
+ 
+-/// The per-pid status/args data the arch side serves: the proc
+-/// name (the whole name the arch side keeps), the donor-statename state string, the
+-/// exec-recorded argv (NUL-joined; empty for a never-exec'd proc), and
+-/// the recorded ctl priority.
+-pub struct ProcInfo {
+-    pub name: alloc::vec::Vec<u8>,
++/// The per-pid status/args data the arch side LENDS for one call: the
++/// proc name (the whole name the arch side keeps), the donor-statename
++/// state string, the exec-recorded argv (NUL-joined; empty for a
++/// never-exec'd proc), and the recorded ctl priority.  The slices are
++/// the arch side's own, good only inside the call that lends them —
++/// its table is held meanwhile — so what is served copies them out and
++/// clones nothing.
++pub struct ProcInfo<'a> {
++    pub name: &'a [u8],
+     pub state: &'static str,
+-    pub args: alloc::vec::Vec<u8>,
++    pub args: &'a [u8],
+     pub pri: u32,
+ }
+ 
++/// The arch side's info hook: lends a pid's `ProcInfo` to the callback
++/// and answers whether the pid is live.  The callback must take a
++/// `ProcInfo` of any lifetime, since the arch side chooses it.
++pub type ProcInfoHook = for<'a> fn(u64, &'a mut (dyn for<'i> FnMut(ProcInfo<'i>) + 'a)) -> bool;
++
+ /// The arch-side proc-table hooks (the note-post hook's
+ /// siblings): `list` returns the LIVE (non-Moribund) pids (the root
+-/// listing's content); `info` returns a pid's status/args data (None =
+-/// no such live process); `set_pri` records a ctl priority write;
+-/// `set_private` records the donor's privatemem flag.
++/// listing's content); `info` lends a pid's status/args data and
++/// answers false for no such live process; `set_pri` records a ctl
++/// priority write; `set_private` records the donor's privatemem flag.
+ #[derive(Clone, Copy)]
+ pub struct ProcHooks {
+     pub list: fn() -> alloc::vec::Vec<u64>,
+-    pub info: fn(u64) -> Option<ProcInfo>,
++    pub info: ProcInfoHook,
+     pub set_pri: fn(u64, u32) -> Result<()>,
+     /// Record the "private" ctl verb on the addressed pid (the donor's
+     /// p->privatemem = 1; the /proc mem exclusions ride the donor's
+@@ -143,6 +157,14 @@ fn proc_hooks() -> Result<ProcHooks> {
+     (*PROC_HOOKS.lock(&node)).ok_or("devproc: proc hooks not registered")
+ }
+ 
++/// Lend `pid`'s status/args data to `lend` (the arch side's `info`
++/// hook).  The slices die with the call.  A missing or dead pid is the
++/// loud "no such process" (the donor's Eprocdied shape).
++fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
++    let hooks = proc_hooks()?;
++    if (hooks.info)(pid, lend) { Ok(()) } else { Err("devproc: no such process") }
++}
++
+ /// The Qid path encoding (the module header's scheme): the root is 0; a
+ /// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.
+ fn dir_qid(pid: u64) -> Qid {
+@@ -152,18 +174,20 @@ fn file_qid(pid: u64, slot: u64) -> Qid {
+     Qid { path: pid * 8 + slot, vers: 0, typ: QTFILE }
+ }
+ 
+-/// A pid rendered as decimal ASCII (the root listing's entry names and
+-/// the pid dir's stat name).
+-fn dec(mut v: u64) -> alloc::vec::Vec<u8> {
+-    let mut nbuf = alloc::vec::Vec::new();
+-    if v == 0 {
+-        nbuf.push(b'0');
+-    }
+-    while v > 0 {
+-        nbuf.insert(0, b'0' + (v % 10) as u8);
++/// `v` in decimal ASCII, written from the end of `buf` (a u64 is at most
++/// twenty digits); the digits written — the listing's entry names, the
++/// pid dir's stat name and the status line's two priorities, none of
++/// which touches the heap.
++fn dec_into(buf: &mut [u8; 20], mut v: u64) -> &[u8] {
++    let mut i = buf.len();
++    loop {
++        i -= 1;
++        buf[i] = b'0' + (v % 10) as u8;
+         v /= 10;
++        if v == 0 {
++            return &buf[i..];
++        }
+     }
+-    nbuf
+ }
+ 
+ /// attach: the `/proc` root chan (r9 serves one proc tree this era, so the
+@@ -254,7 +278,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+     if c.qid.typ == QTDIR {
+         // The per-pid directory's name is the pid (decimal).
+         let pid = c.qid.path / 8;
+-        return write_stat_record(sb, &dec(pid), c.qid, 0x8000_0000 | 0o555, 0);
++        let mut nbuf = [0u8; 20];
++        return write_stat_record(sb, dec_into(&mut nbuf, pid), c.qid, 0x8000_0000 | 0o555, 0);
+     }
+     let pid = c.qid.path / 8;
+     let slot = c.qid.path % 8;
+@@ -262,8 +287,8 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+         return Err("devproc: stat of unknown file");
+     };
+     let length = match slot {
+-        SLOT_STATUS => status_line(pid)?.len() as u64,
+-        SLOT_ARGS => args_text(pid)?.len() as u64,
++        SLOT_STATUS => Served::Status.length(pid)?,
++        SLOT_ARGS => Served::Args.length(pid)?,
+         _ => 0,
+     };
+     write_stat_record(sb, name, c.qid, *mode, length)
+@@ -303,46 +328,107 @@ fn write_stat_record(
+     Ok(w.finish())
+ }
+ 
+-/// The status line's bytes (shared by the status read and stat):
+-/// ≥12 whitespace-separated fields in devproc.c's order — name, user,
+-/// state, six zero-filled time fields, zero-filled memory (KB), basepri,
+-/// pri (ps.c's tokenizer contract; the zero-filled fields are the
+-/// no-analog arms).  The line ends with a newline
+-/// (whitespace to the tokenizer).
+-fn status_line(pid: u64) -> Result<alloc::vec::Vec<u8>> {
+-    let hooks = proc_hooks()?;
+-    let Some(info) = (hooks.info)(pid) else {
+-        return Err("devproc: no such process");
+-    };
+-    let mut line = alloc::vec::Vec::new();
+-    line.extend_from_slice(&info.name);
+-    line.extend_from_slice(b" glenda ");
+-    line.extend_from_slice(info.state.as_bytes());
+-    line.extend_from_slice(b" 0 0 0 0 0 0 0 ");
+-    line.extend_from_slice(&dec(u64::from(info.pri)));
+-    line.push(b' ');
+-    line.extend_from_slice(&dec(u64::from(info.pri)));
+-    line.push(b'\n');
+-    Ok(line)
++/// What the status and args files' contents are handed to, part by part:
++/// a stat counts them, a read copies them.  Neither assembles the whole,
++/// so neither allocates.
++trait PartSink {
++    fn part(&mut self, part: &[u8]);
+ }
+ 
+-/// The args file's bytes: the exec-recorded argv (NUL-joined on
+-/// the proc) space-joined at the read — the donor procargs's shape (the
+-/// %q quoting is a no-measured-caller era limit).  Empty for a
+-/// never-exec'd pid (ps.c's Noargs arm prints just the name).
+-fn args_text(pid: u64) -> Result<alloc::vec::Vec<u8>> {
+-    let hooks = proc_hooks()?;
+-    let Some(info) = (hooks.info)(pid) else {
+-        return Err("devproc: no such process");
+-    };
+-    let mut out = alloc::vec::Vec::new();
+-    for (i, arg) in info.args.split(|&b| b == 0).filter(|a| !a.is_empty()).enumerate() {
+-        if i > 0 {
+-            out.push(b' ');
++/// The parts' whole length (a stat's length field).
++struct Len(usize);
++
++impl PartSink for Len {
++    fn part(&mut self, part: &[u8]) {
++        self.0 += part.len();
++    }
++}
++
++/// The parts copied into `buf` from byte `skip` of the whole, each after
++/// the last (the pread convention: nothing at or past the end).
++struct At<'a> {
++    skip: u64,
++    buf: &'a mut [u8],
++    filled: usize,
++}
++
++impl PartSink for At<'_> {
++    fn part(&mut self, part: &[u8]) {
++        let skip = self.skip.min(part.len() as u64) as usize;
++        self.skip -= skip as u64;
++        let rest = &part[skip..];
++        let n = rest.len().min(self.buf.len() - self.filled);
++        self.buf[self.filled..self.filled + n].copy_from_slice(&rest[..n]);
++        self.filled += n;
++    }
++}
++
++/// The status line's parts in order (the stat's length and the read
++/// share them): ≥12 whitespace-separated fields in devproc.c's order —
++/// name, user, state, six zero-filled time fields, zero-filled memory
++/// (KB), basepri, pri (ps.c's tokenizer contract; the zero-filled fields
++/// are the no-analog arms).  The line ends with a newline (whitespace to
++/// the tokenizer).
++fn status_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
++    with_info(pid, &mut |info| {
++        sink.part(info.name);
++        sink.part(b" glenda ");
++        sink.part(info.state.as_bytes());
++        sink.part(b" 0 0 0 0 0 0 0 ");
++        let mut nbuf = [0u8; 20];
++        sink.part(dec_into(&mut nbuf, u64::from(info.pri)));
++        sink.part(b" ");
++        sink.part(dec_into(&mut nbuf, u64::from(info.pri)));
++        sink.part(b"\n");
++    })
++}
++
++/// The args file's parts: the exec-recorded argv (NUL-joined on the
++/// proc) space-joined — the donor procargs's shape (the %q quoting is a
++/// no-measured-caller era limit).  Empty for a never-exec'd pid (ps.c's
++/// Noargs arm prints just the name).
++fn args_parts(pid: u64, sink: &mut dyn PartSink) -> Result<()> {
++    with_info(pid, &mut |info| {
++        for (i, arg) in info.args.split(|&b| b == 0).filter(|a| !a.is_empty()).enumerate() {
++            if i > 0 {
++                sink.part(b" ");
++            }
++            sink.part(arg);
++        }
++    })
++}
++
++/// The two files whose content is lent at each call, by slot: what a
++/// stat reports and what a read serves.
++#[derive(Clone, Copy)]
++enum Served {
++    Status,
++    Args,
++}
++
++impl Served {
++    fn parts(self, pid: u64, sink: &mut dyn PartSink) -> Result<()> {
++        match self {
++            Self::Status => status_parts(pid, sink),
++            Self::Args => args_parts(pid, sink),
+         }
+-        out.extend_from_slice(arg);
+     }
+-    Ok(out)
++
++    /// The content's length (the stat's length field; the pid dir's
++    /// listing).
++    fn length(self, pid: u64) -> Result<u64> {
++        let mut count = Len(0);
++        self.parts(pid, &mut count)?;
++        Ok(count.0 as u64)
++    }
++
++    /// The content from byte `off` into `buf`, as much as it takes (the
++    /// pread convention; EOF = 0 at or past the end).
++    fn read_at(self, pid: u64, buf: &mut [u8], off: u64) -> Result<u64> {
++        let mut into = At { skip: off, buf, filled: 0 };
++        self.parts(pid, &mut into)?;
++        Ok(into.filled as u64)
++    }
+ }
+ 
+ /// Serve `content` at `off` into `buf` (the pread convention; EOF = 0 at
+@@ -371,14 +457,10 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+         let mut listing = alloc::vec::Vec::new();
+         for pid in (hooks.list)() {
+             let start = listing.len();
+-            listing.resize(start + 41 + (2 + dec(pid).len()) + 3 * (2 + 6), 0);
+-            write_stat_record(
+-                &mut listing[start..],
+-                &dec(pid),
+-                dir_qid(pid),
+-                0x8000_0000 | 0o555,
+-                0,
+-            )?;
++            let mut nbuf = [0u8; 20];
++            let name = dec_into(&mut nbuf, pid);
++            listing.resize(start + 41 + (2 + name.len()) + 3 * (2 + 6), 0);
++            write_stat_record(&mut listing[start..], name, dir_qid(pid), 0x8000_0000 | 0o555, 0)?;
+         }
+         serve_at(&listing, buf, off)
+     } else if c.qid.typ == QTDIR {
+@@ -387,8 +469,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+         let mut listing = alloc::vec::Vec::new();
+         for (name, slot, mode) in PID_FILES {
+             let length = match slot {
+-                SLOT_STATUS => status_line(pid)?.len() as u64,
+-                SLOT_ARGS => args_text(pid)?.len() as u64,
++                SLOT_STATUS => Served::Status.length(pid)?,
++                SLOT_ARGS => Served::Args.length(pid)?,
+                 _ => 0,
+             };
+             let start = listing.len();
+@@ -398,8 +480,8 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+         serve_at(&listing, buf, off)
+     } else {
+         match c.qid.path % 8 {
+-            SLOT_STATUS => serve_at(&status_line(c.qid.path / 8)?, buf, off),
+-            SLOT_ARGS => serve_at(&args_text(c.qid.path / 8)?, buf, off),
++            SLOT_STATUS => Served::Status.read_at(c.qid.path / 8, buf, off)?,
++            SLOT_ARGS => Served::Args.read_at(c.qid.path / 8, buf, off)?,
+             SLOT_NOTE => return Err("devproc: note files are write-only"),
+             SLOT_CTL => return Err("devproc: ctl files are write-only"),
+             _ => return Err("devproc: read of unknown file"),
+diff --git a/port/tests/devproc_test.rs b/port/tests/devproc_test.rs
+index 155c0dd..42a1c65 100644
+--- a/port/tests/devproc_test.rs
++++ b/port/tests/devproc_test.rs
+@@ -17,11 +17,66 @@
+ //! stands in — the dependency-inversion idiom keeps the port crate
+ //! arch-free).
+ 
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::cell::Cell;
+ use std::sync::Mutex;
+ 
+ use port::dat::{OREAD, OWRITE};
+ use port::devproc::{self, ProcHooks, ProcInfo};
+ 
++// ---------------------------------------------------------------------------
++// A counting global allocator: per-thread, so parallel tests cannot pollute
++// the count (aead_tlv.rs's).  A status or args file's stat and read leave it
++// unchanged: the arch side lends the name and the arguments, and devproc
++// copies them into the caller's buffer.
++// ---------------------------------------------------------------------------
++
++thread_local! {
++    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
++}
++
++fn bump() {
++    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
++}
++
++fn allocations() -> usize {
++    ALLOCATIONS.try_with(Cell::get).unwrap_or(0)
++}
++
++struct CountingAllocator;
++
++// SAFETY: every method forwards to `System`, the allocator this wrapper
++// replaces, with the same layout and pointer contract; the counter is a
++// thread-local `Cell`, which never allocates.
++unsafe impl GlobalAlloc for CountingAllocator {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        bump();
++        // SAFETY: `layout` is forwarded unchanged to `System::alloc`.
++        unsafe { System.alloc(layout) }
++    }
++
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        // SAFETY: `ptr`/`layout` are the pair `alloc` returned to us.
++        unsafe { System.dealloc(ptr, layout) }
++    }
++
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++        bump();
++        // SAFETY: `ptr`/`layout` come from this allocator and `new_size` is
++        // forwarded unchanged to `System::realloc`.
++        unsafe { System.realloc(ptr, layout, new_size) }
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        bump();
++        // SAFETY: `layout` is forwarded unchanged to `System::alloc_zeroed`.
++        unsafe { System.alloc_zeroed(layout) }
++    }
++}
++
++#[global_allocator]
++static ALLOCATOR: CountingAllocator = CountingAllocator;
++
+ /// The fake proc table (the arch PROC_TABLE's stand-in).  `argv` is the
+ /// exec-recorded NUL-joined shape (proc.rs's Proc.argv); pid 4 never
+ /// exec'd, so its argv is EMPTY.
+@@ -40,13 +95,15 @@ fn hook_list() -> Vec<u64> {
+     PROCS.lock().unwrap().iter().map(|p| p.pid).collect()
+ }
+ 
+-fn hook_info(pid: u64) -> Option<ProcInfo> {
+-    PROCS.lock().unwrap().iter().find(|p| p.pid == pid).map(|p| ProcInfo {
+-        name: p.name.as_bytes().to_vec(),
+-        state: p.state,
+-        args: p.argv.clone(),
+-        pri: p.pri,
+-    })
++/// Lend the fake table's entry (the arch hook's contract: the slices are
++/// good only inside the call); false for a pid that is not there.
++fn hook_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> bool {
++    let procs = PROCS.lock().unwrap();
++    let Some(p) = procs.iter().find(|p| p.pid == pid) else {
++        return false;
++    };
++    lend(ProcInfo { name: p.name.as_bytes(), state: p.state, args: &p.argv, pri: p.pri });
++    true
+ }
+ 
+ fn hook_set_pri(pid: u64, pri: u32) -> port::Result<()> {
+@@ -221,4 +278,77 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+         &[(2u64, b"interrupt".to_vec())],
+         "the note posts to the ADDRESSED pid (T-04-17)"
+     );
++
++    // -- What a status or args file serves is the whole, read at any offset in
++    //    any buffer size, and nothing past the end; a pid that is not there is
++    //    the loud error at stat and at read.  (The contract the reads must
++    //    keep while they stop building their content.)
++    let mut piece = [0u8; 64];
++    for (file, whole) in [
++        (b"status".as_slice(), "rc glenda Running 0 0 0 0 0 0 0 10 10\n"),
++        (b"args".as_slice(), "rc -i"),
++    ] {
++        let mut at = |off: u64, len: usize| -> Vec<u8> {
++            let mut o = devproc::open(&devproc::walk(&d, file).unwrap(), OREAD).unwrap();
++            let n = devproc::read(&mut o, &mut piece[..len], off).unwrap() as usize;
++            piece[..n].to_vec()
++        };
++        // In pieces of varying sizes from every offset reached: each piece
++        // is the whole's tail, as far as the buffer takes it.
++        let mut glued = Vec::new();
++        let mut off = 0usize;
++        for len in [1usize, 2, 5, 13, 64].into_iter().cycle() {
++            let got = at(off as u64, len);
++            if got.is_empty() {
++                break;
++            }
++            assert!(got.len() <= len, "no more than the buffer takes");
++            assert_eq!(
++                got.as_slice(),
++                &whole.as_bytes()[off..off + got.len()],
++                "{file:?} from {off}"
++            );
++            glued.extend_from_slice(&got);
++            off += got.len();
++        }
++        assert_eq!(glued, whole.as_bytes(), "{file:?}: read in pieces, it is the whole");
++        assert!(at(off as u64 + 1, 64).is_empty(), "past the end is EOF");
++        assert!(at(1 << 40, 64).is_empty(), "and far past it");
++        // The streaming offset (u64::MAX) advances by what each read served.
++        let mut o = devproc::open(&devproc::walk(&d, file).unwrap(), OREAD).unwrap();
++        let mut streamed = Vec::new();
++        loop {
++            let n = devproc::read(&mut o, &mut piece[..3], u64::MAX).unwrap() as usize;
++            if n == 0 {
++                break;
++            }
++            streamed.extend_from_slice(&piece[..n]);
++        }
++        assert_eq!(streamed, whole.as_bytes(), "{file:?}: streamed, it is the whole");
++    }
++    let gone = devproc::walk(&root, b"99").expect("walk a pid that is not there");
++    let gone = devproc::walk(&gone, b"status").unwrap();
++    let mut sb = [0u8; 256];
++    assert!(devproc::stat(&gone, &mut sb).is_err(), "the stat of a missing pid's status errors");
++    let mut gone = devproc::open(&gone, OREAD).unwrap();
++    let mut served = [0u8; 256];
++    assert!(devproc::read(&mut gone, &mut served, 0).is_err(), "its read errors");
++
++    // -- A `ps` line costs no heap traffic: the arch side lends the name and
++    //    the arguments, and the stat and the read copy them into the caller's
++    //    buffer (until 2026-12-06 a stat cloned both and built the line to
++    //    take its length, and a read built it again).
++    for (file, what) in [(b"status".as_slice(), "status"), (b"args".as_slice(), "args")] {
++        let c = devproc::walk(&d, file).expect("walk the file");
++        let before = allocations();
++        devproc::stat(&c, &mut sb).expect("the file stats");
++        assert_eq!(allocations() - before, 0, "a {what} file's stat allocates nothing");
++        let mut o = devproc::open(&c, OREAD).expect("the file opens");
++        let before = allocations();
++        let n = devproc::read(&mut o, &mut served, u64::MAX).expect("the file reads");
++        assert_eq!(allocations() - before, 0, "a {what} file's read allocates nothing");
++        // The stat record's length field (StatWriter's order: 33 bytes in).
++        let length = u64::from_le_bytes(sb[33..41].try_into().unwrap());
++        assert_eq!(n, length, "the stat's length is what the read serves");
++    }
+ }
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index 2af424c..5133f4f 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -164,9 +164,11 @@ pub(crate) const KZERO_MAP_LIMIT: u64 = 1 << 30;
+ 
+ /// The longest process name kept: the last element of the executed
+ /// file, which is a path element, so it is bounded like one
+-/// (`port::namec::PATHMAX`).  Until 2026-11-28 the name was Plan 9's
+-/// fixed KNAMELEN field, 27 characters, and `ps`, `#p/N/status` and the
+-/// kernel's own reports cut a longer file name short.
++/// (`port::namec::PATHMAX`) — the same bound on both architectures.
++/// Until 2026-11-28 the name was Plan 9's fixed KNAMELEN field, 27
++/// characters, and `ps`, `#p/N/status` and the kernel's own reports cut
++/// a longer file name short.  A name past the bound is cut on a
++/// character boundary, so it still reads as itself.
+ pub const KNAMELEN: usize = port::namec::PATHMAX;
+ /// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
+ pub const ERRMAX: usize = 128;
+@@ -2504,11 +2506,13 @@ impl Proc {
+         proc
+     }
+ 
++    /// Set the name, whole up to `KNAMELEN`.  Past the bound the cut
++    /// steps back to a character boundary: a byte cut split the
++    /// character that straddled the bound, and `name_str` answered "?"
++    /// for the whole name.
+     pub fn set_name(&mut self, name: &str) {
+-        let bytes = name.as_bytes();
+-        let n = bytes.len().min(KNAMELEN);
+         self.name.clear();
+-        self.name.extend_from_slice(&bytes[..n]);
++        self.name.extend_from_slice(&name.as_bytes()[..name.floor_char_boundary(KNAMELEN)]);
+     }
+ 
+     /// The process's name as a string (a non-UTF-8 byte reads as "?").
+@@ -4429,20 +4433,27 @@ pub fn proc_list_live() -> Vec<u64> {
+         .collect()
+ }
+ 
+-/// devproc's per-pid info hook: the status/args data.
+-pub fn proc_info(pid: u64) -> Option<port::devproc::ProcInfo> {
++/// devproc's per-pid info hook: the status/args data, LENT — the name
++/// and the arguments are this proc's own, good only inside the call
++/// (PROC_TABLE is held meanwhile), so a `ps` line copies them out and
++/// clones nothing.  False for a missing or Moribund pid (the donor's
++/// Eprocdied shape — devproc maps it to "no such process").
++pub fn proc_info(pid: u64, lend: &mut dyn FnMut(port::devproc::ProcInfo<'_>)) -> bool {
+     let node = LockNode::new();
+     let table = PROC_TABLE.lock(&node);
+-    let p = table.procs.iter().flatten().find(|p| p.pid == pid)?;
++    let Some(p) = table.procs.iter().flatten().find(|p| p.pid == pid) else {
++        return false;
++    };
+     if p.state == ProcState::Moribund {
+-        return None;
++        return false;
+     }
+-    Some(port::devproc::ProcInfo {
+-        name: p.name.clone(),
++    lend(port::devproc::ProcInfo {
++        name: &p.name,
+         state: state_name(p.state),
+-        args: p.argv.clone(),
++        args: &p.argv,
+         pri: p.pri,
+-    })
++    });
++    true
+ }
+ 
+ /// devproc's ctl hook: record the "pri N" write on the ADDRESSED pid.
+@@ -7761,3 +7772,100 @@ mod attach_tests {
+         assert_eq!(frames_outstanding(), before, "no leaked mock table pages");
+     }
+ }
++
++/// The process name's bound (the owner's word of 2026-12-06 — names do not
++/// go back to a fixed field; `docs/upstream_backport_plan.md`, Initiative 2
++/// as the tree has it): as long as a path element, cut on a character
++/// boundary where it is cut at all.
++#[cfg(test)]
++mod name_tests {
++    use super::{KNAMELEN, ProcState, new_user_proc, reap};
++
++    /// Build a process, run `body` on it, and retire it so it never counts
++    /// as a live one for another test.
++    fn with_proc(name: &str, body: impl FnOnce(&mut super::Proc)) {
++        let mut p = new_user_proc(name).expect("construction succeeds");
++        body(&mut p);
++        p.free_user_mappings();
++        p.state = ProcState::Moribund;
++        let entry = p.take_reap_record();
++        drop(p);
++        reap(entry);
++    }
++
++    /// A name of exactly the bound is kept whole; past the bound the cut
++    /// steps back to a character boundary, so the name still reads as
++    /// itself — until 2026-12-06 the byte cut split the character that
++    /// straddled the bound, and `name_str` answered "?" for the whole name.
++    #[test]
++    fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
++        let exact = "b".repeat(KNAMELEN);
++        with_proc("boundary", |p| {
++            p.set_name(&exact);
++            assert_eq!(p.name_str().len(), KNAMELEN, "a name of exactly the bound is kept whole");
++        });
++        // The bound's last byte and the one after it are one two-byte character.
++        let straddling = format!("{}\u{e9}", "a".repeat(KNAMELEN - 1));
++        with_proc("boundary", |p| {
++            p.set_name(&straddling);
++            assert_eq!(
++                p.name.len(),
++                KNAMELEN - 1,
++                "the character that straddles the bound goes whole — the cut steps back"
++            );
++            let name = p.name_str();
++            assert_eq!(name.len(), KNAMELEN - 1, "the name reads whole, not as \"?\"");
++            assert!(name.bytes().all(|b| b == b'a'), "and it is the bytes before the character");
++        });
++    }
++}
++
++/// devproc's info hook lends what the process keeps — the other half of
++/// the adapted Initiative 2, a `ps` line that clones nothing.
++#[cfg(test)]
++mod proc_info_tests {
++    use super::{ProcState, new_user_proc, proc_info, reap};
++
++    /// The whole name, the arguments as exec recorded them, the state and
++    /// the recorded priority are lent inside the call; a pid that is not
++    /// live lends nothing.
++    #[test]
++    fn the_info_hook_lends_the_name_and_the_arguments() {
++        let mut p = new_user_proc("a-long-program-name").expect("construction succeeds");
++        p.argv = b"a-long-program-name\0-one\0-two\0".to_vec();
++        p.pri = 10;
++        let pid = p.pid;
++        let mut lent: Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, &'static str, u32)> = None;
++        assert!(
++            proc_info(pid, &mut |info| {
++                lent = Some((info.name.to_vec(), info.args.to_vec(), info.state, info.pri));
++            }),
++            "a live pid is found"
++        );
++        assert_eq!(
++            lent,
++            Some((
++                b"a-long-program-name".to_vec(),
++                b"a-long-program-name\0-one\0-two\0".to_vec(),
++                "Ready",
++                10,
++            )),
++            "the whole name, the arguments, the state and the priority, as they are kept"
++        );
++        p.state = ProcState::Moribund;
++        assert!(
++            !proc_info(pid, &mut |_| panic!("a Moribund pid lends nothing")),
++            "a Moribund pid is not live"
++        );
++        assert!(
++            !proc_info(u64::MAX - 1, &mut |_| panic!("a missing pid lends nothing")),
++            "a missing pid is not live"
++        );
++
++        // Retire it, so it never counts as a live one for another test.
++        p.free_user_mappings();
++        let entry = p.take_reap_record();
++        drop(p);
++        reap(entry);
++    }
++}

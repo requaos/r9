@@ -236,3 +236,54 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   status: FIXED — on `main` 2026-12-06 at the owner's word, the branch's four commits re-based onto it;
   the final tip verified from a clean worktree (CI's own command at cores 0-2 under TCG 8 of 8 green (four at cores 0-2 and four at cores 3-5, 211 to 227 s each), the std
   gate's 207 stages under KVM and TCG with `semrace`'s counts exact in each)
+
+# `docs/upstream_backport_plan.md`, Initiative 2 as the tree has it (2026-12-06) — the process
+# name's bound on both architectures, and a `ps` line that costs no heap traffic:
+
+- **aarch64's process name was still Plan 9's `[u8; 28]`, cut at 27 characters, where x86_64 had
+  held the path bound since 2026-11-27 (`5f0b9c5`); the cut past the bound was a byte cut on both;
+  and every `ps` line cloned the name and the arguments.**
+  The plan (the owner's, untracked) would have inlined `KStr<32>` in place of the name — 31
+  characters — on both.  The owner's two words took it otherwise: "I do not want names to go back
+  to 31 characters, so take the adapted version instead for initiative 2", and "for initiative 2,
+  ensure that both x86_64 and aarch64 both have 16 KiB bound, replacing aarch64's current plan 9
+  fixed field implementation making both architectures consistent".  SCALE-02's "a process name is
+  not cut at 27 bytes" (2026-11-27) had held on x86_64 alone: its leg named no process past 27
+  characters.  A byte cut at the bound left the first byte of a straddling character behind, the
+  name was no longer UTF-8 from there, and `name_str()` answered "?" for the whole of it — seen by
+  the pin alone; no gate has met a name of 16 KiB.  A `#p/N/status` file's stat allocated eight
+  times: the arch side's hook cloned the name and the arguments into a `ProcInfo`, the line built
+  a decimal vector for each of the two priorities and grew four times, only for its length to be
+  taken; a read built it all again.
+  Fix: the branch `proc-names-parity`, five commits over `main` at `1db2f52` — `bc2b607` the
+  name pins, red first; `b03a06d` aarch64's name a `Vec<u8>` under `KNAMELEN =
+  port::namec::PATHMAX`, x86_64's `name_str()` at its four NUL scans and `floor_char_boundary` at
+  the cut on both; `7eaf04a` the `ps` line's pin, red first, with the contract it must keep
+  (the whole at any offset, EOF, the streaming offset, a missing pid) green before it in the same
+  test; `7275289` devproc's info hook lending the name and the arguments as slices good only
+  inside the call (`ProcInfoHook`; the arch side holds its table meanwhile) and `status` and
+  `args` served part by part into the caller's buffer — a stat counts the parts, a read copies
+  them, the decimal a twenty-byte stack buffer; `44719de` HowItWorks.  None of it on `main`: the
+  diff is `05-PROC-NAMES-DIFF.patch` for the owner's word.
+  Measured, as the plan asked before anything is built around the fork's allocation (a scratch
+  host test with a counting allocator around `rfork_clone`, not committed): the name is one
+  allocation of its length — 8 bytes for a two-byte name, then 64, 1,024, 4,096 and 16,384 — and
+  a bare fork makes eleven allocations whatever the name; 44,804 bytes for a 64-byte name, of
+  which the name is 64 (16,384 of 61,124 at the bound).  Nothing is built around it.
+  Verified from a clean worktree at `44719de`: every commit built for both architectures (x86_64
+  default and q35cpu, aarch64 virtshell and virt, with `main`'s warning counts); `cargo xtask
+  check` green; the host suite 1,613 passed, 0 failed, 4 ignored (`main`: 1,611); aarch64's host
+  tests 112 and 128 under the two cfg legs (`main`: 109 and 125); clippy's warning sets
+  `main`'s in all four kernel configurations; rustfmt's drift counts unchanged.  Under KVM on
+  x86_64: CI's quick gate (202 s), the std gate's 207 stages (103 s; 173 s under TCG),
+  `cargo xtask boot-test --arch x86-64 --config q35cpu` (q35 at `-smp 2`), and the smoke,
+  net-smoke, auth, tier1, services, mem-pressure, churn and stress gates.  aarch64: the smoke,
+  net-smoke, cpu, tier1 and mem-pressure gates.
+  Also found: `cargo xtask boot-test` with the default configurations is red on `main` and on the
+  branch alike — x86_64's default kernel never prints the first phases' discovery markers (ticks
+  alone to the budget's end), and aarch64 has no profile that boots a dev_exec kernel (the
+  default captures nothing; virtshell panics "config carries no initrd image", its image being
+  delivered Harvey-side).  The plan names `boot-test` among its gates; the q35cpu form is the one
+  that can be met today.
+  Owner: the two words of 2026-12-06 above; the landing awaits a word.
+  status: OPEN — built and verified on the branch `proc-names-parity`; not on `main`.
