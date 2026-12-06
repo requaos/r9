@@ -11,13 +11,14 @@
 //!
 //! This is the one module that names a syscall.  Everything it offers the
 //! rest of the overlay is safe to call — the buffers are slices, a name is
-//! checked here to be NUL-terminated with no NUL inside — except the five
+//! checked here to be NUL-terminated with no NUL inside — except the six
 //! that change what an address means or who is running: `brk`, which moves
 //! the break under live memory and is the allocator's to reason about;
-//! `rfork`, which returns in two processes; `exec`, which takes an array of
-//! pointers the kernel reads in this process's memory; and `segdetach` and
-//! `segfree`, which take mappings and their contents away (Phase 9's D-08:
-//! the floor modules are `raw`, `rt` and the allocator's).
+//! `rfork` and `rfork_stack`, which return in two processes; `exec`, which
+//! takes an array of pointers the kernel reads in this process's memory;
+//! and `segdetach` and `segfree`, which take mappings and their contents
+//! away (Phase 9's D-08: the floor modules are `raw`, `rt` and the
+//! allocator's).
 //!
 //! The kernel masks int-width arguments to 32 bits itself; a count wider
 //! than that would be truncated, so the wrappers refuse it.
@@ -112,6 +113,12 @@ pub const RFPROC: usize = 1 << 4;
 pub const RFMEM: usize = 1 << 5;
 /// `rfork(2)`: the child posts no wait record to the parent.
 pub const RFNOWAIT: usize = 1 << 6;
+/// `rfork(2)`, r9's own (plan 09-16): with `RFPROC | RFMEM` the child is a
+/// thread of the parent's address space — the parent's stack pages are
+/// the child's (x86_64's Tos page excepted, and the attached segment the
+/// parent runs on shared from then on), and the child starts on the stack
+/// pointer that is the call's second argument (`rfork_stack`).
+pub const RFSTACK: usize = 1 << 19;
 // The rest of the flag set (`port/src/rfork.rs`; Harvey's bits): a set bit
 // gives the child a group of its own, a clear one shares the parent's.
 /// `rfork(2)`: the child's descriptor table is a copy.
@@ -323,6 +330,58 @@ pub unsafe fn rfork(flag: usize) -> isize {
     // SAFETY: RFORK takes one argument, the flags; what returning in two
     // processes means is the caller's.
     unsafe { sys1(nr::RFORK, flag) }
+}
+
+/// `rfork(2)` for a thread (r9's `RFSTACK`, plan 09-16): the trap with the
+/// flag and the stack pointer the child starts on — on the stack after the
+/// return address, where the kernel reads its arguments — and, in two
+/// registers the kernel hands the child as they stood at the call, the
+/// entry the child runs and its one argument.  The parent gets the child's
+/// pid, or -1 with `errstr` set; the child does not return from here: it
+/// calls `entry(packet)` on the stack `sp` names, and `entry` never
+/// returns.
+///
+/// # Safety
+///
+/// `flag` must carry `RFPROC | RFMEM | RFSTACK`.  `sp` must be the top of
+/// a stack the child may write and no other thread runs on, 16 bytes
+/// aligned, with room for one call under it: the child's first return
+/// address lands at `sp - 8`.  `entry` must never return, and takes one
+/// pointer argument.  The child's stack pointer is `sp` before its first
+/// instruction — nothing of the caller's own stack is the child's to use.
+#[unsafe(naked)]
+pub unsafe extern "C" fn rfork_stack(
+    flag: usize,
+    sp: usize,
+    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> !,
+    packet: *mut core::ffi::c_void,
+) -> isize {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push rsi",                   // the second argument: the child's stack pointer
+        "push rdi",                   // the first: the flag
+        "push qword ptr [rsp + 40]",  // the return address, over the two arguments
+        "mov rbp, {rfork}",           // the trap's number, as `sys1` loads it
+        "mov r12, rdx",               // the entry, for the child
+        "mov r13, rcx",               // the packet, for the child
+        "syscall",
+        "test rax, rax",
+        "jz 2f",
+        // The parent.
+        "add rsp, 24",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "ret",
+        // The child: its stack is `sp` already, by the kernel.
+        "2:",
+        "mov rdi, r13",
+        "call r12",                   // never returns
+        "ud2",
+        rfork = const nr::RFORK,
+    )
 }
 
 /// `await(2)`: the wait message of the next child that has gone, into

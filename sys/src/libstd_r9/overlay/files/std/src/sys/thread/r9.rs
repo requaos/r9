@@ -1,6 +1,6 @@
 //! Threads for r9 (plan 09-08, Phase 9's D-03): a thread is a process.
 //!
-//! `std::thread::spawn` makes one by `rfork(RFPROC|RFMEM|RFNOWAIT)`:
+//! `std::thread::spawn` makes one by `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)`:
 //!
 //! * RFPROC — a new process; the call returns 0 in it;
 //! * RFMEM — the data segment and bss are the parent's pages: the heap, and
@@ -9,7 +9,11 @@
 //!   kernel moves every member's break together when any of them grows the
 //!   heap;
 //! * RFNOWAIT — no wait record is posted to the parent at exit: the join is
-//!   `rt`'s own, and `await(2)` never sees a thread.
+//!   `rt`'s own, and `await(2)` never sees a thread;
+//! * RFSTACK (r9's own, plan 09-16) — the spawning thread's stack pages are
+//!   the thread's, and the thread starts on the stack attached for it.  So
+//!   a `thread::scope`'s thread reads and writes a local of the frame that
+//!   lent it, where under RFMEM alone it had a copy made at the fork.
 //!
 //! The descriptor group is shared (neither RFFDG nor RFCFDG): a descriptor
 //! is the family's.

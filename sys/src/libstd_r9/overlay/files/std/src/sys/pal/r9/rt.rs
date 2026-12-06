@@ -1,7 +1,7 @@
 //! The entry point of every r9 user program, the kernel's seed block read
 //! back, and — since plan 09-08 — the raw half of the thread backend: the
-//! fork, the packet a join is made of, and the thread's first instructions
-//! on the stack of its own; and — since plan 09-11 — the raw half of the
+//! fork, the packet a join is made of, and the entry the thread runs on
+//! the stack of its own; and — since plan 09-11 — the raw half of the
 //! process backend: the fork a child is made by and the exec that makes
 //! it its own image.  It lives in `std`, so a program links nothing but
 //! `std` and its own code.
@@ -150,47 +150,26 @@ fn thread_start(packet: JoinPacket) -> ! {
     packet.exit()
 }
 
-/// A thread's first instructions on the stack of its own.
-///
-/// The child of a spawn's `rfork` returns on a copy of the spawning
-/// thread's stack, inside [`spawn`], which calls this with the top of the
-/// new stack, the entry and the packet.  It switches to the new stack and
-/// calls the entry, which never returns: a thread ends in `exits`.  The
-/// old stack is left whole — the return address this call pushed there is
-/// never taken.
-///
-/// # Safety
-///
-/// `top` must be the top of a stack the calling process may write, with
-/// room for one call, and `entry` must never return.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C" fn r9_thread_start(
-    top: usize,
-    entry: unsafe extern "C" fn(*mut Packet) -> !,
-    packet: *mut Packet,
-) -> ! {
-    core::arch::naked_asm!(
-        "mov rsp, rdi", // the new stack
-        "mov rdi, rdx", // the packet: the entry's one argument
-        "call rsi",     // never returns
-        "ud2",
-    )
-}
-
 /// A thread: the stack is a `memory` segment the kernel places (the first
 /// hole below USTOP, the top of the heap's room) with a read-only page
-/// attached below it, the guard; the fork is `rfork(RFPROC|RFMEM|RFNOWAIT)`
-/// — a new process, the data segment and bss shared, no wait record to
-/// the parent.  The fork copies the two segments for the child, and the
-/// spawner lets its own copies go at once; the kernel frees the child's at
-/// its exit.  Both carry `SG_CEXEC` (plan 09-11): a process this family
-/// forks to exec — the child of a `Command` — inherits a copy of every
-/// thread's stack with the address space, and the exec releases them all,
-/// as it does not a segment attached without the attribute.
+/// attached below it, the guard; the fork is `rfork(RFPROC|RFMEM|RFNOWAIT|
+/// RFSTACK)` — a new process, the data segment and bss shared, no wait
+/// record to the parent, and (r9's `RFSTACK`, plan 09-16) the spawning
+/// thread's stack pages the child's too: a `thread::scope`'s thread reads
+/// and writes the frame that lent it what it borrowed, as a thread of one
+/// address space does, where a copy made at the fork left it a copy.  The
+/// Tos page stays the child's own (a thread-local pointer of its own,
+/// Phase 9's D-03), and the fork copies the two segments attached here for
+/// the child, the spawner letting its own copies go at once; the kernel
+/// frees the child's at its exit.  Both carry `SG_CEXEC` (plan 09-11): a
+/// process this family forks to exec — the child of a `Command` —
+/// inherits a copy of every thread's stack with the address space, and
+/// the exec releases them all, as it does not a segment attached without
+/// the attribute.
 ///
-/// To the caller, the child's handle.  In the child there is no return:
-/// it is switched to its own stack and `start` runs with the handle.
+/// To the caller, the child's handle.  In the child there is no return
+/// from the fork: the kernel starts it on the new stack's top, entering
+/// [`thread_entry`] with the packet, and `start` runs with the handle.
 pub(crate) fn spawn(
     stack: usize,
     init: Box<ThreadInit>,
@@ -219,21 +198,25 @@ pub(crate) fn spawn(
         unsafe { Packet::free(packet) };
         return Err(cvt(-1).unwrap_err());
     }
-    // The fork.  It returns here twice: in this process with the child's
-    // pid, and in the child with 0, on the child's copy of this stack.
-    // SAFETY: both returns are built for — the child takes the branch
-    // below and never comes back, the parent lets its copies of the two
-    // segments go and keeps the packet — and no lock is held across the
+    // The fork (plan 09-16): RFSTACK shares this thread's stack pages
+    // with the child and starts it on the stack attached for it, so the
+    // call returns here once, in this process, with the child's pid — the
+    // child enters `thread_entry` on its own stack and never comes back.
+    // SAFETY: the flag carries RFPROC, RFMEM and RFSTACK; `base + stack`
+    // is the top of a stack the fork maps for the child — its copy of the
+    // segment attached above, which no other thread runs on — 16 bytes
+    // aligned with the whole segment's room under it; `thread_entry`
+    // takes the packet and never returns; and no lock is held across the
     // call (the allocator's and the standard streams' are free), so the
     // child inherits none taken.
-    let pid = unsafe { raw::rfork(raw::RFPROC | raw::RFMEM | raw::RFNOWAIT) };
-    if pid == 0 {
-        // The child: to its own stack, with the packet in a register.
-        // SAFETY: the fork mapped the child's copies of the stack and its
-        // guard at the same addresses, so `base + stack` is the top of a
-        // stack this process may write; the entry never returns.
-        unsafe { r9_thread_start(base + stack, thread_entry, packet) };
-    }
+    let pid = unsafe {
+        raw::rfork_stack(
+            raw::RFPROC | raw::RFMEM | raw::RFNOWAIT | raw::RFSTACK,
+            base + stack,
+            thread_entry,
+            packet.cast(),
+        )
+    };
     // The spawner's copies go: the child's are its own.
     // SAFETY: no pointer into the segment was taken on this side.
     unsafe { raw::segdetach(base) };
@@ -247,13 +230,15 @@ pub(crate) fn spawn(
     Ok(JoinPacket(packet))
 }
 
-/// The trampoline's entry: the thread's own start, with its handle.
+/// The thread's entry, which the fork starts it on: the thread's own
+/// start, with its handle.
 ///
 /// # Safety
 ///
-/// The trampoline alone calls it, on the thread `spawn` forked, with the
-/// packet `spawn` made for that thread.
-unsafe extern "C" fn thread_entry(packet: *mut Packet) -> ! {
+/// The fork alone enters it, on the thread `spawn` forked, with the packet
+/// `spawn` made for that thread.
+unsafe extern "C" fn thread_entry(packet: *mut core::ffi::c_void) -> ! {
+    let packet = packet.cast::<Packet>();
     // SAFETY: the packet is this thread's — `spawn` passed it in a
     // register from memory the fork made this process's own — and its
     // `start` is the function the spawner named, which takes the handle.
