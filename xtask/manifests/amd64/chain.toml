@@ -150,6 +150,17 @@ path = "/amd64/bin/nettest"
 source = "rust"
 from = "target/std/x86_64/nettest.aout"
 
+# std::alloc's large buffers (plan 09-17, STD-06): a layout of two mebibytes
+# or more in whole pages of one shared segment the std attaches at its
+# first allocation — grown and cut in place, given back at the free, seen
+# by every thread, and not copied by a fork made to exec.  Built by the
+# same step as rhello.
+
+[[file]]
+path = "/amd64/bin/alloctest"
+source = "rust"
+from = "target/std/x86_64/alloctest.aout"
+
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
 # segment calls.  Not a gate's stage: a measurement, run by hand through

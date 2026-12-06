@@ -1,0 +1,14 @@
+[package]
+name = "alloctest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own, as every r9-built program's: the kernel's
+# workspace builds its members with the kernel's target spec (cargo
+# xtask std builds this one).
+[workspace]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

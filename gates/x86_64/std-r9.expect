@@ -183,6 +183,38 @@
 #      the numbers are the kernel's to give, and the gate prints them.
 #      The whole-capture pass counts the 15 `ok` lines and refuses a
 #      `FAIL`.
+#   4j. `/bin/alloctest` — the image's tenth r9-built member, its eighth
+#      with std — carries the allocator leg (plan 09-17, STD-06): 12
+#      checks of `std::alloc`'s large buffers, fork-cost FIRST.  A layout
+#      of two mebibytes or more is whole pages of one `shared` segment
+#      the std attaches at the process's first allocation, with SG_CEXEC
+#      (so a child forked to exec starts its new image without it), and
+#      everything else stays dlmalloc over the break.  A buffer is grown
+#      in place from the segment's untouched tail and over the span a
+#      freed buffer left after it; cut in place, the pages cut off the
+#      kernel's again (the kernel's own account of its frames,
+#      `#c/swap`'s `user` line — every frame of the pool not free — is
+#      asked before and after); zeroed fresh, and zeroed again when
+#      taken over a freed one; the pages of a 32 MiB buffer written
+#      through are the kernel's again at its free — the break never gives
+#      a page back; a buffer stands above a thread's stack; four threads
+#      write one each and a fifth reads every byte of each (the segment
+#      is in every thread's page tables); a buffer of the heap's grown
+#      past the threshold and cut back under it keeps its bytes; a layout
+#      aligned above the page is the heap's and is served; 1,025 alive at
+#      once — one more than the table of spans keeps, the last the
+#      heap's — each written, and the buffers' pages back at the free (a
+#      page touched alone in a 2 MiB window costs the kernel its
+#      page-table page too); and the fork's cost with 64 MiB of them
+#      alive against without (a fork shares the segment where it copies
+#      the break's pages): the two medians are printed, and the first is
+#      under four times the second — it runs first, while nothing large
+#      is resident, since the break never gives a page back.  Each
+#      check's `ok` line is a stage, and the measurements' lines are
+#      stages read by shape — the pages given back, the frames a byte a
+#      buffer took, the fork's ratio: the numbers are the kernel's to
+#      give, and the gate prints them.  The whole-capture pass counts the
+#      12 `ok` lines and refuses a `FAIL`.
 #
 # Lines are typed SLOWLY, a character at a time, and none contains `=`
 # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
@@ -199,9 +231,10 @@
 # Markers: PRESENCE assertions in step order within a leg (the clock's
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and
-# seven COUNTS over the whole capture: fstest's 32 `ok` lines,
+# eight COUNTS over the whole capture: fstest's 32 `ok` lines,
 # thrtest's 16, synctest's 12, timetest's 11, proctest's 16, nettest's
-# 15, and the sweep's 2,176 `spawn` lines, each alone on its line (the
+# 15, alloctest's 12, and the sweep's 2,176 `spawn` lines, each alone on
+# its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).
 #
@@ -712,6 +745,40 @@ stage net-pass {nettest: PASS 15 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited:
 set timeout 120
 stage net-prompt {% }
 
+# --- 5. the allocator leg (plan 09-17, STD-06): /bin/alloctest ----------
+# Twelve checks, each `ok` line a stage, and the measurements read by
+# shape: the numbers are the kernel's; the pass prints them.  The kernel
+# prints an exit line per thread and per child, so its lines stand
+# between the program's.
+slow "/bin/alloctest"
+set timeout 600                    ;# 1,025 buffers and eighteen forks, TCG-sized
+stage alloc-banner {alloctest: std::alloc's large buffers over a shared segment}
+set alloc_ratio [stage_take alloc-fork-cost-measured {alloctest: measured the median of 9 spawns at [^\r\n]* without, ([0-9]+\.[0-9]) times\r}]
+stage alloc-fork-cost {alloctest: ok fork-cost}
+stage alloc-realloc-grow-measured {alloctest: measured a 4 MiB buffer grown to 8 MiB stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+\r}
+stage alloc-realloc-grow {alloctest: ok realloc-grow}
+stage alloc-realloc-neighbour-measured {alloctest: measured a 2 MiB buffer grown over its freed neighbour stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+\r}
+stage alloc-realloc-neighbour {alloctest: ok realloc-neighbour}
+set alloc_cut [stage_take alloc-cut {alloctest: measured a 4 MiB buffer cut to 3 MiB stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+, and gave back ([0-9]+) pages \(the kernel's user pages [0-9]+ then [0-9]+\)\r}]
+stage alloc-realloc-shrink {alloctest: ok realloc-shrink}
+stage alloc-zero-fresh {alloctest: ok zero-fresh}
+set alloc_freed [stage_take alloc-released-measured {alloctest: measured a 32 MiB buffer freed gave back ([0-9]+) of the [0-9]+ pages it took \(the kernel's user pages [0-9]+, [0-9]+, [0-9]+\)\r}]
+stage alloc-released {alloctest: ok released}
+stage alloc-zero-again-measured {alloctest: measured a 32 MiB zeroed buffer taken over a freed one, the kernel's user pages at [0-9]+\r}
+stage alloc-zero-again {alloctest: ok zero-again}
+stage alloc-above-stacks-measured {alloctest: measured a large buffer at 0x[0-9a-f]+ and a thread's stack at 0x[0-9a-f]+\r}
+stage alloc-above-stacks {alloctest: ok above-stacks}
+stage alloc-threads {alloctest: ok threads}
+stage alloc-realloc-cross-measured {alloctest: measured a 1 MiB buffer of the heap's grown to 3 MiB stands at 0x[0-9a-f]+, then at 0x[0-9a-f]+\r}
+stage alloc-realloc-cross {alloctest: ok realloc-cross}
+stage alloc-align-fallback-measured {alloctest: measured a 2 MiB layout aligned to 64 KiB stands at 0x[0-9a-f]+\r}
+stage alloc-align-fallback {alloctest: ok align-fallback}
+set alloc_took [stage_take alloc-table-full-measured {alloctest: measured 1025 large buffers: the kernel's user pages [0-9]+ before, [0-9]+ with every buffer reserved untouched, [0-9]+ with one byte of each written \(([0-9]+) for their pages\), and [0-9]+ once freed \([0-9]+ given back\)\r}]
+stage alloc-table-full {alloctest: ok table-full}
+stage alloc-pass {alloctest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage alloc-prompt {% }
+
 # --- 6. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
 set timeout 30
@@ -813,6 +880,20 @@ if {[string first "nettest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: net ok — 15 checks over the kernel's conversations through #I0 (the time to live as the kernel builds a stream, $net_ttl; of a burst of 32 datagrams sent before any was read, $net_burst arrived), none failed"
+# alloctest's count, the same way: each of its 12 checks printed its `ok`
+# line, and none printed a FAIL.  The measurements' numbers were read by
+# the stages above; they are the kernel's, and the pass prints what they
+# were.
+set alloc_okd [regexp -all {(?:^|\n)alloctest: ok [a-z0-9-]+\r*\n} $whole]
+if {$alloc_okd != 12} {
+    puts stderr "std-r9-x64: FAILED — $alloc_okd alloctest ok lines in the capture, want 12 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "alloctest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — an alloctest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: alloc ok — 12 checks of std::alloc over one shared segment (a spawn with 64 MiB of large buffers alive cost $alloc_ratio times one without, a buffer cut to 3 MiB gave back $alloc_cut pages, a 32 MiB buffer's free gave back $alloc_freed, and a byte written into each of 1,025 buffers took the kernel $alloc_took frames), none failed"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -823,5 +904,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), std::thread spawned and joined processes of one family with a thread-local table each (16 checks; a guard page's kill named by its pid), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

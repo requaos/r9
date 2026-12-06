@@ -99,6 +99,22 @@
 #     kernel has no word for, and a name where an address belongs —
 #     each `ok` line a stage; the time to live and the burst's count are
 #     the kernel's to give, read by shape and printed with the pass;
+#   * `/bin/alloctest` — the image's tenth r9-built member, its eighth with
+#     std — carries the allocator leg (plan 09-17, STD-06): 12 checks of
+#     `std::alloc`'s large buffers, a layout of two mebibytes or more, in
+#     whole pages of one `shared` segment the std attaches at a process's
+#     first allocation (`SG_CEXEC`, so a child forked to exec starts the
+#     new image without it) — grown in place from the untouched tail and
+#     over a freed neighbour, cut in place with the pages cut off the
+#     kernel's again, zeroed fresh and after a free, the pages of a freed
+#     buffer back at once (the break never gives one back), above every
+#     thread's stack, written by four threads and read by a fifth, crossed
+#     from the heap's and back, a layout aligned above the page served by
+#     the heap, 1,025 alive at once with the table of spans full, and the
+#     fork's cost with 64 MiB of them alive against without (a fork
+#     shares the segment where it copies the break's pages) — each `ok`
+#     line a stage; the pages given back, the height above a stack and
+#     the fork's ratio are read by shape and printed with the pass;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -191,7 +207,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — and /bin/nettest — std::net over the kernel's conversations (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
