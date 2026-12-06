@@ -243,6 +243,14 @@ fn main() {
              test file is missing.  Not part of `cargo xtask test`: the ordinary \
              run already covers the same files",
         ))
+        .subcommand(clap::Command::new("test-user").about(
+            "Run the host unit tests of every Rust userland crate's pure core \
+             (xtask::testuser::USER_CORES under sys/src/libstd_r9/examples): the \
+             cores the std programs are built from, tested in milliseconds where \
+             a boot of the guest is minutes.  Refuses when a listed core is \
+             missing, ran no tests or is slow.  Also the closing leg of \
+             `cargo xtask test`",
+        ))
         .subcommand(
             clap::Command::new("initrd")
                 .about("Assemble target/bootfs.paq from xtask/manifests/arm64/smoke.toml \
@@ -360,6 +368,7 @@ fn main() {
         Some(("rfork-header", m)) => RforkHeaderStep::new(m).run(),
         Some(("miri", m)) => MiriStep::new(m).run(),
         Some(("test-9p", m)) => Test9pStep::new(m).run(),
+        Some(("test-user", m)) => TestUserStep::new(m).run(),
         Some(("std", m)) => StdStep::new(m).run(),
         Some(("initrd", m)) => InitrdStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
@@ -3745,6 +3754,13 @@ impl TestStep {
         // the CI tests job covers them on every push.  A failing or
         // zero-test leg returns a named error (T-04-52, T-04-39).
         xtask::test9p::run(&workspace(), Path::new(&cargo()))?;
+
+        // The `test-user` leg (2026-12-06, the backport plan's Initiative
+        // 3): the pure cores of the Rust userland crates, on the host, so
+        // every push runs them before any `a.out` is built for r9.  A
+        // missing core, a failing or zero-test leg, or a slow one returns
+        // a named error (T-04-51, T-04-52, T-04-39).
+        xtask::testuser::run(&workspace(), Path::new(&cargo()))?;
         Ok(())
     }
 }
@@ -5006,6 +5022,20 @@ impl Test9pStep {
 
     fn run(self) -> Result<()> {
         xtask::test9p::run(&workspace(), Path::new(&cargo()))
+    }
+}
+
+/// `cargo xtask test-user`: the pure cores of the Rust userland crates,
+/// tested on the host (the backport plan's Initiative 3).
+struct TestUserStep;
+
+impl TestUserStep {
+    fn new(_matches: &clap::ArgMatches) -> Self {
+        Self
+    }
+
+    fn run(self) -> Result<()> {
+        xtask::testuser::run(&workspace(), Path::new(&cargo()))
     }
 }
 

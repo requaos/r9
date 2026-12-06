@@ -28,6 +28,7 @@ pub mod rforkh;
 pub mod std_build;
 pub mod std_overlay;
 pub mod test9p;
+pub mod testuser;
 pub mod uregcheck;
 
 use std::{env, fmt};
