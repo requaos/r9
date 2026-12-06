@@ -910,18 +910,21 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
     // forever (observed live at 13-03 bring-up: a 6 MiB serial storm
     // from one #GP) — the dump-and-park is the aarch64 trap() doctrine,
     // and the boot-test gate then fails with a small readable capture
-    // instead of a log flood.
-    crate::println!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
+    // instead of a log flood.  Every line is an `iprint!` (2026-12-06):
+    // this CPU may itself hold the print lock — a fault inside a
+    // `print!`, an NMI landing inside a handler — where a `print!` would
+    // wait for its own holder and the dump never reach the wire.
+    crate::iprintln!("trap {vector:?}", vector = crate::dat::Trap::from(vector));
     match vector {
         2 => {}
         8 => {}
-        _ => crate::println!("frame: {trap_frame:#x?}"),
+        _ => crate::iprintln!("frame: {trap_frame:#x?}"),
     }
     // The table this CPU was translating through, and whose proc it was
     // running: a kernel fault on a mapped address is nearly always the
     // wrong root page in CR3.
     let pid = crate::proc::current().map(|p| p.pid).unwrap_or(0);
-    crate::println!("cpu {} cr3={:#x} pid {}", port::smp::current_cpu_id(), crate::proc::read_cr3(), pid);
+    crate::iprintln!("cpu {} cr3={:#x} pid {}", port::smp::current_cpu_id(), crate::proc::read_cr3(), pid);
     // A fault on the guard page below a kernel stack names its cause
     // (kstack.rs): the current proc ran off the bottom of its stack.
     // The first fault's own frame push lands in the guard page too, so
@@ -935,16 +938,16 @@ extern "C" fn trap(vector: u8, trap_frame: &mut Ureg) -> u32 {
             v
         };
         match crate::proc::current() {
-            Some(p) if crate::kstack::is_guard(cr2 as usize) => crate::println!(
+            Some(p) if crate::kstack::is_guard(cr2 as usize) => crate::iprintln!(
                 "kernel stack overflow: pid {} ({}) ran off the bottom of its kernel stack (guard page {cr2:#x})",
                 p.pid,
                 p.name_str()
             ),
-            _ if vector == 14 => crate::println!("faulting address {cr2:#x}"),
+            _ if vector == 14 => crate::iprintln!("faulting address {cr2:#x}"),
             _ => {}
         }
     }
-    crate::println!("kernel halted");
+    crate::iprintln!("kernel halted");
     loop {
         // SAFETY: hlt faults nowhere and parks until an interrupt; the
         // interrupt path iretq's back here (an exception at boot is
@@ -984,6 +987,10 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
         return;
     }
     port::smp::count(port::smp::CpuEvent::Interrupt);
+    // Inside the handler (port::console): from here to the EOI a `print!`
+    // would wait on the print lock against a CPU wedged inside one — it
+    // is a panic, and the path here is `iprint!`.
+    port::console::enter_interrupt();
     // Set by the tick/resched arms; serviced after the EOI below.
     let mut resched = false;
     match vector {
@@ -1015,9 +1022,13 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
         v if crate::platform::q35::pci::virtio_irq_vector() == Some(v) => {
             crate::platform::q35::pci::virtio_net_irq();
         }
-        _ => crate::println!("unhandled IRQ {vector}"),
+        _ => crate::iprintln!("unhandled IRQ {vector}"),
     }
     crate::platform::q35::lapic::eoi();
+    // Cleared before anything that may leave the handler: preempt() may
+    // switch away, and the scheduler's continuation is thread context —
+    // its prints take the print lock like any other.
+    port::console::leave_interrupt();
     if resched {
         // preempt() gates internally on the flag (SMP-03): only a
         // ring-3 interruption on THIS CPU reschedules.

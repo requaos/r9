@@ -58,6 +58,7 @@ extern crate alloc;
 #[cfg(not(test))]
 core::arch::global_asm!(include_str!("l.S"), options(att_syntax));
 
+use port::iprintln;
 use port::println;
 
 use core::sync::atomic::Ordering;
@@ -324,6 +325,9 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     // no userland exists yet — and the epoch anchored to the counter
     // (plan 09-04: nsec() and #c/bintime answer from it from here on).
     platform::q35::rtc::init();
+    // The console's clock (2026-12-06, port::console): from here an
+    // `iprint!` bounds its wait for its lock by the TSC.
+    port::console::set_clock(&CONSOLE_CLOCK);
 
     // The IOAPIC: MADT-driven (base + GSI base + the IntSrcOverride
     // fold — D-06, zero hardcoded GSIs), every RTE masked for a known
@@ -699,6 +703,19 @@ pub(crate) struct ExecPrologue {
 /// prints): the mb2 module stash reconciliation, the port-device hook
 /// registrations, the ROOT env seed, and the devroot mount with its
 /// root attach.  Runs entirely in the IF=0 boot window.
+/// The console's clock (`port::console`): what an `iprint!` bounds its
+/// wait for its lock by.  The TSC in microseconds at the rate the timer
+/// was armed with — the counter `#c/bintime` reads; `None` before the
+/// timer is armed and after an init that failed loudly, when the wait
+/// is one try.
+static CONSOLE_CLOCK: port::console::ConsoleClock = port::console::ConsoleClock(console_now_us);
+
+fn console_now_us() -> Option<u64> {
+    let hz = u128::from(platform::q35::timer::tsc_hz().filter(|hz| *hz > 0)?);
+    // u128: a counter a few hours up, times a million, overflows u64.
+    Some((u128::from(cpu::rdtsc()) * 1_000_000 / hz) as u64)
+}
+
 /// One `#c/bintime` record — (nanoseconds since the epoch, ticks, Hz) —
 /// read the way a program reads it: the file walked, opened and read
 /// through the console device's own path (plan 09-04).

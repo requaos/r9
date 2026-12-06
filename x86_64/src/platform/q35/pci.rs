@@ -39,6 +39,8 @@ use port::virtio::{self, CommonCfg, PciCfg, Ring, RingMem};
 
 use super::acpi::{Acpi, McfgEntry};
 
+#[cfg(dev_ether)]
+use port::iprintln;
 #[cfg(not(test))]
 use port::println;
 
@@ -1446,7 +1448,7 @@ pub fn virtio_net_irq() {
                     Some(Err(msg)) => {
                         state.faults += 1;
                         if state.faults == 1 {
-                            println!("virtio-net: device fault: {msg}");
+                            iprintln!("virtio-net: device fault: {msg}");
                         }
                         break;
                     }
@@ -1507,7 +1509,9 @@ pub fn virtio_net_irq() {
                             // recycle the page below, skip the ingress.
                             state.faults += 1;
                             if state.faults == 1 {
-                                println!("virtio-net: device fault: rx frame {frame_len} over cap");
+                                iprintln!(
+                                    "virtio-net: device fault: rx frame {frame_len} over cap"
+                                );
                             }
                         } else {
                             // SAFETY: the page is driver-owned (kaddr
@@ -1536,7 +1540,7 @@ pub fn virtio_net_irq() {
                     Some(Err(msg)) => {
                         state.faults += 1;
                         if state.faults == 1 {
-                            println!("virtio-net: device fault: {msg}");
+                            iprintln!("virtio-net: device fault: {msg}");
                         }
                         RxStep::Stop
                     }
@@ -1609,7 +1613,7 @@ pub fn virtio_net_irq() {
         // the hot path.
         state.link_reported = true;
         let status = mmio_read16(state.devcfg + 6);
-        println!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
+        iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
     }
 }
 

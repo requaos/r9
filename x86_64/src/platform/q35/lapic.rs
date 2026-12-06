@@ -31,6 +31,8 @@ use core::ptr::{read_volatile, write_volatile};
 use crate::cpu;
 
 #[cfg(not(test))]
+use port::iprintln;
+#[cfg(not(test))]
 use port::println;
 
 /// The spurious-interrupt vector programmed into SVR.  A spurious
@@ -257,7 +259,7 @@ impl Lapic {
                     core::hint::spin_loop();
                 }
                 #[cfg(not(test))]
-                println!(
+                iprintln!(
                     "lapic: ICR delivery-status stuck (dest {apic_id:#x}, word {delivery:#x})"
                 );
             }

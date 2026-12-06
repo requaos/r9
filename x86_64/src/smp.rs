@@ -40,6 +40,8 @@ use std::boxed::Box;
 
 use port::smp::{self, SmpArch};
 #[cfg(not(test))]
+use port::iprintln;
+#[cfg(not(test))]
 use port::println;
 
 use crate::cpu;
@@ -378,7 +380,7 @@ fn send_resched_ipi(cpu: usize) {
         Some(id) => lapic::send_ipi(id, RESCHED_VECTOR),
         None => {
             #[cfg(not(test))]
-            println!("smp: resched ipi to unregistered cpu {cpu} skipped")
+            iprintln!("smp: resched ipi to unregistered cpu {cpu} skipped")
         }
     }
 }

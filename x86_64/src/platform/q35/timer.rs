@@ -12,6 +12,8 @@
 use core::cell::SyncUnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(not(dev_exec))]
+use port::iprintln;
 #[cfg(not(test))]
 use port::println;
 
@@ -265,11 +267,10 @@ pub fn tsc_hz() -> Option<u64> {
 ///   per-CPU current_proc can name a proc now Running on a sibling, the
 ///   05-22 double-run tear class) on BOTH CPUs.
 ///
-/// Printing from IRQ context is safe only because post-boot nothing
-/// else holds the Console lock (the aarch64 timer.rs doctrine: the
-/// idle loop prints nothing).  Under dev_exec that invariant ENDS —
-/// syscall context takes the Console MCS lock (devcons writes), so the
-/// tick println is cfg-gated OFF there (Pitfall 8, the aarch64
+/// The tick's line is an `iprint!` (2026-12-06, port::console): it takes
+/// the interrupt path's own tried lock, never the print lock, so it rests
+/// on no "post-boot nothing else holds the Console lock" invariant.  It
+/// stays cfg-gated OFF under dev_exec (Pitfall 8, the aarch64
 /// exec-profile precedent): the tick's dev_exec arms are the timeout
 /// sweep and the preemption instead, and the wire stays quiet.
 pub fn tick() {
@@ -304,7 +305,7 @@ pub fn tick() {
     };
     #[cfg(not(dev_exec))]
     if cpu0 && prev % PRINT_EVERY == 0 {
-        println!("tick {}", prev / PRINT_EVERY);
+        iprintln!("tick {}", prev / PRINT_EVERY);
     }
     // The exec-profile arms (the aarch64 tick's dev_exec block, re-keyed):
     // the timeout sweep (alarm expiry + sleep wakes) — CPU 0 only, on the

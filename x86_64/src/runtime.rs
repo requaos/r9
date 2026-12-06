@@ -4,15 +4,19 @@ extern crate alloc;
 
 use alloc::alloc::Layout;
 use core::panic::PanicInfo;
-use port::println;
+use port::iprintln;
 
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
     // LOUD (the aarch64 runtime shape): a silent panic loop once hid a
     // failed bootfs mount behind a motionless serial line (14-05
     // bring-up) — the panic message IS the boot's diagnosis, on the
-    // same wire every gate asserts.
-    println!("{info}\n");
+    // same wire every gate asserts.  Through `iprint!` (2026-12-06): the
+    // panicking CPU may hold the print lock itself (a panic inside a
+    // `print!`) or another may be wedged inside one — either way a
+    // `print!` here would wait for its own holder and the report never
+    // reach the wire.
+    iprintln!("{info}\n");
     #[allow(clippy::empty_loop)]
     loop {}
 }
