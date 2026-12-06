@@ -106,6 +106,11 @@ pub mod fdt;
 #[forbid(unsafe_code)]
 pub mod fid;
 pub mod globalalloc;
+// image (plan 09-18, STD-K06): a process image's loadable segments — the
+// one table every consumer asks about a page, filled by an a.out header or
+// an ELF64's program headers alike.  Pure safe code.
+#[forbid(unsafe_code)]
+pub mod image;
 // kproc (Phase 17, 17-02, MEM-20, D-05/D-16): kernel-process creation and the
 // unified block/wake registry shared by kernel workers and devpipe.
 #[forbid(unsafe_code)]

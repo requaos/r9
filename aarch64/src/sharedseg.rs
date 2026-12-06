@@ -1870,6 +1870,7 @@ mod tests {
     fn holder(name: &str, id: SharedId, pages: usize) -> (u16, u64) {
         let (slot, pid) = mock_in_table(name);
         let mut segments = Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),
@@ -1920,6 +1921,7 @@ mod tests {
     fn unlisted(name: &str) -> (u16, u64, *mut Proc) {
         let (slot, pid) = mock_in_table(name);
         let segments = Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),

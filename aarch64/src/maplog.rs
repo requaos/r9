@@ -268,7 +268,8 @@ impl LogLock for Procs {
     }
 }
 
-/// The segment kinds' codes inside a record.
+/// The segment kinds' codes inside a record: three bits, 48 to 50 of the
+/// record's second word (bits 52 to 63 are written by nothing).
 pub(crate) fn kind_code(kind: SegKind) -> u64 {
     match kind {
         SegKind::Text => 0,
@@ -278,6 +279,8 @@ pub(crate) fn kind_code(kind: SegKind) -> u64 {
         SegKind::Tos => 4,
         SegKind::Attached => 5,
         SegKind::AttachedReadOnly => 6,
+        // Plan 09-18: the last code the three bits hold.
+        SegKind::Rodata => 7,
     }
 }
 
@@ -288,11 +291,9 @@ pub(crate) fn kind_of(code: u64) -> SegKind {
         2 => SegKind::Bss,
         3 => SegKind::Stack,
         4 => SegKind::Tos,
-        // Plan 09-05's attached segments: code 7 is never written, and a
-        // record read back with it is a corrupt table, not a kind.
         5 => SegKind::Attached,
         6 => SegKind::AttachedReadOnly,
-        _ => unreachable!("mapping log: kind code {code} is not one of the six"),
+        _ => SegKind::Rodata,
     }
 }
 
@@ -378,6 +379,7 @@ mod tests {
             SegKind::Tos,
             SegKind::Attached,
             SegKind::AttachedReadOnly,
+            SegKind::Rodata,
         ];
         let mut log = MappingLog::new();
         for (i, kind) in kinds.iter().enumerate() {

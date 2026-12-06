@@ -1560,7 +1560,7 @@ fn reclaim_own_anon_pages(
 
 fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
     match rec.kind {
-        SegKind::Text | SegKind::Stack | SegKind::Tos => false,
+        SegKind::Text | SegKind::Rodata | SegKind::Stack | SegKind::Tos => false,
         SegKind::Data | SegKind::Bss => proc.rfmem_family.is_none(),
         SegKind::Attached | SegKind::AttachedReadOnly => proc
             .segments
@@ -1980,7 +1980,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         if ncand >= priv_pick || picked_this_proc >= proc_quota {
                             return;
                         }
-                        if matches!(rec.kind, SegKind::Text) {
+                        if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
                             return;
                         }
                         if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
@@ -2238,7 +2238,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     if ncand >= max_pick || picked_this_proc >= proc_quota {
                         return;
                     }
-                    if matches!(rec.kind, SegKind::Text) {
+                    if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
                         return;
                     }
                     if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
@@ -2946,6 +2946,7 @@ mod tests {
     fn holder_with_record(name: &str, id: SharedId, offset: usize, frame: u64) -> (u16, u64) {
         let (slot, pid) = mock_in_table(name);
         let mut segments = Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),

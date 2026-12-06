@@ -219,7 +219,9 @@ pub fn user_fault(frame: &mut Ureg, cr2: u64) {
         Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
             page_in_attached(&mut proc, page_va, kind)
         }
-        None => unresolvable(frame, cr2, "unmapped"),
+        // Nothing classifies as Rodata until the fault path reads the
+        // table (plan 09-18): a page of that kind is nobody's here yet.
+        None | Some(SegKind::Rodata) => unresolvable(frame, cr2, "unmapped"),
     };
     if let Err(reason) = resolved {
         println!("user fault: {reason}");
@@ -593,7 +595,9 @@ pub(crate) fn ensure_user_resident(
                     page_in_attached(proc, page, kind)?;
                 }
             }
-            None => {
+            // Nothing classifies as Rodata until the fault path reads the
+            // table (plan 09-18).
+            None | Some(SegKind::Rodata) => {
                 if !mapped {
                     // An unmapped in-segment page is bss/stack growth.
                     page_in_zeroed(proc, page, SegKind::Bss)?;

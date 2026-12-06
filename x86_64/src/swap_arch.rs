@@ -1849,7 +1849,7 @@ fn is_own_private_anon(proc: &Proc, rec: &MappingRecord) -> bool {
         // Never synchronously self-evict our own live text, stack, or TOS
         // page (reclaim_own_anon_pages does not check PTE_A and evicting the
         // active stack triggers an immediate text <-> stack fault ping-pong).
-        SegKind::Text | SegKind::Stack | SegKind::Tos => false,
+        SegKind::Text | SegKind::Rodata | SegKind::Stack | SegKind::Tos => false,
         SegKind::Data | SegKind::Bss => proc.rfmem_family.is_none(),
         SegKind::Attached | SegKind::AttachedReadOnly => proc
             .segments
@@ -2077,7 +2077,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         if ncand >= priv_pick || picked_this_proc >= proc_quota {
                             return;
                         }
-                        if matches!(rec.kind, SegKind::Text) {
+                        if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
                             return;
                         }
                         // SharedSegment pages are handled in part 2 below.
@@ -2360,7 +2360,7 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     if ncand >= max_pick || picked_this_proc >= proc_quota {
                         return;
                     }
-                    if matches!(rec.kind, SegKind::Text) {
+                    if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
                         return;
                     }
                     if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
@@ -3121,6 +3121,7 @@ mod tests {
         let mut proc = new_user_proc(name).expect("proc");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
         let mut segments = Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),
@@ -3177,6 +3178,7 @@ mod tests {
         let mut p = new_user_proc("waitkeep").expect("proc");
         let base = 0x1000_0000usize;
         p.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(base, base + 0x1000),
             data: VirtRange::with_end(base + 0x2000, base + 0x2100),
             bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
@@ -3216,6 +3218,7 @@ mod tests {
         let mut p = new_user_proc("waitkeep-block").expect("proc");
         let base = 0x1000_0000usize;
         p.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(base, base + 0x1000),
             data: VirtRange::with_end(base + 0x2000, base + 0x2100),
             bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
@@ -3641,6 +3644,7 @@ mod tests {
         let mut p = new_user_proc(name).expect("proc");
         let base = 0x1000_0000usize;
         p.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(base, base + 0x1000),
             data: VirtRange::with_end(base + 0x2000, base + 0x2100),
             bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
@@ -3705,6 +3709,7 @@ mod tests {
         let mut p = new_user_proc(name).expect("proc");
         let base = 0x1000_0000usize;
         p.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(base, base + 0x1000),
             data: VirtRange::with_end(base + 0x2000, base + 0x2100),
             bss: VirtRange::with_end(base + 0x2100, base + 0x5000),

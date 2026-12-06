@@ -270,23 +270,63 @@ fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
     ]
 }
 
+/// The segment map an a.out header states: the five ranges, and beside
+/// them the loadable-segment table every consumer asks about a page
+/// (plan 09-18) — the text from its mapping base with the 40-byte header
+/// riding it, the data as one writable load whose zero tail is the bss.
+/// The bss range is the heap: the one range a break moves.
+fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -> Result<Segments> {
+    let [text, data, bss, stack, tos] = image_ranges(aout);
+    let text_len = HDR_SIZE + aout.text as usize;
+    let text_seg = port::image::ImageSeg {
+        va: TEXT_MAP_BASE,
+        mem_len: text_len,
+        file_off: 0,
+        file_len: text_len,
+        exec: true,
+        write: false,
+    };
+    let data_len = aout.data as usize;
+    // With no data there is no writable load: the bss is the heap's alone.
+    let image = if data_len == 0 {
+        port::image::Image::new(&[text_seg], aout.entry as usize, file_len, USTOP)?
+    } else {
+        port::image::Image::new(
+            &[
+                text_seg,
+                port::image::ImageSeg {
+                    va: aout.data_va,
+                    mem_len: data_len,
+                    file_off: text_len,
+                    file_len: data_len,
+                    exec: false,
+                    write: true,
+                },
+            ],
+            aout.entry as usize,
+            file_len,
+            USTOP,
+        )?
+    };
+    Ok(Segments { image, text, data, bss, stack, tos, attached })
+}
+
 /// Record the segment map + the demand-page byte source + the proc name,
 /// eagerly map data+bss, then seed the two eager stack-side pages.
 /// Shared by first-exec (exec_into) and image replacement (exec_replace);
-/// returns (user_sp, tos_va).  `attached` is the list of attached
-/// segments the new image leaves in place — empty for a first exec, the
-/// survivors of exec's division for a replacement (plan 09-05).
+/// returns (user_sp, tos_va).  `segments` carries the attached segments
+/// the new image leaves in place — empty for a first exec, the survivors
+/// of exec's division for a replacement (plan 09-05).
 fn install_image(
     proc: &mut Proc,
     source: ByteSource,
     name: &str,
     args: &[&[u8]],
     aout: &AoutHeader,
-    attached: Vec<AttachedSeg>,
+    segments: Segments,
 ) -> Result<(usize, usize)> {
     // Record the segment map and the byte source.
-    let [text, data, bss, stack, tos] = image_ranges(aout);
-    proc.segments = Some(Segments { text, data, bss, stack, tos, attached });
+    proc.segments = Some(segments);
     proc.set_name(name);
     // A new image's user FP/SIMD state starts at zero (q0-q31, FPCR,
     // FPSR): the saved copy, plus the live registers when this proc owns
@@ -394,8 +434,9 @@ pub fn exec_into(
 ) -> Result<()> {
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
     let aout = read_aout(&backing)?;
+    let segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = install_image(proc, source, name, args, &aout, Vec::new())?;
+    let (user_sp, tos_va) = install_image(proc, source, name, args, &aout, segments)?;
 
     // The forkret-shaped frame at kstack_top - 288 (the published TrapFrame
     // stride): R0 = tos, SP = seeded user stack, PC = entry, PSR = 0 (EL0t),
@@ -537,13 +578,17 @@ pub fn exec_replace(
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
     let (kept, released) = crate::sharedseg::prepare_exec_partition(proc, &attached, &image)?;
+    let kept_count = kept.len();
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
+    // The new image's segment map, built and validated while the old one
+    // still stands: nothing of it can fail after the free.
+    let segments = aout_segments(&aout, backing.file_len(), kept)?;
     if !released.is_empty() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",
             released.len(),
-            kept.len()
+            kept_count
         );
     }
 
@@ -590,7 +635,7 @@ pub fn exec_replace(
     // so the process dies loudly via the exit tail (the fault-kill
     // shape — the parent reaps the wait record like any other death).
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = match install_image(proc, source, name, args, &aout, kept) {
+    let (user_sp, tos_va) = match install_image(proc, source, name, args, &aout, segments) {
         Ok(v) => v,
         Err(msg) => {
             println!("exec: post-free seed failed ({msg}) — killing pid {}", proc.pid);
@@ -927,5 +972,158 @@ mod shebang_tests {
         caller.push(b"one-too-many".to_vec());
         let over: Vec<&[u8]> = caller.iter().map(|a| a.as_slice()).collect();
         assert_eq!(shebang_pass(&head, 40, SCRIPT, ELEM, &over), Err("exec: too many args"));
+    }
+}
+
+/// Plan 09-18: the loadable-segment table an a.out header fills, pinned
+/// against the three ranges it stands beside — the consumers still read
+/// those, and each crosses to the table on this.
+#[cfg(test)]
+mod table_tests {
+    use super::{
+        HDR_SIZE, INITTEXT, R_MAGIC_AARCH64, SegKind, TEXT_MAP_BASE, aout_segments, parse_aout,
+    };
+    use alloc::vec::Vec;
+    use port::image::{ImageKind, PageRead};
+    use port::mem::PAGE_SIZE_4K;
+
+    /// Build a synthetic 40-byte a.out header: magic/text/data/bss/syms
+    /// BE u32s, the vestigial entry u32 at 20, spsz/pcsz at 24/28, and
+    /// the REAL entry BE u64 at bytes 32..39 (the HDR_MAGIC layout).
+    fn aout_header(magic: u32, text: u32, data: u32, bss: u32, syms: u32, entry: u64) -> [u8; 40] {
+        let mut h = [0u8; 40];
+        h[0..4].copy_from_slice(&magic.to_be_bytes());
+        h[4..8].copy_from_slice(&text.to_be_bytes());
+        h[8..12].copy_from_slice(&data.to_be_bytes());
+        h[12..16].copy_from_slice(&bss.to_be_bytes());
+        h[16..20].copy_from_slice(&syms.to_be_bytes());
+        h[32..40].copy_from_slice(&entry.to_be_bytes());
+        h
+    }
+
+    fn as_seg_kind(kind: ImageKind) -> SegKind {
+        match kind {
+            ImageKind::Exec => SegKind::Text,
+            ImageKind::Rodata => SegKind::Rodata,
+            ImageKind::Data => SegKind::Data,
+            ImageKind::Bss => SegKind::Bss,
+        }
+    }
+
+    /// For every byte of several images, the table an a.out header fills
+    /// answers what the three ranges answer.
+    #[test]
+    fn the_table_an_aout_fills_classifies_as_the_ranges_do() {
+        // text, data, bss: page-aligned and ragged ends, no data, bss
+        // alone, no bss, a bss too short to fill the data's last page, the
+        // text ending on the data's own 64 KiB boundary.
+        let shapes = [
+            (0x1000u32, 0x100u32, 0x80u32),
+            (0x1234, 0x1800, 0x1000),
+            (0x1000, 0, 0),
+            (0x1000, 0, 0x8000),
+            (0x1000, 0x800, 0),
+            (0x1000, 0x800, 0x100),
+            (0xffd8, 0x1234, 0x100),
+            (0x8000, 0x1000, 0x1000),
+            (0x8001, 0x2001, 0x2001),
+        ];
+        for (text, data, bss) in shapes {
+            let h = aout_header(R_MAGIC_AARCH64, text, data, bss, 0, INITTEXT as u64);
+            let a = parse_aout(&h).expect("the header parses");
+            let file_len = HDR_SIZE as u64 + a.text + a.data;
+            let s = aout_segments(&a, file_len, Vec::new()).expect("the table stands");
+
+            // The table is the header: its entry, its text with the header
+            // riding it, its data at the data VA, and nothing more.
+            assert_eq!(s.image.entry(), a.entry as usize);
+            assert_eq!(s.image.segs()[0].va, TEXT_MAP_BASE);
+            assert_eq!(s.image.segs()[0].end(), TEXT_MAP_BASE + HDR_SIZE + text as usize);
+            let data_end = a.data_va + data as usize;
+            let bss_end = data_end + bss as usize;
+            if data == 0 {
+                assert_eq!(s.image.segs().len(), 1);
+            } else {
+                assert_eq!(s.image.segs().len(), 2);
+                assert_eq!(s.image.segs()[1].va, a.data_va);
+                assert_eq!(s.image.segs()[1].file_end(), data_end);
+                assert_eq!(s.image.segs()[1].end(), data_end);
+                assert_eq!(s.image.heap_floor(), data_end);
+            }
+            // The bss range is the heap the table is asked beside.
+            assert_eq!((s.bss.0.start, s.bss.0.end), (data_end, bss_end));
+
+            // Every boundary byte and its neighbours, and a stride between.
+            let text_end = INITTEXT + text as usize;
+            let mut ats = Vec::new();
+            for edge in [
+                TEXT_MAP_BASE,
+                INITTEXT,
+                text_end,
+                text_end.next_multiple_of(PAGE_SIZE_4K),
+                a.data_va,
+                data_end,
+                data_end.next_multiple_of(PAGE_SIZE_4K),
+                bss_end,
+                bss_end.next_multiple_of(PAGE_SIZE_4K),
+            ] {
+                ats.extend([edge - 1, edge, edge + 1]);
+            }
+            ats.extend((TEXT_MAP_BASE..bss_end + 0x3000).step_by(0x37));
+            for at in ats {
+                assert_eq!(
+                    s.image.classify(at, &s.bss).map(as_seg_kind),
+                    s.classify(at),
+                    "text {text:#x} data {data:#x} bss {bss:#x}, va {at:#x}"
+                );
+            }
+        }
+    }
+
+    /// What the table says each page reads is what the image paths read
+    /// for it today: the text's file offset from the mapping base (the
+    /// fault path), the data's from its own base to its byte-exact end
+    /// (the eager map).
+    #[test]
+    fn the_tables_pages_read_what_the_image_paths_read() {
+        for (text, data, bss) in
+            [(0x1234u32, 0x1800u32, 0x1000u32), (0x1000, 0x800, 0x40), (0x8001, 0, 0x2000)]
+        {
+            let h = aout_header(R_MAGIC_AARCH64, text, data, bss, 0x40, INITTEXT as u64);
+            let a = parse_aout(&h).expect("the header parses");
+            let file_len = HDR_SIZE as u64 + a.text + a.data + a.syms;
+            let s = aout_segments(&a, file_len, Vec::new()).expect("the table stands");
+            let data_file_base = HDR_SIZE as u64 + a.text;
+            let data_end = a.data_va + a.data as usize;
+
+            let text_content_end = TEXT_MAP_BASE + data_file_base as usize;
+            let mut page = TEXT_MAP_BASE;
+            while page < text_content_end.next_multiple_of(PAGE_SIZE_4K) {
+                let info = s.image.page(page).expect("a text page");
+                assert_eq!(info.kind, ImageKind::Exec, "text page {page:#x}");
+                let len = (text_content_end - page).min(PAGE_SIZE_4K);
+                assert_eq!(
+                    info.read,
+                    PageRead { into: 0, file_off: (page - TEXT_MAP_BASE) as u64, len }
+                );
+                // A text page is one page of the image, from its first byte.
+                let file_page = (page - TEXT_MAP_BASE) / PAGE_SIZE_4K;
+                assert_eq!(info.read.file_page(), Some(file_page as u32));
+                page += PAGE_SIZE_4K;
+            }
+            assert_eq!(s.image.page(page), None, "no text page past the text");
+
+            let mut page = a.data_va;
+            while page < data_end {
+                let info = s.image.page(page).expect("a data page");
+                assert_eq!(info.kind, ImageKind::Data, "data page {page:#x}");
+                let len = (data_end - page).min(PAGE_SIZE_4K);
+                assert_eq!(
+                    info.read,
+                    PageRead { into: 0, file_off: (page - a.data_va) as u64 + data_file_base, len }
+                );
+                page += PAGE_SIZE_4K;
+            }
+        }
     }
 }

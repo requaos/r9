@@ -2628,6 +2628,7 @@ mod tests {
         let len = core::mem::size_of_val(mem);
         let text = VirtRange::with_len(0x20_0000, 0x1_0000);
         guard.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text,
             data: VirtRange::with_len(0x1000_0000, 0),
             bss: VirtRange::with_len(0x1000_0000, 0),
@@ -2714,6 +2715,7 @@ mod tests {
             let base = buf.as_ptr() as usize;
             let empty = || VirtRange::with_len(0x1000_0000, 0);
             guard.segments = Some(Segments {
+                image: port::image::Image::empty(),
                 text: empty(),
                 data: empty(),
                 bss: empty(),

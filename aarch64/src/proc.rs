@@ -182,6 +182,12 @@ static NEXT_NOTEID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegKind {
     Text,
+    /// File bytes nobody may write or execute (plan 09-18): `.rodata`,
+    /// which an ELF's program headers name and an a.out cannot — there
+    /// they ride the text.  Like text in the log, the swap and the
+    /// evictor's care, and it needs no I-cache clean; its own leaf, with
+    /// no execute.
+    Rodata,
     Data,
     Bss,
     Stack,
@@ -195,12 +201,13 @@ pub enum SegKind {
 
 impl SegKind {
     /// The leaf a demand-zero page of this kind maps with: read-only
-    /// for an `SG_RONLY` attached segment's page, read-write for every
-    /// other zero-filled kind.  (Text and an untouched data page have
-    /// their own leaves, set where they are paged in from the image.)
+    /// for an `SG_RONLY` attached segment's page or a rodata page,
+    /// read-write for every other zero-filled kind.  (Text and an
+    /// untouched data page have their own leaves, set where they are
+    /// paged in from the image.)
     pub(crate) fn entry(self) -> Entry {
         match self {
-            SegKind::AttachedReadOnly => Entry::ro_user_data(),
+            SegKind::Rodata | SegKind::AttachedReadOnly => Entry::ro_user_data(),
             _ => Entry::rw_user_data(),
         }
     }
@@ -232,6 +239,10 @@ impl MappingRecord {
 /// VAs come from the a.out header — exec.rs records them here).
 #[derive(Clone, Debug)]
 pub struct Segments {
+    /// The image's loadable segments (plan 09-18): what an a.out header
+    /// or an ELF64's program headers state about every page.  Beside the
+    /// three ranges until the consumers move to it, one group at a time.
+    pub image: port::image::Image,
     pub text: VirtRange,
     pub data: VirtRange,
     pub bss: VirtRange,
@@ -330,7 +341,11 @@ pub(crate) fn mapping_page_key(
     match rec.kind {
         SegKind::Text => Some(text_page_key(image_id, rec.va)),
         SegKind::Data => Some(data_page_key(image_id, pid, exec_gen, rec.va)),
-        SegKind::Bss
+        // A rodata page's key is its page in the image, which the table
+        // names: no record of that kind exists until the consumers move
+        // to it (plan 09-18, the fault path).
+        SegKind::Rodata
+        | SegKind::Bss
         | SegKind::Stack
         | SegKind::Tos
         | SegKind::Attached
@@ -5631,6 +5646,7 @@ mod family_gate_tests {
         // The break, and a segment on the page above it.
         let at = 0x40_2000;
         let mut image = Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, at),
@@ -5848,6 +5864,7 @@ mod attach_tests {
     /// attached segment.
     fn image() -> Segments {
         Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),

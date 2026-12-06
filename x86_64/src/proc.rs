@@ -290,6 +290,11 @@ static NEXT_NOTEID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegKind {
     Text,
+    /// File bytes nobody may write or execute (plan 09-18): `.rodata`,
+    /// which an ELF's program headers name and an a.out cannot — there
+    /// they ride the text.  Like text in the log, the swap and the
+    /// evictor's care; its own leaf, with no execute.
+    Rodata,
     Data,
     Bss,
     Stack,
@@ -307,7 +312,7 @@ impl SegKind {
     pub(crate) fn pte(self) -> u64 {
         match self {
             SegKind::Text => PTE_USER_TEXT,
-            SegKind::AttachedReadOnly => PTE_USER_DATA & !PTE_RW,
+            SegKind::Rodata | SegKind::AttachedReadOnly => PTE_USER_DATA & !PTE_RW,
             _ => PTE_USER_DATA,
         }
     }
@@ -339,6 +344,10 @@ impl MappingRecord {
 /// VAs come from the a.out header — exec.rs records them here).
 #[derive(Clone, Debug)]
 pub struct Segments {
+    /// The image's loadable segments (plan 09-18): what an a.out header
+    /// or an ELF64's program headers state about every page.  Beside the
+    /// three ranges until the consumers move to it, one group at a time.
+    pub image: port::image::Image,
     pub text: VirtRange,
     pub data: VirtRange,
     pub bss: VirtRange,
@@ -432,7 +441,11 @@ pub(crate) fn mapping_page_key(
     match rec.kind {
         SegKind::Text => Some(text_page_key(image_id, rec.va)),
         SegKind::Data => Some(data_page_key(image_id, pid, exec_gen, rec.va)),
-        SegKind::Bss
+        // A rodata page's key is its page in the image, which the table
+        // names: no record of that kind exists until the consumers move
+        // to it (plan 09-18, the fault path).
+        SegKind::Rodata
+        | SegKind::Bss
         | SegKind::Stack
         | SegKind::Tos
         | SegKind::Attached
@@ -5361,6 +5374,7 @@ mod tests {
     fn mock_segments() -> Segments {
         let base = 0x1000_0000usize;
         Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(base, base + 0x1000),
             data: VirtRange::with_end(base + 0x2000, base + 0x2100),
             // bss runs past the data page's 4 KiB end so the
@@ -6783,6 +6797,7 @@ mod attach_tests {
         let mut proc = new_user_proc("attachee").expect("construction succeeds");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
         proc.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),

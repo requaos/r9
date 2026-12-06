@@ -1946,6 +1946,7 @@ mod tests {
         let mut proc = new_user_proc(name).expect("construction succeeds");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
         let mut segments = Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),
@@ -1984,6 +1985,7 @@ mod tests {
         let mut proc = new_user_proc(name).expect("construction succeeds");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
         proc.segments = Some(Segments {
+            image: port::image::Image::empty(),
             text: VirtRange::with_end(0x20_0000, 0x20_1000),
             data: VirtRange::with_end(0x40_0000, 0x40_1000),
             bss: VirtRange::with_end(0x40_1000, 0x40_2000),

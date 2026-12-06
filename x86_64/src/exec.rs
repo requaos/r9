@@ -277,24 +277,66 @@ fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
     ]
 }
 
+/// The segment map an a.out header states: the five ranges, and beside
+/// them the loadable-segment table every consumer asks about a page
+/// (plan 09-18) — the text from its mapping base with the 40-byte header
+/// riding it, the data as one writable load whose zero tail is the bss.
+/// The bss range is the heap: the one range a break moves.
+fn aout_segments(
+    aout: &AoutHeader,
+    file_len: u64,
+    attached: Vec<port::attach::AttachedSeg>,
+) -> Result<Segments> {
+    let [text, data, bss, stack, tos] = image_ranges(aout);
+    let text_len = HDR_SIZE + aout.text as usize;
+    let text_seg = port::image::ImageSeg {
+        va: TEXT_MAP_BASE,
+        mem_len: text_len,
+        file_off: 0,
+        file_len: text_len,
+        exec: true,
+        write: false,
+    };
+    let data_len = aout.data as usize;
+    // With no data there is no writable load: the bss is the heap's alone.
+    let image = if data_len == 0 {
+        port::image::Image::new(&[text_seg], aout.entry as usize, file_len, USTOP)?
+    } else {
+        port::image::Image::new(
+            &[
+                text_seg,
+                port::image::ImageSeg {
+                    va: aout.data_va,
+                    mem_len: data_len,
+                    file_off: text_len,
+                    file_len: data_len,
+                    exec: false,
+                    write: true,
+                },
+            ],
+            aout.entry as usize,
+            file_len,
+            USTOP,
+        )?
+    };
+    Ok(Segments { image, text, data, bss, stack, tos, attached })
+}
+
 /// Record the segment map + the demand-page byte source + the proc
-/// name, map text/data/bss EAGERLY, then seed the two eager stack-side
-/// pages.  Shared by first-exec (exec_into) and image replacement
-/// (exec_replace); returns (user_sp, tos_va).  `attached` is the list
-/// of attached segments the new image leaves in place — empty for a
-/// first exec, the survivors of exec's division for a replacement (plan
-/// 09-05).
+/// name, then seed the eager stack-side pages.  Shared by first-exec
+/// (exec_into) and image replacement (exec_replace); returns (user_sp,
+/// tos_va).  `segments` carries the list of attached segments the new
+/// image leaves in place — empty for a first exec, the survivors of
+/// exec's division for a replacement (plan 09-05).
 fn install_image(
     proc: &mut Proc,
     source: ByteSource,
     name: &str,
     args: &[&[u8]],
-    aout: &AoutHeader,
-    attached: Vec<port::attach::AttachedSeg>,
+    segments: Segments,
 ) -> Result<(usize, usize)> {
     // Record the segment map and the byte source.
-    let [text, data, bss, stack, tos] = image_ranges(aout);
-    proc.segments = Some(Segments { text, data, bss, stack, tos, attached });
+    proc.segments = Some(segments);
     proc.set_name(name);
     // Record the argv for devproc's /proc/N/args — install_image is
     // shared by both exec paths, so EVERY exec records.
@@ -470,8 +512,9 @@ pub fn exec_into(
 ) -> Result<()> {
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
     let aout = read_aout(&backing)?;
+    let segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = install_image(proc, source, name, args, &aout, Vec::new())?;
+    let (user_sp, tos_va) = install_image(proc, source, name, args, segments)?;
 
     // The forkret-shaped 184-byte Ureg at kstack_top-184 (through the
     // top kstack page's kernel alias — the correct edit path from the
@@ -563,13 +606,17 @@ pub fn exec_replace(
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
     let (kept, released) = crate::sharedseg::prepare_exec_partition(proc, &attached, &image)?;
+    let kept_count = kept.len();
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
+    // The new image's segment map, built and validated while the old one
+    // still stands: nothing of it can fail after the free.
+    let segments = aout_segments(&aout, backing.file_len(), kept)?;
     if !released.is_empty() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",
             released.len(),
-            kept.len()
+            kept_count
         );
     }
 
@@ -613,7 +660,7 @@ pub fn exec_replace(
     // loudly via the exit tail (the parent reaps the wait record like
     // any other death).
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = match install_image(proc, source, name, args, &aout, kept) {
+    let (user_sp, tos_va) = match install_image(proc, source, name, args, segments) {
         Ok(v) => v,
         Err(msg) => {
             port::println!("exec: post-free seed failed ({msg}) — killing pid {}", proc.pid);
@@ -836,6 +883,147 @@ mod tests {
         assert_eq!(l.data.0.end, 0x400000 + 0x100);
         assert_eq!(l.bss.0.start, 0x400000 + 0x100);
         assert_eq!(l.bss.0.end, 0x400000 + 0x100 + 0x80);
+    }
+
+    /// Plan 09-18: for every byte of several images, the loadable-segment
+    /// table an a.out header fills answers what the three ranges answer.
+    /// The consumers still read the ranges; each crosses to the table on
+    /// this.
+    #[test]
+    fn the_table_an_aout_fills_classifies_as_the_ranges_do() {
+        use port::image::ImageKind;
+
+        fn as_seg_kind(kind: ImageKind) -> SegKind {
+            match kind {
+                ImageKind::Exec => SegKind::Text,
+                ImageKind::Rodata => SegKind::Rodata,
+                ImageKind::Data => SegKind::Data,
+                ImageKind::Bss => SegKind::Bss,
+            }
+        }
+
+        // text, data, bss: page-aligned and ragged ends, no data, bss
+        // alone, no bss, a bss too short to fill the data's last page, the
+        // text ending on the data's own 2 MiB boundary.
+        let shapes = [
+            (0x1000u32, 0x100u32, 0x80u32),
+            (0x1234, 0x1800, 0x1000),
+            (0x1000, 0, 0),
+            (0x1000, 0, 0x8000),
+            (0x1000, 0x800, 0),
+            (0x1000, 0x800, 0x100),
+            (0x1fffd8, 0x1234, 0x100),
+            (0x8000, 0x1000, 0x1000),
+            (0x8001, 0x2001, 0x2001),
+        ];
+        for (text, data, bss) in shapes {
+            let h = aout_header(S_MAGIC_AMD64, text, data, bss, 0, INITTEXT as u64);
+            let a = parse_aout(&h).expect("the header parses");
+            let file_len = HDR_SIZE as u64 + a.text + a.data;
+            let s = aout_segments(&a, file_len, Vec::new()).expect("the table stands");
+
+            // The table is the header: its entry, its text with the header
+            // riding it, its data at the data VA, and nothing more.
+            assert_eq!(s.image.entry(), a.entry as usize);
+            assert_eq!(s.image.segs()[0].va, TEXT_MAP_BASE);
+            assert_eq!(s.image.segs()[0].end(), TEXT_MAP_BASE + HDR_SIZE + text as usize);
+            let data_end = a.data_va + data as usize;
+            let bss_end = data_end + bss as usize;
+            if data == 0 {
+                assert_eq!(s.image.segs().len(), 1);
+            } else {
+                assert_eq!(s.image.segs().len(), 2);
+                assert_eq!(s.image.segs()[1].va, a.data_va);
+                assert_eq!(s.image.segs()[1].file_end(), data_end);
+                assert_eq!(s.image.segs()[1].end(), data_end);
+                assert_eq!(s.image.heap_floor(), data_end);
+            }
+            // The bss range is the heap the table is asked beside.
+            assert_eq!((s.bss.0.start, s.bss.0.end), (data_end, bss_end));
+
+            // Every boundary byte and its neighbours, and a stride between.
+            let text_end = INITTEXT + text as usize;
+            let mut ats = alloc::vec::Vec::new();
+            for edge in [
+                TEXT_MAP_BASE,
+                INITTEXT,
+                text_end,
+                round_up_pow2(text_end, PAGE_SIZE_4K),
+                a.data_va,
+                data_end,
+                round_up_pow2(data_end, PAGE_SIZE_4K),
+                bss_end,
+                round_up_pow2(bss_end, PAGE_SIZE_4K),
+            ] {
+                ats.extend([edge - 1, edge, edge + 1]);
+            }
+            ats.extend((TEXT_MAP_BASE..bss_end + 0x3000).step_by(0x37));
+            for at in ats {
+                assert_eq!(
+                    s.image.classify(at, &s.bss).map(as_seg_kind),
+                    s.classify(at),
+                    "text {text:#x} data {data:#x} bss {bss:#x}, va {at:#x}"
+                );
+            }
+        }
+    }
+
+    /// Plan 09-18: what the table says each page reads is what the fault
+    /// path reads for it today — the text's file offset from the mapping
+    /// base, the data's from its own base, each to its byte-exact end.
+    #[test]
+    fn the_tables_pages_read_what_the_fault_path_reads() {
+        use port::image::{ImageKind, PageRead};
+
+        for (text, data, bss) in
+            [(0x1234u32, 0x1800u32, 0x1000u32), (0x1000, 0x800, 0x40), (0x8001, 0, 0x2000)]
+        {
+            let h = aout_header(S_MAGIC_AMD64, text, data, bss, 0x40, INITTEXT as u64);
+            let a = parse_aout(&h).expect("the header parses");
+            let file_len = HDR_SIZE as u64 + a.text + a.data + a.syms;
+            let s = aout_segments(&a, file_len, Vec::new()).expect("the table stands");
+            let data_file_base = HDR_SIZE as u64 + a.text;
+            let data_end = a.data_va + a.data as usize;
+
+            let text_content_end = TEXT_MAP_BASE + data_file_base as usize;
+            let mut page = TEXT_MAP_BASE;
+            while page < round_up_pow2(text_content_end, PAGE_SIZE_4K) {
+                let info = s.image.page(page).expect("a text page");
+                assert_eq!(info.kind, ImageKind::Exec, "text page {page:#x}");
+                let len = (text_content_end - page).min(PAGE_SIZE_4K);
+                assert_eq!(
+                    info.read,
+                    PageRead { into: 0, file_off: (page - TEXT_MAP_BASE) as u64, len }
+                );
+                // A text page is one page of the image, from its first byte.
+                let file_page = (page - TEXT_MAP_BASE) / PAGE_SIZE_4K;
+                assert_eq!(info.read.file_page(), Some(file_page as u32));
+                page += PAGE_SIZE_4K;
+            }
+            assert_eq!(s.image.page(page), None, "no text page past the text");
+
+            let mut page = a.data_va;
+            while page < data_end {
+                let info = s.image.page(page).expect("a data page");
+                assert_eq!(info.kind, ImageKind::Data, "data page {page:#x}");
+                let len = (data_end - page).min(PAGE_SIZE_4K);
+                assert_eq!(
+                    info.read,
+                    PageRead { into: 0, file_off: (page - a.data_va) as u64 + data_file_base, len }
+                );
+                page += PAGE_SIZE_4K;
+            }
+            // The bss reads nothing.  Its first byte is Bss with no data
+            // behind it; with data, that page is the data's and the tail
+            // the heap's.
+            if bss > 0 {
+                let want = match data {
+                    0 => ImageKind::Bss,
+                    _ => s.image.page(data_end).unwrap().kind,
+                };
+                assert_eq!(s.image.classify(data_end, &s.bss), Some(want));
+            }
+        }
     }
 
     #[test]
