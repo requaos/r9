@@ -23,10 +23,12 @@
 //!   The RX-IRQ leg WAKES a devip waiter; the woken SYSCALL context drives.
 //! - Wake ALWAYS after guard drop: the waker bridge fires mid-poll with the
 //!   STACK lock held (14 < 90, so recording into PENDING_WAKES under STACK
-//!   is a legal rank nesting), and the arch wake hook takes PROC_TABLE — so
-//!   the bridge only RECORDS into `PENDING_WAKES` (`note_wake`);
-//!   `drive_stack` drains the set after the STACK guard drops (netif.rs's
-//!   "IRQ-side wake call happens AFTER the guard drops" rule, verbatim).
+//!   is a legal rank nesting; PENDING_CONVS is lock-free), and the arch
+//!   wake hook takes PROC_TABLE — so the bridge only RECORDS
+//!   (`note_wake`: a pid into `PENDING_WAKES`, or the conv into
+//!   `PENDING_CONVS`); `drive_stack` drains both after the STACK guard
+//!   drops (netif.rs's "IRQ-side wake call happens AFTER the guard drops"
+//!   rule, verbatim).
 //! - No allocation in IRQ context: the tick sweep's `tick_check` touches
 //!   only atomics and the fixed-capacity waiter set; socket/frame storage
 //!   is allocated at conv/bind time in syscall context.
@@ -60,8 +62,9 @@
 //!
 //! The seam's wake precision comes from the per-socket waker bridge
 //! (`crate::devip_waker`): smoltcp's one-shot wakers fire mid-poll into
-//! `PENDING_WAKES`; convs re-arm + re-register after EVERY wake and re-check
-//! `can_recv`/`can_send` (spurious-wake discipline, P-C).
+//! `PENDING_CONVS` (a conv's slot: every waiter of the conv wakes) or, for
+//! a pid-only slot, `PENDING_WAKES`; convs re-arm + re-register after EVERY
+//! wake and re-check `can_recv`/`can_send` (spurious-wake discipline, P-C).
 
 #![forbid(unsafe_code)]
 
@@ -303,11 +306,56 @@ static NET_WAITERS: IrqSpinLock<WaitSet> =
 static PENDING_WAKES: IrqSpinLock<WaitSet> =
     IrqSpinLock::new("pending_wakes", LockRank::NetIrq, WaitSet::new());
 
+/// "No conv" in a `WakeSlot`: a pid-only slot (the test statics).
+pub const NO_CONV: u64 = u64::MAX;
+
+/// A conv as a `WakeSlot` names it: the protocol's table index above the
+/// conv's id.
+pub(crate) fn conv_key(p: super::conv::Proto, id: usize) -> u64 {
+    debug_assert!(id < super::conv::NCONV);
+    (p.index() << 32) | id as u64
+}
+
+/// The convs whose socket wakers fired mid-poll: one bit per conv, a word
+/// per protocol's table.  Lock-free — recorded mid-poll with STACK held,
+/// so there is no lock to nest — and swapped whole by the drain
+/// (`drain_pending_convs`).
+static PENDING_CONVS: [AtomicU64; super::conv::Proto::ALL.len()] =
+    [const { AtomicU64::new(0) }; super::conv::Proto::ALL.len()];
+const _: () = assert!(super::conv::NCONV <= 64);
+
 /// The waker bridge's record entry (called from `devip_waker`'s vtable,
 /// mid-poll with the STACK lock held — recording only, never the hook).
-pub(crate) fn note_wake(pid: u64) {
-    let node = LockNode::new();
-    PENDING_WAKES.lock(&node).register(pid);
+/// A pid-only slot's wake is the pid's; a conv's slot names the conv, and
+/// the wake is the conv's — EVERY waiter of it: the slot holds the last
+/// waiter to block, and a pid-only wake left the others asleep (two
+/// readers on one conversation, the first never returned — 2026-12-05).
+pub(crate) fn note_wake(pid: u64, conv: u64) {
+    if conv == NO_CONV {
+        let node = LockNode::new();
+        PENDING_WAKES.lock(&node).register(pid);
+    } else {
+        let table = (conv >> 32) as usize;
+        let id = (conv & 0xffff_ffff) as usize;
+        PENDING_CONVS[table].fetch_or(1u64 << id, Ordering::Release);
+    }
+}
+
+/// Wake every waiter of each conv whose socket waker fired — after the
+/// STACK guard drops (the hook takes PROC_TABLE; `wake_conv` takes TABLES
+/// a chunk at a time and never holds it across the hook).  A conv with no
+/// registered waiter has nothing to wake; its bit clears all the same.
+pub(crate) fn drain_pending_convs() {
+    for (table, bits) in PENDING_CONVS.iter().enumerate() {
+        let mut pending = bits.swap(0, Ordering::AcqRel);
+        while pending != 0 {
+            let id = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if let Some(p) = super::conv::Proto::from_index(table as u64) {
+                super::conv::wake_conv(p, id);
+            }
+        }
+    }
 }
 
 /// Register a blocked devip waiter (the conv's block path registers BEFORE
@@ -670,6 +718,7 @@ pub fn drive_stack() {
     // Wake AFTER the guard drops — never the wake hook while the lock is
     // held (the hook takes PROC_TABLE).
     drain_and_wake(&PENDING_WAKES);
+    drain_pending_convs();
     if DRIVE_PRINT.load(Ordering::Relaxed) {
         let n = DRIVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         crate::println!("devip: drive ok {n}");
@@ -719,6 +768,9 @@ pub(crate) fn install_test_stack(core: StackCore) {
     {
         let node = LockNode::new();
         PENDING_WAKES.lock(&node).clear();
+    }
+    for bits in PENDING_CONVS.iter() {
+        bits.store(0, Ordering::Release);
     }
     {
         let node = LockNode::new();

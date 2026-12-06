@@ -390,7 +390,7 @@ fn push_rx(frame: Vec<u8>) {
 fn register_rx_tcp(handle: SocketHandle) {
     let mut g = stack::enter_stack();
     let core = g.core.as_mut().expect("pin: stack installed");
-    SLOT_RX.arm(STUB_PID);
+    SLOT_RX.arm(STUB_PID, stack::NO_CONV);
     core.sockets
         .get_mut::<tcp::Socket>(handle)
         .register_recv_waker(&devip_waker::waker_for(&SLOT_RX));
@@ -400,7 +400,7 @@ fn register_rx_tcp(handle: SocketHandle) {
 fn register_rx_udp(handle: SocketHandle) {
     let mut g = stack::enter_stack();
     let core = g.core.as_mut().expect("pin: stack installed");
-    SLOT_RX.arm(STUB_PID);
+    SLOT_RX.arm(STUB_PID, stack::NO_CONV);
     core.sockets
         .get_mut::<udp::Socket>(handle)
         .register_recv_waker(&devip_waker::waker_for(&SLOT_RX));
@@ -410,7 +410,7 @@ fn register_rx_udp(handle: SocketHandle) {
 fn register_tx_tcp(handle: SocketHandle) {
     let mut g = stack::enter_stack();
     let core = g.core.as_mut().expect("pin: stack installed");
-    SLOT_TX.arm(STUB_PID_TX);
+    SLOT_TX.arm(STUB_PID_TX, stack::NO_CONV);
     core.sockets
         .get_mut::<tcp::Socket>(handle)
         .register_send_waker(&devip_waker::waker_for(&SLOT_TX));
@@ -674,6 +674,58 @@ fn waker_bridge_fires_on_rx_close_and_buffer_space() {
         let s = core.sockets.get::<tcp::Socket>(handle);
         assert_eq!(s.state(), tcp::State::CloseWait);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pin (a2) — a socket's wake reaches EVERY waiter of its conv.  The conv —
+// not the waker — owns the waiter set (the bridge's contract), but the
+// slot named ONE pid: the last waiter to block.  With two readers on one
+// conversation the second arming displaced the first, the wake reached the
+// second alone, and the first slept on through data and the peer's close
+// (observed 2026-12-05: two readers on one stream, the first never
+// returned, two boots of two).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_socket_wake_reaches_every_waiter_of_the_conv() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+
+    let (handle, local_isn, remote_isn) = establish_tcp(49152, 1234);
+    assert_eq!(take_wake_log(), Vec::<u64>::new());
+
+    // Two waiters on one tcp conv: a second reader on the same data file.
+    // The conv's own slot is armed by the LAST to block.
+    let (id, _guard) = alloc_tcp_conv();
+    {
+        let node = crate::mcslock::LockNode::new();
+        let mut t = crate::devip::conv::TABLES.lock(&node);
+        let c = &mut t.table_mut(Proto::Tcp)[id];
+        c.waiters.register(11);
+        c.waiters.register(12);
+    }
+    {
+        let mut g = stack::enter_stack();
+        let core = g.core.as_mut().expect("pin: stack installed");
+        crate::devip::TCP_RX_SLOTS[id].arm(12, stack::conv_key(Proto::Tcp, id));
+        core.sockets
+            .get_mut::<tcp::Socket>(handle)
+            .register_recv_waker(&crate::devip_waker::waker_for(&crate::devip::TCP_RX_SLOTS[id]));
+    }
+    push_rx(tcp4_frame(
+        PEER,
+        GUEST,
+        1234,
+        49152,
+        remote_isn + 1,
+        Some(local_isn + 1),
+        TcpControl::Psh,
+        b"hello",
+    ));
+    stack::drive_stack();
+    let mut woken = take_wake_log();
+    woken.sort_unstable();
+    assert_eq!(woken, std::vec![11, 12], "pin (a2): the wake reached both waiters of the conv");
 }
 
 // ---------------------------------------------------------------------------

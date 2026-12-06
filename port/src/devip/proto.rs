@@ -910,7 +910,7 @@ pub(crate) fn icmp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                     let node = LockNode::new();
                     let mut g = stack::STACK.lock(&node);
                     if let Some(core) = g.core_mut(sel) {
-                        super::ICMP_TX_SLOTS[id].arm(pid);
+                        super::ICMP_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp, id));
                         let s = core.sockets.get_mut::<icmp::Socket>(h);
                         s.register_send_waker(&crate::devip_waker::waker_for(
                             &super::ICMP_TX_SLOTS[id],
@@ -1022,7 +1022,7 @@ pub(crate) fn icmp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
-                    super::ICMP_RX_SLOTS[id].arm(pid);
+                    super::ICMP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp, id));
                     let s = core.sockets.get_mut::<icmp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(
                         &super::ICMP_RX_SLOTS[id],
@@ -1398,7 +1398,7 @@ pub(crate) fn udp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(feed_sel) {
-                    super::UDP_RX_SLOTS[id].arm(pid);
+                    super::UDP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Udp, id));
                     let s = core.sockets.get_mut::<udp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::UDP_RX_SLOTS[id]));
                     ready = ready || (drainable && s.can_recv());
@@ -1619,7 +1619,7 @@ pub(crate) fn udp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                     let node = LockNode::new();
                     let mut g = stack::STACK.lock(&node);
                     if let Some(core) = g.core_mut(sel) {
-                        super::UDP_TX_SLOTS[id].arm(pid);
+                        super::UDP_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Udp, id));
                         let s = core.sockets.get_mut::<udp::Socket>(h);
                         s.register_send_waker(&crate::devip_waker::waker_for(
                             &super::UDP_TX_SLOTS[id],
@@ -2019,7 +2019,7 @@ pub(crate) fn icmp6_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                     let node = LockNode::new();
                     let mut g = stack::STACK.lock(&node);
                     if let Some(core) = g.core_mut(sel) {
-                        super::ICMP6_TX_SLOTS[id].arm(pid);
+                        super::ICMP6_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp6, id));
                         let s = core.sockets.get_mut::<icmp::Socket>(h);
                         s.register_send_waker(&crate::devip_waker::waker_for(
                             &super::ICMP6_TX_SLOTS[id],
@@ -2122,7 +2122,7 @@ pub(crate) fn icmp6_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
-                    super::ICMP6_RX_SLOTS[id].arm(pid);
+                    super::ICMP6_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Icmp6, id));
                     let s = core.sockets.get_mut::<icmp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(
                         &super::ICMP6_RX_SLOTS[id],
@@ -2472,7 +2472,7 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
-                    super::TCP_RX_SLOTS[id].arm(pid);
+                    super::TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
                     let s = core.sockets.get_mut::<tcp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
                     // The handshake over, or refused (THE BLOCK SHAPE).
@@ -2825,7 +2825,7 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 let node = LockNode::new();
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
-                    super::TCP_RX_SLOTS[id].arm(pid);
+                    super::TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
                     let s = core.sockets.get_mut::<tcp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
                     // Data, or the end of file — the loop's two (THE BLOCK SHAPE).
@@ -2954,7 +2954,7 @@ pub(crate) fn tcp_write_data(id: usize, buf: &[u8]) -> Result<u64> {
                         let node = LockNode::new();
                         let mut g = stack::STACK.lock(&node);
                         if let Some(core) = g.core_mut(sel) {
-                            super::TCP_TX_SLOTS[id].arm(pid);
+                            super::TCP_TX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
                             let s = core.sockets.get_mut::<tcp::Socket>(h);
                             s.register_send_waker(&crate::devip_waker::waker_for(
                                 &super::TCP_TX_SLOTS[id],

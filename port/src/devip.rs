@@ -817,7 +817,7 @@ fn listen_open(c: &Chan, p: Proto, id: usize, mode: u32) -> Result<Chan> {
                 let mut g = stack::STACK.lock(&node);
                 if let Some(core) = g.core_mut(sel) {
                     for &h in pool.members() {
-                        TCP_RX_SLOTS[id].arm(pid);
+                        TCP_RX_SLOTS[id].arm(pid, stack::conv_key(Proto::Tcp, id));
                         core.sockets
                             .get_mut::<smoltcp::socket::tcp::Socket>(h)
                             .register_recv_waker(&crate::devip_waker::waker_for(&TCP_RX_SLOTS[id]));
