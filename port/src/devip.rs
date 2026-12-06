@@ -887,7 +887,10 @@ fn tcp_listen_pop(c: &Chan, id: usize, mode: u32) -> Result<Option<Chan>> {
         let s = core.sockets.get::<smoltcp::socket::tcp::Socket>(h);
         let re = s.remote_endpoint().ok_or("devip: listen pop without a peer")?;
         let le = s.local_endpoint().ok_or("devip: listen pop without a local endpoint")?;
-        let established = s.state() == smoltcp::socket::tcp::State::Established;
+        // The handshake over, whatever the caller has done since (a
+        // caller that closed at once leaves CloseWait — still a
+        // connection that was established; the connect's wait's rule).
+        let established = proto::tcp_handshake_over(s.state());
         // Either family (plan 09-06): until it a v6 incoming call was
         // "bad ip address syntax".
         let ip16 = crate::devip::proto::ip16;

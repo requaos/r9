@@ -2374,9 +2374,24 @@ fn tcp_socket(ttl: u32) -> tcp::Socket<'static> {
 }
 
 
+/// The handshake is over: the connection WAS established, whatever it has
+/// done since.  The connect's wait ends on every one of these states — a
+/// peer that writes and closes before the connect looks again leaves the
+/// socket CloseWait, which is no longer `Established` (plan 09-12's
+/// stress: the connect slept on it to its deadline).  The four others are
+/// no connection (`Closed`, `Listen`) or a handshake still in flight.
+pub(crate) fn tcp_handshake_over(state: tcp::State) -> bool {
+    !matches!(
+        state,
+        tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived
+    )
+}
+
 /// The P-K blocking connect wait (the donor's connectctlmsg sleep on
-/// c->cr until Connected/failed): probe the socket state → Established
-/// maps Connected; Closed mid-handshake maps Econrefused (the donor's
+/// c->cr until Connected/failed): probe the socket state → the handshake
+/// over (Established, and every state past it — see
+/// [`tcp_handshake_over`]) maps Connected; Closed mid-handshake maps
+/// Econrefused (the donor's
 /// localclose(s, Econrefused) on RST-to-SYN); the bridge deadline maps
 /// Etimedout (the donor's retransmit-exhaustion arm — smoltcp retransmits
 /// forever, so the deadline is ours).  The wait is the seam's
@@ -2409,11 +2424,14 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
                 let node = LockNode::new();
                 let g = stack::STACK.lock(&node);
                 match g.core_ref(sel) {
-                    Some(core) => match core.sockets.get::<tcp::Socket>(h).state() {
-                        tcp::State::Established => Probe::Established,
-                        tcp::State::Closed => Probe::Closed,
-                        _ => Probe::Progress,
-                    },
+                    Some(core) => {
+                        let s = core.sockets.get::<tcp::Socket>(h);
+                        match s.state() {
+                            tcp::State::Closed => Probe::Closed,
+                            _ if tcp_handshake_over(s.state()) => Probe::Established,
+                            _ => Probe::Progress,
+                        }
+                    }
                     None => Probe::Closed,
                 }
             }
@@ -2476,7 +2494,7 @@ fn tcp_connect_wait(id: usize) -> Result<()> {
                     let s = core.sockets.get_mut::<tcp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
                     // The handshake over, or refused (THE BLOCK SHAPE).
-                    ready = matches!(s.state(), tcp::State::Established | tcp::State::Closed);
+                    ready = tcp_handshake_over(s.state()) || s.state() == tcp::State::Closed;
                 }
             }
         }

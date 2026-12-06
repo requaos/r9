@@ -1808,6 +1808,151 @@ fn tcp_connect_deadline_expiry_maps_etimedout() {
 }
 
 // ---------------------------------------------------------------------------
+// Pin: a connect whose peer closes before it returns (plan 09-12's stress:
+// the server writes and closes at once).  The handshake was over, and the
+// connect's look asked for `Established` alone — a socket the peer had
+// already closed (CloseWait, the bytes unread) was "progress", and the
+// connect slept to its deadline.  Held guest: the client in
+// tcp_connect_wait, its socket CloseWait with 777 bytes, the called side
+// FinWait2 and its next listener announced on another port.
+// ---------------------------------------------------------------------------
+
+/// Connect conv `id` to `remote_port` on the scripted peer, whose answer
+/// from inside the park is the whole exchange at once: the SYN-ACK, its
+/// `payload` bytes and its FIN, driven there — the server that wrote and
+/// closed before the connect looked again.  Bounded: under a connect that
+/// waits for `Established` alone the socket is CloseWait for ever, so a
+/// thread of the pin moves the stub clock past the connect's deadline two
+/// seconds in — unless the connect is done by then.
+fn connect_peer_closes_at_once(id: usize, remote_port: u16, payload: &[u8]) -> Result<(), String> {
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if !done2.load(Ordering::SeqCst) {
+            set_ticks(120_001);
+        }
+    });
+    let payload = payload.to_vec();
+    set_on_block(move || {
+        let syn = tx_tcp(tx_count() - 1);
+        assert!(
+            syn.syn && syn.ack.is_none(),
+            "pin (closed-at-once): the SYN left before the park's answer"
+        );
+        let ack = Some(syn.seq + 1);
+        push_rx(tcp4_frame(
+            PEER,
+            GUEST,
+            remote_port,
+            syn.sport,
+            PEER_ISN,
+            ack,
+            TcpControl::Syn,
+            &[],
+        ));
+        push_rx(tcp4_frame(
+            PEER,
+            GUEST,
+            remote_port,
+            syn.sport,
+            PEER_ISN + 1,
+            ack,
+            TcpControl::None,
+            &payload,
+        ));
+        push_rx(tcp4_frame(
+            PEER,
+            GUEST,
+            remote_port,
+            syn.sport,
+            PEER_ISN + 1 + payload.len() as i32,
+            ack,
+            TcpControl::Fin,
+            &[],
+        ));
+        stack::drive_stack();
+        // The premise, in the park: the handshake done, the bytes in and
+        // the peer's FIN — the socket is past Established.
+        let state = tcp_sock_state(id);
+        assert_eq!(
+            state,
+            Some(tcp::State::CloseWait),
+            "pin (closed-at-once): the peer's bytes and FIN landed — {state:?}"
+        );
+    });
+    let dial = format!("connect {PEER}!{remote_port}");
+    let answer =
+        proto::ctl_write(Proto::Tcp, id, &dial.into_bytes()).map(|_| ()).map_err(|e| e.to_string());
+    done.store(true, Ordering::SeqCst);
+    answer
+}
+
+#[test]
+fn tcp_connect_returns_when_the_peer_closed_before_the_connect_did() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    let (id, _guard) = alloc_tcp_conv();
+    let payload: Vec<u8> = (0..777u32).map(|i| i as u8).collect();
+    let answer = connect_peer_closes_at_once(id, 1260, &payload);
+    assert_eq!(
+        answer,
+        Ok(()),
+        "pin (closed-at-once): the connect returns — the handshake was over, whatever the peer has done since"
+    );
+    let snap = tcp_conv_snapshot(id);
+    assert_eq!(snap.0, ConvState::Connected, "pin (closed-at-once): Connected at the file level");
+    assert!(
+        snap.7,
+        "pin (closed-at-once): the bridge observed the establishment (CurrEstab bookkeeping)"
+    );
+    assert!(!snap.5, "pin (closed-at-once): no reason hung on the conv");
+    assert_eq!(
+        tcp_sock_state(id),
+        Some(tcp::State::CloseWait),
+        "pin (closed-at-once): the socket is kept, the peer's close in it"
+    );
+    // The bytes the peer wrote are the read's, and its FIN the read's end.
+    let mut got = alloc::vec![0u8; payload.len()];
+    let n = proto::tcp_read_data(id, &mut got).expect("pin (closed-at-once): the read");
+    assert_eq!(
+        &got[..n as usize],
+        &payload[..],
+        "pin (closed-at-once): the peer's bytes, in order"
+    );
+    assert_eq!(
+        proto::tcp_read_data(id, &mut got),
+        Ok(0),
+        "pin (closed-at-once): the end of the stream"
+    );
+}
+
+#[test]
+fn the_handshake_is_over_in_every_state_past_established() {
+    for s in [
+        tcp::State::Established,
+        tcp::State::FinWait1,
+        tcp::State::FinWait2,
+        tcp::State::CloseWait,
+        tcp::State::Closing,
+        tcp::State::TimeWait,
+        tcp::State::LastAck,
+    ] {
+        assert!(
+            proto::tcp_handshake_over(s),
+            "pin (handshake-over): {s:?} is a connection that was established"
+        );
+    }
+    for s in [tcp::State::Closed, tcp::State::Listen, tcp::State::SynSent, tcp::State::SynReceived]
+    {
+        assert!(
+            !proto::tcp_handshake_over(s),
+            "pin (handshake-over): {s:?} is no established connection"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pin: the P-A accept pool at the conv level (announce → SYNs → listen pop).
 // ---------------------------------------------------------------------------
 
