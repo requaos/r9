@@ -268,6 +268,11 @@ mod devcap_tests;
 // alloc/std while port::devssl keeps its unsafe-free forbid attribute.
 #[cfg(test)]
 mod devssl_tests;
+// The console's pins live at the crate root for the same reason: the
+// fake uart, the wedged printer's parked thread and the fake clock need
+// std while port::console keeps its unsafe-free forbid attribute.
+#[cfg(test)]
+mod console_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
