@@ -192,6 +192,13 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
             &format!("-Zbuild-std={build_std}"),
             "-Zbuild-std-features=compiler-builtins-mem",
         ])
+        // The one target the arguments after `--` reach.  A program with
+        // a pure core (`lib.rs`) and a shell (`main.rs`) is a library and
+        // a binary, and cargo refuses extra rustc arguments for a command
+        // that builds more than one target; the library is built as the
+        // binary's dependency, where it needs no linker script.
+        .arg("--bin")
+        .arg(program)
         .arg("--target")
         .arg(&spec)
         .arg("--")
