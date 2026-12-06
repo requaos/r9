@@ -1581,6 +1581,12 @@ impl Proc {
         self.name[n] = 0;
     }
 
+    /// The process's name as a string (a non-UTF-8 byte reads as "?").
+    pub fn name_str(&self) -> &str {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+    }
+
     /// Which swap [`SpaceId`] owns a page of `kind` in this process (`Data`/`Bss`
     /// use `shared_data_space` when in an RFMEM family so sibling stacks at the
     /// same VA never collide; plan 17-02, Task 8).
@@ -6132,5 +6138,46 @@ mod attach_tests {
             assert!(p.wake_pending.load(core::sync::atomic::Ordering::Acquire));
             table.procs[usize::from(slot)] = None;
         }
+    }
+}
+
+/// The process name's bound (the owner's word of 2026-12-06 — names do not
+/// go back to a fixed field; `docs/upstream_backport_plan.md`, Initiative 2
+/// as the tree has it): x86_64's rule since 2026-11-27 (`5f0b9c5`) — as long
+/// as a path element, cut on a character boundary where it is cut at all.
+/// Until 2026-12-06 aarch64 still held Plan 9's field of 28 bytes and cut
+/// every longer name at 27 characters.
+#[cfg(test)]
+mod name_tests {
+    use super::{LockNode, PROC_TABLE, test_support::mock_in_table};
+
+    /// A table-resident mock's name and its length in bytes.
+    fn name_of(slot: u16, pid: u64) -> (alloc::string::String, usize) {
+        let node = LockNode::new();
+        let table = PROC_TABLE.lock(&node);
+        let p = table.procs[usize::from(slot)]
+            .as_ref()
+            .filter(|p| p.pid == pid)
+            .expect("the mock is in its slot");
+        (p.name_str().to_owned(), p.name.len())
+    }
+
+    #[test]
+    fn a_name_longer_than_the_old_field_is_kept_whole() {
+        let long = "a-program-whose-name-outgrows-plan-9s-old-field";
+        let (slot, pid) = mock_in_table(long);
+        assert_eq!(name_of(slot, pid).0, long, "the whole name, not its first 27 characters");
+    }
+
+    #[test]
+    fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
+        let bound = port::namec::PATHMAX;
+        // The bound's last byte and the one after it are one two-byte character.
+        let straddling = format!("{}\u{e9}", "a".repeat(bound - 1));
+        let (slot, pid) = mock_in_table(&straddling);
+        let (name, len) = name_of(slot, pid);
+        assert_eq!(len, bound - 1, "the character that straddles the bound goes whole");
+        assert_eq!(name.len(), bound - 1, "the name reads whole, not as \"?\"");
+        assert!(name.bytes().all(|b| b == b'a'), "and it is the bytes before the character");
     }
 }

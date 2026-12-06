@@ -7761,3 +7761,50 @@ mod attach_tests {
         assert_eq!(frames_outstanding(), before, "no leaked mock table pages");
     }
 }
+
+/// The process name's bound (the owner's word of 2026-12-06 — names do not
+/// go back to a fixed field; `docs/upstream_backport_plan.md`, Initiative 2
+/// as the tree has it): as long as a path element, cut on a character
+/// boundary where it is cut at all.
+#[cfg(test)]
+mod name_tests {
+    use super::{KNAMELEN, ProcState, new_user_proc, reap};
+
+    /// Build a process, run `body` on it, and retire it so it never counts
+    /// as a live one for another test.
+    fn with_proc(name: &str, body: impl FnOnce(&mut super::Proc)) {
+        let mut p = new_user_proc(name).expect("construction succeeds");
+        body(&mut p);
+        p.free_user_mappings();
+        p.state = ProcState::Moribund;
+        let entry = p.take_reap_record();
+        drop(p);
+        reap(entry);
+    }
+
+    /// A name of exactly the bound is kept whole; past the bound the cut
+    /// steps back to a character boundary, so the name still reads as
+    /// itself — until 2026-12-06 the byte cut split the character that
+    /// straddled the bound, and `name_str` answered "?" for the whole name.
+    #[test]
+    fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
+        let exact = "b".repeat(KNAMELEN);
+        with_proc("boundary", |p| {
+            p.set_name(&exact);
+            assert_eq!(p.name_str().len(), KNAMELEN, "a name of exactly the bound is kept whole");
+        });
+        // The bound's last byte and the one after it are one two-byte character.
+        let straddling = format!("{}\u{e9}", "a".repeat(KNAMELEN - 1));
+        with_proc("boundary", |p| {
+            p.set_name(&straddling);
+            assert_eq!(
+                p.name.len(),
+                KNAMELEN - 1,
+                "the character that straddles the bound goes whole — the cut steps back"
+            );
+            let name = p.name_str();
+            assert_eq!(name.len(), KNAMELEN - 1, "the name reads whole, not as \"?\"");
+            assert!(name.bytes().all(|b| b == b'a'), "and it is the bytes before the character");
+        });
+    }
+}
