@@ -5,7 +5,7 @@ use crate::regblock::RegBlock;
 use crate::registers::{UART0_CR, UART0_DR, UART0_FR, UART0_ICR, UART0_IMSC, UART0_LCRH};
 use crate::vm;
 use port::Result;
-use port::devcons::Uart;
+use port::console::Uart;
 use port::fdt::DeviceTree;
 use port::mem::PhysRange;
 #[cfg(dev_exec)]

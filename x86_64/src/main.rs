@@ -224,7 +224,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         Err(_) => None,
     };
 
-    // The console: COM1 16550 into port::devcons (the tolerant probe
+    // The console: COM1 16550 into port::console (the tolerant probe
     // prints loudly if the uart is missing).
     platform::devcons::init();
 
@@ -680,7 +680,7 @@ const BOOT_ENTRY: &[u8] = b"/amd64/init";
 /// the INPUT lock drops (the INPUT→Console non-nesting rule).
 #[cfg(dev_exec)]
 fn cons_echo(bytes: &[u8]) {
-    port::devcons::write_bytes(bytes);
+    port::console::write_bytes(bytes);
 }
 
 /// The exec-bootstrap prologue's outputs (17-02's split): the stashed

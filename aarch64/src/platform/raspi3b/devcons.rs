@@ -3,7 +3,7 @@
 use super::uartmini::MiniUart;
 use core::cell::SyncUnsafeCell;
 use core::mem::MaybeUninit;
-use port::devcons::Console;
+use port::console::Console;
 use port::fdt::DeviceTree;
 #[cfg(not(test))]
 use port::println;
@@ -65,7 +65,7 @@ pub fn init(dt: &DeviceTree) {
 /// write side still works if ever called: bytes go out through the Console
 /// MCS lock like the virt variant.
 pub fn cons_write(buf: &[u8]) -> u64 {
-    port::devcons::write_bytes(buf) as u64
+    port::console::write_bytes(buf) as u64
 }
 
 /// devcons device read — raspi has no console-RX ring this phase (the

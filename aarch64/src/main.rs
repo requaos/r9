@@ -659,7 +659,7 @@ mod runtime;
 /// Console-lock precedent; devcons never calls it under the INPUT lock).
 #[cfg(all(dev_exec, platform = "virt"))]
 fn cons_echo(bytes: &[u8]) {
-    port::devcons::write_bytes(bytes);
+    port::console::write_bytes(bytes);
 }
 
 /// The pid-1 entry path.  dev_bootchain configs (e.g. the

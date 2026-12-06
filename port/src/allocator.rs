@@ -671,7 +671,9 @@ impl QuickFit {
             spins += 1;
             if spins > 100_000 {
                 let n = slots[i as usize];
-                crate::println!("allocator: unlink spin — free-list cycle (slot {} addr {} size {} align {})", i, n.addr, n.size, n.align);
+                // The heap's lock is held, interrupts masked, a wake from
+                // an interrupt on this path: a report, not a print.
+                crate::iprintln!("allocator: unlink spin — free-list cycle (slot {} addr {} size {} align {})", i, n.addr, n.size, n.align);
                 panic!("allocator: free-list cycle detected");
             }
             let (matches, next) = {

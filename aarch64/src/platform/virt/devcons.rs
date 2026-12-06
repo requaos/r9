@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pl011::Pl011Uart;
-use port::devcons::Console;
+use port::console::Console;
 use port::fdt::DeviceTree;
 #[cfg(not(test))]
 use port::println;
@@ -47,7 +47,7 @@ pub fn init(dt: &DeviceTree) {
 /// because the timer tick never prints under dev_exec (timer.rs
 /// gates it), so no IRQ-context code contends while this runs.
 pub fn cons_write(buf: &[u8]) -> u64 {
-    port::devcons::write_bytes(buf) as u64
+    port::console::write_bytes(buf) as u64
 }
 
 /// devcons device read: drain the PL011 RX ring into `buf`,

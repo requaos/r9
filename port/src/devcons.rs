@@ -1,6 +1,4 @@
-use crate::Result;
 use crate::mcslock::{Lock, LockNode};
-use core::fmt;
 
 const fn ctrl(b: u8) -> u8 {
     b - b'@'
@@ -16,134 +14,6 @@ const CTLD: u8 = ctrl(b'D');
 const CTLP: u8 = ctrl(b'P');
 #[allow(dead_code)]
 const CTLU: u8 = ctrl(b'U');
-
-pub trait Uart {
-    fn putb(&self, b: u8);
-}
-
-/// The registered uart is a SHARED &'static dyn Uart (putb is
-/// a &self method) — no `&'static mut` ever enters the console.
-static CONS: Lock<Option<&'static dyn Uart>> = Lock::new("cons", None);
-
-/// Console is what should be used in almost all cases, as it ensures threadsafe
-/// use of the console.
-pub struct Console;
-
-impl Console {
-    pub fn set_uart<F>(uart_fn: F)
-    where
-        F: FnOnce() -> Result<&'static dyn Uart>,
-    {
-        let node = LockNode::new();
-        let mut cons = CONS.lock(&node);
-        *cons = uart_fn().ok();
-    }
-
-    pub fn putstr(&mut self, s: &str) {
-        // XXX: Just for testing.
-
-        let node = LockNode::new();
-        let uart_guard = CONS.lock(&node);
-        if let Some(uart) = uart_guard.as_deref() {
-            for b in s.bytes() {
-                putb(uart, b);
-            }
-        }
-    }
-}
-
-/// The console's byte sink once the CONS lock is held.  `Console`'s
-/// `write_fmt` writes every piece of a formatted line through this, so
-/// one lock covers the WHOLE line.
-struct Locked<'a> {
-    uart: Option<&'a dyn Uart>,
-}
-
-impl fmt::Write for Locked<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if let Some(uart) = self.uart {
-            for b in s.bytes() {
-                putb(uart, b);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Write for Console {
-    /// One console lock across the whole formatted output.  The default
-    /// `write_fmt` calls `write_str` once per piece (each literal and
-    /// each formatted argument); with the lock taken per piece, two
-    /// CPUs' lines interleave mid-line.  First seen when the x86_64
-    /// `-smp 2` boot began running processes on both CPUs
-    /// (`process 2 exited: "fault: text page-in va=` — two lines in
-    /// one), and every gate marker is a line.
-    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
-        let node = LockNode::new();
-        let uart_guard = CONS.lock(&node);
-        fmt::write(&mut Locked { uart: uart_guard.as_deref() }, args)
-    }
-
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.putstr(s);
-        Ok(())
-    }
-}
-
-pub fn print(args: fmt::Arguments) {
-    // XXX: Just for testing.
-    use fmt::Write;
-    let mut cons: Console = Console {};
-    cons.write_fmt(args).unwrap();
-}
-
-/// Write bytes VERBATIM to the console uart under the CONS MCS lock — the
-/// devcons DEVICE write path, called from syscall context.
-/// Unlike the kernel print path there is no `\n`→`\r\n` cooking: device
-/// writes are byte-exact (the 9front devcons conswrite shape), which is
-/// what lets user-visible marker strings originate from the EL0 binary's
-/// own pwrite path rather than from a kernel print on its behalf.
-///
-/// Locking: this shares the kernel print path's
-/// lock, so no IRQ-context code may ever take it once syscalls can write —
-/// the timer tick's println is cfg(not(dev_exec))-gated off for exactly
-/// that reason.  Returns the number of bytes written.
-pub fn write_bytes(buf: &[u8]) -> usize {
-    let node = LockNode::new();
-    let uart_guard = CONS.lock(&node);
-    let Some(uart) = uart_guard.as_deref() else {
-        // Console never initialised (pre-devcons::init) — the write goes
-        // nowhere, but a syscall-era caller always has a registered uart.
-        return 0;
-    };
-    for &b in buf {
-        uart.putb(b);
-    }
-    buf.len()
-}
-
-#[macro_export]
-macro_rules! println {
-    () => ($crate::print!("\n"));
-    ($($arg:tt)*) => ($crate::print!("{}\n", format_args!($($arg)*)));
-}
-
-#[macro_export]
-macro_rules! print {
-    ($($args:tt)*) => {{
-        $crate::devcons::print(format_args!($($args)*))
-    }};
-}
-
-fn putb(uart: &dyn Uart, b: u8) {
-    if b == b'\n' {
-        uart.putb(b'\r');
-    } else if b == BACKSPACE {
-        uart.putb(b);
-        uart.putb(b' ');
-    }
-    uart.putb(b);
-}
 
 // ---------------------------------------------------------------------------
 // The registry-facing device surface — attach/walk/open/
@@ -1069,7 +939,7 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
 /// hostowner's) and moves no offset.
 pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
     match c.qid.path {
-        QID_CONS => Ok(write_bytes(buf) as u64),
+        QID_CONS => Ok(crate::console::write_bytes(buf) as u64),
         QID_NULL => Ok(buf.len() as u64),
         QID_USER => Err("devcons: user is read-only"),
         // cons(3): "Writing anything to sysstat resets all of the counts on
