@@ -31,6 +31,8 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicI32, Ordering};
+
 use port::attach::{AttachError, Class, attach};
 use port::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
@@ -1365,33 +1367,46 @@ fn sys_brk_(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     }
 }
 
-/// Read the semaphore word (a user `int` — 4 bytes, little-endian on
-/// aarch64, the native word order).
+/// The semaphore word (a user `int` — 4 bytes, little-endian on
+/// aarch64, the native word order) as the atomic it is: several
+/// processors change one word at once (an RFMEM family contending on
+/// libc's `Lock`), and both syscalls below refuse an address that is
+/// not four-aligned.
+fn sem_word(word: &UserSliceMut) -> &AtomicI32 {
+    // SAFETY: the slice is exactly four bytes at a four-aligned address
+    // (the syscalls' check) while `word` is pinned, and an atomic is made
+    // to be shared.
+    unsafe { &*word.as_slice().as_ptr().cast::<AtomicI32>() }
+}
+
+/// Read the semaphore word.
 fn sem_word_read(word: &UserSliceMut) -> i32 {
-    i32::from_le_bytes(word.as_slice()[..4].try_into().expect("sem word is 4 bytes"))
+    sem_word(word).load(Ordering::SeqCst)
 }
 
-/// Write the semaphore word.
-fn sem_word_write(word: &mut UserSliceMut, val: i32) {
-    word.as_slice_mut()[..4].copy_from_slice(&val.to_le_bytes());
-}
-
-/// The donor's canacquire: decrement a positive word, else fail.
-/// The word lives in USER memory (the RFMEM-shared page is the cross-proc
-/// synchronization point): the load and store are each single aligned
-/// 32-bit accesses, which cannot tear on aarch64.  The check-then-
-/// decrement pair is the donor syssemacquire shape; a contended word
-/// additionally rides the kernel's register → check → block retry loop
-/// below, which re-reads the word on every iteration (SMP-03: the
-/// blocker's wake_pending/arm pairing is in sys_semacquire's loop and
-/// proc::block()).
+/// The donor's canacquire (sysproc.c): `while((value=*addr) > 0)
+/// if(cmpswap(addr, value, value-1)) return 1; return 0;` — the
+/// compare-and-swap alone takes the unit, so two readers of one unit
+/// cannot both take it.  A contended word additionally rides the
+/// register → check → block retry loop below, which reads the word
+/// afresh on every iteration (SMP-03: the blocker's wake_pending/arm
+/// pairing is in sys_semacquire's loop and proc::block()).
+///
+/// Until 2026-12-06 this was a load, a test and a store — the donor's
+/// three lines without its `cmpswap` (the x86_64 port's shape, found
+/// there first: CI's quick gate under TCG, `GATE-FAIL rio-not-serving`,
+/// and `semrace`'s counts).
 fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
-    let val = sem_word_read(word);
-    if val <= 0 {
-        return false;
+    let word = sem_word(word);
+    loop {
+        let val = word.load(Ordering::SeqCst);
+        if val <= 0 {
+            return false;
+        }
+        if word.compare_exchange(val, val - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return true;
+        }
     }
-    sem_word_write(word, val - 1);
-    true
 }
 
 /// Translate a resident user VA to its physical address via the proc's
@@ -1490,7 +1505,7 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     if addr & 3 != 0 {
         return err(proc, "bad arg in system call");
     }
-    let mut word = match UserSliceMut::new(proc, addr, 4) {
+    let word = match UserSliceMut::new(proc, addr, 4) {
         Ok(w) => w,
         Err(_) => return err(proc, "bad arg in system call"),
     };
@@ -1502,7 +1517,9 @@ fn sys_semrelease(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         return err(proc, "bad arg in system call");
     };
     let new = value + delta;
-    sem_word_write(&mut word, new);
+    // The donor's release is a cmpswap add (`while(!cmpswap(addr, value,
+    // value+delta))`): two releases on two processors must both land.
+    sem_word(&word).fetch_add(delta, Ordering::SeqCst);
     proc::sem_wake(pa, delta as u64);
     new as u64
 }
