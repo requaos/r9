@@ -5,7 +5,7 @@
 //! process's own is read, its arguments, its pid and its three streams,
 //! and handed to `rhello::run`.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

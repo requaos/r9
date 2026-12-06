@@ -73,36 +73,77 @@ pub struct ArgParser<'a> {
     /// empty once that letter's value took the argument — or the rest of
     /// it — and once the letters run out.
     rest: &'a str,
+    /// The letter last read, for [`ArgParser::earg`] to name when nothing
+    /// is left to take; `-?` before any.
+    flag: char,
+    /// The options are over (`ARGEND` was reached): no letter after them
+    /// is one, whatever it looks like.
+    done: bool,
 }
 
 impl<'a> ArgParser<'a> {
     /// The command line `args`, its program name left off.
     pub fn new(args: &'a [String]) -> Self {
-        todo!("the command line")
+        Self { args, next: 0, rest: "", flag: '?', done: false }
     }
 
     /// The next option letter (`ARGBEGIN`'s switch, `ARGC()`), or `None`
     /// at `ARGEND` — and at every call after it.
     pub fn next_flag(&mut self) -> Option<char> {
-        todo!("the next option letter")
+        loop {
+            // The argument being read has a letter left.
+            if let Some(letter) = self.rest.chars().next() {
+                self.rest = &self.rest[letter.len_utf8()..];
+                self.flag = letter;
+                return Some(letter);
+            }
+            if self.done {
+                return None;
+            }
+            // The next argument is a cluster — or the end of the options,
+            // at nothing, at `--` (which is not an operand), at a lone `-`
+            // or at anything that does not begin with a dash.
+            let args = self.args;
+            let Some(argument) = args.get(self.next) else {
+                self.done = true;
+                return None;
+            };
+            if argument == "--" || argument == "-" || !argument.starts_with('-') {
+                if argument == "--" {
+                    self.next += 1;
+                }
+                self.done = true;
+                return None;
+            }
+            self.next += 1;
+            self.rest = &argument[1..];
+        }
     }
 
     /// `ARGF`: the reading letter's value — the rest of its argument, or
     /// the next argument — or `None` when neither is there.
     pub fn arg(&mut self) -> Option<&'a str> {
-        todo!("a value, or nothing")
+        let attached = self.rest;
+        self.rest = "";
+        if !attached.is_empty() {
+            return Some(attached);
+        }
+        let next = self.args.get(self.next)?;
+        self.next += 1;
+        Some(next)
     }
 
     /// `EARGF`: the reading letter's value — the rest of its argument, or
     /// the next argument — or [`MissingValue`] when neither is there.
     pub fn earg(&mut self) -> Result<&'a str, MissingValue> {
-        todo!("a value, or the letter that has none")
+        self.arg().ok_or(MissingValue { flag: self.flag })
     }
 
     /// What is left once the options end (`ARGEND`): the operands, in
-    /// their order.  Read before the end, it is what the end will leave.
+    /// their order.  Read earlier, it is what has not been read yet — the
+    /// whole command line before the first letter.
     pub fn operands(&self) -> &'a [String] {
-        todo!("the operands")
+        &self.args[self.next..]
     }
 }
 
@@ -153,7 +194,7 @@ mod tests {
     /// A letter's value is the rest of its argument, or the next one.
     #[test]
     fn a_value_is_attached_or_the_next_argument() {
-        let args = owned(&["-n30", "-o", "out", "vw"]);
+        let args = owned(&["-n30", "-o", "out", "-vw"]);
         let mut parser = ArgParser::new(&args);
         assert_eq!(parser.next_flag(), Some('n'));
         assert_eq!(parser.earg().unwrap(), "30");
@@ -234,6 +275,22 @@ mod tests {
         assert_eq!(parser.next_flag(), None);
         assert_eq!(parser.operands(), ["-b".to_string(), "c".to_string()].as_slice());
         assert_eq!(letters(&["--", "-b"]), [], "a leading `--` ends them at once");
+    }
+
+    /// The end is for good: nothing read after it is a letter, however it
+    /// is spelled.
+    #[test]
+    fn the_end_is_for_good() {
+        let args = owned(&["--", "-bc"]);
+        let mut parser = ArgParser::new(&args);
+        assert!(parser.next_flag().is_none());
+        assert!(parser.next_flag().is_none(), "a cluster after `--` is an operand");
+        assert_eq!(parser.operands(), ["-bc".to_string()].as_slice());
+
+        let args = owned(&["file", "-bc"]);
+        let mut parser = ArgParser::new(&args);
+        assert!(parser.next_flag().is_none());
+        assert!(parser.next_flag().is_none(), "a cluster after an operand is an operand");
     }
 
     /// … before a lone `-`, which is an operand.

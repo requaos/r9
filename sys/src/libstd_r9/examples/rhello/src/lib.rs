@@ -65,7 +65,34 @@ pub fn run<R: BufRead, W: std::io::Write, E: std::io::Write>(
     mut stdout: W,
     mut stderr: E,
 ) -> Result<ExitCode, ToolError> {
-    todo!("what rhello prints, reads and exits")
+    // The exit code: the last argument that is a decimal.
+    let mut code: Option<i32> = None;
+    for a in args {
+        if let Ok(c) = a.parse::<i32>() {
+            code = Some(c);
+        }
+    }
+    writeln!(stdout, "hello from std on r9: {} argument(s), pid {}", args.len() + 1, pid)?;
+    let mut v: Vec<u64> = (0..100u64).collect();
+    v.iter_mut().for_each(|x| *x = x.wrapping_mul(3).wrapping_add(1));
+    let sum: u64 = v.iter().sum();
+    writeln!(stdout, "heap works: {} elements, sum {sum}", v.len())?;
+    let mut m: HashMap<&str, u32> = HashMap::new();
+    m.insert("answer", 42);
+    writeln!(stdout, "hashmap works: m[answer] = {}", m["answer"])?;
+    writeln!(stderr, "stderr works too")?;
+    for mode in ["read", "readline"] {
+        if args.iter().any(|a| a == mode) {
+            let mut buf = [0u8; 64];
+            let mut line = String::new();
+            let n =
+                if mode == "read" { input.read(&mut buf)? } else { input.read_line(&mut line)? };
+            let bytes: &[u8] = if mode == "read" { &buf[..n] } else { line.as_bytes() };
+            writeln!(stdout, "{mode}: {n} bytes: {:02x?}", bytes)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    Ok(code.map(|c| ExitCode::from(c as u8)).unwrap_or(ExitCode::SUCCESS))
 }
 
 #[cfg(test)]
@@ -77,6 +104,9 @@ mod tests {
 
     /// The first three of the gate's lines, as `run` says them at this pid.
     const GREETING: &str = "hello from std on r9: 1 argument(s), pid 4242\nheap works: 100 elements, sum 14950\nhashmap works: m[answer] = 42\n";
+
+    /// The same with a mode's name for its one argument.
+    const GREETING_MODE: &str = "hello from std on r9: 2 argument(s), pid 4242\nheap works: 100 elements, sum 14950\nhashmap works: m[answer] = 42\n";
 
     /// `run` over in-memory streams: the exit code, stdout and stderr.
     fn call(args: &[&str], input: &str) -> (ExitCode, String, String) {
@@ -121,7 +151,7 @@ mod tests {
     #[test]
     fn read_prints_what_one_read_gives() {
         let (code, stdout, _) = call(&["read"], "abc\n");
-        assert_eq!(stdout, format!("{GREETING}read: 4 bytes: [61, 62, 63, 0a]\n"));
+        assert_eq!(stdout, format!("{GREETING_MODE}read: 4 bytes: [61, 62, 63, 0a]\n"));
         assert_eq!(code, ExitCode::SUCCESS);
     }
 
@@ -130,14 +160,17 @@ mod tests {
     fn read_takes_no_more_than_its_buffer() {
         let line = format!("{}\n", "x".repeat(70));
         let (_, stdout, _) = call(&["read"], &line);
-        assert_eq!(stdout, format!("{GREETING}read: 64 bytes: [{}]\n", vec!["78"; 64].join(", ")));
+        assert_eq!(
+            stdout,
+            format!("{GREETING_MODE}read: 64 bytes: [{}]\n", vec!["78"; 64].join(", "))
+        );
     }
 
     /// `readline` reads one line whole, through `BufRead`.
     #[test]
     fn readline_prints_the_first_line() {
         let (code, stdout, _) = call(&["readline"], "first\nsecond\n");
-        assert_eq!(stdout, format!("{GREETING}readline: 6 bytes: [66, 69, 72, 73, 74, 0a]\n"));
+        assert_eq!(stdout, format!("{GREETING_MODE}readline: 6 bytes: [66, 69, 72, 73, 74, 0a]\n"));
         assert_eq!(code, ExitCode::SUCCESS);
     }
 

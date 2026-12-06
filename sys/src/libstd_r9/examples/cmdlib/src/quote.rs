@@ -47,7 +47,74 @@ impl std::error::Error for Unterminated {}
 /// being one quote (`'foo''bar'` is `foo'bar`).  An empty quoted run is
 /// a word (`''` is the empty word).
 pub fn tokenize(line: &str) -> Result<Vec<String>, Unterminated> {
-    todo!("the words of the line")
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoting = false;
+    let mut opened = 0;
+    let mut at = 0;
+    while at < line.len() {
+        let c = line[at..].chars().next().expect("at is a char boundary");
+        let after = at + c.len_utf8();
+        if quoting {
+            if c == '\'' {
+                if line[after..].starts_with('\'') {
+                    // A doubled quote is one quote, inside the run.
+                    word.push('\'');
+                    at = after + 1;
+                    continue;
+                }
+                // Any other quote closes the run.
+                quoting = false;
+            } else {
+                word.push(c);
+            }
+        } else if c == '\'' {
+            quoting = true;
+            opened = at;
+            in_word = true;
+        } else if SEPARATORS.contains(&c) {
+            if in_word {
+                words.push(std::mem::take(&mut word));
+                in_word = false;
+            }
+        } else {
+            word.push(c);
+            in_word = true;
+        }
+        at = after;
+    }
+    if quoting {
+        return Err(Unterminated { at: opened });
+    }
+    if in_word {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// `%q`'s rule (quote(2)): a quote, a blank or a control character.
+fn needs_quotes(c: char) -> bool {
+    c <= ' ' || c == '\''
+}
+
+/// rc's rule: a character special to rc too.
+fn needs_quotes_rc(c: char) -> bool {
+    needs_quotes(c) || RC_SPECIAL.contains(c)
+}
+
+/// In single quotes, each quote doubled.
+fn quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if c == '\'' {
+            out.push('\'');
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// `s` in the form [`tokenize`] reads back as one word — `%q` (quote(2)):
@@ -55,13 +122,21 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, Unterminated> {
 /// single quotes with each quote doubled otherwise.  The empty string is
 /// two quotes.
 pub fn quote(s: &str) -> Cow<'_, str> {
-    todo!("the word, quoted when it needs it")
+    if s.is_empty() || s.chars().any(needs_quotes) {
+        Cow::Owned(quoted(s))
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 /// [`quote`] for a word rc(1) will read: the characters special to rc
 /// are quoted too.
 pub fn quote_rc(s: &str) -> Cow<'_, str> {
-    todo!("the word for rc, quoted when it needs it")
+    if s.is_empty() || s.chars().any(needs_quotes_rc) {
+        Cow::Owned(quoted(s))
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 #[cfg(test)]
@@ -88,7 +163,8 @@ mod tests {
         assert_eq!(words("''"), [""]);
         assert_eq!(words("''''"), ["'"]);
         assert_eq!(words("a''b"), ["ab"]);
-        assert_eq!(words("'a b''c d' x"), ["a bc d", "x"]);
+        // `''` inside a run is one quote, as it is to rc — never two runs joined.
+        assert_eq!(words("'a b''c d' x"), ["a b'c d", "x"]);
         assert_eq!(words("word 'x  y'\tz"), ["word", "x  y", "z"]);
     }
 
@@ -127,7 +203,9 @@ mod tests {
         assert!(matches!(quote_rc("abc"), Cow::Borrowed(_)));
         assert_eq!(quote_rc("/amd64/bin/rc"), "/amd64/bin/rc");
         for special in RC_SPECIAL.chars() {
-            assert_eq!(quote_rc(&format!("a{special}b")), format!("'a{special}b'"), "{special:?}");
+            // The quote comes doubled inside its own quotes, as always.
+            let spelled = if special == '\'' { "''".to_string() } else { special.to_string() };
+            assert_eq!(quote_rc(&format!("a{special}b")), format!("'a{spelled}b'"), "{special:?}");
         }
     }
 
