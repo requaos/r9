@@ -401,6 +401,8 @@ fn wrong(list: &mut [u8; 96], len: &mut usize, what: &str) {
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const usize) {
     let mut out = Out::new();
+    // SAFETY: argument `i` is read only when argc says it exists, and the
+    // kernel's argument array is live for the program.
     let arg = |i: usize| number(arg_text(unsafe { *argv.add(i) }));
     let cycles = if argc > 1 { arg(1) } else { None }.unwrap_or(2_000);
     let procs =

@@ -1428,6 +1428,27 @@ moved, and by one construct each.
   where it copied them, and two tests pin it.  No `unsafe` was added or moved in any
   of them.
 
+### Semaphore delta — the word as an atomic, and `semrace` (CI's quick gate at three cores, 2026-12-06)
+
+The kernel's two semaphore calls, on both architectures (`x86_64/src/syscall.rs`,
+`aarch64/src/syscall.rs`), took the donor's `cmpswap` in place of a load, a test and a
+store.  The word is user memory that several processors change at once, so each
+architecture gained one unsafe block — `sem_word`, a shared reference to an
+`AtomicI32` over the pinned four-byte slice (both calls already refuse an address that
+is not four-aligned) — and nothing else: the three accesses it replaces were safe on
+their own and were not one operation together.  The block carries its SAFETY comment;
+the workspace's deny holds it, and `cargo xtask clippy`'s warning sets are the tree's
+own.  No floor was added: both modules were floors already.
+
+- **The example** (`sys/src/libstd_r9/examples/semrace`, the gate's leg) is a raw
+  program as `perfbench` is — a program, not a floor: the wire's naked stubs (four an
+  architecture), one unsafe fn (`rfork`), twelve blocks (the calls into the wire, two
+  `from_utf8_unchecked` over the kernel's own text, the argument array's reads), every
+  block with its SAFETY comment; one `global_asm!` entry.  It compiles inside no
+  kernel count.
+- **The kernel's other change** (`sem_wake` on both architectures, the test in
+  `x86_64/src/proc.rs`): no unsafe token.
+
 ### Allocator delta — `std::alloc`'s large buffers in one shared segment (Phase 9, 2026-12-06; `09-17`)
 
 Measured on the tree with plan 09-17 by the same scanner (`sites`, `undocumented` — the

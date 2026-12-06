@@ -1265,7 +1265,7 @@ fn sem_word_read(word: &UserSliceMut) -> i32 {
 /// every later `lock()` passed while another process was inside, and
 /// rio's C pool handed one block to two threads (CI's quick gate under
 /// TCG, `GATE-FAIL rio-not-serving`).  `semrace` counts it: the word
-/// ends a unit rich, two processes are inside, and one is left asleep.
+/// ends a unit rich, and two processes are inside at once.
 fn sem_try_acquire(word: &mut UserSliceMut) -> bool {
     let word = sem_word(word);
     loop {
