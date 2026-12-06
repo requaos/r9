@@ -1452,6 +1452,14 @@ pub struct Proc {
     /// construction, after exec/exit (free_user_mappings dissolves the
     /// membership), and for every non-RFMEM fork child.
     pub rfmem_family: Option<u64>,
+    /// An `rfork(RFSTACK)` (plan 09-16) made this proc's stack-segment
+    /// pages one frame in two tables — its child's, or its parent's: the
+    /// pager never swaps a `Stack` page of this proc while the flag
+    /// stands (the copy a swap frees would be one sharer's mapping of
+    /// another's page).  Set on both at the fork, cleared at exec and
+    /// never at a child's exit: a page left to one holder is only the
+    /// poorer for never being swapped.
+    pub(crate) stack_shared: bool,
     /// Private address-space id for swapped private pages (plan 17-02, D-07).
     pub(crate) private_space: Option<port::swapindex::SpaceId>,
     /// Shared address-space id for RFMEM-shared `Data`/`Bss` pages (plan 17-02, Task 8).
@@ -1541,6 +1549,7 @@ impl Proc {
             rgrp: Arc::new(Lock::new("rendez", RendezGroup::new())),
             rendval: 0,
             rfmem_family: None,
+            stack_shared: false,
             private_space: None,
             shared_data_space: None,
             // The donor seeds the first proc's user from eve (k10
@@ -1803,6 +1812,9 @@ impl Proc {
         if rfmem_leave(self) {
             rfmem_wait_arms();
         }
+        // The stack pages go with the rest: what an exec seeds next are
+        // this image's alone (RFSTACK, `Proc::stack_shared`).
+        self.stack_shared = false;
         crate::sharedseg::wait_ops_idle_for_segments(self.segments.as_ref());
         // The log leaves the proc first, under PROC_TABLE: brk's family
         // arm and the evictor on another CPU reach a log through the
@@ -3873,7 +3885,12 @@ fn push_wait_record(parent: &mut Proc, pid: u64, msg: &[u8]) {
 /// SHARES the parent's pgrp (Arc clone); RFNAMEG gives the child a fresh
 /// COPY (pgrpcpy); RFCNAMEG gives the child a fresh EMPTY group (the
 /// newns wipe).  slash/dot are value-dup'd (donor incref shape).
-pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u64> {
+pub fn rfork_clone(
+    parent: &mut Proc,
+    frame: &TrapFrame,
+    flag: u64,
+    child_sp: Option<usize>,
+) -> Result<u64> {
     // A member's fork is a join (`FAMILY_JOINS`): the gate is held from
     // before the parent's mappings and break are read, to after the child
     // is in the family — no arm moves either meanwhile.  The parent that
@@ -3900,7 +3917,11 @@ pub fn rfork_clone(parent: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<u6
     // mark Moribund, free the pages already copied, then the root-table
     // page and kstack by their recorded PAs.
     let image_id = parent.text_source.as_ref().map(|source| source.image_id);
-    if let Err(msg) = rfork_copy(parent, &mut child, frame, flag) {
+    let undo = flag & port::rfork::RFSTACK != 0;
+    if let Err(msg) = rfork_copy(parent, &mut child, frame, flag, child_sp) {
+        if undo {
+            rfstack_undo(parent, frame.sp as usize);
+        }
         child.state = ProcState::Moribund;
         // The child never exits through the exit tail, so its reverse-map
         // entries go here: an entry whose record is gone makes the evictor
@@ -4319,14 +4340,85 @@ fn rfork_copy_mapping(
     Ok(())
 }
 
+/// r9's RFSTACK (plan 09-16): what a thread needs of a fork — the
+/// std's `thread::scope` lends a thread a local of the spawning
+/// thread's frame, and a frame is a stack page.  Under RFMEM alone the
+/// stack pages are copies made at the fork (the donor's rule: SG_STACK
+/// is always a fresh copy), so what the thread read was a copy, and
+/// what it wrote went to one.  With the flag three things change:
+///
+/// - every present page of the stack segment is the child's frame (the
+///   Tos page is a kind of its own here, and stays the child's copy);
+/// - the attached segment the parent is running on (a spawned thread's
+///   stack) becomes of the shared class in the parent's list, which the
+///   child's mirrors after the walk: the walk shares its present pages
+///   by the shared-class arm, and every later fork shares it — a
+///   grandchild reads a grandparent's frame;
+/// - the child starts on `child_sp`, the call's second argument, not
+///   on the stack it now shares with the parent: two processes cannot
+///   run on one stack.
+///
+/// A page absent at the fork stays absent in both and is faulted by
+/// each on its own: a thread reads what was lent it, and a frame is
+/// lent only while the scope that encloses the spawn lives, so its
+/// page was present at the spawn.  The pages the fork shares are never
+/// swapped while either holds them (`Proc::stack_shared`, and the
+/// shared class for the segment); the swapped ones come back first
+/// (`swap_arch::fork_rfstack_page_in`), since a swapped page would be
+/// aliased into the child as a copy.
+fn rfstack_prepare(parent: &mut Proc, sp: usize) -> Result<()> {
+    let stack = parent.segments.as_ref().map(|segments| segments.stack.clone());
+    let running = parent.segments.as_mut().and_then(|segments| {
+        let at = segments.attached.iter_mut().find(|seg| seg.contains(sp))?;
+        if at.shared || at.segment.is_some() {
+            return None;
+        }
+        at.shared = true;
+        Some((at.base, at.top))
+    });
+    crate::swap_arch::fork_rfstack_page_in(
+        parent,
+        stack.as_ref().map(|r| (r.0.start, r.0.end)),
+        running,
+    )
+}
+
+/// A failed RFSTACK fork's residue in the parent: the child never ran,
+/// so the parent holds the pages alone again — the pager may take its
+/// stack pages as before, and the segment it runs on is private again
+/// (a plain fork copies a private segment; the next RFSTACK one flips
+/// it anew).
+fn rfstack_undo(parent: &mut Proc, sp: usize) {
+    parent.stack_shared = false;
+    if let Some(segments) = parent.segments.as_mut()
+        && let Some(at) = segments.attached.iter_mut().find(|seg| seg.contains(sp))
+    {
+        at.shared = false;
+    }
+}
+
 /// The fallible body of rfork_clone after the child exists
 /// (rfork_clone unwinds the half-built child on any Err): an EAGER
 /// page-for-page copy of every user mapping, a dup'd fd table, mirrored
 /// segment records + paqfs byte source, and a copy of the parent's live
 /// trap frame on the child's kstack with x0 = 0 (donor forkchild).
-fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64) -> Result<()> {
+fn rfork_copy(
+    parent: &mut Proc,
+    child: &mut Proc,
+    frame: &TrapFrame,
+    flag: u64,
+    child_sp: Option<usize>,
+) -> Result<()> {
     let nowait = flag & port::rfork::RFNOWAIT != 0;
     let rfmem = flag & port::rfork::RFMEM != 0;
+    let rfstack = flag & port::rfork::RFSTACK != 0;
+    // RFSTACK first: from here the pager leaves the pages alone, and no
+    // in-flight eviction of theirs outlives the next step.
+    if rfstack {
+        parent.stack_shared = true;
+        child.stack_shared = true;
+        rfstack_prepare(parent, frame.sp as usize)?;
+    }
     // Plan 17-02 (Task 8): cancel in-flight Pass A evictions on the parent
     // before walking `mapping_log`, and set up `shared_data_space` on RFMEM.
     crate::swap_arch::fork_prepare_parent(parent);
@@ -4373,7 +4465,10 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
                 .is_some_and(|seg| seg.shared);
         let result = if rec.kind == SegKind::Text {
             rfork_share_text(parent, child, &rec, &mut text_copy)
-        } else if attached_shared || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss)) {
+        } else if (rfstack && rec.kind == SegKind::Stack)
+            || attached_shared
+            || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss))
+        {
             match pin_source(parent, &rec) {
                 Err(msg) => Err(msg),
                 Ok(None) => Ok(()),
@@ -4617,6 +4712,11 @@ fn rfork_copy(parent: &mut Proc, child: &mut Proc, frame: &TrapFrame, flag: u64)
     unsafe {
         ptr::copy_nonoverlapping(frame, child_frame, 1);
         (*child_frame).x0 = 0;
+        // RFSTACK: the child's own stack, the call's second argument
+        // (rfork checked its range and alignment).
+        if let Some(sp) = child_sp {
+            (*child_frame).sp = sp as u64;
+        }
     }
     child.frame = child_frame;
     child.parent = Some(ParentRef::of(parent));
@@ -5778,6 +5878,46 @@ mod attach_tests {
     fn sharers(frame: u64) -> Option<usize> {
         let node = LockNode::new();
         super::SHARED_PAGES.lock(&node).map.get(&frame).copied()
+    }
+
+    /// `rfork(RFSTACK)`'s preparation (plan 09-16): the segment the
+    /// parent runs on — a spawned thread's stack — becomes of the shared
+    /// class in the parent's own list (the child's mirrors it after the
+    /// walk, so the walk's shared-class arm shares its pages, and every
+    /// later fork shares it, the flag or no), while a segment the parent
+    /// merely holds stays private; a failed fork's undo takes it back.
+    /// (The walk itself is not a host test's here — the mock has no page
+    /// tables; x86_64's pin carries the walk, and the gates carry both.)
+    #[test]
+    fn rfstack_makes_the_running_segment_shared_and_a_failed_fork_undoes_it() {
+        let mut segments = image();
+        segments.attached.push(segment_in(&segments, Class::Memory, SG_CEXEC, 0x3000_0000, 4));
+        segments.attached.push(segment_in(&segments, Class::Memory, SG_CEXEC, 0x3100_0000, 1));
+        let (slot, pid, proc) = mock_with(segments);
+        let sp = 0x3000_0000 + 2 * P;
+        // SAFETY: the mock is this test's alone (`mock_with`).
+        unsafe {
+            let parent = &mut *proc;
+            assert!(!parent.stack_shared, "a process that forked no thread holds its pages alone");
+            super::rfstack_prepare(parent, sp).expect("the preparation");
+            let list = parent.segments.as_ref().unwrap();
+            assert!(
+                list.attached_at(0x3000_0000).is_some_and(|seg| seg.shared),
+                "the segment the parent runs on is of the shared class"
+            );
+            assert!(
+                list.attached_at(0x3100_0000).is_some_and(|seg| !seg.shared),
+                "a segment the parent merely holds stays private"
+            );
+            super::rfstack_undo(parent, sp);
+            let list = parent.segments.as_ref().unwrap();
+            assert!(
+                list.attached_at(0x3000_0000).is_some_and(|seg| !seg.shared),
+                "a failed fork leaves it private again"
+            );
+            assert!(!parent.stack_shared, "and the parent's stack pages the pager's again");
+        }
+        retire(slot, pid, proc);
     }
 
     /// An attached segment answers `classify` by its attribute — the kind

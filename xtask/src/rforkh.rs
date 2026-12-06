@@ -32,8 +32,12 @@ pub fn render() -> String {
         " *\n",
         " * RFNAMEG to RFNOMNT mirror Harvey sys/include/libc.h:613-624 and\n",
         " * the declaration mirrors libc.h:684.  RFNOMNT is defined by Harvey\n",
-        " * and is not implemented by r9.  The flag after RFNOMNT is\n",
-        " * reserved by r9 and is in no Harvey header.\n",
+        " * and is not implemented by r9.  The two flags after RFNOMNT are\n",
+        " * r9's own and are in no Harvey header: RFNOLEGACY is reserved and\n",
+        " * rejected until implemented; RFSTACK makes the child a thread of\n",
+        " * the parent's address space and takes a second argument, the\n",
+        " * child's stack pointer, in the wire slot after the flag — the\n",
+        " * one-argument declaration below does not carry it.\n",
         " *\n",
         " * This header declares an anonymous enum; do not include it in a\n",
         " * translation unit that also includes Harvey's libc.h.\n",
@@ -43,8 +47,8 @@ pub fn render() -> String {
     let last = flags::ALL.len() - 1;
     for (i, (name, value)) in flags::ALL.iter().enumerate() {
         assert!(value.is_power_of_two(), "{name} is not a single bit");
-        if i == flags::FIRST_R9_ONLY {
-            out.push_str("\t/* r9 only: reserved, rejected by rfork until implemented */\n");
+        if let Some(note) = r9_only_note(name) {
+            out.push_str(note);
         }
         let tabs = if name.len() < 8 { "\t\t" } else { "\t" };
         let comma = if i == last { "" } else { "," };
@@ -52,6 +56,27 @@ pub fn render() -> String {
     }
     out.push_str("};\n\nextern\tint\trfork(int);\n");
     out
+}
+
+/// The comment line the rendering sets before an r9-only flag: its
+/// meaning, in the words `port/src/rfork.rs` gives it.  Harvey's flags
+/// take none (Harvey's `libc.h` has their values).
+fn r9_only_note(name: &str) -> Option<&'static str> {
+    match name {
+        "RFNOLEGACY" => {
+            Some("\t/* r9 only: reserved, rejected by rfork until implemented */\n")
+        }
+        "RFSTACK" => Some(concat!(
+            "\t/* r9 only: with RFPROC|RFMEM the child is a thread of the parent's address ", 
+            "space —\n",
+            "\t * the parent's stack pages are the child's (x86_64's Tos page excepted) and ", 
+            "the\n",
+            "\t * child starts on the stack pointer that is rfork's second argument, in the ", 
+            "wire\n",
+            "\t * slot after the flag; the declaration below does not carry it */\n",
+        )),
+        _ => None,
+    }
 }
 
 /// Write the rendering to `<workspace>/sys/include/rfork.h`, creating the
@@ -121,8 +146,8 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing Harvey enumerator line {line:?}");
         }
-        for line in ["\tRFNOLEGACY\t= (1<<18)\n"] {
-            assert!(text.contains(line), "missing reserved enumerator line {line:?}");
+        for line in ["\tRFNOLEGACY\t= (1<<18),\n", "\tRFSTACK\t\t= (1<<19)\n"] {
+            assert!(text.contains(line), "missing r9 enumerator line {line:?}");
         }
         for retired in ["RFCKEY", "RFROBASE", "RFRANDMEM"] {
             assert!(!text.contains(retired), "retired flag {retired} must not appear in the header (CORR-04)");

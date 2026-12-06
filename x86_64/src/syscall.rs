@@ -95,10 +95,14 @@ const PREAD: u64 = 50;
 const PWRITE: u64 = 51;
 const NSEC: u64 = 53;
 
-use port::rfork::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, RFREND};
+use port::rfork::{
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, RFREND,
+    RFSTACK,
+};
 
 /// The rfork flags this kernel implements.  Any other bit is rejected
-/// with "rfork: unsupported flags".
+/// with "rfork: unsupported flags".  `RFSTACK` (r9's, plan 09-16) rides
+/// with `RFPROC | RFMEM` and reads a second argument.
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -109,7 +113,8 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFCNAMEG
     | RFENVG
     | RFCENVG
-    | RFCFDG;
+    | RFCFDG
+    | RFSTACK;
 
 /// Plan 9 note actions (Harvey sys/include/libc.h — frozen values).
 const NCONT: u64 = 0;
@@ -1697,11 +1702,19 @@ fn sys_fd2path(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     0
 }
 
-/// RFORK(19): flag.  Donor flag validation: (RFFDG|RFCFDG),
+/// RFORK(19): flag [, sp].  Donor flag validation: (RFFDG|RFCFDG),
 /// (RFNAMEG|RFCNAMEG) and (RFENVG|RFCENVG) are each mutually
 /// exclusive; RFMEM/RFNOWAIT require RFPROC.  The address space
 /// follows the donor dupseg shape (the proc.rs port's RFMEM share
 /// machinery).  The non-RFPROC splits re-group the CALLER.
+///
+/// r9's RFSTACK (plan 09-16) adds a second argument, read only with
+/// the flag: the stack pointer the child starts on, in place of the
+/// parent's — the parent's stack pages are the child's, and two
+/// processes cannot run on one stack.  A pointer past the top of user
+/// space, nothing, or one off the call alignment (16 bytes: the child's
+/// first call pushes below it) is refused here; whether a stack stands
+/// under it is the child's to find, as any stack is.
 fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "rfork: bad argument block");
@@ -1728,7 +1741,9 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         // lands in the SHARED table — without it every postmountsrv
         // mount dies "mount: bad fd" (15-03's services sweep finding,
         // measured on mntgen/cs/dns/factotum/keyfs).
-        if flag & (RFMEM | RFNOWAIT) != 0 {
+        // (RFSTACK, r9's, is a way to share memory: it asks for RFMEM
+        // and RFPROC both, and is refused here with them.)
+        if flag & (RFMEM | RFNOWAIT | RFSTACK) != 0 {
             return err(proc, "rfork: bad flags for non-RFPROC");
         }
         if flag & (RFFDG | RFCFDG) != 0 {
@@ -1750,10 +1765,25 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         }
         return 0;
     }
-    match proc::rfork_clone(proc, frame, flag) {
+    let child_sp = if flag & RFSTACK != 0 {
+        if flag & RFMEM == 0 {
+            return err(proc, "rfork: bad flags");
+        }
+        let Some(args) = sargs(frame, proc, 2) else {
+            return err(proc, "rfork: bad argument block");
+        };
+        let sp = args[1];
+        if sp == 0 || sp >= exec::USTACKTOP as u64 || sp % 16 != 0 {
+            return err(proc, "rfork: bad stack pointer");
+        }
+        Some(sp as usize)
+    } else {
+        None
+    };
+    match proc::rfork_clone(proc, frame, flag, child_sp) {
         // The parent's wire result is the child pid; the child's copied
         // frame carries ax = 0 (donor forkchild — the amd64 result
-        // slot).
+        // slot), and with RFSTACK the second argument in place of sp.
         Ok(pid) => pid,
         Err(msg) => err(proc, msg),
     }
@@ -3176,33 +3206,29 @@ mod tests {
         let tos_va = crate::exec::exec_replace(mock.proc(), backing, "init", &args, &mut frame)
             .expect("exec_replace succeeds");
         assert_ne!(tos_va, 0);
-        // The seeded user stack: the top page's record, read through the
-        // seam (the seed page is host memory in tests).
-        let base = USTACKTOP - PAGE_SIZE_4K;
-        let rec = mock.proc().mapping_log.get(base).expect("the stack seed page");
-        assert_eq!(rec.kind, SegKind::Stack);
-        let page = crate::proc::phys_ptr_mut(rec.phys as u64) as *const u8;
+        // The seeded user stack, read through the seam's page records
+        // (the seed pages are host memory in tests).  Since plan 09-16
+        // the seed ends at the Tos page's foot and packs downward from
+        // there: the Tos page alone stays a thread's own at an RFSTACK
+        // fork, so the seed leaves it whole.
+        let seed_top = USTACKTOP - PAGE_SIZE_4K;
         let user_sp = frame.sp as usize;
-        assert!(user_sp > base && user_sp < base + PAGE_SIZE_4K);
-        // SAFETY: `page` names the seam-allocated seed page; every read
-        // below is inside its 4 KiB.
-        unsafe {
-            let at = |va: usize| -> u64 { page.add(va - base).cast::<u64>().read_unaligned() };
-            // The pointer array: [argc][argv0][argv1][nil].
-            assert_eq!(at(user_sp), 2, "argc");
-            let a0 = at(user_sp + 8);
-            let a1 = at(user_sp + 16);
-            assert_eq!(at(user_sp + 24), 0, "the nil terminator");
-            // The strings, in argument order, byte-verbatim.
-            let s0 = page.add(a0 as usize - base);
-            assert_eq!(core::slice::from_raw_parts(s0, 12), b"/amd64/init\0");
-            let s1 = page.add(a1 as usize - base);
-            assert_eq!(core::slice::from_raw_parts(s1, 3), b"-e\0");
-            // The seed packs the strings top-down in ARGUMENT order:
-            // argv[0] sits above argv[1], both below the page top.
-            assert!(a1 < a0);
-            assert!(a0 as usize + 12 <= base + PAGE_SIZE_4K);
+        assert!(user_sp < seed_top, "the seed block is under the Tos page: sp={user_sp:#x}");
+        fn word(proc: &crate::proc::Proc, va: usize) -> u64 {
+            u64::from_le_bytes(read_user(proc, va, 8).try_into().expect("eight bytes"))
         }
+        // The pointer array: [argc][argv0][argv1][nil].
+        assert_eq!(word(mock.proc(), user_sp), 2, "argc");
+        let a0 = word(mock.proc(), user_sp + 8) as usize;
+        let a1 = word(mock.proc(), user_sp + 16) as usize;
+        assert_eq!(word(mock.proc(), user_sp + 24), 0, "the nil terminator");
+        // The strings, in argument order, byte-verbatim.
+        assert_eq!(read_user(mock.proc(), a0, 12), b"/amd64/init\0");
+        assert_eq!(read_user(mock.proc(), a1, 3), b"-e\0");
+        // The seed packs the strings top-down in ARGUMENT order:
+        // argv[0] sits above argv[1], both under the seed's top.
+        assert!(a1 < a0);
+        assert!(a0 + 12 <= seed_top);
         // The live frame was rewritten to the new image's entry.
         assert_eq!(frame.pc as usize, INITTEXT);
         // ax carries the seeded Tos (the exec-return contract — the
@@ -3282,13 +3308,22 @@ mod tests {
             expected.push(0);
             assert_eq!(read_user(mock.proc(), at, want.len() + 1), expected, "argument {i}");
         }
-        // The long argument straddles the top page's lower edge: it
-        // starts in the page below and ends under the Tos in the top
-        // page.  The pointer array lies three pages further down.
+        // The long argument straddles the lower edge of the page under
+        // the Tos: it starts two pages below the top and ends at that
+        // page's foot — not a byte of the arguments is in the Tos page,
+        // which a later `rfork(RFSTACK)` keeps the child's own (plan
+        // 09-16).  The pointer array lies three pages further down.
         let long_at = word(1) as usize;
-        assert!(long_at < USTACKTOP - PAGE_SIZE_4K, "argument 0 starts below the top page");
-        assert!(long_at + 5000 > USTACKTOP - PAGE_SIZE_4K, "and ends inside it");
-        assert!(user_sp < USTACKTOP - 3 * PAGE_SIZE_4K, "the pointer array is in the fourth page");
+        assert!(
+            long_at < USTACKTOP - 2 * PAGE_SIZE_4K,
+            "argument 0 starts two pages below the top"
+        );
+        assert_eq!(
+            long_at + 5001,
+            USTACKTOP - PAGE_SIZE_4K,
+            "it and its NUL end at the Tos page's foot"
+        );
+        assert!(user_sp < USTACKTOP - 4 * PAGE_SIZE_4K, "the pointer array is in the fifth page");
         assert_eq!(frame.pc as usize, crate::exec::INITTEXT);
     }
 
@@ -3433,13 +3468,14 @@ mod tests {
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;
-    use port::rfork::{RFNOLEGACY, RFNOMNT};
+    use port::rfork::{RFNOLEGACY, RFNOMNT, RFSTACK};
 
     #[test]
     fn rfork_reserved_bits_are_unsupported() {
         for (name, bit) in [("RFNOMNT", RFNOMNT), ("RFNOLEGACY", RFNOLEGACY)] {
             assert_eq!(RFORK_SUPPORTED & bit, 0, "{name} must stay outside RFORK_SUPPORTED");
         }
-        assert_eq!(RFORK_SUPPORTED, 0x3c7f, "the implemented set is bits 0-6 and 10-13");
+        assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
+        assert_eq!(RFORK_SUPPORTED, 0x83c7f, "the implemented set is bits 0-6, 10-13 and 19");
     }
 }

@@ -1992,6 +1992,12 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         {
                             return;
                         }
+                        // An `rfork(RFSTACK)` made this proc's stack-segment
+                        // pages one frame in two tables (plan 09-16): the
+                        // copy a swap would free is the other's page.
+                        if rec.kind == SegKind::Stack && proc.stack_shared {
+                            return;
+                        }
                         let pa = rec.phys as u64;
                         if pagealloc::is_pinned(PhysAddr::new(pa)) {
                             return;
@@ -2242,6 +2248,12 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             .and_then(|s| s.attached_at(rec.va))
                             .is_some_and(|seg| seg.shared || seg.segment.is_some())
                     {
+                        return;
+                    }
+                    // An `rfork(RFSTACK)` made this proc's stack-segment
+                    // pages one frame in two tables (plan 09-16): the
+                    // copy a swap would free is the other's page.
+                    if rec.kind == SegKind::Stack && proc.stack_shared {
                         return;
                     }
                     let pa = rec.phys as u64;
@@ -2739,6 +2751,50 @@ fn restore_pass_b_shared_held(
 // ---------------------------------------------------------------------------
 // Fork integration (Task 8)
 // ---------------------------------------------------------------------------
+
+/// `rfork(RFSTACK)`'s page-in, before the walk (`proc::rfork_copy`): the
+/// stack pages the child will share must be in the parent's log then.
+/// A page the pager holds is not — the walk never sees it, and
+/// `fork_alias_swapped` gives the child a copy that faults in as its
+/// own — and a thread that borrowed the spawner's frame would read a
+/// copy.  So every swapped page of the stack segment, and of the
+/// attached segment the parent runs on (its range, when
+/// `proc::rfstack_prepare` made it shared; `None` when it is of the
+/// shared class already, whose pages the pager never takes), comes back
+/// first.  Nothing to do while the parent holds no swapped page at all
+/// — the common case, one count's look.
+pub(crate) fn fork_rfstack_page_in(
+    parent: &mut Proc,
+    stack: Option<(usize, usize)>,
+    running: Option<(usize, usize)>,
+) -> Result<(), &'static str> {
+    let Some(e) = engine() else { return Ok(()) };
+    let Some(space) = parent.private_space else { return Ok(()) };
+    let owner = OwnerId::Private(space);
+    if e.swapped_count(owner) == 0 {
+        return Ok(());
+    }
+    let mut spans: [(usize, usize, SegKind); 2] = [(0, 0, SegKind::Stack); 2];
+    let mut nspans = 0;
+    if let Some((start, end)) = stack {
+        spans[nspans] = (start, end.next_multiple_of(PAGE_SIZE_4K), SegKind::Stack);
+        nspans += 1;
+    }
+    if let Some((start, end)) = running {
+        spans[nspans] = (start, end.next_multiple_of(PAGE_SIZE_4K), SegKind::Attached);
+        nspans += 1;
+    }
+    for &(start, end, kind) in &spans[..nspans] {
+        let mut va = start;
+        while va < end {
+            if e.is_swapped(owner, (va >> 12) as u64) {
+                let _ = try_page_in_private(parent, va, kind)?;
+            }
+            va += PAGE_SIZE_4K;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn fork_prepare_parent(parent: &Proc) {
     let Some(e) = engine() else { return };

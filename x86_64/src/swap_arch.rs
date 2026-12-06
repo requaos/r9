@@ -2090,6 +2090,12 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         {
                             return;
                         }
+                        // An `rfork(RFSTACK)` made this proc's stack-segment
+                        // pages one frame in two tables (plan 09-16): the
+                        // copy a swap would free is the other's page.
+                        if rec.kind == SegKind::Stack && proc.stack_shared {
+                            return;
+                        }
                         let pa = rec.phys as u64;
                         if crate::pagealloc::is_pinned(PhysAddr::new(pa)) {
                             return;
@@ -2364,6 +2370,12 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                             .and_then(|s| s.attached_at(rec.va))
                             .is_some_and(|seg| seg.shared || seg.segment.is_some())
                     {
+                        return;
+                    }
+                    // An `rfork(RFSTACK)` made this proc's stack-segment
+                    // pages one frame in two tables (plan 09-16): the
+                    // copy a swap would free is the other's page.
+                    if rec.kind == SegKind::Stack && proc.stack_shared {
                         return;
                     }
                     let pa = rec.phys as u64;
@@ -2893,6 +2905,50 @@ fn restore_pass_b_shared_held(
 // ---------------------------------------------------------------------------
 // Fork integration (Task 8: non-RFMEM alias + RFMEM shared_data_space)
 // ---------------------------------------------------------------------------
+
+/// `rfork(RFSTACK)`'s page-in, before the walk (`proc::rfork_copy`): the
+/// stack pages the child will share must be in the parent's log then.
+/// A page the pager holds is not — the walk never sees it, and
+/// `fork_alias_swapped` gives the child a copy that faults in as its
+/// own — and a thread that borrowed the spawner's frame would read a
+/// copy.  So every swapped page of the stack segment, and of the
+/// attached segment the parent runs on (its range, when
+/// `proc::rfstack_prepare` made it shared; `None` when it is of the
+/// shared class already, whose pages the pager never takes), comes back
+/// first.  Nothing to do while the parent holds no swapped page at all
+/// — the common case, one count's look.
+pub(crate) fn fork_rfstack_page_in(
+    parent: &mut Proc,
+    stack: Option<(usize, usize)>,
+    running: Option<(usize, usize)>,
+) -> Result<(), &'static str> {
+    let Some(e) = engine() else { return Ok(()) };
+    let Some(space) = parent.private_space else { return Ok(()) };
+    let owner = OwnerId::Private(space);
+    if e.swapped_count(owner) == 0 {
+        return Ok(());
+    }
+    let mut spans: [(usize, usize, SegKind); 2] = [(0, 0, SegKind::Stack); 2];
+    let mut nspans = 0;
+    if let Some((start, end)) = stack {
+        spans[nspans] = (start, end.next_multiple_of(PAGE_SIZE_4K), SegKind::Stack);
+        nspans += 1;
+    }
+    if let Some((start, end)) = running {
+        spans[nspans] = (start, end.next_multiple_of(PAGE_SIZE_4K), SegKind::Attached);
+        nspans += 1;
+    }
+    for &(start, end, kind) in &spans[..nspans] {
+        let mut va = start;
+        while va < end {
+            if e.is_swapped(owner, (va >> 12) as u64) {
+                let _ = try_page_in_private(parent, va, kind)?;
+            }
+            va += PAGE_SIZE_4K;
+        }
+    }
+    Ok(())
+}
 
 /// Cancel any in-flight Pass A evictions on `parent` (restoring their leaves)
 /// before `rfork_copy` walks `parent.mapping_log`, so every parent page is
@@ -3640,6 +3696,71 @@ mod tests {
         drop(eng);
         drain_test_quarantine();
         assert_eq!(frames_outstanding(), before, "the pager freed the frame");
+    }
+
+    /// A process with `count` stack pages mapped, their accessed bits
+    /// clear: the pager may take them, either tier.  `(the first page's
+    /// address, its frame)`.
+    fn proc_with_stack_pages(name: &str, count: usize) -> (ProcGuard, usize, u64) {
+        let mut p = new_user_proc(name).expect("proc");
+        let base = 0x1000_0000usize;
+        p.segments = Some(Segments {
+            text: VirtRange::with_end(base, base + 0x1000),
+            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
+            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
+            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+            attached: Vec::new(),
+        });
+        let first = 0x7f00_0000_1000;
+        for i in 0..count {
+            let va = first + i * PAGE_SIZE_4K;
+            let pa = alloc_phys_page().expect("a frame");
+            crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Stack).expect("the record");
+            crate::proc::fault::map_user_leaf(&mut p, va, pa, SegKind::Stack.pte())
+                .expect("the leaf");
+            let slot = pml4_leaf_slot(p.pml4_pa, va).expect("the leaf slot");
+            pte_restore(slot, (pa & PTE_PA_MASK) | SegKind::Stack.pte());
+        }
+        let pa = p.mapping_log.get(first).expect("the first record").phys as u64;
+        (p, first, pa)
+    }
+
+    /// The stack pages an `rfork(RFSTACK)` shares are one frame in two
+    /// tables: a swap frees the frame under the other's leaf.  The pager
+    /// takes none of them while the flag stands — 300 pages, over any
+    /// floor the table makes, so the heavy tier is asked before the
+    /// fallback.  Control: the same pages with the flag down (an exec's)
+    /// go out.
+    #[test]
+    fn the_pager_never_takes_a_stack_page_an_rfstack_fork_shares() {
+        let before = frames_outstanding();
+        let eng = test_engine(16 * ARENA_BYTES);
+        let _engine = TestEngine::new(&eng);
+        let (mut p, va, pa) = proc_with_stack_pages("rfstackpager", 300);
+        let space = p.private_space.expect("a swap space");
+        p.stack_shared = true;
+        let _only = ScanOnly::new(Some(p.pid), None);
+        for _ in 0..3 {
+            assert_eq!(
+                pager_reclaim_anon_batch(64),
+                0,
+                "nothing goes out while the pages are shared"
+            );
+        }
+        assert_leaf_stands(&p, va, pa);
+        assert_eq!(p.mapping_log.len(), 300, "every record stands");
+        assert_eq!(eng.swapped_count(OwnerId::Private(space)), 0, "nothing was written");
+        // The control: the flag down, the pages are the pager's again.
+        p.stack_shared = false;
+        assert!(pager_reclaim_anon_batch(64) >= 1, "the pages go out");
+        assert!(p.mapping_log.len() < 300, "and their records with them");
+        drop(_only);
+        retire_holder(p);
+        drop(_engine);
+        drop(eng);
+        drain_test_quarantine();
+        assert_eq!(frames_outstanding(), before, "the pager freed the frames");
     }
 
     /// A batch whose pressure is gone by its commit takes nothing.  The

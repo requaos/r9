@@ -41,7 +41,10 @@ use port::mcslock::LockNode;
 use port::namec::{self, NamecMode, PATHMAX};
 use port::pgrp::{MAFTER, MBEFORE, MMASK, MORDER};
 use port::println;
-use port::rfork::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, RFREND};
+use port::rfork::{
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, RFREND,
+    RFSTACK,
+};
 
 use crate::exec;
 use crate::proc::{self, ByteBacking, ERRMAX, Proc, ProcState, MAX_FDS, SegKind};
@@ -103,7 +106,8 @@ const PWRITE: u64 = 51;
 const NSEC: u64 = 53;
 
 /// The rfork flags this kernel implements.  Any other bit is rejected
-/// with "rfork: unsupported flags".
+/// with "rfork: unsupported flags".  `RFSTACK` (r9's, plan 09-16) rides
+/// with `RFPROC | RFMEM` and reads a second argument.
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -114,7 +118,8 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFCNAMEG
     | RFENVG
     | RFCENVG
-    | RFCFDG;
+    | RFCFDG
+    | RFSTACK;
 
 /// Handler shape: the live trap
 /// frame (arg source + result sink) and the calling proc.
@@ -1993,6 +1998,14 @@ fn sys_fd2path(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// rfork(RFFDG)); the measured caller in the arm64 image is
 /// /bin/rfdprobe (20-07), not ramfs, whose own rfork carries RFPROC.
 /// Every other bit combination is a loud -1 errstr.
+///
+/// r9's RFSTACK (plan 09-16) adds a second argument, read only with
+/// the flag: the stack pointer the child starts on, in place of the
+/// parent's — the parent's stack pages are the child's, and two
+/// processes cannot run on one stack.  A pointer past the top of user
+/// space, nothing, or one off the call alignment (16 bytes, the ABI's)
+/// is refused here; whether a stack stands under it is the child's to
+/// find, as any stack is.
 fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "rfork: bad argument block");
@@ -2018,7 +2031,9 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // server child (which SHARES the fd group), the parent keeps its
         // srvfd private before the child's close(s->srvfd) lands in the
         // shared table.
-        if flag & (RFMEM | RFNOWAIT) != 0 {
+        // (RFSTACK, r9's, is a way to share memory: it asks for RFMEM
+        // and RFPROC both, and is refused here with them.)
+        if flag & (RFMEM | RFNOWAIT | RFSTACK) != 0 {
             return err(proc, "rfork: bad flags for non-RFPROC");
         }
         if flag & (RFFDG | RFCFDG) != 0 {
@@ -2046,9 +2061,25 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         }
         return 0;
     }
-    match proc::rfork_clone(proc, frame, flag) {
+    let child_sp = if flag & RFSTACK != 0 {
+        if flag & RFMEM == 0 {
+            return err(proc, "rfork: bad flags");
+        }
+        let Some(args) = sargs(frame, proc, 2) else {
+            return err(proc, "rfork: bad argument block");
+        };
+        let sp = args[1];
+        if sp == 0 || sp >= exec::USTACKTOP as u64 || sp % 16 != 0 {
+            return err(proc, "rfork: bad stack pointer");
+        }
+        Some(sp as usize)
+    } else {
+        None
+    };
+    match proc::rfork_clone(proc, frame, flag, child_sp) {
         // The parent's wire result is the child pid; the child's copied
-        // frame carries x0 = 0 (donor forkchild).
+        // frame carries x0 = 0 (donor forkchild), and with RFSTACK the
+        // second argument in place of sp.
         Ok(pid) => pid,
         Err(msg) => err(proc, msg),
     }
@@ -3026,14 +3057,15 @@ mod stat_wire_tests {
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;
-    use port::rfork::{RFNOLEGACY, RFNOMNT};
+    use port::rfork::{RFNOLEGACY, RFNOMNT, RFSTACK};
 
     #[test]
     fn rfork_reserved_bits_are_unsupported() {
         for (name, bit) in [("RFNOMNT", RFNOMNT), ("RFNOLEGACY", RFNOLEGACY)] {
             assert_eq!(RFORK_SUPPORTED & bit, 0, "{name} must stay outside RFORK_SUPPORTED");
         }
-        assert_eq!(RFORK_SUPPORTED, 0x3c7f, "the implemented set is bits 0-6 and 10-13");
+        assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
+        assert_eq!(RFORK_SUPPORTED, 0x83c7f, "the implemented set is bits 0-6, 10-13 and 19");
     }
 }
 

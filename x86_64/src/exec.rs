@@ -58,17 +58,30 @@ const TOS_CYCLEFREQ: usize = 40;
 const STACK_EAGER_PAGES: usize = 64;
 /// The bytes an exec's arguments may take: each string with its NUL and
 /// its 8-byte slot in the [argc][argv…]…[nil] array.  The arguments are
-/// seeded at the top of the eager stack, under the Tos struct, so the
-/// bound is that stack.  Until 2026-11-28 an exec took at most 32
-/// arguments of 128 bytes and the seed had to fit one page; the owner's
-/// systems expect paths beyond 2048 characters (.planning/SCALE-AUDIT.md),
-/// so the bound is on bytes.
-pub(crate) const EXEC_ARGS_BYTES: usize = STACK_EAGER_PAGES * PAGE_SIZE_4K - TOS_SIZE;
+/// seeded at the top of the eager stack, under the Tos page, so the
+/// bound is that stack without its top page.  Until 2026-11-28 an exec
+/// took at most 32 arguments of 128 bytes and the seed had to fit one
+/// page; the owner's systems expect paths beyond 2048 characters
+/// (.planning/SCALE-AUDIT.md), so the bound is on bytes.
+pub(crate) const EXEC_ARGS_BYTES: usize = (STACK_EAGER_PAGES - 1) * PAGE_SIZE_4K;
 
 /// The lowest address the eager stack reaches: the floor of the initial
 /// frame.
 const fn stack_floor() -> usize {
     USTACKTOP - STACK_EAGER_PAGES * PAGE_SIZE_4K
+}
+
+/// Where the argument strings end: the top of the page UNDER the Tos
+/// page.  The Tos page is a process's own for good — its thread-local
+/// pointer stands above the struct (Phase 9's D-03) — and an
+/// `rfork(RFSTACK)` shares every other page of the stack segment with
+/// the child (plan 09-16), so no frame of the program's may live on it:
+/// a thread that borrowed a local of `main`'s frame reads the spawner's
+/// bytes, not a copy made at the fork.  Until plan 09-16 the strings
+/// began under the Tos struct, 96 bytes below the page top, and the
+/// first frames stood in the Tos page with them.
+const fn seed_args_va() -> usize {
+    USTACKTOP - PAGE_SIZE_4K
 }
 
 /// The #! (hash-bang) line bound — the donor's MIN(sizeof(Exec), hdrsz)
@@ -297,9 +310,10 @@ fn install_image(
     // the initial [argc][argv] block the first instruction needs).
     proc.text_source = Some(source);
 
-    // SEED: the eager stack-side pages — the top-of-stack seed page
-    // (args + the Tos struct at its very top) and the deeper eager
-    // stack below it (14-06).
+    // SEED: the eager stack-side pages — the top-of-stack page, the
+    // Tos's own, and the seed page under it (the arguments, from its
+    // top down: `seed_args_va`) with the deeper eager stack below
+    // (14-06).
     let seeded = seed_user_pages(proc, args);
     if seeded.is_ok() {
         // Every exec starts with the FPU/SSE/AVX at the default state
@@ -317,9 +331,7 @@ fn install_image(
 
 /// The Tos struct's 16-aligned base at the very top of the seed page
 /// (USTACKTOP - TOS_SIZE rounded down — 96 bytes below the page top
-/// for the 88-byte struct).  ONE definition shared by check_seed_fit
-/// and seed_user_pages so the pre-free check can never diverge from
-/// the seeder's arithmetic.
+/// for the 88-byte struct).
 const fn seed_tos_va() -> usize {
     (USTACKTOP - TOS_SIZE) & !0xf
 }
@@ -331,11 +343,11 @@ const fn seed_tos_va() -> usize {
 fn check_seed_fit(args: &[&[u8]]) -> Result<()> {
     let strings: usize = args.iter().map(|a| a.len() + 1).sum();
     // The seed's EXACT arithmetic (14-REVIEW CR-01): the strings grow
-    // down from seed_tos_va (96 bytes below the page top) through the
+    // down from seed_args_va (the foot of the Tos page) through the
     // eager stack pages, then the [argc][argv…]…[nil] array loses up to
     // 15 bytes to the !0xf alignment before its 8*(argc+2) bytes must fit
     // below them.  Nothing is left to a count.
-    let usable = seed_tos_va() - stack_floor();
+    let usable = seed_args_va() - stack_floor();
     match usable.checked_sub(strings).map(|room| room & !0xf) {
         Some(aligned) if 8 * (args.len() + 2) <= aligned => Ok(()),
         _ => Err("exec: args overflow the initial stack"),
@@ -380,12 +392,13 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     // aliases.  Layout ascending from user_sp (the execregs contract —
     // libc main9.s/_callmain consumes exactly this): user_sp+0: argc;
     // then the argv pointers; then nil; strings packed top-down above,
-    // in argument order, from under the Tos struct down through as many
-    // eager stack pages as they take.  The stack grows on below the
+    // in argument order, from the foot of the Tos page down through as
+    // many eager stack pages as they take.  The stack grows on below the
     // pointer array, so the arguments cost the image nothing but the
-    // eager pages.
+    // eager pages — and nothing of the program's, the arguments and its
+    // first frames alike, stands in the Tos page (`seed_args_va`).
     let floor = stack_floor();
-    let mut cursor = tos_va; // the Tos struct's aligned base caps the args
+    let mut cursor = seed_args_va(); // the Tos page's foot caps the args
     let mut arg_ptrs = Vec::with_capacity(args.len());
     for arg in args {
         if cursor - arg.len() - 1 < floor {
@@ -1055,22 +1068,23 @@ mod tests {
         assert_eq!(check_seed_fit(&slices), Err("exec: args overflow the initial stack"));
     }
 
-    /// The initial stack's fit is exact.  With one argument there are 96
-    /// bytes between the Tos alignment and EXEC_ARGS_BYTES (88 for the
-    /// Tos and 8 of alignment); under the string and its NUL the room
-    /// must round down to 16 bytes at least the argc, argv and nil slots
-    /// (24).  So the longest argument that fits is the stack less 41
-    /// bytes, and one byte more fails.
+    /// The initial stack's fit is exact.  EXEC_ARGS_BYTES is the room
+    /// under the Tos page to a byte (plan 09-16 moved the arguments out
+    /// of that page); under the string and its NUL the room must round
+    /// down to 16 bytes at least the argc, argv and nil slots (24).  So
+    /// the longest argument that fits is the room less 33 bytes, and
+    /// one byte more fails.
     #[test]
     fn the_initial_stack_fit_is_exact() {
-        let usable = seed_tos_va() - stack_floor();
-        assert_eq!(EXEC_ARGS_BYTES - usable, 8);
-        assert_eq!((usable - (EXEC_ARGS_BYTES - 41) - 1) & !0xf, 32, "the fitting argument leaves 32 rounded bytes");
-        assert_eq!((usable - (EXEC_ARGS_BYTES - 40) - 1) & !0xf, 16, "one more byte leaves only 16");
-        let fits = alloc::vec![alloc::vec![b'x'; EXEC_ARGS_BYTES - 41]];
+        assert_eq!(seed_args_va(), USTACKTOP - PAGE_SIZE_4K, "the arguments end at the Tos page's foot");
+        let usable = seed_args_va() - stack_floor();
+        assert_eq!(EXEC_ARGS_BYTES - usable, 0);
+        assert_eq!((usable - (EXEC_ARGS_BYTES - 33) - 1) & !0xf, 32, "the fitting argument leaves 32 rounded bytes");
+        assert_eq!((usable - (EXEC_ARGS_BYTES - 32) - 1) & !0xf, 16, "one more byte leaves only 16");
+        let fits = alloc::vec![alloc::vec![b'x'; EXEC_ARGS_BYTES - 33]];
         let slices: alloc::vec::Vec<&[u8]> = fits.iter().map(|a| a.as_slice()).collect();
         check_seed_fit(&slices).expect("the longest argument that fits");
-        let over = alloc::vec![alloc::vec![b'x'; EXEC_ARGS_BYTES - 40]];
+        let over = alloc::vec![alloc::vec![b'x'; EXEC_ARGS_BYTES - 32]];
         let slices: alloc::vec::Vec<&[u8]> = over.iter().map(|a| a.as_slice()).collect();
         assert_eq!(check_seed_fit(&slices), Err("exec: args overflow the initial stack"));
         // A thousand small arguments are a thousand: no count is left.
@@ -1292,10 +1306,11 @@ mod tests {
     /// The top eight bytes of the Tos page — `[USTACKTOP - 8, USTACKTOP)`,
     /// above the 88-byte Tos struct — are userland's own (Phase 9's D-03:
     /// a thread of the std keeps the pointer to its thread-local table
-    /// there, plan 09-08).  What the seed writes into that page is the
-    /// argument block below the struct and, of the struct, one field:
-    /// cyclefreq.  Pinned: after an exec nothing above the struct is
-    /// written, and no byte of the struct but that field.
+    /// there, plan 09-08).  Of the whole page the seed writes one field
+    /// of the struct, cyclefreq, and nothing else: no byte above the
+    /// struct, none below it (the arguments end at the page's foot since
+    /// plan 09-16, so a later `rfork(RFSTACK)` can share every other
+    /// stack page), and of the struct that field alone.
     #[test]
     fn the_seed_leaves_the_tos_page_top_to_userland() {
         let mut guard = crate::proc::new_user_proc("t-tos").expect("proc");
@@ -1323,6 +1338,13 @@ mod tests {
             "the seed wrote above the Tos struct"
         );
         let at = seed_tos_va() - page;
+        assert!(
+            bytes[..at].iter().all(|&b| b == 0),
+            "the seed wrote below the Tos struct: an argument or a frame stands in the Tos page"
+        );
+        // The first frame stands under the Tos page: the page it shares
+        // at an RFSTACK fork is a stack page and not this one.
+        assert!(frame.sp < seed_args_va() as u64, "user sp is in the Tos page");
         for i in 0..TOS_SIZE {
             if (TOS_CYCLEFREQ..TOS_CYCLEFREQ + 8).contains(&i) {
                 continue;
