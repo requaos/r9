@@ -215,8 +215,9 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   `tick_timeouts`, `rendez_wake`) call `wake_locked` whatever the state,
   as `sem_wake`'s own comment promised.  The same lines on aarch64.
   Fix: the branch `sem-cas` (`274f268` the compare-and-swap and the atomic add, `7f59f71` the wake and its unit test, `9df00c3` `semrace` and the std gate's leg, `b0c6823` the audit's delta and two comments),
-  cut from `main` at `d0b30d2`, none of it on `main`: one diff for the
-  owner's word (`05-SEMAPHORE-DIFF.patch`).
+  cut from `main` at `d0b30d2` — landed on `main` 2026-12-06 at the
+  owner's word, as `0cdf007` the compare-and-swap and the atomic add, `687d9a9` the wake and its unit test, `d3862f8` `semrace` and the std gate's leg and `17c7017` the audit's delta; shown first as one diff for it
+  (`05-SEMAPHORE-DIFF.patch`).
   Pinned first: `semrace`, a raw program — four processes on one
   semaphore word and three counts (the word, who is inside, that
   everyone finished) — on `main`'s kernel four runs of four red under
@@ -228,8 +229,10 @@ Out-of-scope discoveries made during plan 05-08, not fixed by it:
   condition.  CI's own command at cores 0-2 under TCG on the branch:
   16 of 16 green (207 to 230 s each) (four of nineteen red on `main`'s kernel in the same
   shape).  Verified from a clean worktree at `9df00c3`, the tip's code (`b0c6823` on it is docs and two comments) — the host suite 1600 passed, CI's quick gate under KVM green, the std gate's 203 stages under TCG green.
-  Owner: the word on the diff.  aarch64 carries both lines with no test
+  Owner: the word given (2026-12-06).  aarch64 carries both lines with no test
   of its own (its host tests build no process, and the arm64 image has
   no std examples); its kernel builds and its host tests pass on both
   cfg legs.
-  status: fixed on `sem-cas`, awaiting the owner's word — not on `main`
+  status: FIXED — on `main` 2026-12-06 at the owner's word, the branch's four commits re-based onto it;
+  the final tip verified from a clean worktree (CI's own command at cores 0-2 under TCG 8 of 8 green (four at cores 0-2 and four at cores 3-5, 211 to 227 s each), the std
+  gate's 207 stages under KVM and TCG with `semrace`'s counts exact in each)

@@ -1420,8 +1420,8 @@ moved, and by one construct each.
   66 blocks and 28 fns before the plan, 65 and 28 with it alone; 72 unsafe blocks, 28
   unsafe fns, 6 unsafe impls, 1 extern block and 1 `global_asm!` on the tree with the
   allocator's delta (`09-17`, next) too.
-- **The kernel** (the plan's kernel half, on its branch and shown as a diff for the
-  owner's word, as `port`'s rule is: `port/src/rfork.rs`, `x86_64/src/syscall.rs`,
+- **The kernel** (the plan's kernel half, shown as a diff and landed at the owner's
+  word, 2026-12-06, as `port`'s rule is: `port/src/rfork.rs`, `x86_64/src/syscall.rs`,
   `x86_64/src/proc.rs`, `x86_64/src/swap_arch.rs`, `x86_64/src/exec.rs` and the three
   aarch64 files beside them): `RFSTACK` is one flag bit more in each arch's supported
   mask and a second argument read off the wire; the fork's walk shares the stack pages

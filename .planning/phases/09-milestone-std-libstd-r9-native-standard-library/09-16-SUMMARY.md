@@ -11,6 +11,16 @@ and the std half use the flag, so they wait on the branch with it.  The tip
 was verified from a clean worktree.  The owner's word that asked for it
 (2026-12-05): "The std gap needs to be closed in the kernel."
 
+**Landed on `main` 2026-12-06 at the owner's word** ("land `RFSTACK`"): `56b036a` the kernel half, `100c9f5` the leg, `331b5d3` the std half and `2e68179` the documents — `main` had been
+published past the branch's base, so the branch went onto `main`, each commit's patch kept (the
+kernel half's and the std half's by patch-id) and the two conflicts with plan 09-17 resolved inside
+the commits that carried them — the leg's driver with both plans' counts (eight COUNTS, thrtest's
+twenty, the summary line with both additions) and the audit's rows with both plans' cells, its totals
+the scanner's on the merged tree (72 unsafe blocks, 28 fns, 6 impls, 1 extern block).  Every commit
+built for both architectures from a clean worktree (16 builds); the tip verified there — the host suite
+1,608 passed, the std gate's 203 stages under KVM and TCG, thrtest's twenty checks in each, the quick gate
+under KVM, aarch64's host tests 109/125.
+
 ## What was built
 
 - **The kernel half (`82d8a08`).**  `RFSTACK` (1 << 19, r9's own, after
@@ -64,8 +74,8 @@ was verified from a clean worktree.  The owner's word that asked for it
   and a failed fork undone, on both cfg legs).
 - *Never paged out under one holder* — both pager tiers skip those pages;
   pinned on x86_64.
-- *The kernel change lands at the owner's word* — it has not landed: the
-  branch holds it.
+- *The kernel change lands at the owner's word* — it landed 2026-12-06, with the leg and the std
+  half (`56b036a`, `100c9f5`, `331b5d3`, `2e68179`).
 
 ## The RED, kept
 
@@ -167,9 +177,8 @@ plan.  Nothing was dropped and nothing was added beyond the two test repairs.
 
 ## Open
 
-- **The owner's word** for the kernel half — the diff
-  `09-16-RFSTACK-DIFF.patch`; landing is `git rebase plan-09-16-rfstack main`
-  (it keeps the four hashes), a verification from a clean worktree, and the
-  records.
+- **Landed 2026-12-06 at the owner's word** — the four commits on `main` as `56b036a`, `100c9f5`, `331b5d3` and
+  `2e68179`; `git rebase plan-09-16-rfstack main` would have rewritten a published `main`, so the
+  branch went onto it instead (the paragraph at the top).
 - aarch64's std leg (plan 09-14).
 - Nothing of the plan is on `main`; nothing is pushed.

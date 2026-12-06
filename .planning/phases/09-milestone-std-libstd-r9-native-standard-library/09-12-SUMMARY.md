@@ -481,11 +481,12 @@ child on the stack of its own.  The kernel half is on its branch with its diff
 - Not measured: a note posted to a thread blocked in a TCP read (whether `pread` answers
   "interrupted" as the code says); the conversation cap at its limit; a UDP listener read
   through spawned convs.
-- **The three stress fixes are on `plan-09-12-tcp-stress-fixes`, not on `main`** (`194987d`,
-  `12440e3`, `8ba6085`; the diff `09-12-TCP-STRESS-FIXES-DIFF.patch` applies to `main`'s
-  tree): the owner's word lands them.  Until then `main`'s kernel still has S1 (one connect
-  in about 350 stalls 15 s), S2 (two readers on one stream) and S3 (one connect in about
-  240,000 sleeps 120 s) — none of them in a gate's path.
+- **Landed on `main` 2026-12-06 at the owner's word ("land the tcp stress diff")** — the three
+  commits on `main` as `a66d846`, `94bcfb3` and `cc5ca4c`, each its branch commit's patch by patch-id, the kernel sources of
+  the tip identical to the branch tip's (that of `194987d`, `12440e3`, `8ba6085`), on which the
+  stress modes had run; the tip with the std gate's 199 stages under KVM and TCG, 1,604 host tests,
+  aarch64's host tests 108/124.  The diff (`09-12-TCP-STRESS-FIXES-DIFF.patch`) stays as the record of
+  what was shown; S1, S2 and S3 are `main`'s no longer.
 - Not covered by the fixes: a remote peer's lingering socket on a reused local port; a
   socket that reached Closed after its handshake, read as the refusal.
 - The owner's: the std gap's disposition; STD-06's allocator half; the aarch64 HVF pass;
