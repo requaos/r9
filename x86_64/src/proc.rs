@@ -164,9 +164,11 @@ pub(crate) const KZERO_MAP_LIMIT: u64 = 1 << 30;
 
 /// The longest process name kept: the last element of the executed
 /// file, which is a path element, so it is bounded like one
-/// (`port::namec::PATHMAX`).  Until 2026-11-28 the name was Plan 9's
-/// fixed KNAMELEN field, 27 characters, and `ps`, `#p/N/status` and the
-/// kernel's own reports cut a longer file name short.
+/// (`port::namec::PATHMAX`) — the same bound on both architectures.
+/// Until 2026-11-28 the name was Plan 9's fixed KNAMELEN field, 27
+/// characters, and `ps`, `#p/N/status` and the kernel's own reports cut
+/// a longer file name short.  A name past the bound is cut on a
+/// character boundary, so it still reads as itself.
 pub const KNAMELEN: usize = port::namec::PATHMAX;
 /// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
 pub const ERRMAX: usize = 128;
@@ -2504,11 +2506,13 @@ impl Proc {
         proc
     }
 
+    /// Set the name, whole up to `KNAMELEN`.  Past the bound the cut
+    /// steps back to a character boundary: a byte cut split the
+    /// character that straddled the bound, and `name_str` answered "?"
+    /// for the whole name.
     pub fn set_name(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let n = bytes.len().min(KNAMELEN);
         self.name.clear();
-        self.name.extend_from_slice(&bytes[..n]);
+        self.name.extend_from_slice(&name.as_bytes()[..name.floor_char_boundary(KNAMELEN)]);
     }
 
     /// The process's name as a string (a non-UTF-8 byte reads as "?").

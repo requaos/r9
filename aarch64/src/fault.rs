@@ -769,11 +769,7 @@ fn unresolvable(frame: &TrapFrame, class: u8, far: u64, access: &str) -> ! {
     // dump follows (the wedge autopsy's shape): a wild read's family
     // tree is the second fact.
     let who = proc::current()
-        .map(|p| {
-            let n = p.name.iter().position(|&b| b == 0).unwrap_or(p.name.len());
-            let name = core::str::from_utf8(&p.name[..n]).unwrap_or("?");
-            alloc::format!("pid={} name={}", p.pid, name)
-        })
+        .map(|p| alloc::format!("pid={} name={}", p.pid, p.name_str()))
         .unwrap_or_else(|| alloc::format!("pid=? name=?"));
     println!(
         "user fault: unresolvable class={class} addr={far:#x} pc={:#x} {access} {who}",

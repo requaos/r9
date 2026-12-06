@@ -93,8 +93,14 @@ use crate::vm::{
     VmTraitImpl,
 };
 
-/// Plan 9 KNAMELEN (27 + NUL).
-pub const KNAMELEN: usize = 28;
+/// The longest process name kept: the last element of the executed
+/// file, which is a path element, so it is bounded like one
+/// (`port::namec::PATHMAX`) — the same bound on both architectures.
+/// Until 2026-12-06 the name was Plan 9's fixed KNAMELEN field, 27
+/// characters, and `ps`, `#p/N/status` and the kernel's own reports cut
+/// a longer file name short.  A name past the bound is cut on a
+/// character boundary, so it still reads as itself.
+pub const KNAMELEN: usize = port::namec::PATHMAX;
 /// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
 pub const ERRMAX: usize = 128;
 /// Proc table size — how many processes may EXIST at once.  A dead
@@ -1227,7 +1233,7 @@ pub struct Proc {
     /// sweep took the last one out (`free_dead_slot`), with every
     /// reverse-map entry of that one already removed.
     pub table_slot: u16,
-    pub name: [u8; KNAMELEN],
+    pub name: Vec<u8>,
     pub state: ProcState,
     /// The cross-CPU wake flag (SMP-03, D-22, Pitfall 4): a waker
     /// publishes `true` (Release) inside its PROC_TABLE critical section
@@ -1495,7 +1501,7 @@ impl Proc {
         let mut proc = Proc {
             pid,
             table_slot,
-            name: [0; KNAMELEN],
+            name: Vec::new(),
             state: ProcState::Ready,
             wake_pending: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
@@ -1574,17 +1580,17 @@ impl Proc {
         proc
     }
 
+    /// Set the name, whole up to `KNAMELEN`.  Past the bound the cut
+    /// steps back to a character boundary, so the name still reads as
+    /// itself.
     pub fn set_name(&mut self, name: &str) {
-        let bytes = name.as_bytes();
-        let n = bytes.len().min(KNAMELEN - 1);
-        self.name[..n].copy_from_slice(&bytes[..n]);
-        self.name[n] = 0;
+        self.name.clear();
+        self.name.extend_from_slice(&name.as_bytes()[..name.floor_char_boundary(KNAMELEN)]);
     }
 
     /// The process's name as a string (a non-UTF-8 byte reads as "?").
     pub fn name_str(&self) -> &str {
-        let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
-        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+        core::str::from_utf8(&self.name).unwrap_or("?")
     }
 
     /// Which swap [`SpaceId`] owns a page of `kind` in this process (`Data`/`Bss`
@@ -3068,8 +3074,7 @@ pub(crate) fn dump_proc_states() {
         if p.state == ProcState::Moribund {
             continue;
         }
-        let n = p.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
-        let name = core::str::from_utf8(&p.name[..n]).unwrap_or("?");
+        let name = p.name_str();
         // The parent pid + the exec-recorded argv (the spawn topology
         // distinguishes a libthread proccreate child from a
         // fork+exec'd command).  The parent is a ParentRef — a pid and a
@@ -3577,9 +3582,8 @@ pub fn proc_info(pid: u64) -> Option<port::devproc::ProcInfo> {
     if p.state == ProcState::Moribund {
         return None;
     }
-    let name_len = p.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
     Some(port::devproc::ProcInfo {
-        name: p.name[..name_len].to_vec(),
+        name: p.name.clone(),
         state: state_name(p.state),
         args: p.argv.clone(),
         pri: p.pri,
@@ -3915,10 +3919,7 @@ pub fn rfork_clone(
     // done, so no arm holds it.
     let _join = parent.rfmem_family.is_some().then(rfmem_join_enter);
     let nowait = flag & port::rfork::RFNOWAIT != 0;
-    let name = {
-        let n = parent.name.iter().position(|&b| b == 0).unwrap_or(KNAMELEN);
-        core::str::from_utf8(&parent.name[..n]).unwrap_or("fork")
-    };
+    let name = core::str::from_utf8(&parent.name).unwrap_or("fork");
     let mut child = new_user_proc(name)?;
     // The copy is in flight from here to the child's enqueue: the pager
     // keeps the heavy floor the fork began with meanwhile
@@ -6142,40 +6143,52 @@ mod attach_tests {
 }
 
 /// The process name's bound (the owner's word of 2026-12-06 — names do not
-/// go back to a fixed field; `docs/upstream_backport_plan.md`, Initiative 2
-/// as the tree has it): x86_64's rule since 2026-11-27 (`5f0b9c5`) — as long
-/// as a path element, cut on a character boundary where it is cut at all.
-/// Until 2026-12-06 aarch64 still held Plan 9's field of 28 bytes and cut
-/// every longer name at 27 characters.
+/// go back to a fixed field, and both architectures hold the path bound;
+/// `docs/upstream_backport_plan.md`, Initiative 2 as the tree has it):
+/// x86_64's rule since 2026-11-27 (`5f0b9c5`) — as long as a path element,
+/// cut on a character boundary where it is cut at all.  Until 2026-12-06
+/// aarch64 still held Plan 9's field, 27 characters and a NUL, and cut
+/// every longer name short.
 #[cfg(test)]
 mod name_tests {
     use super::{LockNode, PROC_TABLE, test_support::mock_in_table};
 
-    /// A table-resident mock's name and its length in bytes.
-    fn name_of(slot: u16, pid: u64) -> (alloc::string::String, usize) {
+    /// A table-resident mock's name, as `name_str` reads it and in bytes;
+    /// the mock is taken out of the table again before the answer returns.
+    fn kept_name(name: &str) -> (alloc::string::String, usize) {
+        let (slot, pid) = mock_in_table(name);
         let node = LockNode::new();
-        let table = PROC_TABLE.lock(&node);
-        let p = table.procs[usize::from(slot)]
-            .as_ref()
-            .filter(|p| p.pid == pid)
-            .expect("the mock is in its slot");
-        (p.name_str().to_owned(), p.name.len())
+        let mut table = PROC_TABLE.lock(&node);
+        let read = {
+            let p = table.procs[usize::from(slot)]
+                .as_ref()
+                .filter(|p| p.pid == pid)
+                .expect("the mock is in its slot");
+            (p.name_str().to_owned(), p.name.len())
+        };
+        table.procs[usize::from(slot)] = None;
+        read
     }
 
+    /// Plan 9's field cut this name at 27 characters.
     #[test]
     fn a_name_longer_than_the_old_field_is_kept_whole() {
         let long = "a-program-whose-name-outgrows-plan-9s-old-field";
-        let (slot, pid) = mock_in_table(long);
-        assert_eq!(name_of(slot, pid).0, long, "the whole name, not its first 27 characters");
+        assert_eq!(kept_name(long).0, long, "the whole name, not its first 27 characters");
     }
 
+    /// A name of exactly the bound is kept whole; past the bound the cut
+    /// steps back to a character boundary, so the name still reads as
+    /// itself.
     #[test]
     fn a_name_cut_at_the_bound_ends_on_a_character_boundary() {
         let bound = port::namec::PATHMAX;
+        let exact = kept_name(&"b".repeat(bound));
+        assert_eq!(exact, ("b".repeat(bound), bound), "a name of exactly the bound is kept whole");
+
         // The bound's last byte and the one after it are one two-byte character.
         let straddling = format!("{}\u{e9}", "a".repeat(bound - 1));
-        let (slot, pid) = mock_in_table(&straddling);
-        let (name, len) = name_of(slot, pid);
+        let (name, len) = kept_name(&straddling);
         assert_eq!(len, bound - 1, "the character that straddles the bound goes whole");
         assert_eq!(name.len(), bound - 1, "the name reads whole, not as \"?\"");
         assert!(name.bytes().all(|b| b == b'a'), "and it is the bytes before the character");
