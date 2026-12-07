@@ -319,6 +319,41 @@ jobs:
       - name: x64 net gate behind qemu's Intel IOMMU (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-net-smoke-iommu-x64
 
+  # Phase 13, plan 13-01 (STOR-14): a guest persists to block storage —
+  # `#S` over a pair of virtio-blk disks, both device ids through the
+  # modern interface.  Two spawns over one pair of images: the first
+  # writes and QEMU is killed outright, the second reads everything back
+  # and writes nothing; the driver builds the model and compares each
+  # disk with it, byte for byte, after both.
+  boot-r9-sd-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x64 storage gate — `#S` over one pair of disks twice (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-sd-x64
+
+  # STOR-13's storage half: the same gate in an 8G guest with every frame
+  # above 4 GiB (palloc_high_first=1) and the disks' register blocks moved
+  # above it by the blkbar= token — a storage device's own BAR and DMA on
+  # a large machine.  (TCG has no ioeventfds: the BAR move's middle
+  # address shows under KVM only, which the owner's host leg runs.)
+  boot-r9-sd-high-frames-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x64 storage gate, 8G guest, every frame and both BARs above 4 GiB (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-sd-high-frames-x64
+
   boot-r9-large-memory-x64:
     runs-on: ubuntu-latest
     timeout-minutes: 60 # the boot leg only; the driver's per-stage timeouts localize failures

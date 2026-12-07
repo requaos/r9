@@ -1257,6 +1257,26 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-sd-x64";
           };
+          # The same gate with every frame the kernel hands out above
+          # 4 GiB (an 8G guest, palloc_high_first=1 — the disks' rings and
+          # data pages among them) and the disks' register blocks above it
+          # too, placed there by the blkbar= token (12 GiB: past an 8G
+          # guest's memory, as nicbar= places the NIC's past a 1G guest's).
+          # The driver requires the allocator's line, the bind's own count
+          # of what lies above the alias, and each disk's mapping line.
+          boot-r9-sd-high-frames-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-sd-high-frames-x64" ./nix/gates/sd-r9-x64.sh ''
+                            export R9_GATE_OUT="''${R9_ROOT:-$PWD}/target/gates/sd-r9-high-frames-x64"
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_MEM="8G"
+              export R9_ISO_APPEND="palloc_high_first=1 blkbar=0x300000000"
+              export R9_SD_REQUIRE="palloc: first frame above 4 GiB handed out|virtio-blk: 2 disks bound; pages above the 4 GiB alias: 2 of 2; BARs above it, mapped: 2 of 2|pci: bar4 0x300000000\+0x4000 above the 4 GiB alias: mapped|pci: bar4 0x300004000\+0x4000 above the 4 GiB alias: mapped"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-sd-high-frames-x64";
+          };
           # Phase 9 (STD-01, STD-K05): the std gate — a program written with
           # ordinary std runs on r9.  The chain image carries it as an
           # r9-built member (the owner's D-07 of 2026-11-29); assembling
