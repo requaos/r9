@@ -47,7 +47,7 @@ last_mapped_at: 2026-11-30
   the `*Step` structs only; every larger piece of machinery is its own module
   (`xtask/src/gate.rs`, `lintcontract.rs`, `test9p.rs`, `miri.rs`, `rforkh.rs`,
   `config.rs`, `image.rs`, `harvey.rs`, `pcap.rs`, `uregcheck.rs`,
-  `elf2aout.rs`, `std_build.rs`, `std_overlay.rs`). A new subcommand follows
+  `std_build.rs`, `std_overlay.rs`, `symbolize.rs`). A new subcommand follows
   that split (comment at `xtask/src/main.rs:31-34`).
 
 **Functions:**

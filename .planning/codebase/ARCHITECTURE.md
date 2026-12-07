@@ -17,7 +17,7 @@ crate allowed to link the `crypto` and `ds` foundation crates. A host-side
 task runner (`xtask`) compiles kernels from per-profile TOML, assembles boot
 images, and drives expect-based boot gates; a Nix flake packages kernels and
 exposes the gates as apps. `sys/src/libstd_r9` overlays upstream Rust `std`
-so ordinary `std` programs run as Plan 9 `a.out`.
+so ordinary `std` programs run as static ELF64 (until plan 09-18, as Plan 9 `a.out`).
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────────┐
@@ -61,8 +61,8 @@ so ordinary `std` programs run as Plan 9 `a.out`.
 │  USERLAND (what the kernel boots)                                               │
 │  Harvey C userland (external flake input `github:requaos/harvey`, read-only    │
 │    store tree; staged by `xtask/manifests/{amd64,arm64}/*.toml`)               │
-│  r9-built Rust programs: `sys/src/libstd_r9/` (std overlay) → `xtask/src/      │
-│    elf2aout.rs` → `target/std/<arch>/<name>.aout` → chain image member         │
+│  r9-built Rust programs: `sys/src/libstd_r9/` (std overlay) → the ELF64 as     │
+│    linked (`target/std/<arch>/<name>.elf`) → chain image member                │
 └───────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -77,8 +77,8 @@ so ordinary `std` programs run as Plan 9 `a.out`.
 | Portable kernel | Every machine-independent subsystem: devices, namespace, 9P client, locks, SMP core, run queues, frame pools, page cache, mapping log, heap | `port/src/lib.rs` (the module list, each with `#[forbid(unsafe_code)]` except the named floors) |
 | Data structures | Succinct TPHT (flattened/chained/growing), Roaring bitmap, seqlock slab, `ClientSet`, SIMD set kernels | `ds/src/lib.rs`, `ds/src/tpht/`, `ds/src/roaring.rs`, `ds/src/slab.rs` |
 | Crypto | HMAC/HKDF-SHA256, ChaCha20, keyed BLAKE3, session/key hierarchy for `9P2000.aead`; wraps pinned upstream crates behind r9's own types | `crypto/src/lib.rs`, `crypto/src/session.rs`, `crypto/src/key.rs` |
-| Task runner | Subcommands `build/expand/kasm/dist/test/clippy/check/qemu/boot-test/ureg-check/rfork-header/miri/test-9p/initrd/image/gate/clean/std`; TOML → `--cfg` emission; image assembler; gate controller; lint contract | `xtask/src/main.rs`, `xtask/src/config.rs`, `xtask/src/image.rs`, `xtask/src/gate.rs`, `xtask/src/lintcontract.rs` |
-| std overlay | r9 backends placed path-for-path over upstream `std`; target spec; link layout; `elf2aout` | `sys/src/libstd_r9/overlay/`, `sys/src/libstd_r9/targets/`, `sys/src/libstd_r9/ld/`, `xtask/src/elf2aout.rs`, `xtask/src/std_overlay.rs`, `xtask/src/std_build.rs` |
+| Task runner | Subcommands `build/expand/kasm/dist/test/clippy/check/qemu/boot-test/ureg-check/rfork-header/miri/test-9p/initrd/image/gate/clean/std/symbolize`; TOML → `--cfg` emission; image assembler; gate controller; lint contract | `xtask/src/main.rs`, `xtask/src/config.rs`, `xtask/src/image.rs`, `xtask/src/gate.rs`, `xtask/src/lintcontract.rs` |
+| std overlay | r9 backends placed path-for-path over upstream `std`; target spec; link layout; the ELF64 as linked | `sys/src/libstd_r9/overlay/`, `sys/src/libstd_r9/targets/`, `sys/src/libstd_r9/ld/`, `xtask/src/std_overlay.rs`, `xtask/src/std_build.rs`, `xtask/src/symbolize.rs` |
 | Supply + packaging | Kernel packages, Harvey trees, ISO builder, gate apps, devshell | `flake.nix`, `nix/harvey/`, `nix/gates/` |
 | Gates | Expect drivers asserting ordered boot markers over the serial console | `gates/x86_64/*.expect`, `gates/aarch64/*.expect` |
 
@@ -106,7 +106,7 @@ so ordinary `std` programs run as Plan 9 `a.out`.
 - Used by: developers, `flake.nix` packages/apps, `.github/workflows/{xtask,gates}.yml`.
 
 **Architecture crates (`x86_64/`, `aarch64/`, `riscv64/`):**
-- Purpose: everything the portable kernel cannot do — boot assembly, descriptor/vector setup, trap entry/exit, page-table management, per-CPU state, the process table and scheduler loop, the a.out loader, the demand pager, the syscall table and handlers, platform drivers.
+- Purpose: everything the portable kernel cannot do — boot assembly, descriptor/vector setup, trap entry/exit, page-table management, per-CPU state, the process table and scheduler loop, the image loaders (Plan 9's `a.out`, and a static ELF64 since plan 09-18), the demand pager, the syscall table and handlers, platform drivers.
 - Location: `<arch>/src/` with `<arch>/src/platform/<board>/` for drivers, `<arch>/lib/` for linker script, profile TOMLs, DTB/DTS blobs, GRUB config.
 - Contains: `main.rs` (entry + exec bootstrap + hook registration), `l.S`, `trap.rs`/`trap.S`, `proc.rs`, `syscall.rs`, `exec.rs`, `fault.rs`, `usermem.rs`, `smp.rs`, `fpu.rs`, `vm.rs`/`directmap.rs`/`seg.rs`, `pagealloc.rs`, `kstack.rs`, `maplog.rs`, `attach.rs`.
 - Depends on: `port` only (plus small arch crates: `aarch64-cpu`, `x86`, `bitstruct`, `zerocopy`, `sbi-rt`).
@@ -115,7 +115,7 @@ so ordinary `std` programs run as Plan 9 `a.out`.
 **Portable kernel (`port/`):**
 - Purpose: devices, namespace resolution, 9P client, synchronization primitives, SMP coordination, scheduler queues, physical-frame pools, page cache, heap.
 - Location: `port/src/`
-- Contains: `dev*.rs` devices, `namec.rs`, `pgrp.rs`, `fdgrp.rs`, `dat.rs`, `devmnt.rs` + `chan/`, `fid.rs`, `aead_loop.rs`, `mcslock.rs`, `smp.rs`, `sched.rs`, `palloc.rs`, `pagecache.rs`, `proclog.rs`, `framestore.rs`, `allocator.rs`, `globalalloc.rs`, `paqfs.rs`, `fdt.rs`, `virtio.rs`, `netif.rs`, `rfork.rs`, `rendez.rs`, `mem.rs`.
+- Contains: `dev*.rs` devices, `namec.rs`, `pgrp.rs`, `fdgrp.rs`, `dat.rs`, `devmnt.rs` + `chan/`, `fid.rs`, `aead_loop.rs`, `mcslock.rs`, `smp.rs`, `sched.rs`, `palloc.rs`, `pagecache.rs`, `proclog.rs`, `framestore.rs`, `allocator.rs`, `globalalloc.rs`, `paqfs.rs`, `fdt.rs`, `virtio.rs`, `netif.rs`, `rfork.rs`, `rendez.rs`, `mem.rs`, `image.rs`, `elf.rs`.
 - Depends on: `ds`, `crypto`, `smoltcp`, `miniz_oxide`, `bitflags`.
 - Used by: the three arch crates.
 
@@ -127,9 +127,9 @@ so ordinary `std` programs run as Plan 9 `a.out`.
 - Used by: `port` only (lint R4). Arch crates reach `ds` through the re-export modules `port::setops` and `port::tpht`.
 
 **Userland (`sys/`):**
-- Purpose: let a `fn main` program using ordinary `std` run on r9 as a Plan 9 `a.out`.
+- Purpose: let a `fn main` program using ordinary `std` run on r9 as a static ELF64 (plan 09-18; before it a Plan 9 `a.out`).
 - Location: `sys/src/libstd_r9/` (overlay, target, link script, examples); `sys/include/rfork.h` (generated from `port/src/rfork.rs` by `cargo xtask rfork-header`).
-- Depends on: the pinned toolchain's `rust-src`, `cargo -Zbuild-std`, `xtask/src/elf2aout.rs`.
+- Depends on: the pinned toolchain's `rust-src`, `cargo -Zbuild-std`, the kernel's ELF64 loader (`port/src/elf.rs`, `port/src/image.rs`).
 - Used by: `cargo xtask std`, the chain image manifest's `source = "rust"` entries.
 
 ## Data Flow
@@ -245,7 +245,7 @@ so ordinary `std` programs run as Plan 9 `a.out`.
 
 **User program — `_start`:**
 - Location: `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs`; syscalls in `…/pal/r9/raw.rs` (number in BP, args at SP+8, `SYSCALL`, result in AX).
-- Triggers: the kernel's exec of an r9-built a.out (first byte of text at `0x200028`).
+- Triggers: the kernel's exec of an r9-built ELF64 (the image begins at its base on a page, `0x200000` on x86_64; until plan 09-18 an a.out whose text began at `0x200028`).
 
 ## Architectural Constraints
 

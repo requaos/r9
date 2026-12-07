@@ -1561,6 +1561,35 @@ as it was — x86_64 `trap.rs` 31, `pci.rs` 25, `main.rs` 21, `smp.rs` 12, `lapi
 3; `port/src/{console,devcons,allocator,lib}.rs` and the x86_64 and aarch64
 `runtime.rs` 0.
 
+### Image delta — the image table and native ELF64 (Phase 9, 2026-12-07; `09-18`)
+
+The kernel half of plan 09-18 (19 files under `port/`, `x86_64/` and
+`aarch64/`; `09-18-ELF64-DIFF.patch`) adds no production site.  Its two
+new modules, `port/src/image.rs` and `port/src/elf.rs`, are
+`#![forbid(unsafe_code)]` and hold none.  `aarch64/src/exec.rs`'s block
+that fills an eager data page is reshaped one for one: its slice is the
+whole page, zero-filled and then given the table's bytes where the file
+has them, where before it was the clamped run of the bytes written into
+it; its SAFETY comment says so.  One test-only block is added, in
+`x86_64/src/proc.rs`: a test reads a data page's first bytes through the
+kernel's alias.  Measured by a comment-stripping static scan, as the
+paragraph under the reconciliation table describes, on the base
+(`5f24203`) and on `7f290b0`: aarch64 259 lint-visible blocks+impls and
+40 test-only, on both; x86_64 203 on both, test-only 71 to 72; port 35
+and 33 on both.  The userland side adds none: `elftest` is a raw program
+outside the overlay, its sites hand-documented since `2c3ee55` (38
+sites, a SAFETY comment or a `# Safety` doc on each, as segtest's and
+segshare's).
+
+**Recorded, not reconciled:** the reconciliation table above carries
+the counts of 2026-11-26 — 191, 156 and 32 in its rows, 186, 158 and 22
+in the paragraph beneath — and this delta, like the sections between,
+adds its own line rather than re-deriving them.  The scan gives 259, 203
+and 35 on the base tree of this plan and the same on its tip, bar the one
+test-only block above; whether the distance from the table's numbers is
+the phases between or the rule's reading of `impl`, this plan has not
+settled.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

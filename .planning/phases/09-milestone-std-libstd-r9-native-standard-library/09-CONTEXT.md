@@ -4,6 +4,11 @@
 **Decided:** 2026-11-29 — the owner answered all ten questions below
 (D-01 to D-10); the plans come next.  Three went against the
 recommendation and say so: D-04, D-05 and D-07.
+**Amended 2026-12-06** — the owner's word reversing the `a.out`-only
+decision (D-21): r9-built programs are ELF64, and the kernel loads them
+itself (plan 09-18, STD-K06).  The decisions and the paragraphs below
+that name the converter, or `a.out` as the only format, say what was
+true when they were gathered.
 
 Research: `09-RESEARCH.md` beside this file (four read-only passes over
 `main` at `b557cad`, and a `std` program built in scratch and booted on
@@ -293,6 +298,24 @@ way is never paged out while either holds it.  Plan 09-16, placed after the
 suite's plans and executed before them: its four commits are on the branch
 `plan-09-16-rfstack`, and its kernel half is one diff for the owner's word
 (`09-16-RFSTACK-DIFF.patch`), as `port`'s rule is.
+
+**D-21 — r9-built programs are ELF64, and the kernel loads them itself.**
+*(The owner, 2026-12-06: "I want to reverse my decision on only
+supporting `a.out` binaries, as we should execute our rust userland
+binaries as ELF64 natively for better metadata and debug handling.")*
+IG-D02 is amended by the owner's own reversal, recorded as its dated row
+in `PROJECT.md`.  Six answers shape what follows: the loader takes any
+static ELF64; a shipped program carries its symbols and no DWARF, and
+`cargo xtask symbolize` names a fault's address through them; Plan 9's
+`a.out` stays for Harvey's binaries, both formats through one image
+table, and `xtask/src/elf2aout.rs` is deleted; factotum is replaced now
+(Phase 6's plan 06-01); the std grows — `std::os::fd` and a new
+`std::os::r9`, the `unsafe` in the two floors there already, no new
+floor module (plan 09-19); and `noise_ik` and the sealed-frame pager are
+their own plans, after.  Plan 09-18 is a leading plan like D-02's five
+(STD-K06): its kernel half is one diff for the owner's word
+(`09-18-ELF64-DIFF.patch`), as `port`'s rule is.  B runs while A's diff
+waits, since it touches no kernel byte; C after both are on `main`.
 
 ## Specific Ideas
 

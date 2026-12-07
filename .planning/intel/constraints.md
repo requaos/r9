@@ -23,6 +23,7 @@ Open conflicts touching an entry are cross-referenced as [see W#] (warnings) or 
 - source: IG section 2
 - type: nfr
 - content: `a.out` is the sole binary format the kernel loads. Landing sites `x86_64/src/exec.rs`, `xtask/src/elf2aout.rs`. Linker-emitted ELF is converted by in-tree tooling. Contrib code and 9front utilities run unmodified.
+- amended: 2026-12-06, the owner (Phase 9's `09-CONTEXT.md` D-21; PROJECT.md's dated row): the kernel loads a static ELF64 itself, beside `a.out` — any static executable, by its program headers — and no tool converts it. Landing sites `port/src/elf.rs`, `port/src/image.rs`, `x86_64/src/exec.rs`, `aarch64/src/exec.rs`. Harvey's `a.out` binaries are unchanged by it.
 
 ## IG-D03: Strictly closed system call list
 - source: IG section 2
@@ -190,7 +191,7 @@ Open conflicts touching an entry are cross-referenced as [see W#] (warnings) or 
 ## IG-T01: Self-hosting toolchain (Phase 8)
 - source: IG section 10; AC section 8.2
 - type: nfr
-- content: APEX vendored for C runtime; dual C runtime isolation (IG-D06); `rust-lld` emits static ELF that an in-tree tool wraps into `a.out`; `rustc`'s `memmap2` metadata loader falls back to whole-file read buffers so no new kernel mmap call is needed.
+- content: APEX vendored for C runtime; dual C runtime isolation (IG-D06); `rust-lld` emits static ELF that an in-tree tool wraps into `a.out` (amended 2026-12-06, D-21: nothing wraps it — the kernel loads the ELF64 itself); `rustc`'s `memmap2` metadata loader falls back to whole-file read buffers so no new kernel mmap call is needed.
 
 ## IG-V01: Verification discipline and matrix
 - source: IG section 11

@@ -30,6 +30,7 @@
 ### Unchanged Non-Negotiable Invariants
 
 * **Binary Format:** Plan 9 `a.out` exclusively (static ELF emitted by `rust-lld` is converted via in-tree `elf2aout`).
+  **Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner ("I want to reverse my decision on only supporting `a.out` binaries, as we should execute our rust userland binaries as ELF64 natively for better metadata and debug handling"):** the kernel loads a static ELF64 itself, beside Plan 9's `a.out` — any static executable, by its program headers, each load with exactly its own permission — and nothing converts it: the in-tree converter is deleted (Phase 9's plan 09-18, `09-18-SUMMARY.md`). Harvey's `a.out` binaries are unchanged by it, the closed syscall table is untouched, and what needs a program interpreter, a dynamic section or a thread pointer is refused by name. The same amendment covers the Native Toolchain row's `elf2aout` (the table above, in this section), the tree listing's (section 2), and section 7's item 3.
 * **Closed Syscall Table:** No POSIX `mmap`, `ioctl`, or `io_uring` syscalls. Shared rings and GPU transport are exposed as synthetic file trees (`#M`, `#G`) and `segattach`.
 * **Multi-Architecture Parity:** Portable kernel logic lives strictly in `port/`; architecture crates (`x86_64/`, `aarch64/`, `riscv64/`) implement clean traits without leaking x86-only assumptions into `port/`.
 * **Single Source of Truth:** Planning, Nix composition, and CI gate legs live in `requaos/r9` (`gates/`, `nix/`, `.planning/`).
@@ -309,3 +310,5 @@ Pulling minimal 2-CPU SMP ahead of distributed 9P, Track P, and storage ensures 
   2. **APEX (vendored):** Musl-based ANSI C runtime over Plan 9 syscalls for LLVM/C++ tooling.
   3. **`elf2aout`:** In-tree converter wrapping static ELF output into Plan 9 `a.out`.
   4. **Harvey C Compilers (`6c`/`6a`/`6l`) & Classic APE:** Retained strictly as a bootstrap/compatibility binary layer; **removed from Track P Rust porting scope**.
+
+**Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner:** item 3 is superseded. The converter is deleted, and the self-hosted toolchain of Phase 15 links the static ELF64 the kernel loads itself (section 1's dated note); items 1, 2 and 4 are not touched by it.

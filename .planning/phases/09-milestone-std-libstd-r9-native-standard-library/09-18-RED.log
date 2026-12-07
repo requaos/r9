@@ -1,0 +1,207 @@
+Plan 09-18 — the RED: the std gate's programs as ELF64 on main's kernel; each leg under a kernel mutation
+=========================================================================================================
+
+Kept with the plan's summary.  Every run is one boot under KVM; no mutation was committed,
+and each was reverted to a git-clean tree after its boot.
+
+== 1. Step 5's toolchain on main's kernel (2026-12-06)
+
+The tree: 5f24203 (main) with step 5's change — the toolchain and the manifests' entries
+`.elf`, no kernel byte — in a worktree for the run.  The kernel: main's, which knows the
+a.out magic alone.  The gate: nix run .#boot-r9-std-x64; the driver types /bin/rhello first.
+
+    == r9 root:      <the RED worktree>
+    == kernel:       /nix/store/6xylkjc45v10x6xvpyzi18z3mxbkigb5-r9-kernel-x64-wip/kernel-x64.elf
+    == shape:        q35 accel=kvm cpu=host mem=1024M
+    == workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — and /bin/semrace — semacquire and semrelease under contention (the chain image's r9-built members)
+    == std: <the RED worktree>/target/std/x86_64/x86_64-unknown-r9/debug/rhello -> <the RED worktree>/target/std/x86_64/rhello.elf (316792 bytes)
+    image: x86_64/chain <the RED worktree>/target/images/x86_64/chain.paq sha256 f63d59e75845b0afe87df9b2c84a368b70f1518ee6fbbc6929f1601dff720f81 members 65
+    == step 3/3: the std leg (<the RED worktree>/gates/x86_64/std-r9.expect)
+    % std-r9-x64: TIMEOUT at stage: rhello-banner
+    error: std FAILED (the driver named the stage on stderr; capture: <the RED worktree>/target/gates/std-r9-x64/std-r9-x64.log)
+    (the gate's boot stages before it: 4 `stage ok` lines)
+
+The capture, as the driver kept it (target/gates/std-r9-x64/std-r9-x64.log):
+
+    % /bin/rhello
+    /bin/rhello: exec: bad a.out magic (not S_MAGIC amd64)
+    process 6 exited: "can't exec: exec: bad a.out magic (not S_MAGIC amd64)"
+    churngate: heap exit 2367744 33554432
+    %
+
+The kernel's words for an ELF on this kernel are the a.out reader's: it never looked past the
+magic.  Every other program of the gate would have said the same; the driver stops at the first.
+
+== 2. The leg alone, on the kernel this plan built (2026-12-07) — the baseline
+
+The tree: step 6's, uncommitted at the time (7f290b0 holds it).  The driver: the std gate's own
+prologue and its leg 4c3, and nothing between (R9_STD_DRIVER, through the gate's script),
+so the 37 stages are the boot's and the leg's.
+
+    == step 3/3: the std leg (/home/req/code/r9/target/ap-debug/e-quick/names/loose/elf-leg-only.expect)
+    elftest: PASS
+    elf-leg-only: ALL STAGES PASS — the image of an ELF64, its fault named through the symbols, and the 25 refusals by the kernel's words
+
+== 3. The first mutation — the page-in's leaf alone — did NOT turn the leg red
+
+fault.rs's `leaf_for` gave the rodata a writable leaf.  But a fork maps a child's copy of the page
+through `SegKind::pte` (proc.rs), which still said read-only, and elftest's writer is a forked
+child: its page was read-only, it died by name, and the leg passed.  A page's permission is stated
+twice on each architecture (finding 9).  The same mutation at both sites is section 4.
+
+    apply x64-rodata-rw x86_64/src/fault.rs:  1 file changed, 1 insertion(+), 1 deletion(-)
+        -        SegKind::Rodata => USER_DATA_RO,
+        +        SegKind::Rodata => USER_DATA_RW & !PTE_D,
+    revert x64-rodata-rw x86_64/src/fault.rs: clean
+    revert rc=0
+    elf-leg-only: ALL STAGES PASS — the image of an ELF64, its fault named through the symbols, and the 25 refusals by the kernel's words
+    == std PASS — capture retained at <scratch worktree>/target/gates/std-r9-x64/std-r9-x64.log
+    == boot-r9-std-x64 rc=0
+    --- the leg's lines under the mutation:
+    elftest: the rodata writer is pid 9
+    : unresolvable addr=0x20a6a8 pc=0x201740 write to read-only data pid=9 name=elftest
+    
+    elftest: the rodata writer died: 9 0 0 0 fault
+    elftest: the text writer is pid 10
+    lvable addr=0x201730 pc=0x201720 write pid=10 name=elftest
+    
+    elftest: the text writer died: 10 0 0 0 fault
+    elftest: the data runner is pid 11
+    t: unresolvable addr=0x20f000 pc=0x20f000 access pid=11 name=elftest
+    
+    elftest: the data runner died: 11 0 0 0 fault
+    elftest: PASS
+    elftest: refuse tls ok: the child said 23 0 0 0 'exec: the image has thread-local storage (PT_TLS)'
+    elftest: 25 of 25 refusals by the kernel's words
+    elftest: PASS
+
+== 4. The rodata mapped writable, x86_64 — both sites that state the permission
+
+`fault.rs::leaf_for` and `proc.rs::SegKind::pte`.  The writer comes back, the parent says so:
+
+    apply x64-rodata-rw:  2 files changed, 3 insertions(+), 2 deletions(-)
+        -        SegKind::Rodata => USER_DATA_RO,
+        +        SegKind::Rodata => USER_DATA_RW & !PTE_D,
+        -            SegKind::Rodata | SegKind::AttachedReadOnly => PTE_USER_DATA & !PTE_RW,
+        +            SegKind::AttachedReadOnly => PTE_USER_DATA & !PTE_RW,
+        +            SegKind::Rodata => PTE_USER_DATA,
+    revert x64-rodata-rw: clean
+    revert rc=0
+    % std-r9-x64: TIMEOUT at stage: elf-rodata-fault
+    error: std FAILED (the driver named the stage on stderr; capture: <scratch worktree>/target/gates/std-r9-x64/std-r9-x64.log)
+    == boot-r9-std-x64 rc=1
+    --- the leg's lines under the mutation:
+    elftest: the rodata writer is pid 9
+    elftest: FAIL the rodata writer came back: the image let it
+    elftest: the rodata writer died: 9 0 0 0 'came back'
+    elftest: the text writer is pid 10
+    user fault: unresolvable addr=0x201730 pc=0x201720 write pid=10 name=elftest
+    
+    elftest: the text writer died: 10 0 0 0 fault
+    elftest: the data runner is pid 11
+    user fault: unresolvable addr=0x20f000 pc=0x20f000 access pid=11 name=elftest
+    
+    elftest: the data runner died: 11 0 0 0 fault
+    elftest: FAIL
+
+== 5. The data mapped executable, x86_64
+
+`fault.rs::leaf_for` and `proc.rs::SegKind::pte`.  The runner comes back:
+
+    apply x64-data-exec:  2 files changed, 2 insertions(+)
+        +        SegKind::Data => USER_DATA_RW & !PTE_D & !PTE_NX,
+        +            SegKind::Data => PTE_USER_DATA & !PTE_NX,
+    revert x64-data-exec: clean
+    revert rc=0
+    % std-r9-x64: TIMEOUT at stage: elf-data-fault
+    error: std FAILED (the driver named the stage on stderr; capture: <scratch worktree>/target/gates/std-r9-x64/std-r9-x64.log)
+    == boot-r9-std-x64 rc=1
+    --- the leg's lines under the mutation:
+    elftest: the rodata writer is pid 9
+    user fault: unresolvable addr=0x20a6a8 pc=0x201740 write to read-only data pid=9 name=elftest
+    std-r9-x64: stage ok — elf-rodata-fault
+    elftest: the rodata writer died: 9 0 0 0 fault
+    elftest: the text writer is pid 10
+    user fault: unresolvable addr=0x201730 pc=0x201720 write pid=10 name=elftest
+    std-r9-x64: stage ok — elf-text-fault
+    elftest: the text writer died: 10 0 0 0 fault
+    elftest: the data runner is pid 11
+    elftest: the data runner died: 11 0 0 0 'came back'
+    elftest: FAIL
+
+== 6. A PT_TLS header skipped by the reader
+
+`port/src/elf.rs`: `PT_TLS => return Ok(None)`.  24 of 25:
+
+    apply tls-accepted:  1 file changed, 1 insertion(+), 1 deletion(-)
+        -        PT_TLS => return Err("exec: the image has thread-local storage (PT_TLS)"),
+        +        PT_TLS => return Ok(None),
+    revert tls-accepted: clean
+    revert rc=0
+    % std-r9-x64: TIMEOUT at stage: elf-refuse-tls
+    error: std FAILED (the driver named the stage on stderr; capture: <scratch worktree>/target/gates/std-r9-x64/std-r9-x64.log)
+    == boot-r9-std-x64 rc=1
+    --- the leg's lines under the mutation:
+    elftest: the rodata writer is pid 9
+    user fault: unresolvable addr=0x20a6a8 pc=0x201740 write to read-only data pid=9 name=elftest
+    
+    elftest: the rodata writer died: 9 0 0 0 fault
+    elftest: the text writer is pid 10
+    user fault: unresolvable addr=0x201730 pc=0x201720 write pid=10 name=elftest
+    
+    elftest: the text writer died: 10 0 0 0 fault
+    elftest: the data runner is pid 11
+    user fault: unresolvable addr=0x20f000 pc=0x20f000 access pid=11 name=elftest
+    
+    elftest: the data runner died: 11 0 0 0 fault
+    elftest: PASS
+    elftest: refuse tls FAIL: the child said 23 0 0 0 'elftest ran: the image was not refused'
+    elftest: 24 of 25 refusals by the kernel's words
+    elftest: FAIL
+
+== 7. The rodata mapped writable, aarch64 — through the swap gate, its leg last
+
+`fault.rs::page_entry` and `proc.rs::SegKind::entry`, one boot.  The swap readings before the leg
+passed; the leg's lines and the gate's wedge report (whose `argv=` carries the argv's
+terminating NUL to the console — shown here as \x00; the summary's finding 12):
+
+    apply a64-rodata-rw:  2 files changed, 3 insertions(+), 1 deletion(-)
+        +        SegKind::Rodata => Entry::rw_user_data(),
+        -            SegKind::Rodata | SegKind::AttachedReadOnly => Entry::ro_user_data(),
+        +            SegKind::AttachedReadOnly => Entry::ro_user_data(),
+        +            SegKind::Rodata => Entry::rw_user_data(),
+    revert a64-rodata-rw: clean
+    revert rc=0
+    swap-r9: FAIL (elf-rodata-fault) — timed out
+    error: swap-r9 FAILED (capture: <scratch worktree>/target/gates/swap-r9/swap-r9.log)
+    == boot-r9-swap rc=1
+    --- the leg's lines under the mutation:
+    elftest: the rodata writer is pid 86
+    elftest: FAIL the rodata writer came back: the image let it
+    elftest: the rodata writer died: 86 0 0 0 'came back'
+    elftest: the text writer is pid 87
+    user fault: unresolvable class=15 addr=0x10a44 pc=0x10a3c write pid=87 name=elftest
+    
+    wedgedbg: pid=85 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=elftest parent=5 argv=/bin/elftest\x00
+    
+    wedgedbg: pid=87 state=Running cons_wait=false blocked_in_kernel=false sleep_until=0 name=elftest parent=85 argv=
+    
+    elftest: the text writer died: 87 0 0 0 fault
+    elftest: the data runner is pid 88
+    user fault: unresolvable class=15 addr=0x1d000 pc=0x1d000 fetch pid=88 name=elftest
+    
+    wedgedbg: pid=85 state=Blocked cons_wait=false blocked_in_kernel=true sleep_until=0 name=elftest parent=5 argv=/bin/elftest\x00
+    
+    wedgedbg: pid=88 state=Running cons_wait=false blocked_in_kernel=false sleep_until=0 name=elftest parent=85 argv=
+    
+    elftest: the data runner died: 88 0 0 0 fault
+    elftest: FAIL
+
+== 8. The symbol source a stripped copy of the ELF — no kernel change
+
+R9_STD_ELF named a `strip`'d copy of the elftest.elf the image had staged; the image itself was
+the real one.  The leg's stages through elf-prompt pass; the driver's symbolize fails:
+
+    % std-r9-x64: stage ok — elf-prompt
+    std-r9-x64: symbolize failed on <a stripped copy of the ELF>: <a stripped copy of the ELF>: symbolize: the file has no symbol table (build it with `strip = "none"`)
+    error: std FAILED (the driver named the stage on stderr; capture: <scratch worktree>/target/gates/std-r9-x64/std-r9-x64.log)

@@ -62,7 +62,7 @@ The layout is a published cross-repo contract, gated at build time in two layers
 The proc/exec/fault spine is compiled into every build config; 04-05 wired the runtime path (`--config virtexec` = `dev = ["exec"]`): after IRQ arming + unmask, `exec_bootstrap` mounts the initrd paqfs as **devroot** (`port/src/devroot.rs` — attach/walk/open/read/stat over the stateless reader, D-15), sources `/init` through it (walk → open OEXEC — one mechanism), builds the first proc, and `exec_into`s it.  Then the D-10 teardown: the proc's fully-built root table replaces the TTBR0 identity map (`vm::switch(_, RootPageTableType::User)` — closes Phase-3 WR-01; the identity map now exists only for the pre-MMU→MMU transition), the immediate `exec: ttbr0 switched, console alive` print proves all runtime MMIO is TTBR1-side, and `trap::trap_return(frame)` erets into EL0 from the seeded forkret frame.  Serial evidence on the virtexec profile: banner → `initrd: start=…` → `paqfs:` root entries → `ctr_el0: 0x…` (the probed cache geometry) → `devroot: /init open` → `exec: entering EL0 pc=… sp=…` → ttbr0 proof → demand-fault markers → the staged init's syscalls (04-06's real dispatch — see below).  The D-12 experiments (the raspi-gated user-table singleton init and the syscall-exit experiment) are deleted — git history preserves them.
 
 - **Process scaffolding** (`aarch64/src/proc.rs`): `Proc` carries its own 16 KiB kernel stack, its own root page table (one pagealloc'd page per process with the recursive slot-511 self-entry — the pre-04-05 `USER_PAGETABLE` singleton was deleted in 261103-p64, having been dead since the per-process era), a 16-slot fd table, a mapping log (per-mapping va/phys/size/kind for rfork-copy/exit-free), the stashed trap frame pointer, and note/wait/errstr slots.  `PROC_TABLE` is a fixed 8-proc array behind the MCS-lock idiom, taken only briefly in process/boot context — never across the fault handler.  Trap-context code reaches the current proc via `proc::current()`'s `ProcGuard` (261103-p64: the raw-pointer deref lives only in the guard's Deref/DerefMut behind the single-CPU/IRQ-masked invariant; the pointer itself is an `AtomicPtr`, written in process/boot context only).
-- **a.out loader** (`aarch64/src/exec.rs`): parses the big-endian Plan 9 header (R_MAGIC arm64 `0x8C47`, 40-byte HDR_MAGIC form, real entry the BE u64 at bytes 32..39) and validates the donor sysexec check set — entry inside text, text+data+bss below USTOP — before any mapping exists.  Exec maps EXACTLY two eager pages (demand-fault-everything, D-09): the top-of-stack seed page and a zeroed Tos page below it, written via their KZERO+PA kernel aliases (the proc's table is not active yet), with `[argc][argv0]…[nil]` + strings laid out per 9front's execregs.  A zeroed TrapFrame at `kstack_top - 288` (R0=tos, SP→user stack, PC=entry, PSR=0 EL0t, LR=0) is the forkret shape: the normal trap-restore path `eret`s into EL0 from it, and the first instruction fetch faults.  r9 owns the user address-space policy (D-11): USTACKTOP = `0x0000_8000_0000_0000`, 16 MiB stack bound, USTOP below it; text/data VAs come from the 7l-fixed header (text maps from 0x10000 with the header included, data at the 64K-aligned VA above text).
+- **a.out loader** (`aarch64/src/exec.rs`; since plan 09-18 a static ELF64's reader beside it, `port/src/elf.rs` — the image table's subsection under the userland): parses the big-endian Plan 9 header (R_MAGIC arm64 `0x8C47`, 40-byte HDR_MAGIC form, real entry the BE u64 at bytes 32..39) and validates the donor sysexec check set — entry inside text, text+data+bss below USTOP — before any mapping exists.  Exec maps EXACTLY two eager pages (demand-fault-everything, D-09): the top-of-stack seed page and a zeroed Tos page below it, written via their KZERO+PA kernel aliases (the proc's table is not active yet), with `[argc][argv0]…[nil]` + strings laid out per 9front's execregs.  A zeroed TrapFrame at `kstack_top - 288` (R0=tos, SP→user stack, PC=entry, PSR=0 EL0t, LR=0) is the forkret shape: the normal trap-restore path `eret`s into EL0 from it, and the first instruction fetch faults.  r9 owns the user address-space policy (D-11): USTACKTOP = `0x0000_8000_0000_0000`, 16 MiB stack bound, USTOP below it; text/data VAs come from the 7l-fixed header (text maps from 0x10000 with the header included, data at the 64K-aligned VA above text).
 - **Demand-fault handler** (`aarch64/src/fault.rs`): trap()'s EC split routes lower-EL instruction/data aborts (EC 0x20/0x24) to `user_fault(frame, esr, far)` — ESR/FAR read live at trap entry, never frame fields.  The faultarm64 class table routes translation/access-flag/permission/TLB-conflict to the demand path; text/data pages are read from the proc's paqfs byte source at byte granularity (text file offset = pageVA − 0x10000; data = (pageVA − data_va) + 40 + textsize) and written THROUGH the user VA (the faulting process's TTBR0 is live — no aliasing, no PAN on cortex-a72), followed by the CTR_EL0-derived `DC CVAU` → `DSB ISH` → `IC IVAU` → `DSB ISH` → `ISB` sequence on the user VA after every text page-in (geometry always discovered, never hardcoded).  bss/stack/tos faults map zero pages; stack growth is bounded at 16 MiB; a fault on an already-mapped page or outside all segments kills the process loudly (print + Moribund + park), and a kernel-context FAR panics loudly (T-04-09).  Evidence markers (`fault: text page-in va=…`, `fault: data page-in va=…`, `fault: stack growth va=…`) prove demand paging on serial.  Page-ins CLAMP the file read to the segment's exact content end (04-06): the paqfs entry's length spans the whole file (syms included), and an unclamped read bled file bytes into the bss window of the last data page — exits()'s `onex[i].f` read `tas.s` as a function pointer before the clamp.  EC-0x15 SVCs route to the real dispatch (below); other EL0-origin sync exceptions take the faultnote-shaped kill path; the EL1-origin panic dump is unchanged.
 - **Syndrome decode** (`aarch64/src/registers.rs`): `EsrEl1IssDataAbort` (WnR = bit 6, write-not-read) + `DataFaultStatusCode` mirror the instruction-abort idiom, with lower-EL constructors; host unit tests pin both decoders.
 
@@ -73,7 +73,7 @@ The EC-0x15 SVC path is real now: `trap()` routes to `syscall::dispatch(frame)` 
 - **The measured table** (`aarch64/src/syscall.rs`): `static DISPATCH: [Option<fn>; 55]` over Harvey's frozen `sys.h` numbers 0–54.  The implemented set is exactly the 04-01 donor trace ({pwrite(51), open(14), pread(50), close(4), exits(8)}) plus the D-14 named core's EXEC(7) — zero guessed syscalls (the trace carries no brk_(24)/segbrk(12), so they stay None).  A None entry prints `syscall N unimplemented` and returns -1 — loud, never wedged (D-14).
 - **The user-pointer boundary (T-04-11 → T-p64-01, 261103-p64):** every user-VA argument — the Sargs block itself, buffers, path strings, the argv array and each pointed-to string — goes through the **`usermem` module** (`aarch64/src/usermem.rs`): `UserSlice`/`UserSliceMut`/`UserPtr`/`UserString` constructors FUSE `Proc::validate_user_range` (segment membership) with `fault::ensure_user_resident` (the 05-06 cold-buffer zero-page-in), so no call site can ever forget residency again; the raw slice/pointer materializations live ONLY inside usermem behind per-site SAFETY comments (the calling proc's TTBR0 is live in its syscall context).  **Model rule (locked):** this is the Plan 9 per-process route — each proc runs on its own root table with the kernel mapped, so a syscall accesses the caller's user VAs directly in-process; r9 has NO Linux-style separate-paging user/kernel split and no copy_from_user-class bounce layer, and none may be introduced (UserString's bounded NUL scan into an owned Vec is terminator semantics, not a paging model).  Two documented `validated_only` constructor variants preserve the pre-usermem validate-without-residency shape exactly where it existed (the Sargs block — resident by construction, the stub wrote through it — and NOTED's saved-ureg window — forced resident at delivery); UNSAFE-AUDIT.md flags the class.  Strings are copied out byte-wise with a bound (ERRMAX); EXEC's argv is bounded at 32 args × 128 bytes.
 - **Devices (D-15):** fd 0/1/2 are devcons chans preopened at proc construction.  devcons writes go byte-verbatim through the Console MCS lock + PL011 polled TX (`port::devcons::write_bytes` — no `\n`-cooking on the device path, so user-visible markers originate from the EL0 binary's own pwrite); reads drain a lock-free PL011 RX ring filled by the INTID-33 handler under `cfg(dev_exec)` (the Phase-3 echo stays under `cfg(not(dev_exec))`), returning 0 on empty — no blocking console-read this phase.  The timer tick's line is `cfg(not(dev_exec))`-gated (Pitfall 3), and since 2026-12-06 it is an `iprint!` ([console](#console)): no IRQ-context code ever takes the print lock once syscalls can print.  devroot chans read via the paqfs reader's `read_at`; OPEN resolves devroot names (component-wise walk from the root) plus the literal `cons`/`#c/cons`; pread/pwrite offset -1 is the streaming channel offset (Pitfall 7 — Harvey libc `write()` IS `pwrite(fd, buf, n, -1)`).
-- **EXEC** (`exec::exec_replace`, Plan 9 sysexec semantics): PARSE the new image's a.out header + the seed-fit precheck FIRST (any failure → -1/errstr with the old image intact), FREE the old user mappings second (each leaf entry cleared before its phys page returns to the allocator — a stale translation can never point at a recycled page), SEED third (fresh seed-stack + Tos pages, new segment records and byte source), then REWRITE THE LIVE TRAP FRAME in place (`seed_el0_entry`: R0 = tos, SP → new stack, PC = new entry, PSR = 0, LR = 0).  The dispatch return erets into the new image; success never returns to the old one.  The proc keeps its pid, kernel stack, root table, and fd table (fds survive exec).  The handler returns the new tos_va so dispatch's `frame.x0 = result` writeback agrees with the seeded x0 by construction.
+- **EXEC** (`exec::exec_replace`, Plan 9 sysexec semantics): PARSE the new image's header (an a.out's, or since plan 09-18 a static ELF64's program headers) + the seed-fit precheck FIRST (any failure → -1/errstr with the old image intact), FREE the old user mappings second (each leaf entry cleared before its phys page returns to the allocator — a stale translation can never point at a recycled page), SEED third (fresh seed-stack + Tos pages, new segment records and byte source), then REWRITE THE LIVE TRAP FRAME in place (`seed_el0_entry`: R0 = tos, SP → new stack, PC = new entry, PSR = 0, LR = 0).  The dispatch return erets into the new image; success never returns to the old one.  The proc keeps its pid, kernel stack, root table, and fd table (fds survive exec).  The handler returns the new tos_va so dispatch's `frame.x0 = result` writeback agrees with the seeded x0 by construction.
 - **EXITS** copies the optional message first, frees the proc's user pages + root-table page + kstack pages (the mapping log + the construction-recorded `kstack_pas`), marks Moribund, prints `process N exited: "msg"`; when no non-Moribund proc remains it prints `all user processes exited` and parks in the clean wfi halt (04-07 turns this into a reschedule).  The kstack/root-table free runs last — the handler executes on that kstack until the park, safe because nothing allocates afterwards in the single-process era.
 - **SC#2 execution gate:** `cargo xtask boot-test --arch aarch64 --config virtexec` asserts the ordered chain banner → `exec: entering EL0 pc=0x…` → `init: r9 EL0 alive` → `hello aarch64 harvey` (the committed Phase-2 bisect binary, sha256-pinned in the staging supply chain, printed via the real EL0 svc path) → `all user processes exited`, with an always-on negative scan (`panic`/`Unhandled interrupt` fails any non-panic profile).  The consolidated evidence log lives in Harvey at `.planning/phases/04-r9-userspace-exec-harvey-r9-abi/04-06-sc2-boot.log`.
 
@@ -233,8 +233,10 @@ Future Improvements:
 
 ## userland — a program with std
 
-A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
-(Phase 9, plan 09-01).  It is upstream `std` plus an overlay:
+A Rust program using ordinary `std` runs on r9 as a static ELF64
+(Phase 9, plan 09-01; the format itself since plan 09-18 — before it a
+Plan 9 `a.out` that a converter made).  It is upstream `std` plus an
+overlay:
 
 - **The target** (`sys/src/libstd_r9/targets/x86_64-unknown-r9.json`):
   `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
@@ -485,10 +487,12 @@ A Rust program using ordinary `std` runs on r9 as a Plan 9 `a.out`
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
   by `__CARGO_TESTS_ONLY_SRC_ROOT`), the link layout `ld/x86_64-r9-user.ld`
   passed to the final crate only — `--bin <program>`: the arguments after
-  `--` reach one target, and a port is a library and a binary — and
-  `xtask/src/elf2aout.rs` — the ELF's
-  code and read-only data from INITTEXT as the text, the data on the 2 MiB
-  boundary the kernel maps it at.
+  `--` reach one target, and a port is a library and a binary — and,
+  until plan 09-18, `xtask/src/elf2aout.rs`, the ELF's code and read-only
+  data from INITTEXT as the text, the data on the 2 MiB boundary the
+  kernel maps it at.  Since plan 09-18 the ELF64 the link leaves is the
+  program (`target/std/<arch>/<program>.elf`, its symbols and no DWARF),
+  which the kernel loads itself — the last subsection below.
   cargo hands rustc `--cap-lints allow` for every crate `-Zbuild-std`
   rebuilds, so the build runs the xtask binary as `RUSTC_WRAPPER` and
   takes the cap off the `std` crate's command alone: the overlay's
@@ -856,12 +860,90 @@ aarch64 in its smoke gate.
   leg for the family): no std, its own `_start` (the overlay's `rt.rs`
   without the runtime), the overlay's `raw.rs` included by path.  `cargo
   xtask std` builds a program whose root says `#![no_std]` against `core`
-  alone, by the same three steps; `elf2aout` takes a program with no
-  writable static (its data and bss are empty).  The std gate's ten
+  alone, by the same three steps (when the converter existed it took a
+  program with no writable static, its data and bss empty; an ELF64 has
+  no such limit, and `elftest` carries both).  The std gate's ten
   `segtest-*` stages: a stack with a read-only guard at its foot, the
   guard reads and the stack keeps a write, a child dies by name on the
   guard and is reaped, `segfree`'s zeros, a shared segment shows a
   child's write, the three refusals, detach.
+
+### The image table and native ELF64 (Phase 9, plan 09-18)
+
+The owner's word of 2026-12-06 reversed the `a.out`-only decision: the
+Rust userland executes as ELF64, and the kernel loads it itself.  Plan
+9's `a.out` stays for Harvey's binaries; both come through one table.
+
+- **The table (`port/src/image.rs`, `#![forbid(unsafe_code)]`).**  A
+  process image is at most sixteen loadable segments —
+  `{ va, mem_len, file_off, file_len, exec, write }` — and the entry.
+  `Segments` carries it as `image`, with `heap` the one range a break
+  moves; the three ranges `text`, `data` and `bss` are gone, and an
+  a.out's bss is the heap.  A page is one frame: two segments may touch
+  it, and it then takes the permission of the segment that starts
+  highest and holds both segments' bytes — what cannot be one frame is
+  refused at exec, never mapped wrong.  Every consumer asks the table:
+  `classify` (a page's kind, and what it reads), `cache_key` (a whole
+  read-only page of the image is every process's alike, keyed by its page
+  of the file; every other page is the process's own under a salted
+  key), `private_page_ranges` (the pages an RFMEM sweep and the
+  swapped-page move walk), `reach` (how far a syscall buffer may run on
+  from a byte of a load), `zero_span` (a writable load's zero pages,
+  where `segfree` frees), `page_ranges` and `taken_ranges` (what a
+  segattach and a new exec's division take as taken), `is_exec` (a note
+  handler's and a resumed pc's page).  An ELF's
+  heap begins at the page after the whole image (`heap_floor`).
+- **`SegKind::Rodata`** is the mapping log's kind 7 on both
+  architectures: read-only, not executable, file-backed, never swapped,
+  under the page cache's read-only class.  A write to it kills the
+  process as "a write to read-only data"; a kernel write into it through
+  a syscall buffer is refused as a write to text is ("usermem: write to
+  read-only data"), and a kernel read pages it in.
+- **The reader (`port/src/elf.rs`, `#![forbid(unsafe_code)]`).**  The
+  kernel's whole knowledge of the format: the 64-byte header, the
+  program header table (at most 64, 16 loadable) and the loads they
+  name.  It reads no section table, no symbols and no relocations — a
+  shipped binary keeps its symbols for other readers.  Refused by name:
+  a short header; not an ELF64; not little-endian; a position-independent
+  executable (`ET_DYN`); not an executable; another machine; more than
+  64 program headers; a program header shorter than 56 bytes; and the
+  three header types r9 cannot honour — `PT_INTERP`, `PT_DYNAMIC` and
+  `PT_TLS`.
+- **The exec.**  `read_image` tells an ELF64 by `\x7fELF` ahead of the
+  a.out magic, reads the header and then each program header through
+  the backing's window one at a time (a short read is "exec: truncated
+  binary"), and hands the loads to `Image::new`, sorted by address.  It
+  refuses, by name and before any page is mapped: no segments, more than
+  sixteen loads, an empty segment, more file bytes than room, a segment
+  both writable and executable, a load at or above `USTOP`, a truncated
+  binary, a read-only load whose file offset and address disagree modulo
+  the page, loads that overlap, loads that share a page and disagree,
+  two read-only loads that map one page of the file at two addresses, an
+  entry outside an executable segment, and a private page above 16 TiB
+  (the page cache's key holds 32 bits of page number).  Each load maps
+  with exactly its flags; aarch64 maps the private pages eagerly, as it
+  does for an a.out.
+- **The toolchain.**  The link layout
+  (`sys/src/libstd_r9/ld/<arch>-r9-user.ld`) begins the image at its
+  base on a page, leaves the ELF and program headers on a page no load
+  names, and gives the text, the rodata and the data+bss a page-aligned
+  load each; each example's profile says `debug = 0`, `strip = "none"`.
+  `cargo xtask symbolize <elf> <pc>…` reads `.symtab` by hand and names
+  an address with the symbol whose bytes hold it, as `name+0x…`.
+- **The leg.**  `elftest`, a raw program on both architectures, states
+  its own image — the data, the bss, the rodata, the heap from the page
+  after `_end` — and each permission by a child's kill, the kernel's
+  line matched by the pid the program printed; the gate names the
+  fault's pc through the symbols (`elftest::write_rodata`);
+  `elftest refuse /bin/elftest` requires the kernel's words for each of
+  25 malformed copies of itself and runs the unpatched copy from the
+  same directory.  The std gate's leg 4c3 and the last leg of aarch64's
+  swap gate.
+- **What the bytes depend on.**  Two checkouts of one commit do not
+  build the same program: cargo hands the crate another `-C metadata`
+  under `-Zbuild-std` in another directory, so every symbol's crate
+  disambiguator differs, and the file with it (`09-18-SUMMARY.md`,
+  finding 11).  `symbolize` reads each file's own table.
 
 ## x86_64
 

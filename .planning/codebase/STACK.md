@@ -112,7 +112,7 @@ Harvey's C Plan 9 userland (and, since Phase 9, Rust `std` programs) under QEMU.
 | `x86_64` | q35 platform: `platform/q35/{acpi,lapic,ioapic,pci,mb2,dmar,timer,rtc,churngate,netgate}.rs`, `exec.rs`, `trap.rs`, `syscall.rs`, `smp.rs`, `fpu.rs`, `pagealloc.rs`, `directmap.rs` | `port` |
 | `aarch64` | platform tree `platform/{virt,raspi3b,raspi4b}/`, GICv2/v3 (`platform/virt/gic/`), `exec.rs`, `trap.rs`, `syscall.rs`, `vm.rs`, `pre_mmu/` | `port` |
 | `riscv64` | vestigial: `l.S`, `sbi.rs`, `uart16550.rs` | `port`, `sbi-rt` |
-| `xtask` | host task runner + lib (`config`, `image`, `harvey`, `gate`, `pcap`, `uregcheck`, `lintcontract`, `miri`, `test9p`, `std_build`, `std_overlay`, `elf2aout`, `rforkh`) | `clap`, `serde`, `toml`, `target-lexicon` |
+| `xtask` | host task runner + lib (`config`, `image`, `harvey`, `gate`, `pcap`, `uregcheck`, `lintcontract`, `miri`, `test9p`, `std_build`, `std_overlay`, `symbolize`, `rforkh`) | `clap`, `serde`, `toml`, `target-lexicon` |
 
 **Build/Dev — the xtask pattern:**
 - `cargo xtask <cmd>` (alias in `.cargo/config.toml`). Subcommands (`xtask/src/main.rs`):

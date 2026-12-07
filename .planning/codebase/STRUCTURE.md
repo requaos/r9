@@ -89,7 +89,7 @@ r9/
 │   │   ├── gate.rs             # `cargo xtask gate` controller (rio golden invariant)
 │   │   ├── lintcontract.rs     # R1–R7 static scans, run by `cargo xtask test`
 │   │   ├── harvey.rs           # the ONE Harvey-tree resolver (R9_HARVEY_DIR precedence, realise-on-first-use, stamp check)
-│   │   ├── std_overlay.rs std_build.rs elf2aout.rs   # `cargo xtask std`
+│   │   ├── std_overlay.rs std_build.rs symbolize.rs   # `cargo xtask std`, `symbolize`
 │   │   ├── uregcheck.rs rforkh.rs test9p.rs miri.rs pcap.rs
 │   │   └── bin/r9-netdev-args.rs   # exported netdev argv emitter (flake input)
 │   ├── manifests/amd64/        # chain.toml cpu.toml auth.toml net.toml services.toml tier.toml churn.toml … (one per image)
@@ -129,7 +129,7 @@ r9/
 
 **`port/src/`:**
 - Purpose: every machine-independent kernel subsystem; the only crate both arch kernels share.
-- Contains: one `dev<name>.rs` per device; the namespace trio (`namec.rs`, `pgrp.rs`, `fdgrp.rs`) and `dat.rs`; kernel core (`mcslock.rs`, `smp.rs`, `sched.rs`, `palloc.rs`, `pagecache.rs`, `proclog.rs`, `framestore.rs`, `allocator.rs`, `globalalloc.rs`); the 9P2000.aead stack (`chan.rs` + `chan/`, `fid.rs`, `aead_loop.rs`); format parsers (`paqfs.rs`, `fdt.rs`); transport (`virtio.rs`, `netif.rs`, `devip/`).
+- Contains: one `dev<name>.rs` per device; the namespace trio (`namec.rs`, `pgrp.rs`, `fdgrp.rs`) and `dat.rs`; kernel core (`mcslock.rs`, `smp.rs`, `sched.rs`, `palloc.rs`, `pagecache.rs`, `proclog.rs`, `framestore.rs`, `allocator.rs`, `globalalloc.rs`); the 9P2000.aead stack (`chan.rs` + `chan/`, `fid.rs`, `aead_loop.rs`); format parsers (`paqfs.rs`, `fdt.rs`, `elf.rs`); the process image's table (`image.rs`); transport (`virtio.rs`, `netif.rs`, `devip/`).
 - Key files: `port/src/lib.rs` (the authoritative module list and forbid map), `port/src/dat.rs` (Chan + `DEV_*`), `port/src/namec.rs` (device registry), `port/src/smp.rs` (lock-rank table, `SmpArch`).
 
 **`x86_64/src/` and `aarch64/src/`:**
@@ -143,7 +143,7 @@ r9/
 - Key files: `x86_64/lib/kernel.ld`, `x86_64/lib/config_q35cpu.toml` (the CI clippy profile), `aarch64/lib/config_virtshell.toml` (the packaged kernel's profile), `aarch64/lib/virt-gicv2.dtb`.
 
 **`xtask/src/`:**
-- Purpose: the build system. `main.rs` is the clap front-end and step structs; `lib.rs` holds the shared types and the library modules (`config`, `harvey`, `image`, `lintcontract`, `std_*`, `elf2aout`, `uregcheck`, `rforkh`, `test9p`, `miri`) that both bins consume.
+- Purpose: the build system. `main.rs` is the clap front-end and step structs; `lib.rs` holds the shared types and the library modules (`config`, `harvey`, `image`, `lintcontract`, `std_*`, `symbolize`, `uregcheck`, `rforkh`, `test9p`, `miri`) that both bins consume.
 - Key files: `xtask/src/config.rs` (profile schema → cfg/qemu argv), `xtask/src/image.rs` (manifest → paqfs), `xtask/src/lintcontract.rs` (the crate-boundary rules as tests).
 
 **`xtask/manifests/<objtype>/`:**
@@ -289,7 +289,7 @@ r9/
 ## Special Directories
 
 **`target/`:**
-- Purpose: cargo build output; kernel ELFs under `target/<triple>/<profile>/`; `target/images/<arch>/<image>.paq` (assembled images); `target/std/<arch>/<program>.aout` (std programs); `target/std-overlay/library` (the overlaid `std` sources); `target/gates/<name>/` (gate captures); `target/initrd-*.dtb` (patched DTB copies)
+- Purpose: cargo build output; kernel ELFs under `target/<triple>/<profile>/`; `target/images/<arch>/<image>.paq` (assembled images); `target/std/<arch>/<program>.elf` (r9-built programs, ELF64); `target/std-overlay/library` (the overlaid `std` sources); `target/gates/<name>/` (gate captures); `target/initrd-*.dtb` (patched DTB copies)
 - Generated: Yes
 - Committed: No (`.gitignore`)
 

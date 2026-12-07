@@ -40,6 +40,8 @@ Execute these five surgical tasks first to align HEAD (`900f58b`) with v3.0 and 
 | **Phase 7** | **Graphics:** 2D framebuffer, `devdraw`, `#G` VirtIO-GPU Venus (bits 0, 3, 4 + Capset 4), `draw(3)` host-blit bridge | Track P (`draw`/`rio`) | Hardware triangle rendered in `rio` window on QEMU. |
 | **Phase 8** | **Self-Hosting Rust Toolchain:** `rustc` + `rust-lld` + vendored APEX + `elf2aout` (zero `mmap`) | Phase 6, Track P | `r9` compiles its own kernel and core userland natively on `r9`. |
 
+**Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner ("I want to reverse my decision on only supporting `a.out` binaries, as we should execute our rust userland binaries as ELF64 natively for better metadata and debug handling"):** the `elf2aout` clause of the Phase 8 row is superseded. The kernel loads a static ELF64 natively (Phase 9's plan 09-18; Plan 9's `a.out` stays for Harvey's binaries, so the binary format is no longer `a.out` alone), so the self-hosted toolchain links ELF64 and wraps nothing. `rustc`'s whole-file metadata reads (zero `mmap`) stand.
+
 ---
 
 ## 3. Agentic Developer Operating Rules & Verification Protocol
