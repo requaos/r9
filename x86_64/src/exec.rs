@@ -259,11 +259,12 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
-/// The image's five ranges as a header places them — page-rounded text
-/// for the classifier, byte-exact data/bss ends (the aarch64 shape), the
-/// stack window and its Tos — in the order `Segments`'s fields take
-/// them: `[text, data, bss, stack, tos]`.  What an exec's division of
-/// the attached segments takes as the new image (plan 09-05).
+/// The image's five ranges as a header places them — page-rounded text,
+/// byte-exact data/bss ends (the aarch64 shape), the stack window and
+/// its Tos — in the order `Segments`'s fields take them:
+/// `[text, data, bss, stack, tos]`.  The table beside them is what the
+/// exec asks (plan 09-18); the ranges stand until the last consumers
+/// cross to it.
 fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
     let text_end = round_up_pow2(aout.text_va + aout.text as usize, PAGE_SIZE_4K);
     let data_end = aout.data_va + aout.data as usize;
@@ -602,16 +603,17 @@ pub fn exec_replace(
     // their pages — off the log and out of the table here, so that
     // free_user_mappings never frees their frames, and back once the
     // new image's tables stand.
-    let image = image_ranges(&aout);
+    // The new image's segment map, built and validated while the old one
+    // still stands: nothing of it can fail after the free.
+    let mut segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
-    let (kept, released) = crate::sharedseg::prepare_exec_partition(proc, &attached, &image)?;
+    let (kept, released) =
+        crate::sharedseg::prepare_exec_partition(proc, &attached, &segments.image_ranges())?;
     let kept_count = kept.len();
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
-    // The new image's segment map, built and validated while the old one
-    // still stands: nothing of it can fail after the free.
-    let segments = aout_segments(&aout, backing.file_len(), kept)?;
+    segments.attached = kept;
     if !released.is_empty() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",

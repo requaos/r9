@@ -252,11 +252,11 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
-/// The image's five ranges as a header places them — page-rounded text
-/// for the classifier, byte-exact data/bss ends, the stack window and
-/// its Tos — in the order `Segments`'s fields take them:
-/// `[text, data, bss, stack, tos]`.  What an exec's division of the
-/// attached segments takes as the new image (plan 09-05).
+/// The image's five ranges as a header places them — page-rounded text,
+/// byte-exact data/bss ends, the stack window and its Tos — in the
+/// order `Segments`'s fields take them: `[text, data, bss, stack, tos]`.
+/// The table beside them is what the exec asks (plan 09-18); the ranges
+/// stand until the last consumers cross to it.
 fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
     let text_end = (aout.text_va + aout.text as usize).next_multiple_of(PAGE_SIZE_4K);
     let data_end = aout.data_va + aout.data as usize;
@@ -312,17 +312,17 @@ fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -
 }
 
 /// Record the segment map + the demand-page byte source + the proc name,
-/// eagerly map data+bss, then seed the two eager stack-side pages.
-/// Shared by first-exec (exec_into) and image replacement (exec_replace);
-/// returns (user_sp, tos_va).  `segments` carries the attached segments
-/// the new image leaves in place — empty for a first exec, the survivors
-/// of exec's division for a replacement (plan 09-05).
+/// eagerly map the image's private pages, then seed the two eager
+/// stack-side pages.  Shared by first-exec (exec_into) and image
+/// replacement (exec_replace); returns (user_sp, tos_va).  `segments`
+/// carries the attached segments the new image leaves in place — empty
+/// for a first exec, the survivors of exec's division for a replacement
+/// (plan 09-05).
 fn install_image(
     proc: &mut Proc,
     source: ByteSource,
     name: &str,
     args: &[&[u8]],
-    aout: &AoutHeader,
     segments: Segments,
 ) -> Result<(usize, usize)> {
     // Record the segment map and the byte source.
@@ -343,77 +343,120 @@ fn install_image(
     proc.exec_gen = proc.exec_gen.wrapping_add(1);
 
     // Map the
-    // data+bss pages EAGERLY.  7c places string literals and statics in
-    // data, and a real binary (boot(8)) passes them to syscalls without any
-    // prior EL0 touch — early measured binaries never showed this
-    // because libc fmt read their buffers to format them ("always resident
-    // by call time").  validate_user_range is a membership check and
-    // nested demand-paging from syscall context is forbidden, so an
-    // unread literal page aborted at EL1h.  Eager data+bss residency is the
-    // resolution that keeps BOTH rules: no nested paging anywhere, and
-    // the demand-paged set is unchanged — text, stack and Tos stay
-    // demand-paged.
-    map_data_bss_eager(proc, &source, aout)?;
+    // image's private pages EAGERLY — every writable load's, and the
+    // heap's (plan 09-18: the table's to say; until this, the data
+    // range's pages and the bss range's).  7c places string literals and
+    // statics in data, and a real binary (boot(8)) passes them to
+    // syscalls without any prior EL0 touch — early measured binaries
+    // never showed this because libc fmt read their buffers to format
+    // them ("always resident by call time").  validate_user_range is a
+    // membership check and nested demand-paging from syscall context is
+    // forbidden, so an unread literal page aborted at EL1h.  Eager
+    // residency of the private pages is the resolution that keeps BOTH
+    // rules: no nested paging anywhere, and the demand-paged set is
+    // unchanged — text, the image's other read-only pages, the stack and
+    // the Tos stay demand-paged.
     proc.text_source = Some(source);
+    map_private_eager(proc)?;
 
     // SEED: the two eager stack-side pages — the top-of-stack
     // seed page and the zeroed Tos page just below it.
     seed_user_pages(proc, args)
 }
 
-/// Eager data+bss mapping: zero-fill each page through its KZERO+PA
-/// kernel alias (the proc's table is INACTIVE at exec — the alias is the
-/// correct edit path, mirroring map_one_user_page),
-/// then clamp-write the data segment's file content (byte-exact end —
-/// the file's trailing syms bytes must never bleed
-/// into the bss-sharing tail).  The pages are logged (SegKind::Data/Bss)
-/// so rfork's copy and exit's free cover them like any other mapping.
-/// Reads ride the proc's byte source (the backing abstraction —
-/// paqfs image window or the staged devmnt buffer).
-fn map_data_bss_eager(proc: &mut Proc, source: &ByteSource, aout: &AoutHeader) -> Result<()> {
-    let data_end = aout.data_va + aout.data as usize;
-    let bss_end = data_end + aout.bss as usize;
-    let data_file_base = HDR_SIZE as u64 + aout.text;
-    let mut page_va = aout.data_va;
-    let data_pages_end = data_end.next_multiple_of(PAGE_SIZE_4K);
-    while page_va < data_pages_end {
-        // MEM-15: initialised data starts READ-ONLY (EL0 and EL1); the first
-        // write fault promotes it to AllRw and marks it dirty.  The bytes are
-        // written through the kernel KZERO+PA alias, never a writable user
-        // mapping.
-        let pa = map_one_user_page(proc, page_va, Entry::ro_user_data(), SegKind::Data)?;
-        let clamp = data_end.saturating_sub(page_va).min(PAGE_SIZE_4K);
-        if clamp > 0 {
-            let file_off = data_file_base + (page_va - aout.data_va) as u64;
-            // SAFETY: pa was just allocated + mapped at KZERO+PA in the
-            // kernel table by map_one_user_page above; clamp bytes lie
-            // inside the page.
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut(physaddr_as_ptr_mut_offset_from_kzero::<u8>(pa), clamp)
-            };
-            source.read_at(file_off, dst).map_err(|_| "exec: data page-in read failed")?;
-        }
-        // MEM-16: register the untouched page as droppable (evictable under
-        // pressure until the first write).  The reverse-map entry goes in
-        // BEFORE the frame: once the frame is cached it is droppable, and
-        // an evictor finding no entry would treat it as unmapped and free
-        // it under this proc (the mapping and its record are already in
-        // place above).
-        if let Some(cache) = crate::pagealloc::page_cache() {
-            let key = crate::proc::data_page_key(source.image_id, proc.pid, proc.exec_gen, page_va);
-            let entry = port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va };
-            cache.add_rmap(key, entry);
-            if cache.register_untouched_data(key, pa).is_err() {
-                cache.remove_rmap(key, entry);
+/// One page exec maps eagerly: zeros, or the bytes a writable page
+/// reads from the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EagerPage {
+    Zeros,
+    Data(port::image::PageRead),
+}
+
+/// What exec maps eagerly, in address order: every private page of the
+/// image ([`port::image::Image::private_page_ranges`]: each writable
+/// load's, and the heap's) with what the table says it reads.  A page
+/// that reads nothing is zeros — a writable load's zero tail, or the
+/// heap's.  A page two loads share takes the later load's permission
+/// ([`port::image::Image::page`]); when that is read-only, the page is
+/// the fault path's like any other of the image, and is none of this
+/// walk's.
+fn eager_pages(segments: &Segments) -> impl Iterator<Item = (usize, EagerPage)> + '_ {
+    use port::image::ImageKind;
+    segments
+        .image
+        .private_page_ranges(&segments.bss)
+        .flat_map(|range| (range.start()..range.end()).step_by(PAGE_SIZE_4K))
+        .filter_map(|page_va| match segments.image.page(page_va) {
+            None | Some(port::image::PageInfo { kind: ImageKind::Bss, .. }) => {
+                Some((page_va, EagerPage::Zeros))
+            }
+            Some(port::image::PageInfo { kind: ImageKind::Data, read }) => {
+                Some((page_va, EagerPage::Data(read)))
+            }
+            Some(port::image::PageInfo { kind: ImageKind::Exec | ImageKind::Rodata, .. }) => None,
+        })
+}
+
+/// Eager mapping of the image's private pages: a page of zeros is mapped
+/// writable and logged (`SegKind::Bss`); a page holding file bytes is
+/// mapped through its KZERO+PA kernel alias (the proc's table is
+/// INACTIVE at exec — the alias is the correct edit path, mirroring
+/// map_one_user_page), zeroed, given what the table says it reads
+/// (byte-exact — a neighbouring load's bytes, or the file's trailing
+/// syms, must never bleed into it), and logged (`SegKind::Data`) so
+/// rfork's copy and exit's free cover them like any other mapping.
+/// Reads ride the proc's byte source (the backing abstraction — paqfs
+/// image window or the staged devmnt buffer).
+fn map_private_eager(proc: &mut Proc) -> Result<()> {
+    let Some(segments) = proc.segments.clone() else {
+        return Err("exec: eager mapping with no segments");
+    };
+    for (page_va, page) in eager_pages(&segments) {
+        match page {
+            EagerPage::Zeros => {
+                map_one_user_page(proc, page_va, Entry::rw_user_data(), SegKind::Bss)?;
+            }
+            EagerPage::Data(read) => {
+                // MEM-15: initialised data starts READ-ONLY (EL0 and EL1); the first
+                // write fault promotes it to AllRw and marks it dirty.  The bytes are
+                // written through the kernel KZERO+PA alias, never a writable user
+                // mapping.
+                let pa = map_one_user_page(proc, page_va, Entry::ro_user_data(), SegKind::Data)?;
+                // SAFETY: pa was just allocated + mapped at KZERO+PA in the
+                // kernel table by map_one_user_page above; the slice is exactly
+                // that one page.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        physaddr_as_ptr_mut_offset_from_kzero::<u8>(pa),
+                        PAGE_SIZE_4K,
+                    )
+                };
+                dst.fill(0);
+                let source =
+                    proc.text_source.as_ref().ok_or("exec: data page-in with no byte source")?;
+                source
+                    .read_at(read.file_off, &mut dst[read.into..read.into + read.len])
+                    .map_err(|_| "exec: data page-in read failed")?;
+                // MEM-16: register the untouched page as droppable (evictable under
+                // pressure until the first write).  The reverse-map entry goes in
+                // BEFORE the frame: once the frame is cached it is droppable, and
+                // an evictor finding no entry would treat it as unmapped and free
+                // it under this proc (the mapping and its record are already in
+                // place above).
+                if let Some(cache) = crate::pagealloc::page_cache() {
+                    let key =
+                        segments.image.cache_key(source.image_id, proc.pid, proc.exec_gen, page_va);
+                    if let Some(key) = key {
+                        let entry =
+                            port::pagecache::RmapEntry { proc_slot: proc.rmap_slot(), page_va };
+                        cache.add_rmap(key, entry);
+                        if cache.register_untouched_data(key, pa).is_err() {
+                            cache.remove_rmap(key, entry);
+                        }
+                    }
+                }
             }
         }
-        page_va += PAGE_SIZE_4K;
-    }
-    let bss_pages_end = bss_end.next_multiple_of(PAGE_SIZE_4K);
-    let mut page_va = data_pages_end;
-    while page_va < bss_pages_end {
-        map_one_user_page(proc, page_va, Entry::rw_user_data(), SegKind::Bss)?;
-        page_va += PAGE_SIZE_4K;
     }
     Ok(())
 }
@@ -436,7 +479,7 @@ pub fn exec_into(
     let aout = read_aout(&backing)?;
     let segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = install_image(proc, source, name, args, &aout, segments)?;
+    let (user_sp, tos_va) = install_image(proc, source, name, args, segments)?;
 
     // The forkret-shaped frame at kstack_top - 288 (the published TrapFrame
     // stride): R0 = tos, SP = seeded user stack, PC = entry, PSR = 0 (EL0t),
@@ -574,16 +617,17 @@ pub fn exec_replace(
     // their pages — off the log and out of the table here, so that
     // free_user_mappings never frees their frames, and back once the
     // new image's tables stand.
-    let image = image_ranges(&aout);
+    // The new image's segment map, built and validated while the old one
+    // still stands: nothing of it can fail after the free.
+    let mut segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
-    let (kept, released) = crate::sharedseg::prepare_exec_partition(proc, &attached, &image)?;
+    let (kept, released) =
+        crate::sharedseg::prepare_exec_partition(proc, &attached, &segments.image_ranges())?;
     let kept_count = kept.len();
     crate::swap_arch::ensure_kept_private_attached_resident(proc, &kept)?;
     let kept_records = proc.detach_attached_pages(&kept);
-    // The new image's segment map, built and validated while the old one
-    // still stands: nothing of it can fail after the free.
-    let segments = aout_segments(&aout, backing.file_len(), kept)?;
+    segments.attached = kept;
     if !released.is_empty() {
         port::println!(
             "exec: releasing {} attached segment(s), keeping {}",
@@ -635,7 +679,7 @@ pub fn exec_replace(
     // so the process dies loudly via the exit tail (the fault-kill
     // shape — the parent reaps the wait record like any other death).
     let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
-    let (user_sp, tos_va) = match install_image(proc, source, name, args, &aout, segments) {
+    let (user_sp, tos_va) = match install_image(proc, source, name, args, segments) {
         Ok(v) => v,
         Err(msg) => {
             println!("exec: post-free seed failed ({msg}) — killing pid {}", proc.pid);
@@ -981,11 +1025,12 @@ mod shebang_tests {
 #[cfg(test)]
 mod table_tests {
     use super::{
-        HDR_SIZE, INITTEXT, R_MAGIC_AARCH64, SegKind, TEXT_MAP_BASE, aout_segments, parse_aout,
+        EagerPage, HDR_SIZE, INITTEXT, R_MAGIC_AARCH64, SegKind, TEXT_MAP_BASE, aout_segments,
+        eager_pages, parse_aout,
     };
     use alloc::vec::Vec;
     use port::image::{ImageKind, PageRead};
-    use port::mem::PAGE_SIZE_4K;
+    use port::mem::{PAGE_SIZE_4K, VirtRange};
 
     /// Build a synthetic 40-byte a.out header: magic/text/data/bss/syms
     /// BE u32s, the vestigial entry u32 at 20, spsz/pcsz at 24/28, and
@@ -1131,6 +1176,107 @@ mod table_tests {
                 );
                 page += PAGE_SIZE_4K;
             }
+        }
+    }
+
+    /// Plan 09-18: what exec maps eagerly is the table's to say — every
+    /// private page in address order, with the bytes each reads: a
+    /// writable load beginning in a read-only load's last page (the page
+    /// reads both loads' bytes, one run of the image), the zero tail
+    /// after its file bytes, a second load whose file bytes end inside a
+    /// page, the heap's pages — and no page of a read-only load's, nor
+    /// the page a writable load shares with a read-only one above it,
+    /// which is the fault path's.
+    #[test]
+    fn the_eager_pages_are_the_tables_private_pages() {
+        let base = 0x1000_0000usize;
+        let h = aout_header(R_MAGIC_AARCH64, 0x1000, 0x100, 0x100, 0, INITTEXT as u64);
+        let a = parse_aout(&h).expect("the header parses");
+        let mut s =
+            aout_segments(&a, HDR_SIZE as u64 + 0x1100, Vec::new()).expect("the table stands");
+        let load = |va: usize, mem_len: usize, file_off: usize, file_len: usize, write: bool| {
+            port::image::ImageSeg { va, mem_len, file_off, file_len, exec: va == base, write }
+        };
+        s.image = port::image::Image::new(
+            &[
+                load(base, 0x800, 0, 0x800, false),
+                load(base + 0x1000, 0x4a0, 0x1000, 0x4a0, false),
+                load(base + 0x14a0, 0xd00, 0x14a0, 0xb60, true),
+                load(base + 0x4000, 0x1a00, 0x3000, 0x180, true),
+                load(base + 0x7000, 0x4a0, 0x5000, 0x4a0, true),
+                load(base + 0x74a0, 0x460, 0x54a0, 0x460, false),
+            ],
+            base,
+            0x6000,
+            usize::MAX,
+        )
+        .unwrap();
+        s.bss = VirtRange::with_end(base + 0x6000, base + 0x6100);
+        let pages: Vec<(usize, EagerPage)> = eager_pages(&s).collect();
+        assert_eq!(
+            pages,
+            vec![
+                (
+                    base + 0x1000,
+                    EagerPage::Data(PageRead { into: 0, file_off: 0x1000, len: 0x1000 })
+                ),
+                (base + 0x2000, EagerPage::Zeros),
+                (
+                    base + 0x4000,
+                    EagerPage::Data(PageRead { into: 0, file_off: 0x3000, len: 0x180 })
+                ),
+                (base + 0x5000, EagerPage::Zeros),
+                (base + 0x6000, EagerPage::Zeros),
+            ]
+        );
+    }
+
+    /// Plan 09-18: for an a.out the eager pages are what exec always
+    /// mapped — the data range's pages to its page-rounded end, each with
+    /// the file bytes it holds, then the bss range's to its page-rounded
+    /// end — for the shapes the classify pin reads.
+    #[test]
+    fn an_aouts_eager_pages_are_its_data_and_bss_pages() {
+        for (text, data, bss) in [
+            (0x1000u32, 0x100u32, 0x80u32),
+            (0x1234, 0x1800, 0x1000),
+            (0x1000, 0, 0),
+            (0x1000, 0, 0x8000),
+            (0x1000, 0x800, 0),
+            (0x1000, 0x800, 0x100),
+            (0x1fffd8, 0x1234, 0x100),
+            (0x8000, 0x1000, 0x1000),
+            (0x8001, 0x2001, 0x2001),
+        ] {
+            let h = aout_header(R_MAGIC_AARCH64, text, data, bss, 0, INITTEXT as u64);
+            let a = parse_aout(&h).expect("the header parses");
+            let file_len = HDR_SIZE as u64 + a.text + a.data;
+            let s = aout_segments(&a, file_len, Vec::new()).expect("the table stands");
+            let data_end = a.data_va + a.data as usize;
+            let bss_end = data_end + a.bss as usize;
+            let mut want: Vec<(usize, EagerPage)> = Vec::new();
+            let mut page = a.data_va;
+            while page < data_end.next_multiple_of(PAGE_SIZE_4K) {
+                let clamp = data_end.saturating_sub(page).min(PAGE_SIZE_4K);
+                want.push((
+                    page,
+                    EagerPage::Data(PageRead {
+                        into: 0,
+                        file_off: HDR_SIZE as u64 + a.text + (page - a.data_va) as u64,
+                        len: clamp,
+                    }),
+                ));
+                page += PAGE_SIZE_4K;
+            }
+            while page < bss_end.next_multiple_of(PAGE_SIZE_4K) {
+                want.push((page, EagerPage::Zeros));
+                page += PAGE_SIZE_4K;
+            }
+            assert_eq!(
+                eager_pages(&s).collect::<Vec<_>>(),
+                want,
+                "text {text:#x} data {data:#x} bss {bss:#x}"
+            );
         }
     }
 }

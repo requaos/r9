@@ -373,16 +373,11 @@ impl Segments {
         })
     }
 
-    /// The image's five ranges: what a new exec's overlap test and the
-    /// hole search for `va == 0` take as taken.
-    pub fn image_ranges(&self) -> [VirtRange; 5] {
-        [
-            self.text.clone(),
-            self.data.clone(),
-            self.bss.clone(),
-            self.stack.clone(),
-            self.tos.clone(),
-        ]
+    /// What a new exec's overlap test and `segattach`'s hole search for
+    /// `va == 0` take as taken: the image's pages as its table states them
+    /// (plan 09-18), the heap's, the stack window's and the Tos's.
+    pub fn image_ranges(&self) -> Vec<VirtRange> {
+        self.image.taken_ranges(&self.bss, &self.stack, &self.tos)
     }
 }
 
@@ -441,15 +436,6 @@ pub(crate) fn aout_shaped(
             .expect("an a.out's shape stands")
     };
     Segments { image, text, data, bss, stack, tos, attached: Vec::new() }
-}
-
-/// The `palloc.hash` key for a proc-private untouched initialised-data page
-/// (the eager map registers a data page under it at exec).  It is the key
-/// the table names for every page a proc keeps to itself
-/// (`port::image::Image::cache_key`).
-pub(crate) fn data_page_key(image_id: u32, pid: u64, exec_gen: u32, va: usize) -> PageKey {
-    let salt = (pid as u32).rotate_left(7) ^ exec_gen.wrapping_mul(0x9E37_79B1);
-    PageKey::new(image_id ^ salt, (va >> 12) as u32)
 }
 
 /// Whether `palloc.hash` owns the frame of `rec` for a proc running the
@@ -6150,7 +6136,7 @@ mod attach_tests {
     use super::test_support::{mock_in_table, set_state};
     use super::{
         AttachedSeg, LockNode, PAGE_SIZE_4K, PROC_TABLE, Proc, ProcState, SegKind, Segments,
-        VirtRange, aout_shaped, free_dead_slot, release_user_page, share_user_page,
+        VirtRange, aout_shaped, free_dead_slot, image_seg, release_user_page, share_user_page,
     };
     use port::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
     use crate::vm::{AccessPermission, Entry};
@@ -6215,6 +6201,53 @@ mod attach_tests {
     fn sharers(frame: u64) -> Option<usize> {
         let node = LockNode::new();
         super::SHARED_PAGES.lock(&node).map.get(&frame).copied()
+    }
+
+    /// Plan 09-18: what a `segattach` takes as taken is the table's to
+    /// say — every load of the image, rodata and a second writable load
+    /// included, and the heap.  (The three ranges are empty in this
+    /// fixture: only the table knows these pages.)  A segment is refused
+    /// over any of them, attaches in the gap between two loads and after
+    /// the heap, and `va == 0` lands below the first; exec's division
+    /// releases an attached segment that meets a load and keeps one in a
+    /// gap.
+    #[test]
+    fn a_segment_attaches_around_every_load_the_table_states() {
+        let mut segments = aout_shaped(
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0x30_0100, 0x30_1300),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0, 0),
+        );
+        segments.image = port::image::Image::new(
+            &[
+                image_seg(0x20_0000, 0x800, 0, 0x800, true, false),
+                image_seg(0x20_1000, 0x4a0, 0x1000, 0x4a0, false, false),
+                image_seg(0x20_14a0, 0xd00, 0x14a0, 0xb60, false, true),
+                image_seg(0x30_0000, 0x100, 0x2000, 0x100, false, true),
+            ],
+            0x20_0000,
+            0x2100,
+            usize::MAX,
+        )
+        .unwrap();
+        let taken = segments.image_ranges();
+        let at = |va: usize| attach(&taken, &[], Class::Memory, 0, va, P, usize::MAX);
+        for va in [0x20_0000, 0x20_1400, 0x20_2000, 0x20_2fff, 0x30_0000, 0x30_1000] {
+            assert_eq!(at(va), Err(port::attach::AttachError::Overlap), "segattach at {va:#x}");
+        }
+        assert_eq!(at(0x20_3000).unwrap().base, 0x20_3000, "the gap between the loads");
+        assert_eq!(at(0x2f_f000).unwrap().base, 0x2f_f000);
+        assert_eq!(at(0x30_2000).unwrap().base, 0x30_2000, "after the heap");
+        // `va == 0` walks down from the ceiling: under the text, never in it.
+        let hole = attach(&taken, &[], Class::Memory, 0, 0, P, 0x20_1000).unwrap();
+        assert_eq!(hole.base, 0x20_0000 - P, "va == 0: the page under the text");
+        let over_rodata = attach(&[], &[], Class::Memory, 0, 0x20_1000, P, usize::MAX).unwrap();
+        let in_the_gap = attach(&[], &[], Class::Memory, 0, 0x28_0000, P, usize::MAX).unwrap();
+        let (kept, released) = partition_for_exec(&[over_rodata, in_the_gap], &taken);
+        assert_eq!(released.iter().map(|seg| seg.base).collect::<Vec<_>>(), vec![0x20_1000]);
+        assert_eq!(kept.iter().map(|seg| seg.base).collect::<Vec<_>>(), vec![0x28_0000]);
     }
 
     /// `rfork(RFSTACK)`'s preparation (plan 09-16): the segment the

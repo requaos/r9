@@ -22,6 +22,7 @@ use crate::Result;
 use crate::attach::{round_down_page, round_up_page};
 use crate::mem::{PAGE_SIZE_4K, VirtRange};
 use crate::pagecache::{PageKey, PageKind};
+use alloc::vec::Vec;
 
 /// The most loadable segments one image holds; more is refused at exec.
 pub const MAX_IMAGE_SEGS: usize = 16;
@@ -392,14 +393,24 @@ impl Image {
         }
     }
 
-    /// The image's pages as `segattach` and a new exec's division of the
-    /// attached segments take them as taken: every segment's, page-rounded.
-    pub fn page_ranges(&self) -> ImageRanges {
-        let mut ranges = ImageRanges::default();
-        for seg in self.segs() {
-            ranges.push(VirtRange::with_end(round_down_page(seg.va), round_up_page(seg.end())));
-        }
-        ranges
+    /// The image's pages — every segment's, page-rounded, in the table's
+    /// order.
+    pub fn page_ranges(&self) -> impl Iterator<Item = VirtRange> + '_ {
+        self.segs()
+            .iter()
+            .map(|seg| VirtRange::with_end(round_down_page(seg.va), round_up_page(seg.end())))
+    }
+
+    /// What a new exec's overlap test and `segattach`'s hole search take
+    /// as taken: the image's pages, and beside them the heap, the stack
+    /// window and the Tos.
+    pub fn taken_ranges(
+        &self,
+        heap: &VirtRange,
+        stack: &VirtRange,
+        tos: &VirtRange,
+    ) -> Vec<VirtRange> {
+        self.page_ranges().chain([heap.clone(), stack.clone(), tos.clone()]).collect()
     }
 
     /// The page ranges a fork's RFMEM sweep and its swapped-page move
@@ -465,35 +476,6 @@ fn check_pair(a: &ImageSeg, b: &ImageSeg) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The image's page ranges for the overlap tests: at most one per
-/// segment.
-#[derive(Clone, Debug)]
-pub struct ImageRanges {
-    ranges: [VirtRange; MAX_IMAGE_SEGS],
-    len: usize,
-}
-
-impl Default for ImageRanges {
-    fn default() -> Self {
-        Self { ranges: core::array::from_fn(|_| VirtRange::with_end(0, 0)), len: 0 }
-    }
-}
-
-impl ImageRanges {
-    fn push(&mut self, range: VirtRange) {
-        self.ranges[self.len] = range;
-        self.len += 1;
-    }
-}
-
-impl core::ops::Deref for ImageRanges {
-    type Target = [VirtRange];
-
-    fn deref(&self) -> &[VirtRange] {
-        &self.ranges[..self.len]
-    }
 }
 
 /// [`Image::private_page_ranges`]'s iterator.
@@ -1027,12 +1009,12 @@ mod tests {
         let image =
             Image::new(&segs, 0x2000, (0x2000 + MAX_IMAGE_SEGS * 0x1000) as u64, LIMIT).unwrap();
         assert_eq!(image.segs().len(), MAX_IMAGE_SEGS);
-        assert_eq!(image.page_ranges().len(), MAX_IMAGE_SEGS);
+        assert_eq!(image.page_ranges().count(), MAX_IMAGE_SEGS);
         assert_eq!(image.lowest_va(), 0x2000);
         assert_eq!(image.highest_end(), 0x2000 + (MAX_IMAGE_SEGS - 1) * 0x3000 + 0x1000);
         assert_eq!(
-            image.page_ranges()[3],
-            VirtRange::with_end(0x2000 + 3 * 0x3000, 0x3000 + 3 * 0x3000)
+            image.page_ranges().nth(3),
+            Some(VirtRange::with_end(0x2000 + 3 * 0x3000, 0x3000 + 3 * 0x3000))
         );
     }
 
@@ -1227,6 +1209,33 @@ mod tests {
         assert_eq!(image.reach(0x5fff), None);
     }
 
+    /// A page two loads share is taken once for either; a gap between
+    /// loads is taken by neither; the heap, the stack window and the Tos
+    /// follow the image whatever addresses they sit at.
+    #[test]
+    fn what_an_exec_takes_as_taken_is_the_images_pages_and_three_more() {
+        let image = loads();
+        let (heap, stack, tos) = (
+            VirtRange::with_end(0x9000, 0x9800),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0100_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        );
+        assert_eq!(
+            image.taken_ranges(&heap, &stack, &tos),
+            vec![
+                VirtRange::with_end(0x2000, 0x3000),
+                VirtRange::with_end(0x3000, 0x4000),
+                VirtRange::with_end(0x3000, 0x5000),
+                VirtRange::with_end(0x5000, 0x6000),
+                VirtRange::with_end(0x6000, 0x8000),
+                VirtRange::with_end(0x8000, 0x9000),
+                heap.clone(),
+                stack.clone(),
+                tos.clone(),
+            ]
+        );
+    }
+
     #[test]
     fn a_writable_load_frees_from_after_its_file_bytes() {
         let image = loads();
@@ -1258,7 +1267,17 @@ mod tests {
         assert_eq!(image.page(0x2000), None);
         assert_eq!(image.segs().len(), 0);
         assert_eq!(image.heap_floor(), 0);
-        assert_eq!(image.page_ranges().len(), 0);
+        assert_eq!(image.page_ranges().count(), 0);
+        assert_eq!(
+            Image::empty()
+                .taken_ranges(
+                    &VirtRange::with_end(0, 0),
+                    &VirtRange::with_end(0, 0),
+                    &VirtRange::with_end(0, 0)
+                )
+                .len(),
+            3
+        );
         // With a heap and no image, the heap's bytes are zeros.
         assert_eq!(
             image.classify(0x2000, &VirtRange::with_end(0x1000, 0x3000)),
