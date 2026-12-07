@@ -25,10 +25,11 @@ use super::raw;
 use super::{ARGC, ARGV, cvt};
 use crate::sys::thread_local::key;
 
-// The entry point, the first byte of the text segment (0x200028, the
-// kernel's INITTEXT), alone in its section: `.text` is 16-byte aligned
-// and the entry must be the segment's very first byte.  The kernel
-// enters with the Tos pointer in AX and the `[argc][argv…]` block at SP;
+// The entry point, alone in its section: `.text` is 16-byte aligned, and
+// `_start` is the image's first byte (0x200000, the linker script's
+// `.entry`), as it was the a.out text's first byte (0x200028) until the
+// kernel loaded ELF64 by its header, which names the entry wherever it
+// is (plan 09-18).  The kernel enters with the Tos pointer in AX and the `[argc][argv…]` block at SP;
 // `main` is the C symbol rustc generates for `fn main` (`std::rt::lang_start`
 // is private).  It comes back with `main`'s code: the runtime's start-up
 // does not exit by itself, it hands the code to the C runtime on the

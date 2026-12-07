@@ -82,7 +82,7 @@ mode = "0755"
 [[file]]
 path = "/amd64/bin/rhello"
 source = "rust"
-from = "target/std/x86_64/rhello.aout"
+from = "target/std/x86_64/rhello.elf"
 
 # The segattach family's leg (Phase 9, plan 09-05, STD-K03): a raw
 # program with no writable static, built against core alone by the step
@@ -90,7 +90,7 @@ from = "target/std/x86_64/rhello.aout"
 [[file]]
 path = "/amd64/bin/segtest"
 source = "rust"
-from = "target/std/x86_64/segtest.aout"
+from = "target/std/x86_64/segtest.elf"
 
 # The lazily shared segment's leg (Phase 9, plan 09-05b, STD-K03): raw as
 # segtest, built by the same step — a shared segment twice the gate
@@ -98,7 +98,7 @@ from = "target/std/x86_64/segtest.aout"
 [[file]]
 path = "/amd64/bin/segshare"
 source = "rust"
-from = "target/std/x86_64/segshare.aout"
+from = "target/std/x86_64/segshare.elf"
 
 # std::fs, std::io and paths over Plan 9 files (Phase 9, plan 09-07,
 # STD-02): the first std member after rhello — File, OpenOptions,
@@ -108,7 +108,7 @@ from = "target/std/x86_64/segshare.aout"
 [[file]]
 path = "/amd64/bin/fstest"
 source = "rust"
-from = "target/std/x86_64/fstest.aout"
+from = "target/std/x86_64/fstest.elf"
 
 # std::thread and thread-local storage (Phase 9, plan 09-08, STD-04): the
 # image's fifth r9-built member, its third with std — spawn and join over
@@ -117,7 +117,7 @@ from = "target/std/x86_64/fstest.aout"
 [[file]]
 path = "/amd64/bin/thrtest"
 source = "rust"
-from = "target/std/x86_64/thrtest.aout"
+from = "target/std/x86_64/thrtest.elf"
 
 # std::sync over threads (plan 09-09, STD-04): eight threads under one
 # Mutex, a RwLock, a Once, a Condvar (woken and timed out), a channel and
@@ -125,7 +125,7 @@ from = "target/std/x86_64/thrtest.aout"
 [[file]]
 path = "/amd64/bin/synctest"
 source = "rust"
-from = "target/std/x86_64/synctest.aout"
+from = "target/std/x86_64/synctest.elf"
 
 # semacquire(2) and semrelease(2) under contention (raw program, both
 # architectures): four processes on one semaphore word, and three counts —
@@ -134,7 +134,7 @@ from = "target/std/x86_64/synctest.aout"
 [[file]]
 path = "/amd64/bin/semrace"
 source = "rust"
-from = "target/std/x86_64/semrace.aout"
+from = "target/std/x86_64/semrace.elf"
 
 # std::time on the TSC and #c/bintime (plan 09-10, STD-06): Instant at the
 # rate the kernel publishes, SystemTime from the binary time, and the
@@ -142,7 +142,7 @@ from = "target/std/x86_64/semrace.aout"
 [[file]]
 path = "/amd64/bin/timetest"
 source = "rust"
-from = "target/std/x86_64/timetest.aout"
+from = "target/std/x86_64/timetest.elf"
 
 # std::process, std::env, pipes and stdio (plan 09-11, STD-05): a child
 # forked and exec'd, its code read back from await, /env, and pipes.
@@ -150,7 +150,7 @@ from = "target/std/x86_64/timetest.aout"
 [[file]]
 path = "/amd64/bin/proctest"
 source = "rust"
-from = "target/std/x86_64/proctest.aout"
+from = "target/std/x86_64/proctest.elf"
 
 # std::net over the kernel's /net conversations (plan 09-12, STD-03): a
 # TCP listener and client over IPv4 and IPv6, UDP datagrams with the
@@ -159,7 +159,7 @@ from = "target/std/x86_64/proctest.aout"
 [[file]]
 path = "/amd64/bin/nettest"
 source = "rust"
-from = "target/std/x86_64/nettest.aout"
+from = "target/std/x86_64/nettest.elf"
 
 # std::alloc's large buffers (plan 09-17, STD-06): a layout of two mebibytes
 # or more in whole pages of one shared segment the std attaches at its
@@ -170,7 +170,7 @@ from = "target/std/x86_64/nettest.aout"
 [[file]]
 path = "/amd64/bin/alloctest"
 source = "rust"
-from = "target/std/x86_64/alloctest.aout"
+from = "target/std/x86_64/alloctest.elf"
 
 # A fault and syscall microbenchmark (raw program, both architectures):
 # what a demand fault costs by kind, a syscall with a user buffer, and the
@@ -180,7 +180,7 @@ from = "target/std/x86_64/alloctest.aout"
 [[file]]
 path = "/amd64/bin/perfbench"
 source = "rust"
-from = "target/std/x86_64/perfbench.aout"
+from = "target/std/x86_64/perfbench.elf"
 
 # Phase 17 plan 17-02 swap gate workload (MEM-20..23): raw program dirtying
 # 1.4x managed frames across private heap + shared segment (half noise),
@@ -188,7 +188,7 @@ from = "target/std/x86_64/perfbench.aout"
 [[file]]
 path = "/amd64/bin/swapstress"
 source = "rust"
-from = "target/std/x86_64/swapstress.aout"
+from = "target/std/x86_64/swapstress.elf"
 
 # Phase 17 plan 17-03 2 MiB block-class leg (MEM-24): raw program exercising
 # adaptive promotion (64th fault), whole-block swap out/in, and partial-segfree
@@ -196,7 +196,7 @@ from = "target/std/x86_64/swapstress.aout"
 [[file]]
 path = "/amd64/bin/bigblock"
 source = "rust"
-from = "target/std/x86_64/bigblock.aout"
+from = "target/std/x86_64/bigblock.elf"
 
 # Plan 9's word count (2026-12-06, the backport plan's Initiative 3): the
 # first userland port as a pure core and a thin shell — a library over the
@@ -210,7 +210,7 @@ from = "target/std/x86_64/bigblock.aout"
 [[file]]
 path = "/amd64/bin/wc"
 source = "rust"
-from = "target/std/x86_64/wc.aout"
+from = "target/std/x86_64/wc.elf"
 replaces = "amd64/bin/wc"
 
 [[file]]

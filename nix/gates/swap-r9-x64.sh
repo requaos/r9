@@ -65,7 +65,7 @@ echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM smp=2"
 echo "== bootargs:     palloc_max_frames=$R9_PALLOC_MAX_FRAMES zram=$R9_ZRAM"
 
 mkdir -p "$R9_GATE_OUT"
-echo "== step 1/3: assembling image chain (builds swapstress.aout)"
+echo "== step 1/3: assembling image chain (builds swapstress.elf)"
 ( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image chain ) \
 	|| err "chain image assembly failed"
 IMAGE_PAQ="$R9_ROOT/target/images/x86_64/chain.paq"

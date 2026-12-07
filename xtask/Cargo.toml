@@ -15,3 +15,13 @@ clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 target-lexicon = { version = "0.13.2" }
 toml = "0.9"
+# Rust symbol names as the toolchain prints them (plan 09-18): `cargo xtask
+# symbolize` demangles with this crate what it reads from an r9 program's
+# ELF, the crate the pinned toolchain's own std pins (library/std/Cargo.toml:
+# 0.1.27).  default-features = false: no feature is enabled by name, and
+# the crate then depends on nothing.
+# Provenance: 0.1.27 probed 2026-12-06 on this repo's pinned
+# nightly-2026-01-30 for the host (cargo xtask check and test), with
+# exactly this feature set; the source is the crates.io registry's, at the
+# checksum the toolchain's own library/Cargo.lock states for it.
+rustc-demangle = { version = "=0.1.27", default-features = false }

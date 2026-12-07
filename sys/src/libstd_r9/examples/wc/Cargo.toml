@@ -18,3 +18,7 @@ r9-cmdlib = { path = "../cmdlib" }
 [profile.dev]
 panic = "abort"
 opt-level = 1
+# A shipped program is an ELF64 with its symbols and no DWARF (plan
+# 09-18): `cargo xtask symbolize` names a fault's pc by the symbols.
+debug = 0
+strip = "none"

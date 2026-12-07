@@ -845,17 +845,17 @@ mode = "0644"
 [[file]]
 path = "/arm64/bin/swapstress"
 source = "rust"
-from = "target/std/aarch64/swapstress.aout"
+from = "target/std/aarch64/swapstress.elf"
 
 # Phase 17 plan 17-03 2 MiB block-class leg (MEM-24).
 [[file]]
 path = "/arm64/bin/bigblock"
 source = "rust"
-from = "target/std/aarch64/bigblock.aout"
+from = "target/std/aarch64/bigblock.elf"
 
 # A fault and syscall microbenchmark (raw program, both architectures).
 # Not a gate's stage: run by hand through gates/aarch64/perfbench-r9.expect.
 [[file]]
 path = "/arm64/bin/perfbench"
 source = "rust"
-from = "target/std/aarch64/perfbench.aout"
+from = "target/std/aarch64/perfbench.elf"

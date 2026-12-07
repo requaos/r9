@@ -8,7 +8,8 @@
 # the owner's decision D-07 of 2026-11-29).  Assembling the image builds it
 # first: the assembler runs `cargo xtask std` for every new rust member —
 # the r9 overlay (sys/src/libstd_r9/overlay) applied to a copy of the
-# pinned rust-src, cargo -Zbuild-std against it, and elf2aout.
+# pinned rust-src, cargo -Zbuild-std against it, and the ELF64 it links
+# (plan 09-18: the kernel loads it by its program headers).
 #
 # gates/x86_64/std-r9.expect then boots the composed ISO at -smp 2 and proves:
 #

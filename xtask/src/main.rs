@@ -322,12 +322,25 @@ fn main() {
         )
         .subcommand(clap::Command::new("clean").about("Cargo clean"))
         .subcommand(
+            clap::Command::new("symbolize")
+                .about(
+                    "Name the addresses a fault printed, from an r9 program's own ELF \
+                     (plan 09-18): reads .symtab and demangles with rustc-demangle. \
+                     Symbols, not DWARF — a function inlined into another is the \
+                     other's name",
+                )
+                .arg(clap::arg!(<elf> "The program's ELF64, as cargo xtask std leaves it")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new()))
+                .arg(clap::arg!(<pc>... "An address as the kernel prints a fault's (pc=0x…), or 0x…")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())),
+        )
+        .subcommand(
             clap::Command::new("std")
                 .about("Build an example program with std for r9's userland (Phase 9, STD-01): the \
                         r9 overlay (sys/src/libstd_r9/overlay) applied to a copy of the toolchain's \
-                        library/, cargo -Zbuild-std against it, and the ELF converted to a.out \
-                        (target/std/<arch>/<program>.aout, the path the chain manifest's rust \
-                        entries name)")
+                        library/, cargo -Zbuild-std against it, and the ELF64 linked where the \
+                        manifests' rust entries name it (target/std/<arch>/<program>.elf; the \
+                        kernel loads it by its program headers, plan 09-18)")
                 .args(&[
                     clap::arg!(--arch <arch> "Target architecture (x86-64 today; aarch64 with plan 09-14)")
                         .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
@@ -373,6 +386,7 @@ fn main() {
         Some(("initrd", m)) => InitrdStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
         Some(("gate", m)) => gate::GateStep::new(m).run(),
+        Some(("symbolize", m)) => SymbolizeStep::new(m).run(),
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
     } {
@@ -5056,9 +5070,33 @@ impl StdStep {
     }
 
     fn run(self) -> Result<()> {
-        let built = xtask::std_build::build(&workspace(), self.arch, &self.program, self.verbose)?;
-        println!("== std: {} built — {}", self.program, built.aout.display());
+        let elf = xtask::std_build::build(&workspace(), self.arch, &self.program, self.verbose)?;
+        println!("== std: {} built — {}", self.program, elf.display());
         Ok(())
+    }
+}
+
+/// `cargo xtask symbolize <elf> <pc>…`: the names of the addresses a
+/// fault printed (plan 09-18).
+struct SymbolizeStep {
+    elf: PathBuf,
+    pcs: Vec<String>,
+}
+
+impl SymbolizeStep {
+    fn new(matches: &clap::ArgMatches) -> Self {
+        Self {
+            elf: PathBuf::from(matches.get_one::<String>("elf").cloned().unwrap_or_default()),
+            pcs: matches
+                .get_many::<String>("pc")
+                .map(|pcs| pcs.cloned().collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn run(self) -> Result<()> {
+        let pcs: Vec<&str> = self.pcs.iter().map(String::as_str).collect();
+        xtask::symbolize::run(&self.elf, &pcs)
     }
 }
 

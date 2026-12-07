@@ -1,29 +1,30 @@
-/* An r9 user program's link layout (Plan 9 arm64 a.out, the kernel's
- * loader in aarch64/src/exec.rs, matching elf2aout::Arch::Arm64):
- *   - the image is mapped at 0x10000 from file offset 0, the 40-byte
- *     header included, so the first instruction sits at 0x10028 and these
- *     40 bytes are what elf2aout overwrites with the header;
- *   - data lands at the next 64 KiB boundary above the text's end (7l's
- *     INITRND = 0x10000), and the file keeps it at offset 40 + textsize;
- *   - the heap (brk_) grows from _end, after bss, to USTOP;
+/* An r9 user program's link layout: a static ELF64, which the kernel loads
+ * by its program headers (port/src/elf.rs, the loader in aarch64/src/
+ * exec.rs; plan 09-18):
+ *   - the image begins at 0x10000, on a page.  The ELF header and the
+ *     program headers are in the file before it, on a page no load names;
+ *   - one load per permission — the text (executable), the rodata (read
+ *     only), the data and the bss (writable) — and each starts on a page of
+ *     its own, so no page carries two permissions;
+ *   - the heap (brk) grows from the page after the image to USTOP: _end is
+ *     the bss's end, the highest byte of the image;
  *   - the stack is the kernel's (USTACKTOP), not the link's. */
 ENTRY(_start)
 SECTIONS
 {
     . = 0x10000;
-    .aout.header : { . += 40; }
-    . = 0x10028;
     .entry : {
         KEEP(*(.text._start))
     }
     .text : {
         *(.text .text.*)
     }
+    . = ALIGN(0x1000);
     .rodata : {
         *(.rodata .rodata.*)
         *(.gcc_except_table .gcc_except_table.*)
     }
-    . = ALIGN(0x10000);
+    . = ALIGN(0x1000);
     .data : {
         *(.data .data.*)
     }

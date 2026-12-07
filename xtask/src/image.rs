@@ -34,7 +34,7 @@
 //! [[file]]
 //! path = "/amd64/bin/rhello"              # a NEW member (Phase 9's D-07, 2026-11-29):
 //! source = "rust"                         # no `replaces` when no Harvey member
-//! from = "target/std/x86_64/rhello.aout"  # occupies the path; the artifact is then
+//! from = "target/std/x86_64/rhello.elf"   # occupies the path; the artifact is then
 //!                                         # an std build's (cargo xtask std)
 //!
 //! [[file]]
@@ -2095,8 +2095,9 @@ pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
 /// under `target/std/` — for `xtask::std_build` to build before the bake
 /// (Phase 9, STD-K05): a new member's, and a stand-in's (`replaces`, as
 /// `wc`'s port stands in for Harvey's), since the provenance check reads
-/// the artifact's bytes.  An artifact from somewhere else (`probe/…`) is
-/// not the assembler's to build.
+/// the artifact's bytes.  The artifact is the ELF the build links,
+/// `<program>.elf` (plan 09-18).  An artifact from somewhere else
+/// (`probe/…`) is not the assembler's to build.
 pub fn std_programs(manifest: &Manifest) -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
     for file in &manifest.file {
@@ -2107,7 +2108,7 @@ pub fn std_programs(manifest: &Manifest) -> Vec<String> {
         let Some(program) = from
             .strip_prefix("target/std/")
             .and_then(|rest| rest.rsplit('/').next())
-            .and_then(|name| name.strip_suffix(".aout"))
+            .and_then(|name| name.strip_suffix(".elf"))
         else {
             continue;
         };
@@ -3035,27 +3036,63 @@ image = \"chain\"
 [[file]]
 path = \"/amd64/bin/rhello\"
 source = \"rust\"
-from = \"target/std/x86_64/rhello.aout\"
+from = \"target/std/x86_64/rhello.elf\"
 
 [[file]]
 path = \"/amd64/bin/again\"
 source = \"rust\"
-from = \"target/std/x86_64/rhello.aout\"
+from = \"target/std/x86_64/rhello.elf\"
 
 [[file]]
 path = \"/amd64/bin/wc\"
 source = \"rust\"
-from = \"target/std/x86_64/wc.aout\"
+from = \"target/std/x86_64/wc.elf\"
 replaces = \"amd64/bin/wc\"
 
 [[file]]
 path = \"/amd64/bin/ps\"
 source = \"rust\"
-from = \"probe/ps.aout\"
+from = \"probe/ps.elf\"
 replaces = \"amd64/bin/ps\"
+
+[[file]]
+path = \"/amd64/bin/stale\"
+source = \"rust\"
+from = \"target/std/x86_64/stale.aout\"
 ";
         let manifest = parse_manifest(text).unwrap();
+        // The artifact under target/std/ is the ELF cargo xtask std links
+        // (plan 09-18); the a.out name it had until then is nobody's.
         assert_eq!(std_programs(&manifest), vec!["rhello".to_string(), "wc".to_string()]);
+    }
+
+    /// Every manifest under the tree's `xtask/manifests/` parses with the
+    /// engine's own parser.  Until this test a manifest nothing parsed at
+    /// test time was first read by the gate that assembles it, minutes in:
+    /// on 2026-12-06 plan 09-18's toolchain step left a stray backslash in
+    /// eighteen entries, and the std gate was the first to say so.
+    #[test]
+    fn every_committed_manifest_parses() {
+        fn manifests(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    manifests(&path, found);
+                } else if path.extension().is_some_and(|e| e == "toml") {
+                    found.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("manifests");
+        let mut found = Vec::new();
+        manifests(&root, &mut found);
+        found.sort();
+        assert!(!found.is_empty(), "no manifest under {}", root.display());
+        for path in &found {
+            let text = fs::read_to_string(path).unwrap();
+            parse_manifest(&text)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.strip_prefix(&root).unwrap().display()));
+        }
     }
 
     /// The reference comparison reports an r9-built member and does not

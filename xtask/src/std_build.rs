@@ -1,21 +1,30 @@
 //! Building a program with `std` for r9 end to end (Phase 9, STD-01;
 //! `cargo xtask std`): the overlay applied to a copy of the toolchain's
 //! `library/`, `std` and the program built by `cargo -Zbuild-std` against
-//! that copy, and the ELF converted to the Plan 9 `a.out` the kernel loads.
+//! that copy — and the ELF64 it links, left where the image manifest stages
+//! it: the kernel loads it by its program headers (plan 09-18, STD-K06).
 //!
 //! What the first slice measured, each step resting on it
 //! (`09-RESEARCH.md` §1): the target JSON is strict about its width fields
 //! and takes an unknown `os`; `compiler-builtins-mem` supplies the `mem*`
 //! symbols a target without a libc needs; the user linker script must reach
 //! the final crate only (in `RUSTFLAGS` it fails the host's build scripts);
-//! the entry is the text segment's first byte; `_start` calls the C `main`
-//! rustc generates.
+//! the entry is what the ELF header names — `_start`, which calls the C
+//! `main` rustc generates.
+//!
+//! The linker script (`ld/<arch>-r9-user.ld`) gives the kernel's table what
+//! it asks (`port/src/image.rs`): the text executable from the image's base,
+//! the rodata read-only and the data with the bss writable, each on pages
+//! of its own, and `_end` at the bss's end, the page after which the heap
+//! begins.  A shipped program keeps its symbols and carries no DWARF — the
+//! examples' profiles say so (`debug = 0`, `strip = "none"`) — and
+//! `cargo xtask symbolize` reads them at a fault.
 //!
 //! A RAW program — one whose root says `#![no_std]` (plan 09-05's `segtest`) —
 //! links no std, so it brings its own `_start` (the overlay's `rt.rs` is std's)
 //! and names its syscalls through the overlay's `raw.rs`, included by path; it
 //! is built against `core` alone, by the same three steps and to the same
-//! `a.out`.
+//! ELF.
 
 use std::{
     ffi::OsString,
@@ -23,19 +32,10 @@ use std::{
     process::Command,
 };
 
-use crate::{Arch, elf2aout, env_or, std_overlay};
+use crate::{Arch, env_or, std_overlay};
 
 /// Where the r9 std lives in the workspace.
 pub const LIBSTD_DIR: &str = "sys/src/libstd_r9";
-
-/// What a build produced.
-#[derive(Debug)]
-pub struct Built {
-    /// The Plan 9 `a.out`, what the image manifest stages.
-    pub aout: PathBuf,
-    /// The ELF it was converted from.
-    pub elf: PathBuf,
-}
 
 /// The target spec's file for `arch` (`x86_64-unknown-r9.json`).
 pub fn target_spec(workspace: &Path, arch: Arch) -> PathBuf {
@@ -52,10 +52,10 @@ pub fn example_dir(workspace: &Path, program: &str) -> PathBuf {
     libstd(workspace).join("examples").join(program)
 }
 
-/// The `a.out` a build of `program` leaves: `target/std/<arch>/<program>.aout`,
-/// the path the chain manifest's `rust` entries name.
-pub fn aout_path(workspace: &Path, arch: Arch, program: &str) -> PathBuf {
-    workspace.join("target/std").join(arch_dir(arch)).join(format!("{program}.aout"))
+/// The ELF64 a build of `program` leaves: `target/std/<arch>/<program>.elf`,
+/// the path the manifests' `rust` entries name.
+pub fn elf_path(workspace: &Path, arch: Arch, program: &str) -> PathBuf {
+    workspace.join("target/std").join(arch_dir(arch)).join(format!("{program}.elf"))
 }
 
 fn libstd(workspace: &Path) -> PathBuf {
@@ -144,9 +144,13 @@ pub fn wrap_rustc(args: &[OsString]) -> i32 {
 }
 
 /// Build the example `program` for `arch`: with `std`, or raw (see the
-/// module's head).
-pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Result<Built, Box<dyn std::error::Error>> {
-    let aout_arch = elf2aout::Arch::from_arch(arch)?;
+/// module's head).  The answer is the ELF64 it leaves.
+pub fn build(
+    workspace: &Path,
+    arch: Arch,
+    program: &str,
+    verbose: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let spec = target_spec(workspace, arch);
     let ld = link_script(workspace, arch);
     let example = example_dir(workspace, program);
@@ -158,7 +162,7 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
         .into());
     }
     let raw = is_raw(&std::fs::read_to_string(example.join("src").join("main.rs"))?);
-    if aout_arch != elf2aout::Arch::Amd64 && !raw {
+    if arch != Arch::X86_64 && !raw {
         return Err(format!(
             "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
         ).into());
@@ -203,6 +207,12 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
         .arg(&spec)
         .arg("--")
         .arg(format!("-Clink-arg=-T{}", ld.display()));
+    if arch == Arch::Aarch64 {
+        // lld lays an aarch64 image out as if a page were 64 KiB, and keeps
+        // that much of the file before the first load for its offset to
+        // agree with its address; r9's page is 4 KiB on both architectures.
+        cmd.arg("-Clink-arg=-zmax-page-size=4096");
+    }
     if verbose {
         println!("Executing {cmd:?}");
     }
@@ -217,22 +227,15 @@ pub fn build(workspace: &Path, arch: Arch, program: &str, verbose: bool) -> Resu
         return Err(format!("the program was not built where expected: {}", elf.display()).into());
     }
 
-    // 3. The a.out.
+    // 3. The ELF where the manifests name it.
     let bytes = std::fs::read(&elf)?;
-    let aout_bytes = elf2aout::convert(&bytes, aout_arch)?;
-    let aout = aout_path(workspace, arch, program);
-    if let Some(parent) = aout.parent() {
+    let out = elf_path(workspace, arch, program);
+    if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&aout, &aout_bytes)?;
-    println!(
-        "== std: {} -> {} ({} bytes of ELF, {} of a.out)",
-        elf.display(),
-        aout.display(),
-        bytes.len(),
-        aout_bytes.len()
-    );
-    Ok(Built { aout, elf })
+    std::fs::write(&out, &bytes)?;
+    println!("== std: {} -> {} ({} bytes)", elf.display(), out.display(), bytes.len());
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -250,9 +253,19 @@ mod tests {
             link_script(ws, Arch::Aarch64),
             PathBuf::from("/w/sys/src/libstd_r9/ld/aarch64-r9-user.ld")
         );
-        assert_eq!(example_dir(ws, "rhello"), PathBuf::from("/w/sys/src/libstd_r9/examples/rhello"));
-        // The path the chain manifest's rust entries name.
-        assert_eq!(aout_path(ws, Arch::X86_64, "rhello"), PathBuf::from("/w/target/std/x86_64/rhello.aout"));
+        assert_eq!(
+            example_dir(ws, "rhello"),
+            PathBuf::from("/w/sys/src/libstd_r9/examples/rhello")
+        );
+        // The paths the manifests' rust entries name.
+        assert_eq!(
+            elf_path(ws, Arch::X86_64, "rhello"),
+            PathBuf::from("/w/target/std/x86_64/rhello.elf")
+        );
+        assert_eq!(
+            elf_path(ws, Arch::Aarch64, "swapstress"),
+            PathBuf::from("/w/target/std/aarch64/swapstress.elf")
+        );
     }
 
     /// A program is raw when its root says `#![no_std]`; a std program

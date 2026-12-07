@@ -69,7 +69,7 @@ echo "== shape:       $R9_MACHINE accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM smp=2"
 echo "== bootargs:    palloc_max_frames=$R9_PALLOC_MAX_FRAMES zram=$R9_ZRAM"
 
 mkdir -p "$R9_GATE_OUT"
-echo "== step 1/3: assembling image swap (builds swapstress.aout for aarch64)"
+echo "== step 1/3: assembling image swap (builds swapstress.elf for aarch64)"
 ( cd "$R9_ROOT" && cargo xtask image --arch aarch64 --image swap ) \
 	|| err "swap image assembly failed"
 R9_INITRD="$R9_ROOT/target/images/aarch64/swap.paq"

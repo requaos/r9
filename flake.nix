@@ -1247,7 +1247,8 @@ EARLY
           # ordinary std runs on r9.  The chain image carries it as an
           # r9-built member (the owner's D-07 of 2026-11-29); assembling
           # the image builds it (cargo xtask std: the overlay, build-std,
-          # elf2aout), so the app needs the toolchain rust-src rides in.
+          # the ELF64 it links), so the app needs the toolchain rust-src
+          # rides in.
           boot-r9-std-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-std-x64" ./nix/gates/std-r9-x64.sh ''
