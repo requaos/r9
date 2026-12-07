@@ -323,6 +323,44 @@ impl Image {
         self.classify(va, &VirtRange::with_end(0, 0)) == Some(ImageKind::Exec)
     }
 
+    /// How far the process's memory runs on from the byte at `va`, or
+    /// `None` when the byte is nobody's: a read-only segment to the end
+    /// of its last page (its bytes are the page's, as [`classify`](Self::classify)
+    /// reads them), a writable one to its own end — what follows in its
+    /// last page is nobody's until the heap or another segment says
+    /// otherwise.  A page two segments touch runs on to the further one's
+    /// end.
+    pub fn reach(&self, va: usize) -> Option<usize> {
+        let mut far = None;
+        for seg in self.touching(va) {
+            let end = if seg.write {
+                if seg.va <= va && va < seg.end() {
+                    seg.end()
+                } else {
+                    continue;
+                }
+            } else {
+                round_up_page(seg.end())
+            };
+            far = Some(far.map_or(end, |far: usize| far.max(end)));
+        }
+        far
+    }
+
+    /// The zero pages of the writable segment holding the byte at `va`,
+    /// where a `segfree` may free: from after its file bytes' last page
+    /// (or from its first page when it reads nothing) to the end of its
+    /// last.  `None` for a byte of a read-only segment, one past a
+    /// writable segment's end, one in its file bytes or in the page
+    /// holding their end — and for a writable segment with no zero page.
+    pub fn zero_span(&self, va: usize) -> Option<(usize, usize)> {
+        let seg = self.segs().iter().find(|seg| seg.write && seg.va <= va && va < seg.end())?;
+        let from =
+            if seg.file_len == 0 { round_down_page(seg.va) } else { round_up_page(seg.file_end()) };
+        let to = round_up_page(seg.end());
+        (va >= from && from < to).then_some((from, to))
+    }
+
     /// The lowest address any segment reaches.
     pub fn lowest_va(&self) -> usize {
         self.segs().iter().map(|seg| seg.va).min().unwrap_or(0)
@@ -509,27 +547,26 @@ impl Iterator for PrivatePages<'_> {
     }
 }
 
-/// Whether the ranges cover `[start, end)` wholly: one range may hold it,
-/// or several that meet byte for byte, so a buffer may run from a
-/// segment into the one after it.  A gap, or a range past the last one,
-/// refuses it.
-pub fn together_cover(start: usize, end: usize, ranges: &[VirtRange]) -> bool {
+/// Whether `[start, end)` is the process's memory whole: one extent may
+/// hold it, or several that meet byte for byte, so a buffer may run from
+/// a segment into the one after it.  `reach` says how far memory runs on
+/// from a byte (`None`: nobody's), and is asked at the start and at the
+/// end of every extent but the last.  A gap refuses; so does an extent
+/// that ends where it begins, which would never move.
+pub fn together_cover(
+    start: usize,
+    end: usize,
+    mut reach: impl FnMut(usize) -> Option<usize>,
+) -> bool {
     if start >= end {
         return false;
     }
     let mut at = start;
     loop {
-        // The furthest end among the ranges holding `at`.
-        let mut reach = None;
-        for range in ranges {
-            if range.start() <= at && at < range.end() {
-                reach = Some(reach.map_or(range.end(), |far: usize| far.max(range.end())));
-            }
-        }
-        match reach {
+        match reach(at) {
             Some(far) if far >= end => return true,
-            Some(far) => at = far,
-            None => return false,
+            Some(far) if far > at => at = far,
+            _ => return false,
         }
     }
 }
@@ -1120,21 +1157,98 @@ mod tests {
         let bss = VirtRange::with_end(0x4fff, 0x7000);
         let far = VirtRange::with_end(0x9000, 0xa000);
         let ranges = [data, bss, far];
+        let reach = |at: usize| {
+            ranges.iter().filter(|range| range.0.contains(&at)).map(|range| range.end()).max()
+        };
         // The straddle that was a refusal when data and bss were two
         // ranges of one shape is a buffer like any other now.
-        assert!(together_cover(0x4ffc, 0x5004, &ranges));
-        assert!(together_cover(0x4000, 0x7000, &ranges));
+        assert!(together_cover(0x4ffc, 0x5004, reach));
+        assert!(together_cover(0x4000, 0x7000, reach));
         // A gap refuses.
-        assert!(!together_cover(0x6ffc, 0x9004, &ranges));
-        assert!(!together_cover(0x8000, 0x8004, &ranges));
-        assert!(!together_cover(0x9ffc, 0xa004, &ranges));
-        assert!(!together_cover(0x3ffc, 0x4004, &ranges));
+        assert!(!together_cover(0x6ffc, 0x9004, reach));
+        assert!(!together_cover(0x8000, 0x8004, reach));
+        assert!(!together_cover(0x9ffc, 0xa004, reach));
+        assert!(!together_cover(0x3ffc, 0x4004, reach));
         // Empty, reversed and open ranges are refused.
-        assert!(!together_cover(0x4000, 0x4000, &ranges));
-        assert!(!together_cover(0x5000, 0x4000, &ranges));
-        assert!(together_cover(usize::MAX - 8, usize::MAX, &[VirtRange::with_end(0, usize::MAX)]));
-        assert!(!together_cover(usize::MAX - 8, usize::MAX, &ranges));
-        assert!(!together_cover(0x4000, 0x4004, &[]));
+        assert!(!together_cover(0x4000, 0x4000, reach));
+        assert!(!together_cover(0x5000, 0x4000, reach));
+        assert!(together_cover(usize::MAX - 8, usize::MAX, |_: usize| Some(usize::MAX)));
+        assert!(!together_cover(usize::MAX - 8, usize::MAX, reach));
+        assert!(!together_cover(0x4000, 0x4004, |_: usize| None));
+        // An extent that ends where it begins would never move.
+        assert!(!together_cover(0x4000, 0x4004, |at: usize| Some(at)));
+    }
+
+    /// An ELF's shape: a text ending inside its page, a rodata one that
+    /// does too, a writable load beginning where it ends — in its page —
+    /// whose file bytes end on a page and leave a zero tail, a load that
+    /// reads nothing, one whose file bytes end inside a page, and one with
+    /// no zero page.
+    fn loads() -> Image {
+        Image::new(
+            &[
+                text(0x2000, 0x800, 0),
+                rodata(0x3000, 0x4a0, 0x1000),
+                seg(0x34a0, 0xd00, 0x14a0, 0xb60, false, true),
+                zeros(0x5000, 0x180, 0x1a00),
+                seg(0x6000, 0x1a00, 0x1b00, 0x180, false, true),
+                data(0x8000, 0x100, 0x2000),
+            ],
+            0x2000,
+            0x2100,
+            LIMIT,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn memory_runs_on_by_the_page_for_a_read_only_load_and_by_the_byte_for_a_writable_one() {
+        let image = loads();
+        // Text: its bytes, and the rest of its last page, run on to the
+        // page's end.
+        assert_eq!(image.reach(0x2000), Some(0x3000));
+        assert_eq!(image.reach(0x27ff), Some(0x3000));
+        assert_eq!(image.reach(0x2fff), Some(0x3000));
+        assert_eq!(image.reach(0x1fff), None);
+        // The page rodata and the writable load share: a byte of rodata's
+        // runs on to the page's end, where the load's bytes go on; a byte
+        // of the load's, in that page or the next, to the load's end.
+        assert_eq!(image.reach(0x3000), Some(0x4000));
+        assert_eq!(image.reach(0x34a0), Some(0x41a0));
+        assert_eq!(image.reach(0x38ff), Some(0x41a0));
+        assert_eq!(image.reach(0x3900), Some(0x41a0));
+        assert_eq!(image.reach(0x4000), Some(0x41a0));
+        assert_eq!(image.reach(0x41a0), None);
+        assert_eq!(image.reach(0x4fff), None);
+        // A writable load's last page ends where its bytes do.
+        assert_eq!(image.reach(0x5000), Some(0x5180));
+        assert_eq!(image.reach(0x517f), Some(0x5180));
+        assert_eq!(image.reach(0x5180), None);
+        assert_eq!(image.reach(0x5fff), None);
+    }
+
+    #[test]
+    fn a_writable_load_frees_from_after_its_file_bytes() {
+        let image = loads();
+        // Its zero pages: from after its file bytes' last page.
+        assert_eq!(image.zero_span(0x4000), Some((0x4000, 0x5000)));
+        assert_eq!(image.zero_span(0x419f), Some((0x4000, 0x5000)));
+        assert_eq!(image.zero_span(0x3fff), None);
+        assert_eq!(image.zero_span(0x34a0), None);
+        assert_eq!(image.zero_span(0x41a0), None);
+        // The page holding their end is no zero page.
+        assert_eq!(image.zero_span(0x6180), None);
+        assert_eq!(image.zero_span(0x6fff), None);
+        assert_eq!(image.zero_span(0x7000), Some((0x7000, 0x8000)));
+        // A load that reads nothing frees from its first page.
+        assert_eq!(image.zero_span(0x5000), Some((0x5000, 0x6000)));
+        assert_eq!(image.zero_span(0x517f), Some((0x5000, 0x6000)));
+        // A read-only load, a load past its end, and one with no zero
+        // page, free nothing.
+        assert_eq!(image.zero_span(0x2000), None);
+        assert_eq!(image.zero_span(0x3000), None);
+        assert_eq!(image.zero_span(0x5180), None);
+        assert_eq!(image.zero_span(0x8080), None);
     }
 
     #[test]

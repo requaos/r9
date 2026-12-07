@@ -348,6 +348,31 @@ impl Segments {
         }
     }
 
+    /// Whether `[start, end)` is the process's memory whole — what a
+    /// syscall buffer must be.  Its extents are the image's (each load by
+    /// the table's rule), the heap's, the stack window's, the Tos's and
+    /// every attached segment's, each by its bytes; a buffer may run from
+    /// one into the next where they meet — the data's into the heap's, one
+    /// load's into the next — and no further.
+    pub fn covers(&self, start: usize, end: usize) -> bool {
+        port::image::together_cover(start, end, |at| {
+            let holding = |range: &VirtRange| range.0.contains(&at).then_some(range.end());
+            self.image
+                .reach(at)
+                .into_iter()
+                .chain(holding(&self.bss))
+                .chain(holding(&self.stack))
+                .chain(holding(&self.tos))
+                .chain(
+                    self.attached
+                        .iter()
+                        .filter(|seg| seg.base <= at && at < seg.top)
+                        .map(|seg| seg.top),
+                )
+                .max()
+        })
+    }
+
     /// The image's five ranges: what a new exec's overlap test and the
     /// hole search for `va == 0` take as taken.
     pub fn image_ranges(&self) -> [VirtRange; 5] {
@@ -1862,14 +1887,18 @@ impl Proc {
     }
 
     /// Validate a user-VA range against the proc's segment map
-    /// BEFORE the kernel reads or writes it.  The range must lie wholly
-    /// inside ONE of the proc's segments (text/data/bss/stack/tos, or an
-    /// attached one).  A
-    /// zero-length range is trivially valid (a null buffer with n=0 is not
-    /// an error).  `writable` is accepted for the signature and the
-    /// future read-only-text enforcement — r9's user entries are currently
-    /// AllRW for both text and data, so membership is the enforceable check
-    /// this era.
+    /// BEFORE the kernel reads or writes it.  The range must be the proc's
+    /// memory whole ([`Segments::covers`], plan 09-18): inside one
+    /// extent — a load of the image, the heap, the stack window, the Tos,
+    /// an attached segment — or running from one into the next where they
+    /// meet byte for byte.  Until plan 09-18 it had to lie inside ONE of
+    /// five ranges, which refused a buffer across the data's end into the
+    /// heap that begins there; an ELF's adjacent loads make that rule
+    /// wrong.  A zero-length range is trivially valid (a null buffer with
+    /// n=0 is not an error).  `writable` is accepted for the signature and
+    /// the future read-only-text enforcement — r9's user entries are
+    /// currently AllRW for both text and data, so membership is the
+    /// enforceable check this era.
     ///
     /// Caveat (single-process era): membership is a SEGMENT check — an
     /// in-segment VA whose page has not been demand-faulted in yet would
@@ -1887,12 +1916,7 @@ impl Proc {
         let Some(segs) = &self.segments else {
             return Err("proc has no segments");
         };
-        let (start, end) = (va as usize, end as usize);
-        let contained = [&segs.text, &segs.data, &segs.bss, &segs.stack, &segs.tos]
-            .iter()
-            .any(|r| r.0.start <= start && start < end && end <= r.0.end)
-            || segs.attached.iter().any(|seg| seg.base <= start && start < end && end <= seg.top);
-        if contained { Ok(()) } else { Err("bad user address") }
+        if segs.covers(va as usize, end as usize) { Ok(()) } else { Err("bad user address") }
     }
 
     /// The page-cache reverse-map slot for this proc: its index in
@@ -5951,7 +5975,7 @@ mod sweep_tests {
 /// prove (x86_64's seam fills a page on the host: `x86_64/src/fault.rs`).
 #[cfg(test)]
 mod image_tests {
-    use super::{MappingRecord, SegKind, VirtRange, aout_shaped, image_seg};
+    use super::{AttachedSeg, MappingRecord, SegKind, VirtRange, aout_shaped, image_seg};
     use port::pagecache::PageKey;
 
     /// An image with a text, a rodata that begins inside the text's last
@@ -6042,6 +6066,76 @@ mod image_tests {
             |kind: SegKind, va: usize| s.page_key(9, 5, 1, &MappingRecord::at(va, 0x1000, kind));
         assert_eq!(key(SegKind::Rodata, 0x30_0000), Some(PageKey::new(9 ^ salt, 0x300)));
         assert_eq!(key(SegKind::Rodata, 0x30_1000), Some(PageKey::new(9, 3)));
+    }
+
+    /// A table as an ELF states one: a text ending inside its page, a
+    /// rodata load on the next page, a writable load beginning in
+    /// rodata's last page whose file bytes end on the page after and
+    /// leave a zero tail — and a heap of its own after them.  A buffer
+    /// runs from one load into the next where they meet, and no further:
+    /// not into the rest of the writable load's last page, not across the
+    /// gap before the heap, not past the break.  The stack window and the
+    /// Tos are read the same way, and two attached segments beside one
+    /// another as the image's loads are.
+    #[test]
+    fn a_buffer_runs_from_one_load_into_the_next_and_no_further() {
+        let base = 0x1000_0000usize;
+        let mut s = aout_shaped(
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(base + 0x6000, base + 0x6100),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x7fff_f000_0000 - 0x1000, 0x7fff_f000_0000),
+        );
+        s.image = port::image::Image::new(
+            &[
+                image_seg(base, 0x800, 0, 0x800, true, false),
+                image_seg(base + 0x1000, 0x4a0, 0x1000, 0x4a0, false, false),
+                image_seg(base + 0x14a0, 0xd00, 0x14a0, 0xb60, false, true),
+            ],
+            base,
+            0x2000,
+            usize::MAX,
+        )
+        .unwrap();
+        for (from, to) in [(0x3000_0000usize, 0x3000_1000), (0x3000_1000, 0x3000_2000)] {
+            s.attached.push(AttachedSeg {
+                base: from,
+                top: to,
+                shared: false,
+                ronly: false,
+                cexec: false,
+                segment: None,
+            });
+        }
+        let v = |at: usize, len: usize| s.covers(at, at + len);
+        // Inside each load, and across the end of one into the next: the
+        // text's last page is whole and the rodata's begins after it, the
+        // rodata's last page is the writable load's first, and the load's
+        // file bytes end where its zero tail begins.
+        assert!(v(base + 0x100, 8));
+        assert!(v(base + 0x1100, 8));
+        assert!(v(base + 0x1800, 8));
+        assert!(v(base + 0x7fc, 8));
+        assert!(v(base + 0xffc, 8));
+        assert!(v(base + 0x149c, 0x800));
+        assert!(v(base + 0x1ffc, 8));
+        // The rest of the writable load's last page is nobody's, as is
+        // the gap before the heap, the heap's far side, and below the image.
+        assert!(!v(base + 0x219c, 8));
+        assert!(!v(base + 0x21a0, 8));
+        assert!(!v(base + 0x2fff, 8));
+        assert!(!v(base + 0x5ffc, 8));
+        assert!(v(base + 0x60fc, 4));
+        assert!(!v(base + 0x60fc, 8));
+        assert!(!v(base + 0x6100, 8));
+        assert!(!v(base - 4, 8));
+        // The stack window and the Tos beside it.
+        assert!(v(0x7fff_f000_0000 - 0xffc, 0x1000));
+        assert!(!v(0x7fff_f010_0000, 8));
+        // Two attached segments that meet.
+        assert!(v(0x3000_0ffc, 8));
+        assert!(!v(0x3000_1ffc, 8));
     }
 }
 

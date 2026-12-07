@@ -482,11 +482,9 @@ fn sys_notify(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     // functions at any byte address, so a word-alignment check (the
     // aarch64 port's, where instructions are 4-byte aligned) refused
     // real handlers.  The donor sysnotify only validates the address;
-    // the in-text check below is that validation.
-    let in_text = proc
-        .segments
-        .as_ref()
-        .is_some_and(|s| s.text.0.contains(&(handler as usize)));
+    // the in-text check below is that validation — a byte of a page the
+    // image's table says executes (plan 09-18).
+    let in_text = proc.segments.as_ref().is_some_and(|s| s.image.is_exec(handler as usize));
     if !in_text {
         return err(proc, "notify: handler outside text segment");
     }
@@ -587,7 +585,7 @@ fn sys_noted(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             // noted()'s okaddr checks, so a bad saved frame leaves the
             // live frame untouched and the -1 writeback is truthful).
             let in_text =
-                proc.segments.as_ref().is_some_and(|s| s.text.0.contains(&(saved_pc as usize)));
+                proc.segments.as_ref().is_some_and(|s| s.image.is_exec(saved_pc as usize));
             let plan = match plan_noted(action, proc.notified, nureg, prev, saved_sp, in_text) {
                 Ok(p) => p,
                 Err(e) => return err(proc, e),
@@ -2208,8 +2206,9 @@ fn sys_segdetach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// span `[va, va+len)` inside the segment `va` lies in are released;
 /// the range stays valid and fills with zeros at the next touch.  Every
 /// zero-filled segment serves — an attached one, bss, the stack, the
-/// Tos — since their pages are all demand-zero; a span meeting a page of
-/// an image-backed kind, or leaving its segment, is refused.
+/// Tos, and the zero pages of a writable load (plan 09-18) — since their
+/// pages are all demand-zero; a span meeting a page of an image-backed
+/// kind, or leaving its segment, is refused.
 fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "segfree: bad argument block");
@@ -2220,7 +2219,7 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(segments) = proc.segments.as_ref() else {
         return err(proc, "segfree: no segments (pre-exec)");
     };
-    let image_zeroed = [&segments.bss, &segments.stack, &segments.tos]
+    let zeroed = [&segments.bss, &segments.stack, &segments.tos]
         .iter()
         .find(|range| range.0.contains(&va))
         .map(|range| {
@@ -2228,9 +2227,10 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
                 port::attach::round_down_page(range.0.start),
                 port::attach::round_up_page(range.0.end),
             )
-        });
+        })
+        .or_else(|| segments.image.zero_span(va));
     let Some((base, top)) =
-        segments.attached_at(va).map(|segment| (segment.base, segment.top)).or(image_zeroed)
+        segments.attached_at(va).map(|segment| (segment.base, segment.top)).or(zeroed)
     else {
         return err(proc, AttachError::BadArg.message());
     };
@@ -2747,12 +2747,21 @@ mod tests {
     /// code has no alignment rule and 6l places functions at odd
     /// addresses (the amd64 fpprobe's handler was refused by the old
     /// word-alignment check, so its notes killed it).  Outside text is
-    /// still refused.
+    /// still refused — in a read-only page of the image among the rest
+    /// (plan 09-18: the table says what executes).
     #[test]
     fn notify_accepts_a_handler_at_an_odd_text_address() {
         let mut mock = MockStack::new("tnotify");
-        let text = VirtRange::with_len(0x20_0000, 0x1_0000);
-        mock.proc().segments.as_mut().unwrap().text = text;
+        mock.proc().segments.as_mut().unwrap().image = port::image::Image::new(
+            &[
+                crate::proc::image_seg(0x20_0000, 0x1_0000, 0, 0x1_0000, true, false),
+                crate::proc::image_seg(0x40_0000, 0x1000, 0x1_0000, 0x1000, false, false),
+            ],
+            0x20_0000,
+            0x1_1000,
+            usize::MAX,
+        )
+        .unwrap();
         for (handler, want) in [(0x20_0001u64, Some(0x20_0001u64)), (0x20_0f13, Some(0x20_0f13))] {
             let mut frame = Ureg::zeroed();
             frame.bp = NOTIFY;
@@ -2767,7 +2776,7 @@ mod tests {
         frame.sp = mock.base();
         mock.put(8, 0x40_0001);
         dispatch_proc(frame.bp, &mut frame, mock.proc());
-        assert_eq!(frame.ax, u64::MAX, "a handler outside text is refused");
+        assert_eq!(frame.ax, u64::MAX, "a handler in a page that does not execute is refused");
     }
 
     /// ERRSTR(41) routed from frame.bp: args materialize from SP+8
@@ -3002,6 +3011,69 @@ mod tests {
             0,
             "and segfree reads its len the same way"
         );
+    }
+
+    /// segfree on a writable load's zero pages (plan 09-18): where a
+    /// load's file bytes end is the table's to say (`Image::zero_span`),
+    /// and the whole pages after them free as bss's do — the record goes
+    /// and the leaf with it.  Refused, with what they touched left alone:
+    /// the page holding the load's file bytes, a byte past its end, a
+    /// read-only page, a span that runs past the zero pages — and a load
+    /// that reads nothing but begins in a read-only load's last page,
+    /// whose first page holds that load's file bytes.
+    #[test]
+    fn segfree_frees_a_writable_loads_zero_pages_and_no_others() {
+        let mut mock = MockStack::new("tsfz");
+        let base = 0x1000_0000usize;
+        mock.proc().segments.as_mut().unwrap().image = port::image::Image::new(
+            &[
+                crate::proc::image_seg(base, 0x800, 0, 0x800, true, false),
+                crate::proc::image_seg(base + 0x1000, 0x4a0, 0x1000, 0x4a0, false, false),
+                crate::proc::image_seg(base + 0x14a0, 0xd00, 0x14a0, 0xb60, false, true),
+                crate::proc::image_seg(base + 0x3000, 0x4a0, 0x3000, 0x4a0, false, false),
+                crate::proc::image_seg(base + 0x34a0, 0x460, 0x4000, 0, false, true),
+            ],
+            base,
+            0x4000,
+            usize::MAX,
+        )
+        .unwrap();
+        let (file_page, zero_page, shared_page) = (base + 0x1000, base + 0x2000, base + 0x3000);
+        for (page, kind) in
+            [(file_page, SegKind::Data), (zero_page, SegKind::Bss), (shared_page, SegKind::Data)]
+        {
+            mock.proc().map_user_page(page, kind).expect("a resident page");
+        }
+        let call = |mock: &mut MockStack, va: usize, len: u64| {
+            let mut frame = Ureg::zeroed();
+            frame.bp = SEGFREE;
+            frame.sp = mock.base();
+            mock.put(8, va as u64);
+            mock.put(16, len);
+            dispatch_proc(frame.bp, &mut frame, mock.proc());
+            frame.ax
+        };
+        let refused = |mock: &mut MockStack, va: usize, len: u64| {
+            assert_eq!(call(mock, va, len), u64::MAX, "segfree({va:#x}, {len:#x})");
+            let e = &mock.proc().errstr;
+            let n = e.iter().position(|&b| b == 0).unwrap_or(crate::proc::ERRMAX);
+            assert_eq!(core::str::from_utf8(&e[..n]).unwrap(), "bad arg in system call");
+        };
+        // The zero page frees, asked at any byte of it, and is on nobody's
+        // log after.
+        assert_eq!(call(&mut mock, zero_page + 0x123, 0x100), 0);
+        assert!(mock.proc().mapping_log.get(zero_page).is_none());
+        // The page holding the load's file bytes, a byte past the load's
+        // end, a read-only page.
+        refused(&mut mock, base + 0x1800, 0x1000);
+        refused(&mut mock, base + 0x21a0, 0x1000);
+        refused(&mut mock, base + 0x1100, 0x1000);
+        assert!(mock.proc().mapping_log.get(file_page).is_some(), "the file page stayed");
+        // A span running past the zero pages: the load ends at +0x21a0.
+        refused(&mut mock, zero_page, 0x2000);
+        // A load that reads nothing, begun in a read-only load's last page.
+        refused(&mut mock, base + 0x3800, 0x1000);
+        assert!(mock.proc().mapping_log.get(shared_page).is_some(), "that page stayed");
     }
 
     /// valid_stat_wire ports the donor's statcheck: a well-formed

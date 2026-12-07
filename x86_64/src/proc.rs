@@ -452,6 +452,31 @@ impl Segments {
         }
     }
 
+    /// Whether `[start, end)` is the process's memory whole — what a
+    /// syscall buffer must be.  Its extents are the image's (each load by
+    /// the table's rule), the heap's, the stack window's, the Tos's and
+    /// every attached segment's, each by its bytes; a buffer may run from
+    /// one into the next where they meet — the data's into the heap's, one
+    /// load's into the next — and no further.
+    pub fn covers(&self, start: usize, end: usize) -> bool {
+        port::image::together_cover(start, end, |at| {
+            let holding = |range: &VirtRange| range.0.contains(&at).then_some(range.end());
+            self.image
+                .reach(at)
+                .into_iter()
+                .chain(holding(&self.bss))
+                .chain(holding(&self.stack))
+                .chain(holding(&self.tos))
+                .chain(
+                    self.attached
+                        .iter()
+                        .filter(|seg| seg.base <= at && at < seg.top)
+                        .map(|seg| seg.top),
+                )
+                .max()
+        })
+    }
+
     /// The image's five ranges: what a new exec's overlap test and the
     /// hole search for `va == 0` take as taken.
     pub fn image_ranges(&self) -> [VirtRange; 5] {
@@ -2748,11 +2773,16 @@ impl Proc {
     }
 
     /// Validate a user-VA range against the proc's segment map BEFORE
-    /// the kernel reads or writes it.  The range must lie wholly inside
-    /// ONE of the proc's segments (text/data/bss/stack/tos).  A
-    /// zero-length range is trivially valid.  `writable` is accepted
-    /// for the signature and the future read-only-text enforcement —
-    /// membership is the enforceable check this era.
+    /// the kernel reads or writes it.  The range must be the proc's
+    /// memory whole ([`Segments::covers`], plan 09-18): inside one
+    /// extent — a load of the image, the heap, the stack window, the Tos,
+    /// an attached segment — or running from one into the next where they
+    /// meet byte for byte.  Until plan 09-18 it had to lie inside ONE of
+    /// five ranges, which refused a buffer across the data's end into the
+    /// heap that begins there; an ELF's adjacent loads make that rule
+    /// wrong.  A zero-length range is trivially valid.  `writable` is
+    /// accepted for the signature and the future read-only-text
+    /// enforcement — membership is the enforceable check this era.
     ///
     /// Caveat (single-process era, carried): membership is a SEGMENT
     /// check — an in-segment VA whose page has not been paged in yet
@@ -2770,12 +2800,7 @@ impl Proc {
         let Some(segs) = &self.segments else {
             return Err("proc has no segments");
         };
-        let (start, end) = (va as usize, end as usize);
-        let contained = [&segs.text, &segs.data, &segs.bss, &segs.stack, &segs.tos]
-            .iter()
-            .any(|r| r.0.start <= start && start < end && end <= r.0.end)
-            || segs.attached.iter().any(|seg| seg.base <= start && start < end && end <= seg.top);
-        if contained { Ok(()) } else { Err("bad user address") }
+        if segs.covers(va as usize, end as usize) { Ok(()) } else { Err("bad user address") }
     }
 
     /// The page-cache reverse-map slot for this proc: its index in
@@ -5506,9 +5531,13 @@ mod tests {
         );
     }
 
-    /// Membership is per-segment and whole-range: the contained shapes
-    /// pass, the straddling/overflowing/outside shapes fail loud (the
-    /// shape-verbatim port's pin).
+    /// Membership is whole-range: the contained shapes pass, and a buffer
+    /// runs across the data's end into the heap that begins there — which
+    /// the shape-verbatim port's pin refused while the two were ranges
+    /// that had to hold it one at a time (plan 09-18 turned it: the heap
+    /// beginning where the data's bytes end is one memory, and an ELF's
+    /// adjacent loads are the same shape).  The overflowing/outside
+    /// shapes still fail loud.
     #[test]
     fn validate_user_range_membership() {
         let mut p = mock_proc();
@@ -5524,9 +5553,19 @@ mod tests {
         assert!(p.validate_user_range(s.tos.0.start as u64, 0x1000, false).is_ok());
         // Zero-length is trivially valid anywhere.
         assert!(p.validate_user_range(s.text.0.start as u64, 0, false).is_ok());
-        // Straddling a segment boundary fails (not wholly inside ONE).
+        // Across the data's end into the heap: one memory.
+        assert!(p.validate_user_range(s.data.0.end as u64 - 4, 8, false).is_ok());
+        assert!(p.validate_user_range(s.data.0.start as u64, 0x300, false).is_ok());
+        // Past the break is nobody's, from its last byte and from its end.
         assert_eq!(
-            p.validate_user_range(s.data.0.end as u64 - 4, 8, false),
+            p.validate_user_range(s.bss.0.end as u64 - 4, 8, false),
+            Err("bad user address")
+        );
+        assert_eq!(p.validate_user_range(s.bss.0.end as u64, 8, false), Err("bad user address"));
+        // Across the gap after the text fails: its page ends, and the
+        // data begins a page later.
+        assert_eq!(
+            p.validate_user_range(s.text.0.end as u64 - 8, 16, false),
             Err("bad user address")
         );
         // Outside every segment.
@@ -5542,6 +5581,74 @@ mod tests {
             p.validate_user_range(s.text.0.end as u64 - 8, 16, false),
             Err("bad user address")
         );
+    }
+
+    /// A table as an ELF states one: a text ending inside its page, a
+    /// rodata load on the next page, a writable load beginning in
+    /// rodata's last page whose file bytes end on the page after and
+    /// leave a zero tail — and a heap of its own after them.  A buffer runs from one load into the
+    /// next where they meet, and no further: not into the rest of the
+    /// writable load's last page, not across the gap before the heap, not
+    /// past the break.  The stack window, the Tos and two attached
+    /// segments beside one another are read the same way.
+    #[test]
+    fn a_buffer_runs_from_one_load_into_the_next_and_no_further() {
+        let mut p = mock_proc();
+        let base = 0x1000_0000usize;
+        let mut segments = aout_shaped(
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(base + 0x6000, base + 0x6100),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        );
+        segments.image = port::image::Image::new(
+            &[
+                image_seg(base, 0x800, 0, 0x800, true, false),
+                image_seg(base + 0x1000, 0x4a0, 0x1000, 0x4a0, false, false),
+                image_seg(base + 0x14a0, 0xd00, 0x14a0, 0xb60, false, true),
+            ],
+            base,
+            0x2000,
+            usize::MAX,
+        )
+        .unwrap();
+        for (from, to) in [(0x3000_0000usize, 0x3000_1000), (0x3000_1000, 0x3000_2000)] {
+            segments.attached.push(AttachedSeg {
+                base: from,
+                top: to,
+                shared: false,
+                ronly: false,
+                cexec: false,
+                segment: None,
+            });
+        }
+        p.segments = Some(segments);
+        let v = |at: usize, len: u64| p.validate_user_range(at as u64, len, false);
+        // Inside each load, and across the end of one into the next: the
+        // text's last page is whole and the rodata's begins after it, the
+        // rodata's last page is the writable load's first, and the load's
+        // file bytes end where its zero tail begins.
+        assert!(v(base + 0x100, 8).is_ok());
+        assert!(v(base + 0x1100, 8).is_ok());
+        assert!(v(base + 0x1800, 8).is_ok());
+        assert!(v(base + 0x7fc, 8).is_ok());
+        assert!(v(base + 0xffc, 8).is_ok());
+        assert!(v(base + 0x149c, 0x800).is_ok());
+        assert!(v(base + 0x1ffc, 8).is_ok());
+        // The rest of the writable load's last page is nobody's, as is
+        // the gap before the heap, the heap's far side, and below the image.
+        assert_eq!(v(base + 0x219c, 8), Err("bad user address"));
+        assert_eq!(v(base + 0x21a0, 8), Err("bad user address"));
+        assert_eq!(v(base + 0x2fff, 8), Err("bad user address"));
+        assert_eq!(v(base + 0x5ffc, 8), Err("bad user address"));
+        assert!(v(base + 0x60fc, 4).is_ok());
+        assert_eq!(v(base + 0x60fc, 8), Err("bad user address"));
+        assert_eq!(v(base + 0x6100, 8), Err("bad user address"));
+        assert_eq!(v(base - 4, 8), Err("bad user address"));
+        // Two attached segments that meet are read as the image's loads are.
+        assert!(v(0x3000_0ffc, 8).is_ok());
+        assert_eq!(v(0x3000_1ffc, 8), Err("bad user address"));
     }
 
     /// The classifier's shared-page rule: the last data page and the

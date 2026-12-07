@@ -539,10 +539,8 @@ fn sys_notify(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     if handler & 3 != 0 {
         return err(proc, "notify: misaligned handler");
     }
-    let in_text = proc
-        .segments
-        .as_ref()
-        .is_some_and(|s| s.text.0.contains(&(handler as usize)));
+    // A byte of a page the image's table says executes (plan 09-18).
+    let in_text = proc.segments.as_ref().is_some_and(|s| s.image.is_exec(handler as usize));
     if !in_text {
         return err(proc, "notify: handler outside text segment");
     }
@@ -646,7 +644,7 @@ fn sys_noted(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             // leaves the live frame untouched and the -1 writeback is
             // truthful).
             let in_text =
-                proc.segments.as_ref().is_some_and(|s| s.text.0.contains(&(saved_pc as usize)));
+                proc.segments.as_ref().is_some_and(|s| s.image.is_exec(saved_pc as usize));
             let plan =
                 match plan_noted(action, proc.notified, nureg, prev, saved_sp, saved_pc, in_text) {
                     Ok(p) => p,
@@ -2505,8 +2503,9 @@ fn sys_segdetach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 /// span `[va, va+len)` inside the segment `va` lies in are released;
 /// the range stays valid and fills with zeros at the next touch.  Every
 /// zero-filled segment serves — an attached one, bss, the stack, the
-/// Tos — since their pages are all demand-zero; a span meeting a page of
-/// an image-backed kind, or leaving its segment, is refused.
+/// Tos, and the zero pages of a writable load (plan 09-18) — since their
+/// pages are all demand-zero; a span meeting a page of an image-backed
+/// kind, or leaving its segment, is refused.
 fn sys_segfree(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "segfree: bad argument block");
@@ -2517,7 +2516,7 @@ fn sys_segfree(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(segments) = proc.segments.as_ref() else {
         return err(proc, "segfree: no segments (pre-exec)");
     };
-    let image_zeroed = [&segments.bss, &segments.stack, &segments.tos]
+    let zeroed = [&segments.bss, &segments.stack, &segments.tos]
         .iter()
         .find(|range| range.0.contains(&va))
         .map(|range| {
@@ -2525,9 +2524,10 @@ fn sys_segfree(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
                 port::attach::round_down_page(range.0.start),
                 port::attach::round_up_page(range.0.end),
             )
-        });
+        })
+        .or_else(|| segments.image.zero_span(va));
     let Some((base, top)) =
-        segments.attached_at(va).map(|segment| (segment.base, segment.top)).or(image_zeroed)
+        segments.attached_at(va).map(|segment| (segment.base, segment.top)).or(zeroed)
     else {
         return err(proc, AttachError::BadArg.message());
     };
