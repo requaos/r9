@@ -6,12 +6,29 @@
 owner's word (`09-18-ELF64-DIFF.patch`: 19 files under `port/`,
 `x86_64/` and `aarch64/`, +4,693 −829) and lands with the toolchain and
 the legs that need it; STD-K06 is built and stays unticked until then.
-Not pushed.  The owner's word that asked for it (2026-12-06): "I want to
+Not pushed at the writing; landed and pushed the same day (below).  The owner's word that asked for it (2026-12-06): "I want to
 reverse my decision on only supporting `a.out` binaries, as we should
 execute our rust userland binaries as ELF64 natively for better metadata
 and debug handling."  The decision is this phase's D-21 (`09-CONTEXT.md`);
 IG-D02's lock carries its dated row (`PROJECT.md`), and the two v3.0
 documents their dated notes.
+
+**Landed (2026-12-07).** At the owner's word ("I approve the kernel
+diff, make sure you push after landing it"): `main` had first been
+pushed as it stood, at the same word (`origin/main` = `5f24203`; CI
+on it `gates` 22 of 22 and `xtask` 10 of 10 green, `quick-gate-tcg` in
+10 min 34 s (read 2026-12-07 13:21 UTC)), and was then fast-forwarded to
+this branch's tip `fe96a74` — the thirteen commits (the twelve above
+and the records) each keeping its hash, the diff the patch records
+unchanged. The landing's pass at that tip, from a clean worktree: all
+thirteen commits checked and built four ways (x86_64 in its default and
+q35cpu configs, aarch64 in virtshell and virt); clippy's warning sets
+the base tree's in the four configurations; the host suite 1,707 passed,
+0 failed, 4 ignored; aarch64's host tests 124 and 140; both boot-tests;
+the quick gate under KVM and TCG; the std gate's 259 stages under KVM
+and 259 under TCG; the thirteen flake gates; and both swap gates,
+aarch64's with elftest's leg last. STD-K06 ticked. Pushed with the
+landing's records, as the word asked.
 
 ## What was built
 
@@ -280,12 +297,12 @@ back; `elf-data-fault`), a `PT_TLS` header skipped by the reader (24 of
 
 ## Recorded limits, and what stays open
 
-- **Not on `main`; lands at the owner's word**, as one diff.  A `main`
-  without step 4 cannot run what step 5's toolchain builds, so the
-  three land together.
+- **Not on `main`; lands at the owner's word**, as one diff — *landed
+  2026-12-07, above.*  A `main` without step 4 cannot run what step 5's
+  toolchain builds, so the three land together.
 - **`main` is 18 commits ahead of `origin/main` (`3cca09f`), not pushed**
   — the backport plan's landings and their records; this branch makes it
-  none fewer.
+  none fewer.  *Pushed 2026-12-07 at the owner's word, before the landing.*
 - **aarch64's std programs wait for plan 09-14**; its raw ones build and
   run now (the swap gate's three, and `elftest`).
 - **The audit's reconciliation table** (`UNSAFE-AUDIT.md`) still shows

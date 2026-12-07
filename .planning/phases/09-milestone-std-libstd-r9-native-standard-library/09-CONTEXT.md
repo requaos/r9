@@ -314,8 +314,9 @@ table, and `xtask/src/elf2aout.rs` is deleted; factotum is replaced now
 floor module (plan 09-19); and `noise_ik` and the sealed-frame pager are
 their own plans, after.  Plan 09-18 is a leading plan like D-02's five
 (STD-K06): its kernel half is one diff for the owner's word
-(`09-18-ELF64-DIFF.patch`), as `port`'s rule is.  B runs while A's diff
-waits, since it touches no kernel byte; C after both are on `main`.
+(`09-18-ELF64-DIFF.patch`), as `port`'s rule is — landed 2026-12-07 at the
+owner's word.  B runs while A's diff waits, since it touches no kernel
+byte; C after both are on `main`.
 
 ## Specific Ideas
 
