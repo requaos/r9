@@ -933,6 +933,10 @@ EARLY
             pkgs.dtc
             pkgs.git
             pkgs.expect
+            # cmp: the storage gate compares each disk with the host's
+            # model, byte for byte (plan 13-01) — from the flake's own
+            # supply, never the runner's.
+            pkgs.diffutils
           ];
           # The moved x86_64 composed gate apps' runtime inputs (01-23):
           # qemu and expect as Harvey's had, procps for the EXIT trap's
@@ -955,6 +959,10 @@ EARLY
             pkgs.procps
             pkgs.iproute2
             pkgs.git
+            # cmp: the storage gates compare each disk with the host's
+            # model, byte for byte (plan 13-01) — from the flake's own
+            # supply, never the runner's.
+            pkgs.diffutils
           ];
           # 01-24 (D-07/D-09/HARN-08): the moved net gates' two host
           # helpers, built from r9's own committed sources.
@@ -1105,6 +1113,20 @@ EARLY
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-swap";
+          };
+          # Phase 13 (plan 13-01, STOR-14): the aarch64 virtio-blk
+          # persistence gate — `#S` over one pair of disks twice, QEMU
+          # killed outright after each boot, driven through the boot
+          # chain's own rc shell (nix/gates/sd-r9.sh).  The kernel-virt
+          # package is the virtshell profile, which declares the `sd`
+          # device.
+          boot-r9-sd = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-sd" ./nix/gates/sd-r9.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-sd";
           };
         }
         # 01-18 (D-07/D-09/HARN-08): the moved drawterm gate app.  The

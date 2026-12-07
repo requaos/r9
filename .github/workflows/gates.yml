@@ -354,6 +354,25 @@ jobs:
       - name: x64 storage gate, 8G guest, every frame and both BARs above 4 GiB (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-sd-high-frames-x64
 
+  # The same gate on aarch64 (qemu's virt machine, TCG — the x86_64 two
+  # have their storage half above).  No sdtest there before plan 09-14
+  # builds the std for aarch64: the legs are Plan 9's own tools typed at
+  # rc's prompt — ls, bind, cat, dd, hmd5sum — each command one stage, its
+  # whole output; and the bind itself is this gate's leg (`bind -a '#S'
+  # /dev`), which the x86_64 image cannot run.  Measured here under TCG
+  # before it was added: 56–97 s.
+  boot-r9-sd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90 # TCG scale; the driver's per-stage timeouts localize failures
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: composed aarch64 storage gate — `#S` over one pair of disks twice, through the shell
+        run: nix run .#boot-r9-sd
+
   boot-r9-large-memory-x64:
     runs-on: ubuntu-latest
     timeout-minutes: 60 # the boot leg only; the driver's per-stage timeouts localize failures
