@@ -1,6 +1,7 @@
 //! DTB-driven PCI/ECAM discovery for qemu's virt machine (NETDRV-01)
 //! plus the virtio-net device bring-up and IRQ handler (07-06,
-//! NETDRV-02's boot half).
+//! NETDRV-02's boot half), and the virtio-blk disks' (plan 13-01,
+//! STOR-14).
 //!
 //! Everything here is data, never constants: the ECAM window's base/size
 //! come from the pci node's translated `reg`, the device is found by a
@@ -19,26 +20,30 @@ use crate::deviceutil::map_device_register;
 use crate::io::read_reg;
 use crate::vm;
 
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use core::cell::SyncUnsafeCell;
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use port::mem::{VirtRange, PAGE_SIZE_4K};
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use port::mcslock::{IrqSpinLock, LockNode};
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use port::smp::LockRank;
+#[cfg(any(dev_ether, dev_sd))]
+use port::virtio::{self, CommonCfg, PciCfg, RingMem};
+#[cfg(dev_sd)]
+use port::virtio::BlkQueue;
 #[cfg(dev_ether)]
-use port::virtio::{self, CommonCfg, PciCfg, Ring, RingMem};
-#[cfg(dev_ether)]
+use port::virtio::Ring;
+#[cfg(any(dev_ether, dev_sd))]
 use crate::io;
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use crate::pagealloc;
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use crate::param::KZERO;
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use crate::vm::{Entry, RootPageTableType, VaMapping};
 
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
@@ -49,8 +54,55 @@ const VIRTIO_VENDOR: u32 = 0x1AF4;
 const VIRTIO_NET_MODERN: u32 = 0x1041;
 /// The legacy transitional virtio-net device ID — rejected loudly (D-03).
 const VIRTIO_NET_TRANSITIONAL: u32 = 0x1000;
+/// The transitional virtio-blk device ID (1af4:1001) and the modern,
+/// non-transitional one (1af4:1042), the 0x1040 + n family's second
+/// member.  Both present the modern BARs, and the storage bind takes both
+/// through them — the first default of plan 13-01.  The NIC's D-03
+/// refusal is the NIC's.
+const VIRTIO_BLK_TRANSITIONAL: u32 = 0x1001;
+const VIRTIO_BLK_MODERN: u32 = 0x1042;
 /// INTA, the pin the standard boot's NIC raises.
 const INTA: u8 = 1;
+
+/// Whether a virtio function at `device` is a disk this kernel binds
+/// (`cfg(dev_sd)` decides whether it then does).  Pure: pinned beside
+/// the walk.
+fn is_blk_device(device: u32) -> bool {
+    device == VIRTIO_BLK_TRANSITIONAL || device == VIRTIO_BLK_MODERN
+}
+
+/// The words for an interrupt route's flags cell, as the route lines
+/// print them (the DTB's GIC bindings: bit 2 level-high, bit 0
+/// edge-rising).  Pure: pinned beside the walk.
+fn int_trigger(flags: u32) -> &'static str {
+    if flags & 0x04 != 0 {
+        "level-high"
+    } else if flags & 0x01 != 0 {
+        "edge-rising"
+    } else {
+        "unknown-trigger"
+    }
+}
+
+/// What the walk learned of one virtio-blk disk — the facts the storage
+/// bind consumes (plan 13-01, STOR-14), each the NIC's counterpart.
+#[cfg(dev_sd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioBlkDiscovery {
+    /// The slot the disk occupies on bus 0.
+    pub dev: u32,
+    /// Which of the two ids this disk is: 0x1001 or 0x1042.
+    pub device: u32,
+    /// PCI revision ID (config 0x08).
+    pub rev: u8,
+    /// The decoded interrupt route: GIC SPI number and its flags cell.
+    pub spi: u32,
+    pub flags: u32,
+}
+
+/// The disks this kernel binds — `#S`'s unit slots, in the walk's order.
+#[cfg(any(test, dev_sd))]
+pub const MAX_BLK_DEVICES: usize = port::devsd::MAX_UNITS;
 
 /// One bus's ECAM span: (bus<<20) | (dev<<15) | (fn<<12) | reg.
 const BUS_SPAN: u64 = 1 << 20;
@@ -75,11 +127,30 @@ pub struct VirtioNetDiscovery {
     pub flags: u32,
 }
 
-/// Discover the ECAM window, the virtio-net device, and its interrupt
-/// route from the DTB, printing one `pci: ` line per fact.  Returns the
-/// discovery on success; on any absence prints a loud named line and
-/// returns None (a NIC-less boot stays legal — the gates are what assert
-/// presence).
+/// The INTA route of the function at slot `dev`: its GIC SPI number and
+/// the flags cell, with the line every gate's capture carries.  `None`
+/// when the DTB has no SPI route for it, the reason printed.
+fn decode_inta(dt: &DeviceTree, node: port::fdt::Node, dev: u32) -> Option<(u32, u32)> {
+    let Some(route) = dt.interrupt_map_lookup(node, 0, dev, 0, INTA) else {
+        println!("pci: no interrupt route for 00:{dev:02x}.0 inta");
+        return None;
+    };
+    let [itype, spi, flags] = route.parent_irq;
+    if itype != 0 {
+        println!("pci: irq type {itype} for 00:{dev:02x}.0 inta is not an SPI");
+        return None;
+    }
+    // INTID = 32 + SPI (the GIC's SPI bias).
+    println!("pci: inta -> spi {spi} intid {} flags {flags:#x} {}", 32 + spi, int_trigger(flags));
+    Some((spi, flags))
+}
+
+/// Discover the ECAM window, the virtio-net device, the virtio-blk disks,
+/// and their interrupt routes from the DTB, printing one `pci: ` line per
+/// fact.  Returns the NIC's discovery on success; on its absence prints a
+/// loud named line and returns None (a NIC-less boot stays legal — the
+/// gates are what assert presence).  The disks are recorded for the
+/// storage bind under cfg(dev_sd), whether or not a NIC was found.
 pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
     let node = dt
         .find_device_type("pci")
@@ -118,6 +189,8 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
     // bounded by the mapped span (T-07-04).
     let max_dev = ((span >> 15) as u32).min(32);
     let mut found: Option<(u32, u8)> = None;
+    #[cfg(dev_sd)]
+    let mut blk: [Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES] = [None; MAX_BLK_DEVICES];
     for dev in 0..max_dev {
         let cfg_off = (dev as usize) << 15;
         let id = read_reg(&ecam, cfg_off);
@@ -139,33 +212,60 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
         }
         if device == VIRTIO_NET_MODERN {
             println!("pci: virtio-net {:04x}:{:04x} at 00:{dev:02x}.0 rev {rev:02x}", vendor, device);
-            found = Some((dev, rev));
-            break;
+            // The walk goes on: the disks may sit past the NIC, and the
+            // first NIC is the one bound.
+            found = found.or(Some((dev, rev)));
+            continue;
+        }
+        // A virtio-blk disk (plan 13-01, STOR-14): found, routed and
+        // printed whatever the profile declares, and recorded for the
+        // storage bind under cfg(dev_sd) — in the walk's order, each in
+        // the first free slot.
+        if is_blk_device(device) {
+            println!("pci: virtio-blk {vendor:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x}");
+            let Some((spi, flags)) = decode_inta(dt, node, dev) else {
+                println!(
+                    "pci: virtio-blk at 00:{dev:02x}.0 is not bound without its interrupt route"
+                );
+                continue;
+            };
+            // A profile without the `sd` device has the route's line and
+            // nothing more to do with the pair.
+            #[cfg(not(dev_sd))]
+            let _ = (spi, flags);
+            #[cfg(dev_sd)]
+            match blk.iter_mut().find(|slot| slot.is_none()) {
+                Some(slot) => *slot = Some(VirtioBlkDiscovery { dev, device, rev, spi, flags }),
+                None => println!(
+                    "pci: virtio-blk at 00:{dev:02x}.0 is past the {MAX_BLK_DEVICES} disks this kernel binds — skipped"
+                ),
+            }
+            #[cfg(not(dev_sd))]
+            println!(
+                "pci: virtio-blk at 00:{dev:02x}.0 is not bound: this kernel's profile declares no `sd` device"
+            );
         }
     }
+    // A disk-less machine is a legal boot: `#S` then binds no unit and
+    // says so (the storage bind's own line).
+    #[cfg(dev_sd)]
+    if blk.iter().all(Option::is_none) {
+        println!("pci: no virtio-blk device found");
+    }
+    // The disks' facts and the ECAM mapping go to their bind before any
+    // step below can end the NIC's discovery: a NIC-less machine with
+    // disks binds them.
+    // SAFETY: publish-once — as the NIC's cell below.
+    #[cfg(dev_sd)]
+    unsafe {
+        *PCI_BLK_DISCOVERY.get() = Some((blk, ecam.clone()))
+    }
+
     let Some((dev, rev)) = found else {
         println!("pci: no virtio-net device found");
         return None;
     };
-
-    let Some(route) = dt.interrupt_map_lookup(node, 0, dev, 0, INTA) else {
-        println!("pci: no interrupt route for 00:{dev:02x}.0 inta");
-        return None;
-    };
-    let [itype, spi, flags] = route.parent_irq;
-    if itype != 0 {
-        println!("pci: irq type {itype} for 00:{dev:02x}.0 inta is not an SPI");
-        return None;
-    }
-    let trigger = if flags & 0x04 != 0 {
-        "level-high"
-    } else if flags & 0x01 != 0 {
-        "edge-rising"
-    } else {
-        "unknown-trigger"
-    };
-    // INTID = 32 + SPI (the GIC's SPI bias).
-    println!("pci: inta -> spi {spi} intid {} flags {:#x} {}", 32 + spi, flags, trigger);
+    let (spi, flags) = decode_inta(dt, node, dev)?;
 
     let discovery =
         VirtioNetDiscovery { ecam_base: base, ecam_size: size, bus: 0, dev, fun: 0, rev, spi, flags };
@@ -186,15 +286,24 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
 // virtio-net device bring-up (07-06, NETDRV-02's boot half) — BAR
 // sizing/assignment, PCI_COMMAND programming, the capability walk over the
 // mapped BAR4, the 07-03 negotiation + queue machinery driven against the
-// live device, and the ISR read-to-ack IRQ handler.  Compiled only for
+// live device, and the ISR read-to-ack IRQ handler.  Compiled for
 // dev_ether configs (D-10's always-on is the end state; discovery above
-// stays compiled everywhere).
+// stays compiled everywhere); the pieces the virtio-blk disks' bind
+// shares (plan 13-01, below) are compiled for dev_sd as well.
 // ---------------------------------------------------------------------------
 
 /// The 07-02 discovery result + its ECAM mapping, kept for the bind path.
 #[cfg(dev_ether)]
 static PCI_DISCOVERY: SyncUnsafeCell<Option<(VirtioNetDiscovery, VirtRange)>> =
     SyncUnsafeCell::new(None);
+
+/// The disks the walk found, in its order, + the same ECAM mapping — kept
+/// for the storage bind path (plan 13-01), under the NIC cell's
+/// publish-once discipline.
+#[cfg(dev_sd)]
+static PCI_BLK_DISCOVERY: SyncUnsafeCell<
+    Option<([Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES], VirtRange)>,
+> = SyncUnsafeCell::new(None);
 
 /// The bound device's GIC INTID (0 = unbound).  trap.rs's dispatch guard
 /// keys on this — zero hardcoded interrupt numbers (NETDRV-01).
@@ -210,17 +319,17 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
     IrqSpinLock::new("virtio_net", LockRank::NetIrq, None);
 
 // PCI config-space offsets beyond the discovery set.
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 const PCI_OFF_COMMAND: usize = 0x04;
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 const PCI_OFF_BAR4: usize = 0x20;
 /// PCI_COMMAND bits: Memory Space (1) and Bus Master (2) — both explicit:
 /// qemu's modern virtio path never auto-enables bus-master (the legacy
 /// I/O-port status-write hack does not exist on this path), and without
 /// it DMA silently does nothing (Pitfall N3's silent dead zone).
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 const PCI_COMMAND_MASTER: u16 = 1 << 2;
 
 /// One 4 KiB page per RX buffer (12-byte header + 1514 max frame fits
@@ -248,13 +357,13 @@ const RX_INGRESS_CAP: usize = 2048;
 
 /// The PciCfg seam over the mapped bus-0 ECAM window: the device's 4 KiB
 /// config space sits at base = dev<<15.
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 struct EcamCfg {
     range: VirtRange,
     base: usize,
 }
 
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 impl PciCfg for EcamCfg {
     fn len(&self) -> usize {
         4096
@@ -270,12 +379,12 @@ impl PciCfg for EcamCfg {
 /// The CommonCfg seam over a mapped BAR region — the RegBlock idiom
 /// (typed-offset volatile access through the io.rs widths) kept local so
 /// regblock.rs stays untouched this plan.
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 struct Regs {
     range: VirtRange,
 }
 
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 impl CommonCfg for Regs {
     fn read8(&self, off: usize) -> u8 {
         io::read_reg8(&self.range, off)
@@ -301,12 +410,12 @@ impl CommonCfg for Regs {
 /// (KZERO+PA) or the BAR's notify window.  fence() keeps the trait's
 /// default (core's fence: dmb ish / dmb ishld on aarch64, the
 /// RESEARCH-verified codegen).
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 struct VolatileMem {
     range: VirtRange,
 }
 
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 impl RingMem for VolatileMem {
     fn read_u16(&self, off: usize) -> u16 {
         io::read_reg16(&self.range, off)
@@ -388,7 +497,7 @@ pub fn virtio_irq_intid() -> u32 {
 /// The low nibble of the mask is flags (bit 3 prefetchable, bits 2:1
 /// type); size = !(mask & !0xF) + 1 (T-07-09: the sizing write is always
 /// restored).
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 fn size_bar64(ecam: &VirtRange, cfg: usize, bar_off: usize) -> (u64, u64) {
     let orig_lo = read_reg(ecam, cfg + bar_off);
     let orig_hi = read_reg(ecam, cfg + bar_off + 4);
@@ -410,7 +519,7 @@ fn size_bar64(ecam: &VirtRange, cfg: usize, bar_off: usize) -> (u64, u64) {
 /// PCI tuple (3 child + 2 parent + 2 size cells on the committed DTBs)
 /// is walked directly from the property bytes.  The 64-bit space is
 /// selected by the child phys.hi space bits (bits 25:24 == 0b11).
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 fn mmio64_window(dt: &DeviceTree, node: port::fdt::Node) -> Option<(u64, u64)> {
     let cells_of = |n: &port::fdt::Node, name: &str, default: usize| {
         dt.property(n, name)
@@ -453,7 +562,7 @@ fn mmio64_window(dt: &DeviceTree, node: port::fdt::Node) -> Option<(u64, u64)> {
 /// Returns (physical address, mapped range).  The mapping is permanent
 /// this era (no unmap path), so dropping the returned range handle is
 /// safe — the page stays mapped and driver-owned.
-#[cfg(dev_ether)]
+#[cfg(any(dev_ether, dev_sd))]
 fn alloc_ring_page(id: &str) -> port::Result<(u64, VirtRange)> {
     let pa = pagealloc::allocate_physpage().map_err(|_| "virtio: pagealloc exhausted")?;
     let physrange = PhysRange::with_pa_len(pa, PAGE_SIZE_4K);
@@ -564,6 +673,29 @@ pub fn bind_virtio_net(dt: &DeviceTree) {
 /// Pure: host-testable beside the bind path.
 #[cfg(any(test, dev_ether))]
 fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
+    let device = cap_extents_hold(caps, bar_size)?;
+    if device.length < 8 {
+        // MAC (offsets 0..5) + the link-status le16 at +6..8 read by the
+        // IRQ handler on the first config-change interrupt -- a `< 6`
+        // floor would admit a config the handler then over-reads.
+        return Err(
+            "virtio: device config capability too small for MAC + link status (device fault)",
+        );
+    }
+    Ok(())
+}
+
+/// What every bind on this transport holds a device to before it reads
+/// the device's own bytes: the four capabilities present, none empty and
+/// each inside the bar, the common register block whole.  The device
+/// configuration's extent comes back for the caller's own minimum.  The
+/// NIC's bind and the disks' (plan 13-01) both call it, so each of these
+/// bounds is written once.  Pure: host-testable beside the bind path.
+#[cfg(any(test, dev_ether, dev_sd))]
+fn cap_extents_hold(
+    caps: &port::virtio::Caps,
+    bar_size: u64,
+) -> port::Result<port::virtio::CapTriple> {
     let device = caps.device.ok_or("virtio: no device config capability")?;
     for t in [caps.common, caps.notify, caps.isr, device] {
         if t.length == 0 {
@@ -579,15 +711,7 @@ fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<(
         // transport ever uses.
         return Err("virtio: common capability smaller than the register block (device fault)");
     }
-    if device.length < 8 {
-        // MAC (offsets 0..5) + the link-status le16 at +6..8 read by the
-        // IRQ handler on the first config-change interrupt -- a `< 6`
-        // floor would admit a config the handler then over-reads.
-        return Err(
-            "virtio: device config capability too small for MAC + link status (device fault)",
-        );
-    }
-    Ok(())
+    Ok(device)
 }
 
 #[cfg(dev_ether)]
@@ -1111,6 +1235,586 @@ pub fn virtio_net_irq() {
 // q35/pci.rs cap_extents pins ported.  The bind path around the check
 // (ECAM, BAR sizing, the bar == 4 rule) is MMIO and stays covered by the
 // live net gates' `pci: caps ...` line.
+// ---------------------------------------------------------------------------
+// The virtio-blk disks (plan 13-01, STOR-14) — x86_64's storage bind in
+// this arch's shape.  Each disk's BAR4 is assigned from the DTB's 64-bit
+// MMIO window and mapped as device memory, its capabilities are read over
+// ECAM and held to the BAR, its queue takes five Normal pages, and `#S`
+// publishes the driver ops.  One INTID a disk: the walk decoded each
+// route, the bind arms it, and trap.rs's dispatch finds the unit from it.
+// cfg(dev_sd); the walk, and everything the idle build needs, stay
+// ungated above.
+// ---------------------------------------------------------------------------
+
+/// A disk's cache, decided by what it negotiated.  With CONFIG_WCE the
+/// write-back byte is the driver's to clear, and cleared it is
+/// write-through: a completed write is on the medium.  Without CONFIG_WCE
+/// the cache's state is unknown, and a FLUSH after every write is what
+/// makes a completed write so — which needs FLUSH.  A disk with neither is
+/// refused: nothing could promise that its writes persist, and `#S` is
+/// where this kernel keeps what must survive a kill.  Pure: pinned beside
+/// the bind.
+#[cfg(any(test, dev_sd))]
+fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool> {
+    if negotiated.has(port::virtio::VIRTIO_BLK_F_CONFIG_WCE) {
+        Ok(false)
+    } else if negotiated.has(port::virtio::VIRTIO_BLK_F_FLUSH) {
+        Ok(true)
+    } else {
+        Err(
+            "the device offers neither CONFIG_WCE nor FLUSH: its writes could not be promised on the medium",
+        )
+    }
+}
+
+/// The disk's capability extents ([`cap_extents_hold`]'s bounds), with
+/// the device configuration held to `need` bytes: virtio_blk.h's capacity
+/// is a le64 (8), and the write-back byte the bind clears sits at offset
+/// 32 (33 with CONFIG_WCE).  Pure: pinned beside the NIC's.
+#[cfg(any(test, dev_sd))]
+fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) -> port::Result<()> {
+    let device = cap_extents_hold(caps, bar_size)?;
+    if device.length < need {
+        return Err(
+            "virtio: device configuration capability too small for what the bind reads (device fault)",
+        );
+    }
+    Ok(())
+}
+
+/// WR-01 (17-04), x86_64's rule: the queue's notify write (a u16 at
+/// notify_off within the notify cap) must land inside the cap's declared
+/// length — a device advertising a short notify region faults at the
+/// first notify.  Pure: pinned beside the bind.
+#[cfg(any(test, dev_sd))]
+fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
+    notify_off + 2 <= notify_len as usize
+}
+
+/// How far apart the disks' BAR4s sit in the DTB's 64-bit MMIO window,
+/// and how far the first sits past the NIC's own (the window's base): one
+/// 64 KiB step a disk, the first free one.
+#[cfg(any(test, dev_sd))]
+const BLK_BAR_STRIDE: u64 = 64 << 10;
+
+/// The BAR4 the bind gives disk `n` of the walk: the window's base plus
+/// `n + 1` strides.  `None` when the disk cannot have one there — a BAR
+/// larger than the stride (two disks' would overlap), one the base is not
+/// aligned to, a BAR that runs past the window's end, or a step past a
+/// u64.  The disk is then not bound, loudly.  Pure: pinned beside the
+/// bind.
+#[cfg(any(test, dev_sd))]
+fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64> {
+    if bar_size == 0 || bar_size > BLK_BAR_STRIDE {
+        return None;
+    }
+    let at = win_base.checked_add((n.checked_add(1)?).checked_mul(BLK_BAR_STRIDE)?)?;
+    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
+    (inside && at % bar_size == 0).then_some(at)
+}
+
+/// Which unit's disk raises `intid`: the bind published each bound
+/// disk's INTID (0 = no disk at that unit).  Pure: pinned beside the
+/// handler.
+#[cfg(any(test, dev_sd))]
+fn blk_unit_for_intid(intids: &[u32; MAX_BLK_DEVICES], intid: u32) -> Option<usize> {
+    intids.iter().position(|&mine| mine != 0 && mine == intid)
+}
+
+/// What a bound disk tells `#S`: its size in 512-byte sectors, whether a
+/// FLUSH must follow every write on it, and whether it took writes at all.
+#[cfg(dev_sd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlkFacts {
+    pub sectors: u64,
+    pub flush_after_write: bool,
+    pub read_only: bool,
+}
+
+/// The data page's size: the device's one request is eight sectors.
+#[cfg(dev_sd)]
+const BLK_DATA_PAGE: usize = virtio::BLK_MAX_SECTORS as usize * virtio::BLK_SECTOR as usize;
+
+/// One bound disk.
+#[cfg(dev_sd)]
+struct BlkDisk {
+    queue: BlkQueue<VolatileMem>,
+    /// The ISR byte's window: the handler's FIRST read.
+    isr: VirtRange,
+    /// The notify window.
+    notify: VolatileMem,
+    notify_off: usize,
+    /// The data page, physical: the driver's while no request is
+    /// outstanding, the device's in between.
+    data_pa: u64,
+    /// Device faults seen (T-07-12): the first is printed.
+    faults: u32,
+}
+
+/// The published per-disk state, an `IrqSpinLock` at `LockRank::BlkIrq`
+/// (91): written once at bind, then the post op (syscall context) and the
+/// handler (any CPU) serialize through it.  It is taken for the ring
+/// accesses alone — never across a page allocation (PageAlloc is below it
+/// in the rank order), and never across the report to `#S`, whose
+/// transfer lock is this lock's own rank (an equal-rank nesting is a D-26
+/// violation).  A slot is None until its disk is bound.
+#[cfg(dev_sd)]
+static VIRTIO_BLK: IrqSpinLock<[Option<BlkDisk>; MAX_BLK_DEVICES]> =
+    IrqSpinLock::new("virtio_blk", LockRank::BlkIrq, [const { None }; MAX_BLK_DEVICES]);
+
+/// Each unit's facts, published by the bind before `#S`'s publication and
+/// read by its two ops.
+#[cfg(dev_sd)]
+static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::new(
+    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES],
+);
+
+/// Each bound disk's GIC INTID (0 = no disk at that unit), one cell a
+/// disk's route in the NIC's `VIRTIO_NET_INTID` discipline: written once
+/// at bind, read lock-free from the trap dispatch thereafter.
+#[cfg(dev_sd)]
+static VIRTIO_BLK_INTIDS: SyncUnsafeCell<[u32; MAX_BLK_DEVICES]> =
+    SyncUnsafeCell::new([0; MAX_BLK_DEVICES]);
+
+/// Whether `intid` is a bound disk's: trap.rs's dispatch asks this of
+/// every INTID it has not placed.
+#[cfg(dev_sd)]
+pub fn is_blk_intid(intid: u32) -> bool {
+    // SAFETY: write-once at bind (boot context, in the arming window,
+    // before the IRQ unmask paths); read lock-free thereafter.
+    blk_unit_for_intid(unsafe { &*VIRTIO_BLK_INTIDS.get() }, intid).is_some()
+}
+
+/// Bind every virtio-blk disk the walk found.  Called from main9's virt
+/// IRQ-arming window under cfg(dev_sd), after the NIC's bind: each disk's
+/// whole bring-up runs with interrupts masked, and its `gic::enable` —
+/// the unmask — lands inside the window too.  Tolerant-kernel posture, a
+/// disk at a time: one that fails is a loud line and no unit; the others
+/// bind.
+#[cfg(dev_sd)]
+pub fn bind_virtio_blk(dt: &DeviceTree) {
+    if let Err(msg) = bind_blk_inner(dt) {
+        println!("virtio-blk: bind failed: {msg}");
+    }
+}
+
+#[cfg(dev_sd)]
+fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
+    // SAFETY: the discovery cell's publish-once discipline (written once
+    // by discover_and_print, earlier in this same boot context).
+    let found = unsafe { &*PCI_BLK_DISCOVERY.get() };
+    let Some((disc, ecam)) = found.as_ref() else {
+        println!("virtio-blk: no discovery — bind skipped");
+        return Ok(());
+    };
+    if disc.iter().all(Option::is_none) {
+        println!("#S: virtio-blk: no disk in discovery — no unit");
+        return Ok(());
+    }
+    // The window every BAR4 is assigned from: read from the DTB, never a
+    // constant (the NIC's rule).
+    let node = dt
+        .find_device_type("pci")
+        .next()
+        .or_else(|| dt.find_compatible("pci-host-ecam-generic").next())
+        .ok_or("no pci node in dtb")?;
+    let (win_base, win_size) =
+        mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
+
+    let mut facts =
+        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES];
+    let mut intids = [0u32; MAX_BLK_DEVICES];
+    let mut units = 0usize;
+    for (n, d) in disc.iter().flatten().enumerate() {
+        match bind_one(ecam, d, n, win_base, win_size) {
+            Ok((state, f, intid)) => {
+                {
+                    // The one write under the lock: the state was built
+                    // outside it, as its page allocations take PageAlloc —
+                    // a rank below this lock's.
+                    let lock = LockNode::new();
+                    VIRTIO_BLK.lock(&lock)[units] = Some(state);
+                }
+                println!(
+                    "#S/sdF{units}: virtio-blk: {} sectors ({} MiB){}, {}",
+                    f.sectors,
+                    (f.sectors * u64::from(virtio::BLK_SECTOR)) >> 20,
+                    if f.read_only { ", read-only" } else { "" },
+                    if f.flush_after_write { "a flush after every write" } else { "write-through" }
+                );
+                facts[units] = f;
+                intids[units] = intid;
+                units += 1;
+            }
+            Err(msg) => println!(
+                "virtio-blk: disk {:04x} at 00:{:02x}.0: not bound: {msg}",
+                d.device, d.dev
+            ),
+        }
+    }
+    if units == 0 {
+        return Ok(());
+    }
+    println!("virtio-blk: {units} {} bound", if units == 1 { "disk" } else { "disks" });
+    // SAFETY: publish-once — IRQs are masked here, before #S's publication
+    // reads it and long before the unmask paths.
+    unsafe { *BLK_FACTS.get() = facts };
+    // #S's publication first: no interrupt can precede the state it
+    // reports into.
+    port::devsd::publish_driver(port::devsd::SdDriverOps {
+        units,
+        capacity: blk_capacity,
+        post: blk_post,
+        take: blk_take,
+        flush_after_write: blk_flush_after_write,
+    });
+    // SAFETY: publish-once — IRQs are masked, before the first
+    // gic::enable and before the unmask paths, so no IRQ reader can
+    // observe a torn write; the cell is never written again.
+    unsafe {
+        *VIRTIO_BLK_INTIDS.get() = intids;
+    }
+    for (unit, &intid) in intids[..units].iter().enumerate() {
+        super::gic::enable(intid, 0xA0);
+        println!("virtio-blk: sdF{unit}: interrupt intid {intid} armed");
+    }
+    Ok(())
+}
+
+/// One disk's bind: x86_64's `bind_one` in this arch's shape.  Everything
+/// runs before the lock is taken — the five pages it allocates take
+/// PageAlloc, a rank below the state's lock — and the state the lock then
+/// stores is whole.  Every failure is a named error, which the caller
+/// prints and goes on to the next disk.  Returns the state, `#S`'s facts
+/// of the disk, and its INTID.
+#[cfg(dev_sd)]
+fn bind_one(
+    ecam: &VirtRange,
+    d: &VirtioBlkDiscovery,
+    n: usize,
+    win_base: u64,
+    win_size: u64,
+) -> port::Result<(BlkDisk, BlkFacts, u32)> {
+    let cfg = (d.dev as usize) << 15;
+
+    // BAR4: size it (the all-ones mask/restore, T-07-09), then its slot in
+    // the DTB's 64-bit window, then enable Memory Space + Bus Master
+    // explicitly (Pitfall N3: qemu's modern path never auto-enables
+    // bus-master).  An address the disk cannot have there leaves nothing
+    // to assign: the disk is not bound, and says so.
+    let (bar_size, _bar_orig) = size_bar64(ecam, cfg, PCI_OFF_BAR4);
+    if bar_size == 0 || bar_size > (16 << 20) {
+        return Err("bar4 size implausible (device fault)");
+    }
+    let bar_pa = blk_bar_at(win_base, win_size, n as u64, bar_size)
+        .ok_or("no address for the disk's bar4 in the 64-bit mmio window at its size")?;
+    let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
+    // The memory decode is off across the assignment.  A 64-bit BAR takes
+    // its address in two writes, and between them it answers at the old
+    // high half over the new low one; with the decode on that middle
+    // address is mapped for a moment, on whatever device sits there
+    // (x86_64 measured qemu leaving over it).  With the decode off no
+    // address but the last is ever mapped.
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+    io::write_reg(ecam, cfg + PCI_OFF_BAR4, bar_pa as u32);
+    io::write_reg(ecam, cfg + PCI_OFF_BAR4 + 4, (bar_pa >> 32) as u32);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    // Pitfall N3 sanity: the BAR readback — a silent mismatch here is the
+    // DMA dead zone's first symptom.
+    let rb = (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4 + 4)) << 32)
+        | (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4)) & !0xF);
+    println!("pci: bar4 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
+    if rb != bar_pa {
+        return Err("bar4 readback mismatch");
+    }
+
+    // Map the assigned BAR as device memory; the capability walk then
+    // runs over the config space and each cap's (bar, offset, length) is
+    // bounds-checked against the BAR size BEFORE the region is trusted
+    // (T-07-11 — a lying cap aborts the bind loudly).
+    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
+    let bar4 = match map_device_register("virtblkbar4", bar_phys, vm::PageSize::Page4K) {
+        Ok(vr) => vr,
+        Err(msg) => {
+            println!("virtio-blk: can't map bar4 {msg:?}");
+            return Err("bar4 map failed");
+        }
+    };
+    let ecam_cfg = EcamCfg { range: ecam.clone(), base: cfg };
+    let caps = virtio::Caps::parse(&ecam_cfg)?;
+    // The disk's extents with the capacity in reach (8), then this arch's
+    // own bar4-only rule for the caps.
+    check_blk_cap_extents(&caps, bar_size, 8)?;
+    for t in [caps.common, caps.notify, caps.isr] {
+        if t.bar != 4 {
+            return Err("virtio: capability outside bar4 (unsupported)");
+        }
+    }
+    let device = match caps.device {
+        Some(d) if d.bar == 4 => d,
+        _ => return Err("virtio: no usable device config capability"),
+    };
+    println!(
+        "pci: caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} device@{:#x}+{:#x} mult {}",
+        caps.common.offset,
+        caps.common.length,
+        caps.notify.offset,
+        caps.isr.offset,
+        device.offset,
+        device.length,
+        caps.notify_off_multiplier
+    );
+
+    let at = |off: u32, len: u32| VirtRange::with_len(bar4.start() + off as usize, len as usize);
+    let common = Regs { range: at(caps.common.offset, caps.common.length) };
+    let isr = at(caps.isr.offset, caps.isr.length);
+    let devcfg = Regs { range: at(device.offset, device.length) };
+    let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
+
+    // The §3.1.1 machine with virtio-blk's mask: FLUSH|CONFIG_WCE|RO when
+    // offered, and nothing else (no BLK_SIZE, TOPOLOGY, MQ, DISCARD).  A
+    // rejecting device is left FAILED and the Err propagates to the loud
+    // not-bound line.
+    let negotiated = virtio::negotiate_with(
+        &common,
+        port::virtio::FeatureMask { lo: virtio::BLK_ACCEPT_LO, hi: 0 },
+    )?;
+    // The audit pair: offered AND negotiated (the device_feature registers
+    // are RO — the re-read after negotiation returns the offered windows).
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 0);
+    let offered_lo = common.read32(virtio::CFG_DEVICE_FEATURE);
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 1);
+    let offered_hi = common.read32(virtio::CFG_DEVICE_FEATURE);
+    let offered = (u64::from(offered_hi) << 32) | u64::from(offered_lo);
+    let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
+    println!("virtio-blk: features offered {offered:#x} negotiated {neg:#x}");
+
+    let flush_after_write = blk_cache_policy(&negotiated)?;
+    if negotiated.has(virtio::VIRTIO_BLK_F_CONFIG_WCE) && device.length < 33 {
+        return Err(
+            "the device configuration is too short for the write-back byte it offered (device fault)",
+        );
+    }
+    let config = virtio::blk_read_config(&devcfg, &negotiated);
+    if config.capacity == 0 {
+        return Err("no medium: the device reports 0 sectors");
+    }
+    if negotiated.has(virtio::VIRTIO_BLK_F_CONFIG_WCE) {
+        // Write-through: the byte is the driver's while the bit is
+        // negotiated, and a device that will not take it is refused.
+        virtio::blk_set_writeback(&devcfg, 0);
+        if virtio::blk_read_config(&devcfg, &negotiated).writeback != Some(0) {
+            return Err("the device keeps its write-back cache on (device fault)");
+        }
+    }
+    match config.size_max {
+        Some(max) => {
+            println!("virtio-blk: {} sectors, a request at most {max} bytes", config.capacity)
+        }
+        None => println!("virtio-blk: {} sectors", config.capacity),
+    }
+
+    // The queue (§4.1.5.1.3): its size as offered (accepted, never
+    // downsized; the one-page-a-part bound is checked honestly), five
+    // pages — the ring's three, the header and status, the data — then the
+    // addresses, the notify offset's reach, and queue_enable LAST.
+    let qsize = virtio::queue_size(&common, virtio::VIRTIO_BLK_QUEUE);
+    if qsize == 0 {
+        return Err("virtio: queue absent (queue_size 0)");
+    }
+    // One 4 KiB page per part: desc 16×qsize, avail 6+2×qsize, used
+    // 6+8×qsize (qsize ≤ MAX_QSIZE=256 keeps each within a page — desc
+    // fills it exactly at 256).
+    let desc_bytes = 16 * qsize as usize;
+    let avail_bytes = 6 + 2 * qsize as usize;
+    let used_bytes = 6 + 8 * qsize as usize;
+    if desc_bytes > PAGE_SIZE_4K || avail_bytes > PAGE_SIZE_4K || used_bytes > PAGE_SIZE_4K {
+        return Err("virtio: queue size spills a page (unsupported)");
+    }
+    let (desc_pa, desc_vr) = alloc_ring_page("virtblkdesc")?;
+    let (avail_pa, avail_vr) = alloc_ring_page("virtblkavail")?;
+    let (used_pa, used_vr) = alloc_ring_page("virtblkused")?;
+    let (hdr_pa, hdr_vr) = alloc_ring_page("virtblkhdr")?;
+    let (data_pa, _data_vr) = alloc_ring_page("virtblkdata")?;
+    let queue = BlkQueue::new(
+        VolatileMem { range: desc_vr },
+        VolatileMem { range: avail_vr },
+        VolatileMem { range: used_vr },
+        VolatileMem { range: hdr_vr },
+        qsize,
+        hdr_pa,
+        data_pa,
+    )?;
+    virtio::set_queue_addresses(&common, virtio::VIRTIO_BLK_QUEUE, desc_pa, avail_pa, used_pa);
+    let notify_off = usize::from(virtio::queue_notify_off(&common, virtio::VIRTIO_BLK_QUEUE))
+        * caps.notify_off_multiplier as usize;
+    // WR-01 (17-04): the notify must land inside the notify cap.
+    if !notify_reachable(notify_off, caps.notify.length) {
+        return Err("virtio: notify offset beyond the notify capability (device fault)");
+    }
+    virtio::enable_queue(&common, virtio::VIRTIO_BLK_QUEUE);
+    virtio::set_driver_ok(&common);
+    println!(
+        "virtio-blk: queue {} of {} entries up, its pages at {desc_pa:#x} {avail_pa:#x} {used_pa:#x} {hdr_pa:#x} {data_pa:#x}",
+        virtio::VIRTIO_BLK_QUEUE,
+        queue.qsize()
+    );
+
+    let state = BlkDisk { queue, isr, notify, notify_off, data_pa, faults: 0 };
+    Ok((
+        state,
+        BlkFacts {
+            sectors: config.capacity,
+            flush_after_write,
+            read_only: negotiated.has(virtio::VIRTIO_BLK_F_RO),
+        },
+        32 + d.spi,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The driver-ops surface (#S publishes it at bind) + the IRQ handler.
+// ---------------------------------------------------------------------------
+
+/// The capacity op: a unit's sectors as the bind read them.
+#[cfg(dev_sd)]
+fn blk_capacity(unit: usize) -> u64 {
+    // SAFETY: publish-once — written by the bind in boot context before
+    // #S's publication and the unmask, read-only thereafter.
+    let facts = unsafe { &*BLK_FACTS.get() };
+    facts[unit].sectors
+}
+
+/// The flush op: whether this unit's writes end in a FLUSH.
+#[cfg(dev_sd)]
+fn blk_flush_after_write(unit: usize) -> bool {
+    // SAFETY: as blk_capacity.
+    let facts = unsafe { &*BLK_FACTS.get() };
+    facts[unit].flush_after_write
+}
+
+/// The post op (syscall context; #S guarantees one request at a time a
+/// unit): an OUT's bytes into the data page, then the §2.7.13 publication
+/// under the disk's lock — against the handler's retire on any CPU.
+#[cfg(dev_sd)]
+fn blk_post(unit: usize, req: virtio::BlkReq, data: port::devsd::SdData<'_>) -> port::Result<()> {
+    let node = LockNode::new();
+    let mut guard = VIRTIO_BLK.lock(&node);
+    let Some(disk) = guard.get_mut(unit).and_then(Option::as_mut) else {
+        return Err("virtio-blk: no disk bound at this unit");
+    };
+    let len = match data {
+        port::devsd::SdData::None => 0,
+        port::devsd::SdData::Read { len } => len,
+        port::devsd::SdData::Write(bytes) => {
+            if bytes.len() > BLK_DATA_PAGE {
+                return Err("virtio-blk: a request past the data page");
+            }
+            // SAFETY: the data page is pagealloc's, allocated at the bind
+            // and mapped Normal at KZERO+PA; it is the driver's for the
+            // boot, #S posts one request at a time a unit, so none is
+            // outstanding and the page is the CPU's alone; bytes.len() is
+            // checked against the page above.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (KZERO as usize + disk.data_pa as usize) as *mut u8,
+                    bytes.len(),
+                )
+            };
+            bytes.len() as u32
+        }
+    };
+    disk.queue.post(req, len, &disk.notify, disk.notify_off)?;
+    Ok(())
+}
+
+/// The take op (syscall context, AFTER the completion, which the handler
+/// reported past its acquire fence): a finished IN's bytes out of the data
+/// page.  `data.len()` is the request's own byte count.
+#[cfg(dev_sd)]
+fn blk_take(unit: usize, data: &mut [u8]) -> port::Result<()> {
+    let node = LockNode::new();
+    let guard = VIRTIO_BLK.lock(&node);
+    let Some(data_pa) = guard.get(unit).and_then(Option::as_ref).map(|disk| disk.data_pa) else {
+        return Err("virtio-blk: no disk bound at this unit");
+    };
+    drop(guard);
+    if data.len() > BLK_DATA_PAGE {
+        return Err("virtio-blk: a read past the data page");
+    }
+    // SAFETY: the page is the driver's again — the device finished with
+    // it before the completion, which the handler reaped and reported;
+    // data.len() is checked against the page above, and the two ranges
+    // never overlap (the caller's buffer is user memory).
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (KZERO as usize + data_pa as usize) as *const u8,
+            data.as_mut_ptr(),
+            data.len(),
+        )
+    };
+    Ok(())
+}
+
+/// The trap.rs dispatch entry for a disk's INTID.  IRQ-context discipline,
+/// the NIC handler's:
+///
+/// - The disk's ISR byte is read FIRST (§4.1.4.5): the read resets it and
+///   deasserts the level line at the source, and the dispatcher's EOI then
+///   completes the GIC handshake.  A completion the device raises after
+///   that read sets the ISR again and the line with it: it is delivered
+///   again after the EOI.
+/// - One entry at the most (a request at a time a disk): the retire is
+///   `BlkQueue::reap`'s — the acquire fence, the used entry, the chain
+///   head and length validated, the status byte.
+/// - The report to #S (`devsd::completed`) runs AFTER the guard drops:
+///   #S's transfer lock is this lock's own rank (BlkIrq), and an
+///   equal-rank nesting is a D-26 violation.
+/// - The one-time prints (the first device fault, the first bad status)
+///   are the explicit carve-out, under the guard as the NIC's are.
+#[cfg(dev_sd)]
+pub fn virtio_blk_irq(intid: u32) {
+    // SAFETY: write-once at bind, before the first gic::enable; read
+    // lock-free from IRQ context.
+    let Some(unit) = blk_unit_for_intid(unsafe { &*VIRTIO_BLK_INTIDS.get() }, intid) else {
+        return;
+    };
+    let node = LockNode::new();
+    let verdict = {
+        let mut guard = VIRTIO_BLK.lock(&node);
+        let Some(disk) = guard.get_mut(unit).and_then(Option::as_mut) else { return };
+        // FIRST device touch: the ISR byte (read-to-ack).
+        let isr = io::read_reg8(&disk.isr, 0);
+        if isr & virtio::VIRTIO_ISR_QUEUE == 0 {
+            return;
+        }
+        match disk.queue.reap() {
+            None => None,
+            Some(Ok(virtio::VIRTIO_BLK_S_OK)) => Some(true),
+            Some(Ok(status)) => {
+                disk.faults += 1;
+                if disk.faults == 1 {
+                    iprintln!(
+                        "virtio-blk: sdF{unit}: the device answered a request with status {status}"
+                    );
+                }
+                Some(false)
+            }
+            Some(Err(msg)) => {
+                disk.faults += 1;
+                if disk.faults == 1 {
+                    iprintln!("virtio-blk: sdF{unit}: device fault: {msg}");
+                }
+                Some(false)
+            }
+        }
+    };
+    if let Some(ok) = verdict {
+        port::devsd::completed(unit, ok);
+    }
+}
+
 #[cfg(test)]
 mod cap_extents_tests {
     use super::check_cap_extents;
@@ -1206,5 +1910,179 @@ mod cap_extents_tests {
         let mut caps = live_caps();
         caps.device = None;
         assert_eq!(check_cap_extents(&caps, 0x4000), Err("virtio: no device config capability"));
+    }
+}
+
+// The storage bind's pure decisions, pinned on the host: x86_64's
+// q35/pci.rs pins ported, and this arch's own three.  The MMIO path
+// around them (ECAM, BAR sizing, the window, the GIC arm) is covered by
+// the storage gate's own lines.
+#[cfg(test)]
+mod blk_tests {
+    use super::{
+        BLK_BAR_STRIDE, MAX_BLK_DEVICES, blk_bar_at, blk_cache_policy, blk_unit_for_intid,
+        check_blk_cap_extents, int_trigger, is_blk_device, notify_reachable,
+    };
+    use port::virtio::{CapTriple, Caps, FeatureMask};
+
+    fn live_caps() -> Caps {
+        let t = |offset: u32, length: u32| CapTriple { bar: 4, offset, length };
+        Caps {
+            common: t(0x0000, 0x1000),
+            notify: t(0x3000, 0x1000),
+            isr: t(0x1000, 0x1000),
+            device: Some(t(0x2000, 0x1000)),
+            notify_off_multiplier: 4,
+        }
+    }
+
+    fn intids(list: &[u32]) -> [u32; MAX_BLK_DEVICES] {
+        core::array::from_fn(|i| list.get(i).copied().unwrap_or(0))
+    }
+
+    // The two ids the walk takes for a disk — the transitional 0x1001 and
+    // the modern-only 0x1042, both through the modern BARs — and nothing
+    // else: the NIC's ids are the NIC's, and the family's other members
+    // (0x1040 + n) are not disks.
+    #[test]
+    fn a_disk_is_the_transitional_or_the_modern_virtio_blk_id() {
+        assert!(is_blk_device(0x1001), "virtio-blk-pci");
+        assert!(is_blk_device(0x1042), "virtio-blk-pci-non-transitional");
+        for other in [0x1000u32, 0x1041, 0x1040, 0x1043, 0x1045, 0x1002, 0x1050, 0] {
+            assert!(!is_blk_device(other), "{other:#06x} is not a disk");
+        }
+    }
+
+    // The cache decision (§5.2.6.3): CONFIG_WCE taken is write-through (the
+    // driver clears the byte); FLUSH alone is a flush after every write;
+    // neither is a disk this kernel refuses to promise.
+    #[test]
+    fn a_disk_with_config_wce_is_write_through_with_flush_alone_it_flushes_and_with_neither_it_is_refused()
+     {
+        let wce = FeatureMask {
+            lo: (1 << port::virtio::VIRTIO_BLK_F_CONFIG_WCE)
+                | (1 << port::virtio::VIRTIO_BLK_F_FLUSH),
+            hi: 1,
+        };
+        assert_eq!(blk_cache_policy(&wce), Ok(false));
+        let flush = FeatureMask { lo: 1 << port::virtio::VIRTIO_BLK_F_FLUSH, hi: 1 };
+        assert_eq!(blk_cache_policy(&flush), Ok(true));
+        let bare = FeatureMask {
+            lo: (1 << port::virtio::VIRTIO_BLK_F_RO) | (1 << port::virtio::VIRTIO_BLK_F_SIZE_MAX),
+            hi: 1,
+        };
+        let err = blk_cache_policy(&bare).unwrap_err();
+        assert!(err.contains("neither CONFIG_WCE nor FLUSH"), "{err}");
+    }
+
+    // The disk's cap extents: the live shape binds with the capacity
+    // reachable (8) and with the write-back byte reachable (33); a device
+    // configuration that stops short of what the bind reads is a device
+    // fault, as are the NIC's zero-length and overrun cases.
+    #[test]
+    fn blk_cap_extents_admit_the_live_shape_and_refuse_a_short_device_configuration() {
+        check_blk_cap_extents(&live_caps(), 0x4000, 8).expect("the live cap layout binds");
+        check_blk_cap_extents(&live_caps(), 0x4000, 33)
+            .expect("…with the write-back byte in reach");
+        let mut caps = live_caps();
+        caps.device = Some(CapTriple { bar: 4, offset: 0x2000, length: 8 });
+        check_blk_cap_extents(&caps, 0x4000, 8)
+            .expect("a capacity-only configuration binds for the capacity");
+        let err = check_blk_cap_extents(&caps, 0x4000, 33).unwrap_err();
+        assert!(err.contains("too small"), "the error names the short configuration: {err}");
+        caps.device = None;
+        assert_eq!(
+            check_blk_cap_extents(&caps, 0x4000, 8).unwrap_err(),
+            "virtio: no device config capability"
+        );
+        let mut caps = live_caps();
+        caps.isr = CapTriple { bar: 4, offset: 0x4000, length: 0 };
+        assert_eq!(
+            check_blk_cap_extents(&caps, 0x4000, 8).unwrap_err(),
+            "virtio: zero-length capability extent (device fault)"
+        );
+        let mut caps = live_caps();
+        caps.device = Some(CapTriple { bar: 4, offset: 0x3ff0, length: 0x1000 });
+        assert!(check_blk_cap_extents(&caps, 0x4000, 8).unwrap_err().contains("beyond the bar"));
+        let mut caps = live_caps();
+        caps.common.length = 0x3f;
+        assert!(check_blk_cap_extents(&caps, 0x4000, 8).unwrap_err().contains("register block"));
+    }
+
+    // Each disk's BAR4 sits one 64 KiB stride further into the window
+    // than the last, the first a stride past the NIC's own (the window's
+    // base) — and a disk whose BAR cannot live there has none.
+    #[test]
+    fn each_disks_bar_is_a_stride_past_the_nics_inside_the_window() {
+        // qemu virt's 64-bit window, as every arm64 boot prints it: the
+        // NIC's BAR4 at 0x8000000000.
+        const WIN: u64 = 0x80_0000_0000;
+        const SIZE: u64 = 0x80_0000_0000;
+        assert_eq!(BLK_BAR_STRIDE, 0x1_0000);
+        // The first two, as the storage gate's capture carries them
+        // (`pci: bar4 pa 0x8000010000`, then `0x8000020000`): written as
+        // the kernel prints them — a hand-grouped literal named another
+        // address twice.
+        assert_eq!(blk_bar_at(WIN, SIZE, 0, 0x4000), Some(0x8000010000));
+        assert_eq!(blk_bar_at(WIN, SIZE, 1, 0x4000), Some(0x8000020000));
+        // The last slot the walk records.
+        assert_eq!(
+            blk_bar_at(WIN, SIZE, (MAX_BLK_DEVICES - 1) as u64, 0x4000),
+            Some(WIN + MAX_BLK_DEVICES as u64 * BLK_BAR_STRIDE)
+        );
+        // A BAR as large as the stride still fits its own step, aligned.
+        assert_eq!(blk_bar_at(WIN, SIZE, 2, BLK_BAR_STRIDE), Some(WIN + 3 * BLK_BAR_STRIDE));
+        // A larger one has no slot: the next disk's would overlap it.
+        assert_eq!(blk_bar_at(WIN, SIZE, 0, BLK_BAR_STRIDE + 0x1000), None);
+        assert_eq!(blk_bar_at(WIN, SIZE, 0, 0), None, "no BAR");
+        // The window has to hold it: room for exactly one stride does.
+        assert_eq!(blk_bar_at(WIN, BLK_BAR_STRIDE, 0, 0x4000), None, "the NIC's stride alone");
+        assert_eq!(
+            blk_bar_at(WIN, 2 * BLK_BAR_STRIDE, 0, 0x4000),
+            Some(WIN + BLK_BAR_STRIDE),
+            "the NIC's and the disk's"
+        );
+        // A base the BAR is not aligned to.
+        assert_eq!(blk_bar_at(0x1000, SIZE, 0, 0x4000), None);
+        // Past a u64, either end.
+        assert_eq!(blk_bar_at(u64::MAX, u64::MAX, 0, 0x4000), None);
+        assert_eq!(blk_bar_at(0, u64::MAX, u64::MAX, 0x4000), None);
+        assert_eq!(blk_bar_at(0, u64::MAX, 0, u64::MAX), None);
+    }
+
+    // A disk's interrupt finds its own unit and nothing else.  The
+    // values are the machine's, read from a boot: qemu virt's DTB gives
+    // INTA the SPI 3 + slot mod 4, so the NIC in slot 1 is INTID 36 and
+    // the gate's disks in slots 3 and 4 are 38 and 35 — a later slot's
+    // line is not a higher number.
+    #[test]
+    fn an_interrupt_finds_its_disk_and_no_other() {
+        let bound = intids(&[38, 35]);
+        assert_eq!(blk_unit_for_intid(&bound, 38), Some(0));
+        assert_eq!(blk_unit_for_intid(&bound, 35), Some(1));
+        assert_eq!(blk_unit_for_intid(&bound, 37), None, "no disk there");
+        assert_eq!(blk_unit_for_intid(&bound, 36), None, "the NIC's is not a disk's");
+        assert_eq!(blk_unit_for_intid(&bound, 0), None, "0 is no disk's");
+        assert_eq!(blk_unit_for_intid(&intids(&[]), 38), None, "nothing bound");
+    }
+
+    // The route line's trigger words, from the flags cell.
+    #[test]
+    fn an_interrupts_trigger_has_its_name() {
+        assert_eq!(int_trigger(0x04), "level-high", "the committed DTBs");
+        assert_eq!(int_trigger(0x01), "edge-rising");
+        assert_eq!(int_trigger(0x05), "level-high", "level wins when both are set");
+        assert_eq!(int_trigger(0x00), "unknown-trigger");
+        assert_eq!(int_trigger(0x08), "unknown-trigger", "a bit that is neither");
+    }
+
+    // WR-01: the notify's u16 must land inside the notify cap.
+    #[test]
+    fn a_notify_must_land_inside_its_capability() {
+        assert!(notify_reachable(0, 0x1000), "the live queue-0 shape");
+        assert!(notify_reachable(4, 0x1000), "the live queue-1 shape");
+        assert!(notify_reachable(0xFFE, 0x1000), "the last u16 that fits");
+        assert!(!notify_reachable(0x1000, 0x1000), "a u16 write past the cap end");
+        assert!(!notify_reachable(0xFFF, 0x1000), "a straddling write");
     }
 }

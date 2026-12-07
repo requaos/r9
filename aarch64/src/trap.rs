@@ -478,6 +478,13 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
         i if i == platform::virt::pci::virtio_irq_intid() && i != 0 => {
             platform::virt::pci::virtio_net_irq()
         }
+        // virtio-blk (dev_sd configs): each disk has its own INTID, the
+        // one the walk decoded from the DTB and the bind published before
+        // it armed the line — the handler resolves the unit from it, so a
+        // stray line falls to the unhandled print.  The handler's ISR-byte
+        // read deasserts the level line before the EOI below.
+        #[cfg(dev_sd)]
+        i if platform::virt::pci::is_blk_intid(i) => platform::virt::pci::virtio_blk_irq(i),
         platform::gic::SPURIOUS_INTID => {} // spurious: acked, no EOI
         _ => iprintln!("unhandled IRQ {intid} (raw {raw:#x})"),
     }

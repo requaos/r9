@@ -427,6 +427,13 @@ pub extern "C" fn main9(dtb_va: usize) {
         #[cfg(dev_ether)]
         platform::pci::bind_virtio_net(&dt);
 
+        // The disks' bind (plan 13-01, STOR-14, cfg(dev_sd)): the same
+        // window, after the NIC's — each disk's BAR, queue and interrupt
+        // armed before the unmask below.  A disk that fails is a loud line
+        // and no unit; a machine without a disk binds none and says so.
+        #[cfg(dev_sd)]
+        platform::pci::bind_virtio_blk(&dt);
+
         // Deliberate panic (dev_panic configs, e.g. --config virtpanic;
         // the hook itself is platform-agnostic): raise a sync exception
         // through the REAL trap path BEFORE IRQs unmask, so the panic log is
@@ -989,6 +996,16 @@ pub(crate) fn exec_prologue_with_bootargs(
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
         wake: proc::pipe_wake,
+    });
+    // `#S`'s hooks (plan 13-01, STOR-14) — the same pair, and the note
+    // probe: a process waiting for a disk's transfer parks through it, and
+    // a pending note still takes it out.
+    #[cfg(dev_sd)]
+    port::devsd::set_hooks(port::devsd::SdHooks {
+        current: proc::pipe_current_pid,
+        block: proc::pipe_block_current,
+        wake: proc::pipe_wake,
+        note_pending: proc::note_pending,
     });
     // devip's DevipHooks + tick source (08-04, NETIP-02) — the same
     // {current, block, wake} shape: a conv's blocked reader/writer parks
