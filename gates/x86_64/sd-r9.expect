@@ -211,6 +211,10 @@ proc stage {name re} {
             fail $name "the program failed (its FAIL lines are in the capture)"
         }
         -re {sdtest panicked|sdtest failed} { fail $name "the program died" }
+        # A leg's line that is not the one this stage waits for: the
+        # program's order or its words moved.  Said now, with the line in
+        # the capture — not after the timeout.
+        -re {sdtest: [^\r\n]* ok} { fail $name "a leg's line this stage did not expect (the capture has it)" }
         eof     { fail $name "qemu exited early" }
         timeout { fail $name "timed out" }
     }
@@ -233,11 +237,12 @@ slow "/bin/sdtest $boot '#S/sdF0' '#S/sdF1'"
 stage sd-started "sdtest: boot $boot over #S/sdF0 and #S/sdF1"
 stage sdctl {sdtest: #S/sdctl: a file of type 0x0, mode 0644 and length 0 ok}
 stage sdctl-read {sdtest: #S/sdctl: a read: 0 ok}
+# The tree, in the program's own order: each unit's data, then its ctl.
 stage data0 {sdtest: #S/sdF0: data: a file of type 0x0, mode 0640 and length 67108864 ok}
+stage ctl0 {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
 stage data1 {sdtest: #S/sdF1: data: a file of type 0x0, mode 0640 and length 67108864 ok}
+stage ctl1 {sdtest: #S/sdF1: ctl: the inquiry, the geometry and data ok}
 if {$boot == 1} {
-    stage ctl0 {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
-    stage ctl1 {sdtest: #S/sdF1: ctl: the inquiry, the geometry and data ok}
     stage pattern {sdtest: #S/sdF0: the host's pattern, 2048 sectors of it ok}
     stage zeros {sdtest: #S/sdF1: zeros where nothing was written ok}
     stage w1 {sdtest: #S/sdF0: write 513 bytes at 511, across a sector's edge: 513 ok}
@@ -247,40 +252,56 @@ if {$boot == 1} {
     stage w5 {sdtest: #S/sdF0: write 3145728 bytes at 66060288, clipped at the disk's end: 1048576 ok}
     stage end-read {sdtest: #S/sdF0: a read at the disk's end: 0 ok}
     stage end-write {sdtest: #S/sdF0: a write at the disk's end: "devsd: i/o error" ok}
-    stage part {sdtest: #S/sdF0: part p 4096 4224: 17 ok}
+    stage part {sdtest: #S/sdF0: part p 4096 4112: 17 ok}
     stage part-ctl {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data and the partition ok}
     stage part-stat {sdtest: #S/sdF0/p: a file of type 0x0, mode 0640 and length 8192 ok}
     stage part-write {sdtest: #S/sdF0/p: write 9216 bytes at 0, clipped at the partition's end: 8192 ok}
     stage part-end-read {sdtest: #S/sdF0/p: a read at the partition's end: 0 ok}
     stage part-end {sdtest: #S/sdF0/p: a write at the partition's end: "devsd: i/o error" ok}
-    stage delpart {sdtest: #S/sdF0: delpart p: 12 ok}
+    stage delpart {sdtest: #S/sdF0: delpart p: 10 ok}
     stage delpart-open {sdtest: #S/sdF0/p: a read through the descriptor delpart left open: "devsd: media or partition has changed" ok}
-    stage delpart-ctl {sdtest: #S/sdF0/ctl: a write through the ctl delpart left open: "devsd: media or partition has changed" ok}
+    # A ctl opened before the delpart still takes a verb: the donor's
+    # sdwrite compares the unit's version, and delpart moves the
+    # partition's alone (devsd.c:1340, :157).
+    stage ctl-still-live {sdtest: #S/sdF0/ctl: a write through the ctl delpart left open still lands: 11 ok}
+    stage delpart-y {sdtest: #S/sdF0/ctl: and its delpart of that one: 10 ok}
     stage past-disk {sdtest: #S/sdF0: part past the disk: "devsd: i/o error" ok}
     stage no-verb {sdtest: #S/sdF0: a verb the ctl does not have: "devsd: bad process or channel control request" ok}
-    stage delpart-gone {sdtest: #S/sdF0/p after delpart: an open: "devsd: file does not exist" ok}
+    # A ctl opened now states the table as it is: `data` alone.
+    stage ctl-after {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
+    # The open of the deleted partition is refused by the walk, and the
+    # kernel's words there are namec's own (it turns every device's walk
+    # refusal into one sentence), not the device's "file does not exist".
+    stage delpart-gone {sdtest: #S/sdF0/p after delpart: an open: "namec: does not exist" ok}
     stage w6 {sdtest: #S/sdF1: write 600 bytes at 1049087, across a sector's edge: 600 ok}
-} else {
-    stage ctl0 {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
-    stage ctl1 {sdtest: #S/sdF1: ctl: the inquiry, the geometry and data ok}
 }
 stage readback-0 {sdtest: #S/sdF0: the first 8 MiB read back against the model ok}
 stage readback-1 {sdtest: #S/sdF0: the partition's write and the page on each side of it ok}
 stage readback-2 {sdtest: #S/sdF0: the last mebibyte and the page before it ok}
 stage readback-3 {sdtest: #S/sdF1: the write and the page on each side of it ok}
 stage pass {sdtest: PASS}
+# The listings answer in a second; a pattern that does not match is said
+# in two minutes, not in the program's TCG-sized bound.
+set timeout 120
 stage prompt-2 {% }
 
-# The listings, in the shell's own words: the root (sdctl, the two unit
-# directories) and a unit's (ctl, data, and no partition left).
+# The listings, in the shell's own words: the root (the two unit
+# directories and sdctl) and a unit's (ctl, data, and no partition left).
+# ls -l prints `mode type dev uid gid length date name` (Harvey's
+# cmd/ls.c).  The mode is ELEVEN characters — the type, the exclusive
+# flag, then nine permission bits (libc/9sys/dirmodefmt.c) — so a
+# directory is `d-r-xr-xr-x`, sdctl and ctl `--rw-r--r--` (0644) and data
+# `--rw-r-----` (0640); the type byte prints as a NUL, and each name as
+# the path typed, quoted.  The stages follow ls's own order (it sorts the
+# names), since each stage consumes the capture up to its line.
 slow "ls -l '#S'"
-stage ls-root-sdctl {-r--r--r-- [^\r\n]* 0 [^\r\n]*sdctl}
-stage ls-root-f0    {d[rwx-]{9} [^\r\n]*sdF0}
-stage ls-root-f1    {d[rwx-]{9} [^\r\n]*sdF1}
+stage ls-root-f0    {d-[rwx-]{9} [^\r\n]*sdF0}
+stage ls-root-f1    {d-[rwx-]{9} [^\r\n]*sdF1}
+stage ls-root-sdctl {--rw-r--r-- [^\r\n]* 0 [^\r\n]*sdctl}
 stage ls-root-prompt {% }
 slow "ls -l '#S/sdF0'"
-stage ls-unit-ctl  {-r--r--r-- [^\r\n]* 0 [^\r\n]*ctl}
-stage ls-unit-data {-rw-r----- [^\r\n]* 67108864[^\r\n]*data}
+stage ls-unit-ctl  {--rw-r--r-- [^\r\n]* 0 [^\r\n]*ctl}
+stage ls-unit-data {--rw-r----- [^\r\n]* 67108864[^\r\n]*data}
 stage ls-unit-prompt {% }
 
 # QEMU killed outright: what the guest's completed writes left in the
@@ -335,10 +356,11 @@ foreach disk {0 1} {
     }
 }
 
-# What the first boot's writes cost, for the record: the program's own
-# readings, one line each.
+# What the boot's transfers cost, for the record: the program's own
+# readings (each write on the first boot, each read-back on both), one
+# line each.
 foreach line [split $whole "\n"] {
-    if {[regexp {that write took} $line]} {
+    if {[regexp {that (write|read) took} $line]} {
         puts stderr "sd-r9-x64: reading — [string trim $line]"
     }
 }

@@ -14,14 +14,18 @@
 //! one at the disk's end that moves what is left of it — runs the
 //! partition verbs (`part`, the ctl text, a write clipped at the
 //! partition, a read of 0 and a write refused past its end, `delpart`
-//! under an open descriptor, `part` past the disk), writes once on the
+//! under an open descriptor — the descriptor answers "media or partition
+//! has changed", and a ctl opened before the `delpart` still takes a
+//! verb, the donor's rule — `part` past the disk), writes once on the
 //! second disk, and reads it all back against [`disk0_after`] and
 //! [`disk1_after`].  Run as `sdtest 2 …` on the next boot of the same
 //! images, it writes nothing and reads everything back against the same
 //! two: what the first boot's writes left is what the disk holds now.
 //! The host then compares both files byte for byte with its own copies of
 //! that model.  Every leg is one `sdtest: … ok` line, or a `sdtest: FAIL`
-//! one with the kernel's words; the run ends with `sdtest: PASS`.
+//! one with the kernel's words; the run ends with `sdtest: PASS`.  With
+//! a clock (x86_64) each write and each read-back says what it cost, a
+//! request at a time.
 
 #![no_std]
 #![no_main]
@@ -197,7 +201,7 @@ const PATTERN_BYTES: usize = MIB;
 /// The partition the first boot makes, in sectors of the first disk:
 /// sixteen mebibytes in, eight kibibytes long.
 const PART_START: usize = 4096;
-const PART_END: usize = 4224;
+const PART_END: usize = PART_START + 8 * KIB / SECTOR;
 
 /// One write of the first boot: where it is asked for on its disk, how
 /// many bytes, the byte it carries, and how many land — a write the
@@ -215,7 +219,11 @@ const W2: Write = Write { at: 4096 + 511, ask: 511, byte: 0x22, lands: 511 };
 const W3: Write = Write { at: 2 * MIB, ask: 2 * MIB, byte: 0x33, lands: 2 * MIB };
 const W4: Write = Write { at: 4 * MIB, ask: 3 * MIB, byte: 0x44, lands: 2 * MIB };
 const W5: Write = Write { at: 63 * MIB, ask: 3 * MIB, byte: 0x45, lands: MIB };
-const PW: Write = Write { at: PART_START * SECTOR, ask: 9 * KIB, byte: 0x55, lands: 8 * KIB };
+/// The write the first boot makes on the partition's own file: nine
+/// kibibytes asked at its start, of which the eight-kibibyte partition
+/// takes eight.  (`at` is the file's offset; on the disk the bytes land at
+/// the partition's first sector — [`disk0_after`].)
+const PW: Write = Write { at: 0, ask: 9 * KIB, byte: 0x55, lands: 8 * KIB };
 const W6: Write = Write { at: MIB + 511, ask: 600, byte: 0x66, lands: 600 };
 
 /// The writes the first boot makes on the first disk through `data`, each
@@ -247,10 +255,14 @@ const fn within(w: Write, off: usize) -> bool {
     w.at <= off && off < w.at + w.lands
 }
 
-/// The first disk after the first boot: the writes over that.  The
-/// partition's write lands on the disk at the partition's first sector.
+/// The first disk after the first boot: the writes over that, in the
+/// order the boot made them — the partition's write is the last one on
+/// this disk, over the first eight kibibytes of W3's, and lands at the
+/// partition's first sector.
 const fn disk0_after(off: usize) -> u8 {
-    if within(W1, off) {
+    if within(PW, off.wrapping_sub(PART_START * SECTOR)) {
+        PW.byte
+    } else if within(W1, off) {
         W1.byte
     } else if within(W2, off) {
         W2.byte
@@ -260,8 +272,6 @@ const fn disk0_after(off: usize) -> u8 {
         W4.byte
     } else if within(W5, off) {
         W5.byte
-    } else if within(PW, off) {
-        PW.byte
     } else {
         disk0_before(off)
     }
@@ -619,7 +629,20 @@ fn leg_holds(
     want: fn(usize) -> u8,
 ) {
     let what = format_args!("{unit}: {what}");
-    match holds(fd, off, len, want) {
+    let t0 = clock();
+    let verdict = holds(fd, off, len, want);
+    let t1 = clock();
+    // With a clock, what the read cost: a page a request ("about" — a
+    // page that is not the request's whole is still one).
+    let spent = elapsed_us(t0, t1);
+    if spent > 0 {
+        let requests = (len + PAGE - 1) / PAGE;
+        rep.say(format_args!(
+            "{unit}: that read took {spent} us over about {requests} requests, about {} us a request",
+            spent / requests as u64
+        ));
+    }
+    match verdict {
         Ok(()) => rep.ok(what),
         Err(Wrong::Page(at, n)) => {
             let said = words(n);
@@ -743,9 +766,12 @@ fn leg_ctl(rep: &mut Report, unit: &str, fd: usize, sectors: u64, with_p: bool) 
     }
 }
 
-/// The tree every boot states: sdctl, and each unit's ctl and data.  The
-/// `data` descriptors are the answer, open for the legs that follow.
-fn the_tree(rep: &mut Report, units: [&[u8]; 2], with_p: bool) -> Option<[usize; 2]> {
+/// The tree every boot states: sdctl, and each unit's ctl (the inquiry,
+/// the geometry and `data` alone — no partition exists when this runs: the
+/// first boot makes its own later, and a table does not survive a boot)
+/// and data.  The `data` descriptors are the answer, open for the legs
+/// that follow.
+fn the_tree(rep: &mut Report, units: [&[u8]; 2]) -> Option<[usize; 2]> {
     let mut buf = [0u8; 256];
     let mut data = [0usize; 2];
     let Some(sdctl) = opened(rep, &mut buf, &[b"#S", b"sdctl"], OREAD) else { return None };
@@ -762,7 +788,7 @@ fn the_tree(rep: &mut Report, units: [&[u8]; 2], with_p: bool) -> Option<[usize;
             d,
             Facts { typ: 0, mode: 0o640, length: DISK as u64 },
         );
-        leg_ctl(rep, name, ctl, SECTORS as u64, with_p);
+        leg_ctl(rep, name, ctl, SECTORS as u64, false);
         let _ = raw::close(ctl);
     }
     let _ = raw::close(sdctl);
@@ -844,7 +870,13 @@ fn first_boot(rep: &mut Report, units: [&[u8]; 2], data: [usize; 2]) {
 
     // The partition verbs, through a ctl of this boot's own.
     let Some(ctl) = opened(rep, &mut buf, &[units[0], b"ctl"], OWRITE) else { return };
-    let n = raw::pwrite(ctl, b"part p 4096 4224\n", raw::STREAM);
+    // The verb is spelled from the constants, so the partition the program
+    // makes is the one its model holds.
+    let mut verb = [0u8; 32];
+    let mut spelled = Name { buf: &mut verb, len: 0 };
+    let len =
+        write!(spelled, "part p {PART_START} {PART_END}\n").map(|()| spelled.len).unwrap_or(0);
+    let n = raw::pwrite(ctl, &verb[..len], raw::STREAM);
     counted(rep, n, format_args!("{u0}: part p {PART_START} {PART_END}"), 17);
     let Some(ctl_r) = opened(rep, &mut buf, &[units[0], b"ctl"], OREAD) else { return };
     leg_ctl(rep, u0, ctl_r, SECTORS as u64, true);
@@ -867,9 +899,9 @@ fn first_boot(rep: &mut Report, units: [&[u8]; 2], data: [usize; 2]) {
     let n = raw::pwrite(part, &[0], end);
     refused(rep, n, format_args!("{u0}/p: a write at the partition's end"), "i/o error");
     let n = raw::pwrite(ctl, b"delpart p\n", raw::STREAM);
-    counted(rep, n, format_args!("{u0}: delpart p"), 12);
-    // The partition's descriptor, and the ctl's: the table moved under
-    // both, and each answers with the kernel's words for that.
+    counted(rep, n, format_args!("{u0}: delpart p"), 10);
+    // The partition's descriptor: the table moved under it, and it
+    // answers with the kernel's words for that.
     let n = raw::pread(part, page(), 0);
     refused(
         rep,
@@ -877,13 +909,20 @@ fn first_boot(rep: &mut Report, units: [&[u8]; 2], data: [usize; 2]) {
         format_args!("{u0}/p: a read through the descriptor delpart left open"),
         "media or partition has changed",
     );
+    // The ctl opened before the delpart still takes a verb.  That is the
+    // donor's rule, not a lapse: sdwrite's ctl arm compares the UNIT's
+    // version (devsd.c:1340), delpart moves the partition's alone (:157),
+    // and the unit's moves on a media change (sdincvers, :165).  The
+    // partition made here goes again through the same ctl.
     let n = raw::pwrite(ctl, b"part y 0 1\n", raw::STREAM);
-    refused(
+    counted(
         rep,
         n,
-        format_args!("{u0}/ctl: a write through the ctl delpart left open"),
-        "media or partition has changed",
+        format_args!("{u0}/ctl: a write through the ctl delpart left open still lands"),
+        11,
     );
+    let n = raw::pwrite(ctl, b"delpart y\n", raw::STREAM);
+    counted(rep, n, format_args!("{u0}/ctl: and its delpart of that one"), 10);
     // A ctl opened now sees the new table.
     let _ = raw::close(ctl);
     let Some(ctl) = opened(rep, &mut buf, &[units[0], b"ctl"], OWRITE) else { return };
@@ -901,7 +940,10 @@ fn first_boot(rep: &mut Report, units: [&[u8]; 2], data: [usize; 2]) {
     leg_ctl(rep, u0, ctl_r, SECTORS as u64, false);
     let _ = raw::close(ctl_r);
     let n = raw::open(path(&mut buf, &[units[0], b"p"]), OREAD);
-    refused(rep, n, format_args!("{u0}/p after delpart: an open"), "file does not exist");
+    // The kernel's words, not the device's: a name's walk turns every
+    // device refusal into namec's own "does not exist" (namec.rs), so the
+    // donor's "file does not exist" never reaches a caller of open.
+    refused(rep, n, format_args!("{u0}/p after delpart: an open"), "does not exist");
 
     // The second disk.
     leg_write(rep, data[1], u1, "", W6, "across a sector's edge");
@@ -925,7 +967,7 @@ extern "C" fn main(argc: i32, argv: *const *const u8) {
         (Some(boot @ (b"1" | b"2")), Some(a), Some(b)) => {
             let _ =
                 writeln!(rep.out, "sdtest: boot {} over {} and {}", text(boot), text(a), text(b));
-            if let Some(data) = the_tree(&mut rep, [a, b], boot == b"1") {
+            if let Some(data) = the_tree(&mut rep, [a, b]) {
                 if boot == b"1" {
                     first_boot(&mut rep, [a, b], data);
                 } else {
