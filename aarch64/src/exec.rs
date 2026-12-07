@@ -252,13 +252,63 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
-/// The segment map an a.out header states: the loadable-segment table
-/// every consumer asks about a page (plan 09-18) — the text from its
+/// What a binary's header states before anything is mapped (plan 09-18):
+/// the image's table, and the heap — `[base, break)`, the one range a
+/// break moves.  An a.out's is its bss, with the break standing at its
+/// end; an ELF's is empty, at the page after the image.
+struct Loaded {
+    image: port::image::Image,
+    heap: VirtRange,
+}
+
+/// The image a binary states, by its first bytes: an ELF64's program
+/// headers when the magic is ELF's, else an a.out's header (whose own
+/// magic check refuses what is neither).  Read whole and validated here,
+/// in both paths, before any mapping or freeing — an invalid image is a
+/// loud Err with everything intact.
+fn read_image(backing: &ByteBacking) -> Result<Loaded> {
+    let mut magic = [0u8; port::elf::MAGIC.len()];
+    backing.read_at(0, &mut magic)?;
+    if magic == port::elf::MAGIC {
+        return read_elf(backing);
+    }
+    let aout = read_aout(backing)?;
+    aout_loaded(&aout, backing.file_len())
+}
+
+/// A static ELF64 as its header and its program headers state it: the
+/// 64-byte header, then each program header through the backing's window
+/// one at a time, whatever stride the table has.  [`port::elf`] knows the
+/// format and refuses by name what r9 does not run; the table validates
+/// the loads as one image under `USTOP`.  The heap begins at the page
+/// after the whole image and stands empty there.
+fn read_elf(backing: &ByteBacking) -> Result<Loaded> {
+    let mut head = [0u8; port::elf::HEADER_SIZE];
+    if backing.read_at(0, &mut head)? < port::elf::HEADER_SIZE {
+        return Err("exec: short ELF64 header");
+    }
+    let header = port::elf::parse_header(&head, port::elf::Machine::Aarch64)?;
+    let mut segs = Vec::new();
+    for i in 0..header.phdrs {
+        let mut ph = [0u8; port::elf::PHDR_SIZE];
+        let at = header.phdr_at(i).ok_or("exec: truncated binary")? as u64;
+        if backing.read_at(at, &mut ph)? < port::elf::PHDR_SIZE {
+            return Err("exec: truncated binary");
+        }
+        if let Some(seg) = port::elf::load(&ph)? {
+            segs.push(seg);
+        }
+    }
+    let image = port::elf::image(segs, header.entry, backing.file_len(), USTOP)?;
+    let floor = image.heap_floor();
+    Ok(Loaded { image, heap: VirtRange::with_end(floor, floor) })
+}
+
+/// An a.out header's image and heap: the table — the text from its
 /// mapping base with the 40-byte header riding it, the data as one
-/// writable load — the bss as the heap (the one range a break moves:
-/// from the data's end to the bss's end, where the break begins), and
-/// the stack window and its Tos.
-fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -> Result<Segments> {
+/// writable load — and the bss as the heap, from the data's end to the
+/// bss's end, where the break stands.
+fn aout_loaded(aout: &AoutHeader, file_len: u64) -> Result<Loaded> {
     let text_len = HDR_SIZE + aout.text as usize;
     let text_seg = port::image::ImageSeg {
         va: TEXT_MAP_BASE,
@@ -293,9 +343,20 @@ fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -
     // The bss is the heap, and the break starts at its end.
     let heap =
         VirtRange::with_end(aout.data_va + data_len, aout.data_va + data_len + aout.bss as usize);
+    Ok(Loaded { image, heap })
+}
+
+/// The segment map a loaded image makes: its table, its heap, the stack
+/// window and its Tos, and the attached segments an exec leaves in place.
+fn segments_for(loaded: Loaded, attached: Vec<AttachedSeg>) -> Segments {
     let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP);
     let tos = VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K);
-    Ok(Segments { image, heap, stack, tos, attached })
+    Segments { image: loaded.image, heap: loaded.heap, stack, tos, attached }
+}
+
+/// The segment map an a.out header states alone — what the tests build.
+fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -> Result<Segments> {
+    Ok(segments_for(aout_loaded(aout, file_len)?, attached))
 }
 
 /// Record the segment map + the demand-page byte source + the proc name,
@@ -463,8 +524,9 @@ pub fn exec_into(
     args: &[&[u8]],
 ) -> Result<()> {
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
-    let aout = read_aout(&backing)?;
-    let segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
+    let loaded = read_image(&backing)?;
+    let entry = loaded.image.entry() as u64;
+    let segments = segments_for(loaded, Vec::new());
     let source = ByteSource::new(backing);
     let (user_sp, tos_va) = install_image(proc, source, name, args, segments)?;
 
@@ -472,7 +534,7 @@ pub fn exec_into(
     // stride): R0 = tos, SP = seeded user stack, PC = entry, PSR = 0 (EL0t),
     // LR = 0 — the boot path erets into EL0 from exactly this frame, and
     // the first instruction fetch faults into fault.rs's text page-in.
-    let frame = seed_exec_frame(proc.kstack_top, aout.entry, user_sp as u64, tos_va as u64);
+    let frame = seed_exec_frame(proc.kstack_top, entry, user_sp as u64, tos_va as u64);
     proc.frame = frame;
     proc.state = ProcState::Ready;
     // SMP-11: the frame-seeded proc is now schedulable — enter it into
@@ -589,7 +651,7 @@ pub fn exec_replace(
     frame: &mut TrapFrame,
 ) -> Result<u64> {
     // PARSE first.
-    let aout = read_aout(&backing)?;
+    let loaded = read_image(&backing)?;
     // Every remaining VALIDATION check runs BEFORE the free: the seed-fit
     // arithmetic.  (seed_user_pages's pagealloc/map_to allocations
     // remain fallible AFTER the free — the "can no longer fail" invariant
@@ -606,7 +668,8 @@ pub fn exec_replace(
     // new image's tables stand.
     // The new image's segment map, built and validated while the old one
     // still stands: nothing of it can fail after the free.
-    let mut segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
+    let entry = loaded.image.entry() as u64;
+    let mut segments = segments_for(loaded, Vec::new());
     let attached =
         proc.segments.as_ref().map(|segments| segments.attached.clone()).unwrap_or_default();
     let (kept, released) =
@@ -687,7 +750,7 @@ pub fn exec_replace(
 
     // REWRITE THE LIVE TRAP FRAME in place — the dispatch return path's
     // restore + eret enters the new image.
-    frame.seed_el0_entry(tos_va as u64, user_sp as u64, aout.entry);
+    frame.seed_el0_entry(tos_va as u64, user_sp as u64, entry);
     Ok(tos_va as u64)
 }
 
@@ -1012,8 +1075,8 @@ mod shebang_tests {
 #[cfg(test)]
 mod table_tests {
     use super::{
-        EagerPage, HDR_SIZE, INITTEXT, R_MAGIC_AARCH64, SegKind, TEXT_MAP_BASE, aout_segments,
-        eager_pages, parse_aout,
+        EagerPage, HDR_SIZE, INITTEXT, R_MAGIC_AARCH64, SegKind, TEXT_MAP_BASE, USTOP,
+        aout_segments, eager_pages, parse_aout, read_image, segments_for,
     };
     use alloc::vec::Vec;
     use port::image::{ImageKind, PageRead};
@@ -1279,5 +1342,198 @@ mod table_tests {
                 "text {text:#x} data {data:#x} bss {bss:#x}"
             );
         }
+    }
+
+    /// A static ELF64's bytes, as lld links one for r9's own programs: the
+    /// header and its table in a read-only load of their own, the text,
+    /// the rodata on its own page, and the data with a zero tail.  The
+    /// loads' bytes are where their headers say (zeros here: the reader
+    /// reads none of them).
+    fn elf(etype: u16, machine: u16) -> Vec<u8> {
+        // type, flags, offset, vaddr, filesz, memsz: what a program
+        // header's first 56 bytes hold besides p_align and p_paddr.
+        let phdrs: [(u32, u32, u64, u64, u64, u64); 5] = [
+            (6, 4, 0x40, 0x20_0040, 5 * 56, 5 * 56),  // PT_PHDR
+            (1, 4, 0, 0x20_0000, 0x1000, 0x1000),     // r:   the header and its table
+            (1, 5, 0x1000, 0x20_1000, 0x800, 0x800),  // r-x: the text
+            (1, 4, 0x2000, 0x30_0000, 0x400, 0x400),  // r:   the rodata
+            (1, 6, 0x3000, 0x40_0000, 0x800, 0x1800), // rw:  the data, and its zero tail
+        ];
+        let mut file = alloc::vec![0u8; 0x3800];
+        file[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        file[0x10..0x12].copy_from_slice(&etype.to_le_bytes());
+        file[0x12..0x14].copy_from_slice(&machine.to_le_bytes());
+        file[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        file[0x18..0x20].copy_from_slice(&0x20_1000u64.to_le_bytes());
+        file[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        file[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        file[0x38..0x3a].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        for (i, (ty, flags, offset, vaddr, filesz, memsz)) in phdrs.iter().enumerate() {
+            let at = 0x40 + i * 56;
+            file[at..at + 4].copy_from_slice(&ty.to_le_bytes());
+            file[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            file[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            file[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            file[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+            file[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+        }
+        file
+    }
+
+    /// Plan 09-18: an exec tells an ELF64 by its magic and reads its
+    /// program headers into the table — the header's own load, the text,
+    /// the rodata and the data each a segment with exactly its flags —
+    /// and gives it an empty heap at the page after the image.  What it
+    /// maps eagerly is the data's page with its bytes and the zero
+    /// tail's, and none of the read-only loads'.
+    #[test]
+    fn a_static_elf_executable_reads_as_its_own_image_with_an_empty_heap() {
+        use crate::proc::ByteBacking;
+        use alloc::sync::Arc;
+
+        let file = elf(2, 183);
+        let loaded =
+            read_image(&ByteBacking::Mnt { file: Arc::new(file) }).expect("the image reads");
+        assert_eq!(loaded.image.entry(), 0x20_1000);
+        assert_eq!(
+            loaded.image.segs(),
+            &[
+                port::image::ImageSeg {
+                    va: 0x20_0000,
+                    mem_len: 0x1000,
+                    file_off: 0,
+                    file_len: 0x1000,
+                    exec: false,
+                    write: false,
+                },
+                port::image::ImageSeg {
+                    va: 0x20_1000,
+                    mem_len: 0x800,
+                    file_off: 0x1000,
+                    file_len: 0x800,
+                    exec: true,
+                    write: false,
+                },
+                port::image::ImageSeg {
+                    va: 0x30_0000,
+                    mem_len: 0x400,
+                    file_off: 0x2000,
+                    file_len: 0x400,
+                    exec: false,
+                    write: false,
+                },
+                port::image::ImageSeg {
+                    va: 0x40_0000,
+                    mem_len: 0x1800,
+                    file_off: 0x3000,
+                    file_len: 0x800,
+                    exec: false,
+                    write: true,
+                },
+            ]
+        );
+        // The heap is empty at the page after the image: the break stands
+        // there until it moves.
+        assert_eq!(loaded.heap, VirtRange::with_end(0x40_2000, 0x40_2000));
+        let s = segments_for(loaded, Vec::new());
+        assert_eq!(s.classify(0x20_0000), Some(SegKind::Rodata), "the header's own page");
+        assert_eq!(s.classify(0x20_1000), Some(SegKind::Text));
+        assert_eq!(s.classify(0x30_0000), Some(SegKind::Rodata));
+        assert_eq!(s.classify(0x40_0000), Some(SegKind::Data));
+        assert_eq!(s.classify(0x40_1000), Some(SegKind::Bss));
+        assert_eq!(s.classify(0x40_17ff), Some(SegKind::Bss));
+        assert_eq!(s.classify(0x40_1800), None, "the rest of the writable load's last page");
+        assert_eq!(s.classify(0x40_2000), None, "the heap is nobody's until a break moves it");
+        assert!(s.image.is_exec(0x20_1000));
+        assert!(!s.image.is_exec(0x20_0000), "the header's page does not execute");
+        assert_eq!(
+            s.image_ranges().len(),
+            4 + 3,
+            "four loads, the heap, the stack window and the Tos"
+        );
+        assert_eq!(
+            eager_pages(&s).collect::<Vec<_>>(),
+            vec![
+                (0x40_0000, EagerPage::Data(PageRead { into: 0, file_off: 0x3000, len: 0x800 })),
+                (0x40_1000, EagerPage::Zeros),
+            ]
+        );
+    }
+
+    /// Plan 09-18: what r9 does not run is refused by name, through the
+    /// same sniff an exec makes — the kinds of ELF64, the program headers
+    /// it cannot honour, and the loads the table cannot map.
+    #[test]
+    fn the_elf_refusals_come_through_the_sniff_by_name() {
+        use crate::proc::ByteBacking;
+        use alloc::sync::Arc;
+
+        let err = |file: Vec<u8>| {
+            read_image(&ByteBacking::Mnt { file: Arc::new(file) }).map(|_| ()).unwrap_err()
+        };
+        // The kinds of ELF64, and the machine.
+        assert_eq!(err(elf(3, 183)), "exec: a position-independent executable (ET_DYN)");
+        assert_eq!(err(elf(1, 183)), "exec: not an executable");
+        assert_eq!(err(elf(2, 62)), "exec: an ELF64 for another machine");
+        // A header the image does not whole hold.
+        let short = elf(2, 183)[..63].to_vec();
+        assert_eq!(err(short), "exec: short ELF64 header");
+        // A program header r9 cannot honour: the table's own entry made
+        // a thread-local one.
+        let mut file = elf(2, 183);
+        file[0x40..0x44].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(err(file), "exec: the image has thread-local storage (PT_TLS)");
+        // A page both writable and executable: the data load given X.
+        let mut file = elf(2, 183);
+        file[0x40 + 4 * 56 + 4..0x40 + 4 * 56 + 8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(err(file), "exec: segment is writable and executable");
+        // A load at the ceiling: the rodata placed at USTOP.
+        let mut file = elf(2, 183);
+        let at = 0x40 + 3 * 56 + 16;
+        file[at..at + 8].copy_from_slice(&(USTOP as u64).to_le_bytes());
+        assert_eq!(err(file), "exec: image exceeds USTOP");
+        // A table the image cuts off, and a body that ends before a load's
+        // bytes do.
+        let cut = elf(2, 183)[..0x40 + 5 * 56 - 1].to_vec();
+        assert_eq!(err(cut), "exec: truncated binary");
+        let cut = elf(2, 183)[..0x3300].to_vec();
+        assert_eq!(err(cut), "exec: truncated binary");
+        // More loads than a table holds: seventeen of one page each.
+        let mut file = alloc::vec![0u8; 0x40 + 17 * 56];
+        file[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        file[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
+        file[0x12..0x14].copy_from_slice(&183u16.to_le_bytes());
+        file[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        file[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
+        file[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        file[0x38..0x3a].copy_from_slice(&17u16.to_le_bytes());
+        for i in 0..17 {
+            let at = 0x40 + i * 56;
+            file[at..at + 8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+            let vaddr = (0x20_0000 + i * 0x2000) as u64;
+            file[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            file[at + 32..at + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+            file[at + 40..at + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        assert_eq!(err(file), "exec: too many loadable segments");
+    }
+
+    /// The sniff's other arm: what is not an ELF reads as an a.out, to
+    /// the same table and the same heap the a.out builder has always
+    /// made.
+    #[test]
+    fn an_aout_binary_still_reads_as_an_aout() {
+        use crate::proc::ByteBacking;
+        use alloc::sync::Arc;
+
+        let h = aout_header(R_MAGIC_AARCH64, 0x1000, 0x100, 0x80, 0, INITTEXT as u64);
+        let mut file = h.to_vec();
+        file.extend(core::iter::repeat_n(0u8, 0x1100));
+        let a = parse_aout(&h).expect("the header parses");
+        let want = aout_segments(&a, file.len() as u64, Vec::new()).expect("the table stands");
+        let loaded =
+            read_image(&ByteBacking::Mnt { file: Arc::new(file) }).expect("the image reads");
+        assert_eq!(loaded.image, want.image);
+        assert_eq!(loaded.heap, want.heap);
     }
 }

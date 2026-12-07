@@ -136,11 +136,51 @@ pub fn parse_header(head: &[u8], machine: Machine) -> Result<Header> {
     })
 }
 
-/// The loadable segments the program header table names — `table` is the
-/// image's bytes from the header's `table_at`, at least
-/// [`Header::table`]'s length — in ascending order of address, as the
-/// image's table takes them: one segment a load, its file bytes and the
-/// room they zero-fill to.  [`Image::new`] validates them as one image.
+/// One program header's load, as an exec reads the table one header at a
+/// time: `None` for a type an image may carry and r9 skips (notes, the
+/// stack's and the relay's permissions, the table itself), a segment for
+/// a load, and a refusal by name for the three r9 cannot run — wherever
+/// in the table they stand.  `phdr` is the header's first
+/// [`PHDR_SIZE`] bytes; a longer stride is the caller's to step.
+pub fn load(phdr: &[u8]) -> Result<Option<ImageSeg>> {
+    if phdr.len() < PHDR_SIZE {
+        return Err("exec: a program header shorter than 56 bytes");
+    }
+    match u32_at(phdr, 0) {
+        PT_LOAD => {}
+        PT_INTERP => return Err("exec: the image asks for a program interpreter (PT_INTERP)"),
+        PT_DYNAMIC => return Err("exec: the image has a dynamic section (PT_DYNAMIC)"),
+        PT_TLS => return Err("exec: the image has thread-local storage (PT_TLS)"),
+        _ => return Ok(None),
+    }
+    let (exec, write) = (u32_at(phdr, 4) & PF_X != 0, u32_at(phdr, 4) & PF_W != 0);
+    let va = u64_at(phdr, 16) as usize;
+    let file_off = u64_at(phdr, 8) as usize;
+    let file_len = u64_at(phdr, 32) as usize;
+    let mem_len = u64_at(phdr, 40) as usize;
+    // The format's own rules for a load, in the table's words.
+    if file_len > mem_len {
+        return Err("exec: segment holds more file bytes than it has room for");
+    }
+    if mem_len == 0 {
+        return Err("exec: empty segment");
+    }
+    Ok(Some(ImageSeg { va, mem_len, file_off, file_len, exec, write }))
+}
+
+impl Header {
+    /// Where the `i`th program header begins in the image (`None` past
+    /// every address): what an exec reads through its byte source's
+    /// window, one header at a time.
+    pub fn phdr_at(&self, i: usize) -> Option<usize> {
+        (self.table_at as u64).checked_add((i * self.phdr_size) as u64)?.try_into().ok()
+    }
+}
+
+/// The loads a program header table names, as it lists them — `table` is
+/// the image's bytes from the header's `table_at`, at least
+/// [`Header::table`]'s length: one segment a load, its file bytes and
+/// the room they zero-fill to.  [`image`] makes them one image.
 pub fn segments(table: &[u8], header: &Header) -> Result<Vec<ImageSeg>> {
     let (_, len) = header.table();
     if table.len() < len {
@@ -148,44 +188,31 @@ pub fn segments(table: &[u8], header: &Header) -> Result<Vec<ImageSeg>> {
     }
     let mut segs = Vec::new();
     for i in 0..header.phdrs {
-        let ph = &table[i * header.phdr_size..];
-        match u32_at(ph, 0) {
-            PT_LOAD => {}
-            PT_INTERP => return Err("exec: the image asks for a program interpreter (PT_INTERP)"),
-            PT_DYNAMIC => return Err("exec: the image has a dynamic section (PT_DYNAMIC)"),
-            PT_TLS => return Err("exec: the image has thread-local storage (PT_TLS)"),
-            _ => continue,
+        if let Some(seg) = load(&table[i * header.phdr_size..])? {
+            segs.push(seg);
         }
-        let (exec, write) = (u32_at(ph, 4) & PF_X != 0, u32_at(ph, 4) & PF_W != 0);
-        let va = u64_at(ph, 16) as usize;
-        let file_off = u64_at(ph, 8) as usize;
-        let file_len = u64_at(ph, 32) as usize;
-        let mem_len = u64_at(ph, 40) as usize;
-        // The format's own rules for a load, in the table's words.
-        if file_len > mem_len {
-            return Err("exec: segment holds more file bytes than it has room for");
-        }
-        if mem_len == 0 {
-            return Err("exec: empty segment");
-        }
-        segs.push(ImageSeg { va, mem_len, file_off, file_len, exec, write });
     }
-    // The format lists them so; a table's own order is not trusted for it.
-    segs.sort_by_key(|seg| seg.va);
     Ok(segs)
 }
 
-/// The image a whole ELF64 states, validated as one table (its segments
-/// under `limit`, its file bytes inside the image, its entry in its text).
-/// An exec that reads a header and then its table through a window calls
-/// [`parse_header`] and [`segments`] instead, and [`Image::new`] itself.
+/// The loads of one program header table as one validated image: in
+/// ascending order of address — the format lists them so, and a table's
+/// own order is not trusted for it — and under [`Image::new`]'s rules
+/// (each under `limit`, its file bytes inside the image, its entry in
+/// its text).  An exec that reads the headers one at a time through a
+/// window gathers them with [`load`] and calls this.
+pub fn image(mut segs: Vec<ImageSeg>, entry: usize, file_len: u64, limit: usize) -> Result<Image> {
+    segs.sort_by_key(|seg| seg.va);
+    Image::new(&segs, entry, file_len, limit)
+}
+
+/// The image a whole ELF64 states, read from its bytes at once.
 pub fn read(elf: &[u8], machine: Machine, limit: usize) -> Result<Image> {
     let header = parse_header(elf, machine)?;
     let (at, len) = header.table();
     let end = at.checked_add(len).ok_or("exec: truncated binary")?;
     let table = elf.get(at..end).ok_or("exec: truncated binary")?;
-    let segs = segments(table, &header)?;
-    Image::new(&segs, header.entry, elf.len() as u64, limit)
+    image(segments(table, &header)?, header.entry, elf.len() as u64, limit)
 }
 
 #[cfg(test)]
