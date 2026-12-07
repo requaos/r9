@@ -1,0 +1,119 @@
+# Phase 13: Storage Engine and Cluster Permission Suites - Context
+
+**Gathered:** 2026-12-07, for its first plan alone (13-01).  The
+phase's other work — the engine, the permission suites, the scale — is
+not planned yet; this file records what plan 13-01 rested on and what it
+decided, and is extended when they are.
+
+**Decided:** 2026-12-07 — the owner's word that pulled the block device
+forward, and a plan approved with its two defaults (D-01 and D-02).
+
+The owner's word that started the plan (2026-12-07, after plan 09-18
+was landed and pushed): "I'd like to push main and then since were going
+to work on std::od::fd, then we might want to implement virtio-blk
+first, so we can actually persist to block storage via qemu/kvm
+attached storage."  So the phase's first work is not the engine but the
+device under it: a guest that keeps its bytes across a kill.
+
+Every fact below was read in `main` at `d5ebd72` on 2026-12-07.
+
+## Phase Boundary
+
+The roadmap's goal: "Storage is content-addressed by BLAKE3 with
+deduplication, snapshots and garbage collection, the cluster's
+permission, lease and federation behaviour is verified on a 12-node
+testbed, and the engine is sized for the owner's target."  Nineteen
+requirements in `.planning/REQUIREMENTS.md` when this plan began:
+STOR-01 to STOR-07 (the engine), STOR-08 to STOR-13 and SCALE-03 (the
+owner's target, set 2026-11-27), PERM-01 to PERM-05 (the suites).  It
+depends on Phase 5, Phase 6 and Phase 12.
+
+**In, by plan:** 13-01, virtio-blk and `#S` — the block device the
+engine and swap's disk tier will stand on: executed 2026-12-07 on the
+branch `plan-13-01-virtio-blk` (its kernel half one diff for the owner's word, `13-01-DIFF.patch`; none of it on `main`).  It adds a twentieth
+row, **STOR-14** (the block device), and carries the storage half of
+STOR-13.  The engine, the permission suites and the scale work are
+unplanned.
+
+**The owner's target for storage (SCALE-03, STOR-08 to STOR-13)** is
+met in part by this plan and says where: a device's BAR and its DMA
+above 4 GiB on a large machine (STOR-13's storage half, by the
+high-frames gate).  The store's own size, its names and its large
+directories are the engine's plans.
+
+## What the first plan found before it planned (2026-12-07)
+
+Measured on QEMU 11.1.2, on the gates' machine shape (the gate's NIC,
+then one 64 MiB raw disk), before any kernel booted with a disk:
+
+| Machine | Slot | `virtio-blk-pci` | `-non-transitional` | INTx | BARs |
+|---|---|---|---|---|---|
+| x86_64 q35 | 3 | `0x1001` | `0x1042` | INTA (GSI 23 by `root_route`) | BAR4 mem 16 KiB, BAR1 mem 4 KiB, BAR0 I/O 128 B (transitional only) |
+| aarch64 virt | 2 | `0x1001` | `0x1042` | INTA (SPI 5 in the DTS) | same |
+
+Read in `main` at `d5ebd72`:
+
+- `port/src/virtio.rs` was modern-only and INTx-only; its ring was
+  net-shaped (two-descriptor chains, a 12-byte header) and `negotiate`
+  took one fixed net mask.
+- Both arch drivers knew one device and one IRQ arm; aarch64's walk
+  stopped at the NIC.
+- The kernel had no `#S`.  `port/src/swap.rs` carried an unattached
+  block seam.  No gate attached a `-drive`.
+- The queue is 256 entries (the device's `queue-size` property, the
+  transport's `MAX_QSIZE`).
+- **Not measurable before the first bind:** the host's features.
+  `x-query-virtio-status` makes this QEMU abort.  The first bind's
+  line was the first reading, and the same on both architectures:
+  offered `0x10130007e54`, negotiated `0x100000a00` — the driver takes
+  VERSION_1 (32), FLUSH (9) and CONFIG_WCE (11), and refuses every
+  other bit: SEG_MAX, GEOMETRY, BLK_SIZE, TOPOLOGY, DISCARD,
+  WRITE_ZEROES and the rest are offered and not taken.  RO (5) is not
+  offered: the gates' disks are writable.
+- qemu virt's device tree gives a disk's INTA the SPI `3 + slot mod 4`,
+  so a later slot is not a higher number: the NIC at slot 1 has INTID
+  36, the disks at slots 3 and 4 have 38 and 35.
+
+## Decisions
+
+- **D-01 (2026-12-07): both device ids, through the modern interface.**
+  A default taken at planning (its question went unanswered) and
+  approved with the plan.  The transitional `0x1001` offers the same
+  modern BARs, and the owner's own mesh test plan uses plain
+  `virtio-blk-pci`.  Modern-only (`0x1042`, as the NIC is since its
+  D-03) was the alternative.
+- **D-02 (2026-12-07): the plan's scope is the driver, `#S` and the
+  persistence gate.**  Swap's disk tier (MEM-22's fd attach) and a
+  filesystem are their own plans.  Harvey's `kfs` is not built in the
+  supply on this host and is in no manifest.
+- **D-03 (2026-12-07, written in the plan): the cache.**  CONFIG_WCE,
+  when offered, sets the device's write-back byte to 0 — write-through,
+  since Plan 9 has no fsync and `#S` is where a guest keeps what must
+  survive a kill.  Without CONFIG_WCE a FLUSH follows every write.  A
+  disk that offers neither is refused: nothing could promise that its
+  writes persist.
+- **D-04 (2026-12-07, the owner's standing rule applied to this plan):**
+  the kernel half (`port/`, both arches, their config TOMLs) goes on its
+  own branch and is shown as one diff (`13-01-DIFF.patch`); it lands at
+  the owner's word.  The gate side does not wait for it.  Nothing is
+  pushed without a word.
+- **D-05 (2026-12-07, taken in the plan):** one transfer at a time a
+  unit, and 4 KiB of bounce a request — the cost measured in the gate
+  under KVM and TCG and recorded, not optimized (`13-01-SUMMARY.md`).
+
+## The donor
+
+Harvey's `sys/src/9/port/devsd.c`, read whole: the flat tree (`sdctl`,
+`sdF<n>/ctl`, `sdF<n>/data`, named partitions), the qid packing,
+`part`/`delpart`, the `ctl` text and `sdbio`'s arithmetic are
+transcribed from it with line citations in the code.  It is kernel C
+and is not run here; the oracle that runs is the disk image itself,
+compared byte for byte with a model the gate builds on the host.  Its
+`sdvirtio.c` drives the legacy interface, so only its SD-level
+semantics are taken.
+
+## Where the records are
+
+`13-01-PLAN.md` (the plan as approved), `13-01-SUMMARY.md` (what was
+built, how it was verified, what it found), `13-01-RED.log` (every red
+with its provenance), `13-01-DIFF.patch` (the kernel half as one diff).

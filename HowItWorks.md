@@ -231,6 +231,22 @@ Future Improvements:
 - If the page allocator made use of something like a free list, we could add the early pages to that free list, and avoid the weird hack of marking everything as allocated up front and having to later mark as unallocated.
 - Move the page allocator to port.
 
+### The virtio-blk disks (Phase 13, plan 13-01)
+
+`platform/virt/pci.rs`'s DTB walk goes on past the NIC: each virtio-blk disk it
+meets (`1af4:1001` or `1af4:1042`) is printed, its INTA route decoded, and
+bound — its BAR4 assigned in the DTB's 64-bit MMIO window a 64 KiB stride a
+disk past the NIC's (the window's base), the memory decode off across the
+move's two writes; the capabilities read over ECAM and held to the BAR; the
+modern interface negotiated; the cache decided; five pages for the queue; the
+driver ops published to `port`'s `devsd`; and one INTID a disk — the DTB's
+route, 32 + SPI, so `3 + slot mod 4`: a later slot is not a higher number —
+with the unit found from it in the handler.  `sd` in `lib/config_virtshell.toml`
+carries the device in that profile, and a disk-less boot is legal.  The
+transport and the device are described under `port` below (`devsd`).  The
+storage gate on this arch types Plan 9's own tools at rc's prompt
+(`boot-r9-sd`): no std is built for aarch64 before plan 09-14.
+
 ## userland — a program with std
 
 A Rust program using ordinary `std` runs on r9 as a static ELF64
@@ -947,6 +963,22 @@ Rust userland executes as ELF64, and the kernel loads it itself.  Plan
 
 ## x86_64
 
+### The virtio-blk disks (Phase 13, plan 13-01)
+
+`platform/q35/pci.rs`'s PCI walk takes both virtio-blk ids — the transitional
+`1af4:1001` and the modern `1af4:1042` — into four discovery slots, and the
+bind is a disk at a time: the BAR the firmware assigned, kept, sized and read
+back, or moved by the `blkbar=<address>` boot token with the memory decode off
+across the move's two writes (a BAR written low half first answers between the
+two writes at its old high half over its new low one — on one gate's machine
+that address was the NIC's, and QEMU left; `13-01-SUMMARY.md`); the
+capabilities' extents held to the BAR; the features negotiated and printed;
+the cache decided; five pages for the queue; the notify's reach; the driver
+ops published to `port`'s `devsd` (below); and one IDT vector (`0x22`) for
+every disk, each GSI routed by `ioapic::enable`.  `sd` in
+`lib/config_q35churnshell.toml` carries the device in every gate kernel of
+that profile, and a disk-less boot is legal.
+
 ## riscv64
 
 ## port
@@ -980,3 +1012,17 @@ Three rules.  **No `Display` or `Debug` implementation prints**: `print!` does n
 **Provenance (Phase 8 D-01, the NETIP-01 in-repo record — recorded together with the virtio decision above, per D-04):** the TCP/IP protocol engines are **smoltcp 0.14 behind a hand-built devip ABI** — deliberately NOT a staged Rust port of `sys/src/9k/ip`, and NOT a hybrid.  The `/net` file ABI is hand-built either way (the phase research's decisive finding: the file tree IS the contract — libc `dial()`/`announce()`/`listen()` are pure file I/O); smoltcp replaces the TCP/UDP/ICMP/ARP/ND machinery (Reno, timers, reassembly) with maintained, upstream-tested, `no_std` safe-Rust code.  This DIVERGES deliberately from the virtio axis's from-scratch call recorded above: the virtio axis was transport machinery (small, auditable, worth owning); the TCP axis is a correctness-sensitive protocol engine where upstream test coverage is the point — the opposite answer on the same adopt-vs-write axis, chosen for the opposite reason.  Supply chain (D-02): a crates.io pin (`smoltcp = "0.14.0"` in `port/Cargo.toml`, default-features off, locked feature set — no `socket-dhcpv4`, no cubic, no slaac, no segmentation-offload) plus the committed `Cargo.lock`; the lockfile hashes and the flake's importCargoLock vendoring are the supply-chain record.  MSRV 1.91 is cleared by r9's pinned nightly-2026-01-30 (1.95.0-nightly); the 0.14.0 no_std compile probe ran green 2026-11-05 for BOTH the host and `aarch64-unknown-none` with exactly the locked feature set (phase 08 RESEARCH.md; Package Legitimacy Audit all-OK).  **Reversibility: costly** — the devip↔smoltcp seam (event surface, socket-waker wakeups, neighbor-cache-as-`/net/arp`, Device adapter over devether) underpins every protocol gate; switching to the port later means re-homing all protocol engines behind the same file ABI.
 
 The negotiation is modern-only (D-03): VIRTIO_F_VERSION_1 required (absent → loud reject, the device left FAILED), and the accepted feature mask is exactly MAC(5) | STATUS(16) | VERSION_1(32) — zero offloads; MRG_RXBUF/CSUM/EVENT_IDX are never accepted, not even transiently (Pitfall N6), and the negotiated-mask print at bind is the audit line.  The ring is the allocator.rs index/arena idiom re-expressed: a descriptor index pool, two-descriptor chains (header desc NEXT-flagged to the payload desc; RX both device-writable, TX neither), avail pre-linking (each slot permanently names its chain head, so posting = idx advance), and used-drain with slot recovery — pure safe Rust over two narrow volatile seams (`CommonCfg` for the config registers, `RingMem` for ring memory + the notify register; the arch side implements both in 07-06).  Barriers are `core::sync::atomic::fence` (Release → `dmb ish`, Acquire → `dmb ishld` on the pinned toolchain — no new asm!, no unsafe), placed at the spec's publication/acquire points and PROVEN by test: the crate-root `virtio_tests` module drives the state machines over Vec-backed mocks recording operation ORDER, so the barrier sandwich and the §3.1.1 step order are asserted as sequences, not vibes.  The device is untrusted input (V5): used-ring id/len are validated before anything indexes or sizes by them (id < qsize and even; 12 ≤ len ≤ capacity) — r9's first DMA-capable device boundary.  The boot-order contract the arch side follows (queue_enable LAST per §4.1.4.3.2; DRIVER_OK before any notify per §3.1.1) is pinned in the module header and the queue-setup test.
+
+**virtio-blk since plan 13-01 (Phase 13).**  The transport took its second consumer without moving the NIC's bytes: `negotiate_with(cfg, want)` is the one §3.1.1 machine with a caller's mask, and `negotiate` — the NIC's — calls it with the net mask (pinned register for register).  Beside the net `Ring`, which is untouched, `BlkQueue<M: RingMem>`: one request slot as a three-descriptor chain — the 16-byte header, one data descriptor of 1..8 whole sectors, the status byte — published in §2.7.13's order and retired in §2.7.14's; a used entry must name the chain's head and carry the status byte alone or, for an IN, the data and it, and the status byte is seeded 0xFFFF, so a completion the device wrote nothing into cannot read as OK.  The mask is VERSION_1, FLUSH, CONFIG_WCE and RO when offered; no indirect descriptors, no EVENT_IDX, no BLK_SIZE, no DISCARD.  The module is `#![forbid(unsafe_code)]` still; its pins are `virtio_blk_tests` at the crate root.
+
+### devsd
+
+`devsd.rs` (Phase 13, plan 13-01; STOR-14) is the disk device, `#S`: a semantics port of Harvey's `sys/src/9/port/devsd.c`, read whole, each rule cited to its line.  The tree is the donor's flat one — `sdctl` (0644, reads empty, refuses every write), `sdF<n>/ctl` (0644), `sdF<n>/data` (0640) and the named partitions, their lengths in bytes; `part` and `delpart` through a unit's `ctl`; the qid path packs four fields (the type, the partition, the unit and the controller letter `F`); `sdbio`'s arithmetic — a call is byte-addressed and clipped at 2 MiB and at the partition's last sector, a read at or past the end returns 0 and a write there is "i/o error".  The donor's quirks are kept and pinned, and its words are behind the device prefix.  There is no `raw` file: virtio-blk takes no SCSI commands.  `sdctl` and a unit's `ctl` open for writing to the host owner alone; the other mode bits are reported, as every local device reports them.
+
+The module is `#![forbid(unsafe_code)]` and knows no device.  The arch side publishes `SdDriverOps` — how many units, a unit's capacity in sectors, a post that puts one request of at most 8 whole sectors on the ring, a take that copies a completed IN's bytes out of the slot page, and whether a FLUSH must follow every write on a unit — and calls `devsd::completed(unit, ok)` from its interrupt handler.  A unit carries one transfer at a time: a per-unit owner and waiter list under the rank-91 lock `BlkIrq`, with the done flag and the waiter's registration under the same lock the IRQ side takes, so no completion can be missed; a request once posted is waited for.  A chunk the request covers whole goes straight from or to the caller's buffer, a partial one through a bounce page (at most two a transfer), which is what makes an unaligned write a read-modify-write that never crosses the partition's last sector.  Two locks: `TABLE` (unranked) holds the tree and the driver ops and is never taken from interrupt context; `XFER` (`BlkIrq`) is the one the handler touches, and nothing under it allocates, calls a hook or reaches the driver — D-26 read as "allocate or free" (`port/tests/devsd_heap_rank.rs`).
+
+**The arch side** — the only `unsafe` of the plan, in the two PCI drivers: x86_64 under `## x86_64` above, aarch64 under `## aarch64`.
+
+**What it costs** (recorded, not optimized — `13-01-SUMMARY.md`): a read request 37–65 µs under KVM and 0.48–0.66 ms under TCG on x86_64; a write is one host flush.  One transfer at a time a unit and 4 KiB of bounce a request.
+
+**Provenance:** written from scratch in safe Rust from the donor's semantics; the transport is r9's own `port/src/virtio.rs`, not the `virtio-drivers` crate (the D-01 above).  **Reversibility: moderate** — the arch side's `SdDriverOps` is the seam a queue depth, MSI-X or another HBA would extend.

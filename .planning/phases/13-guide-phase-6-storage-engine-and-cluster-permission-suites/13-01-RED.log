@@ -1,0 +1,176 @@
+Plan 13-01 — the REDs: the storage gate on x86_64 before any disk was bound; the first kernel that bound one; a BAR's move under KVM; the gate on aarch64 before any disk
+=========================================================================================================
+
+Kept with the plan's summary.  Each run was taken from a stated tree, and no red
+was committed: the two marked "by design" are a gate run at a kernel that
+predates its driver, and the other two are faults of the work as it was being
+written, each fixed before its commit.  Every excerpt below is a copy of a line
+of the evidence file named above it (the paths of the worktrees shortened).
+
+== 1. The gate at the port half's kernel — `#S` attaches and binds no disk (2026-12-07; red by design)
+
+The tree: `274151c`, the storage gate's own commit as it stood when the red was
+taken, on the branch's earlier base.  `176a1dc` is that commit on the branch as it
+stands, the branch since put onto `d5ebd72`: the two trees differ by the owner's
+docs commit alone (eleven files under `docs/` and `.planning/rfc-9p2000-aead.md`),
+every kernel and gate source the same.  The kernel is `4196c15`'s — the device, the
+transport's block half and the registry seams, and no arch side.  The command:
+`nix run .#boot-r9-sd-x64` (KVM, q35, -smp 2 -m 256M), rc=1 in 83 s, boot 1, the
+stage `data0`.
+
+The evidence file, 13-01-RED.log (its head, as it was written at the run):
+
+    # 13-01-RED.log — the storage gate's red, taken from a clean worktree
+    # commit: 274151cf88820515f0d31256055e531bc6f54dfa (2026-12-07T12:15:52-05:00)
+    # tree: clean (git status --porcelain empty)
+    # command: nix run .#boot-r9-sd-x64   (KVM, q35, -smp 2 -m 256M)
+    # result: rc=1 in 83 s — boot 1, stage data0: the program failed
+    # what it shows: the kernel attaches #S and binds no disk.  The walk finds the NIC alone; sdctl states itself; a unit does not exist (namec's words for any device walk's refusal).
+
+The walk (the capture's own line — the NIC alone):
+
+    pci: virtio-net 1af4:1041 at 00:02.0 rev 01 pin 1 (inta) bars 2
+
+The gate:
+
+    sd-r9-x64: stage ok — sd-started
+    sd-r9-x64: stage ok — sdctl
+    sd-r9-x64: stage ok — sdctl-read
+    sd-r9-x64: FAIL (data0) — the program failed (its FAIL lines are in the capture)
+
+The capture, as the driver kept it:
+
+    % /bin/sdtest 1 '#S/sdF0' '#S/sdF1'
+    sdtest: boot 1 over #S/sdF0 and #S/sdF1
+    sdtest: #S/sdctl: a file of type 0x0, mode 0644 and length 0 ok
+    sdtest: #S/sdctl: a read: 0 ok
+    sdtest: FAIL open #S/sdF0/ctl: namec: does not exist
+    sdtest: FAIL
+    process 6 exited: "sdtest failed"
+
+What it shows: `#S` attaches, and its top-level file is the donor's — a file of
+type 0, mode 0644, length 0, a read of 0.  No unit is there, because no arch
+side had published a driver; and the words a caller meets are namec's for any
+device walk's refusal, "does not exist", not a device's own (a finding of this
+plan, in the summary).  The host's comparison did not run: the gate stops at the
+stage.
+
+== 2. The first kernel that bound a disk — D-26 as a free (2026-12-07)
+
+The tree: step 2's working tree, not a commit — the x86_64 driver as it was
+being written (its commit on the branch is `164d827`), over the port half at
+`4196c15`.  The run: the storage gate's boot, its console kept.  The fix is `d6201dc`,
+which stands before `164d827` on the branch, so that no committed tree carries the
+fault.  The evidence file, 13-01-s2-red-d26.log (its last lines):
+
+    #S/sdF0: virtio-blk: 131072 sectors (64 MiB), write-through
+    pci: bar4 pa 0xfe008000 size 0x4000 (firmware) readback 0xfe008000
+    pci: caps common@0x0+0x1000 notify@0x3000 isr@0x1000 device@0x2000+0x1000 mult 4
+    virtio-blk: features offered 0x10130007e54 negotiated 0x100000a00
+    virtio-blk: 131072 sectors
+    virtio-blk: queue 0 of 256 entries up, its pages at 0xb12e000 0xb12f000 0xb130000 0xb131000 0xb132000
+    #S/sdF1: virtio-blk: 131072 sectors (64 MiB), write-through
+    panicked at port/src/smp.rs:592:17:
+    smp: LOCK RANK VIOLATION on cpu 0: holds "devsd_xfer" (rank 91); requested "heap_alloc" (rank 80) — locks are taken in strictly increasing rank order (D-26)
+
+What it shows: both disks bound, each a unit published — and the publication of
+the second tripped the rank check, because it freed a buffer while the
+transfer lock (rank 91) was held.  D-26 said "never allocate" under a rank
+above 80; a free takes the heap's lock as an allocation does.  The rank table's
+rule reads "allocate or free" now, and `port/tests/devsd_heap_rank.rs` sees the
+trip, as the unit tests cannot: their heap is unranked.  Two mutations of the
+fix, each applied, built and caught: the committed shape and the
+free-under-the-lock shape (`d6201dc`'s message).
+
+== 3. A BAR's move under KVM (2026-12-07)
+
+The tree: step 3b's working tree, not a commit — the high-frames gate as it was
+being written (its commit on the branch is `ce5ff0e`) over the x86_64 driver at
+`164d827`, whose BAR move wrote the new address's low half first.  The run: that
+gate's driver under KVM (q35, 8 GiB, -smp 2).  The fix is `e107e2d`: the memory
+decode is taken off across the move's two writes and put back after.  The
+evidence file, 13-01-high-frames-RED-kvm.console:
+
+    pci: virtio-net 1af4:1041 at 00:02.0 rev 01 pin 1 (inta) bars 3
+    pci: inta -> gsi 22 (q35 root slot 2, pirq G: 16+6)
+    pci: virtio-blk 1af4:1001 at 00:03.0 rev 00 pin 1 (inta) bars 4
+    pci: inta -> gsi 23 (q35 root slot 3, pirq H: 16+7)
+    pci: virtio-blk 1af4:1042 at 00:04.0 rev 01 pin 1 (inta) bars 3
+    pci: inta -> gsi 20 (q35 root slot 4, pirq E: 16+4)
+
+    pci: bar4 pa 0x7000000000 size 0x4000 (firmware) readback 0x7000000000
+    palloc: first frame above 4 GiB handed out: 0x27bfff000
+    pci: bar4 0x7000000000+0x4000 above the 4 GiB alias: mapped (2 table pages)
+    pci: caps common@0x0+0x1000 notify@0x3000 isr@0x1000 device@0x2000 mult 4
+    virtio-net: features offered 0x10130bf8024 negotiated 0x100010020
+    virtio-net: rx pre-posted 128 buffers qsize 256
+    ioapic: gsi 22 -> vector 0x21 (level)
+    #l0: virtio: 1000Mbps: 52:54:00:12:34:56
+    kvm_mem_ioeventfd_add: error adding ioeventfd: File exists (17)
+    expect: spawn id exp3 not open
+
+What it shows: the firmware had put the NIC's BAR at 0x7000000000 and the
+disks' at 0x7000004000 and 0x7000008000, and the gate moves the disks by the
+token `blkbar=0x300000000`, whose low half is 0.  With the low half written
+first, between the two writes disk 0's BAR answered at its old high half over
+the new low one — 0x7000000000, the NIC's BAR; QEMU registered the disk's
+notify ioeventfd on the NIC's own and left.  The NIC had bound (`#l0` is the
+last kernel line before QEMU's) and the disk's own line never printed.
+
+The mechanism was checked by a prediction, not only by the fix (`e107e2d`'s
+message): with the old order, a token whose low half is the disk's own
+firmware offset (0x300004000 — the middle address is then the disk's own old
+BAR) boots, and 0x300000000 aborted again in the same run.  With the decode
+off no address but the last is ever mapped.  TCG has no ioeventfds and never
+showed this, so CI cannot: the KVM run of the high-frames gate is the red and
+the green; no unit test pins the decode's place in the move.  Four mutations
+of the token, each applied, built and caught.  The NIC's own move (`nicbar=`)
+keeps its order: the hazard there is its mirror image, a NIC moved onto a
+disk's BAR, and it is left for a word (the summary).
+
+== 4. The gate on aarch64 at its own commit (2026-12-07; red by design)
+
+The tree: `dd8e9e6`, the gate's own commit, checked out clean in a worktree for the
+run; its kernel is the virtshell profile without `sd`, so the walk stops at the
+NIC.  The command: `nix run .#boot-r9-sd` (TCG, virt, gicv3, -smp 2 -m 1024M),
+rc=1 in 54 s, boot 1, the stage `evidence found-transitional`.  The evidence
+files, 13-01-a64-RED-dd8e9e6.log and its boot 1 console (the walk, then the
+gate):
+
+    pci: ecam base 0x4010000000 size 0x10000000
+    pci: virtio-net 1af4:1041 at 00:01.0 rev 01
+    pci: inta -> spi 4 intid 36 flags 0x4 level-high
+
+    % sd-r9: stage ok — prompt
+    sd-r9: FAIL (evidence found-transitional) — /pci: virtio-blk 1af4:1001 at 00:03\.0 rev 00/ is not in the capture
+    error: sd-r9 FAILED at boot 1 (capture: <the RED worktree>/target/gates/sd-r9/sd-r9-boot1.log, run directory: <the RED worktree>/target/gates/sd-r9/run.0AGo5K)
+    == run directory kept: <the RED worktree>/target/gates/sd-r9/run.0AGo5K
+    gate rc=1
+
+What it shows: the driver's stages are right for a kernel without disks — it
+reaches its first evidence check, the transitional disk's line of the walk, and
+names it.  The kernel is `89f5e8c`'s since; the same driver is green on it.
+
+== 5. The mutations (2026-12-07)
+
+Each mutation was applied to a tracked file, built, and judged by a test that
+went red; each file was then restored and its hash compared.  The records of
+each set are its commit's message: the transport's and the device's on the host
+(`4196c15` — the data descriptor's write flag, the end clip, the read-modify-write's
+read and its mend); D-26's two shapes and the capacity pin (`d6201dc`); the token's
+four (`e107e2d`); aarch64's twelve (`89f5e8c`), whose log is kept — the twelfth's red
+and the restored file's green, its last lines (13-01-s4-mutations.log):
+
+    test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 135 filtered out; finished in 0.04s
+
+    test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 135 filtered out; finished in 0.03s
+    mutations: all applied and all caught
+
+== 6. The same gates, green (2026-12-07, the landing pass)
+
+From a clean worktree at `89f5e8c` — the pass's own verdict lines (the stage
+counts as its drivers printed them):
+
+    boot-r9-sd-x64 rc=0 52s :: sd-r9-x64: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree, the host's pattern, the writes and the partition ver;== sd-r9-x64 PASS — captures: /home/req/code/r9/target/ap-debug/wt-land-1301/target/gates/sd-r9-x64/sd-r9-x64-boot1.log, /home/req/code/r9/target/ap-d;
+    boot-r9-sd-high-frames-x64 rc=0 51s :: sd-r9-x64: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree, the host's pattern, the writes and the partition ver;== sd-r9-x64 PASS — captures: /home/req/code/r9/target/ap-debug/wt-land-1301/target/gates/sd-r9-high-frames-x64/sd-r9-x64-boot1.log, /home/req/code/r9;
+    boot-r9-sd rc=0 118s :: sd-r9: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree through the shell, nothing written, and both disks byte f;== sd-r9 PASS — captures: /home/req/code/r9/target/ap-debug/wt-land-1301/target/gates/sd-r9/sd-r9-boot1.log, /home/req/code/r9/target/ap-debug/wt-land;

@@ -1590,6 +1590,36 @@ test-only block above; whether the distance from the table's numbers is
 the phases between or the rule's reading of `impl`, this plan has not
 settled.
 
+### Block delta — virtio-blk and the disk device (Phase 13, 2026-12-07; `13-01`)
+
+The kernel half of plan 13-01 (21 files under `port/`, `x86_64/` and
+`aarch64/`; `13-01-DIFF.patch`) adds `unsafe` in the two PCI drivers alone:
+`aarch64/src/platform/virt/pci.rs` 7 to 17 and `x86_64/src/platform/q35/pci.rs`
+25 to 33 — each a config-register, BAR or ECAM access, the mapping of the
+queue's pages, or a read (one a write) of a publish-once fact held in a
+`SyncUnsafeCell`, each with a SAFETY comment.  None is removed, and no other
+file of the half carries a site more.  The transport's additions
+(`port/src/virtio.rs`: `negotiate_with`, `BlkQueue`) and the new device
+(`port/src/devsd.rs`) are `#![forbid(unsafe_code)]` and hold none, as their two
+test modules at the crate root (`virtio_blk_tests`, `devsd_tests`).  Test-only:
+`port/tests/devsd_heap_rank.rs`, an integration test outside the crate's
+forbid, holds nine tokens — an `unsafe impl GlobalAlloc` over the system
+allocator, its four `unsafe fn` signatures and the four blocks under them, each
+documented; it is the binary that sees D-26's trip, a free under a ranked lock,
+which the unit tests cannot (their heap is unranked).  No floor module is
+added: `port`'s stay `globalalloc`, `mcslock`, `devip_waker` and
+`framestore`.
+
+Measured by a comment-stripping static scan, a file's production part ending
+at its first `#[cfg(test)]` module, on the base (`d5ebd72`) and on `89f5e8c`: aarch64
+283 lint-visible blocks+impls and 26 test-only on the base, 293 and 26 on the
+tip; x86_64 253 and 44, then 261 and 44; port 68 and 0 on both.  `pci.rs`'s 7
+is the Image delta's own figure for that file; the crate totals here are not
+that delta's (259, 203 and 35) nor the reconciliation table's, by the distance
+the paragraph below records, and this plan does not settle it either.  The
+record is the delta: +10, +8 and 0 in production, all of them in the two files
+named; the test-only parts unmoved.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

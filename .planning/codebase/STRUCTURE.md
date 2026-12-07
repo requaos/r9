@@ -29,14 +29,15 @@ r9/
 │   │   ├── namec.rs  pgrp.rs  fdgrp.rs  rfork.rs  rendez.rs      # namespace core
 │   │   ├── devcons.rs devenv.rs devproc.rs devpipe.rs devdup.rs devsrv.rs devroot.rs devmnt.rs
 │   │   ├── devether.rs devip.rs  devip/{arp,conv,ipifc,medium,netlog,phyadapt,proto,route,stack,waker}.rs
+│   │   ├── devsd.rs             # the disk device `#S` (Phase 13, plan 13-01): Harvey's devsd.c as it behaves over the arch side's SdDriverOps; one transfer at a time a unit
 │   │   ├── devcap.rs devssl.rs hmacsha1.rs rc4.rs aead_loop.rs   # capability / ssl / 9P2000.aead loopback
 │   │   ├── chan.rs chan/{msg,tlv,transport,wire}.rs  fid.rs      # 9P2000.aead envelope + fid table
 │   │   ├── mcslock.rs smp.rs sched.rs                            # locks, lock ranks, SMP core, run queues
 │   │   ├── palloc.rs pagecache.rs proclog.rs framestore.rs superpage.rs pagealloc.rs(PageAllocError)  # memory
 │   │   ├── allocator.rs globalalloc.rs bitmapalloc.rs            # kernel heap (QuickFit) + GlobalAlloc shim
 │   │   ├── paqfs.rs fdt.rs virtio.rs netif.rs mem.rs maths.rs    # formats, firmware tree, transport, types
-│   │   └── *_tests.rs          # crate-root cfg(test) modules (allocator_tests, virtio_tests, devether_tests, rx_chain_tests, devip_tests, namec_tests, devcap_tests, devssl_tests)
-│   ├── tests/                  # host integration tests: devcons_test.rs, devenv_test.rs, devmnt_test.rs, namespace_test.rs, aead_*.rs, paqfs_test.rs, fdt_test.rs …
+│   │   └── *_tests.rs          # crate-root cfg(test) modules (allocator_tests, virtio_tests, devether_tests, rx_chain_tests, devip_tests, namec_tests, devcap_tests, devssl_tests, virtio_blk_tests, devsd_tests)
+│   ├── tests/                  # host integration tests: devcons_test.rs, devenv_test.rs, devmnt_test.rs, namespace_test.rs, aead_*.rs, paqfs_test.rs, fdt_test.rs, devsd_heap_rank.rs (D-26's trip through a ranked heap, plan 13-01) …
 │   │   ├── common/aead_link.rs # shared 9P test transport
 │   │   └── fixtures/           # probe-tree.paq + its source tree
 │   └── lib/test/fdt/           # FDT fixture (.dts + .dtb)
@@ -52,6 +53,7 @@ r9/
 │       ├── pagealloc.rs kstack.rs maplog.rs attach.rs
 │       ├── platform/mod.rs     # cfg(platform = "q35") dispatch; both arms compile q35
 │       └── platform/q35/       # acpi.rs mb2.rs pci.rs lapic.rs ioapic.rs timer.rs rtc.rs dmar.rs devcons.rs netgate.rs churngate.rs
+│                               # pci.rs: the NIC (Phase 7) and the virtio-blk disks (Phase 13, plan 13-01 — the walk, the bind, the interrupt)
 │
 ├── aarch64/                    # CRATE: the virt/raspi kernel (bin, no_std, default-target aarch64-unknown-none)
 │   ├── Cargo.toml              # deps: aarch64-cpu, bitstruct, port, num_enum
@@ -64,6 +66,7 @@ r9/
 │       ├── pre_mmu/            # vminit.rs util.rs mod.rs — page tables before the MMU is on
 │       ├── platform/mod.rs     # cfg(platform) dispatch among virt / raspi4b / raspi3b (fallback)
 │       └── platform/{virt,raspi3b,raspi4b}/   # virt: gic/{mod,gicv2,gicv3}.rs pl011.rs timer.rs rtc.rs pci.rs devcons.rs bootconf.rs churngate.rs
+│                                               # virt/pci.rs: the NIC and, since plan 13-01, the virtio-blk disks (the walk past the NIC, the BAR in the DTB's window, the interrupt)
 │                                               # raspi3b: mailbox.rs uartmini.rs uartpl011.rs devcons.rs
 │
 ├── riscv64/                    # CRATE: bring-up stub (bin); not compiled by any gate
@@ -104,11 +107,11 @@ r9/
 │       ├── targets/x86_64-unknown-r9.json
 │       ├── ld/x86_64-r9-user.ld
 │       ├── overlay/files/std/src/sys/   # path-for-path with std's tree: pal/r9/{raw,rt,mod,os,r9err}.rs alloc/r9.rs args/r9.rs io/error/r9.rs random/r9.rs stdio/r9.rs thread_local/key/r9.rs
-│       └── examples/{rhello,segtest}/   # each its own Cargo project (segtest = RAW program, no std)
+│       └── examples/            # one Cargo project each: 17 programs and the library `cmdlib`; 8 are RAW programs under `#![no_std]` (bigblock, elftest, perfbench, sdtest, segshare, segtest, semrace, swapstress)
 │
 ├── gates/                      # expect drivers (the gate legs)
-│   ├── x86_64/                 # smoke-r9, smoke-r9-net, smoke-r9-auth, cpu-bringup, services-r9, tier1-r9, churn-r9, smp-stress, mem-pressure, stress-r9, netsoak-r9, large-memory, drawterm-gate, std-r9 (.expect)
-│   └── aarch64/                # smoke-r9, smoke-r9-net, cpu-r9, tier1-r9, smp-stress, mem-pressure, drive-r9 (.expect)
+│   ├── x86_64/                 # smoke-r9, smoke-r9-net, smoke-r9-auth, cpu-bringup, services-r9, tier1-r9, churn-r9, smp-stress, mem-pressure, stress-r9, netsoak-r9, large-memory, drawterm-gate, std-r9, sd-r9 (.expect)
+│   └── aarch64/                # smoke-r9, smoke-r9-net, cpu-r9, tier1-r9, smp-stress, mem-pressure, drive-r9, sd-r9 (.expect)
 │
 ├── nix/
 │   ├── gates/                  # one launcher .sh per gate app (boot-r9.sh, boot-r9-x64.sh, smoke-r9*.sh, std-r9-x64.sh, …) + net-doctor.sh + host-echo.c
@@ -148,11 +151,11 @@ r9/
 
 **`xtask/manifests/<objtype>/`:**
 - Purpose: declarative image membership. `schema = 1`, `arch`, `image`, then `[[dir]]`, `[[file]]` (`path`, `source = "harvey" | "rust"`, `from`, `mode`), `[[library]]`; every file maps to a tree file by sha256 and an unmatched entry fails.
-- Key files: `xtask/manifests/amd64/chain.toml` (the image every x86_64 shell gate boots; carries the `rust` members `rhello` and `segtest`), `xtask/manifests/amd64/cpu.toml` (the `cargo xtask gate` image).
+- Key files: `xtask/manifests/amd64/chain.toml` (the image every x86_64 shell gate boots; carries 17 `rust` members — `rhello` and `segtest` the first, `sdtest` of plan 13-01 the latest), `xtask/manifests/amd64/cpu.toml` (the `cargo xtask gate` image).
 
 **`gates/<arch>/` and `nix/gates/`:**
 - Purpose: `gates/<arch>/<name>.expect` is the test (spawn QEMU, type, assert markers, exit 0/1/2); `nix/gates/<name>.sh` is the launcher (check env contract, assemble image, compose ISO, run the driver). One launcher per flake `apps.<system>.boot-r9-<name>`.
-- Key files: `gates/x86_64/std-r9.expect`, `gates/x86_64/smoke-r9.expect`, `nix/gates/boot-r9-x64.sh`, `nix/gates/std-r9-x64.sh`.
+- Key files: `gates/x86_64/std-r9.expect`, `gates/x86_64/smoke-r9.expect`, `nix/gates/boot-r9-x64.sh`, `nix/gates/std-r9-x64.sh`; the storage gates of plan 13-01: `gates/x86_64/sd-r9.expect`, `gates/aarch64/sd-r9.expect`, `nix/gates/sd-r9-x64.sh` (the apps `boot-r9-sd-x64` and `boot-r9-sd-high-frames-x64`), `nix/gates/sd-r9.sh` (`boot-r9-sd`).
 
 **`sys/src/libstd_r9/`:**
 - Purpose: upstream `std` + r9 backends. Not a workspace member; built by `cargo xtask std` with `-Zbuild-std` against `target/std-overlay/library`.
