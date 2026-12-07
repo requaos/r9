@@ -30,7 +30,7 @@ depends on Phase 5, Phase 6 and Phase 12.
 
 **In, by plan:** 13-01, virtio-blk and `#S` — the block device the
 engine and swap's disk tier will stand on: executed 2026-12-07 on the
-branch `plan-13-01-virtio-blk` (its kernel half one diff for the owner's word, `13-01-DIFF.patch`; none of it on `main`).  It adds a twentieth
+branch `plan-13-01-virtio-blk` (its kernel half shown first as one diff for the owner's word, `13-01-DIFF.patch`; landed on `main` 2026-12-07 at the owner's word, "let's get everything into main and then push").  It adds a twentieth
 row, **STOR-14** (the block device), and carries the storage half of
 STOR-13.  The engine, the permission suites and the scale work are
 unplanned.

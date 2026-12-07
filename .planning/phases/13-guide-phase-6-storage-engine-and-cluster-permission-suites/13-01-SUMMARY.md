@@ -1,14 +1,13 @@
 # Plan 13-01 — virtio-blk and `#S`: summary
 
-**Status (2026-12-07): EXECUTED on the branch `plan-13-01-virtio-blk`,
-built and verified, AWAITING THE OWNER'S WORD to land — nine commits
-over `main` at `d5ebd72` (`4196c15`..`89f5e8c`), its kernel half shown
-as one diff (`13-01-DIFF.patch`), none of it on `main`.  Every commit
-checked and built four ways from a clean worktree; at the tip the host
-suite 1,753 passed, 0 failed, 4 ignored, aarch64's host legs 124 passed and 0 failed on the default leg, 147 and 0 on the virtshell leg, clippy's warning
-multiset the base's plus one (the `duplicated attribute` of `port/src/devsd.rs`), and 16
-gates green under KVM and TCG (`13-01-SUMMARY.md`, "The landing pass").
-STOR-14 is built and unticked until it lands.**
+**Status (2026-12-07).**  Built and verified on the branch `plan-13-01-virtio-blk`
+over `main` at `d5ebd72`: nine commits, `4196c15` to `89f5e8c`, their kernel half shown
+as one diff (`13-01-DIFF.patch`).  **Landed on `main` the same day at the
+owner's word ("let's get everything into main and then push")** as `477c1e3` to `2a9d4eb` —
+the branch onto the records before it, each commit its branch commit's
+patch by patch-id — and verified again from a clean worktree at the landed
+tip ("The landing").  STOR-14 is ticked.  Not pushed at the writing;
+pushed right after the landing's records were committed.
 
 ## The owner's word, and what it ordered
 
@@ -20,8 +19,8 @@ two defaults (`13-CONTEXT.md`, D-01 to D-05): both device ids through
 the modern interface, and a scope of the driver, `#S` and the
 persistence gate.  The word's approval — "I approve the kernel diff,
 make sure you push after landing it" — was plan 09-18's, landed and
-pushed that day; this plan's kernel half waits for a word of its own and
-is shown as one diff.
+pushed that day; this plan's kernel half waited for a word of its own and
+was shown as one diff.  The word came at the landing: "let's get everything into main and then push."
 
 ## What was built
 
@@ -88,6 +87,9 @@ command one stage, its whole output; and it runs the bind itself,
 
 ## The nine commits, oldest first (`d5ebd72..89f5e8c`)
 
+The hashes are the branch's before the landing; "The landing" below gives
+those on `main`.
+
 - `4196c15` — feat(port): virtio-blk's transport and `#S` — the device tree, sdbio's arithmetic and the wait, host-tested over a RAM disk (plan 13-01, step 1)
 - `176a1dc` — test(std,gates): sdtest — the storage gate: `#S` over one pair of disks twice, QEMU killed outright after each boot (plan 13-01, step 3)
 - `eed6ed8` — test(std,gates): sdtest and its driver reconciled with the program's real lines and the donor's ctl rule (plan 13-01, step 3)
@@ -101,7 +103,44 @@ command one stage, its whole output; and it runs the bind itself,
 Each names no hash but one: `eed6ed8` names `176a1dc`, an earlier commit of
 the same branch, by its hash on it.
 
-## The landing pass
+## The landing (2026-12-07)
+
+The owner's word: "let's get everything into main and then push".  `main` stood this plan's records
+alone over `origin/main` (unpublished), so the branch went onto that tip and
+`main` fast-forwarded to it.  The hashes before the landing and on `main`:
+
+| before | on `main` | the commit |
+|---|---|---|
+| `4196c15` | `477c1e3` | feat(port): virtio-blk's transport and `#S` — the device tree, sdbio's arithmetic and the wait, host-tested over a RAM disk (plan 13-01, step 1) |
+| `176a1dc` | `7685bbd` | test(std,gates): sdtest — the storage gate: `#S` over one pair of disks twice, QEMU killed outright after each boot (plan 13-01, step 3) |
+| `eed6ed8` | `69086e4` | test(std,gates): sdtest and its driver reconciled with the program's real lines and the donor's ctl rule (plan 13-01, step 3) |
+| `d6201dc` | `6e90cc4` | fix(port): `#S`'s publication takes no trip to the heap under its transfer lock (D-26), and a test binary that sees one |
+| `164d827` | `080dfc2` | feat(x86_64): virtio-blk's disks — the walk, the bind, the driver ops and the IRQ line (plan 13-01, step 2) |
+| `e107e2d` | `e1e83e7` | feat(x86_64): the disks' BAR boot token `blkbar=`, the bind's count of what lies above the 4 GiB alias, and a BAR's move with the decode off (plan 13-01, step 3b) |
+| `ce5ff0e` | `0ee5bf1` | test(gates): the high-frames storage gate `boot-r9-sd-high-frames-x64`, and CI jobs for both storage gates (plan 13-01, step 3b) |
+| `dd8e9e6` | `3d1c203` | test(gates): the aarch64 storage gate `boot-r9-sd`, its legs typed at rc's prompt, the gate apps' own diffutils, and a CI job (plan 13-01, step 4) |
+| `89f5e8c` | `2a9d4eb` | feat(aarch64): the disks' bind — the walk goes on past the NIC, a BAR and an interrupt a disk, `#S` published (plan 13-01, step 4) |
+
+Each is its before-commit's patch by patch-id (9 of 9), with its tree, author
+and committer the re-based commit's; one message changed in its pin alone —
+the third's, naming the second by its landed hash.  The records above and the
+red log name the pre-landing hashes by design: they are the commits the runs
+were taken at.  `13-01-DIFF.patch` is the same diff on either.
+
+The landing's pass, from a clean worktree at `2a9d4eb` (`e-quick/land/verify-all.sh`):
+
+- Every commit of `b287ff0..2a9d4eb` checked and built four ways: 9 of 9 green, the
+  builds' warning counts 26, 41, 38, 45 on each.
+- The host suite 1,753 passed, 0 failed, 4 ignored; aarch64's host tests 124 and 147 passed on the two cfg legs.
+- Clippy's warning multiset: the base's plus one on each of the four legs
+  (100 → 101, 116 → 117, 124 → 125, 136 → 137 warnings by message and path).
+- Both boot tests green (2 s, 15 s).
+- CI's quick gate command green under KVM (178 s) and TCG (185 s).
+- The std gate's 259 stages green under KVM (176 s) and TCG (227 s).
+- The flake's gates, one after another: 16 green — the three storage gates
+  among them (46 s, 48 s and 100 s, the last aarch64's under TCG).
+
+## The landing pass (before the landing, at `89f5e8c`)
 
 From a clean worktree at `89f5e8c`, `e-quick/land/verify-all.sh`
 (2026-12-07):
@@ -179,7 +218,12 @@ under TCG is 56–118 s for its two boots.
   before a `delpart` still takes a verb — the unit's version is what
   the C compares.
 
-**Observed or read, NOT fixed — for the owner.**
+**Observed or read, NOT fixed — for the owner.**  The owner's word at the
+landing, on four of them: "We do want to address these at some point, perhaps after factotum lands" —
+the union directory's listing, errstr(2)'s write half, `#c/sysname` and
+namec's walk refusals; each with its mechanism and the donor's own
+behaviour in `deferred-items.md` beside this file.  The rest wait for a
+word.
 - **The NIC's own BAR moves keep the low-half-first order** (x86_64
   `q35/pci.rs` `bind_inner` under `nicbar=`, aarch64 `virt/pci.rs`'s
   NIC bind): the mirror image of red 3 — a NIC moved onto a disk's BAR.
