@@ -222,6 +222,17 @@ path = "/amd64/bin/elftest"
 source = "rust"
 from = "target/std/x86_64/elftest.elf"
 
+# Plan 13-01's leg (STOR-14): a raw program over `#S`, the storage
+# device — its tree, a host-written pattern read back, writes at odd
+# offsets and of 2 MiB and 3 MiB, and the partition verbs.  The sd gate
+# runs it over one disk image twice, with QEMU killed outright between the
+# boots, and the host compares the image with its own model each time
+# (gates/x86_64/sd-r9.expect).
+[[file]]
+path = "/amd64/bin/sdtest"
+source = "rust"
+from = "target/std/x86_64/sdtest.elf"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"

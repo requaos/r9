@@ -1,0 +1,347 @@
+#!/usr/bin/expect -f
+# gates/x86_64/sd-r9.expect — the x86_64 virtio-blk persistence gate driver
+# (Phase 13, plan 13-01, STOR-14).
+#
+# Two boots of one ISO over ONE pair of disk images, QEMU killed outright
+# after each — r9 has no reboot path, and a kill is the honest end of a
+# boot whose writes are supposed to have landed.  The disk on slot 3 is
+# the transitional virtio-blk-pci (1af4:1001), the one on slot 4 the
+# modern-only (1af4:1042): both ids through the modern interface.
+#
+# Boot 1.  The host writes a byte pattern over the first mebibyte of disk
+# 0 and leaves disk 1 zeros (`make_base`).  /bin/sdtest states the tree,
+# reads the host's pattern back, writes at odd offsets across a sector's
+# edge, 2 MiB, and 3 MiB that moves 2 (the device's one-call bound) and at
+# the disk's end, runs the partition verbs (part, the ctl text, a write
+# clipped at the partition, a read of 0 and a write refused past its end,
+# delpart under an open descriptor, part past the disk), writes once on
+# disk 1, and reads everything back against its model; the shell then
+# lists `#S`'s root and a unit's directory (sdctl 0644, ctl 0644, data
+# 0640, the lengths).  QEMU is killed; the host builds what it expects
+# each disk to hold (`expected`) and runs cmp.
+#
+# Boot 2.  The same images, nothing written: sdtest reads everything back
+# against the model of the first boot's writes; QEMU is killed again; the
+# host compares again — with the same two expected files, so a boot that
+# wrote anything, or a first boot whose writes sat in a cache, is seen.
+#
+# The program runs before the listings: at a kernel that attaches `#S`
+# and binds no disk its FAIL line carries the kernel's words, and the
+# driver stops there.
+#
+# The bind-at-/dev leg the plan named is not here: bind(1) is not a member
+# of the chain image, and a Harvey member added there is reference drift
+# (D-29's comparison exempts r9-built members alone).  The gate addresses
+# `#S` by its own name; the leg returns with plan 09-19's raw bind.
+#
+# Env contract:
+#   R9_ISO        REQUIRED — the ISO both boots run.
+#   R9_SMOKE_LOG  REQUIRED — this boot's capture.
+#   R9_SD_DISK0   REQUIRED — the first disk's image file (made here on
+#   R9_SD_DISK1   REQUIRED — boot 1; 64 MiB each).
+#   R9_SD_BOOT    REQUIRED — 1 or 2.
+#   R9_SD_REQUIRE optional — `|`-separated REGEXPS, each of which must
+#                 match the capture: the shape a perturbation leg takes
+#                 (the high-frames app requires the disks' BARs mapped
+#                 above the alias).
+#   R9_QEMU       default qemu-system-x86_64.
+#   R9_MACHINE/R9_CPU/R9_ACCEL/R9_MEM   the machine, as the other gates
+#                 take them (q35, host, kvm, 256M).
+#   R9_RUN_TAG    the per-run unique tag in qemu's argv (-name).
+#
+# usage: nix run .#boot-r9-sd-x64   (from the r9 repo root)
+# exit 0 on all-pass; exit 1 names the failed stage on stderr; exit 2 on
+# a contract violation (missing env).
+
+set timeout 600                    ;# per stage, TCG-sized
+foreach v {R9_ISO R9_SMOKE_LOG R9_SD_DISK0 R9_SD_DISK1 R9_SD_BOOT} {
+    if {![info exists env($v)]} {
+        puts stderr "sd-r9-x64: \$$v unset — run via nix run .#boot-r9-sd-x64"
+        exit 2
+    }
+}
+set boot $env(R9_SD_BOOT)
+if {$boot ni {1 2}} {
+    puts stderr "sd-r9-x64: R9_SD_BOOT=$boot: want 1 or 2"
+    exit 2
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64sd-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "256M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+set d0 $env(R9_SD_DISK0)
+set d1 $env(R9_SD_DISK1)
+
+# ---------------------------------------------------------------------------
+# The host's model of each disk — the same bytes sdtest computes.
+# ---------------------------------------------------------------------------
+
+set MIB 1048576
+set DISK [expr {64 * $MIB}]
+
+# One sector of the pattern the host writes over the first mebibyte of
+# disk 0: a byte a sixteen-byte group of the sector (sdtest's `pattern`).
+proc sector {s} {
+    set vals {}
+    for {set g 0} {$g < 32} {incr g} {
+        set v [expr {(($s * 131 + $g) & 0xFF) ^ 0x5C}]
+        if {$v > 127} { set v [expr {$v - 256}] }
+        for {set i 0} {$i < 16} {incr i} { lappend vals $v }
+    }
+    binary format c* $vals
+}
+
+# The first boot's writes, as sdtest asks for them: disk, the offset on
+# it, the bytes that LAND (a clipped write moves fewer), the byte.
+set WRITES {
+    0        511          513 0x11
+    0       4607          511 0x22
+    0    2097152      2097152 0x33
+    0    4194304      2097152 0x44
+    0   66060288      1048576 0x45
+    0    2097152         8192 0x55
+    1    1049087          600 0x66
+}
+
+# A fresh disk: the pattern over the first mebibyte of disk 0, zeros
+# everywhere else.
+proc make_base {path disk} {
+    global MIB DISK
+    set f [open $path w]
+    fconfigure $f -translation binary -buffering full -buffersize $MIB
+    set zero [string repeat \0 $MIB]
+    for {set at 0} {$at < $DISK} {incr at $MIB} { puts -nonewline $f $zero }
+    if {$disk == 0} {
+        set pat {}
+        for {set s 0} {$s < 2048} {incr s} { append pat [sector $s] }
+        seek $f 0
+        puts -nonewline $f $pat
+    }
+    close $f
+}
+
+# What a disk holds after the first boot: the base with the writes over
+# it.
+proc expected {path disk} {
+    global WRITES
+    make_base $path $disk
+    set f [open $path r+]
+    fconfigure $f -translation binary
+    foreach {d at len byte} $WRITES {
+        if {$d != $disk} { continue }
+        seek $f $at
+        puts -nonewline $f [string repeat [binary format c $byte] $len]
+    }
+    close $f
+}
+
+# The whole capture, as the log holds it.
+proc read_capture {} {
+    global env
+    # Close the log first, so its last lines are out of its buffer.
+    log_file
+    set f [open $env(R9_SMOKE_LOG) r]
+    fconfigure $f -translation binary
+    set whole [read $f]
+    close $f
+    return $whole
+}
+
+# ---------------------------------------------------------------------------
+# The boot.
+# ---------------------------------------------------------------------------
+
+if {$boot == 1} {
+    make_base $d0 0
+    make_base $d1 1
+}
+exec rm -f $env(R9_SMOKE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -drive file=$d0,format=raw,if=none,id=sd0,cache=writeback \
+    -device virtio-blk-pci,drive=sd0,addr=0x3 \
+    -drive file=$d1,format=raw,if=none,id=sd1,cache=writeback \
+    -device virtio-blk-pci-non-transitional,drive=sd1,addr=0x4 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    # Reap it, so nothing of this boot outlives the comparison.
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    global spawn_pid
+    puts stderr "sd-r9-x64: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+# One stage: its line, or the kernel's panic, or the program's FAIL, or
+# the end of the guest, or the timeout.
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "sd-r9-x64: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault} {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            fail $name "kernel panic/fault"
+        }
+        -re {sdtest: FAIL[^\r\n]*} {
+            # The lines stand each on its own and the last is the run's.
+            set timeout 5
+            expect -re {sdtest: (PASS|FAIL)\r} {}
+            fail $name "the program failed (its FAIL lines are in the capture)"
+        }
+        -re {sdtest panicked|sdtest failed} { fail $name "the program died" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc slow {line} {
+    foreach ch [split $line ""] {
+        send -- $ch
+        after 15
+    }
+    send -- "\r"
+}
+
+stage prompt {% }
+
+# The program.  Every leg's line is a stage, so a red names the leg.
+slow "/bin/sdtest $boot '#S/sdF0' '#S/sdF1'"
+# (Quoted, not braced: `$boot` is to expand here — a braced pattern would
+# carry the anchor `$` into the regex and never match.)
+stage sd-started "sdtest: boot $boot over #S/sdF0 and #S/sdF1"
+stage sdctl {sdtest: #S/sdctl: a file of type 0x0, mode 0644 and length 0 ok}
+stage sdctl-read {sdtest: #S/sdctl: a read: 0 ok}
+stage data0 {sdtest: #S/sdF0: data: a file of type 0x0, mode 0640 and length 67108864 ok}
+stage data1 {sdtest: #S/sdF1: data: a file of type 0x0, mode 0640 and length 67108864 ok}
+if {$boot == 1} {
+    stage ctl0 {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
+    stage ctl1 {sdtest: #S/sdF1: ctl: the inquiry, the geometry and data ok}
+    stage pattern {sdtest: #S/sdF0: the host's pattern, 2048 sectors of it ok}
+    stage zeros {sdtest: #S/sdF1: zeros where nothing was written ok}
+    stage w1 {sdtest: #S/sdF0: write 513 bytes at 511, across a sector's edge: 513 ok}
+    stage w2 {sdtest: #S/sdF0: write 511 bytes at 4607, ending across a sector's edge: 511 ok}
+    stage w3 {sdtest: #S/sdF0: write 2097152 bytes at 2097152, the one-call bound: 2097152 ok}
+    stage w4 {sdtest: #S/sdF0: write 3145728 bytes at 4194304, clipped at the one-call bound: 2097152 ok}
+    stage w5 {sdtest: #S/sdF0: write 3145728 bytes at 66060288, clipped at the disk's end: 1048576 ok}
+    stage end-read {sdtest: #S/sdF0: a read at the disk's end: 0 ok}
+    stage end-write {sdtest: #S/sdF0: a write at the disk's end: "devsd: i/o error" ok}
+    stage part {sdtest: #S/sdF0: part p 4096 4224: 17 ok}
+    stage part-ctl {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data and the partition ok}
+    stage part-stat {sdtest: #S/sdF0/p: a file of type 0x0, mode 0640 and length 8192 ok}
+    stage part-write {sdtest: #S/sdF0/p: write 9216 bytes at 0, clipped at the partition's end: 8192 ok}
+    stage part-end-read {sdtest: #S/sdF0/p: a read at the partition's end: 0 ok}
+    stage part-end {sdtest: #S/sdF0/p: a write at the partition's end: "devsd: i/o error" ok}
+    stage delpart {sdtest: #S/sdF0: delpart p: 12 ok}
+    stage delpart-open {sdtest: #S/sdF0/p: a read through the descriptor delpart left open: "devsd: media or partition has changed" ok}
+    stage delpart-ctl {sdtest: #S/sdF0/ctl: a write through the ctl delpart left open: "devsd: media or partition has changed" ok}
+    stage past-disk {sdtest: #S/sdF0: part past the disk: "devsd: i/o error" ok}
+    stage no-verb {sdtest: #S/sdF0: a verb the ctl does not have: "devsd: bad process or channel control request" ok}
+    stage delpart-gone {sdtest: #S/sdF0/p after delpart: an open: "devsd: file does not exist" ok}
+    stage w6 {sdtest: #S/sdF1: write 600 bytes at 1049087, across a sector's edge: 600 ok}
+} else {
+    stage ctl0 {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
+    stage ctl1 {sdtest: #S/sdF1: ctl: the inquiry, the geometry and data ok}
+}
+stage readback-0 {sdtest: #S/sdF0: the first 8 MiB read back against the model ok}
+stage readback-1 {sdtest: #S/sdF0: the partition's write and the page on each side of it ok}
+stage readback-2 {sdtest: #S/sdF0: the last mebibyte and the page before it ok}
+stage readback-3 {sdtest: #S/sdF1: the write and the page on each side of it ok}
+stage pass {sdtest: PASS}
+stage prompt-2 {% }
+
+# The listings, in the shell's own words: the root (sdctl, the two unit
+# directories) and a unit's (ctl, data, and no partition left).
+slow "ls -l '#S'"
+stage ls-root-sdctl {-r--r--r-- [^\r\n]* 0 [^\r\n]*sdctl}
+stage ls-root-f0    {d[rwx-]{9} [^\r\n]*sdF0}
+stage ls-root-f1    {d[rwx-]{9} [^\r\n]*sdF1}
+stage ls-root-prompt {% }
+slow "ls -l '#S/sdF0'"
+stage ls-unit-ctl  {-r--r--r-- [^\r\n]* 0 [^\r\n]*ctl}
+stage ls-unit-data {-rw-r----- [^\r\n]* 67108864[^\r\n]*data}
+stage ls-unit-prompt {% }
+
+# QEMU killed outright: what the guest's completed writes left in the
+# host's files is all there is.
+cleanup
+set whole [read_capture]
+
+# The kernel's own lines for the two devices: found by the walk, bound,
+# and their lines armed — each said once for each disk.
+foreach {name re} {
+    found-transitional {pci: virtio-blk 1af4:1001 at 00:03\.0 }
+    found-modern       {pci: virtio-blk 1af4:1042 at 00:04\.0 }
+    bound-0            {\n#S/sdF0: virtio-blk: 131072 sectors}
+    bound-1            {\n#S/sdF1: virtio-blk: 131072 sectors}
+    armed-0            {ioapic: gsi [0-9]+ -> vector 0x22 \(level\)}
+} {
+    if {![regexp -- $re $whole]} {
+        puts stderr "sd-r9-x64: FAIL (evidence $name) — /$re/ is not in the capture"
+        exit 1
+    }
+    puts stderr "sd-r9-x64: stage ok — evidence $name"
+}
+# Two lines of arming, one for each disk.
+if {[llength [regexp -all -inline {ioapic: gsi [0-9]+ -> vector 0x22 \(level\)} $whole]] != 2} {
+    puts stderr "sd-r9-x64: FAIL (evidence armed) — want two armed lines, one a disk"
+    exit 1
+}
+
+# The caller's requirements: every R9_SD_REQUIRE regexp matches the
+# capture.  A perturbation leg's own marker is an EARNED line the kernel
+# prints only when it did the thing.
+foreach need [split [expr {[info exists env(R9_SD_REQUIRE)] ? $env(R9_SD_REQUIRE) : ""}] "|"] {
+    if {$need eq ""} { continue }
+    if {![regexp -- $need $whole]} {
+        puts stderr "sd-r9-x64: R9_SD_REQUIRE FAILED — /$need/ does not match the capture"
+        exit 1
+    }
+    puts stderr "sd-r9-x64: stage ok — R9_SD_REQUIRE /$need/ matches"
+}
+
+# The host's model against each disk, byte for byte.
+foreach disk {0 1} {
+    set image [expr {$disk == 0 ? $d0 : $d1}]
+    set model "$image.expected"
+    expected $model $disk
+    if {![catch {exec cmp -s $image $model}]} {
+        puts stderr "sd-r9-x64: stage ok — boot $boot, disk $disk: cmp, the disk is byte for byte the host's model"
+    } else {
+        set where [catch {exec cmp $image $model} out]
+        puts stderr "sd-r9-x64: FAIL (boot $boot, disk $disk) — cmp: $out"
+        exit 1
+    }
+}
+
+# What the first boot's writes cost, for the record: the program's own
+# readings, one line each.
+foreach line [split $whole "\n"] {
+    if {[regexp {that write took} $line]} {
+        puts stderr "sd-r9-x64: reading — [string trim $line]"
+    }
+}
+
+puts stderr "sd-r9-x64: ALL STAGES PASS — boot $boot of 2 over one pair of disks (QEMU killed outright), the tree, the host's pattern, the writes and the partition verbs, and both disks byte for byte the host's model"
+exit 0

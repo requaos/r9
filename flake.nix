@@ -1243,6 +1243,20 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-swap-x64";
           };
+          # Phase 13 (plan 13-01, STOR-14): the x86_64 virtio-blk
+          # persistence gate — two boots over one pair of disk images
+          # (the transitional device at slot 3, the modern-only at slot
+          # 4), QEMU killed outright after each, and each disk compared
+          # byte for byte with the host's own model.
+          boot-r9-sd-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-sd-x64" ./nix/gates/sd-r9-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-sd-x64";
+          };
           # Phase 9 (STD-01, STD-K05): the std gate — a program written with
           # ordinary std runs on r9.  The chain image carries it as an
           # r9-built member (the owner's D-07 of 2026-11-29); assembling
