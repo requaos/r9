@@ -149,8 +149,17 @@ pub fn print_machine_info(facts: &mb2::Facts) {
             None
         }
     };
+    // The `blkbar=<address>` boot token (plan 13-01: the same leg for the
+    // disks' BARs), with the same rule.
+    let blk_bar = match pci::blk_bar_token(facts.cmdline()) {
+        Ok(placed) => placed,
+        Err(why) => {
+            println!("q35: {why} — the disks' BARs stay where firmware placed them");
+            None
+        }
+    };
 
     // The PCI/ECAM discovery slot: PCIEXBAR programming + the recursive
     // bridge walk + the virtio-net find, all from the MCFG facts above.
-    pci::discover_and_print(&acpi_facts, nic_bar);
+    pci::discover_and_print(&acpi_facts, nic_bar, blk_bar);
 }

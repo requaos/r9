@@ -179,10 +179,63 @@ pub struct Discovery {
     /// The `nicbar=<address>` boot token ([`nic_bar_token`]): the address
     /// the bind assigns the NIC's BAR at instead of keeping firmware's.
     pub nic_bar: Option<u64>,
+    /// The `blkbar=<address>` boot token ([`blk_bar_token`]): where the
+    /// bind assigns the disks' BARs instead of keeping firmware's.
+    pub blk_bar: Option<u64>,
     /// The virtio-blk disks, in the walk's order, each in the first free
     /// slot (a disk beyond the fourth is named and skipped).
     #[cfg(dev_sd)]
     pub blk: [Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES],
+}
+
+/// What an `<key><address>` boot token said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressToken {
+    Absent,
+    Address(u64),
+    NoDigits,
+    NotANumber,
+}
+
+impl AddressToken {
+    /// The token as the boot takes it: the address, or the key's own
+    /// words for a malformed one.
+    fn or_err(
+        self,
+        no_digits: &'static str,
+        not_a_number: &'static str,
+    ) -> Result<Option<u64>, &'static str> {
+        match self {
+            AddressToken::Absent => Ok(None),
+            AddressToken::Address(at) => Ok(Some(at)),
+            AddressToken::NoDigits => Err(no_digits),
+            AddressToken::NotANumber => Err(not_a_number),
+        }
+    }
+}
+
+/// The address of an `<key><address>` boot token (`nicbar=`, `blkbar=`):
+/// decimal or `0x` hexadecimal.
+fn address_token(cmdline: &[u8], key: &[u8]) -> AddressToken {
+    let Some(value) =
+        cmdline.split(|&b| b == b' ' || b == b'\t').find_map(|word| word.strip_prefix(key))
+    else {
+        return AddressToken::Absent;
+    };
+    let Ok(text) = core::str::from_utf8(value) else {
+        return AddressToken::NotANumber;
+    };
+    let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(rest) => (rest, 16),
+        None => (text, 10),
+    };
+    if digits.is_empty() {
+        return AddressToken::NoDigits;
+    }
+    match u64::from_str_radix(digits, radix) {
+        Ok(at) => AddressToken::Address(at),
+        Err(_) => AddressToken::NotANumber,
+    }
 }
 
 /// The `nicbar=<address>` boot token: the NIC's modern BAR is assigned at
@@ -192,23 +245,29 @@ pub struct Discovery {
 /// decimal or `0x` hexadecimal.  Absent: `Ok(None)`; malformed: `Err`,
 /// which the boot prints before it keeps firmware's placement.
 pub fn nic_bar_token(cmdline: &[u8]) -> Result<Option<u64>, &'static str> {
-    let Some(value) = cmdline
-        .split(|&b| b == b' ' || b == b'\t')
-        .find_map(|word| word.strip_prefix(b"nicbar="))
-    else {
-        return Ok(None);
-    };
-    let text = core::str::from_utf8(value).map_err(|_| "nicbar= is not a number")?;
-    let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        Some(rest) => (rest, 16),
-        None => (text, 10),
-    };
-    if digits.is_empty() {
-        return Err("nicbar= has no digits");
+    address_token(cmdline, b"nicbar=").or_err("nicbar= has no digits", "nicbar= is not a number")
+}
+
+/// The `blkbar=<address>` boot token (plan 13-01): the disks' modern BARs
+/// are assigned from `<address>` instead of kept where the firmware
+/// placed them — the first disk of the walk at the address, each next one
+/// a BAR's size on ([`blk_bar_at`]) — the leg that exercises a disk's
+/// register block above the alias.  Absent: `Ok(None)`; malformed:
+/// `Err`, which the discovery prints before it keeps firmware's
+/// placement.
+pub fn blk_bar_token(cmdline: &[u8]) -> Result<Option<u64>, &'static str> {
+    address_token(cmdline, b"blkbar=").or_err("blkbar= has no digits", "blkbar= is not a number")
+}
+
+/// The address the `blkbar=` token gives disk `n` of the walk: the
+/// token's for the first, a BAR's size on for each next.  `None` when
+/// that runs past a u64 (the disk is then not bound, loudly).
+#[cfg(any(test, dev_sd))]
+const fn blk_bar_at(first: u64, n: u64, bar_size: u64) -> Option<u64> {
+    match n.checked_mul(bar_size) {
+        Some(step) => first.checked_add(step),
+        None => None,
     }
-    u64::from_str_radix(digits, radix)
-        .map_err(|_| "nicbar= is not a number")
-        .map(Some)
 }
 
 /// The part of the device range `[base, base + span)` the alias does not
@@ -575,10 +634,10 @@ fn scan_bus(d: &mut Discovery, bus: u8, chain: &[u8], depth: usize) {
 /// alias (firmware may place it anywhere), program PCIEXBAR from the
 /// parsed base with the old->new audit print, walk recursively from bus
 /// 0, derive the INTx->GSI route with its provenance print, and publish
-/// the discovery once for 13-05's bind — with `nic_bar`, the `nicbar=`
-/// boot token's address.  Absence is loud and means no discovery (the
-/// gates assert presence).
-pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>) {
+/// the discovery once for 13-05's bind — with `nic_bar` and `blk_bar`,
+/// the `nicbar=` and `blkbar=` boot tokens' addresses.  Absence is loud
+/// and means no discovery (the gates assert presence).
+pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64>) {
     let Some(mcfg) = acpi.mcfg else {
         println!("pci: no MCFG table — no ecam window (no fallback)");
         return;
@@ -628,6 +687,7 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>) {
         nbridges: 0,
         nic: None,
         nic_bar,
+        blk_bar,
         #[cfg(dev_sd)]
         blk: [None; MAX_BLK_DEVICES],
     };
@@ -985,8 +1045,8 @@ fn mmio_window(mcfg: &McfgEntry, ioapic_base: u64) -> Option<(u64, u64)> {
 /// allocation on this machine, and rewriting its choice could collide
 /// with another device's; the part of it above the alias is mapped
 /// instead of moved (until 2026-11-29 such a BAR was moved into the low
-/// window).  `placed`, the `nicbar=` boot token, comes first when the
-/// BAR can take it.  Otherwise an unassigned BAR takes the derived
+/// window).  `placed`, a boot token's address (`nicbar=`, `blkbar=`),
+/// comes first when the BAR can take it.  Otherwise an unassigned BAR takes the derived
 /// window's 4 KiB-aligned base; `win` is `None` when there is no window
 /// (an ECAM window above the alias leaves none below), and a firmware
 /// BAR needs none.  Returns (address, firmware_assigned); None when
@@ -1823,6 +1883,18 @@ pub fn virtio_blk_irq_vector() -> Option<u8> {
 #[cfg(dev_sd)]
 const BLK_DATA_PAGE: usize = virtio::BLK_MAX_SECTORS as usize * virtio::BLK_SECTOR as usize;
 
+/// Where a bound disk's memory lies, counted by the bind itself: the
+/// storage gate's high-frames leg requires the line these feed, so they
+/// say what was measured and nothing inferred.
+#[cfg(dev_sd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlkPlacement {
+    /// The BAR's part above the alias was mapped: its registers are there.
+    bar_above_alias: bool,
+    /// All five of the disk's pages are above the alias.
+    pages_above_alias: bool,
+}
+
 /// One bound disk.
 #[cfg(dev_sd)]
 struct BlkUnit {
@@ -1911,9 +1983,12 @@ fn bind_blk_inner() -> port::Result<()> {
         [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES];
     let mut gsis = [0u32; MAX_BLK_DEVICES];
     let mut units = 0usize;
-    for b in disc.blk.iter().flatten() {
-        match bind_one(disc, ioapic_base, b) {
-            Ok((state, f)) => {
+    let (mut bars_high, mut pages_high) = (0usize, 0usize);
+    for (n, b) in disc.blk.iter().flatten().enumerate() {
+        match bind_one(disc, ioapic_base, b, n) {
+            Ok((state, f, where_)) => {
+                bars_high += usize::from(where_.bar_above_alias);
+                pages_high += usize::from(where_.pages_above_alias);
                 {
                     // The one write under the lock: the state was built
                     // outside it, as its page allocations take PageAlloc —
@@ -1941,6 +2016,12 @@ fn bind_blk_inner() -> port::Result<()> {
     if units == 0 {
         return Ok(());
     }
+    // What the bind measured, for the record and for a gate to require:
+    // the high-frames leg's line is this one.
+    println!(
+        "virtio-blk: {units} {} bound; pages above the 4 GiB alias: {pages_high} of {units}; BARs above it, mapped: {bars_high} of {units}",
+        if units == 1 { "disk" } else { "disks" }
+    );
     // SAFETY: publish-once — IF=0, before #S's publication reads it and
     // long before sti.
     unsafe { *BLK_FACTS.get() = facts };
@@ -1975,7 +2056,8 @@ fn bind_one(
     disc: &Discovery,
     ioapic_base: u64,
     b: &VirtioBlkDiscovery,
-) -> port::Result<(BlkUnit, BlkFacts)> {
+    n: usize,
+) -> port::Result<(BlkUnit, BlkFacts, BlkPlacement)> {
     // The capabilities NAME the BAR they ride (data, never a constant BAR
     // index), and must agree on it.
     let ecam_cfg = EcamDev { base: b.ecam_base, bus: b.bus, dev: b.dev, fun: b.fun };
@@ -1993,7 +2075,10 @@ fn bind_one(
     let bar_off = PCI_OFF_BAR0 + 4 * bar;
 
     // BAR sizing (the all-ones mask, restored), then the assignment: the
-    // firmware's when it made one, else the derived window.
+    // `blkbar=` token's address when there is one (the first disk of the
+    // walk at it, each next a BAR's size on), else the firmware's when it
+    // made one, else the derived window.  An address the BAR cannot take
+    // leaves nothing to assign: the disk is not bound, and says so.
     let Some((bar_size, orig)) = size_bar64(b.ecam_base, b.bus, b.dev, b.fun, bar_off) else {
         return Err("bar not a 64-bit memory BAR (device fault)");
     };
@@ -2001,17 +2086,28 @@ fn bind_one(
         return Err("bar size implausible (device fault)");
     }
     let win = mmio_window(&disc.mcfg, ioapic_base);
-    let Some((bar_pa, fw_assigned)) = bar_assignment(orig, bar_size, win, None) else {
+    let placed = disc.blk_bar.and_then(|first| blk_bar_at(first, n as u64, bar_size));
+    let Some((bar_pa, fw_assigned)) = bar_assignment(orig, bar_size, win, placed) else {
         return Err("bar assignment outside the mmio window");
     };
-    if !fw_assigned {
-        ecam_write32(b.ecam_base, b.bus, b.dev, b.fun, bar_off, bar_pa as u32);
-        ecam_write32(b.ecam_base, b.bus, b.dev, b.fun, bar_off + 4, (bar_pa >> 32) as u32);
-    }
     // PCI_COMMAND Memory|Master explicit, with the readback check (qemu's
     // modern path never auto-enables bus-master; without it DMA does
     // nothing).
     let cmd = ecam_read16(b.ecam_base, b.bus, b.dev, b.fun, PCI_OFF_COMMAND);
+    if !fw_assigned {
+        // The memory decode is off across the move.  A 64-bit BAR takes its
+        // address in two writes, and between them it answers at the old
+        // high half over the new low one.  With the decode on that middle
+        // address is mapped for a moment: in an 8 GiB q35 guest the
+        // firmware puts the disks one BAR size above the NIC, in its 4 GiB,
+        // and a target on a 4 GiB boundary made the middle address the
+        // NIC's own BAR — qemu registered the disk's notify ioeventfd on the
+        // NIC's and left (`kvm_mem_ioeventfd_add: File exists`).  With the
+        // decode off no address but the last is ever mapped.
+        ecam_write16(b.ecam_base, b.bus, b.dev, b.fun, PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+        ecam_write32(b.ecam_base, b.bus, b.dev, b.fun, bar_off, bar_pa as u32);
+        ecam_write32(b.ecam_base, b.bus, b.dev, b.fun, bar_off + 4, (bar_pa >> 32) as u32);
+    }
     ecam_write16(
         b.ecam_base,
         b.bus,
@@ -2036,17 +2132,25 @@ fn bind_one(
         return Err("bar readback mismatch");
     }
     // A BAR above the alias is mapped before its first access.
-    if let Ok(Some((pa, len))) = above_alias(bar_pa, bar_size) {
-        match crate::directmap::map_device(pa, len) {
-            Ok(pages) => println!(
-                "pci: bar{bar} {pa:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)"
-            ),
+    let bar_above_alias = match above_alias(bar_pa, bar_size) {
+        Ok(Some((pa, len))) => match crate::directmap::map_device(pa, len) {
+            Ok(pages) => {
+                println!(
+                    "pci: bar{bar} {pa:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)"
+                );
+                true
+            }
             Err(why) => {
                 println!("virtio-blk: bar{bar} at {bar_pa:#x} cannot be mapped: {why}");
                 return Err("bar above the 4 GiB alias cannot be mapped");
             }
+        },
+        Ok(None) => false,
+        Err(why) => {
+            println!("virtio-blk: bar{bar} at {bar_pa:#x}: {why}");
+            return Err("bar above the 4 GiB alias is not whole pages");
         }
-    }
+    };
     // Each cap's bounds against the BAR, before any region is trusted: the
     // device configuration must reach its capacity.
     check_blk_cap_extents(&caps, bar_size, 8)?;
@@ -2142,6 +2246,9 @@ fn bind_one(
         queue.qsize()
     );
 
+    let pages_above_alias = [desc_pa, avail_pa, used_pa, hdr_pa, data_pa]
+        .iter()
+        .all(|&pa| pa >= crate::proc::MMIO_ALIAS_LIMIT);
     let state = BlkUnit {
         queue: Some(queue),
         isr: bar_pa + u64::from(caps.isr.offset),
@@ -2157,6 +2264,7 @@ fn bind_one(
             flush_after_write,
             read_only: negotiated.has(virtio::VIRTIO_BLK_F_RO),
         },
+        BlkPlacement { bar_above_alias, pages_above_alias },
     ))
 }
 
@@ -2432,6 +2540,41 @@ mod tests {
         assert_eq!(nic_bar_token(b"nicbar=0x"), Err("nicbar= has no digits"));
         assert_eq!(nic_bar_token(b"nicbar=abc"), Err("nicbar= is not a number"));
         assert_eq!(nic_bar_token(b"nicbar=99999999999999999999"), Err("nicbar= is not a number"));
+    }
+
+    // 13-01: the disks' token, the NIC's shape with its own key and its
+    // own words — and neither token reading the other.
+    #[test]
+    fn the_disks_bar_token_is_the_nics_shape_under_its_own_key() {
+        assert_eq!(blk_bar_token(b""), Ok(None));
+        assert_eq!(blk_bar_token(b"nicbar=0x180000000 palloc_high_first=1"), Ok(None));
+        assert_eq!(blk_bar_token(b"blkbar=0x180000000"), Ok(Some(0x1_8000_0000)));
+        assert_eq!(blk_bar_token(b"blkbar=0X180000000"), Ok(Some(0x1_8000_0000)));
+        assert_eq!(blk_bar_token(b"a=1 blkbar=6442450944 b=2"), Ok(Some(0x1_8000_0000)));
+        assert_eq!(blk_bar_token(b"blkbar="), Err("blkbar= has no digits"));
+        assert_eq!(blk_bar_token(b"blkbar=0x"), Err("blkbar= has no digits"));
+        assert_eq!(blk_bar_token(b"blkbar=abc"), Err("blkbar= is not a number"));
+        assert_eq!(
+            nic_bar_token(b"blkbar=abc"),
+            Ok(None),
+            "the NIC's token does not read the disks'"
+        );
+        assert_eq!(blk_bar_token(b"nicbar=abc"), Ok(None), "nor the disks' the NIC's");
+    }
+
+    // The token's address is the FIRST disk's; each next disk of the walk
+    // takes a BAR's size on, and a walk that runs past a u64 is refused
+    // (None), never wrapped.
+    #[test]
+    fn the_disks_bars_follow_the_token_a_bar_size_apart() {
+        const K16: u64 = 0x4000;
+        assert_eq!(blk_bar_at(0x1_8000_0000, 0, K16), Some(0x1_8000_0000));
+        assert_eq!(blk_bar_at(0x1_8000_0000, 1, K16), Some(0x1_8000_4000));
+        assert_eq!(blk_bar_at(0x1_8000_0000, 3, K16), Some(0x1_8000_C000));
+        assert_eq!(blk_bar_at(0x1_8000_0000, 2, 1 << 20), Some(0x1_8020_0000));
+        assert_eq!(blk_bar_at(u64::MAX, 0, K16), Some(u64::MAX));
+        assert_eq!(blk_bar_at(u64::MAX - 0x3FFF, 1, K16), None, "one BAR past the top");
+        assert_eq!(blk_bar_at(0x1_8000_0000, u64::MAX, K16), None, "a walk past a u64 of steps");
     }
 
     // The part of a device range the alias does not reach: none below
