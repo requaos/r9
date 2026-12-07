@@ -2933,7 +2933,7 @@ pub(crate) fn ensure_kept_private_attached_resident(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{Segments, free_dead_slot, test_support::mock_in_table};
+    use crate::proc::{free_dead_slot, test_support::mock_in_table};
     use port::attach::{Class, MAX_ATTACHED, attach as attach_segment};
     use port::mem::VirtRange;
 
@@ -2945,15 +2945,14 @@ mod tests {
     /// records and the engine's state are this test's.
     fn holder_with_record(name: &str, id: SharedId, offset: usize, frame: u64) -> (u16, u64) {
         let (slot, pid) = mock_in_table(name);
-        let mut segments = Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
-            attached: Vec::new(),
-        };
+        let mut segments = crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x1000_0000, 0x1000_0000),
+        );
         assert!(segments.attached.len() < MAX_ATTACHED);
         let mut segment =
             attach_segment(&segments.image_ranges(), &[], Class::Shared, 0, BASE, 4 * PAGE_SIZE_4K, usize::MAX)

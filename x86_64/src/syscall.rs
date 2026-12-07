@@ -2558,7 +2558,7 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{MappingRecord, ProcGuard, SegKind, Segments};
+    use crate::proc::{ProcGuard, SegKind};
     use alloc::vec::Vec;
     use port::mem::{PAGE_SIZE_4K, VirtRange};
 
@@ -2627,15 +2627,14 @@ mod tests {
         let base = mem.as_ptr() as usize;
         let len = core::mem::size_of_val(mem);
         let text = VirtRange::with_len(0x20_0000, 0x1_0000);
-        guard.segments = Some(Segments {
-            image: port::image::Image::empty(),
+        guard.segments = Some(crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
             text,
-            data: VirtRange::with_len(0x1000_0000, 0),
-            bss: VirtRange::with_len(0x1000_0000, 0),
-            stack: VirtRange::with_end(base, base + len),
-            tos: VirtRange::with_len(0x1000_0000, 0),
-            attached: Vec::new(),
-        });
+            VirtRange::with_len(0x1000_0000, 0),
+            VirtRange::with_len(0x1000_0000, 0),
+            VirtRange::with_end(base, base + len),
+            VirtRange::with_len(0x1000_0000, 0),
+        ));
         let mut page = base & !(PAGE_SIZE_4K - 1);
         while page < base + len {
             guard.mapping_log.insert(crate::proc::MappingRecord::at(page, page, SegKind::Stack)).expect("a mock stack record");
@@ -2714,15 +2713,14 @@ mod tests {
                 alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 256]));
             let base = buf.as_ptr() as usize;
             let empty = || VirtRange::with_len(0x1000_0000, 0);
-            guard.segments = Some(Segments {
-                image: port::image::Image::empty(),
-                text: empty(),
-                data: empty(),
-                bss: empty(),
-                stack: VirtRange::with_end(base, base + buf.len()),
-                tos: empty(),
-                attached: Vec::new(),
-            });
+            guard.segments = Some(crate::proc::aout_shaped(
+                // text, data, bss, the stack window, the Tos.
+                empty(),
+                empty(),
+                empty(),
+                VirtRange::with_end(base, base + buf.len()),
+                empty(),
+            ));
             guard
                 .mapping_log
                 .insert(crate::proc::MappingRecord::at(base & !(PAGE_SIZE_4K - 1), base, SegKind::Stack))

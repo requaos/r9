@@ -257,21 +257,33 @@ pub struct Segments {
 pub const MAX_ATTACHED: usize = port::attach::MAX_ATTACHED;
 
 impl Segments {
-    /// Classify a faulting user VA.  Only the text range is page-rounded at
-    /// exec time; the data/bss ranges are byte-exact, so when
-    /// `data % 4096 != 0 && bss > 0` the last data page and the head of bss
-    /// share one 4K page.  That shared page must classify as Data:
-    /// classify by PAGE at the data/bss boundary, not by address — a
-    /// bss-first fault would otherwise map the page zeroed and the data
-    /// file bytes at [page_va, data_end) would never load (the page is then
-    /// mapped, so no later fault can repair it — silent userland data
-    /// corruption).  The Data page-in's zero-fill + byte-exact content_end
-    /// clamp yields exactly the right bytes either order:
-    /// file bytes below data_end, zeros above.  Empty segments (zero-size
-    /// data/bss) classify nothing; the byte-exact ranges stay authoritative
-    /// for validate_user_range.  The stack range IS the 16 MiB growth
-    /// bound, so a Stack hit is always in-bounds.
+    /// Classify a user VA: what backs its page.  The image answers from
+    /// its table (plan 09-18) — a file page the process may execute, a
+    /// read-only one, a writable page holding file bytes, or zeros — with
+    /// the bss range beside it as the heap, byte for byte, since a break
+    /// may cut it.  The answer is the PAGE's kind: the page holding the
+    /// end of a segment's file bytes and the zeros after them is a file
+    /// page whole, whichever of its bytes faulted first — a bss-first
+    /// fault on that page would otherwise map it zeroed and the file bytes
+    /// at its head would never load (silent userland data corruption).
+    /// Empty segments classify nothing.  The stack range IS the 16 MiB
+    /// growth bound, so a Stack hit is always in-bounds.
     pub fn classify(&self, va: usize) -> Option<SegKind> {
+        match self.image.classify(va, &self.bss) {
+            Some(port::image::ImageKind::Exec) => return Some(SegKind::Text),
+            Some(port::image::ImageKind::Rodata) => return Some(SegKind::Rodata),
+            Some(port::image::ImageKind::Data) => return Some(SegKind::Data),
+            Some(port::image::ImageKind::Bss) => return Some(SegKind::Bss),
+            None => {}
+        }
+        self.classify_beyond_image(va)
+    }
+
+    /// What `classify` answered from the three ranges, until plan 09-18
+    /// moved it to the table.  The tests that pin the table against the
+    /// ranges read this while both stand.
+    #[cfg(test)]
+    pub(crate) fn classify_by_ranges(&self, va: usize) -> Option<SegKind> {
         // Data's classification end, page-rounded into the bss head
         // — but never past bss_end (an empty/tiny bss extends nothing), and
         // never below data's own end.
@@ -283,23 +295,57 @@ impl Segments {
             Some(SegKind::Data)
         } else if self.bss.0.contains(&va) {
             Some(SegKind::Bss)
-        } else if self.tos.0.contains(&va) {
-            Some(SegKind::Tos)
-        } else if self.stack.0.contains(&va) {
-            Some(SegKind::Stack)
         } else {
-            // An attached segment answers by its attribute: the kind is
-            // the leaf the page maps with.
-            self.attached
-                .iter()
-                .find(|seg| seg.contains(va))
-                .map(|seg| if seg.ronly { SegKind::AttachedReadOnly } else { SegKind::Attached })
+            self.classify_beyond_image(va)
         }
+    }
+
+    /// Behind the image: the Tos, the stack, and an attached segment,
+    /// which answers by its attribute — the kind is the leaf the page
+    /// maps with.
+    fn classify_beyond_image(&self, va: usize) -> Option<SegKind> {
+        if self.tos.0.contains(&va) {
+            return Some(SegKind::Tos);
+        }
+        if self.stack.0.contains(&va) {
+            return Some(SegKind::Stack);
+        }
+        self.attached
+            .iter()
+            .find(|seg| seg.contains(va))
+            .map(|seg| if seg.ronly { SegKind::AttachedReadOnly } else { SegKind::Attached })
     }
 
     /// The attached segment containing `va`, if any.
     pub fn attached_at(&self, va: usize) -> Option<AttachedSeg> {
         self.attached.iter().copied().find(|seg| seg.contains(va))
+    }
+
+    /// The page cache's key for one of this proc's mapping records, or
+    /// `None` for a kind the cache never holds: zeros (bss, stack, tos)
+    /// and the attached kinds are never cached or evicted.  An image
+    /// page's key is its table's (`port::image::Image::cache_key`): a
+    /// read-only page that is one whole page of the image is every
+    /// process's, and every other page is the proc's own, salted by pid
+    /// and exec generation.  The fault path, the fork and exit's ownership
+    /// test read it here, so they cannot disagree.
+    pub(crate) fn page_key(
+        &self,
+        image_id: u32,
+        pid: u64,
+        exec_gen: u32,
+        rec: &MappingRecord,
+    ) -> Option<PageKey> {
+        match rec.kind {
+            SegKind::Text | SegKind::Rodata | SegKind::Data => {
+                self.image.cache_key(image_id, pid, exec_gen, rec.va)
+            }
+            SegKind::Bss
+            | SegKind::Stack
+            | SegKind::Tos
+            | SegKind::Attached
+            | SegKind::AttachedReadOnly => None,
+        }
     }
 
     /// The image's five ranges: what a new exec's overlap test and the
@@ -315,56 +361,90 @@ impl Segments {
     }
 }
 
-/// The `palloc.hash` key for a shared user-text page (MEM-16).  Every process
-/// maps a binary at the same `TEXT_MAP_BASE`, so the VA-derived index is
-/// stable across them and the image id makes the frame shared.
-pub(crate) fn text_page_key(image_id: u32, va: usize) -> PageKey {
-    PageKey::new(image_id, (va >> 12) as u32)
+/// One loadable segment, for the tests' tables.
+#[cfg(test)]
+pub(crate) fn image_seg(
+    va: usize,
+    mem_len: usize,
+    file_off: usize,
+    file_len: usize,
+    exec: bool,
+    write: bool,
+) -> port::image::ImageSeg {
+    port::image::ImageSeg { va, mem_len, file_off, file_len, exec, write }
 }
 
-/// The `palloc.hash` key for a proc-private untouched initialised-data page.
-/// Salted with the pid and exec generation: two processes, or two execs of
-/// one process, never alias each other's cached frames.
+/// A segments map in an a.out's shape, for the tests: what an exec builds
+/// for three ranges — the table (the text's bytes the image's first, the
+/// data's after them, both whole; the bss the heap), and the stack
+/// window and its Tos.  An empty range is no segment.
+#[cfg(test)]
+pub(crate) fn aout_shaped(
+    text: VirtRange,
+    data: VirtRange,
+    bss: VirtRange,
+    stack: VirtRange,
+    tos: VirtRange,
+) -> Segments {
+    use port::image::{Image, ImageSeg};
+
+    let mut segs = Vec::new();
+    if text.size() > 0 {
+        segs.push(ImageSeg {
+            va: text.start(),
+            mem_len: text.size(),
+            file_off: 0,
+            file_len: text.size(),
+            exec: true,
+            write: false,
+        });
+    }
+    if data.size() > 0 {
+        segs.push(ImageSeg {
+            va: data.start(),
+            mem_len: data.size(),
+            file_off: text.size(),
+            file_len: data.size(),
+            exec: false,
+            write: true,
+        });
+    }
+    let image = if segs.is_empty() {
+        Image::empty()
+    } else {
+        Image::new(&segs, text.start(), (text.size() + data.size()) as u64, usize::MAX)
+            .expect("an a.out's shape stands")
+    };
+    Segments { image, text, data, bss, stack, tos, attached: Vec::new() }
+}
+
+/// The `palloc.hash` key for a proc-private untouched initialised-data page
+/// (the eager map registers a data page under it at exec).  It is the key
+/// the table names for every page a proc keeps to itself
+/// (`port::image::Image::cache_key`).
 pub(crate) fn data_page_key(image_id: u32, pid: u64, exec_gen: u32, va: usize) -> PageKey {
     let salt = (pid as u32).rotate_left(7) ^ exec_gen.wrapping_mul(0x9E37_79B1);
     PageKey::new(image_id ^ salt, (va >> 12) as u32)
 }
 
-/// The cache key for a mapping-log record, or `None` for anonymous kinds
-/// (bss/stack/tos and the attached kinds are never cached or evicted).
-pub(crate) fn mapping_page_key(
-    image_id: u32,
+/// Whether `palloc.hash` owns the frame of `rec` for a proc running the
+/// image `segments` names: a shared text or rodata page, or an untouched
+/// data copy the proc registered.  Such a frame is not the proc's to free
+/// — the evictor is the only path that frees it.  A data page the proc has
+/// written is not in the cache any more (`PageCache::mark_data_dirty`), so
+/// this is false for it.
+fn frame_is_cached(
+    segments: Option<&Segments>,
+    image_id: Option<u32>,
     pid: u64,
     exec_gen: u32,
     rec: &MappingRecord,
-) -> Option<PageKey> {
-    match rec.kind {
-        SegKind::Text => Some(text_page_key(image_id, rec.va)),
-        SegKind::Data => Some(data_page_key(image_id, pid, exec_gen, rec.va)),
-        // A rodata page's key is its page in the image, which the table
-        // names: no record of that kind exists until the consumers move
-        // to it (plan 09-18, the fault path).
-        SegKind::Rodata
-        | SegKind::Bss
-        | SegKind::Stack
-        | SegKind::Tos
-        | SegKind::Attached
-        | SegKind::AttachedReadOnly => None,
-    }
-}
-
-/// Whether `palloc.hash` owns the frame of `rec` for the proc: a shared
-/// text page, or an untouched data copy the proc registered.  Such a frame
-/// is not the proc's to free — the evictor is the only path that frees it.
-/// A data page the proc has written is not in the cache any more
-/// (`PageCache::mark_data_dirty`), so this is false for it.
-fn frame_is_cached(image_id: Option<u32>, pid: u64, exec_gen: u32, rec: &MappingRecord) -> bool {
-    match (crate::pagealloc::page_cache(), image_id) {
-        (Some(cache), Some(image_id)) => {
-            mapping_page_key(image_id, pid, exec_gen, rec)
-                .and_then(|key| cache.lookup(key))
-                .is_some_and(|page| page.pa.addr() == rec.phys as u64)
-        }
+) -> bool {
+    match (crate::pagealloc::page_cache(), image_id, segments) {
+        (Some(cache), Some(image_id), Some(segments)) => segments
+            .page_key(image_id, pid, exec_gen, rec)
+            .and_then(|key| cache.lookup(key))
+            .is_some_and(|page| page.pa.addr() == rec.phys as u64),
         _ => false,
     }
 }
@@ -1863,6 +1943,7 @@ impl Proc {
         let slot = self.rmap_slot();
         let cache = crate::pagealloc::page_cache();
         let image_id = self.text_source.as_ref().map(|source| source.image_id);
+        let segments = self.segments.as_ref();
         records.for_each(|rec| {
             if rec.size == port::mem::PAGE_SIZE_2M {
                 unmap_user_2m(self.root_table, rec.va);
@@ -1874,7 +1955,7 @@ impl Proc {
                 }
                 return;
             }
-            let cached = frame_is_cached(image_id, self.pid, self.exec_gen, &rec);
+            let cached = frame_is_cached(segments, image_id, self.pid, self.exec_gen, &rec);
             // SAFETY: self.root_table names this proc's pagealloc'd root
             // table (the construction invariant) — written through its
             // KZERO+PA alias.  The table is the CURRENT proc's, active on
@@ -3975,6 +4056,7 @@ pub fn rfork_clone(
         // The child is mid-construction and was never enqueued, so nobody
         // else can be in its log: taken and dropped on this CPU.
         let log = child.mapping_log.take();
+        let segments = parent.segments.as_ref();
         log.for_each(|rec| {
             // A frame the cache owns — the parent's text page the child
             // joined, an untouched copy the child registered — is not the
@@ -3983,7 +4065,7 @@ pub fn rfork_clone(
             // allocator under the parent, the second under its cache
             // entry.  With the child's entries gone above, the evictor
             // reclaims such a frame as unmapped in its own course.
-            if frame_is_cached(image_id, child.pid, child.exec_gen, &rec) {
+            if frame_is_cached(segments, image_id, child.pid, child.exec_gen, &rec) {
                 return;
             }
             if release_user_page(rec.phys as u64) {
@@ -4136,21 +4218,30 @@ pub(crate) fn unmap_user_2m(root_table: *mut RootPageTable, va: usize) {
     }
 }
 
-/// The text arm of the fork, for one parent mapping.  MEM-16: user text is
-/// SHARED through `palloc.hash`, not copied: the child maps the parent's
-/// cached frame read-only and joins the reverse map, and a later fault by
-/// either process hits the same frame.  A page the cache does not hold —
-/// no cache, or evicted since — takes the copy arm.
-fn rfork_share_text(
+/// The read-only arm of the fork, for one parent mapping.  MEM-16: user
+/// text — and the image's other read-only pages (plan 09-18) — is SHARED
+/// through `palloc.hash`, not copied: the child maps the parent's cached
+/// frame read-only and joins the reverse map, and a later fault by either
+/// process hits the same frame.  A page the cache does not hold — no
+/// cache, or evicted since — takes the copy arm.  So does a page no whole
+/// page of the image: the parent keeps such a page under a key of its
+/// own, and the child's copy is a page of its own (the copy arm's).
+fn rfork_share_image_page(
     parent: &Proc,
     child: &mut Proc,
     rec: &MappingRecord,
     text_copy: &mut crate::textcopy::TextCopy,
 ) -> Result<()> {
-    let (Some(cache), Some(source)) = (crate::pagealloc::page_cache(), parent.text_source.as_ref()) else {
+    let file_page = parent.segments.as_ref().and_then(|segments| {
+        let page = segments.image.page(rec.va)?;
+        (page.read.len > 0).then_some(page.read.file_page()).flatten()
+    });
+    let (Some(cache), Some(source), Some(file_page)) =
+        (crate::pagealloc::page_cache(), parent.text_source.as_ref(), file_page)
+    else {
         return rfork_copy_mapping(parent, child, rec, text_copy);
     };
-    let key = text_page_key(source.image_id, rec.va);
+    let key = PageKey::new(source.image_id, file_page);
     // The lookup and the child's reverse-map entry are ONE critical
     // section (`claim`): no eviction that begins after it can miss the
     // child's mapping, however long the map below takes.  The record is
@@ -4159,7 +4250,7 @@ fn rfork_share_text(
     let Some(page) = cache.claim(key, rmap) else {
         return rfork_copy_mapping(parent, child, rec, text_copy);
     };
-    let leaf = Entry::ro_user_text().with_phys_addr(page.pa);
+    let leaf = crate::fault::page_entry(rec.kind).with_phys_addr(page.pa);
     // SAFETY: child.root_table names the child's pagealloc'd root table
     // (the construction invariant); the child is mid-construction and not
     // enqueued, and map_to's temp-recursive dance edits inactive tables.
@@ -4292,12 +4383,13 @@ fn rfork_copy_mapping(
     // re-read from the image — the file server's state, in the memory-
     // pressure gate.
     let parent_untouched_data = rec.kind == SegKind::Data
-        && match (crate::pagealloc::page_cache(), parent.text_source.as_ref()) {
-            (Some(cache), Some(source)) => cache
-                .lookup(data_page_key(source.image_id, parent.pid, parent.exec_gen, rec.va))
-                .is_some_and(|page| page.pa.addr() == rec.phys as u64),
-            _ => false,
-        };
+        && frame_is_cached(
+            parent.segments.as_ref(),
+            parent.text_source.as_ref().map(|source| source.image_id),
+            parent.pid,
+            parent.exec_gen,
+            rec,
+        );
     let pa = pagealloc::allocate_physpage().map_err(|_| "rfork: page alloc failed")?;
     // From here a failure gives the fresh page back: nothing else holds it.
     if let Err(msg) = map_kernel_alias(rec.phys as u64).and_then(|()| map_kernel_alias(pa.addr())) {
@@ -4315,10 +4407,12 @@ fn rfork_copy_mapping(
         text_copy.copy_page(src, dst, rec.kind == SegKind::Text);
     }
     // Text is UXN-clear/PXN-set and READ-ONLY (shared through
-    // `palloc.hash`); untouched data stays RO until its first write
-    // fault; every other kind is read-write.
+    // `palloc.hash`); rodata is read-only without the execute; untouched
+    // data stays RO until its first write fault; every other kind is
+    // read-write.
     let entry = match rec.kind {
         SegKind::Text => Entry::ro_user_text(),
+        SegKind::Rodata => Entry::ro_user_data(),
         SegKind::Data if parent_untouched_data => Entry::ro_user_data(),
         SegKind::AttachedReadOnly => Entry::ro_user_data(),
         _ => Entry::rw_user_data(),
@@ -4353,18 +4447,23 @@ fn rfork_copy_mapping(
     if let (Some(cache), Some(source)) =
         (crate::pagealloc::page_cache(), parent.text_source.as_ref())
     {
+        // A read-only page's key is the image's page where every process
+        // shares it, and the child's own where it does not (plan 09-18).
+        let key_of = |pid, exec_gen| {
+            parent.segments.as_ref().and_then(|segments| {
+                segments.image.cache_key(source.image_id, pid, exec_gen, rec.va)
+            })
+        };
         let cacheable = match rec.kind {
-            SegKind::Text => Some(text_page_key(source.image_id, rec.va)),
-            SegKind::Data if parent_untouched_data => {
-                Some(data_page_key(source.image_id, child.pid, child.exec_gen, rec.va))
-            }
+            SegKind::Text | SegKind::Rodata => key_of(child.pid, child.exec_gen),
+            SegKind::Data if parent_untouched_data => key_of(child.pid, child.exec_gen),
             _ => None,
         };
         if let Some(key) = cacheable {
             let rmap = RmapEntry { proc_slot: child.rmap_slot(), page_va: rec.va };
             cache.add_rmap(key, rmap);
             let inserted = match rec.kind {
-                SegKind::Text => cache.insert_text(key, pa),
+                SegKind::Text | SegKind::Rodata => cache.insert_text(key, pa),
                 _ => cache.register_untouched_data(key, pa),
             };
             if inserted.is_err() {
@@ -4501,8 +4600,8 @@ fn rfork_copy(
                 .as_ref()
                 .and_then(|segments| segments.attached_at(rec.va))
                 .is_some_and(|seg| seg.shared);
-        let result = if rec.kind == SegKind::Text {
-            rfork_share_text(parent, child, &rec, &mut text_copy)
+        let result = if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
+            rfork_share_image_page(parent, child, &rec, &mut text_copy)
         } else if (rfstack && rec.kind == SegKind::Stack)
             || attached_shared
             || (rfmem && matches!(rec.kind, SegKind::Data | SegKind::Bss))
@@ -5604,7 +5703,7 @@ mod family_arm_tests {
 mod family_gate_tests {
     use super::test_support::{mock_in_table, set_state};
     use super::{
-        FAMILY_JOINS, LockNode, PAGE_SIZE_4K, PROC_TABLE, ProcState, Segments, VirtRange,
+        FAMILY_JOINS, LockNode, PAGE_SIZE_4K, PROC_TABLE, ProcState, VirtRange, aout_shaped,
         gate_tests_alone, rfmem_brk_set, rfmem_family_members, rfmem_join_enter,
     };
     use port::attach::{Class, attach};
@@ -5645,15 +5744,14 @@ mod family_gate_tests {
         join_family(BREAK_FAMILY, b_slot, b_pid);
         // The break, and a segment on the page above it.
         let at = 0x40_2000;
-        let mut image = Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, at),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
-            attached: Vec::new(),
-        };
+        let mut image = aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, at),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x1000_0000, 0x1000_0000),
+        );
         let segment =
             attach(&image.image_ranges(), &[], Class::Memory, 0, at, PAGE_SIZE_4K, usize::MAX)
                 .expect("it attaches");
@@ -5841,6 +5939,106 @@ mod sweep_tests {
     }
 }
 
+/// The image's pages through the table (plan 09-18), on the host: what
+/// `classify` answers and the key the cache holds a record's page under.
+/// aarch64 has no host page tables, so paging a page in is the gates' to
+/// prove (x86_64's seam fills a page on the host: `x86_64/src/fault.rs`).
+#[cfg(test)]
+mod image_tests {
+    use super::{MappingRecord, SegKind, VirtRange, aout_shaped, image_seg};
+    use port::pagecache::PageKey;
+
+    /// An image with a text, a rodata that begins inside the text's last
+    /// page, and a writable segment: text at 2 MiB, as the fixtures place
+    /// it; no heap.
+    fn image() -> super::Segments {
+        let mut segments = aout_shaped(
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x1000_0000, 0x1000_0000),
+        );
+        segments.image = port::image::Image::new(
+            &[
+                image_seg(0x20_0000, 0x1100, 0, 0x1100, true, false),
+                image_seg(0x20_1100, 0x1000, 0x1100, 0x1000, false, false),
+                image_seg(0x40_0000, 0x800, 0x3000, 0x800, false, true),
+            ],
+            0x20_0000,
+            0x3800,
+            usize::MAX,
+        )
+        .unwrap();
+        segments
+    }
+
+    /// classify reads the table: the image's read-only data is Rodata, a
+    /// text page is Text whole, the page a rodata segment begins inside is
+    /// the rodata's from its first byte, a writable page is the process's
+    /// byte for byte, and the stack and the Tos answer as before.
+    #[test]
+    fn classify_reads_the_table() {
+        let s = image();
+        assert_eq!(s.classify(0x20_0000), Some(SegKind::Text));
+        assert_eq!(s.classify(0x20_0fff), Some(SegKind::Text));
+        assert_eq!(
+            s.classify(0x20_1000),
+            Some(SegKind::Rodata),
+            "the page text ends in is the rodata's"
+        );
+        assert_eq!(
+            s.classify(0x20_2fff),
+            Some(SegKind::Rodata),
+            "a read-only segment's last page is whole"
+        );
+        assert_eq!(s.classify(0x20_3000), None, "and the next is nobody's");
+        assert_eq!(s.classify(0x40_0000), Some(SegKind::Data));
+        assert_eq!(s.classify(0x40_07ff), Some(SegKind::Data));
+        assert_eq!(s.classify(0x40_0800), None, "writable: byte for byte");
+        assert_eq!(s.classify(0x7fff_f000_0000), Some(SegKind::Stack));
+        assert_eq!(s.classify(0x1000_0000), None, "an empty Tos classifies nothing");
+        assert_eq!(s.classify(0x5000_0000), None);
+    }
+
+    /// A record's cache key is its page's in the table: a text or rodata
+    /// page that is one whole page of the image is keyed by that page, for
+    /// every process alike; a page no whole page of the image, and every
+    /// writable page, is the proc's own; zeros and the attached kinds are
+    /// nobody's.
+    #[test]
+    fn a_records_key_is_its_pages_in_the_table() {
+        let s = image();
+        let key =
+            |kind: SegKind, va: usize| s.page_key(9, 5, 1, &MappingRecord::at(va, 0x1000, kind));
+        assert_eq!(key(SegKind::Text, 0x20_0000), Some(PageKey::new(9, 0)));
+        assert_eq!(key(SegKind::Rodata, 0x20_1000), Some(PageKey::new(9, 1)));
+        assert_eq!(key(SegKind::Rodata, 0x20_2000), Some(PageKey::new(9, 2)));
+        let salt = 5u32.rotate_left(7) ^ 1u32.wrapping_mul(0x9E37_79B1);
+        assert_eq!(key(SegKind::Data, 0x40_0000), Some(PageKey::new(9 ^ salt, 0x400)));
+        assert_eq!(key(SegKind::Bss, 0x40_1000), None);
+        assert_eq!(key(SegKind::Stack, 0x7fff_f000_0000), None);
+        assert_eq!(key(SegKind::Attached, 0x60_0000), None);
+        // A rodata page that begins inside its page is the proc's own:
+        // 0x100 bytes into the image's page 2, which no page of the image is.
+        let mut s = s;
+        s.image = port::image::Image::new(
+            &[
+                image_seg(0x20_0000, 0x1000, 0, 0x1000, true, false),
+                image_seg(0x30_0100, 0x1800, 0x2100, 0x1800, false, false),
+            ],
+            0x20_0000,
+            0x3900,
+            usize::MAX,
+        )
+        .unwrap();
+        let key =
+            |kind: SegKind, va: usize| s.page_key(9, 5, 1, &MappingRecord::at(va, 0x1000, kind));
+        assert_eq!(key(SegKind::Rodata, 0x30_0000), Some(PageKey::new(9 ^ salt, 0x300)));
+        assert_eq!(key(SegKind::Rodata, 0x30_1000), Some(PageKey::new(9, 3)));
+    }
+}
+
 /// Attached segments through the host's seams (plan 09-05): the
 /// classification and validation, the leaves the two kinds name, exec's
 /// division of the list against a real segment map, and the log's half of
@@ -5852,7 +6050,7 @@ mod attach_tests {
     use super::test_support::{mock_in_table, set_state};
     use super::{
         AttachedSeg, LockNode, PAGE_SIZE_4K, PROC_TABLE, Proc, ProcState, SegKind, Segments,
-        VirtRange, free_dead_slot, mapping_page_key, release_user_page, share_user_page,
+        VirtRange, aout_shaped, free_dead_slot, release_user_page, share_user_page,
     };
     use port::attach::{Class, SG_CEXEC, SG_RONLY, attach, partition_for_exec};
     use crate::vm::{AccessPermission, Entry};
@@ -5863,15 +6061,14 @@ mod attach_tests {
     /// data at 4 MiB, bss beyond it, the stack window, the Tos, and no
     /// attached segment.
     fn image() -> Segments {
-        Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
-            attached: Vec::new(),
-        }
+        aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x1000_0000, 0x1000_0000),
+        )
     }
 
     /// An attached segment of `class` and `attr` at `base`, `pages` pages,
@@ -6032,9 +6229,10 @@ mod attach_tests {
         );
         assert!(guard.uxn() && guard.pxn(), "no execute, at either EL");
         assert!(guard.valid());
+        let segments = image();
         for kind in [SegKind::Attached, SegKind::AttachedReadOnly] {
             assert_eq!(
-                mapping_page_key(1, 1, 1, &super::MappingRecord::at(0x3000_0000, 0x1000, kind)),
+                segments.page_key(1, 1, 1, &super::MappingRecord::at(0x3000_0000, 0x1000, kind)),
                 None
             );
         }

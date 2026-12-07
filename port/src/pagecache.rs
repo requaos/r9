@@ -10,7 +10,8 @@
 //!
 //! Only *re-readable* pages are cacheable and droppable (D-14, D-15):
 //!
-//! - `SharedText` — user text, mapped read-only,
+//! - `SharedText` — user text and the image's other read-only pages
+//!   (plan 09-18), mapped read-only,
 //! - `UntouchedData` — initialised-data pages no process has written.
 //!
 //! Dirty anonymous memory (bss, stack, heap, written data) is never
@@ -158,7 +159,8 @@ impl PageKey {
 /// What kind of image page a cache entry holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageKind {
-    /// User text, mapped read-only; droppable and re-readable.
+    /// User text and the image's other read-only pages; droppable and
+    /// re-readable.
     SharedText,
     /// Initialised data no process has written; droppable until written.
     UntouchedData,

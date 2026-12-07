@@ -3109,7 +3109,7 @@ pub(crate) fn ensure_kept_private_attached_resident(
 mod tests {
     use super::*;
     use crate::proc::{
-        ProcGuard, ProcState, Segments, blocks_outstanding, frames_outstanding, free_dead_slot,
+        ProcGuard, ProcState, blocks_outstanding, frames_outstanding, free_dead_slot,
         new_user_proc, pte_swap_zero, pte_swap_zero_block, set_mock_block_limit,
     };
     use port::attach::{Class, attach as attach_segment};
@@ -3120,15 +3120,14 @@ mod tests {
     fn test_holder(name: &str, id: SharedId, windows: usize) -> ProcGuard {
         let mut proc = new_user_proc(name).expect("proc");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
-        let mut segments = Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: empty,
-            attached: Vec::new(),
-        };
+        let mut segments = crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            empty,
+        );
         let mut seg = attach_segment(
             &segments.image_ranges(),
             &[],
@@ -3177,15 +3176,14 @@ mod tests {
     fn a_waiter_keeps_its_accessed_page() {
         let mut p = new_user_proc("waitkeep").expect("proc");
         let base = 0x1000_0000usize;
-        p.segments = Some(Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(base, base + 0x1000),
-            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
-            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
-            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
-            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
-            attached: Vec::new(),
-        });
+        p.segments = Some(crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(base, base + 0x1000),
+            VirtRange::with_end(base + 0x2000, base + 0x2100),
+            VirtRange::with_end(base + 0x2100, base + 0x5000),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        ));
         let va = base + 0x3000;
         let pa = alloc_phys_page().expect("a frame");
         crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Bss).expect("the record");
@@ -3217,15 +3215,14 @@ mod tests {
     fn a_block_is_aged_though_its_holder_waits() {
         let mut p = new_user_proc("waitkeep-block").expect("proc");
         let base = 0x1000_0000usize;
-        p.segments = Some(Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(base, base + 0x1000),
-            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
-            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
-            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
-            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
-            attached: Vec::new(),
-        });
+        p.segments = Some(crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(base, base + 0x1000),
+            VirtRange::with_end(base + 0x2000, base + 0x2100),
+            VirtRange::with_end(base + 0x2100, base + 0x5000),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        ));
         let va = base + 0x3000;
         let pa = alloc_phys_page().expect("a frame");
         crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Bss).expect("the record");
@@ -3643,15 +3640,14 @@ mod tests {
     fn proc_with_a_private_page(name: &str) -> (ProcGuard, usize, u64, *mut u64) {
         let mut p = new_user_proc(name).expect("proc");
         let base = 0x1000_0000usize;
-        p.segments = Some(Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(base, base + 0x1000),
-            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
-            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
-            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
-            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
-            attached: Vec::new(),
-        });
+        p.segments = Some(crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(base, base + 0x1000),
+            VirtRange::with_end(base + 0x2000, base + 0x2100),
+            VirtRange::with_end(base + 0x2100, base + 0x5000),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        ));
         let va = base + 0x3000;
         let pa = alloc_phys_page().expect("a frame");
         crate::proc::fault::record_mapping(&mut p, va, pa, SegKind::Bss).expect("the record");
@@ -3708,15 +3704,14 @@ mod tests {
     fn proc_with_stack_pages(name: &str, count: usize) -> (ProcGuard, usize, u64) {
         let mut p = new_user_proc(name).expect("proc");
         let base = 0x1000_0000usize;
-        p.segments = Some(Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(base, base + 0x1000),
-            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
-            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
-            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
-            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
-            attached: Vec::new(),
-        });
+        p.segments = Some(crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(base, base + 0x1000),
+            VirtRange::with_end(base + 0x2000, base + 0x2100),
+            VirtRange::with_end(base + 0x2100, base + 0x5000),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        ));
         let first = 0x7f00_0000_1000;
         for i in 0..count {
             let va = first + i * PAGE_SIZE_4K;

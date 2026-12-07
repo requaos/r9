@@ -362,19 +362,35 @@ pub struct Segments {
 pub const MAX_ATTACHED: usize = port::attach::MAX_ATTACHED;
 
 impl Segments {
-    /// Classify a user VA (exec.rs's eager map records byte-exact
-    /// data/bss ends; the classifier below mirrors the aarch64 port's
-    /// shared-page rule).  Empty segments (zero-size data/bss) classify
-    /// nothing; the byte-exact ranges stay authoritative for
-    /// validate_user_range.  The stack range IS the 16 MiB growth
-    /// bound, so a Stack hit is always in-bounds.
+    /// Classify a user VA: what backs its page.  The image answers from
+    /// its table (plan 09-18) — a file page the process may execute, a
+    /// read-only one, a writable page holding file bytes, or zeros — with
+    /// the bss range beside it as the heap, byte for byte, since a break
+    /// may cut it.  The answer is the PAGE's kind: the page holding the
+    /// end of a segment's file bytes and the zeros after them is a file
+    /// page whole, whichever of its bytes faulted first (the aarch64
+    /// silent-corruption rule, carried into the table).  Empty segments
+    /// classify nothing.  The stack range IS the 16 MiB growth bound, so
+    /// a Stack hit is always in-bounds.
     pub fn classify(&self, va: usize) -> Option<SegKind> {
+        match self.image.classify(va, &self.bss) {
+            Some(port::image::ImageKind::Exec) => return Some(SegKind::Text),
+            Some(port::image::ImageKind::Rodata) => return Some(SegKind::Rodata),
+            Some(port::image::ImageKind::Data) => return Some(SegKind::Data),
+            Some(port::image::ImageKind::Bss) => return Some(SegKind::Bss),
+            None => {}
+        }
+        self.classify_beyond_image(va)
+    }
+
+    /// What `classify` answered from the three ranges, until plan 09-18
+    /// moved it to the table.  The tests that pin the table against the
+    /// ranges read this while both stand.
+    #[cfg(test)]
+    pub(crate) fn classify_by_ranges(&self, va: usize) -> Option<SegKind> {
         // Data's classification end, page-rounded into the bss head
         // — but never past bss_end (an empty/tiny bss extends
-        // nothing), and never below data's own end.  The shared
-        // last-data/first-bss page must classify as Data: page-in
-        // order then yields the right bytes either way (the aarch64
-        // silent-corruption rule, carried verbatim).
+        // nothing), and never below data's own end.
         let data_classify_end =
             round_up_page(self.data.0.end).min(self.bss.0.end.max(self.data.0.end));
         if self.text.0.contains(&va) {
@@ -383,23 +399,57 @@ impl Segments {
             Some(SegKind::Data)
         } else if self.bss.0.contains(&va) {
             Some(SegKind::Bss)
-        } else if self.tos.0.contains(&va) {
-            Some(SegKind::Tos)
-        } else if self.stack.0.contains(&va) {
-            Some(SegKind::Stack)
         } else {
-            // An attached segment answers by its attribute: the kind is
-            // the leaf the page maps with.
-            self.attached
-                .iter()
-                .find(|seg| seg.contains(va))
-                .map(|seg| if seg.ronly { SegKind::AttachedReadOnly } else { SegKind::Attached })
+            self.classify_beyond_image(va)
         }
+    }
+
+    /// Behind the image: the Tos, the stack, and an attached segment,
+    /// which answers by its attribute — the kind is the leaf the page
+    /// maps with.
+    fn classify_beyond_image(&self, va: usize) -> Option<SegKind> {
+        if self.tos.0.contains(&va) {
+            return Some(SegKind::Tos);
+        }
+        if self.stack.0.contains(&va) {
+            return Some(SegKind::Stack);
+        }
+        self.attached
+            .iter()
+            .find(|seg| seg.contains(va))
+            .map(|seg| if seg.ronly { SegKind::AttachedReadOnly } else { SegKind::Attached })
     }
 
     /// The attached segment containing `va`, if any.
     pub fn attached_at(&self, va: usize) -> Option<AttachedSeg> {
         self.attached.iter().copied().find(|seg| seg.contains(va))
+    }
+
+    /// The page cache's key for one of this proc's mapping records, or
+    /// `None` for a kind the cache never holds: zeros (bss, stack, tos)
+    /// and the attached kinds are never cached or evicted.  An image
+    /// page's key is its table's (`port::image::Image::cache_key`): a
+    /// read-only page that is one whole page of the image is every
+    /// process's, and every other page is this proc's own, salted by pid
+    /// and exec generation.  The fault path and exit's ownership test
+    /// read it here, so they cannot disagree.
+    pub(crate) fn page_key(
+        &self,
+        image_id: u32,
+        pid: u64,
+        exec_gen: u32,
+        rec: &MappingRecord,
+    ) -> Option<PageKey> {
+        match rec.kind {
+            SegKind::Text | SegKind::Rodata | SegKind::Data => {
+                self.image.cache_key(image_id, pid, exec_gen, rec.va)
+            }
+            SegKind::Bss
+            | SegKind::Stack
+            | SegKind::Tos
+            | SegKind::Attached
+            | SegKind::AttachedReadOnly => None,
+        }
     }
 
     /// The image's five ranges: what a new exec's overlap test and the
@@ -415,42 +465,61 @@ impl Segments {
     }
 }
 
-/// The `palloc.hash` key for a shared user-text page (MEM-16).  Every
-/// process maps a binary at the same `TEXT_MAP_BASE`, so the VA-derived
-/// index is stable across them and the image id makes the frame shared.
-pub(crate) fn text_page_key(image_id: u32, va: usize) -> PageKey {
-    PageKey::new(image_id, (va >> 12) as u32)
+/// One loadable segment, for the tests' tables.
+#[cfg(test)]
+pub(crate) fn image_seg(
+    va: usize,
+    mem_len: usize,
+    file_off: usize,
+    file_len: usize,
+    exec: bool,
+    write: bool,
+) -> port::image::ImageSeg {
+    port::image::ImageSeg { va, mem_len, file_off, file_len, exec, write }
 }
 
-/// The `palloc.hash` key for a proc-private untouched initialised-data
-/// page.  Salted with the pid and exec generation so two processes (or two
-/// execs of one process) never alias each other's cached frames.
-pub(crate) fn data_page_key(image_id: u32, pid: u64, exec_gen: u32, va: usize) -> PageKey {
-    let salt = (pid as u32).rotate_left(7) ^ exec_gen.wrapping_mul(0x9E37_79B1);
-    PageKey::new(image_id ^ salt, (va >> 12) as u32)
-}
+/// A segments map in an a.out's shape, for the tests: what an exec builds
+/// for three ranges — the table (the text's bytes the image's first, the
+/// data's after them, both whole; the bss the heap), and the stack
+/// window and its Tos.  An empty range is no segment.
+#[cfg(test)]
+pub(crate) fn aout_shaped(
+    text: VirtRange,
+    data: VirtRange,
+    bss: VirtRange,
+    stack: VirtRange,
+    tos: VirtRange,
+) -> Segments {
+    use port::image::{Image, ImageSeg};
 
-/// The cache key for a mapping-log record, or `None` for anonymous kinds
-/// (bss/stack/tos and the attached kinds are never cached or evicted).
-pub(crate) fn mapping_page_key(
-    image_id: u32,
-    pid: u64,
-    exec_gen: u32,
-    rec: &MappingRecord,
-) -> Option<PageKey> {
-    match rec.kind {
-        SegKind::Text => Some(text_page_key(image_id, rec.va)),
-        SegKind::Data => Some(data_page_key(image_id, pid, exec_gen, rec.va)),
-        // A rodata page's key is its page in the image, which the table
-        // names: no record of that kind exists until the consumers move
-        // to it (plan 09-18, the fault path).
-        SegKind::Rodata
-        | SegKind::Bss
-        | SegKind::Stack
-        | SegKind::Tos
-        | SegKind::Attached
-        | SegKind::AttachedReadOnly => None,
+    let mut segs = Vec::new();
+    if text.size() > 0 {
+        segs.push(ImageSeg {
+            va: text.start(),
+            mem_len: text.size(),
+            file_off: 0,
+            file_len: text.size(),
+            exec: true,
+            write: false,
+        });
     }
+    if data.size() > 0 {
+        segs.push(ImageSeg {
+            va: data.start(),
+            mem_len: data.size(),
+            file_off: text.size(),
+            file_len: data.size(),
+            exec: false,
+            write: true,
+        });
+    }
+    let image = if segs.is_empty() {
+        Image::empty()
+    } else {
+        Image::new(&segs, text.start(), (text.size() + data.size()) as u64, usize::MAX)
+            .expect("an a.out's shape stands")
+    };
+    Segments { image, text, data, bss, stack, tos, attached: Vec::new() }
 }
 
 /// The demand-page byte source's backing.
@@ -2796,12 +2865,11 @@ impl Proc {
                 return;
             }
             pml4_unmap_user(self.pml4_pa, rec.va);
-            let cached = match (cache, image_id) {
-                (Some(cache), Some(image_id)) => {
-                    mapping_page_key(image_id, self.pid, self.exec_gen, &rec)
-                        .and_then(|key| cache.lookup(key))
-                        .is_some_and(|page| page.pa.addr() == rec.phys as u64)
-                }
+            let cached = match (cache, image_id, self.segments.as_ref()) {
+                (Some(cache), Some(image_id), Some(segments)) => segments
+                    .page_key(image_id, self.pid, self.exec_gen, &rec)
+                    .and_then(|key| cache.lookup(key))
+                    .is_some_and(|page| page.pa.addr() == rec.phys as u64),
                 _ => false,
             };
             // RFMEM: an RFMEM-shared page's leaf is cleared above, but
@@ -5373,18 +5441,17 @@ mod tests {
     /// accesses through the "VA" genuinely hit the mock's bytes.
     fn mock_segments() -> Segments {
         let base = 0x1000_0000usize;
-        Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(base, base + 0x1000),
-            data: VirtRange::with_end(base + 0x2000, base + 0x2100),
+        aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(base, base + 0x1000),
+            VirtRange::with_end(base + 0x2000, base + 0x2100),
             // bss runs past the data page's 4 KiB end so the
             // classifier has a real Bss-only region (the shared
             // last-data/first-bss page classifies as Data).
-            bss: VirtRange::with_end(base + 0x2100, base + 0x5000),
-            stack: VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
-            tos: VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
-            attached: Vec::new(),
-        }
+            VirtRange::with_end(base + 0x2100, base + 0x5000),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        )
     }
 
     /// A host-test Proc: pure-field construction, no PML4/kstack —
@@ -5489,6 +5556,52 @@ mod tests {
         assert_eq!(s.classify(s.tos.0.start), Some(SegKind::Tos));
         // The gap between bss end and stack classifies nothing.
         assert_eq!(s.classify(0x2000_0000_0000), None);
+    }
+
+    /// Plan 09-18: classify reads the table.  The image's read-only data
+    /// is Rodata; a text page is Text whole, past the text's last byte as
+    /// text's always was; a rodata segment that begins inside a page takes
+    /// the page with its first byte, the text's tail on it included; the
+    /// stack, the Tos and what is nobody's answer as before.
+    #[test]
+    fn classify_reads_the_table() {
+        let mut s = aout_shaped(
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0, 0),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        );
+        s.image = port::image::Image::new(
+            &[
+                image_seg(0x20_0000, 0x1100, 0, 0x1100, true, false),
+                image_seg(0x20_1100, 0x1000, 0x1100, 0x1000, false, false),
+                image_seg(0x40_0000, 0x800, 0x3000, 0x800, false, true),
+            ],
+            0x20_0000,
+            0x3800,
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(s.classify(0x20_0000), Some(SegKind::Text));
+        assert_eq!(s.classify(0x20_0fff), Some(SegKind::Text));
+        // The page text ends in is the rodata's, from its first byte.
+        assert_eq!(s.classify(0x20_1000), Some(SegKind::Rodata));
+        assert_eq!(s.classify(0x20_1fff), Some(SegKind::Rodata));
+        assert_eq!(s.classify(0x20_2000), Some(SegKind::Rodata));
+        assert_eq!(
+            s.classify(0x20_2fff),
+            Some(SegKind::Rodata),
+            "a read-only segment's last page is whole"
+        );
+        assert_eq!(s.classify(0x20_3000), None, "and the next is nobody's");
+        // Writable: byte for byte.
+        assert_eq!(s.classify(0x40_0000), Some(SegKind::Data));
+        assert_eq!(s.classify(0x40_07ff), Some(SegKind::Data));
+        assert_eq!(s.classify(0x40_0800), None);
+        assert_eq!(s.classify(0x7f00_0000_0000), Some(SegKind::Stack));
+        assert_eq!(s.classify(0x7f00_0000_0000 - 0x2000), Some(SegKind::Tos));
+        assert_eq!(s.classify(0x5000_0000), None);
     }
 
     /// Wait-record bookkeeping: the record lands in post order, wakes a
@@ -6019,11 +6132,11 @@ mod tests {
     }
 
     /// An image for the RFMEM sweep tests: mock_segments' data segment
-    /// (0x100 bytes, ending mid-page) as a pattern at the data file base,
-    /// zeros elsewhere.
+    /// (0x100 bytes, ending mid-page) as a pattern where its table says it
+    /// reads — after the text's page of file bytes — zeros elsewhere.
     fn sweep_image() -> ByteSource {
-        let data_file_base = 0x40u64;
-        let mut file = alloc::vec![0u8; 0x400];
+        let data_file_base = 0x1000u64;
+        let mut file = alloc::vec![0u8; 0x1100];
         for i in 0..0x100usize {
             file[data_file_base as usize + i] = (0xA0 ^ i) as u8;
         }
@@ -6796,15 +6909,14 @@ mod attach_tests {
     fn proc_with_segment(class: Class, attr: u64, pages: usize) -> (ProcGuard, usize, usize) {
         let mut proc = new_user_proc("attachee").expect("construction succeeds");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
-        proc.segments = Some(Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: empty.clone(),
-            attached: Vec::new(),
-        });
+        proc.segments = Some(aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            empty.clone(),
+        ));
         let base = 0x3000_0000;
         let segments = proc.segments.clone().unwrap();
         let segment =
@@ -6935,12 +7047,76 @@ mod attach_tests {
             "and an ordinary attached page writable"
         );
         // Both are anonymous to the page cache.
-        let record = MappingRecord::at(base, 0x1000, SegKind::AttachedReadOnly);
-        assert_eq!(mapping_page_key(1, 1, 1, &record), None);
+        let (proc, base, _) = proc_with_segment(Class::Memory, SG_RONLY, 1);
+        let segments = proc.segments.as_ref().unwrap();
         assert_eq!(
-            mapping_page_key(1, 1, 1, &MappingRecord::at(base, 0x1000, SegKind::Attached)),
+            segments.page_key(1, 1, 1, &MappingRecord::at(base, 0x1000, SegKind::AttachedReadOnly)),
             None
         );
+        assert_eq!(
+            segments.page_key(1, 1, 1, &MappingRecord::at(base, 0x1000, SegKind::Attached)),
+            None
+        );
+    }
+
+    /// A record's cache key is its page's in the table (plan 09-18): a
+    /// text or rodata page that is one whole page of the image is keyed by
+    /// that page, for every process alike; a writable page is the proc's
+    /// own, salted by pid and exec generation; zeros are nobody's.
+    #[test]
+    fn a_records_key_is_its_pages_in_the_table() {
+        let mut segments = aout_shaped(
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1800),
+            VirtRange::with_end(0x40_1800, 0x40_3000),
+            VirtRange::with_end(0x7f00_0000_0000, 0x7f00_0010_0000),
+            VirtRange::with_end(0x7f00_0000_0000 - 0x2000, 0x7f00_0000_0000 - 0x1000),
+        );
+        segments.attached.push(AttachedSeg {
+            base: 0x60_0000,
+            top: 0x60_1000,
+            shared: false,
+            ronly: false,
+            cexec: false,
+            segment: None,
+        });
+        let key = |kind: SegKind, va: usize| {
+            segments.page_key(9, 5, 1, &MappingRecord::at(va, 0x1000, kind))
+        };
+        // Text: the page of the image it is.  (The fixture's text reads the
+        // image from its first byte.)
+        assert_eq!(key(SegKind::Text, 0x20_0000), Some(PageKey::new(9, 0)));
+        // Data: the proc's own.  Its last page holds the heap's head and
+        // is a data page whole.
+        let salt = 5u32.rotate_left(7) ^ 1u32.wrapping_mul(0x9E37_79B1);
+        assert_eq!(key(SegKind::Data, 0x40_0000), Some(PageKey::new(9 ^ salt, 0x400)));
+        assert_eq!(key(SegKind::Data, 0x40_1000), Some(PageKey::new(9 ^ salt, 0x401)));
+        // Zeros are nobody's: the heap, the stack, the Tos, an attached page.
+        assert_eq!(key(SegKind::Bss, 0x40_2000), None);
+        assert_eq!(key(SegKind::Stack, 0x7f00_0000_0000), None);
+        assert_eq!(key(SegKind::Tos, 0x7f00_0000_0000 - 0x2000), None);
+        assert_eq!(key(SegKind::Attached, 0x60_0000), None);
+        assert_eq!(key(SegKind::AttachedReadOnly, 0x60_0000), None);
+        // Rodata is text's alike, and a writable page stays the proc's own
+        // though it is one whole page of the image.
+        let mut image = segments.clone();
+        image.image = port::image::Image::new(
+            &[
+                image_seg(0x20_0000, 0x1000, 0, 0x1000, true, false),
+                image_seg(0x30_0000, 0x1000, 0x5000, 0x1000, false, false),
+                image_seg(0x50_0000, 0x1000, 0x3000, 0x1000, false, true),
+            ],
+            0x20_0000,
+            0x6000,
+            usize::MAX,
+        )
+        .unwrap();
+        let key = |kind: SegKind, va: usize| {
+            image.page_key(9, 5, 1, &MappingRecord::at(va, 0x1000, kind))
+        };
+        assert_eq!(key(SegKind::Rodata, 0x30_0000), Some(PageKey::new(9, 5)));
+        assert_eq!(key(SegKind::Data, 0x50_0000), Some(PageKey::new(9 ^ salt, 0x500)));
+        assert_eq!(key(SegKind::Text, 0x20_0000), Some(PageKey::new(9, 0)));
     }
 
     /// The record's kind survives the log's encoding.

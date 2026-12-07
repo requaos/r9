@@ -1933,7 +1933,7 @@ pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{ProcGuard, ProcState, Segments, frames_outstanding, free_dead_slot, new_user_proc};
+    use crate::proc::{ProcGuard, ProcState, frames_outstanding, free_dead_slot, new_user_proc};
     use port::attach::{Class, MAX_ATTACHED, attach as attach_segment};
     use port::mem::VirtRange;
 
@@ -1945,15 +1945,14 @@ mod tests {
     fn holder(name: &str, id: SharedId, pages: usize) -> ProcGuard {
         let mut proc = new_user_proc(name).expect("construction succeeds");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
-        let mut segments = Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: empty.clone(),
-            attached: Vec::new(),
-        };
+        let mut segments = crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            empty.clone(),
+        );
         assert!(segments.attached.len() < MAX_ATTACHED);
         let mut segment =
             attach_segment(&segments.image_ranges(), &[], Class::Shared, 0, BASE, pages * P, usize::MAX)
@@ -1984,15 +1983,14 @@ mod tests {
     fn unlisted(name: &str) -> ProcGuard {
         let mut proc = new_user_proc(name).expect("construction succeeds");
         let empty = VirtRange::with_end(0x1000_0000, 0x1000_0000);
-        proc.segments = Some(Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: empty.clone(),
-            attached: Vec::new(),
-        });
+        proc.segments = Some(crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            empty.clone(),
+        ));
         proc
     }
 

@@ -886,9 +886,9 @@ mod tests {
     }
 
     /// Plan 09-18: for every byte of several images, the loadable-segment
-    /// table an a.out header fills answers what the three ranges answer.
-    /// The consumers still read the ranges; each crosses to the table on
-    /// this.
+    /// table an a.out header fills classifies as the three ranges did.
+    /// `classify` reads the table since the fault path crossed to it; the
+    /// rule it replaced stays beside it for this pin while the ranges do.
     #[test]
     fn the_table_an_aout_fills_classifies_as_the_ranges_do() {
         use port::image::ImageKind;
@@ -960,9 +960,14 @@ mod tests {
             ats.extend((TEXT_MAP_BASE..bss_end + 0x3000).step_by(0x37));
             for at in ats {
                 assert_eq!(
-                    s.image.classify(at, &s.bss).map(as_seg_kind),
                     s.classify(at),
+                    s.classify_by_ranges(at),
                     "text {text:#x} data {data:#x} bss {bss:#x}, va {at:#x}"
+                );
+                assert_eq!(
+                    s.image.classify(at, &s.bss).map(as_seg_kind),
+                    s.classify_by_ranges(at),
+                    "the table's own word, va {at:#x}"
                 );
             }
         }

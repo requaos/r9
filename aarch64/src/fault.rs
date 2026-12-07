@@ -27,11 +27,11 @@ use port::pagecache::{PageCache, PageKind, PageKey, RmapEntry};
 use port::println;
 
 use crate::param::KZERO;
-use crate::proc::{self, MappingRecord, Proc, SegKind, data_page_key, text_page_key};
+use crate::proc::{self, MappingRecord, Proc, SegKind};
 use crate::registers::{EsrEl1, EsrEl1IssDataAbort, EsrEl1IssInstructionAbort, ExceptionClass};
 use crate::trap::TrapFrame;
 use crate::vm::{self, Entry, PageSize, PhysPageAllocator, RootPageTableType, VmTraitImpl};
-use crate::{exec, pagealloc};
+use crate::pagealloc;
 
 /// The EC 0x20/0x24 entry from trap()'s split.  Returns with the fault
 /// resolved (the restore path erets back into EL0) or kills the process and
@@ -144,18 +144,21 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
             return;
         }
         // A write to a read-only attached segment's page is the guard
-        // page of a thread stack (plan 09-05): named as what it is.
-        let access = match access {
-            "write" if kind == Some(SegKind::AttachedReadOnly) => {
-                "write to a read-only segment"
-            }
-            other => other,
+        // page of a thread stack (plan 09-05), and to the image's
+        // read-only data: named as what they are.
+        let access = match (access, kind) {
+            ("write", Some(SegKind::AttachedReadOnly)) => "write to a read-only segment",
+            ("write", Some(SegKind::Rodata)) => "write to read-only data",
+            (other, _) => other,
         };
         unresolvable(frame, class, far, access);
     }
 
+    // The image's pages — text, read-only data, initialised data — come
+    // from its table (plan 09-18): what each reads and what key it is
+    // cached under are the table's word.
     let resolved = match kind {
-        Some(SegKind::Text) => page_in_from_image(&mut proc, page_va, SegKind::Text),
+        Some(kind @ (SegKind::Text | SegKind::Rodata)) => page_in_from_image(&mut proc, page_va, kind),
         Some(SegKind::Data) => match crate::swap_arch::try_page_in_private(&mut proc, page_va, SegKind::Data) {
             Ok(true) => Ok(()),
             Ok(false) => page_in_from_image(&mut proc, page_va, SegKind::Data),
@@ -173,9 +176,7 @@ pub fn user_fault(frame: &mut TrapFrame, esr: EsrEl1, far: u64) {
         Some(kind @ (SegKind::Attached | SegKind::AttachedReadOnly)) => {
             page_in_attached(&mut proc, page_va, kind)
         }
-        // Nothing classifies as Rodata until the fault path reads the
-        // table (plan 09-18): a page of that kind is nobody's here yet.
-        None | Some(SegKind::Rodata) => unresolvable(frame, class, far, access),
+        None => unresolvable(frame, class, far, access),
     };
     if let Err(reason) = resolved {
         println!("user fault: {reason}");
@@ -243,12 +244,24 @@ pub(crate) fn leaf_holds(proc: &Proc, page_va: usize, phys: u64) -> bool {
 /// Returns an error when the allocator cannot satisfy the fault (the caller
 /// kills the process rather than panicking the kernel).
 fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<(), &'static str> {
-    let image_id = proc
-        .text_source
-        .as_ref()
-        .ok_or("fault: page-in with no byte source")?
-        .image_id;
-    let key = page_image_key(image_id, proc, page_va, kind);
+    let (reads, key) = {
+        let image_id = proc
+            .text_source
+            .as_ref()
+            .ok_or("fault: page-in with no byte source")?
+            .image_id;
+        let segments = proc.segments.as_ref().ok_or("fault: page-in with no segments")?;
+        let reads = segments.image.page(page_va).is_some_and(|page| page.read.len > 0);
+        let key = segments.image.cache_key(image_id, proc.pid, proc.exec_gen, page_va);
+        (reads, key)
+    };
+    // A page of the image that reads nothing — the zero tail of a
+    // read-only segment — is a zero page of its kind, and no page the
+    // cache holds.
+    if !reads {
+        return page_in_zeroed(proc, page_va, kind);
+    }
+    let key = key.ok_or("fault: page-in of a page the cache cannot key")?;
     let entry = RmapEntry { proc_slot: proc.rmap_slot(), page_va };
 
     // Hit: join the frame.
@@ -261,7 +274,7 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
     // Miss: allocate + fill OUTSIDE `PAGE_CACHE` (a miss must never hold the
     // Rank-20 lock across allocation, whose evictor re-acquires it).
     let mut pa = crate::swap_arch::alloc_phys_page_for_fault(proc, page_va)?;
-    if let Err(reason) = fill_page_from_source(proc, page_va, kind, pa) {
+    if let Err(reason) = fill_page_from_source(proc, page_va, pa) {
         let _ = pagealloc::deallocate_physpage(pa);
         return Err(reason);
     }
@@ -270,9 +283,11 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
     // critical section this frame either becomes the cached one, or gives
     // way to the frame the other CPU inserted (ours is freed then), and the
     // entry is recorded with it.  A page the cache cannot take is private.
+    // Read-only pages — text and rodata alike — are the class the evictor
+    // drops without a dirty test; data is droppable until it is written.
     let page_kind = match kind {
-        SegKind::Text => PageKind::SharedText,
-        _ => PageKind::UntouchedData,
+        SegKind::Data => PageKind::UntouchedData,
+        _ => PageKind::SharedText,
     };
     let claimed = pagealloc::page_cache().and_then(|cache| {
         cache
@@ -295,11 +310,7 @@ fn page_in_from_image(proc: &mut Proc, page_va: usize, kind: SegKind) -> Result<
                 flush_icache_user_range(page_va, page_va + PAGE_SIZE_4K);
             }
             // Evidence markers (exec-profile proof of demand paging).
-            match kind {
-                SegKind::Text => println!("fault: text page-in va={page_va:#x}"),
-                SegKind::Data => println!("fault: data page-in va={page_va:#x}"),
-                _ => {}
-            }
+            mark_page_in(kind, page_va);
             if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
                 // A private page without its record is one no exit walk
                 // ever frees: the leaf goes, and the page with it.
@@ -334,11 +345,7 @@ fn map_cached_frame(
         flush_icache_user_range(page_va, page_va + PAGE_SIZE_4K);
     }
     // Evidence markers (exec-profile proof of demand paging).
-    match kind {
-        SegKind::Text => println!("fault: text page-in va={page_va:#x}"),
-        SegKind::Data => println!("fault: data page-in va={page_va:#x}"),
-        _ => {}
-    }
+    mark_page_in(kind, page_va);
     if let Err(reason) = record_mapping(proc, page_va, pa, kind) {
         // The frame is the cache's and stays there; the mapping, which no
         // record names, goes with its entry.
@@ -349,62 +356,53 @@ fn map_cached_frame(
     Ok(())
 }
 
-/// The RO/write-protect PTE for a demand image page.
-fn page_entry(kind: SegKind) -> Entry {
+/// The read-only leaf for a demand page of the image: text executable,
+/// its read-only data (and untouched data) not.
+pub(crate) fn page_entry(kind: SegKind) -> Entry {
     match kind {
         SegKind::Text => Entry::ro_user_text(),
         _ => Entry::ro_user_data(),
     }
 }
 
-/// The `palloc.hash` key for an image page.
-fn page_image_key(image_id: u32, proc: &Proc, page_va: usize, kind: SegKind) -> port::pagecache::PageKey {
+/// A page-in's evidence marker (exec-profile proof of demand paging).
+fn mark_page_in(kind: SegKind, page_va: usize) {
     match kind {
-        SegKind::Text => text_page_key(image_id, page_va),
-        _ => data_page_key(image_id, proc.pid, proc.exec_gen, page_va),
+        SegKind::Text => println!("fault: text page-in va={page_va:#x}"),
+        SegKind::Rodata => println!("fault: rodata page-in va={page_va:#x}"),
+        SegKind::Data => println!("fault: data page-in va={page_va:#x}"),
+        _ => {}
     }
 }
 
-/// Zero + fill one page through the kernel `KZERO + pa` alias.
-///
-/// CLAMP the read to the segment's exact content end: the paqfs entry's
-/// length covers the WHOLE file (syms included), so an unclamped full-page
-/// read would bleed trailing file bytes into a page tail that must stay zero
-/// (the bss window sharing the last data page; the padding past text end).
-fn fill_page_from_source(
-    proc: &mut Proc,
-    page_va: usize,
-    kind: SegKind,
-    pa: PhysAddr,
-) -> Result<(), &'static str> {
+/// Zero + fill one page through the kernel `KZERO + pa` alias with what
+/// the table says it reads (plan 09-18): `len` bytes of the image at
+/// `file_off`, into the page at `into`, zeros about them.  A segment's
+/// bytes end where the table says: the paqfs entry's length covers the
+/// WHOLE file (syms included), and a page's tail that must stay zero stays
+/// zero (the heap sharing the last data page; the padding past a
+/// segment's end).
+fn fill_page_from_source(proc: &Proc, page_va: usize, pa: PhysAddr) -> Result<(), &'static str> {
     let segments = proc.segments.as_ref().ok_or("fault: page-in with no segments")?;
     let source = proc.text_source.as_ref().ok_or("fault: page-in with no byte source")?;
-    let file_off = match kind {
-        // The 40-byte header is part of the text mapping: a text page's file
-        // offset is its VA offset from 0x10000.
-        SegKind::Text => (page_va - exec::TEXT_MAP_BASE) as u64,
-        // data file offset = (pageVA - data_va) + (40 + textsize)
-        _ => (page_va - segments.data.start()) as u64 + source.data_file_base,
-    };
-    let content_end = match kind {
-        SegKind::Text => exec::TEXT_MAP_BASE + source.data_file_base as usize,
-        _ => segments.data.end(),
-    };
-    let clamp = content_end.saturating_sub(page_va).min(PAGE_SIZE_4K);
+    let read = segments
+        .image
+        .page(page_va)
+        .ok_or("fault: page-in of a page the image does not hold")?
+        .read;
+    debug_assert!(read.len > 0 && read.into + read.len <= PAGE_SIZE_4K, "fault: {read:?}");
     let alias = map_kernel_alias(pa)?;
     // SAFETY: the KZERO+PA alias was just mapped r/w in the kernel table; the
     // slice is exactly one page and is the fill target.
     let full = unsafe { core::slice::from_raw_parts_mut(alias, PAGE_SIZE_4K) };
     full.fill(0);
-    if clamp > 0 {
-        // The byte source abstracts the backing (devroot's paqfs image
-        // window, or a devmnt binary's staged whole-file buffer — the pager
-        // NEVER RPCs; trap context can't block on the server).
-        source
-            .read_at(file_off, &mut full[..clamp])
-            .map_err(|_| "fault: byte-source read_at failed")?;
-    }
-    Ok(())
+    // The byte source abstracts the backing (devroot's paqfs image window,
+    // or a devmnt binary's staged whole-file buffer — the pager NEVER RPCs;
+    // trap context can't block on the server).
+    source
+        .read_at(read.file_off, &mut full[read.into..read.into + read.len])
+        .map(|_| ())
+        .map_err(|_| "fault: byte-source read_at failed")
 }
 
 /// Map `pa` at the kernel's `KZERO + pa` alias and return the writable
@@ -557,12 +555,17 @@ pub(crate) fn ensure_user_resident(
         }
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));
         match kind {
-            Some(SegKind::Text) => {
+            // The image's read-only pages: a kernel write into one is
+            // refused, and a kernel read pages it in as a fault would.
+            Some(kind @ (SegKind::Text | SegKind::Rodata)) => {
                 if writable {
-                    return Err("usermem: write to read-only text");
+                    return Err(match kind {
+                        SegKind::Text => "usermem: write to read-only text",
+                        _ => "usermem: write to read-only data",
+                    });
                 }
                 if !mapped {
-                    page_in_from_image(proc, page, SegKind::Text)?;
+                    page_in_from_image(proc, page, kind)?;
                 }
             }
             Some(SegKind::Data) => {
@@ -591,9 +594,7 @@ pub(crate) fn ensure_user_resident(
                     page_in_attached(proc, page, kind)?;
                 }
             }
-            // Nothing classifies as Rodata until the fault path reads the
-            // table (plan 09-18).
-            None | Some(SegKind::Rodata) => {
+            None => {
                 if !mapped {
                     // An unmapped in-segment page is bss-growth or
                     // stack-growth by construction; record it as Bss.
@@ -807,4 +808,29 @@ pub(crate) fn kill_current_process() -> ! {
         crate::trap::park_forever();
     };
     crate::syscall::exit_tail(&mut proc, b"fault");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::AccessPermission;
+
+    /// Plan 09-18: the read-only leaf a demand page of the image maps with.
+    /// Text may be executed; the image's read-only data may not, at either
+    /// EL, and is read-only at both, as untouched data is until written.
+    #[test]
+    fn the_read_only_image_kinds_name_their_leaves() {
+        let text = page_entry(SegKind::Text);
+        let rodata = page_entry(SegKind::Rodata);
+        assert!(!text.uxn() && text.pxn(), "text executes at EL0, and never at EL1");
+        assert!(rodata.uxn() && rodata.pxn(), "rodata executes at neither EL");
+        assert_eq!(u8::from(rodata.access_permission()), u8::from(AccessPermission::AllRo));
+        assert_eq!(rodata.access_permission(), text.access_permission(), "both read-only");
+        assert_eq!(
+            page_entry(SegKind::Data),
+            rodata,
+            "untouched data maps as rodata until it is written"
+        );
+        assert_eq!(SegKind::Rodata.entry(), rodata, "and a zero page of rodata likewise");
+    }
 }

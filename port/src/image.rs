@@ -21,9 +21,14 @@
 use crate::Result;
 use crate::attach::{round_down_page, round_up_page};
 use crate::mem::{PAGE_SIZE_4K, VirtRange};
+use crate::pagecache::{PageKey, PageKind};
 
 /// The most loadable segments one image holds; more is refused at exec.
 pub const MAX_IMAGE_SEGS: usize = 16;
+
+/// The first address that does not fit a page's own cache key: the key
+/// holds 32 bits of page number ([`Image::cache_key`]).
+pub const PRIVATE_KEY_LIMIT: usize = 1 << 44;
 
 /// One loadable segment, as the image's header states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,9 +197,54 @@ impl Image {
         if !segs.iter().any(|seg| seg.exec && seg.va <= entry && entry < seg.end()) {
             return Err("exec: entry outside an executable segment");
         }
+        for seg in segs {
+            // A page keyed by its address must fit the key's 32 bits of
+            // page number: every writable segment's, and the first page of
+            // a read-only segment that does not start on a page boundary.
+            if (seg.write || seg.va & (PAGE_SIZE_4K - 1) != 0) && seg.end() > PRIVATE_KEY_LIMIT {
+                return Err("exec: a private page above 16 TiB overflows its cache key");
+            }
+        }
         let mut table = [EMPTY_SEG; MAX_IMAGE_SEGS];
         table[..segs.len()].copy_from_slice(segs);
         Ok(Self { segs: table, nsegs: segs.len(), entry })
+    }
+
+    /// The page cache's key for the page at `va`, or `None` for a page it
+    /// never holds: zeros, or nobody's.  A read-only page that is one
+    /// whole page of the image is every process's alike, and processes
+    /// share its frame by that page of the image.  Every other page is the
+    /// process's own, under a key salted with its pid and its exec
+    /// generation — a writable page whatever it reads, and a read-only one
+    /// that is no whole page of the image — so no two processes, and no
+    /// two execs of one, alias each other's frames.
+    pub fn cache_key(&self, image_id: u32, pid: u64, exec_gen: u32, va: usize) -> Option<PageKey> {
+        let info = self.page(va)?;
+        if info.read.len == 0 {
+            return None;
+        }
+        match info.kind {
+            ImageKind::Exec | ImageKind::Rodata => Some(match info.read.file_page() {
+                Some(page) => PageKey::new(image_id, page),
+                None => private_key(image_id, pid, exec_gen, va),
+            }),
+            ImageKind::Data => Some(private_key(image_id, pid, exec_gen, va)),
+            ImageKind::Bss => None,
+        }
+    }
+
+    /// The class the page cache holds the page at `va` under, or `None`
+    /// for a page it never holds ([`Image::cache_key`] says which).
+    pub fn cache_class(&self, va: usize) -> Option<PageKind> {
+        let info = self.page(va)?;
+        if info.read.len == 0 {
+            return None;
+        }
+        match info.kind {
+            ImageKind::Exec | ImageKind::Rodata => Some(PageKind::SharedText),
+            ImageKind::Data => Some(PageKind::UntouchedData),
+            ImageKind::Bss => None,
+        }
     }
 
     /// The segments, in the header's order.
@@ -325,6 +375,12 @@ impl Image {
 
 const EMPTY_SEG: ImageSeg =
     ImageSeg { va: 0, mem_len: 0, file_off: 0, file_len: 0, exec: false, write: false };
+
+/// The key of a page that is one process's own ([`Image::cache_key`]).
+fn private_key(image_id: u32, pid: u64, exec_gen: u32, va: usize) -> PageKey {
+    let salt = (pid as u32).rotate_left(7) ^ exec_gen.wrapping_mul(0x9E37_79B1);
+    PageKey::new(image_id ^ salt, (va >> 12) as u32)
+}
 
 /// The image byte that would sit at address 0 under a segment's mapping
 /// (signed: a file offset may sit below an address).  Two segments whose
@@ -827,6 +883,94 @@ mod tests {
             Image::new(&many, 0x2000, 0x2000, LIMIT).unwrap_err(),
             "exec: too many loadable segments"
         );
+        // A page keyed by its address must fit the key: a writable segment
+        // above 16 TiB, and a read-only one that does not start on a page
+        // boundary there, are refused; a read-only one on its page is keyed
+        // by its page of the image and goes anywhere under the limit.
+        let over = |second: ImageSeg| {
+            Image::new(&[text(0x2000, 0x1000, 0), second], 0x2000, 0x8000, usize::MAX).map(|_| ())
+        };
+        let high = PRIVATE_KEY_LIMIT + 0x100_0000;
+        assert_eq!(
+            over(seg(high, 0x1000, 0x3000, 0x1000, false, true)).unwrap_err(),
+            "exec: a private page above 16 TiB overflows its cache key"
+        );
+        assert_eq!(
+            over(rodata(high + 0x100, 0x800, 0x3100)).unwrap_err(),
+            "exec: a private page above 16 TiB overflows its cache key"
+        );
+        over(rodata(high, 0x800, 0x4000)).unwrap();
+        assert_eq!(
+            over(seg(PRIVATE_KEY_LIMIT - 0x800, 0x1000, 0x3000, 0x1000, false, true)).unwrap_err(),
+            "exec: a private page above 16 TiB overflows its cache key"
+        );
+    }
+
+    /// The page cache's key: a read-only page that is one whole page of
+    /// the image is keyed by that page and is every process's alike; a
+    /// writable page, and a read-only one that is no whole page of the
+    /// image, are the process's own; a page that reads nothing is nobody's.
+    #[test]
+    fn a_whole_read_only_page_is_shared_and_every_other_page_is_its_own() {
+        let image = Image::new(
+            &[
+                text(0x20_0000, 0x1100, 0),
+                rodata(0x20_1100, 0x1000, 0x1100),
+                data(0x30_0000, 0x1000, 0x3100),
+                zeros(0x30_1000, 0x1000, 0x4100),
+            ],
+            0x20_0000,
+            0x4100,
+            LIMIT,
+        )
+        .unwrap();
+        let key = |pid: u64, va: usize| image.cache_key(7, pid, 3, va);
+        // Text's first page, the page text shares with rodata (rodata's,
+        // and one run of the image), and rodata's last: pages 0, 1 and 2.
+        assert_eq!(key(1, 0x20_0000), Some(PageKey::new(7, 0)));
+        assert_eq!(key(1, 0x20_1000), Some(PageKey::new(7, 1)));
+        assert_eq!(key(1, 0x20_2000), Some(PageKey::new(7, 2)));
+        assert_eq!(key(2, 0x20_1000), key(1, 0x20_1000), "every process's alike");
+        assert_eq!(image.cache_class(0x20_2000), Some(PageKind::SharedText));
+        // The data page is one whole page of the image, and still the
+        // process's own: no second process may write its bytes.
+        let salt = 1u32.rotate_left(7) ^ 3u32.wrapping_mul(0x9E37_79B1);
+        assert_eq!(key(1, 0x30_0000), Some(PageKey::new(7 ^ salt, 0x300)));
+        assert_ne!(key(2, 0x30_0000), key(1, 0x30_0000), "another process");
+        assert_ne!(
+            image.cache_key(7, 1, 4, 0x30_0000),
+            key(1, 0x30_0000),
+            "a later exec of the same process"
+        );
+        assert_eq!(image.cache_class(0x30_0000), Some(PageKind::UntouchedData));
+        // Zeros are nobody's.
+        assert_eq!(key(1, 0x30_1000), None);
+        assert_eq!(image.cache_class(0x30_1000), None);
+        assert_eq!(key(1, 0x40_0000), None);
+
+        // A read-only page that begins inside its first page is no page of
+        // the image: the process's own, read-only.  Its second page is.
+        let image = Image::new(
+            &[text(0x20_0000, 0x1000, 0), rodata(0x30_0100, 0x1800, 0x2100)],
+            0x20_0000,
+            0x3900,
+            LIMIT,
+        )
+        .unwrap();
+        assert_eq!(image.cache_key(7, 1, 3, 0x30_0000), Some(PageKey::new(7 ^ salt, 0x300)));
+        assert_eq!(image.cache_class(0x30_0000), Some(PageKind::SharedText));
+        assert_eq!(image.cache_key(7, 1, 3, 0x30_1000), Some(PageKey::new(7, 3)));
+        // A read-only zero tail reads nothing, and is nobody's.
+        let ro = Image::new(
+            &[text(0x2000, 0x800, 0), seg(0x4000, 0x1800, 0x1000, 0x800, false, false)],
+            0x2000,
+            0x1800,
+            LIMIT,
+        )
+        .unwrap();
+        assert_eq!(kind(&ro, 0x5000), Some(ImageKind::Rodata));
+        assert_eq!(ro.cache_key(7, 1, 3, 0x5000), None);
+        assert_eq!(ro.cache_class(0x5000), None);
     }
 
     #[test]

@@ -1859,7 +1859,7 @@ pub(crate) fn free_span(id: SharedId, base: usize, start: usize, end: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{Proc, Segments, free_dead_slot, test_support::mock_in_table};
+    use crate::proc::{Proc, free_dead_slot, test_support::mock_in_table};
     use port::attach::{Class, MAX_ATTACHED, attach as attach_segment};
     use port::mem::VirtRange;
 
@@ -1869,15 +1869,14 @@ mod tests {
     /// pages, with its handle on its list — as a fork's child does.
     fn holder(name: &str, id: SharedId, pages: usize) -> (u16, u64) {
         let (slot, pid) = mock_in_table(name);
-        let mut segments = Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
-            attached: Vec::new(),
-        };
+        let mut segments = crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x1000_0000, 0x1000_0000),
+        );
         assert!(segments.attached.len() < MAX_ATTACHED);
         let mut segment =
             attach_segment(&segments.image_ranges(), &[], Class::Shared, 0, BASE, pages * P, usize::MAX)
@@ -1920,15 +1919,14 @@ mod tests {
     /// syscall's `proc`: reached by pointer, the table's lock let go.
     fn unlisted(name: &str) -> (u16, u64, *mut Proc) {
         let (slot, pid) = mock_in_table(name);
-        let segments = Segments {
-            image: port::image::Image::empty(),
-            text: VirtRange::with_end(0x20_0000, 0x20_1000),
-            data: VirtRange::with_end(0x40_0000, 0x40_1000),
-            bss: VirtRange::with_end(0x40_1000, 0x40_2000),
-            stack: VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
-            tos: VirtRange::with_end(0x1000_0000, 0x1000_0000),
-            attached: Vec::new(),
-        };
+        let segments = crate::proc::aout_shaped(
+            // text, data, bss, the stack window, the Tos.
+            VirtRange::with_end(0x20_0000, 0x20_1000),
+            VirtRange::with_end(0x40_0000, 0x40_1000),
+            VirtRange::with_end(0x40_1000, 0x40_2000),
+            VirtRange::with_end(0x7fff_f000_0000, 0x7fff_f010_0000),
+            VirtRange::with_end(0x1000_0000, 0x1000_0000),
+        );
         let pointer = {
             let node = LockNode::new();
             let mut table = PROC_TABLE.lock(&node);
