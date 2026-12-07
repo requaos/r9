@@ -6,17 +6,18 @@
 //! each architecture maps [`ImageKind`] to its own.
 //!
 //! A page is one thing.  Two segments may touch the same page, and the
-//! page then takes the LATER segment's permission and holds both
-//! segments' bytes — what a run of `mmap`s over the header would leave —
-//! so the earlier one's file bytes must run up to the later one's start
-//! and on through the image where the addresses do.  What cannot be one
-//! frame is refused here, never mapped wrong.
+//! page then takes the permission of the one on it that starts highest —
+//! the later load, where the image runs on through the addresses — and
+//! holds both segments' bytes, so the earlier one's file bytes must run
+//! up to the later one's start and on through the image where the
+//! addresses do.  What cannot be one frame is refused here, never mapped
+//! wrong.
 //!
 //! The heap is no segment: it is the one range a break moves, and the
-//! builders hand it to [`Image::classify`] beside the table.  A writable
-//! load's zero tail is a segment of its own while more writable loads
-//! follow it, and the heap when it is the last — as an a.out's bss always
-//! was.
+//! builders hand it to [`Image::classify`] beside the table.  An a.out's
+//! bss is the heap, as it always was; an ELF's writable loads keep their
+//! zero tails as segments of their own, and its heap begins after the
+//! whole image ([`Image::heap_floor`]).
 
 use crate::Result;
 use crate::attach::{round_down_page, round_up_page};
@@ -269,12 +270,13 @@ impl Image {
     /// reads.  `None` when no segment's byte lies in the page.
     pub fn page(&self, page_va: usize) -> Option<PageInfo> {
         let page = round_down_page(page_va);
-        let mut access = None;
+        // The page takes the permission of the segment on it that starts
+        // highest, whatever order the table lists them in.
+        let owner = self.touching(page).max_by_key(|seg| seg.va)?;
         let mut from = 0;
         let mut to = 0;
         let mut off = 0;
         for seg in self.touching(page) {
-            access = Some((seg.exec, seg.write));
             if !seg.file_in_page(page) {
                 continue;
             }
@@ -286,10 +288,8 @@ impl Image {
             }
             to = to.max(seg_to);
         }
-        // The page takes the later segment's permission; whether it holds
-        // file bytes is every segment's on it.  `access` is `None` when no
-        // segment touches the page.
-        let kind = match access? {
+        // Whether the page holds file bytes is every segment's on it.
+        let kind = match (owner.exec, owner.write) {
             (true, _) => ImageKind::Exec,
             (false, true) if to > 0 => ImageKind::Data,
             (false, true) => ImageKind::Bss,
@@ -372,25 +372,13 @@ impl Image {
         self.segs().iter().map(ImageSeg::end).max().unwrap_or(0)
     }
 
-    /// The writable segment that reaches highest, if the image has one.
-    pub fn last_writable(&self) -> Option<&ImageSeg> {
-        self.segs().iter().filter(|seg| seg.write).max_by_key(|seg| seg.end())
-    }
-
-    /// The first segment (by address) that starts at or above `va`.
-    pub fn next_start(&self, va: usize) -> Option<usize> {
-        self.segs().iter().map(|seg| seg.va).filter(|start| *start >= va).min()
-    }
-
-    /// Where the heap begins: the page after the image when nothing is
-    /// writable, else the end of the last writable segment — its zero
-    /// tail and the heap are then one range, as an a.out's bss and heap
-    /// always were.
+    /// Where an ELF's heap begins: the page after the whole image,
+    /// whichever segment reaches highest — no load lies at or above it,
+    /// and a break has no segment of the image to stop at.  (An a.out's
+    /// heap is its bss range, which the builder of its table hands to the
+    /// table beside it; a break may cut that, so it is no segment.)
     pub fn heap_floor(&self) -> usize {
-        match self.last_writable() {
-            Some(seg) => seg.end(),
-            None => round_up_page(self.highest_end()),
-        }
+        round_up_page(self.highest_end())
     }
 
     /// The image's pages — every segment's, page-rounded, in the table's
@@ -649,8 +637,10 @@ mod tests {
         let floor = VirtRange::with_end(0x40_1800, 0x40_1800);
         assert_eq!(image.classify(0x40_17ff, &floor), Some(ImageKind::Data));
         assert_eq!(image.classify(0x40_1800, &floor), None);
-        // The heap begins at the data's end.
-        assert_eq!(image.heap_floor(), 0x40_1800);
+        // An a.out's heap is its bss range, which the builder of its table
+        // hands to it beside the table (from 0x40_1800 here); the page
+        // after the image is where an ELF's heap goes.
+        assert_eq!(image.heap_floor(), 0x40_2000);
         assert!(image.is_exec(0x20_0100));
         assert!(!image.is_exec(0x40_0000));
     }
@@ -688,9 +678,6 @@ mod tests {
         assert_eq!(kind(&image, 0x30_18ff), Some(ImageKind::Rodata));
         assert_eq!(kind(&image, 0x30_1fff), Some(ImageKind::Rodata));
         assert_eq!(kind(&image, 0x30_2000), None);
-        assert_eq!(image.next_start(0x20_0000), Some(0x20_0000));
-        assert_eq!(image.next_start(0x20_0001), Some(0x30_0100));
-        assert_eq!(image.next_start(0x30_0101), None);
     }
 
     #[test]
@@ -1032,29 +1019,48 @@ mod tests {
         .unwrap();
         assert_eq!(kind(&ro, 0x5000), Some(ImageKind::Rodata));
         assert_eq!(ro.page(0x5000).unwrap().read, PageRead::ZERO);
-        assert_eq!(ro.last_writable(), None);
     }
 
+    /// The heap follows the whole image, whichever segment reaches
+    /// highest: a read-only one above the writable one leaves no room
+    /// between the two for a break to stop at.  (Until plan 09-18's ELF
+    /// reader the heap began at the writable segment's end and a break
+    /// had to stop at the next segment's start.)
     #[test]
-    fn an_image_may_put_its_writable_segment_below_a_read_only_one() {
-        // The heap grows from the writable segment's end and must stop at
-        // the rodata above it (brk asks `next_start`).
+    fn the_heap_follows_the_whole_image() {
         let image = Image::new(
             &[
                 text(0x1000, 0x1000, 0),
                 data(0x2000, 0x800, 0x1000),
-                rodata(0x400_0000, 0x1000, 0x2000),
+                rodata(0x400_0000, 0x800, 0x2000),
             ],
             0x1000,
-            0x3000,
+            0x2800,
             LIMIT,
         )
         .unwrap();
-        assert_eq!(image.heap_floor(), 0x2800);
-        assert_eq!(image.highest_end(), 0x400_1000);
-        assert_eq!(image.next_start(0x2800), Some(0x400_0000));
-        assert_eq!(image.next_start(0x400_0000), Some(0x400_0000));
-        assert_eq!(image.next_start(0x400_0001), None);
+        assert_eq!(image.highest_end(), 0x400_0800);
+        assert_eq!(image.heap_floor(), 0x400_1000, "the page after the last byte of the image");
+    }
+
+    /// A page is the same page whatever order the table lists its
+    /// segments in: the one that starts highest owns it, not the one
+    /// listed last.  (The ELF reader sorts by address; the table does not
+    /// trust it for that.)
+    #[test]
+    fn a_page_is_the_same_whatever_order_the_table_lists() {
+        let (low, high) = (text(0x20_0000, 0x1100, 0), rodata(0x20_1100, 0x1000, 0x1100));
+        let listed = Image::new(&[low, high], 0x20_0000, 0x2100, LIMIT).unwrap();
+        let reversed = Image::new(&[high, low], 0x20_0000, 0x2100, LIMIT).unwrap();
+        for page in [0x20_0000, 0x20_1000, 0x20_2000, 0x20_f000] {
+            assert_eq!(reversed.page(page), listed.page(page), "page {page:#x}");
+        }
+        assert_eq!(
+            listed.page(0x20_1000).unwrap().kind,
+            ImageKind::Rodata,
+            "the segment that starts highest owns the page they share"
+        );
+        assert_eq!(listed.page(0x20_0000).unwrap().kind, ImageKind::Exec);
     }
 
     #[test]

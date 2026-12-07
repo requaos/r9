@@ -1084,7 +1084,6 @@ mod table_tests {
                 assert_eq!(s.image.segs()[1].va, a.data_va);
                 assert_eq!(s.image.segs()[1].file_end(), data_end);
                 assert_eq!(s.image.segs()[1].end(), data_end);
-                assert_eq!(s.image.heap_floor(), data_end);
             }
             // The bss is the heap the table is asked beside.
             assert_eq!((s.heap.0.start, s.heap.0.end), (data_end, bss_end));

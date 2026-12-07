@@ -92,6 +92,10 @@ pub mod rc4;
 pub mod devssl;
 #[forbid(unsafe_code)]
 pub mod devroot;
+// elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
+// read into the image table.  Pure safe code.
+#[forbid(unsafe_code)]
+pub mod elf;
 #[forbid(unsafe_code)]
 pub mod fdgrp;
 #[forbid(unsafe_code)]
