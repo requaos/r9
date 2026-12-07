@@ -213,6 +213,15 @@ source = "rust"
 from = "target/std/x86_64/wc.elf"
 replaces = "amd64/bin/wc"
 
+# Plan 09-18's leg (STD-K06): a raw program that looks at the image the
+# kernel made of it, an ELF64 — what its loads hold and permit — and, as
+# `elftest refuse /bin/elftest`, every image the kernel does not run, each
+# by the kernel's words.  The std gate runs both (its leg 4c3).
+[[file]]
+path = "/amd64/bin/elftest"
+source = "rust"
+from = "target/std/x86_64/elftest.elf"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"

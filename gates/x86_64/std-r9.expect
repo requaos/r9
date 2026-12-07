@@ -77,6 +77,21 @@
 #      line; a letter choosing its column; a file that is not there —
 #      said as the C says it, the rest counted, the exit 1 reaching rc's
 #      $status; and an unknown letter's usage with the same exit.
+#   4c3. the image of an ELF64 (plan 09-18, STD-K06): every r9-built member
+#      of the chain image is an ELF64 since this plan, which the kernel
+#      loads by its program headers, and /bin/elftest — a RAW program, the
+#      image's sixteenth r9-built member — is the leg that looks at what it
+#      was made into.  Bare: the data at their addresses, the bss zero, the
+#      rodata, the heap from the page after `_end`; and a permission a
+#      child, killed by the kernel and reaped — a write to the rodata, a
+#      write to the text, a call into the data whose first word is a
+#      return — each kernel line matched by the pid the program printed,
+#      and the rodata writer's pc named through the image's symbols by
+#      `cargo xtask symbolize` on the host: `elftest::write_rodata`.  Then
+#      `elftest refuse /bin/elftest`: a patched copy of its own file in
+#      the ramfs /tmp for each of the 25 images r9 does not run, each
+#      exec'd through a child whose exit message carries the kernel's
+#      words; and the unpatched file run from /tmp.
 #   4d. std::thread and thread-local storage (plan 09-08, STD-04):
 #      /bin/thrtest, the image's fifth r9-built member (its third with
 #      std), runs 20 named checks — a thread is an rfork(RFPROC|RFMEM|
@@ -264,9 +279,10 @@
 # Markers: PRESENCE assertions in step order within a leg (the clock's
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and
-# eight COUNTS over the whole capture: fstest's 32 `ok` lines,
+# nine COUNTS over the whole capture: fstest's 32 `ok` lines,
 # thrtest's 20, synctest's 12, timetest's 11, proctest's 16, nettest's
-# 15, alloctest's 12, and the sweep's 2,176 `spawn` lines, each alone on
+# 15, alloctest's 12, elftest's 25 refusal lines, and the sweep's 2,176
+# `spawn` lines, each alone on
 # its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).  semrace's stages are presence assertions too, with one
@@ -278,6 +294,8 @@
 #   R9_STD_LOG   REQUIRED — the serial capture (fresh per run)
 #   R9_MEM       guest RAM (default 1024M)
 #   R9_STD_TYPE_MS  the gap between typed characters (default 100)
+#   R9_XTASK      REQUIRED — the built xtask, for the symbolize leg
+#   R9_STD_ELF    REQUIRED — the ELF the assembler staged as /bin/elftest
 #   R9_MACHINE/R9_CPU/R9_ACCEL — q35, and the caller's cpu model and accelerator
 #   R9_RUN_TAG   the per-run tag in qemu's argv (-name)
 #
@@ -557,6 +575,91 @@ slow "/bin/wc -q"
 stage wc-usage {(\r|\n)+Usage: wc \[-lwrbc\] \[file ...\]\r}
 stage wc-usage-exited {process [0-9]+ exited: "1"}
 stage wc-usage-prompt {% }
+
+# --- 4c3. the image of an ELF64 (plan 09-18, STD-K06): /bin/elftest --------
+# Every r9-built member of this image is an ELF64 since plan 09-18, which
+# the kernel loads by its program headers; elftest, a RAW program, looks at
+# what it was made into.  Bare, it states its image: the data at their
+# addresses (read through volatile loads, so that no compiler folded the
+# initializers in), the bss zero, the rodata as a fold of its bytes, and
+# the heap from the page after `_end` — it grows, is zero, takes a write,
+# and does not go below that page.  Then a permission a child, killed by
+# the kernel and reaped: a write to the rodata (the kernel's line names
+# the page's kind), a write to the text, and a call into the data — whose
+# first word is a return, so that a kernel that let the data execute
+# would see the child come back and say so.  Each child's pid is a line of
+# the program's, and each kernel line is matched by it.  The rodata
+# writer's pc, a function of its own, is then named through the image's
+# symbols on the host — the built xtask (R9_XTASK) on the ELF the assembler
+# staged (R9_STD_ELF) — and must be `elftest::write_rodata`: what a
+# shipped program keeps its symbols for.
+# Then `elftest refuse /bin/elftest`: a patched copy of its own file in
+# the ramfs /tmp for each of the 25 images r9 does not run — the kinds of
+# ELF64, the program headers the kernel cannot honour, the loads its table
+# refuses — each exec'd through a child whose exit message must carry the
+# kernel's words; and last the unpatched file run from /tmp, an ELF read
+# through a mount and not the boot image.  (The fault lines here are the
+# leg's own, matched by pid: "unresolvable addr", where the fast-fail
+# marker is the kernel-side "unresolvable fault".)
+slow "/bin/elftest"
+stage elf-data {elftest: data \(1024 words\) ok}
+stage elf-bss {elftest: bss ok}
+stage elf-rodata {elftest: rodata \(folds to 0xe9f19decf70fcab0\) ok}
+stage elf-heap {elftest: heap ok}
+stage elf-heap-line {elftest: the heap begins at 0x[0-9a-f]+: brk above answers 0, its three pages are zero: true, and keep a write: true; brk below answers -1: [^\r\n]+\r}
+set rodata_pid [stage_take elf-rodata-pid {elftest: the rodata writer is pid ([0-9]+)\r}]
+set fault_pc [stage_take elf-rodata-fault "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=(0x\[0-9a-f\]+) write to read-only data pid=$rodata_pid name=elftest\r"]
+stage elf-rodata-died "elftest: the rodata writer died: $rodata_pid 0 0 0 fault\r"
+stage elf-rodata-ok {elftest: rodata is read-only ok}
+set text_pid [stage_take elf-text-pid {elftest: the text writer is pid ([0-9]+)\r}]
+stage elf-text-fault "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ (write|text write) pid=$text_pid name=elftest\r"
+stage elf-text-died "elftest: the text writer died: $text_pid 0 0 0 fault\r"
+stage elf-text-ok {elftest: text is read-only ok}
+# The fetch faults at the address it went to for: the data's first word.
+# (These stages are double-quoted, as the driver writes a pattern that
+# carries a captured value: `\1` reaches the regex as its back reference.)
+set data_pid [stage_take elf-data-pid {elftest: the data runner is pid ([0-9]+)\r}]
+stage elf-data-fault "user fault: unresolvable addr=(0x\[0-9a-f\]+) pc=\\1 access pid=$data_pid name=elftest\r"
+stage elf-data-died "elftest: the data runner died: $data_pid 0 0 0 fault\r"
+stage elf-data-ok {elftest: data does not execute ok}
+stage elf-pass {elftest: PASS\r}
+stage elf-exited {process [0-9]+ exited: ""}
+stage elf-prompt {% }
+# The fault's pc through the image's symbols, on the host.  The report's
+# first line counts the table; the second is the address's.
+if {![info exists env(R9_XTASK)] || ![info exists env(R9_STD_ELF)]} {
+    puts stderr "std-r9-x64: R9_XTASK and R9_STD_ELF unset — the symbolize leg needs the built xtask and the staged ELF"
+    cleanup
+    exit 2
+}
+if {[catch {exec $env(R9_XTASK) symbolize $env(R9_STD_ELF) pc=$fault_pc} named]} {
+    puts stderr "std-r9-x64: symbolize failed on $env(R9_STD_ELF): $named"
+    cleanup
+    exit 1
+}
+set named_line [lindex [split $named "\n"] 1]
+set named_by [lindex $named_line 1]
+if {![string match "elftest::write_rodata*" $named_by]} {
+    puts stderr "std-r9-x64: the rodata writer's pc=$fault_pc is not elftest::write_rodata in $env(R9_STD_ELF): $named_line"
+    cleanup
+    exit 1
+}
+puts stderr "std-r9-x64: stage ok — elf-fault-named (pc=$fault_pc is $named_by)"
+# The refusals: five of the twenty-five are stages, each child's message
+# the kernel's words; the sound copy's run; then the count of all
+# twenty-five over the whole capture.
+slow "/bin/elftest refuse /bin/elftest"
+stage elf-refuse-source {elftest: refuse: /bin/elftest as linked: [0-9]+ bytes, program headers at 0x[0-9a-f]+\r}
+stage elf-refuse-short {elftest: refuse short ok: the child said [0-9]+ 0 0 0 'exec: short ELF64 header'\r}
+stage elf-refuse-dyn {elftest: refuse dyn ok: the child said [0-9]+ 0 0 0 'exec: a position-independent executable \(ET_DYN\)'\r}
+stage elf-refuse-tls {elftest: refuse tls ok: the child said [0-9]+ 0 0 0 'exec: the image has thread-local storage \(PT_TLS\)'\r}
+stage elf-refuse-write-exec {elftest: refuse write-exec ok: the child said [0-9]+ 0 0 0 'exec: segment is writable and executable'\r}
+stage elf-refuse-entry {elftest: refuse entry ok: the child said [0-9]+ 0 0 0 'exec: entry outside an executable segment'\r}
+stage elf-refuse-ran {elftest: the unpatched file from /tmp ran ok: the child said [0-9]+ 0 0 0 'elftest ran: the image was not refused'\r}
+stage elf-refuse-count {elftest: 25 of 25 refusals by the kernel's words\r}
+stage elf-refuse-pass {elftest: PASS\r}
+stage elf-refuse-exited {process [0-9]+ exited: ""}
+stage elf-refuse-prompt {% }
 
 # --- 4d. std::thread and thread-local storage (plan 09-08, STD-04) -----
 # A thread is a process the std forks with RFMEM: the kernel prints a line
@@ -996,6 +1099,19 @@ if {[string first "alloctest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: alloc ok — 12 checks of std::alloc over one shared segment (a spawn with 64 MiB of large buffers alive cost $alloc_ratio times one without, a buffer cut to 3 MiB gave back $alloc_cut pages, a 32 MiB buffer's free gave back $alloc_freed, and a byte written into each of 1,025 buffers took the kernel $alloc_took frames), none failed"
+# elftest's refusal count, the same way: each of its 25 refusals printed
+# its `ok` line with the kernel's words in the child's message, and none
+# printed a FAIL.  (The image leg's seven `ok` lines were each a stage.)
+set elf_refused [regexp -all {(?:^|\n)elftest: refuse [a-z0-9-]+ ok: the child said [0-9]+ 0 0 0 'exec: [^\r\n]+\r*\n} $whole]
+if {$elf_refused != 25} {
+    puts stderr "std-r9-x64: FAILED — $elf_refused elftest refusal lines in the capture, want 25 (a refusal that did not come by its words prints a FAIL line instead)"
+    exit 1
+}
+if {[string first "elftest: FAIL" $whole] >= 0 || [string first "elftest failed" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — an elftest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: elf ok — an ELF64's loads held their bytes and their permissions (the rodata writer's pc=$fault_pc named $named_by through the symbols), and 25 images r9 does not run were each refused by the kernel's words from a 9P-served /tmp, the unpatched one run from there"
 # The sweep's count: every fork printed its line (each alone on a line of
 # the capture).  The console ends a line with CR CR LF, and Tcl's file
 # channel has translated it to a newline by the time it is read (the
@@ -1006,5 +1122,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

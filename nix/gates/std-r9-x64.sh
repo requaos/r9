@@ -116,6 +116,19 @@
 #     shares the segment where it copies the break's pages) — each `ok`
 #     line a stage; the pages given back, the height above a stack and
 #     the fork's ratio are read by shape and printed with the pass;
+#   * `/bin/elftest` — the image's sixteenth r9-built member, raw —
+#     carries the format's leg (plan 09-18, STD-K06): every member is an
+#     ELF64 the kernel loads by its program headers, and this program
+#     states the image it was made into — the data, the bss, the rodata,
+#     the heap from the page after `_end`, and three permissions each a
+#     child the kernel kills and the gate matches by the pid the program
+#     printed — then patches copies of its own file in the ramfs /tmp
+#     into each of the 25 images r9 does not run and requires the
+#     kernel's words for each from the child that exec'd it, and last
+#     runs the sound copy from /tmp.  The driver takes the rodata
+#     writer's pc from the kernel's line and names it through the
+#     image's symbols with the built xtask (`cargo xtask symbolize`):
+#     `elftest::write_rodata`;
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -137,6 +150,8 @@
 #   R9_ACCEL            kvm (default) | tcg — no silent downgrade.
 #   R9_CPU              override the cpu model (default host/kvm, qemu64/tcg).
 #   R9_MEM              guest RAM (default 1024M).
+#   R9_XTASK            the built xtask (default $R9_ROOT/target/debug/xtask) — the symbolize leg
+#   R9_STD_ELF          the ELF staged as /bin/elftest (default $R9_ROOT/target/std/x86_64/elftest.elf)
 #
 # usage: nix run .#boot-r9-std-x64   (from the r9 repo root)
 
@@ -208,7 +223,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — and /bin/semrace — semacquire and semrelease under contention (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — /bin/semrace — semacquire and semrelease under contention — and /bin/elftest — the image of an ELF64, its loads' bytes and permissions, a fault named through the symbols and the 25 images the kernel does not run (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
@@ -219,6 +234,13 @@ echo "== step 1/3: assembling image chain (cargo xtask image --arch x86-64 --ima
 IMAGE_PAQ="$R9_ROOT/target/images/x86_64/chain.paq"
 [ -s "$IMAGE_PAQ" ] || err "$IMAGE_PAQ missing/empty after assembly (the chain manifest bakes it)"
 echo "== image ok: $IMAGE_PAQ"
+
+# The symbolize leg's two inputs: the xtask step 1 just built, and the ELF
+# it staged as /bin/elftest (the same bytes, so the same addresses).
+R9_XTASK="${R9_XTASK:-$R9_ROOT/target/debug/xtask}"
+R9_STD_ELF="${R9_STD_ELF:-$R9_ROOT/target/std/x86_64/elftest.elf}"
+[ -x "$R9_XTASK" ] || err "R9_XTASK=$R9_XTASK is not executable (cargo xtask leaves the xtask binary there)"
+[ -s "$R9_STD_ELF" ] || err "R9_STD_ELF=$R9_STD_ELF missing/empty after assembly (the chain manifest names it)"
 
 # --- step 2: compose the ISO ---------------------------------------------
 
@@ -250,7 +272,7 @@ rm -f "$R9_STD_LOG"
 echo "== step 3/3: the std leg ($R9_STD_DRIVER)"
 echo "== capture: $R9_STD_LOG"
 
-export R9_ISO R9_STD_LOG R9_QEMU
+export R9_ISO R9_STD_LOG R9_QEMU R9_XTASK R9_STD_ELF
 export R9_MACHINE=q35 R9_CPU R9_ACCEL
 
 set +e

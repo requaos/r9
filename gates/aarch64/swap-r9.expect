@@ -1,6 +1,9 @@
 #!/usr/bin/expect -f
 # gates/aarch64/swap-r9.expect — the aarch64 4 KiB zram swap gate driver
-# (Phase 17, plan 17-02, MEM-20..23, D-01..D-13).
+# (Phase 17, plan 17-02, MEM-20..23, D-01..D-13), and — last, after every
+# swap reading — plan 09-18's leg on this architecture (STD-K06): the
+# image of an ELF64 as /bin/elftest sees its own, a fault's pc named
+# through the symbols, and the 25 images the kernel does not run.
 
 set timeout 900
 
@@ -43,6 +46,25 @@ proc stage {name re} {
     global expect_out
     expect {
         -re $re { puts stderr "swap-r9: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|sync exception from EL1} {
+            puts stderr "swap-r9: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "swap-r9: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "swap-r9: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+
+# A stage that captures: the first group of what it matched (as the x86_64
+# std gate's stages do) — the pid a kernel line is matched by, and the pc
+# named through the symbols.
+proc stage_take {name re} {
+    global expect_out
+    expect {
+        -re $re {
+            puts stderr "swap-r9: stage ok — $name"
+            return $expect_out(1,string)
+        }
         -re {KERNEL PANIC|panicked at|sync exception from EL1} {
             puts stderr "swap-r9: FAIL ($name) — kernel panic/fault"
             cleanup; exit 1
@@ -206,6 +228,102 @@ stage counters-out {evictor: dropped_text=[0-9]+ dropped_data=[0-9]+ pinned_skip
 stage counters-blocks {blocks free=[0-9]+ reserve=[0-9]+ promotions=([1-9][0-9]*) demotions=([1-9][0-9]*) block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) no_block=[0-9]+}
 stage done-prompt {% }
 
+
+# Plan 09-18 (STD-K06): the image of an ELF64 on aarch64.  Every r9-built
+# member of this image is an ELF64, which the kernel loads by its program
+# headers; /bin/elftest, a RAW program, looks at what it was made into —
+# as the x86_64 std gate's leg 4c3 has it, and the line's differ only in
+# the fault's class, which this kernel's lines name.  Bare: the data at
+# their addresses, the bss zero, the rodata, the heap from the page after
+# `_end`; and a permission a child, killed by the kernel and reaped, each
+# kernel line matched by the pid the program printed.  The rodata writer's
+# pc is then named through the image's symbols on the host — the built
+# xtask (R9_XTASK) on the ELF the assembler staged (R9_STD_ELF) — and must
+# be `elftest::write_rodata`.  Then ramfs on /tmp, and
+# `elftest refuse /bin/elftest`: a patched copy of its own file there for
+# each of the 25 images r9 does not run, each exec'd through a child whose
+# exit message carries the kernel's words, and the unpatched one run.
+# (It runs last, after every swap reading: it asks the guest for a few
+# hundred KiB and nothing of the swap.)
+set timeout 300
+slow "/bin/ramfs"
+stage elf-ramfs-prompt {% }
+slow "/bin/elftest"
+stage elf-data {elftest: data \(1024 words\) ok}
+stage elf-bss {elftest: bss ok}
+stage elf-rodata {elftest: rodata \(folds to 0xe9f19decf70fcab0\) ok}
+stage elf-heap {elftest: heap ok}
+stage elf-heap-line {elftest: the heap begins at 0x[0-9a-f]+: brk above answers 0, its three pages are zero: true, and keep a write: true; brk below answers -1: [^\r\n]+\r}
+set rodata_pid [stage_take elf-rodata-pid {elftest: the rodata writer is pid ([0-9]+)\r}]
+set fault_pc [stage_take elf-rodata-fault "user fault: unresolvable class=\[0-9\]+ addr=0x\[0-9a-f\]+ pc=(0x\[0-9a-f\]+) write to read-only data pid=$rodata_pid name=elftest\r"]
+stage elf-rodata-died "elftest: the rodata writer died: $rodata_pid 0 0 0 fault\r"
+stage elf-rodata-ok {elftest: rodata is read-only ok}
+set text_pid [stage_take elf-text-pid {elftest: the text writer is pid ([0-9]+)\r}]
+stage elf-text-fault "user fault: unresolvable class=\[0-9\]+ addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ write pid=$text_pid name=elftest\r"
+stage elf-text-died "elftest: the text writer died: $text_pid 0 0 0 fault\r"
+stage elf-text-ok {elftest: text is read-only ok}
+# An instruction abort: the kernel's word for it is "fetch", and the address
+# is the data's first word, the one it went to for.  (These stages are
+# double-quoted, as the x86_64 driver writes a pattern that carries a
+# captured value: `\1` reaches the regex as its back reference.)
+set data_pid [stage_take elf-data-pid {elftest: the data runner is pid ([0-9]+)\r}]
+stage elf-data-fault "user fault: unresolvable class=\[0-9\]+ addr=(0x\[0-9a-f\]+) pc=\\1 fetch pid=$data_pid name=elftest\r"
+stage elf-data-died "elftest: the data runner died: $data_pid 0 0 0 fault\r"
+stage elf-data-ok {elftest: data does not execute ok}
+stage elf-pass {elftest: PASS\r}
+stage elf-exited {process [0-9]+ exited: ""}
+stage elf-prompt {% }
+if {![info exists env(R9_XTASK)] || ![info exists env(R9_STD_ELF)]} {
+    puts stderr "swap-r9: R9_XTASK and R9_STD_ELF unset — the symbolize leg needs the built xtask and the staged ELF"
+    cleanup
+    exit 2
+}
+if {[catch {exec $env(R9_XTASK) symbolize $env(R9_STD_ELF) pc=$fault_pc} named]} {
+    puts stderr "swap-r9: symbolize failed on $env(R9_STD_ELF): $named"
+    cleanup
+    exit 1
+}
+set named_line [lindex [split $named "\n"] 1]
+set named_by [lindex $named_line 1]
+if {![string match "elftest::write_rodata*" $named_by]} {
+    puts stderr "swap-r9: the rodata writer's pc=$fault_pc is not elftest::write_rodata in $env(R9_STD_ELF): $named_line"
+    cleanup
+    exit 1
+}
+puts stderr "swap-r9: stage ok — elf-fault-named (pc=$fault_pc is $named_by)"
+# The refusals: five of the twenty-five are stages, each child's message
+# the kernel's words; the sound copy's run; then the count of all
+# twenty-five over the whole capture.
+slow "/bin/elftest refuse /bin/elftest"
+stage elf-refuse-source {elftest: refuse: /bin/elftest as linked: [0-9]+ bytes, program headers at 0x[0-9a-f]+\r}
+stage elf-refuse-short {elftest: refuse short ok: the child said [0-9]+ 0 0 0 'exec: short ELF64 header'\r}
+stage elf-refuse-dyn {elftest: refuse dyn ok: the child said [0-9]+ 0 0 0 'exec: a position-independent executable \(ET_DYN\)'\r}
+stage elf-refuse-tls {elftest: refuse tls ok: the child said [0-9]+ 0 0 0 'exec: the image has thread-local storage \(PT_TLS\)'\r}
+stage elf-refuse-write-exec {elftest: refuse write-exec ok: the child said [0-9]+ 0 0 0 'exec: segment is writable and executable'\r}
+stage elf-refuse-entry {elftest: refuse entry ok: the child said [0-9]+ 0 0 0 'exec: entry outside an executable segment'\r}
+stage elf-refuse-ran {elftest: the unpatched file from /tmp ran ok: the child said [0-9]+ 0 0 0 'elftest ran: the image was not refused'\r}
+stage elf-refuse-count {elftest: 25 of 25 refusals by the kernel's words\r}
+stage elf-refuse-pass {elftest: PASS\r}
+stage elf-refuse-exited {process [0-9]+ exited: ""}
+stage elf-refuse-prompt {% }
+set timeout 900
+# The refusals' count over the whole capture, and no FAIL line of the
+# program's in it.
+log_file
+set fh [open $env(R9_SMOKE_LOG) r]
+set whole [read $fh]
+close $fh
+set elf_refused [regexp -all {(?:^|\n)elftest: refuse [a-z0-9-]+ ok: the child said [0-9]+ 0 0 0 'exec: [^\r\n]+\r*\n} $whole]
+if {$elf_refused != 25} {
+    puts stderr "swap-r9: FAIL (elf-refusals) — $elf_refused elftest refusal lines in the capture, want 25"
+    exit 1
+}
+if {[string first "elftest: FAIL" $whole] >= 0 || [string first "elftest failed" $whole] >= 0} {
+    puts stderr "swap-r9: FAIL (elf-refusals) — an elftest check failed in the capture"
+    exit 1
+}
+puts stderr "swap-r9: stage ok — elf-refusals (25 of 25, by the kernel's words)"
+
 cleanup
-puts stderr "swap-r9: ALL STAGES PASS — boot (palloc_max_frames=$maxf, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork alias verify, D-13 OOM death string, bigblock (2 MiB promotion, whole-block swap out/in, in-place demotion, #c/sysstat blocks line), post-exit 0 stored pages & 0 arenas"
+puts stderr "swap-r9: ALL STAGES PASS — boot (palloc_max_frames=$maxf, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork alias verify, D-13 OOM death string, bigblock (2 MiB promotion, whole-block swap out/in, in-place demotion, #c/sysstat blocks line), post-exit 0 stored pages & 0 arenas, and — plan 09-18 — an ELF64's image stated by a raw program (its loads' bytes, three permissions each killed and named by pid, the fault's pc named elftest::write_rodata through the symbols) and 25 malformed copies of it each refused by the kernel's words from a ramfs /tmp"
 exit 0

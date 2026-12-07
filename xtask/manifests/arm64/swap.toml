@@ -859,3 +859,12 @@ from = "target/std/aarch64/bigblock.elf"
 path = "/arm64/bin/perfbench"
 source = "rust"
 from = "target/std/aarch64/perfbench.elf"
+
+# Plan 09-18's leg (STD-K06): a raw program that looks at the image the
+# kernel made of it, an ELF64 — what its loads hold and permit — and, as
+# `elftest refuse /bin/elftest`, every image the kernel does not run, each
+# by the kernel's words.  The swap gate runs both last, after its workloads.
+[[file]]
+path = "/arm64/bin/elftest"
+source = "rust"
+from = "target/std/aarch64/elftest.elf"

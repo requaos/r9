@@ -4,6 +4,10 @@
 #
 # Boots virt at `-smp 2` with `palloc_max_frames=4096 zram=8M` and drives
 # `/bin/swapstress` + `#c/swap` through gates/aarch64/swap-r9.expect.
+# Last, after every swap reading, the driver runs plan 09-18's leg
+# (STD-K06): /bin/elftest states the ELF64 image the kernel made of it, a
+# fault's pc is named through the symbols with the built xtask, and 25
+# patched copies of its own file are each refused by the kernel's words.
 #
 # usage: nix run .#boot-r9-swap   (from the r9 repo root)
 
@@ -76,6 +80,13 @@ R9_INITRD="$R9_ROOT/target/images/aarch64/swap.paq"
 [ -s "$R9_INITRD" ] || err "$R9_INITRD missing/empty"
 echo "== image ok: $R9_INITRD"
 
+# The symbolize leg's two inputs: the xtask step 1 just built, and the ELF
+# it staged as /bin/elftest (the same bytes, so the same addresses).
+R9_XTASK="${R9_XTASK:-$R9_ROOT/target/debug/xtask}"
+R9_STD_ELF="${R9_STD_ELF:-$R9_ROOT/target/std/aarch64/elftest.elf}"
+[ -x "$R9_XTASK" ] || err "R9_XTASK=$R9_XTASK is not executable (cargo xtask leaves the xtask binary there)"
+[ -s "$R9_STD_ELF" ] || err "R9_STD_ELF=$R9_STD_ELF missing/empty after assembly (the swap manifest names it)"
+
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 R9_RUN_TAG="r9a64swap-$$-$(date +%s)"
 export R9_RUN_TAG
@@ -112,7 +123,7 @@ echo "== capture: $R9_SMOKE_LOG"
 
 R9_DTB="$DTB"
 export R9_KERNEL R9_INITRD R9_DTB R9_SMOKE_LOG R9_QEMU
-export R9_MACHINE R9_CPU R9_ACCEL
+export R9_MACHINE R9_CPU R9_ACCEL R9_XTASK R9_STD_ELF
 
 set +e
 expect "$R9_SMOKE_DRIVER"
