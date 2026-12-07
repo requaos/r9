@@ -3771,7 +3771,7 @@ impl TestStep {
 
         // The `test-user` leg (2026-12-06, the backport plan's Initiative
         // 3): the pure cores of the Rust userland crates, on the host, so
-        // every push runs them before any `a.out` is built for r9.  A
+        // every push runs them before any ELF is built for r9.  A
         // missing core, a failing or zero-test leg, or a slow one returns
         // a named error (T-04-51, T-04-52, T-04-39).
         xtask::testuser::run(&workspace(), Path::new(&cargo()))?;

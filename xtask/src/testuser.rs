@@ -1,5 +1,5 @@
 //! The `test-user` leg of `cargo xtask test`: the host unit tests of every
-//! Rust userland crate's pure core, run before any `a.out` is built for
+//! Rust userland crate's pure core, run before any ELF is built for
 //! r9.
 //!
 //! A Rust program for r9 is a workspace of its own under
