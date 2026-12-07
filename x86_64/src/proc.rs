@@ -340,17 +340,17 @@ impl MappingRecord {
     }
 }
 
-/// A proc's user VA map (r9 owns stack-top/growth policy; text/data
-/// VAs come from the a.out header — exec.rs records them here).
+/// A proc's user VA map (r9 owns stack-top/growth policy; the image's
+/// loads come from its header — exec.rs records them here).
 #[derive(Clone, Debug)]
 pub struct Segments {
     /// The image's loadable segments (plan 09-18): what an a.out header
-    /// or an ELF64's program headers state about every page.  Beside the
-    /// three ranges until the consumers move to it, one group at a time.
+    /// or an ELF64's program headers state about every page.
     pub image: port::image::Image,
-    pub text: VirtRange,
-    pub data: VirtRange,
-    pub bss: VirtRange,
+    /// The heap, `[base, break)`: the one range a break moves.  An
+    /// a.out's is its bss, beginning where the data's bytes end; an
+    /// ELF's begins at the page after the image.
+    pub heap: VirtRange,
     pub stack: VirtRange,
     pub tos: VirtRange,
     /// The attached segments (plan 09-05: `segattach`), at most
@@ -365,15 +365,15 @@ impl Segments {
     /// Classify a user VA: what backs its page.  The image answers from
     /// its table (plan 09-18) — a file page the process may execute, a
     /// read-only one, a writable page holding file bytes, or zeros — with
-    /// the bss range beside it as the heap, byte for byte, since a break
-    /// may cut it.  The answer is the PAGE's kind: the page holding the
+    /// the heap beside it, byte for byte, since a break may cut it.
+    /// The answer is the PAGE's kind: the page holding the
     /// end of a segment's file bytes and the zeros after them is a file
     /// page whole, whichever of its bytes faulted first (the aarch64
     /// silent-corruption rule, carried into the table).  Empty segments
     /// classify nothing.  The stack range IS the 16 MiB growth bound, so
     /// a Stack hit is always in-bounds.
     pub fn classify(&self, va: usize) -> Option<SegKind> {
-        match self.image.classify(va, &self.bss) {
+        match self.image.classify(va, &self.heap) {
             Some(port::image::ImageKind::Exec) => return Some(SegKind::Text),
             Some(port::image::ImageKind::Rodata) => return Some(SegKind::Rodata),
             Some(port::image::ImageKind::Data) => return Some(SegKind::Data),
@@ -381,27 +381,6 @@ impl Segments {
             None => {}
         }
         self.classify_beyond_image(va)
-    }
-
-    /// What `classify` answered from the three ranges, until plan 09-18
-    /// moved it to the table.  The tests that pin the table against the
-    /// ranges read this while both stand.
-    #[cfg(test)]
-    pub(crate) fn classify_by_ranges(&self, va: usize) -> Option<SegKind> {
-        // Data's classification end, page-rounded into the bss head
-        // — but never past bss_end (an empty/tiny bss extends
-        // nothing), and never below data's own end.
-        let data_classify_end =
-            round_up_page(self.data.0.end).min(self.bss.0.end.max(self.data.0.end));
-        if self.text.0.contains(&va) {
-            Some(SegKind::Text)
-        } else if self.data.0.start <= va && va < data_classify_end {
-            Some(SegKind::Data)
-        } else if self.bss.0.contains(&va) {
-            Some(SegKind::Bss)
-        } else {
-            self.classify_beyond_image(va)
-        }
     }
 
     /// Behind the image: the Tos, the stack, and an attached segment,
@@ -464,7 +443,7 @@ impl Segments {
             self.image
                 .reach(at)
                 .into_iter()
-                .chain(holding(&self.bss))
+                .chain(holding(&self.heap))
                 .chain(holding(&self.stack))
                 .chain(holding(&self.tos))
                 .chain(
@@ -481,7 +460,7 @@ impl Segments {
     /// `va == 0` take as taken: the image's pages as its table states them
     /// (plan 09-18), the heap's, the stack window's and the Tos's.
     pub fn image_ranges(&self) -> Vec<VirtRange> {
-        self.image.taken_ranges(&self.bss, &self.stack, &self.tos)
+        self.image.taken_ranges(&self.heap, &self.stack, &self.tos)
     }
 }
 
@@ -539,7 +518,7 @@ pub(crate) fn aout_shaped(
         Image::new(&segs, text.start(), (text.size() + data.size()) as u64, usize::MAX)
             .expect("an a.out's shape stands")
     };
-    Segments { image, text, data, bss, stack, tos, attached: Vec::new() }
+    Segments { image, heap: bss, stack, tos, attached: Vec::new() }
 }
 
 /// The demand-page byte source's backing.
@@ -586,14 +565,13 @@ impl ByteBacking {
     }
 }
 
-/// The demand-page byte source for text/data: the backing plus the
-/// data-segment file base (40 + textsize — data file offsets are NOT
-/// page-aligned).  Clone for rfork (the child mirrors the parent's
+/// The demand-page byte source for the image: the backing, and the
+/// image's identity (the table says where a page's bytes are).  Clone
+/// for rfork (the child mirrors the parent's
 /// source handles; the Mnt variant Arc-shares the staged bytes).
 #[derive(Clone)]
 pub struct ByteSource {
     pub backing: ByteBacking,
-    pub data_file_base: u64,
     /// A stable identity for the executable image (MEM-16): the paqfs qid
     /// mixed with the image base on devroot, a content hash on devmnt.  Two
     /// processes running the same binary share text frames under it.
@@ -602,9 +580,9 @@ pub struct ByteSource {
 
 impl ByteSource {
     /// Build a byte source and derive its image identity.
-    pub fn new(backing: ByteBacking, data_file_base: u64) -> Self {
+    pub fn new(backing: ByteBacking) -> Self {
         let image_id = derive_image_id(&backing);
-        Self { backing, data_file_base, image_id }
+        Self { backing, image_id }
     }
 
     /// The pager's read path — delegates to the backing.
@@ -2030,7 +2008,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             // 17-02 (the churn gate's contention-leg finding): a family
             // reduced to its last member still brks — the grown pages
             // map into it exactly like the private arm.  The previous
-            // shape moved only segs.bss.end, leaving the growth
+            // shape moved only segs.heap.end, leaving the growth
             // UNMAPPED: the last RFMEM sibling's exit leaves the
             // survivor a lone member (rfmem_leave dissolves only the
             // leaver's entry), and the survivor's next brk — its
@@ -2081,7 +2059,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             // SAFETY: as above.
             unsafe {
                 if let Some(segs) = (*m).segments.as_mut() {
-                    segs.bss.0.end = new_end;
+                    segs.heap.0.end = new_end;
                 }
             }
         }
@@ -2180,7 +2158,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         // SAFETY: as above.
         unsafe {
             if let Some(segs) = (*m).segments.as_mut() {
-                segs.bss.0.end = new_end;
+                segs.heap.0.end = new_end;
             }
         }
     }
@@ -5265,7 +5243,7 @@ fn rfork_copy(
         let sweep: Vec<VirtRange> = parent
             .segments
             .as_ref()
-            .map(|segs| segs.image.private_page_ranges(&segs.bss).collect())
+            .map(|segs| segs.image.private_page_ranges(&segs.heap).collect())
             .unwrap_or_default();
         for range in sweep {
             let (start, end) = (range.start(), range.end());
@@ -5540,42 +5518,36 @@ mod tests {
         assert_eq!(p.validate_user_range(0x1000, 8, false), Err("proc has no segments"));
         p.segments = Some(mock_segments());
         let s = p.segments.clone().unwrap();
-        // Wholly inside each of the five segments.
-        assert!(p.validate_user_range(s.text.0.start as u64, 8, false).is_ok());
-        assert!(p.validate_user_range(s.data.0.start as u64, 0x100, false).is_ok());
-        assert!(p.validate_user_range(s.bss.0.start as u64, 0x300, false).is_ok());
+        // The fixture's three ranges, as mock_segments places them: the
+        // text one page, the data 0x100 bytes a page on, the heap — its
+        // bss — from the data's end to +0x5000.
+        let base = 0x1000_0000usize;
+        let text = base..base + 0x1000;
+        let data = base + 0x2000..base + 0x2100;
+        let heap = base + 0x2100..base + 0x5000;
+        assert_eq!((s.heap.0.start, s.heap.0.end), (heap.start, heap.end));
+        // Wholly inside each: the text, the data, the heap, the stack
+        // window, the Tos.
+        assert!(p.validate_user_range(text.start as u64, 8, false).is_ok());
+        assert!(p.validate_user_range(data.start as u64, 0x100, false).is_ok());
+        assert!(p.validate_user_range(heap.start as u64, 0x300, false).is_ok());
         assert!(p.validate_user_range(s.stack.0.start as u64 + 0x1000, 0x1000, false).is_ok());
         assert!(p.validate_user_range(s.tos.0.start as u64, 0x1000, false).is_ok());
         // Zero-length is trivially valid anywhere.
-        assert!(p.validate_user_range(s.text.0.start as u64, 0, false).is_ok());
+        assert!(p.validate_user_range(text.start as u64, 0, false).is_ok());
         // Across the data's end into the heap: one memory.
-        assert!(p.validate_user_range(s.data.0.end as u64 - 4, 8, false).is_ok());
-        assert!(p.validate_user_range(s.data.0.start as u64, 0x300, false).is_ok());
+        assert!(p.validate_user_range(data.end as u64 - 4, 8, false).is_ok());
+        assert!(p.validate_user_range(data.start as u64, 0x300, false).is_ok());
         // Past the break is nobody's, from its last byte and from its end.
-        assert_eq!(
-            p.validate_user_range(s.bss.0.end as u64 - 4, 8, false),
-            Err("bad user address")
-        );
-        assert_eq!(p.validate_user_range(s.bss.0.end as u64, 8, false), Err("bad user address"));
-        // Across the gap after the text fails: its page ends, and the
-        // data begins a page later.
-        assert_eq!(
-            p.validate_user_range(s.text.0.end as u64 - 8, 16, false),
-            Err("bad user address")
-        );
+        assert_eq!(p.validate_user_range(heap.end as u64 - 4, 8, false), Err("bad user address"));
+        assert_eq!(p.validate_user_range(heap.end as u64, 8, false), Err("bad user address"));
         // Outside every segment.
         assert_eq!(p.validate_user_range(0x5000_0000, 8, false), Err("bad user address"));
         // Overflow wraps loudly.
-        assert_eq!(
-            p.validate_user_range(u64::MAX - 4, 8, false),
-            Err("user range overflows")
-        );
-        // A range whose END crosses the segment end fails even when
-        // the start is inside.
-        assert_eq!(
-            p.validate_user_range(s.text.0.end as u64 - 8, 16, false),
-            Err("bad user address")
-        );
+        assert_eq!(p.validate_user_range(u64::MAX - 4, 8, false), Err("user range overflows"));
+        // Across the gap after the text fails: its page ends, and the
+        // data begins a page later.
+        assert_eq!(p.validate_user_range(text.end as u64 - 8, 16, false), Err("bad user address"));
     }
 
     /// A table as an ELF states one: a text ending inside its page, a
@@ -5652,13 +5624,13 @@ mod tests {
     #[test]
     fn classify_data_bss_shared_page() {
         let s = mock_segments();
-        assert_eq!(s.classify(s.data.0.start), Some(SegKind::Data));
+        assert_eq!(s.classify(0x1000_0000 + 0x2000), Some(SegKind::Data));
         // data ends at +0x2100 — byte 0x2104 is bss-head, but shares
         // data's last page (0x2000..0x3000): Data by the rule.
         assert_eq!(s.classify(0x1000_0000 + 0x2104), Some(SegKind::Data));
         // Page 0x3000 is bss-only.
         assert_eq!(s.classify(0x1000_0000 + 0x3000), Some(SegKind::Bss));
-        assert_eq!(s.classify(s.text.0.start), Some(SegKind::Text));
+        assert_eq!(s.classify(0x1000_0000), Some(SegKind::Text));
         assert_eq!(s.classify(s.stack.0.start), Some(SegKind::Stack));
         assert_eq!(s.classify(s.tos.0.start), Some(SegKind::Tos));
         // The gap between bss end and stack classifies nothing.
@@ -6247,7 +6219,7 @@ mod tests {
         for i in 0..0x100usize {
             file[data_file_base as usize + i] = (0xA0 ^ i) as u8;
         }
-        ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }, data_file_base)
+        ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) })
     }
 
     /// RFMEM leaves the whole data segment and bss shared after the fork:
@@ -6323,11 +6295,10 @@ mod tests {
             usize::MAX,
         )
         .unwrap();
-        // The three ranges are nobody's to read from the sweep on.  The
-        // one it started from until now is set to the HIGHER load, which
-        // is where that rule left the lower one's pages absent.
-        segments.data = VirtRange::with_end(base + 0x6000, base + 0x6800);
-        segments.bss = VirtRange::with_end(base + 0x7000, base + 0x9000);
+        // The heap is its own range above both loads (until plan 09-18's
+        // sweep the walk began at one range's start and ran to another's
+        // end, which left the lower load's pages absent).
+        segments.heap = VirtRange::with_end(base + 0x7000, base + 0x9000);
         let mut file = alloc::vec![0u8; 0x1900];
         for i in 0..0x100usize {
             file[0x1000 + i] = (0xA0 ^ i) as u8;
@@ -6335,7 +6306,7 @@ mod tests {
         for i in 0..0x800usize {
             file[0x1100 + i] = (0x5A ^ i) as u8;
         }
-        (segments, ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }, 0x1000))
+        (segments, ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }))
     }
 
     /// Plan 09-18: the RFMEM sweep walks the image's private pages, every
@@ -7447,7 +7418,7 @@ mod attach_tests {
         let frame = crate::dat::Ureg::zeroed();
         let (mut parent, base, bare) = proc_with_segment(Class::Memory, 0, 1);
         // The parent's data page, resident: what RFMEM shares.
-        let data = parent.segments.as_ref().unwrap().data.0.start;
+        let data = 0x40_0000; // the fixture's data page (proc_with_segment)
         let data_pa = parent.map_user_page(data, SegKind::Data).expect("a data page");
         // The Tos page, where exec seeds it: the top page of the stack.
         let tos_page = crate::exec::USTACKTOP - P;
@@ -7679,7 +7650,7 @@ mod attach_tests {
             parent.segments.as_ref().unwrap().attached.iter().position(|s| s.contains(at)).unwrap();
         let gone = crate::sharedseg::remove_attached(&mut parent, pos);
         parent.release_pages(gone.base, gone.top);
-        let old_end = parent.segments.as_ref().unwrap().bss.0.end;
+        let old_end = parent.segments.as_ref().unwrap().heap.0.end;
         assert_eq!(old_end, at, "the break is the segment's base");
         assert!(
             !port::attach::break_meets_segment(
@@ -7698,14 +7669,14 @@ mod attach_tests {
         with_child(child_pid, |child| {
             let rec = child.mapping_log.get(at).expect("the child's segment page stays");
             assert_eq!(rec.kind, SegKind::Attached, "still the segment's");
-            assert_eq!(child.segments.as_ref().unwrap().bss.0.end, at, "the child's break stays");
+            assert_eq!(child.segments.as_ref().unwrap().heap.0.end, at, "the child's break stays");
             // SAFETY: the child's segment frame, named by its own record
             // under the table's lock; one byte is read inside it.
             unsafe {
                 assert_eq!(phys_ptr(rec.phys as u64).read(), 0xa5, "the copy holds the byte");
             }
         });
-        assert_eq!(parent.segments.as_ref().unwrap().bss.0.end, at, "the caller's break stays");
+        assert_eq!(parent.segments.as_ref().unwrap().heap.0.end, at, "the caller's break stays");
         assert!(parent.mapping_log.get(at).is_none(), "nothing was mapped into the caller");
         assert_eq!(frames_outstanding(), held, "a refused break takes no frame");
         retire(child_pid, bare);

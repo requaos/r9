@@ -252,31 +252,13 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
-/// The image's five ranges as a header places them — page-rounded text,
-/// byte-exact data/bss ends, the stack window and its Tos — in the
-/// order `Segments`'s fields take them: `[text, data, bss, stack, tos]`.
-/// The table beside them is what the exec asks (plan 09-18); the ranges
-/// stand until the last consumers cross to it.
-fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
-    let text_end = (aout.text_va + aout.text as usize).next_multiple_of(PAGE_SIZE_4K);
-    let data_end = aout.data_va + aout.data as usize;
-    let bss_end = data_end + aout.bss as usize;
-    [
-        VirtRange::with_end(TEXT_MAP_BASE, text_end),
-        VirtRange::with_end(aout.data_va, data_end),
-        VirtRange::with_end(data_end, bss_end),
-        VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP),
-        VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K),
-    ]
-}
-
-/// The segment map an a.out header states: the five ranges, and beside
-/// them the loadable-segment table every consumer asks about a page
-/// (plan 09-18) — the text from its mapping base with the 40-byte header
-/// riding it, the data as one writable load whose zero tail is the bss.
-/// The bss range is the heap: the one range a break moves.
+/// The segment map an a.out header states: the loadable-segment table
+/// every consumer asks about a page (plan 09-18) — the text from its
+/// mapping base with the 40-byte header riding it, the data as one
+/// writable load — the bss as the heap (the one range a break moves:
+/// from the data's end to the bss's end, where the break begins), and
+/// the stack window and its Tos.
 fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -> Result<Segments> {
-    let [text, data, bss, stack, tos] = image_ranges(aout);
     let text_len = HDR_SIZE + aout.text as usize;
     let text_seg = port::image::ImageSeg {
         va: TEXT_MAP_BASE,
@@ -308,7 +290,12 @@ fn aout_segments(aout: &AoutHeader, file_len: u64, attached: Vec<AttachedSeg>) -
             USTOP,
         )?
     };
-    Ok(Segments { image, text, data, bss, stack, tos, attached })
+    // The bss is the heap, and the break starts at its end.
+    let heap =
+        VirtRange::with_end(aout.data_va + data_len, aout.data_va + data_len + aout.bss as usize);
+    let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP);
+    let tos = VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K);
+    Ok(Segments { image, heap, stack, tos, attached })
 }
 
 /// Record the segment map + the demand-page byte source + the proc name,
@@ -384,7 +371,7 @@ fn eager_pages(segments: &Segments) -> impl Iterator<Item = (usize, EagerPage)> 
     use port::image::ImageKind;
     segments
         .image
-        .private_page_ranges(&segments.bss)
+        .private_page_ranges(&segments.heap)
         .flat_map(|range| (range.start()..range.end()).step_by(PAGE_SIZE_4K))
         .filter_map(|page_va| match segments.image.page(page_va) {
             None | Some(port::image::PageInfo { kind: ImageKind::Bss, .. }) => {
@@ -478,7 +465,7 @@ pub fn exec_into(
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
     let aout = read_aout(&backing)?;
     let segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
-    let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
+    let source = ByteSource::new(backing);
     let (user_sp, tos_va) = install_image(proc, source, name, args, segments)?;
 
     // The forkret-shaped frame at kstack_top - 288 (the published TrapFrame
@@ -678,7 +665,7 @@ pub fn exec_replace(
     // -1 would eret into a trap frame whose pc/sp name freed text pages,
     // so the process dies loudly via the exit tail (the fault-kill
     // shape — the parent reaps the wait record like any other death).
-    let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
+    let source = ByteSource::new(backing);
     let (user_sp, tos_va) = match install_image(proc, source, name, args, segments) {
         Ok(v) => v,
         Err(msg) => {
@@ -1056,11 +1043,13 @@ mod table_tests {
     }
 
     /// For every byte of several images, the table an a.out header fills
-    /// classifies as the three ranges did.  `classify` reads the table
-    /// since the fault path crossed to it; the rule it replaced stays
-    /// beside it for this pin while the ranges do.
+    /// classifies as the three ranges did.  The ranges are gone from
+    /// `Segments`, the last consumers having crossed to the table; the
+    /// rule they were read by is kept here, as this pin's oracle: text to
+    /// its page-rounded end, the data to its end and on through the page
+    /// that holds it but never past the bss's end, the bss to its end.
     #[test]
-    fn the_table_an_aout_fills_classifies_as_the_ranges_do() {
+    fn the_table_an_aout_fills_classifies_as_the_ranges_did() {
         // text, data, bss: page-aligned and ragged ends, no data, bss
         // alone, no bss, a bss too short to fill the data's last page, the
         // text ending on the data's own 64 KiB boundary.
@@ -1097,8 +1086,8 @@ mod table_tests {
                 assert_eq!(s.image.segs()[1].end(), data_end);
                 assert_eq!(s.image.heap_floor(), data_end);
             }
-            // The bss range is the heap the table is asked beside.
-            assert_eq!((s.bss.0.start, s.bss.0.end), (data_end, bss_end));
+            // The bss is the heap the table is asked beside.
+            assert_eq!((s.heap.0.start, s.heap.0.end), (data_end, bss_end));
 
             // Every boundary byte and its neighbours, and a stride between.
             let text_end = INITTEXT + text as usize;
@@ -1117,15 +1106,28 @@ mod table_tests {
                 ats.extend([edge - 1, edge, edge + 1]);
             }
             ats.extend((TEXT_MAP_BASE..bss_end + 0x3000).step_by(0x37));
+            let text_range = TEXT_MAP_BASE..text_end.next_multiple_of(PAGE_SIZE_4K);
+            let data_to = data_end.next_multiple_of(PAGE_SIZE_4K).min(bss_end.max(data_end));
+            let by_ranges = |at: usize| {
+                if text_range.contains(&at) {
+                    Some(SegKind::Text)
+                } else if a.data_va <= at && at < data_to {
+                    Some(SegKind::Data)
+                } else if data_end <= at && at < bss_end {
+                    Some(SegKind::Bss)
+                } else {
+                    None
+                }
+            };
             for at in ats {
                 assert_eq!(
                     s.classify(at),
-                    s.classify_by_ranges(at),
+                    by_ranges(at),
                     "text {text:#x} data {data:#x} bss {bss:#x}, va {at:#x}"
                 );
                 assert_eq!(
-                    s.image.classify(at, &s.bss).map(as_seg_kind),
-                    s.classify_by_ranges(at),
+                    s.image.classify(at, &s.heap).map(as_seg_kind),
+                    by_ranges(at),
                     "the table's own word, va {at:#x}"
                 );
             }
@@ -1211,7 +1213,7 @@ mod table_tests {
             usize::MAX,
         )
         .unwrap();
-        s.bss = VirtRange::with_end(base + 0x6000, base + 0x6100);
+        s.heap = VirtRange::with_end(base + 0x6000, base + 0x6100);
         let pages: Vec<(usize, EagerPage)> = eager_pages(&s).collect();
         assert_eq!(
             pages,

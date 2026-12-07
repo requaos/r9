@@ -1162,7 +1162,7 @@ fn wstat_stage_args(
 }
 
 /// BRK_(24): addr (malloc's pool growth rides it).  Donor sysbrk_:
-/// set the bss segment's top; libc's sbrk needs 0/-1.  Growth pages
+/// set the heap's top (an a.out's bss); libc's sbrk needs 0/-1.  Growth pages
 /// demand-fault as zero pages (the Bss class covers the extended
 /// range); a shrink only lowers the recorded break.  The break never
 /// crosses USTOP.
@@ -1177,9 +1177,9 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     if addr == 0 {
         return 0; // no-op (defensive)
     }
-    let (bss_start, old_end) = {
+    let (heap_base, old_end) = {
         let segs = proc.segments.as_ref().unwrap();
-        (segs.bss.0.start, segs.bss.0.end)
+        (segs.heap.0.start, segs.heap.0.end)
     };
     // A failed break is said on the console too: libc's malloc turns it
     // into a bare "out of space", and the reason would otherwise never
@@ -1188,7 +1188,7 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         println!("brk: {reason} (pid {} addr {addr:#x})", proc.pid);
         err(proc, reason)
     }
-    if addr < bss_start {
+    if addr < heap_base {
         return brk_failed(proc, addr, "brk: address below the heap base");
     }
     if addr > exec::USTOP {
@@ -1219,7 +1219,7 @@ fn sys_brk_(frame: &mut Ureg, proc: &mut Proc) -> u64 {
                 }
                 va += page;
             }
-            proc.segments.as_mut().unwrap().bss.0.end = addr;
+            proc.segments.as_mut().unwrap().heap.0.end = addr;
             0
         }
         // The RFMEM family shape: every member's break moves together
@@ -2219,7 +2219,7 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(segments) = proc.segments.as_ref() else {
         return err(proc, "segfree: no segments (pre-exec)");
     };
-    let zeroed = [&segments.bss, &segments.stack, &segments.tos]
+    let zeroed = [&segments.heap, &segments.stack, &segments.tos]
         .iter()
         .find(|range| range.0.contains(&va))
         .map(|range| {

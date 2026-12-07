@@ -259,36 +259,17 @@ fn read_aout(backing: &ByteBacking) -> Result<AoutHeader> {
     Ok(h)
 }
 
-/// The image's five ranges as a header places them — page-rounded text,
-/// byte-exact data/bss ends (the aarch64 shape), the stack window and
-/// its Tos — in the order `Segments`'s fields take them:
-/// `[text, data, bss, stack, tos]`.  The table beside them is what the
-/// exec asks (plan 09-18); the ranges stand until the last consumers
-/// cross to it.
-fn image_ranges(aout: &AoutHeader) -> [VirtRange; 5] {
-    let text_end = round_up_pow2(aout.text_va + aout.text as usize, PAGE_SIZE_4K);
-    let data_end = aout.data_va + aout.data as usize;
-    let bss_end = data_end + aout.bss as usize;
-    [
-        VirtRange::with_end(TEXT_MAP_BASE, text_end),
-        VirtRange::with_end(aout.data_va, data_end),
-        VirtRange::with_end(data_end, bss_end),
-        VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP),
-        VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K),
-    ]
-}
-
-/// The segment map an a.out header states: the five ranges, and beside
-/// them the loadable-segment table every consumer asks about a page
-/// (plan 09-18) — the text from its mapping base with the 40-byte header
-/// riding it, the data as one writable load whose zero tail is the bss.
-/// The bss range is the heap: the one range a break moves.
+/// The segment map an a.out header states: the loadable-segment table
+/// every consumer asks about a page (plan 09-18) — the text from its
+/// mapping base with the 40-byte header riding it, the data as one
+/// writable load — the bss as the heap (the one range a break moves:
+/// from the data's end to the bss's end, where the break begins), and
+/// the stack window and its Tos.
 fn aout_segments(
     aout: &AoutHeader,
     file_len: u64,
     attached: Vec<port::attach::AttachedSeg>,
 ) -> Result<Segments> {
-    let [text, data, bss, stack, tos] = image_ranges(aout);
     let text_len = HDR_SIZE + aout.text as usize;
     let text_seg = port::image::ImageSeg {
         va: TEXT_MAP_BASE,
@@ -320,7 +301,12 @@ fn aout_segments(
             USTOP,
         )?
     };
-    Ok(Segments { image, text, data, bss, stack, tos, attached })
+    // The bss is the heap, and the break starts at its end.
+    let heap =
+        VirtRange::with_end(aout.data_va + data_len, aout.data_va + data_len + aout.bss as usize);
+    let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP);
+    let tos = VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K);
+    Ok(Segments { image, heap, stack, tos, attached })
 }
 
 /// Record the segment map + the demand-page byte source + the proc
@@ -514,7 +500,7 @@ pub fn exec_into(
     let backing = ByteBacking::Paq { dir: bin.clone(), image };
     let aout = read_aout(&backing)?;
     let segments = aout_segments(&aout, backing.file_len(), Vec::new())?;
-    let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
+    let source = ByteSource::new(backing);
     let (user_sp, tos_va) = install_image(proc, source, name, args, segments)?;
 
     // The forkret-shaped 184-byte Ureg at kstack_top-184 (through the
@@ -661,7 +647,7 @@ pub fn exec_replace(
     // SEED third.  A failure HERE is post-free: the process dies
     // loudly via the exit tail (the parent reaps the wait record like
     // any other death).
-    let source = ByteSource::new(backing, HDR_SIZE as u64 + aout.text);
+    let source = ByteSource::new(backing);
     let (user_sp, tos_va) = match install_image(proc, source, name, args, segments) {
         Ok(v) => v,
         Err(msg) => {
@@ -736,17 +722,6 @@ pub struct AoutHeader {
     pub data_va: usize,
 }
 
-/// The exec segment map (the install_image ranges, computed here so the
-/// layout math is host-testable ahead of 14-04's mapping bodies).
-/// Page-rounded where the fault classifier needs it (text); data/bss
-/// keep byte-exact ends (the eager mapper clamps the tail).
-pub struct SegmentLayout {
-    pub text: VirtRange,
-    pub data: VirtRange,
-    pub bss: VirtRange,
-}
-
-
 /// Power-of-two round-up (the local `next_multiple_of` replacement):
 /// `usize::next_multiple_of` lowers through u128 arithmetic
 /// (`__multi3` — soft-float in this SSE-free kernel), a link error
@@ -811,22 +786,6 @@ fn check_data_bss_below_ustop(data_va: usize, data: u64, bss: u64) -> Result<()>
     Ok(())
 }
 
-/// The exec segment map (the install_image ranges, 14-04's consumer):
-/// text page-rounded for the fault classifier, mapped from
-/// TEXT_MAP_BASE (the 40-byte header rides the text mapping — the text
-/// file offset is pageVA - TEXT_MAP_BASE); data/bss keep byte-exact
-/// ends (the eager mapper clamps the data tail inside its last page).
-pub fn segment_layout(aout: &AoutHeader) -> SegmentLayout {
-    let text_end = round_up_pow2(aout.text_va + aout.text as usize, PAGE_SIZE_4K);
-    let data_end = aout.data_va + aout.data as usize;
-    let bss_end = data_end + aout.bss as usize;
-    SegmentLayout {
-        text: VirtRange::with_end(TEXT_MAP_BASE, text_end),
-        data: VirtRange::with_end(aout.data_va, data_end),
-        bss: VirtRange::with_end(data_end, bss_end),
-    }
-}
-
 /// Seed the forkret-shaped 184-byte Ureg at the top of the proc's kernel
 /// stack (9k sysexecregs + touser shape): zeroed, then the entry state
 /// planted.  The frame-return tail (14-02's syscallreturn) enters ring 3
@@ -876,23 +835,33 @@ mod tests {
         // data_va: the NEXT 2 MiB multiple above text end (0x201028 ->
         // 0x400000) — 6l's INITRND, not aarch64's 64 KiB rule.
         assert_eq!(a.data_va, 0x400000);
-        // The pinned segment layout: text maps from TEXT_MAP_BASE
-        // (header included).
-        let l = segment_layout(&a);
-        assert_eq!(l.text.0.start, TEXT_MAP_BASE);
-        assert_eq!(l.text.0.end, (INITTEXT + 0x1000).next_multiple_of(PAGE_SIZE_4K));
-        assert_eq!(l.data.0.start, 0x400000);
-        assert_eq!(l.data.0.end, 0x400000 + 0x100);
-        assert_eq!(l.bss.0.start, 0x400000 + 0x100);
-        assert_eq!(l.bss.0.end, 0x400000 + 0x100 + 0x80);
+        // The pinned layout, as the table states it: text maps from
+        // TEXT_MAP_BASE (header included), the data is one writable load
+        // at the data VA, and the heap is the bss, from the data's end.
+        let s = aout_segments(&a, HDR_SIZE as u64 + 0x1000 + 0x100 + 0x40, Vec::new())
+            .expect("the table stands");
+        assert_eq!(s.image.segs()[0].va, TEXT_MAP_BASE);
+        assert_eq!(
+            s.image.page_ranges().next(),
+            Some(VirtRange::with_end(
+                TEXT_MAP_BASE,
+                (INITTEXT + 0x1000).next_multiple_of(PAGE_SIZE_4K)
+            ))
+        );
+        assert_eq!(s.image.segs()[1].va, 0x400000);
+        assert_eq!(s.image.segs()[1].file_end(), 0x400000 + 0x100);
+        assert_eq!((s.heap.0.start, s.heap.0.end), (0x400000 + 0x100, 0x400000 + 0x100 + 0x80));
     }
 
     /// Plan 09-18: for every byte of several images, the loadable-segment
     /// table an a.out header fills classifies as the three ranges did.
-    /// `classify` reads the table since the fault path crossed to it; the
-    /// rule it replaced stays beside it for this pin while the ranges do.
+    /// The ranges are gone from `Segments`, the last consumers having
+    /// crossed to the table; the rule they were read by is kept here, as
+    /// this pin's oracle: text to its page-rounded end, the data to its
+    /// end and on through the page that holds it but never past the
+    /// bss's end, the bss to its end.
     #[test]
-    fn the_table_an_aout_fills_classifies_as_the_ranges_do() {
+    fn the_table_an_aout_fills_classifies_as_the_ranges_did() {
         use port::image::ImageKind;
 
         fn as_seg_kind(kind: ImageKind) -> SegKind {
@@ -940,8 +909,8 @@ mod tests {
                 assert_eq!(s.image.segs()[1].end(), data_end);
                 assert_eq!(s.image.heap_floor(), data_end);
             }
-            // The bss range is the heap the table is asked beside.
-            assert_eq!((s.bss.0.start, s.bss.0.end), (data_end, bss_end));
+            // The bss is the heap the table is asked beside.
+            assert_eq!((s.heap.0.start, s.heap.0.end), (data_end, bss_end));
 
             // Every boundary byte and its neighbours, and a stride between.
             let text_end = INITTEXT + text as usize;
@@ -960,15 +929,28 @@ mod tests {
                 ats.extend([edge - 1, edge, edge + 1]);
             }
             ats.extend((TEXT_MAP_BASE..bss_end + 0x3000).step_by(0x37));
+            let text_range = TEXT_MAP_BASE..round_up_pow2(text_end, PAGE_SIZE_4K);
+            let data_to = round_up_pow2(data_end, PAGE_SIZE_4K).min(bss_end.max(data_end));
+            let by_ranges = |at: usize| {
+                if text_range.contains(&at) {
+                    Some(SegKind::Text)
+                } else if a.data_va <= at && at < data_to {
+                    Some(SegKind::Data)
+                } else if data_end <= at && at < bss_end {
+                    Some(SegKind::Bss)
+                } else {
+                    None
+                }
+            };
             for at in ats {
                 assert_eq!(
                     s.classify(at),
-                    s.classify_by_ranges(at),
+                    by_ranges(at),
                     "text {text:#x} data {data:#x} bss {bss:#x}, va {at:#x}"
                 );
                 assert_eq!(
-                    s.image.classify(at, &s.bss).map(as_seg_kind),
-                    s.classify_by_ranges(at),
+                    s.image.classify(at, &s.heap).map(as_seg_kind),
+                    by_ranges(at),
                     "the table's own word, va {at:#x}"
                 );
             }
@@ -1028,7 +1010,7 @@ mod tests {
                     0 => ImageKind::Bss,
                     _ => s.image.page(data_end).unwrap().kind,
                 };
-                assert_eq!(s.image.classify(data_end, &s.bss), Some(want));
+                assert_eq!(s.image.classify(data_end, &s.heap), Some(want));
             }
         }
     }
@@ -1098,18 +1080,23 @@ mod tests {
 
     #[test]
     fn empty_data_segment_maps_text_only() {
-        // data+bss == 0: text only — no data segment (empty range), no
-        // overlap with the text mapping (the empty edge).
+        // data+bss == 0: text only — no writable load, no overlap with
+        // the text mapping (the empty edge), and no heap byte.
         let h = aout_header(S_MAGIC_AMD64, 0x1000, 0, 0, 0, INITTEXT as u64);
         let a = parse_aout(&h).expect("empty data segment is legal");
         assert_eq!(a.data, 0);
         assert_eq!(a.bss, 0);
-        let l = segment_layout(&a);
-        assert_eq!(l.text.0.start, TEXT_MAP_BASE);
-        assert_eq!(l.text.0.end, (INITTEXT + 0x1000).next_multiple_of(PAGE_SIZE_4K));
-        assert_eq!(l.data.0.start, l.data.0.end);
-        assert_eq!(l.bss.0.start, l.bss.0.end);
-        assert!(l.data.0.start >= l.text.0.end);
+        let s = aout_segments(&a, HDR_SIZE as u64 + 0x1000, Vec::new()).expect("the table stands");
+        assert_eq!(s.image.segs().len(), 1, "no writable load");
+        assert_eq!(
+            s.image.page_ranges().next(),
+            Some(VirtRange::with_end(
+                TEXT_MAP_BASE,
+                (INITTEXT + 0x1000).next_multiple_of(PAGE_SIZE_4K)
+            ))
+        );
+        assert_eq!(s.heap.0.start, s.heap.0.end, "no heap byte: the break sits at the data VA");
+        assert!(s.heap.0.start >= s.image.highest_end());
     }
 
     #[test]
@@ -1122,10 +1109,14 @@ mod tests {
         let h = aout_header(S_MAGIC_AMD64, text, 0x1234, 0x100, 0, INITTEXT as u64);
         let a = parse_aout(&h).expect("boundary-adjacent binary parses");
         assert_eq!(a.data_va, 0x400000);
-        let l = segment_layout(&a);
-        assert_eq!(l.text.0.end, 0x400000);
-        assert_eq!(l.data.0.start, 0x400000);
-        assert_eq!(l.data.0.end, 0x400000 + 0x1234);
+        let s = aout_segments(&a, HDR_SIZE as u64 + text as u64 + 0x1234, Vec::new())
+            .expect("the table stands");
+        assert_eq!(
+            s.image.page_ranges().next(),
+            Some(VirtRange::with_end(TEXT_MAP_BASE, 0x400000))
+        );
+        assert_eq!(s.image.segs()[1].va, 0x400000);
+        assert_eq!(s.image.segs()[1].file_end(), 0x400000 + 0x1234);
     }
 
     // --- 19-03 (CPU-01): the #! pre-pass pins — the donor argv order,

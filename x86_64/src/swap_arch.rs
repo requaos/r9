@@ -2981,7 +2981,7 @@ pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<()
             if let (Some(p_space), Some(segs)) = (parent.private_space, parent.segments.as_ref()) {
                 // Every private page's (plan 09-18): each writable load's,
                 // and the heap's, wherever it lies.
-                for range in segs.image.private_page_ranges(&segs.bss) {
+                for range in segs.image.private_page_ranges(&segs.heap) {
                     let start_vpn = (range.start() >> 12) as u64;
                     let end_vpn = (range.end() >> 12) as u64;
                     if let Err(err) = e.move_swapped_vpns(p_space, ds, start_vpn, end_vpn) {

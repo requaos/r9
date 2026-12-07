@@ -760,14 +760,12 @@ mod tests {
                 usize::MAX,
             )
             .unwrap(),
-            text: VirtRange::with_end(0, 0),
-            data: VirtRange::with_end(0, 0),
-            bss: VirtRange::with_end(0, 0),
+            heap: VirtRange::with_end(0, 0),
             stack: VirtRange::with_end(0, 0),
             tos: VirtRange::with_end(0, 0),
             attached: Vec::new(),
         });
-        proc.text_source = Some(ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }, 0));
+        proc.text_source = Some(ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }));
         let proc = &*proc;
         let file = match &proc.text_source.as_ref().unwrap().backing {
             ByteBacking::Mnt { file } => file.clone(),

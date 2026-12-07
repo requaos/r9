@@ -173,8 +173,9 @@ pub fn find_hole(
 
 /// What `segattach(attr, class, va, len)` attaches: the range, the class
 /// and the attributes, or why it refused.  `images` are the process's
-/// other segments (the image's five ranges) and `attached` its attached
-/// ones; `ustop` the ceiling a non-zero `va` must stay under.
+/// other segments (the image's pages, the heap's, the stack window's and
+/// the Tos's) and `attached` its attached ones; `ustop` the ceiling a
+/// non-zero `va` must stay under.
 pub fn attach(
     images: &[VirtRange],
     attached: &[AttachedSeg],
@@ -279,7 +280,7 @@ mod tests {
     const USTOP: usize = 0x7fff_efff_f000;
     const K: usize = PAGE_SIZE_4K;
 
-    /// An image's five ranges in the shape install_image builds: text at
+    /// What install_image takes as taken, in an a.out's shape: text at
     /// 2 MiB, data at 4 MiB, bss beyond it, the stack window, the Tos.
     fn image() -> Vec<VirtRange> {
         vec![

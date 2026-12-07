@@ -235,17 +235,17 @@ impl MappingRecord {
     }
 }
 
-/// A proc's user VA map (r9 owns stack-top/growth policy; text/data
-/// VAs come from the a.out header — exec.rs records them here).
+/// A proc's user VA map (r9 owns stack-top/growth policy; the image's
+/// loads come from its header — exec.rs records them here).
 #[derive(Clone, Debug)]
 pub struct Segments {
     /// The image's loadable segments (plan 09-18): what an a.out header
-    /// or an ELF64's program headers state about every page.  Beside the
-    /// three ranges until the consumers move to it, one group at a time.
+    /// or an ELF64's program headers state about every page.
     pub image: port::image::Image,
-    pub text: VirtRange,
-    pub data: VirtRange,
-    pub bss: VirtRange,
+    /// The heap, `[base, break)`: the one range a break moves.  An
+    /// a.out's is its bss, beginning where the data's bytes end; an
+    /// ELF's begins at the page after the image.
+    pub heap: VirtRange,
     pub stack: VirtRange,
     pub tos: VirtRange,
     /// The attached segments (plan 09-05: `segattach`), at most
@@ -260,8 +260,8 @@ impl Segments {
     /// Classify a user VA: what backs its page.  The image answers from
     /// its table (plan 09-18) — a file page the process may execute, a
     /// read-only one, a writable page holding file bytes, or zeros — with
-    /// the bss range beside it as the heap, byte for byte, since a break
-    /// may cut it.  The answer is the PAGE's kind: the page holding the
+    /// the heap beside it, byte for byte, since a break may cut it.
+    /// The answer is the PAGE's kind: the page holding the
     /// end of a segment's file bytes and the zeros after them is a file
     /// page whole, whichever of its bytes faulted first — a bss-first
     /// fault on that page would otherwise map it zeroed and the file bytes
@@ -269,7 +269,7 @@ impl Segments {
     /// Empty segments classify nothing.  The stack range IS the 16 MiB
     /// growth bound, so a Stack hit is always in-bounds.
     pub fn classify(&self, va: usize) -> Option<SegKind> {
-        match self.image.classify(va, &self.bss) {
+        match self.image.classify(va, &self.heap) {
             Some(port::image::ImageKind::Exec) => return Some(SegKind::Text),
             Some(port::image::ImageKind::Rodata) => return Some(SegKind::Rodata),
             Some(port::image::ImageKind::Data) => return Some(SegKind::Data),
@@ -277,27 +277,6 @@ impl Segments {
             None => {}
         }
         self.classify_beyond_image(va)
-    }
-
-    /// What `classify` answered from the three ranges, until plan 09-18
-    /// moved it to the table.  The tests that pin the table against the
-    /// ranges read this while both stand.
-    #[cfg(test)]
-    pub(crate) fn classify_by_ranges(&self, va: usize) -> Option<SegKind> {
-        // Data's classification end, page-rounded into the bss head
-        // — but never past bss_end (an empty/tiny bss extends nothing), and
-        // never below data's own end.
-        let data_classify_end =
-            self.data.0.end.next_multiple_of(PAGE_SIZE_4K).min(self.bss.0.end.max(self.data.0.end));
-        if self.text.0.contains(&va) {
-            Some(SegKind::Text)
-        } else if self.data.0.start <= va && va < data_classify_end {
-            Some(SegKind::Data)
-        } else if self.bss.0.contains(&va) {
-            Some(SegKind::Bss)
-        } else {
-            self.classify_beyond_image(va)
-        }
     }
 
     /// Behind the image: the Tos, the stack, and an attached segment,
@@ -360,7 +339,7 @@ impl Segments {
             self.image
                 .reach(at)
                 .into_iter()
-                .chain(holding(&self.bss))
+                .chain(holding(&self.heap))
                 .chain(holding(&self.stack))
                 .chain(holding(&self.tos))
                 .chain(
@@ -377,7 +356,7 @@ impl Segments {
     /// `va == 0` take as taken: the image's pages as its table states them
     /// (plan 09-18), the heap's, the stack window's and the Tos's.
     pub fn image_ranges(&self) -> Vec<VirtRange> {
-        self.image.taken_ranges(&self.bss, &self.stack, &self.tos)
+        self.image.taken_ranges(&self.heap, &self.stack, &self.tos)
     }
 }
 
@@ -435,7 +414,7 @@ pub(crate) fn aout_shaped(
         Image::new(&segs, text.start(), (text.size() + data.size()) as u64, usize::MAX)
             .expect("an a.out's shape stands")
     };
-    Segments { image, text, data, bss, stack, tos, attached: Vec::new() }
+    Segments { image, heap: bss, stack, tos, attached: Vec::new() }
 }
 
 /// Whether `palloc.hash` owns the frame of `rec` for a proc running the
@@ -932,7 +911,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
             // are mapped below only for multi-member families).
             unsafe {
                 if let Some(segs) = (*m).segments.as_mut() {
-                    segs.bss.0.end = new_end;
+                    segs.heap.0.end = new_end;
                 }
             }
         }
@@ -1069,7 +1048,7 @@ pub fn rfmem_brk_set(family: u64, old_end: usize, new_end: usize) -> Result<()> 
         // VA in [old break, new break) after this store.
         unsafe {
             if let Some(segs) = (*m).segments.as_mut() {
-                segs.bss.0.end = new_end;
+                segs.heap.0.end = new_end;
             }
         }
     }
@@ -1236,15 +1215,14 @@ pub fn sem_wake(pa: u64, delta: u64) {
     }
 }
 
-/// The demand-page byte source for text/data: the backing (the paqfs image
-/// entry for devroot binaries; the staged whole file for devmnt ones) plus
-/// the data-segment file base (40 + textsize — data file offsets are NOT page-aligned).
-/// Clone for rfork (the child mirrors the parent's source handles;
+/// The demand-page byte source for the image: the backing (the paqfs
+/// image entry for devroot binaries; the staged whole file for devmnt
+/// ones), and the image's identity (the table says where a page's bytes
+/// are).  Clone for rfork (the child mirrors the parent's source handles;
 /// the Mnt variant Arc-shares the staged bytes).
 #[derive(Clone)]
 pub struct ByteSource {
     pub backing: ByteBacking,
-    pub data_file_base: u64,
     /// A stable identity for the executable image (MEM-16): the paqfs qid
     /// mixed with the image base on devroot, a content hash on devmnt.  Two
     /// processes running the same binary share text frames under it.
@@ -1253,9 +1231,9 @@ pub struct ByteSource {
 
 impl ByteSource {
     /// Build a byte source and derive its image identity.
-    pub fn new(backing: ByteBacking, data_file_base: u64) -> Self {
+    pub fn new(backing: ByteBacking) -> Self {
         let image_id = derive_image_id(&backing);
-        Self { backing, data_file_base, image_id }
+        Self { backing, image_id }
     }
 
     /// The pager's read path (fault.rs) — delegates to the backing.
@@ -4672,7 +4650,7 @@ fn rfork_copy(
         let sweep: Vec<VirtRange> = parent
             .segments
             .as_ref()
-            .map(|segs| segs.image.private_page_ranges(&segs.bss).collect())
+            .map(|segs| segs.image.private_page_ranges(&segs.heap).collect())
             .unwrap_or_default();
         for range in sweep {
             let (start, end) = (range.start(), range.end());
@@ -5795,7 +5773,7 @@ mod family_gate_tests {
                 .find(|p| p.pid == b_pid)
                 .expect("the sibling is in its slot");
             let segments = b.segments.as_ref().expect("the sibling's segments stay");
-            assert_eq!(segments.bss.0.end, at, "the sibling's break stays");
+            assert_eq!(segments.heap.0.end, at, "the sibling's break stays");
             assert_eq!(segments.attached.len(), 1, "and its segment");
             assert!(b.mapping_log.is_empty(), "nothing was mapped into the sibling");
         }
@@ -6384,7 +6362,7 @@ mod attach_tests {
         let cexec = segment_in(&segments, Class::Shared, SG_CEXEC, 0x6200_0000, 1);
         segments.attached = vec![kept, shared, cexec, met];
         let mut new_image = image();
-        new_image.bss = VirtRange::with_end(0x40_1000, 0x5100_0000);
+        new_image.heap = VirtRange::with_end(0x40_1000, 0x5100_0000);
         let (survivors, released) =
             partition_for_exec(&segments.attached, &new_image.image_ranges());
         assert_eq!(
