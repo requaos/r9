@@ -5214,12 +5214,11 @@ fn rfork_copy(
     // step is deliberately absent here (the re-key the plan records).
 
     // The RFMEM sweep: the log walk above shares only PRESENT pages, but
-    // under RFMEM the whole data segment and bss must end up shared —
-    // a page the parent has not touched yet included, since the bss range
-    // covers pages brk_-grown and never touched, and the parent may still
-    // write a data page it has never read.  Every page from the data
-    // segment's start to the end of bss that the parent lacks is
-    // materialized now, by kind:
+    // under RFMEM every writable page of the image and the heap must end
+    // up shared — a page the parent has not touched yet included, since
+    // the heap covers pages brk_-grown and never touched, and the parent
+    // may still write a data page it has never read.  Every private page
+    // the parent lacks is materialized now, by kind:
     //
     // - a Data page (the classifier's word for the whole data segment and
     //   for the page the segment ends in, which carries the tail of the
@@ -5239,11 +5238,17 @@ fn rfork_copy(
     // that page first (its printf mallocs) and survives; one that does not
     // dies.
     if rfmem {
-        let sweep = parent
+        // The pages the sweep walks are the image's private ones (plan
+        // 09-18, `Image::private_page_ranges`): every writable load's, and
+        // the heap's wherever it lies — collected before the walk, which
+        // needs the parent mutably.
+        let sweep: Vec<VirtRange> = parent
             .segments
             .as_ref()
-            .map(|segs| (segs.data.0.start, round_up_page(segs.bss.0.end)));
-        if let Some((start, end)) = sweep {
+            .map(|segs| segs.image.private_page_ranges(&segs.bss).collect())
+            .unwrap_or_default();
+        for range in sweep {
+            let (start, end) = (range.start(), range.end());
             let mut va = start;
             while va < end {
                 if parent.mapping_log.get(va).is_some()
@@ -6196,6 +6201,107 @@ mod tests {
         }
         assert!(bytes[0x100..].iter().all(|&b| b == 0), "the bss head of that page is zero");
         // Retire the test child so it never counts as a live proc.
+        child.state = ProcState::Moribund;
+    }
+
+    /// An ELF's shape (plan 09-18), for the sweep: a text, two writable
+    /// loads — the lower with a zero tail — and the heap above the whole
+    /// image, where that format places it.
+    fn two_loads() -> (Segments, ByteSource) {
+        let base = 0x1000_0000usize;
+        let mut segments = mock_segments();
+        segments.image = port::image::Image::new(
+            &[
+                image_seg(base, 0x1000, 0, 0x1000, true, false),
+                image_seg(base + 0x2000, 0x1800, 0x1000, 0x100, false, true),
+                image_seg(base + 0x6000, 0x800, 0x1100, 0x800, false, true),
+            ],
+            base,
+            0x1900,
+            usize::MAX,
+        )
+        .unwrap();
+        // The three ranges are nobody's to read from the sweep on.  The
+        // one it started from until now is set to the HIGHER load, which
+        // is where that rule left the lower one's pages absent.
+        segments.data = VirtRange::with_end(base + 0x6000, base + 0x6800);
+        segments.bss = VirtRange::with_end(base + 0x7000, base + 0x9000);
+        let mut file = alloc::vec![0u8; 0x1900];
+        for i in 0..0x100usize {
+            file[0x1000 + i] = (0xA0 ^ i) as u8;
+        }
+        for i in 0..0x800usize {
+            file[0x1100 + i] = (0x5A ^ i) as u8;
+        }
+        (segments, ByteSource::new(ByteBacking::Mnt { file: Arc::new(file) }, 0x1000))
+    }
+
+    /// Plan 09-18: the RFMEM sweep walks the image's private pages, every
+    /// writable load's and the heap's, each once (one frame, two sharers).
+    /// RED before, by the rule the sweep had — one span from the range
+    /// named data to the break: the lower load's pages stayed absent in
+    /// the parent and the child alike.
+    #[test]
+    fn rfork_mem_shares_every_writable_load() {
+        let base = 0x1000_0000usize;
+        let (segments, image) = two_loads();
+        let mut parent = new_user_proc("twoloads").expect("construction succeeds");
+        parent.segments = Some(segments);
+        parent.text_source = Some(image);
+        let frame = crate::dat::Ureg::zeroed();
+        let child_pid =
+            rfork_clone(&mut parent, &frame, RFPROC | RFMEM | RFNOWAIT, None).expect("rfork_clone");
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let child = table
+            .procs
+            .iter_mut()
+            .flatten()
+            .find(|p| p.pid == child_pid)
+            .expect("the child is table-resident");
+        // How many sharers the RFMEM table counts for a frame.
+        let sharers = |frame: u64| {
+            let node = LockNode::new();
+            SHARED_PAGES.lock(&node).map.get(&frame).copied()
+        };
+        for (va, kind) in [
+            (base + 0x2000, SegKind::Data),
+            (base + 0x3000, SegKind::Bss),
+            (base + 0x6000, SegKind::Data),
+            (base + 0x7000, SegKind::Bss),
+            (base + 0x8000, SegKind::Bss),
+        ] {
+            let prec =
+                parent.mapping_log.get(va).unwrap_or_else(|| panic!("the parent has {va:#x}"));
+            let crec = child.mapping_log.get(va).unwrap_or_else(|| panic!("the child has {va:#x}"));
+            assert_eq!(prec.kind, kind, "{va:#x}");
+            assert_eq!((crec.phys, crec.kind), (prec.phys, kind), "one frame, two tables: {va:#x}");
+            assert_eq!(sharers(prec.phys as u64), Some(2), "{va:#x}: walked once, shared by two");
+        }
+        for va in [base + 0x4000, base + 0x5000] {
+            assert!(
+                parent.mapping_log.get(va).is_none(),
+                "{va:#x}: the gap between the loads is nobody's"
+            );
+        }
+        assert!(parent.mapping_log.get(base + 0x9000).is_none(), "past the break, nothing");
+        // SAFETY: each record names the seam page the sweep mapped for this
+        // test's parent; exactly one page is read.
+        unsafe {
+            for (va, first) in [(base + 0x2000, 0xA0u8), (base + 0x6000, 0x5Au8)] {
+                let bytes = core::slice::from_raw_parts(
+                    phys_ptr_mut(parent.mapping_log.get(va).expect("a data page").phys as u64),
+                    PAGE_SIZE_4K,
+                );
+                for i in 0..0x100usize {
+                    assert_eq!(
+                        bytes[i],
+                        first ^ i as u8,
+                        "data byte {i} of {va:#x} survived the fork"
+                    );
+                }
+            }
+        }
         child.state = ProcState::Moribund;
     }
 

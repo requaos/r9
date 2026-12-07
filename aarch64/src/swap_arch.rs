@@ -2817,11 +2817,15 @@ pub(crate) fn fork_rfmem_setup(parent: &mut Proc, child: &mut Proc) -> Result<()
         None => {
             let ds = e.alloc_space()?;
             if let (Some(p_space), Some(segs)) = (parent.private_space, parent.segments.as_ref()) {
-                let start_vpn = (segs.data.0.start >> 12) as u64;
-                let end_vpn = segs.bss.0.end.div_ceil(PAGE_SIZE_4K) as u64;
-                if let Err(err) = e.move_swapped_vpns(p_space, ds, start_vpn, end_vpn) {
-                    e.release_space(ds, release_resident_anchor);
-                    return Err(err);
+                // Every private page's (plan 09-18): each writable load's,
+                // and the heap's, wherever it lies.
+                for range in segs.image.private_page_ranges(&segs.bss) {
+                    let start_vpn = (range.start() >> 12) as u64;
+                    let end_vpn = (range.end() >> 12) as u64;
+                    if let Err(err) = e.move_swapped_vpns(p_space, ds, start_vpn, end_vpn) {
+                        e.release_space(ds, release_resident_anchor);
+                        return Err(err);
+                    }
                 }
             }
             parent.shared_data_space = Some(ds);

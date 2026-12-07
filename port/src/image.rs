@@ -365,9 +365,10 @@ impl Image {
     }
 
     /// The page ranges a fork's RFMEM sweep and its swapped-page move
-    /// walk: each writable segment's pages in address order, then the
-    /// heap's past the last of them.  They never share a page, so no page
-    /// is walked twice.
+    /// walk: each writable segment's pages and the heap's, in address
+    /// order, whatever the table's order and wherever the heap lies.  No
+    /// page is walked twice: what an earlier range already walked of a
+    /// later one is not walked again.
     pub fn private_page_ranges<'a>(&'a self, heap: &'a VirtRange) -> PrivatePages<'a> {
         PrivatePages { image: self, heap, taken: [false; MAX_IMAGE_SEGS], cursor: 0, tail: false }
     }
@@ -471,32 +472,40 @@ impl Iterator for PrivatePages<'_> {
 
     fn next(&mut self) -> Option<VirtRange> {
         loop {
-            // The writable segment that starts lowest among those not
-            // walked.
-            let mut next: Option<(usize, &ImageSeg)> = None;
+            // The range not yet walked that starts lowest, a page at a
+            // time: a writable segment's pages, or the heap's.
+            let mut next: Option<(usize, bool, usize, usize)> = None;
             for (i, seg) in self.image.segs().iter().enumerate() {
-                if !self.taken[i] && seg.write && next.is_none_or(|(_, low)| seg.va < low.va) {
-                    next = Some((i, seg));
+                if self.taken[i] || !seg.write {
+                    continue;
+                }
+                let from = round_down_page(seg.va);
+                let to = round_up_page(seg.end());
+                if next.is_none_or(|(_, _, low, _)| from < low) {
+                    next = Some((i, false, from, to));
                 }
             }
-            let Some((i, seg)) = next else { break };
-            self.taken[i] = true;
-            // A page an earlier segment already walked is not this one's
-            // to walk again; a segment whole inside such a page adds none.
-            let from = round_down_page(seg.va).max(self.cursor);
-            let to = round_up_page(seg.end());
+            if !self.tail {
+                let from = round_down_page(self.heap.start());
+                let to = round_up_page(self.heap.end());
+                if next.is_none_or(|(_, _, low, _)| from < low) {
+                    next = Some((0, true, from, to));
+                }
+            }
+            let (i, heap, low, to) = next?;
+            if heap {
+                self.tail = true;
+            } else {
+                self.taken[i] = true;
+            }
+            // What an earlier range already walked of this one is not
+            // walked again; a range whole inside such pages adds none.
+            let from = low.max(self.cursor);
             self.cursor = self.cursor.max(to);
             if from < to {
                 return Some(VirtRange::with_end(from, to));
             }
         }
-        if self.tail {
-            return None;
-        }
-        self.tail = true;
-        let to = round_up_page(self.heap.end());
-        let from = self.cursor.max(round_down_page(self.heap.start()));
-        (from < to).then(|| VirtRange::with_end(from, to))
     }
 }
 
@@ -1081,6 +1090,28 @@ mod tests {
         let ranges: Vec<VirtRange> =
             image.private_page_ranges(&VirtRange::with_end(0x3000, 0x3000 + 2 * K + 8)).collect();
         assert_eq!(ranges, vec![VirtRange::with_end(0x3000, 0x6000)]);
+
+        // A writable load above the heap — no builder places one, and the
+        // walk is whole all the same.  RED before the heap joined the
+        // order: it was walked "past the last of them", and its pages below
+        // that load were skipped.
+        let image = Image::new(
+            &[text(0x2000, 0x800, 0), data(0x4000, 0x100, 0x1000), data(0x8000, 0x800, 0x2000)],
+            0x2000,
+            0x2800,
+            LIMIT,
+        )
+        .unwrap();
+        let ranges: Vec<VirtRange> =
+            image.private_page_ranges(&VirtRange::with_end(0x5000, 0x7000 + 8)).collect();
+        assert_eq!(
+            ranges,
+            vec![
+                VirtRange::with_end(0x4000, 0x5000),
+                VirtRange::with_end(0x5000, 0x8000),
+                VirtRange::with_end(0x8000, 0x9000)
+            ]
+        );
     }
 
     #[test]

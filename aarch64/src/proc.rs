@@ -4655,11 +4655,17 @@ fn rfork_copy(
     // forks that way died at pc=0).  The x86_64 sweep carries the rule
     // and its tests; this is the same rule.
     if rfmem {
-        let sweep = parent
+        // The pages the sweep walks are the image's private ones (plan
+        // 09-18, `Image::private_page_ranges`): every writable load's, and
+        // the heap's wherever it lies — collected before the walk, which
+        // needs the parent mutably.
+        let sweep: Vec<VirtRange> = parent
             .segments
             .as_ref()
-            .map(|segs| (segs.data.0.start, segs.bss.0.end.next_multiple_of(PAGE_SIZE_4K)));
-        if let Some((start, end)) = sweep {
+            .map(|segs| segs.image.private_page_ranges(&segs.bss).collect())
+            .unwrap_or_default();
+        for range in sweep {
+            let (start, end) = (range.start(), range.end());
             let mut va = start;
             while va < end {
                 if parent.mapping_log.get(va).is_some()
