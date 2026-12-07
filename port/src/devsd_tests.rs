@@ -965,3 +965,17 @@ fn streaming_reads_and_writes_advance_the_chan_offset() {
     assert_eq!(devsd::read(&mut d, &mut buf, u64::MAX).unwrap(), 0);
     assert_eq!(d.offset, 64 * 1024);
 }
+
+// The claim the publication rests on: a unit's waiter list holds its
+// capacity from the bind on, so a registration under the transfer lock
+// only pushes (the heap's rank is below that lock's — nothing under it may
+// allocate or free; the ranked-heap binary port/tests/devsd_heap_rank.rs
+// runs the publication itself under that rule).
+#[test]
+fn every_units_waiter_list_has_its_capacity_from_the_publication() {
+    let _g = mounted();
+    for unit in 0..devsd::MAX_UNITS {
+        let capacity = devsd::waiter_capacity(unit).expect("the unit's transfer slot");
+        assert!(capacity >= crate::MAX_WAITERS, "unit {unit}: {capacity}");
+    }
+}

@@ -364,12 +364,43 @@ pub fn publish_driver(ops: SdDriverOps) {
         assert!(guard.is_none(), "devsd: driver published twice");
         *guard = Some(table);
     }
-    // Each unit's waiter list takes its capacity NOW (outside the ranked
-    // lock — nothing allocates under it): a registration later only pushes.
-    let mut xfer = XFER.lock(&node);
-    for u in xfer.iter_mut().take(ops.units) {
-        u.owner_waiters = Vec::with_capacity(crate::MAX_WAITERS);
-    }
+    install_waiter_lists(unit_waiter_lists());
+}
+
+/// The units' waiter lists, each with its capacity already taken:
+/// [`MAX_WAITERS`] is a process a slot at the most (a registration is one
+/// entry a pid), so a later registration only pushes.
+fn unit_waiter_lists() -> [Vec<u64>; MAX_UNITS] {
+    core::array::from_fn(|_| Vec::with_capacity(crate::MAX_WAITERS))
+}
+
+/// The publication's last act: each unit's waiter list takes its capacity.
+/// The lists are built by the caller, OFF the lock: under `XFER` nothing
+/// allocates and nothing frees — a buffer's last owner being dropped under
+/// the lock asks the heap for its lock as an allocation does, and the
+/// heap's rank is below this lock's (the kernel's D-26 check panics on it;
+/// the first boot that bound a disk did).  Pinned beside the device.
+fn install_waiter_lists(waiters: [Vec<u64>; MAX_UNITS]) {
+    let node = LockNode::new();
+    // What the lists replace leaves the lock in hand, and is dropped below it.
+    let replaced = {
+        let mut xfer = XFER.lock(&node);
+        let mut replaced = [const { Vec::new() }; MAX_UNITS];
+        for (u, (list, old)) in xfer.iter_mut().zip(waiters.into_iter().zip(replaced.iter_mut())) {
+            *old = core::mem::replace(&mut u.owner_waiters, list);
+        }
+        replaced
+    };
+    drop(replaced);
+}
+
+/// A unit's waiter list capacity, for the pin that says a registration
+/// only ever pushes.
+#[cfg(test)]
+pub(crate) fn waiter_capacity(unit: usize) -> Option<usize> {
+    let node = LockNode::new();
+    let xfer = XFER.lock(&node);
+    xfer.get(unit).map(|u| u.owner_waiters.capacity())
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +429,7 @@ impl UnitXfer {
 /// `completed` and the syscall side's wait share it, so the check for a
 /// completion and the registration for it are one acquisition — the
 /// SMP-03 lost-wakeup seam's requirement.  Nothing under this lock
-/// allocates, calls a hook or reaches the driver.
+/// allocates or frees, calls a hook or reaches the driver.
 static XFER: IrqSpinLock<[UnitXfer; MAX_UNITS]> =
     IrqSpinLock::new("devsd_xfer", LockRank::BlkIrq, [const { UnitXfer::new() }; MAX_UNITS]);
 
