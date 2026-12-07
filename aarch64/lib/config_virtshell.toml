@@ -24,7 +24,9 @@ platform = "virt"
 # packaged kernel (r9.packages.kernel-virt) serves Harvey's composed
 # NET smoke (D-13's `nix run .#boot-r9-net-smoke` — ping/udp/tcp echo +
 # ipconfig static/dhcp against /net).  Inert until a bind #I lands.
-dev = ["exec", "bootchain", "ether", "ip"]
+# sd — 13-01 (STOR-14): `#S` is part of the standard boot too (a disk-less
+# boot prints one line and goes on).
+dev = ["exec", "bootchain", "ether", "ip", "sd"]
 
 [qemu]
 machine = "virt,gic-version=2"

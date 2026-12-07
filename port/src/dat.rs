@@ -51,6 +51,11 @@ pub const DEV_CAP: usize = 10;
 /// registry rune 'D', the donor devssl.c — pushssl hard-codes #D).
 /// The qid paths carry the donor's QID(c,y)=(c<<5)|y layout.
 pub const DEV_SSL: usize = 11;
+/// devsd — the storage device `#S` (plan 13-01, STOR-14; the registry
+/// rune 'S', the donor devsd.c — `sdF<n>/data`).  Attached only under the
+/// dev_sd config key (namec's registry arm); the qid path packs the
+/// donor's four fields: type, partition index, unit, controller letter.
+pub const DEV_SD: usize = 12;
 
 /// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
 /// two bits are an access-MODE field (not a bit set); the upper bits are

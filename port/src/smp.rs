@@ -352,10 +352,11 @@ pub fn prepare_block() {
 /// | 70 | `PageAlloc` | the Roaring frame pools |
 /// | 80 | `HeapAlloc` | the global heap — above every lock that may allocate while held |
 /// | 90 | `NetIrq` | IRQ-path net state (INGRESS, NET_WAITERS, PENDING_WAKES) |
+/// | 91 | `BlkIrq` | IRQ-path block state (devsd's `XFER`: a unit's owner, waiters, completion) |
 /// | 100 | `Console` | the console/UART leaf lock — never acquires anything |
 ///
-/// HeapAlloc at 80 — above PageAlloc and below only NetIrq/Console, which
-/// never allocate — is what lets a Roaring container upgrade allocate from
+/// HeapAlloc at 80 — above PageAlloc and below only NetIrq/BlkIrq/Console,
+/// which never allocate — is what lets a Roaring container upgrade allocate from
 /// the heap while PAGE_ALLOC (70) is held.  The heap does reach back into
 /// the page allocator, for an extent (`globalalloc.rs`: since 2026-11-29
 /// the heap grows, where the architecture publishes an extent supplier),
@@ -383,6 +384,9 @@ pub enum LockRank {
     PageAlloc = 70,
     HeapAlloc = 80,
     NetIrq = 90,
+    /// Plan 13-01 (STOR-14): the block device's IRQ-path transfer state —
+    /// above NetIrq so neither handler nests the other's locks.
+    BlkIrq = 91,
     Console = 100,
 }
 

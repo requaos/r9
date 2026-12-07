@@ -92,6 +92,13 @@ pub mod rc4;
 pub mod devssl;
 #[forbid(unsafe_code)]
 pub mod devroot;
+// devsd (plan 13-01, STOR-14) — the storage device `#S`, a semantics port
+// of Harvey's devsd.c over the arch side's block driver (virtio-blk).
+// Compiles everywhere; the namec registry arm is cfg(dev_sd)-gated, so a
+// config serves the device by declaring `sd` — and until the arch side
+// publishes a driver the tree it attaches carries no unit.
+#[forbid(unsafe_code)]
+pub mod devsd;
 // elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
 // read into the image table.  Pure safe code.
 #[forbid(unsafe_code)]
@@ -284,6 +291,16 @@ mod devssl_tests;
 // std while port::console keeps its unsafe-free forbid attribute.
 #[cfg(test)]
 mod console_tests;
+// The virtio-blk transport's pins (13-01, STOR-14) live at the crate root
+// for the same reason: the logged mock memory and the device-side
+// completion need std while port::virtio keeps its forbid attribute.
+#[cfg(test)]
+mod virtio_blk_tests;
+// The devsd pins (13-01, STOR-14) live at the crate root for the same
+// reason: the RAM-disk mock driver and the stub block/wake hooks need
+// alloc/std while port::devsd keeps its unsafe-free forbid attribute.
+#[cfg(test)]
+mod devsd_tests;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 

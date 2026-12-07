@@ -62,7 +62,10 @@ load-address = '0xffffffff80200000'
 
 [config]
 platform = "q35"
-dev = ["exec", "bootchain", "ether", "ip", "churn", "cap"]
+# sd — 13-01 (STOR-14): `#S` is part of the standard boot, so every x86_64
+# gate kernel serves the storage device (the sd gate attaches a disk to
+# the packaged kernel-x64; a disk-less boot prints one line and goes on).
+dev = ["exec", "bootchain", "ether", "ip", "churn", "cap", "sd"]
 
 [qemu]
 machine = "q35"

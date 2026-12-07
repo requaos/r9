@@ -185,6 +185,7 @@ fn dev_dc(dev: usize) -> u8 {
         crate::dat::DEV_IP => b'I',
         crate::dat::DEV_CAP => 0xc2, // '¤' (the UTF-8 lead byte — a token, not a rune)
         crate::dat::DEV_SSL => b'D',
+        crate::dat::DEV_SD => b'S',
         _ => b'?',
     }
 }

@@ -47,6 +47,12 @@ undocumented_unsafe_blocks = "deny"
 # "churn"] in aarch64/lib/config_virtchurn.toml, 20-09) — the TOML and the
 # crate's first code uses (platform/virt/churngate.rs, the exit-tail heap
 # marker) land in the SAME commit; x86_64 declares it in its own crate.
+# dev_sd joins for the storage device (plan 13-01, STOR-14: dev = [...,
+# "sd"] in x86_64/lib/config_q35churnshell.toml and aarch64/lib/
+# config_virtshell.toml) — the TOML emission and port/src/namec.rs's '#S'
+# registry arm (the first code use) land in the SAME commit.  A profile
+# that declares `sd` declares `exec` too: the device's block/wake hooks
+# are registered by the exec bootstrap, and nothing else calls it.
 # q35 is predeclared for the x86_64 platform config (platform = "q35" in
 # x86_64/lib/config_q35.toml, 13-01) — the TOML emission is the first
 # appearance; the first kernel code use lands with the platform tree (13-02).
@@ -63,6 +69,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(dev_ip)',
     'cfg(dev_cap)',
     'cfg(dev_churn)',
+    'cfg(dev_sd)',
 ] }
 
 [profile.dev]

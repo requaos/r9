@@ -9,6 +9,13 @@
 //! is net-specific beyond the 12-byte header model, so virtio-blk/rng plug
 //! into the same machinery later.
 //!
+//! virtio-blk is the second consumer (plan 13-01, STOR-14): the one
+//! negotiation machine takes its accept mask as a parameter
+//! ([`negotiate_with`]; the net's [`negotiate`] passes the D-03 mask), and
+//! the block section at the end of this file holds the §5.2 feature bits,
+//! the device-config readers and [`BlkQueue`], a one-request queue over
+//! the same [`RingMem`] seam.  The net [`Ring`] does not move.
+//!
 //! Everything is pure safe Rust over indices plus two narrow volatile
 //! seams: [`CommonCfg`] (the common/device config registers) and
 //! [`RingMem`] (descriptor/avail/used ring memory + the notify register).
@@ -276,13 +283,25 @@ impl FeatureMask {
     }
 }
 
-/// The §3.1.1 init sequence through FEATURES_OK: reset (write 0, wait for
-/// the read-back 0), ACKNOWLEDGE, DRIVER, the two-window feature read, the
-/// accepted-subset write (exactly MAC|STATUS low + VERSION_1 high, D-03),
-/// FEATURES_OK with the re-read check.  Queue setup and DRIVER_OK are the
-/// caller's later steps (queue_enable LAST; DRIVER_OK before any notify).
-/// A device without VERSION_1 is rejected loudly and left FAILED (D-03).
+/// The net consumer's negotiation: the §3.1.1 machine
+/// ([`negotiate_with`]) with the locked D-03 mask — exactly MAC|STATUS low
+/// and VERSION_1 high, and NOTHING else.  The bytes this writes are the
+/// ones it wrote before the mask became a parameter; virtio_tests pins
+/// them.
 pub fn negotiate(cfg: &impl CommonCfg) -> Result<FeatureMask> {
+    negotiate_with(cfg, FeatureMask { lo: ACCEPT_LO, hi: ACCEPT_HI })
+}
+
+/// The §3.1.1 init sequence through FEATURES_OK with the caller's accept
+/// mask (plan 13-01: the one machine for every consumer — the net's D-03
+/// mask and virtio-blk's FLUSH|CONFIG_WCE|RO both ride it): reset (write
+/// 0, wait for the read-back 0), ACKNOWLEDGE, DRIVER, the two-window
+/// feature read, the accepted-subset write (offered ∩ want in the low
+/// window, VERSION_1 alone in the high one), FEATURES_OK with the re-read
+/// check.  Queue setup and DRIVER_OK are the caller's later steps
+/// (queue_enable LAST; DRIVER_OK before any notify).  A device without
+/// VERSION_1 is rejected loudly and left FAILED (D-03's branch).
+pub fn negotiate_with(cfg: &impl CommonCfg, want: FeatureMask) -> Result<FeatureMask> {
     // Step 1: reset — write 0, then wait for the read-back 0 (§4.1.4.3.2:
     // the driver MUST NOT stop reading until the status reads 0).
     cfg.write8(CFG_DEVICE_STATUS, 0);
@@ -307,7 +326,7 @@ pub fn negotiate(cfg: &impl CommonCfg) -> Result<FeatureMask> {
         cfg.write8(CFG_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FAILED);
         return Err("virtio: VIRTIO_F_VERSION_1 not offered — legacy/transitional rejected");
     }
-    let accepted = FeatureMask { lo: offered_lo & ACCEPT_LO, hi: offered_hi & ACCEPT_HI };
+    let accepted = FeatureMask { lo: offered_lo & want.lo, hi: offered_hi & ACCEPT_HI };
     cfg.write32(CFG_DRIVER_FEATURE_SELECT, 0);
     cfg.write32(CFG_DRIVER_FEATURE, accepted.lo);
     cfg.write32(CFG_DRIVER_FEATURE_SELECT, 1);
@@ -901,4 +920,317 @@ pub struct Replenish {
 pub struct Posted {
     pub slot: u16,
     pub notified: bool,
+}
+
+// ---------------------------------------------------------------------------
+// virtio-blk — the transport's second consumer (plan 13-01, STOR-14): the
+// §5.2 feature bits, the device-config readers and the one-request queue.
+// Pure index logic over the RingMem seam, as the net Ring is.  The header
+// of record is Linux's uapi linux/virtio_blk.h (nixpkgs linux-headers
+// 6.0), which restates the virtio 1.x §5.2 numbers; the lines cited here
+// are its.
+// ---------------------------------------------------------------------------
+
+/// Feature bits (virtio_blk.h:34-49, §5.2.3).  The driver accepts FLUSH,
+/// CONFIG_WCE and RO when the device offers them, and nothing else beyond
+/// VERSION_1: not BLK_SIZE (a sector stays 512 bytes, the unit `capacity`
+/// is counted in), not TOPOLOGY, not DISCARD (Phase 13's engine decides
+/// those), not MQ (one queue).
+pub const VIRTIO_BLK_F_SIZE_MAX: u32 = 1;
+pub const VIRTIO_BLK_F_SEG_MAX: u32 = 2;
+pub const VIRTIO_BLK_F_RO: u32 = 5;
+pub const VIRTIO_BLK_F_FLUSH: u32 = 9;
+pub const VIRTIO_BLK_F_CONFIG_WCE: u32 = 11;
+
+/// The virtio-blk accept mask, low window: FLUSH | CONFIG_WCE | RO.
+/// VERSION_1 rides the negotiation machine itself, as for the net.
+pub const BLK_ACCEPT_LO: u32 =
+    (1 << VIRTIO_BLK_F_FLUSH) | (1 << VIRTIO_BLK_F_CONFIG_WCE) | (1 << VIRTIO_BLK_F_RO);
+
+/// Request types (virtio_blk.h:136-145, §5.2.6.1): IN reads data, OUT
+/// writes it, FLUSH pushes the device's cache to the medium.
+pub const VIRTIO_BLK_T_IN: u32 = 0;
+pub const VIRTIO_BLK_T_OUT: u32 = 1;
+pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
+
+/// The device's status byte (virtio_blk.h:198-200).
+pub const VIRTIO_BLK_S_OK: u8 = 0;
+pub const VIRTIO_BLK_S_IOERR: u8 = 1;
+pub const VIRTIO_BLK_S_UNSUP: u8 = 2;
+
+/// A sector, in bytes: the unit of `capacity` and of a request's sector
+/// field while BLK_SIZE is not negotiated (§5.2.4, §5.2.6.1).
+pub const BLK_SECTOR: u32 = 512;
+/// The most sectors one request carries: one 4 KiB page a request (the
+/// arch side's bounce page).
+pub const BLK_MAX_SECTORS: u32 = 8;
+/// The queue index: virtio-blk without MQ has exactly one (§5.2.2).
+pub const VIRTIO_BLK_QUEUE: u16 = 0;
+
+// The request header on its page (virtio_blk.h:166-173 — type, the
+// reserved word, the sector — little-endian) and the status byte after it.
+const BLK_HDR_LEN: usize = 16;
+const BLK_HDR_OFF_TYPE: usize = 0;
+const BLK_HDR_OFF_RESERVED: usize = 4;
+const BLK_HDR_OFF_SECTOR: usize = 8;
+const BLK_STATUS_OFF: usize = 16;
+
+// Device configuration offsets (virtio_blk.h:7-31, §5.2.4): every field is
+// little-endian and present only under its feature bit.
+const BLK_CFG_CAPACITY: usize = 0; // le64
+const BLK_CFG_SIZE_MAX: usize = 8; // le32, VIRTIO_BLK_F_SIZE_MAX
+const BLK_CFG_WCE: usize = 32; // u8, VIRTIO_BLK_F_CONFIG_WCE
+
+// The one request chain's descriptor indices.
+const DESC_HEADER: u16 = 0;
+const DESC_DATA: u16 = 1;
+const DESC_STATUS: u16 = 2;
+
+impl FeatureMask {
+    /// Is feature bit `feature` (0..31) accepted?
+    pub fn has(&self, feature: u32) -> bool {
+        self.lo & (1 << feature) != 0
+    }
+}
+
+/// The device configuration this driver reads (§5.2.4): the capacity in
+/// sectors and, under their feature bits, the largest data descriptor the
+/// device takes and its writeback byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlkConfig {
+    /// Capacity in 512-byte sectors (blk_size is never negotiated).
+    pub capacity: u64,
+    /// The largest data descriptor the device takes (F_SIZE_MAX); None
+    /// when the bit is not negotiated and no bound is stated.
+    pub size_max: Option<u32>,
+    /// The writeback byte as the device had it (F_CONFIG_WCE); None when
+    /// the bit is not negotiated.
+    pub writeback: Option<u8>,
+}
+
+/// Read the device configuration AFTER negotiation (§4.1.4.3.1: a device
+/// reports only the fields whose feature bits were accepted).  Every
+/// field is assembled from byte reads — the status byte of the header page
+/// is read the same way, and no access here is wider than a byte.
+pub fn blk_read_config(cfg: &impl CommonCfg, negotiated: &FeatureMask) -> BlkConfig {
+    let r32 = |at: usize| {
+        let mut v = 0u32;
+        for i in 0..4 {
+            v |= u32::from(cfg.read8(at + i)) << (8 * i);
+        }
+        v
+    };
+    let capacity = u64::from(r32(BLK_CFG_CAPACITY)) | (u64::from(r32(BLK_CFG_CAPACITY + 4)) << 32);
+    BlkConfig {
+        capacity,
+        size_max: negotiated.has(VIRTIO_BLK_F_SIZE_MAX).then(|| r32(BLK_CFG_SIZE_MAX)),
+        writeback: negotiated.has(VIRTIO_BLK_F_CONFIG_WCE).then(|| cfg.read8(BLK_CFG_WCE)),
+    }
+}
+
+/// Write the writeback byte (F_CONFIG_WCE): 0 is write-through — a write
+/// the device has completed has reached the medium, and no flush follows
+/// it (§5.2.6.3 makes the flush a request only a caching device needs).
+pub fn blk_set_writeback(cfg: &impl CommonCfg, writeback: u8) {
+    cfg.write8(BLK_CFG_WCE, writeback);
+}
+
+/// One request: its type ([`VIRTIO_BLK_T_IN`], [`VIRTIO_BLK_T_OUT`] or
+/// [`VIRTIO_BLK_T_FLUSH`]) and the first sector it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlkReq {
+    pub typ: u32,
+    pub sector: u64,
+}
+
+/// The one-request virtio-blk queue.  Descriptor 0 is the request header
+/// (NEXT), 1 the data (NEXT, and WRITE for IN), 2 the one-byte status
+/// (WRITE); a FLUSH chains the header straight to the status, so a
+/// zero-length data descriptor is never offered.  One request is
+/// outstanding at a time: the arch side's slot page is the only data
+/// buffer and `#S` holds one transfer at a time per unit (devsd's
+/// per-unit owner), so a second slot would have no issuer.
+pub struct BlkQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    /// The page holding the request header (bytes 0..16) and the status
+    /// byte (byte 16; byte 17 is spare).
+    hdr: M,
+    qsize: u16,
+    /// The outstanding request: (data byte count, whether the device
+    /// writes the data) — the used-length check's input.
+    outstanding: Option<(u32, bool)>,
+    /// What we last stored to avail->idx (u16 wrap at 2^16).
+    avail_idx: u16,
+    /// Our used-drain position.
+    last_used: u16,
+}
+
+impl<M: RingMem> BlkQueue<M> {
+    /// Build the queue over four pre-carved ZEROED memory regions (desc
+    /// 16×qsize bytes, avail 6+2×qsize, used 6+8×qsize — §2.7's alignments
+    /// are the arch side's problem — and the header/status page).
+    /// `hdr_pa` is that page's physical address, `data_pa` the slot page's.
+    pub fn new(
+        desc: M,
+        avail: M,
+        used: M,
+        hdr: M,
+        qsize: u16,
+        hdr_pa: u64,
+        data_pa: u64,
+    ) -> Result<BlkQueue<M>> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio: bad queue size (want a power of two in 2..=256)");
+        }
+        let queue = BlkQueue {
+            desc,
+            avail,
+            used,
+            hdr,
+            qsize,
+            outstanding: None,
+            avail_idx: 0,
+            last_used: 0,
+        };
+        let hb = DESC_HEADER as usize * DESC_STRIDE;
+        queue.desc.write_u64(hb + DESC_OFF_ADDR, hdr_pa);
+        queue.desc.write_u32(hb + DESC_OFF_LEN, BLK_HDR_LEN as u32);
+        queue.desc.write_u16(hb + DESC_OFF_FLAGS, DESC_F_NEXT);
+        queue.desc.write_u16(hb + DESC_OFF_NEXT, DESC_DATA);
+        let db = DESC_DATA as usize * DESC_STRIDE;
+        queue.desc.write_u64(db + DESC_OFF_ADDR, data_pa);
+        queue.desc.write_u16(db + DESC_OFF_NEXT, DESC_STATUS);
+        let sb = DESC_STATUS as usize * DESC_STRIDE;
+        queue.desc.write_u64(sb + DESC_OFF_ADDR, hdr_pa + BLK_STATUS_OFF as u64);
+        queue.desc.write_u32(sb + DESC_OFF_LEN, 1);
+        queue.desc.write_u16(sb + DESC_OFF_FLAGS, DESC_F_WRITE);
+        queue.desc.write_u16(sb + DESC_OFF_NEXT, 0);
+        // The driver wants interrupts: leave Rnointerrupt clear in
+        // avail.flags (ethervirtio.c's `q->avail->flags &= ~Rnointerrupt`).
+        queue.avail.write_u16(AVAIL_OFF_FLAGS, 0);
+        Ok(queue)
+    }
+
+    fn qmask(&self) -> u16 {
+        self.qsize - 1
+    }
+
+    /// The queue size accepted from the device at setup.
+    pub fn qsize(&self) -> u16 {
+        self.qsize
+    }
+
+    /// The queue's used-drain position (telemetry + tests).
+    pub fn last_used(&self) -> u16 {
+        self.last_used
+    }
+
+    /// Is a request outstanding?
+    pub fn is_outstanding(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
+    /// Post the one request: the header's bytes, the data descriptor's
+    /// direction and length, then the §2.7.13 publication sequence —
+    /// descriptor writes → avail-entry → fence(Release) → avail-idx store
+    /// → fence(Release) → used-flags read → notify.  `data_len` is 0 for a
+    /// FLUSH and otherwise 1..=8 whole sectors ([`BLK_MAX_SECTORS`]); the
+    /// device is untrusted, but so is a caller — a bad length is a loud
+    /// error before anything is published.  Returns whether the notify
+    /// write happened.
+    pub fn post(
+        &mut self,
+        req: BlkReq,
+        data_len: u32,
+        notify: &M,
+        notify_off: usize,
+    ) -> Result<bool> {
+        if self.outstanding.is_some() {
+            return Err("virtio-blk: a request is already outstanding");
+        }
+        let read = req.typ == VIRTIO_BLK_T_IN;
+        let flush = req.typ == VIRTIO_BLK_T_FLUSH;
+        if !read && !flush && req.typ != VIRTIO_BLK_T_OUT {
+            return Err("virtio-blk: unknown request type");
+        }
+        if flush != (data_len == 0) {
+            return Err("virtio-blk: only a FLUSH carries no data");
+        }
+        if !data_len.is_multiple_of(BLK_SECTOR) || data_len > BLK_MAX_SECTORS * BLK_SECTOR {
+            return Err("virtio-blk: a request carries 1..=8 whole sectors");
+        }
+        let hb = DESC_HEADER as usize * DESC_STRIDE;
+        self.desc.write_u16(hb + DESC_OFF_NEXT, if flush { DESC_STATUS } else { DESC_DATA });
+        if !flush {
+            let db = DESC_DATA as usize * DESC_STRIDE;
+            self.desc.write_u32(db + DESC_OFF_LEN, data_len);
+            self.desc
+                .write_u16(db + DESC_OFF_FLAGS, DESC_F_NEXT | if read { DESC_F_WRITE } else { 0 });
+        }
+        self.hdr.write_u32(BLK_HDR_OFF_TYPE, req.typ);
+        self.hdr.write_u32(BLK_HDR_OFF_RESERVED, 0);
+        self.hdr.write_u64(BLK_HDR_OFF_SECTOR, req.sector);
+        // The status sentinel (16 bits: the byte and its spare): a
+        // completion the device wrote nothing into cannot read as OK.
+        self.hdr.write_u16(BLK_STATUS_OFF, 0xFFFF);
+        // The avail entry names the chain's head.
+        let p = (self.avail_idx & self.qmask()) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, DESC_HEADER);
+        // §2.7.13 step 4: the device must see the descriptor table, the
+        // header and the avail ring entry before the idx update.
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        // §2.7.13.4.1: the idx must be visible before the suppression check.
+        self.used.fence(Ordering::Release);
+        let flags = self.used.read_u16(USED_OFF_FLAGS);
+        let mut notified = false;
+        if flags & USED_F_NO_NOTIFY == 0 {
+            notify.write_u16(notify_off, VIRTIO_BLK_QUEUE);
+            notified = true;
+        }
+        self.outstanding = Some((data_len, read));
+        Ok(notified)
+    }
+
+    /// Retire the request once the device has used it: None while a used
+    /// entry has not arrived (and when nothing is outstanding); otherwise
+    /// the §2.7.14 acquire side — used-idx read → fence(Acquire) → entry
+    /// reads — then the V5 validation and the status byte.  The entry must
+    /// name the chain's head, and its length is the status byte alone or,
+    /// for IN, the data and the status (devices report either).  A failed
+    /// validation is a device fault: Err with the entry consumed and
+    /// nothing outstanding (the caller retires the device, not the ring).
+    pub fn reap(&mut self) -> Option<Result<u8>> {
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        // §2.7.14: the entry contents are trusted only after an acquire
+        // barrier observing the idx advance.
+        self.used.fence(Ordering::Acquire);
+        let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(eoff);
+        let len = self.used.read_u32(eoff + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        let Some((data_len, read)) = self.outstanding else {
+            return Some(Err(
+                "virtio-blk: used-ring entry with no request outstanding (device fault)",
+            ));
+        };
+        self.outstanding = None;
+        if id != u32::from(DESC_HEADER) {
+            return Some(Err(
+                "virtio-blk: used-ring id is not the request's chain head (device fault)",
+            ));
+        }
+        if len != 1 && !(read && len == data_len + 1) {
+            return Some(Err(
+                "virtio-blk: used-ring len is neither the status byte nor the data and it (device fault)",
+            ));
+        }
+        Some(Ok((self.hdr.read_u16(BLK_STATUS_OFF) & 0xFF) as u8))
+    }
 }

@@ -29,7 +29,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use port::attach::{AttachError, Class, attach};
 use port::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_ROOT, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
+    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
 };
 use port::mcslock::LockNode;
 use port::namec::{self, NamecMode, PATHMAX};
@@ -409,6 +409,9 @@ fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             };
         }
         DEV_SSL => port::devssl::write(&mut chan, src.as_slice()),
+        // devsd (plan 13-01): the #S unit ctl takes `part`/`delpart`;
+        // `data` and the partitions take bytes at the offset.
+        DEV_SD => port::devsd::write(&mut chan, src.as_slice(), off),
         _ => Err("pwrite: unknown device"),
     };
     proc.fd_op_done(fd, chan);
@@ -454,6 +457,7 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         DEV_MNT => port::devmnt::read(&mut chan, dst.as_slice_mut(), off),
         DEV_CAP => port::devcap::read(&mut chan, dst.as_slice_mut(), off),
         DEV_SSL => port::devssl::read(&mut chan, dst.as_slice_mut(), off),
+        DEV_SD => port::devsd::read(&mut chan, dst.as_slice_mut(), off),
         _ => Err("pread: unknown device"),
     };
     proc.fd_op_done(fd, chan);

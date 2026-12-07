@@ -31,7 +31,7 @@
 
 use crate::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_SSL,
+    DEV_SD, DEV_SSL,
     DEV_ROOT, DEV_SRV,
 };
 use crate::mcslock::{Lock, LockNode};
@@ -116,6 +116,13 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // no separate boot profile joins (host pins are the substrate
         // evidence; the live encrypted proof is 19-08's -G gate).
         'D' => Ok(crate::devssl::attach()),
+        // '#S' — devsd (the storage device, plan 13-01/STOR-14; the donor
+        // devsd.c's `sdF<n>/data` over virtio-blk).  cfg-gated on the dev
+        // key like '#¤': a config declares `sd` in its [config] dev list
+        // to serve the device; the module compiles everywhere, and
+        // without the key '#S' errors "unknown # device".
+        #[cfg(dev_sd)]
+        'S' => crate::devsd::attach(spec),
         // '#M' — the boot-switch-gated in-kernel 9P2000.aead loopback mount
         // (SMP-13, D-28).  Dormant on every default boot: attach_root returns
         // the donor Enodev shape ("namec: unknown # device") when the exact
@@ -167,6 +174,7 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> Result<Chan> {
         DEV_IP => crate::devip::walk(c, comp),
         DEV_CAP => crate::devcap::walk(c, comp),
         DEV_SSL => crate::devssl::walk(c, comp),
+        DEV_SD => crate::devsd::walk(c, comp),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
         DEV_MNT => crate::devmnt::walk(c, comp),
@@ -444,6 +452,7 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
         DEV_IP => crate::devip::open(c, mode)?,
         DEV_CAP => crate::devcap::open(c, access)?,
         DEV_SSL => crate::devssl::open(c, access)?,
+        DEV_SD => crate::devsd::open(c, access)?,
         // Topen over the session (devmnt gets the FULL mode — it
         // masks the wire byte itself, OTRUNC included for the server to
         // refuse).
@@ -534,6 +543,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_IP => crate::devip::stat(c, sb),
         DEV_CAP => crate::devcap::stat(c, sb),
         DEV_SSL => crate::devssl::stat(c, sb),
+        DEV_SD => crate::devsd::stat(c, sb),
         // Tstat over the session (settime's stat of the /tmp mount).
         DEV_MNT => crate::devmnt::stat(c, sb),
         _ => Err("namec: chan with unknown device index"),

@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use port::attach::{AttachError, Class, attach};
 use port::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_ROOT, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
+    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
 };
 use port::fdgrp::FdGroup;
 use port::mcslock::LockNode;
@@ -399,6 +399,9 @@ fn sys_pwrite(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // (pushssl's "fd N" ctl verb resolves through the fd hook main
         // registers; data writes are the SSL-framed conversation).
         DEV_SSL => port::devssl::write(&mut chan, src.as_slice()),
+        // devsd (plan 13-01): the #S unit ctl takes `part`/`delpart`;
+        // `data` and the partitions take bytes at the offset.
+        DEV_SD => port::devsd::write(&mut chan, src.as_slice(), off),
         _ => Err("pwrite: unknown device"),
     };
     proc.fd_op_done(fd, chan);
@@ -511,6 +514,10 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         // devssl (20-15, the x86_64 arm): the #D listings, clone's
         // conversation number, and the decrypted data read.
         DEV_SSL => port::devssl::read(&mut chan, dst.as_slice_mut(), off),
+        // devsd (plan 13-01): the #S listings, a unit's ctl text, and
+        // `data`/partition bytes at the offset (streaming through the
+        // chan offset at -1).
+        DEV_SD => port::devsd::read(&mut chan, dst.as_slice_mut(), off),
         _ => Err("pread: unknown device"),
     };
     proc.fd_op_done(fd, chan);
