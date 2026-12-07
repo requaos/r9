@@ -346,6 +346,14 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     #[cfg(dev_ether)]
     platform::pci::bind_virtio_net();
 
+    // The disks' bind (plan 13-01, STOR-14, cfg(dev_sd)): the same window
+    // and the same discipline — each disk's whole bring-up runs with IRQs
+    // still masked, `#S`'s driver is published before any line can
+    // interrupt, and each ioapic::enable lands before sti.  A machine
+    // without a disk binds nothing and prints one line.
+    #[cfg(dev_sd)]
+    platform::pci::bind_virtio_blk();
+
     // Unmask LAST (the Phase-3 hazard, x86 edition): sti happens here,
     // once, after every handler the armed sources can fire exists in
     // the dispatch.  Any earlier unmask would hit an empty dispatch
@@ -872,6 +880,16 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         current: proc::pipe_current_pid,
         block: proc::pipe_block_current,
         wake: proc::pipe_wake,
+    });
+    // devsd's block/wake hooks (plan 13-01, STOR-14) under its own cfg: a
+    // process waiting for a disk's transfer parks through the same pair
+    // devpipe and devether use, and a pending note still takes it out.
+    #[cfg(dev_sd)]
+    port::devsd::set_hooks(port::devsd::SdHooks {
+        current: proc::pipe_current_pid,
+        block: proc::pipe_block_current,
+        wake: proc::pipe_wake,
+        note_pending: proc::note_pending,
     });
     #[cfg(dev_ip)]
     {

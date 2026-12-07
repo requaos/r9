@@ -1197,20 +1197,28 @@ impl<M: RingMem> BlkQueue<M> {
 
     /// Retire the request once the device has used it: None while a used
     /// entry has not arrived (and when nothing is outstanding); otherwise
-    /// the §2.7.14 acquire side — used-idx read → fence(Acquire) → entry
-    /// reads — then the V5 validation and the status byte.  The entry must
-    /// name the chain's head, and its length is the status byte alone or,
-    /// for IN, the data and the status (devices report either).  A failed
-    /// validation is a device fault: Err with the entry consumed and
-    /// nothing outstanding (the caller retires the device, not the ring).
+    /// the §2.7.14 acquire side — fence(Acquire), THEN the used-idx read
+    /// and the entry reads — then the V5 validation and the status byte.
+    /// The barrier comes before the idx read, not between it and the
+    /// entry: the caller has just read the device's ISR byte, and the
+    /// device wrote the entry and the idx before that byte.  Without the
+    /// barrier a weakly ordered CPU (aarch64) may perform the idx load
+    /// before the load that saw the ISR, read the old idx, answer "nothing
+    /// used" — and the waiter sleeps on for an interrupt that already
+    /// came (Linux's virtio_ring: "only get used array entries after they
+    /// have been exposed by host").  On x86 every load is ordered after
+    /// the one before it, and the fence is the compiler's alone.
+    /// The entry must name the chain's head, and its length is the status
+    /// byte alone or, for IN, the data and the status (devices report
+    /// either).  A failed validation is a device fault: Err with the entry
+    /// consumed and nothing outstanding (the caller retires the device,
+    /// not the ring).
     pub fn reap(&mut self) -> Option<Result<u8>> {
+        self.used.fence(Ordering::Acquire);
         let used_idx = self.used.read_u16(USED_OFF_IDX);
         if self.last_used == used_idx {
             return None;
         }
-        // §2.7.14: the entry contents are trusted only after an acquire
-        // barrier observing the idx advance.
-        self.used.fence(Ordering::Acquire);
         let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
         let id = self.used.read_u32(eoff);
         let len = self.used.read_u32(eoff + 4);

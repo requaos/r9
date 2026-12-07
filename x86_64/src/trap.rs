@@ -1022,6 +1022,13 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
         v if crate::platform::q35::pci::virtio_irq_vector() == Some(v) => {
             crate::platform::q35::pci::virtio_net_irq();
         }
+        // The virtio-blk disks' line (dev_sd builds): every disk's GSI is
+        // routed to the one vector the bind published — guarded the same
+        // way, on the published value alone.
+        #[cfg(dev_sd)]
+        v if crate::platform::q35::pci::virtio_blk_irq_vector() == Some(v) => {
+            crate::platform::q35::pci::virtio_blk_irq();
+        }
         _ => crate::iprintln!("unhandled IRQ {vector}"),
     }
     crate::platform::q35::lapic::eoi();
