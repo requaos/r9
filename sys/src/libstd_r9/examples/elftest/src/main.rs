@@ -68,6 +68,13 @@ mod raw {
     // The kernel reads a syscall's number from x0 and its arguments from the
     // stack, at sp+8 and on (aarch64/src/syscall.rs: `sargs`).  Each stub
     // below copies its arguments there, keeping sp 16-byte aligned.
+    /// A syscall of 1 argument, in the kernel's wire form.
+    ///
+    /// # Safety
+    ///
+    /// `nr` is the number of a syscall that takes 1 argument, and
+    /// each is a full-width word; the kernel reads them where this stub
+    /// lays them.
     #[unsafe(naked)]
     unsafe extern "C" fn sys1(nr: usize, a0: usize) -> isize {
         core::arch::naked_asm!(
@@ -79,6 +86,13 @@ mod raw {
         )
     }
 
+    /// A syscall of 2 arguments, in the kernel's wire form.
+    ///
+    /// # Safety
+    ///
+    /// `nr` is the number of a syscall that takes 2 arguments, and
+    /// each is a full-width word; the kernel reads them where this stub
+    /// lays them.
     #[unsafe(naked)]
     unsafe extern "C" fn sys2(nr: usize, a0: usize, a1: usize) -> isize {
         core::arch::naked_asm!(
@@ -91,6 +105,13 @@ mod raw {
         )
     }
 
+    /// A syscall of 3 arguments, in the kernel's wire form.
+    ///
+    /// # Safety
+    ///
+    /// `nr` is the number of a syscall that takes 3 arguments, and
+    /// each is a full-width word; the kernel reads them where this stub
+    /// lays them.
     #[unsafe(naked)]
     unsafe extern "C" fn sys3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
         core::arch::naked_asm!(
@@ -104,6 +125,13 @@ mod raw {
         )
     }
 
+    /// A syscall of 4 arguments, in the kernel's wire form.
+    ///
+    /// # Safety
+    ///
+    /// `nr` is the number of a syscall that takes 4 arguments, and
+    /// each is a full-width word; the kernel reads them where this stub
+    /// lays them.
     #[unsafe(naked)]
     unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
         core::arch::naked_asm!(
@@ -122,6 +150,8 @@ mod raw {
         let mut buf = [0u8; ERRMAX];
         let n = msg.len().min(ERRMAX - 1);
         buf[..n].copy_from_slice(&msg[..n]);
+        // SAFETY: EXITS takes the address of a NUL-terminated message;
+        // `buf` is this frame's, and its last byte stays the terminator.
         unsafe {
             sys1(nr::EXITS, buf.as_ptr() as usize);
         }
@@ -130,24 +160,33 @@ mod raw {
     }
 
     pub fn errstr(buf: &mut [u8]) {
+        // SAFETY: ERRSTR takes a buffer and its length; `buf` is the
+        // caller's, valid for the call.
         unsafe {
             sys2(nr::ERRSTR, buf.as_mut_ptr() as usize, buf.len());
         }
     }
 
     pub fn open(path: &[u8], mode: usize) -> isize {
+        // SAFETY: OPEN takes a NUL-terminated name and a mode; `path` is
+        // the caller's, terminated.
         unsafe { sys2(nr::OPEN, path.as_ptr() as usize, mode) }
     }
 
     pub fn close(fd: usize) -> isize {
+        // SAFETY: CLOSE takes a descriptor alone.
         unsafe { sys1(nr::CLOSE, fd) }
     }
 
     pub fn create(path: &[u8], mode: usize, perm: usize) -> isize {
+        // SAFETY: CREATE takes a NUL-terminated name, a mode and a
+        // permission; `path` is the caller's, terminated.
         unsafe { sys3(nr::CREATE, path.as_ptr() as usize, mode, perm) }
     }
 
     pub fn remove(path: &[u8]) -> isize {
+        // SAFETY: REMOVE takes a NUL-terminated name; `path` is the
+        // caller's, terminated.
         unsafe { sys1(nr::REMOVE, path.as_ptr() as usize) }
     }
 
@@ -158,30 +197,53 @@ mod raw {
     /// `path` is NUL-terminated, and `argv` is a NULL-terminated array of
     /// pointers to NUL-terminated strings, all in this process's memory.
     pub unsafe fn exec(path: &[u8], argv: *const *const u8) -> isize {
+        // SAFETY: the function's contract.
         unsafe { sys2(nr::EXEC, path.as_ptr() as usize, argv as usize) }
     }
 
+    /// `brk(2)`: the break moves to `addr`, and answers where it stands.
+    ///
+    /// # Safety
+    ///
+    /// The break is the heap's end: a caller that moves it over live
+    /// memory, or reads the heap past it, is undefined.  The kernel
+    /// refuses an address it cannot serve.
     pub unsafe fn brk(addr: usize) -> isize {
+        // SAFETY: BRK takes the address alone.
         unsafe { sys1(nr::BRK, addr) }
     }
 
+    /// `rfork(2)`: a new process.
+    ///
+    /// # Safety
+    ///
+    /// The call returns in two processes.  The caller's branch for the
+    /// child must hold what the flags left it, and end in an exit.
     pub unsafe fn rfork(flag: usize) -> isize {
+        // SAFETY: RFORK takes the flags alone.
         unsafe { sys1(nr::RFORK, flag) }
     }
 
     pub fn await_child(buf: &mut [u8]) -> isize {
+        // SAFETY: AWAIT takes a buffer and its length; `buf` is the
+        // caller's, valid for the call.
         unsafe { sys2(nr::AWAIT, buf.as_mut_ptr() as usize, buf.len()) }
     }
 
     pub fn rendezvous(tag: usize, value: usize) -> usize {
+        // SAFETY: RENDEZVOUS takes two full-width words.
         unsafe { sys2(nr::RENDEZVOUS, tag, value) as usize }
     }
 
     pub fn pread(fd: usize, buf: &mut [u8], offset: usize) -> isize {
+        // SAFETY: PREAD takes a descriptor, a buffer, its length and an
+        // offset; `buf` is the caller's, valid for the call.
         unsafe { sys4(nr::PREAD, fd, buf.as_mut_ptr() as usize, buf.len(), offset) }
     }
 
     pub fn pwrite(fd: usize, buf: &[u8], offset: usize) -> isize {
+        // SAFETY: PWRITE takes a descriptor, a buffer, its length and an
+        // offset; `buf` is the caller's, valid for the call.
         unsafe { sys4(nr::PWRITE, fd, buf.as_ptr() as usize, buf.len(), offset) }
     }
 }
