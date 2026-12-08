@@ -25,8 +25,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
 use port::Result;
-use port::dat::{Chan, DEV_MNT, DEV_ROOT, OREAD};
+use port::dat::{Chan, DEV_MNT, DEV_ROOT, ORDWR, OREAD};
 use port::devmnt::{self, Mnt, MntIo};
+use port::devpipe::{self, PipeHooks};
 use port::devroot;
 use port::mcslock::{Lock, LockNode};
 use port::namec::{self, NamecMode};
@@ -1016,6 +1017,151 @@ fn union_read_skips_a_mounted_member_whose_read_is_refused() {
         clunks.iter().all(|fid| !attach_fids.contains(fid)),
         "the table's fid was clunked: {clunks:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A mount over a real pipe (plan 13-01's deferred items 5 and 6: a mount
+// is named by the file its service was posted at, and the kernel's end of
+// the pipe leaves with the mount)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The scripted peer: the pipe's other end and the fake behind it.
+    static PEER: RefCell<Option<(Chan, FakeServer)>> = const { RefCell::new(None) };
+}
+
+/// The peer's turn, while the kernel side is parked on an empty pipe
+/// (devpipe's block hook): the one message waiting on the peer's end is
+/// read whole — the size, then the rest — answered by the fake, and the
+/// reply written back.  A park with nothing waiting comes back into this
+/// hook, which finds the slot borrowed and panics by that.
+fn peer_block() {
+    PEER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let (peer, fake) = slot.as_mut().expect("parked on a pipe with no peer installed");
+        let mut head = [0u8; 4];
+        let n = devpipe::read(peer, &mut head, u64::MAX).expect("the peer reads the size");
+        assert_eq!(n, 4, "the size prefix came whole");
+        let mut msg = head.to_vec();
+        msg.resize(u32::from_le_bytes(head) as usize, 0);
+        let n = devpipe::read(peer, &mut msg[4..], u64::MAX).expect("the peer reads the rest");
+        assert_eq!(n as usize + 4, msg.len(), "the message came whole");
+        let reply = fake.handle(&msg);
+        devpipe::write(peer, &reply, u64::MAX).expect("the peer writes the reply");
+    });
+}
+
+/// A fresh open pipe pair (data = end 0, data1 = end 1), both ORDWR —
+/// the sys_pipe shape.
+fn pipe_pair() -> (Chan, Chan) {
+    let dir = devpipe::attach();
+    let c0 = devpipe::walk(&dir, b"data").expect("walk data");
+    let c1 = devpipe::walk(&dir, b"data1").expect("walk data1");
+    let e0 = namec::open_chan(&c0, ORDWR).expect("open data");
+    let e1 = namec::open_chan(&c1, ORDWR).expect("open data1");
+    (e0, e1)
+}
+
+/// The pipes' hooks, once per process (set_hooks is once-only): the
+/// scripted peer above, woken by nobody.
+fn ensure_pipe_hooks() {
+    HOOKS_ONCE.call_once(|| {
+        devpipe::set_hooks(PipeHooks {
+            current: || 7,
+            block: peer_block,
+            wake: |_| {},
+            note_pending: || false,
+        });
+    });
+}
+static HOOKS_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// The server end, taken back for the test's own reads.
+fn take_peer() -> Chan {
+    PEER.with(|slot| slot.borrow_mut().take().expect("a peer is installed")).0
+}
+
+/// Plan 13-01's deferred item 5: a mount is named by the file its service
+/// was posted at.  The client's end is fversion'd over the pipe and
+/// mounted; the registry's end — a dup of the same pipe end, which never
+/// carried the session — is what opening `/srv/<name>` hands out, and it
+/// names the mount for cunmount: the entry is the session's, it leaves
+/// the table, and its chan — closed by the caller, as sys_unmount closes
+/// it — has clunked the attach fid.  Until 2026-12-08 the name was
+/// refused (`unmount: name not in union`) and the mount stood.
+#[test]
+fn unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid() {
+    ensure_pipe_hooks();
+    let (client, server) = pipe_pair();
+    let (_f, fids, clunked) = FakeServer::new();
+    PEER.with(|slot| *slot.borrow_mut() = Some((server, _f)));
+
+    // What mount(2) does over the service's file: fversion, attach.
+    let mut fd = client.dup();
+    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
+    let mnt = fd.mnt_session().expect("the fd carries the session");
+    let root = devmnt::attach(&mnt, b"").expect("attach the fake tree");
+    let attach_fid: Vec<u32> = fids.borrow().keys().copied().collect();
+    assert_eq!(attach_fid.len(), 1, "one attach fid server-side");
+
+    let slash = fixture_slash();
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MREPL).expect("the mount inserts");
+    let walked = namec::namec(b"/dir/top.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("top.txt through the mount");
+    assert_eq!(walked.dev, DEV_MNT);
+    // The syscall's own close of a chan it resolved and never installed.
+    namec::close_chan(&walked);
+    assert_eq!(
+        fids.borrow().keys().copied().collect::<Vec<_>>(),
+        attach_fid,
+        "the walked fid left with its chan"
+    );
+
+    // The service's name, as devsrv::open hands it out: the posted end's dup.
+    let posted = client.dup();
+    let session = devmnt::session_of(&posted).expect("the posted end names the session");
+    assert!(Arc::ptr_eq(&session, &mnt), "the session negotiated over this pipe end");
+    let removed = pg
+        .lock(&node)
+        .unmount(&tgt, Some(&posted), Some(&session))
+        .expect("unmount by the service's name");
+    // sys_unmount's closes: the mount's chans, then the two it resolved.
+    for c in &removed {
+        namec::close_chan(c);
+    }
+    namec::close_chan(&posted);
+    namec::close_chan(&tgt);
+
+    // The mount's chan and the point's own; nothing left server-side.
+    assert_eq!(removed.len(), 2, "the mount's chan, then the point's own");
+    assert!(
+        fids.borrow().is_empty(),
+        "the attach fid left with the mount: {:?}, clunked: {:?}",
+        fids.borrow(),
+        clunked.borrow()
+    );
+    let clunks = clunked.borrow().clone();
+    assert_eq!(clunks.last(), attach_fid.last(), "the last Tclunk is the attach fid's: {clunks:?}");
+    assert!(
+        namec::namec(b"/dir/top.txt", &slash, &slash, &pg, NamecMode::Open).is_err(),
+        "the mount stands"
+    );
+    assert_eq!(
+        namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
+            .expect("the fixture's /dir")
+            .dev,
+        DEV_ROOT,
+        "/dir is the fixture's again"
+    );
+
+    namec::close_chan(&fd);
+    namec::close_chan(&client);
+    let mut server = take_peer();
+    namec::close_chan(&mut server);
 }
 
 /// WR-06(b): read_all's cap discipline — a file of EXACTLY cap bytes

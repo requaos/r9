@@ -791,17 +791,29 @@ fn sys_unmount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     } else {
         None
     };
+    // The name's session is found BEFORE the group lock is taken (a pipe
+    // end's is read under the pipe's own lock).
+    let session = from.as_ref().and_then(port::devmnt::session_of);
     let pg = proc.pgrp.clone();
     let node = LockNode::new();
-    let mut guard = pg.lock(&node);
-    let result = guard.unmount(&tgt, from.as_ref());
-    drop(guard);
+    let result = {
+        let mut guard = pg.lock(&node);
+        guard.unmount(&tgt, from.as_ref(), session.as_ref())
+    };
+    // The mount's chans left the table: each is close-dispatched HERE,
+    // outside the group lock — a mount's Tclunk blocks (the donor's
+    // mountfree).  The resolved chans are never installed: theirs too.
+    if let Ok(removed) = &result {
+        for c in removed {
+            port::namec::close_chan(c);
+        }
+    }
     port::namec::close_chan(&tgt);
     if let Some(f) = &from {
         port::namec::close_chan(f);
     }
     match result {
-        Ok(()) => 0,
+        Ok(_) => 0,
         Err(msg) => err(proc, msg),
     }
 }

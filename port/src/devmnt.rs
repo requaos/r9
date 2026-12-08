@@ -1070,6 +1070,25 @@ fn rpc_data_cap(msize: u32) -> usize {
     (msize.min(TRANSPORT_MSG_MAX) - IOHDRSZ) as usize
 }
 
+/// The 9P session a chan carries to its server — cunmount's `f->to->mchan`
+/// (plan 13-01's deferred item 5): the mount fd's own, or, for a dup of
+/// the end a service was posted at — which never carried one, since the
+/// registry's chan was cloned before the mount negotiated — the session
+/// negotiated on that pipe end's wire.  sys_unmount hands it to the mount
+/// table's unmount, which names a mount by it; None for a chan that is no
+/// conversation.
+pub fn session_of(c: &Chan) -> Option<Arc<Mnt>> {
+    if let Some(mnt) = c.mnt_session() {
+        return Some(mnt);
+    }
+    if c.dev == DEV_PIPE
+        && let Some(pipe) = &c.pipe
+    {
+        return crate::devpipe::shared_mnt_session(pipe, c.qid.path);
+    }
+    None
+}
+
 /// sys_fversion's helper (donor sysfversion): negotiate over the fd's chan
 /// and park the session on it.  Idempotent on an established session (the
 /// donor's c->mux replay: answers from the stored negotiation).  `out` is

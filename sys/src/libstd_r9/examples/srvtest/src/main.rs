@@ -86,10 +86,10 @@
 //!     metadata, a directory's listing, the file removed — and a name
 //!     that is not there, in the kernel's words;
 //!   * sixty-four KiB each way, sixteen of the kernel's largest messages;
-//!   * `unmount(Some("/srv/srvtest"), "/mnt")` in the kernel's words, and
-//!     the mount standing — the gap, live: the donor's `cunmount` finds a
-//!     mounted tree by the file it was posted at, and the kernel's
-//!     matches the entry's own channel alone;
+//!   * `unmount(Some("/srv/srvtest"), "/mnt")` — the mount leaves by the
+//!     file its service was posted at, the donor's `cunmount` (plan
+//!     13-01's deferred item 5) — and the service mounts again over the
+//!     same pipe;
 //!   * `unmount(None, "/mnt")`, and `/mnt` the tree's no more;
 //!   * the posting dropped — `/srv` lists it no more — and the server's
 //!     read not returning: the kernel keeps its end of the pipe past the
@@ -1338,26 +1338,44 @@ fn srv_sixty_four() -> R {
     found
 }
 
-/// The gap, live: the donor's `cunmount` names a mounted tree by the file
-/// it was posted at, and r9's `Pgrp::unmount` matches the mount entry's
-/// own channel alone — so the name is refused, and the mount stands.
-/// Pinned as the kernel has it, until the owner's word.
+/// A mount leaves by the file its service was posted at — the donor's
+/// `cunmount` matches the mount against the name's chan (`f->to->mchan`:
+/// the service's file IS the conversation its mount was made over), and
+/// so does the kernel since plan 13-01's deferred item 5.  Until
+/// 2026-12-08 `Pgrp::unmount` matched the mounted chan's own identity
+/// alone: the name was refused and the mount stood.  The service then
+/// mounts again over the same pipe for the checks that follow — the
+/// session is the pipe's, one fid space for the server.
 fn srv_unmount_by_name() -> R {
-    with_service(|_| {
+    with_service(|held| {
         let by_name = unmount(Some(Path::new("/srv/srvtest")), Path::new("/mnt"));
-        let stands = fs::read_to_string("/mnt/hello").map(|hello| hello == HELLO);
+        let after = fs::read_to_string("/mnt/hello").map_err(|err| err.to_string());
+        let speaker = held.speaker.as_ref().expect("the service's end is in hand");
+        let again = mount(speaker.as_fd(), None, Path::new("/mnt"), MountFlags::MREPL, "");
+        let back = fs::read_to_string("/mnt/hello").map(|hello| hello == HELLO);
         let said = match &by_name {
             Ok(()) => "nothing: it was not refused".to_string(),
             Err(err) => err.to_string(),
         };
+        let gone = match &after {
+            Ok(_) => "it read".to_string(),
+            Err(why) => why.clone(),
+        };
+        let remounted = match &again {
+            Ok(()) => "nothing".to_string(),
+            Err(err) => err.to_string(),
+        };
         println!(
-            "srvtest: unmount(/srv/srvtest, /mnt) says `{said}`; /mnt/hello is still the service's: {stands:?}"
+            "srvtest: unmount(/srv/srvtest, /mnt) says `{said}`; /mnt/hello then reads: {gone}; \
+             mounted again over the same pipe, /mnt/hello is the service's: {back:?} ({remounted})"
         );
-        refuses(by_name, "", "unmount of the mount by the service's name")?;
+        go(by_name)?;
         want(
-            matches!(stands, Ok(true)),
-            format!("after the refused unmount, /mnt/hello reads {stands:?}"),
-        )
+            after.as_ref().is_err_and(|why| why.contains("does not exist")),
+            format!("after the unmount by name, /mnt/hello reads {after:?}"),
+        )?;
+        go(again)?;
+        want(matches!(back, Ok(true)), format!("mounted again, /mnt/hello reads {back:?}"))
     })
 }
 

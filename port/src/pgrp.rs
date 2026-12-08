@@ -64,6 +64,30 @@ fn same_point(a: &Chan, b: &Chan) -> bool {
     a.dev == b.dev && a.devno == b.devno && a.qid.path == b.qid.path
 }
 
+/// Whether a chain entry is the one a name stands for — the donor's
+/// cunmount, `eqchan(f->to, mounted, 1) || (f->to->mchan && eqchan(f->to->
+/// mchan, mounted, 1))`: the mounted chan's own identity, or the 9P
+/// session the name's chan speaks over (plan 13-01's deferred item 5: a
+/// service's posted file IS the conversation its mount was made over).
+fn names_entry(
+    entry: &Chan,
+    named: &Chan,
+    session: Option<&alloc::sync::Arc<crate::devmnt::Mnt>>,
+) -> bool {
+    if same_point(entry, named) {
+        return true;
+    }
+    session.is_some_and(|s| entry.mnt_session().is_some_and(|m| alloc::sync::Arc::ptr_eq(&m, s)))
+}
+
+/// A mount point's chans, the point's own first — what an unmount hands
+/// back for the caller's closes.
+fn chans_of(mp: MountPoint) -> Vec<Chan> {
+    let mut out = alloc::vec![mp.from];
+    out.extend(mp.chain.into_iter().map(|e| e.to));
+    out
+}
+
 impl Pgrp {
     pub fn new() -> Pgrp {
         Pgrp { mounts: Vec::new(), next_mountid: 1 }
@@ -162,31 +186,44 @@ impl Pgrp {
     }
 
     /// unmount(name, old) (9k cunmount): `from` None removes the whole
-    /// mount point; Some(chan) removes only the chain entry whose mounted
-    /// chan matches that identity.  Errors when nothing is mounted at
-    /// the target or the named entry is not in the union.
-    pub fn unmount(&mut self, target: &Chan, from: Option<&Chan>) -> Result<()> {
+    /// mount point; Some(chan) removes the one chain entry the name
+    /// stands for — its chan's identity, or the 9P session `session`
+    /// (the donor's `f->to->mchan`: a mount is named by the file its
+    /// service was posted at, whose chan is the server conversation
+    /// itself).  Errors when nothing is mounted at the target or the
+    /// named entry is not in the union.
+    ///
+    /// The mount's chans leave the table here and are RETURNED: the
+    /// caller close-dispatches each outside the group lock (the donor's
+    /// mountfree — a mount's Tclunk blocks, which that lock never
+    /// spans).  The point's own chan is among them when the point goes.
+    pub fn unmount(
+        &mut self,
+        target: &Chan,
+        from: Option<&Chan>,
+        session: Option<&alloc::sync::Arc<crate::devmnt::Mnt>>,
+    ) -> Result<Vec<Chan>> {
         let Some(i) = self.mounts.iter().position(|m| same_point(&m.from, target)) else {
             return Err("unmount: not a mount point");
         };
         match from {
-            None => {
-                self.mounts.remove(i);
-                Ok(())
-            }
+            None => Ok(chans_of(self.mounts.remove(i))),
             Some(c) => {
                 let mp = &mut self.mounts[i];
                 // The underlying-directory chain entry (mountid 0) is not
                 // removable by name — cunmount removes mounted chans.
-                let Some(j) = mp.chain.iter().position(|e| e.mountid != 0 && same_point(&e.to, c))
+                let Some(j) =
+                    mp.chain.iter().position(|e| e.mountid != 0 && names_entry(&e.to, c, session))
                 else {
                     return Err("unmount: name not in union");
                 };
-                mp.chain.remove(j);
+                let entry = mp.chain.remove(j);
                 if mp.chain.is_empty() {
-                    self.mounts.remove(i);
+                    let mut removed = chans_of(self.mounts.remove(i));
+                    removed.insert(0, entry.to);
+                    return Ok(removed);
                 }
-                Ok(())
+                Ok(alloc::vec![entry.to])
             }
         }
     }

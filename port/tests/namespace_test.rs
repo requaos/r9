@@ -556,31 +556,61 @@ fn unmount_removes_and_errors_on_never_mounted() {
     // (Amount — no final redirect) BEFORE taking the table lock (namec
     // consults the table itself — resolving under the held lock would
     // re-enter the mcslock).
-    let devpoint =
-        || namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget).unwrap();
+    let devpoint = || namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget).unwrap();
     let node = LockNode::new();
     let point = devpoint();
-    assert!(pg.lock(&node).unmount(&point, None).is_err(), "unmount of a never-mounted point must error");
+    assert!(
+        pg.lock(&node).unmount(&point, None, None).is_err(),
+        "unmount of a never-mounted point must error"
+    );
 
     bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("bind");
     assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_CONS);
 
     // Remove the named entry: the #c mount leaves the union; the
-    // underlying /dev is all that remains.
+    // underlying /dev is all that remains.  The mount's chan comes back
+    // for the caller's close (the donor's mountfree) — the #c root's
+    // identity, and nothing else: the point stays.
     let cons_root = namec::namec(b"#c", &slash, &slash, &pg, NamecMode::BindSource).unwrap();
     let point = devpoint();
-    pg.lock(&node).unmount(&point, Some(&cons_root)).expect("unmount the #c entry");
-    assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_ROOT,
-        "after unmount the underlying directory serves /dev again");
+    let removed =
+        pg.lock(&node).unmount(&point, Some(&cons_root), None).expect("unmount the #c entry");
+    assert_eq!(removed.len(), 1, "the named entry's chan alone");
+    assert_eq!(
+        (removed[0].dev, removed[0].devno, removed[0].qid.path),
+        (DEV_CONS, cons_root.devno, cons_root.qid.path),
+        "it is the #c root that was bound"
+    );
+    for c in &removed {
+        namec::close_chan(c);
+    }
+    assert_eq!(
+        resolve(&pg, &slash, "/dev/cons").unwrap().dev,
+        DEV_ROOT,
+        "after unmount the underlying directory serves /dev again"
+    );
 
     // The same unmount a second time errors (the entry is gone).
     let point = devpoint();
-    assert!(pg.lock(&node).unmount(&point, Some(&cons_root)).is_err(), "a removed entry errors on re-unmount");
+    assert!(
+        pg.lock(&node).unmount(&point, Some(&cons_root), None).is_err(),
+        "a removed entry errors on re-unmount"
+    );
 
     // Whole-point unmount (nil name): everything at /dev goes.
     bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("rebind");
     let point = devpoint();
-    pg.lock(&node).unmount(&point, None).expect("whole-point unmount");
+    let removed = pg.lock(&node).unmount(&point, None, None).expect("whole-point unmount");
+    // The point's own chan, then each member's: the #c entry and the
+    // underlying directory's.
+    let ident = |c: &Chan| (c.dev, c.devno, c.qid.path);
+    assert_eq!(removed.len(), 3, "the point's chan and both members'");
+    assert_eq!(ident(&removed[0]), ident(&point), "the point's own chan comes first");
+    assert_eq!(ident(&removed[1]), ident(&cons_root), "then the #c entry's");
+    assert_eq!(ident(&removed[2]), ident(&point), "then the underlying directory's");
+    for c in &removed {
+        namec::close_chan(c);
+    }
     assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_ROOT);
 }
 
