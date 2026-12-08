@@ -1646,6 +1646,19 @@ is empty), so all kernel counts are unchanged.  Measured on `3f6a2a2` by the ove
   (0 sites); `examples/srvtest` holds 4 unsafe blocks (calling `fork` ×2, `borrow_raw`,
   `from_raw_fd`).
 
+### Factotum delta — `examples/factotum` and `examples/factotumtest` (Phase 6, 2026-12-08; `06-01`)
+
+No kernel byte changed (`git diff 2dd55ae..286887b -- port/ x86_64/ aarch64/ riscv64/ crypto/ ds/`
+is empty) and no overlay file changed, so all kernel and overlay counts are unchanged
+(overlay remains 82 blocks / 37 fns / 6 impls / 1 extern block / 1 `global_asm!`).
+
+- **`examples/factotum` pure core (`src/lib.rs` and all 13 modules):** crate-level
+  `#![forbid(unsafe_code)]`, **0 sites**, zero external crates.io dependencies.
+- **`examples/factotum/src/main.rs` (thin r9 shell):** **1** `unsafe` block
+  (`main.rs:406`, calling `std::os::r9::fork` while the process is
+  single-threaded, documented with `// SAFETY:`).
+- **`examples/factotumtest`:** crate-level `#![forbid(unsafe_code)]`, **0 sites**.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

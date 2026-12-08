@@ -203,6 +203,27 @@ refuses, where the donor writes a length it cannot read back; and a
 negotiated msize under 24 — lib9p never answers the first, faults on the
 second and aborts on the third — are answered here.
 
+**`factotum` (plan 06-01, USER-05).**  The first real system daemon built
+against `libstd_r9` and `r9-9p`, pulled forward into Phase 6 by D-03.  Its
+pure core (`examples/factotum/src/lib.rs`, `#![forbid(unsafe_code)]`, zero
+crates.io dependencies, listed in `xtask/src/testuser.rs::USER_CORES`) holds
+Plan 9 DES (7-byte-stride overlapping `encrypt`/`decrypt`, `passtokey`,
+`des56to64`), SHA-1/HMAC-SHA1/`mkcap`, the `libauthsrv` wire codecs,
+`Nvrsafe`, `/net/cs` + `/lib/ndb/local` lookup, attribute lists, keyring,
+`pass`, `p9sk1` (client/server/`speakfor`/`mkserverticket`), `p9any` (v1
+server + v1/v2 client), `rpc`/`ctl`, and `FactotumFs<E: Env>` over
+`r9_9p::Handler` — pinned against Harvey's C as compiled over
+140,920 crypto/wire cases and 22,094 protocol/RPC commands with
+0 differences.  Its thin r9 shell (`examples/factotum/src/main.rs`) holds
+one `unsafe` block (`std::os::r9::fork` while single-threaded), opens
+`#¤/caphash`, posts `/srv/<svc>` (`0666 | OCEXEC | ORCLOSE`), isolates the
+daemon child (`RFNAMEG | RFNOTEG`, `#p/<pid>/ctl` `private`/`noswap`), and
+mounts `/mnt` `MBEFORE` in the parent before exiting 0.  On x86_64 it
+replaces Harvey's `/amd64/bin/hfactotum` in `cpu`, `auth`, `services`, and
+`tier` (`aarch64` waits for plan 09-14).  The example `factotumtest`
+(`#![forbid(unsafe_code)]`, 12 checks) is leg 4l of the x86_64 std gate
+(340 stages total).
+
 **Threads (plan 09-08, STD-04; the spawner's stack shared since plan
 09-16).**  `std::thread` and `thread_local!` work: a thread is a process
 the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — `RFSTACK` is

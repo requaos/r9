@@ -517,6 +517,28 @@ overlay:
   syscall, a control file — stays in the shell or in a module of its own
   behind `cfg(target_os = "r9")`, handed to `run` the way the streams
   are.
+- **`factotum` — the first real consumer of `libstd_r9` and `r9-9p`**
+  (`examples/factotum`, plan 06-01, `USER-05`, Phase 6 D-03): follows the
+  pure-core / thin-shell split.  The core (`src/lib.rs`, `#![forbid(unsafe_code)]`,
+  zero crates.io dependencies, listed in `USER_CORES`) implements FIPS 46-3 DES,
+  Plan 9's 7-byte-stride overlapping `encrypt`/`decrypt`, `passtokey`, `des56to64`,
+  SHA-1/HMAC-SHA1, Plan 9 `enc64`, `mkcap`, the `libauthsrv` wire structs,
+  `Nvrsafe`, `/net/cs` + `/lib/ndb/local` auth-server lookup, attribute lists,
+  the keyring, `pass`, `p9sk1` (client/server/`speakfor`/`mkserverticket` fallback),
+  `p9any` (v1 server + v1/v2 client), the `rpc`/`ctl` state machine, and
+  `FactotumFs<E: Env>` over `r9_9p::Handler` — oracle-pinned against Harvey's C
+  as compiled (140,920 crypto/wire cases and 22,094 protocol/RPC commands,
+  0 differences).  The thin r9 shell (`src/main.rs`) holds the crate's single
+  `unsafe` block (calling `std::os::r9::fork` while single-threaded): it opens
+  `#¤/caphash`, creates `io::pipe()`, posts `/srv/<svc>` (`0666 | OCEXEC | ORCLOSE`),
+  forks the daemon child (`RFNAMEG | RFNOTEG`, `#p/<pid>/ctl` `private` + `noswap`,
+  `r9_9p::serve`), mounts `/mnt` `MBEFORE` in the parent before exiting 0 so `rc`
+  scripts immediately see `/mnt/factotum/*`.  Replaces Harvey's `/amd64/bin/hfactotum`
+  across all four x86_64 manifests (`cpu`, `auth`, `services`, `tier`); `aarch64`
+  keeps Harvey's C binary until plan 09-14.  Exercised by `examples/factotumtest`
+  (std gate leg 4l, 12 checks; 340 stages total) and live end to end by
+  real `drawterm` (`p9 rc4_256 sha1`) -> `cpu -R` -> Rust `factotum` -> `#¤/caphash` /
+  `#¤/capuse` -> `rio` in `cargo xtask gate`.
 - **The build** (`cargo xtask std`): the overlay applied to
   `target/std-overlay/library`, `cargo rustc -Zbuild-std=std,panic_abort
   -Zbuild-std-features=compiler-builtins-mem` against it (the sources named
@@ -546,7 +568,10 @@ overlay:
   differ from the Harvey artifact's.  The chain image never staged
   Harvey's `wc` — the images that use one (`net`, `smpstress`,
   `services`) are other manifests — so it gains a `wc` and no gate's
-  `wc` changes.
+  `wc` changes.  Since plan 06-01, `compare_members` (`--compare-reference`)
+  accepts a `source = "rust"` entry with `replaces` when its kind and mode
+  match the reference entry, printing `r9-replaced:`; `/amd64/bin/hfactotum`
+  in `cpu`, `auth`, `services` and `tier` is the first live swap.
 
 ## userland — what the std needs from the kernel (Phase 9, plans 09-02 to 09-05)
 

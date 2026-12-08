@@ -172,6 +172,7 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 - [ ] **USER-02**: `rio` runs as a Rust binary and the golden gate reaches a rio session on q35 with it
 - [ ] **USER-03**: `upas` (mail send, filesystem and transport pieces needed by the system) runs as Rust binaries
 - [ ] **USER-05**: `auth/factotum` runs as a Rust binary (AC places it in Track P; Phase 4 depends on factotum, note N5; pulled forward into Phase 6 on 2026-11-29 as the std's first consumer — Phase 6's D-03 — and met there: Phase 12 inherits its completion)
+  *Progress 2026-12-08 (plan 06-01, branch `plan-06-01-factotum` `28197eb`..`286887b`, zero kernel bytes changed, awaiting owner landing word): x86_64 Rust `factotum` (`sys/src/libstd_r9/examples/factotum/`, `#![forbid(unsafe_code)]` core + thin r9 shell with one `unsafe` `fork` block) replaces Harvey's `/amd64/bin/hfactotum` across all four x86_64 manifests (`cpu`, `auth`, `services`, `tier`), pinned by host C oracles (140,920 crypto/wire + 22,094 protocol/RPC cases, 0 diffs) and verified live end to end across `cargo xtask gate` KVM/TCG (`drawterm` -> `cpu -R` -> Rust `factotum` -> `rio` + `-G`), `auth`, `services`, `tier1`, `smoke`, and `std` KVM/TCG (340 stages, leg 4l `factotumtest` 12 checks); `aarch64` stays on Harvey's C binary until plan 09-14 brings `libstd_r9` to `aarch64` (`06-01-SUMMARY.md`).*
 - [ ] **USER-06**: All remaining Harvey userland commands and the 35 libraries are ported or explicitly retired with a recorded reason, and the fallback manifest holds no C userland binary or library object except the named bootstrap set (Harvey's `6c`, `6a`, `6l` and classic APE); the system boots to rio (Track P gate, amended 2026-11-25 by the v3.0 documents)
 
 ### Storage Engine (guide Phase 6)
@@ -363,7 +364,7 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | USER-01 | Phase 12 | Pending |
 | USER-02 | Phase 12 | Pending |
 | USER-03 | Phase 12 | Pending |
-| USER-05 | Phase 12 | Pending |
+| USER-05 | Phase 12 (pulled forward to Phase 6, D-03) | In progress (x86_64 built and verified in 06-01 on branch `plan-06-01-factotum`; aarch64 waits for 09-14) |
 | USER-06 | Phase 12 | Pending |
 | STOR-01 | Phase 13 | Pending |
 | STOR-02 | Phase 13 | Pending |

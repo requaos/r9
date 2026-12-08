@@ -1,0 +1,86 @@
+Plan 06-01 — RED evidence, host oracles, and thirteen mutations
+================================================================
+
+Kept with the plan's summary (`06-01-SUMMARY.md`).  Every excerpt below was read
+verbatim from its saved evidence file under `target/ap-debug/p6-01/` (checked by
+`apply-06-01-records.py`).  No mutation was committed; each was applied, verified
+by SHA-256 change, rebuilt, caught failing, and restored to its original SHA-256,
+followed by a clean green control.
+
+== 1. Step 1 RED before `compare_members` accepted `r9-replaced:` entries
+
+Evidence: `target/ap-debug/p6-01/red-compare-members.log` — unit test
+`image::tests::compare_members_allows_r9_replaced_members_matching_kind_and_mode`
+run against `xtask/src/image.rs` before the Step 1 fix:
+
+    test image::tests::compare_members_allows_r9_replaced_members_matching_kind_and_mode ... FAILED
+    called `Result::unwrap()` on an `Err` value: "image amd64/cpu differs from the reference member list (D-29):\n  changed: amd64/bin/hfactotum (size Some(900) != reference Some(100))\n  changed: amd64/bin/hfactotum (sha256 Some(\"rust-sha\") != reference harvey-sha)"
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 172 filtered out; finished in 0.00s
+
+== 2. Step 1 crypto and wire oracle (140,920 cases, 0 diffs) and five mutations
+
+Evidence: `target/ap-debug/p6-01/oracle/mut-s1.out` — 14 verbatim Harvey C files
+in `oracle/donor/` (`crypt.c`, `des.c`, `passtokey.c`, `convT2M.c`, `convM2T.c`,
+`convTR2M.c`, `convM2TR.c`, `convA2M.c`, `convM2A.c`, `nvcsum.c`, `hmac.c`,
+`sha1.c`, `sha1block.c`, `u64.c`, plus `convAI2M` from `factotum/util.c` in
+`harness.c`) compiled with gcc against `examples/factotum`'s `des`, `cap` and
+`wire` modules (88 golden vectors in `examples/factotum/tests/donor_crypto.txt`):
+
+    MUT des-stride-8: sha 8cc6a4e483->106d2d3d08 | unit failed=3 | oracle diffs=43,851
+    MUT passtokey-no-space-pad: sha 8cc6a4e483->1a1dee4052 | unit failed=2 | oracle diffs=3,504
+    MUT des56to64-no-parity: sha 8cc6a4e483->e8d76907d4 | unit failed=2 | oracle diffs=14,996
+    MUT conva2m-be-id: sha 18c24c8e00->5bdfb9bc5e | unit failed=2 | oracle diffs=5,949
+    MUT mkcap-swap-hmac: sha efd43a1a40->9cb111f85d | unit failed=1 | oracle diffs=n/a (unit-only)
+    CLEAN CONTROL: unit OK | cases: 140920; differences: 0; breakdown: {'P': 20013, 'K': 15061, 'B': 15000, 'E': 28940, 'T': 15000, 'R': 10000, 'A': 10000, 'N': 6950, 'U': 6950, 'H': 8006, 'I': 5000}
+
+== 3. Step 2 protocol, attribute and RPC oracle (22,094 commands, 0 diffs) and five mutations
+
+Evidence: `target/ap-debug/p6-01/oracle-proto/compare-final.out` and
+`target/ap-debug/p6-01/oracle-proto/mut-s2.out` — 23 verbatim Harvey C files plus
+`dat.h` in `oracle-proto/donor/` (`attr.c`, `rpc.c`, `p9any.c`, `p9sk1.c`,
+`pass.c`, `log.c`, `confirm.c`, `tokenize.c`, `util.c`, plus `libauthsrv`/`libsec`/`libc`
+codecs, and `keylist`/`protolist`/`readlist` from `fs.c` in `harness.c`) compiled
+with gcc against `examples/factotum`'s core (512 golden rows preserved in
+`examples/factotum/tests/donor_proto.txt`):
+
+    MUT ctl-leak-password: sha 9de6ad14e696->33d3adc21414 unit_failed=2 oracle=[cases: 22094; differences: 250; breakdown: {'ATTR_PARSE': 4011, 'ATTR_SORT': 3511, 'ATTR_SET': 3536, 'ATTR_MATCH': 4036, 'RESET': 317, 'CTL_W': 904, 'CTL_R': 310, 'FID_OPEN': 637, 'RPC_R': 1119, 'RPC_W': 2117, 'FID_CLOSE': 2, 'AS_ADD': 576, 'RELAY': 984, 'AS_ONLINE': 1, 'RELAY_CORRUPT': 14, 'LOG_R': 6, 'CONFIRM_W': 6, 'NEEDKEY_W': 3, 'PROTO_R': 4}]
+    MUT p9sk1-skip-tchal: sha 61c68972e422->da84dd32b148 unit_failed=2 oracle=[n/a]
+    MUT p9sk1-skip-cchal: sha 61c68972e422->3afd3ad6ebeb unit_failed=1 oracle=[n/a]
+    MUT dmexcl-ignore-inuse: sha e27aeacbe7ee->d63bf3df6623 unit_failed=1 oracle=[n/a]
+    MUT matchattr-require-role: sha dadb67d72ec4->a50438f15914 unit_failed=3 oracle=[cases: 22094; differences: 1462; breakdown: {'ATTR_PARSE': 4011, 'ATTR_SORT': 3511, 'ATTR_SET': 3536, 'ATTR_MATCH': 4036, 'RESET': 317, 'CTL_W': 904, 'CTL_R': 310, 'FID_OPEN': 637, 'RPC_R': 1119, 'RPC_W': 2117, 'FID_CLOSE': 2, 'AS_ADD': 576, 'RELAY': 984, 'AS_ONLINE': 1, 'RELAY_CORRUPT': 14, 'LOG_R': 6, 'CONFIRM_W': 6, 'NEEDKEY_W': 3, 'PROTO_R': 4}]
+    CLEAN_CONTROL: unit_rc=0 oracle=[cases: 22094; differences: 0; breakdown: {'ATTR_PARSE': 4011, 'ATTR_SORT': 3511, 'ATTR_SET': 3536, 'ATTR_MATCH': 4036, 'RESET': 317, 'CTL_W': 904, 'CTL_R': 310, 'FID_OPEN': 637, 'RPC_R': 1119, 'RPC_W': 2117, 'FID_CLOSE': 2, 'AS_ADD': 576, 'RELAY': 984, 'AS_ONLINE': 1, 'RELAY_CORRUPT': 14, 'LOG_R': 6, 'CONFIRM_W': 6, 'NEEDKEY_W': 3, 'PROTO_R': 4}]
+
+== 4. Step 3 guest mutation (`factotum` exiting before `mount` finishes, KVM)
+
+Evidence: `target/ap-debug/p6-01/mut-s3-exit-before-mount/verdict.txt` and
+`target/ap-debug/p6-01/mut-s3-exit-before-mount/guest.log` — parent `mount(...)`
+skipped in `examples/factotum/src/main.rs` (`sha f5b6b478e2b1->0f3d7e138a28`),
+rebuilt into the chain image and booted under KVM:
+
+    MUT exit-before-mount: sha f5b6b478e2b1->0f3d7e138a28 factotumtest: FAIL rc-mounted-factotum: read /mnt/facCAUGHT_RED: factotumtest: FAIL rc-mounted-factotum: read /mnt/fac
+    factotumtest: live Rust /bin/factotum over r9 9P, loopback TCP authsrv, and #¤/capuse
+    factotumtest: FAIL rc-mounted-factotum: read /mnt/factotum/proto: namec: does not exist (os errorQEMU: Terminated
+
+Restored to `f5b6b478e2b1`; clean `boot-r9-std-x64` passed all 340 stages under both KVM and TCG (`factotumtest: PASS 12 checks`).
+
+== 5. Step 4 live-gate mutations proving Rust `factotum` is the active `/amd64/bin/hfactotum`
+
+Evidence: `target/ap-debug/p6-01/s4-red-drawterm.log` — corrupting byte 0 of the
+`p9sk1` server authenticator in `examples/factotum/src/proto/p9sk1.rs`, rebuilding
+`cpu.paq`, and running `cargo xtask gate` under KVM (exit status 1):
+
+    drawterm-gate: stage ok — factotum-ok
+    drawterm-gate: stage ok — listen-17010
+    drawterm-gate: feed ok — XTEST password entry into the drawterm window (4194305)
+    drawterm-gate: GATE-FAIL rio-not-serving — no rio.<user>.<pid> + riowctl.<user>.<pid> pair in the serial /srv listing within the budget
+    GATE-FAIL rio-leg-failed (leg rio; capture /home/req/code/r9/target/ap-debug/wt-elf64-head/target/gate/4157228-1796750594/rio.log)
+
+Evidence: `target/ap-debug/p6-01/s4-red-auth.log` — malforming `ctl` key lines
+(`badkey ` instead of `key `) in `examples/factotum/src/keyring.rs`, rebuilding
+`auth.paq`, and running `nix run .#boot-r9-auth-x64` (exit status 1):
+
+    AUTH-FAIL p9sk1-norbertsmoke-r9-auth-x64: the sweep printed AUTH-FAIL — aborting (the failing leg is named on the wire)
+    error: composed auth gate FAILED (the driver named the stage on stderr; capture: /home/req/code/r9/target/ap-debug/p6-01/s4-red-auth/smoke-r9-auth.log)
+
+Both files were restored to their exact original SHA-256 before clean-worktree
+verification (`s4-clean/verdict.txt`: all 8 live gates rc=0).
