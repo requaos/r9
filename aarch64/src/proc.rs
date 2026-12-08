@@ -101,8 +101,9 @@ use crate::vm::{
 /// a longer file name short.  A name past the bound is cut on a
 /// character boundary, so it still reads as itself.
 pub const KNAMELEN: usize = port::namec::PATHMAX;
-/// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
-pub const ERRMAX: usize = 128;
+/// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers
+/// (port's: the swap ERRSTR(41) makes is written against it).
+pub const ERRMAX: usize = port::errstr::ERRMAX;
 /// Proc table size — how many processes may EXIST at once.  A dead
 /// process's slot goes back on the CPU that ran its exit (the sweep,
 /// `reap` → `free_dead_slot`), so a boot forks as many processes as it

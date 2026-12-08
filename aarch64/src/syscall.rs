@@ -2200,30 +2200,35 @@ fn sys_seek(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     }
 }
 
-/// ERRSTR(41): buf, n — copy the proc's errstr (NUL-terminated) into the
-/// user buffer, return 0.  libc's `%r` verb reads the errstr this way
-/// (rerrstr calls it twice) — the smoke's failure prints are its measured
-/// caller.
+/// ERRSTR(41): buf, n — the swap (the donor's `generrstr`,
+/// 9/port/sysproc.c:644; `port::errstr`): the proc's errstr goes out to
+/// the user buffer, NUL-terminated, and the buffer's own bytes become the
+/// errstr.  `werrstr(2)` is this call; an empty buffer takes the kernel's
+/// words away.  n of 0 is the donor's Ebadarg.  libc's `%r` verb reads
+/// the errstr this way (rerrstr calls it twice) — the smoke's failure
+/// prints are its measured caller.
 fn sys_errstr(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "errstr: bad argument block");
     };
     let (buf, n) = (args[0], args[1] & 0xffff_ffff); // n is a uint (width discipline)
+    if n == 0 {
+        return err(proc, "bad arg in system call");
+    }
     // The errstr buffer's validation + residency
     // (the cold-buffer class) are fused in the constructor.
     let mut dst = match UserSliceMut::new(proc, buf, n) {
         Ok(b) => b,
         Err(_) => return err(proc, "errstr: bad user buffer"),
     };
-    let cap = (n as usize).min(ERRMAX);
-    if cap == 0 {
-        return 0;
-    }
-    let src = proc.errstr;
-    let len = src.iter().position(|&b| b == 0).unwrap_or(ERRMAX).min(cap - 1);
-    let dst = dst.as_slice_mut();
-    dst[..len].copy_from_slice(&src[..len]);
-    dst[len] = 0;
+    errstr_swap(proc, dst.as_slice_mut())
+}
+
+/// The swap itself (the arm's part that needs no user memory): the
+/// kernel's words go out to `buf`, and `buf`'s own become the proc's.
+fn errstr_swap(proc: &mut Proc, buf: &mut [u8]) -> u64 {
+    let old = proc.errstr;
+    proc.errstr = port::errstr::generrstr(&old, buf);
     0
 }
 
@@ -2870,6 +2875,60 @@ mod noted_plan_tests {
             plan_noted(NSAVE, true, NUREG + 4, CHAIN, SP, PC, true),
             Err("noted: bad resume frame")
         );
+    }
+}
+
+#[cfg(test)]
+mod errstr_tests {
+    use super::errstr_swap;
+    use crate::proc::{PROC_TABLE, Proc, ProcState, free_dead_slot, test_support::mock_in_table};
+    use port::mcslock::LockNode;
+
+    /// The C string in a proc's errstr.
+    fn text(proc: &Proc) -> &str {
+        let e = &proc.errstr;
+        let n = e.iter().position(|&b| b == 0).unwrap_or(e.len());
+        core::str::from_utf8(&e[..n]).expect("the kernel's own words")
+    }
+
+    /// ERRSTR(41) is the donor's swap (`generrstr`, 9/port/sysproc.c:644)
+    /// — the arm's half over a proc of this test's own.  (The argument
+    /// block and the user buffer are x86_64's host pin's to make: the
+    /// aarch64 constructors pin frames, which the host has none of; the
+    /// live pin is swapstress's line in the swap gate.)
+    #[test]
+    fn errstr_swaps_the_users_words_for_the_kernels() {
+        let (slot, pid) = mock_in_table("terrstr");
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        let proc = table.procs[usize::from(slot)]
+            .as_mut()
+            .filter(|proc| proc.pid == pid)
+            .expect("the mock is in its slot");
+        proc.set_errstr("the kernel's words");
+        let mut buf = [0u8; 32];
+        buf[..12].copy_from_slice(b"user's words");
+        assert_eq!(errstr_swap(proc, &mut buf), 0);
+        assert_eq!(&buf[..19], b"the kernel's words\0");
+        assert_eq!(text(proc), "user's words");
+        // An empty buffer takes the kernel's words away (rerrstr's second
+        // call, the std's `cvt`: both zero theirs first).
+        let mut empty = [0u8; 32];
+        assert_eq!(errstr_swap(proc, &mut empty), 0);
+        assert_eq!(&empty[..13], b"user's words\0");
+        assert_eq!(text(proc), "");
+        // n bounds both ways.
+        let mut long = [b'x'; 128];
+        assert_eq!(errstr_swap(proc, &mut long), 0);
+        assert_eq!(text(proc).len(), 127);
+        let mut short = [0u8; 8];
+        assert_eq!(errstr_swap(proc, &mut short), 0);
+        assert_eq!(&short, b"xxxxxxx\0");
+        assert_eq!(text(proc), "");
+        // The mock's exit: its slot, the sweep's last step.
+        proc.state = ProcState::Moribund;
+        drop(table);
+        free_dead_slot(slot, pid);
     }
 }
 

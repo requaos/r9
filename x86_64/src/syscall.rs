@@ -1886,26 +1886,31 @@ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
 }
 
-/// ERRSTR(41): buf, n — copy the proc's errstr (NUL-terminated) into
-/// the user buffer, return 0.
+/// ERRSTR(41): buf, n — the swap (the donor's `generrstr`,
+/// 9/port/sysproc.c:644; `port::errstr`): the proc's errstr goes out to
+/// the user buffer, NUL-terminated, and the buffer's own bytes become the
+/// errstr.  `werrstr(2)` is this call; an empty buffer takes the kernel's
+/// words away.  n of 0 is the donor's Ebadarg.
 fn sys_errstr(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "errstr: bad argument block");
     };
     let (buf, n) = (args[0], args[1] & 0xffff_ffff); // n is a uint
+    if n == 0 {
+        return err(proc, "bad arg in system call");
+    }
     let mut dst = match UserSliceMut::new(proc, buf, n) {
         Ok(b) => b,
         Err(_) => return err(proc, "errstr: bad user buffer"),
     };
-    let cap = (n as usize).min(ERRMAX);
-    if cap == 0 {
-        return 0;
-    }
-    let src = proc.errstr;
-    let len = src.iter().position(|&b| b == 0).unwrap_or(ERRMAX).min(cap - 1);
-    let dst = dst.as_slice_mut();
-    dst[..len].copy_from_slice(&src[..len]);
-    dst[len] = 0;
+    errstr_swap(proc, dst.as_slice_mut())
+}
+
+/// The swap itself (the arm's part that needs no user memory): the
+/// kernel's words go out to `buf`, and `buf`'s own become the proc's.
+fn errstr_swap(proc: &mut Proc, buf: &mut [u8]) -> u64 {
+    let old = proc.errstr;
+    proc.errstr = port::errstr::generrstr(&old, buf);
     0
 }
 
@@ -2809,6 +2814,67 @@ mod tests {
         assert_eq!(frame.bp, ERRSTR);
         // The user buffer holds the errstr, NUL-terminated.
         assert_eq!(&mock.buf[64..69], b"boom\0");
+    }
+
+    /// The C string in a mock proc's errstr.
+    fn errstr_of(proc: &crate::proc::Proc) -> &str {
+        let e = &proc.errstr;
+        let n = e.iter().position(|&b| b == 0).unwrap_or(crate::proc::ERRMAX);
+        core::str::from_utf8(&e[..n]).expect("the kernel's own words")
+    }
+
+    /// ERRSTR(41) is the donor's swap (`generrstr`, 9/port/sysproc.c:644):
+    /// the kernel's words go out to the buffer, and the buffer's own become
+    /// the errstr.  `werrstr(2)` is this call, and `rerrstr` and the std's
+    /// `cvt` ride it with an empty buffer — which takes the kernel's words
+    /// away, as a read that consumes.  Until 2026-12-08 the kernel copied
+    /// out alone: `werrstr`'s words never arrived, and a read error outlived
+    /// its reading.
+    #[test]
+    fn errstr_swaps_the_users_words_for_the_kernels() {
+        let mut mock = MockStack::new("terrstr");
+        // One ERRSTR call: the buffer at 64, n its length; the wire result.
+        let call = |mock: &mut MockStack, n: u64| -> u64 {
+            let mut frame = Ureg::zeroed();
+            frame.bp = ERRSTR;
+            frame.sp = mock.base();
+            mock.put(8, mock.base() + 64);
+            mock.put(16, n);
+            dispatch_proc(frame.bp, &mut frame, mock.proc());
+            frame.ax
+        };
+        // The words swap both ways.
+        mock.proc().set_errstr("the kernel's words");
+        mock.buf[64..].fill(0);
+        mock.buf[64..76].copy_from_slice(b"user's words");
+        assert_eq!(call(&mut mock, 32), 0);
+        assert_eq!(&mock.buf[64..83], b"the kernel's words\0");
+        assert_eq!(errstr_of(mock.proc()), "user's words");
+        // An empty buffer takes the kernel's words away (rerrstr's second
+        // call, the std's `cvt`: both zero theirs first).
+        mock.buf[64..].fill(0);
+        assert_eq!(call(&mut mock, 32), 0);
+        assert_eq!(&mock.buf[64..77], b"user's words\0");
+        assert_eq!(errstr_of(mock.proc()), "");
+        // Reading again with an empty buffer finds nothing.
+        mock.buf[64..].fill(0);
+        assert_eq!(call(&mut mock, 32), 0);
+        assert_eq!(&mock.buf[64..66], &[0, 0]);
+        assert_eq!(errstr_of(mock.proc()), "");
+        // n bounds both ways: ERRMAX takes ERRMAX-1 bytes of the user's
+        // text (the donor's `tmp[nbuf-1] = '\0'`), and a short buffer
+        // takes n-1 of the kernel's.
+        mock.buf[64..].fill(b'x');
+        assert_eq!(call(&mut mock, 128), 0);
+        assert_eq!(errstr_of(mock.proc()).len(), 127);
+        assert!(mock.proc().errstr[..127].iter().all(|&b| b == b'x'));
+        mock.buf[64..].fill(0);
+        assert_eq!(call(&mut mock, 8), 0);
+        assert_eq!(&mock.buf[64..72], b"xxxxxxx\0");
+        assert_eq!(errstr_of(mock.proc()), "");
+        // n of 0 is the donor's Ebadarg: -1, and those words.
+        assert_eq!(call(&mut mock, 0), -1i64 as u64);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
     }
 
     /// The arg-block window [sp, sp+8+8*arity) is validated BEFORE any

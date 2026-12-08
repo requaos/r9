@@ -103,6 +103,11 @@ pub mod devsd;
 // read into the image table.  Pure safe code.
 #[forbid(unsafe_code)]
 pub mod elf;
+// errstr (plan 13-01, its deferred items 2 and 4): the error string's
+// bound (ERRMAX), ERRSTR(41)'s swap (the donor's generrstr) and the words
+// a refused name is reported in (namelenerror).  Pure safe code.
+#[forbid(unsafe_code)]
+pub mod errstr;
 #[forbid(unsafe_code)]
 pub mod fdgrp;
 #[forbid(unsafe_code)]

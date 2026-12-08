@@ -188,6 +188,10 @@ proc stage_no_fault {name re} {
     global expect_out
     expect {
         -re $re { puts stderr "swap-r9: stage ok — $name" }
+        -re {swapstress: errstr\(2\) is a swap: false} {
+            puts stderr "swap-r9: FAIL ($name) — ERRSTR is not a swap in this kernel"
+            cleanup; exit 1
+        }
         -re {user fault: unresolvable.*name=swapstress|swapstress:.*(failed|mismatch|panicked)} {
             puts stderr "swap-r9: FAIL ($name) — swapstress faulted/failed early"
             cleanup; exit 1
@@ -200,6 +204,11 @@ proc stage_no_fault {name re} {
         timeout { puts stderr "swap-r9: FAIL ($name) — timed out"; cleanup; exit 1 }
     }
 }
+# errstr(2) is a swap (plan 13-01's deferred item 2, 2026-12-08): the words
+# of a refused call come out, words put in read back, and an empty buffer
+# takes the kernel's away.  Red until the kernel's ERRSTR swapped: the
+# line said `false`, and the program exited `errstr is not a swap`.
+stage_no_fault errstr-swap {swapstress: errstr\(2\) is a swap: true; the refused open said `[^`\r\n]+`; words put in read back: true; an empty buffer takes them away: true}
 stage_no_fault dirtied   {swapstress: dirtied [0-9]+ pages \(private=[0-9]+ shared=[0-9]+, half noise\)}
 stage_no_fault mid-swap  {swapstress: mid-swap: ([1-9][0-9]*)/([0-9]+) swap}
 stage_no_fault mid-zram  {swapstress: mid-swap: zram: bytes=([1-9][0-9]*) arenas=([1-9][0-9]*)}

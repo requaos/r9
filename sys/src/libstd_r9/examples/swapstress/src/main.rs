@@ -355,6 +355,35 @@ extern "C" fn main(argc: usize, _argv: *const *const u8) {
     let mut out = Out::new();
     let mut why = [0u8; raw::ERRMAX];
 
+    // errstr(2) is a swap (the donor's generrstr, 9/port/sysproc.c:644):
+    // the words of a failed call come out and the buffer's own go in —
+    // `werrstr(2)` rides it, and an empty buffer takes the kernel's words
+    // away.  Pinned live for plan 13-01's deferred item 2: until
+    // 2026-12-08 the kernel copied out alone, so words put in never read
+    // back.
+    {
+        let refused = raw::open(b"#c/no-such-file\0", OREAD) < 0;
+        let said = if refused { errstr(&mut why) } else { "" };
+        let mut mine = [0u8; raw::ERRMAX];
+        mine[..5].copy_from_slice(b"mine\0");
+        raw::errstr(&mut mine);
+        let mut back = [0u8; raw::ERRMAX];
+        raw::errstr(&mut back);
+        let read_back = &back[..4] == b"mine" && back[4] == 0;
+        let mut again = [0u8; raw::ERRMAX];
+        raw::errstr(&mut again);
+        let took = again[0] == 0;
+        let _ = write!(
+            out,
+            "swapstress: errstr(2) is a swap: {}; the refused open said `{said}`; words put in read back: {read_back}; an empty buffer takes them away: {took}\n",
+            refused && !said.is_empty() && read_back && took
+        );
+        out.flush();
+        if !(refused && !said.is_empty() && read_back && took) {
+            raw::exits(b"errstr is not a swap");
+        }
+    }
+
     // 1. Discover managed RAM from `#c/swap` (fallback: 4096 pages = 16 MiB).
     let mut status_buf = [0u8; 1024];
     let n = read_swap_status(&mut status_buf);
