@@ -1,7 +1,7 @@
-//! `srvtest` — `std::os::fd` over the kernel's descriptors, and
-//! `std::os::r9` over its name space and its fork (plan 09-19, STD-02),
-//! the std gate's service leg.  The leg grows with the plan's steps: a
-//! service posted and mounted follows.
+//! `srvtest` — `std::os::fd` over the kernel's descriptors,
+//! `std::os::r9` over its name space and its fork, and `r9-9p` as a
+//! service the kernel mounts (plan 09-19, STD-02), the std gate's
+//! service leg.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `srvtest: ok <name>`.  The first failure ends the program —
@@ -75,12 +75,34 @@
 //!   * what `mount` refuses before any file server answers, in the
 //!     kernel's words.
 //!
+//! And last, the service: a pipe, one end posted at `/srv/srvtest` and
+//! mounted on `/mnt`, the other a server thread's — `r9_9p::serve` over
+//! an in-memory tree, the kernel its client:
+//!
+//!   * `/mnt` is the tree: its root lists, and a file of it reads;
+//!   * through `std::fs`: a file made, written and read back, its
+//!     metadata, a directory's listing, the file removed — and a name
+//!     that is not there, in the kernel's words;
+//!   * sixty-four KiB each way, sixteen of the kernel's largest messages;
+//!   * `unmount(Some("/srv/srvtest"), "/mnt")` in the kernel's words, and
+//!     the mount standing — the gap, live: the donor's `cunmount` finds a
+//!     mounted tree by the file it was posted at, and the kernel's
+//!     matches the entry's own channel alone;
+//!   * `unmount(None, "/mnt")`, and `/mnt` the tree's no more;
+//!   * the posting dropped — `/srv` lists it no more — and the server's
+//!     read not returning: the kernel keeps its end of the pipe past the
+//!     unmount (its session holds two dups of it), so the server cannot
+//!     learn that its client is gone.  Measured, and left to the program's
+//!     end.
+//!
 //! No typed line of the gate's contains `=` (rc's own word delimiter;
 //! rhello's head says it at length).  The program's own lines may.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, PipeWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
@@ -89,6 +111,9 @@ use std::path::Path;
 use std::process::{self, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
+use std::time::Duration;
+
+use r9_9p::{Qid, Stat};
 
 /// One check's outcome: `Err` is what the gate reads.
 type R = Result<(), String>;
@@ -602,6 +627,7 @@ fn ns_bind_after() -> R {
     let found = (|| -> R {
         let ctl = go(File::open("/dev/sdctl"))?;
         drop(ctl);
+        let head = File::open("/dev/null").is_ok();
         let names = listing("/dev")?;
         let listed: Vec<&String> = names.iter().filter(|name| name.starts_with("sd")).collect();
         println!(
@@ -609,7 +635,10 @@ fn ns_bind_after() -> R {
              the storage device's among them: {listed:?}",
             names.len()
         );
-        want(listed.is_empty(), format!("/dev listed the union's second member: {listed:?}"))
+        want(
+            head && listed.is_empty(),
+            format!("/dev/null open: {head}; /dev listed the union's second member: {listed:?}"),
+        )
     })();
     let undone = unmount(Some(Path::new("#S")), Path::new("/dev"))
         .map_err(|e| format!("unmount #S from /dev: {e}"));
@@ -813,11 +842,554 @@ fn ns_mount_refuses() -> R {
     )
 }
 
+// The service: a tree in this process's memory, answered over a pipe by
+// `r9_9p::serve` and mounted by the kernel (plan 09-19).  The tree is the
+// handler's: a node is a directory's children by number or a file's bytes,
+// and a fid's `aux` says where the fid is.
+
+/// A node of the tree.
+#[derive(Clone)]
+struct Node {
+    name: String,
+    parent: usize,
+    /// A directory's children, by number; `None` for a file.
+    children: Option<Vec<usize>>,
+    /// A file's bytes.
+    bytes: Vec<u8>,
+    /// The permission bits it was made with (a directory's, without
+    /// `DMDIR`: the stat record puts it back).
+    mode: u32,
+}
+
+/// The tree; its root is node 0.
+#[derive(Default)]
+struct Tree(Vec<Node>);
+
+/// Sixty-four KiB: the leg's large file, four bytes more than sixteen of
+/// the kernel's largest messages.
+const SIXTY: usize = 64 * 1024;
+
+/// What the seeded file `hello` holds.
+const HELLO: &str = "hello from the service\n";
+
+/// The sixty-four KiB of the seeded file `sixty`, and of the one the leg
+/// writes: a byte a position, so that a message lost or landed twice
+/// shows.
+fn sixty() -> Vec<u8> {
+    (0..SIXTY).map(|i| (i * 7 + 3) as u8).collect()
+}
+
+impl Tree {
+    /// The root, and what the leg reads before it writes anything.
+    fn seeded() -> Tree {
+        let mut tree = Tree::default();
+        tree.0.push(Node {
+            name: String::new(),
+            parent: 0,
+            children: Some(Vec::new()),
+            bytes: Vec::new(),
+            mode: 0o755,
+        });
+        tree.make(0, "hello", 0o644, false, HELLO.as_bytes());
+        tree.make(0, "empty", 0o644, false, b"");
+        tree.make(0, "sixty", 0o644, false, &sixty());
+        let sub = tree.make(0, "sub", 0o755, true, b"");
+        tree.make(sub, "one", 0o644, false, b"one");
+        tree.make(sub, "two", 0o644, false, b"two");
+        tree
+    }
+
+    /// A node under the directory `parent` — a directory where `dir`,
+    /// else a file holding `bytes` — and its number: the tree's own,
+    /// which is never wrong.
+    fn make(&mut self, parent: usize, name: &str, mode: u32, dir: bool, bytes: &[u8]) -> usize {
+        let n = self.0.len();
+        self.0.push(Node {
+            name: name.to_string(),
+            parent,
+            children: dir.then(Vec::new),
+            bytes: bytes.to_vec(),
+            mode,
+        });
+        self.0[parent].children.as_mut().expect("the tree makes a node under a directory").push(n);
+        n
+    }
+
+    /// A new node under `parent`, as a client asked for it: a directory
+    /// where the perm says so, with the bits it asks and the name it
+    /// gives — one component, and none the directory has.
+    fn create(&mut self, parent: usize, name: &[u8], perm: u32) -> r9_9p::Result<usize> {
+        let Some(children) = self.0[parent].children.as_deref() else {
+            return Err("create in non-directory".into());
+        };
+        if name.is_empty() || name.contains(&b'/') {
+            return Err("a name of one component".into());
+        }
+        let name = String::from_utf8_lossy(name).into_owned();
+        if children.iter().any(|&c| self.0[c].name == name) {
+            return Err(format!("{name}: file exists"));
+        }
+        let n = self.0.len();
+        let dir = perm & r9_9p::DMDIR != 0;
+        self.0.push(Node {
+            name,
+            parent,
+            children: dir.then(Vec::new),
+            bytes: Vec::new(),
+            mode: perm & 0o777,
+        });
+        self.0[parent].children.as_mut().expect("a directory's children").push(n);
+        Ok(n)
+    }
+
+    /// The node's qid: its number and one, and its kind.
+    fn qid(&self, n: usize) -> Qid {
+        let dir = self.0[n].children.is_some();
+        Qid::new(if dir { Qid::QTDIR } else { Qid::QTFILE }, 0, n as u64 + 1)
+    }
+
+    /// The node's stat record: its name, its mode, a file's length; the
+    /// times are the epoch's, the owner is the one who asks.
+    fn stat(&self, n: usize, uid: &[u8]) -> Stat {
+        let node = &self.0[n];
+        let dir = node.children.is_some();
+        Stat {
+            r#type: 0,
+            dev: 0,
+            qid: self.qid(n),
+            mode: if dir { node.mode | r9_9p::DMDIR } else { node.mode },
+            atime: 0,
+            mtime: 0,
+            length: if dir { 0 } else { node.bytes.len() as i64 },
+            name: node.name.as_bytes().to_vec(),
+            uid: uid.to_vec(),
+            gid: b"glenda".to_vec(),
+            muid: Vec::new(),
+        }
+    }
+
+    /// A directory's listing: its children's records, in order.
+    fn listing(&self, n: usize, uid: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &child in self.0[n].children.as_deref().unwrap_or(&[]) {
+            let record =
+                self.stat(child, uid).to_vec().expect("a stat record of a name the tree made");
+            out.extend_from_slice(&record);
+        }
+        out
+    }
+}
+
+/// Where a fid is: at a node, or reading a directory through its listing
+/// as the listing stood at the open.
+#[derive(Clone)]
+enum At {
+    Node(usize),
+    Dir(usize, Vec<u8>),
+}
+
+impl At {
+    /// The node the fid is at.
+    fn node(&self) -> usize {
+        match self {
+            At::Node(n) | At::Dir(n, _) => *n,
+        }
+    }
+}
+
+/// The server: the tree, and a count of what it has answered.
+struct Service {
+    tree: Tree,
+    answered: BTreeMap<&'static str, usize>,
+}
+
+/// A fid's node, or the words of a fid the tree knows nothing of.
+fn at(fid: &r9_9p::Fid<At>) -> r9_9p::Result<usize> {
+    fid.aux.as_ref().map(At::node).ok_or_else(|| "a fid at nothing".to_string())
+}
+
+impl r9_9p::Handler for Service {
+    type Aux = At;
+
+    fn name(&self) -> &str {
+        "srvtest"
+    }
+
+    fn attach(
+        &mut self,
+        fid: &mut r9_9p::Fid<At>,
+        _uname: &[u8],
+        aname: &[u8],
+    ) -> r9_9p::Result<Qid> {
+        *self.answered.entry("attach").or_default() += 1;
+        if !aname.is_empty() {
+            let said = String::from_utf8_lossy(aname);
+            return Err(format!("unknown specifier in attach: {said}"));
+        }
+        fid.aux = Some(At::Node(0));
+        Ok(self.tree.qid(0))
+    }
+
+    fn clone(&mut self, from: &r9_9p::Fid<At>, to: &mut r9_9p::Fid<At>) -> r9_9p::Result<()> {
+        // The loop copies the qid and the uid; where the fid is, is the
+        // handler's to copy.
+        to.aux = from.aux.clone();
+        Ok(())
+    }
+
+    fn walk1(&mut self, fid: &mut r9_9p::Fid<At>, name: &[u8]) -> r9_9p::Result<Qid> {
+        *self.answered.entry("walk").or_default() += 1;
+        let here = at(fid)?;
+        let child = if name == b"." {
+            here
+        } else {
+            let Some(children) = self.tree.0[here].children.as_deref() else {
+                return Err("walk in non-directory".into());
+            };
+            let said = String::from_utf8_lossy(name);
+            children
+                .iter()
+                .copied()
+                .find(|&c| self.tree.0[c].name.as_bytes() == name)
+                .ok_or_else(|| format!("{said}: does not exist"))?
+        };
+        fid.aux = Some(At::Node(child));
+        Ok(self.tree.qid(child))
+    }
+
+    fn open(&mut self, fid: &mut r9_9p::Fid<At>, mode: u8) -> r9_9p::Result<(Qid, u32)> {
+        *self.answered.entry("open").or_default() += 1;
+        let n = at(fid)?;
+        let qid = self.tree.qid(n);
+        if qid.is_dir() {
+            // A directory reads through its listing as it stands now.
+            let listing = self.tree.listing(n, &fid.uid);
+            fid.aux = Some(At::Dir(n, listing));
+        } else if mode & r9_9p::OTRUNC != 0 {
+            self.tree.0[n].bytes.clear();
+        }
+        // No iounit: the kernel takes its own largest message.
+        Ok((qid, 0))
+    }
+
+    fn create(
+        &mut self,
+        fid: &mut r9_9p::Fid<At>,
+        name: &[u8],
+        perm: u32,
+        _mode: u8,
+    ) -> r9_9p::Result<(Qid, u32)> {
+        *self.answered.entry("create").or_default() += 1;
+        let parent = at(fid)?;
+        let n = self.tree.create(parent, name, perm)?;
+        let qid = self.tree.qid(n);
+        // The fid is the new file's, open; a new directory reads empty.
+        fid.aux = Some(if qid.is_dir() { At::Dir(n, Vec::new()) } else { At::Node(n) });
+        Ok((qid, 0))
+    }
+
+    fn read(
+        &mut self,
+        fid: &mut r9_9p::Fid<At>,
+        offset: i64,
+        buf: &mut [u8],
+    ) -> r9_9p::Result<usize> {
+        *self.answered.entry("read").or_default() += 1;
+        let n = at(fid)?;
+        let from = usize::try_from(offset).map_err(|_| "offset before the start".to_string())?;
+        let data: &[u8] = match fid.aux.as_ref() {
+            Some(At::Dir(_, listing)) => listing,
+            Some(At::Node(_)) => &self.tree.0[n].bytes,
+            None => return Err("a fid at nothing".into()),
+        };
+        let data = data.get(from..).unwrap_or(&[]);
+        let got = data.len().min(buf.len());
+        buf[..got].copy_from_slice(&data[..got]);
+        Ok(got)
+    }
+
+    fn write(&mut self, fid: &mut r9_9p::Fid<At>, offset: i64, data: &[u8]) -> r9_9p::Result<u32> {
+        *self.answered.entry("write").or_default() += 1;
+        let n = at(fid)?;
+        let node = &mut self.tree.0[n];
+        if node.children.is_some() {
+            return Err("is a directory".into());
+        }
+        let from = usize::try_from(offset).map_err(|_| "offset before the start".to_string())?;
+        let end = from.checked_add(data.len()).ok_or_else(|| "a write past the end".to_string())?;
+        if node.bytes.len() < end {
+            node.bytes.resize(end, 0);
+        }
+        node.bytes[from..end].copy_from_slice(data);
+        Ok(data.len() as u32)
+    }
+
+    fn remove(&mut self, fid: &mut r9_9p::Fid<At>) -> r9_9p::Result<()> {
+        *self.answered.entry("remove").or_default() += 1;
+        let n = at(fid)?;
+        let parent = self.tree.0[n].parent;
+        if n == 0 {
+            return Err("the root is not removed".into());
+        }
+        // What it held goes with it: nothing else reaches it.
+        self.tree.0[parent]
+            .children
+            .as_mut()
+            .expect("a node's parent is a directory")
+            .retain(|&child| child != n);
+        Ok(())
+    }
+
+    fn stat(&mut self, fid: &r9_9p::Fid<At>) -> r9_9p::Result<Stat> {
+        *self.answered.entry("stat").or_default() += 1;
+        Ok(self.tree.stat(at(fid)?, &fid.uid))
+    }
+
+    fn clunked(&mut self, _fid: r9_9p::Fid<At>) {
+        *self.answered.entry("clunk").or_default() += 1;
+    }
+}
+
+/// The service's, while its checks run: the posting, the end the kernel
+/// speaks to, and where the server thread reports when its read returns.
+struct Mounted {
+    service: File,
+    speaker: Option<PipeWriter>,
+    report: mpsc::Receiver<String>,
+}
+
+thread_local! {
+    static SERVICE: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+}
+
+/// A check of the service, with the service in hand.
+fn with_service(check: impl FnOnce(&mut Mounted) -> R) -> R {
+    let mut mounted = SERVICE.with(|kept| kept.borrow_mut().take());
+    let Some(held) = mounted.as_mut() else {
+        return Err("the service is not mounted".into());
+    };
+    let found = check(held);
+    SERVICE.with(|kept| *kept.borrow_mut() = Some(mounted.take().expect("the service")));
+    found
+}
+
+/// A service posted and mounted: `io::pipe()`, `post_service`, a server
+/// thread over the tree — `r9_9p::serve` on the pipe's other end — and
+/// `mount` on /mnt; through `std::fs`, /mnt is then the tree: its root
+/// lists, and a file of it reads.
+fn srv_mounted() -> R {
+    let (server_end, speaker) = go(io::pipe())?;
+    let mut conn = File::from(OwnedFd::from(server_end));
+    let service =
+        post_service("srvtest", speaker.as_fd()).map_err(|e| format!("post_service: {e}"))?;
+    let (tx, report) = mpsc::channel();
+    // The handle is not kept to join: the kernel holds its end of the
+    // pipe past the unmount, so the server's read never returns.
+    let _ = thread::spawn(move || {
+        let mut tree = Service { tree: Tree::seeded(), answered: BTreeMap::new() };
+        let ended = match r9_9p::serve(&mut conn, &mut tree) {
+            Ok(()) => "at end of file".to_string(),
+            Err(err) => format!("by an error, `{err}`"),
+        };
+        let answered: Vec<String> =
+            tree.answered.iter().map(|(what, n)| format!("{what} {n}")).collect();
+        let _ = tx.send(format!("{ended}; it answered {}", answered.join(", ")));
+    });
+    let mounted = mount(speaker.as_fd(), None, Path::new("/mnt"), MountFlags::MREPL, "");
+    if let Err(err) = mounted {
+        drop(service);
+        return Err(format!("mount of the service on /mnt: {err}"));
+    }
+    SERVICE.with(|kept| {
+        *kept.borrow_mut() = Some(Mounted { service, speaker: Some(speaker), report })
+    });
+    let found = (|| -> R {
+        let root = listing("/mnt")?;
+        let hello = go(fs::read_to_string("/mnt/hello"))?;
+        let empty = go(fs::read("/mnt/empty"))?;
+        println!(
+            "srvtest: /srv/srvtest posted and mounted on /mnt: /mnt holds {root:?}; /mnt/hello says `{}`; /mnt/empty holds {} bytes",
+            hello.trim_end(),
+            empty.len()
+        );
+        want(
+            root == ["empty", "hello", "sixty", "sub"] && hello == HELLO && empty.is_empty(),
+            format!(
+                "/mnt holds {root:?}; /mnt/hello says `{hello:?}`; /mnt/empty holds {} bytes",
+                empty.len()
+            ),
+        )
+    })();
+    if found.is_err() {
+        // Whatever was found, the name space is left as it was found.
+        let _ = unmount(None, Path::new("/mnt"));
+    }
+    found
+}
+
+/// Through the mount with `std::fs`: a file made and written and read
+/// back, its metadata, a directory's listing and its metadata, the file
+/// removed — and then a name that is not there, in the kernel's words.
+fn srv_fs() -> R {
+    with_service(|_| {
+        go(fs::write("/mnt/made", b"written through the mount"))?;
+        let back = go(fs::read("/mnt/made"))?;
+        let meta = go(fs::metadata("/mnt/made"))?;
+        let sub = listing("/mnt/sub")?;
+        let dir = go(fs::metadata("/mnt/sub"))?;
+        go(fs::remove_file("/mnt/made"))?;
+        let gone = fs::read("/mnt/made").map_err(|err| err.to_string());
+        let root = listing("/mnt")?;
+        let missing = match &gone {
+            Ok(_) => "it read".to_string(),
+            Err(why) => why.clone(),
+        };
+        let mode = go(fs::metadata("/mnt/sixty")).map(|meta| meta.permissions().mode() & 0o777)?;
+        println!(
+            "srvtest: through the mount: /mnt/made read back `{}`; its metadata says {} bytes, a directory: {}; \
+             /mnt/sub holds {sub:?}, its metadata a directory: {}; /mnt/made removed, /mnt holds {root:?}, \
+             and read again: {missing}; /mnt/sixty's mode word is {mode:o}",
+            String::from_utf8_lossy(&back),
+            meta.len(),
+            meta.is_dir(),
+            dir.is_dir(),
+        );
+        want(
+            back == b"written through the mount"
+                && meta.len() == b"written through the mount".len() as u64
+                && !meta.is_dir()
+                && sub == ["one", "two"]
+                && dir.is_dir()
+                && root == ["empty", "hello", "sixty", "sub"]
+                && gone.as_ref().is_err_and(|why| why.contains("does not exist"))
+                && mode == 0o644,
+            format!(
+                "/mnt/made read back {back:?}; its metadata {} bytes, a directory: {}; /mnt/sub holds {sub:?}, \
+                 a directory: {}; /mnt holds {root:?}; /mnt/made removed, read again: {missing}",
+                meta.len(),
+                meta.is_dir(),
+                dir.is_dir()
+            ),
+        )
+    })
+}
+
+/// Sixty-four KiB each way: a file of that many bytes written through the
+/// mount — sixteen of the kernel's largest messages — and read back whole;
+/// and the seeded one read whole.
+fn srv_sixty_four() -> R {
+    let text = sixty();
+    let found = with_service(|_| {
+        go(fs::write("/mnt/sixty-made", &text))?;
+        let back = go(fs::read("/mnt/sixty-made"))?;
+        go(fs::remove_file("/mnt/sixty-made"))?;
+        let seeded = go(fs::read("/mnt/sixty"))?;
+        let made_whole = back == text;
+        let seeded_whole = seeded == text;
+        println!(
+            "srvtest: {SIXTY} bytes written through the mount and read back whole: {made_whole}; \
+             the seeded {SIXTY} read whole: {seeded_whole} ({} bytes)",
+            seeded.len()
+        );
+        want(
+            made_whole && seeded_whole,
+            format!(
+                "{SIXTY} bytes written, {} read back{}; the seeded file read {} bytes{}",
+                back.len(),
+                if made_whole { ", whole" } else { ", not whole" },
+                seeded.len(),
+                if seeded_whole { ", whole" } else { ", not whole" }
+            ),
+        )
+    });
+    let _ = fs::remove_file("/mnt/sixty-made");
+    found
+}
+
+/// The gap, live: the donor's `cunmount` names a mounted tree by the file
+/// it was posted at, and r9's `Pgrp::unmount` matches the mount entry's
+/// own channel alone — so the name is refused, and the mount stands.
+/// Pinned as the kernel has it, until the owner's word.
+fn srv_unmount_by_name() -> R {
+    with_service(|_| {
+        let by_name = unmount(Some(Path::new("/srv/srvtest")), Path::new("/mnt"));
+        let stands = fs::read_to_string("/mnt/hello").map(|hello| hello == HELLO);
+        let said = match &by_name {
+            Ok(()) => "nothing: it was not refused".to_string(),
+            Err(err) => err.to_string(),
+        };
+        println!(
+            "srvtest: unmount(/srv/srvtest, /mnt) says `{said}`; /mnt/hello is still the service's: {stands:?}"
+        );
+        refuses(by_name, "", "unmount of the mount by the service's name")?;
+        want(
+            matches!(stands, Ok(true)),
+            format!("after the refused unmount, /mnt/hello reads {stands:?}"),
+        )
+    })
+}
+
+/// The mount leaves the way it can: `unmount(None, "/mnt")`.
+fn srv_unmounted() -> R {
+    with_service(|_| {
+        go(unmount(None, Path::new("/mnt")))?;
+        let after = fs::read_to_string("/mnt/hello").map_err(|err| err.to_string());
+        let said = match &after {
+            Ok(_) => "it read".to_string(),
+            Err(why) => why.clone(),
+        };
+        println!("srvtest: unmounted; /mnt/hello reads: {said}");
+        want(
+            after.as_ref().is_err_and(|why| why.contains("does not exist")),
+            format!("after the unmount, /mnt/hello reads {after:?}"),
+        )
+    })
+}
+
+/// The service's end: the posting dropped — /srv lists it no more — and
+/// then what the kernel does with the pipe, measured: the server's read
+/// does not return.  The kernel parks the 9P session on the pipe, and the
+/// session holds two dups of the kernel's end (`devmnt::fversion`: "the
+/// mount must outlive them"), so that end does not close while the
+/// server's is open, the mount unmounted or not: the server cannot learn
+/// that its client is gone, and is left asleep on the pipe.  Pinned as
+/// the kernel has it, until the owner's word.
+fn srv_the_end() -> R {
+    let mut mounted = SERVICE
+        .with(|kept| kept.borrow_mut().take())
+        .ok_or_else(|| "the service is not mounted".to_string())?;
+    drop(mounted.speaker.take());
+    drop(mounted.service);
+    // `/srv` listing the name: no is what the check wants.
+    let unlisted = listing("/srv").map(|names| !names.iter().any(|name| name == "srvtest"));
+    let ended = match mounted.report.recv_timeout(Duration::from_secs(5)) {
+        Ok(report) => Some(report),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(_) => return Err("the server's thread is gone and said nothing".into()),
+    };
+    let listed = match &unlisted {
+        Ok(true) => "no".to_string(),
+        Ok(false) => "yes".to_string(),
+        Err(why) => format!("not read: {why}"),
+    };
+    let returned = match &ended {
+        Some(report) => format!("yes: {report}"),
+        None => "no".to_string(),
+    };
+    println!(
+        "srvtest: the service file dropped, /srv lists srvtest: {listed}; five seconds on, the server's read has returned: {returned}"
+    );
+    want(
+        matches!(&unlisted, Ok(true)) && ended.is_none(),
+        format!("/srv lists srvtest: {listed}; the server's read returned: {returned}"),
+    )
+}
+
 fn main() {
     println!(
         "srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork"
     );
-    let checks: [(&str, fn() -> R); 22] = [
+    let checks: [(&str, fn() -> R); 28] = [
         ("fork-child-is-waited", fork_child_is_waited),
         ("fork-arenas-apart", fork_arenas_apart),
         ("fd-is-the-kernels", fd_is_the_kernels),
@@ -840,6 +1412,12 @@ fn main() {
         ("ns-openoptions", ns_openoptions),
         ("ns-close-on-exec", ns_close_on_exec),
         ("ns-mount-refuses", ns_mount_refuses),
+        ("srv-mounted", srv_mounted),
+        ("srv-fs", srv_fs),
+        ("srv-sixty-four", srv_sixty_four),
+        ("srv-unmount-by-name", srv_unmount_by_name),
+        ("srv-unmounted", srv_unmounted),
+        ("srv-the-end", srv_the_end),
     ];
     for (name, check) in checks {
         match check() {

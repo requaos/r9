@@ -116,6 +116,18 @@
 #     shares the segment where it copies the break's pages) — each `ok`
 #     line a stage; the pages given back, the height above a stack and
 #     the fork's ratio are read by shape and printed with the pass;
+#   * `/bin/srvtest` — the image's eighteenth r9-built member, its tenth
+#     with std — carries the service leg (plan 09-19, STD-02): 28 checks
+#     — `std::os::fd` over the kernel's descriptors, `std::os::r9` over
+#     its name space and its fork, and `r9-9p` as a service: a pipe
+#     posted at /srv and mounted on /mnt, a server thread over an
+#     in-memory tree, and std::fs through the mount, 64 KiB each way.  The
+#     fork's two checks come first, while the program has the one thread;
+#     three findings of the plan for the kernel are pinned as the kernel
+#     has them (a union directory lists its head alone, a mount leaves
+#     only by its point, and the kernel keeps its end of a mounted pipe
+#     past the unmount) — each `ok` line a stage, and a refusal's words
+#     the kernel's;
 #   * `/bin/elftest` — the image's sixteenth r9-built member, raw —
 #     carries the format's leg (plan 09-18, STD-K06): every member is an
 #     ELF64 the kernel loads by its program headers, and this program
@@ -223,7 +235,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — /bin/semrace — semacquire and semrelease under contention — and /bin/elftest — the image of an ELF64, its loads' bytes and permissions, a fault named through the symbols and the 25 images the kernel does not run (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — /bin/srvtest — std::os::fd, std::os::r9 and a Rust 9P service mounted by the kernel — /bin/semrace — semacquire and semrelease under contention — and /bin/elftest — the image of an ELF64, its loads' bytes and permissions, a fault named through the symbols and the 25 images the kernel does not run (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 

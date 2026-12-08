@@ -9,6 +9,11 @@ publish = false
 # with the kernel's target spec (cargo xtask std builds this one).
 [workspace]
 
+[dependencies]
+# The 9P protocol library beside it: the crate reads it as `r9_9p`, the
+# name of its package.
+r9-9p = { path = "../r9-9p" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

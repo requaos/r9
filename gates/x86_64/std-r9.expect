@@ -263,6 +263,37 @@
 #      buffer took, the fork's ratio: the numbers are the kernel's to
 #      give, and the gate prints them.  The whole-capture pass counts the
 #      12 `ok` lines and refuses a `FAIL`.
+#   4k. `/bin/srvtest` — the image's eighteenth r9-built member, its
+#      tenth with std — carries the service leg (plan 09-19, STD-02): 28
+#      checks, each `ok` line a stage, and the line before each read by
+#      shape.  The fork opens it, while the program has the one thread:
+#      the child — a copy of the image — has forked nothing, and its
+#      arena is its own.  `std::os::fd` over the kernel's descriptors: a
+#      File's number the kernel's own, a clone a dup whose offset then
+#      parts from the original's (a channel is a value on r9: pinned as
+#      the kernel has it), a pipe's ends and a child's streams through
+#      OwnedFd, IsTerminal, the sockets' descriptors.  `std::os::r9`: a
+#      thread's descriptor the family's until RFFDG, a bind the thread's
+#      alone under RFNAMEG, the storage gate's bind leg (`#S` after
+#      /dev, and /dev listing its head alone — the finding deferred from
+#      plan 13-01, pinned as the kernel has it), a service posted at /srv
+#      by the donor's postfd, the mode bits, close-on-exec, and what
+#      bind, unmount, post_service and mount refuse, in the kernel's
+#      words.  And `r9-9p` as a service: a pipe, one end posted at
+#      /srv/srvtest and mounted on /mnt, the other a server thread's over
+#      an in-memory tree — the kernel its client.  Through std::fs the
+#      tree lists, reads, is made into, written and read back (64 KiB
+#      each way, sixteen of the kernel's largest messages), stated and
+#      removed, and a name that is not there is the kernel's words.  Two
+#      more findings of the plan for the kernel are pinned as the kernel
+#      has it: a mount leaves only by its point — the service's name is
+#      refused `unmount: name not in union`, and the mount stands — and
+#      the kernel keeps its end of a mounted pipe past the unmount (its
+#      session holds two dups of it), so the server's read never returns.
+#      The kernel prints its `devmnt: server error` line for each refusal
+#      the service answers, so its lines stand between the program's.
+#      The whole-capture pass counts the 28 `ok` lines and refuses a
+#      `FAIL`.
 #
 # Lines are typed SLOWLY, a character at a time, and none contains `=`
 # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
@@ -279,10 +310,10 @@
 # Markers: PRESENCE assertions in step order within a leg (the clock's
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and
-# nine COUNTS over the whole capture: fstest's 32 `ok` lines,
+# ten COUNTS over the whole capture: fstest's 32 `ok` lines,
 # thrtest's 20, synctest's 12, timetest's 11, proctest's 16, nettest's
-# 15, alloctest's 12, elftest's 25 refusal lines, and the sweep's 2,176
-# `spawn` lines, each alone on
+# 15, alloctest's 12, srvtest's 28, elftest's 25 refusal lines, and the
+# sweep's 2,176 `spawn` lines, each alone on
 # its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).  semrace's stages are presence assertions too, with one
@@ -977,7 +1008,91 @@ stage alloc-pass {alloctest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exi
 set timeout 120
 stage alloc-prompt {% }
 
-# --- 6. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
+# --- 6. the service leg (plan 09-19, STD-02): /bin/srvtest ----------------
+# Twenty-eight checks, each `ok` line a stage, and the line before each
+# read by shape: the numbers are the kernel's (a pid, a descriptor), and a
+# refusal's words are the kernel's own.  The fork opens the leg — its two
+# checks run while the program has the one thread.  The kernel prints an
+# exit line per child and per thread, and its `devmnt: server error` line
+# for each refusal the service answers, so its lines stand between the
+# program's.  Three findings of the plan for the kernel are pinned as the
+# kernel has them: a union directory lists its head alone; a mount leaves
+# only by its point, the service's name refused; and the kernel keeps its
+# end of a mounted pipe past the unmount, so the server's read never
+# returns (the program waits five seconds for it).
+slow "/bin/srvtest"
+set timeout 300                    ;# a fork, children, threads, and the five seconds at its end, TCG-sized
+stage srv-banner {srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork\r}
+stage srv-fork-line {srvtest: fork gave [0-9]+; the child said `[0-9]+ waited none`; wait\(\) gave pid [0-9]+ with the message `7`, the code Some\(7\), and then that no child is left\r}
+stage srv-fork {srvtest: ok fork-child-is-waited\r}
+stage srv-arenas-line {srvtest: a large buffer filled before the fork is whole after the child \(true\), and one taken zeroed after it holds zeros \(true\); the child's own, of a segment of its own, ended in cd\r}
+stage srv-arenas {srvtest: ok fork-arenas-apart\r}
+stage srv-fd-kernels-line {srvtest: fd [0-9]+ read `012`, and #d/[0-9]+ read on: `3456789`\r}
+stage srv-fd-kernels {srvtest: ok fd-is-the-kernels\r}
+stage srv-fd-clone-line {srvtest: fd [0-9]+ read `0`, was cloned as [0-9]+, and each then read `12` and `12`: the clone began where the original stood, and their offsets part \(a chan is a value on r9\)\r}
+stage srv-fd-clone {srvtest: ok fd-owned-clone-is-dup\r}
+stage srv-fd-round-trip-line {srvtest: fd [0-9]+ through OwnedFd, a raw number, a borrow and a File again: `0123456789`, its clone [0-9]+\r}
+stage srv-fd-round-trip {srvtest: ok fd-file-owned-round-trip\r}
+stage srv-fd-closed-line {srvtest: fds [0-9]+ and [0-9]+ open, [0-9]+ dropped, and the next open is [0-9]+\r}
+stage srv-fd-closed {srvtest: ok fd-dropped-owned-is-closed\r}
+stage srv-fd-stdio-line {srvtest: the standard streams, raw and borrowed, locked and not: \(0, 1, 2, 0, 1, 2\)\r}
+stage srv-fd-stdio {srvtest: ok fd-stdio-are-012\r}
+stage srv-fd-pipe-line {srvtest: a pipe's ends through OwnedFd carry `through an OwnedFd`\r}
+stage srv-fd-pipe {srvtest: ok fd-pipe-through-owned\r}
+stage srv-fd-child-line {srvtest: a ChildStdout read `fd-child`, a ChildStdin from an OwnedFd wrote `a child's standard input`\r}
+stage srv-fd-child {srvtest: ok fd-child-streams\r}
+stage srv-fd-terminal-line {srvtest: IsTerminal of stdin, stdout, stderr, /dev/null and an OwnedFd of it: \(true, true, true, false, false, false\)\r}
+stage srv-fd-terminal {srvtest: ok fd-terminal\r}
+stage srv-fd-option {srvtest: ok fd-option-is-4\r}
+stage srv-fd-sockets-line {srvtest: a listener's ctl is fd [0-9]+, a stream's data [0-9]+, a socket's [0-9]+, the listener's clone [0-9]+\r}
+stage srv-fd-sockets {srvtest: ok fd-sockets\r}
+stage srv-ns-thread-line {srvtest: a thread opened fd [0-9]+, and #d/[0-9]+ opens here: true\r}
+stage srv-ns-thread {srvtest: ok ns-thread-fd-is-the-familys\r}
+stage srv-ns-fdg-line {srvtest: a thread took a descriptor table of its own and opened fd [0-9]+; #d/[0-9]+ opens here: false\r}
+stage srv-ns-fdg {srvtest: ok ns-rfork-fdg\r}
+stage srv-ns-nameg-line {srvtest: a thread bound #S after /dev in a name space of its own; /dev/sdctl opens here: false\r}
+stage srv-ns-nameg {srvtest: ok ns-rfork-nameg\r}
+# /dev lists the head alone: the storage device's names are not among them.
+stage srv-ns-bind-line {srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists [0-9]+ names, the storage device's among them: \[\]\r}
+stage srv-ns-bind {srvtest: ok ns-bind-after\r}
+stage srv-ns-bind-flags {srvtest: bind before and after at once: bind: bad flags \(os error [0-9]+\)\r}
+stage srv-ns-bind-missing {srvtest: bind of a source that is not there: namec: does not exist \(os error [0-9]+\)\r}
+stage srv-ns-bind-nul {srvtest: bind of a name with a NUL in it: file name contained an unexpected NUL byte\r}
+stage srv-ns-bind-unmount {srvtest: unmount of a bind that is not there: unmount: name not in union \(os error [0-9]+\)\r}
+stage srv-ns-bind-refuses {srvtest: ok ns-bind-refuses\r}
+stage srv-ns-post-line {srvtest: /srv/srvtest's mode word is 600; a client's write through it read `a client's bytes` at the pipe's other end\r}
+stage srv-ns-post-kept {srvtest: the posting dropped with its clone alive, /srv lists srvtest: true; the clone dropped, it lists it: false\r}
+stage srv-ns-post {srvtest: ok ns-post-service\r}
+stage srv-ns-post-slash {srvtest: post_service of a name with a slash in it: a service's name is one component under /srv\r}
+stage srv-ns-post-exists {srvtest: post_service of a name already posted: create: file exists \(os error [0-9]+\)\r}
+stage srv-ns-post-refuses {srvtest: ok ns-post-refuses\r}
+stage srv-ns-openoptions-line {srvtest: in the ramfs a file asked 0600 is 600 and one unasked 664 \(its root is 0775\); in the kernel's service device, which keeps the bits, one unasked is 666; an /env file opened remove-on-close is there with its dup alive: true, and with the dup gone: true; a mode word reads 644 and takes 20000000600\r}
+stage srv-ns-openoptions {srvtest: ok ns-openoptions\r}
+stage srv-ns-close-on-exec-line {srvtest: cat's stdin from the file said `from a file of /tmp`; from the file opened close-on-exec `` \(the child's words on stderr: `cat: error reading <stdin>: pread: bad fd`\)\r}
+stage srv-ns-close-on-exec {srvtest: ok ns-close-on-exec\r}
+stage srv-ns-mount-not-9p {srvtest: mount of a file that is no conversation: mount: fd is not a 9P connection \(os error [0-9]+\)\r}
+stage srv-ns-mount-auth {srvtest: mount with an auth fd: mount: auth fd unsupported this era \(D-02\) \(os error [0-9]+\)\r}
+stage srv-ns-mount-refuses {srvtest: ok ns-mount-refuses\r}
+# The service: the kernel mounted the server over the pipe.
+stage srv-mounted-line {srvtest: /srv/srvtest posted and mounted on /mnt: /mnt holds \["empty", "hello", "sixty", "sub"\]; /mnt/hello says `hello from the service`; /mnt/empty holds 0 bytes\r}
+stage srv-mounted {srvtest: ok srv-mounted\r}
+stage srv-fs-line {srvtest: through the mount: /mnt/made read back `written through the mount`; its metadata says 25 bytes, a directory: false; /mnt/sub holds \["one", "two"\], its metadata a directory: true; /mnt/made removed, /mnt holds \["empty", "hello", "sixty", "sub"\], and read again: namec: does not exist \(os error [0-9]+\); /mnt/sixty's mode word is 644\r}
+stage srv-fs {srvtest: ok srv-fs\r}
+stage srv-sixty-four-line {srvtest: 65536 bytes written through the mount and read back whole: true; the seeded 65536 read whole: true \(65536 bytes\)\r}
+stage srv-sixty-four {srvtest: ok srv-sixty-four\r}
+# The gap: the service's name is not how a mount leaves, and the mount stands.
+stage srv-unmount-by-name-line {srvtest: unmount\(/srv/srvtest, /mnt\) says `unmount: name not in union \(os error [0-9]+\)`; /mnt/hello is still the service's: Ok\(true\)\r}
+stage srv-unmount-by-name {srvtest: ok srv-unmount-by-name\r}
+stage srv-unmounted-line {srvtest: unmounted; /mnt/hello reads: namec: does not exist \(os error [0-9]+\)\r}
+stage srv-unmounted {srvtest: ok srv-unmounted\r}
+# The kernel keeps its end of the pipe: the server's read has not returned.
+stage srv-the-end-line {srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: no\r}
+stage srv-the-end {srvtest: ok srv-the-end\r}
+stage srv-pass {srvtest: PASS 28 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage srv-prompt {% }
+
+# --- 7. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
 set timeout 30
 expect {
@@ -987,7 +1102,7 @@ expect {
 catch {close -i $spawn_id}
 catch {wait -i $spawn_id}
 
-# --- 6. the whole capture: the program's lines are present, the kernel's
+# --- 8. the whole capture: the program's lines are present, the kernel's
 #        failure words are not -------------------------------------------
 log_file                           ;# stop + flush before the whole-file scan
 set fh [open $env(R9_STD_LOG) r]
@@ -1099,6 +1214,19 @@ if {[string first "alloctest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: alloc ok — 12 checks of std::alloc over one shared segment (a spawn with 64 MiB of large buffers alive cost $alloc_ratio times one without, a buffer cut to 3 MiB gave back $alloc_cut pages, a 32 MiB buffer's free gave back $alloc_freed, and a byte written into each of 1,025 buffers took the kernel $alloc_took frames), none failed"
+# srvtest's count, the same way: each of its 28 checks printed its `ok`
+# line, and none printed a FAIL.  (A name here holds digits too —
+# `fd-stdio-are-012`, `fd-option-is-4`.)
+set srv_okd [regexp -all {(?:^|\n)srvtest: ok [a-z0-9-]+\r*\n} $whole]
+if {$srv_okd != 28} {
+    puts stderr "std-r9-x64: FAILED — $srv_okd srvtest ok lines in the capture, want 28 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "srvtest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a srvtest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (three kernel findings pinned as the kernel has them: a union directory lists its head alone, a mount leaves only by its point, and the kernel keeps its end of a mounted pipe past the unmount), none failed"
 # elftest's refusal count, the same way: each of its 25 refusals printed
 # its `ok` line with the kernel's words in the child's message, and none
 # printed a FAIL.  (The image leg's seven `ok` lines were each a stage.)
@@ -1122,5 +1250,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), std::os::fd and std::os::r9 named the kernel's descriptors and changed its name space, forked and waited, and a Rust 9P server was posted, mounted on /mnt and read and written through std::fs, 64 KiB each way (28 checks; three kernel findings pinned as the kernel has them), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0
