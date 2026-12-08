@@ -2,7 +2,9 @@
 
 Out-of-scope discoveries made during plan 13-01, not fixed by it.  The owner's
 word on the first four, at the plan's landing (2026-12-07): "We do want to
-address these at some point, perhaps after factotum lands."  Each was read in
+address these at some point, perhaps after factotum lands."  And on the
+fourth's fix, in the same breath: "excellent, I like that plan to fix errors,
+let's do that after factotum lands."  Each was read in
 the code, not inferred; the lines are `main`'s at `2a9d4eb`, and beside each
 stands what the donor does, read in Harvey's C at `c697666`.
 
@@ -92,8 +94,10 @@ stands what the donor does, read in Harvey's C at `c697666`.
   refusal (stop, with the device's words), and the failing path before them,
   as the donor writes it — with the std overlay's mapping and every gate that
   pins an error line read again.
-  Owner: the owner, after factotum lands; they asked for these details first.
-  status: acknowledged
+  Owner: the owner, after factotum lands; they asked for these details first
+  and approved the fix's shape (2026-12-07): the three parts above, as its own
+  small plan, red first, with the `devmnt` passthrough beside them put to them
+  again in that plan.  status: acknowledged
 
 The plan's other findings — the NIC's own BAR moves keeping the
 low-half-first order, the cache policy and the id check written once per arch,

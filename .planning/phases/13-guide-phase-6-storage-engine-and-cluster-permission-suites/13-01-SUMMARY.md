@@ -222,8 +222,9 @@ under TCG is 56–118 s for its two boots.
 landing, on four of them: "We do want to address these at some point, perhaps after factotum lands" —
 the union directory's listing, errstr(2)'s write half, `#c/sysname` and
 namec's walk refusals; each with its mechanism and the donor's own
-behaviour in `deferred-items.md` beside this file.  The rest wait for a
-word.
+behaviour in `deferred-items.md` beside this file; the fourth's fix — namec's
+error words, in three parts — the owner approved in shape at the same word,
+for the same time (`13-CONTEXT.md`, D-06).  The rest wait for a word.
 - **The NIC's own BAR moves keep the low-half-first order** (x86_64
   `q35/pci.rs` `bind_inner` under `nicbar=`, aarch64 `virt/pci.rs`'s
   NIC bind): the mirror image of red 3 — a NIC moved onto a disk's BAR.

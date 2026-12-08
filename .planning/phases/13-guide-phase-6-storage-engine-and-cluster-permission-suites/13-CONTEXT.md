@@ -6,7 +6,8 @@ not planned yet; this file records what plan 13-01 rested on and what it
 decided, and is extended when they are.
 
 **Decided:** 2026-12-07 — the owner's word that pulled the block device
-forward, and a plan approved with its two defaults (D-01 and D-02).
+forward, a plan approved with its two defaults (D-01 and D-02), and, at the
+landing, the deferral of four findings and the fourth's fix (D-06).
 
 The owner's word that started the plan (2026-12-07, after plan 09-18
 was landed and pushed): "I'd like to push main and then since were going
@@ -100,6 +101,7 @@ Read in `main` at `d5ebd72`:
 - **D-05 (2026-12-07, taken in the plan):** one transfer at a time a
   unit, and 4 KiB of bounce a request — the cost measured in the gate
   under KVM and TCG and recorded, not optimized (`13-01-SUMMARY.md`).
+- **D-06 (2026-12-07, the owner, at the landing):** four kernel findings the plan reported are deferred to after factotum lands, and the fix of the fourth is approved in shape for the same time — "We do want to address these at some point, perhaps after factotum lands" and "excellent, I like that plan to fix errors, let's do that after factotum lands" — the union directory's listing, errstr(2)'s write half, `#c/sysname` and namec's walk refusals (`deferred-items.md`: each with its mechanism, the donor's own behaviour and the fix's shape).
 
 ## The donor
 
