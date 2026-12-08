@@ -1,0 +1,22 @@
+[package]
+name = "factotum"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run via `cargo xtask test-user`; the r9 ELF64 binary
+# builds via `cargo xtask std --arch x86-64 --program factotum`.
+[workspace]
+
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+r9-cmdlib = { path = "../cmdlib" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+# Shipped r9 programs are ELF64 with symbols and no DWARF (plan 09-18):
+# `cargo xtask symbolize` names a fault's pc through the symbols.
+debug = 0
+strip = "none"

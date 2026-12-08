@@ -33,10 +33,11 @@ use crate::Result;
 pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 
 /// The crates whose pure core the leg tests, one command each.
-pub const USER_CORES: &[&str] = &["cmdlib", "rhello", "wc", "r9-9p"];
+pub const USER_CORES: &[&str] = &["cmdlib", "rhello", "wc", "r9-9p", "factotum"];
 
-/// The cores with a shell (`src/main.rs`), built for the host: a crate
-/// that is a library alone (`cmdlib`, `r9-9p`) has none to build.
+/// The cores with a portable shell (`src/main.rs`), built for the host:
+/// libraries (`cmdlib`, `r9-9p`) have none, and r9-only shells (`factotum`,
+/// which uses `std::os::r9`) build for r9 via `cargo xtask std`.
 pub const USER_SHELLS: &[&str] = &["rhello", "wc"];
 
 /// What one core's unit tests may take by the test harness's own clock,
@@ -321,18 +322,18 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p"].contains(core),
-                    "{core}: a library alone has no shell"
+                    ["cmdlib", "r9-9p", "factotum"].contains(core),
+                    "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
         }
     }
 
-    /// The list names the two pilots, the first port and the 9P library,
-    /// where the tree keeps them.
+    /// The list names the two pilots, the first port, the 9P library and
+    /// factotum's core, where the tree keeps them.
     #[test]
     fn testuser_lists_the_pilots() {
-        assert_eq!(USER_CORES, &["cmdlib", "rhello", "wc", "r9-9p"][..]);
+        assert_eq!(USER_CORES, &["cmdlib", "rhello", "wc", "r9-9p", "factotum"][..]);
         assert_eq!(USER_SHELLS, &["rhello", "wc"][..]);
         assert_eq!(EXAMPLES, "sys/src/libstd_r9/examples");
         assert_eq!(target_dir(Path::new("/w")), PathBuf::from("/w/target/test-user"));

@@ -2252,13 +2252,13 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
         assembled.members.iter().map(|member| (member.path.as_str(), member)).collect();
     let mut differences: Vec<String> = Vec::new();
     let mut built_here: Vec<String> = Vec::new();
+    let mut replaced_here: Vec<String> = Vec::new();
     for member in &assembled.members {
+        let is_rust = assembled.rust_members.iter().any(|p| p == &member.path);
         match reference_by_path.get(member.path.as_str()) {
             // An r9-built member (a `rust` entry) is not in the Harvey
             // reference bake by nature; reported, never a difference.
-            None if assembled.rust_members.iter().any(|p| p == &member.path) => {
-                built_here.push(format!("  r9-built: {}", member.line()))
-            }
+            None if is_rust => built_here.push(format!("  r9-built: {}", member.line())),
             None => differences.push(format!("  added: {}", member.line())),
             Some(want) => {
                 if member.is_dir != want.is_dir {
@@ -2273,6 +2273,11 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
                         "  changed: {} (mode {:o} != reference {:o})",
                         member.path, member.mode, want.mode
                     ));
+                } else if !member.is_dir && is_rust {
+                    // A `rust` member replacing a Harvey binary (HARN-05 /
+                    // plan 06-01) keeps path, kind and mode while its size
+                    // and sha256 differ by nature; reported, not a difference.
+                    replaced_here.push(format!("  r9-replaced: {}", member.line()));
                 } else if !member.is_dir {
                     if member.size != want.size {
                         differences.push(format!(
@@ -2304,6 +2309,15 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
             assembled.image,
             built_here.len(),
             built_here.join("\n")
+        );
+    }
+    if !replaced_here.is_empty() {
+        println!(
+            "image {}/{}: {} r9-built member(s) replacing Harvey reference binaries:\n{}",
+            assembled.arch,
+            assembled.image,
+            replaced_here.len(),
+            replaced_here.join("\n")
         );
     }
     if differences.is_empty() {
@@ -3117,6 +3131,48 @@ from = \"target/std/x86_64/stale.aout\"
         let undeclared = Assembled { rust_members: Vec::new(), ..assembled };
         let err = compare_members(&undeclared, &reference).unwrap_err().to_string();
         assert!(err.contains("added: amd64/bin/rhello"), "{err}");
+    }
+
+    /// A `source = "rust"` entry that replaces an existing Harvey path
+    /// (plan 06-01: `/amd64/bin/hfactotum` with `replaces = ...`) differs
+    /// in size and sha256 by nature and is reported as `r9-replaced:` rather
+    /// than failing D-29 — while kind and mode mismatches still fail.
+    #[test]
+    fn compare_members_allows_r9_replaced_members_matching_kind_and_mode() {
+        let member = |path: &str, size: u64, sha: &str| Member {
+            path: path.to_string(),
+            is_dir: false,
+            mode: 0o755,
+            size: Some(size),
+            sha256: Some(sha.to_string()),
+        };
+        let reference =
+            vec![member("amd64/bin/ps", 1, "a"), member("amd64/bin/hfactotum", 100, "harvey-sha")];
+        let assembled = Assembled {
+            arch: "amd64".to_string(),
+            image: "cpu".to_string(),
+            stage_dir: PathBuf::from("/stage"),
+            paq: PathBuf::from("/stage/cpu.paq"),
+            members_path: PathBuf::from("/stage/cpu.members"),
+            members: vec![
+                member("amd64/bin/ps", 1, "a"),
+                member("amd64/bin/hfactotum", 900, "rust-sha"),
+            ],
+            sha256: "digest".to_string(),
+            rust_members: vec!["amd64/bin/hfactotum".to_string()],
+        };
+        compare_members(&assembled, &reference).unwrap();
+
+        // A wrong mode on a replaced member still fails.
+        let mut wrong_mode = assembled.clone();
+        wrong_mode.members[1].mode = 0o644;
+        let err = compare_members(&wrong_mode, &reference).unwrap_err().to_string();
+        assert!(err.contains("mode 644 != reference 755"), "{err}");
+
+        // An undeclared change still fails on size and sha256.
+        let undeclared = Assembled { rust_members: Vec::new(), ..assembled };
+        let err = compare_members(&undeclared, &reference).unwrap_err().to_string();
+        assert!(err.contains("size Some(900) != reference Some(100)"), "{err}");
     }
 
     /// A genuine Rust artifact (different bytes, outside the Harvey roots)
