@@ -190,11 +190,12 @@ source = "harvey"
 from = "amd64/bin/exportfs"
 mode = "0755"
 
+# Plan 06-01 (USER-05): r9's Rust factotum replaces Harvey's C binary.
 [[file]]
 path = "/amd64/bin/hfactotum"
-source = "harvey"
-from = "amd64/bin/auth/factotum"
-mode = "0755"
+source = "rust"
+from = "target/std/x86_64/factotum.elf"
+replaces = "amd64/bin/auth/factotum"
 
 [[file]]
 path = "/amd64/bin/hinform"
