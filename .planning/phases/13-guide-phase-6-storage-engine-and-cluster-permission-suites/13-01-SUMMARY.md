@@ -266,6 +266,14 @@ for the same time (`13-CONTEXT.md`, D-06).  The rest wait for a word.
 dependency of the storage gates — the host's here, the runner's in CI
 (`dd8e9e6` puts `diffutils` in the gate apps' own supply).
 
+**Fixed since (2026-12-08).**  The four — and two kernel findings of plan 09-19,
+by the owner's decision ("the unmount findings do join the fix list") — are six
+commits on `plan-13-deferred-fixes` over `main` at `2e47428`,
+`0711c42` to `c6c1c66`: `13-01-DEFERRED-SUMMARY.md`,
+`13-01-DEFERRED-RED.log`, `13-01-DEFERRED-DIFF.patch`; `deferred-items.md`
+carries a dated line on each, one correction to the fourth's text, and what
+the fixing found.
+
 ## Not in this plan
 
 Swap's disk tier (MEM-22's fd attach), a filesystem, DISCARD, a queue

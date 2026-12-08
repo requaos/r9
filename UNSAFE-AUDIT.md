@@ -1659,6 +1659,27 @@ is empty) and no overlay file changed, so all kernel and overlay counts are unch
   single-threaded, documented with `// SAFETY:`).
 - **`examples/factotumtest`:** crate-level `#![forbid(unsafe_code)]`, **0 sites**.
 
+### Deferred-fixes delta — plan 13-01's six kernel fixes (Phase 13, 2026-12-08; `13-01`)
+
+The kernel half (17 files under `port/`, `x86_64/` and `aarch64/`;
+`13-01-DEFERRED-DIFF.patch`) adds no `unsafe` and removes none: none of its
+added or removed lines holds the word.  One module joins `port`,
+`port/src/errstr.rs` — the error string's bound, ERRSTR(41)'s swap and the
+words a refused name is reported in — as `#[forbid(unsafe_code)] pub mod errstr;`
+in `port/src/lib.rs`'s list.  The per-device read dispatch that moved from the
+two arches' `sys_pread` into `port/src/namec.rs` carries none with it, and the
+two integration tests the half grows (`port/tests/namespace_test.rs`,
+`port/tests/devmnt_test.rs`) and the tests inside the touched files add no
+token.  No floor module is added.  The userland half — `swapstress`, `srvtest`,
+`sdtest` and the std overlay's error kinds — adds none either; no overlay file
+outside `sys/io/error/r9.rs` changed.
+
+Measured by the comment-stripping static scan (`names/unsafe-crate-totals.py`),
+on the base (`2e47428`) and on `c6c1c66`, the same on both: aarch64 293 lint-visible blocks+impls (17 signatures) and 26 test-only;
+x86_64 261 lint-visible blocks+impls (38 signatures) and 44 test-only; port 68 lint-visible blocks+impls (12 signatures) and 0 test-only — the per-file lines of the two scans
+identical.  The record is the delta: +0, +0 and 0 in production, the
+test-only parts unmoved.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

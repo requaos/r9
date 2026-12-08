@@ -210,7 +210,9 @@ any push, where the owner reviews the cumulative `port/src` diff.
 images by plan 06-01; aarch64's `bootfs` and `swap` images still stage
 the C binary, and they take the Rust one once the std reaches aarch64
 (Phase 9's plan 09-14).  Until then the requirement carries its
-progress note and no tick.
+progress note and no tick.  *(2026-12-08, later the same day, on the list of Phase
+9's remaining steps: "aarch64 factotum and USER-05 tick should all fold into
+09-14" — the owner; Phase 13's `13-CONTEXT.md`, D-07.)*
 
 **Carried, not re-asked:** Phase 4's D-27 (the class in its own byte;
 D-07 names it) and its D-16 (behind the seam until D-03's factotum);

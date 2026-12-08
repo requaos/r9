@@ -258,7 +258,8 @@ until the plan named.
 
 - STD-04's tick is the owner's; the descriptor group's wording
   (`RFFDG` against the shared group that is built) is the owner's to
-  settle.
+  settle.  *(Settled 2026-12-08 — the owner: "Make sure STD-04 follows what is
+  actually built"; the line reads the shared group now.)*
 - Plan 09-10: `std::time` — and with it `recv_timeout`, `Instant`, and
   whether a timed park stays a note.  *(Done 2026-12-05,
   `09-10-SUMMARY.md`: the timed park stays a note.)*

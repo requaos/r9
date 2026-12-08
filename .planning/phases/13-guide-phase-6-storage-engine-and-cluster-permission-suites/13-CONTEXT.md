@@ -7,7 +7,9 @@ decided, and is extended when they are.
 
 **Decided:** 2026-12-07 — the owner's word that pulled the block device
 forward, a plan approved with its two defaults (D-01 and D-02), and, at the
-landing, the deferral of four findings and the fourth's fix (D-06).
+landing, the deferral of four findings and the fourth's fix (D-06).  D-07
+(2026-12-08) is the owner's standing word at plan 06-01's landing and three
+decisions.
 
 The owner's word that started the plan (2026-12-07, after plan 09-18
 was landed and pushed): "I'd like to push main and then since were going
@@ -39,7 +41,12 @@ unplanned.
 **The owner's target for storage (SCALE-03, STOR-08 to STOR-13)** is
 met in part by this plan and says where: a device's BAR and its DMA
 above 4 GiB on a large machine (STOR-13's storage half, by the
-high-frames gate).  The store's own size, its names and its large
+high-frames gate).  The plan's six deferred kernel fixes — four findings
+of the plan and two of plan 09-19 — are built and verified (2026-12-08) on the
+branch `plan-13-deferred-fixes` over `main` at `2e47428`
+(`13-01-DEFERRED-SUMMARY.md`; the kernel half one diff,
+`13-01-DEFERRED-DIFF.patch`), and land on the owner's standing word (D-07).
+The store's own size, its names and its large
 directories are the engine's plans.
 
 ## What the first plan found before it planned (2026-12-07)
@@ -102,6 +109,32 @@ Read in `main` at `d5ebd72`:
   unit, and 4 KiB of bounce a request — the cost measured in the gate
   under KVM and TCG and recorded, not optimized (`13-01-SUMMARY.md`).
 - **D-06 (2026-12-07, the owner, at the landing):** four kernel findings the plan reported are deferred to after factotum lands, and the fix of the fourth is approved in shape for the same time — "We do want to address these at some point, perhaps after factotum lands" and "excellent, I like that plan to fix errors, let's do that after factotum lands" — the union directory's listing, errstr(2)'s write half, `#c/sysname` and namec's walk refusals (`deferred-items.md`: each with its mechanism, the donor's own behaviour and the fix's shape).
+- **D-07 (2026-12-08, the owner, at plan 06-01's landing):** the standing
+  word "land factotum branch onto main and push, don't run verify-all.sh
+  until after the four Phase 13 deferred kernel fixes land. Don't ask for
+  my approval to land the four deferred kernel fixes into main and pushing.
+  Leave `USER-05` unticked until `aarch64`. Before you start on the deferred
+  items, list for me the remaining Phase 9 steps" — and, on that list, with
+  the two kernel findings of plan 09-19 that stood beside the four, three
+  decisions: "1. aarch64 factotum and USER-05 tick should all fold into
+  09-14. 2. Make sure STD-04 follows what is actually built. 3. the
+  unmount findings do join the fix list. Let's get started".  So D-06's four
+  are six — the list is `deferred-items.md`'s items 1 to 6 — and they are
+  built, each its own commit and red first, on the branch
+  `plan-13-deferred-fixes` over `main` at `2e47428` (`0711c42` to `c6c1c66`;
+  `13-01-DEFERRED-SUMMARY.md`, `13-01-DEFERRED-RED.log`, the kernel half one
+  diff in `13-01-DEFERRED-DIFF.patch`); they land on `main` and push on that
+  standing word, without asking, and the landing pass `verify-all.sh` runs
+  after them.  The second and third decisions are records: REQUIREMENTS'
+  STD-04 line reads as built (`rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)`, the
+  descriptor group shared — its tick stays the owner's), aarch64's Rust
+  factotum and `USER-05`'s tick are plan 09-14's, and 09-19's three pinned
+  kernel findings are marked fixed where they stood as open.  Two things in
+  the namec fix are not the shape D-06 approved and are the owner's to keep
+  or undo, both put to them in the summary: the `devmnt` walk passthrough,
+  which the word was to ask about again, and a union's trying every member
+  on any refusal, as the donor does.  One sentence of the fourth item's
+  text was wrong and is corrected in place, dated.
 
 ## The donor
 
@@ -118,4 +151,9 @@ semantics are taken.
 
 `13-01-PLAN.md` (the plan as approved), `13-01-SUMMARY.md` (what was
 built, how it was verified, what it found), `13-01-RED.log` (every red
-with its provenance), `13-01-DIFF.patch` (the kernel half as one diff).
+with its provenance), `13-01-DIFF.patch` (the kernel half as one diff).  Of the deferred fixes
+(2026-12-08): `13-01-DEFERRED-SUMMARY.md` (what was built, how it was
+verified, what it found, what is put to the owner), `13-01-DEFERRED-RED.log`
+(every red with its provenance), `13-01-DEFERRED-DIFF.patch` (their kernel
+half as one diff), and `deferred-items.md` (each item with its dated line,
+the correction, and what is left for a word).

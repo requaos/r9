@@ -76,6 +76,11 @@ Landed and pushed the same day at the owner's word (below).
 
 ## Findings for the kernel (observed, pinned as the kernel has them, none fixed here)
 
+*(2026-12-08: findings 2, 3 and 4 are fixed by plan 13-01's deferred fix list — its
+items 1, 5 and 6 — each red first against the pin below; the
+`.planning/phases/13-guide-phase-6-storage-engine-and-cluster-permission-suites/`
+directory's `13-01-DEFERRED-SUMMARY.md`.  Finding 1 stands as recorded.)*
+
 1. **`Chan::dup` is a value copy — offsets part after `dup(2)` (`10794b4`).**
    In `port/src/dat.rs`, `Chan::dup` copies the `Chan` value (including its
    offset), so a duplicated descriptor starts where the original stood and the

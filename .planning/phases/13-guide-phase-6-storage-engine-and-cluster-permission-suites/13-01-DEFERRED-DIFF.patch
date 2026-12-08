@@ -1,0 +1,3708 @@
+diff --git a/aarch64/src/exec.rs b/aarch64/src/exec.rs
+index 274e663..cf7665b 100644
+--- a/aarch64/src/exec.rs
++++ b/aarch64/src/exec.rs
+@@ -575,15 +575,19 @@ fn close_on_exec_fds(proc: &mut Proc) {
+ /// proc's name across every hop (donor: elem is taken once, before the
+ /// #! branch, and `up->text = elem`).  A file without the two marker
+ /// bytes goes straight to exec_replace unchanged.
+-pub fn exec_with_shebang(
++/// The interpreter-resolution seam passed to [`exec_with_shebang`].
++pub type ShebangResolve<'a, E> =
++    &'a mut dyn FnMut(&mut Proc, &[u8]) -> core::result::Result<ByteBacking, E>;
++
++pub fn exec_with_shebang<E: From<&'static str>>(
+     proc: &mut Proc,
+     backing: ByteBacking,
+     file: &[u8],
+     name: &str,
+     args: &[&[u8]],
+     frame: &mut TrapFrame,
+-    resolve: &mut dyn FnMut(&mut Proc, &[u8]) -> Result<ByteBacking>,
+-) -> Result<u64> {
++    resolve: ShebangResolve<'_, E>,
++) -> core::result::Result<u64, E> {
+     // The pre-pass loop: after each expansion's header read, BEFORE
+     // parse_aout's magic check, branch on the first two bytes.  `file`
+     // and `name` stay the ORIGINAL exec's across every hop (the donor
+@@ -594,16 +598,16 @@ pub fn exec_with_shebang(
+     let mut staged: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
+     for depth in 0..=MAX_SHEBANG_DEPTH {
+         let mut head = [0u8; HDR_SIZE];
+-        let n = backing.read_at(0, &mut head)?;
++        let n = backing.read_at(0, &mut head).map_err(E::from)?;
+         let slices: Vec<&[u8]> = staged.iter().map(|a| a.as_slice()).collect();
+-        match shebang_pass(&head, n, file, name.as_bytes(), &slices)? {
++        match shebang_pass(&head, n, file, name.as_bytes(), &slices).map_err(E::from)? {
+             None => break,
+             Some(script) => {
+                 if depth == MAX_SHEBANG_DEPTH {
+                     // The donor's implicit one-hop protection (the
+                     // post-#! magic check) made explicit: a third
+                     // expansion is a loud reject.
+-                    return Err("exec: hash-bang recursion too deep");
++                    return Err(E::from("exec: hash-bang recursion too deep"));
+                 }
+                 // "read a new header from the file indicated by the #!"
+                 // (sysproc.c:313): the interpreter resolves through the
+@@ -615,7 +619,7 @@ pub fn exec_with_shebang(
+         }
+     }
+     let final_args: Vec<&[u8]> = staged.iter().map(|a| a.as_slice()).collect();
+-    exec_replace(proc, backing, name, &final_args, frame)
++    exec_replace(proc, backing, name, &final_args, frame).map_err(E::from)
+ }
+ 
+ /// EXEC behind a running process (Plan 9 sysexec
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 0592b06..00c73a8 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -101,8 +101,9 @@ use crate::vm::{
+ /// a longer file name short.  A name past the bound is cut on a
+ /// character boundary, so it still reads as itself.
+ pub const KNAMELEN: usize = port::namec::PATHMAX;
+-/// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
+-pub const ERRMAX: usize = 128;
++/// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers
++/// (port's: the swap ERRSTR(41) makes is written against it).
++pub const ERRMAX: usize = port::errstr::ERRMAX;
+ /// Proc table size — how many processes may EXIST at once.  A dead
+ /// process's slot goes back on the CPU that ran its exit (the sweep,
+ /// `reap` → `free_dead_slot`), so a boot forks as many processes as it
+@@ -1850,6 +1851,11 @@ impl Proc {
+         self.errstr[..n].copy_from_slice(&bytes[..n]);
+     }
+ 
++    /// Copy pre-formatted `Words` straight into the proc's errstr buffer.
++    pub fn set_errstr_words(&mut self, words: &port::errstr::Words) {
++        self.errstr = words.to_buf();
++    }
++
+     /// Validate a user-VA range against the proc's segment map
+     /// BEFORE the kernel reads or writes it.  The range must be the proc's
+     /// memory whole ([`Segments::covers`], plan 09-18): inside one
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index d0dd9c4..ad9609b 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -276,8 +276,8 @@ fn copy_user_str(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'stat
+ }
+ 
+ /// Error return: set the proc's errstr, return -1 on the wire.
+-fn err(proc: &mut Proc, msg: &'static str) -> u64 {
+-    proc.set_errstr(msg);
++fn err(proc: &mut Proc, msg: impl Into<port::errstr::Words>) -> u64 {
++    proc.set_errstr_words(&msg.into());
+     -1i64 as u64
+ }
+ 
+@@ -413,10 +413,9 @@ fn sys_pwrite(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+ 
+ /// PREAD(50): fd, buf, n, offset.  devroot chans read via the paqfs
+ /// reader's byte-granular read_at (offset -1 uses + advances the chan's
+-/// streaming offset); devcons chans route by qid (cons reads are the loud
+-/// -1); devenv honors offsets; devpipe reads the end's queue —
+-/// blocking on empty (the block/wake machinery via the
+-/// injected hooks).  n is a `long` — 32-bit in Plan 9 C, so the wire
++/// streaming offset); the device dispatch is port's (`namec::pread`: a
++/// directory opened at a union reads through its members there).
++/// n is a `long` — 32-bit in Plan 9 C, so the wire
+ /// slot's upper half is masked (same discipline as sys_pwrite).
+ ///
+ /// The fd is held by a transient OP-REFERENCE (fd_op_ref/fd_op_done —
+@@ -438,88 +437,7 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(mut chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "pread: bad fd");
+     };
+-    let result = match chan.dev {
+-        DEV_CONS => {
+-            // The device routes by qid — the root dir serves
+-            // the stat-wire listing, null reads EOF, user reads glenda,
+-            // hostowner reads the stored value, and cons reads get the
+-            // loud -1 (never a wedge).  The streaming offset
+-            // advances inside the device (the pread convention).
+-            port::devcons::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_ROOT => {
+-            let Some(root) = port::devroot::root() else {
+-                proc.fd_op_done(fd, chan);
+-                return err(proc, "devroot: not mounted");
+-            };
+-            root.read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_PROC => {
+-            // devproc: the root/pid-dir listings, the
+-            // per-pid status/args reads (the ps data source); note
+-            // reads stay write-only-loud.
+-            port::devproc::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_ENV => {
+-            // devenv: the read comes from the OPERATING
+-            // proc's env group (hook-resolved — donor envgrp(c)); the
+-            // root dir serves the group's stat-wire listing, a key serves
+-            // its value (clamped, EOF = 0); streaming offset honored.
+-            port::devenv::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_PIPE => {
+-            // devpipe: read the end's queue — drains available
+-            // bytes, blocks on empty (wake on write/close), EOF on
+-            // hangup.  Never touches the chan offset (streaming).
+-            port::devpipe::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_DUP => {
+-            // devdup: the root dir listing of the CALLING proc's
+-            // open fds (rcmain's `. -i '#d/0'` opens the fd file — its
+-            // reads dispatch to the REFERENCED chan's device, not here).
+-            port::devdup::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_SRV => {
+-            // devsrv: the root dir listing of registered
+-            // services (a service file's reads flow through its posted
+-            // chan — open returns it, the donor srvopen).
+-            port::devsrv::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_ETHER => {
+-            // devether: the netif file contract — dir listings, the
+-            // blocking whole-frame data read (Qmsg; the gates never
+-            // block on it — OQ-1), ctl's conversation id, and the live
+-            // stats/ifstats/addr/type content.
+-            port::devether::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_IP => {
+-            // devip: the stack-debt drain FIRST (contract §12.1's idle
+-            // corner), then the /net file contract: dir listings, the
+-            // blocking proto data reads (Qmsg — the seam's
+-            // register→drop→block), ctl's conv number, and the live
+-            // status/stats/local/remote/ipselftab content.
+-            port::devip::stack::drain_debt_if_set();
+-            port::devip::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_MNT => {
+-            // devmnt: chunked Tread RPCs over the mounted tree's
+-            // session (blocks mid-syscall — the pipe read schedules the
+-            // server proc; the fd is checked out, never the group lock).
+-            port::devmnt::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        // devcap (20-15, the x86_64 arm): the root dir serves the
+-        // dirtab listing; every file read errors in the device (capuse
+-        // and caphash are write-only — hashes never read back).
+-        DEV_CAP => port::devcap::read(&mut chan, dst.as_slice_mut(), off),
+-        // devssl (20-15, the x86_64 arm): the #D listings, clone's
+-        // conversation number, and the decrypted data read.
+-        DEV_SSL => port::devssl::read(&mut chan, dst.as_slice_mut(), off),
+-        // devsd (plan 13-01): the #S listings, a unit's ctl text, and
+-        // `data`/partition bytes at the offset (streaming through the
+-        // chan offset at -1).
+-        DEV_SD => port::devsd::read(&mut chan, dst.as_slice_mut(), off),
+-        _ => Err("pread: unknown device"),
+-    };
++    let result = port::namec::pread(&mut chan, dst.as_slice_mut(), off);
+     proc.fd_op_done(fd, chan);
+     match result {
+         Ok(read) => read,
+@@ -908,21 +826,29 @@ fn sys_unmount(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     } else {
+         None
+     };
++    // The name's session is found BEFORE the group lock is taken (a pipe
++    // end's is read under the pipe's own lock).
++    let session = from.as_ref().and_then(port::devmnt::session_of);
+     let pg = proc.pgrp.clone();
+     let node = LockNode::new();
+-    let mut guard = pg.lock(&node);
+-    let result = guard.unmount(&tgt, from.as_ref());
+-    drop(guard);
+-    // The resolved chans are never installed —
+-    // close-dispatch them (clunk_if_last's count check protects any
+-    // shared fid; the table's REMOVED entries stay table-lifetime-pinned,
+-    // the documented bounded-by-mount-count deferral).
++    let result = {
++        let mut guard = pg.lock(&node);
++        guard.unmount(&tgt, from.as_ref(), session.as_ref())
++    };
++    // The mount's chans left the table: each is close-dispatched HERE,
++    // outside the group lock — a mount's Tclunk blocks (the donor's
++    // mountfree).  The resolved chans are never installed: theirs too.
++    if let Ok(removed) = &result {
++        for c in removed {
++            port::namec::close_chan(c);
++        }
++    }
+     port::namec::close_chan(&tgt);
+     if let Some(f) = &from {
+         port::namec::close_chan(f);
+     }
+     match result {
+-        Ok(()) => 0,
++        Ok(_) => 0,
+         Err(msg) => err(proc, msg),
+     }
+ }
+@@ -1579,14 +1505,14 @@ pub(crate) fn copy_exec_args(
+ /// NO pgrp lock is held across resolution, open, or stage —
+ /// namec consults under per-consult snapshots; a devmnt open/read RPCs
+ /// and BLOCKS mid-syscall (the pipe read schedules the server proc).
+-fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'static str> {
++fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::errstr::Words> {
+     /// The whole-file staging ceiling for a MOUNTED binary (read
+     /// eagerly at exec because the trap-context pager never RPCs) — far
+     /// past every subset binary (rc is ~250 KB), bounded so an untrusted
+     /// server can never stream the kernel into an unbounded allocation.
+     const EXEC_STAGE_CAP: usize = 16 * 1024 * 1024;
+     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
+-        return Err("exec: no namespace (pre-exec)");
++        return Err(port::errstr::Words::from("exec: no namespace (pre-exec)"));
+     };
+     let c = namec::namec(path, slash, dot, &proc.pgrp, NamecMode::Open)?;
+     let opened = match namec::open_chan(&c, OEXEC) {
+@@ -1596,7 +1522,7 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
+             // error exit too — close-dispatch it (clunk_if_last's count
+             // check protects non-DEV_MNT chans).
+             port::namec::close_chan(&c);
+-            return Err(msg);
++            return Err(port::errstr::Words::from(msg));
+         }
+     };
+     // The walked chan is walked-past once the open
+@@ -1608,13 +1534,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
+         DEV_ROOT => {
+             let Some(root) = port::devroot::root() else {
+                 port::namec::close_chan(&opened);
+-                return Err("devroot: not mounted");
++                return Err(port::errstr::Words::from("devroot: not mounted"));
+             };
+             match root.entry(&opened) {
+                 Ok(bin) => ByteBacking::Paq { dir: bin, image: root.image() },
+                 Err(msg) => {
+                     port::namec::close_chan(&opened);
+-                    return Err(msg);
++                    return Err(port::errstr::Words::from(msg));
+                 }
+             }
+         }
+@@ -1627,13 +1553,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
+                 Ok(bytes) => ByteBacking::Mnt { file: alloc::sync::Arc::new(bytes) },
+                 Err(msg) => {
+                     port::namec::close_chan(&opened);
+-                    return Err(msg);
++                    return Err(port::errstr::Words::from(msg));
+                 }
+             }
+         }
+         _ => {
+             port::namec::close_chan(&opened);
+-            return Err("exec: path is not an executable source");
++            return Err(port::errstr::Words::from("exec: path is not an executable source"));
+         }
+     };
+     // The exec chan is a transient (never fd-installed): close-dispatch it
+@@ -2200,30 +2126,35 @@ fn sys_seek(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     }
+ }
+ 
+-/// ERRSTR(41): buf, n — copy the proc's errstr (NUL-terminated) into the
+-/// user buffer, return 0.  libc's `%r` verb reads the errstr this way
+-/// (rerrstr calls it twice) — the smoke's failure prints are its measured
+-/// caller.
++/// ERRSTR(41): buf, n — the swap (the donor's `generrstr`,
++/// 9/port/sysproc.c:644; `port::errstr`): the proc's errstr goes out to
++/// the user buffer, NUL-terminated, and the buffer's own bytes become the
++/// errstr.  `werrstr(2)` is this call; an empty buffer takes the kernel's
++/// words away.  n of 0 is the donor's Ebadarg.  libc's `%r` verb reads
++/// the errstr this way (rerrstr calls it twice) — the smoke's failure
++/// prints are its measured caller.
+ fn sys_errstr(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 2) else {
+         return err(proc, "errstr: bad argument block");
+     };
+     let (buf, n) = (args[0], args[1] & 0xffff_ffff); // n is a uint (width discipline)
++    if n == 0 {
++        return err(proc, "bad arg in system call");
++    }
+     // The errstr buffer's validation + residency
+     // (the cold-buffer class) are fused in the constructor.
+     let mut dst = match UserSliceMut::new(proc, buf, n) {
+         Ok(b) => b,
+         Err(_) => return err(proc, "errstr: bad user buffer"),
+     };
+-    let cap = (n as usize).min(ERRMAX);
+-    if cap == 0 {
+-        return 0;
+-    }
+-    let src = proc.errstr;
+-    let len = src.iter().position(|&b| b == 0).unwrap_or(ERRMAX).min(cap - 1);
+-    let dst = dst.as_slice_mut();
+-    dst[..len].copy_from_slice(&src[..len]);
+-    dst[len] = 0;
++    errstr_swap(proc, dst.as_slice_mut())
++}
++
++/// The swap itself (the arm's part that needs no user memory): the
++/// kernel's words go out to `buf`, and `buf`'s own become the proc's.
++fn errstr_swap(proc: &mut Proc, buf: &mut [u8]) -> u64 {
++    let old = proc.errstr;
++    proc.errstr = port::errstr::generrstr(&old, buf);
+     0
+ }
+ 
+@@ -2873,6 +2804,74 @@ mod noted_plan_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod errstr_tests {
++    use super::errstr_swap;
++    use crate::proc::{PROC_TABLE, Proc, ProcState, free_dead_slot, test_support::mock_in_table};
++    use port::mcslock::LockNode;
++
++    /// The C string in a proc's errstr.
++    fn text(proc: &Proc) -> &str {
++        let e = &proc.errstr;
++        let n = e.iter().position(|&b| b == 0).unwrap_or(e.len());
++        core::str::from_utf8(&e[..n]).expect("the kernel's own words")
++    }
++
++    /// ERRSTR(41) is the donor's swap (`generrstr`, 9/port/sysproc.c:644)
++    /// — the arm's half over a proc of this test's own.  (The argument
++    /// block and the user buffer are x86_64's host pin's to make: the
++    /// aarch64 constructors pin frames, which the host has none of; the
++    /// live pin is swapstress's line in the swap gate.)
++    #[test]
++    fn errstr_swaps_the_users_words_for_the_kernels() {
++        let (slot, pid) = mock_in_table("terrstr");
++        let node = LockNode::new();
++        let mut table = PROC_TABLE.lock(&node);
++        let proc = table.procs[usize::from(slot)]
++            .as_mut()
++            .filter(|proc| proc.pid == pid)
++            .expect("the mock is in its slot");
++        proc.set_errstr("the kernel's words");
++        let mut buf = [0u8; 32];
++        buf[..12].copy_from_slice(b"user's words");
++        assert_eq!(errstr_swap(proc, &mut buf), 0);
++        assert_eq!(&buf[..19], b"the kernel's words\0");
++        assert_eq!(text(proc), "user's words");
++        // An empty buffer takes the kernel's words away (rerrstr's second
++        // call, the std's `cvt`: both zero theirs first).
++        let mut empty = [0u8; 32];
++        assert_eq!(errstr_swap(proc, &mut empty), 0);
++        assert_eq!(&empty[..13], b"user's words\0");
++        assert_eq!(text(proc), "");
++        // n bounds both ways.
++        let mut long = [b'x'; 128];
++        assert_eq!(errstr_swap(proc, &mut long), 0);
++        assert_eq!(text(proc).len(), 127);
++        let mut short = [0u8; 8];
++        assert_eq!(errstr_swap(proc, &mut short), 0);
++        assert_eq!(&short, b"xxxxxxx\0");
++        assert_eq!(text(proc), "");
++        // Plan 13-01, deferred item 4: `err(proc, Words)` stores `namec`'s
++        // path-prefixed words verbatim in `proc.errstr`.
++        let root = port::devcons::attach();
++        let w = port::namec::namec(
++            b"#c/no-such/deeper",
++            &root,
++            &root,
++            &proc.pgrp,
++            port::namec::NamecMode::Open,
++        )
++        .err()
++        .expect("missing cons file fails");
++        assert_eq!(super::err(proc, w), -1i64 as u64);
++        assert_eq!(text(proc), "'#c/no-such' devcons: name not found");
++        // The mock's exit: its slot, the sweep's last step.
++        proc.state = ProcState::Moribund;
++        drop(table);
++        free_dead_slot(slot, pid);
++    }
++}
++
+ #[cfg(test)]
+ mod create_cexec_tests {
+     use super::create_new_chan;
+diff --git a/port/src/dat.rs b/port/src/dat.rs
+index 55b0010..ce8e4bb 100644
+--- a/port/src/dat.rs
++++ b/port/src/dat.rs
+@@ -190,11 +190,43 @@ pub struct Chan {
+     /// fall back to 8000, over the era's 4072 transport cap, and the
+     /// mid-message split killed rio at `can't open display`).
+     pub iounit: u32,
++    /// The union a DIRECTORY was opened at (plan 13-01's deferred item 1;
++    /// the donor's `c->umh`, `c->uri` and `c->umc`, 9/port/sysfile.c:323):
++    /// the mount point's members in chain order, the one being read and
++    /// that member's opened chan, behind a try-enter cell — a member's
++    /// read can block (a mount's RPC), which the cell is held across by
++    /// design and an MCS lock never may be.  None for every other chan.
++    /// dup and op_clone share the Arc: one open file, one position,
++    /// however many descriptors name it.  The last reference's drop
++    /// closes the member's chan (the donor's chanfree).
++    pub(crate) union_dir: Option<Arc<crate::mcslock::BusyCell<crate::namec::UnionRead>>>,
+ }
+ 
+ impl Chan {
+     pub fn new(dev: usize, qid: Qid, mode: u32) -> Chan {
+-        Chan { qid, mode, offset: 0, dev, devno: 0, path: Vec::new(), paqdir: None, pipe: None, copen: false, cexec: false, rclose: None, mnt: None, mnt_fid: None, iounit: 0 }
++        Chan {
++            qid,
++            mode,
++            offset: 0,
++            dev,
++            devno: 0,
++            path: Vec::new(),
++            paqdir: None,
++            pipe: None,
++            copen: false,
++            cexec: false,
++            rclose: None,
++            mnt: None,
++            mnt_fid: None,
++            iounit: 0,
++            union_dir: None,
++        }
++    }
++
++    /// A directory this chan opened at a union of two or more members:
++    /// its reads run through them all (`namec::pread`).
++    pub fn is_union_dir(&self) -> bool {
++        self.union_dir.is_some()
+     }
+ 
+     /// Mark the chan open (COPEN) OUTSIDE the funnel — the one
+@@ -267,6 +299,7 @@ impl Chan {
+             mnt: self.mnt.clone(),
+             mnt_fid: self.mnt_fid.clone(),
+             iounit: self.iounit,
++            union_dir: self.union_dir.clone(),
+         }
+     }
+ 
+@@ -295,6 +328,7 @@ impl Chan {
+             mnt: self.mnt.clone(),
+             mnt_fid: self.mnt_fid.clone(),
+             iounit: self.iounit,
++            union_dir: self.union_dir.clone(),
+         }
+     }
+ 
+diff --git a/port/src/devcons.rs b/port/src/devcons.rs
+index 96fb7b1..81f9f81 100644
+--- a/port/src/devcons.rs
++++ b/port/src/devcons.rs
+@@ -24,14 +24,15 @@ const CTLU: u8 = ctrl(b'U');
+ // hostowner (glenda's guarded write), time (settime's OWRITE target),
+ // consctl (raw switching), pid (libc getpid's read, so init's #p/N/ctl
+ // pri write names the real pid), bintime (the binary time the std's
+-// SystemTime reads — plan 09-04), and the cons READ path — the bounded
++// SystemTime reads — plan 09-04), sysname (init's readenv("#c/sysname") —
++// plan 13-01's deferred item 3), and the cons READ path — the bounded
+ // input queue, the cooked line discipline, and the DEL→interrupt note
+ // post.
+ //
+ // Qid encoding (collision-free): root = 0 (QTDIR), cons = 1 (QTFILE — the
+ // fd 0/1/2 preopen convention, proc.rs), null = 2, user = 3, hostowner = 4,
+ // time = 5, consctl = 6, pid = 7, random = 8, urandom = 9, sysstat = 10,
+-// bintime = 11.
++// bintime = 11, swap = 12, sysname = 13.
+ // ---------------------------------------------------------------------------
+ 
+ /// Plan 9 Qid type bytes (sys/include/libc.h).
+@@ -93,6 +94,13 @@ const BINTIME_LEN: u64 = 24;
+ /// a decimal fd which answers `"swap: no block device"` until Phase 13's
+ /// storage driver lands.
+ pub(crate) const QID_SWAP: u64 = 12;
++/// The system's name file (plan 13-01's deferred item 3; the donor
++/// devcons.c:623, mode 0664): a read returns the stored name — 0 bytes
++/// while none is stored — and a write stores one, a trailing newline
++/// dropped.  init reads it into its `systemname` (cmd/init.c:61, for its
++/// password prompt); until 2026-12-08 the file was missing and init
++/// printed `can't open #c/sysname` on every boot.
++pub(crate) const QID_SYSNAME: u64 = 13;
+ 
+ /// attach: the devcons root chan (one console tree this era — the attach
+ /// spec is empty, the devroot attach precedent).
+@@ -125,10 +133,14 @@ static TIME: Lock<alloc::vec::Vec<u8>> = Lock::new("time", alloc::vec::Vec::new(
+ /// 2023-11-14; the value is informational only until settime's write).
+ const TIME_DEFAULT: &[u8] = b"1700000000\n";
+ 
++/// The `#c/sysname` store: the system's name, empty until the first
++/// write (the donor's `sysname == nil`) and replaced by each one.
++static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec::new());
++
+ /// The per-file static metadata (name, qid, mode) — the walk table and the
+ /// directory listing share it.  lengths are computed at read/stat time
+ /// (hostowner's and time's vary).
+-const FILES: [(&[u8], u64, u32); 12] = [
++const FILES: [(&[u8], u64, u32); 13] = [
+     (b"cons", QID_CONS, 0o666),
+     (b"null", QID_NULL, 0o666),
+     (b"user", QID_USER, 0o444),
+@@ -141,6 +153,7 @@ const FILES: [(&[u8], u64, u32); 12] = [
+     (b"sysstat", QID_SYSSTAT, 0o666),
+     (b"bintime", QID_BINTIME, 0o664),
+     (b"swap", QID_SWAP, 0o664),
++    (b"sysname", QID_SYSNAME, 0o664),
+ ];
+ 
+ /// The arch-side current-pid hook for the pid file (the devproc
+@@ -657,8 +670,10 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
+ }
+ 
+ /// Open a walked devcons chan.  The root dir opens OREAD only; user, pid,
+-/// random and urandom are read-only (0444); bintime (0664) opens to read
+-/// for anyone and to write for the hostowner alone; cons, null,
++/// random and urandom are read-only (0444); bintime and sysname (0664)
++/// open to read for anyone and to write for the hostowner alone (the
++/// donor's devpermcheck: a non-owner holds a 0664 file's other bits,
++/// read alone); cons, null,
+ /// hostowner and sysstat (0666, the donor's: a write resets its counts)
+ /// open for read or write.
+ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
+@@ -676,6 +691,9 @@ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan>
+     if c.qid.path == QID_BINTIME && mode != crate::dat::OREAD && !iseve()? {
+         return Err(EBINTIMEPERM);
+     }
++    if c.qid.path == QID_SYSNAME && mode != crate::dat::OREAD && !iseve()? {
++        return Err("devcons: sysname is the hostowner's to write");
++    }
+     let mut nc = crate::dat::Chan::new(c.dev, c.qid, mode);
+     nc.path = c.path.clone();
+     Ok(nc)
+@@ -702,6 +720,12 @@ fn consctl_len() -> u64 {
+     if inq.raw { 4 } else { 7 }
+ }
+ 
++/// The system name's current length (0 while none is stored).
++fn sysname_len() -> u64 {
++    let node = LockNode::new();
++    SYSNAME.lock(&node).len() as u64
++}
++
+ /// The "user" file's content: the CURRENT proc's user bytes (18-02's
+ /// per-proc user via the injected hooks; seeded `glenda`, fork-copied,
+ /// mutated by devcap's capuse).  NO trailing newline (the donor's Quser
+@@ -777,6 +801,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
+         BINTIME_LEN
+     } else if *qid == QID_SWAP {
+         swap_len()
++    } else if *qid == QID_SYSNAME {
++        sysname_len()
+     } else {
+         0
+     };
+@@ -819,6 +845,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
+                     BINTIME_LEN
+                 } else if qid == QID_SWAP {
+                     swap_len()
++                } else if qid == QID_SYSNAME {
++                    sysname_len()
+                 } else {
+                     0
+                 };
+@@ -918,6 +946,18 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
+             buf[..n].copy_from_slice(&avail[..n]);
+             n as u64
+         }
++        // The system name: the donor's readstr over the stored bytes — at
++        // and past their end nothing, and nothing stored, nothing read
++        // (its `if(sysname == nil) return 0`).
++        QID_SYSNAME => {
++            let node = LockNode::new();
++            let stored = SYSNAME.lock(&node);
++            let start = (off as usize).min(stored.len());
++            let avail = &stored[start..];
++            let n = avail.len().min(buf.len());
++            buf[..n].copy_from_slice(&avail[..n]);
++            n as u64
++        }
+         _ => return Err("devcons: read of unknown file"),
+     };
+     if offset == u64::MAX {
+@@ -1035,6 +1075,25 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
+                 Err(crate::swap::NO_BLOCK_DEVICE_MSG)
+             }
+         }
++        // The system name (the donor conswrite Qsysname, devcons.c:1113):
++        // `n <= 0 || n >= sizeof buf` is its Ebadarg (the buffer is 256
++        // bytes); the name is the write's bytes to their first NUL — a
++        // trailing newline its last byte replaces — and it replaces what
++        // was stored.
++        QID_SYSNAME => {
++            if buf.is_empty() || buf.len() >= 256 {
++                return Err("devcons: bad arg to sysname write");
++            }
++            let mut end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
++            if end == buf.len() && buf[end - 1] == b'\n' {
++                end -= 1;
++            }
++            let node = LockNode::new();
++            let mut stored = SYSNAME.lock(&node);
++            stored.clear();
++            stored.extend_from_slice(&buf[..end]);
++            Ok(buf.len() as u64)
++        }
+         _ => Err("devcons: write of a directory"),
+     }
+ }
+@@ -2556,4 +2615,164 @@ pub(crate) mod tests {
+         // Non-decimal garbage is rejected as bad arg.
+         assert!(super::write(&mut c, b"bogus").is_err());
+     }
++
++    // -------------------------------------------------------------------
++    // #c/sysname (plan 13-01's deferred item 3)
++    // -------------------------------------------------------------------
++
++    /// The tests that touch the kernel's one system name, one at a time.
++    static SYSNAME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++    /// A walked, unopened #c/sysname chan (the walk shape namec mints).
++    fn sysname_chan() -> Chan {
++        let root = root_chan();
++        super::walk(&root, b"sysname").expect("#c/sysname exists")
++    }
++
++    /// Unset the name (the boot state: the donor's `sysname == nil`).
++    /// Callers hold the name's lock.
++    fn clear_stub_sysname() {
++        let node = crate::mcslock::LockNode::new();
++        super::SYSNAME.lock(&node).clear();
++    }
++
++    /// One stat(5) record: (name, qid path, mode, length).  The record is
++    /// size[2] type[2] dev[4] qid[13] mode[4] atime[4] mtime[4] length[8],
++    /// then the length-prefixed strings (dat.rs's StatWriter).
++    fn dir_entry(record: &[u8]) -> (&[u8], u64, u32, u64) {
++        let name_len = u16::from_le_bytes([record[41], record[42]]) as usize;
++        let path = u64::from_le_bytes(record[13..21].try_into().unwrap());
++        let mode = u32::from_le_bytes(record[21..25].try_into().unwrap());
++        let length = u64::from_le_bytes(record[33..41].try_into().unwrap());
++        (&record[43..43 + name_len], path, mode, length)
++    }
++
++    /// Every record of a #c root listing.
++    fn dir_entries() -> Vec<(&'static [u8], u64, u32, u64)> {
++        // SAFETY-free shape: the listing is rebuilt into a leaked Vec so
++        // the returned names can be looked at after the walk.
++        let mut rc = root_chan();
++        let mut all = Vec::new();
++        let mut buf = [0u8; 2048];
++        loop {
++            let n = super::read(&mut rc, &mut buf, u64::MAX).expect("root listing");
++            if n == 0 {
++                break;
++            }
++            all.extend_from_slice(&buf[..n as usize]);
++        }
++        let all: &'static [u8] = Box::leak(all.into_boxed_slice());
++        let mut at = 0;
++        let mut out = Vec::new();
++        while at + 2 <= all.len() {
++            let len = 2 + u16::from_le_bytes([all[at], all[at + 1]]) as usize;
++            out.push(dir_entry(&all[at..at + len]));
++            at += len;
++        }
++        out
++    }
++
++    /// The whole of an open #c file, read in small streaming pieces.
++    fn read_all(c: &mut Chan) -> Vec<u8> {
++        let mut out = Vec::new();
++        let mut buf = [0u8; 7];
++        loop {
++            let n = super::read(c, &mut buf, u64::MAX).expect("a read");
++            if n == 0 {
++                return out;
++            }
++            out.extend_from_slice(&buf[..n as usize]);
++        }
++    }
++
++    /// The stat(5) length of a #c file: the wire record's.
++    fn length_of(c: &Chan) -> u64 {
++        let mut sb = [0u8; 256];
++        let n = super::stat(c, &mut sb).expect("a stat");
++        dir_entry(&sb[..n as usize]).3
++    }
++
++    /// The donor's `#c/sysname` (devcons.c:623, mode 0664): unset it reads
++    /// 0 bytes; a write stores the name, one trailing newline dropped and
++    /// an embedded NUL ending it; a read is readstr's shape; the file is
++    /// listed with its length.  Until 2026-12-08 `#c` had no such file, and
++    /// init printed `can't open #c/sysname` on every boot.
++    #[test]
++    fn sysname_reads_empty_until_a_write_stores_the_name() {
++        let _lock = SYSNAME_TESTS.lock().unwrap_or_else(|p| p.into_inner());
++        let walked = sysname_chan();
++        assert_eq!(walked.qid.path, super::QID_SYSNAME);
++
++        // Unset: 0 bytes, a length of 0.
++        clear_stub_sysname();
++        let mut c = super::open(&walked, crate::dat::OREAD).expect("OREAD #c/sysname");
++        assert!(read_all(&mut c).is_empty(), "unset, the file reads to its end at once");
++        assert_eq!(length_of(&walked), 0);
++
++        // A write stores the name; one trailing newline is dropped.
++        let mut w = super::open(&walked, crate::dat::OWRITE).expect("OWRITE #c/sysname");
++        assert_eq!(super::write(&mut w, b"r9box\n").expect("the write"), 6);
++        let mut r = super::open(&walked, crate::dat::OREAD).expect("OREAD");
++        assert_eq!(read_all(&mut r), b"r9box");
++        assert_eq!(length_of(&walked), 5);
++        // readstr honours the offset: from 2 the rest, from the end nothing.
++        let mut mid = super::open(&walked, crate::dat::OREAD).expect("OREAD");
++        let mut buf = [0u8; 64];
++        let n = super::read(&mut mid, &mut buf, 2).expect("a read at 2");
++        assert_eq!(&buf[..n as usize], b"box");
++        assert_eq!(super::read(&mut mid, &mut buf, 5).expect("a read at the end"), 0);
++        assert_eq!(super::read(&mut mid, &mut buf, 100).expect("a read past the end"), 0);
++        assert_eq!(read_all(&mut r), b"", "a spent file stays spent");
++
++        // No newline to drop; each write replaces the name; of two trailing
++        // newlines the name keeps one.
++        assert_eq!(super::write(&mut w, b"plain").unwrap(), 5);
++        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"plain");
++        assert_eq!(super::write(&mut w, b"next\n").unwrap(), 5);
++        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"next");
++        assert_eq!(super::write(&mut w, b"n\n\n").unwrap(), 3);
++        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"n\n");
++
++        // The bounds — the donor's `n <= 0 || n >= sizeof buf`, 256: the
++        // name before them stands.
++        let err = super::write(&mut w, b"").err().expect("an empty write is refused");
++        assert!(err.contains("bad arg"), "an empty write: {err}");
++        let err = super::write(&mut w, &[b'x'; 256]).err().expect("a write of 256 is refused");
++        assert!(err.contains("bad arg"), "a write of 256: {err}");
++        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"n\n");
++        assert_eq!(super::write(&mut w, &[b'y'; 255]).unwrap(), 255);
++        assert_eq!(length_of(&walked), 255);
++
++        // A NUL inside the write ends the name there (a C string's).
++        assert_eq!(super::write(&mut w, b"abc\0def").unwrap(), 7);
++        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"abc");
++        assert_eq!(super::write(&mut w, b"abc\0\n").unwrap(), 5);
++        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"abc");
++
++        // The root listing names it, 0664, with its length.
++        let entry = dir_entries().into_iter().find(|e| e.0 == b"sysname").expect("listed");
++        assert_eq!(entry, (b"sysname".as_slice(), super::QID_SYSNAME, 0o664, 3));
++
++        clear_stub_sysname();
++    }
++
++    /// `#c/sysname` opens to read for anyone and to write for the
++    /// hostowner alone — the donor's devpermcheck over mode 0664 (the
++    /// bintime file's gate).
++    #[test]
++    fn sysname_is_the_hostowners_to_write() {
++        let _guard = seam_guard();
++        let _lock = SYSNAME_TESTS.lock().unwrap_or_else(|p| p.into_inner());
++        install_user_hooks_once();
++        clear_stub_hostowner();
++        let walked = sysname_chan();
++        set_stub_user(b"alice");
++        assert!(super::open(&walked, crate::dat::OREAD).is_ok(), "anyone reads it");
++        let err = super::open(&walked, crate::dat::OWRITE).err().expect("refused");
++        assert!(err.contains("hostowner"), "got: {err}");
++        assert!(super::open(&walked, crate::dat::ORDWR).is_err(), "read+write needs the write bit");
++        set_stub_user(b"glenda");
++        assert!(super::open(&walked, crate::dat::OWRITE).is_ok());
++        assert!(super::open(&walked, crate::dat::ORDWR).is_ok());
++    }
+ }
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index 01d8c89..e253397 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -80,11 +80,12 @@ use alloc::collections::VecDeque;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+-use crate::dat::{Chan, Qid, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR};
++use crate::Result;
++use crate::dat::{Chan, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
+ use crate::devpipe;
++use crate::errstr::Words;
+ use crate::mcslock::{BusyCell, Lock, LockNode};
+ use crate::println;
+-use crate::Result;
+ 
+ // ---------------------------------------------------------------------------
+ // The wire codec (fcall.h + convS2M.c/convM2S.c, ported for the client set)
+@@ -638,14 +639,36 @@ impl Mnt {
+         Ok(())
+     }
+ 
+-    /// The whole RPC (the donor mountrpc + mountio): queue the slot,
+-    /// send the T-message, then gate onto the wire ONE reader at a
+-    /// time — take the reader token (frame + demux for everyone,
+-    /// donor mntgate on exit: the token frees at a message boundary)
+-    /// or poll this rpc's slot while another reader works.  The park
+-    /// hook bounds the poll; with no hook registered (bare profiles)
+-    /// contention stays the loud error, exactly as before.
+-    fn rpc(&self, msg: &[u8], expect_type: u8, expect_tag: u16) -> Result<Vec<u8>> {
++    /// Reply validation returning `Words` — used by `walk` so a 9P server's
++    /// own `Rerror` ename reaches the caller through `namec` (plan 13-01's
++    /// deferred item 4), while keeping the serial diagnostic line.
++    fn check_reply_words(
++        reply: &[u8],
++        expect_type: u8,
++        expect_tag: u16,
++    ) -> core::result::Result<(), Words> {
++        let rtype = reply[4];
++        let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
++        if rtype == RERROR {
++            let mut cur = RepCur::new(&reply[7..]);
++            let ename = cur.string().unwrap_or_else(|_| b"<malformed Rerror>".to_vec());
++            println!("devmnt: server error: {}", alloc::string::String::from_utf8_lossy(&ename));
++            return Err(Words::from_bytes(&ename));
++        }
++        if rtag != expect_tag {
++            println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
++            return Err(Words::from("devmnt: reply tag mismatch"));
++        }
++        if rtype != expect_type {
++            println!("devmnt: reply type {rtype} is not the expected {expect_type}");
++            return Err(Words::from("devmnt: unexpected reply type"));
++        }
++        Ok(())
++    }
++
++    /// Queue the slot, send the T-message, and wait for the routed reply
++    /// frame without validating `rtype` yet (shared by `rpc` and `walk`).
++    fn transact_raw(&self, msg: &[u8], expect_tag: u16) -> Result<Vec<u8>> {
+         let slot = Arc::new(MntSlot::new(expect_tag));
+         {
+             let node = LockNode::new();
+@@ -655,16 +678,16 @@ impl Mnt {
+             self.dequeue(&slot);
+             return Err(e);
+         }
+-        let reply = loop {
++        loop {
+             if let Some(r) = slot.take() {
+-                break r;
++                return Ok(r);
+             }
+             match self.io_r.enter() {
+                 Some(mut reader) => {
+                     let out = self.read_loop(&mut reader, &slot);
+                     drop(reader); // mntgate: the token frees at a message boundary
+                     match out {
+-                        Ok(r) => break r,
++                        Ok(r) => return Ok(r),
+                         Err(e) => {
+                             self.dequeue(&slot);
+                             return Err(e);
+@@ -673,7 +696,18 @@ impl Mnt {
+                 }
+                 None => contention_wait()?,
+             }
+-        };
++        }
++    }
++
++    /// The whole RPC (the donor mountrpc + mountio): queue the slot,
++    /// send the T-message, then gate onto the wire ONE reader at a
++    /// time — take the reader token (frame + demux for everyone,
++    /// donor mntgate on exit: the token frees at a message boundary)
++    /// or poll this rpc's slot while another reader works.  The park
++    /// hook bounds the poll; with no hook registered (bare profiles)
++    /// contention stays the loud error, exactly as before.
++    fn rpc(&self, msg: &[u8], expect_type: u8, expect_tag: u16) -> Result<Vec<u8>> {
++        let reply = self.transact_raw(msg, expect_tag)?;
+         Self::check_reply(&reply, expect_type, expect_tag)?;
+         Ok(reply)
+     }
+@@ -852,12 +886,13 @@ impl Mnt {
+     /// Twalk one component from `fid` to a fresh fid (donor mntwalk,
+     /// single-name shape — namec walks one component per call).  Returns
+     /// (newfid, the walked qid); a zero-qid Rwalk or the server's Rerror
+-    /// is the loud not-found.
+-    pub fn walk(&self, fid: u32, name: &[u8]) -> Result<(u32, Qid)> {
++    /// is the loud not-found (`"file does not exist"`), and an `Rerror`
++    /// returns the server's own ename (plan 13-01's deferred item 4).
++    pub fn walk(&self, fid: u32, name: &[u8]) -> core::result::Result<(u32, Qid), Words> {
+         if name.is_empty() || name.contains(&b'/') {
+-            return Err("devmnt: walk takes a single name component");
++            return Err(Words::from("devmnt: walk takes a single name component"));
+         }
+-        let newfid = self.alloc_fid()?;
++        let newfid = self.alloc_fid().map_err(Words::from)?;
+         let tag = self.alloc_tag();
+         let mut body = Vec::new();
+         pw32(&mut body, fid);
+@@ -865,18 +900,19 @@ impl Mnt {
+         pw16(&mut body, 1); // nwname
+         pwstr(&mut body, name);
+         let msg = tmsg(TWALK, tag, &body);
+-        let reply = self.rpc(&msg, RWALK, tag)?;
++        let reply = self.transact_raw(&msg, tag).map_err(Words::from)?;
++        Self::check_reply_words(&reply, RWALK, tag)?;
+         let mut cur = RepCur::new(&reply[7..]);
+-        let nwqid = cur.u16()? as usize;
++        let nwqid = cur.u16().map_err(Words::from)? as usize;
+         // The donor's bounds: nwqid never exceeds MAXWELEM nor nwname (1).
+         if nwqid > MAXWELEM || nwqid > 1 {
+-            return Err("devmnt: too many qids returned by walk");
++            return Err(Words::from("devmnt: too many qids returned by walk"));
+         }
+         if nwqid == 0 {
+-            return Err("devmnt: name not found");
++            return Err(Words::from("file does not exist"));
+         }
+-        let qid = cur.qid()?;
+-        cur.done()?;
++        let qid = cur.qid().map_err(Words::from)?;
++        cur.done().map_err(Words::from)?;
+         Ok((newfid, qid))
+     }
+ 
+@@ -1070,6 +1106,25 @@ fn rpc_data_cap(msize: u32) -> usize {
+     (msize.min(TRANSPORT_MSG_MAX) - IOHDRSZ) as usize
+ }
+ 
++/// The 9P session a chan carries to its server — cunmount's `f->to->mchan`
++/// (plan 13-01's deferred item 5): the mount fd's own, or, for a dup of
++/// the end a service was posted at — which never carried one, since the
++/// registry's chan was cloned before the mount negotiated — the session
++/// negotiated on that pipe end's wire.  sys_unmount hands it to the mount
++/// table's unmount, which names a mount by it; None for a chan that is no
++/// conversation.
++pub fn session_of(c: &Chan) -> Option<Arc<Mnt>> {
++    if let Some(mnt) = c.mnt_session() {
++        return Some(mnt);
++    }
++    if c.dev == DEV_PIPE
++        && let Some(pipe) = &c.pipe
++    {
++        return crate::devpipe::shared_mnt_session(pipe, c.qid.path);
++    }
++    None
++}
++
+ /// sys_fversion's helper (donor sysfversion): negotiate over the fd's chan
+ /// and park the session on it.  Idempotent on an established session (the
+ /// donor's c->mux replay: answers from the stored negotiation).  `out` is
+@@ -1153,13 +1208,15 @@ pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
+ }
+ 
+ /// The DEV_MNT walk leg (namec's dev_walk): Twalk to a fresh fid.
+-pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+-    let Some(mnt) = &c.mnt else { return Err("devmnt: walk of a non-mount chan") };
++pub fn walk(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
++    let Some(mnt) = &c.mnt else {
++        return Err(Words::from("devmnt: walk of a non-mount chan"));
++    };
+     let Some(fid) = &c.mnt_fid else {
+-        return Err("devmnt: walk of an fid-less chan");
++        return Err(Words::from("devmnt: walk of an fid-less chan"));
+     };
+     if c.qid.typ & QTDIR == 0 {
+-        return Err("devmnt: walk of a non-directory");
++        return Err(Words::from("devmnt: walk of a non-directory"));
+     }
+     let (newfid, qid) = mnt.walk(**fid, name)?;
+     let mut nc = Chan::new(DEV_MNT, qid, 0);
+diff --git a/port/src/devpipe.rs b/port/src/devpipe.rs
+index eac3bd7..c7ef151 100644
+--- a/port/src/devpipe.rs
++++ b/port/src/devpipe.rs
+@@ -128,7 +128,16 @@ pub struct Pipe {
+     /// measured `duplicate fid' Rerror at cpu -R's auth_chuid factotum
+     /// re-mount (the first /srv-open-based double mount the tree ever
+     /// ran).
+-    mnt_session: [Option<alloc::sync::Arc<crate::devmnt::Mnt>>; 2],
++    ///
++    /// HELD WEAKLY (plan 13-01's deferred item 6): the slot finds a
++    /// session, it never keeps one.  The session holds two dups of this
++    /// pipe's end, so a strong slot was a circle — the pipe, the session,
++    /// the end's dups, the pipe — that no unmount or close ever broke,
++    /// and the server at the other end slept for good (the donor's mount
++    /// chans each hold the connection, and let it go as they are
++    /// closed: mntattach's `incref(m->c)`, chanfree's `cclose(c->mchan)`).
++    /// The session now goes when no chan names it, and its end with it.
++    mnt_session: [Option<alloc::sync::Weak<crate::devmnt::Mnt>>; 2],
+ }
+ 
+ /// The arch-side block/wake hooks (the devproc.rs set_post_hook idiom —
+@@ -232,15 +241,20 @@ pub(crate) fn ref_open_end(pipe: &Arc<Lock<Pipe>>, qid_path: u64) {
+ }
+ 
+ /// The end-tag consult (19-08): the session a previous mount negotiated
+-/// on THIS pipe end's wire, if any — devmnt::fversion's reuse probe.
+-pub(crate) fn shared_mnt_session(pipe: &Arc<Lock<Pipe>>, qid_path: u64) -> Option<alloc::sync::Arc<crate::devmnt::Mnt>> {
++/// on THIS pipe end's wire, if it still lives — devmnt::fversion's reuse
++/// probe, and cunmount's way of naming a mount by its service's file
++/// (devmnt::session_of).  A session nothing holds any more is not one.
++pub(crate) fn shared_mnt_session(
++    pipe: &Arc<Lock<Pipe>>,
++    qid_path: u64,
++) -> Option<alloc::sync::Arc<crate::devmnt::Mnt>> {
+     let side = match qid_path & 0x1f {
+         QDATA0 => 0,
+         QDATA1 => 1,
+         _ => return None,
+     };
+     let node = LockNode::new();
+-    pipe.lock(&node).mnt_session[side].clone()
++    pipe.lock(&node).mnt_session[side].as_ref().and_then(alloc::sync::Weak::upgrade)
+ }
+ 
+ /// The end-tag store (19-08): remember the session so every later dup
+@@ -258,8 +272,9 @@ pub(crate) fn set_shared_mnt_session(
+     };
+     let node = LockNode::new();
+     let mut guard = pipe.lock(&node);
+-    if guard.mnt_session[side].is_none() {
+-        guard.mnt_session[side] = Some(mnt);
++    // None, or a session nothing holds any more (it went with its mount).
++    if guard.mnt_session[side].as_ref().is_none_or(|held| held.strong_count() == 0) {
++        guard.mnt_session[side] = Some(alloc::sync::Arc::downgrade(&mnt));
+     }
+ }
+ 
+diff --git a/port/src/errstr.rs b/port/src/errstr.rs
+new file mode 100644
+index 0000000..027a1cd
+--- /dev/null
++++ b/port/src/errstr.rs
+@@ -0,0 +1,634 @@
++//! errstr — the error string: its bound, and ERRSTR(41), the one door to
++//! it (the donor's `generrstr`, 9/port/sysproc.c:644).
++//!
++//! The error string is a per-process buffer of ERRMAX bytes.  A failing
++//! syscall leaves its words there and answers -1; `errstr(2)` is the only
++//! way to them, and it is a SWAP: the kernel's words go out to the user's
++//! buffer, and the buffer's own bytes — to their first NUL, at most n-1 of
++//! them — become the kernel's.  So userland's `werrstr(fmt, ...)` (it
++//! formats into a buffer and calls `errstr`) sets the words, and `rerrstr`
++//! and the std's `cvt` — a zeroed buffer — take them away: a read
++//! consumes.
++//!
++//! Until plan 13-01's deferred item 2 (2026-12-08) r9 copied out alone:
++//! `werrstr` set nothing, and a read error outlived its reading (found at
++//! dd's short-write line, which begins `werrstr("")` so that a short write
++//! does not print the dregs of an earlier error).
++//!
++//! The words a refused name is reported in are built here too (plan 13-01's
++//! deferred item 4): [`Words`] carries an error string, static or formatted,
++//! and [`namelenerror`] is the donor's path-prefixed report.
++
++/// Plan 9's ERRMAX (`sys/include/libc.h`): the error string's bound, the
++/// NUL included.
++pub const ERRMAX: usize = 128;
++
++/// The C string's length in an error buffer: to its first NUL, or the
++/// whole buffer when it has none.
++fn cstrlen(buf: &[u8]) -> usize {
++    buf.iter().position(|&b| b == 0).unwrap_or(buf.len())
++}
++
++/// A kernel error string (bounded at `ERRMAX - 1` bytes, NUL-terminated when
++/// copied into `proc.errstr`): what `namec` and `devmnt::walk` return once an
++/// error carries the failing path or a 9P server's own words.  Static errors
++/// carry a `&'static str` with no allocation; formatted path-prefixed or
++/// server-supplied errors hold a boxed slice of at most `ERRMAX - 1` bytes
++/// (so `Result<_, Words>` stays small on the stack).
++#[derive(Clone, Eq)]
++pub enum Words {
++    Static(&'static str),
++    Owned(alloc::boxed::Box<[u8]>),
++}
++
++impl Words {
++    /// An empty error string.
++    pub const fn empty() -> Words {
++        Words::Static("")
++    }
++
++    /// Capture bytes up to their first NUL or `ERRMAX - 1`.
++    pub fn from_bytes(bytes: &[u8]) -> Words {
++        let n = cstrlen(bytes).min(ERRMAX - 1);
++        Words::Owned(alloc::boxed::Box::from(&bytes[..n]))
++    }
++
++    /// The words without their NUL terminator (bounded at `ERRMAX - 1` bytes).
++    pub fn as_bytes(&self) -> &[u8] {
++        let raw = match self {
++            Words::Static(s) => s.as_bytes(),
++            Words::Owned(b) => b,
++        };
++        let n = cstrlen(raw).min(ERRMAX - 1);
++        &raw[..n]
++    }
++
++    /// Copy the words into a NUL-terminated `ERRMAX`-byte buffer.
++    pub fn to_buf(&self) -> [u8; ERRMAX] {
++        let mut out = [0u8; ERRMAX];
++        let b = self.as_bytes();
++        out[..b.len()].copy_from_slice(b);
++        out
++    }
++
++    /// The words as UTF-8, if valid.
++    pub fn as_str(&self) -> Option<&str> {
++        core::str::from_utf8(self.as_bytes()).ok()
++    }
++}
++
++impl PartialEq for Words {
++    fn eq(&self, other: &Words) -> bool {
++        self.as_bytes() == other.as_bytes()
++    }
++}
++
++impl From<&'static str> for Words {
++    fn from(s: &'static str) -> Words {
++        Words::Static(s)
++    }
++}
++
++impl PartialEq<&str> for Words {
++    fn eq(&self, other: &&str) -> bool {
++        self.as_bytes() == other.as_bytes()
++    }
++}
++
++impl PartialEq<str> for Words {
++    fn eq(&self, other: &str) -> bool {
++        self.as_bytes() == other.as_bytes()
++    }
++}
++
++impl core::fmt::Display for Words {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        for chunk in self.as_bytes().utf8_chunks() {
++            f.write_str(chunk.valid())?;
++            if !chunk.invalid().is_empty() {
++                f.write_str("\u{FFFD}")?;
++            }
++        }
++        Ok(())
++    }
++}
++
++impl core::fmt::Debug for Words {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "\"{self}\"")
++    }
++}
++
++// ---------------------------------------------------------------------------
++// namelenerror — Plan 9's path-prefixed error formatter (9/port/chan.c:1250)
++// and its UTF/fmt helpers (libc/port/rune.c, utfnlen.c, utflen.c,
++// libc/fmt/fmtquote.c, dofmt.c).  Pinned byte-for-byte against Harvey's C as
++// compiled via a host oracle.
++// ---------------------------------------------------------------------------
++
++const UTFMAX: usize = 4;
++const BITX: u32 = 6;
++const TX: u8 = 0x80;
++const T2: u8 = 0xC0;
++const T3: u8 = 0xE0;
++const T4: u8 = 0xF0;
++const T5: u8 = 0xF8;
++const MASKX: u32 = 0x3F;
++const TESTX: u8 = 0xC0;
++const RUNE1: u32 = 0x7F;
++const RUNE2: u32 = 0x07FF;
++const RUNE3: u32 = 0xFFFF;
++const RUNE4: u32 = 0x001F_FFFF;
++const RUNEERROR: u32 = 0xFFFD;
++const RUNEMAX: u32 = 0x0010_FFFF;
++const SURROGATE_MIN: u32 = 0xD800;
++const SURROGATE_MAX: u32 = 0xDFFF;
++
++/// Plan 9 `chartorune` (`libc/port/rune.c`): decode one UTF-8 rune, treating
++/// past-end bytes as NUL.  Invalid sequences yield `(RUNEERROR, 1)`.
++fn chartorune(s: &[u8]) -> (u32, usize) {
++    let c0 = s.first().copied().unwrap_or(0);
++    if c0 < TX {
++        return (u32::from(c0), 1);
++    }
++    let mut l = u32::from(c0);
++    for i in 1..UTFMAX {
++        let ci = s.get(i).copied().unwrap_or(0) ^ TX;
++        if ci & TESTX != 0 {
++            return (RUNEERROR, 1);
++        }
++        l = (l << BITX) | u32::from(ci);
++        let t_next = match i {
++            1 => T3,
++            2 => T4,
++            _ => T5,
++        };
++        if c0 < t_next {
++            let (rx_next, rx_cur) = match i {
++                1 => (RUNE2, RUNE1),
++                2 => (RUNE3, RUNE2),
++                _ => (RUNE4, RUNE3),
++            };
++            l &= rx_next;
++            if i == 1 {
++                if c0 < T2 || l <= RUNE1 {
++                    return (RUNEERROR, 1);
++                }
++            } else if l <= rx_cur || l > RUNEMAX {
++                return (RUNEERROR, 1);
++            }
++            if i == 2 && (SURROGATE_MIN..=SURROGATE_MAX).contains(&l) {
++                return (RUNEERROR, 1);
++            }
++            return (l, i + 1);
++        }
++    }
++    (RUNEERROR, 1)
++}
++
++/// Plan 9 `runetochar` (`libc/port/rune.c`): encode a rune into UTF-8.
++fn runetochar(r: u32) -> ([u8; UTFMAX], usize) {
++    if r <= RUNE1 {
++        return ([r as u8, 0, 0, 0], 1);
++    }
++    if r <= RUNE2 {
++        return ([T2 | (r >> BITX) as u8, TX | (r & MASKX) as u8, 0, 0], 2);
++    }
++    let c = if r > RUNEMAX || (SURROGATE_MIN..=SURROGATE_MAX).contains(&r) { RUNEERROR } else { r };
++    if c <= RUNE3 {
++        return (
++            [
++                T3 | (c >> (2 * BITX)) as u8,
++                TX | ((c >> BITX) & MASKX) as u8,
++                TX | (c & MASKX) as u8,
++                0,
++            ],
++            3,
++        );
++    }
++    (
++        [
++            T4 | (c >> (3 * BITX)) as u8,
++            TX | ((c >> (2 * BITX)) & MASKX) as u8,
++            TX | ((c >> BITX) & MASKX) as u8,
++            TX | (c & MASKX) as u8,
++        ],
++        4,
++    )
++}
++
++/// Plan 9 `fullrune` (`libc/port/rune.c`).
++fn fullrune(s: &[u8]) -> bool {
++    let Some(&c) = s.first() else {
++        return false;
++    };
++    if c < TX {
++        return true;
++    }
++    if c < T3 {
++        return s.len() >= 2;
++    }
++    if c < T4 {
++        return s.len() >= 3;
++    }
++    s.len() >= UTFMAX
++}
++
++/// Plan 9 `utfnlen` (`libc/port/utfnlen.c`): number of complete runes in `s`
++/// before NUL or a trailing incomplete rune.
++fn utfnlen(s: &[u8]) -> usize {
++    let mut p = 0;
++    let mut n = 0;
++    while p < s.len() {
++        let c = s[p];
++        if c < TX {
++            if c == 0 {
++                break;
++            }
++            p += 1;
++        } else {
++            if !fullrune(&s[p..]) {
++                break;
++            }
++            let (_, w) = chartorune(&s[p..]);
++            p += w;
++        }
++        n += 1;
++    }
++    n
++}
++
++/// Plan 9 `utflen` (`libc/port/utflen.c`) over a NUL-terminated-or-bounded slice.
++fn utflen(s: &[u8]) -> usize {
++    let mut p = 0;
++    let mut n = 0;
++    while p < s.len() {
++        let c = s[p];
++        if c < TX {
++            if c == 0 {
++                return n;
++            }
++            p += 1;
++        } else {
++            let (_, w) = chartorune(&s[p..]);
++            p += w;
++        }
++        n += 1;
++    }
++    n
++}
++
++/// The donor's `memrchr` (`9/port/chan.c:1237`): scan backwards from `n - 1`
++/// strictly above index 0 (`for (e = a + n - 1; e > a; e--)`).  Index 0 is
++/// never matched.
++fn memrchr_donor(a: &[u8], c: u8) -> Option<usize> {
++    let mut i = a.len();
++    while i > 1 {
++        i -= 1;
++        if a[i] == c {
++            return Some(i);
++        }
++    }
++    None
++}
++
++/// Plan 9 `FMTRUNE` into a fixed buffer of `cap` content bytes.
++fn fmt_push_rune(buf: &mut [u8], pos: &mut usize, cap: usize, r: u32) -> bool {
++    let (enc, w) = runetochar(r);
++    if *pos + w > cap {
++        return false;
++    }
++    buf[*pos..*pos + w].copy_from_slice(&enc[..w]);
++    *pos += w;
++    true
++}
++
++/// Plan 9 `_fmtcpy` (`libc/fmt/dofmt.c`) for `nrunes` runes from `src`.
++fn fmt_cpy(buf: &mut [u8], pos: &mut usize, cap: usize, src: &[u8], nrunes: usize) -> bool {
++    let mut p = 0;
++    for _ in 0..nrunes {
++        let b = src.get(p).copied().unwrap_or(0);
++        let r = if b < TX {
++            p += 1;
++            u32::from(b)
++        } else if src.len() - p >= UTFMAX || fullrune(&src[p..]) {
++            let (r, w) = chartorune(&src[p..]);
++            p += w;
++            r
++        } else {
++            break;
++        };
++        if !fmt_push_rune(buf, pos, cap, r) {
++            return false;
++        }
++    }
++    true
++}
++
++/// Plan 9 `fmtstrcpy` with `FmtPrec` (`%.*s`): advance `prec` runes before NUL,
++/// then copy through `_fmtcpy`.
++fn fmt_prec_str(buf: &mut [u8], pos: &mut usize, cap: usize, s: &[u8], prec: usize) -> bool {
++    let mut sz = 0;
++    let mut j = 0;
++    while j < prec && sz < s.len() && s[sz] != 0 {
++        let (_, w) = chartorune(&s[sz..]);
++        sz += w;
++        j += 1;
++    }
++    fmt_cpy(buf, pos, cap, &s[..sz], j)
++}
++
++/// Plan 9 `%#q` (`libc/fmt/fmtquote.c`, `_quotestrfmt` with `FmtSharp`,
++/// `nin = -1`, `doquote = nil`).
++fn fmt_quote_sharp(buf: &mut [u8], pos: &mut usize, cap: usize, s: &[u8]) -> bool {
++    let outlen = cap - *pos;
++    if outlen < 2 {
++        return true;
++    }
++    let mut nbytesout = 2usize;
++    let mut nbytesin = 0usize;
++    let mut nrunesin = 0usize;
++    let mut p = 0usize;
++    while p < s.len() {
++        let (c, w) = chartorune(&s[p..]);
++        if c == 0 {
++            break;
++        }
++        if nbytesout + w > outlen {
++            break;
++        }
++        if c == u32::from(b'\'') {
++            if 1 + nbytesout + w > outlen {
++                break;
++            }
++            nbytesout += 1;
++        }
++        p += w;
++        nbytesin += w;
++        nrunesin += 1;
++        nbytesout += w;
++    }
++    if !fmt_push_rune(buf, pos, cap, u32::from(b'\'')) {
++        return false;
++    }
++    let src = &s[..nbytesin];
++    let mut q = 0usize;
++    for _ in 0..nrunesin {
++        let b = src.get(q).copied().unwrap_or(0);
++        let r = if b < TX {
++            q += 1;
++            u32::from(b)
++        } else if src.len() - q >= UTFMAX || fullrune(&src[q..]) {
++            let (r, w) = chartorune(&src[q..]);
++            q += w;
++            r
++        } else {
++            break;
++        };
++        if !fmt_push_rune(buf, pos, cap, r) {
++            return false;
++        }
++        if r == u32::from(b'\'') && !fmt_push_rune(buf, pos, cap, r) {
++            return false;
++        }
++    }
++    fmt_push_rune(buf, pos, cap, u32::from(b'\''))
++}
++
++/// Plan 9 `namelenerror` (`9/port/chan.c:1250`): format the first `len` bytes
++/// of `aname` — keeping a `/`-aligned suffix prefixed with `...` (or the last
++/// `ERRMAX / 4` bytes past any leading UTF-8 continuation bytes) when the
++/// prefix is long — rc-quoted via `%#q`, followed by a space and `err`,
++/// bounded at `ERRMAX - 1` bytes.
++pub fn namelenerror(aname: &[u8], len: usize, err: &[u8]) -> Words {
++    let aname = &aname[..cstrlen(aname)];
++    let len = len.min(aname.len());
++    let err = &err[..cstrlen(err)];
++    let errlen = err.len();
++
++    let cap = ERRMAX - 1;
++    let mut genbuf = [0u8; ERRMAX];
++    let mut gen_len = 0usize;
++
++    if len < ERRMAX / 3 || len + errlen < 2 * ERRMAX / 3 {
++        let nrunes = utfnlen(&aname[..len]);
++        fmt_prec_str(&mut genbuf, &mut gen_len, cap, aname, nrunes);
++    } else {
++        let ename = len;
++        let mut next = ename;
++        let mut name;
++        loop {
++            name = next;
++            next = memrchr_donor(&aname[..name], b'/').unwrap_or(0);
++            let span = ename - next;
++            if !(span < ERRMAX / 3 || span + errlen < 2 * ERRMAX / 3) {
++                break;
++            }
++        }
++        if name == ename {
++            name = ename - ERRMAX / 4;
++            let mut i = 0;
++            while i < UTFMAX && name < aname.len() && (aname[name] & 0xC0) == 0x80 {
++                name += 1;
++                i += 1;
++            }
++        }
++        let mut ok = true;
++        for &b in b"..." {
++            if !fmt_push_rune(&mut genbuf, &mut gen_len, cap, u32::from(b)) {
++                ok = false;
++                break;
++            }
++        }
++        if ok {
++            let nrunes = utfnlen(&aname[name..ename]);
++            fmt_prec_str(&mut genbuf, &mut gen_len, cap, &aname[name..], nrunes);
++        }
++    }
++
++    let mut out = [0u8; ERRMAX - 1];
++    let mut pos = 0usize;
++    if fmt_quote_sharp(&mut out, &mut pos, cap, &genbuf[..gen_len])
++        && fmt_push_rune(&mut out, &mut pos, cap, u32::from(b' '))
++    {
++        fmt_cpy(&mut out, &mut pos, cap, err, utflen(err));
++    }
++    Words::Owned(alloc::boxed::Box::from(&out[..pos]))
++}
++
++/// Plan 9 `nameerror` (`9/port/chan.c:1291`): `namelenerror` over the whole
++/// path.
++pub fn nameerror(aname: &[u8], err: &[u8]) -> Words {
++    namelenerror(aname, cstrlen(aname), err)
++}
++
++/// ERRSTR(41)'s swap over the two buffers: `errstr` is the kernel's
++/// (ERRMAX bytes) and `buf` the user's, of n bytes.  The kernel's words go
++/// out to `buf`, to their NUL and never past n-1; `buf`'s first n bytes,
++/// forced to end at n-1 (the donor's `tmp[nbuf-1] = '\0'`), come back as
++/// the new kernel buffer — zero beyond n, where the donor leaves the old
++/// bytes standing: invisible behind the NUL either way.  An empty `buf` is
++/// the caller's to refuse first (the donor's Ebadarg); given one, nothing
++/// moves.
++pub fn generrstr(errstr: &[u8; ERRMAX], buf: &mut [u8]) -> [u8; ERRMAX] {
++    let mut tmp = [0u8; ERRMAX];
++    if buf.is_empty() {
++        tmp.copy_from_slice(errstr);
++        return tmp;
++    }
++    let cap = buf.len().min(ERRMAX);
++    tmp[..cap].copy_from_slice(&buf[..cap]);
++    tmp[cap - 1] = 0;
++    let len = cstrlen(errstr).min(cap - 1);
++    buf[..len].copy_from_slice(&errstr[..len]);
++    buf[len] = 0;
++    tmp
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{ERRMAX, Words, cstrlen, generrstr, nameerror, namelenerror};
++
++    /// The C string in an error buffer.
++    fn text(buf: &[u8]) -> &str {
++        core::str::from_utf8(&buf[..cstrlen(buf)]).expect("the buffer's own words")
++    }
++
++    /// A kernel buffer holding `words`.
++    fn kernel(words: &[u8]) -> [u8; ERRMAX] {
++        let mut e = [0u8; ERRMAX];
++        e[..words.len()].copy_from_slice(words);
++        e
++    }
++
++    /// The words swap both ways, and an empty buffer takes the kernel's
++    /// words away (rerrstr's second call; the std's `cvt`).
++    #[test]
++    fn the_words_swap_both_ways() {
++        let e = kernel(b"the kernel's words");
++        let mut buf = [0u8; 32];
++        buf[..12].copy_from_slice(b"user's words");
++        let e = generrstr(&e, &mut buf);
++        assert_eq!(&buf[..19], b"the kernel's words\0");
++        assert_eq!(text(&e), "user's words");
++        let mut empty = [0u8; 32];
++        let e = generrstr(&e, &mut empty);
++        assert_eq!(&empty[..13], b"user's words\0");
++        assert_eq!(text(&e), "");
++        // Reading again with an empty buffer finds nothing, and leaves
++        // nothing; a buffer that is not empty brings its own bytes back
++        // (the one that just received the words, read again unread).
++        let mut again = [0u8; 32];
++        let e = generrstr(&e, &mut again);
++        assert_eq!(again[0], 0);
++        assert_eq!(text(&e), "");
++        let e = generrstr(&e, &mut empty);
++        assert_eq!(text(&e), "user's words");
++    }
++
++    /// n bounds both ways: ERRMAX takes ERRMAX-1 bytes of the user's text,
++    /// more than ERRMAX the same, and a short buffer n-1 of the kernel's.
++    #[test]
++    fn n_bounds_both_ways() {
++        for n in [ERRMAX, ERRMAX + 1, 300] {
++            let mut buf = [b'x'; 300];
++            let e = generrstr(&kernel(b"old"), &mut buf[..n]);
++            assert_eq!(cstrlen(&e), ERRMAX - 1, "n = {n}");
++            assert!(e[..ERRMAX - 1].iter().all(|&b| b == b'x'));
++            assert_eq!(e[ERRMAX - 1], 0);
++            assert_eq!(&buf[..4], b"old\0");
++            assert_eq!(
++                &buf[ERRMAX..n],
++                &[b'x'; 172][..n - ERRMAX],
++                "the user's bytes beyond ERRMAX are not written"
++            );
++        }
++        // n of 1: room for the NUL alone, both ways.
++        let mut one = [b'x'];
++        let e = generrstr(&kernel(b"old"), &mut one);
++        assert_eq!(one, [0]);
++        assert_eq!(text(&e), "");
++        // The kernel's words cut to n-1, and the buffer's own n-1 bytes
++        // (the q's) become the kernel's.
++        let mut buf = [b'q'; 8];
++        let e = generrstr(&kernel(b"a longer error than four bytes"), &mut buf);
++        assert_eq!(&buf, b"a longe\0");
++        assert_eq!(text(&e), "qqqqqqq");
++    }
++
++    /// What follows the user's NUL does not extend the new words, and a
++    /// kernel buffer with no NUL at all reads as its first n-1 bytes.
++    #[test]
++    fn a_nul_ends_the_new_words() {
++        let mut buf = *b"new\0GARBAGE-GARBAGE-GARBAGE-GARBAGE-GARBAGE-GARBAGE!!!!";
++        let e = generrstr(&kernel(b"old"), &mut buf);
++        assert_eq!(text(&e), "new");
++        let full: [u8; ERRMAX] = [b'k'; ERRMAX];
++        let mut buf = [0u8; ERRMAX];
++        let e = generrstr(&full, &mut buf);
++        assert_eq!(cstrlen(&buf), ERRMAX - 1);
++        assert_eq!(buf[ERRMAX - 1], 0);
++        assert_eq!(text(&e), "");
++    }
++
++    /// An empty buffer is the caller's to refuse: given one, nothing moves.
++    #[test]
++    fn an_empty_buffer_moves_nothing() {
++        let e = kernel(b"still here");
++        let e = generrstr(&e, &mut []);
++        assert_eq!(text(&e), "still here");
++    }
++
++    /// Golden pins of `namelenerror` against Harvey's C (9/port/chan.c:1250
++    /// + libc/fmt/fmtquote.c + libc/port/rune.c, verified over 108,597 inputs
++    /// with 0 differences): short path, partial prefix, single-quote doubling,
++    /// slash-aligned `...` elision, no-slash `ERRMAX/4` chop past UTF-8
++    /// continuation bytes, and the 127-byte output bound.
++    #[test]
++    fn namelenerror_matches_donor() {
++        assert_eq!(
++            namelenerror(b"/dev/no-such", 12, b"file does not exist"),
++            "'/dev/no-such' file does not exist"
++        );
++        assert_eq!(
++            namelenerror(b"/dev/no-such/deeper", 12, b"devcons: name not found"),
++            "'/dev/no-such' devcons: name not found"
++        );
++        assert_eq!(namelenerror(b"", 0, b"empty"), "'' empty");
++        assert_eq!(
++            namelenerror(b"/a/b'c/d", 8, b"file does not exist"),
++            "'/a/b''c/d' file does not exist"
++        );
++        assert_eq!(
++            nameerror(b"#S/sdF0/p", b"devsd: file does not exist"),
++            "'#S/sdF0/p' devsd: file does not exist"
++        );
++
++        // Long slash-separated path: keeps the longest suffix below the donor's
++        // ERRMAX/3 / 2*ERRMAX/3 thresholds, prefixed with `...`.
++        let deep = b"/alpha/bravo/charlie/delta/echo/foxtrot/golf/hotel/india/juliet/kilo/lima";
++        let w = namelenerror(deep, deep.len(), b"file does not exist");
++        assert_eq!(
++            w,
++            "'.../charlie/delta/echo/foxtrot/golf/hotel/india/juliet/kilo/lima' file does not exist"
++        );
++
++        // Single huge component with no '/': chops to the last ERRMAX/4 (32)
++        // bytes and skips leading UTF-8 continuation bytes.
++        let mut utf_long = alloc::vec![b'x'; 20];
++        for _ in 0..20 {
++            utf_long.extend_from_slice("中".as_bytes());
++        }
++        let w = namelenerror(&utf_long, utf_long.len(), b"file does not exist");
++        assert_eq!(w, "'...中中中中中中中中中中' file does not exist");
++
++        // Many single quotes fill the 127-byte bound cleanly without panicking
++        // or splitting a rune.
++        let quotes = [b'\''; 80];
++        let w = namelenerror(&quotes, 40, b"err");
++        assert!(w.as_bytes().len() < ERRMAX);
++        assert!(w.as_str().is_some());
++        assert_eq!(w.to_buf()[w.as_bytes().len()], 0);
++        assert_eq!(Words::from("plain"), "plain");
++    }
++}
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index 87cc29e..111f8df 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -103,6 +103,11 @@ pub mod devsd;
+ // read into the image table.  Pure safe code.
+ #[forbid(unsafe_code)]
+ pub mod elf;
++// errstr (plan 13-01, its deferred items 2 and 4): the error string's
++// bound (ERRMAX), ERRSTR(41)'s swap (the donor's generrstr) and the words
++// a refused name is reported in (namelenerror).  Pure safe code.
++#[forbid(unsafe_code)]
++pub mod errstr;
+ #[forbid(unsafe_code)]
+ pub mod fdgrp;
+ #[forbid(unsafe_code)]
+diff --git a/port/src/namec.rs b/port/src/namec.rs
+index e339263..4f3fba3 100644
+--- a/port/src/namec.rs
++++ b/port/src/namec.rs
+@@ -23,20 +23,30 @@
+ //! (rio's winshell open of /dev/cons under a wsys union head, against
+ //! the cpu profile's REPL bind of the terminal cons at /dev/cons).
+ //!
+-//! Errors are "namec: …"-prefixed static strings; device-layer errors
+-//! propagate with their own "devX: …" prefixes.  The dat.rs `Dev` trait
++//! Errors are `errstr::Words`.  A refused WALK reports the device's own words
++//! behind the path to the failing element, rc-quoted, as the donor's
++//! `namec` writes them (`namelenerror`, 9/port/chan.c — plan 13-01's
++//! deferred item 4): `'#c/nope' devcons: name not found`, and through a
++//! mount the 9P server's own `Rerror` words.  A union tries every member
++//! and reports the last one's words; a walk into a non-directory stops
++//! at `'<the path so far>' not a directory`.  What fails before any
++//! element is walked — an empty name, an unknown `#` device — stays bare
++//! ("namec: …").  The dat.rs `Dev` trait
+ //! is NOT implemented here (its skeleton is non-constructible — see
+ //! devroot.rs's header); the registry is a plain match over attach fns,
+ //! the established free-function device idiom.
+ 
++use alloc::sync::Arc;
++use alloc::vec::Vec;
++
++use crate::Result;
+ use crate::dat::{
+     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
+-    DEV_SD, DEV_SSL,
+-    DEV_ROOT, DEV_SRV,
++    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
+ };
+-use crate::mcslock::{Lock, LockNode};
++use crate::errstr::{Words, namelenerror};
++use crate::mcslock::{BusyCell, Lock, LockNode};
+ use crate::pgrp::Pgrp;
+-use crate::Result;
+ 
+ /// Plan 9 Qid type byte (sys/include/libc.h).
+ const QTDIR: u8 = 0x80;
+@@ -161,27 +171,215 @@ fn first_rune(b: &[u8]) -> Result<(char, usize)> {
+ /// The per-device walk dispatch (the registry's twin): a resolved chan
+ /// knows its device by index.  devroot's walk needs the mounted-image
+ /// handle (stateless-per-call over the published image).
+-fn dev_walk(c: &Chan, comp: &[u8]) -> Result<Chan> {
++fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
+     match c.dev {
+-        DEV_ROOT => crate::devroot::root().ok_or("namec: devroot not mounted")?.walk(c, comp),
+-        DEV_CONS => crate::devcons::walk(c, comp),
+-        DEV_PROC => crate::devproc::walk(c, comp),
+-        DEV_ENV => crate::devenv::walk(c, comp),
+-        DEV_PIPE => crate::devpipe::walk(c, comp),
+-        DEV_DUP => crate::devdup::walk(c, comp),
+-        DEV_SRV => crate::devsrv::walk(c, comp),
+-        DEV_ETHER => crate::devether::walk(c, comp),
+-        DEV_IP => crate::devip::walk(c, comp),
+-        DEV_CAP => crate::devcap::walk(c, comp),
+-        DEV_SSL => crate::devssl::walk(c, comp),
+-        DEV_SD => crate::devsd::walk(c, comp),
++        DEV_ROOT => crate::devroot::root()
++            .ok_or("namec: devroot not mounted")
++            .and_then(|r| r.walk(c, comp))
++            .map_err(Words::from),
++        DEV_CONS => crate::devcons::walk(c, comp).map_err(Words::from),
++        DEV_PROC => crate::devproc::walk(c, comp).map_err(Words::from),
++        DEV_ENV => crate::devenv::walk(c, comp).map_err(Words::from),
++        DEV_PIPE => crate::devpipe::walk(c, comp).map_err(Words::from),
++        DEV_DUP => crate::devdup::walk(c, comp).map_err(Words::from),
++        DEV_SRV => crate::devsrv::walk(c, comp).map_err(Words::from),
++        DEV_ETHER => crate::devether::walk(c, comp).map_err(Words::from),
++        DEV_IP => crate::devip::walk(c, comp).map_err(Words::from),
++        DEV_CAP => crate::devcap::walk(c, comp).map_err(Words::from),
++        DEV_SSL => crate::devssl::walk(c, comp).map_err(Words::from),
++        DEV_SD => crate::devsd::walk(c, comp).map_err(Words::from),
+         // A walk into a mounted tree is a Twalk RPC (devmnt — the
+         // mount entry's `to` chan carries the session + the attach fid).
+         DEV_MNT => crate::devmnt::walk(c, comp),
+-        _ => Err("namec: chan with unknown device index"),
++        _ => Err(Words::from("namec: chan with unknown device index")),
+     }
+ }
+ 
++/// The per-device read dispatch — PREAD(50) over an op-referenced fd, in
++/// port since plan 13-01's deferred item 1 (both architectures' sys_pread
++/// call it, and the union read below calls it for each member; until then
++/// each arch carried this match).  Each device reads what its qid names:
++/// devcons its files (cons through the cooked/raw input path, a
++/// directory its stat-wire listing), devroot the paqfs image at the
++/// chan's entry, devproc the listings and the per-pid files, devenv the
++/// operating proc's group, devpipe the end's queue (blocking on empty),
++/// devdup the calling proc's open fds, devsrv the registry, devether and
++/// devip their /net trees, devmnt chunked Treads over the session
++/// (blocking — the pipe read schedules the server proc), devcap its
++/// listings (the hash files are write-only), devssl the decrypted data,
++/// devsd a unit's ctl text and its data at the offset.  devip drains the
++/// stack's debt first (contract §12.1's idle corner); a missing devroot
++/// image is "devroot: not mounted", the words the arches' arms had.
++pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
++    match c.dev {
++        DEV_ROOT => match crate::devroot::root() {
++            Some(root) => root.read(c, buf, offset),
++            None => Err("devroot: not mounted"),
++        },
++        DEV_CONS => crate::devcons::read(c, buf, offset),
++        DEV_PROC => crate::devproc::read(c, buf, offset),
++        DEV_ENV => crate::devenv::read(c, buf, offset),
++        DEV_PIPE => crate::devpipe::read(c, buf, offset),
++        DEV_DUP => crate::devdup::read(c, buf, offset),
++        DEV_SRV => crate::devsrv::read(c, buf, offset),
++        DEV_ETHER => crate::devether::read(c, buf, offset),
++        DEV_IP => {
++            crate::devip::stack::drain_debt_if_set();
++            crate::devip::read(c, buf, offset)
++        }
++        DEV_MNT => crate::devmnt::read(c, buf, offset),
++        DEV_CAP => crate::devcap::read(c, buf, offset),
++        DEV_SSL => crate::devssl::read(c, buf, offset),
++        DEV_SD => crate::devsd::read(c, buf, offset),
++        _ => Err("pread: unknown device"),
++    }
++}
++
++/// One read of an op-referenced fd (PREAD(50)): a directory opened at a
++/// union reads through its members; every other chan is its device's, at
++/// the offset given or — u64::MAX, the pread convention — the chan's own,
++/// which the device then advances.
++pub fn pread(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
++    match c.union_dir.clone() {
++        Some(union) => union_read(&union, c, buf, offset),
++        None => dev_read(c, buf, offset),
++    }
++}
++
++/// A directory's union, as an open descriptor reads it — the donor's
++/// union-read state on the chan (9/port/sysfile.c:323 `unionread`):
++/// `umh` the mount head, `uri` the member's index, `umc` that member's
++/// opened chan.  Plan 13-01's deferred item 1: until 2026-12-08 a
++/// directory something was bound onto listed its head alone, while a
++/// lookup fell through the whole chain.
++pub struct UnionRead {
++    /// The members in chain order, unopened: copies of the mount table's
++    /// chans as the chain stood at the opening.  A mount's member is read
++    /// through a fid of its own (`redirect_clone`), never the table's.
++    members: Vec<Chan>,
++    /// The member being read.
++    uri: usize,
++    /// That member, opened OREAD once it is read.
++    umc: Option<Chan>,
++}
++
++impl UnionRead {
++    /// The union before its first read.
++    fn new(members: Vec<Chan>) -> UnionRead {
++        UnionRead { members, uri: 0, umc: None }
++    }
++
++    /// unionrewind: back to the first member, the one open closed.
++    fn rewind(&mut self) {
++        if let Some(umc) = self.umc.take() {
++            close_chan(&umc);
++        }
++        self.uri = 0;
++    }
++
++    /// unionread: the next bytes of the union — the member's own read at
++    /// the member's offset.  A member at its end, or one that refuses to
++    /// open or to read (the donor's `waserror` there: "Error causes
++    /// component of union to be skipped"), gives way to the next; past
++    /// the last there are none.
++    fn read(&mut self, buf: &mut [u8]) -> u64 {
++        while self.uri < self.members.len() {
++            if self.umc.is_none() {
++                self.umc = self.open_member();
++                if self.umc.is_none() {
++                    self.uri += 1;
++                    continue;
++                }
++            }
++            let Some(member) = self.umc.as_mut() else {
++                continue;
++            };
++            let n = dev_read(member, buf, member.offset).unwrap_or(0);
++            if n > 0 {
++                member.offset += n;
++                return n;
++            }
++            if let Some(spent) = self.umc.take() {
++                close_chan(&spent);
++            }
++            self.uri += 1;
++        }
++        0
++    }
++
++    /// The member `uri` opened OREAD — the donor's `cclone(mount->to)`
++    /// then `devtab[...]->open(umc, OREAD)`, none when either is
++    /// refused.  A mount's member is read through a fid of its own,
++    /// never the table's; the opened chan shares that fid (devmnt::open),
++    /// so the clone's own drop is no close — but when the open is
++    /// refused the fid it minted is clunked here (the donor's loop closes
++    /// the half-made member as it advances).  A device's open mints its
++    /// chan off the table's own: nothing is cloned.
++    fn open_member(&self) -> Option<Chan> {
++        let member = &self.members[self.uri];
++        if member.dev != DEV_MNT {
++            return open_chan(member, crate::dat::OREAD).ok();
++        }
++        let clone = redirect_clone(member).ok()?;
++        match open_chan(&clone, crate::dat::OREAD) {
++            Ok(opened) => Some(opened),
++            Err(_) => {
++                close_chan(&clone);
++                None
++            }
++        }
++    }
++}
++
++impl Drop for UnionRead {
++    /// The last descriptor's close (the donor's chanfree): the member
++    /// being read is closed — a mount's Tclunk — and each member's copy
++    /// with it.  The copies are the chain snapshot's dups (pgrp.rs's
++    /// chain_snapshot), so close_chan gives each back what its dup took
++    /// (a mount's fid is clunked if this was its last reference).  (The
++    /// corner `Chan::drop_op_ref` records applies: a close racing an op
++    /// on the fd runs this under the fd-group lock.)
++    fn drop(&mut self) {
++        if let Some(umc) = self.umc.take() {
++            close_chan(&umc);
++        }
++        for member in &self.members {
++            close_chan(member);
++        }
++    }
++}
++
++/// A directory read at a union (the donor sysfile.c `read`'s
++/// `else if(c->umh) nn = unionread(c, p, n)`): offset 0 rewinds
++/// (unionrewind); any other offset is not passed to the members — the
++/// union reads on from where it stands.  The chan's offset advances by
++/// what came back whoever gave the offset (the donor's `c->qid.type &
++/// QTDIR || offp == nil`), so a streaming read after one placed at 0
++/// reads on.  One reader at a time: a second parks and retries (devmnt's
++/// contention park), never spins — the reader may be blocked in a
++/// member's RPC.
++fn union_read(
++    union: &BusyCell<UnionRead>,
++    c: &mut Chan,
++    buf: &mut [u8],
++    offset: u64,
++) -> Result<u64> {
++    let at = if offset == u64::MAX { c.offset } else { offset };
++    let mut guard = loop {
++        match union.enter() {
++            Some(guard) => break guard,
++            None => crate::devmnt::contention_park("namec: union directory is being read")?,
++        }
++    };
++    if at == 0 {
++        guard.rewind();
++    }
++    let n = guard.read(buf);
++    drop(guard);
++    c.offset += n;
++    Ok(n)
++}
++
+ /// Resolve `path` to a Chan.
+ ///
+ /// LOCKING: the mount-table consults take the pgrp lock PER
+@@ -202,28 +400,34 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> Result<Chan> {
+ /// mount table's fid), and the RETURNED chan are structurally never
+ /// clunked here (the count is never 1 for the shared cases; the returned
+ /// chan is not in the sweep).
+-pub fn namec(path: &[u8], slash: &Chan, dot: &Chan, pg: &Lock<Pgrp>, mode: NamecMode) -> Result<Chan> {
++pub fn namec(
++    path: &[u8],
++    slash: &Chan,
++    dot: &Chan,
++    pg: &Lock<Pgrp>,
++    mode: NamecMode,
++) -> core::result::Result<Chan, Words> {
+     if path.is_empty() {
+-        return Err("namec: empty file name");
++        return Err(Words::from("namec: empty file name"));
+     }
+     let mut nomount = false;
+-    let (mut c, rest): (Chan, &[u8]) = match path[0] {
++    let (mut c, rest_start): (Chan, usize) = match path[0] {
+         b'#' => {
+             nomount = true;
+-            let (rune, w) = first_rune(&path[1..])?;
++            let (rune, w) = first_rune(&path[1..]).map_err(Words::from)?;
+             let after = &path[1 + w..];
+-            let (spec, rest) = match after.iter().position(|&b| b == b'/') {
+-                Some(i) => (&after[..i], &after[i + 1..]),
+-                None => (after, &b""[..]),
++            let (spec, rest_start) = match after.iter().position(|&b| b == b'/') {
++                Some(i) => (&after[..i], 1 + w + i + 1),
++                None => (after, path.len()),
+             };
+-            (registry_attach(rune, spec)?, rest)
++            (registry_attach(rune, spec).map_err(Words::from)?, rest_start)
+         }
+-        b'/' => (slash.dup(), &path[1..]),
+-        _ => (dot.dup(), path),
++        b'/' => (slash.dup(), 1),
++        _ => (dot.dup(), 0),
+     };
+ 
+     let mut swept: alloc::vec::Vec<Chan> = alloc::vec::Vec::new();
+-    let result = namec_walk(&mut c, rest, nomount, pg, mode, &mut swept);
++    let result = namec_walk(&mut c, path, rest_start, nomount, pg, mode, &mut swept);
+     for s in swept.drain(..) {
+         crate::devmnt::clunk_if_last(&s);
+     }
+@@ -238,27 +442,54 @@ pub fn namec(path: &[u8], slash: &Chan, dot: &Chan, pg: &Lock<Pgrp>, mode: Namec
+     }
+ }
+ 
++/// The next non-empty slash-delimited component of `path` starting at `*pos`,
++/// together with its ending byte offset in `path` (the donor `parsename`'s
++/// `e.prefix + e.off[i]`).
++fn next_component<'a>(path: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], usize)> {
++    while *pos < path.len() && path[*pos] == b'/' {
++        *pos += 1;
++    }
++    if *pos >= path.len() {
++        return None;
++    }
++    let start = *pos;
++    while *pos < path.len() && path[*pos] != b'/' {
++        *pos += 1;
++    }
++    Some((&path[start..*pos], *pos))
++}
++
++/// Format an error against `path[..prefix_len]` via `namelenerror` when at
++/// least one element has been walked (donor `e.nerror > 0`), or return it
++/// bare when `prefix_len == 0` (`e.nerror == 0`).
++fn prefix_err(path: &[u8], prefix_len: usize, err: Words) -> Words {
++    if prefix_len > 0 { namelenerror(path, prefix_len, err.as_bytes()) } else { err }
++}
++
+ /// The walk loop + final-component redirect (namec's body, factored so
+ /// the fid sweep has ONE exit tail).  `c` is mutated in place; every
+ /// walked-past DEV_MNT chan is pushed to `swept` (clunked by the caller
+ /// on any exit).
+ fn namec_walk(
+     c: &mut Chan,
+-    rest: &[u8],
++    path: &[u8],
++    rest_start: usize,
+     nomount: bool,
+     pg: &Lock<Pgrp>,
+     mode: NamecMode,
+     swept: &mut alloc::vec::Vec<Chan>,
+-) -> Result<()> {
++) -> core::result::Result<(), Words> {
+     // Walk the components (9k walk's loop): before each device walk,
+     // cross a mount point if the current chan sits on one — then try the
+     // component in the union chain's order (the crossing's head first, the
+     // underlying dir in chain position, MAFTER tails last).  The
+     // chain is SNAPSHOTED under a per-consult lock; the walks below run
+     // lock-free.
+-    for comp in rest.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
++    let mut pos = rest_start;
++    let mut prev_end = 0usize;
++    while let Some((comp, end)) = next_component(path, &mut pos) {
+         if c.qid.typ & QTDIR == 0 {
+-            return Err("namec: walk of a non-directory");
++            return Err(prefix_err(path, prev_end, Words::from("not a directory")));
+         }
+         let chain = if nomount {
+             None
+@@ -276,40 +507,57 @@ fn namec_walk(
+         if comp == b"." {
+             if let Some(chain) = chain {
+                 let Some(head) = chain.first() else {
+-                    return Err("namec: empty union chain");
++                    return Err(prefix_err(
++                        path,
++                        prev_end,
++                        Words::from("namec: empty union chain"),
++                    ));
+                 };
+                 // DEV_MNT heads are fid-CLONED, never bare-dup'd —
+                 // the redirect's open/close lifecycle must not touch the
+                 // mount table's server-side fid (devmnt::clone_chan).
+-                let mut nc = redirect_clone(&head.to)?;
++                let mut nc = redirect_clone(&head.to)
++                    .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
+                 nc.path = c.path.clone();
+                 let old = core::mem::replace(c, nc);
+                 if old.dev == DEV_MNT {
+                     swept.push(old);
+                 }
+             }
++            prev_end = end;
+             continue;
+         }
+         if let Some(chain) = chain {
+             let mut walked = None;
++            let mut last_err = Words::from("namec: empty union chain");
+             for entry in &chain {
+                 // Re-root the chain entry's path at the mount point so the
+                 // walked chan carries the caller-visible path (fd2path's
+                 // future input; deeper mount points match on it).
+                 let mut base = entry.to.dup();
+                 base.path = c.path.clone();
+-                if let Ok(nc) = dev_walk(&base, comp) {
+-                    walked = Some(nc);
+-                    break;
++                // The donor's ewalk loop (9/port/chan.c:1071-1077): every
++                // error in a member moves on to the next; when all members
++                // fail, the last member's words stand behind the failing
++                // path prefix.
++                match dev_walk(&base, comp) {
++                    Ok(nc) => {
++                        walked = Some(nc);
++                        break;
++                    }
++                    Err(err) => {
++                        last_err = err;
++                    }
+                 }
+             }
+             let Some(nc) = walked else {
+-                return Err("namec: does not exist");
++                return Err(namelenerror(path, end, last_err.as_bytes()));
+             };
+             let old = core::mem::replace(c, nc);
+             if old.dev == DEV_MNT {
+                 swept.push(old);
+             }
++            prev_end = end;
+             continue;
+         }
+         match dev_walk(c, comp) {
+@@ -318,8 +566,9 @@ fn namec_walk(
+                 if old.dev == DEV_MNT {
+                     swept.push(old);
+                 }
++                prev_end = end;
+             }
+-            Err(_) => return Err("namec: does not exist"),
++            Err(err) => return Err(namelenerror(path, end, err.as_bytes())),
+         }
+     }
+ 
+@@ -347,10 +596,19 @@ fn namec_walk(
+         };
+         if let Some(chain) = chain {
+             let Some(head) = chain.first() else {
+-                return Err("namec: empty union chain");
++                return Err(prefix_err(path, prev_end, Words::from("namec: empty union chain")));
+             };
+-            let mut nc = redirect_clone(&head.to)?;
++            let mut nc =
++                redirect_clone(&head.to).map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
+             nc.path = c.path.clone();
++            // A directory opened at a union of two or more members reads
++            // through them all (plan 13-01's deferred item 1; the donor's
++            // umh): its members are the chain as it stands at the opening.
++            // One member is no union — the redirect alone reads it.
++            if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.len() > 1 {
++                let members = chain.into_iter().map(|entry| entry.to).collect();
++                nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
++            }
+             let old = core::mem::replace(c, nc);
+             if old.dev == DEV_MNT {
+                 swept.push(old);
+@@ -375,7 +633,7 @@ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
+ /// device dispatch (sys_create's final-component probe).  No
+ /// mount-point consultation — the caller's parent already resolved with
+ /// the union semantics it needed.
+-pub fn walk_one(c: &Chan, name: &[u8]) -> Result<Chan> {
++pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
+     dev_walk(c, name)
+ }
+ 
+@@ -398,7 +656,12 @@ pub fn walk_one(c: &Chan, name: &[u8]) -> Result<Chan> {
+ /// mount point — is STRUCTURALLY GONE under identity keying: a devenv
+ /// root chan's identity differs from the boot root dir chan's by dev,
+ /// so no consult can collide regardless; the bit stays donor-faithful.)
+-pub fn walk_one_union(c: &Chan, name: &[u8], pg: &Lock<Pgrp>, nomount: bool) -> Result<Chan> {
++pub fn walk_one_union(
++    c: &Chan,
++    name: &[u8],
++    pg: &Lock<Pgrp>,
++    nomount: bool,
++) -> core::result::Result<Chan, Words> {
+     if nomount {
+         return dev_walk(c, name);
+     }
+@@ -410,6 +673,7 @@ pub fn walk_one_union(c: &Chan, name: &[u8], pg: &Lock<Pgrp>, nomount: bool) ->
+     let Some(chain) = chain else {
+         return dev_walk(c, name);
+     };
++    let mut last_err = Words::from("namec: empty union chain");
+     for entry in &chain {
+         // Re-root the member at the mount point (the multi-component
+         // walker's shape: the walked chan carries the caller-visible
+@@ -418,11 +682,12 @@ pub fn walk_one_union(c: &Chan, name: &[u8], pg: &Lock<Pgrp>, nomount: bool) ->
+         // dup Arc-shares the mount table's fid (never the last ref).
+         let mut base = entry.to.dup();
+         base.path = c.path.clone();
+-        if let Ok(nc) = dev_walk(&base, name) {
+-            return Ok(nc);
++        match dev_walk(&base, name) {
++            Ok(nc) => return Ok(nc),
++            Err(err) => last_err = err,
+         }
+     }
+-    Err("namec: does not exist")
++    Err(last_err)
+ }
+ 
+ /// The open dispatch for a resolved chan (per-device open by dev index —
+@@ -462,6 +727,10 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
+     // The donor's COPEN — every funnel-opened chan is marked;
+     // Chan::dup's pipe-reference rule and close_chan's dispatch read it.
+     opened.copen = true;
++    // The union the walked directory sits at rides to the opened chan
++    // (the donor opens the walked chan itself; a device's open here
++    // mints a fresh one).
++    opened.union_dir = c.union_dir.clone();
+     // The donor chan.c Aopen arm: OCEXEC and ORCLOSE are fd state,
+     // recorded on the chan AFTER the device open (the bits never reach
+     // a local device — `access` masked them above).
+diff --git a/port/src/namec_tests.rs b/port/src/namec_tests.rs
+index 0917b41..75e8620 100644
+--- a/port/src/namec_tests.rs
++++ b/port/src/namec_tests.rs
+@@ -227,7 +227,11 @@ fn slash() -> Chan {
+     devroot::root().expect("root mounted").attach_root().expect("attach root")
+ }
+ 
+-fn resolve(pg: &Lock<Pgrp>, slash: &Chan, path: &str) -> crate::Result<Chan> {
++fn resolve(
++    pg: &Lock<Pgrp>,
++    slash: &Chan,
++    path: &str,
++) -> core::result::Result<Chan, crate::errstr::Words> {
+     namec::namec(path.as_bytes(), slash, slash, pg, NamecMode::Open)
+ }
+ 
+@@ -240,11 +244,11 @@ fn bind_locked(
+     src: &str,
+     target: &str,
+     flag: u32,
+-) -> crate::Result<u64> {
++) -> core::result::Result<u64, crate::errstr::Words> {
+     let s = namec::namec(src.as_bytes(), slash, slash, pg, NamecMode::BindSource)?;
+     let t = namec::namec(target.as_bytes(), slash, slash, pg, NamecMode::MountTarget)?;
+     let node = LockNode::new();
+-    pg.lock(&node).bind(s, &t, flag)
++    pg.lock(&node).bind(s, &t, flag).map_err(crate::errstr::Words::from)
+ }
+ 
+ /// The tier1-date regression pin (17-05 follow-up, re-keyed 19-10): a
+@@ -381,7 +385,11 @@ fn walk_one_union_without_mounts_keeps_direct_dispatch() {
+     assert!(walk_one_union(&pg, &slash, b"nosuch").is_err());
+ }
+ 
+-fn walk_one_union(pg: &Lock<Pgrp>, slash: &Chan, name: &[u8]) -> crate::Result<Chan> {
++fn walk_one_union(
++    pg: &Lock<Pgrp>,
++    slash: &Chan,
++    name: &[u8],
++) -> core::result::Result<Chan, crate::errstr::Words> {
+     let parent = resolve(pg, slash, "/")?;
+     namec::walk_one_union(&parent, name, pg, false)
+ }
+diff --git a/port/src/pgrp.rs b/port/src/pgrp.rs
+index da477c1..ca911c5 100644
+--- a/port/src/pgrp.rs
++++ b/port/src/pgrp.rs
+@@ -64,6 +64,30 @@ fn same_point(a: &Chan, b: &Chan) -> bool {
+     a.dev == b.dev && a.devno == b.devno && a.qid.path == b.qid.path
+ }
+ 
++/// Whether a chain entry is the one a name stands for — the donor's
++/// cunmount, `eqchan(f->to, mounted, 1) || (f->to->mchan && eqchan(f->to->
++/// mchan, mounted, 1))`: the mounted chan's own identity, or the 9P
++/// session the name's chan speaks over (plan 13-01's deferred item 5: a
++/// service's posted file IS the conversation its mount was made over).
++fn names_entry(
++    entry: &Chan,
++    named: &Chan,
++    session: Option<&alloc::sync::Arc<crate::devmnt::Mnt>>,
++) -> bool {
++    if same_point(entry, named) {
++        return true;
++    }
++    session.is_some_and(|s| entry.mnt_session().is_some_and(|m| alloc::sync::Arc::ptr_eq(&m, s)))
++}
++
++/// A mount point's chans, the point's own first — what an unmount hands
++/// back for the caller's closes.
++fn chans_of(mp: MountPoint) -> Vec<Chan> {
++    let mut out = alloc::vec![mp.from];
++    out.extend(mp.chain.into_iter().map(|e| e.to));
++    out
++}
++
+ impl Pgrp {
+     pub fn new() -> Pgrp {
+         Pgrp { mounts: Vec::new(), next_mountid: 1 }
+@@ -162,31 +186,44 @@ impl Pgrp {
+     }
+ 
+     /// unmount(name, old) (9k cunmount): `from` None removes the whole
+-    /// mount point; Some(chan) removes only the chain entry whose mounted
+-    /// chan matches that identity.  Errors when nothing is mounted at
+-    /// the target or the named entry is not in the union.
+-    pub fn unmount(&mut self, target: &Chan, from: Option<&Chan>) -> Result<()> {
++    /// mount point; Some(chan) removes the one chain entry the name
++    /// stands for — its chan's identity, or the 9P session `session`
++    /// (the donor's `f->to->mchan`: a mount is named by the file its
++    /// service was posted at, whose chan is the server conversation
++    /// itself).  Errors when nothing is mounted at the target or the
++    /// named entry is not in the union.
++    ///
++    /// The mount's chans leave the table here and are RETURNED: the
++    /// caller close-dispatches each outside the group lock (the donor's
++    /// mountfree — a mount's Tclunk blocks, which that lock never
++    /// spans).  The point's own chan is among them when the point goes.
++    pub fn unmount(
++        &mut self,
++        target: &Chan,
++        from: Option<&Chan>,
++        session: Option<&alloc::sync::Arc<crate::devmnt::Mnt>>,
++    ) -> Result<Vec<Chan>> {
+         let Some(i) = self.mounts.iter().position(|m| same_point(&m.from, target)) else {
+             return Err("unmount: not a mount point");
+         };
+         match from {
+-            None => {
+-                self.mounts.remove(i);
+-                Ok(())
+-            }
++            None => Ok(chans_of(self.mounts.remove(i))),
+             Some(c) => {
+                 let mp = &mut self.mounts[i];
+                 // The underlying-directory chain entry (mountid 0) is not
+                 // removable by name — cunmount removes mounted chans.
+-                let Some(j) = mp.chain.iter().position(|e| e.mountid != 0 && same_point(&e.to, c))
++                let Some(j) =
++                    mp.chain.iter().position(|e| e.mountid != 0 && names_entry(&e.to, c, session))
+                 else {
+                     return Err("unmount: name not in union");
+                 };
+-                mp.chain.remove(j);
++                let entry = mp.chain.remove(j);
+                 if mp.chain.is_empty() {
+-                    self.mounts.remove(i);
++                    let mut removed = chans_of(self.mounts.remove(i));
++                    removed.insert(0, entry.to);
++                    return Ok(removed);
+                 }
+-                Ok(())
++                Ok(alloc::vec![entry.to])
+             }
+         }
+     }
+diff --git a/port/tests/devmnt_test.rs b/port/tests/devmnt_test.rs
+index 04356df..14ba10d 100644
+--- a/port/tests/devmnt_test.rs
++++ b/port/tests/devmnt_test.rs
+@@ -24,13 +24,14 @@ use std::collections::{HashMap, VecDeque};
+ use std::rc::Rc;
+ use std::sync::{Arc, Condvar, Mutex};
+ 
+-use port::dat::{Chan, DEV_MNT, DEV_ROOT};
++use port::Result;
++use port::dat::{Chan, DEV_MNT, DEV_ROOT, ORDWR, OREAD};
+ use port::devmnt::{self, Mnt, MntIo};
++use port::devpipe::{self, PipeHooks};
+ use port::devroot;
+ use port::mcslock::{Lock, LockNode};
+ use port::namec::{self, NamecMode};
+ use port::pgrp::{self, Pgrp};
+-use port::Result;
+ 
+ // ---------------------------------------------------------------------------
+ // Little-endian wire helpers (fcall.h's PBIT* — built test-side so the
+@@ -200,11 +201,19 @@ struct FakeServer {
+     server_msize: u32,
+     /// Malformation knobs (T-05-13's rejection proofs):
+     inflate_msize: bool, // answer msize HIGHER than the offer
+-    size_boost: u32,     // add to EVERY reply's size field (no bytes added)
++    size_boost: u32,             // add to EVERY reply's size field (no bytes added)
+     size_boost_after_first: u32, // add to every reply AFTER the first
+-    wrong_tag: bool,     // echo tag+1 on every reply
+-    walk_zero_qid: bool, // answer Rwalk(nwqid=0) instead of Rerror on a miss
+-    replies: usize,      // replies sent (the after-first knob's counter)
++    wrong_tag: bool,             // echo tag+1 on every reply
++    walk_zero_qid: bool,         // answer Rwalk(nwqid=0) instead of Rerror on a miss
++    replies: usize,              // replies sent (the after-first knob's counter)
++    /// Plan 13-01's deferred item 1: refuse a directory's Topen
++    /// (Rerror), and refuse a directory's Tread (Rerror) — the union
++    /// read's "Error causes component of union to be skipped".
++    refuse_dir_open: bool,
++    refuse_dir_read: bool,
++    /// Plan 13-01's deferred item 4: custom Rerror text for a walk miss
++    /// (None = the default `file does not exist`).
++    walk_err: Option<&'static [u8]>,
+ }
+ 
+ impl FakeServer {
+@@ -237,6 +246,9 @@ impl FakeServer {
+                 wrong_tag: false,
+                 walk_zero_qid: false,
+                 replies: 0,
++                refuse_dir_open: false,
++                refuse_dir_read: false,
++                walk_err: None,
+             },
+             fids,
+             clunked,
+@@ -263,6 +275,41 @@ impl FakeServer {
+         msg
+     }
+ 
++    /// A directory's listing (plan 13-01's deferred item 1): its
++    /// children's stat(5) records in name order, whole records only — as
++    /// many as fit in `count` from `off`, which must be a record's first
++    /// byte (a server's shape; none fitting is an empty read).
++    fn dir_read(&mut self, tag: u16, node: u64, off: u64, count: u32) -> Vec<u8> {
++        let t = tree();
++        let mut records: Vec<(&[u8], Vec<u8>)> = t
++            .iter()
++            .filter(|(_, n)| n.parent == node)
++            .map(|(q, n)| (n.name, pack_stat(n, *q)))
++            .collect();
++        records.sort_by(|a, b| a.0.cmp(b.0));
++        let mut all = Vec::new();
++        for (_, record) in &records {
++            all.extend_from_slice(record);
++        }
++        let mut bounds = vec![0usize];
++        let mut at = 0usize;
++        while at < all.len() {
++            at += 2 + u16::from_le_bytes([all[at], all[at + 1]]) as usize;
++            bounds.push(at);
++        }
++        let Some(first) = bounds.iter().position(|&b| b as u64 == off) else {
++            return self.rerror(tag, b"dir read at a byte inside a record");
++        };
++        let mut last = first;
++        while last + 1 < bounds.len() && bounds[last + 1] - bounds[first] <= count as usize {
++            last += 1;
++        }
++        let mut body = Vec::new();
++        pu32(&mut body, (bounds[last] - bounds[first]) as u32);
++        body.extend_from_slice(&all[bounds[first]..bounds[last]]);
++        self.finish(RREAD, tag, &body)
++    }
++
+     fn handle(&mut self, msg: &[u8]) -> Vec<u8> {
+         let mut c = Cur::new(msg);
+         let _size = c.u32();
+@@ -313,7 +360,7 @@ impl FakeServer {
+                         .map(|(q, _)| *q);
+                     let Some(child) = child else {
+                         if i == 0 && !self.walk_zero_qid {
+-                            err = Some(b"file does not exist");
++                            err = Some(self.walk_err.unwrap_or(b"file does not exist"));
+                         }
+                         break;
+                     };
+@@ -344,6 +391,9 @@ impl FakeServer {
+                 if n.typ == QTDIR && mode != 0 {
+                     return self.rerror(tag, b"permission denied");
+                 }
++                if n.typ == QTDIR && self.refuse_dir_open {
++                    return self.rerror(tag, b"directory busy");
++                }
+                 let mut body = Vec::new();
+                 pqid(&mut body, n.typ, 0, node);
+                 pu32(&mut body, 0); // iounit 0 (paqfs's answer)
+@@ -359,7 +409,10 @@ impl FakeServer {
+                 };
+                 let n = &t[&node];
+                 if n.typ == QTDIR {
+-                    return self.rerror(tag, b"dir reads unimplemented in the fake");
++                    if self.refuse_dir_read {
++                        return self.rerror(tag, b"dir reads refused");
++                    }
++                    return self.dir_read(tag, node, off, count);
+                 }
+                 let content = n.content;
+                 let data = if off as usize >= content.len() {
+@@ -475,6 +528,20 @@ fn session_with_clunk_log() -> (Mnt, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<
+     (mnt, fids, clunked)
+ }
+ 
++/// That session over a fake with its directory knobs set (the union
++/// directory's listing over a mount, plan 13-01's deferred item 1).
++fn session_with_dir_knobs(
++    refuse_open: bool,
++    refuse_read: bool,
++) -> (Mnt, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<Vec<u32>>>) {
++    let (mut fake, fids, clunked, _writes) = FakeServer::new_with_writes();
++    fake.refuse_dir_open = refuse_open;
++    fake.refuse_dir_read = refuse_read;
++    let (r, w) = fake.split();
++    let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
++    (mnt, fids, clunked)
++}
++
+ // ---------------------------------------------------------------------------
+ // 19-10 Leg-1 cont 5: the zero-count Twrite (the cursor-arrow revert)
+ // ---------------------------------------------------------------------------
+@@ -644,9 +711,9 @@ fn devmnt_rejects_tag_mismatch() {
+ fn devmnt_walk_not_found_is_a_loud_error() {
+     let (mnt, _fids) = session();
+     let (fid, _qid) = mnt.attach(b"glenda", b"").expect("attach");
+-    // The paqfs shape: a first-component miss answers Rerror.
++    // The paqfs shape: a first-component miss answers Rerror, passed through.
+     let err = mnt.walk(fid, b"nosuch").expect_err("walk of a missing name errors");
+-    assert!(err.contains("devmnt"), "the error is a devmnt errstr: {err}");
++    assert_eq!(err, "file does not exist", "the server's Rerror words survive: {err}");
+     // The donor's other shape: Rwalk with nwqid < nwname (0 for a
+     // single-name walk) is also the not-found.
+     let (mut fake2, _f, _c2) = FakeServer::new();
+@@ -654,7 +721,10 @@ fn devmnt_walk_not_found_is_a_loud_error() {
+     let (r2, w2) = fake2.split();
+     let mnt2 = Mnt::negotiate(r2, w2, 0).expect("negotiate");
+     let (fid2, _) = mnt2.attach(b"glenda", b"").expect("attach");
+-    assert!(mnt2.walk(fid2, b"nosuch").is_err(), "Rwalk(0) on a single-name walk is not-found");
++    assert_eq!(
++        mnt2.walk(fid2, b"nosuch").expect_err("Rwalk(0) on a single-name walk is not-found"),
++        "file does not exist"
++    );
+ }
+ 
+ #[test]
+@@ -664,7 +734,7 @@ fn devmnt_walk_of_a_non_directory_errors() {
+     let (top_fid, qid) = mnt.walk(fid, b"top.txt").expect("walk top.txt");
+     assert_eq!(qid.typ, QTFILE);
+     let err = mnt.walk(top_fid, b"child").expect_err("walking INTO a file errors (Enotdir)");
+-    assert!(err.contains("devmnt"), "the error is a devmnt errstr: {err}");
++    assert_eq!(err, "not a directory", "the server's Enotdir words survive: {err}");
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -786,6 +856,383 @@ fn devmnt_mount_redirect_clones_the_table_fid() {
+     assert_eq!(&buf[..n as usize], TOP_CONTENT);
+ }
+ 
++// ---------------------------------------------------------------------------
++// A union directory's listing over a MOUNT (plan 13-01's deferred item 1:
++// the donor's unionread, 9/port/sysfile.c — "Error causes component of
++// union to be skipped")
++// ---------------------------------------------------------------------------
++
++/// The fixture's /dir with the fake's root bound after it: the pgrp, the
++/// slash the fixture is mounted at, and the fake's fid table and Tclunk
++/// record.
++fn union_over_the_fake(
++    refuse_open: bool,
++    refuse_read: bool,
++) -> (Lock<Pgrp>, Chan, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<Vec<u32>>>) {
++    let slash = fixture_slash();
++    let (mnt, fids, clunked) = session_with_dir_knobs(refuse_open, refuse_read);
++    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
++        .expect("the mount target resolves");
++    let node = LockNode::new();
++    pg.lock(&node).bind(root, &tgt, pgrp::MAFTER).expect("the mount inserts");
++    (pg, slash, fids, clunked)
++}
++
++/// `/dir` of a name space nothing is bound at: opened, read to its end in
++/// pieces of `piece` bytes, closed.
++fn plain_listing(pg: &Lock<Pgrp>, slash: &Chan, piece: usize) -> Vec<u8> {
++    let c = namec::namec(b"/dir", slash, slash, pg, NamecMode::Open).expect("/dir resolves");
++    assert!(!c.is_union_dir(), "no union here");
++    let mut dir = namec::open_chan(&c, OREAD).expect("/dir opens");
++    namec::close_chan(&c);
++    let mut out = Vec::new();
++    let mut buf = vec![0u8; piece];
++    loop {
++        let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a read");
++        if n == 0 {
++            break;
++        }
++        out.extend_from_slice(&buf[..n as usize]);
++    }
++    namec::close_chan(&dir);
++    out
++}
++
++/// The mount point `/dir` through `pg` — the union — opened, read to its
++/// end in pieces of `piece` bytes, closed.
++fn union_listing(pg: &Lock<Pgrp>, slash: &Chan, piece: usize) -> Vec<u8> {
++    let c =
++        namec::namec(b"/dir", slash, slash, pg, NamecMode::Open).expect("the mount point resolves");
++    assert!(c.is_union_dir(), "two members: the fixture's /dir and the fake's root");
++    let mut dir = namec::open_chan(&c, OREAD).expect("the mount point opens");
++    namec::close_chan(&c);
++    assert!(dir.is_union_dir(), "the union rides to the opened chan");
++    let mut out = Vec::new();
++    let mut buf = vec![0u8; piece];
++    loop {
++        let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a union read");
++        if n == 0 {
++            break;
++        }
++        out.extend_from_slice(&buf[..n as usize]);
++    }
++    namec::close_chan(&dir);
++    out
++}
++
++/// The fake's root listing, byte for byte: adir's record, then top.txt's.
++fn fake_root_listing() -> Vec<u8> {
++    let t = tree();
++    let mut out = pack_stat(&t[&QID_ADIR], QID_ADIR);
++    out.extend(pack_stat(&t[&QID_TOP], QID_TOP));
++    out
++}
++
++/// The largest record of a listing — the smallest buffer a server answers.
++fn largest_record(listing: &[u8]) -> usize {
++    let mut at = 0usize;
++    let mut largest = 0usize;
++    while at < listing.len() {
++        let len = 2 + u16::from_le_bytes([listing[at], listing[at + 1]]) as usize;
++        largest = largest.max(len);
++        at += len;
++    }
++    largest
++}
++
++/// Plan 13-01's deferred item 1 over a mount: with the fake's root bound
++/// after the fixture's /dir, the point's listing is the head's records,
++/// then the mount's — read through a fid of the member's own (the table's
++/// is never touched), which has left with the descriptor's close.  The
++/// pieces: one read's worth, a record at a time, and the smallest buffer
++/// the server answers.  Until 2026-12-08 the kernel listed the head alone.
++#[test]
++fn union_read_lists_a_mounted_member_through_a_fid_of_its_own() {
++    let (pg, slash, fids, clunked) = union_over_the_fake(false, false);
++    let attach_fids: Vec<u32> = fids.borrow().keys().copied().collect();
++    assert_eq!(attach_fids.len(), 1, "one attach fid server-side");
++
++    let plain = Lock::new("pgrp-plain", Pgrp::new());
++    let mut want = plain_listing(&plain, &slash, 4096);
++    want.extend(fake_root_listing());
++    let smallest = largest_record(&want).max(1);
++
++    for piece in [4096usize, 100, smallest] {
++        assert_eq!(union_listing(&pg, &slash, piece), want, "pieces of {piece}");
++        let live: Vec<u32> = fids.borrow().keys().copied().collect();
++        assert_eq!(live, attach_fids, "pieces of {piece}: the fid left server-side");
++    }
++    let clunks = clunked.borrow().clone();
++    assert_eq!(clunks.len(), 3, "one Tclunk per listing: the member's own fid");
++    assert!(
++        clunks.iter().all(|fid| !attach_fids.contains(fid)),
++        "the table's fid was clunked: {clunks:?}"
++    );
++
++    // And the table's entry still walks — the 05-09 failure shape (a
++    // listing's close once Tclunked the table's fid).
++    let cross = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
++        .expect("a walk through the mount after the listings");
++    let mut opened = namec::open_chan(&cross, OREAD).expect("open the crossed file");
++    namec::close_chan(&cross);
++    let mut buf = [0u8; 64];
++    let n = devmnt::read(&mut opened, &mut buf, 0).expect("read through the mount");
++    assert_eq!(&buf[..n as usize], LEAF_CONTENT);
++    namec::close_chan(&opened);
++}
++
++/// A member whose open the server refuses is skipped — the donor's
++/// "Error causes component of union to be skipped" — and the fid its
++/// failed open minted is clunked all the same (the donor's loop closes the
++/// half-made member as it advances): the listing is the head's, and
++/// nothing is left server-side.
++#[test]
++fn union_read_skips_a_mounted_member_whose_open_is_refused() {
++    let (pg, slash, fids, clunked) = union_over_the_fake(true, false);
++    let attach_fids: Vec<u32> = fids.borrow().keys().copied().collect();
++    let plain = Lock::new("pgrp-plain", Pgrp::new());
++    let head = plain_listing(&plain, &slash, 4096);
++    assert!(!head.is_empty());
++    assert_eq!(union_listing(&pg, &slash, 4096), head, "the refusing member gave nothing");
++    let live: Vec<u32> = fids.borrow().keys().copied().collect();
++    assert_eq!(live, attach_fids, "the refused member's fid stayed server-side");
++    let clunks = clunked.borrow().clone();
++    assert_eq!(clunks.len(), 1, "one Tclunk: the fid the refused open minted");
++    assert!(
++        clunks.iter().all(|fid| !attach_fids.contains(fid)),
++        "the table's fid was clunked: {clunks:?}"
++    );
++}
++
++/// A member whose read the server refuses gives way to the next the same
++/// way: its listing is nothing, its open fid is clunked as the read
++/// advances, and the head's records stand alone.
++#[test]
++fn union_read_skips_a_mounted_member_whose_read_is_refused() {
++    let (pg, slash, fids, clunked) = union_over_the_fake(false, true);
++    let attach_fids: Vec<u32> = fids.borrow().keys().copied().collect();
++    let plain = Lock::new("pgrp-plain", Pgrp::new());
++    let head = plain_listing(&plain, &slash, 4096);
++    assert_eq!(union_listing(&pg, &slash, 4096), head, "the refusing member gave nothing");
++    let live: Vec<u32> = fids.borrow().keys().copied().collect();
++    assert_eq!(live, attach_fids, "the refusing member's fid stayed server-side");
++    let clunks = clunked.borrow().clone();
++    assert_eq!(clunks.len(), 1, "one Tclunk: the member's open fid, closed as the read advanced");
++    assert!(
++        clunks.iter().all(|fid| !attach_fids.contains(fid)),
++        "the table's fid was clunked: {clunks:?}"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// A mount over a real pipe (plan 13-01's deferred items 5 and 6: a mount
++// is named by the file its service was posted at, and the kernel's end of
++// the pipe leaves with the mount)
++// ---------------------------------------------------------------------------
++
++thread_local! {
++    /// The scripted peer: the pipe's other end and the fake behind it.
++    static PEER: RefCell<Option<(Chan, FakeServer)>> = const { RefCell::new(None) };
++}
++
++/// The peer's turn, while the kernel side is parked on an empty pipe
++/// (devpipe's block hook): the one message waiting on the peer's end is
++/// read whole — the size, then the rest — answered by the fake, and the
++/// reply written back.  A park with nothing waiting comes back into this
++/// hook, which finds the slot borrowed and panics by that.
++fn peer_block() {
++    PEER.with(|slot| {
++        let mut slot = slot.borrow_mut();
++        let (peer, fake) = slot.as_mut().expect("parked on a pipe with no peer installed");
++        let mut head = [0u8; 4];
++        let n = devpipe::read(peer, &mut head, u64::MAX).expect("the peer reads the size");
++        assert_eq!(n, 4, "the size prefix came whole");
++        let mut msg = head.to_vec();
++        msg.resize(u32::from_le_bytes(head) as usize, 0);
++        let n = devpipe::read(peer, &mut msg[4..], u64::MAX).expect("the peer reads the rest");
++        assert_eq!(n as usize + 4, msg.len(), "the message came whole");
++        let reply = fake.handle(&msg);
++        devpipe::write(peer, &reply, u64::MAX).expect("the peer writes the reply");
++    });
++}
++
++/// A fresh open pipe pair (data = end 0, data1 = end 1), both ORDWR —
++/// the sys_pipe shape.
++fn pipe_pair() -> (Chan, Chan) {
++    let dir = devpipe::attach();
++    let c0 = devpipe::walk(&dir, b"data").expect("walk data");
++    let c1 = devpipe::walk(&dir, b"data1").expect("walk data1");
++    let e0 = namec::open_chan(&c0, ORDWR).expect("open data");
++    let e1 = namec::open_chan(&c1, ORDWR).expect("open data1");
++    (e0, e1)
++}
++
++/// The pipes' hooks, once per process (set_hooks is once-only): the
++/// scripted peer above, woken by nobody.
++fn ensure_pipe_hooks() {
++    HOOKS_ONCE.call_once(|| {
++        devpipe::set_hooks(PipeHooks {
++            current: || 7,
++            block: peer_block,
++            wake: |_| {},
++            note_pending: || false,
++        });
++    });
++}
++static HOOKS_ONCE: std::sync::Once = std::sync::Once::new();
++
++/// The server end, taken back for the test's own reads.
++fn take_peer() -> Chan {
++    PEER.with(|slot| slot.borrow_mut().take().expect("a peer is installed")).0
++}
++
++/// Plan 13-01's deferred item 5: a mount is named by the file its service
++/// was posted at.  The client's end is fversion'd over the pipe and
++/// mounted; the registry's end — a dup of the same pipe end, which never
++/// carried the session — is what opening `/srv/<name>` hands out, and it
++/// names the mount for cunmount: the entry is the session's, it leaves
++/// the table, and its chan — closed by the caller, as sys_unmount closes
++/// it — has clunked the attach fid.  Until 2026-12-08 the name was
++/// refused (`unmount: name not in union`) and the mount stood.
++#[test]
++fn unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid() {
++    ensure_pipe_hooks();
++    let (client, server) = pipe_pair();
++    let (_f, fids, clunked) = FakeServer::new();
++    PEER.with(|slot| *slot.borrow_mut() = Some((server, _f)));
++
++    // What mount(2) does over the service's file: fversion, attach.
++    let mut fd = client.dup();
++    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
++    let mnt = fd.mnt_session().expect("the fd carries the session");
++    let root = devmnt::attach(&mnt, b"").expect("attach the fake tree");
++    let attach_fid: Vec<u32> = fids.borrow().keys().copied().collect();
++    assert_eq!(attach_fid.len(), 1, "one attach fid server-side");
++
++    let slash = fixture_slash();
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
++        .expect("the mount target resolves");
++    let node = LockNode::new();
++    pg.lock(&node).bind(root, &tgt, pgrp::MREPL).expect("the mount inserts");
++    let walked = namec::namec(b"/dir/top.txt", &slash, &slash, &pg, NamecMode::Open)
++        .expect("top.txt through the mount");
++    assert_eq!(walked.dev, DEV_MNT);
++    // The syscall's own close of a chan it resolved and never installed.
++    namec::close_chan(&walked);
++    assert_eq!(
++        fids.borrow().keys().copied().collect::<Vec<_>>(),
++        attach_fid,
++        "the walked fid left with its chan"
++    );
++
++    // The service's name, as devsrv::open hands it out: the posted end's dup.
++    let posted = client.dup();
++    let session = devmnt::session_of(&posted).expect("the posted end names the session");
++    assert!(Arc::ptr_eq(&session, &mnt), "the session negotiated over this pipe end");
++    let removed = pg
++        .lock(&node)
++        .unmount(&tgt, Some(&posted), Some(&session))
++        .expect("unmount by the service's name");
++    // sys_unmount's closes: the mount's chans, then the two it resolved.
++    for c in &removed {
++        namec::close_chan(c);
++    }
++    namec::close_chan(&posted);
++    namec::close_chan(&tgt);
++
++    // The mount's chan and the point's own; nothing left server-side.
++    assert_eq!(removed.len(), 2, "the mount's chan, then the point's own");
++    assert!(
++        fids.borrow().is_empty(),
++        "the attach fid left with the mount: {:?}, clunked: {:?}",
++        fids.borrow(),
++        clunked.borrow()
++    );
++    let clunks = clunked.borrow().clone();
++    assert_eq!(clunks.last(), attach_fid.last(), "the last Tclunk is the attach fid's: {clunks:?}");
++    assert!(
++        namec::namec(b"/dir/top.txt", &slash, &slash, &pg, NamecMode::Open).is_err(),
++        "the mount stands"
++    );
++    assert_eq!(
++        namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
++            .expect("the fixture's /dir")
++            .dev,
++        DEV_ROOT,
++        "/dir is the fixture's again"
++    );
++
++    namec::close_chan(&fd);
++    namec::close_chan(&client);
++    let mut server = take_peer();
++    namec::close_chan(&mut server);
++}
++
++/// Plan 13-01's deferred item 6: the kernel's end of the pipe leaves with
++/// the mount.  devmnt::fversion parks the session on the pipe's end, and
++/// the session holds two dups of that end — so once the mount is
++/// unmounted, the mount fd closed and the registry's posted end closed,
++/// that end's last reference goes: the server's write into it errors and
++/// its read returns 0.  The pipe held the session STRONGLY, and the
++/// session its two dups of the pipe's end — a circle nothing broke, and
++/// the server slept on the pipe for good (srvtest's `srv-the-end`, as the
++/// kernel had it).  With the pipe holding the session weakly, the
++/// session goes when no chan names it.
++#[test]
++fn the_mount_session_leaves_with_the_mount() {
++    ensure_pipe_hooks();
++    let (client, server) = pipe_pair();
++    let (fake, fids, _clunked) = FakeServer::new();
++    PEER.with(|slot| *slot.borrow_mut() = Some((server, fake)));
++
++    // What mount(2) does over the service's file: fversion, attach.
++    let mut fd = client.dup();
++    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
++    let root = {
++        let mnt = fd.mnt_session().expect("the fd carries the session");
++        devmnt::attach(&mnt, b"").expect("attach the fake tree")
++    };
++    let slash = fixture_slash();
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
++        .expect("the mount target resolves");
++    let node = LockNode::new();
++    pg.lock(&node).bind(root, &tgt, pgrp::MREPL).expect("the mount inserts");
++    assert_eq!(fids.borrow().len(), 1, "the attach fid");
++
++    // The client lets go: the mount leaves, and the fd and the registry's
++    // posted end close — sys_unmount's and sys_close's closes, and the
++    // chans' own drops.
++    let removed = pg.lock(&node).unmount(&tgt, None, None).expect("the mount leaves");
++    for c in &removed {
++        namec::close_chan(c);
++    }
++    drop(removed);
++    namec::close_chan(&tgt);
++    namec::close_chan(&fd);
++    drop(fd);
++    namec::close_chan(&client);
++    drop(client);
++
++    // The kernel's end went with the session: the attach fid was clunked,
++    // the server cannot write into that end, and its own is at its end.
++    assert!(fids.borrow().is_empty(), "the attach fid left with the mount: {:?}", fids.borrow());
++    let mut server = take_peer();
++    let wrote = devpipe::write(&mut server, b"x", u64::MAX);
++    assert_eq!(
++        wrote,
++        Err("devpipe: write on closed pipe".into()),
++        "the kernel's end of the pipe is open: its write went in"
++    );
++    let mut buf = [0u8; 8];
++    let n = devpipe::read(&mut server, &mut buf, u64::MAX).expect("the server's read of its end");
++    assert_eq!(n, 0, "the server's end is at its end");
++    namec::close_chan(&mut server);
++}
++
+ /// WR-06(b): read_all's cap discipline — a file of EXACTLY cap bytes
+ /// stages cleanly (the final zero-length EOF read terminates the loop;
+ /// the old top-of-loop check errored it without ever attempting that
+@@ -1282,3 +1729,66 @@ fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
+     drop(adir);
+     assert_eq!(fids.borrow().len(), 1, "only the mount table's attach fid remains");
+ }
++
++/// Plan 13-01, deferred item 4 (fix D): a walk through a mount carries the
++/// 9P server's own Rerror words (and `"file does not exist"` for a zero-qid
++/// Rwalk), prefixed with the failing path by namec.
++#[test]
++fn walk_through_a_mount_carries_the_servers_words_and_the_path() {
++    let slash = fixture_slash();
++    let mount_with =
++        |pg: &Lock<Pgrp>, flag: u32, walk_zero_qid: bool, walk_err: Option<&'static [u8]>| {
++            let (mut fake, _fids, _clunked) = FakeServer::new();
++            fake.walk_zero_qid = walk_zero_qid;
++            fake.walk_err = walk_err;
++            let (r, w) = fake.split();
++            let mnt = Mnt::negotiate(r, w, 0).expect("negotiate");
++            let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
++            let tgt = namec::namec(b"/dir", &slash, &slash, pg, NamecMode::MountTarget)
++                .expect("/dir resolves");
++            let node = LockNode::new();
++            pg.lock(&node).bind(root, &tgt, flag).expect("bind mount");
++        };
++
++    // 1. MREPL mount whose server answers Rerror("permission denied").
++    let pg = Lock::new("pgrp-walk-err", Pgrp::new());
++    mount_with(&pg, pgrp::MREPL, false, Some(b"permission denied"));
++    let err = namec::namec(b"/dir/secret/deeper", &slash, &slash, &pg, NamecMode::Open)
++        .err()
++        .expect("refused")
++        .to_string();
++    assert_eq!(err, "'/dir/secret' permission denied");
++
++    // 2. MREPL mount with default Rerror("file does not exist").
++    let pg = Lock::new("pgrp-walk-enoent", Pgrp::new());
++    mount_with(&pg, pgrp::MREPL, false, None);
++    let err = namec::namec(b"/dir/adir/nosuch", &slash, &slash, &pg, NamecMode::Open)
++        .err()
++        .expect("refused")
++        .to_string();
++    assert_eq!(err, "'/dir/adir/nosuch' file does not exist");
++
++    // 3. MREPL mount answering zero-qid Rwalk (no Rerror): maps to "file does not exist".
++    let pg = Lock::new("pgrp-walk-zero", Pgrp::new());
++    mount_with(&pg, pgrp::MREPL, true, None);
++    let err = namec::namec(b"/dir/emptywalk", &slash, &slash, &pg, NamecMode::Open)
++        .err()
++        .expect("refused")
++        .to_string();
++    assert_eq!(err, "'/dir/emptywalk' file does not exist");
++
++    // 4. Union mount (MBEFORE: mount first, underlying devroot last): a miss
++    // in both reports the LAST member's words (devroot's); a file present in
++    // the underlying dir is still found even when the mount answered
++    // "permission denied".
++    let pg = Lock::new("pgrp-walk-union", Pgrp::new());
++    mount_with(&pg, pgrp::MBEFORE, false, Some(b"permission denied"));
++    let under = namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
++        .expect("underlying file found past head's refusal");
++    assert_eq!(under.dev, DEV_ROOT);
++    let err = namec::namec(b"/dir/nowhere", &slash, &slash, &pg, NamecMode::Open)
++        .err()
++        .expect("refused")
++        .to_string();
++    assert_eq!(err, "'/dir/nowhere' devroot: name not found");
++}
+diff --git a/port/tests/namespace_test.rs b/port/tests/namespace_test.rs
+index 228c9f3..143ce65 100644
+--- a/port/tests/namespace_test.rs
++++ b/port/tests/namespace_test.rs
+@@ -19,7 +19,7 @@
+ 
+ use std::sync::Arc;
+ 
+-use port::dat::{Chan, DEV_CONS, DEV_PROC, DEV_ROOT};
++use port::dat::{Chan, DEV_CONS, DEV_PROC, DEV_ROOT, OREAD};
+ use port::devroot;
+ use port::mcslock::{Lock, LockNode};
+ use port::namec::{self, NamecMode};
+@@ -235,7 +235,11 @@ fn slash() -> Chan {
+     devroot::root().expect("root mounted").attach_root().expect("attach root")
+ }
+ 
+-fn resolve(pg: &Lock<Pgrp>, slash: &Chan, path: &str) -> port::Result<Chan> {
++fn resolve(
++    pg: &Lock<Pgrp>,
++    slash: &Chan,
++    path: &str,
++) -> core::result::Result<Chan, port::errstr::Words> {
+     namec::namec(path.as_bytes(), slash, slash, pg, NamecMode::Open)
+ }
+ 
+@@ -290,13 +294,13 @@ fn bind_locked(
+     src: &str,
+     target: &str,
+     flag: u32,
+-) -> port::Result<u64> {
++) -> core::result::Result<u64, port::errstr::Words> {
+     // WR-04: resolution runs unlocked (namec snapshots per consult); the
+     // lock covers the mount-table insert only (the syscall layer's shape).
+     let s = namec::namec(src.as_bytes(), slash, slash, pg, NamecMode::BindSource)?;
+     let t = namec::namec(target.as_bytes(), slash, slash, pg, NamecMode::MountTarget)?;
+     let node = LockNode::new();
+-    pg.lock(&node).bind(s, &t, flag)
++    pg.lock(&node).bind(s, &t, flag).map_err(port::errstr::Words::from)
+ }
+ 
+ #[test]
+@@ -362,6 +366,135 @@ fn union_walk_order_mbefore_underlying_mafter() {
+     assert_eq!(resolve(&pg, &slash, "/dev/123/note").unwrap().dev, DEV_PROC, "MAFTER tail last");
+ }
+ 
++// ---------------------------------------------------------------------------
++// a union directory's LISTING (plan 13-01's deferred item 1 — the donor's
++// unionread, 9/port/sysfile.c:323, over two devices: #c and the image)
++// ---------------------------------------------------------------------------
++
++/// `#c`'s files, its table's order.
++const CONS_FILES: [&str; 13] = [
++    "cons",
++    "null",
++    "user",
++    "hostowner",
++    "time",
++    "consctl",
++    "pid",
++    "random",
++    "urandom",
++    "sysstat",
++    "bintime",
++    "swap",
++    "sysname",
++];
++
++/// The image's own /dev.
++const IMAGE_DEV: [&str; 2] = ["cons", "kmsg"];
++
++/// The names a directory's stat(5) listing carries, in order: each record
++/// is size[2] type[2] dev[4] qid[13] mode[4] atime[4] mtime[4] length[8],
++/// then the length-prefixed strings (dat.rs's StatWriter).
++fn listing_names(listing: &[u8]) -> Vec<String> {
++    let mut at = 0;
++    let mut names = Vec::new();
++    while at + 2 <= listing.len() {
++        let len = 2 + u16::from_le_bytes([listing[at], listing[at + 1]]) as usize;
++        let record = &listing[at..at + len];
++        let name_len = u16::from_le_bytes([record[41], record[42]]) as usize;
++        names.push(String::from_utf8_lossy(&record[43..43 + name_len]).into_owned());
++        at += len;
++    }
++    names
++}
++
++/// A directory's whole listing, read the way PREAD reads an fd: a first
++/// read at `first`, then streaming pieces of `piece` bytes to their end.
++fn read_listing(c: &mut Chan, first: u64, piece: usize) -> Vec<u8> {
++    let mut out = Vec::new();
++    let mut buf = vec![0u8; piece];
++    let mut offset = first;
++    loop {
++        let n = namec::pread(c, &mut buf, offset).expect("a directory read");
++        if n == 0 {
++            return out;
++        }
++        out.extend_from_slice(&buf[..n as usize]);
++        offset = u64::MAX;
++    }
++}
++
++#[test]
++fn a_union_directory_lists_every_member_in_chain_order() {
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let slash = slash();
++    bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("bind #c MBEFORE");
++
++    // /dev is #c, then the image's own /dev: the listing runs through
++    // both, each whole, in chain order — in one read or in bytes.  Until
++    // 2026-12-08 it stopped at the head: thirteen names, the image's two
++    // never seen, while a lookup of /dev/kmsg answered all along.
++    let want: Vec<&str> = CONS_FILES.iter().chain(IMAGE_DEV.iter()).copied().collect();
++    for piece in [4096usize, 61, 1] {
++        let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
++        let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
++        assert_eq!(
++            listing_names(&read_listing(&mut dir, u64::MAX, piece)),
++            want,
++            "pieces of {piece}"
++        );
++    }
++
++    // At its end the union stays ended; a read at offset 0 starts it over
++    // (the donor's unionrewind); an offset in between is not the
++    // devices': the donor passes none on, and the union reads on from
++    // where it stands.
++    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
++    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
++    let whole = read_listing(&mut dir, u64::MAX, 512);
++    let mut buf = [0u8; 64];
++    assert_eq!(namec::pread(&mut dir, &mut buf, u64::MAX).unwrap(), 0);
++    assert_eq!(namec::pread(&mut dir, &mut buf, 5).unwrap(), 0, "still at its end");
++    assert_eq!(read_listing(&mut dir, 0, 512), whole, "offset 0 rewinds");
++
++    // A directory's read advances the chan's offset whoever gave the
++    // offset (the donor's `c->qid.type & QTDIR || offp == nil`): after a
++    // read the caller placed at 0, a streaming one reads ON — the chan is
++    // not at 0 — and the two are the whole listing.
++    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
++    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
++    let mut buf = [0u8; 100];
++    let first = namec::pread(&mut dir, &mut buf, 0).unwrap();
++    assert!(first > 0);
++    let mut both = buf[..first as usize].to_vec();
++    both.extend(read_listing(&mut dir, u64::MAX, 512));
++    assert_eq!(both, whole, "a streaming read after one placed at 0 reads on");
++
++    // A dup of the descriptor shares the union itself: made after a read,
++    // it carries the offset that read left (a value copy — dat.rs's dup)
++    // and reads on from where the union stands.  The union is not rewound
++    // for it: only a read at 0 does that.
++    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
++    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
++    assert!(dir.is_union_dir(), "the opened directory knows its union");
++    let mut buf = [0u8; 100];
++    let head = namec::pread(&mut dir, &mut buf, u64::MAX).unwrap();
++    assert_eq!(head, 100);
++    let mut twin = dir.dup();
++    let mut rest = buf[..head as usize].to_vec();
++    rest.extend(read_listing(&mut twin, u64::MAX, 64));
++    assert_eq!(rest.len(), whole.len(), "the dup reads on from where the first stopped");
++    assert_eq!(rest, whole);
++
++    // A replaced point is one member: the listing is that member's alone,
++    // and no union stands behind it.
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    bind_locked(&pg, &slash, "#c", "/dev", pgrp::MREPL).expect("bind #c MREPL");
++    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
++    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
++    assert!(!dir.is_union_dir());
++    assert_eq!(listing_names(&read_listing(&mut dir, u64::MAX, 512)), CONS_FILES.to_vec());
++}
++
+ #[test]
+ fn bind_to_nonexistent_target_errors() {
+     let pg = Lock::new("pgrp-test", Pgrp::new());
+@@ -410,8 +543,10 @@ fn rfork_group_semantics_share_copy_wipe() {
+     // RFCNAMEG: the child starts with a CLEAN (empty) group — the wipe
+     // (9k sysrfork: newpgrp, no pgrpcpy; the 05-03 finding's mechanism).
+     let wiped = Lock::new("pgrp-test", Pgrp::new());
+-    assert!(resolve(&wiped, &slash, "/dev/cons").unwrap().dev == DEV_ROOT,
+-        "a fresh group has no mounts: /dev/cons resolves to the underlying dir");
++    assert!(
++        resolve(&wiped, &slash, "/dev/cons").unwrap().dev == DEV_ROOT,
++        "a fresh group has no mounts: /dev/cons resolves to the underlying dir"
++    );
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -427,31 +562,61 @@ fn unmount_removes_and_errors_on_never_mounted() {
+     // (Amount — no final redirect) BEFORE taking the table lock (namec
+     // consults the table itself — resolving under the held lock would
+     // re-enter the mcslock).
+-    let devpoint =
+-        || namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget).unwrap();
++    let devpoint = || namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget).unwrap();
+     let node = LockNode::new();
+     let point = devpoint();
+-    assert!(pg.lock(&node).unmount(&point, None).is_err(), "unmount of a never-mounted point must error");
++    assert!(
++        pg.lock(&node).unmount(&point, None, None).is_err(),
++        "unmount of a never-mounted point must error"
++    );
+ 
+     bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("bind");
+     assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_CONS);
+ 
+     // Remove the named entry: the #c mount leaves the union; the
+-    // underlying /dev is all that remains.
++    // underlying /dev is all that remains.  The mount's chan comes back
++    // for the caller's close (the donor's mountfree) — the #c root's
++    // identity, and nothing else: the point stays.
+     let cons_root = namec::namec(b"#c", &slash, &slash, &pg, NamecMode::BindSource).unwrap();
+     let point = devpoint();
+-    pg.lock(&node).unmount(&point, Some(&cons_root)).expect("unmount the #c entry");
+-    assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_ROOT,
+-        "after unmount the underlying directory serves /dev again");
++    let removed =
++        pg.lock(&node).unmount(&point, Some(&cons_root), None).expect("unmount the #c entry");
++    assert_eq!(removed.len(), 1, "the named entry's chan alone");
++    assert_eq!(
++        (removed[0].dev, removed[0].devno, removed[0].qid.path),
++        (DEV_CONS, cons_root.devno, cons_root.qid.path),
++        "it is the #c root that was bound"
++    );
++    for c in &removed {
++        namec::close_chan(c);
++    }
++    assert_eq!(
++        resolve(&pg, &slash, "/dev/cons").unwrap().dev,
++        DEV_ROOT,
++        "after unmount the underlying directory serves /dev again"
++    );
+ 
+     // The same unmount a second time errors (the entry is gone).
+     let point = devpoint();
+-    assert!(pg.lock(&node).unmount(&point, Some(&cons_root)).is_err(), "a removed entry errors on re-unmount");
++    assert!(
++        pg.lock(&node).unmount(&point, Some(&cons_root), None).is_err(),
++        "a removed entry errors on re-unmount"
++    );
+ 
+     // Whole-point unmount (nil name): everything at /dev goes.
+     bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("rebind");
+     let point = devpoint();
+-    pg.lock(&node).unmount(&point, None).expect("whole-point unmount");
++    let removed = pg.lock(&node).unmount(&point, None, None).expect("whole-point unmount");
++    // The point's own chan, then each member's: the #c entry and the
++    // underlying directory's.
++    let ident = |c: &Chan| (c.dev, c.devno, c.qid.path);
++    assert_eq!(removed.len(), 3, "the point's chan and both members'");
++    assert_eq!(ident(&removed[0]), ident(&point), "the point's own chan comes first");
++    assert_eq!(ident(&removed[1]), ident(&cons_root), "then the #c entry's");
++    assert_eq!(ident(&removed[2]), ident(&point), "then the underlying directory's");
++    for c in &removed {
++        namec::close_chan(c);
++    }
+     assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_ROOT);
+ }
+ 
+@@ -499,3 +664,66 @@ fn take_mount_chans_empties_the_table_and_returns_every_chan() {
+         chans.len()
+     );
+ }
++
++// ---------------------------------------------------------------------------
++// Plan 13-01, deferred item 4 (fix D): namec's error words — the failing
++// path prefix (namelenerror) and the device's own words, union chains trying
++// every member and reporting the last member's words, non-directory walks
++// stopping with the prefix up to the file itself.
++// ---------------------------------------------------------------------------
++
++#[test]
++fn namec_reports_the_failing_path_and_the_devices_words() {
++    let pg = Lock::new("pgrp-test", Pgrp::new());
++    let slash = slash();
++
++    let err_text = |path: &[u8]| -> String {
++        namec::namec(path, &slash, &slash, &pg, NamecMode::Open)
++            .err()
++            .expect("the walk is refused")
++            .to_string()
++    };
++
++    // Plain device miss carries the failing path and the device's own words.
++    assert_eq!(err_text(b"#c/no-such"), "'#c/no-such' devcons: name not found");
++    // A missing intermediate element reports only the prefix up to that element.
++    assert_eq!(err_text(b"#c/no-such/deeper/still"), "'#c/no-such' devcons: name not found");
++    // Device-specific refusals survive intact.
++    assert_eq!(err_text(b"#p/notapid"), "'#p/notapid' devproc: not a numeric process name");
++    assert_eq!(err_text(b"#p/1/bogus"), "'#p/1/bogus' devproc: unknown per-process name");
++    assert_eq!(err_text(b"#d/bogus"), "'#d/bogus' devdup: not an fd number");
++    // Walking through a non-directory stops before any device walk, with the
++    // prefix up to the non-directory itself and Plan 9's Enotdir.
++    assert_eq!(err_text(b"#c/null/foo"), "'#c/null' not a directory");
++    assert_eq!(err_text(b"/boot/boot/child"), "'/boot/boot' not a directory");
++    // Pre-walk errors remain bare (donor: e.nerror == 0).
++    assert_eq!(err_text(b""), "namec: empty file name");
++    assert_eq!(err_text(b"#?"), "namec: unknown # device");
++
++    // Union chain: a member whose refusal is not "not found" (#p saying
++    // "not a numeric process name") does NOT stop the walk — the next member
++    // (#c) still answers /dev/null (the donor's ewalk loop).  When every
++    // member fails, the LAST member's words are reported with the failing path.
++    bind_locked(&pg, &slash, "#c", "/dev", pgrp::MREPL).expect("bind #c /dev MREPL");
++    bind_locked(&pg, &slash, "#p", "/dev", pgrp::MBEFORE).expect("bind #p /dev MBEFORE");
++    assert_eq!(
++        resolve(&pg, &slash, "/dev/null").expect("#c answers behind #p").dev,
++        DEV_CONS,
++        "a non-numeric refusal in the head does not mask a later union member"
++    );
++    assert_eq!(err_text(b"/dev/missing"), "'/dev/missing' devcons: name not found");
++    // Bind #p MAFTER #c (chain is [#p, #c, #p]): now #p is last, so its words
++    // are the ones reported for a non-numeric name.
++    bind_locked(&pg, &slash, "#p", "/dev", pgrp::MAFTER).expect("bind #p /dev MAFTER");
++    assert_eq!(err_text(b"/dev/missing"), "'/dev/missing' devproc: not a numeric process name");
++
++    // Single quotes in a failing path are rc-quoted (`''`), and long paths
++    // elide to `...<suffix>` via namelenerror, staying under ERRMAX.
++    assert_eq!(err_text(b"#c/it's"), "'#c/it''s' devcons: name not found");
++    let mut long_path = b"#c/".to_vec();
++    long_path.extend_from_slice(&[b'x'; 120]);
++    let long_err = err_text(&long_path);
++    assert!(long_err.starts_with("'..."), "long path elides with ...: {long_err}");
++    assert!(long_err.ends_with("devcons: name not found"), "keeps device words: {long_err}");
++    assert!(long_err.len() < port::errstr::ERRMAX, "bounded by ERRMAX: {}", long_err.len());
++}
+diff --git a/x86_64/src/exec.rs b/x86_64/src/exec.rs
+index 6c23044..4e257fc 100644
+--- a/x86_64/src/exec.rs
++++ b/x86_64/src/exec.rs
+@@ -192,15 +192,19 @@ pub(crate) fn shebang_pass(
+ /// namespace half (namec + OEXEC open + backing); `name` (the original
+ /// file's leaf) stays the proc's name across every hop (donor: elem is
+ /// taken once, before the #! branch, and `up->text = elem`).
+-pub fn exec_with_shebang(
++/// The interpreter-resolution seam passed to [`exec_with_shebang`].
++pub type ShebangResolve<'a, E> =
++    &'a mut dyn FnMut(&mut Proc, &[u8]) -> core::result::Result<ByteBacking, E>;
++
++pub fn exec_with_shebang<E: From<&'static str>>(
+     proc: &mut Proc,
+     backing: ByteBacking,
+     file: &[u8],
+     name: &str,
+     args: &[&[u8]],
+     frame: &mut Ureg,
+-    resolve: &mut dyn FnMut(&mut Proc, &[u8]) -> Result<ByteBacking>,
+-) -> Result<u64> {
++    resolve: ShebangResolve<'_, E>,
++) -> core::result::Result<u64, E> {
+     // The pre-pass loop: after each expansion's header read, BEFORE
+     // parse_aout's magic check, branch on the first two bytes.  `file`
+     // and `name` stay the ORIGINAL exec's across every hop (the donor
+@@ -211,16 +215,16 @@ pub fn exec_with_shebang(
+     let mut staged: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
+     for depth in 0..=MAX_SHEBANG_DEPTH {
+         let mut head = [0u8; HDR_SIZE];
+-        let n = backing.read_at(0, &mut head)?;
++        let n = backing.read_at(0, &mut head).map_err(E::from)?;
+         let slices: Vec<&[u8]> = staged.iter().map(|a| a.as_slice()).collect();
+-        match shebang_pass(&head, n, file, name.as_bytes(), &slices)? {
++        match shebang_pass(&head, n, file, name.as_bytes(), &slices).map_err(E::from)? {
+             None => break,
+             Some(script) => {
+                 if depth == MAX_SHEBANG_DEPTH {
+                     // The donor's implicit one-hop protection (the
+                     // post-#! magic check) made explicit: a third
+                     // expansion is a loud reject.
+-                    return Err("exec: hash-bang recursion too deep");
++                    return Err(E::from("exec: hash-bang recursion too deep"));
+                 }
+                 // "read a new header from the file indicated by the #!"
+                 // (sysproc.c:313): the interpreter resolves through the
+@@ -232,7 +236,7 @@ pub fn exec_with_shebang(
+         }
+     }
+     let final_args: Vec<&[u8]> = staged.iter().map(|a| a.as_slice()).collect();
+-    exec_replace(proc, backing, name, &final_args, frame)
++    exec_replace(proc, backing, name, &final_args, frame).map_err(E::from)
+ }
+ 
+ /// Read + parse + validate the 40-byte a.out header through the byte
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index aab59c0..f60713a 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -170,8 +170,9 @@ pub(crate) const KZERO_MAP_LIMIT: u64 = 1 << 30;
+ /// a longer file name short.  A name past the bound is cut on a
+ /// character boundary, so it still reads as itself.
+ pub const KNAMELEN: usize = port::namec::PATHMAX;
+-/// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers.
+-pub const ERRMAX: usize = 128;
++/// Plan 9 ERRMAX (sys/include/libc.h) — errstr and note-message buffers
++/// (port's: the swap ERRSTR(41) makes is written against it).
++pub const ERRMAX: usize = port::errstr::ERRMAX;
+ /// Proc table size — how many processes may EXIST at once.  A dead
+ /// process's slot goes back on the CPU that ran its exit (the sweep,
+ /// `reap_moribund`), so a boot forks as many processes as it likes.
+@@ -2745,6 +2746,11 @@ impl Proc {
+         self.errstr[..n].copy_from_slice(&bytes[..n]);
+     }
+ 
++    /// Copy pre-formatted `Words` straight into the proc's errstr buffer.
++    pub fn set_errstr_words(&mut self, words: &port::errstr::Words) {
++        self.errstr = words.to_buf();
++    }
++
+     /// Validate a user-VA range against the proc's segment map BEFORE
+     /// the kernel reads or writes it.  The range must be the proc's
+     /// memory whole ([`Segments::covers`], plan 09-18): inside one
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index 38b78fb..c890cdf 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -300,8 +300,8 @@ fn copy_user_str(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'stat
+ }
+ 
+ /// Error return: set the proc's errstr, return -1 on the wire.
+-fn err(proc: &mut Proc, msg: &'static str) -> u64 {
+-    proc.set_errstr(msg);
++fn err(proc: &mut Proc, msg: impl Into<port::errstr::Words>) -> u64 {
++    proc.set_errstr_words(&msg.into());
+     -1i64 as u64
+ }
+ 
+@@ -422,7 +422,8 @@ fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+ }
+ 
+ /// PREAD(50): fd, buf, n, offset — the device dispatch over the
+-/// op-referenced fd.  n is a `long` (32-bit — the width discipline).
++/// op-referenced fd (port's: a directory opened at a union reads through
++/// its members there).  n is a `long` (32-bit — the width discipline).
+ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 4) else {
+         return err(proc, "pread: bad argument block");
+@@ -435,31 +436,7 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(mut chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "pread: bad fd");
+     };
+-    let result = match chan.dev {
+-        DEV_CONS => port::devcons::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_ROOT => {
+-            let Some(root) = port::devroot::root() else {
+-                proc.fd_op_done(fd, chan);
+-                return err(proc, "devroot: not mounted");
+-            };
+-            root.read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_PROC => port::devproc::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_ENV => port::devenv::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_PIPE => port::devpipe::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_DUP => port::devdup::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_SRV => port::devsrv::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_ETHER => port::devether::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_IP => {
+-            port::devip::stack::drain_debt_if_set();
+-            port::devip::read(&mut chan, dst.as_slice_mut(), off)
+-        }
+-        DEV_MNT => port::devmnt::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_CAP => port::devcap::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_SSL => port::devssl::read(&mut chan, dst.as_slice_mut(), off),
+-        DEV_SD => port::devsd::read(&mut chan, dst.as_slice_mut(), off),
+-        _ => Err("pread: unknown device"),
+-    };
++    let result = port::namec::pread(&mut chan, dst.as_slice_mut(), off);
+     proc.fd_op_done(fd, chan);
+     match result {
+         Ok(read) => read,
+@@ -814,17 +791,29 @@ fn sys_unmount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     } else {
+         None
+     };
++    // The name's session is found BEFORE the group lock is taken (a pipe
++    // end's is read under the pipe's own lock).
++    let session = from.as_ref().and_then(port::devmnt::session_of);
+     let pg = proc.pgrp.clone();
+     let node = LockNode::new();
+-    let mut guard = pg.lock(&node);
+-    let result = guard.unmount(&tgt, from.as_ref());
+-    drop(guard);
++    let result = {
++        let mut guard = pg.lock(&node);
++        guard.unmount(&tgt, from.as_ref(), session.as_ref())
++    };
++    // The mount's chans left the table: each is close-dispatched HERE,
++    // outside the group lock — a mount's Tclunk blocks (the donor's
++    // mountfree).  The resolved chans are never installed: theirs too.
++    if let Ok(removed) = &result {
++        for c in removed {
++            port::namec::close_chan(c);
++        }
++    }
+     port::namec::close_chan(&tgt);
+     if let Some(f) = &from {
+         port::namec::close_chan(f);
+     }
+     match result {
+-        Ok(()) => 0,
++        Ok(_) => 0,
+         Err(msg) => err(proc, msg),
+     }
+ }
+@@ -1389,16 +1378,16 @@ const EXEC_STAGE_CAP: usize = 16 * 1024 * 1024;
+ /// path handling).  Resolves through the NAMESPACE — namec + the
+ /// proc's mount table — with NO pgrp lock held across resolution,
+ /// open, or stage.
+-fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'static str> {
++fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::errstr::Words> {
+     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
+-        return Err("exec: no namespace (pre-exec)");
++        return Err(port::errstr::Words::from("exec: no namespace (pre-exec)"));
+     };
+     let c = namec::namec(path, slash, dot, &proc.pgrp, NamecMode::Open)?;
+     let opened = match namec::open_chan(&c, OEXEC) {
+         Ok(c) => c,
+         Err(msg) => {
+             port::namec::close_chan(&c);
+-            return Err(msg);
++            return Err(port::errstr::Words::from(msg));
+         }
+     };
+     // The walked chan is walked-past once the open SHARES its fid's
+@@ -1409,13 +1398,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
+         DEV_ROOT => {
+             let Some(root) = port::devroot::root() else {
+                 port::namec::close_chan(&opened);
+-                return Err("devroot: not mounted");
++                return Err(port::errstr::Words::from("devroot: not mounted"));
+             };
+             match root.entry(&opened) {
+                 Ok(bin) => ByteBacking::Paq { dir: bin, image: root.image() },
+                 Err(msg) => {
+                     port::namec::close_chan(&opened);
+-                    return Err(msg);
++                    return Err(port::errstr::Words::from(msg));
+                 }
+             }
+         }
+@@ -1426,13 +1415,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
+                 Ok(bytes) => ByteBacking::Mnt { file: Arc::new(bytes) },
+                 Err(msg) => {
+                     port::namec::close_chan(&opened);
+-                    return Err(msg);
++                    return Err(port::errstr::Words::from(msg));
+                 }
+             }
+         }
+         _ => {
+             port::namec::close_chan(&opened);
+-            return Err("exec: path is not an executable source");
++            return Err(port::errstr::Words::from("exec: path is not an executable source"));
+         }
+     };
+     // The exec chan is a transient (never fd-installed):
+@@ -1886,26 +1875,31 @@ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     }
+ }
+ 
+-/// ERRSTR(41): buf, n — copy the proc's errstr (NUL-terminated) into
+-/// the user buffer, return 0.
++/// ERRSTR(41): buf, n — the swap (the donor's `generrstr`,
++/// 9/port/sysproc.c:644; `port::errstr`): the proc's errstr goes out to
++/// the user buffer, NUL-terminated, and the buffer's own bytes become the
++/// errstr.  `werrstr(2)` is this call; an empty buffer takes the kernel's
++/// words away.  n of 0 is the donor's Ebadarg.
+ fn sys_errstr(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 2) else {
+         return err(proc, "errstr: bad argument block");
+     };
+     let (buf, n) = (args[0], args[1] & 0xffff_ffff); // n is a uint
++    if n == 0 {
++        return err(proc, "bad arg in system call");
++    }
+     let mut dst = match UserSliceMut::new(proc, buf, n) {
+         Ok(b) => b,
+         Err(_) => return err(proc, "errstr: bad user buffer"),
+     };
+-    let cap = (n as usize).min(ERRMAX);
+-    if cap == 0 {
+-        return 0;
+-    }
+-    let src = proc.errstr;
+-    let len = src.iter().position(|&b| b == 0).unwrap_or(ERRMAX).min(cap - 1);
+-    let dst = dst.as_slice_mut();
+-    dst[..len].copy_from_slice(&src[..len]);
+-    dst[len] = 0;
++    errstr_swap(proc, dst.as_slice_mut())
++}
++
++/// The swap itself (the arm's part that needs no user memory): the
++/// kernel's words go out to `buf`, and `buf`'s own become the proc's.
++fn errstr_swap(proc: &mut Proc, buf: &mut [u8]) -> u64 {
++    let old = proc.errstr;
++    proc.errstr = port::errstr::generrstr(&old, buf);
+     0
+ }
+ 
+@@ -2811,6 +2805,87 @@ mod tests {
+         assert_eq!(&mock.buf[64..69], b"boom\0");
+     }
+ 
++    /// The C string in a mock proc's errstr.
++    fn errstr_of(proc: &crate::proc::Proc) -> &str {
++        let e = &proc.errstr;
++        let n = e.iter().position(|&b| b == 0).unwrap_or(crate::proc::ERRMAX);
++        core::str::from_utf8(&e[..n]).expect("the kernel's own words")
++    }
++
++    /// ERRSTR(41) is the donor's swap (`generrstr`, 9/port/sysproc.c:644):
++    /// the kernel's words go out to the buffer, and the buffer's own become
++    /// the errstr.  `werrstr(2)` is this call, and `rerrstr` and the std's
++    /// `cvt` ride it with an empty buffer — which takes the kernel's words
++    /// away, as a read that consumes.  Until 2026-12-08 the kernel copied
++    /// out alone: `werrstr`'s words never arrived, and a read error outlived
++    /// its reading.
++    #[test]
++    fn errstr_swaps_the_users_words_for_the_kernels() {
++        let mut mock = MockStack::new("terrstr");
++        // One ERRSTR call: the buffer at 64, n its length; the wire result.
++        let call = |mock: &mut MockStack, n: u64| -> u64 {
++            let mut frame = Ureg::zeroed();
++            frame.bp = ERRSTR;
++            frame.sp = mock.base();
++            mock.put(8, mock.base() + 64);
++            mock.put(16, n);
++            dispatch_proc(frame.bp, &mut frame, mock.proc());
++            frame.ax
++        };
++        // The words swap both ways.
++        mock.proc().set_errstr("the kernel's words");
++        mock.buf[64..].fill(0);
++        mock.buf[64..76].copy_from_slice(b"user's words");
++        assert_eq!(call(&mut mock, 32), 0);
++        assert_eq!(&mock.buf[64..83], b"the kernel's words\0");
++        assert_eq!(errstr_of(mock.proc()), "user's words");
++        // An empty buffer takes the kernel's words away (rerrstr's second
++        // call, the std's `cvt`: both zero theirs first).
++        mock.buf[64..].fill(0);
++        assert_eq!(call(&mut mock, 32), 0);
++        assert_eq!(&mock.buf[64..77], b"user's words\0");
++        assert_eq!(errstr_of(mock.proc()), "");
++        // Reading again with an empty buffer finds nothing.
++        mock.buf[64..].fill(0);
++        assert_eq!(call(&mut mock, 32), 0);
++        assert_eq!(&mock.buf[64..66], &[0, 0]);
++        assert_eq!(errstr_of(mock.proc()), "");
++        // n bounds both ways: ERRMAX takes ERRMAX-1 bytes of the user's
++        // text (the donor's `tmp[nbuf-1] = '\0'`), and a short buffer
++        // takes n-1 of the kernel's.
++        mock.buf[64..].fill(b'x');
++        assert_eq!(call(&mut mock, 128), 0);
++        assert_eq!(errstr_of(mock.proc()).len(), 127);
++        assert!(mock.proc().errstr[..127].iter().all(|&b| b == b'x'));
++        mock.buf[64..].fill(0);
++        assert_eq!(call(&mut mock, 8), 0);
++        assert_eq!(&mock.buf[64..72], b"xxxxxxx\0");
++        assert_eq!(errstr_of(mock.proc()), "");
++        // n of 0 is the donor's Ebadarg: -1, and those words.
++        assert_eq!(call(&mut mock, 0), -1i64 as u64);
++        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
++    }
++
++    /// Plan 13-01, deferred item 4: `namec`'s path-prefixed error words land
++    /// verbatim in `proc.errstr` through `sys_open` (`err(proc, Words)`).
++    #[test]
++    fn open_miss_lands_namecs_path_and_device_words_in_errstr() {
++        let mut mock = MockStack::new("topenw");
++        let root = port::devcons::attach();
++        mock.proc().slash = Some(root.dup());
++        mock.proc().dot = Some(root);
++        let path = b"#c/no-such/deeper\0";
++        mock.buf[64..64 + path.len()].copy_from_slice(path);
++        let mut frame = Ureg::zeroed();
++        frame.bp = OPEN;
++        frame.sp = mock.base();
++        mock.put(8, mock.base() + 64);
++        mock.put(16, 0);
++        dispatch_proc(frame.bp, &mut frame, mock.proc());
++        assert_eq!(frame.ax, -1i64 as u64);
++        assert_eq!(errstr_of(mock.proc()), "'#c/no-such' devcons: name not found");
++    }
++
+     /// The arg-block window [sp, sp+8+8*arity) is validated BEFORE any
+     /// slot is copied: a window that overflows the segment fails the
+     /// whole call with the named bad-argument-block error.

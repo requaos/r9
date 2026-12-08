@@ -336,7 +336,9 @@ the plan named.
 
 - STD-04's tick is the owner's — plan 09-09 gave `std::sync` its park (2026-12-04, `7d742c7`); what
   the line leaves is the descriptor group's wording, `RFFDG` against the shared group that is
-  built.
+  built.  *(Settled 2026-12-08 — the owner: "Make sure STD-04 follows what is actually
+  built"; the line reads the shared group and `RFSTACK` now, and the tick alone is
+  left.)*
 - The kernel finding above — fixed 2026-12-04 (the note under *Findings
   for the kernel*): the family's break refuses.
 - A processor count the kernel names, for `available_parallelism` — answered

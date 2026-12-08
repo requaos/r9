@@ -1,0 +1,421 @@
+Plan 13-01's deferred fixes — the REDs: each of the six fixes red before its green (2026-12-08)
+=========================================================================================================
+
+Kept with the summary (`13-01-DEFERRED-SUMMARY.md`).  Each red was taken from a
+stated tree, and none is committed.  Every excerpt below is a copy of lines of
+the evidence file named above it, made by the records script from the file
+itself (the paths under `target/ap-debug/` shortened; a line longer than 240
+characters is cut there and ends with `...`; the three SHA-256 files of a
+mutation are shown as three labelled lines).  Three kinds of evidence stand
+here, and each is named where it is: a test or a gate RUN at a tree without
+the fix; the kernel's OWN LINE in a capture an earlier plan or pass saved;
+and a CONTROL — a wire written by hand in a leg's own words, or a saved wire
+with one leg's answer changed — that a driver's pattern is shown to refuse.
+A control proves a pattern; it is not a red run.
+
+== 1. errstr(2) — the swap (`0711c42`)
+
+The host red: the working tree over `main` at `2e47428` with the test and
+before the fix's lines.  `x86_64`'s unit test through `dispatch_proc`.  The
+evidence file, red-b-x86_64.log:
+
+    test syscall::tests::errstr_swaps_the_users_words_for_the_kernels ... FAILED
+    thread 'syscall::tests::errstr_swaps_the_users_words_for_the_kernels' (65212) panicked at x86_64/src/syscall.rs:2847:9:
+    assertion `left == right` failed
+      left: "the kernel's words"
+     right: "user's words"
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 296 filtered out; finished in 0.00s
+
+The live red: the same tree with the leg — `swapstress`, the two swap
+gates' stages — and the fix in, its x86_64 arm then mutated back to the
+read-only copy.  The command: `nix run .#boot-r9-swap-x64` (KVM, q35, -smp
+2, -m 256M), rc=1 in 703 s.  The verdict line and, from the capture, the
+line the stage reads and the gate's own (verdict-red-b-live-x64.txt,
+gate-red-b-live-x64-boot-r9-swap-x64.log):
+
+    boot-r9-swap-x64 tree=2e47428+9 rc=1 703s :: bigblock: PASS;% swap-r9-x64: FAIL (errstr-swap) — timed out;error: swap-r9-x64 FAILED (capture: /home/req/code/r9/target/ap-debug/wt-elf64-head/target/gates/swap-r9-x64/swap-r9-x64.log);
+
+    swapstress: errstr(2) is a swap: false; the refused open said `namec: does not exist`; words put in read back: false; an empty buffer takes them away: false
+    % swap-r9-x64: FAIL (errstr-swap) — timed out
+
+The file before the mutation, mutated and restored
+(red-b-live-x64.sha.before, .mutated, .restored):
+
+    before   790581da75d87659b7a03706c2e04c209ea9fd83551982591cdffa6f3adfef3e  x86_64/src/syscall.rs
+    mutated  9ed20c540b6836d42b5594fb10a1a17d99150f9f0440d06612f9cdaf824fa60f  x86_64/src/syscall.rs
+    restored 790581da75d87659b7a03706c2e04c209ea9fd83551982591cdffa6f3adfef3e  x86_64/src/syscall.rs
+
+This tree stood before the commit, and its `x86_64/src/syscall.rs` is not
+the committed file's (the commit moved `ERRMAX` to `port` among its
+changes); what the hashes pin is that the mutation was one file's and was
+taken back.  Restored, the same gate — the stage's line of its capture
+(gate-green-b-live-x64-boot-r9-swap-x64.log), then the two verdicts:
+x86_64's at `3e6462b`, the fix's form before two wraps of test code (`git
+diff 3e6462b 0711c42`: an import's order and an `assert_eq!`'s lines, both in
+test modules), and aarch64's at the committed `0711c42`; both gates again at
+the tip, in section 7:
+
+    swapstress: errstr(2) is a swap: true; the refused open said `namec: does not exist`; words put in read back: true; an empty buffer takes them away: trueswap-r9-x64: stage ok — errstr-swap
+
+    boot-r9-swap-x64 tree=3e6462b+0 rc=0 180s :: swapstress: PASS;swap-r9-x64: ALL STAGES PASS — boot (palloc_max_frames=4096, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM f;== swap-r9-x64 PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/swap-r9-x64/swap-r...
+    boot-r9-swap tree=0711c42+0 rc=0 86s :: elftest: PASS;swap-r9: ALL STAGES PASS — boot (palloc_max_frames=4096, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork ;== swap-r9 PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/swap-r9/swap-r9.log;
+
+The function against the donor's as compiled — Harvey's `generrstr` under
+gcc (verbatim but two shims: `up->syserrstr` an argument, `error(Ebadarg)`
+a flag) and r9's under rustc, 300,000 random and boundary cases, n 0..300
+with stale bytes after the NUL on either side (oracle-b/run.log):
+
+    cases=300000 differences=0
+    oracle rc=0
+
+What it shows: on the unfixed kernel the user's words do not reach the
+kernel's string, and a program's `werrstr("")` cleared nothing — the stage
+read `false` on every count.
+
+== 2. `#c/sysname` (`41dff40`)
+
+The host red: the tests over the unfixed devcons.  The evidence file,
+red-c-port.log:
+
+    test devcons::tests::sysname_reads_empty_until_a_write_stores_the_name ... FAILED
+    test devcons::tests::sysname_is_the_hostowners_to_write ... FAILED
+    thread 'devcons::tests::sysname_reads_empty_until_a_write_stores_the_name' (126849) panicked at port/src/devcons.rs:2581:40:
+    thread 'devcons::tests::sysname_is_the_hostowners_to_write' (126848) panicked at port/src/devcons.rs:2581:40:
+    #c/sysname exists: "devcons: name not found"
+    #c/sysname exists: "devcons: name not found"
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 420 filtered out; finished in 0.00s
+
+The kernel's own line before, in captures earlier passes saved — x86_64's
+smoke gate at plan 06-01's step 4 (p6-01/s4-boot-r9-smoke-x64.log) and
+aarch64's at plan 13-01's landing pass (e-quick/land/
+gate-13-01b-boot-r9-smoke.log), one line of each:
+
+    init: can't open #c/sysname: namec: does not exist
+    init: can't open #c/sysname: namec: does not exist
+
+The live red: `41dff40`'s own `port/src/devcons.rs` — the committed file's
+bytes, by the first hash below — with its one table entry taken out (the
+commit `77376b6`, "TEMP (never to land): #c/sysname out of devcons' table"),
+and the leg in place: both smoke gates read the unset file, write it and
+read the name back.  The command: `nix run .#boot-r9-smoke-x64`, rc=1 in
+127 s.  The verdict line and the capture's lines (verdict-red-c-live-x64.txt,
+gate-red-c-live-x64-boot-r9-smoke-x64.log):
+
+    boot-r9-smoke-x64 tree=77376b6+0 rc=1 127s :: error: smoke FAILED (the driver named the stage on stderr; captures: /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/smoke-r9-x64/smoke-r9.log + /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/smoke-r9-;
+
+    init: can't open #c/sysname: namec: does not exist
+    cat: can't open #c/sysname: namec: does not exist
+    smoke-r9-x64: an unset #c/sysname printed 'cat: can't open #c/sysname: namec: does not exist
+
+The file before, mutated and restored (red-c-live-x64.sha.before,
+.mutated, .restored), and the mutation's own record on the last line
+(red-c-live-x64.mutation.txt):
+
+    before   7886a0faddf2d73724df802d898b13c4aa98e0b54579b8a387f09e2b4feaa1a3  port/src/devcons.rs
+    mutated  84eda053ddc76dfe8d60712b703762cd63b30af49b8a66da88b1bfb30eb110d4  port/src/devcons.rs
+    restored 7886a0faddf2d73724df802d898b13c4aa98e0b54579b8a387f09e2b4feaa1a3  port/src/devcons.rs
+    mutation commit 77376b6 over 1db8791b90b20d31222ea6bd25a71ef9165d15bd
+
+The records script checks the first hash against `git show
+41dff40:port/src/devcons.rs`: the same SHA-256.  Restored: both smoke gates
+green on `41dff40` — the stage lines of the x86_64 capture
+(gate-green-c-live-x64-boot-r9-smoke-x64.log) and the two verdicts:
+
+    sysname-unset-oksmoke-r9-x64: stage ok — sysname-unset
+    processsmoke-r9-x64: stage ok — sysname-written
+    smoke-r9-x64: stage ok — sysname-read
+
+    boot-r9-smoke-x64 tree=41dff40+0 rc=0 130s :: smoke-r9-x64: cpu post-pass ok — zero cpurc: FAIL in the capture;smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls/ps/cat sweep, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, ni;== smoke PASS (chain leg + cpu-chain leg) — captures retained at /ho...
+    boot-r9-smoke tree=41dff40+0 rc=0 79s :: smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, #c/sysname unset, written and read back, DEL safety, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent;== smoke PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/smoke-r9/smoke-r9.log;
+
+== 3. A union directory's listing (`9356c3d`)
+
+The host red: the test over the unfixed kernel — two mock devices bound
+into one union, the directory read in pieces of 4096.  The evidence file,
+red-a-port.log:
+
+    test a_union_directory_lists_every_member_in_chain_order ... FAILED
+    thread 'a_union_directory_lists_every_member_in_chain_order' (161362) panicked at port/tests/namespace_test.rs:425:9:
+    assertion `left == right` failed: pieces of 4096
+      left: ["cons", "null", "user", "hostowner", "time", "consctl", "pid", "random", "urandom", "sysstat", "bintime", "swap", "sysname"]
+     right: ["cons", "null", "user", "hostowner", "time", "consctl", "pid", "random", "urandom", "sysstat", "bintime", "swap", "sysname", "cons", "kmsg"]
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+The kernel's own line before: srvtest in the std gate at the tip plan
+06-01 verified (`286887b`, whose kernel is `main`'s), under KVM and under
+TCG (p6-01/s4-clean/boot-r9-std-x64-kvm.log, boot-r9-std-x64-tcg.log) —
+twelve names, the head's, and none of the device bound after it:
+
+    srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists 12 names, the storage device's among them: []
+    srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists 12 names, the storage device's among them: []
+
+Two faults of the fix's own first draft, each red before its mend — the
+mount tests, over the fake 9P server taught directory listings and two
+refusals (red-a-mount-tests.log): a member whose open the server refused
+left its fid server-side; and the namespace test's second draft:
+
+    test union_read_skips_a_mounted_member_whose_open_is_refused ... FAILED
+    thread 'union_read_skips_a_mounted_member_whose_open_is_refused' (244999) panicked at port/tests/devmnt_test.rs:985:5:
+      left: [2, 1]
+     right: [1]
+    devmnt rc=101
+    test a_union_directory_lists_every_member_in_chain_order ... FAILED
+    thread 'a_union_directory_lists_every_member_in_chain_order' (245184) panicked at port/tests/namespace_test.rs:466:5:
+    ns rc=101
+
+The leg's first live run was red by the leg's own fault, not the kernel's
+(`nix run .#boot-r9-std-x64`): its first form asked `#S` itself for a
+listing, and the std gate's image boots with no disk — `devsd` refuses the
+listing of a device nothing is bound to.  The last lines of that run
+(red-a-live-x64-boot-r9-std-x64-sd-listing.log):
+
+    srvtest: FAIL ns-bind-after: devsd: no block device bound (os error 5)
+
+So the leg binds `#S` into `/dev` and asks for its files by name.  On
+`9356c3d`, the std gate under KVM (gate-green-a-live-x64-boot-r9-std-x64.log):
+
+    srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists 35 names, the head's, then the environment's, and nothing else: true
+
+The aarch64 storage gate, which has disks, took a stage that lists `/dev`
+after its own bind (`union-list`, `ls -p /dev`: #c's thirteen names, then
+the storage device's three, and nothing else).  The driver as committed,
+run under tclsh against a wire — the gate's saved one with the new
+command's answer, as the fixed kernel gave it in its own run
+(union-list-leg.real-wire.txt holds those lines), put in at its place
+(synthetic-boot1-p.log) — runs to its last line; against a CONTROL, the
+same wire with the storage device's three names taken out of that one
+answer — the head's alone, as the kernel before the fix listed it
+(control-head-alone-p.log) — it stops at the stage's own name
+(replay-a/replay-final.out):
+
+    --- the fixed kernel's wire (replay-a/synthetic-boot1-p.log): rc=0
+    replay: boot 1 — the driver ran to its last line; 37 expect calls, each matched its own branch
+    --- CONTROL: the same wire with the storage device's three names out of the ls -p /dev answer, as the kernel before the fix listed it (replay-a/control-head-alone-p.log): rc=1
+    MISS   7   union-list         the wire holds, and the pattern does not match: /% ls -p /dev*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*bintime*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*cons*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*consctl*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*hostowner*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*null*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*pid*↵(?:(?:fault|sched): [^\r\n]*\r*\n)*random*↵(?:(?:fa...
+    replay: boot 1 — the driver stopped at expect 7 of its run: REPLAY-MISS union-list
+
+The leg's answer as the fixed kernel gave it (union-list-leg.real-wire.txt,
+its lines of names):
+
+    /dev/sdF0
+    /dev/sdF1
+    /dev/sdctl
+    process 9 exited: ""
+
+srvtest's own stage, against CONTROLS — a wire written by hand in the
+leg's words with the head's answer alone, then one with every member's,
+then a wire of another stage (replay-a/srv-ns-bind-pattern-check-2.out,
+against the committed driver; the samples are
+replay-a/srv-ns-bind-sample.head-alone.txt and .good.txt):
+
+    driver gates/x86_64/std-r9.expect at c6c1c66, stage srv-ns-bind-line (pattern-check2.tcl)
+    --- CONTROL, written by hand in the leg's words with the head's answer alone (replay-a/srv-ns-bind-sample.head-alone.txt): rc=1
+    pattern: srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists [0-9]+ names, the head's, then the environment's, and nothing else: true\r
+    NO MATCH against: srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists 13 names, the head's, then the environment's, and nothing else: false
+    srvtest: FAIL ns-bind-after
+    --- the leg's line with every member's (replay-a/srv-ns-bind-sample.good.txt): rc=0
+    pattern: srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists [0-9]+ names, the head's, then the environment's, and nothing else: true\r
+    MATCH
+    --- another stage's wire (replay-a/srv-unmount-by-name.good.txt): rc=1
+    pattern: srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists [0-9]+ names, the head's, then the environment's, and nothing else: true\r
+    NO MATCH against: process 2532 exited: ""
+    srvtest: unmount(/srv/srvtest, /mnt) says `nothing: it was not refused`; /mnt/hello then reads: namec: does not exist (os error 2); mounted again over the same pipe, /mnt/hello is the service's: Ok(true) (nothing)
+    srvtest: ok srv-unmount-by-name
+    srv-ns-bind-line: control_rc=1 good_rc=0 unrelated_rc=1
+
+A mutation — a mount's member opened through the mount table's fid, not
+one of its own — applied to the committed `port/src/namec.rs` (the first
+hash below is `git show 9356c3d:port/src/namec.rs`'s), built, and three host
+tests red (red-a-fid-x64.log; red-a-fid-x64.sha.before, .mutated,
+.restored):
+
+    test union_read_skips_a_mounted_member_whose_open_is_refused ... FAILED
+    test union_read_skips_a_mounted_member_whose_read_is_refused ... FAILED
+    test union_read_lists_a_mounted_member_through_a_fid_of_its_own ... FAILED
+    thread 'union_read_skips_a_mounted_member_whose_open_is_refused' (246243) panicked at port/tests/devmnt_test.rs:987:5:
+      left: 0
+     right: 1
+    thread 'union_read_skips_a_mounted_member_whose_read_is_refused' (246244) panicked at port/tests/devmnt_test.rs:1004:5:
+      left: 0
+     right: 1
+    thread 'union_read_lists_a_mounted_member_through_a_fid_of_its_own' (246242) panicked at port/tests/devmnt_test.rs:956:5:
+      left: 0
+     right: 3
+    test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+    mutated rc=101
+
+    before   d4aa5ffe4ebd95b2b627df7541966c9718d0fa62083fc50e471fd272166895e3  port/src/namec.rs
+    mutated  cdba85b5c90fa3a475c25076bf54e3ff9732528119213e8d075139bd4f12a81c  port/src/namec.rs
+    restored d4aa5ffe4ebd95b2b627df7541966c9718d0fa62083fc50e471fd272166895e3  port/src/namec.rs
+
+Green on `9356c3d`: the std gate under KVM and aarch64's storage gate under
+TCG:
+
+    boot-r9-std-x64 tree=9356c3d+0 rc=0 228s :: totumtest: PASS 12 checks;std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's $status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's;== std PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/std-r9-x64/std-r9-...
+    boot-r9-sd tree=9356c3d+0 rc=0 113s :: sd-r9: ALL STAGES PASS — boot 1 of 2 over one pair of disks (QEMU killed outright), the tree through the shell, the host's pattern, the writes and the partition verbs, and both disks byte for byte the host's model;sd-r9: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree through the shell, nothing written, and both disks byt...
+
+== 4. A mount leaves by its service's name (`fb9abe3`)
+
+The host red, over a real pipe (devpipe's block hook answers the message
+waiting on the other end): the test under the identity rule
+(red-e-host-unmount-by-name.log), and the two suites as they then stood
+(red-e-host.log):
+
+    test unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid ... FAILED
+    thread 'unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid' (278276) panicked at port/tests/devmnt_test.rs:1125:10:
+    unmount by the service's name: "unmount: name not in union"
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s
+
+    test unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid ... FAILED
+    test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+    devmnt rc=101
+    test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+    ns rc=0
+
+The kernel's own line before: srvtest in the std gate's capture at `9356c3d`,
+the commit before both unmount fixes (gate-green-a-live-x64-boot-r9-std-x64.log):
+
+    srvtest: unmount(/srv/srvtest, /mnt) says `unmount: name not in union (os error 6)`; /mnt/hello is still the service's: Ok(true)
+
+The stage's pattern against CONTROLS: wires written by hand in the leg's
+words, with the unfixed kernel's answers and with the fixed kernel's
+(the samples are replay-a/srv-unmount-by-name.refused.txt and .good.txt;
+the check is replay-a/ef-lines-pattern-check.out, both legs of it):
+
+    MATCH
+    srv-unmount-by-name-line [good] rc=0
+    srv-unmount-by-name-line [refused] rc=1
+    MATCH
+    srv-the-end-line [good] rc=0
+    srv-the-end-line [kernel-keeps] rc=1
+
+The leg as the gate ran it at the tip, `c6c1c66` — the line the stage reads
+(gate-final-boot-r9-std-x64-boot-r9-std-x64.log):
+
+    srvtest: unmount(/srv/srvtest, /mnt) says `nothing: it was not refused`; /mnt/hello then reads: '/mnt/hello' devroot: name not found (os error 15); mounted again over the same pipe, /mnt/hello is the service's: Ok(true) (nothing)
+
+== 5. The kernel's end of a mounted pipe goes with the mount (`ba8be9c`)
+
+The host red, over the same scripted peer: after the unmount and both
+closes, a write into the kernel's end still went in (red-f-host.log):
+
+    test the_mount_session_leaves_with_the_mount ... FAILED
+    thread 'the_mount_session_leaves_with_the_mount' (282090) panicked at port/tests/devmnt_test.rs:1211:5:
+    assertion `left == right` failed: the kernel's end of the pipe is open: its write went in
+      left: Ok(1)
+     right: Err("devpipe: write on closed pipe")
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.00s
+
+The kernel's own line before: srvtest in the same capture at `9356c3d` — the
+server's read had not returned five seconds on (gate-green-a-live-x64-boot-r9-std-x64.log):
+
+    srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: no
+
+The stage's pattern refuses a CONTROL in the leg's words with that answer
+(the sample is replay-a/srv-the-end.kernel-keeps.txt; the same check's
+two lines for this stage):
+
+    srv-the-end-line [good] rc=0
+    srv-the-end-line [kernel-keeps] rc=1
+
+The leg as the gate ran it at the tip, `c6c1c66`
+(gate-final-boot-r9-std-x64-boot-r9-std-x64.log):
+
+    srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: yes: at end of file; it answered attach 2, clunk 26, create 2, open 9, read 49, remove 2, stat 12, walk 16, write 18
+
+== 6. namec's words (`c6c1c66`)
+
+The host reds: the two tests over the kernel of the five fixes before
+this one — its answer to every walk refusal is `namec: does not exist`
+(red-d-port.log, `namespace_test` then `devmnt_test`):
+
+    thread 'namec_reports_the_failing_path_and_the_devices_words' (415347) panicked at port/tests/namespace_test.rs:682:5:
+      left: "namec: does not exist"
+     right: "'#c/no-such' devcons: name not found"
+    test namec_reports_the_failing_path_and_the_devices_words ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
+    thread 'walk_through_a_mount_carries_the_servers_words_and_the_path' (415577) panicked at port/tests/devmnt_test.rs:1756:5:
+      left: "namec: does not exist"
+     right: "'/dir/secret' permission denied"
+    test walk_through_a_mount_carries_the_servers_words_and_the_path ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.00s
+
+The live pins.  Eight stages of the std and storage gates pin an error
+line; each driver's own pattern, read from its text, is matched against
+two wires — the fixed kernel's line and the unfixed kernel's
+(replay-d/check.sh writes them; replay-d/pattern-check.out):
+
+    fs-missing: good_rc=0 bad_rc=1
+    proc-spawn-missing: good_rc=0 bad_rc=1
+    proc-bad-dir: good_rc=0 bad_rc=1
+    srv-ns-bind-missing: good_rc=0 bad_rc=1
+    srv-fs-line: good_rc=0 bad_rc=1
+    srv-unmount-by-name-line: good_rc=0 bad_rc=1
+    srv-unmounted-line: good_rc=0 bad_rc=1
+    delpart-gone: good_rc=3 bad_rc=3
+    FAIL delpart-gone:
+      good: NO SUCH STAGE: delpart-gone
+      bad:  NO SUCH STAGE: delpart-gone
+
+The eighth stage's line is indented in its driver — it stands inside a
+block — and that checker reads a stage by the line's first word; the same
+pattern read by a checker that trims the line
+(replay-d/delpart-gone-pattern-check.out):
+
+    driver gates/x86_64/sd-r9.expect at c6c1c66, stage delpart-gone (its line indented: inside a block; pattern-check2.tcl)
+    --- the fixed kernel's wire (replay-d/delpart-gone.good): rc=0
+    pattern: sdtest: #S/sdF0/p after delpart: an open: "'#S/sdF0/p' devsd: file does not exist" ok
+    MATCH
+    --- the unfixed kernel's wire (replay-d/delpart-gone.bad): rc=1
+    pattern: sdtest: #S/sdF0/p after delpart: an open: "'#S/sdF0/p' devsd: file does not exist" ok
+    NO MATCH against: sdtest: #S/sdF0/p after delpart: an open: "namec: does not exist" ok
+    delpart-gone: good_rc=0 bad_rc=1
+
+The lines as the gates ran them at the tip, `c6c1c66`
+(gate-final-boot-r9-std-x64-boot-r9-std-x64.log, then
+gate-final-boot-r9-sd-x64-boot-r9-sd-x64.log):
+
+    fstest: open /tmp/no-such-file: '/tmp/no-such-file' file does not exist (os error 1)
+    proctest: measured a missing program spawns as '/bin/no-such-progtest' file does not exist (os error 3)
+    proctest: measured a missing directory spawns as Custom { kind: NotFound, error: "the child's directory: '/no' devroot: name not found" }
+    srvtest: bind of a source that is not there: '/no-such-device' devroot: name not found (os error 7)
+    srvtest: through the mount: /mnt/made read back `written through the mount`; its metadata says 25 bytes, a directory: false; /mnt/sub holds ["one", "two"], its metadata a directory: true; /mnt/made removed, /mnt holds ["empty", "hello", "si...
+    srvtest: unmounted; /mnt/hello reads: '/mnt/hello' devroot: name not found (os error 15)
+    sdtest: #S/sdF0/p after delpart: an open: "'#S/sdF0/p' devsd: file does not exist" ok
+
+The report against the donor's as compiled: Harvey's `namelenerror` and
+`memrchr` verbatim in a C harness with Harvey's own rune and fmt code
+(`u.h`, `libc.h`), and r9's, over 108,597 inputs — paths of every length
+about the donor's three bounds, quotes, non-ASCII and invalid UTF-8,
+errors of every length about `ERRMAX` (oracle-d/run.log; cases.txt, c.out
+and rust.out hold a line each per case):
+
+    TOTAL=108597 DIFFS=0 extra_c=0 extra_r=0
+
+== 7. The same gates, green at the tip (`c6c1c66`)
+
+From the gate worktree clean at `c6c1c66`, one gate at a time — the pass's
+own verdict lines as its scripts wrote them, cut at 400 characters
+(verdict-final-quick.txt and verdict-final-<app>.txt):
+
+    quick-kvm tree=c6c1c66+0 rc=0 204s :: % GATE-PASS control-no-rio;drawterm-gate: post-pass ok — zero cpurc: FAIL in the capture;drawterm-gate: ALL STAGES PASS — cpu boot to cpurc: DONE, -G control session, serial /srv shows neither rio entry (GATE-PASS control-no-rio);
+    quick-tcg tree=c6c1c66+0 rc=0 211s :: % GATE-PASS control-no-rio;drawterm-gate: post-pass ok — zero cpurc: FAIL in the capture;drawterm-gate: ALL STAGES PASS — cpu boot to cpurc: DONE, -G control session, serial /srv shows neither rio entry (GATE-PASS control-no-rio);
+    boot-r9-smoke-x64 tree=c6c1c66+0 rc=0 107s :: smoke-r9-x64: cpu post-pass ok — zero cpurc: FAIL in the capture;smoke-r9-x64: ALL STAGES PASS — chain leg: boot, echo (typed + answered), empty-line safety, ls/ps/cat sweep, #c/sysname unset, written and read back, DEL safety, restart, pid-warning-absent, sysname-boot-line-absent, ni;== smoke PASS (chain leg + cpu-chain leg) — captures retained at /ho...
+    boot-r9-net-smoke-x64 tree=c6c1c66+0 rc=0 13s :: NET-SMOKE: ALL STAGES PASS;smoke-r9-net-x64: ALL STAGES PASS — chain boot, hostfwd loopback listeners observed host-side (emitter argv), ipconfig static (NOT-L2-TRUTH labeled), duplicate-binding rejected visibly, ipconfig dhcp (NOT-L2-TRUTH labele;== composed net gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gate...
+    boot-r9-auth-x64 tree=c6c1c66+0 rc=0 9s :: smoke-r9-auth-x64: stage ok — zero AUTH-FAIL in the capture;smoke-r9-auth-x64: ALL STAGES PASS — chain boot, hostfwd-5670 observed host-side, D-02 boot pairing (DEMO label), non-interactive keyfs (N keys read), AUTH-OK keyfs, loopback up, the writable secstore venue (ramfs, live ;== composed auth gate PASS — capture retained at /home/req/code/r9/target/ap...
+    boot-r9-tier1-x64 tree=c6c1c66+0 rc=0 10s :: tier1-r9-x64: post-pass ok — zero T1-FAIL, zero panic;tier1-r9-x64: ALL STAGES PASS — boot, the tier sweep from the boot flow, float canary on r9, marker parity + exact SKIP set, T1-DONE, the interactive prompt;== tier-1 r9-x64 gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/tier1-r9-x64/tier1-r9.log;
+    boot-r9-services-x64 tree=c6c1c66+0 rc=0 27s :: services-r9-x64: post-pass ok — zero SVC-FAIL, zero panic;services-r9-x64: ALL STAGES PASS — boot, the services sweep from the boot flow, the net bring-up, every subject's verdict, SVC-DONE, the interactive prompt, the computed-expectation post-pass;== services r9-x64 gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/...
+    boot-r9-mem-pressure-x64 tree=c6c1c66+0 rc=0 6s :: mem-pressure-r9-x64: ALL STAGES PASS — 8 MiB pool boot, bounded burst reclaims text+data, byte-identical re-fault, MEM_PRESSURE_OK;== mem-pressure PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/mem-pressure-r9-x64/mem-pressure-r9-x64.log;
+    boot-r9-churn-x64 tree=c6c1c66+0 rc=0 8s :: churn-r9-x64: post-pass ok — zero churn: FAIL occurrences;churn-r9-x64: ALL STAGES PASS — chain boot, the typed churn fixture (1400 cat iterations), the exact-count contract, zero FAIL, and the bounded-memory window (44 bytes/exit <= 1772, parsed from the kernel's own per-exit ;== churn gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt...
+    boot-r9-stress-x64 tree=c6c1c66+0 rc=0 15s :: stress-r9-x64: post-pass ok — zero netstress: FAIL occurrences;stress-r9-x64: ALL STAGES PASS — chain boot, netstress fixture (tap: static + venue label + baseline 1 + burst 8 x 512, counted 9 tcpblast: done), stats reconciliation, zero FAIL, completion;== stress gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/s...
+    boot-r9-sd-x64 tree=c6c1c66+0 rc=0 49s :: dtest: PASS;sd-r9-x64: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree, the host's pattern, the writes and the partition verbs, and both disks byte for byte the host's model;== sd-r9-x64 PASS — captures: /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/sd-r9-x64/sd-r9-x64-boot1.log, /home/req/code/r9/target/ap-...
+    boot-r9-sd-high-frames-x64 tree=c6c1c66+0 rc=0 49s :: dtest: PASS;sd-r9-x64: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree, the host's pattern, the writes and the partition verbs, and both disks byte for byte the host's model;== sd-r9-x64 PASS — captures: /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/sd-r9-high-frames-x64/sd-r9-x64-boot1.log, /hom...
+    boot-r9-std-x64 tree=c6c1c66+0 rc=0 144s :: factotumtest: PASS 12 checks;std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's $status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's;== std PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/std-r9-x64/std-...
+    boot-r9-swap-x64 tree=c6c1c66+0 rc=0 52s :: swapstress: PASS;swap-r9-x64: ALL STAGES PASS — boot (palloc_max_frames=4096, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM f;== swap-r9-x64 PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/swap-r9-x64/swap-r9...
+    boot-r9-sd tree=c6c1c66+0 rc=0 94s :: sd-r9: ALL STAGES PASS — boot 1 of 2 over one pair of disks (QEMU killed outright), the tree through the shell, the host's pattern, the writes and the partition verbs, and both disks byte for byte the host's model;sd-r9: ALL STAGES PASS — boot 2 of 2 over one pair of disks (QEMU killed outright), the tree through the shell, nothing written, and both disks byte...
+    boot-r9-smoke tree=c6c1c66+0 rc=0 25s :: smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, #c/sysname unset, written and read back, DEL safety, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent;== smoke PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/smoke-r9/smoke-r9.log;
+    boot-r9-net-smoke tree=c6c1c66+0 rc=0 16s :: NET-SMOKE: ALL STAGES PASS;smoke-r9-net: ALL STAGES PASS — boot, ping 127.0.0.1, udp echo, tcp/7 echo, ipconfig static, ipconfig dhcp (both NOT-L2-TRUTH labeled), completion marker, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-d;== composed net smoke PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/s...
+    boot-r9-cpu tree=c6c1c66+0 rc=0 41s :: cpu-r9: ALL STAGES PASS — banner, bootconf, paqfs, cpurc-ran, shebang, stat, cap, remove, ssl, cpurc-done, init-rc, prompt, no-cpurc-fail, no-panic, bootconf-present, marker-once, user-hooks-registered, no-unknown-device;== cpu gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/cpu-r9/cpu-r9.log;
+    boot-r9-tier1 tree=c6c1c66+0 rc=0 18s :: tier1-r9: post-pass ok — zero T1-FAIL, zero panic;tier1-r9: ALL STAGES PASS — boot, one typed sweep line, float canary on r9, marker parity + exact SKIP set, T1-DONE, user-hooks-registered, no-unknown-device, no-unsupported-era;== tier-1 r9 gate PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/tier1-r9/tier1-r9.log;
+    boot-r9-mem-pressure tree=c6c1c66+0 rc=0 12s :: mem-pressure-r9: ALL STAGES PASS — 8 MiB pool boot, bounded burst reclaims text+data, byte-identical re-fault, MEM_PRESSURE_OK;== mem-pressure PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/mem-pressure-r9/mem-pressure-r9.log;
+    boot-r9-swap tree=c6c1c66+0 rc=0 33s :: elftest: PASS;swap-r9: ALL STAGES PASS — boot (palloc_max_frames=4096, zram), #c/swap start+fd refusal, 1.4x swapstress (private+shared, half noise, mid-run swap>0/arenas>0/incompressible>0, full byte-for-byte verify), non-RFMEM fork ;== swap-r9 PASS — capture retained at /home/req/code/r9/target/ap-debug/wt-gate13/target/gates/swap-r9/swap-r9.log;
