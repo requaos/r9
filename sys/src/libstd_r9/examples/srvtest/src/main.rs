@@ -62,9 +62,11 @@
 //!   * after `rfork_self(RFNAMEG)` there, a bind the thread makes is not
 //!     in this process's name space;
 //!   * the bind leg the storage gate handed on to this plan (`#S` after
-//!     `/dev`): `/dev/sdctl` opens through the union, and `/dev` lists
-//!     the head alone — the finding deferred from plan 13-01, named here
-//!     as the kernel has it — and the bind leaves by its name;
+//!     `/dev`): `/dev/sdctl` opens through the union; and a union's
+//!     listing is every member's — with the environment bound after
+//!     `/dev`, it lists the head's names, then the environment's (the
+//!     donor's unionread, plan 13-01's deferred item 1) — and each bind
+//!     leaves by its name;
 //!   * what `bind` and `unmount` refuse, in the kernel's words;
 //!   * a service posted — the donor's `postfd`: a file of `/srv` at 0600
 //!     that is the descriptor's file to a client, kept by a dup of the
@@ -136,6 +138,9 @@ const FD_FILE: &str = "/tmp/srvtest.fd";
 /// What it holds.
 const FD_TEXT: &str = "0123456789";
 
+/// The environment file the union leg's second member has to list.
+const ENV_FILE: &str = "/env/srvtest-union";
+
 /// An `io::Result` as a check's outcome.
 fn go<T>(r: io::Result<T>) -> Result<T, String> {
     r.map_err(|e| e.to_string())
@@ -163,12 +168,19 @@ fn refuses<T>(r: io::Result<T>, words: &str, what: &str) -> R {
     }
 }
 
-/// The names under `dir`, in order.
-fn listing(dir: &str) -> Result<Vec<String>, String> {
+/// The names under `dir` as the kernel lists them, one directory read's
+/// order.
+fn listing_as_listed(dir: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for entry in go(fs::read_dir(dir))? {
         out.push(go(entry)?.file_name().to_string_lossy().into_owned());
     }
+    Ok(out)
+}
+
+/// The names under `dir`, in order.
+fn listing(dir: &str) -> Result<Vec<String>, String> {
+    let mut out = listing_as_listed(dir)?;
     out.sort();
     Ok(out)
 }
@@ -615,40 +627,60 @@ fn ns_rfork_nameg() -> R {
 }
 
 /// The bind leg the storage gate handed on to this plan
-/// (`gates/x86_64/sd-r9.expect`'s note): `#S` bound after `/dev` —
-/// `/dev/sdctl` opens through the union, and `/dev` lists the head alone
-/// (the finding deferred from plan 13-01, pinned as the kernel has it) —
-/// and the bind leaves by its name.
+/// (`gates/x86_64/sd-r9.expect`'s note): `#S` bound after `/dev` — a
+/// LOOKUP falls through the union, so `/dev/sdctl` opens — and a union's
+/// LISTING is every member's: with the environment bound after `/dev`,
+/// /dev lists #c's names, then the environment's, and nothing else (the
+/// donor's unionread, plan 13-01's deferred item 1 — until 2026-12-08 the
+/// kernel listed the head alone).  The storage device is the listing's
+/// member on the aarch64 gate, which has disks; this image boots with
+/// none, and devsd refuses to list a device nothing is bound to.  Both
+/// binds leave by their names.
 fn ns_bind_after() -> R {
     let before = File::open("/dev/sdctl").is_err();
     bind(Path::new("#S"), Path::new("/dev"), MountFlags::MAFTER)
         .map_err(|e| format!("bind #S after /dev: {e}"))?;
     // Whatever is found, the bind is undone: the name space is rc's too.
-    let found = (|| -> R {
-        let ctl = go(File::open("/dev/sdctl"))?;
-        drop(ctl);
-        let head = File::open("/dev/null").is_ok();
-        let names = listing("/dev")?;
-        let listed: Vec<&String> = names.iter().filter(|name| name.starts_with("sd")).collect();
-        println!(
-            "srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists {} names, \
-             the storage device's among them: {listed:?}",
-            names.len()
-        );
-        want(
-            head && listed.is_empty(),
-            format!("/dev/null open: {head}; /dev listed the union's second member: {listed:?}"),
-        )
-    })();
+    let opened = File::open("/dev/sdctl").is_ok();
     let undone = unmount(Some(Path::new("#S")), Path::new("/dev"))
         .map_err(|e| format!("unmount #S from /dev: {e}"));
     let after = File::open("/dev/sdctl").is_err();
-    found?;
     undone?;
-    want(
-        before && after,
-        format!("/dev/sdctl was open before the bind or after the unbind: {before}, {after}"),
-    )
+
+    // A name for the second member to list.
+    go(fs::write(ENV_FILE, "listed\n"))?;
+    bind(Path::new("#e"), Path::new("/dev"), MountFlags::MAFTER)
+        .map_err(|e| format!("bind #e after /dev: {e}"))?;
+    let found = (|| -> R {
+        let head = File::open("/dev/null").is_ok();
+        let names = listing("/dev")?;
+        // The union's read is the head's listing, then the member's.
+        let cons = listing_as_listed("#c")?;
+        let mut members = cons.clone();
+        members.extend(listing_as_listed("#e")?);
+        let every = listing_as_listed("/dev")? == members;
+        println!(
+            "srvtest: /dev with #S bound after it: /dev/sdctl opens: {opened}, and after the unbind: {after}; \
+             with #e bound after it, /dev/null opens: {head}; /dev lists {} names, the head's, then the \
+             environment's, and nothing else: {every}",
+            names.len()
+        );
+        want(
+            before && after && head && every && members.len() > cons.len(),
+            format!(
+                "/dev/sdctl closed before the bind: {before}, open through it: {opened}, closed after the \
+                 unbind: {after}; /dev/null through the union: {head}; /dev lists {} names, #c alone {}; the \
+                 head's names, then the environment's, and nothing else: {every}",
+                names.len(),
+                cons.len()
+            ),
+        )
+    })();
+    let unbound = unmount(Some(Path::new("#e")), Path::new("/dev"))
+        .map_err(|e| format!("unmount #e from /dev: {e}"));
+    let _ = fs::remove_file(ENV_FILE);
+    found?;
+    unbound
 }
 
 /// What `bind` and `unmount` refuse: the kernel's words, and the std's

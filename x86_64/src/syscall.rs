@@ -422,7 +422,8 @@ fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 }
 
 /// PREAD(50): fd, buf, n, offset — the device dispatch over the
-/// op-referenced fd.  n is a `long` (32-bit — the width discipline).
+/// op-referenced fd (port's: a directory opened at a union reads through
+/// its members there).  n is a `long` (32-bit — the width discipline).
 fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pread: bad argument block");
@@ -435,31 +436,7 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_op_ref(fd) else {
         return err(proc, "pread: bad fd");
     };
-    let result = match chan.dev {
-        DEV_CONS => port::devcons::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_ROOT => {
-            let Some(root) = port::devroot::root() else {
-                proc.fd_op_done(fd, chan);
-                return err(proc, "devroot: not mounted");
-            };
-            root.read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_PROC => port::devproc::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_ENV => port::devenv::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_PIPE => port::devpipe::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_DUP => port::devdup::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_SRV => port::devsrv::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_ETHER => port::devether::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_IP => {
-            port::devip::stack::drain_debt_if_set();
-            port::devip::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_MNT => port::devmnt::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_CAP => port::devcap::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_SSL => port::devssl::read(&mut chan, dst.as_slice_mut(), off),
-        DEV_SD => port::devsd::read(&mut chan, dst.as_slice_mut(), off),
-        _ => Err("pread: unknown device"),
-    };
+    let result = port::namec::pread(&mut chan, dst.as_slice_mut(), off);
     proc.fd_op_done(fd, chan);
     match result {
         Ok(read) => read,

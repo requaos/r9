@@ -413,10 +413,9 @@ fn sys_pwrite(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
 
 /// PREAD(50): fd, buf, n, offset.  devroot chans read via the paqfs
 /// reader's byte-granular read_at (offset -1 uses + advances the chan's
-/// streaming offset); devcons chans route by qid (cons reads are the loud
-/// -1); devenv honors offsets; devpipe reads the end's queue —
-/// blocking on empty (the block/wake machinery via the
-/// injected hooks).  n is a `long` — 32-bit in Plan 9 C, so the wire
+/// streaming offset); the device dispatch is port's (`namec::pread`: a
+/// directory opened at a union reads through its members there).
+/// n is a `long` — 32-bit in Plan 9 C, so the wire
 /// slot's upper half is masked (same discipline as sys_pwrite).
 ///
 /// The fd is held by a transient OP-REFERENCE (fd_op_ref/fd_op_done —
@@ -438,88 +437,7 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_op_ref(fd) else {
         return err(proc, "pread: bad fd");
     };
-    let result = match chan.dev {
-        DEV_CONS => {
-            // The device routes by qid — the root dir serves
-            // the stat-wire listing, null reads EOF, user reads glenda,
-            // hostowner reads the stored value, and cons reads get the
-            // loud -1 (never a wedge).  The streaming offset
-            // advances inside the device (the pread convention).
-            port::devcons::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_ROOT => {
-            let Some(root) = port::devroot::root() else {
-                proc.fd_op_done(fd, chan);
-                return err(proc, "devroot: not mounted");
-            };
-            root.read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_PROC => {
-            // devproc: the root/pid-dir listings, the
-            // per-pid status/args reads (the ps data source); note
-            // reads stay write-only-loud.
-            port::devproc::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_ENV => {
-            // devenv: the read comes from the OPERATING
-            // proc's env group (hook-resolved — donor envgrp(c)); the
-            // root dir serves the group's stat-wire listing, a key serves
-            // its value (clamped, EOF = 0); streaming offset honored.
-            port::devenv::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_PIPE => {
-            // devpipe: read the end's queue — drains available
-            // bytes, blocks on empty (wake on write/close), EOF on
-            // hangup.  Never touches the chan offset (streaming).
-            port::devpipe::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_DUP => {
-            // devdup: the root dir listing of the CALLING proc's
-            // open fds (rcmain's `. -i '#d/0'` opens the fd file — its
-            // reads dispatch to the REFERENCED chan's device, not here).
-            port::devdup::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_SRV => {
-            // devsrv: the root dir listing of registered
-            // services (a service file's reads flow through its posted
-            // chan — open returns it, the donor srvopen).
-            port::devsrv::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_ETHER => {
-            // devether: the netif file contract — dir listings, the
-            // blocking whole-frame data read (Qmsg; the gates never
-            // block on it — OQ-1), ctl's conversation id, and the live
-            // stats/ifstats/addr/type content.
-            port::devether::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_IP => {
-            // devip: the stack-debt drain FIRST (contract §12.1's idle
-            // corner), then the /net file contract: dir listings, the
-            // blocking proto data reads (Qmsg — the seam's
-            // register→drop→block), ctl's conv number, and the live
-            // status/stats/local/remote/ipselftab content.
-            port::devip::stack::drain_debt_if_set();
-            port::devip::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        DEV_MNT => {
-            // devmnt: chunked Tread RPCs over the mounted tree's
-            // session (blocks mid-syscall — the pipe read schedules the
-            // server proc; the fd is checked out, never the group lock).
-            port::devmnt::read(&mut chan, dst.as_slice_mut(), off)
-        }
-        // devcap (20-15, the x86_64 arm): the root dir serves the
-        // dirtab listing; every file read errors in the device (capuse
-        // and caphash are write-only — hashes never read back).
-        DEV_CAP => port::devcap::read(&mut chan, dst.as_slice_mut(), off),
-        // devssl (20-15, the x86_64 arm): the #D listings, clone's
-        // conversation number, and the decrypted data read.
-        DEV_SSL => port::devssl::read(&mut chan, dst.as_slice_mut(), off),
-        // devsd (plan 13-01): the #S listings, a unit's ctl text, and
-        // `data`/partition bytes at the offset (streaming through the
-        // chan offset at -1).
-        DEV_SD => port::devsd::read(&mut chan, dst.as_slice_mut(), off),
-        _ => Err("pread: unknown device"),
-    };
+    let result = port::namec::pread(&mut chan, dst.as_slice_mut(), off);
     proc.fd_op_done(fd, chan);
     match result {
         Ok(read) => read,

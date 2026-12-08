@@ -24,13 +24,13 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
-use port::dat::{Chan, DEV_MNT, DEV_ROOT};
+use port::Result;
+use port::dat::{Chan, DEV_MNT, DEV_ROOT, OREAD};
 use port::devmnt::{self, Mnt, MntIo};
 use port::devroot;
 use port::mcslock::{Lock, LockNode};
 use port::namec::{self, NamecMode};
 use port::pgrp::{self, Pgrp};
-use port::Result;
 
 // ---------------------------------------------------------------------------
 // Little-endian wire helpers (fcall.h's PBIT* — built test-side so the
@@ -200,11 +200,16 @@ struct FakeServer {
     server_msize: u32,
     /// Malformation knobs (T-05-13's rejection proofs):
     inflate_msize: bool, // answer msize HIGHER than the offer
-    size_boost: u32,     // add to EVERY reply's size field (no bytes added)
+    size_boost: u32,             // add to EVERY reply's size field (no bytes added)
     size_boost_after_first: u32, // add to every reply AFTER the first
-    wrong_tag: bool,     // echo tag+1 on every reply
-    walk_zero_qid: bool, // answer Rwalk(nwqid=0) instead of Rerror on a miss
-    replies: usize,      // replies sent (the after-first knob's counter)
+    wrong_tag: bool,             // echo tag+1 on every reply
+    walk_zero_qid: bool,         // answer Rwalk(nwqid=0) instead of Rerror on a miss
+    replies: usize,              // replies sent (the after-first knob's counter)
+    /// Plan 13-01's deferred item 1: refuse a directory's Topen
+    /// (Rerror), and refuse a directory's Tread (Rerror) — the union
+    /// read's "Error causes component of union to be skipped".
+    refuse_dir_open: bool,
+    refuse_dir_read: bool,
 }
 
 impl FakeServer {
@@ -237,6 +242,8 @@ impl FakeServer {
                 wrong_tag: false,
                 walk_zero_qid: false,
                 replies: 0,
+                refuse_dir_open: false,
+                refuse_dir_read: false,
             },
             fids,
             clunked,
@@ -261,6 +268,41 @@ impl FakeServer {
         }
         self.replies += 1;
         msg
+    }
+
+    /// A directory's listing (plan 13-01's deferred item 1): its
+    /// children's stat(5) records in name order, whole records only — as
+    /// many as fit in `count` from `off`, which must be a record's first
+    /// byte (a server's shape; none fitting is an empty read).
+    fn dir_read(&mut self, tag: u16, node: u64, off: u64, count: u32) -> Vec<u8> {
+        let t = tree();
+        let mut records: Vec<(&[u8], Vec<u8>)> = t
+            .iter()
+            .filter(|(_, n)| n.parent == node)
+            .map(|(q, n)| (n.name, pack_stat(n, *q)))
+            .collect();
+        records.sort_by(|a, b| a.0.cmp(b.0));
+        let mut all = Vec::new();
+        for (_, record) in &records {
+            all.extend_from_slice(record);
+        }
+        let mut bounds = vec![0usize];
+        let mut at = 0usize;
+        while at < all.len() {
+            at += 2 + u16::from_le_bytes([all[at], all[at + 1]]) as usize;
+            bounds.push(at);
+        }
+        let Some(first) = bounds.iter().position(|&b| b as u64 == off) else {
+            return self.rerror(tag, b"dir read at a byte inside a record");
+        };
+        let mut last = first;
+        while last + 1 < bounds.len() && bounds[last + 1] - bounds[first] <= count as usize {
+            last += 1;
+        }
+        let mut body = Vec::new();
+        pu32(&mut body, (bounds[last] - bounds[first]) as u32);
+        body.extend_from_slice(&all[bounds[first]..bounds[last]]);
+        self.finish(RREAD, tag, &body)
     }
 
     fn handle(&mut self, msg: &[u8]) -> Vec<u8> {
@@ -344,6 +386,9 @@ impl FakeServer {
                 if n.typ == QTDIR && mode != 0 {
                     return self.rerror(tag, b"permission denied");
                 }
+                if n.typ == QTDIR && self.refuse_dir_open {
+                    return self.rerror(tag, b"directory busy");
+                }
                 let mut body = Vec::new();
                 pqid(&mut body, n.typ, 0, node);
                 pu32(&mut body, 0); // iounit 0 (paqfs's answer)
@@ -359,7 +404,10 @@ impl FakeServer {
                 };
                 let n = &t[&node];
                 if n.typ == QTDIR {
-                    return self.rerror(tag, b"dir reads unimplemented in the fake");
+                    if self.refuse_dir_read {
+                        return self.rerror(tag, b"dir reads refused");
+                    }
+                    return self.dir_read(tag, node, off, count);
                 }
                 let content = n.content;
                 let data = if off as usize >= content.len() {
@@ -470,6 +518,20 @@ fn session() -> (Mnt, Rc<RefCell<HashMap<u32, u64>>>) {
 /// lifecycle pins assert exact clunk counts, not just table presence).
 fn session_with_clunk_log() -> (Mnt, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<Vec<u32>>>) {
     let (fake, fids, clunked) = FakeServer::new();
+    let (r, w) = fake.split();
+    let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
+    (mnt, fids, clunked)
+}
+
+/// That session over a fake with its directory knobs set (the union
+/// directory's listing over a mount, plan 13-01's deferred item 1).
+fn session_with_dir_knobs(
+    refuse_open: bool,
+    refuse_read: bool,
+) -> (Mnt, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<Vec<u32>>>) {
+    let (mut fake, fids, clunked, _writes) = FakeServer::new_with_writes();
+    fake.refuse_dir_open = refuse_open;
+    fake.refuse_dir_read = refuse_read;
     let (r, w) = fake.split();
     let mnt = Mnt::negotiate(r, w, 0).expect("the version handshake negotiates");
     (mnt, fids, clunked)
@@ -784,6 +846,176 @@ fn devmnt_mount_redirect_clones_the_table_fid() {
     let mut buf = [0u8; 64];
     let n = devmnt::read(&mut o2, &mut buf, 0).expect("read top.txt");
     assert_eq!(&buf[..n as usize], TOP_CONTENT);
+}
+
+// ---------------------------------------------------------------------------
+// A union directory's listing over a MOUNT (plan 13-01's deferred item 1:
+// the donor's unionread, 9/port/sysfile.c — "Error causes component of
+// union to be skipped")
+// ---------------------------------------------------------------------------
+
+/// The fixture's /dir with the fake's root bound after it: the pgrp, the
+/// slash the fixture is mounted at, and the fake's fid table and Tclunk
+/// record.
+fn union_over_the_fake(
+    refuse_open: bool,
+    refuse_read: bool,
+) -> (Lock<Pgrp>, Chan, Rc<RefCell<HashMap<u32, u64>>>, Rc<RefCell<Vec<u32>>>) {
+    let slash = fixture_slash();
+    let (mnt, fids, clunked) = session_with_dir_knobs(refuse_open, refuse_read);
+    let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach the fake tree");
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MAFTER).expect("the mount inserts");
+    (pg, slash, fids, clunked)
+}
+
+/// `/dir` of a name space nothing is bound at: opened, read to its end in
+/// pieces of `piece` bytes, closed.
+fn plain_listing(pg: &Lock<Pgrp>, slash: &Chan, piece: usize) -> Vec<u8> {
+    let c = namec::namec(b"/dir", slash, slash, pg, NamecMode::Open).expect("/dir resolves");
+    assert!(!c.is_union_dir(), "no union here");
+    let mut dir = namec::open_chan(&c, OREAD).expect("/dir opens");
+    namec::close_chan(&c);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; piece];
+    loop {
+        let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a read");
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    namec::close_chan(&dir);
+    out
+}
+
+/// The mount point `/dir` through `pg` — the union — opened, read to its
+/// end in pieces of `piece` bytes, closed.
+fn union_listing(pg: &Lock<Pgrp>, slash: &Chan, piece: usize) -> Vec<u8> {
+    let c =
+        namec::namec(b"/dir", slash, slash, pg, NamecMode::Open).expect("the mount point resolves");
+    assert!(c.is_union_dir(), "two members: the fixture's /dir and the fake's root");
+    let mut dir = namec::open_chan(&c, OREAD).expect("the mount point opens");
+    namec::close_chan(&c);
+    assert!(dir.is_union_dir(), "the union rides to the opened chan");
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; piece];
+    loop {
+        let n = namec::pread(&mut dir, &mut buf, u64::MAX).expect("a union read");
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    namec::close_chan(&dir);
+    out
+}
+
+/// The fake's root listing, byte for byte: adir's record, then top.txt's.
+fn fake_root_listing() -> Vec<u8> {
+    let t = tree();
+    let mut out = pack_stat(&t[&QID_ADIR], QID_ADIR);
+    out.extend(pack_stat(&t[&QID_TOP], QID_TOP));
+    out
+}
+
+/// The largest record of a listing — the smallest buffer a server answers.
+fn largest_record(listing: &[u8]) -> usize {
+    let mut at = 0usize;
+    let mut largest = 0usize;
+    while at < listing.len() {
+        let len = 2 + u16::from_le_bytes([listing[at], listing[at + 1]]) as usize;
+        largest = largest.max(len);
+        at += len;
+    }
+    largest
+}
+
+/// Plan 13-01's deferred item 1 over a mount: with the fake's root bound
+/// after the fixture's /dir, the point's listing is the head's records,
+/// then the mount's — read through a fid of the member's own (the table's
+/// is never touched), which has left with the descriptor's close.  The
+/// pieces: one read's worth, a record at a time, and the smallest buffer
+/// the server answers.  Until 2026-12-08 the kernel listed the head alone.
+#[test]
+fn union_read_lists_a_mounted_member_through_a_fid_of_its_own() {
+    let (pg, slash, fids, clunked) = union_over_the_fake(false, false);
+    let attach_fids: Vec<u32> = fids.borrow().keys().copied().collect();
+    assert_eq!(attach_fids.len(), 1, "one attach fid server-side");
+
+    let plain = Lock::new("pgrp-plain", Pgrp::new());
+    let mut want = plain_listing(&plain, &slash, 4096);
+    want.extend(fake_root_listing());
+    let smallest = largest_record(&want).max(1);
+
+    for piece in [4096usize, 100, smallest] {
+        assert_eq!(union_listing(&pg, &slash, piece), want, "pieces of {piece}");
+        let live: Vec<u32> = fids.borrow().keys().copied().collect();
+        assert_eq!(live, attach_fids, "pieces of {piece}: the fid left server-side");
+    }
+    let clunks = clunked.borrow().clone();
+    assert_eq!(clunks.len(), 3, "one Tclunk per listing: the member's own fid");
+    assert!(
+        clunks.iter().all(|fid| !attach_fids.contains(fid)),
+        "the table's fid was clunked: {clunks:?}"
+    );
+
+    // And the table's entry still walks — the 05-09 failure shape (a
+    // listing's close once Tclunked the table's fid).
+    let cross = namec::namec(b"/dir/adir/leaf.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("a walk through the mount after the listings");
+    let mut opened = namec::open_chan(&cross, OREAD).expect("open the crossed file");
+    namec::close_chan(&cross);
+    let mut buf = [0u8; 64];
+    let n = devmnt::read(&mut opened, &mut buf, 0).expect("read through the mount");
+    assert_eq!(&buf[..n as usize], LEAF_CONTENT);
+    namec::close_chan(&opened);
+}
+
+/// A member whose open the server refuses is skipped — the donor's
+/// "Error causes component of union to be skipped" — and the fid its
+/// failed open minted is clunked all the same (the donor's loop closes the
+/// half-made member as it advances): the listing is the head's, and
+/// nothing is left server-side.
+#[test]
+fn union_read_skips_a_mounted_member_whose_open_is_refused() {
+    let (pg, slash, fids, clunked) = union_over_the_fake(true, false);
+    let attach_fids: Vec<u32> = fids.borrow().keys().copied().collect();
+    let plain = Lock::new("pgrp-plain", Pgrp::new());
+    let head = plain_listing(&plain, &slash, 4096);
+    assert!(!head.is_empty());
+    assert_eq!(union_listing(&pg, &slash, 4096), head, "the refusing member gave nothing");
+    let live: Vec<u32> = fids.borrow().keys().copied().collect();
+    assert_eq!(live, attach_fids, "the refused member's fid stayed server-side");
+    let clunks = clunked.borrow().clone();
+    assert_eq!(clunks.len(), 1, "one Tclunk: the fid the refused open minted");
+    assert!(
+        clunks.iter().all(|fid| !attach_fids.contains(fid)),
+        "the table's fid was clunked: {clunks:?}"
+    );
+}
+
+/// A member whose read the server refuses gives way to the next the same
+/// way: its listing is nothing, its open fid is clunked as the read
+/// advances, and the head's records stand alone.
+#[test]
+fn union_read_skips_a_mounted_member_whose_read_is_refused() {
+    let (pg, slash, fids, clunked) = union_over_the_fake(false, true);
+    let attach_fids: Vec<u32> = fids.borrow().keys().copied().collect();
+    let plain = Lock::new("pgrp-plain", Pgrp::new());
+    let head = plain_listing(&plain, &slash, 4096);
+    assert_eq!(union_listing(&pg, &slash, 4096), head, "the refusing member gave nothing");
+    let live: Vec<u32> = fids.borrow().keys().copied().collect();
+    assert_eq!(live, attach_fids, "the refusing member's fid stayed server-side");
+    let clunks = clunked.borrow().clone();
+    assert_eq!(clunks.len(), 1, "one Tclunk: the member's open fid, closed as the read advanced");
+    assert!(
+        clunks.iter().all(|fid| !attach_fids.contains(fid)),
+        "the table's fid was clunked: {clunks:?}"
+    );
 }
 
 /// WR-06(b): read_all's cap discipline — a file of EXACTLY cap bytes

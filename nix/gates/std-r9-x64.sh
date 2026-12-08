@@ -123,11 +123,13 @@
 #     posted at /srv and mounted on /mnt, a server thread over an
 #     in-memory tree, and std::fs through the mount, 64 KiB each way.  The
 #     fork's two checks come first, while the program has the one thread;
-#     three findings of the plan for the kernel are pinned as the kernel
-#     has them (a union directory lists its head alone, a mount leaves
-#     only by its point, and the kernel keeps its end of a mounted pipe
-#     past the unmount) — each `ok` line a stage, and a refusal's words
-#     the kernel's;
+#     the union directory's listing is the donor's (a bind's second
+#     member is listed — here the environment's, the image having no
+#     disk — plan 13-01's deferred item 1); two findings of the
+#     plan for the kernel are pinned as the kernel has them (a mount
+#     leaves only by its point, and the kernel keeps its end of a mounted
+#     pipe past the unmount) — each `ok` line a stage, and a refusal's
+#     words the kernel's;
 #   * `/bin/factotum` and `/bin/factotumtest` — the image's nineteenth and
 #     twentieth r9-built members (plan 06-01, USER-05) — carry the factotum
 #     leg (leg 4l): `/bin/factotum -s factotum` started from `rc`, followed

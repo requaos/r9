@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use port::dat::{Chan, DEV_CONS, DEV_PROC, DEV_ROOT};
+use port::dat::{Chan, DEV_CONS, DEV_PROC, DEV_ROOT, OREAD};
 use port::devroot;
 use port::mcslock::{Lock, LockNode};
 use port::namec::{self, NamecMode};
@@ -360,6 +360,135 @@ fn union_walk_order_mbefore_underlying_mafter() {
     assert_eq!(resolve(&pg, &slash, "/dev/cons").unwrap().dev, DEV_CONS, "MBEFORE head first");
     assert_eq!(resolve(&pg, &slash, "/dev/kmsg").unwrap().dev, DEV_ROOT, "underlying second");
     assert_eq!(resolve(&pg, &slash, "/dev/123/note").unwrap().dev, DEV_PROC, "MAFTER tail last");
+}
+
+// ---------------------------------------------------------------------------
+// a union directory's LISTING (plan 13-01's deferred item 1 — the donor's
+// unionread, 9/port/sysfile.c:323, over two devices: #c and the image)
+// ---------------------------------------------------------------------------
+
+/// `#c`'s files, its table's order.
+const CONS_FILES: [&str; 13] = [
+    "cons",
+    "null",
+    "user",
+    "hostowner",
+    "time",
+    "consctl",
+    "pid",
+    "random",
+    "urandom",
+    "sysstat",
+    "bintime",
+    "swap",
+    "sysname",
+];
+
+/// The image's own /dev.
+const IMAGE_DEV: [&str; 2] = ["cons", "kmsg"];
+
+/// The names a directory's stat(5) listing carries, in order: each record
+/// is size[2] type[2] dev[4] qid[13] mode[4] atime[4] mtime[4] length[8],
+/// then the length-prefixed strings (dat.rs's StatWriter).
+fn listing_names(listing: &[u8]) -> Vec<String> {
+    let mut at = 0;
+    let mut names = Vec::new();
+    while at + 2 <= listing.len() {
+        let len = 2 + u16::from_le_bytes([listing[at], listing[at + 1]]) as usize;
+        let record = &listing[at..at + len];
+        let name_len = u16::from_le_bytes([record[41], record[42]]) as usize;
+        names.push(String::from_utf8_lossy(&record[43..43 + name_len]).into_owned());
+        at += len;
+    }
+    names
+}
+
+/// A directory's whole listing, read the way PREAD reads an fd: a first
+/// read at `first`, then streaming pieces of `piece` bytes to their end.
+fn read_listing(c: &mut Chan, first: u64, piece: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; piece];
+    let mut offset = first;
+    loop {
+        let n = namec::pread(c, &mut buf, offset).expect("a directory read");
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        offset = u64::MAX;
+    }
+}
+
+#[test]
+fn a_union_directory_lists_every_member_in_chain_order() {
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let slash = slash();
+    bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("bind #c MBEFORE");
+
+    // /dev is #c, then the image's own /dev: the listing runs through
+    // both, each whole, in chain order — in one read or in bytes.  Until
+    // 2026-12-08 it stopped at the head: thirteen names, the image's two
+    // never seen, while a lookup of /dev/kmsg answered all along.
+    let want: Vec<&str> = CONS_FILES.iter().chain(IMAGE_DEV.iter()).copied().collect();
+    for piece in [4096usize, 61, 1] {
+        let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
+        let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
+        assert_eq!(
+            listing_names(&read_listing(&mut dir, u64::MAX, piece)),
+            want,
+            "pieces of {piece}"
+        );
+    }
+
+    // At its end the union stays ended; a read at offset 0 starts it over
+    // (the donor's unionrewind); an offset in between is not the
+    // devices': the donor passes none on, and the union reads on from
+    // where it stands.
+    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
+    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
+    let whole = read_listing(&mut dir, u64::MAX, 512);
+    let mut buf = [0u8; 64];
+    assert_eq!(namec::pread(&mut dir, &mut buf, u64::MAX).unwrap(), 0);
+    assert_eq!(namec::pread(&mut dir, &mut buf, 5).unwrap(), 0, "still at its end");
+    assert_eq!(read_listing(&mut dir, 0, 512), whole, "offset 0 rewinds");
+
+    // A directory's read advances the chan's offset whoever gave the
+    // offset (the donor's `c->qid.type & QTDIR || offp == nil`): after a
+    // read the caller placed at 0, a streaming one reads ON — the chan is
+    // not at 0 — and the two are the whole listing.
+    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
+    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
+    let mut buf = [0u8; 100];
+    let first = namec::pread(&mut dir, &mut buf, 0).unwrap();
+    assert!(first > 0);
+    let mut both = buf[..first as usize].to_vec();
+    both.extend(read_listing(&mut dir, u64::MAX, 512));
+    assert_eq!(both, whole, "a streaming read after one placed at 0 reads on");
+
+    // A dup of the descriptor shares the union itself: made after a read,
+    // it carries the offset that read left (a value copy — dat.rs's dup)
+    // and reads on from where the union stands.  The union is not rewound
+    // for it: only a read at 0 does that.
+    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
+    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
+    assert!(dir.is_union_dir(), "the opened directory knows its union");
+    let mut buf = [0u8; 100];
+    let head = namec::pread(&mut dir, &mut buf, u64::MAX).unwrap();
+    assert_eq!(head, 100);
+    let mut twin = dir.dup();
+    let mut rest = buf[..head as usize].to_vec();
+    rest.extend(read_listing(&mut twin, u64::MAX, 64));
+    assert_eq!(rest.len(), whole.len(), "the dup reads on from where the first stopped");
+    assert_eq!(rest, whole);
+
+    // A replaced point is one member: the listing is that member's alone,
+    // and no union stands behind it.
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    bind_locked(&pg, &slash, "#c", "/dev", pgrp::MREPL).expect("bind #c MREPL");
+    let walked = resolve(&pg, &slash, "/dev").expect("/dev resolves");
+    let mut dir = namec::open_chan(&walked, OREAD).expect("/dev opens");
+    assert!(!dir.is_union_dir());
+    assert_eq!(listing_names(&read_listing(&mut dir, u64::MAX, 512)), CONS_FILES.to_vec());
 }
 
 #[test]

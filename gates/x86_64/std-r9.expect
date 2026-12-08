@@ -275,8 +275,9 @@
 #      OwnedFd, IsTerminal, the sockets' descriptors.  `std::os::r9`: a
 #      thread's descriptor the family's until RFFDG, a bind the thread's
 #      alone under RFNAMEG, the storage gate's bind leg (`#S` after
-#      /dev, and /dev listing its head alone — the finding deferred from
-#      plan 13-01, pinned as the kernel has it), a service posted at /srv
+#      /dev for a lookup; the environment after /dev for a listing of
+#      every member — the donor's unionread, plan 13-01's deferred item
+#      1), a service posted at /srv
 #      by the donor's postfd, the mode bits, close-on-exec, and what
 #      bind, unmount, post_service and mount refuse, in the kernel's
 #      words.  And `r9-9p` as a service: a pipe, one end posted at
@@ -1028,11 +1029,14 @@ stage alloc-prompt {% }
 # checks run while the program has the one thread.  The kernel prints an
 # exit line per child and per thread, and its `devmnt: server error` line
 # for each refusal the service answers, so its lines stand between the
-# program's.  Three findings of the plan for the kernel are pinned as the
-# kernel has them: a union directory lists its head alone; a mount leaves
-# only by its point, the service's name refused; and the kernel keeps its
-# end of a mounted pipe past the unmount, so the server's read never
-# returns (the program waits five seconds for it).
+# program's.  The union directory's listing is the donor's (plan 13-01's
+# deferred item 1): /dev with the environment bound after it lists every
+# member (this image has no disk, so #S — the lookup's member — has
+# nothing to list).  Two
+# findings of the plan for the kernel are pinned as the kernel has them:
+# a mount leaves only by its point, the service's name refused; and the
+# kernel keeps its end of a mounted pipe past the unmount, so the server's
+# read never returns (the program waits five seconds for it).
 slow "/bin/srvtest"
 set timeout 300                    ;# a fork, children, threads, and the five seconds at its end, TCG-sized
 stage srv-banner {srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork\r}
@@ -1065,8 +1069,12 @@ stage srv-ns-fdg-line {srvtest: a thread took a descriptor table of its own and 
 stage srv-ns-fdg {srvtest: ok ns-rfork-fdg\r}
 stage srv-ns-nameg-line {srvtest: a thread bound #S after /dev in a name space of its own; /dev/sdctl opens here: false\r}
 stage srv-ns-nameg {srvtest: ok ns-rfork-nameg\r}
-# /dev lists the head alone: the storage device's names are not among them.
-stage srv-ns-bind-line {srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists [0-9]+ names, the storage device's among them: \[\]\r}
+# The union's read is the donor's unionread: with #e bound after /dev, it
+# lists the head's names, then the environment's, and nothing else (plan
+# 13-01's deferred item 1 — the kernel listed the head alone until
+# 2026-12-08).  /dev/sdctl is a lookup through #S, which falls through
+# the chain all along.
+stage srv-ns-bind-line {srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists [0-9]+ names, the head's, then the environment's, and nothing else: true\r}
 stage srv-ns-bind {srvtest: ok ns-bind-after\r}
 stage srv-ns-bind-flags {srvtest: bind before and after at once: bind: bad flags \(os error [0-9]+\)\r}
 stage srv-ns-bind-missing {srvtest: bind of a source that is not there: namec: does not exist \(os error [0-9]+\)\r}
@@ -1268,7 +1276,7 @@ if {[string first "srvtest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a srvtest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (three kernel findings pinned as the kernel has them: a union directory lists its head alone, a mount leaves only by its point, and the kernel keeps its end of a mounted pipe past the unmount), none failed"
+puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (the union directory's listing is the donor's; two kernel findings pinned as the kernel has them: a mount leaves only by its point, and the kernel keeps its end of a mounted pipe past the unmount), none failed"
 # factotumtest's count, the same way: each of its 12 checks printed its `ok`
 # line, and none printed a FAIL.
 set factotum_okd [regexp -all {(?:^|\n)factotumtest: ok [a-z0-9-]+\r*\n} $whole]

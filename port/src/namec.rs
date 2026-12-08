@@ -29,14 +29,16 @@
 //! devroot.rs's header); the registry is a plain match over attach fns,
 //! the established free-function device idiom.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::Result;
 use crate::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_SD, DEV_SSL,
-    DEV_ROOT, DEV_SRV,
+    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
 };
-use crate::mcslock::{Lock, LockNode};
+use crate::mcslock::{BusyCell, Lock, LockNode};
 use crate::pgrp::Pgrp;
-use crate::Result;
 
 /// Plan 9 Qid type byte (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -180,6 +182,191 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> Result<Chan> {
         DEV_MNT => crate::devmnt::walk(c, comp),
         _ => Err("namec: chan with unknown device index"),
     }
+}
+
+/// The per-device read dispatch — PREAD(50) over an op-referenced fd, in
+/// port since plan 13-01's deferred item 1 (both architectures' sys_pread
+/// call it, and the union read below calls it for each member; until then
+/// each arch carried this match).  Each device reads what its qid names:
+/// devcons its files (cons through the cooked/raw input path, a
+/// directory its stat-wire listing), devroot the paqfs image at the
+/// chan's entry, devproc the listings and the per-pid files, devenv the
+/// operating proc's group, devpipe the end's queue (blocking on empty),
+/// devdup the calling proc's open fds, devsrv the registry, devether and
+/// devip their /net trees, devmnt chunked Treads over the session
+/// (blocking — the pipe read schedules the server proc), devcap its
+/// listings (the hash files are write-only), devssl the decrypted data,
+/// devsd a unit's ctl text and its data at the offset.  devip drains the
+/// stack's debt first (contract §12.1's idle corner); a missing devroot
+/// image is "devroot: not mounted", the words the arches' arms had.
+pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    match c.dev {
+        DEV_ROOT => match crate::devroot::root() {
+            Some(root) => root.read(c, buf, offset),
+            None => Err("devroot: not mounted"),
+        },
+        DEV_CONS => crate::devcons::read(c, buf, offset),
+        DEV_PROC => crate::devproc::read(c, buf, offset),
+        DEV_ENV => crate::devenv::read(c, buf, offset),
+        DEV_PIPE => crate::devpipe::read(c, buf, offset),
+        DEV_DUP => crate::devdup::read(c, buf, offset),
+        DEV_SRV => crate::devsrv::read(c, buf, offset),
+        DEV_ETHER => crate::devether::read(c, buf, offset),
+        DEV_IP => {
+            crate::devip::stack::drain_debt_if_set();
+            crate::devip::read(c, buf, offset)
+        }
+        DEV_MNT => crate::devmnt::read(c, buf, offset),
+        DEV_CAP => crate::devcap::read(c, buf, offset),
+        DEV_SSL => crate::devssl::read(c, buf, offset),
+        DEV_SD => crate::devsd::read(c, buf, offset),
+        _ => Err("pread: unknown device"),
+    }
+}
+
+/// One read of an op-referenced fd (PREAD(50)): a directory opened at a
+/// union reads through its members; every other chan is its device's, at
+/// the offset given or — u64::MAX, the pread convention — the chan's own,
+/// which the device then advances.
+pub fn pread(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    match c.union_dir.clone() {
+        Some(union) => union_read(&union, c, buf, offset),
+        None => dev_read(c, buf, offset),
+    }
+}
+
+/// A directory's union, as an open descriptor reads it — the donor's
+/// union-read state on the chan (9/port/sysfile.c:323 `unionread`):
+/// `umh` the mount head, `uri` the member's index, `umc` that member's
+/// opened chan.  Plan 13-01's deferred item 1: until 2026-12-08 a
+/// directory something was bound onto listed its head alone, while a
+/// lookup fell through the whole chain.
+pub struct UnionRead {
+    /// The members in chain order, unopened: copies of the mount table's
+    /// chans as the chain stood at the opening.  A mount's member is read
+    /// through a fid of its own (`redirect_clone`), never the table's.
+    members: Vec<Chan>,
+    /// The member being read.
+    uri: usize,
+    /// That member, opened OREAD once it is read.
+    umc: Option<Chan>,
+}
+
+impl UnionRead {
+    /// The union before its first read.
+    fn new(members: Vec<Chan>) -> UnionRead {
+        UnionRead { members, uri: 0, umc: None }
+    }
+
+    /// unionrewind: back to the first member, the one open closed.
+    fn rewind(&mut self) {
+        if let Some(umc) = self.umc.take() {
+            close_chan(&umc);
+        }
+        self.uri = 0;
+    }
+
+    /// unionread: the next bytes of the union — the member's own read at
+    /// the member's offset.  A member at its end, or one that refuses to
+    /// open or to read (the donor's `waserror` there: "Error causes
+    /// component of union to be skipped"), gives way to the next; past
+    /// the last there are none.
+    fn read(&mut self, buf: &mut [u8]) -> u64 {
+        while self.uri < self.members.len() {
+            if self.umc.is_none() {
+                self.umc = self.open_member();
+                if self.umc.is_none() {
+                    self.uri += 1;
+                    continue;
+                }
+            }
+            let Some(member) = self.umc.as_mut() else {
+                continue;
+            };
+            let n = dev_read(member, buf, member.offset).unwrap_or(0);
+            if n > 0 {
+                member.offset += n;
+                return n;
+            }
+            if let Some(spent) = self.umc.take() {
+                close_chan(&spent);
+            }
+            self.uri += 1;
+        }
+        0
+    }
+
+    /// The member `uri` opened OREAD — the donor's `cclone(mount->to)`
+    /// then `devtab[...]->open(umc, OREAD)`, none when either is
+    /// refused.  A mount's member is read through a fid of its own,
+    /// never the table's; the opened chan shares that fid (devmnt::open),
+    /// so the clone's own drop is no close — but when the open is
+    /// refused the fid it minted is clunked here (the donor's loop closes
+    /// the half-made member as it advances).  A device's open mints its
+    /// chan off the table's own: nothing is cloned.
+    fn open_member(&self) -> Option<Chan> {
+        let member = &self.members[self.uri];
+        if member.dev != DEV_MNT {
+            return open_chan(member, crate::dat::OREAD).ok();
+        }
+        let clone = redirect_clone(member).ok()?;
+        match open_chan(&clone, crate::dat::OREAD) {
+            Ok(opened) => Some(opened),
+            Err(_) => {
+                close_chan(&clone);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for UnionRead {
+    /// The last descriptor's close (the donor's chanfree): the member
+    /// being read is closed — a mount's Tclunk — and each member's copy
+    /// with it.  The copies are the chain snapshot's dups (pgrp.rs's
+    /// chain_snapshot), so close_chan gives each back what its dup took
+    /// (a mount's fid is clunked if this was its last reference).  (The
+    /// corner `Chan::drop_op_ref` records applies: a close racing an op
+    /// on the fd runs this under the fd-group lock.)
+    fn drop(&mut self) {
+        if let Some(umc) = self.umc.take() {
+            close_chan(&umc);
+        }
+        for member in &self.members {
+            close_chan(member);
+        }
+    }
+}
+
+/// A directory read at a union (the donor sysfile.c `read`'s
+/// `else if(c->umh) nn = unionread(c, p, n)`): offset 0 rewinds
+/// (unionrewind); any other offset is not passed to the members — the
+/// union reads on from where it stands.  The chan's offset advances by
+/// what came back whoever gave the offset (the donor's `c->qid.type &
+/// QTDIR || offp == nil`), so a streaming read after one placed at 0
+/// reads on.  One reader at a time: a second parks and retries (devmnt's
+/// contention park), never spins — the reader may be blocked in a
+/// member's RPC.
+fn union_read(
+    union: &BusyCell<UnionRead>,
+    c: &mut Chan,
+    buf: &mut [u8],
+    offset: u64,
+) -> Result<u64> {
+    let at = if offset == u64::MAX { c.offset } else { offset };
+    let mut guard = loop {
+        match union.enter() {
+            Some(guard) => break guard,
+            None => crate::devmnt::contention_park("namec: union directory is being read")?,
+        }
+    };
+    if at == 0 {
+        guard.rewind();
+    }
+    let n = guard.read(buf);
+    drop(guard);
+    c.offset += n;
+    Ok(n)
 }
 
 /// Resolve `path` to a Chan.
@@ -351,6 +538,14 @@ fn namec_walk(
             };
             let mut nc = redirect_clone(&head.to)?;
             nc.path = c.path.clone();
+            // A directory opened at a union of two or more members reads
+            // through them all (plan 13-01's deferred item 1; the donor's
+            // umh): its members are the chain as it stands at the opening.
+            // One member is no union — the redirect alone reads it.
+            if mode == NamecMode::Open && nc.qid.typ & QTDIR != 0 && chain.len() > 1 {
+                let members = chain.into_iter().map(|entry| entry.to).collect();
+                nc.union_dir = Some(Arc::new(BusyCell::new(UnionRead::new(members))));
+            }
             let old = core::mem::replace(c, nc);
             if old.dev == DEV_MNT {
                 swept.push(old);
@@ -462,6 +657,10 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
     // The donor's COPEN — every funnel-opened chan is marked;
     // Chan::dup's pipe-reference rule and close_chan's dispatch read it.
     opened.copen = true;
+    // The union the walked directory sits at rides to the opened chan
+    // (the donor opens the walked chan itself; a device's open here
+    // mints a fresh one).
+    opened.union_dir = c.union_dir.clone();
     // The donor chan.c Aopen arm: OCEXEC and ORCLOSE are fd state,
     // recorded on the chan AFTER the device open (the bits never reach
     // a local device — `access` masked them above).

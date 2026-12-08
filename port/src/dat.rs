@@ -190,11 +190,43 @@ pub struct Chan {
     /// fall back to 8000, over the era's 4072 transport cap, and the
     /// mid-message split killed rio at `can't open display`).
     pub iounit: u32,
+    /// The union a DIRECTORY was opened at (plan 13-01's deferred item 1;
+    /// the donor's `c->umh`, `c->uri` and `c->umc`, 9/port/sysfile.c:323):
+    /// the mount point's members in chain order, the one being read and
+    /// that member's opened chan, behind a try-enter cell — a member's
+    /// read can block (a mount's RPC), which the cell is held across by
+    /// design and an MCS lock never may be.  None for every other chan.
+    /// dup and op_clone share the Arc: one open file, one position,
+    /// however many descriptors name it.  The last reference's drop
+    /// closes the member's chan (the donor's chanfree).
+    pub(crate) union_dir: Option<Arc<crate::mcslock::BusyCell<crate::namec::UnionRead>>>,
 }
 
 impl Chan {
     pub fn new(dev: usize, qid: Qid, mode: u32) -> Chan {
-        Chan { qid, mode, offset: 0, dev, devno: 0, path: Vec::new(), paqdir: None, pipe: None, copen: false, cexec: false, rclose: None, mnt: None, mnt_fid: None, iounit: 0 }
+        Chan {
+            qid,
+            mode,
+            offset: 0,
+            dev,
+            devno: 0,
+            path: Vec::new(),
+            paqdir: None,
+            pipe: None,
+            copen: false,
+            cexec: false,
+            rclose: None,
+            mnt: None,
+            mnt_fid: None,
+            iounit: 0,
+            union_dir: None,
+        }
+    }
+
+    /// A directory this chan opened at a union of two or more members:
+    /// its reads run through them all (`namec::pread`).
+    pub fn is_union_dir(&self) -> bool {
+        self.union_dir.is_some()
     }
 
     /// Mark the chan open (COPEN) OUTSIDE the funnel — the one
@@ -267,6 +299,7 @@ impl Chan {
             mnt: self.mnt.clone(),
             mnt_fid: self.mnt_fid.clone(),
             iounit: self.iounit,
+            union_dir: self.union_dir.clone(),
         }
     }
 
@@ -295,6 +328,7 @@ impl Chan {
             mnt: self.mnt.clone(),
             mnt_fid: self.mnt_fid.clone(),
             iounit: self.iounit,
+            union_dir: self.union_dir.clone(),
         }
     }
 

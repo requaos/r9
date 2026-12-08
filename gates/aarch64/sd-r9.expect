@@ -361,10 +361,34 @@ run tree {ls -l '#S'} {
 # The bind the plan names (and the x86_64 gate defers: bind(1) is not in
 # its image): `#S` after /dev, and every leg below goes through it.  A
 # LOOKUP falls through the union's chain, so each member is asked for by
-# name; a LISTING of the union shows its head alone (the kernel has no
-# union directory read — `ls -l /dev` after this bind does not show
-# sdF0), which is why the tree was listed by the device's own name above.
+# name.
 run bind {bind -a '#S' /dev} {}
+# The union's LISTING is the donor's unionread (plan 13-01's deferred
+# item 1): `ls /dev` lists #c's thirteen files, then the storage
+# device's three, and nothing else (ls sorts the names; until
+# 2026-12-08 the kernel had no union directory read and this listed #c
+# alone, which is why the tree was listed by the device's own name
+# above).  dirreadall reads to a 0, so the two members' reads are one
+# listing to it.  ls prints a named directory's files as `dir/name`
+# (cmd/ls.c's format), so -p gives the names bare.
+run union-list {ls -p /dev} {
+    {bintime}
+    {cons}
+    {consctl}
+    {hostowner}
+    {null}
+    {pid}
+    {random}
+    {sdF0}
+    {sdF1}
+    {sdctl}
+    {swap}
+    {sysname}
+    {sysstat}
+    {time}
+    {urandom}
+    {user}
+}
 run bound {ls -ld /dev/sdF0 /dev/sdF1} {
     {d-r-xr-xr-x [^\r\n]*/dev/sdF0}
     {d-r-xr-xr-x [^\r\n]*/dev/sdF1}
