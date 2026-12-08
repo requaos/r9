@@ -277,6 +277,49 @@ if {![string match "*bind -c #e /env*" $catout]} {
 }
 puts stderr "smoke-r9: stage ok — cat /lib/namespace (known line present)"
 
+# 3d. #c/sysname (plan 13-01's deferred item 3): unset, the file reads
+#     to its end at once; the hostowner's write stores the name, the
+#     newline echo adds dropped (the donor's `if(buf[n-1] == '\n')
+#     buf[n-1] = 0`); and it reads back.  Until 2026-12-08 `#c` had no
+#     such file and both commands said `namec: does not exist`.  rc
+#     judges each and prints a marker — one its typed line does not
+#     contain (the `^` join), since the console echoes what is typed, and
+#     the kernel's own lines (a process's exit, a page-in) stand between
+#     a command's output and its prompt.  The name is joined with `^`:
+#     rc takes `=` for a word delimiter outside an assignment (lex.c's
+#     wordchr), so `echo x=$y` is a syntax error.
+proc marker {name ok} {
+    global expect_out
+    expect {
+        -re $ok { puts stderr "smoke-r9: stage ok — $name" }
+        -re {namec: [^\r\n]*|can't open [^\r\n]*} {
+            puts stderr "smoke-r9: FAIL ($name) — $expect_out(0,string)"
+            cleanup
+            exit 1
+        }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1} {
+            puts stderr "smoke-r9: FAIL ($name) — kernel panic/fault"
+            cleanup
+            exit 1
+        }
+        eof     { puts stderr "smoke-r9: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "smoke-r9: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+    expect {
+        -re {% } {}
+        timeout { puts stderr "smoke-r9: FAIL ($name) — no prompt after it"; cleanup; exit 1 }
+    }
+}
+send -- {x=`{cat '#c/sysname'} && if(~ $#x 0) echo sysname-unset^-ok}
+send "\r"
+marker sysname-unset {sysname-unset-ok}
+send -- {echo r9sysname > '#c/sysname' && echo sysname-written^-ok}
+send "\r"
+marker sysname-written {sysname-written-ok}
+send -- {x=`{cat '#c/sysname'} && echo sysname-read^-^$x}
+send "\r"
+marker sysname-read {sysname-read-r9sysname}
+
 # 4. DEL safety: a partial command with no
 #    newline sits in the line assembly; DEL (0x7f) posts the interrupt
 #    note to rc's note group, discards the partial, and fails rc's read
@@ -334,6 +377,16 @@ if {[string match "*#p/0/ctl*" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — pid-warning-absent (no #p/0/ctl in the capture)"
 
+# 6b. sysname-boot-line-absent: `#c/sysname` is a file, so init's read of
+#     it (cmd/init.c:61) no longer prints `can't open #c/sysname` — the
+#     line stood on every boot until 2026-12-08.
+if {[string match "*can't open #c/sysname*" $whole]} {
+    puts stderr "smoke-r9: `init: can't open #c/sysname' is in the capture — the file is missing"
+    cleanup
+    exit 1
+}
+puts stderr "smoke-r9: stage ok — sysname-boot-line-absent (no `init: can't open #c/sysname` in the capture)"
+
 # 7. nic-bind: D-10's end state — the composed boot bound the always-on
 #    virtio-net NIC.  The driver's bind line must be PRESENT in the
 #    whole capture (the pid-warning-absent whole-file scan, inverted:
@@ -384,6 +437,6 @@ if {[string match "*unsupported this era*" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — no-unsupported-era (no 'unsupported this era' in the capture)"
 
-puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, DEL safety, the exit sweep, restart, pid-warning-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, #c/sysname unset, written and read back, DEL safety, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
 cleanup
 exit 0

@@ -24,14 +24,15 @@ const CTLU: u8 = ctrl(b'U');
 // hostowner (glenda's guarded write), time (settime's OWRITE target),
 // consctl (raw switching), pid (libc getpid's read, so init's #p/N/ctl
 // pri write names the real pid), bintime (the binary time the std's
-// SystemTime reads — plan 09-04), and the cons READ path — the bounded
+// SystemTime reads — plan 09-04), sysname (init's readenv("#c/sysname") —
+// plan 13-01's deferred item 3), and the cons READ path — the bounded
 // input queue, the cooked line discipline, and the DEL→interrupt note
 // post.
 //
 // Qid encoding (collision-free): root = 0 (QTDIR), cons = 1 (QTFILE — the
 // fd 0/1/2 preopen convention, proc.rs), null = 2, user = 3, hostowner = 4,
 // time = 5, consctl = 6, pid = 7, random = 8, urandom = 9, sysstat = 10,
-// bintime = 11.
+// bintime = 11, swap = 12, sysname = 13.
 // ---------------------------------------------------------------------------
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
@@ -93,6 +94,13 @@ const BINTIME_LEN: u64 = 24;
 /// a decimal fd which answers `"swap: no block device"` until Phase 13's
 /// storage driver lands.
 pub(crate) const QID_SWAP: u64 = 12;
+/// The system's name file (plan 13-01's deferred item 3; the donor
+/// devcons.c:623, mode 0664): a read returns the stored name — 0 bytes
+/// while none is stored — and a write stores one, a trailing newline
+/// dropped.  init reads it into its `systemname` (cmd/init.c:61, for its
+/// password prompt); until 2026-12-08 the file was missing and init
+/// printed `can't open #c/sysname` on every boot.
+pub(crate) const QID_SYSNAME: u64 = 13;
 
 /// attach: the devcons root chan (one console tree this era — the attach
 /// spec is empty, the devroot attach precedent).
@@ -125,10 +133,14 @@ static TIME: Lock<alloc::vec::Vec<u8>> = Lock::new("time", alloc::vec::Vec::new(
 /// 2023-11-14; the value is informational only until settime's write).
 const TIME_DEFAULT: &[u8] = b"1700000000\n";
 
+/// The `#c/sysname` store: the system's name, empty until the first
+/// write (the donor's `sysname == nil`) and replaced by each one.
+static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec::new());
+
 /// The per-file static metadata (name, qid, mode) — the walk table and the
 /// directory listing share it.  lengths are computed at read/stat time
 /// (hostowner's and time's vary).
-const FILES: [(&[u8], u64, u32); 12] = [
+const FILES: [(&[u8], u64, u32); 13] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
     (b"user", QID_USER, 0o444),
@@ -141,6 +153,7 @@ const FILES: [(&[u8], u64, u32); 12] = [
     (b"sysstat", QID_SYSSTAT, 0o666),
     (b"bintime", QID_BINTIME, 0o664),
     (b"swap", QID_SWAP, 0o664),
+    (b"sysname", QID_SYSNAME, 0o664),
 ];
 
 /// The arch-side current-pid hook for the pid file (the devproc
@@ -657,8 +670,10 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
 }
 
 /// Open a walked devcons chan.  The root dir opens OREAD only; user, pid,
-/// random and urandom are read-only (0444); bintime (0664) opens to read
-/// for anyone and to write for the hostowner alone; cons, null,
+/// random and urandom are read-only (0444); bintime and sysname (0664)
+/// open to read for anyone and to write for the hostowner alone (the
+/// donor's devpermcheck: a non-owner holds a 0664 file's other bits,
+/// read alone); cons, null,
 /// hostowner and sysstat (0666, the donor's: a write resets its counts)
 /// open for read or write.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
@@ -675,6 +690,9 @@ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> 
     }
     if c.qid.path == QID_BINTIME && mode != crate::dat::OREAD && !iseve()? {
         return Err(EBINTIMEPERM);
+    }
+    if c.qid.path == QID_SYSNAME && mode != crate::dat::OREAD && !iseve()? {
+        return Err("devcons: sysname is the hostowner's to write");
     }
     let mut nc = crate::dat::Chan::new(c.dev, c.qid, mode);
     nc.path = c.path.clone();
@@ -700,6 +718,12 @@ fn consctl_len() -> u64 {
     let node = LockNode::new();
     let inq = INPUT.lock(&node);
     if inq.raw { 4 } else { 7 }
+}
+
+/// The system name's current length (0 while none is stored).
+fn sysname_len() -> u64 {
+    let node = LockNode::new();
+    SYSNAME.lock(&node).len() as u64
 }
 
 /// The "user" file's content: the CURRENT proc's user bytes (18-02's
@@ -777,6 +801,8 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
         BINTIME_LEN
     } else if *qid == QID_SWAP {
         swap_len()
+    } else if *qid == QID_SYSNAME {
+        sysname_len()
     } else {
         0
     };
@@ -819,6 +845,8 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
                     BINTIME_LEN
                 } else if qid == QID_SWAP {
                     swap_len()
+                } else if qid == QID_SYSNAME {
+                    sysname_len()
                 } else {
                     0
                 };
@@ -914,6 +942,18 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
             let content = swap_content();
             let start = (off as usize).min(content.len());
             let avail = &content[start..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            n as u64
+        }
+        // The system name: the donor's readstr over the stored bytes — at
+        // and past their end nothing, and nothing stored, nothing read
+        // (its `if(sysname == nil) return 0`).
+        QID_SYSNAME => {
+            let node = LockNode::new();
+            let stored = SYSNAME.lock(&node);
+            let start = (off as usize).min(stored.len());
+            let avail = &stored[start..];
             let n = avail.len().min(buf.len());
             buf[..n].copy_from_slice(&avail[..n]);
             n as u64
@@ -1034,6 +1074,25 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             } else {
                 Err(crate::swap::NO_BLOCK_DEVICE_MSG)
             }
+        }
+        // The system name (the donor conswrite Qsysname, devcons.c:1113):
+        // `n <= 0 || n >= sizeof buf` is its Ebadarg (the buffer is 256
+        // bytes); the name is the write's bytes to their first NUL — a
+        // trailing newline its last byte replaces — and it replaces what
+        // was stored.
+        QID_SYSNAME => {
+            if buf.is_empty() || buf.len() >= 256 {
+                return Err("devcons: bad arg to sysname write");
+            }
+            let mut end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if end == buf.len() && buf[end - 1] == b'\n' {
+                end -= 1;
+            }
+            let node = LockNode::new();
+            let mut stored = SYSNAME.lock(&node);
+            stored.clear();
+            stored.extend_from_slice(&buf[..end]);
+            Ok(buf.len() as u64)
         }
         _ => Err("devcons: write of a directory"),
     }
@@ -2555,5 +2614,165 @@ pub(crate) mod tests {
 
         // Non-decimal garbage is rejected as bad arg.
         assert!(super::write(&mut c, b"bogus").is_err());
+    }
+
+    // -------------------------------------------------------------------
+    // #c/sysname (plan 13-01's deferred item 3)
+    // -------------------------------------------------------------------
+
+    /// The tests that touch the kernel's one system name, one at a time.
+    static SYSNAME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A walked, unopened #c/sysname chan (the walk shape namec mints).
+    fn sysname_chan() -> Chan {
+        let root = root_chan();
+        super::walk(&root, b"sysname").expect("#c/sysname exists")
+    }
+
+    /// Unset the name (the boot state: the donor's `sysname == nil`).
+    /// Callers hold the name's lock.
+    fn clear_stub_sysname() {
+        let node = crate::mcslock::LockNode::new();
+        super::SYSNAME.lock(&node).clear();
+    }
+
+    /// One stat(5) record: (name, qid path, mode, length).  The record is
+    /// size[2] type[2] dev[4] qid[13] mode[4] atime[4] mtime[4] length[8],
+    /// then the length-prefixed strings (dat.rs's StatWriter).
+    fn dir_entry(record: &[u8]) -> (&[u8], u64, u32, u64) {
+        let name_len = u16::from_le_bytes([record[41], record[42]]) as usize;
+        let path = u64::from_le_bytes(record[13..21].try_into().unwrap());
+        let mode = u32::from_le_bytes(record[21..25].try_into().unwrap());
+        let length = u64::from_le_bytes(record[33..41].try_into().unwrap());
+        (&record[43..43 + name_len], path, mode, length)
+    }
+
+    /// Every record of a #c root listing.
+    fn dir_entries() -> Vec<(&'static [u8], u64, u32, u64)> {
+        // SAFETY-free shape: the listing is rebuilt into a leaked Vec so
+        // the returned names can be looked at after the walk.
+        let mut rc = root_chan();
+        let mut all = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = super::read(&mut rc, &mut buf, u64::MAX).expect("root listing");
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n as usize]);
+        }
+        let all: &'static [u8] = Box::leak(all.into_boxed_slice());
+        let mut at = 0;
+        let mut out = Vec::new();
+        while at + 2 <= all.len() {
+            let len = 2 + u16::from_le_bytes([all[at], all[at + 1]]) as usize;
+            out.push(dir_entry(&all[at..at + len]));
+            at += len;
+        }
+        out
+    }
+
+    /// The whole of an open #c file, read in small streaming pieces.
+    fn read_all(c: &mut Chan) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 7];
+        loop {
+            let n = super::read(c, &mut buf, u64::MAX).expect("a read");
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+    }
+
+    /// The stat(5) length of a #c file: the wire record's.
+    fn length_of(c: &Chan) -> u64 {
+        let mut sb = [0u8; 256];
+        let n = super::stat(c, &mut sb).expect("a stat");
+        dir_entry(&sb[..n as usize]).3
+    }
+
+    /// The donor's `#c/sysname` (devcons.c:623, mode 0664): unset it reads
+    /// 0 bytes; a write stores the name, one trailing newline dropped and
+    /// an embedded NUL ending it; a read is readstr's shape; the file is
+    /// listed with its length.  Until 2026-12-08 `#c` had no such file, and
+    /// init printed `can't open #c/sysname` on every boot.
+    #[test]
+    fn sysname_reads_empty_until_a_write_stores_the_name() {
+        let _lock = SYSNAME_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let walked = sysname_chan();
+        assert_eq!(walked.qid.path, super::QID_SYSNAME);
+
+        // Unset: 0 bytes, a length of 0.
+        clear_stub_sysname();
+        let mut c = super::open(&walked, crate::dat::OREAD).expect("OREAD #c/sysname");
+        assert!(read_all(&mut c).is_empty(), "unset, the file reads to its end at once");
+        assert_eq!(length_of(&walked), 0);
+
+        // A write stores the name; one trailing newline is dropped.
+        let mut w = super::open(&walked, crate::dat::OWRITE).expect("OWRITE #c/sysname");
+        assert_eq!(super::write(&mut w, b"r9box\n").expect("the write"), 6);
+        let mut r = super::open(&walked, crate::dat::OREAD).expect("OREAD");
+        assert_eq!(read_all(&mut r), b"r9box");
+        assert_eq!(length_of(&walked), 5);
+        // readstr honours the offset: from 2 the rest, from the end nothing.
+        let mut mid = super::open(&walked, crate::dat::OREAD).expect("OREAD");
+        let mut buf = [0u8; 64];
+        let n = super::read(&mut mid, &mut buf, 2).expect("a read at 2");
+        assert_eq!(&buf[..n as usize], b"box");
+        assert_eq!(super::read(&mut mid, &mut buf, 5).expect("a read at the end"), 0);
+        assert_eq!(super::read(&mut mid, &mut buf, 100).expect("a read past the end"), 0);
+        assert_eq!(read_all(&mut r), b"", "a spent file stays spent");
+
+        // No newline to drop; each write replaces the name; of two trailing
+        // newlines the name keeps one.
+        assert_eq!(super::write(&mut w, b"plain").unwrap(), 5);
+        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"plain");
+        assert_eq!(super::write(&mut w, b"next\n").unwrap(), 5);
+        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"next");
+        assert_eq!(super::write(&mut w, b"n\n\n").unwrap(), 3);
+        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"n\n");
+
+        // The bounds — the donor's `n <= 0 || n >= sizeof buf`, 256: the
+        // name before them stands.
+        let err = super::write(&mut w, b"").err().expect("an empty write is refused");
+        assert!(err.contains("bad arg"), "an empty write: {err}");
+        let err = super::write(&mut w, &[b'x'; 256]).err().expect("a write of 256 is refused");
+        assert!(err.contains("bad arg"), "a write of 256: {err}");
+        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"n\n");
+        assert_eq!(super::write(&mut w, &[b'y'; 255]).unwrap(), 255);
+        assert_eq!(length_of(&walked), 255);
+
+        // A NUL inside the write ends the name there (a C string's).
+        assert_eq!(super::write(&mut w, b"abc\0def").unwrap(), 7);
+        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"abc");
+        assert_eq!(super::write(&mut w, b"abc\0\n").unwrap(), 5);
+        assert_eq!(read_all(&mut super::open(&walked, crate::dat::OREAD).unwrap()), b"abc");
+
+        // The root listing names it, 0664, with its length.
+        let entry = dir_entries().into_iter().find(|e| e.0 == b"sysname").expect("listed");
+        assert_eq!(entry, (b"sysname".as_slice(), super::QID_SYSNAME, 0o664, 3));
+
+        clear_stub_sysname();
+    }
+
+    /// `#c/sysname` opens to read for anyone and to write for the
+    /// hostowner alone — the donor's devpermcheck over mode 0664 (the
+    /// bintime file's gate).
+    #[test]
+    fn sysname_is_the_hostowners_to_write() {
+        let _guard = seam_guard();
+        let _lock = SYSNAME_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        install_user_hooks_once();
+        clear_stub_hostowner();
+        let walked = sysname_chan();
+        set_stub_user(b"alice");
+        assert!(super::open(&walked, crate::dat::OREAD).is_ok(), "anyone reads it");
+        let err = super::open(&walked, crate::dat::OWRITE).err().expect("refused");
+        assert!(err.contains("hostowner"), "got: {err}");
+        assert!(super::open(&walked, crate::dat::ORDWR).is_err(), "read+write needs the write bit");
+        set_stub_user(b"glenda");
+        assert!(super::open(&walked, crate::dat::OWRITE).is_ok());
+        assert!(super::open(&walked, crate::dat::ORDWR).is_ok());
     }
 }

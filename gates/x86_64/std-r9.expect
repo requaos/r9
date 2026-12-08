@@ -49,7 +49,7 @@
 #      directory reads; 100 KiB past one 9P message each way; fs::copy;
 #      rename refused with the kernel's words (every device refuses
 #      wstat); canonicalize with `..` resolved; a file and a directory
-#      removed; /dev listed with its twelve files, /dev/pid read and equal
+#      removed; /dev listed with its thirteen files, /dev/pid read and equal
 #      to the pid; a file of /env (#e) created, written, read, stat'd and
 #      removed; the standard streams the console (IsTerminal by fd2path);
 #      vectored reads and writes; the working directory read and changed;
@@ -569,7 +569,7 @@ stage fs-rename {fstest: rename /tmp/fstest\.txt: wstat: device does not impleme
 stage fs-canonical {fstest: /tmp/fstest\.d/\.\./fstest\.txt canonicalizes to /tmp/fstest\.txt}
 stage fs-mountpoint {fstest: /tmp/\.\. canonicalizes to /tmp/\.\.}
 stage fs-device-root {fstest: #c/pid canonicalizes to /pid}
-stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner null pid random swap sysstat time urandom user}
+stage fs-dev {fstest: /dev holds: bintime cons consctl hostowner null pid random swap sysname sysstat time urandom user}
 stage fs-env {fstest: /env/fstest is a file of 8 bytes, modified 0 s after the epoch}
 stage fs-terminal {fstest: the standard streams are the console}
 stage fs-cwd {fstest: after chdir /tmp/\.\. the working directory is /tmp/\.\.}
