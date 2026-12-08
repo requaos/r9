@@ -1,0 +1,12 @@
+[package]
+name = "r9-9p"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own (the rule every program beside it follows): a std
+# crate is never a member of the kernel's workspace, whose build and clippy
+# sweeps compile every member with the kernel's target spec.  The programs
+# depend on it by path, and `cargo xtask test`'s test-user leg runs its host
+# unit tests (`cargo test --manifest-path` here).
+[workspace]

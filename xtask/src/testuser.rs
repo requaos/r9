@@ -33,10 +33,10 @@ use crate::Result;
 pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 
 /// The crates whose pure core the leg tests, one command each.
-pub const USER_CORES: &[&str] = &["cmdlib", "rhello", "wc"];
+pub const USER_CORES: &[&str] = &["cmdlib", "rhello", "wc", "r9-9p"];
 
 /// The cores with a shell (`src/main.rs`), built for the host: a crate
-/// that is a library alone (`cmdlib`) has none to build.
+/// that is a library alone (`cmdlib`, `r9-9p`) has none to build.
 pub const USER_SHELLS: &[&str] = &["rhello", "wc"];
 
 /// What one core's unit tests may take by the test harness's own clock,
@@ -320,16 +320,19 @@ mod tests {
                 Some(shell) => {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
-                None => assert_eq!(*core, "cmdlib", "{core}: a library alone has no shell"),
+                None => assert!(
+                    ["cmdlib", "r9-9p"].contains(core),
+                    "{core}: a library alone has no shell"
+                ),
             }
         }
     }
 
-    /// The list names the two pilots and the first port, where the tree
-    /// keeps them.
+    /// The list names the two pilots, the first port and the 9P library,
+    /// where the tree keeps them.
     #[test]
     fn testuser_lists_the_pilots() {
-        assert_eq!(USER_CORES, &["cmdlib", "rhello", "wc"][..]);
+        assert_eq!(USER_CORES, &["cmdlib", "rhello", "wc", "r9-9p"][..]);
         assert_eq!(USER_SHELLS, &["rhello", "wc"][..]);
         assert_eq!(EXAMPLES, "sys/src/libstd_r9/examples");
         assert_eq!(target_dir(Path::new("/w")), PathBuf::from("/w/target/test-user"));

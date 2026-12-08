@@ -181,6 +181,27 @@ out, the parent's next zeroed large buffer came back carrying the
 child's bytes (`09-19-RED.log`).  A large buffer of the parent's is not
 the child's to read, write or drop after that.
 
+**`r9-9p` (plan 09-19).**  The 9P2000 protocol is a std crate of its own
+under `examples/`, a library alone beside `cmdlib`: the message set, the
+stat record, framing and a serve loop — Harvey's `convM2S`, `convS2M`,
+`convD2M`, `convM2D`, `statcheck` and `read9pmsg`, and lib9p's `srv()`
+without its threads — in safe Rust (`forbid(unsafe_code)`), and
+factotum's first surface.  A client needs `Msg`, `Stat`, `read_message`
+and `write_message`; a server has besides `serve(conn, handler)`, one
+conversation at a time over a `Handler` — the donor's `Srv` functions,
+one a method.  Pinned against the donor as it is compiled, by two
+oracles kept outside the tree (`09-19-RED.log`): the codecs over 516,929
+cases and the serve loop over 64,190 conversations, the donor's own C
+read and run beside the crate — no difference where the donor ends
+well, and every death of its process an error that ends the
+conversation here.  The crate's tests keep 78 of the donor's answers to
+the scripted conversations (`tests/donor.txt`).  Where it is not the
+donor, its docs say so: what the wire cannot count in sixteen bits it
+refuses, where the donor writes a length it cannot read back; and a
+`Tflush` of itself, a walk from an authentication fid and a read under a
+negotiated msize under 24 — lib9p never answers the first, faults on the
+second and aborts on the third — are answered here.
+
 **Threads (plan 09-08, STD-04; the spawner's stack shared since plan
 09-16).**  `std::thread` and `thread_local!` work: a thread is a process
 the std forks with `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — `RFSTACK` is
