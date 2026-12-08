@@ -1,17 +1,17 @@
 //! `IsTerminal` for r9.  Plan 9 has no `isatty(2)`: a descriptor is the
 //! console when `fd2path(2)` names it so.
 //!
-//! std gives the trait to seven types — `fs::File`, the three standard
-//! streams and their locks — and hands each to this function as it is.  An
-//! `AsFd` would be the way to a descriptor, and r9's std has no
-//! `std::os::fd` yet: that comes with the plan that first needs `OwnedFd`,
-//! when the pipe and socket types can take the fd module's impls with it.
-//! Until then each of the seven names its descriptor through `Console`.
+//! std gives the trait to nine types — `fs::File`, the three standard
+//! streams and their locks, and (plan 09-19) `std::os::fd`'s `OwnedFd` and
+//! `BorrowedFd` — and hands each to this function as it is.  Each of the
+//! nine names its descriptor through `Console`, this backend's own trait,
+//! and the two fd types name theirs as every other type does.
 
 #![forbid(unsafe_code)]
 
 use crate::fs;
 use crate::io;
+use crate::os::fd::AsRawFd;
 use crate::sys::AsInner;
 use crate::sys::pal::fd2path;
 
@@ -36,6 +36,18 @@ pub trait Console {
 impl Console for fs::File {
     fn descriptor(&self) -> usize {
         self.as_inner().descriptor()
+    }
+}
+
+impl Console for crate::os::fd::OwnedFd {
+    fn descriptor(&self) -> usize {
+        self.as_raw_fd() as usize
+    }
+}
+
+impl Console for crate::os::fd::BorrowedFd<'_> {
+    fn descriptor(&self) -> usize {
+        self.as_raw_fd() as usize
     }
 }
 

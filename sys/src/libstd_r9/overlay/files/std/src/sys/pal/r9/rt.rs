@@ -3,8 +3,9 @@
 //! fork, the packet a join is made of, and the entry the thread runs on
 //! the stack of its own; and — since plan 09-11 — the raw half of the
 //! process backend: the fork a child is made by and the exec that makes
-//! it its own image.  It lives in `std`, so a program links nothing but
-//! `std` and its own code.
+//! it its own image; and — since plan 09-19 — the three ways a raw
+//! descriptor number becomes one of `std::os::fd`'s types.  It lives in
+//! `std`, so a program links nothing but `std` and its own code.
 //!
 //! A floor module (Phase 9's D-08): the entry point is module assembly,
 //! and the seed block, the Tos page's slot and the packet are reached
@@ -14,6 +15,7 @@ use crate::boxed::Box;
 use crate::ffi::OsString;
 use crate::io;
 use crate::mem::ManuallyDrop;
+use crate::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use crate::ptr::{self, null_mut};
 use crate::sync::atomic::AtomicUsize;
 use crate::sync::atomic::Ordering::AcqRel;
@@ -471,4 +473,42 @@ pub(crate) fn arguments() -> Vec<OsString> {
         }
     }
     out
+}
+
+// Descriptors (plan 09-19, `std::os::fd`).  A handle of the r9 backends
+// keeps its descriptor as a number (`sys::fs::File`, a pipe's end, a
+// socket's conversation), and these three are where a number becomes one
+// of `std::os::fd`'s types.  Each takes the caller's word for what no
+// signature can carry — that the descriptor is open, and who closes it — so
+// each is here, in the floor, and nowhere else: the overlay's other files
+// reach a descriptor only through them and `raw`'s wrappers.
+
+/// A descriptor adopted: the `OwnedFd` that closes it when dropped.  The
+/// caller hands over a descriptor nobody else will close — one the kernel
+/// has just returned (`dup(2)`), or one taken out of a handle that is not
+/// dropped after (`sys::fs::File`'s and a pipe's `into_inner`).
+pub(crate) fn adopt(fd: usize) -> OwnedFd {
+    // SAFETY: the caller hands over the descriptor's one ownership, and it
+    // is open — a number the kernel gave, or one a closing handle held.
+    unsafe { OwnedFd::from_raw_fd(fd as RawFd) }
+}
+
+/// A handle's descriptor, borrowed for as long as the handle is: the
+/// handle keeps it open and is the one that closes it.
+pub(crate) fn borrowed<T: ?Sized>(_holder: &T, fd: usize) -> BorrowedFd<'_> {
+    // SAFETY: the holder's type keeps `fd` open until it is dropped, and
+    // the borrow ends before that — the caller's word, which is why this
+    // is the floor's.
+    unsafe { BorrowedFd::borrow_raw(fd as RawFd) }
+}
+
+/// A standard stream's descriptor as `AsFd` gives it — 0, 1 or 2, the
+/// three the kernel preopens for every process (`x86_64/src/proc.rs`:
+/// `preopen_cons_fds`) and nothing in this std closes.  Another number is
+/// a caller's mistake, and panics.
+pub(crate) fn stdio_fd(stream: u8) -> BorrowedFd<'static> {
+    assert!(stream <= 2, "r9 rt::stdio_fd: not a standard stream");
+    // SAFETY: the kernel preopened the three before the program ran and
+    // the std never closes them, so the borrow outlives every caller.
+    unsafe { BorrowedFd::borrow_raw(stream as RawFd) }
 }

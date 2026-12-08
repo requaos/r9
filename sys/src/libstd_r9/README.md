@@ -7,11 +7,11 @@ their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and twenty-four exact-string
+over `std`'s own tree (`overlay/files/`), and twenty-seven exact-string
 edits to `std`'s dispatch files, each selecting an r9 arm (the nine of
 plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
 plan 09-09, the one of plan 09-10, the four of plan 09-11, the two of
-plan 09-12).  The backends speak
+plan 09-12, the one of plan 09-19).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -19,30 +19,33 @@ reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-li
 
 ```
 sys/src/libstd_r9/
-├── overlay/files/std/src/sys/   the r9 backends, path-for-path with std's tree
-│   ├── pal/r9/                  raw.rs (the syscalls), rt.rs (the entry point; a
-│   │                            thread's spawn and join; a child's fork and
-│   │                            exec), futex.rs (std's futex over rendezvous),
-│   │                            waiters.rs (its queue), mod.rs, os.rs,
-│   │                            r9err.rs (the error table)
-│   ├── alloc/r9.rs              dlmalloc over brk_; a process's large buffers
-│   │                            in one shared segment
-│   ├── fs/r9.rs                 std::fs: files, directories, stat(5) records
-│   ├── io/error/r9.rs           io::Error from errstr
-│   ├── io/is_terminal/r9.rs     IsTerminal: the console by fd2path
-│   ├── random/r9.rs             #c/urandom
-│   ├── thread/r9.rs             std::thread (the shape; the raw half is rt.rs)
-│   ├── thread_local/key/r9.rs   key-based TLS: a table per thread
-│   ├── time/r9.rs               Instant and SystemTime (plan 09-10)
-│   ├── process/r9.rs            std::process: Command, Child, ExitStatus
-│   │                            (waitmsg.rs: the wait message read back)
-│   ├── env/r9.rs                std::env: /env, a file a variable
-│   ├── pipe/r9.rs               io::pipe(): two descriptors
-│   ├── net/connection/r9.rs    std::net: a socket is a conversation of the
-│   │                            kernel's ip device (plan 09-12)
-│   ├── net/hostname/r9.rs      the host's name: #c/sysname
-│   ├── stdio/r9.rs              descriptors 0, 1, 2
-│   └── args/r9.rs               the [argc][argv…] block
+├── overlay/files/std/src/
+│   ├── os/fd/                   std::os::fd: r9's copies of upstream's module
+│   │                            (plan 09-19) — a signature directory (see "Unsafe")
+│   ├── sys/                     the r9 backends, path-for-path with std's tree
+│   │   ├── pal/r9/              raw.rs (the syscalls), rt.rs (the entry point; a
+│   │   │                         thread's spawn and join; a child's fork and
+│   │   │                         exec; a descriptor adopted, borrowed, the stdio's), futex.rs (std's futex over rendezvous),
+│   │   │                         waiters.rs (its queue), mod.rs, os.rs,
+│   │   │                         r9err.rs (the error table)
+│   │   ├── alloc/r9.rs          dlmalloc over brk_; a process's large buffers
+│   │   │                         in one shared segment
+│   │   ├── fs/r9.rs             std::fs: files, directories, stat(5) records
+│   │   ├── io/error/r9.rs       io::Error from errstr
+│   │   ├── io/is_terminal/r9.rs IsTerminal: the console by fd2path
+│   │   ├── random/r9.rs         #c/urandom
+│   │   ├── thread/r9.rs         std::thread (the shape; the raw half is rt.rs)
+│   │   ├── thread_local/key/r9.rs  key-based TLS: a table per thread
+│   │   ├── time/r9.rs           Instant and SystemTime (plan 09-10)
+│   │   ├── process/r9.rs        std::process: Command, Child, ExitStatus
+│   │   │                         (waitmsg.rs: the wait message read back)
+│   │   ├── env/r9.rs            std::env: /env, a file a variable
+│   │   ├── pipe/r9.rs           io::pipe(): two descriptors
+│   │   ├── net/connection/r9.rs std::net: a socket is a conversation of the
+│   │   │                         kernel's ip device (plan 09-12)
+│   │   ├── net/hostname/r9.rs   the host's name: #c/sysname
+│   │   ├── stdio/r9.rs          descriptors 0, 1, 2
+│   │   └── args/r9.rs           the [argc][argv…] block
 ├── targets/                     the target specs (x86_64 now; aarch64 with plan 09-14)
 ├── ld/                          the user link layouts (an ELF64's: the text
 │                                executable from 0x200000, the rodata read-only
@@ -88,12 +91,29 @@ by reading its records at growing offsets.  A name's `..` is resolved
 only where the resolved name opens the same file (through a mount point
 the file server's `..` is not the lexical parent).  `rename`,
 `set_permissions` and `set_times` are `wstat`, which every device of the
-kernel refuses today: they answer with the kernel's words.  There is no
-`std::os::fd` on r9 yet — it comes with the plan that first needs
-`OwnedFd` (pipes came without it, and so did the network's sockets);
-until then `IsTerminal` reaches each
-type's descriptor its own way.  The example `fstest` is the gate's leg
-(32 checks), run against a `ramfs` the gate mounts on `/tmp`.
+kernel refuses today: they answer with the kernel's words.  The example
+`fstest` is the gate's leg (32 checks), run against a `ramfs` the gate
+mounts on `/tmp`.
+
+**Descriptors (plan 09-19, STD-02).**  `std::os::fd` works: r9's copies of
+upstream's `os/fd/{mod,raw,owned}.rs` — the types and the traits as
+upstream has them, over r9's floors where upstream names `libc` or
+`std::os::unix::io` — with upstream's module declared for r9 by the
+overlay's one edit of the plan.  A descriptor is the kernel's number, a
+slot of the process's table: `OwnedFd` closes it at its drop, its
+`try_clone` is `dup(2)`, and `BorrowedFd` borrows it under a lifetime.
+`From` and `Into<OwnedFd>` are offered for `fs::File`, the two pipe ends
+and a child's three streams; `AsFd` and `AsRawFd` besides for the standard
+streams and their locks and the three socket types — a socket is a
+conversation that keeps more than its descriptor, so no conversion — and
+`IsTerminal` reaches the two descriptor types.  One fact of the kernel,
+pinned as it has it and named in the leg: a dup is a value copy of the
+channel (`port/src/dat.rs`, `Chan::dup`), so the copy begins where the
+original stood and the two offsets part after it, where Plan 9 keeps the
+one; `#d/N` is that same dup, as the donor's dup(3) says.  The example
+`srvtest` is the gate's leg; its first ten checks are these, and the name
+space, the fork and a service posted and mounted follow with the plan's
+next steps.
 
 **Threads (plan 09-08, STD-04; the spawner's stack shared since plan
 09-16).**  `std::thread` and `thread_local!` work: a thread is a process
@@ -231,7 +251,18 @@ exec), the allocator's, `pal/r9/mod.rs` (and its `setenv` and `unsetenv`,
 hold every `unsafe` under a `SAFETY:` comment; every other overlay file
 says `#![forbid(unsafe_code)]`, `thread/r9.rs` among them (`Thread::new`
 is `unsafe` by std's own signature, so `Thread` is defined in `rt` and
-re-exported).  A new floor is the owner's approval.  Two locks hold that,
+re-exported).  A new floor is the owner's approval.  Plan 09-19 (D-22)
+added one more kind of file, the *signature directory*: `std::os::fd` must
+declare upstream's `unsafe fn` signatures (`FromRawFd`'s method,
+`borrow_raw`), `#![forbid(unsafe_code)]` rejects a declaration as well,
+and what a module's file says reaches every submodule of it — so no file
+under `std/src/os/fd` can say it.  `std/src/os/fd` is therefore named in
+the lint's `SIGNATURES` (`std/src/os/r9` joins it with the fork): no
+operation under it, every file there saying
+`#![deny(unsafe_op_in_unsafe_fn)]`, by which rustc fails the build on an
+operation in a signature's body, and the list reviewed like the floors —
+a signature directory that declares no signature fails the lint, as a
+floor that holds no operation does.  Two locks hold that,
 because the overlay is compiled inside a crate cargo rebuilds and cargo
 caps the lints of every such crate with `--cap-lints allow`:
 
@@ -249,7 +280,10 @@ caps the lints of every such crate with `--cap-lints allow`:
   (`xtask/src/overlay_lints.rs`): every `unsafe` block, function, impl,
   trait or extern block has a `// SAFETY:` comment above it — or, a
   function, an impl or a trait, a `# Safety` section in its documentation
-  — and a file that holds `unsafe` is one of the floors it names.
+  — and a file that holds an `unsafe` construct is one of the floors it
+  names, or a signature directory's, where a declaration is all it may
+  hold.  The lint reads the overlay's whole `std/src` (until plan 09-19,
+  `std/src/sys` alone).
 
 Every site is listed in `UNSAFE-AUDIT.md`; a new floor module is the
 owner's approval, as in `port/`.

@@ -1,22 +1,38 @@
 //! The unsafe policy of the r9 std overlay (Phase 9's D-08), held where
 //! the compiler's own lints cannot reach it.
 //!
-//! The overlay (`sys/src/libstd_r9/overlay/files/std/src/sys/…`) is
-//! compiled inside `std` by `-Zbuild-std`.  Its rustc lints are enforced
-//! since plan 09-07's repair: `std_build` lifts cargo's lint cap for the
-//! crate `std`, so a file's `#![forbid(unsafe_code)]` fails the build when
-//! it is broken (until then cargo's `--cap-lints allow` silenced
-//! everything — `09-07-LINTCAP.log`).  The kernel's other lock is clippy's
+//! The overlay (`sys/src/libstd_r9/overlay/files/std/src/…`) is compiled
+//! inside `std` by `-Zbuild-std`.  Its rustc lints are enforced since plan
+//! 09-07's repair: `std_build` lifts cargo's lint cap for the crate `std`,
+//! so a file's `#![forbid(unsafe_code)]` fails the build when it is broken
+//! (until then cargo's `--cap-lints allow` silenced everything —
+//! `09-07-LINTCAP.log`).  The kernel's other lock is clippy's
 //! `undocumented_unsafe_blocks`, every `unsafe` under a `SAFETY:`
 //! comment; that is not a rustc lint, and no clippy run reads a crate
 //! cargo rebuilds.  This module holds the overlay to the same two rules by
 //! reading its files, in `cargo xtask test`:
 //!
-//!   * a file that holds `unsafe` is one of the named floors (`FLOORS`);
-//!     every other file says `#![forbid(unsafe_code)]`;
+//!   * a file that holds an unsafe OPERATION is one of the named floors
+//!     (`FLOORS`): a block, an `unsafe impl`, an `unsafe trait` or an
+//!     extern block is the floor's alone;
+//!   * every other file says `#![forbid(unsafe_code)]`, by which rustc fails
+//!     the build on any `unsafe` in it — except under a directory that must
+//!     DECLARE an `unsafe fn` (an upstream trait's method, a public
+//!     signature).  `#![forbid(unsafe_code)]` rejects the declaration itself
+//!     ("declaration of an unsafe method"), and what a module's file says
+//!     reaches every submodule of it, so such files are kept under a named
+//!     signature directory (`SIGNATURES`; Phase 9's D-22, plan 09-19).
+//!     Every file under one says `#![deny(unsafe_op_in_unsafe_fn)]`, by
+//!     which rustc fails the build on an operation in a signature's body,
+//!     and this lint fails on any other `unsafe` construct there.  A
+//!     signature is no floor — no operation is under the directory — and a
+//!     directory joins the list as a reviewed act, as a floor is added;
 //!   * every `unsafe` block, function, impl, trait or extern block has a
 //!     `// SAFETY:` comment above it — or, a function, an impl or a trait,
 //!     a `# Safety` section in its documentation: clippy's rule.
+//!
+//! The root is the overlay's whole `std/src` (since plan 09-19, when
+//! `std/src/os/` joined `std/src/sys/`): every `.rs` file under it is read.
 
 use std::{
     ffi::OsStr,
@@ -24,11 +40,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The overlay's floor modules, relative to its `std/src/sys`: the files
-/// that may hold `unsafe` (UNSAFE-AUDIT's userland table).  A new one is
-/// the owner's approval, as in `port/`.
-pub const FLOORS: &[&str] =
-    &["alloc/r9.rs", "pal/r9/mod.rs", "pal/r9/raw.rs", "pal/r9/rt.rs", "thread_local/key/r9.rs"];
+/// The overlay's floor modules, relative to its `std/src`: the files that
+/// may hold an unsafe operation (UNSAFE-AUDIT's userland table).  A new one
+/// is the owner's approval, as in `port/`.
+pub const FLOORS: &[&str] = &[
+    "sys/alloc/r9.rs",
+    "sys/pal/r9/mod.rs",
+    "sys/pal/r9/raw.rs",
+    "sys/pal/r9/rt.rs",
+    "sys/thread_local/key/r9.rs",
+];
+
+/// The overlay's signature directories, relative to its `std/src`: the
+/// directories under which a file may declare an `unsafe fn` and hold no
+/// operation (the module's header).  A directory joins this list as a
+/// reviewed act, as a floor is added.
+pub const SIGNATURES: &[&str] = &["os/fd"];
 
 /// The kind of `unsafe` a construct is, as a finding names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +76,13 @@ impl Kind {
             Kind::Trait => "an unsafe trait",
             Kind::ExternBlock => "an unsafe extern block",
         }
+    }
+
+    /// Whether the construct is an operation: everything but a function's
+    /// signature, which the compiler checks the body of when the file
+    /// forbids the operation.
+    fn is_operation(self) -> bool {
+        !matches!(self, Kind::Function)
     }
 }
 
@@ -208,6 +242,12 @@ pub fn forbids_unsafe_code(source: &str) -> bool {
     source.lines().any(|line| line.trim() == "#![forbid(unsafe_code)]")
 }
 
+/// Whether a file says `#![deny(unsafe_op_in_unsafe_fn)]`: rustc then fails
+/// its build on an operation in an `unsafe fn`'s body.
+pub fn denies_op_in_unsafe_fn(source: &str) -> bool {
+    source.lines().any(|line| line.trim() == "#![deny(unsafe_op_in_unsafe_fn)]")
+}
+
 /// The overlay's files under `dir`, by their path below it (`/`-joined).
 pub fn files(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -226,36 +266,90 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// What the overlay breaks of its policy, a line per finding: a file that
-/// holds `unsafe` without being a floor, a floor that holds none, a file
-/// that is no floor and does not forbid `unsafe`, and every undocumented
-/// construct.  `dir` is the overlay's `std/src/sys`; empty is the policy
-/// kept.
-pub fn findings(dir: &Path) -> Vec<String> {
+/// The overlay's files under `dir` (`/`-joined paths below it) with their
+/// sources.
+pub fn sources(dir: &Path) -> Vec<(String, String)> {
+    files(dir)
+        .into_iter()
+        .map(|path| {
+            let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            let source = fs::read_to_string(&path).expect("an overlay file reads as UTF-8");
+            (name, source)
+        })
+        .collect()
+}
+
+/// Whether the file at `name` is under one of the signature directories.
+fn is_signature_file(name: &str) -> bool {
+    SIGNATURES.iter().any(|dir| name.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// What one overlay file breaks of its policy, a line per finding: the
+/// module header's rules.  `name` is the file's path below the overlay's
+/// `std/src`.
+pub fn file_findings(name: &str, source: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for path in files(dir) {
-        let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        let source = fs::read_to_string(&path).expect("an overlay file reads as UTF-8");
-        let sites = sites(&source);
-        let floor = FLOORS.contains(&name.as_str());
-        if floor && sites.is_empty() {
-            found.push(format!("{name}: a floor that holds no unsafe, and should forbid it"));
-        } else if !floor && !sites.is_empty() {
+    let sites = sites(source);
+    let floor = FLOORS.contains(&name);
+    let signature = is_signature_file(name);
+    let operation = sites.iter().find(|site| site.kind.is_operation());
+    if floor && operation.is_none() {
+        found.push(format!("{name}: a floor that holds no unsafe operation, and should forbid it"));
+    }
+    if signature {
+        // Under a signature directory a file declares and does not operate:
+        // rustc fails an operation in a signature's body, and any other
+        // construct is this lint's.
+        if let Some(site) = operation {
             found.push(format!(
-                "{name}:{}: {} in a file that is no floor",
-                sites[0].line,
-                sites[0].kind.name()
-            ));
-        }
-        if !floor && !forbids_unsafe_code(&source) {
-            found.push(format!("{name}: no `#![forbid(unsafe_code)]`"));
-        }
-        for site in undocumented(&source) {
-            found.push(format!(
-                "{name}:{}: {} without a `SAFETY:` comment",
+                "{name}:{}: {} under a signature directory, which declares and does not operate",
                 site.line,
                 site.kind.name()
             ));
+        }
+        if !denies_op_in_unsafe_fn(source) {
+            found.push(format!("{name}: no `#![deny(unsafe_op_in_unsafe_fn)]`"));
+        }
+    }
+    if !floor && !signature {
+        if let Some(site) = sites.first() {
+            found.push(format!(
+                "{name}:{}: {} in a file that is neither a floor nor under a signature directory",
+                site.line,
+                site.kind.name()
+            ));
+        }
+        if !forbids_unsafe_code(source) {
+            found.push(format!("{name}: no `#![forbid(unsafe_code)]`"));
+        }
+    }
+    for site in undocumented(source) {
+        found.push(format!(
+            "{name}:{}: {} without a `SAFETY:` comment",
+            site.line,
+            site.kind.name()
+        ));
+    }
+    found
+}
+
+/// What the overlay breaks of its policy, a line per finding, every file
+/// under `dir` — the overlay's `std/src`; empty is the policy kept.  A
+/// signature directory that declares no signature is named: its entry
+/// would then only loosen the rule.
+pub fn findings(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let files = sources(dir);
+    for (name, source) in &files {
+        found.extend(file_findings(name, source));
+    }
+    for dir in SIGNATURES {
+        let under = |name: &str| name.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'));
+        let declares = files.iter().any(|(name, source)| {
+            under(name) && sites(source).iter().any(|site| !site.kind.is_operation())
+        });
+        if !declares {
+            found.push(format!("{dir}: a signature directory that declares no unsafe fn"));
         }
     }
     found
@@ -299,6 +393,11 @@ mod tests {
         let pointers =
             "pub type Dtor = unsafe extern \"C\" fn(*mut u8);\nlet f: unsafe fn() = g;\n";
         assert!(sites(pointers).is_empty());
+        // A function's signature is the one construct that is no operation.
+        assert!(!Kind::Function.is_operation());
+        for kind in [Kind::Block, Kind::Impl, Kind::Trait, Kind::ExternBlock] {
+            assert!(kind.is_operation());
+        }
     }
 
     /// A `SAFETY:` comment directly above documents; blank lines, other
@@ -348,17 +447,140 @@ mod tests {
     /// `SAFETY:` words removed is not clean.
     #[test]
     fn the_overlay_keeps_its_policy() {
-        let sys = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../sys/src/libstd_r9/overlay/files/std/src/sys");
-        assert_eq!(findings(&sys), Vec::<String>::new());
-        let raw = fs::read_to_string(sys.join("pal/r9/raw.rs")).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sys/src/libstd_r9/overlay/files/std/src");
+        assert_eq!(findings(&root), Vec::<String>::new());
+        let raw = fs::read_to_string(root.join("sys/pal/r9/raw.rs")).unwrap();
         assert!(!undocumented(&raw.replace("SAFETY:", "safety")).is_empty());
+    }
+
+    /// The overlay's whole `std/src` is read, `os/` with `sys/`: the files
+    /// the policy names are among those under the root.
+    #[test]
+    fn the_root_is_the_whole_overlay() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sys/src/libstd_r9/overlay/files/std/src");
+        let names: Vec<String> = sources(&root).into_iter().map(|(name, _)| name).collect();
+        for floor in FLOORS {
+            assert!(names.contains(&floor.to_string()), "{floor} is not under the root");
+        }
+        for signature in SIGNATURES {
+            let under = format!("{signature}/");
+            assert!(
+                names.iter().any(|name| name.starts_with(&under)),
+                "no file is read under {signature}"
+            );
+        }
+        assert!(
+            names.iter().any(|name| name.starts_with("os/")),
+            "the overlay's os/ files are read: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("sys/fs/")),
+            "the overlay's sys/ files are read: {names:?}"
+        );
+    }
+
+    /// Under a signature directory (D-22) a file declares an `unsafe fn`
+    /// and operates not: `#![forbid(unsafe_code)]` would reject the
+    /// declaration itself, so every file there says
+    /// `#![deny(unsafe_op_in_unsafe_fn)]`, an operation in it is this lint's
+    /// finding, and a signature directory is told by its path.  Anywhere
+    /// else that is no floor an `unsafe` construct is a finding, a
+    /// signature as much as an operation; a floor that holds only
+    /// signatures is no floor.
+    #[test]
+    fn a_signature_directory_declares_and_does_not_operate() {
+        let signature = "/// # Safety\n/// The caller owns the descriptor.\npub unsafe fn from_raw(fd: i32) -> Self {\n    Self { fd }\n}\n";
+        let deny = "#![deny(unsafe_op_in_unsafe_fn)]\n";
+        assert!(file_findings("os/fd/owned.rs", &format!("{deny}{signature}")).is_empty());
+        // The module's own file declares nothing and says the same.
+        assert!(file_findings("os/fd/mod.rs", deny).is_empty());
+
+        assert_eq!(
+            file_findings("os/fd/owned.rs", signature),
+            ["os/fd/owned.rs: no `#![deny(unsafe_op_in_unsafe_fn)]`"]
+        );
+        let block = "#![deny(unsafe_op_in_unsafe_fn)]\n// SAFETY: said.\nunsafe {}\n";
+        assert_eq!(
+            file_findings("os/fd/owned.rs", block),
+            [
+                "os/fd/owned.rs:3: an unsafe block under a signature directory, which declares and does not operate"
+            ]
+        );
+        let both =
+            format!("#![deny(unsafe_op_in_unsafe_fn)]\n{signature}// SAFETY: said.\nunsafe {{}}\n");
+        assert_eq!(
+            file_findings("os/fd/raw.rs", &both),
+            [
+                "os/fd/raw.rs:8: an unsafe block under a signature directory, which declares and does not operate"
+            ]
+        );
+        let undocumented = "#![deny(unsafe_op_in_unsafe_fn)]\npub unsafe fn from_raw(fd: i32) -> Self { Self { fd } }\n";
+        assert_eq!(
+            file_findings("os/fd/raw.rs", &undocumented),
+            ["os/fd/raw.rs:2: an unsafe fn without a `SAFETY:` comment"]
+        );
+        assert_eq!(
+            file_findings("sys/fs/r9.rs", signature),
+            [
+                "sys/fs/r9.rs:3: an unsafe fn in a file that is neither a floor nor under a signature directory",
+                "sys/fs/r9.rs: no `#![forbid(unsafe_code)]`",
+            ]
+        );
+        let plain = "#![forbid(unsafe_code)]\n// SAFETY: said.\nunsafe {}\n";
+        assert_eq!(
+            file_findings("sys/fs/r9.rs", plain),
+            [
+                "sys/fs/r9.rs:3: an unsafe block in a file that is neither a floor nor under a signature directory"
+            ]
+        );
+        let floor_of_signatures = "/// # Safety\n/// x\npub unsafe fn f() {}\n";
+        assert_eq!(
+            file_findings("sys/pal/r9/rt.rs", floor_of_signatures),
+            ["sys/pal/r9/rt.rs: a floor that holds no unsafe operation, and should forbid it"]
+        );
+        let floor_with_a_block = "// SAFETY: x\nunsafe {}\n";
+        assert!(file_findings("sys/pal/r9/rt.rs", floor_with_a_block).is_empty());
+        // The directory is told by its path: a sibling spelled alike is no signature directory.
+        assert!(!is_signature_file("os/fdx/raw.rs"));
+        assert!(!is_signature_file("sys/os/fd/raw.rs"));
+    }
+
+    /// A signature directory that declares no signature is named across
+    /// its files, which no one file can show.
+    #[test]
+    fn a_signature_directory_is_named_when_no_file_under_it_declares() {
+        let dir = std::env::temp_dir().join(format!("overlay-lints-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/pal/r9")).unwrap();
+        fs::create_dir_all(dir.join("os/fd")).unwrap();
+        fs::write(dir.join("sys/pal/r9/rt.rs"), "// SAFETY: x\nunsafe {}\n").unwrap();
+        fs::write(dir.join("os/fd/mod.rs"), "#![deny(unsafe_op_in_unsafe_fn)]\n").unwrap();
+        fs::write(
+            dir.join("os/fd/raw.rs"),
+            "#![deny(unsafe_op_in_unsafe_fn)]\n/// # Safety\n/// x\npub unsafe fn f() {}\n",
+        )
+        .unwrap();
+        assert_eq!(findings(&dir), Vec::<String>::new());
+        fs::write(dir.join("os/fd/raw.rs"), "#![deny(unsafe_op_in_unsafe_fn)]\n").unwrap();
+        assert_eq!(findings(&dir), ["os/fd: a signature directory that declares no unsafe fn"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_floor_is_named_by_its_path() {
         for floor in FLOORS {
             assert!(floor.ends_with(".rs") && !floor.starts_with('/'), "{floor}");
+            assert!(floor.starts_with("sys/"), "{floor}: the root is the overlay's std/src");
         }
+        for signature in SIGNATURES {
+            assert!(!signature.starts_with('/') && !signature.ends_with('/'), "{signature}");
+            assert!(
+                signature.starts_with("os/"),
+                "{signature}: the floors are all under sys/, and a signature directory is no floor"
+            );
+        }
+        assert_eq!(SIGNATURES, &["os/fd"][..]);
     }
 }

@@ -74,11 +74,12 @@ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs,
 };
+use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use crate::sync::atomic::{
     AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use crate::sys::pal::{cvt, raw};
+use crate::sys::pal::{cvt, raw, rt};
 use crate::time::Duration;
 
 use super::each_addr;
@@ -974,6 +975,53 @@ impl fmt::Debug for UdpSocket {
 impl Drop for UdpSocket {
     fn drop(&mut self) {
         let _ = raw::close(self.fd);
+    }
+}
+
+// A socket's descriptor as `std::os::fd` has it (plan 09-19): the
+// conversation's data file for a stream and a UDP socket, its ctl for a
+// listener — borrowed and raw, and no more.  A conversation keeps more than
+// its descriptor (the number, the tree, the addresses), so the conversions
+// from and to `OwnedFd` are not offered for these (`os/fd/owned.rs`).
+impl AsFd for TcpStream {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        rt::borrowed(self, self.fd)
+    }
+}
+
+impl AsRawFd for TcpStream {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd as RawFd
+    }
+}
+
+impl AsFd for TcpListener {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        rt::borrowed(self, self.ctl)
+    }
+}
+
+impl AsRawFd for TcpListener {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.ctl as RawFd
+    }
+}
+
+impl AsFd for UdpSocket {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        rt::borrowed(self, self.fd)
+    }
+}
+
+impl AsRawFd for UdpSocket {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd as RawFd
     }
 }
 

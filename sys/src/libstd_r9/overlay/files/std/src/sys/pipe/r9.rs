@@ -16,7 +16,9 @@
 
 use crate::fmt;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
-use crate::sys::pal::{cvt, raw};
+use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use crate::sys::pal::{cvt, raw, rt};
+use crate::sys::{FromInner, IntoInner};
 
 /// One end of a pipe: its descriptor, closed when the end is dropped.
 pub struct Pipe {
@@ -101,5 +103,35 @@ impl fmt::Debug for Pipe {
 impl Drop for Pipe {
     fn drop(&mut self) {
         let _ = raw::close(self.fd);
+    }
+}
+
+// The descriptor as `std::os::fd` has it (plan 09-19), as `sys::fs`'s File
+// has it: a number the end keeps and closes, adopted and lent by the floor.
+impl AsFd for Pipe {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        rt::borrowed(self, self.fd)
+    }
+}
+
+impl AsRawFd for Pipe {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd as RawFd
+    }
+}
+
+impl IntoInner<OwnedFd> for Pipe {
+    fn into_inner(self) -> OwnedFd {
+        let fd = self.fd;
+        core::mem::forget(self);
+        rt::adopt(fd)
+    }
+}
+
+impl FromInner<OwnedFd> for Pipe {
+    fn from_inner(owned: OwnedFd) -> Pipe {
+        Pipe { fd: owned.into_raw_fd() as usize }
     }
 }

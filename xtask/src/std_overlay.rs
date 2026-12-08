@@ -1,6 +1,6 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: twenty-six exact-string
+//! r9's `std` is upstream `std` with a small overlay: twenty-seven exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
 //! dependency line selecting an r9 backend — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
@@ -38,7 +38,8 @@ pub struct Edit {
 /// futex-shaped primitives), the one of plan 09-10 (`std::time`), and the
 /// four of plan 09-11 (`std::process`, `std::io`'s pipes — and `std::env`'s
 /// arm with the module its iterator lives in), and the two of plan 09-12
-/// (`std::net`'s conversations, and the host's name).
+/// (`std::net`'s conversations, and the host's name), and the one of plan
+/// 09-19 (`std::os::fd`, upstream's module declared for r9).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -197,6 +198,14 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/net/hostname/mod.rs",
         anchor: "    all(target_os = \"windows\", not(target_vendor = \"win7\")) => {\n        mod windows;\n        pub use windows::hostname;\n    }\n",
         replacement: "    all(target_os = \"windows\", not(target_vendor = \"win7\")) => {\n        mod windows;\n        pub use windows::hostname;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        pub use r9::hostname;\n    }\n",
+    },
+    // `std::os::fd` (plan 09-19): upstream declares the module for the
+    // targets that have its `libc`; r9 declares it too, and its two halves
+    // are the overlay's own files over r9's floors (overlay/files/std/src/os/fd).
+    Edit {
+        file: "src/os/mod.rs",
+        anchor: "#[cfg(any(\n    unix,\n    target_os = \"hermit\",\n    target_os = \"trusty\",\n    target_os = \"wasi\",\n    target_os = \"motor\",\n    doc\n))]\npub mod fd;\n",
+        replacement: "#[cfg(any(\n    unix,\n    target_os = \"hermit\",\n    target_os = \"trusty\",\n    target_os = \"wasi\",\n    target_os = \"motor\",\n    target_os = \"r9\",\n    doc\n))]\npub mod fd;\n",
     },
 ];
 
@@ -398,7 +407,7 @@ mod tests {
         // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
         // 09-09's five, plan 09-10's one, plan 09-11's four, and plan
         // 09-12's two.
-        assert_eq!(EDITS.len(), 26);
+        assert_eq!(EDITS.len(), 27);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its

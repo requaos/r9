@@ -31,12 +31,13 @@ use crate::fmt;
 use crate::fs::TryLockError;
 use crate::hash::Hash;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
+use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::{Component, Path, PathBuf};
 use crate::sys::fs::common::NOT_FILE_ERROR;
 use crate::sys::os_str::Buf;
-use crate::sys::pal::{cvt, fd2path, named, raw, unsupported, unsupported_err};
+use crate::sys::pal::{cvt, fd2path, named, raw, rt, unsupported, unsupported_err};
 use crate::sys::time::{SystemTime, UNIX_EPOCH};
-use crate::sys::{AsInner, FromInner};
+use crate::sys::{AsInner, FromInner, IntoInner};
 use crate::time::Duration;
 
 // What std's own `fs` layer needs and the kernel gives as it is.
@@ -608,7 +609,10 @@ impl File {
         self.seek(SeekFrom::Current(0))
     }
 
-    /// `dup(2)`: the same open file, its offset shared.
+    /// `dup(2)`: another descriptor for the same open file, its offset as
+    /// it stood at the dup — on r9 a channel is a value (`port/src/dat.rs`,
+    /// `Chan::dup`), so the two offsets part after it, where Plan 9 would
+    /// keep the one.
     pub fn duplicate(&self) -> io::Result<File> {
         cvt(raw::dup(self.fd, -1)).map(|fd| File { fd, append: self.append })
     }
@@ -641,6 +645,41 @@ impl fmt::Debug for File {
 impl Drop for File {
     fn drop(&mut self) {
         let _ = raw::close(self.fd);
+    }
+}
+
+// The descriptor as `std::os::fd` has it (plan 09-19).  A `File` keeps its
+// descriptor as a number and closes it itself; the floor is what adopts the
+// number into an `OwnedFd` and what lends it as a `BorrowedFd`.
+impl AsFd for File {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        rt::borrowed(self, self.fd)
+    }
+}
+
+impl AsRawFd for File {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd as RawFd
+    }
+}
+
+impl IntoInner<OwnedFd> for File {
+    /// The descriptor's ownership leaves with this file: the file is not
+    /// dropped, so nothing closes the descriptor twice.
+    fn into_inner(self) -> OwnedFd {
+        let fd = self.fd;
+        core::mem::forget(self);
+        rt::adopt(fd)
+    }
+}
+
+impl FromInner<OwnedFd> for File {
+    /// A file over a descriptor somebody adopted: not an append handle.  The
+    /// `OwnedFd` is spent, its close moving to the file.
+    fn from_inner(owned: OwnedFd) -> File {
+        File { fd: owned.into_raw_fd() as usize, append: false }
     }
 }
 

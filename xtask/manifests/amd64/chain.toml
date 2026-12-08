@@ -233,6 +233,16 @@ path = "/amd64/bin/sdtest"
 source = "rust"
 from = "target/std/x86_64/sdtest.elf"
 
+# Plan 09-19's leg, its first section (STD-02): a std program over
+# `std::os::fd` — OwnedFd and BorrowedFd on the kernel's descriptors: a
+# File's number is the kernel's own, a clone a dup, a pipe's ends and a
+# child's streams through OwnedFd, IsTerminal, the sockets' descriptors.
+# Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/srvtest"
+source = "rust"
+from = "target/std/x86_64/srvtest.elf"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"
