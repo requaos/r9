@@ -964,18 +964,19 @@ makes the function `unsafe` and the body holds no operation).  Measured in the t
 
 | Overlay file | Unsafe blocks | Unsafe fns | Other | Its lock |
 |---|---|---|---|---|
-| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`; 31 since `09-11`: `exec` and `pipe`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`; 11 since `09-11`: `exec`; 12 since `09-16`: the naked `rfork_stack`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
-| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of; since `09-11` a child's fork and exec; since `09-16` the fork that starts a thread on the stack of its own) | 3 (17 since `09-08`; 19 since `09-11`; 18 since `09-16`: the trampoline's block went with it) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature; 4 since `09-16`: the naked trampoline is gone) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
-| `alloc/r9.rs` — dlmalloc over `brk` and, since `09-17`, a process's large buffers in one shared segment: the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary; 12 since `09-17`) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`; 3 since `09-17`: `Sync` for the arena's cell), 1 extern block (`_end`) | the same |
+| `pal/r9/raw.rs` — the syscall wire form: five naked `unsafe extern "C"` wrappers, the safe typed calls, `brk` | 7 (12 since `09-05`: the segattach family's wrappers; 22 since `09-07`: the file system's; 24 since `09-08`: `sleep` and `rendezvous`; 27 since `09-09`: `notify`, `noted` and the note handler's read of the kernel's message; 29 since `09-10`: `rdtsc` and the Tos's `cyclefreq`; 31 since `09-11`: `exec` and `pipe`; 35 since `09-19`: `bind`, `unmount`, `mount`, `rfork_here`) | 5 (4 naked, `brk`; 8 since `09-05`; 9 since `09-07`; 10 since `09-09`: the naked `note_handler`; 11 since `09-11`: `exec`; 12 since `09-16`: the naked `rfork_stack`; 13 since `09-19`: the naked `sys5`) | — | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `pal/r9/rt.rs` — the entry point in module assembly, the seed block read; since `09-08` the thread backend's raw half (the fork, the packet a join is made of; since `09-11` a child's fork and exec; since `09-16` the fork that starts a thread on the stack of its own) | 3 (17 since `09-08`; 19 since `09-11`; 18 since `09-16`: the trampoline's block went with it; 22 since `09-19`: `adopt`, `borrowed`, `stdio_fd`, `fork_under`) | 1 (`c_str`; 5 since `09-08`: the naked trampoline, its entry, the packet's free, `Thread::new` — `unsafe` by std's signature; 4 since `09-16`: the naked trampoline is gone) | 1 `global_asm!`; 2 unsafe impls since `09-08` (`Send`, `Sync`: the join packet) | every `unsafe` under a `SAFETY:` comment, by `cargo xtask test`'s overlay lints (since the repair below) |
+| `alloc/r9.rs` — dlmalloc over `brk` and, since `09-17`, a process's large buffers in one shared segment: the userland twin of `port`'s `globalalloc` | 5 (6 before the repair below: one block was unnecessary; 12 since `09-17`; 14 since `09-19`: `left_the_parent`) | 4 (`GlobalAlloc`'s methods) | 2 unsafe impls (`dlmalloc::Allocator`, `GlobalAlloc`; 3 since `09-17`: `Sync` for the arena's cell), 1 extern block (`_end`) | the same |
 | `pal/r9/mod.rs` — `init`, `cleanup` (std's signature); since `09-09` `Locked`, the spin lock the sync backend's waiter queue stands on | 0 (1 since `09-09`: the queue behind `Locked`, handed to the caller's closure) | 2 (4 since `09-11`: `setenv` and `unsetenv`, by std's signature) | 1 unsafe impl since `09-09` (`Sync` for `Locked<T>`, `T: Send`) | the same |
 | `thread_local/key/r9.rs` — the key protocol's `set`, `get`, `destroy`; since `09-08` the table each thread finds through its Tos page | 0 (10 since `09-08`) | 3 (4 since `09-08`: `run_dtors`) | — | the same |
 | `pal/r9/os.rs`, `pal/r9/r9err.rs`, `io/error/r9.rs`, `random/r9.rs`, `stdio/r9.rs`, `args/r9.rs`, `fs/r9.rs` (since `09-07`), `io/is_terminal/r9.rs` (since `09-07`), `thread/r9.rs` (since `09-08`), `futex.rs` and `waiters.rs` (since `09-09`), `time/r9.rs` (since `09-10`), `process/r9.rs` and its `waitmsg.rs`, `env/r9.rs`, `pipe/r9.rs` (since `09-11`), `net/connection/r9.rs` and `net/hostname/r9.rs` (since `09-12`) | 0 | 0 | — | forbid unsafe code |
+| Signature directories (since `09-19`, D-22): `os/fd/{mod,raw,owned}.rs` and `os/r9/{mod,fs}.rs` — `unsafe fn` declarations only, no operation | 0 | 8 (`os/fd/owned.rs` 2, `os/fd/raw.rs` 5, `os/r9/mod.rs` 1) | — | `#![deny(unsafe_op_in_unsafe_fn)]` + `xtask/src/overlay_lints.rs` (`SIGNATURES`) |
 
 **16 unsafe blocks, 15 unsafe fns, 2 unsafe impls, 1 extern block, 1 `global_asm!`**
 (21 and 18 since plan `09-05`; 31 and 19 since plan `09-07`, both below; 30 and 19 since
 the repair of 2026-12-04, below; 56 blocks, 24 fns and 4 impls since plan `09-08`, below;
 60 blocks, 25 fns and 5 impls since plan `09-09`, below; 66 blocks and 28 fns since
-plan `09-11`, below; 65 blocks and 28 fns since plan `09-16`, below; 72 blocks and 6 impls since plan `09-17`, below) —
+plan `09-11`, below; 65 blocks and 28 fns since plan `09-16`, below; 72 blocks and 6 impls since plan `09-17`, below; 82 blocks, 37 fns and 6 impls since plan `09-19`, below) —
 none of it in the kernel's counts: no kernel byte changed.  The floor modules are
 `raw`, `rt` and the allocator's.  D-08 named `raw`, `rt` and `tls`: the `tls` floor
 was not needed — the key table sits behind `std`'s own mutex and its operations
@@ -1035,7 +1036,10 @@ is compiled inside a crate cargo rebuilds:
   of the five named floors or fails; a floor that holds none fails; every other file
   says `#![forbid(unsafe_code)]` or fails; every `unsafe` block, function, impl, trait
   or extern block has a `// SAFETY:` comment above it — or, a function, an impl or a
-  trait, a `# Safety` section — or fails.  Six tests: the rule's cases, and the tree.
+  trait, a `# Safety` section — or fails.  Since plan 09-19 (D-22), the root is the
+  whole `std/src` and a third category — `SIGNATURES` (`os/fd`, `os/r9`) — may declare
+  `unsafe fn` signatures under `#![deny(unsafe_op_in_unsafe_fn)]` with zero unsafe
+  operations; no new floor module was added.
 
 What the lifted cap showed, and what was done (the overlay builds with no warning from
 `std` now):
@@ -1619,6 +1623,28 @@ that delta's (259, 203 and 35) nor the reconciliation table's, by the distance
 the paragraph below records, and this plan does not settle it either.  The
 record is the delta: +10, +8 and 0 in production, all of them in the two files
 named; the test-only parts unmoved.
+
+### Service-surface delta — `std::os::fd`, `std::os::r9`, the fork and `r9-9p` (Phase 9, 2026-12-08; `09-19`)
+
+No kernel byte changed (`git diff ba28971..3f6a2a2 -- port/ x86_64/ aarch64/ riscv64/ crypto/ ds/`
+is empty), so all kernel counts are unchanged.  Measured on `3f6a2a2` by the overlay scanner
+(`xtask/src/overlay_lints.rs`: `findings` empty, 0 undocumented sites):
+
+- **Existing floors (5, none added):** `sys/pal/r9/raw.rs` 31 -> 35 blocks (+4: `bind`,
+  `unmount`, `mount`, `rfork_here`) and 12 -> 13 unsafe fns (+1: naked `sys5`);
+  `sys/pal/r9/rt.rs` 18 -> 22 blocks (+4: `adopt`, `borrowed`, `stdio_fd`, `fork_under`);
+  `sys/alloc/r9.rs` 12 -> 14 blocks (+2: `left_the_parent` detaching the parent's shared
+  arena); `sys/pal/r9/mod.rs` (1/4/1) and `sys/thread_local/key/r9.rs` (10/4/0) unchanged.
+- **Signature directories (`SIGNATURES = ["os/fd", "os/r9"]`, D-22):** 0 unsafe
+  operations, 8 `unsafe fn` declarations (`os/fd/owned.rs` 2: `borrow_raw`, `from_raw_fd`;
+  `os/fd/raw.rs` 5: `FromRawFd::from_raw_fd` and four impls; `os/r9/mod.rs` 1: `fork`),
+  each file carrying `#![deny(unsafe_op_in_unsafe_fn)]` and a `# Safety` section.
+- **Overlay totals (28 files under `std/src`):** 82 unsafe blocks (+10),
+  37 unsafe fns (+9: +1 in `raw.rs`, +8 signatures), 6 unsafe
+  impls, 0 unsafe traits, 1 extern block, 1 `global_asm!`.
+- **Userland crates outside the overlay:** `examples/r9-9p` is `#![forbid(unsafe_code)]`
+  (0 sites); `examples/srvtest` holds 4 unsafe blocks (calling `fork` ×2, `borrow_raw`,
+  `from_raw_fd`).
 
 ## ds/ and crypto/ (Phase 3)
 

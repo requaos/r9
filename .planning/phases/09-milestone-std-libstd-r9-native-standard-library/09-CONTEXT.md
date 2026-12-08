@@ -9,6 +9,9 @@ decision (D-21): r9-built programs are ELF64, and the kernel loads them
 itself (plan 09-18, STD-K06).  The decisions and the paragraphs below
 that name the converter, or `a.out` as the only format, say what was
 true when they were gathered.
+**Amended 2026-12-08** — plan 09-19's four defaults and D-22 (the
+overlay lint's signature directories: `std/src/os/fd` and `std/src/os/r9`,
+no new floor module).
 
 Research: `09-RESEARCH.md` beside this file (four read-only passes over
 `main` at `b557cad`, and a `std` program built in scratch and booted on
@@ -317,6 +320,25 @@ their own plans, after.  Plan 09-18 is a leading plan like D-02's five
 (`09-18-ELF64-DIFF.patch`), as `port`'s rule is — landed 2026-12-07 at the
 owner's word.  B runs while A's diff waits, since it touches no kernel
 byte; C after both are on `main`.
+
+**D-22 — Signature directories in the overlay lint, and plan 09-19's four defaults.**
+*(Approved via plan 09-19 on 2026-12-08; built on `plan-09-19-os-fd`.)*
+`std::os::fd` must declare upstream's `unsafe fn` signatures (`FromRawFd::from_raw_fd`,
+`BorrowedFd::borrow_raw`), and `std::os::r9::fork` declares its own — whose bodies hold
+no unsafe operation.  The plan proposed `#![forbid(unsafe_code)]` on those files, but
+rustc rejects an `unsafe fn` declaration itself under `forbid(unsafe_code)`, and a
+module file's attribute reaches submodules.  `xtask/src/overlay_lints.rs` instead
+widens its root from `std/src/sys` to `std/src` and defines `SIGNATURES` (`os/fd` and
+`os/r9`): no unsafe operation (`block`, `unsafe impl`, `unsafe trait`, `extern` block)
+may appear there; every file under a signature directory says
+`#![deny(unsafe_op_in_unsafe_fn)]`, so rustc proves every body holds no unsafe
+operation; and a signature directory declaring no signature fails the lint, reviewed
+like `FLOORS`.  No new floor module is added (`FLOORS` remains the five).  The plan's
+other three defaults stand as built: `fork` takes a closure `FnOnce() -> !` (`rt::fork_under`,
+detaching the parent's shared arena via `alloc::left_the_parent()`), `r9-9p` is a
+`#![forbid(unsafe_code)]` std crate beside `cmdlib` (socket types get `AsFd`/`AsRawFd`
+alone), and `post_service` is the donor's `postfd` (0600, `OCEXEC|ORCLOSE`, returning
+the posting `File`, decimal digits alone).
 
 ## Specific Ideas
 

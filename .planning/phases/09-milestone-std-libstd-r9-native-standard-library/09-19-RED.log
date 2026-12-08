@@ -1,0 +1,108 @@
+Plan 09-19 — the RED, mutations, live kernel findings and the detached-thread reading
+=====================================================================================
+
+Kept with the plan's summary (`09-19-SUMMARY.md`).  Every excerpt below was read
+verbatim from its saved evidence file under `target/ap-debug/p9-19/` (checked by
+`apply-09-19-records.py`).  No mutation was committed; each was applied, built,
+caught and restored cleanly, followed by a green clean control.
+
+== 1. Compile-time RED on `main` at `ba28971` (before `std::os::fd` and `std::os::r9`)
+
+Evidence: `target/ap-debug/p9-19/red-s1-compile.log` — a scratch program importing
+`std::os::fd::{AsFd, AsRawFd, OwnedFd}` and `std::os::r9::{MountFlags, bind, post_service}`,
+built by `cargo xtask std --arch x86-64 --program red0919` against `ba28971`'s overlay
+(exit status 1):
+
+    error[E0432]: unresolved import `std::os::fd`
+    error[E0432]: unresolved import `std::os::r9`
+    error[E0599]: no method named `as_fd` found for struct `File` in the current scope
+    error[E0599]: no method named `as_raw_fd` found for struct `File` in the current scope
+    error: could not compile `red0919` (bin "red0919") due to 4 previous errors
+
+== 2. Step 3 arena hazard mutation (`left_the_parent()` removed from `rt::fork_under`)
+
+Evidence: `target/ap-debug/p9-19/mut-left-the-parent/serial.log` — `crate::sys::alloc::left_the_parent()`
+commented out in `sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs`, rebuilt and booted
+under KVM.  The child's large buffer (0xcd) landed in free pages of its parent's shared segment
+that the parent's table still marked unwritten, and the parent's next zeroed large buffer came
+back carrying them:
+
+    srvtest: ok fork-child-is-waited
+    srvtest: a large buffer filled before the fork is whole after the child (true), and one taken zeroed after it holds zeros (false); the child's own, of a segment of its own, ended in cd
+    srvtest: FAIL fork-arenas-apart: the child's last byte cd, its end Some(Some(0)); the buffer kept whole true, the fresh one zeros false
+
+With `left_the_parent()` in place (step 3, `ce15ec9`), the child detaches its parent's segment and
+attaches one of its own; the parent's zeroed buffer holds zeros and the kernel releases the
+child's segment at its exit (`shared segment 1.2: released, pages 1024, frames back 1024`).
+
+== 3. Step 4 `r9-9p` oracles and eleven mutations (against Harvey's C as compiled)
+
+Evidence: `target/ap-debug/p9-19/oracle/compare-final.out` (516,929 codec cases, 0 differences),
+`target/ap-debug/p9-19/oracle/lib9p/run4/compare.out` (64,190 serve conversations,
+0 differences: 48,600 to end of file, 15,469 deaths — 13,163
+`aborted` and 2,306 `assert(0)` — 4 reads under msize < 24,
+91 faults, 26 self-flushes), `mut-codec-*/` and
+`oracle/lib9p/mut-srv-*/`.
+
+Codec mutations (unit tests failed / oracle differences):
+  - swapped byte order: 12 unit / 2,624 oracle (`mut-codec-swapped-byte-order/`)
+  - size off by one: 11 unit / 2,531 oracle (`mut-codec-size-off-by-one/`)
+  - exact-consumption check dropped: 1 unit / 44,215 oracle (`mut-codec-exact-consumption-dropped/`)
+  - one-read framing: 1 unit / 0 oracle (`mut-codec-one-read-framing/`)
+
+Serve mutations (unit tests failed / oracle differences; clean control: 49 passed, 0 failed, 0 differences):
+  - a fid attached in its own name forgotten as its afid: 2 unit / 7,409 oracle (`oracle/lib9p/mut-srv-afid-is-itself-forgotten/`)
+  - a read's room under a small msize: 2 unit / 9 oracle (`oracle/lib9p/mut-srv-read-room-under-a-small-msize/`)
+  - a Tattach onto a fid that exists: 2 unit / 3,769 oracle (`oracle/lib9p/mut-srv-a-duplicate-fid-is-attached-over/`)
+  - a Tauth onto a fid that exists: 2 unit / 1,025 oracle (`oracle/lib9p/mut-srv-a-duplicate-fid-is-authenticated-over/`)
+  - the end handing no fid back: 6 unit / 11,789 oracle (`oracle/lib9p/mut-srv-the-end-hands-no-fid-back/`)
+  - an empty wstat record read as a bad directory: 2 unit / 53 oracle (`oracle/lib9p/mut-srv-an-empty-wstat-record-is-a-bad-directory/`)
+  - the open mode printed in hex: 3 unit / 7,122 oracle (`oracle/lib9p/mut-srv-the-open-mode-in-hex/`)
+
+== 4. Step 5 five guest mutations (KVM scratch boots) and clean control
+
+Evidence: `target/ap-debug/p9-19/mut-g-*/{verdict,serial.log}` and `s5-after-muts/verdict`.
+Each mutation changed the file's SHA-256, rebuilt the chain image (`image rc=0`), ran
+`/bin/srvtest` under KVM, failed its named check, and restored the original SHA-256:
+
+  - `OwnedFd::drop` without `close` (`mut-g-owned-drop-no-close`):
+    srvtest: FAIL fd-dropped-owned-is-closed: open 3 and 5, dropped 3, the next open 6: a dropped OwnedFd left its slot taken
+  - `BorrowedFd::try_clone_to_owned` returning the same number (`mut-g-owned-try-clone-same-fd`):
+    srvtest: FAIL fd-owned-clone-is-dup: fds 3 and 3, reading `12` and `34` after `0`: a clone is another number, made at the original's offset, that then goes its own way
+  - `post_service` without `ORCLOSE` (`mut-g-post-no-orclose`):
+    srvtest: FAIL ns-post-service: the posting gone and its clone alive, /srv lists srvtest: true
+  - `post_service` with a trailing newline (`mut-g-post-newline`):
+    srvtest: FAIL ns-post-service: post_service: devsrv: not an fd number (os error 7)
+  - `ns_bind_after` under `MountFlags::MREPL` (`mut-g-bind-mrepl`):
+    srvtest: FAIL ns-bind-after: devsd: no block device bound (os error 5)
+
+Clean control after all five restores (`s5-after-muts/verdict`):
+    driver rc=0 55s :: 28 ok lines; srvtest: PASS 28 checks;
+
+== 5. Three kernel findings pinned live in the std gate (`3f6a2a2`)
+
+Evidence: `/home/req/code/r9/target/ap-debug/e-quick/names/kcommit-09-19-s5.out.std-kvm.log` (KVM, 323 stages; identical in TCG, 323 stages):
+
+    srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists 12 names, the storage device's among them: []
+    srvtest: unmount(/srv/srvtest, /mnt) says `unmount: name not in union (os error 6)`; /mnt/hello is still the service's: Ok(true)
+    srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: no
+    std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (three kernel findings pinned as the kernel has them: a union directory lists its head alone, a mount leaves only by its point, and the kernel keeps its end of a mounted pipe past the unmount), none failed
+
+== 6. Detached-thread scratch reading for plan 06-01 (not staged)
+
+Evidence: `target/ap-debug/p9-19/detach-probe/serial.log` — a 25-line scratch probe spawning a
+detached `std::thread` that sleeps 400 ms x 5, allocates on the shared heap and writes
+`/tmp/detach-alive`, while `main` returns as soon as the thread has started:
+
+    detach-probe: thread started, tid-view pid=9
+    detach-probe: main pid=8 returning now
+    process 8 exited: ""
+    % detach-probe: tick 1/5 alive (byte=1)
+    detach-probe: tick 5/5 alive (byte=5)
+    detach-probe: thread finishing; write=Ok(())
+    process 9 exited: ""
+    detached thread lived 2s past main
+
+A detached `std::thread` outlives `main` on r9: `main` exited and `rc` returned its `% ` prompt
+while the detached thread completed all five ticks, wrote `/tmp/detach-alive`, and exited cleanly
+with zero heap residue (2,400,256 bytes before and after).

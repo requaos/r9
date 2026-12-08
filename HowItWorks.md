@@ -257,9 +257,9 @@ overlay:
 - **The target** (`sys/src/libstd_r9/targets/x86_64-unknown-r9.json`):
   `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
   panic abort, no native thread-local storage, an SSE userland.
-- **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/sys/…`): the r9
+- **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/{os,sys}/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  twenty-six exact-string edits to `std`'s dispatch files, each a
+  twenty-eight exact-string edits to `std`'s dispatch files, each a
   `cfg_select!` arm selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
@@ -470,6 +470,25 @@ overlay:
   `/bin/alloctest` (twelve checks), after the network leg; its readings
   of the kernel's frames are `#c/swap`'s `user` line, which counts every
   frame not free, a page-table page with its page.
+- **Descriptors, the name space, the fork and `r9-9p`** (`os/fd`, `os/r9`,
+  `examples/r9-9p`, plan 09-19): `std::os::fd` provides upstream's
+  `OwnedFd`, `BorrowedFd` and conversion traits over the kernel's
+  descriptor numbers (a `dup` is a value copy of `Chan`, so offsets part
+  after `try_clone`); `std::os::r9` exposes `bind`, `unmount`, `mount`
+  (via a five-argument syscall wrapper), `rfork_self` (`RFPROC` stripped),
+  `post_service` (the donor's `postfd`: `/srv/<name>`, 0600, `OCEXEC|ORCLOSE`,
+  decimal digits alone), `OpenOptionsExt`/`PermissionsExt`, and
+  `fork`/`wait`/`WaitMsg` — `fork` takes a closure `FnOnce() -> !`, and
+  the child detaches its parent's shared allocator arena via
+  `alloc::left_the_parent()` before any child code runs.  `os/fd` and
+  `os/r9` are the overlay lint's two signature directories (D-22: `unsafe
+  fn` declarations under `#![deny(unsafe_op_in_unsafe_fn)]`, no unsafe
+  operations, no new floor module).  `examples/r9-9p` is a
+  `#![forbid(unsafe_code)]` library beside `cmdlib` implementing the
+  9P2000 message codecs, stat records, framing and a synchronous `serve`
+  loop over `Handler`, pinned against Harvey's C as compiled.  The gate's
+  leg is `/bin/srvtest` (leg 4k, 28 checks), mounting a Rust 9P server
+  on `/mnt` and reading and writing 64 KiB each way through `std::fs`.
 - **A port's shape** (2026-12-06, the backport plan's Initiative 3): a
   userland tool is a pure core and a thin shell.  The core is
   `src/lib.rs` — ordinary `std` over the readers and writers it is

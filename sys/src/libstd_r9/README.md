@@ -115,9 +115,10 @@ pinned as it has it and named in the leg: a dup is a value copy of the
 channel (`port/src/dat.rs`, `Chan::dup`), so the copy begins where the
 original stood and the two offsets part after it, where Plan 9 keeps the
 one; `#d/N` is that same dup, as the donor's dup(3) says.  The example
-`srvtest` is the gate's leg: the fork's two checks open it, these ten
-come next, and the name space's ten after (22 so far); a service posted
-and mounted follows with the plan's next steps.
+`srvtest` is the gate's leg (leg 4k of the x86_64 std gate, 28 checks):
+the fork's two checks open it, these ten come next, the name space's ten
+after, and six for a Rust 9P server over `r9-9p` posted at `/srv/srvtest`
+and mounted on `/mnt`, exercised through `std::fs` (64 KiB each way).
 
 **The name space (plan 09-19, STD-02).**  `std::os::r9` is r9's own
 platform module, as `std::os::unix` is unix's — declared for r9 by the

@@ -106,8 +106,8 @@ r9/
 │       ├── README.md           # the overlay's design and build recipe
 │       ├── targets/x86_64-unknown-r9.json
 │       ├── ld/x86_64-r9-user.ld
-│       ├── overlay/files/std/src/sys/   # path-for-path with std's tree: pal/r9/{raw,rt,mod,os,r9err}.rs alloc/r9.rs args/r9.rs io/error/r9.rs random/r9.rs stdio/r9.rs thread_local/key/r9.rs
-│       └── examples/            # one Cargo project each: 17 programs and the library `cmdlib`; 8 are RAW programs under `#![no_std]` (bigblock, elftest, perfbench, sdtest, segshare, segtest, semrace, swapstress)
+│       ├── overlay/files/std/src/       # path-for-path with std's tree: os/{fd,r9}/ (signature dirs) and sys/ (pal/r9, alloc, fs, thread, sync, time, process, env, pipe, net, …; 28 overlay edits)
+│       └── examples/            # one Cargo project each: 18 programs and the two libraries `cmdlib` and `r9-9p`; 8 are RAW programs under `#![no_std]` (bigblock, elftest, perfbench, sdtest, segshare, segtest, semrace, swapstress)
 │
 ├── gates/                      # expect drivers (the gate legs)
 │   ├── x86_64/                 # smoke-r9, smoke-r9-net, smoke-r9-auth, cpu-bringup, services-r9, tier1-r9, churn-r9, smp-stress, mem-pressure, stress-r9, netsoak-r9, large-memory, drawterm-gate, std-r9, sd-r9 (.expect)
@@ -151,7 +151,7 @@ r9/
 
 **`xtask/manifests/<objtype>/`:**
 - Purpose: declarative image membership. `schema = 1`, `arch`, `image`, then `[[dir]]`, `[[file]]` (`path`, `source = "harvey" | "rust"`, `from`, `mode`), `[[library]]`; every file maps to a tree file by sha256 and an unmatched entry fails.
-- Key files: `xtask/manifests/amd64/chain.toml` (the image every x86_64 shell gate boots; carries 17 `rust` members — `rhello` and `segtest` the first, `sdtest` of plan 13-01 the latest), `xtask/manifests/amd64/cpu.toml` (the `cargo xtask gate` image).
+- Key files: `xtask/manifests/amd64/chain.toml` (the image every x86_64 shell gate boots; carries 18 `rust` members — `rhello` and `segtest` the first, `srvtest` of plan 09-19 the latest), `xtask/manifests/amd64/cpu.toml` (the `cargo xtask gate` image).
 
 **`gates/<arch>/` and `nix/gates/`:**
 - Purpose: `gates/<arch>/<name>.expect` is the test (spawn QEMU, type, assert markers, exit 0/1/2); `nix/gates/<name>.sh` is the launcher (check env contract, assemble image, compose ISO, run the driver). One launcher per flake `apps.<system>.boot-r9-<name>`.
