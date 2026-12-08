@@ -2,7 +2,8 @@
 
 **Gathered:** 2026-11-29
 **Decided:** 2026-11-29 — the owner answered all fifteen questions below
-(D-01 to D-15); the plans come next.  One decision reaches beyond this
+(D-01 to D-15); the plans come next.  D-16 is the owner's word of
+2026-12-08, at plan 06-01's landing.  One decision reaches beyond this
 phase: the Rust std for r9 (Phase 9's `libstd_r9`) is built FIRST, and
 factotum is its first consumer (D-03).
 
@@ -202,6 +203,14 @@ a TPHT entry inline, and `ClientSet`'s Roaring variant a pointer.
 **D-15 — The `port/src` diff-first rule is waived again for this phase**,
 as in Phase 5 (its D-30, D-32): an owner stop after each wave and before
 any push, where the owner reviews the cumulative `port/src` diff.
+
+**D-16 — `USER-05` stays unticked until `aarch64`.**  *(The owner,
+2026-12-08, at plan 06-01's landing: "Leave `USER-05` unticked until
+`aarch64`".)*  The Rust factotum replaces Harvey's on x86_64's four
+images by plan 06-01; aarch64's `bootfs` and `swap` images still stage
+the C binary, and they take the Rust one once the std reaches aarch64
+(Phase 9's plan 09-14).  Until then the requirement carries its
+progress note and no tick.
 
 **Carried, not re-asked:** Phase 4's D-27 (the class in its own byte;
 D-07 names it) and its D-16 (behind the seam until D-03's factotum);

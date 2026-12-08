@@ -4,8 +4,24 @@
 `plan-06-01-factotum` over `main` at `2dd55ae` (`origin/main` = `2dd55ae`):
 four implementation commits (`28197eb` to `286887b`) plus these records, touching
 **no kernel byte** (`git diff 2dd55ae..286887b -- port/ x86_64/ aarch64/ riscv64/ crypto/ ds/`
-is empty).  Not yet landed on `main` and not pushed (awaiting the owner's word).
-`aarch64` stays on Harvey's C binary until plan `09-14` brings `libstd_r9` to `aarch64`.
+is empty).  Landed and pushed the same day at the owner's word (below).
+`aarch64` stays on Harvey's C binary until plan `09-14` brings `libstd_r9` to `aarch64`;
+`USER-05` stays unticked until then (the owner's word).
+
+**Landed (2026-12-08).**  At the owner's word ("land factotum branch onto main and push"): `main`
+fast-forwarded cleanly from `2dd55ae` to `afdfa67` — all five commits (`28197eb` to `afdfa67`)
+keeping their hashes, zero kernel bytes changed — and pushed to `origin/main`
+with these landing records.  By the owner's word the landing pass (`verify-all.sh`)
+is not run at this landing: it runs "after the four Phase 13 deferred kernel fixes
+land", whose landing and push are the owner's standing word ("Don't ask for my
+approval to land the four deferred kernel fixes into main and pushing").  What stands
+for the landed tip: every commit checked from a clean worktree (the table below), the
+eight live gates on `286887b` (`s4-clean/verdict.txt`: `cargo xtask gate` KVM 210 s and
+TCG 218 s, `auth` 60 s, `services` 27 s, `tier1` 12 s,
+`smoke` 78 s, `std` 162 s KVM and 262 s TCG, 340 stages each), and
+the records commit `afdfa67` alone from a clean worktree (`cargo xtask check` rc=0, the host
+suite 1824/0/4, clippy IDENTICAL ×4; it changes no byte a gate builds).  `USER-05` stays
+unticked until `aarch64` (the owner: "Leave `USER-05` unticked until `aarch64`").
 
 ## Commits on `plan-06-01-factotum` (over `main` at `2dd55ae`)
 
