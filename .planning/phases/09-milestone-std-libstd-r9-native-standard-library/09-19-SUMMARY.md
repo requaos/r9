@@ -5,7 +5,9 @@
 one records commit behind `main`, unpushed): five implementation commits
 (`10794b4` to `3f6a2a2`) plus these records, touching **no kernel byte** (`git diff
 ba28971..3f6a2a2 -- port/ x86_64/ aarch64/ riscv64/ crypto/ ds/` is empty).
-Waiting for the owner's word to land on `main`; nothing pushed without a word.
+Landed and pushed the same day at the owner's word (below).
+
+**Landed (2026-12-08).**  At the owner's word ("land it and then push"): `main` fast-forwarded cleanly from `ba28971` to `256908f` — all six commits (`10794b4` to `256908f`) keeping their hashes, zero kernel bytes changed.  The full landing pass (`verify-all.sh` on `256908f` from clean worktree `wt-land-1301`, clippy baseline `ba28971`): 6 of 6 commits checked and built four ways (warnings `26/41/38/45`); clippy IDENTICAL ×4; host suite 1804/0/4 (`test-user`: cmdlib 21, rhello 8 + shell, wc 14 + shell, r9-9p 48); aarch64 host tests 124/0 and 147/0; both boot-tests (`q35cpu` 3 s, `virtpanic` 16 s); quick gate under KVM (180 s) and TCG (186 s); std gate 323 stages under KVM (172 s) and TCG (211 s); all 16 flake gates green (`sd-x64` 40 s, `sd-high-frames-x64` 41 s, `sd` aarch64 94 s); plus both swap gates green on `3f6a2a2` (`x64-swap` 42 s, `a64-swap` 68 s).  Pushed to `origin/main` with these landing records (including `ba28971`).  Next plan: Phase 6 plan 06-01 (factotum).
 
 ## Commits on `plan-09-19-os-fd` (over `main` at `ba28971`)
 

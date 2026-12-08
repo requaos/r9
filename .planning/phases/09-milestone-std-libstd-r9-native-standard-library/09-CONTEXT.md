@@ -322,7 +322,7 @@ owner's word.  B runs while A's diff waits, since it touches no kernel
 byte; C after both are on `main`.
 
 **D-22 — Signature directories in the overlay lint, and plan 09-19's four defaults.**
-*(Approved via plan 09-19 on 2026-12-08; built on `plan-09-19-os-fd`.)*
+*(Approved via plan 09-19 on 2026-12-08; landed on `main` 2026-12-08 at the owner's word, `10794b4`..`256908f`.)*
 `std::os::fd` must declare upstream's `unsafe fn` signatures (`FromRawFd::from_raw_fd`,
 `BorrowedFd::borrow_raw`), and `std::os::r9::fork` declares its own — whose bodies hold
 no unsafe operation.  The plan proposed `#![forbid(unsafe_code)]` on those files, but
