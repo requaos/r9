@@ -1,7 +1,7 @@
-//! `srvtest` — `std::os::fd` over the kernel's descriptors (plan 09-19,
-//! STD-02), the std gate's service leg.  The leg grows with the plan's
-//! steps: the name space, the fork and a service posted and mounted
-//! follow.
+//! `srvtest` — `std::os::fd` over the kernel's descriptors, and
+//! `std::os::r9` over its name space (plan 09-19, STD-02), the std gate's
+//! service leg.  The leg grows with the plan's steps: the fork and a
+//! service posted and mounted follow.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `srvtest: ok <name>`.  The first failure ends the program —
@@ -10,8 +10,8 @@
 //! so a check that did not run cannot pass unseen.
 //!
 //! The venue is the guest's own: the gate has mounted an in-memory 9P
-//! file server on /tmp (ramfs, run bare) and bound the kernel's network
-//! device at /net with the loopback medium before the program runs.
+//! file server on /tmp (ramfs, run bare) and given the kernel's network
+//! device the loopback medium before the program runs.
 //!
 //! What is checked — `std::os::fd`, r9's copy of upstream's module:
 //!
@@ -41,18 +41,54 @@
 //!     a stream's data, a socket's data — and a clone of the listener's
 //!     that goes does not close it.
 //!
+//! And — `std::os::r9`, r9's own module.  The name space is rc's too (a
+//! process shares it with the one that forked it), so every check leaves
+//! it as it found it:
+//!
+//!   * a thread's descriptor is the family's, and after `rfork_self(RFFDG)`
+//!     there it is the thread's alone: `#d/N` of a number it opened opens
+//!     here no more;
+//!   * after `rfork_self(RFNAMEG)` there, a bind the thread makes is not
+//!     in this process's name space;
+//!   * the bind leg the storage gate handed on to this plan (`#S` after
+//!     `/dev`): `/dev/sdctl` opens through the union, and `/dev` lists
+//!     the head alone — the finding deferred from plan 13-01, named here
+//!     as the kernel has it — and the bind leaves by its name;
+//!   * what `bind` and `unmount` refuse, in the kernel's words;
+//!   * a service posted — the donor's `postfd`: a file of `/srv` at 0600
+//!     that is the descriptor's file to a client, kept by a dup of the
+//!     posting and gone with the last of them; and what it refuses;
+//!   * `OpenOptionsExt` and `PermissionsExt`: a new file's mode, the
+//!     remove-on-close of `/env`'s files, and close-on-exec — a child's
+//!     copy of the file goes at its exec;
+//!   * what `mount` refuses before any file server answers, in the
+//!     kernel's words.
+//!
 //! No typed line of the gate's contains `=` (rc's own word delimiter;
 //! rhello's head says it at length).  The program's own lines may.
 
 use std::fmt::Display;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::r9::{MountFlags, Rfork, bind, mount, post_service, rfork_self, unmount};
+use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::{Arc, Barrier, mpsc};
+use std::thread;
 
 /// One check's outcome: `Err` is what the gate reads.
 type R = Result<(), String>;
+
+/// A thread's outcome: its panic is a failure of its own.
+fn joined(thrown: thread::JoinHandle<R>) -> R {
+    match thrown.join() {
+        Ok(answer) => answer,
+        Err(_) => Err("the thread panicked".into()),
+    }
+}
 
 /// The file the descriptor checks read: `/tmp`, the ramfs tree.
 const FD_FILE: &str = "/tmp/srvtest.fd";
@@ -65,9 +101,36 @@ fn go<T>(r: io::Result<T>) -> Result<T, String> {
     r.map_err(|e| e.to_string())
 }
 
+/// Any `Result` whose error says itself, as a check's outcome.
+fn said<T, E: Display>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| e.to_string())
+}
+
 /// `Ok` when `ok`, else the reason.
 fn want(ok: bool, reason: impl Display) -> R {
     if ok { Ok(()) } else { Err(reason.to_string()) }
+}
+
+/// A call refused in the kernel's words: the line says them, and the
+/// check is that they carry `words`.
+fn refuses<T>(r: io::Result<T>, words: &str, what: &str) -> R {
+    match r {
+        Ok(_) => Err(format!("{what} was not refused")),
+        Err(err) => {
+            println!("srvtest: {what}: {err}");
+            want(err.to_string().contains(words), format!("`{err}` does not carry `{words}`"))
+        }
+    }
+}
+
+/// The names under `dir`, in order.
+fn listing(dir: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for entry in go(fs::read_dir(dir))? {
+        out.push(go(entry)?.file_name().to_string_lossy().into_owned());
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// The file written anew.
@@ -314,9 +377,326 @@ fn fd_sockets() -> R {
     )
 }
 
+// The name space: `std::os::r9`.  A process shares its name space and its
+// descriptor table with the processes it forked and was forked by without
+// a flag between them — rc's children share rc's — so every check leaves
+// both as it found them.
+
+/// What a thread opened, with the thread still holding it — the caller
+/// looks, then lets the thread go at their barrier and joins it — or the
+/// thread's own words when it ended without saying.
+fn opened(
+    rx: mpsc::Receiver<RawFd>,
+    opener: thread::JoinHandle<R>,
+) -> Result<(RawFd, thread::JoinHandle<R>), String> {
+    match rx.recv() {
+        Ok(n) => Ok((n, opener)),
+        Err(_) => match opener.join() {
+            Ok(Err(why)) => Err(why),
+            _ => Err("the thread ended without saying what it opened".into()),
+        },
+    }
+}
+
+/// A thread's descriptor is the family's: what a thread opens, this
+/// process reaches by its number.  (The control for the check after.)
+fn ns_thread_fd_is_the_familys() -> R {
+    let (tx, rx) = mpsc::channel();
+    let held = Arc::new(Barrier::new(2));
+    let there = Arc::clone(&held);
+    let opener = thread::spawn(move || -> R {
+        let opened = go(File::open("/dev/null"))?;
+        said(tx.send(opened.as_raw_fd()))?;
+        there.wait();
+        Ok(())
+    });
+    let (n, opener) = opened(rx, opener)?;
+    let here = File::open(format!("#d/{n}")).is_ok();
+    held.wait();
+    joined(opener)?;
+    println!("srvtest: a thread opened fd {n}, and #d/{n} opens here: {here}");
+    want(here, format!("a thread's descriptor {n} is not this process's"))
+}
+
+/// After `rfork_self(Rfork::RFFDG)` in a thread, its table is its own: a
+/// descriptor it opens there is not this process's.  The thread opens
+/// until its table is nearly full — the kernel's holds 32 (`MAX_FDS`) — so
+/// the number it reaches is far above this process's open ones.
+fn ns_rfork_fdg() -> R {
+    let (tx, rx) = mpsc::channel();
+    let held = Arc::new(Barrier::new(2));
+    let there = Arc::clone(&held);
+    let opener = thread::spawn(move || -> R {
+        rfork_self(Rfork::RFFDG).map_err(|e| format!("rfork_self(RFFDG) in a thread: {e}"))?;
+        let mut opened = Vec::new();
+        loop {
+            opened.push(go(File::open("/dev/null"))?);
+            if opened.last().unwrap().as_raw_fd() >= 24 {
+                break;
+            }
+        }
+        let n = opened.last().unwrap().as_raw_fd();
+        said(tx.send(n))?;
+        there.wait();
+        Ok(())
+    });
+    let (n, opener) =
+        opened(rx, opener).map_err(|why| format!("in a thread after rfork_self(RFFDG): {why}"))?;
+    let here = File::open(format!("#d/{n}")).is_ok();
+    held.wait();
+    joined(opener)?;
+    println!(
+        "srvtest: a thread took a descriptor table of its own and opened fd {n}; #d/{n} opens here: {here}"
+    );
+    want(n >= 24 && !here, format!("fd {n} opened in a thread's own table opens here"))
+}
+
+/// After `rfork_self(Rfork::RFNAMEG)` in a thread, a bind it makes is in
+/// its name space alone: not in this process's.
+fn ns_rfork_nameg() -> R {
+    let binder = thread::spawn(|| -> R {
+        rfork_self(Rfork::RFNAMEG).map_err(|e| format!("rfork_self(RFNAMEG) in a thread: {e}"))?;
+        bind(Path::new("#S"), Path::new("/dev"), MountFlags::MAFTER)
+            .map_err(|e| format!("bind #S after /dev in a thread's own name space: {e}"))?;
+        File::open("/dev/sdctl")
+            .map(drop)
+            .map_err(|e| format!("/dev/sdctl in the thread's own name space: {e}"))
+    });
+    joined(binder)?;
+    let here = File::open("/dev/sdctl").is_ok();
+    println!(
+        "srvtest: a thread bound #S after /dev in a name space of its own; /dev/sdctl opens here: {here}"
+    );
+    want(!here, "the thread's bind reached this process's name space".to_string())
+}
+
+/// The bind leg the storage gate handed on to this plan
+/// (`gates/x86_64/sd-r9.expect`'s note): `#S` bound after `/dev` —
+/// `/dev/sdctl` opens through the union, and `/dev` lists the head alone
+/// (the finding deferred from plan 13-01, pinned as the kernel has it) —
+/// and the bind leaves by its name.
+fn ns_bind_after() -> R {
+    let before = File::open("/dev/sdctl").is_err();
+    bind(Path::new("#S"), Path::new("/dev"), MountFlags::MAFTER)
+        .map_err(|e| format!("bind #S after /dev: {e}"))?;
+    // Whatever is found, the bind is undone: the name space is rc's too.
+    let found = (|| -> R {
+        let ctl = go(File::open("/dev/sdctl"))?;
+        drop(ctl);
+        let names = listing("/dev")?;
+        let listed: Vec<&String> = names.iter().filter(|name| name.starts_with("sd")).collect();
+        println!(
+            "srvtest: /dev with #S bound after it: /dev/sdctl opens, and /dev lists {} names, \
+             the storage device's among them: {listed:?}",
+            names.len()
+        );
+        want(listed.is_empty(), format!("/dev listed the union's second member: {listed:?}"))
+    })();
+    let undone = unmount(Some(Path::new("#S")), Path::new("/dev"))
+        .map_err(|e| format!("unmount #S from /dev: {e}"));
+    let after = File::open("/dev/sdctl").is_err();
+    found?;
+    undone?;
+    want(
+        before && after,
+        format!("/dev/sdctl was open before the bind or after the unbind: {before}, {after}"),
+    )
+}
+
+/// What `bind` and `unmount` refuse: the kernel's words, and the std's
+/// for a name it cannot hand on.
+fn ns_bind_refuses() -> R {
+    let both = MountFlags::MBEFORE | MountFlags::MAFTER;
+    refuses(
+        bind(Path::new("#S"), Path::new("/dev"), both),
+        "bad flags",
+        "bind before and after at once",
+    )?;
+    refuses(
+        bind(Path::new("/no-such-device"), Path::new("/dev"), MountFlags::MREPL),
+        "does not exist",
+        "bind of a source that is not there",
+    )?;
+    refuses(
+        bind(Path::new("#S\0"), Path::new("/dev"), MountFlags::MREPL),
+        "NUL",
+        "bind of a name with a NUL in it",
+    )?;
+    refuses(
+        unmount(Some(Path::new("#S")), Path::new("/dev")),
+        "",
+        "unmount of a bind that is not there",
+    )
+}
+
+/// A service posted — the donor's `postfd`: a file of `/srv` at 0600 that
+/// is the descriptor's file to a client, kept by a dup of the posting and
+/// gone with the last of them.
+fn ns_post_service() -> R {
+    let (mut mine, writer) = go(io::pipe())?;
+    let service =
+        post_service("srvtest", writer.as_fd()).map_err(|e| format!("post_service: {e}"))?;
+    let found = (|| -> R {
+        let names = listing("/srv")?;
+        want(names.iter().any(|name| name == "srvtest"), format!("/srv holds {names:?}"))?;
+        let mode = go(fs::metadata("/srv/srvtest"))?.permissions().mode();
+        let mut client = go(OpenOptions::new().write(true).open("/srv/srvtest"))?;
+        go(client.write_all(b"a client's bytes"))?;
+        drop(client);
+        let mut buf = [0u8; 16];
+        let n = go(mine.read(&mut buf))?;
+        let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+        println!(
+            "srvtest: /srv/srvtest's mode word is {mode:o}; a client's write through it \
+             read `{got}` at the pipe's other end"
+        );
+        want(mode & 0o777 == 0o600, format!("/srv/srvtest's mode word is {mode:o}"))?;
+        want(got == "a client's bytes", format!("`{got}` came through the service"))
+    })();
+    // A dup of the posting keeps the entry; the last of them takes it.
+    let twin = go(service.try_clone());
+    drop(service);
+    let kept = listing("/srv").map(|names| names.iter().any(|name| name == "srvtest"));
+    drop(twin);
+    let gone = listing("/srv").map(|names| !names.iter().any(|name| name == "srvtest"));
+    found?;
+    let (kept, gone) = (kept?, gone?);
+    println!(
+        "srvtest: the posting dropped with its clone alive, /srv lists srvtest: {kept}; \
+         the clone dropped, it lists it: {}",
+        !gone
+    );
+    want(
+        kept && gone,
+        format!(
+            "the posting gone and its clone alive, /srv lists srvtest: {kept}; the clone gone: {}",
+            !gone
+        ),
+    )
+}
+
+/// What `post_service` refuses: a name that is not one component of
+/// `/srv`, here; a name already posted, in the kernel's words.
+fn ns_post_refuses() -> R {
+    let (_mine, writer) = go(io::pipe())?;
+    refuses(
+        post_service("not/one", writer.as_fd()),
+        "one component",
+        "post_service of a name with a slash in it",
+    )?;
+    let service =
+        post_service("srvtest", writer.as_fd()).map_err(|e| format!("post_service: {e}"))?;
+    let again = post_service("srvtest", writer.as_fd());
+    drop(service);
+    refuses(again, "exists", "post_service of a name already posted")
+}
+
+/// `OpenOptionsExt` and `PermissionsExt`: a new file's mode as asked and
+/// as unasked — the kernel's service device keeps the bits it is given,
+/// and the ramfs masks them by the parent directory's, as the donor's
+/// ramfs does (`sys/src/cmd/ramfs.c`: the parent's and the asked and
+/// 0666, its root 0775); a file of `/env` removed with its open's last
+/// reference; the mode word read and set.
+fn ns_openoptions() -> R {
+    let asked_for =
+        go(OpenOptions::new().write(true).create_new(true).mode(0o600).open("/tmp/srvtest.mode"))?;
+    drop(asked_for);
+    let unasked = go(File::create("/tmp/srvtest.plain"))?;
+    drop(unasked);
+    let asked = go(fs::metadata("/tmp/srvtest.mode"))?.permissions().mode() & 0o777;
+    let plain = go(fs::metadata("/tmp/srvtest.plain"))?.permissions().mode() & 0o777;
+    let service = go(OpenOptions::new().write(true).create_new(true).open("/srv/srvtest-unasked"))?;
+    let unmasked = go(fs::metadata("/srv/srvtest-unasked"))?.permissions().mode() & 0o777;
+    drop(service);
+    go(fs::remove_file("/srv/srvtest-unasked"))?;
+
+    let mut kept = go(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .remove_on_close(true)
+        .open("/env/srvtest-var"))?;
+    go(kept.write_all(b"a variable"))?;
+    let twin = go(kept.try_clone())?;
+    drop(kept);
+    let held = Path::new("/env/srvtest-var").exists();
+    drop(twin);
+    let gone = !Path::new("/env/srvtest-var").exists();
+
+    let mut word = Permissions::from_mode(0o644);
+    let read = word.mode();
+    word.set_mode(0o600 | 0x8000_0000);
+    println!(
+        "srvtest: in the ramfs a file asked 0600 is {asked:o} and one unasked {plain:o} \
+         (its root is 0775); in the kernel's service device, which keeps the bits, one unasked is \
+         {unmasked:o}; an /env file opened remove-on-close is there with its dup alive: {held}, \
+         and with the dup gone: {gone}; a mode word reads {read:o} and takes {:o}",
+        word.mode()
+    );
+    want(
+        asked == 0o600
+            && plain == 0o664
+            && unmasked == 0o666
+            && held
+            && gone
+            && read == 0o644
+            && word.mode() == (0x8000_0000 | 0o600),
+        format!(
+            "mode {asked:o} (want 600), {plain:o} in the ramfs (want 664) and {unmasked:o} unmasked \
+             (want 666); remove-on-close held {held}, gone {gone}; the mode word {read:o}, then {:o}",
+            word.mode()
+        ),
+    )
+}
+
+/// `close_on_exec`: a file given as a child's standard input reaches the
+/// child as it stands; opened close-on-exec, the child's copy of it goes
+/// at the exec — the kernel's sweep, which the donor's libthread
+/// `procexec` relies on — and the child has no standard input.
+fn ns_close_on_exec() -> R {
+    const TEXT: &[u8] = b"from a file of /tmp\n";
+    let path = Path::new("/tmp/srvtest.stdin");
+    go(fs::write(path, TEXT))?;
+    let plain = go(File::open(path))?;
+    let said = go(Command::new("/bin/cat").stdin(Stdio::from(plain)).output())?;
+    let plain = String::from_utf8_lossy(&said.stdout).into_owned();
+    let marked = go(OpenOptions::new().read(true).close_on_exec(true).open(path))?;
+    let said = go(Command::new("/bin/cat").stdin(Stdio::from(marked)).output())?;
+    let marked = String::from_utf8_lossy(&said.stdout).into_owned();
+    let why = String::from_utf8_lossy(&said.stderr).trim().to_string();
+    println!(
+        "srvtest: cat's stdin from the file said `{}`; from the file opened close-on-exec \
+         `{marked}` (the child's words on stderr: `{why}`)",
+        plain.trim()
+    );
+    want(
+        plain == String::from_utf8_lossy(TEXT) && marked.is_empty(),
+        format!(
+            "cat said `{plain}` from the file and `{marked}` from the file opened close-on-exec"
+        ),
+    )
+}
+
+/// What `mount` refuses before any file server answers, in the kernel's
+/// words: a descriptor that is no 9P conversation, and an authentication
+/// descriptor — this era has none (D-02).
+fn ns_mount_refuses() -> R {
+    let null = go(File::open("/dev/null"))?;
+    refuses(
+        mount(null.as_fd(), None, Path::new("/mnt"), MountFlags::MREPL, ""),
+        "not a 9P connection",
+        "mount of a file that is no conversation",
+    )?;
+    let (mine, theirs) = go(io::pipe())?;
+    refuses(
+        mount(theirs.as_fd(), Some(mine.as_fd()), Path::new("/mnt"), MountFlags::MREPL, ""),
+        "auth fd",
+        "mount with an auth fd",
+    )
+}
+
 fn main() {
-    println!("srvtest: std::os::fd over the kernel's descriptors");
-    let checks: [(&str, fn() -> R); 10] = [
+    println!("srvtest: std::os::fd and std::os::r9 over the kernel's descriptors and name space");
+    let checks: [(&str, fn() -> R); 20] = [
         ("fd-is-the-kernels", fd_is_the_kernels),
         ("fd-owned-clone-is-dup", fd_owned_clone_is_dup),
         ("fd-file-owned-round-trip", fd_file_owned_round_trip),
@@ -327,6 +707,16 @@ fn main() {
         ("fd-terminal", fd_terminal),
         ("fd-option-is-4", fd_option_is_4),
         ("fd-sockets", fd_sockets),
+        ("ns-thread-fd-is-the-familys", ns_thread_fd_is_the_familys),
+        ("ns-rfork-fdg", ns_rfork_fdg),
+        ("ns-rfork-nameg", ns_rfork_nameg),
+        ("ns-bind-after", ns_bind_after),
+        ("ns-bind-refuses", ns_bind_refuses),
+        ("ns-post-service", ns_post_service),
+        ("ns-post-refuses", ns_post_refuses),
+        ("ns-openoptions", ns_openoptions),
+        ("ns-close-on-exec", ns_close_on_exec),
+        ("ns-mount-refuses", ns_mount_refuses),
     ];
     for (name, check) in checks {
         match check() {

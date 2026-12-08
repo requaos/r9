@@ -14,7 +14,8 @@
 //! checked here to be NUL-terminated with no NUL inside — except the six
 //! that change what an address means or who is running: `brk`, which moves
 //! the break under live memory and is the allocator's to reason about;
-//! `rfork` and `rfork_stack`, which return in two processes; `exec`, which
+//! `rfork` and `rfork_stack`, which return in two processes (`rfork_here`
+//! is the call without `RFPROC`, and returns once); `exec`, which
 //! takes an array of pointers the kernel reads in this process's memory;
 //! and `segdetach` and `segfree`, which take mappings and their contents
 //! away (Phase 9's D-08: the floor modules are `raw`, `rt` and the
@@ -74,6 +75,12 @@ mod nr {
     // STD-05): the image replaced, and a pipe's two descriptors.
     pub const EXEC: usize = 7;
     pub const PIPE: usize = 21;
+    // The name space's (plan 09-19, STD-02): a bind, an unmount and a
+    // mount — the mount's five arguments in the kernel's order (fd, afd,
+    // the point, the flag, the attach name).
+    pub const BIND: usize = 2;
+    pub const UNMOUNT: usize = 35;
+    pub const MOUNT: usize = 46;
 }
 
 /// Plan 9 ERRMAX: the most an error or exit message carries, NUL included.
@@ -96,8 +103,26 @@ pub const OEXCL: usize = 4096;
 /// close-on-exec.  The kernel keeps the mark on the chan and sweeps it in
 /// the exec (`x86_64/src/exec.rs`: `close_on_exec_fds`).
 pub const OCEXEC: usize = 32;
+/// `open(2)`, `create(2)`: the name goes when the last reference to this
+/// open does — a service posted in `#s`, a file of `#e` (the kernel keeps
+/// the open's references; a file server's answer to the bit is its own).
+pub const ORCLOSE: usize = 64;
 /// `create(2)`'s permission word: the name is made a directory.
 pub const DMDIR: usize = 0x8000_0000;
+
+// `bind(2)`'s and `mount(2)`'s flags (`port/src/dat.rs`, the donor's): a
+// position in a union, in two bits, and the rest.
+/// What is bound takes the place of what was there.
+pub const MREPL: usize = 0;
+/// What is bound goes before what was there: tried first in a union.
+pub const MBEFORE: usize = 1;
+/// What is bound goes after what was there: tried after it in a union.
+pub const MAFTER: usize = 2;
+/// A create in a union reaches what is bound.
+pub const MCREATE: usize = 4;
+/// A mount's cache is kept (the donor's flag for a disk; what the kernel
+/// makes of it is the kernel's).
+pub const MCACHE: usize = 0x10;
 
 // `segattach(2)`'s and `rfork(2)`'s words (`port/src/attach.rs`,
 // `port/src/rfork.rs`; the donor's libc.h).
@@ -131,6 +156,14 @@ pub const RFENVG: usize = 1 << 1;
 pub const RFNOTEG: usize = 1 << 3;
 /// `rfork(2)`: the child is in a rendezvous group of its own.
 pub const RFREND: usize = 1 << 13;
+// The three that take a copy away instead of making one: the caller's —
+// or, under `RFPROC`, the child's — group is a new, empty one.
+/// `rfork(2)`: no copy of the name space is made.
+pub const RFCNAMEG: usize = 1 << 10;
+/// `rfork(2)`: no copy of the environment group is made.
+pub const RFCENVG: usize = 1 << 11;
+/// `rfork(2)`: no copy of the descriptor table is made.
+pub const RFCFDG: usize = 1 << 12;
 
 // `noted(2)`'s actions (the donor's libc.h).
 /// `noted(2)`: the code the note found goes on.
@@ -241,6 +274,37 @@ unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize)
         "mov rbp, rdi",
         "syscall",
         "add rsp, 40",
+        "pop rbp",
+        "ret",
+    )
+}
+
+/// The trap with five arguments — `mount(2)`'s, the kernel's widest
+/// (`sargs` reads at most five).
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with five arguments.
+#[unsafe(naked)]
+unsafe extern "C" fn sys5(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> isize {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push r9",
+        "push r8",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push qword ptr [rsp + 48]",
+        "mov rbp, rdi",
+        "syscall",
+        "add rsp, 48",
         "pop rbp",
         "ret",
     )
@@ -693,4 +757,61 @@ pub fn fwstat(fd: usize, stat: &[u8]) -> isize {
     // SAFETY: FWSTAT takes three arguments: the descriptor and the record,
     // readable for exactly the length passed.
     unsafe { sys3(nr::FWSTAT, fd, stat.as_ptr() as usize, size(stat)) }
+}
+
+// The name space's (plan 09-19, STD-02).
+
+/// `bind(2)`: `src` — a file, a directory or a device — bound over `old`
+/// under `flag`; 0, or -1 with `errstr` set.  The kernel validates the
+/// flag (`bind: bad flags`), resolves the source through a union's head
+/// and the target as it stands.
+pub fn bind(src: &[u8], old: &[u8], flag: usize) -> isize {
+    // SAFETY: BIND takes three arguments: two names in this process's
+    // memory, NUL-terminated as checked, and the flag.
+    unsafe { sys3(nr::BIND, name(src).as_ptr() as usize, name(old).as_ptr() as usize, flag) }
+}
+
+/// `unmount(2)`: what `src` mounted or bound at `old` goes; a `src` of
+/// `None` takes everything at the mount point.  0, or -1 with `errstr`
+/// set.  The kernel opens the source to match it by the channel it
+/// resolves to — so a 9P mount, kept by its file server's conversation,
+/// is taken by `None` alone (`Pgrp::unmount`).
+pub fn unmount(src: Option<&[u8]>, old: &[u8]) -> isize {
+    let src = src.map_or(0, |src| name(src).as_ptr() as usize);
+    // SAFETY: UNMOUNT takes two arguments: the mounted source — a name in
+    // this process's memory, NUL-terminated as checked, or a null word —
+    // and the mount point.
+    unsafe { sys2(nr::UNMOUNT, src, name(old).as_ptr() as usize) }
+}
+
+/// `mount(2)`: the 9P conversation at `fd` — its authentication
+/// descriptor `afd`, or -1 — mounted at `old` under `flag`, the file
+/// server's `aname` attached; 0, or -1 with `errstr` set.  The descriptor
+/// stays open.  A conversation not yet versioned is versioned by the
+/// call, and the attach is its own message: both block until the file
+/// server answers.
+pub fn mount(fd: usize, afd: i32, old: &[u8], flag: usize, aname: &[u8]) -> isize {
+    // SAFETY: MOUNT takes five arguments: two descriptors as the ints
+    // they are, the mount point and the attach name in this process's
+    // memory, NUL-terminated as checked, and the flag.
+    unsafe {
+        sys5(
+            nr::MOUNT,
+            fd,
+            afd as u32 as usize,
+            name(old).as_ptr() as usize,
+            flag,
+            name(aname).as_ptr() as usize,
+        )
+    }
+}
+
+/// `rfork(2)` on the calling process alone: `RFPROC` is cleared here, so
+/// the call cannot return twice — the caller's descriptor table, name
+/// space, environment group, note group or rendezvous group becomes a
+/// copy or a new empty one, as the flags say; 0, or -1 with `errstr` set.
+pub fn rfork_here(flag: usize) -> isize {
+    // SAFETY: RFORK takes one argument, the flags; without `RFPROC` it
+    // returns once, in this process.
+    unsafe { sys1(nr::RFORK, flag & !RFPROC) }
 }

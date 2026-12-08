@@ -277,6 +277,27 @@ impl FilePermissions {
             self.mode |= 0o222;
         }
     }
+
+    /// The whole mode word, as stat(5) gives it: the permission bits and
+    /// the flags above them (`std::os::r9::fs::PermissionsExt`).
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
+}
+
+impl FromInner<u32> for FilePermissions {
+    fn from_inner(mode: u32) -> FilePermissions {
+        FilePermissions { mode }
+    }
+}
+
+/// One flag of an `OpenOptions`'s mode word, set or cleared.
+fn set_bit(word: &mut usize, bit: usize, yes: bool) {
+    if yes {
+        *word |= bit;
+    } else {
+        *word &= !bit;
+    }
 }
 
 impl fmt::Debug for FilePermissions {
@@ -393,6 +414,10 @@ pub struct OpenOptions {
     /// The permission bits a name made here takes (a unix `OpenOptions`'s
     /// `mode`, 0o666 as there).
     perm: u32,
+    /// `open(2)`'s bits beyond the access mode, as
+    /// `std::os::r9::fs::OpenOptionsExt` sets them: `OCEXEC` and
+    /// `ORCLOSE` (plan 09-19).
+    extra: usize,
 }
 
 impl OpenOptions {
@@ -405,6 +430,7 @@ impl OpenOptions {
             create: false,
             create_new: false,
             perm: 0o666,
+            extra: 0,
         }
     }
 
@@ -430,6 +456,21 @@ impl OpenOptions {
 
     pub fn create_new(&mut self, create_new: bool) {
         self.create_new = create_new;
+    }
+
+    /// The permission bits a name made by this open takes.
+    pub fn mode(&mut self, perm: u32) {
+        self.perm = perm;
+    }
+
+    /// `OCEXEC`: the descriptor leaves the table at `exec(2)`.
+    pub fn close_on_exec(&mut self, yes: bool) {
+        set_bit(&mut self.extra, raw::OCEXEC, yes);
+    }
+
+    /// `ORCLOSE`: the name goes with the open's last reference.
+    pub fn remove_on_close(&mut self, yes: bool) {
+        set_bit(&mut self.extra, raw::ORCLOSE, yes);
     }
 
     /// The open's access mode, after the two checks every platform's
@@ -482,7 +523,7 @@ pub struct File {
 
 impl File {
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
-        let mode = opts.access()?;
+        let mode = opts.access()? | opts.extra;
         opts.check_creation()?;
         named(path, &|name| {
             let fd = if opts.create_new {

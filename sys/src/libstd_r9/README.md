@@ -7,11 +7,11 @@ their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and twenty-seven exact-string
+over `std`'s own tree (`overlay/files/`), and twenty-eight exact-string
 edits to `std`'s dispatch files, each selecting an r9 arm (the nine of
 plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
 plan 09-09, the one of plan 09-10, the four of plan 09-11, the two of
-plan 09-12, the one of plan 09-19).  The backends speak
+plan 09-12, the two of plan 09-19).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -22,6 +22,9 @@ sys/src/libstd_r9/
 ├── overlay/files/std/src/
 │   ├── os/fd/                   std::os::fd: r9's copies of upstream's module
 │   │                            (plan 09-19) — a signature directory (see "Unsafe")
+│   ├── os/r9/                   std::os::r9: r9's own platform module — the name
+│   │                            space, a service posted, the fork (plan 09-19);
+│   │                            fs.rs: OpenOptionsExt, PermissionsExt
 │   ├── sys/                     the r9 backends, path-for-path with std's tree
 │   │   ├── pal/r9/              raw.rs (the syscalls), rt.rs (the entry point; a
 │   │   │                         thread's spawn and join; a child's fork and
@@ -111,9 +114,44 @@ pinned as it has it and named in the leg: a dup is a value copy of the
 channel (`port/src/dat.rs`, `Chan::dup`), so the copy begins where the
 original stood and the two offsets part after it, where Plan 9 keeps the
 one; `#d/N` is that same dup, as the donor's dup(3) says.  The example
-`srvtest` is the gate's leg; its first ten checks are these, and the name
-space, the fork and a service posted and mounted follow with the plan's
-next steps.
+`srvtest` is the gate's leg: its first ten checks are these, and the
+name space's follow below — the fork and a service posted and mounted
+with the plan's next steps.
+
+**The name space (plan 09-19, STD-02).**  `std::os::r9` is r9's own
+platform module, as `std::os::unix` is unix's — declared for r9 by the
+overlay's second edit of the plan, and stable at birth.  Every call in
+it is the kernel's own, made through the floors (`pal/r9/raw.rs` gained
+`bind`, `unmount`, `mount` over a five-argument trap, and `rfork_here`),
+and every function is safe to call.  `bind` and `unmount` change the
+caller's name space under `MountFlags` (`MREPL`, `MBEFORE`, `MAFTER`,
+`MCREATE`, `MCACHE`), and what is bound leaves by its name.  `mount`
+takes a conversation's descriptor, an authentication descriptor where
+there is one (the kernel refuses one this era), the point, the flags and
+the attach name; the descriptor stays open, as `mount(2)` keeps it.
+`rfork_self(Rfork)` is `rfork(2)` on the caller alone — `Rfork` has no
+`RFPROC` and the floor clears it, so the call cannot return twice: the
+caller's descriptor table, name space, environment group, note group or
+rendezvous group becomes a copy or a new empty one.  A thread is a
+process of the family, sharing the family's table and name space
+(measured: a descriptor a thread opens is its parent's by number), and
+`rfork_self(Rfork::RFFDG)` there makes the thread's table its own,
+`RFNAMEG` its name space.  `post_service` is the donor's `postfd`
+(lib9p/srv.c): `/srv/<name>` at 0600, close-on-exec and remove-on-close,
+its text the descriptor's decimal number — the kernel's `#s` takes digits
+alone — and the file returned is the posting's: a client that opens the
+name gets the descriptor's file, a dup of the posting keeps the entry,
+and the last of them takes it (measured).  `os::r9::fs` adds
+`OpenOptionsExt` — `mode`, `close_on_exec`, `remove_on_close` — and
+`PermissionsExt`, the mode word read back.  Plan 9 has no umask, and a
+file server keeps what it keeps of the bits asked: the donor's ramfs
+masks a new file's by its parent directory's (a file of its root, 0775,
+asked 0666, is 0664), where the kernel's service device keeps them as
+asked.  Measured: a file opened close-on-exec and given as a child's
+standard stream is gone at the child's exec — which is how the donor's
+libthread `procexec` learns that an exec took; and a file of `/env`
+opened remove-on-close goes with its dup's last close.  The example
+`srvtest`'s next ten checks are these (20 so far).
 
 **Threads (plan 09-08, STD-04; the spawner's stack shared since plan
 09-16).**  `std::thread` and `thread_local!` work: a thread is a process
