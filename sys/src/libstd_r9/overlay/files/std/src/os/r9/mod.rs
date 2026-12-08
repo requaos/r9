@@ -5,8 +5,9 @@
 //! binds a device, posts a service, mounts a file server, forks a server
 //! to speak to it — and this module is r9's, as `std::os::unix` is
 //! unix's.  Every call is the kernel's own, made through the floors and
-//! nothing else, so every function here is safe to call; what the kernel
-//! refuses, it refuses with the kernel's words.
+//! nothing else; what the kernel refuses, it refuses with the kernel's
+//! words.  Every function here is safe to call but [`fork`], which is
+//! `unsafe` by what it asks of the caller and by nothing else.
 //!
 //!   * [`bind`] and [`unmount`] change the caller's name space under the
 //!     flags of [`MountFlags`].  A process shares its name space with the
@@ -25,24 +26,46 @@
 //!   * [`post_service`] is the donor's `postfd`: a file of `/srv` naming
 //!     a descriptor, at 0600; the entry goes when the file returned is
 //!     dropped, and a clone of the file keeps it.
+//!   * [`fork`] is `fork(2)` — the donor's `rfork(RFPROC | RFFDG | RFREND)`
+//!     — as a closure: the child runs it and never returns, and the parent
+//!     gets the child's pid.  It is `unsafe`, and its documentation says
+//!     what the caller vouches for.  [`wait`] is `await(2)`: the child's
+//!     pid and its exit message as a [`WaitMsg`], or `None` when no child
+//!     is left.
 //!   * [`fs`]: [`OpenOptionsExt`](fs::OpenOptionsExt) — a new file's
 //!     permission bits, `open(2)`'s close-on-exec and remove-on-close —
 //!     and [`PermissionsExt`](fs::PermissionsExt), the mode word read back.
 //!
+//! The same policy as the rest of the overlay (Phase 9's D-08, D-22): no
+//! body here holds an unsafe operation.  This file declares `fork`'s
+//! `unsafe fn` signature — what the caller vouches for is all it is — so
+//! it cannot say `#![forbid(unsafe_code)]`, which rejects a declaration
+//! as well: `std/src/os/r9` is one of the overlay's signature directories.
+//! It says `#![deny(unsafe_op_in_unsafe_fn)]`, by which rustc fails the
+//! build on an operation in `fork`'s body, and no other `unsafe` construct
+//! stands under the directory, by `xtask`'s `overlay_lints`.  The work of
+//! the fork is the floor's (`sys::rt`).
+//!
 //! The example `srvtest` is every call's use: it is the std gate's leg.
 
 #![stable(feature = "r9_ext", since = "1.95.0")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::fs::{File, OpenOptions};
 use crate::io::{self, Write};
 use crate::os::fd::{AsRawFd, BorrowedFd};
 use crate::path::Path;
-use crate::sys::{cvt, named, raw};
+use crate::sys::{cvt, named, r9err, raw, rt};
+use crate::vec::Vec;
 
 pub mod fs;
 
 use fs::OpenOptionsExt;
+
+// The wait message's parser, the process backend's own file (plan 09-11),
+// read here by path: `await(2)`'s record is the same for both.
+#[path = "../../sys/process/r9/waitmsg.rs"]
+mod waitmsg;
 
 /// The flags of `bind(2)` and `mount(2)` (`port/src/dat.rs`; the donor's
 /// bits): where what is bound stands among what was there.
@@ -322,6 +345,102 @@ pub fn post_service(name: &str, fd: BorrowedFd<'_>) -> io::Result<File> {
         .open(Path::new("/srv").join(name))?;
     write!(posting, "{}", fd.as_raw_fd())?;
     Ok(posting)
+}
+
+/// `fork(2)`: the donor's — `rfork(RFPROC | RFFDG | RFREND)`
+/// (libc/9sys/fork.c).  The child is a copy of this process, with a copy
+/// of the descriptor table, in a rendezvous group of its own; its name
+/// space, its environment group and its note group stay this process's.
+/// In the child `child` runs, and it never returns — it exits, or execs;
+/// to the parent comes the child's pid, to collect with [`wait`].
+///
+/// The child's arena is its own.  A large buffer — a layout of two
+/// mebibytes or more — lives in a `shared` segment, which is one page map
+/// for every process that forks with it attached, so the child takes
+/// leave of its parent's at the fork and attaches its own at its first
+/// large allocation: a large buffer of the parent's is not the child's to
+/// read, write or drop.
+///
+/// # Safety
+///
+/// The child is the whole of this process's memory as it stood at the
+/// call.  With another thread running, what it holds — a lock, the
+/// allocator, a buffer half written — is held in the copy by nobody, and
+/// nothing there is as `child`'s code expects.  The caller vouches that
+/// no other thread is running, or that `child` touches nothing of the
+/// parent's before it execs; and that `child` touches no large buffer the
+/// parent made.
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub unsafe fn fork(child: impl FnOnce() -> !) -> io::Result<u32> {
+    rt::fork_under(rt::FORK, child)
+}
+
+/// What `await(2)` writes of a child that has gone: its pid, and the
+/// message it exited with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub struct WaitMsg {
+    pid: u32,
+    message: Vec<u8>,
+}
+
+#[stable(feature = "r9_ext", since = "1.95.0")]
+impl WaitMsg {
+    /// The pid of the child.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The message the child exited with — `exits(2)`'s, as a program
+    /// wrote it: empty for a child that exited 0, a decimal for a code,
+    /// anything else a program's own words.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn message(&self) -> &[u8] {
+        &self.message
+    }
+
+    /// The code the message spells, where it spells one: empty is 0 and a
+    /// decimal is its number; a message of words spells none.
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub fn code(&self) -> Option<i32> {
+        waitmsg::code(&self.message)
+    }
+}
+
+/// `await(2)`: the next of this process's children that has gone, with
+/// its exit message; `None` when it has none to wait for.
+///
+/// A child is awaited once, by the process that forked it.  A thread is
+/// `RFNOWAIT`, its parent's no child to await; and a `Command`'s child is
+/// forked and awaited by the thread the std starts for it.  So what is
+/// left for this call is a child of [`fork`].
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub fn wait() -> io::Result<Option<WaitMsg>> {
+    // A pid's digits, the three zeros, and a message twice its length
+    // were every byte of it a quote.
+    let mut buf = [0u8; 16 + 8 + 2 * raw::ERRMAX + 16];
+    loop {
+        let n = raw::await_child(&mut buf);
+        if n >= 0 {
+            if let Some((pid, quoted)) = waitmsg::split(&buf[..n as usize]) {
+                // The kernel's quoting taken off; a text it does not
+                // explain is kept as it came.
+                let message = waitmsg::unquote(quoted).unwrap_or_else(|| quoted.to_vec());
+                return Ok(Some(WaitMsg { pid, message }));
+            }
+            // Not a record: read past it.
+            continue;
+        }
+        let error = cvt(n).expect_err("a negative count is an error");
+        if error.is_interrupted() {
+            continue;
+        }
+        if error.raw_os_error().is_some_and(|code| r9err::message(code) == "await: no children") {
+            return Ok(None);
+        }
+        return Err(error);
+    }
 }
 
 /// A name that is not a path as the kernel takes it: its bytes and a NUL,

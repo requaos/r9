@@ -6,9 +6,15 @@
 //! truncate; Plan 9's `open(2)` takes two bits more and `create(2)` a
 //! permission word, and these are them.  A unix program knows the same
 //! three as `std::os::unix::fs::OpenOptionsExt` and `PermissionsExt`.
+//!
+//! Under `std::os::r9`, one of the overlay's signature directories, for
+//! its parent's sake (`fork`'s `unsafe fn`): this file declares none, and
+//! says both attributes — the directory's, and the `forbid` every other
+//! file of the overlay says.
 
 #![stable(feature = "r9_ext", since = "1.95.0")]
 #![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::fs::{OpenOptions, Permissions};
 use crate::sys::{AsInner, AsInnerMut, FromInner};

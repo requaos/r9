@@ -64,7 +64,7 @@ pub const EDITS: &[Edit] = &[
     Edit {
         file: "src/sys/alloc/mod.rs",
         anchor: "    target_os = \"zkvm\" => {\n        mod zkvm;\n    }\n}",
-        replacement: "    target_os = \"zkvm\" => {\n        mod zkvm;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n    }\n}",
+        replacement: "    target_os = \"zkvm\" => {\n        mod zkvm;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        pub(crate) use r9::left_the_parent;\n    }\n}",
     },
     // io::Error.
     Edit {

@@ -456,6 +456,37 @@ pub(crate) fn fork_child(child: impl FnOnce() -> !) -> io::Result<u32> {
     Ok(pid as u32)
 }
 
+/// The flags `std::os::r9::fork` forks under: the donor's `fork(2)`
+/// (libc/9sys/fork.c) — a process of its own, with a copy of the
+/// descriptor table, in a rendezvous group of its own.  Its name space,
+/// its environment group and its note group stay its parent's.
+pub(crate) const FORK: usize = raw::RFPROC | raw::RFFDG | raw::RFREND;
+
+/// The fork of `std::os::r9::fork` (plan 09-19): the parent gets the
+/// child's pid, and the child — a copy of this process under the flags
+/// `flag` names — runs `child`, which never returns.  Unlike a spawn's,
+/// this child stays in the image, so it takes leave of its parent's arena
+/// first (the allocator's `left_the_parent`): a `shared` segment is one
+/// page map for every process that forks with it attached, and the
+/// child's copy of the allocator's bookkeeping would describe the
+/// parent's pages.  The discipline of `fork_child` stands: the child
+/// touches no lock of the parent's — a lock another thread held at the
+/// fork is held by nobody there.
+pub(crate) fn fork_under(flag: usize, child: impl FnOnce() -> !) -> io::Result<u32> {
+    // SAFETY: RFORK returns twice under RFPROC — in the parent with the
+    // child's pid, in the child with 0, on a copy of this stack — and the
+    // child's return goes into `child`, which never returns.
+    let pid = unsafe { raw::rfork(flag) };
+    if pid == 0 {
+        crate::sys::alloc::left_the_parent();
+        child();
+    }
+    if pid == -1 {
+        return Err(cvt(pid).unwrap_err());
+    }
+    Ok(pid as u32)
+}
+
 /// The arguments of the process, from the `[argc][argv…]` block the kernel
 /// seeded at the top of the stack and `init` remembered.
 pub(crate) fn arguments() -> Vec<OsString> {

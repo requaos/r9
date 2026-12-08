@@ -35,6 +35,12 @@
 //!   exec, so that child allocates nothing and frees nothing in between
 //!   (`pal::r9::rt::fork_child` states the discipline) — an allocation
 //!   there would carve the pages the parent may be carving;
+//! * a child forked to stay in this image (`std::os::r9::fork`, plan
+//!   09-19) takes leave of the arena at its fork — `left_the_parent`,
+//!   called there before any of its code runs — and attaches a segment
+//!   of its own at its first large allocation: the copy's bookkeeping
+//!   would have described its parent's pages.  A large buffer of the
+//!   parent's is not the child's to read, write or drop after that;
 //! * the unit is the page: a buffer is rounded up to one;
 //! * the heap serves what the arena cannot — a buffer asked for before the
 //!   segment could be attached, or after its `segattach` failed; one past
@@ -420,6 +426,38 @@ fn init_arena() {
     a.cursor = base;
     ARENA_TOP.store(a.top, Release);
     ARENA_BASE.store(base, Release);
+}
+
+/// A forked child's own arena, away from its parent's (plan 09-19:
+/// `std::os::r9::fork`).  Called in the child alone, at its fork, before
+/// any of its code runs.  A `shared` segment is one page map for every
+/// process that forks with it attached, and the child's copy of this
+/// module's bookkeeping — the range, the table of spans — would describe
+/// its parent's pages, to hand out again.  So the child lets the parent's
+/// arena go, and its bookkeeping is what it was before any allocation:
+/// its first large one attaches a segment of its own.
+///
+/// Nothing is allocated and no lock is taken: this runs in a forked
+/// child, where a lock another thread held is held by nobody.  A pointer
+/// into the old range — a large buffer of the parent's — maps nothing
+/// from here on in the child.
+pub(crate) fn left_the_parent() {
+    let base = ARENA_BASE.load(Acquire);
+    if base != 0 {
+        // SAFETY: the segment's first byte is in it, as `segdetach(2)`
+        // asks; what the range's losing its mapping means is this
+        // function's own to answer for, as its documentation does.
+        let _ = unsafe { raw::segdetach(base) };
+    }
+    // SAFETY: the forked child has the one thread its parent's caller
+    // had — the fork's own discipline — so nobody else reaches the cell.
+    let arena = unsafe { &mut *ARENA.0.get() };
+    arena.top = 0;
+    arena.cursor = 0;
+    arena.tried = false;
+    arena.len = 0;
+    ARENA_TOP.store(0, Release);
+    ARENA_BASE.store(0, Release);
 }
 
 /// Whether `ptr` is a large buffer's first byte: in the arena's range,

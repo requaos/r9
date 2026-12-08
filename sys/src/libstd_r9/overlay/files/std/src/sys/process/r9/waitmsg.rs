@@ -16,8 +16,10 @@
 //! `process_waitmsg` — the way `waiters.rs` is — with `std`'s `crate::vec`
 //! answered by one module of that test.
 
-// The module is a file of `process/r9.rs`'s in std and of the test crate's
-// root on the host: `super` is where its caller is in both.
+// The module is a file of `process/r9.rs`'s in std, of `std::os::r9`'s in
+// std too (plan 09-19: `os::r9::wait` reads the same records, the file
+// included by path), and of the test crate's root on the host: `super` is
+// where its caller is in each.
 #![forbid(unsafe_code)]
 
 use crate::vec::Vec;

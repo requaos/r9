@@ -1,7 +1,7 @@
 //! `srvtest` — `std::os::fd` over the kernel's descriptors, and
-//! `std::os::r9` over its name space (plan 09-19, STD-02), the std gate's
-//! service leg.  The leg grows with the plan's steps: the fork and a
-//! service posted and mounted follow.
+//! `std::os::r9` over its name space and its fork (plan 09-19, STD-02),
+//! the std gate's service leg.  The leg grows with the plan's steps: a
+//! service posted and mounted follows.
 //!
 //! Every check is a step in one sequence and names itself:
 //! `srvtest: ok <name>`.  The first failure ends the program —
@@ -12,6 +12,17 @@
 //! The venue is the guest's own: the gate has mounted an in-memory 9P
 //! file server on /tmp (ramfs, run bare) and given the kernel's network
 //! device the loopback medium before the program runs.
+//!
+//! First of all the leg, the fork — `fork` is safe while this process
+//! has the one thread, and every check after makes threads:
+//!
+//!   * the fork is the donor's `fork(2)`: the child — a copy of this
+//!     image — has forked nothing, so its own `wait()` says so; it writes
+//!     its pid to a pipe it inherited and exits with a code; `wait()`
+//!     answers its pid and the code, and then that no child is left;
+//!   * the child's arena is its own: a large buffer filled before the
+//!     fork is whole after the child is gone, and one taken zeroed after
+//!     it holds zeros.
 //!
 //! What is checked — `std::os::fd`, r9's copy of upstream's module:
 //!
@@ -73,9 +84,9 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::r9::{MountFlags, Rfork, bind, mount, post_service, rfork_self, unmount};
+use std::os::r9::{MountFlags, Rfork, bind, fork, mount, post_service, rfork_self, unmount, wait};
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{self, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
@@ -89,6 +100,10 @@ fn joined(thrown: thread::JoinHandle<R>) -> R {
         Err(_) => Err("the thread panicked".into()),
     }
 }
+
+/// A large buffer — of the allocator's arena, a layout of two mebibytes
+/// or more: three.
+const LARGE: usize = 3 * 1024 * 1024;
 
 /// The file the descriptor checks read: `/tmp`, the ramfs tree.
 const FD_FILE: &str = "/tmp/srvtest.fd";
@@ -151,6 +166,110 @@ fn take(reader: &mut impl Read, n: usize) -> Result<String, String> {
         got += k;
     }
     Ok(String::from_utf8(buf).map_err(|e| e.to_string())?)
+}
+
+// The fork: `std::os::r9::fork` and `wait`.
+
+/// The fork, and the wait: the child — a copy of this image under the
+/// donor's `fork(2)` — has forked nothing, so its own `wait()` says so;
+/// it writes its pid to a pipe it inherited and exits with a code;
+/// `wait()` answers its pid and the code, and then that no child is left.
+fn fork_child_is_waited() -> R {
+    let (mut mine, theirs) = go(io::pipe())?;
+    let me = process::id();
+    // SAFETY: no other thread is running — this is the leg's first fork,
+    // and no thread is made before it — and the child touches nothing of
+    // the parent's but the pipe's end it was given: it allocates in its
+    // own copy, and in an arena of its own.
+    let forked = go(unsafe {
+        fork(move || {
+            let mut theirs = theirs;
+            let waited = match wait() {
+                Ok(None) => "none".to_string(),
+                Ok(Some(child)) => format!("a child, {}", child.pid()),
+                Err(err) => format!("an error, `{err}`"),
+            };
+            let _ = write!(theirs, "{} waited {waited}\n", process::id());
+            process::exit(7)
+        })
+    })?;
+    let mut said = String::new();
+    go(mine.read_to_string(&mut said))?;
+    let waited = go(wait())?;
+    let again = go(wait())?;
+    let child = said.trim().strip_suffix(" waited none").and_then(|pid| pid.parse::<u32>().ok());
+    println!(
+        "srvtest: fork gave {forked}; the child said `{}`; wait() gave {}, and then {}",
+        said.trim(),
+        waited.as_ref().map_or("nothing".to_string(), |w| {
+            format!(
+                "pid {} with the message `{}`, the code {:?}",
+                w.pid(),
+                String::from_utf8_lossy(w.message()),
+                w.code()
+            )
+        }),
+        again.as_ref().map_or("that no child is left".to_string(), |_| "a child again".into()),
+    );
+    want(
+        forked != me
+            && child == Some(forked)
+            && waited
+                .as_ref()
+                .is_some_and(|w| w.pid() == forked && w.message() == b"7" && w.code() == Some(7))
+            && again.is_none(),
+        format!(
+            "fork gave {forked}, this process being {me}; the child said `{}`; wait() gave {:?}, then {:?}",
+            said.trim(),
+            waited.as_ref().map(|w| (w.pid(), w.code())),
+            again.as_ref().map(|w| w.pid())
+        ),
+    )
+}
+
+/// The child's arena is its own: a large buffer this process filled
+/// before the fork is whole after the child is gone, and one taken zeroed
+/// afterwards holds zeros — the child's own large buffer went to a
+/// segment of its own, not to a page of this arena that would then be
+/// handed out as never written.
+fn fork_arenas_apart() -> R {
+    let kept = vec![0x5a_u8; LARGE];
+    let (mut mine, theirs) = go(io::pipe())?;
+    // SAFETY: as the fork before's — no other thread is running, and the
+    // child touches nothing of this process's, `kept` among it, but the
+    // pipe's end.
+    let forked = go(unsafe {
+        fork(move || {
+            let mut theirs = theirs;
+            let own = vec![0xcd_u8; LARGE];
+            let _ = theirs.write_all(&own[LARGE - 1..]);
+            process::exit(0)
+        })
+    })?;
+    let mut last = [0u8];
+    go(mine.read_exact(&mut last))?;
+    let gone = go(wait())?;
+    let fresh = vec![0u8; LARGE];
+    let whole = kept.iter().all(|&byte| byte == 0x5a);
+    let zeros = fresh.iter().all(|&byte| byte == 0);
+    println!(
+        "srvtest: a large buffer filled before the fork is whole after the child ({whole}), \
+         and one taken zeroed after it holds zeros ({zeros}); the child's own, of a segment \
+         of its own, ended in {:02x}",
+        last[0]
+    );
+    want(
+        last[0] == 0xcd
+            && gone.as_ref().is_some_and(|w| w.pid() == forked && w.code() == Some(0))
+            && whole
+            && zeros,
+        format!(
+            "the child's last byte {:02x}, its end {:?}; the buffer kept whole {whole}, \
+             the fresh one zeros {zeros}",
+            last[0],
+            gone.as_ref().map(|w| w.code())
+        ),
+    )
 }
 
 /// A `File`'s descriptor is the kernel's own number: `#d/N` is the
@@ -695,8 +814,12 @@ fn ns_mount_refuses() -> R {
 }
 
 fn main() {
-    println!("srvtest: std::os::fd and std::os::r9 over the kernel's descriptors and name space");
-    let checks: [(&str, fn() -> R); 20] = [
+    println!(
+        "srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork"
+    );
+    let checks: [(&str, fn() -> R); 22] = [
+        ("fork-child-is-waited", fork_child_is_waited),
+        ("fork-arenas-apart", fork_arenas_apart),
         ("fd-is-the-kernels", fd_is_the_kernels),
         ("fd-owned-clone-is-dup", fd_owned_clone_is_dup),
         ("fd-file-owned-round-trip", fd_file_owned_round_trip),

@@ -23,7 +23,8 @@ sys/src/libstd_r9/
 │   ├── os/fd/                   std::os::fd: r9's copies of upstream's module
 │   │                            (plan 09-19) — a signature directory (see "Unsafe")
 │   ├── os/r9/                   std::os::r9: r9's own platform module — the name
-│   │                            space, a service posted, the fork (plan 09-19);
+│   │                            space, a service posted, the fork and the wait
+│   │                            (plan 09-19) — a signature directory (see "Unsafe");
 │   │                            fs.rs: OpenOptionsExt, PermissionsExt
 │   ├── sys/                     the r9 backends, path-for-path with std's tree
 │   │   ├── pal/r9/              raw.rs (the syscalls), rt.rs (the entry point; a
@@ -114,9 +115,9 @@ pinned as it has it and named in the leg: a dup is a value copy of the
 channel (`port/src/dat.rs`, `Chan::dup`), so the copy begins where the
 original stood and the two offsets part after it, where Plan 9 keeps the
 one; `#d/N` is that same dup, as the donor's dup(3) says.  The example
-`srvtest` is the gate's leg: its first ten checks are these, and the
-name space's follow below — the fork and a service posted and mounted
-with the plan's next steps.
+`srvtest` is the gate's leg: the fork's two checks open it, these ten
+come next, and the name space's ten after (22 so far); a service posted
+and mounted follows with the plan's next steps.
 
 **The name space (plan 09-19, STD-02).**  `std::os::r9` is r9's own
 platform module, as `std::os::unix` is unix's — declared for r9 by the
@@ -150,8 +151,35 @@ asked 0666, is 0664), where the kernel's service device keeps them as
 asked.  Measured: a file opened close-on-exec and given as a child's
 standard stream is gone at the child's exec — which is how the donor's
 libthread `procexec` learns that an exec took; and a file of `/env`
-opened remove-on-close goes with its dup's last close.  The example
-`srvtest`'s next ten checks are these (20 so far).
+opened remove-on-close goes with its dup's last close.
+
+**The fork and the wait (plan 09-19, STD-05).**  `std::os::r9::fork(child)`
+is `fork(2)` as the donor's libc makes it —
+`rfork(RFPROC | RFFDG | RFREND)`: a process of its own with a copy of
+the descriptor table; its name space, environment group and note group
+its parent's — as a closure: the child runs `child`, which never
+returns, and the parent gets its pid.  It is the overlay's one public
+`unsafe fn` that is no trait's method, and for what it asks of the
+caller and nothing else: the child is the parent's whole memory as it
+stood at the call, so no other thread may be running (or the child must
+exec at once).  `wait()` is `await(2)`, answering a `WaitMsg` — the
+child's pid and its exit message, the code it spells read back — or
+`None` when no child is left.  A thread is `RFNOWAIT`, and a
+`Command`'s child is forked and awaited by the thread the std starts for
+it, so a child of `fork` is what `wait` has to answer (measured: the
+child's own `wait()` says it has none).  **The arena.**  A large buffer
+lives in a `shared` segment, one page map for every process that forks
+with it attached, so a child that stays in the image would hand its
+parent's pages out again from its copy of the bookkeeping — a child
+forked to exec is safe by the discipline the allocator's paragraph
+states.  The floor's `fork_under` has the child take leave of its
+parent's arena before any of its code runs (the allocator's
+`left_the_parent`: `segdetach(2)`, and the bookkeeping as it was before
+the first allocation), and the child attaches a segment of its own at
+its first large allocation.  Shown red and green: with the leave taken
+out, the parent's next zeroed large buffer came back carrying the
+child's bytes (`09-19-RED.log`).  A large buffer of the parent's is not
+the child's to read, write or drop after that.
 
 **Threads (plan 09-08, STD-04; the spawner's stack shared since plan
 09-16).**  `std::thread` and `thread_local!` work: a thread is a process
@@ -275,7 +303,10 @@ fork made to exec copies none of its pages (a spawn with 64 MiB of large
 buffers alive costs what one without does; over the break it cost
 sixteen times that).  A child forked to exec allocates nothing between
 its fork and its exec, so the arena stays its parent's until the new
-image attaches its own.  The heap serves what the segment cannot: a
+image attaches its own.  A child forked to stay in the image
+(`std::os::r9::fork`) takes leave of the arena at its fork instead
+(`left_the_parent`) and attaches its own — the fork's paragraph says
+why.  The heap serves what the segment cannot: a
 layout aligned above the page, and the buffer past the table of spans
 (1,024 alive at once).  The example `alloctest` is the gate's leg (12
 checks), after the network leg.
@@ -295,7 +326,8 @@ declare upstream's `unsafe fn` signatures (`FromRawFd`'s method,
 `borrow_raw`), `#![forbid(unsafe_code)]` rejects a declaration as well,
 and what a module's file says reaches every submodule of it — so no file
 under `std/src/os/fd` can say it.  `std/src/os/fd` is therefore named in
-the lint's `SIGNATURES` (`std/src/os/r9` joins it with the fork): no
+the lint's `SIGNATURES` — and `std/src/os/r9` since the fork joined the
+module, its file declaring `fork`'s signature: no
 operation under it, every file there saying
 `#![deny(unsafe_op_in_unsafe_fn)]`, by which rustc fails the build on an
 operation in a signature's body, and the list reviewed like the floors —

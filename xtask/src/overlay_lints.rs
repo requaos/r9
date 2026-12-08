@@ -54,8 +54,9 @@ pub const FLOORS: &[&str] = &[
 /// The overlay's signature directories, relative to its `std/src`: the
 /// directories under which a file may declare an `unsafe fn` and hold no
 /// operation (the module's header).  A directory joins this list as a
-/// reviewed act, as a floor is added.
-pub const SIGNATURES: &[&str] = &["os/fd"];
+/// reviewed act, as a floor is added: `os/fd` with `std::os::fd`, and
+/// `os/r9` with the fork of `std::os::r9` (plan 09-19, its third step).
+pub const SIGNATURES: &[&str] = &["os/fd", "os/r9"];
 
 /// The kind of `unsafe` a construct is, as a finding names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,6 +497,16 @@ mod tests {
         assert!(file_findings("os/fd/owned.rs", &format!("{deny}{signature}")).is_empty());
         // The module's own file declares nothing and says the same.
         assert!(file_findings("os/fd/mod.rs", deny).is_empty());
+        // A file under one may say the `forbid` too, as `os/r9/fs.rs` does:
+        // it declares nothing, and holds the directory's attribute for its
+        // parent's sake.
+        assert!(
+            file_findings(
+                "os/r9/fs.rs",
+                "#![forbid(unsafe_code)]\n#![deny(unsafe_op_in_unsafe_fn)]\n"
+            )
+            .is_empty()
+        );
 
         assert_eq!(
             file_findings("os/fd/owned.rs", signature),
@@ -554,17 +565,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("overlay-lints-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sys/pal/r9")).unwrap();
-        fs::create_dir_all(dir.join("os/fd")).unwrap();
         fs::write(dir.join("sys/pal/r9/rt.rs"), "// SAFETY: x\nunsafe {}\n").unwrap();
-        fs::write(dir.join("os/fd/mod.rs"), "#![deny(unsafe_op_in_unsafe_fn)]\n").unwrap();
-        fs::write(
-            dir.join("os/fd/raw.rs"),
-            "#![deny(unsafe_op_in_unsafe_fn)]\n/// # Safety\n/// x\npub unsafe fn f() {}\n",
-        )
-        .unwrap();
+        // A signature under every signature directory: nothing to find.
+        for signature in SIGNATURES {
+            fs::create_dir_all(dir.join(signature)).unwrap();
+            fs::write(dir.join(signature).join("mod.rs"), "#![deny(unsafe_op_in_unsafe_fn)]\n")
+                .unwrap();
+            fs::write(
+                dir.join(signature).join("raw.rs"),
+                "#![deny(unsafe_op_in_unsafe_fn)]\n/// # Safety\n/// x\npub unsafe fn f() {}\n",
+            )
+            .unwrap();
+        }
         assert_eq!(findings(&dir), Vec::<String>::new());
-        fs::write(dir.join("os/fd/raw.rs"), "#![deny(unsafe_op_in_unsafe_fn)]\n").unwrap();
-        assert_eq!(findings(&dir), ["os/fd: a signature directory that declares no unsafe fn"]);
+        // Every one emptied: each is named, in the list's order.
+        for signature in SIGNATURES {
+            fs::write(dir.join(signature).join("raw.rs"), "#![deny(unsafe_op_in_unsafe_fn)]\n")
+                .unwrap();
+        }
+        let named: Vec<String> = SIGNATURES
+            .iter()
+            .map(|directory| {
+                format!("{directory}: a signature directory that declares no unsafe fn")
+            })
+            .collect();
+        assert_eq!(findings(&dir), named);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -581,6 +606,6 @@ mod tests {
                 "{signature}: the floors are all under sys/, and a signature directory is no floor"
             );
         }
-        assert_eq!(SIGNATURES, &["os/fd"][..]);
+        assert_eq!(SIGNATURES, &["os/fd", "os/r9"][..]);
     }
 }
