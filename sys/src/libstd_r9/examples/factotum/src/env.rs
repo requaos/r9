@@ -1,0 +1,35 @@
+//! Injectable environment trait for the pure `factotum` core.
+//!
+//! Host unit tests and the Harvey C oracle plug in a deterministic mock
+//! environment; the thin r9 shell (`src/main.rs`) plugs in `#c/urandom`,
+//! `#¤/caphash`, `/net/cs` + `/lib/ndb/local` + `TcpStream`, and wall time.
+
+use crate::cap::SHA1_LEN;
+use crate::wire::{TICKETLEN, TICKREQLEN};
+
+/// External system effects used by `factotum`'s core.
+pub trait Env {
+    /// Fill `dst` with random bytes (`#c/urandom` on r9).
+    fn fill_random(&mut self, dst: &mut [u8]);
+
+    /// Register a 20-byte capability hash with `#¤/caphash`.  Returns `true`
+    /// if the hash was accepted; `false` leaves `AuthInfo.cap` empty (matching
+    /// Harvey's `mkcap` returning `nil`).
+    fn register_caphash(&mut self, hash: &[u8; SHA1_LEN]) -> bool;
+
+    /// Fetch `2 * TICKETLEN` (144) bytes of tickets from `authsrv` for
+    /// `authdom` given the 141-byte wire `Ticketreq` (`getastickets`).
+    fn get_as_tickets(
+        &mut self,
+        authdom: &str,
+        trbuf: &[u8; TICKREQLEN],
+    ) -> Result<[u8; 2 * TICKETLEN], String>;
+
+    /// Current Unix timestamp in seconds for 9P `Stat` `atime`/`mtime`.
+    fn now_secs(&self) -> u32 {
+        0
+    }
+
+    /// Optional debug output sink when `debug` is enabled.
+    fn debug_log(&mut self, _line: &str) {}
+}
