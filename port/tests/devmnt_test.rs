@@ -1164,6 +1164,68 @@ fn unmount_by_the_services_name_takes_the_mount_and_clunks_its_fid() {
     namec::close_chan(&mut server);
 }
 
+/// Plan 13-01's deferred item 6: the kernel's end of the pipe leaves with
+/// the mount.  devmnt::fversion parks the session on the pipe's end, and
+/// the session holds two dups of that end — so once the mount is
+/// unmounted, the mount fd closed and the registry's posted end closed,
+/// that end's last reference goes: the server's write into it errors and
+/// its read returns 0.  The pipe held the session STRONGLY, and the
+/// session its two dups of the pipe's end — a circle nothing broke, and
+/// the server slept on the pipe for good (srvtest's `srv-the-end`, as the
+/// kernel had it).  With the pipe holding the session weakly, the
+/// session goes when no chan names it.
+#[test]
+fn the_mount_session_leaves_with_the_mount() {
+    ensure_pipe_hooks();
+    let (client, server) = pipe_pair();
+    let (fake, fids, _clunked) = FakeServer::new();
+    PEER.with(|slot| *slot.borrow_mut() = Some((server, fake)));
+
+    // What mount(2) does over the service's file: fversion, attach.
+    let mut fd = client.dup();
+    devmnt::fversion(&mut fd, 0, &mut []).expect("fversion over the pipe");
+    let root = {
+        let mnt = fd.mnt_session().expect("the fd carries the session");
+        devmnt::attach(&mnt, b"").expect("attach the fake tree")
+    };
+    let slash = fixture_slash();
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let tgt = namec::namec(b"/dir", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("the mount target resolves");
+    let node = LockNode::new();
+    pg.lock(&node).bind(root, &tgt, pgrp::MREPL).expect("the mount inserts");
+    assert_eq!(fids.borrow().len(), 1, "the attach fid");
+
+    // The client lets go: the mount leaves, and the fd and the registry's
+    // posted end close — sys_unmount's and sys_close's closes, and the
+    // chans' own drops.
+    let removed = pg.lock(&node).unmount(&tgt, None, None).expect("the mount leaves");
+    for c in &removed {
+        namec::close_chan(c);
+    }
+    drop(removed);
+    namec::close_chan(&tgt);
+    namec::close_chan(&fd);
+    drop(fd);
+    namec::close_chan(&client);
+    drop(client);
+
+    // The kernel's end went with the session: the attach fid was clunked,
+    // the server cannot write into that end, and its own is at its end.
+    assert!(fids.borrow().is_empty(), "the attach fid left with the mount: {:?}", fids.borrow());
+    let mut server = take_peer();
+    let wrote = devpipe::write(&mut server, b"x", u64::MAX);
+    assert_eq!(
+        wrote,
+        Err("devpipe: write on closed pipe".into()),
+        "the kernel's end of the pipe is open: its write went in"
+    );
+    let mut buf = [0u8; 8];
+    let n = devpipe::read(&mut server, &mut buf, u64::MAX).expect("the server's read of its end");
+    assert_eq!(n, 0, "the server's end is at its end");
+    namec::close_chan(&mut server);
+}
+
 /// WR-06(b): read_all's cap discipline — a file of EXACTLY cap bytes
 /// stages cleanly (the final zero-length EOF read terminates the loop;
 /// the old top-of-loop check errored it without ever attempting that

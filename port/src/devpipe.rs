@@ -128,7 +128,16 @@ pub struct Pipe {
     /// measured `duplicate fid' Rerror at cpu -R's auth_chuid factotum
     /// re-mount (the first /srv-open-based double mount the tree ever
     /// ran).
-    mnt_session: [Option<alloc::sync::Arc<crate::devmnt::Mnt>>; 2],
+    ///
+    /// HELD WEAKLY (plan 13-01's deferred item 6): the slot finds a
+    /// session, it never keeps one.  The session holds two dups of this
+    /// pipe's end, so a strong slot was a circle — the pipe, the session,
+    /// the end's dups, the pipe — that no unmount or close ever broke,
+    /// and the server at the other end slept for good (the donor's mount
+    /// chans each hold the connection, and let it go as they are
+    /// closed: mntattach's `incref(m->c)`, chanfree's `cclose(c->mchan)`).
+    /// The session now goes when no chan names it, and its end with it.
+    mnt_session: [Option<alloc::sync::Weak<crate::devmnt::Mnt>>; 2],
 }
 
 /// The arch-side block/wake hooks (the devproc.rs set_post_hook idiom —
@@ -232,15 +241,20 @@ pub(crate) fn ref_open_end(pipe: &Arc<Lock<Pipe>>, qid_path: u64) {
 }
 
 /// The end-tag consult (19-08): the session a previous mount negotiated
-/// on THIS pipe end's wire, if any — devmnt::fversion's reuse probe.
-pub(crate) fn shared_mnt_session(pipe: &Arc<Lock<Pipe>>, qid_path: u64) -> Option<alloc::sync::Arc<crate::devmnt::Mnt>> {
+/// on THIS pipe end's wire, if it still lives — devmnt::fversion's reuse
+/// probe, and cunmount's way of naming a mount by its service's file
+/// (devmnt::session_of).  A session nothing holds any more is not one.
+pub(crate) fn shared_mnt_session(
+    pipe: &Arc<Lock<Pipe>>,
+    qid_path: u64,
+) -> Option<alloc::sync::Arc<crate::devmnt::Mnt>> {
     let side = match qid_path & 0x1f {
         QDATA0 => 0,
         QDATA1 => 1,
         _ => return None,
     };
     let node = LockNode::new();
-    pipe.lock(&node).mnt_session[side].clone()
+    pipe.lock(&node).mnt_session[side].as_ref().and_then(alloc::sync::Weak::upgrade)
 }
 
 /// The end-tag store (19-08): remember the session so every later dup
@@ -258,8 +272,9 @@ pub(crate) fn set_shared_mnt_session(
     };
     let node = LockNode::new();
     let mut guard = pipe.lock(&node);
-    if guard.mnt_session[side].is_none() {
-        guard.mnt_session[side] = Some(mnt);
+    // None, or a session nothing holds any more (it went with its mount).
+    if guard.mnt_session[side].as_ref().is_none_or(|held| held.strong_count() == 0) {
+        guard.mnt_session[side] = Some(alloc::sync::Arc::downgrade(&mnt));
     }
 }
 

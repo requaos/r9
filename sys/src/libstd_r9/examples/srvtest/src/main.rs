@@ -91,11 +91,10 @@
 //!     13-01's deferred item 5) — and the service mounts again over the
 //!     same pipe;
 //!   * `unmount(None, "/mnt")`, and `/mnt` the tree's no more;
-//!   * the posting dropped — `/srv` lists it no more — and the server's
-//!     read not returning: the kernel keeps its end of the pipe past the
-//!     unmount (its session holds two dups of it), so the server cannot
-//!     learn that its client is gone.  Measured, and left to the program's
-//!     end.
+//!   * the posting dropped — `/srv` lists it no more — and the kernel's
+//!     end of the pipe gone with the mount: the server's read returns
+//!     (plan 13-01's deferred item 6 — until 2026-12-08 the pipe held the
+//!     session, and the session its end, and the read never returned).
 //!
 //! No typed line of the gate's contains `=` (rc's own word delimiter;
 //! rhello's head says it at length).  The program's own lines may.
@@ -1215,8 +1214,8 @@ fn srv_mounted() -> R {
     let service =
         post_service("srvtest", speaker.as_fd()).map_err(|e| format!("post_service: {e}"))?;
     let (tx, report) = mpsc::channel();
-    // The handle is not kept to join: the kernel holds its end of the
-    // pipe past the unmount, so the server's read never returns.
+    // The handle is not kept to join: the server's end comes at
+    // `srv_the_end`, when the kernel's end has gone with the mount.
     let _ = thread::spawn(move || {
         let mut tree = Service { tree: Tree::seeded(), answered: BTreeMap::new() };
         let ended = match r9_9p::serve(&mut conn, &mut tree) {
@@ -1397,13 +1396,13 @@ fn srv_unmounted() -> R {
 }
 
 /// The service's end: the posting dropped — /srv lists it no more — and
-/// then what the kernel does with the pipe, measured: the server's read
-/// does not return.  The kernel parks the 9P session on the pipe, and the
-/// session holds two dups of the kernel's end (`devmnt::fversion`: "the
-/// mount must outlive them"), so that end does not close while the
-/// server's is open, the mount unmounted or not: the server cannot learn
-/// that its client is gone, and is left asleep on the pipe.  Pinned as
-/// the kernel has it, until the owner's word.
+/// the kernel's end of the pipe gone with the mount (plan 13-01's
+/// deferred item 6).  The mount unmounted, the mount fd and the posted
+/// file closed, no chan names the 9P session; the session's two dups of
+/// the kernel's end close with it, and the server's read returns.  Until
+/// 2026-12-08 the pipe held the session strongly and the session its two
+/// dups of the pipe's end: a circle nothing broke, and the server slept
+/// on the pipe for good.
 fn srv_the_end() -> R {
     let mut mounted = SERVICE
         .with(|kept| kept.borrow_mut().take())
@@ -1429,9 +1428,13 @@ fn srv_the_end() -> R {
     println!(
         "srvtest: the service file dropped, /srv lists srvtest: {listed}; five seconds on, the server's read has returned: {returned}"
     );
+    want(matches!(&unlisted, Ok(true)), format!("/srv lists srvtest: {listed}"))?;
+    let report = ended.ok_or_else(|| {
+        format!("five seconds on, with the mount gone and both ends let go, the server's read has not returned")
+    })?;
     want(
-        matches!(&unlisted, Ok(true)) && ended.is_none(),
-        format!("/srv lists srvtest: {listed}; the server's read returned: {returned}"),
+        report.starts_with("at end of file; it answered attach 2, "),
+        format!("the server's read returned `{report}`"),
     )
 }
 

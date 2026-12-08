@@ -288,10 +288,9 @@
 #      removed, and a name that is not there is the kernel's words.  A
 #      mount leaves by the file its service was posted at (the donor's
 #      cunmount — plan 13-01's deferred item 5; until 2026-12-08 the name
-#      was refused, `unmount: name not in union`).  One more finding of
-#      the plan for the kernel is pinned as the kernel has it: the kernel
-#      keeps its end of a mounted pipe past the unmount (its session
-#      holds two dups of it), so the server's read never returns.
+#      was refused, `unmount: name not in union`).  And the kernel's end
+#      of a mounted pipe goes with the mount (plan 13-01's deferred item
+#      6): the server's read returns.
 #      The kernel prints its `devmnt: server error` line for each refusal
 #      the service answers, so its lines stand between the program's.
 #      The whole-capture pass counts the 28 `ok` lines and refuses a
@@ -1034,10 +1033,10 @@ stage alloc-prompt {% }
 # deferred item 1): /dev with the environment bound after it lists every
 # member (this image has no disk, so #S — the lookup's member — has
 # nothing to list).  A mount leaves by its point and by the file its
-# service was posted at (plan 13-01's deferred item 5).  One finding of
-# the plan for the kernel is pinned as the kernel has it: the kernel
-# keeps its end of a mounted pipe past the unmount, so the server's read
-# never returns (the program waits five seconds for it).
+# service was posted at (plan 13-01's deferred item 5).  The kernel's
+# end of a mounted pipe goes with the mount (plan 13-01's deferred item
+# 6): the server's read returns (the program waits up to five seconds
+# for it).
 slow "/bin/srvtest"
 set timeout 300                    ;# a fork, children, threads, and the five seconds at its end, TCG-sized
 stage srv-banner {srvtest: std::os::fd and std::os::r9 over the kernel's descriptors, name space and fork\r}
@@ -1110,8 +1109,12 @@ stage srv-unmount-by-name-line {srvtest: unmount\(/srv/srvtest, /mnt\) says `not
 stage srv-unmount-by-name {srvtest: ok srv-unmount-by-name\r}
 stage srv-unmounted-line {srvtest: unmounted; /mnt/hello reads: namec: does not exist \(os error [0-9]+\)\r}
 stage srv-unmounted {srvtest: ok srv-unmounted\r}
-# The kernel keeps its end of the pipe: the server's read has not returned.
-stage srv-the-end-line {srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: no\r}
+# The kernel's end of the pipe goes with the mount (plan 13-01's deferred
+# item 5 — until 2026-12-08 it never closed, and the server's read never
+# returned): the server's read returns within the five seconds, at the
+# end of its file, having answered two attaches (the mount and the one
+# after the unmount by name).
+stage srv-the-end-line {srvtest: the service file dropped, /srv lists srvtest: no; five seconds on, the server's read has returned: yes: at end of file; it answered attach 2, [^\r\n]*\r}
 stage srv-the-end {srvtest: ok srv-the-end\r}
 stage srv-pass {srvtest: PASS 28 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
 set timeout 120
@@ -1280,7 +1283,7 @@ if {[string first "srvtest: FAIL" $whole] >= 0} {
     puts stderr "std-r9-x64: FAILED — a srvtest check failed in the capture"
     exit 1
 }
-puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (the union directory's listing is the donor's, and a mount leaves by its service's name; one kernel finding pinned as the kernel has it: the kernel keeps its end of a mounted pipe past the unmount), none failed"
+puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (the union directory's listing is the donor's, a mount leaves by its service's name, and the kernel's end of a mounted pipe goes with the mount), none failed"
 # factotumtest's count, the same way: each of its 12 checks printed its `ok`
 # line, and none printed a FAIL.
 set factotum_okd [regexp -all {(?:^|\n)factotumtest: ok [a-z0-9-]+\r*\n} $whole]
