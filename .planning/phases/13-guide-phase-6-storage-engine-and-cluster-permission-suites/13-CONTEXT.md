@@ -45,7 +45,7 @@ high-frames gate).  The plan's six deferred kernel fixes — four findings
 of the plan and two of plan 09-19 — are built and verified (2026-12-08) on the
 branch `plan-13-deferred-fixes` over `main` at `2e47428`
 (`13-01-DEFERRED-SUMMARY.md`; the kernel half one diff,
-`13-01-DEFERRED-DIFF.patch`), and land on the owner's standing word (D-07).
+`13-01-DEFERRED-DIFF.patch`), and landed on `main` on the owner's standing word (D-07), the same day.
 The store's own size, its names and its large
 directories are the engine's plans.
 
@@ -124,8 +124,8 @@ Read in `main` at `d5ebd72`:
   `plan-13-deferred-fixes` over `main` at `2e47428` (`0711c42` to `c6c1c66`;
   `13-01-DEFERRED-SUMMARY.md`, `13-01-DEFERRED-RED.log`, the kernel half one
   diff in `13-01-DEFERRED-DIFF.patch`); they land on `main` and push on that
-  standing word, without asking, and the landing pass `verify-all.sh` runs
-  after them.  The second and third decisions are records: REQUIREMENTS'
+  standing word the same day, without asking, and the landing pass
+  `verify-all.sh` runs after them.  The second and third decisions are records: REQUIREMENTS'
   STD-04 line reads as built (`rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)`, the
   descriptor group shared — its tick stays the owner's), aarch64's Rust
   factotum and `USER-05`'s tick are plan 09-14's, and 09-19's three pinned

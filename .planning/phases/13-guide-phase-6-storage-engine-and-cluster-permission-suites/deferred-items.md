@@ -11,8 +11,8 @@ stands what the donor does, read in Harvey's C at `c697666`.
 **Six of them are fixed (2026-12-08).**  Items 1 to 4 — the four the word names —
 and, by the owner's decision of 2026-12-08 ("the unmount findings do join the fix
 list"), items 5 and 6, the two kernel findings of plan 09-19: each its own commit
-on the branch `plan-13-deferred-fixes` over `main` at `2e47428`, red first
-(`13-01-DEFERRED-SUMMARY.md`, `13-01-DEFERRED-RED.log`,
+on the branch `plan-13-deferred-fixes` over `main` at `2e47428`, red first,
+landed on `main` and pushed the same day (`13-01-DEFERRED-SUMMARY.md`, `13-01-DEFERRED-RED.log`,
 `13-01-DEFERRED-DIFF.patch`).  The items are left as they were written; each
 carries a dated line at its end.  What the fixing found and did not build stands
 after them, awaiting a word.

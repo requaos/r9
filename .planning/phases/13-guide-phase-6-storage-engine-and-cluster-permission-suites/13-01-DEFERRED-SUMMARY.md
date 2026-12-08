@@ -3,14 +3,23 @@
 **Status (2026-12-08).**  Built and verified on the branch
 `plan-13-deferred-fixes` over `main` at `2e47428`: six commits, `0711c42` to
 `c6c1c66`, their kernel half shown as one diff (`13-01-DEFERRED-DIFF.patch`,
-17 files).  They land on `main` and push on the owner's standing
-word of 2026-12-08 ("Don't ask for my approval to land the four deferred
-kernel fixes into main and pushing"; the two unmount findings joined the
-list by the owner's decision of the same day), and the landing pass
-`verify-all.sh` runs after them, by the same word.  Three records were
-settled with the list (`13-CONTEXT.md`, D-07): STD-04's line follows
-what is built, aarch64's factotum and `USER-05`'s tick are plan 09-14's,
-and the unmount findings are items 5 and 6.
+17 files).  **Landed on `main` and pushed the same day, on the owner's standing
+word ("Don't ask for my approval to land the four deferred kernel fixes
+into main and pushing"; the two unmount findings joined the list by the
+owner's decision of the same day).  The landing pass `verify-all.sh` runs
+on the landed tip next, by the same word.  Three records were settled with
+the list (`13-CONTEXT.md`, D-07): STD-04's line follows what is built,
+aarch64's factotum and `USER-05`'s tick are plan 09-14's, and the unmount
+findings are items 5 and 6.
+
+**Landed (2026-12-08).**  On the owner's standing word ("Don't ask for my
+approval to land the four deferred kernel fixes into main and pushing"):
+`main` fast-forwarded cleanly from `2e47428` to `d30c770` — the six
+commits (`0711c42` to `c6c1c66`) and their records (`d30c770`), each keeping
+its hash — and is pushed to `origin/main` with these landing records.  The
+landing pass (`verify-all.sh`) is not run before the push, by the owner's
+word ("don't run verify-all.sh until after the four Phase 13 deferred kernel fixes land"):
+it runs on the landed tip next, and its result is STATE.md's to record.
 
 ## The owner's words, and what they ordered
 
