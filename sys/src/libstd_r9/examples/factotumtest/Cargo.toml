@@ -1,0 +1,17 @@
+[package]
+name = "factotumtest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace — never a member of the kernel workspace.
+[workspace]
+
+[dependencies]
+factotum = { path = "../factotum" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

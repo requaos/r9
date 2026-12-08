@@ -246,6 +246,19 @@ path = "/amd64/bin/srvtest"
 source = "rust"
 from = "target/std/x86_64/srvtest.elf"
 
+# Plan 06-01 (USER-05): Rust `factotum` — Plan 9 authentication agent over
+# `libstd_r9`, `std::os::r9` and `r9-9p` (`p9any`, `p9sk1`, `pass`,
+# `#¤/caphash`) — and its std-gate leg `factotumtest` (leg 4l).
+[[file]]
+path = "/amd64/bin/factotum"
+source = "rust"
+from = "target/std/x86_64/factotum.elf"
+
+[[file]]
+path = "/amd64/bin/factotumtest"
+source = "rust"
+from = "target/std/x86_64/factotumtest.elf"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"

@@ -294,6 +294,19 @@
 #      the service answers, so its lines stand between the program's.
 #      The whole-capture pass counts the 28 `ok` lines and refuses a
 #      `FAIL`.
+#   4l. `factotum` (plan 06-01, USER-05): `/bin/factotum -s factotum` starts
+#      from `rc`, posts `/srv/factotum` (0666), forks its isolated daemon
+#      child (`RFNAMEG|RFNOTEG`, `#p/<pid>/ctl` `private`/`noswap`) and mounts
+#      `/mnt/factotum` (`MBEFORE`) before exiting 0.  `/bin/factotumtest`
+#      then runs 12 live checks: the rc-mounted `/mnt/factotum` and
+#      `/srv/factotum`, a second `/bin/factotum -s factotest -a 127.0.0.1!<p>`
+#      talking to a loopback TCP mock `authsrv`, `ctl` masking and `delkey`,
+#      `pass`, `p9any` v1 + `p9sk1` mutual auth, `p9any` v2 client,
+#      wrong-password key disabling, tampered-ticket refusal,
+#      `mkserverticket` fallback when `authsrv` is offline, `DMEXCL` locking
+#      on `log`, `-g` refusal, and `#¤/caphash` -> `#¤/capuse` uid transition
+#      (`glenda` -> `norbert`) with one-shot replay refusal.  The whole-
+#      capture pass counts the 12 `ok` lines and refuses a `FAIL`.
 #
 # Lines are typed SLOWLY, a character at a time, and none contains `=`
 # unquoted: in Plan 9's rc `=` ends a word, and `echo ab=cd` is a syntax
@@ -310,10 +323,10 @@
 # Markers: PRESENCE assertions in step order within a leg (the clock's
 # three are the kernel's own boot lines; each leg's lines
 # are the program's own; the typed command never contains them), and
-# ten COUNTS over the whole capture: fstest's 32 `ok` lines,
+# eleven COUNTS over the whole capture: fstest's 32 `ok` lines,
 # thrtest's 20, synctest's 12, timetest's 11, proctest's 16, nettest's
-# 15, alloctest's 12, srvtest's 28, elftest's 25 refusal lines, and the
-# sweep's 2,176 `spawn` lines, each alone on
+# 15, alloctest's 12, srvtest's 28, factotumtest's 12, elftest's 25
+# refusal lines, and the sweep's 2,176 `spawn` lines, each alone on
 # its line (the
 # definition's echo carries the words inside a longer line, and is not
 # counted).  semrace's stages are presence assertions too, with one
@@ -1092,6 +1105,35 @@ stage srv-pass {srvtest: PASS 28 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited:
 set timeout 120
 stage srv-prompt {% }
 
+# --- 6b. the factotum leg (plan 06-01, USER-05): /bin/factotum & /bin/factotumtest ---
+# First start `/bin/factotum -s factotum` from `rc` (the exact `cpurc`
+# contract: parent posts /srv/factotum, forks the daemon child, mounts
+# /mnt MBEFORE, and exits 0 only once /mnt/factotum is live).  Then
+# `/bin/factotumtest` runs twelve checks over the rc-mounted instance, a
+# second `-a 127.0.0.1!<port>` instance talking to a loopback TCP mock
+# `authsrv`, and `#¤/caphash` -> `#¤/capuse`.
+slow "/bin/factotum -s factotum"
+stage factotum-start-exited {process [0-9]+ exited: ""}
+stage factotum-start-prompt {% }
+slow "/bin/factotumtest"
+set timeout 300
+stage factotum-banner {factotumtest: live Rust /bin/factotum over r9 9P, loopback TCP authsrv, and #¤/capuse\r}
+stage factotum-rc-mounted {factotumtest: ok rc-mounted-factotum\r}
+stage factotum-spawn-srv {factotumtest: ok spawn-and-srv-mount\r}
+stage factotum-ctl-masking {factotumtest: ok ctl-masking-and-delkey\r}
+stage factotum-pass-proto {factotumtest: ok pass-protocol\r}
+stage factotum-p9any-p9sk1 {factotumtest: ok p9any-p9sk1-tcp-authsrv\r}
+stage factotum-p9any-v2 {factotumtest: ok p9any-v2-client\r}
+stage factotum-wrong-pw {factotumtest: ok wrong-password-disables\r}
+stage factotum-tampered {factotumtest: ok tampered-ticket-rejected\r}
+stage factotum-self-ticket {factotumtest: ok mkserverticket-fallback\r}
+stage factotum-dmexcl {factotumtest: ok dmexcl-lock\r}
+stage factotum-g-refused {factotumtest: ok g-flag-refused\r}
+stage factotum-capuse {factotumtest: ok caphash-capuse-uid-transition\r}
+stage factotum-pass {factotumtest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage factotum-prompt {% }
+
 # --- 7. quit qemu (Ctrl-A x on the mon:stdio multiplexer) --------------
 send -- "\001x"
 set timeout 30
@@ -1227,6 +1269,18 @@ if {[string first "srvtest: FAIL" $whole] >= 0} {
     exit 1
 }
 puts stderr "std-r9-x64: srvtest ok — 28 checks: std::os::fd over the kernel's descriptors, std::os::r9 over its name space and its fork, and r9-9p as a service the kernel mounted on /mnt (three kernel findings pinned as the kernel has them: a union directory lists its head alone, a mount leaves only by its point, and the kernel keeps its end of a mounted pipe past the unmount), none failed"
+# factotumtest's count, the same way: each of its 12 checks printed its `ok`
+# line, and none printed a FAIL.
+set factotum_okd [regexp -all {(?:^|\n)factotumtest: ok [a-z0-9-]+\r*\n} $whole]
+if {$factotum_okd != 12} {
+    puts stderr "std-r9-x64: FAILED — $factotum_okd factotumtest ok lines in the capture, want 12 (a check that did not run prints none)"
+    exit 1
+}
+if {[string first "factotumtest: FAIL" $whole] >= 0} {
+    puts stderr "std-r9-x64: FAILED — a factotumtest check failed in the capture"
+    exit 1
+}
+puts stderr "std-r9-x64: factotum ok — 12 checks: live Rust /bin/factotum mounted from rc and /srv, ctl masking, pass, p9any v1/v2 + p9sk1 over loopback TCP authsrv, wrong-password disable, tampered-ticket refusal, mkserverticket fallback, DMEXCL, -g refusal, and #¤/caphash -> #¤/capuse uid transition, none failed"
 # elftest's refusal count, the same way: each of its 25 refusals printed
 # its `ok` line with the kernel's words in the child's message, and none
 # printed a FAIL.  (The image leg's seven `ok` lines were each a stage.)
@@ -1250,5 +1304,5 @@ if {$spawned != 2176} {
     exit 1
 }
 puts stderr "std-r9-x64: sweep ok — 2,176 processes born and exited in one boot at a 2,048-slot table"
-puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), std::os::fd and std::os::r9 named the kernel's descriptors and changed its name space, forked and waited, and a Rust 9P server was posted, mounted on /mnt and read and written through std::fs, 64 KiB each way (28 checks; three kernel findings pinned as the kernel has them), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
+puts stderr "std-r9-x64: ALL STAGES PASS — a program written with ordinary std ran on r9 at -smp 2 (1 and 2 arguments, exit 0 and exit 7 reaching rc's \$status), std::fs, std::io and paths worked over a 9P-served /tmp and the kernel's devices (32 checks), Plan 9's wc counted a pipe and two files in the C's columns and its failing exit's 1 reached rc's \$status (what main returned: the entry's own exit, which until this day was the empty message whatever main returned), std::thread spawned and joined processes of one family with a thread-local table each (20 checks; a guard page's kill named by its pid, and `thread::scope` lent a frame's local across one fork and two), std::sync's locks, condition variables, channels and parker parked threads in the kernel and woke them (12 checks), std::time read the kernel's two clocks and wrote to #c/bintime (11 checks), std::process forked and exec'd children with piped streams, a directory and an environment of their own, a kill note ended a running one and a kill posted at once after a spawn ended the child every time (the exec's note reset before its close-on-exec sweep), std::env was /env and io::pipe() carried its bytes, a child born with descriptors 0, 1 and 2 alone spawned a child of its own and a status's message reached a file (16 checks), std::net opened the kernel's conversations through #I0 — TCP echoed in lockstep over v4 and v6 and shut its write side, UDP carried datagrams with their sender's address (15 checks), std::alloc kept a large buffer in whole pages of one shared segment, grew and cut it in place, gave its pages back at the free and shared them with every thread while a fork to exec copied none (12 checks), std::os::fd and std::os::r9 named the kernel's descriptors and changed its name space, forked and waited, and a Rust 9P server was posted, mounted on /mnt and read and written through std::fs, 64 KiB each way (28 checks; three kernel findings pinned as the kernel has them), Rust factotum mounted from rc and /srv, masked ctl secrets, served pass and p9any v1/v2 + p9sk1 over loopback TCP authsrv, disabled wrong keys, refused tampered tickets, fell back to mkserverticket, enforced DMEXCL, refused -g, and minted a #¤/caphash capability accepted once by #¤/capuse (12 checks), semacquire and semrelease kept one unit to one process and woke every waiter (semrace's three counts), every r9-built member of the image was an ELF64 the kernel loaded by its program headers (elftest stated its own: the data, the bss, the rodata and the heap, a rodata write, a text write and a call into the data each killed and named by pid, the fault's pc named through the symbols, and 25 malformed copies of itself each refused by the kernel's words, the sound one run from a 9P-served /tmp) — the segattach family carried a raw program's segment (the guard page's kill named), the exit sweep reused the table's slots, nsec() answers from the RTC, and #c/bintime advances"
 exit 0

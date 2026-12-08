@@ -1,0 +1,459 @@
+//! `factotum` — Plan 9 authentication agent for r9 (`USER-05`, plan 06-01):
+//! the thin r9 shell over `factotum`'s `#![forbid(unsafe_code)]` core.
+//!
+//! Parses Plan 9 flags (`-DSdknpu -a authaddr -m mtpt -s service`), opens
+//! `#¤/caphash`, optionally loads `-S` NVRAM and posts `/srv/<service>`
+//! (`0666 | OCEXEC | ORCLOSE`), forks the daemon child (`std::os::r9::fork`,
+//! the single `unsafe` block in this crate), isolates the child with
+//! `RFNAMEG | RFNOTEG` and `#p/<pid>/ctl` `"private"`/`"noswap"`, serves 9P
+//! via `r9_9p::serve`, and mounts `/mnt` (`MBEFORE`) in the parent before
+//! exiting 0.
+
+#[cfg(target_os = "r9")]
+mod r9_shell {
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::net::{IpAddr, SocketAddr, TcpStream};
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+    use std::os::r9::fs::OpenOptionsExt;
+    use std::os::r9::{MountFlags, Rfork, bind, fork, mount, rfork_self};
+    use std::path::Path;
+    use std::process::ExitCode;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use factotum::cap::SHA1_LEN;
+    use factotum::env::Env;
+    use factotum::fs::{FactotumConfig, FactotumFs};
+    use factotum::ndb;
+    use factotum::wire::{AERRLEN, AUTH_ERR, AUTH_OK, NVRSAFE_LEN, Nvrsafe, TICKETLEN, TICKREQLEN};
+    use r9_cmdlib::{ArgParser, quote};
+
+    const AUTH_OKVAR: u8 = 9;
+    const PB_MSG: &str = "AS protocol botch";
+
+    struct R9Env {
+        caphash: Option<File>,
+        urandom: Option<File>,
+        authaddr: Option<String>,
+    }
+
+    impl R9Env {
+        fn new(caphash: Option<File>, authaddr: Option<String>) -> Self {
+            let urandom = File::open("#c/urandom").ok();
+            Self { caphash, urandom, authaddr }
+        }
+
+        fn ensure_net_cs() -> bool {
+            if Path::new("/net/tcp").metadata().is_err() {
+                let _ = bind(Path::new("#I"), Path::new("/net"), MountFlags::MBEFORE);
+            }
+            if Path::new("/net/cs").metadata().is_ok() {
+                return true;
+            }
+            if let Ok(srv) = OpenOptions::new().read(true).write(true).open("#s/cs")
+                && mount(srv.as_fd(), None, Path::new("/net"), MountFlags::MBEFORE, "").is_ok()
+            {
+                return true;
+            }
+            false
+        }
+
+        fn cs_query(query: &str) -> Option<String> {
+            let mut f = OpenOptions::new().read(true).write(true).open("/net/cs").ok()?;
+            let _ = f.seek(SeekFrom::Start(0));
+            f.write_all(query.as_bytes()).ok()?;
+            let _ = f.seek(SeekFrom::Start(0));
+            let mut out = String::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        out.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        out.push('\n');
+                    }
+                    Err(_) => break,
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+
+        fn resolve_via_cs(authdom: &str) -> Option<SocketAddr> {
+            if !Self::ensure_net_cs() {
+                return None;
+            }
+            let host = Self::cs_query(&format!("!authdom={authdom} auth=*"))
+                .and_then(|r| ndb::parse_cs_attr(&r, "auth"))
+                .or_else(|| {
+                    Self::cs_query(&format!("!dom={authdom} auth=*"))
+                        .and_then(|r| ndb::parse_cs_attr(&r, "auth"))
+                })
+                .unwrap_or_else(|| format!("p9auth.{authdom}"));
+            if let Some((h, port)) = ndb::parse_dial_addr(&host, ndb::TICKET_PORT)
+                && let Ok(ip) = h.parse::<IpAddr>()
+            {
+                return Some(SocketAddr::new(ip, port));
+            }
+            let reply = Self::cs_query(&format!("tcp!{host}!ticket"))?;
+            ndb::parse_cs_reply(&reply)
+        }
+
+        fn resolve_auth_addr(&self, authdom: &str) -> Option<SocketAddr> {
+            if let Some(sa) = Self::resolve_via_cs(authdom) {
+                return Some(sa);
+            }
+            if let Some(ref raw) = self.authaddr
+                && let Some((host, port)) = ndb::parse_dial_addr(raw, ndb::TICKET_PORT)
+            {
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    return Some(SocketAddr::new(ip, port));
+                }
+                if let Ok(text) = std::fs::read_to_string("/lib/ndb/local")
+                    && let Some(sa) = ndb::lookup_ndb_auth(&text, &host)
+                {
+                    return Some(SocketAddr::new(sa.ip(), port));
+                }
+            }
+            if let Ok(text) = std::fs::read_to_string("/lib/ndb/local")
+                && let Some(sa) = ndb::lookup_ndb_auth(&text, authdom)
+            {
+                return Some(sa);
+            }
+            None
+        }
+    }
+
+    impl Env for R9Env {
+        fn fill_random(&mut self, dst: &mut [u8]) {
+            if self.urandom.is_none() {
+                self.urandom = File::open("#c/urandom").ok();
+            }
+            if let Some(ref mut f) = self.urandom
+                && f.read_exact(dst).is_ok()
+            {
+                return;
+            }
+            // Should never happen on r9 (`#c/urandom` is always present); mix
+            // timestamp bits as a last-resort fallback so we never panic.
+            let mut x = self.now_secs() as u64 ^ 0x9e37_79b9_7f4a_7c15;
+            for b in dst.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+        }
+
+        fn register_caphash(&mut self, hash: &[u8; SHA1_LEN]) -> bool {
+            let Some(ref mut f) = self.caphash else {
+                return false;
+            };
+            matches!(f.write(hash), Ok(n) if n == SHA1_LEN)
+        }
+
+        fn get_as_tickets(
+            &mut self,
+            authdom: &str,
+            trbuf: &[u8; TICKREQLEN],
+        ) -> Result<[u8; 2 * TICKETLEN], String> {
+            let addr = self
+                .resolve_auth_addr(authdom)
+                .ok_or_else(|| format!("no auth server found for {authdom}"))?;
+            let mut stream =
+                TcpStream::connect(addr).map_err(|e| format!("authdial {addr}: {e}"))?;
+            stream.write_all(trbuf).map_err(|_| PB_MSG.to_string())?;
+            let mut code = [0u8; 1];
+            stream.read_exact(&mut code).map_err(|_| PB_MSG.to_string())?;
+            let mut out = [0u8; 2 * TICKETLEN];
+            match code[0] {
+                AUTH_OK => {
+                    stream.read_exact(&mut out).map_err(|_| PB_MSG.to_string())?;
+                    Ok(out)
+                }
+                AUTH_ERR => {
+                    let mut errbuf = [0u8; AERRLEN];
+                    stream.read_exact(&mut errbuf).map_err(|_| PB_MSG.to_string())?;
+                    let end = errbuf.iter().position(|&b| b == 0).unwrap_or(AERRLEN - 1);
+                    let msg = String::from_utf8_lossy(&errbuf[..end]);
+                    Err(format!("remote: {msg}"))
+                }
+                AUTH_OKVAR => {
+                    let mut lenbuf = [0u8; 5];
+                    stream.read_exact(&mut lenbuf).map_err(|_| PB_MSG.to_string())?;
+                    let n: usize = String::from_utf8_lossy(&lenbuf)
+                        .trim()
+                        .parse()
+                        .map_err(|_| PB_MSG.to_string())?;
+                    if n == 0 || n > out.len() {
+                        return Err(PB_MSG.to_string());
+                    }
+                    stream.read_exact(&mut out[..n]).map_err(|_| PB_MSG.to_string())?;
+                    Ok(out)
+                }
+                _ => Err(PB_MSG.to_string()),
+            }
+        }
+
+        fn now_secs(&self) -> u32 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32)
+        }
+
+        fn debug_log(&mut self, line: &str) {
+            eprintln!("{line}");
+        }
+    }
+
+    fn read_user() -> String {
+        match std::fs::read("/dev/user") {
+            Ok(bytes) => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+                if s.is_empty() { "none".to_string() } else { s }
+            }
+            Err(_) => "none".to_string(),
+        }
+    }
+
+    fn write_hostowner(owner: &str) {
+        let user = owner.split_once('@').map_or(owner, |(u, _)| u);
+        if user.is_empty() {
+            return;
+        }
+        if let Ok(mut f) = OpenOptions::new().write(true).open("#c/hostowner")
+            && let Err(e) = f.write_all(user.as_bytes())
+        {
+            eprintln!("factotum: setting #c/hostowner to {}: {e}", quote(user));
+        }
+    }
+
+    fn load_nvram_key() -> Result<String, String> {
+        let path = std::env::var("nvram").unwrap_or_else(|_| "/adm/nvram".to_string());
+        let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        if bytes.len() < NVRSAFE_LEN {
+            return Err("nvram too short".to_string());
+        }
+        let safe = Nvrsafe::decode(&bytes).map_err(str::to_string)?;
+        if safe.machkey.iter().all(|&b| b == 0) {
+            return Err("empty nvram machkey".to_string());
+        }
+        let authid = String::from_utf8_lossy(&safe.authid).into_owned();
+        let authdom = String::from_utf8_lossy(&safe.authdom).into_owned();
+        let hex: String = safe.machkey.iter().map(|b| format!("{b:02X}")).collect();
+        write_hostowner(&authid);
+        Ok(format!(
+            "key proto=p9sk1 user={} dom={} !hex={hex} !password=______",
+            quote(&authid),
+            quote(&authdom),
+        ))
+    }
+
+    fn mark_private(argv0: &str) {
+        let path = format!("#p/{}/ctl", std::process::id());
+        let mut f = match OpenOptions::new().write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("Warning! {argv0} can't protect itself from debugging: {e}");
+                return;
+            }
+        };
+        if let Err(e) = f.write_all(b"private") {
+            eprintln!("Warning! {argv0} can't protect itself from debugging: {e}");
+        }
+        if let Err(e) = f.write_all(b"noswap") {
+            eprintln!("Warning! {argv0} can't turn off swapping: {e}");
+        }
+    }
+
+    fn post_factotum_service(name: &str, fd: &impl AsRawFd) -> io::Result<File> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a service's name is one component under /srv",
+            ));
+        }
+        let mut posting = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .close_on_exec(true)
+            .remove_on_close(true)
+            .open(Path::new("/srv").join(name))?;
+        write!(posting, "{}", fd.as_raw_fd())?;
+        Ok(posting)
+    }
+
+    fn usage(argv0: &str) -> ExitCode {
+        eprintln!("usage: {argv0} [-DSdknpu] [-a authaddr] [-m mtpt] [-s service]");
+        eprintln!("or    {argv0} -g 'params'");
+        ExitCode::FAILURE
+    }
+
+    pub fn run() -> ExitCode {
+        let mut raw_args = std::env::args();
+        let argv0 = raw_args.next().unwrap_or_else(|| "factotum".to_string());
+        let rest: Vec<String> = raw_args.collect();
+
+        let mut askforkeys = true;
+        let mut authaddr: Option<String> = None;
+        let mut debug = false;
+        let mut dopriv = true;
+        let mut gflag = false;
+        let mut mtpt = "/mnt".to_string();
+        let mut service: Option<String> = None;
+        let mut sflag = false;
+        let mut uflag = false;
+
+        let mut parser = ArgParser::new(&rest);
+        while let Some(opt) = parser.next_flag() {
+            match opt {
+                'D' => {}
+                'S' => {
+                    askforkeys = false;
+                    sflag = true;
+                }
+                'a' => match parser.earg() {
+                    Ok(v) => authaddr = Some(v.to_string()),
+                    Err(_) => return usage(&argv0),
+                },
+                'd' => {
+                    debug = true;
+                    dopriv = false;
+                }
+                'g' => gflag = true,
+                'k' | 'n' => {}
+                'm' => match parser.earg() {
+                    Ok(v) => mtpt = v.to_string(),
+                    Err(_) => return usage(&argv0),
+                },
+                'p' => dopriv = false,
+                's' => match parser.earg() {
+                    Ok(v) => service = Some(v.to_string()),
+                    Err(_) => return usage(&argv0),
+                },
+                'u' => uflag = true,
+                _ => return usage(&argv0),
+            }
+        }
+        let operands = parser.operands();
+        if gflag {
+            eprintln!("{argv0}: -g interactive key prompting is not supported in plan 06-01");
+            return ExitCode::FAILURE;
+        }
+        if !operands.is_empty() {
+            return usage(&argv0);
+        }
+
+        let caphash = OpenOptions::new().write(true).open("#¤/caphash").ok();
+
+        let nvram_line = if sflag {
+            match load_nvram_key() {
+                Ok(line) => Some(line),
+                Err(e) => {
+                    eprintln!("factotum warning: cannot read nvram: {e}");
+                    None
+                }
+            }
+        } else {
+            if uflag && let Ok(u) = std::env::var("user") {
+                write_hostowner(&u);
+            }
+            None
+        };
+
+        let owner = read_user();
+        let mut config = FactotumConfig::new(owner);
+        config.askforkeys = askforkeys;
+        config.sflag = sflag;
+        config.debug = debug;
+        let mut fs = FactotumFs::new(config, R9Env::new(caphash, authaddr));
+        if let Some(line) = nvram_line
+            && let Err(e) = fs.ctl_write(&line)
+        {
+            eprintln!("factotum warning: cannot add nvram key: {e}");
+        }
+
+        let (server_end, client_end) = match io::pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{argv0}: pipe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let conn = File::from(OwnedFd::from(server_end));
+
+        let posting = match service {
+            Some(ref svc) => match post_factotum_service(svc, &client_end) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    eprintln!("{argv0}: post /srv/{svc}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+
+        let mut conn_opt = Some(conn);
+        let mut client_opt = Some(client_end);
+        let mut fs_opt = Some(fs);
+        let mut posting_opt = posting;
+
+        // SAFETY: `factotum` is strictly single-threaded from process entry
+        // through this call (no threads have been spawned and no >= 2 MiB
+        // shared-segment allocations have been made), so the forked daemon
+        // child inherits a consistent allocator and file-descriptor table.
+        let fork_res = unsafe {
+            fork(|| {
+                drop(client_opt.take());
+                let _ = rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG);
+                if dopriv {
+                    mark_private(&argv0);
+                }
+                let mut child_conn = conn_opt.take().expect("server pipe end");
+                let mut child_fs = fs_opt.take().expect("factotum fs");
+                let child_posting = posting_opt.take();
+                let code = match r9_9p::serve(&mut child_conn, &mut child_fs) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("{argv0}: 9P serve: {e}");
+                        1
+                    }
+                };
+                // Keep `/srv/<service>` alive until the 9P loop finishes.
+                drop(child_posting);
+                std::process::exit(code);
+            })
+        };
+
+        if let Err(e) = fork_res {
+            eprintln!("{argv0}: fork: {e}");
+            return ExitCode::FAILURE;
+        }
+
+        // Parent closes its server end and mounts the client end on `mtpt`.
+        // `mount` performs `Tversion` + `Tattach` synchronously against the
+        // live child so `/mnt/factotum` is ready before the parent exits 0.
+        drop(conn_opt.take());
+        drop(fs_opt.take());
+        let client_end = client_opt.take().expect("client pipe end");
+        if let Err(e) = mount(client_end.as_fd(), None, Path::new(&mtpt), MountFlags::MBEFORE, "") {
+            eprintln!("{argv0}: mount {mtpt}: {e}");
+            return ExitCode::FAILURE;
+        }
+        drop(client_end);
+        drop(posting_opt.take());
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(target_os = "r9")]
+fn main() -> std::process::ExitCode {
+    r9_shell::run()
+}
+
+#[cfg(not(target_os = "r9"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("factotum shell is r9-only; run host unit tests with `cargo test --lib`");
+    std::process::ExitCode::FAILURE
+}

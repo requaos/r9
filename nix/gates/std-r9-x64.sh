@@ -128,6 +128,14 @@
 #     only by its point, and the kernel keeps its end of a mounted pipe
 #     past the unmount) — each `ok` line a stage, and a refusal's words
 #     the kernel's;
+#   * `/bin/factotum` and `/bin/factotumtest` — the image's nineteenth and
+#     twentieth r9-built members (plan 06-01, USER-05) — carry the factotum
+#     leg (leg 4l): `/bin/factotum -s factotum` started from `rc`, followed
+#     by 12 live checks in `/bin/factotumtest` over `/mnt/factotum`,
+#     `/srv/factotest`, `ctl` masking, `pass`, `p9any` v1/v2 + `p9sk1` over
+#     a loopback TCP mock `authsrv`, wrong-password disabling, tampered-
+#     ticket refusal, `mkserverticket` fallback, `DMEXCL`, `-g` refusal, and
+#     `#¤/caphash` -> `#¤/capuse` uid transition;
 #   * `/bin/elftest` — the image's sixteenth r9-built member, raw —
 #     carries the format's leg (plan 09-18, STD-K06): every member is an
 #     ELF64 the kernel loads by its program headers, and this program
@@ -235,7 +243,7 @@ echo "== gate output:  $R9_GATE_OUT"
 echo "== kernel:       $R9_KERNEL"
 echo "== iso-builder:  $R9_ISO_BUILDER"
 echo "== shape:        q35 accel=$R9_ACCEL cpu=$R9_CPU mem=$R9_MEM"
-echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — /bin/srvtest — std::os::fd, std::os::r9 and a Rust 9P service mounted by the kernel — /bin/semrace — semacquire and semrelease under contention — and /bin/elftest — the image of an ELF64, its loads' bytes and permissions, a fault named through the symbols and the 25 images the kernel does not run (the chain image's r9-built members)"
+echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segtest — a raw program on the segattach family — /bin/segshare — a raw program on the lazily shared segment — /bin/fstest — std::fs over a ramfs on /tmp and the kernel's devices — /bin/thrtest — std::thread and thread-locals — /bin/synctest — std::sync — /bin/timetest — std::time — /bin/proctest — std::process, std::env and pipes — the exit sweep of 2,176 forks — /bin/nettest — std::net over the kernel's conversations — and /bin/alloctest — std::alloc's large buffers over a shared segment — /bin/srvtest — std::os::fd, std::os::r9 and a Rust 9P service mounted by the kernel — /bin/factotum and /bin/factotumtest — Rust factotum over r9 9P, loopback TCP authsrv and #¤/capuse — /bin/semrace — semacquire and semrelease under contention — and /bin/elftest — the image of an ELF64, its loads' bytes and permissions, a fault named through the symbols and the 25 images the kernel does not run (the chain image's r9-built members)"
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
