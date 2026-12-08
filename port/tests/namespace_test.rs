@@ -235,7 +235,11 @@ fn slash() -> Chan {
     devroot::root().expect("root mounted").attach_root().expect("attach root")
 }
 
-fn resolve(pg: &Lock<Pgrp>, slash: &Chan, path: &str) -> port::Result<Chan> {
+fn resolve(
+    pg: &Lock<Pgrp>,
+    slash: &Chan,
+    path: &str,
+) -> core::result::Result<Chan, port::errstr::Words> {
     namec::namec(path.as_bytes(), slash, slash, pg, NamecMode::Open)
 }
 
@@ -290,13 +294,13 @@ fn bind_locked(
     src: &str,
     target: &str,
     flag: u32,
-) -> port::Result<u64> {
+) -> core::result::Result<u64, port::errstr::Words> {
     // WR-04: resolution runs unlocked (namec snapshots per consult); the
     // lock covers the mount-table insert only (the syscall layer's shape).
     let s = namec::namec(src.as_bytes(), slash, slash, pg, NamecMode::BindSource)?;
     let t = namec::namec(target.as_bytes(), slash, slash, pg, NamecMode::MountTarget)?;
     let node = LockNode::new();
-    pg.lock(&node).bind(s, &t, flag)
+    pg.lock(&node).bind(s, &t, flag).map_err(port::errstr::Words::from)
 }
 
 #[test]
@@ -539,8 +543,10 @@ fn rfork_group_semantics_share_copy_wipe() {
     // RFCNAMEG: the child starts with a CLEAN (empty) group — the wipe
     // (9k sysrfork: newpgrp, no pgrpcpy; the 05-03 finding's mechanism).
     let wiped = Lock::new("pgrp-test", Pgrp::new());
-    assert!(resolve(&wiped, &slash, "/dev/cons").unwrap().dev == DEV_ROOT,
-        "a fresh group has no mounts: /dev/cons resolves to the underlying dir");
+    assert!(
+        resolve(&wiped, &slash, "/dev/cons").unwrap().dev == DEV_ROOT,
+        "a fresh group has no mounts: /dev/cons resolves to the underlying dir"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -657,4 +663,67 @@ fn take_mount_chans_empties_the_table_and_returns_every_chan() {
         "the shared point's from + both mounts' tos minimum; got {}",
         chans.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plan 13-01, deferred item 4 (fix D): namec's error words — the failing
+// path prefix (namelenerror) and the device's own words, union chains trying
+// every member and reporting the last member's words, non-directory walks
+// stopping with the prefix up to the file itself.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn namec_reports_the_failing_path_and_the_devices_words() {
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let slash = slash();
+
+    let err_text = |path: &[u8]| -> String {
+        namec::namec(path, &slash, &slash, &pg, NamecMode::Open)
+            .err()
+            .expect("the walk is refused")
+            .to_string()
+    };
+
+    // Plain device miss carries the failing path and the device's own words.
+    assert_eq!(err_text(b"#c/no-such"), "'#c/no-such' devcons: name not found");
+    // A missing intermediate element reports only the prefix up to that element.
+    assert_eq!(err_text(b"#c/no-such/deeper/still"), "'#c/no-such' devcons: name not found");
+    // Device-specific refusals survive intact.
+    assert_eq!(err_text(b"#p/notapid"), "'#p/notapid' devproc: not a numeric process name");
+    assert_eq!(err_text(b"#p/1/bogus"), "'#p/1/bogus' devproc: unknown per-process name");
+    assert_eq!(err_text(b"#d/bogus"), "'#d/bogus' devdup: not an fd number");
+    // Walking through a non-directory stops before any device walk, with the
+    // prefix up to the non-directory itself and Plan 9's Enotdir.
+    assert_eq!(err_text(b"#c/null/foo"), "'#c/null' not a directory");
+    assert_eq!(err_text(b"/boot/boot/child"), "'/boot/boot' not a directory");
+    // Pre-walk errors remain bare (donor: e.nerror == 0).
+    assert_eq!(err_text(b""), "namec: empty file name");
+    assert_eq!(err_text(b"#?"), "namec: unknown # device");
+
+    // Union chain: a member whose refusal is not "not found" (#p saying
+    // "not a numeric process name") does NOT stop the walk — the next member
+    // (#c) still answers /dev/null (the donor's ewalk loop).  When every
+    // member fails, the LAST member's words are reported with the failing path.
+    bind_locked(&pg, &slash, "#c", "/dev", pgrp::MREPL).expect("bind #c /dev MREPL");
+    bind_locked(&pg, &slash, "#p", "/dev", pgrp::MBEFORE).expect("bind #p /dev MBEFORE");
+    assert_eq!(
+        resolve(&pg, &slash, "/dev/null").expect("#c answers behind #p").dev,
+        DEV_CONS,
+        "a non-numeric refusal in the head does not mask a later union member"
+    );
+    assert_eq!(err_text(b"/dev/missing"), "'/dev/missing' devcons: name not found");
+    // Bind #p MAFTER #c (chain is [#p, #c, #p]): now #p is last, so its words
+    // are the ones reported for a non-numeric name.
+    bind_locked(&pg, &slash, "#p", "/dev", pgrp::MAFTER).expect("bind #p /dev MAFTER");
+    assert_eq!(err_text(b"/dev/missing"), "'/dev/missing' devproc: not a numeric process name");
+
+    // Single quotes in a failing path are rc-quoted (`''`), and long paths
+    // elide to `...<suffix>` via namelenerror, staying under ERRMAX.
+    assert_eq!(err_text(b"#c/it's"), "'#c/it''s' devcons: name not found");
+    let mut long_path = b"#c/".to_vec();
+    long_path.extend_from_slice(&[b'x'; 120]);
+    let long_err = err_text(&long_path);
+    assert!(long_err.starts_with("'..."), "long path elides with ...: {long_err}");
+    assert!(long_err.ends_with("devcons: name not found"), "keeps device words: {long_err}");
+    assert!(long_err.len() < port::errstr::ERRMAX, "bounded by ERRMAX: {}", long_err.len());
 }

@@ -300,8 +300,8 @@ fn copy_user_str(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'stat
 }
 
 /// Error return: set the proc's errstr, return -1 on the wire.
-fn err(proc: &mut Proc, msg: &'static str) -> u64 {
-    proc.set_errstr(msg);
+fn err(proc: &mut Proc, msg: impl Into<port::errstr::Words>) -> u64 {
+    proc.set_errstr_words(&msg.into());
     -1i64 as u64
 }
 
@@ -1378,16 +1378,16 @@ const EXEC_STAGE_CAP: usize = 16 * 1024 * 1024;
 /// path handling).  Resolves through the NAMESPACE — namec + the
 /// proc's mount table — with NO pgrp lock held across resolution,
 /// open, or stage.
-fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'static str> {
+fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::errstr::Words> {
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
-        return Err("exec: no namespace (pre-exec)");
+        return Err(port::errstr::Words::from("exec: no namespace (pre-exec)"));
     };
     let c = namec::namec(path, slash, dot, &proc.pgrp, NamecMode::Open)?;
     let opened = match namec::open_chan(&c, OEXEC) {
         Ok(c) => c,
         Err(msg) => {
             port::namec::close_chan(&c);
-            return Err(msg);
+            return Err(port::errstr::Words::from(msg));
         }
     };
     // The walked chan is walked-past once the open SHARES its fid's
@@ -1398,13 +1398,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
         DEV_ROOT => {
             let Some(root) = port::devroot::root() else {
                 port::namec::close_chan(&opened);
-                return Err("devroot: not mounted");
+                return Err(port::errstr::Words::from("devroot: not mounted"));
             };
             match root.entry(&opened) {
                 Ok(bin) => ByteBacking::Paq { dir: bin, image: root.image() },
                 Err(msg) => {
                     port::namec::close_chan(&opened);
-                    return Err(msg);
+                    return Err(port::errstr::Words::from(msg));
                 }
             }
         }
@@ -1415,13 +1415,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
                 Ok(bytes) => ByteBacking::Mnt { file: Arc::new(bytes) },
                 Err(msg) => {
                     port::namec::close_chan(&opened);
-                    return Err(msg);
+                    return Err(port::errstr::Words::from(msg));
                 }
             }
         }
         _ => {
             port::namec::close_chan(&opened);
-            return Err("exec: path is not an executable source");
+            return Err(port::errstr::Words::from("exec: path is not an executable source"));
         }
     };
     // The exec chan is a transient (never fd-installed):
@@ -2864,6 +2864,26 @@ mod tests {
         // n of 0 is the donor's Ebadarg: -1, and those words.
         assert_eq!(call(&mut mock, 0), -1i64 as u64);
         assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+    }
+
+    /// Plan 13-01, deferred item 4: `namec`'s path-prefixed error words land
+    /// verbatim in `proc.errstr` through `sys_open` (`err(proc, Words)`).
+    #[test]
+    fn open_miss_lands_namecs_path_and_device_words_in_errstr() {
+        let mut mock = MockStack::new("topenw");
+        let root = port::devcons::attach();
+        mock.proc().slash = Some(root.dup());
+        mock.proc().dot = Some(root);
+        let path = b"#c/no-such/deeper\0";
+        mock.buf[64..64 + path.len()].copy_from_slice(path);
+        let mut frame = Ureg::zeroed();
+        frame.bp = OPEN;
+        frame.sp = mock.base();
+        mock.put(8, mock.base() + 64);
+        mock.put(16, 0);
+        dispatch_proc(frame.bp, &mut frame, mock.proc());
+        assert_eq!(frame.ax, -1i64 as u64);
+        assert_eq!(errstr_of(mock.proc()), "'#c/no-such' devcons: name not found");
     }
 
     /// The arg-block window [sp, sp+8+8*arity) is validated BEFORE any

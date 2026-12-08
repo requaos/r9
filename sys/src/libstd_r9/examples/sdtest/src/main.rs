@@ -940,10 +940,9 @@ fn first_boot(rep: &mut Report, units: [&[u8]; 2], data: [usize; 2]) {
     leg_ctl(rep, u0, ctl_r, SECTORS as u64, false);
     let _ = raw::close(ctl_r);
     let n = raw::open(path(&mut buf, &[units[0], b"p"]), OREAD);
-    // The kernel's words, not the device's: a name's walk turns every
-    // device refusal into namec's own "does not exist" (namec.rs), so the
-    // donor's "file does not exist" never reaches a caller of open.
-    refused(rep, n, format_args!("{u0}/p after delpart: an open"), "does not exist");
+    // Plan 13-01, deferred item 4: namec carries the failing path prefix
+    // (namelenerror) and the device's own words ("devsd: file does not exist").
+    refused(rep, n, format_args!("{u0}/p after delpart: an open"), "file does not exist");
 
     // The second disk.
     leg_write(rep, data[1], u1, "", W6, "across a sector's edge");

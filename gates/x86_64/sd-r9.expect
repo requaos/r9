@@ -269,10 +269,9 @@ if {$boot == 1} {
     stage no-verb {sdtest: #S/sdF0: a verb the ctl does not have: "devsd: bad process or channel control request" ok}
     # A ctl opened now states the table as it is: `data` alone.
     stage ctl-after {sdtest: #S/sdF0: ctl: the inquiry, the geometry and data ok}
-    # The open of the deleted partition is refused by the walk, and the
-    # kernel's words there are namec's own (it turns every device's walk
-    # refusal into one sentence), not the device's "file does not exist".
-    stage delpart-gone {sdtest: #S/sdF0/p after delpart: an open: "namec: does not exist" ok}
+    # Plan 13-01, deferred item 4: namec carries the failing path prefix
+    # (namelenerror) and the device's own words ("devsd: file does not exist").
+    stage delpart-gone {sdtest: #S/sdF0/p after delpart: an open: "'#S/sdF0/p' devsd: file does not exist" ok}
     stage w6 {sdtest: #S/sdF1: write 600 bytes at 1049087, across a sector's edge: 600 ok}
 }
 stage readback-0 {sdtest: #S/sdF0: the first 8 MiB read back against the model ok}

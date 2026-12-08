@@ -276,8 +276,8 @@ fn copy_user_str(proc: &mut Proc, va: u64, max: usize) -> Result<Vec<u8>, &'stat
 }
 
 /// Error return: set the proc's errstr, return -1 on the wire.
-fn err(proc: &mut Proc, msg: &'static str) -> u64 {
-    proc.set_errstr(msg);
+fn err(proc: &mut Proc, msg: impl Into<port::errstr::Words>) -> u64 {
+    proc.set_errstr_words(&msg.into());
     -1i64 as u64
 }
 
@@ -1505,14 +1505,14 @@ pub(crate) fn copy_exec_args(
 /// NO pgrp lock is held across resolution, open, or stage —
 /// namec consults under per-consult snapshots; a devmnt open/read RPCs
 /// and BLOCKS mid-syscall (the pipe read schedules the server proc).
-fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'static str> {
+fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, port::errstr::Words> {
     /// The whole-file staging ceiling for a MOUNTED binary (read
     /// eagerly at exec because the trap-context pager never RPCs) — far
     /// past every subset binary (rc is ~250 KB), bounded so an untrusted
     /// server can never stream the kernel into an unbounded allocation.
     const EXEC_STAGE_CAP: usize = 16 * 1024 * 1024;
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
-        return Err("exec: no namespace (pre-exec)");
+        return Err(port::errstr::Words::from("exec: no namespace (pre-exec)"));
     };
     let c = namec::namec(path, slash, dot, &proc.pgrp, NamecMode::Open)?;
     let opened = match namec::open_chan(&c, OEXEC) {
@@ -1522,7 +1522,7 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
             // error exit too — close-dispatch it (clunk_if_last's count
             // check protects non-DEV_MNT chans).
             port::namec::close_chan(&c);
-            return Err(msg);
+            return Err(port::errstr::Words::from(msg));
         }
     };
     // The walked chan is walked-past once the open
@@ -1534,13 +1534,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
         DEV_ROOT => {
             let Some(root) = port::devroot::root() else {
                 port::namec::close_chan(&opened);
-                return Err("devroot: not mounted");
+                return Err(port::errstr::Words::from("devroot: not mounted"));
             };
             match root.entry(&opened) {
                 Ok(bin) => ByteBacking::Paq { dir: bin, image: root.image() },
                 Err(msg) => {
                     port::namec::close_chan(&opened);
-                    return Err(msg);
+                    return Err(port::errstr::Words::from(msg));
                 }
             }
         }
@@ -1553,13 +1553,13 @@ fn exec_backing_for(proc: &mut Proc, path: &[u8]) -> Result<ByteBacking, &'stati
                 Ok(bytes) => ByteBacking::Mnt { file: alloc::sync::Arc::new(bytes) },
                 Err(msg) => {
                     port::namec::close_chan(&opened);
-                    return Err(msg);
+                    return Err(port::errstr::Words::from(msg));
                 }
             }
         }
         _ => {
             port::namec::close_chan(&opened);
-            return Err("exec: path is not an executable source");
+            return Err(port::errstr::Words::from("exec: path is not an executable source"));
         }
     };
     // The exec chan is a transient (never fd-installed): close-dispatch it
@@ -2851,6 +2851,20 @@ mod errstr_tests {
         assert_eq!(errstr_swap(proc, &mut short), 0);
         assert_eq!(&short, b"xxxxxxx\0");
         assert_eq!(text(proc), "");
+        // Plan 13-01, deferred item 4: `err(proc, Words)` stores `namec`'s
+        // path-prefixed words verbatim in `proc.errstr`.
+        let root = port::devcons::attach();
+        let w = port::namec::namec(
+            b"#c/no-such/deeper",
+            &root,
+            &root,
+            &proc.pgrp,
+            port::namec::NamecMode::Open,
+        )
+        .err()
+        .expect("missing cons file fails");
+        assert_eq!(super::err(proc, w), -1i64 as u64);
+        assert_eq!(text(proc), "'#c/no-such' devcons: name not found");
         // The mock's exit: its slot, the sweep's last step.
         proc.state = ProcState::Moribund;
         drop(table);

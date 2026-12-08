@@ -211,6 +211,9 @@ struct FakeServer {
     /// read's "Error causes component of union to be skipped".
     refuse_dir_open: bool,
     refuse_dir_read: bool,
+    /// Plan 13-01's deferred item 4: custom Rerror text for a walk miss
+    /// (None = the default `file does not exist`).
+    walk_err: Option<&'static [u8]>,
 }
 
 impl FakeServer {
@@ -245,6 +248,7 @@ impl FakeServer {
                 replies: 0,
                 refuse_dir_open: false,
                 refuse_dir_read: false,
+                walk_err: None,
             },
             fids,
             clunked,
@@ -356,7 +360,7 @@ impl FakeServer {
                         .map(|(q, _)| *q);
                     let Some(child) = child else {
                         if i == 0 && !self.walk_zero_qid {
-                            err = Some(b"file does not exist");
+                            err = Some(self.walk_err.unwrap_or(b"file does not exist"));
                         }
                         break;
                     };
@@ -707,9 +711,9 @@ fn devmnt_rejects_tag_mismatch() {
 fn devmnt_walk_not_found_is_a_loud_error() {
     let (mnt, _fids) = session();
     let (fid, _qid) = mnt.attach(b"glenda", b"").expect("attach");
-    // The paqfs shape: a first-component miss answers Rerror.
+    // The paqfs shape: a first-component miss answers Rerror, passed through.
     let err = mnt.walk(fid, b"nosuch").expect_err("walk of a missing name errors");
-    assert!(err.contains("devmnt"), "the error is a devmnt errstr: {err}");
+    assert_eq!(err, "file does not exist", "the server's Rerror words survive: {err}");
     // The donor's other shape: Rwalk with nwqid < nwname (0 for a
     // single-name walk) is also the not-found.
     let (mut fake2, _f, _c2) = FakeServer::new();
@@ -717,7 +721,10 @@ fn devmnt_walk_not_found_is_a_loud_error() {
     let (r2, w2) = fake2.split();
     let mnt2 = Mnt::negotiate(r2, w2, 0).expect("negotiate");
     let (fid2, _) = mnt2.attach(b"glenda", b"").expect("attach");
-    assert!(mnt2.walk(fid2, b"nosuch").is_err(), "Rwalk(0) on a single-name walk is not-found");
+    assert_eq!(
+        mnt2.walk(fid2, b"nosuch").expect_err("Rwalk(0) on a single-name walk is not-found"),
+        "file does not exist"
+    );
 }
 
 #[test]
@@ -727,7 +734,7 @@ fn devmnt_walk_of_a_non_directory_errors() {
     let (top_fid, qid) = mnt.walk(fid, b"top.txt").expect("walk top.txt");
     assert_eq!(qid.typ, QTFILE);
     let err = mnt.walk(top_fid, b"child").expect_err("walking INTO a file errors (Enotdir)");
-    assert!(err.contains("devmnt"), "the error is a devmnt errstr: {err}");
+    assert_eq!(err, "not a directory", "the server's Enotdir words survive: {err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1721,4 +1728,67 @@ fn devmnt_remove_refused_is_loud_and_leaks_no_fid() {
     namec::close_chan(&adir);
     drop(adir);
     assert_eq!(fids.borrow().len(), 1, "only the mount table's attach fid remains");
+}
+
+/// Plan 13-01, deferred item 4 (fix D): a walk through a mount carries the
+/// 9P server's own Rerror words (and `"file does not exist"` for a zero-qid
+/// Rwalk), prefixed with the failing path by namec.
+#[test]
+fn walk_through_a_mount_carries_the_servers_words_and_the_path() {
+    let slash = fixture_slash();
+    let mount_with =
+        |pg: &Lock<Pgrp>, flag: u32, walk_zero_qid: bool, walk_err: Option<&'static [u8]>| {
+            let (mut fake, _fids, _clunked) = FakeServer::new();
+            fake.walk_zero_qid = walk_zero_qid;
+            fake.walk_err = walk_err;
+            let (r, w) = fake.split();
+            let mnt = Mnt::negotiate(r, w, 0).expect("negotiate");
+            let root = devmnt::attach(&Arc::new(mnt), b"").expect("attach");
+            let tgt = namec::namec(b"/dir", &slash, &slash, pg, NamecMode::MountTarget)
+                .expect("/dir resolves");
+            let node = LockNode::new();
+            pg.lock(&node).bind(root, &tgt, flag).expect("bind mount");
+        };
+
+    // 1. MREPL mount whose server answers Rerror("permission denied").
+    let pg = Lock::new("pgrp-walk-err", Pgrp::new());
+    mount_with(&pg, pgrp::MREPL, false, Some(b"permission denied"));
+    let err = namec::namec(b"/dir/secret/deeper", &slash, &slash, &pg, NamecMode::Open)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert_eq!(err, "'/dir/secret' permission denied");
+
+    // 2. MREPL mount with default Rerror("file does not exist").
+    let pg = Lock::new("pgrp-walk-enoent", Pgrp::new());
+    mount_with(&pg, pgrp::MREPL, false, None);
+    let err = namec::namec(b"/dir/adir/nosuch", &slash, &slash, &pg, NamecMode::Open)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert_eq!(err, "'/dir/adir/nosuch' file does not exist");
+
+    // 3. MREPL mount answering zero-qid Rwalk (no Rerror): maps to "file does not exist".
+    let pg = Lock::new("pgrp-walk-zero", Pgrp::new());
+    mount_with(&pg, pgrp::MREPL, true, None);
+    let err = namec::namec(b"/dir/emptywalk", &slash, &slash, &pg, NamecMode::Open)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert_eq!(err, "'/dir/emptywalk' file does not exist");
+
+    // 4. Union mount (MBEFORE: mount first, underlying devroot last): a miss
+    // in both reports the LAST member's words (devroot's); a file present in
+    // the underlying dir is still found even when the mount answered
+    // "permission denied".
+    let pg = Lock::new("pgrp-walk-union", Pgrp::new());
+    mount_with(&pg, pgrp::MBEFORE, false, Some(b"permission denied"));
+    let under = namec::namec(b"/dir/nested.txt", &slash, &slash, &pg, NamecMode::Open)
+        .expect("underlying file found past head's refusal");
+    assert_eq!(under.dev, DEV_ROOT);
+    let err = namec::namec(b"/dir/nowhere", &slash, &slash, &pg, NamecMode::Open)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert_eq!(err, "'/dir/nowhere' devroot: name not found");
 }

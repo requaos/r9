@@ -693,7 +693,7 @@ fn ns_bind_refuses() -> R {
     )?;
     refuses(
         bind(Path::new("/no-such-device"), Path::new("/dev"), MountFlags::MREPL),
-        "does not exist",
+        "'/no-such-device'",
         "bind of a source that is not there",
     )?;
     refuses(
@@ -1292,7 +1292,7 @@ fn srv_fs() -> R {
                 && sub == ["one", "two"]
                 && dir.is_dir()
                 && root == ["empty", "hello", "sixty", "sub"]
-                && gone.as_ref().is_err_and(|why| why.contains("does not exist"))
+                && gone.as_ref().is_err_and(|why| why.contains("'/mnt/made' made: does not exist"))
                 && mode == 0o644,
             format!(
                 "/mnt/made read back {back:?}; its metadata {} bytes, a directory: {}; /mnt/sub holds {sub:?}, \
@@ -1370,7 +1370,10 @@ fn srv_unmount_by_name() -> R {
         );
         go(by_name)?;
         want(
-            after.as_ref().is_err_and(|why| why.contains("does not exist")),
+            after.as_ref().is_err_and(|why| {
+                why.contains("'/mnt/hello'")
+                    && (why.contains("not found") || why.contains("does not exist"))
+            }),
             format!("after the unmount by name, /mnt/hello reads {after:?}"),
         )?;
         go(again)?;
@@ -1389,7 +1392,10 @@ fn srv_unmounted() -> R {
         };
         println!("srvtest: unmounted; /mnt/hello reads: {said}");
         want(
-            after.as_ref().is_err_and(|why| why.contains("does not exist")),
+            after.as_ref().is_err_and(|why| {
+                why.contains("'/mnt/hello'")
+                    && (why.contains("not found") || why.contains("does not exist"))
+            }),
             format!("after the unmount, /mnt/hello reads {after:?}"),
         )
     })

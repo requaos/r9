@@ -227,7 +227,11 @@ fn slash() -> Chan {
     devroot::root().expect("root mounted").attach_root().expect("attach root")
 }
 
-fn resolve(pg: &Lock<Pgrp>, slash: &Chan, path: &str) -> crate::Result<Chan> {
+fn resolve(
+    pg: &Lock<Pgrp>,
+    slash: &Chan,
+    path: &str,
+) -> core::result::Result<Chan, crate::errstr::Words> {
     namec::namec(path.as_bytes(), slash, slash, pg, NamecMode::Open)
 }
 
@@ -240,11 +244,11 @@ fn bind_locked(
     src: &str,
     target: &str,
     flag: u32,
-) -> crate::Result<u64> {
+) -> core::result::Result<u64, crate::errstr::Words> {
     let s = namec::namec(src.as_bytes(), slash, slash, pg, NamecMode::BindSource)?;
     let t = namec::namec(target.as_bytes(), slash, slash, pg, NamecMode::MountTarget)?;
     let node = LockNode::new();
-    pg.lock(&node).bind(s, &t, flag)
+    pg.lock(&node).bind(s, &t, flag).map_err(crate::errstr::Words::from)
 }
 
 /// The tier1-date regression pin (17-05 follow-up, re-keyed 19-10): a
@@ -381,7 +385,11 @@ fn walk_one_union_without_mounts_keeps_direct_dispatch() {
     assert!(walk_one_union(&pg, &slash, b"nosuch").is_err());
 }
 
-fn walk_one_union(pg: &Lock<Pgrp>, slash: &Chan, name: &[u8]) -> crate::Result<Chan> {
+fn walk_one_union(
+    pg: &Lock<Pgrp>,
+    slash: &Chan,
+    name: &[u8],
+) -> core::result::Result<Chan, crate::errstr::Words> {
     let parent = resolve(pg, slash, "/")?;
     namec::walk_one_union(&parent, name, pg, false)
 }

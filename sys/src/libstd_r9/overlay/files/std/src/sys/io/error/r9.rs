@@ -20,8 +20,19 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
     let msg = crate::sys::r9err::message(code);
     match () {
         _ if msg.contains("interrupted") => ErrorKind::Interrupted,
-        _ if msg.contains("does not exist") || msg.contains("not found") => ErrorKind::NotFound,
-        _ if msg.contains("permission denied") || msg.contains("not owner") => ErrorKind::PermissionDenied,
+        _ if msg.contains("does not exist")
+            || msg.contains("not found")
+            || msg.contains("not a numeric process name")
+            || msg.contains("unknown per-process name")
+            || msg.contains("not an fd number")
+            || msg.contains("process name overflows")
+            || msg.contains("fd number overflows") =>
+        {
+            ErrorKind::NotFound
+        }
+        _ if msg.contains("permission denied") || msg.contains("not owner") => {
+            ErrorKind::PermissionDenied
+        }
         _ if msg.contains("already exist") || msg.contains("file exists") => {
             ErrorKind::AlreadyExists
         }

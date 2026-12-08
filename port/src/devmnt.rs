@@ -80,11 +80,12 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR};
+use crate::Result;
+use crate::dat::{Chan, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
 use crate::devpipe;
+use crate::errstr::Words;
 use crate::mcslock::{BusyCell, Lock, LockNode};
 use crate::println;
-use crate::Result;
 
 // ---------------------------------------------------------------------------
 // The wire codec (fcall.h + convS2M.c/convM2S.c, ported for the client set)
@@ -638,14 +639,36 @@ impl Mnt {
         Ok(())
     }
 
-    /// The whole RPC (the donor mountrpc + mountio): queue the slot,
-    /// send the T-message, then gate onto the wire ONE reader at a
-    /// time — take the reader token (frame + demux for everyone,
-    /// donor mntgate on exit: the token frees at a message boundary)
-    /// or poll this rpc's slot while another reader works.  The park
-    /// hook bounds the poll; with no hook registered (bare profiles)
-    /// contention stays the loud error, exactly as before.
-    fn rpc(&self, msg: &[u8], expect_type: u8, expect_tag: u16) -> Result<Vec<u8>> {
+    /// Reply validation returning `Words` — used by `walk` so a 9P server's
+    /// own `Rerror` ename reaches the caller through `namec` (plan 13-01's
+    /// deferred item 4), while keeping the serial diagnostic line.
+    fn check_reply_words(
+        reply: &[u8],
+        expect_type: u8,
+        expect_tag: u16,
+    ) -> core::result::Result<(), Words> {
+        let rtype = reply[4];
+        let rtag = u16::from_le_bytes(reply[5..7].try_into().unwrap());
+        if rtype == RERROR {
+            let mut cur = RepCur::new(&reply[7..]);
+            let ename = cur.string().unwrap_or_else(|_| b"<malformed Rerror>".to_vec());
+            println!("devmnt: server error: {}", alloc::string::String::from_utf8_lossy(&ename));
+            return Err(Words::from_bytes(&ename));
+        }
+        if rtag != expect_tag {
+            println!("devmnt: reply tag {rtag} is not the outstanding tag {expect_tag}");
+            return Err(Words::from("devmnt: reply tag mismatch"));
+        }
+        if rtype != expect_type {
+            println!("devmnt: reply type {rtype} is not the expected {expect_type}");
+            return Err(Words::from("devmnt: unexpected reply type"));
+        }
+        Ok(())
+    }
+
+    /// Queue the slot, send the T-message, and wait for the routed reply
+    /// frame without validating `rtype` yet (shared by `rpc` and `walk`).
+    fn transact_raw(&self, msg: &[u8], expect_tag: u16) -> Result<Vec<u8>> {
         let slot = Arc::new(MntSlot::new(expect_tag));
         {
             let node = LockNode::new();
@@ -655,16 +678,16 @@ impl Mnt {
             self.dequeue(&slot);
             return Err(e);
         }
-        let reply = loop {
+        loop {
             if let Some(r) = slot.take() {
-                break r;
+                return Ok(r);
             }
             match self.io_r.enter() {
                 Some(mut reader) => {
                     let out = self.read_loop(&mut reader, &slot);
                     drop(reader); // mntgate: the token frees at a message boundary
                     match out {
-                        Ok(r) => break r,
+                        Ok(r) => return Ok(r),
                         Err(e) => {
                             self.dequeue(&slot);
                             return Err(e);
@@ -673,7 +696,18 @@ impl Mnt {
                 }
                 None => contention_wait()?,
             }
-        };
+        }
+    }
+
+    /// The whole RPC (the donor mountrpc + mountio): queue the slot,
+    /// send the T-message, then gate onto the wire ONE reader at a
+    /// time — take the reader token (frame + demux for everyone,
+    /// donor mntgate on exit: the token frees at a message boundary)
+    /// or poll this rpc's slot while another reader works.  The park
+    /// hook bounds the poll; with no hook registered (bare profiles)
+    /// contention stays the loud error, exactly as before.
+    fn rpc(&self, msg: &[u8], expect_type: u8, expect_tag: u16) -> Result<Vec<u8>> {
+        let reply = self.transact_raw(msg, expect_tag)?;
         Self::check_reply(&reply, expect_type, expect_tag)?;
         Ok(reply)
     }
@@ -852,12 +886,13 @@ impl Mnt {
     /// Twalk one component from `fid` to a fresh fid (donor mntwalk,
     /// single-name shape — namec walks one component per call).  Returns
     /// (newfid, the walked qid); a zero-qid Rwalk or the server's Rerror
-    /// is the loud not-found.
-    pub fn walk(&self, fid: u32, name: &[u8]) -> Result<(u32, Qid)> {
+    /// is the loud not-found (`"file does not exist"`), and an `Rerror`
+    /// returns the server's own ename (plan 13-01's deferred item 4).
+    pub fn walk(&self, fid: u32, name: &[u8]) -> core::result::Result<(u32, Qid), Words> {
         if name.is_empty() || name.contains(&b'/') {
-            return Err("devmnt: walk takes a single name component");
+            return Err(Words::from("devmnt: walk takes a single name component"));
         }
-        let newfid = self.alloc_fid()?;
+        let newfid = self.alloc_fid().map_err(Words::from)?;
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -865,18 +900,19 @@ impl Mnt {
         pw16(&mut body, 1); // nwname
         pwstr(&mut body, name);
         let msg = tmsg(TWALK, tag, &body);
-        let reply = self.rpc(&msg, RWALK, tag)?;
+        let reply = self.transact_raw(&msg, tag).map_err(Words::from)?;
+        Self::check_reply_words(&reply, RWALK, tag)?;
         let mut cur = RepCur::new(&reply[7..]);
-        let nwqid = cur.u16()? as usize;
+        let nwqid = cur.u16().map_err(Words::from)? as usize;
         // The donor's bounds: nwqid never exceeds MAXWELEM nor nwname (1).
         if nwqid > MAXWELEM || nwqid > 1 {
-            return Err("devmnt: too many qids returned by walk");
+            return Err(Words::from("devmnt: too many qids returned by walk"));
         }
         if nwqid == 0 {
-            return Err("devmnt: name not found");
+            return Err(Words::from("file does not exist"));
         }
-        let qid = cur.qid()?;
-        cur.done()?;
+        let qid = cur.qid().map_err(Words::from)?;
+        cur.done().map_err(Words::from)?;
         Ok((newfid, qid))
     }
 
@@ -1172,13 +1208,15 @@ pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
 }
 
 /// The DEV_MNT walk leg (namec's dev_walk): Twalk to a fresh fid.
-pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
-    let Some(mnt) = &c.mnt else { return Err("devmnt: walk of a non-mount chan") };
+pub fn walk(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
+    let Some(mnt) = &c.mnt else {
+        return Err(Words::from("devmnt: walk of a non-mount chan"));
+    };
     let Some(fid) = &c.mnt_fid else {
-        return Err("devmnt: walk of an fid-less chan");
+        return Err(Words::from("devmnt: walk of an fid-less chan"));
     };
     if c.qid.typ & QTDIR == 0 {
-        return Err("devmnt: walk of a non-directory");
+        return Err(Words::from("devmnt: walk of a non-directory"));
     }
     let (newfid, qid) = mnt.walk(**fid, name)?;
     let mut nc = Chan::new(DEV_MNT, qid, 0);

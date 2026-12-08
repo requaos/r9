@@ -2746,6 +2746,11 @@ impl Proc {
         self.errstr[..n].copy_from_slice(&bytes[..n]);
     }
 
+    /// Copy pre-formatted `Words` straight into the proc's errstr buffer.
+    pub fn set_errstr_words(&mut self, words: &port::errstr::Words) {
+        self.errstr = words.to_buf();
+    }
+
     /// Validate a user-VA range against the proc's segment map BEFORE
     /// the kernel reads or writes it.  The range must be the proc's
     /// memory whole ([`Segments::covers`], plan 09-18): inside one

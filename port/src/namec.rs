@@ -23,8 +23,15 @@
 //! (rio's winshell open of /dev/cons under a wsys union head, against
 //! the cpu profile's REPL bind of the terminal cons at /dev/cons).
 //!
-//! Errors are "namec: …"-prefixed static strings; device-layer errors
-//! propagate with their own "devX: …" prefixes.  The dat.rs `Dev` trait
+//! Errors are `errstr::Words`.  A refused WALK reports the device's own words
+//! behind the path to the failing element, rc-quoted, as the donor's
+//! `namec` writes them (`namelenerror`, 9/port/chan.c — plan 13-01's
+//! deferred item 4): `'#c/nope' devcons: name not found`, and through a
+//! mount the 9P server's own `Rerror` words.  A union tries every member
+//! and reports the last one's words; a walk into a non-directory stops
+//! at `'<the path so far>' not a directory`.  What fails before any
+//! element is walked — an empty name, an unknown `#` device — stays bare
+//! ("namec: …").  The dat.rs `Dev` trait
 //! is NOT implemented here (its skeleton is non-constructible — see
 //! devroot.rs's header); the registry is a plain match over attach fns,
 //! the established free-function device idiom.
@@ -37,6 +44,7 @@ use crate::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
     DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
 };
+use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
 use crate::pgrp::Pgrp;
 
@@ -163,24 +171,27 @@ fn first_rune(b: &[u8]) -> Result<(char, usize)> {
 /// The per-device walk dispatch (the registry's twin): a resolved chan
 /// knows its device by index.  devroot's walk needs the mounted-image
 /// handle (stateless-per-call over the published image).
-fn dev_walk(c: &Chan, comp: &[u8]) -> Result<Chan> {
+fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
     match c.dev {
-        DEV_ROOT => crate::devroot::root().ok_or("namec: devroot not mounted")?.walk(c, comp),
-        DEV_CONS => crate::devcons::walk(c, comp),
-        DEV_PROC => crate::devproc::walk(c, comp),
-        DEV_ENV => crate::devenv::walk(c, comp),
-        DEV_PIPE => crate::devpipe::walk(c, comp),
-        DEV_DUP => crate::devdup::walk(c, comp),
-        DEV_SRV => crate::devsrv::walk(c, comp),
-        DEV_ETHER => crate::devether::walk(c, comp),
-        DEV_IP => crate::devip::walk(c, comp),
-        DEV_CAP => crate::devcap::walk(c, comp),
-        DEV_SSL => crate::devssl::walk(c, comp),
-        DEV_SD => crate::devsd::walk(c, comp),
+        DEV_ROOT => crate::devroot::root()
+            .ok_or("namec: devroot not mounted")
+            .and_then(|r| r.walk(c, comp))
+            .map_err(Words::from),
+        DEV_CONS => crate::devcons::walk(c, comp).map_err(Words::from),
+        DEV_PROC => crate::devproc::walk(c, comp).map_err(Words::from),
+        DEV_ENV => crate::devenv::walk(c, comp).map_err(Words::from),
+        DEV_PIPE => crate::devpipe::walk(c, comp).map_err(Words::from),
+        DEV_DUP => crate::devdup::walk(c, comp).map_err(Words::from),
+        DEV_SRV => crate::devsrv::walk(c, comp).map_err(Words::from),
+        DEV_ETHER => crate::devether::walk(c, comp).map_err(Words::from),
+        DEV_IP => crate::devip::walk(c, comp).map_err(Words::from),
+        DEV_CAP => crate::devcap::walk(c, comp).map_err(Words::from),
+        DEV_SSL => crate::devssl::walk(c, comp).map_err(Words::from),
+        DEV_SD => crate::devsd::walk(c, comp).map_err(Words::from),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
         DEV_MNT => crate::devmnt::walk(c, comp),
-        _ => Err("namec: chan with unknown device index"),
+        _ => Err(Words::from("namec: chan with unknown device index")),
     }
 }
 
@@ -389,28 +400,34 @@ fn union_read(
 /// mount table's fid), and the RETURNED chan are structurally never
 /// clunked here (the count is never 1 for the shared cases; the returned
 /// chan is not in the sweep).
-pub fn namec(path: &[u8], slash: &Chan, dot: &Chan, pg: &Lock<Pgrp>, mode: NamecMode) -> Result<Chan> {
+pub fn namec(
+    path: &[u8],
+    slash: &Chan,
+    dot: &Chan,
+    pg: &Lock<Pgrp>,
+    mode: NamecMode,
+) -> core::result::Result<Chan, Words> {
     if path.is_empty() {
-        return Err("namec: empty file name");
+        return Err(Words::from("namec: empty file name"));
     }
     let mut nomount = false;
-    let (mut c, rest): (Chan, &[u8]) = match path[0] {
+    let (mut c, rest_start): (Chan, usize) = match path[0] {
         b'#' => {
             nomount = true;
-            let (rune, w) = first_rune(&path[1..])?;
+            let (rune, w) = first_rune(&path[1..]).map_err(Words::from)?;
             let after = &path[1 + w..];
-            let (spec, rest) = match after.iter().position(|&b| b == b'/') {
-                Some(i) => (&after[..i], &after[i + 1..]),
-                None => (after, &b""[..]),
+            let (spec, rest_start) = match after.iter().position(|&b| b == b'/') {
+                Some(i) => (&after[..i], 1 + w + i + 1),
+                None => (after, path.len()),
             };
-            (registry_attach(rune, spec)?, rest)
+            (registry_attach(rune, spec).map_err(Words::from)?, rest_start)
         }
-        b'/' => (slash.dup(), &path[1..]),
-        _ => (dot.dup(), path),
+        b'/' => (slash.dup(), 1),
+        _ => (dot.dup(), 0),
     };
 
     let mut swept: alloc::vec::Vec<Chan> = alloc::vec::Vec::new();
-    let result = namec_walk(&mut c, rest, nomount, pg, mode, &mut swept);
+    let result = namec_walk(&mut c, path, rest_start, nomount, pg, mode, &mut swept);
     for s in swept.drain(..) {
         crate::devmnt::clunk_if_last(&s);
     }
@@ -425,27 +442,54 @@ pub fn namec(path: &[u8], slash: &Chan, dot: &Chan, pg: &Lock<Pgrp>, mode: Namec
     }
 }
 
+/// The next non-empty slash-delimited component of `path` starting at `*pos`,
+/// together with its ending byte offset in `path` (the donor `parsename`'s
+/// `e.prefix + e.off[i]`).
+fn next_component<'a>(path: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], usize)> {
+    while *pos < path.len() && path[*pos] == b'/' {
+        *pos += 1;
+    }
+    if *pos >= path.len() {
+        return None;
+    }
+    let start = *pos;
+    while *pos < path.len() && path[*pos] != b'/' {
+        *pos += 1;
+    }
+    Some((&path[start..*pos], *pos))
+}
+
+/// Format an error against `path[..prefix_len]` via `namelenerror` when at
+/// least one element has been walked (donor `e.nerror > 0`), or return it
+/// bare when `prefix_len == 0` (`e.nerror == 0`).
+fn prefix_err(path: &[u8], prefix_len: usize, err: Words) -> Words {
+    if prefix_len > 0 { namelenerror(path, prefix_len, err.as_bytes()) } else { err }
+}
+
 /// The walk loop + final-component redirect (namec's body, factored so
 /// the fid sweep has ONE exit tail).  `c` is mutated in place; every
 /// walked-past DEV_MNT chan is pushed to `swept` (clunked by the caller
 /// on any exit).
 fn namec_walk(
     c: &mut Chan,
-    rest: &[u8],
+    path: &[u8],
+    rest_start: usize,
     nomount: bool,
     pg: &Lock<Pgrp>,
     mode: NamecMode,
     swept: &mut alloc::vec::Vec<Chan>,
-) -> Result<()> {
+) -> core::result::Result<(), Words> {
     // Walk the components (9k walk's loop): before each device walk,
     // cross a mount point if the current chan sits on one — then try the
     // component in the union chain's order (the crossing's head first, the
     // underlying dir in chain position, MAFTER tails last).  The
     // chain is SNAPSHOTED under a per-consult lock; the walks below run
     // lock-free.
-    for comp in rest.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+    let mut pos = rest_start;
+    let mut prev_end = 0usize;
+    while let Some((comp, end)) = next_component(path, &mut pos) {
         if c.qid.typ & QTDIR == 0 {
-            return Err("namec: walk of a non-directory");
+            return Err(prefix_err(path, prev_end, Words::from("not a directory")));
         }
         let chain = if nomount {
             None
@@ -463,40 +507,57 @@ fn namec_walk(
         if comp == b"." {
             if let Some(chain) = chain {
                 let Some(head) = chain.first() else {
-                    return Err("namec: empty union chain");
+                    return Err(prefix_err(
+                        path,
+                        prev_end,
+                        Words::from("namec: empty union chain"),
+                    ));
                 };
                 // DEV_MNT heads are fid-CLONED, never bare-dup'd —
                 // the redirect's open/close lifecycle must not touch the
                 // mount table's server-side fid (devmnt::clone_chan).
-                let mut nc = redirect_clone(&head.to)?;
+                let mut nc = redirect_clone(&head.to)
+                    .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
                 nc.path = c.path.clone();
                 let old = core::mem::replace(c, nc);
                 if old.dev == DEV_MNT {
                     swept.push(old);
                 }
             }
+            prev_end = end;
             continue;
         }
         if let Some(chain) = chain {
             let mut walked = None;
+            let mut last_err = Words::from("namec: empty union chain");
             for entry in &chain {
                 // Re-root the chain entry's path at the mount point so the
                 // walked chan carries the caller-visible path (fd2path's
                 // future input; deeper mount points match on it).
                 let mut base = entry.to.dup();
                 base.path = c.path.clone();
-                if let Ok(nc) = dev_walk(&base, comp) {
-                    walked = Some(nc);
-                    break;
+                // The donor's ewalk loop (9/port/chan.c:1071-1077): every
+                // error in a member moves on to the next; when all members
+                // fail, the last member's words stand behind the failing
+                // path prefix.
+                match dev_walk(&base, comp) {
+                    Ok(nc) => {
+                        walked = Some(nc);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = err;
+                    }
                 }
             }
             let Some(nc) = walked else {
-                return Err("namec: does not exist");
+                return Err(namelenerror(path, end, last_err.as_bytes()));
             };
             let old = core::mem::replace(c, nc);
             if old.dev == DEV_MNT {
                 swept.push(old);
             }
+            prev_end = end;
             continue;
         }
         match dev_walk(c, comp) {
@@ -505,8 +566,9 @@ fn namec_walk(
                 if old.dev == DEV_MNT {
                     swept.push(old);
                 }
+                prev_end = end;
             }
-            Err(_) => return Err("namec: does not exist"),
+            Err(err) => return Err(namelenerror(path, end, err.as_bytes())),
         }
     }
 
@@ -534,9 +596,10 @@ fn namec_walk(
         };
         if let Some(chain) = chain {
             let Some(head) = chain.first() else {
-                return Err("namec: empty union chain");
+                return Err(prefix_err(path, prev_end, Words::from("namec: empty union chain")));
             };
-            let mut nc = redirect_clone(&head.to)?;
+            let mut nc =
+                redirect_clone(&head.to).map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
             nc.path = c.path.clone();
             // A directory opened at a union of two or more members reads
             // through them all (plan 13-01's deferred item 1; the donor's
@@ -570,7 +633,7 @@ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
 /// device dispatch (sys_create's final-component probe).  No
 /// mount-point consultation — the caller's parent already resolved with
 /// the union semantics it needed.
-pub fn walk_one(c: &Chan, name: &[u8]) -> Result<Chan> {
+pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
     dev_walk(c, name)
 }
 
@@ -593,7 +656,12 @@ pub fn walk_one(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// mount point — is STRUCTURALLY GONE under identity keying: a devenv
 /// root chan's identity differs from the boot root dir chan's by dev,
 /// so no consult can collide regardless; the bit stays donor-faithful.)
-pub fn walk_one_union(c: &Chan, name: &[u8], pg: &Lock<Pgrp>, nomount: bool) -> Result<Chan> {
+pub fn walk_one_union(
+    c: &Chan,
+    name: &[u8],
+    pg: &Lock<Pgrp>,
+    nomount: bool,
+) -> core::result::Result<Chan, Words> {
     if nomount {
         return dev_walk(c, name);
     }
@@ -605,6 +673,7 @@ pub fn walk_one_union(c: &Chan, name: &[u8], pg: &Lock<Pgrp>, nomount: bool) -> 
     let Some(chain) = chain else {
         return dev_walk(c, name);
     };
+    let mut last_err = Words::from("namec: empty union chain");
     for entry in &chain {
         // Re-root the member at the mount point (the multi-component
         // walker's shape: the walked chan carries the caller-visible
@@ -613,11 +682,12 @@ pub fn walk_one_union(c: &Chan, name: &[u8], pg: &Lock<Pgrp>, nomount: bool) -> 
         // dup Arc-shares the mount table's fid (never the last ref).
         let mut base = entry.to.dup();
         base.path = c.path.clone();
-        if let Ok(nc) = dev_walk(&base, name) {
-            return Ok(nc);
+        match dev_walk(&base, name) {
+            Ok(nc) => return Ok(nc),
+            Err(err) => last_err = err,
         }
     }
-    Err("namec: does not exist")
+    Err(last_err)
 }
 
 /// The open dispatch for a resolved chan (per-device open by dev index —

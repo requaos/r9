@@ -559,7 +559,7 @@ stage segshare-prompt {% }
 slow "ramfs"
 stage fs-ramfs-prompt {% }
 slow "/bin/fstest"
-stage fs-missing {fstest: open /tmp/no-such-file: namec: does not exist \(os error [0-9]+\)}
+stage fs-missing {fstest: open /tmp/no-such-file: '/tmp/no-such-file' file does not exist \(os error [0-9]+\)}
 stage fs-truncate {fstest: ok create-truncates}
 stage fs-exists {fstest: create_new /tmp/fstest\.txt: create: file exists \(os error [0-9]+\)}
 stage fs-over-dir {fstest: create /tmp/fstest\.d: devmnt: directory opens OREAD only \(os error [0-9]+\)}
@@ -920,9 +920,9 @@ stage proc-grandchild {proctest: ok grandchild}
 stage proc-status-to-a-file {proctest: ok status-to-a-file}
 # The two failed spawns, in the kernel's own words as the spawn answers
 # them: a program that is not there, and a directory that is not there.
-stage proc-spawn-missing {proctest: measured a missing program spawns as namec: does not exist \(os error [0-9]+\)\r}
+stage proc-spawn-missing {proctest: measured a missing program spawns as '/bin/no-such-progtest' file does not exist \(os error [0-9]+\)\r}
 stage proc-spawn-missing-ok {proctest: ok spawn-missing}
-stage proc-bad-dir {proctest: measured a missing directory spawns as .*\{ kind: NotFound, error: "the child's directory: namec: does not exist" .*\}\r}
+stage proc-bad-dir {proctest: measured a missing directory spawns as .*\{ kind: NotFound, error: "the child's directory: '/no' devroot: name not found" .*\}\r}
 stage proc-spawn-bad-dir {proctest: ok spawn-bad-dir}
 stage proc-no-sibling-leak {proctest: ok no-sibling-pipe-leak}
 stage proc-flood {proctest: ok flood-two-pipes}
@@ -1077,7 +1077,7 @@ stage srv-ns-nameg {srvtest: ok ns-rfork-nameg\r}
 stage srv-ns-bind-line {srvtest: /dev with #S bound after it: /dev/sdctl opens: true, and after the unbind: true; with #e bound after it, /dev/null opens: true; /dev lists [0-9]+ names, the head's, then the environment's, and nothing else: true\r}
 stage srv-ns-bind {srvtest: ok ns-bind-after\r}
 stage srv-ns-bind-flags {srvtest: bind before and after at once: bind: bad flags \(os error [0-9]+\)\r}
-stage srv-ns-bind-missing {srvtest: bind of a source that is not there: namec: does not exist \(os error [0-9]+\)\r}
+stage srv-ns-bind-missing {srvtest: bind of a source that is not there: '/no-such-device' devroot: name not found \(os error [0-9]+\)\r}
 stage srv-ns-bind-nul {srvtest: bind of a name with a NUL in it: file name contained an unexpected NUL byte\r}
 stage srv-ns-bind-unmount {srvtest: unmount of a bind that is not there: unmount: name not in union \(os error [0-9]+\)\r}
 stage srv-ns-bind-refuses {srvtest: ok ns-bind-refuses\r}
@@ -1097,7 +1097,7 @@ stage srv-ns-mount-refuses {srvtest: ok ns-mount-refuses\r}
 # The service: the kernel mounted the server over the pipe.
 stage srv-mounted-line {srvtest: /srv/srvtest posted and mounted on /mnt: /mnt holds \["empty", "hello", "sixty", "sub"\]; /mnt/hello says `hello from the service`; /mnt/empty holds 0 bytes\r}
 stage srv-mounted {srvtest: ok srv-mounted\r}
-stage srv-fs-line {srvtest: through the mount: /mnt/made read back `written through the mount`; its metadata says 25 bytes, a directory: false; /mnt/sub holds \["one", "two"\], its metadata a directory: true; /mnt/made removed, /mnt holds \["empty", "hello", "sixty", "sub"\], and read again: namec: does not exist \(os error [0-9]+\); /mnt/sixty's mode word is 644\r}
+stage srv-fs-line {srvtest: through the mount: /mnt/made read back `written through the mount`; its metadata says 25 bytes, a directory: false; /mnt/sub holds \["one", "two"\], its metadata a directory: true; /mnt/made removed, /mnt holds \["empty", "hello", "sixty", "sub"\], and read again: '/mnt/made' made: does not exist \(os error [0-9]+\); /mnt/sixty's mode word is 644\r}
 stage srv-fs {srvtest: ok srv-fs\r}
 stage srv-sixty-four-line {srvtest: 65536 bytes written through the mount and read back whole: true; the seeded 65536 read whole: true \(65536 bytes\)\r}
 stage srv-sixty-four {srvtest: ok srv-sixty-four\r}
@@ -1105,9 +1105,9 @@ stage srv-sixty-four {srvtest: ok srv-sixty-four\r}
 # cunmount — plan 13-01's deferred item 5; until 2026-12-08 the name was
 # refused, `unmount: name not in union`), and the service mounts again
 # over the same pipe for the checks that follow.
-stage srv-unmount-by-name-line {srvtest: unmount\(/srv/srvtest, /mnt\) says `nothing: it was not refused`; /mnt/hello then reads: namec: does not exist \(os error [0-9]+\); mounted again over the same pipe, /mnt/hello is the service's: Ok\(true\) \(nothing\)\r}
+stage srv-unmount-by-name-line {srvtest: unmount\(/srv/srvtest, /mnt\) says `nothing: it was not refused`; /mnt/hello then reads: '/mnt/hello' devroot: name not found \(os error [0-9]+\); mounted again over the same pipe, /mnt/hello is the service's: Ok\(true\) \(nothing\)\r}
 stage srv-unmount-by-name {srvtest: ok srv-unmount-by-name\r}
-stage srv-unmounted-line {srvtest: unmounted; /mnt/hello reads: namec: does not exist \(os error [0-9]+\)\r}
+stage srv-unmounted-line {srvtest: unmounted; /mnt/hello reads: '/mnt/hello' devroot: name not found \(os error [0-9]+\)\r}
 stage srv-unmounted {srvtest: ok srv-unmounted\r}
 # The kernel's end of the pipe goes with the mount (plan 13-01's deferred
 # item 5 — until 2026-12-08 it never closed, and the server's read never

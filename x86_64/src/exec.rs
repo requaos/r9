@@ -192,15 +192,19 @@ pub(crate) fn shebang_pass(
 /// namespace half (namec + OEXEC open + backing); `name` (the original
 /// file's leaf) stays the proc's name across every hop (donor: elem is
 /// taken once, before the #! branch, and `up->text = elem`).
-pub fn exec_with_shebang(
+/// The interpreter-resolution seam passed to [`exec_with_shebang`].
+pub type ShebangResolve<'a, E> =
+    &'a mut dyn FnMut(&mut Proc, &[u8]) -> core::result::Result<ByteBacking, E>;
+
+pub fn exec_with_shebang<E: From<&'static str>>(
     proc: &mut Proc,
     backing: ByteBacking,
     file: &[u8],
     name: &str,
     args: &[&[u8]],
     frame: &mut Ureg,
-    resolve: &mut dyn FnMut(&mut Proc, &[u8]) -> Result<ByteBacking>,
-) -> Result<u64> {
+    resolve: ShebangResolve<'_, E>,
+) -> core::result::Result<u64, E> {
     // The pre-pass loop: after each expansion's header read, BEFORE
     // parse_aout's magic check, branch on the first two bytes.  `file`
     // and `name` stay the ORIGINAL exec's across every hop (the donor
@@ -211,16 +215,16 @@ pub fn exec_with_shebang(
     let mut staged: Vec<Vec<u8>> = args.iter().map(|a| a.to_vec()).collect();
     for depth in 0..=MAX_SHEBANG_DEPTH {
         let mut head = [0u8; HDR_SIZE];
-        let n = backing.read_at(0, &mut head)?;
+        let n = backing.read_at(0, &mut head).map_err(E::from)?;
         let slices: Vec<&[u8]> = staged.iter().map(|a| a.as_slice()).collect();
-        match shebang_pass(&head, n, file, name.as_bytes(), &slices)? {
+        match shebang_pass(&head, n, file, name.as_bytes(), &slices).map_err(E::from)? {
             None => break,
             Some(script) => {
                 if depth == MAX_SHEBANG_DEPTH {
                     // The donor's implicit one-hop protection (the
                     // post-#! magic check) made explicit: a third
                     // expansion is a loud reject.
-                    return Err("exec: hash-bang recursion too deep");
+                    return Err(E::from("exec: hash-bang recursion too deep"));
                 }
                 // "read a new header from the file indicated by the #!"
                 // (sysproc.c:313): the interpreter resolves through the
@@ -232,7 +236,7 @@ pub fn exec_with_shebang(
         }
     }
     let final_args: Vec<&[u8]> = staged.iter().map(|a| a.as_slice()).collect();
-    exec_replace(proc, backing, name, &final_args, frame)
+    exec_replace(proc, backing, name, &final_args, frame).map_err(E::from)
 }
 
 /// Read + parse + validate the 40-byte a.out header through the byte
