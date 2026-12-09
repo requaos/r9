@@ -353,6 +353,29 @@ fn main() {
                     clap::arg!(--verbose "Print the cargo command"),
                 ]),
         )
+        .subcommand(clap::Command::new("std-upstream-manifest").about(
+            "Write the suite image's manifest (plan 09-13, STD-07): the chain's entries and \
+             upstream's own tests of the std under /t, from chain.toml and xtask::std_upstream. \
+             A test holds the file to what this writes",
+        ))
+        .subcommand(clap::Command::new("suite-args").about(
+            "Print what the suite gate runs (plan 09-13, STD-07): a line per binary — its \
+             name, a tab, its program, a tab, its arguments after its own.  The std's own suite \
+             first, then upstream's own tests of the std (xtask::std_upstream)",
+        ))
+        .subcommand(
+            clap::Command::new("std-upstream-report")
+                .about(
+                    "Write what a run of upstream's own tests said in a guest into \
+                     sys/src/libstd_r9/upstream/RESULTS.md, between its two markers (plan 09-13): \
+                     one row per target read off the suite gate's capture (R9-SUITE-BEGIN/END), \
+                     its size where target/std/ staged it, and the totals",
+                )
+                .args(&[clap::Arg::new("capture")
+                    .value_name("CAPTURE")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("The suite gate's capture (its console log)")]),
+        )
         .get_matches();
 
     if let Err(e) = match matches.subcommand() {
@@ -386,6 +409,9 @@ fn main() {
         Some(("test-9p", m)) => Test9pStep::new(m).run(),
         Some(("test-user", m)) => TestUserStep::new(m).run(),
         Some(("std", m)) => StdStep::new(m).run(),
+        Some(("std-upstream-manifest", _)) => StdUpstreamManifestStep::new().run(),
+        Some(("suite-args", _)) => SuiteArgsStep::new().run(),
+        Some(("std-upstream-report", m)) => StdUpstreamReportStep::new(m).run(),
         Some(("initrd", m)) => InitrdStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
         Some(("gate", m)) => gate::GateStep::new(m).run(),
@@ -4284,8 +4310,19 @@ fn assemble_named_image(
     // assembles the image stages a fresh artifact.  An entry with `test`
     // names a libtest target of a package under the std's own instead
     // (plan 09-13).
+    // Upstream's own tests (plan 09-13: `test = "upstream"`) are built
+    // first and together, over the one copy of the overlay.
+    let upstream: Vec<String> = image::std_programs(&manifest)
+        .into_iter()
+        .filter(|program| {
+            image::std_test_package(&manifest, program).as_deref()
+                == Some(xtask::std_upstream::PACKAGE)
+        })
+        .collect();
+    xtask::std_build::build_upstream_tests(&ws, arch, &upstream, verbose)?;
     for program in image::std_programs(&manifest) {
         match image::std_test_package(&manifest, &program) {
+            Some(package) if package == xtask::std_upstream::PACKAGE => {}
             Some(package) => {
                 xtask::std_build::build_test(&ws, arch, &package, &program, verbose)?;
             }
@@ -5062,6 +5099,87 @@ impl TestUserStep {
 
     fn run(self) -> Result<()> {
         xtask::testuser::run(&workspace(), Path::new(&cargo()))
+    }
+}
+
+/// `cargo xtask std-upstream-manifest`: the suite image's manifest, the
+/// chain's entries and upstream's own tests under `/t` (plan 09-13,
+/// STD-07).  Written, and held by a test to what this makes of the chain's.
+struct StdUpstreamManifestStep;
+
+impl StdUpstreamManifestStep {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(self) -> Result<()> {
+        let manifests = workspace().join("xtask/manifests/amd64");
+        let chain = std::fs::read_to_string(manifests.join("chain.toml"))?;
+        let suite =
+            xtask::std_upstream::image_manifest(&chain, xtask::std_build::arch_dir(Arch::X86_64));
+        std::fs::write(manifests.join("suite.toml"), &suite)?;
+        println!(
+            "== std-upstream-manifest: {} written — chain.toml and {} targets under {}",
+            manifests.join("suite.toml").display(),
+            xtask::std_upstream::TARGETS.len(),
+            xtask::std_upstream::IMAGE_DIR
+        );
+        Ok(())
+    }
+}
+
+/// `cargo xtask suite-args`: what the suite gate runs (plan 09-13,
+/// STD-07) — a line per binary: its name, its program and its arguments.
+/// The gate's script hands the lines to its driver.
+struct SuiteArgsStep;
+
+impl SuiteArgsStep {
+    fn new() -> Self {
+        Self
+    }
+
+    fn run(self) -> Result<()> {
+        print!("{}", xtask::std_upstream::gate_programs());
+        Ok(())
+    }
+}
+
+/// `cargo xtask std-upstream-report <capture>`: what each of upstream's
+/// own tests came to in a guest, into `RESULTS.md` between its markers
+/// (plan 09-13, STD-07).
+struct StdUpstreamReportStep {
+    capture: String,
+}
+
+impl StdUpstreamReportStep {
+    fn new(matches: &clap::ArgMatches) -> Self {
+        Self { capture: matches.get_one::<String>("capture").cloned().unwrap_or_default() }
+    }
+
+    fn run(self) -> Result<()> {
+        let capture = std::fs::read_to_string(&self.capture)
+            .map_err(|e| format!("the capture {}: {e}", self.capture))?;
+        let results = workspace().join("sys/src/libstd_r9/upstream/RESULTS.md");
+        let was = std::fs::read_to_string(&results).map_err(|e| {
+            format!("{} (the report goes between its two markers): {e}", results.display())
+        })?;
+        let staged = |name: &str| {
+            std::fs::metadata(xtask::std_build::elf_path(&workspace(), Arch::X86_64, name))
+                .ok()
+                .map(|m| m.len())
+        };
+        let table = xtask::std_upstream::report(&capture, staged);
+        let written = xtask::std_upstream::between_markers(&was, &table);
+        if written != was {
+            std::fs::write(&results, &written)?;
+        }
+        print!("{table}");
+        println!(
+            "== std-upstream-report: {} {}",
+            results.display(),
+            if written != was { "written" } else { "unchanged" }
+        );
+        Ok(())
     }
 }
 

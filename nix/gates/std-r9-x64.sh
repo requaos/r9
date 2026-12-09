@@ -150,6 +150,12 @@
 #     writer's pc from the kernel's line and names it through the
 #     image's symbols with the built xtask (`cargo xtask symbolize`):
 #     `elftest::write_rodata`;
+#   * `/amd64/bin/stdsuite` — the std's own suite (plan 09-13, STD-07), a
+#     member of the chain image since that plan — is built here with the
+#     rest and not run by this gate's driver: the suite gate
+#     (nix/gates/std-suite-x64.sh, gates/x86_64/std-suite.expect) runs it
+#     with `--test-threads 2`, and then upstream's own tests of the std
+#     with it, from the suite image (`R9_STD_IMAGE` below).
 #   * the exit sweep (plan 09-02, STD-K01): an rc function forks twice at
 #     every level, so the boot sees 2,176 forks of echo — 128 more than the
 #     2,048 process-table slots this kernel carries (q35churnshell's churn
@@ -173,6 +179,10 @@
 #   R9_MEM              guest RAM (default 1024M).
 #   R9_XTASK            the built xtask (default $R9_ROOT/target/debug/xtask) — the symbolize leg
 #   R9_STD_ELF          the ELF staged as /bin/elftest (default $R9_ROOT/target/std/x86_64/elftest.elf)
+#   R9_STD_IMAGE        the image assembled and booted (default chain; a probe
+#                       may name another manifest of xtask/manifests/amd64 —
+#                       `suite`, plan 09-13: the chain's entries and upstream's
+#                       own tests of the std under /t).
 #
 # usage: nix run .#boot-r9-std-x64   (from the r9 repo root)
 
@@ -248,12 +258,13 @@ echo "== workload:     /bin/rhello — a program with ordinary std — /bin/segt
 
 # --- step 1: the chain image, with its r9-built member ----------------
 
+R9_STD_IMAGE="${R9_STD_IMAGE:-chain}"
 mkdir -p "$R9_GATE_OUT"
-echo "== step 1/3: assembling image chain (cargo xtask image --arch x86-64 --image chain; the assembler builds the rust members first)"
-( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image chain ) \
-	|| err "chain image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
-IMAGE_PAQ="$R9_ROOT/target/images/x86_64/chain.paq"
-[ -s "$IMAGE_PAQ" ] || err "$IMAGE_PAQ missing/empty after assembly (the chain manifest bakes it)"
+echo "== step 1/3: assembling image $R9_STD_IMAGE (cargo xtask image --arch x86-64 --image $R9_STD_IMAGE; the assembler builds the rust members first)"
+( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image "$R9_STD_IMAGE" ) \
+	|| err "$R9_STD_IMAGE image assembly failed (the engine's diagnostics are above; tree: $HARVEY)"
+IMAGE_PAQ="$R9_ROOT/target/images/x86_64/$R9_STD_IMAGE.paq"
+[ -s "$IMAGE_PAQ" ] || err "$IMAGE_PAQ missing/empty after assembly (the $R9_STD_IMAGE manifest bakes it)"
 echo "== image ok: $IMAGE_PAQ"
 
 # The symbolize leg's two inputs: the xtask step 1 just built, and the ELF

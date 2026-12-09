@@ -26,6 +26,7 @@ pub mod overlay_lints;
 pub mod rforkh;
 pub mod std_build;
 pub mod std_overlay;
+pub mod std_upstream;
 pub mod symbolize;
 pub mod test9p;
 pub mod testuser;

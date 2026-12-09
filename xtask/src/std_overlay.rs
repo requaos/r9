@@ -245,6 +245,55 @@ pub const EDITS: &[Edit] = &[
     },
 ];
 
+/// The edits of upstream's own tests (plan 09-13, STD-07), applied to the
+/// same copy as the std's when the upstream targets are built
+/// (`std_upstream`).  They are as few as the tree's rules and the target
+/// make them, each recorded, and nothing of a test's meaning is changed:
+///
+/// * `rand` and `rand_xorshift` are crates of the registry, and the tree
+///   builds none (TESTING.md): the three files that draw a random number
+///   draw one from a xorshift that `tests/common/mod.rs` now holds —
+///   seeded as upstream's seed is, by the caller's location through the
+///   hash map's random keys — with the asks the tests make of it;
+/// * `lazy_lock_deref_mut_panic` catches its first panic to poison the
+///   lock and expects the second: under a profile that aborts the first
+///   ends the test's process, so it takes the ignore its two neighbours
+///   carry (`not(panic = "unwind")`), and it is counted, never failed.
+///
+/// Every anchor is counted as `EDITS`' are.
+pub const TEST_EDITS: &[Edit] = &[
+    Edit {
+        file: "tests/common/mod.rs",
+        anchor: "use std::{env, fs, thread};\n\nuse rand::RngCore;\n",
+        replacement: "use std::{env, fs, thread};\n",
+    },
+    Edit {
+        file: "tests/common/mod.rs",
+        anchor: "/// Copied from `std::test_helpers::test_rng`, since these tests rely on the\n/// seed not being the same for every RNG invocation too.\n#[track_caller]\npub(crate) fn test_rng() -> rand_xorshift::XorShiftRng {\n    use core::hash::{BuildHasher, Hash, Hasher};\n    let mut hasher = std::hash::RandomState::new().build_hasher();\n    core::panic::Location::caller().hash(&mut hasher);\n    let hc64 = hasher.finish();\n    let seed_vec = hc64.to_le_bytes().into_iter().chain(0u8..8).collect::<Vec<u8>>();\n    let seed: [u8; 16] = seed_vec.as_slice().try_into().unwrap();\n    rand::SeedableRng::from_seed(seed)\n}\n",
+        replacement: "/// r9's stand-in for `rand`'s (the tree builds no crate of the registry):\n/// a xorshift64* seeded by the caller's location through the hash map's\n/// random keys.  The tests want a seed that differs from call to call.\n#[track_caller]\npub(crate) fn test_rng() -> Rng {\n    use core::hash::{BuildHasher, Hash, Hasher};\n    let mut hasher = std::hash::RandomState::new().build_hasher();\n    core::panic::Location::caller().hash(&mut hasher);\n    Rng(hasher.finish() | 1)\n}\n\n/// The stand-in: what the tests ask of a `rand::Rng`.\npub(crate) struct Rng(u64);\n\nimpl Rng {\n    fn next_u64(&mut self) -> u64 {\n        let mut x = self.0;\n        x ^= x >> 12;\n        x ^= x << 25;\n        x ^= x >> 27;\n        self.0 = x;\n        x.wrapping_mul(0x2545_F491_4F6C_DD1D)\n    }\n\n    pub(crate) fn next_u32(&mut self) -> u32 {\n        (self.next_u64() >> 32) as u32\n    }\n\n    pub(crate) fn random_bool(&mut self, probability: f64) -> bool {\n        (self.next_u64() as f64 / u64::MAX as f64) < probability\n    }\n\n    /// A number under `n`.\n    pub(crate) fn index(&mut self, n: usize) -> usize {\n        (self.next_u64() % n as u64) as usize\n    }\n}\n",
+    },
+    Edit {
+        file: "tests/env_modify.rs",
+        anchor: "use std::ffi::{OsStr, OsString};\n\nuse rand::distr::{Alphanumeric, SampleString};\n",
+        replacement: "use std::ffi::{OsStr, OsString};\n",
+    },
+    Edit {
+        file: "tests/env_modify.rs",
+        anchor: "    let n = format!(\"TEST{}\", Alphanumeric.sample_string(&mut test_rng(), 10));\n",
+        replacement: "    // rand's `Alphanumeric`, the same 62 letters (the tree builds no crate\n    // of the registry).\n    const ALPHANUMERIC: &[u8] = b\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\";\n    let mut rng = test_rng();\n    let name: String = (0..10).map(|_| ALPHANUMERIC[rng.index(ALPHANUMERIC.len())] as char).collect();\n    let n = format!(\"TEST{name}\");\n",
+    },
+    Edit {
+        file: "tests/sync/rwlock.rs",
+        anchor: "use std::{hint, mem, thread};\n\nuse rand::Rng;\n",
+        replacement: "use std::{hint, mem, thread};\n",
+    },
+    Edit {
+        file: "tests/sync/lazy_lock.rs",
+        anchor: "#[test]\n#[should_panic(expected = \"LazyLock instance has previously been poisoned\")]\nfn lazy_lock_deref_mut_panic() {\n",
+        replacement: "#[test]\n#[cfg_attr(not(panic = \"unwind\"), ignore = \"test requires unwinding support\")]\n#[should_panic(expected = \"LazyLock instance has previously been poisoned\")]\nfn lazy_lock_deref_mut_panic() {\n",
+    },
+];
+
 /// An edit whose anchor was not found exactly once.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AnchorError {
@@ -274,7 +323,11 @@ pub fn library_src(sysroot: &Path) -> PathBuf {
 /// file that already holds an edit's result is left alone, so a copy made
 /// over an earlier one keeps what cargo has built.
 pub fn apply_edits(dst: &Path) -> Result<(), AnchorError> {
-    for edit in EDITS {
+    apply_list(dst, EDITS)
+}
+
+fn apply_list(dst: &Path, edits: &[Edit]) -> Result<(), AnchorError> {
+    for edit in edits {
         let path = dst.join("std").join(edit.file);
         let text = fs::read_to_string(&path).map_err(|e| AnchorError {
             file: format!("{}: cannot read it ({e})", edit.file),
@@ -379,8 +432,16 @@ pub fn apply(src: &Path, dst: &Path, overlay_files: &Path) -> Result<(), Box<dyn
     remove_tree(dst)?;
     copy_tree(src, dst)?;
     apply_edits(dst)?;
+    // Upstream's own tests, the same copy (plan 09-13): `std_upstream`
+    // builds its targets from it.
+    apply_test_edits(dst)?;
     place_files(dst, overlay_files)?;
     Ok(())
+}
+
+/// `apply_edits`, of the tests' own (`TEST_EDITS`).
+pub fn apply_test_edits(dst: &Path) -> Result<(), AnchorError> {
+    apply_list(dst, TEST_EDITS)
 }
 
 #[cfg(test)]
@@ -524,6 +585,92 @@ mod tests {
             make_writable(&to, false).unwrap();
         }
         apply_edits(&dir).expect("the toolchain's std moved under the overlay");
+        remove_tree(&dir).unwrap();
+    }
+
+    /// The tests' edits against the toolchain's own test files: each
+    /// anchor exactly once, and the whole of every edited file as its
+    /// edits make of the original.
+    #[test]
+    fn the_test_edits_apply_to_the_toolchains_own_tests() {
+        let Ok(output) = std::process::Command::new("rustc").arg("--print").arg("sysroot").output()
+        else {
+            eprintln!(
+                "the_test_edits_apply_to_the_toolchains_own_tests: no rustc on the PATH; skipped"
+            );
+            return;
+        };
+        assert!(output.status.success());
+        let sysroot = String::from_utf8(output.stdout).unwrap();
+        let src = library_src(Path::new(sysroot.trim()));
+        if !src.join("std/tests/common/mod.rs").exists() {
+            eprintln!(
+                "the_test_edits_apply_to_the_toolchains_own_tests: no rust-src in {src:?}; skipped"
+            );
+            return;
+        }
+        let dir = temp_tree("tests");
+        let mut files = Vec::new();
+        for edit in TEST_EDITS {
+            if files.contains(&edit.file) {
+                continue;
+            }
+            files.push(edit.file);
+            let to = dir.join("std").join(edit.file);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(src.join("std").join(edit.file), &to).unwrap();
+            make_writable(&to, false).unwrap();
+        }
+        apply_test_edits(&dir).expect("the toolchain's tests moved under the edits");
+        for file in files {
+            let was = fs::read_to_string(src.join("std").join(file)).unwrap();
+            let mut made = was.clone();
+            for edit in TEST_EDITS.iter().filter(|e| e.file == file) {
+                assert_eq!(was.matches(edit.anchor).count(), 1, "{file}: the anchor");
+                made = made.replacen(edit.anchor, edit.replacement, 1);
+            }
+            let now = fs::read_to_string(dir.join("std").join(file)).unwrap();
+            assert_eq!(now, made, "{file}");
+        }
+        // Nothing of the registry is used where one was (a doc comment may
+        // still name what stood in).
+        let common = fs::read_to_string(dir.join("std/tests/common/mod.rs")).unwrap();
+        assert!(!common.contains("use rand") && !common.contains("rand_xorshift"), "{common}");
+        remove_tree(&dir).unwrap();
+    }
+
+    /// The list is the plan's: six, in four files, all under `tests/`, and
+    /// none brings a crate in.  A second pass over an edited tree changes
+    /// nothing.
+    #[test]
+    fn the_test_edits_are_the_plans() {
+        assert_eq!(TEST_EDITS.len(), 6);
+        assert_eq!(TEST_EDITS.iter().filter(|e| e.file == "tests/common/mod.rs").count(), 2);
+        assert_eq!(TEST_EDITS.iter().filter(|e| e.file == "tests/env_modify.rs").count(), 2);
+        assert!(TEST_EDITS.iter().all(|e| e.file.starts_with("tests/")));
+        assert!(TEST_EDITS.iter().all(|e| !e.replacement.contains("use rand")));
+        assert!(TEST_EDITS.iter().all(|e| !EDITS.iter().any(|s| s.file == e.file)));
+        let dir = temp_tree("tests-again");
+        for edit in TEST_EDITS {
+            let path = dir.join("std").join(edit.file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let anchors = TEST_EDITS
+                .iter()
+                .filter(|e| e.file == edit.file)
+                .map(|e| e.anchor)
+                .collect::<Vec<_>>();
+            fs::write(&path, format!("before\n{}after\n", anchors.join("between\n"))).unwrap();
+        }
+        apply_test_edits(&dir).unwrap();
+        let once: Vec<_> = TEST_EDITS
+            .iter()
+            .map(|e| (e.file, fs::read_to_string(dir.join("std").join(e.file)).unwrap()))
+            .collect();
+        apply_test_edits(&dir).unwrap();
+        for (file, text) in once {
+            let again = fs::read_to_string(dir.join("std").join(file)).unwrap();
+            assert_eq!(again, text, "{file} changed on the second pass");
+        }
         remove_tree(&dir).unwrap();
     }
 

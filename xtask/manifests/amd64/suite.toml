@@ -1,0 +1,647 @@
+# The amd64 SUITE image (plan 09-13, STD-07): the chain image's entries and
+# upstream's own tests of the std under /t — the guests of the suite gate
+# (gates/x86_64/std-suite.expect).
+#
+# GENERATED from chain.toml by `cargo xtask std-upstream-manifest`
+# (xtask::std_upstream::image_manifest) and held to it by a test: a change
+# to the chain's entries is made there, and this file is written again.
+#
+# ---- chain.toml, from here ----
+# The amd64 CHAIN image (plan 01-15, D-15/D-16/D-29).
+#
+# Mirrors Harvey's build/x86_64/mkimage.sh §8 (the chain bake: boot(8) +
+# paqfs, the real init, rc + the core set, the verbatim rcmain and timezone
+# copies, and the committed skeleton) at
+# c697666ba315f137ca2fd11768f835d04bd9f018.
+#
+# Derived by `cargo xtask image --arch x86-64 --image chain
+# --emit-manifest` from harvey-reference-amd64's chain.members (the D-29
+# reference bake).  The gate is `cargo xtask image --arch x86-64 --image
+# chain --compare-reference`.  /amd64/bin/ps is a per-file entry: it is the
+# D-27 swap target every chain-family image stages.
+#
+# /amd64/bin/rhello is the image's first r9-built member (2026-11-29, Phase
+# 9's D-07): a `rust` entry with no `replaces`, staged from the std build.
+# /amd64/bin/segtest (plan 09-05, STD-K03) is its second: a RAW program —
+# no std, its own entry — built by the same step and staged the same way.
+# /amd64/bin/wc (2026-12-06) is the first to stand in for a Harvey tool: a
+# `rust` entry with `replaces`, built by the same step (the entry below).
+#
+# Every file maps to the tree file with the same sha256 (identical relative path
+# first, then identical basename, then the lexically first); an unmatched entry fails
+# parse_manifest, so a manifest can never silently omit a file.
+
+schema = 1
+arch = "amd64"
+image = "suite"
+
+[[file]]
+path = "/README.md"
+source = "harvey"
+from = "build/x86_64/root-tree/README.md"
+mode = "0644"
+
+[[dir]]
+path = "/adm"
+
+[[dir]]
+path = "/adm/timezone"
+
+[[file]]
+path = "/adm/timezone/local"
+source = "harvey"
+from = "adm/timezone/local"
+mode = "0644"
+
+[[dir]]
+path = "/amd64"
+
+[[dir]]
+path = "/amd64/bin"
+
+[[file]]
+path = "/amd64/bin/cat"
+source = "harvey"
+from = "amd64/bin/cat"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/echo"
+source = "harvey"
+from = "amd64/bin/echo"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/ls"
+source = "harvey"
+from = "amd64/bin/ls"
+mode = "0755"
+
+[[file]]
+path = "/amd64/bin/ps"
+source = "harvey"
+from = "amd64/bin/ps"
+mode = "0755"
+
+# An r9-built program: the first written with ordinary std for r9 (Phase 9,
+# STD-01).  The owner's decision D-07 of 2026-11-29 puts r9-built programs
+# into this image.  A new member — no Harvey file occupies the path, so
+# there is no `replaces`; the artifact is the std build's, which the
+# assembler builds first (cargo xtask std).
+[[file]]
+path = "/amd64/bin/rhello"
+source = "rust"
+from = "target/std/x86_64/rhello.elf"
+
+# The segattach family's leg (Phase 9, plan 09-05, STD-K03): a raw
+# program with no writable static, built against core alone by the step
+# that builds rhello (cargo xtask std builds every rust member).
+[[file]]
+path = "/amd64/bin/segtest"
+source = "rust"
+from = "target/std/x86_64/segtest.elf"
+
+# The lazily shared segment's leg (Phase 9, plan 09-05b, STD-K03): raw as
+# segtest, built by the same step — a shared segment twice the gate
+# guest's memory, attached and forked.
+[[file]]
+path = "/amd64/bin/segshare"
+source = "rust"
+from = "target/std/x86_64/segshare.elf"
+
+# std::fs, std::io and paths over Plan 9 files (Phase 9, plan 09-07,
+# STD-02): the first std member after rhello — File, OpenOptions,
+# metadata, directory listings, removal and canonicalize over the 9P
+# tree and the kernel's devices, IsTerminal by fd2path.  Built by the
+# same step as rhello.
+[[file]]
+path = "/amd64/bin/fstest"
+source = "rust"
+from = "target/std/x86_64/fstest.elf"
+
+# std::thread and thread-local storage (Phase 9, plan 09-08, STD-04): the
+# image's fifth r9-built member, its third with std — spawn and join over
+# rfork(RFPROC|RFMEM|RFNOWAIT), thread-locals per thread, a guard-page
+# death named while the family lives.  Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/thrtest"
+source = "rust"
+from = "target/std/x86_64/thrtest.elf"
+
+# std::sync over threads (plan 09-09, STD-04): eight threads under one
+# Mutex, a RwLock, a Once, a Condvar (woken and timed out), a channel and
+# park/unpark.  Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/synctest"
+source = "rust"
+from = "target/std/x86_64/synctest.elf"
+
+# semacquire(2) and semrelease(2) under contention (raw program, both
+# architectures): four processes on one semaphore word, and three counts —
+# the word, who is inside, that everyone finishes.  Built by the same step
+# as rhello.
+[[file]]
+path = "/amd64/bin/semrace"
+source = "rust"
+from = "target/std/x86_64/semrace.elf"
+
+# std::time on the TSC and #c/bintime (plan 09-10, STD-06): Instant at the
+# rate the kernel publishes, SystemTime from the binary time, and the
+# timed waits they make work.  Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/timetest"
+source = "rust"
+from = "target/std/x86_64/timetest.elf"
+
+# std::process, std::env, pipes and stdio (plan 09-11, STD-05): a child
+# forked and exec'd, its code read back from await, /env, and pipes.
+# Built by the same step as rhello.
+[[file]]
+path = "/amd64/bin/proctest"
+source = "rust"
+from = "target/std/x86_64/proctest.elf"
+
+# std::net over the kernel's /net conversations (plan 09-12, STD-03): a
+# TCP listener and client over IPv4 and IPv6, UDP datagrams with the
+# 52-byte header, and what has no verb refused.  Built by the same step
+# as rhello.
+[[file]]
+path = "/amd64/bin/nettest"
+source = "rust"
+from = "target/std/x86_64/nettest.elf"
+
+# std::alloc's large buffers (plan 09-17, STD-06): a layout of two mebibytes
+# or more in whole pages of one shared segment the std attaches at its
+# first allocation — grown and cut in place, given back at the free, seen
+# by every thread, and not copied by a fork made to exec.  Built by the
+# same step as rhello.
+
+[[file]]
+path = "/amd64/bin/alloctest"
+source = "rust"
+from = "target/std/x86_64/alloctest.elf"
+
+# A fault and syscall microbenchmark (raw program, both architectures):
+# what a demand fault costs by kind, a syscall with a user buffer, and the
+# segment calls.  Not a gate's stage: a measurement, run by hand through
+# gates/x86_64/perfbench-r9.expect (zram configured) or
+# gates/x86_64/perfbench-std-r9.expect (no swap).
+[[file]]
+path = "/amd64/bin/perfbench"
+source = "rust"
+from = "target/std/x86_64/perfbench.elf"
+
+# Phase 17 plan 17-02 swap gate workload (MEM-20..23): raw program dirtying
+# 1.4x managed frames across private heap + shared segment (half noise),
+# verifying byte-for-byte + fork aliasing + D-13 OOM death string.
+[[file]]
+path = "/amd64/bin/swapstress"
+source = "rust"
+from = "target/std/x86_64/swapstress.elf"
+
+# Phase 17 plan 17-03 2 MiB block-class leg (MEM-24): raw program exercising
+# adaptive promotion (64th fault), whole-block swap out/in, and partial-segfree
+# in-place demotion through #c/swap's `blocks` counters.
+[[file]]
+path = "/amd64/bin/bigblock"
+source = "rust"
+from = "target/std/x86_64/bigblock.elf"
+
+# Plan 9's word count (2026-12-06, the backport plan's Initiative 3): the
+# first userland port as a pure core and a thin shell — a library over the
+# readers and writers it is handed, its pins run on the host (`cargo xtask
+# test-user`), and the shell that gives it the process's own.  Built by
+# the same step as rhello.  It stands in for Harvey's wc — the Harvey tree
+# has a file at the path, so the entry names it in `replaces` (HARN-05) —
+# which this image never staged: the image gains a wc, and no gate's wc
+# changes (the images that use one stage Harvey's: net, smpstress,
+# services).
+[[file]]
+path = "/amd64/bin/wc"
+source = "rust"
+from = "target/std/x86_64/wc.elf"
+replaces = "amd64/bin/wc"
+
+# Plan 09-18's leg (STD-K06): a raw program that looks at the image the
+# kernel made of it, an ELF64 — what its loads hold and permit — and, as
+# `elftest refuse /bin/elftest`, every image the kernel does not run, each
+# by the kernel's words.  The std gate runs both (its leg 4c3).
+[[file]]
+path = "/amd64/bin/elftest"
+source = "rust"
+from = "target/std/x86_64/elftest.elf"
+
+# Plan 13-01's leg (STOR-14): a raw program over `#S`, the storage
+# device — its tree, a host-written pattern read back, writes at odd
+# offsets and of 2 MiB and 3 MiB, and the partition verbs.  The sd gate
+# runs it over one disk image twice, with QEMU killed outright between the
+# boots, and the host compares the image with its own model each time
+# (gates/x86_64/sd-r9.expect).
+[[file]]
+path = "/amd64/bin/sdtest"
+source = "rust"
+from = "target/std/x86_64/sdtest.elf"
+
+# Plan 09-19's leg (STD-02): a std program over `std::os::fd` — OwnedFd
+# and BorrowedFd on the kernel's descriptors: a File's number is the
+# kernel's own, a clone a dup, a pipe's ends and a child's streams through
+# OwnedFd, IsTerminal, the sockets' descriptors — over `std::os::r9`: the
+# name space, a service posted, the fork and the wait — and over
+# `r9-9p`, the library beside it: a Rust 9P server posted at /srv and
+# mounted by the kernel, read and written through std::fs.  Built by the
+# same step as rhello.
+[[file]]
+path = "/amd64/bin/srvtest"
+source = "rust"
+from = "target/std/x86_64/srvtest.elf"
+
+# Plan 06-01 (USER-05): Rust `factotum` — Plan 9 authentication agent over
+# `libstd_r9`, `std::os::r9` and `r9-9p` (`p9any`, `p9sk1`, `pass`,
+# `#¤/caphash`) — and its std-gate leg `factotumtest` (leg 4l).
+[[file]]
+path = "/amd64/bin/factotum"
+source = "rust"
+from = "target/std/x86_64/factotum.elf"
+
+[[file]]
+path = "/amd64/bin/factotumtest"
+source = "rust"
+from = "target/std/x86_64/factotumtest.elf"
+
+# Plan 09-13 (STD-07): the std's test suite — r9's own tests of every
+# backend, run by libtest in the guest.  A test target of the package
+# sys/src/libstd_r9/tests (`test`, the manifests' third rust shape), built by
+# the same step as rhello; the suite gate runs it (gates/x86_64/
+# std-suite.expect).  The owner's D-07 stands: an r9-built program enters the
+# chain image.
+[[file]]
+path = "/amd64/bin/stdsuite"
+source = "rust"
+from = "target/std/x86_64/stdsuite.elf"
+test = "tests"
+
+[[file]]
+path = "/amd64/bin/rc"
+source = "harvey"
+from = "amd64/bin/rc"
+mode = "0755"
+
+[[file]]
+path = "/amd64/init"
+source = "harvey"
+from = "amd64/init"
+mode = "0755"
+
+[[dir]]
+path = "/bin"
+
+[[dir]]
+path = "/bin/service"
+
+[[file]]
+path = "/bin/service/tcp17010"
+source = "harvey"
+from = "build/x86_64/root-tree/bin/service/tcp17010"
+mode = "0755"
+
+[[dir]]
+path = "/boot"
+
+[[file]]
+path = "/boot/boot"
+source = "harvey"
+from = "build/x86_64/out/boot"
+mode = "0755"
+
+[[file]]
+path = "/boot/paqfs"
+source = "harvey"
+from = "amd64/bin/paqfs"
+mode = "0755"
+
+# The std gate's writable venue (Phase 9, plan 09-07, STD-02): run bare,
+# ramfs mounts an in-memory 9P file server on /tmp.  The chain's own /tmp
+# is a directory of paqfs, which has no create (`rc: can't open: namec:
+# device has no create`, measured 2026-11-28), and std::fs's leg needs a
+# 9P-served directory it can create in, write to and remove from.  A
+# Harvey binary at a Harvey path, as the services and auth images stage
+# it (there as /amd64/bin/hramfs: a name of their own to keep).  It is
+# no member of Harvey's chain bake, so `cargo xtask image --image chain
+# --compare-reference` names it `added`: an r9 venue member, deliberately.
+[[file]]
+path = "/amd64/bin/ramfs"
+source = "harvey"
+from = "amd64/bin/ramfs"
+mode = "0755"
+
+[[dir]]
+path = "/dev"
+
+[[dir]]
+path = "/env"
+
+[[dir]]
+path = "/fd"
+
+[[dir]]
+path = "/lib"
+
+[[file]]
+path = "/lib/churn-cats.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/churn-cats.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/namespace"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/namespace"
+mode = "0644"
+
+[[dir]]
+path = "/lib/ndb"
+
+[[file]]
+path = "/lib/ndb/local.template"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/ndb/local.template"
+mode = "0644"
+
+[[file]]
+path = "/lib/netaddr.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netaddr.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-dhcp.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-dhcp.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-loopback.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-loopback.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-static.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-static.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-tap.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-tap.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netip-tcp.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netip-tcp.rc"
+mode = "0644"
+
+[[file]]
+path = "/lib/netstress.rc"
+source = "harvey"
+from = "build/x86_64/root-tree/lib/netstress.rc"
+mode = "0644"
+
+[[dir]]
+path = "/mnt"
+
+[[dir]]
+path = "/net"
+
+[[dir]]
+path = "/proc"
+
+[[dir]]
+path = "/rc"
+
+[[dir]]
+path = "/rc/bin"
+
+[[file]]
+path = "/rc/bin/cpurc"
+source = "harvey"
+from = "build/x86_64/root-tree/rc/bin/cpurc"
+mode = "0755"
+
+[[file]]
+path = "/rc/bin/termrc"
+source = "harvey"
+from = "build/x86_64/root-tree/rc/bin/termrc"
+mode = "0644"
+
+[[dir]]
+path = "/rc/lib"
+
+[[file]]
+path = "/rc/lib/rcmain"
+source = "harvey"
+from = "rc/lib/rcmain"
+mode = "0644"
+
+[[dir]]
+path = "/root"
+
+[[dir]]
+path = "/srv"
+
+[[dir]]
+path = "/tmp"
+
+[[dir]]
+path = "/usr"
+
+[[dir]]
+path = "/usr/glenda"
+
+[[dir]]
+path = "/usr/glenda/lib"
+
+[[file]]
+path = "/usr/glenda/lib/profile"
+source = "harvey"
+from = "build/x86_64/root-tree/usr/glenda/lib/profile"
+mode = "0644"
+
+# ---- plan 09-13 (STD-07): upstream's own tests of the std, the suite gate's guests ----
+# A test target of the generated package (xtask::std_upstream): `test` names
+# that package, the program's name is cargo's own for the target, and the
+# gate runs each as /t/<name>.  sys/src/libstd_r9/upstream/RESULTS.md says
+# what each did in a guest.
+
+[[dir]]
+path = "/t"
+
+[[file]]
+path = "/t/ambiguous-hash_map"
+source = "rust"
+from = "target/std/x86_64/ambiguous-hash_map.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/builtin-clone"
+source = "rust"
+from = "target/std/x86_64/builtin-clone.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/create_dir_all_bare"
+source = "rust"
+from = "target/std/x86_64/create_dir_all_bare.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/env"
+source = "rust"
+from = "target/std/x86_64/env.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/env_modify"
+source = "rust"
+from = "target/std/x86_64/env_modify.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/eq-multidispatch"
+source = "rust"
+from = "target/std/x86_64/eq-multidispatch.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/error"
+source = "rust"
+from = "target/std/x86_64/error.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/floats"
+source = "rust"
+from = "target/std/x86_64/floats.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/istr"
+source = "rust"
+from = "target/std/x86_64/istr.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/log-knows-the-names-of-variants-in-std"
+source = "rust"
+from = "target/std/x86_64/log-knows-the-names-of-variants-in-std.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/minmax-stability-issue-23687"
+source = "rust"
+from = "target/std/x86_64/minmax-stability-issue-23687.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/num"
+source = "rust"
+from = "target/std/x86_64/num.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/panic"
+source = "rust"
+from = "target/std/x86_64/panic.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/path"
+source = "rust"
+from = "target/std/x86_64/path.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/pipe-subprocess"
+source = "rust"
+from = "target/std/x86_64/pipe-subprocess.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/process_spawning"
+source = "rust"
+from = "target/std/x86_64/process_spawning.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/run-time-detect"
+source = "rust"
+from = "target/std/x86_64/run-time-detect.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/seq-compare"
+source = "rust"
+from = "target/std/x86_64/seq-compare.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/slice-from-array-issue-113238"
+source = "rust"
+from = "target/std/x86_64/slice-from-array-issue-113238.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/switch-stdout"
+source = "rust"
+from = "target/std/x86_64/switch-stdout.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/sync"
+source = "rust"
+from = "target/std/x86_64/sync.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/thread"
+source = "rust"
+from = "target/std/x86_64/thread.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/thread_local"
+source = "rust"
+from = "target/std/x86_64/thread_local.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/time"
+source = "rust"
+from = "target/std/x86_64/time.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/type-name-unsized"
+source = "rust"
+from = "target/std/x86_64/type-name-unsized.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/volatile-fat-ptr"
+source = "rust"
+from = "target/std/x86_64/volatile-fat-ptr.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/win_delete_self"
+source = "rust"
+from = "target/std/x86_64/win_delete_self.elf"
+test = "upstream"
+
+[[file]]
+path = "/t/windows"
+source = "rust"
+from = "target/std/x86_64/windows.elf"
+test = "upstream"

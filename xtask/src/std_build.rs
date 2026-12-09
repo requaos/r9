@@ -39,7 +39,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use crate::{Arch, env_or, std_overlay};
+use crate::{Arch, env_or, std_overlay, std_upstream};
 
 /// Where the r9 std lives in the workspace.
 pub const LIBSTD_DIR: &str = "sys/src/libstd_r9";
@@ -238,15 +238,6 @@ pub fn build_test(
     target: &str,
     verbose: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let dir = test_package_dir(workspace, package);
-    if !dir.join("Cargo.toml").is_file() {
-        return Err(format!(
-            "no package at {} (a test target's package is a directory under sys/src/libstd_r9 with \
-             a Cargo.toml)",
-            dir.display()
-        )
-        .into());
-    }
     if arch != Arch::X86_64 {
         return Err(format!(
             "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
@@ -256,7 +247,43 @@ pub fn build_test(
 
     // 1. The overlay over a fresh copy of the toolchain's library/.
     let overlay = apply_overlay(workspace, arch)?;
+    // Upstream's own tests (plan 09-13, `std_upstream`) have a package
+    // written for them, every target's path into that copy; r9's own suite
+    // is a directory under the std's.
+    let dir = if package == std_upstream::PACKAGE {
+        std_upstream::write_package(workspace, &overlay.join("std"))?
+    } else {
+        let dir = test_package_dir(workspace, package);
+        if !dir.join("Cargo.toml").is_file() {
+            return Err(format!(
+                "no package at {} (a test target's package is a directory under sys/src/libstd_r9 with \
+                 a Cargo.toml)",
+                dir.display()
+            )
+            .into());
+        }
+        dir
+    };
+    let gates: Vec<&str> = if package == std_upstream::PACKAGE {
+        std_upstream::crate_attrs(target).collect()
+    } else {
+        Vec::new()
+    };
+    build_test_target(workspace, arch, &dir, &overlay, target, &gates, verbose)
+}
 
+/// Steps 2 and 3 of a test target's build (`build_test`), for a package
+/// whose directory and overlaid library are known.  `gates` are the crate
+/// attributes the build injects (`std_upstream::CRATE_ATTRS`).
+fn build_test_target(
+    workspace: &Path,
+    arch: Arch,
+    dir: &Path,
+    overlay: &Path,
+    target: &str,
+    gates: &[&str],
+    verbose: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // 2. The std, the test crate beside it, and the target, by build-std
     //    against that copy.  A test target has cargo build the `test` crate
     //    on its own; it is named here so the list says what is built.
@@ -270,7 +297,7 @@ pub fn build_test(
     //    the harness waits for a result that never comes.  What cargo built
     //    is asked of cargo: the JSON puts every artifact's path on the
     //    standard output.
-    let mut cmd = cargo(workspace, arch, &dir, &overlay)?;
+    let mut cmd = cargo(workspace, arch, dir, overlay)?;
     cmd.args([
         "rustc",
         "-Zbuild-std=std,test,panic_abort",
@@ -282,6 +309,10 @@ pub fn build_test(
     .arg("--target")
     .arg(target_spec(workspace, arch));
     cmd.args(final_rustc_args(workspace, arch, true));
+    // The gates the file lacks, as crate attributes (`std_upstream::CRATE_ATTRS`).
+    for gate in gates {
+        cmd.arg(format!("-Zcrate-attr={gate}"));
+    }
     if verbose {
         println!("Executing {cmd:?}");
     }
@@ -289,7 +320,9 @@ pub fn build_test(
     let stdout = String::from_utf8_lossy(&out.stdout);
     print!("{}", diagnostics(&stdout));
     if !out.status.success() {
-        return Err(format!("cargo build failed: {}", out.status).into());
+        return Err(
+            format!("cargo build failed for the test target {target:?}: {}", out.status).into()
+        );
     }
     let Some(elf) = test_executable(&stdout, target) else {
         return Err(format!(
@@ -301,6 +334,50 @@ pub fn build_test(
 
     // 3. The ELF where the manifests name it.
     stage(workspace, arch, target, &elf)
+}
+
+/// Build upstream's own test targets `targets` for `arch` (plan 09-13,
+/// STD-07: `std_upstream::TARGETS`' names): the image's entries name them
+/// one by one.  The overlay is copied and edited once for all of them, and
+/// the package is written once; then a cargo for each, as `build_test` has
+/// it — cargo takes extra rustc arguments for one target alone (as `build`
+/// notes of `cargo rustc`), and the std the first cargo builds is fresh for
+/// the rest.  The ELFs are where the manifests name them.
+pub fn build_upstream_tests(
+    workspace: &Path,
+    arch: Arch,
+    targets: &[String],
+    verbose: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    if arch != Arch::X86_64 {
+        return Err(format!(
+            "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
+        )
+        .into());
+    }
+    for target in targets {
+        if std_upstream::target(target).is_none() {
+            return Err(format!(
+                "{target:?} is not one of upstream's test targets (xtask::std_upstream::TARGETS)"
+            )
+            .into());
+        }
+    }
+
+    // 1. The overlay, and the package of the targets over it, once.
+    let overlay = apply_overlay(workspace, arch)?;
+    let dir = std_upstream::write_package(workspace, &overlay.join("std"))?;
+
+    // 2 and 3. Each target, as `build_test` has them, with the gates its
+    //    file lacks.
+    for target in targets {
+        let gates: Vec<&str> = std_upstream::crate_attrs(target).collect();
+        build_test_target(workspace, arch, &dir, &overlay, target, &gates, verbose)?;
+    }
+    Ok(())
 }
 
 /// The overlay over a fresh copy of the toolchain's `library/`, what every
