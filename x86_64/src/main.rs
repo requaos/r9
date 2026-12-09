@@ -829,6 +829,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         info: proc::proc_info,
         set_pri: proc::proc_set_pri,
         set_private: proc::proc_set_private,
+        waitstop: proc::proc_wait_stop,
     });
     port::devcons::set_pid_hook(proc::current_pid);
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);

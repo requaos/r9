@@ -135,6 +135,11 @@ pub struct ProcHooks {
     /// p->privatemem = 1; the /proc mem exclusions ride the donor's
     /// arms when /proc mem files land).
     pub set_private: fn(u64) -> Result<()>,
+    /// `waitstop` on the addressed pid (the donor's `procstopwait`): the
+    /// call returns when that process has exited, and answers an error to
+    /// a second waiter.  It blocks — in the writing process's own syscall
+    /// (plan 09-13).
+    pub waitstop: fn(u64) -> Result<()>,
 }
 
 /// The arch-side proc hooks.  Same one-time-publish idiom as POST_HOOK.
@@ -499,8 +504,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 ///     size, NUL-padded) and hand it to the arch-side post hook.
 ///   * ctl (kind 4): parse `pri N` and record it via the arch-side
 ///     hooks (accepting + storing is the honest degradation — no
-///     scheduler priority exists this era); an unknown verb errors
-///     loudly.
+///     scheduler priority exists this era), `private` and `noswap` the
+///     same way; `waitstop` blocks the writer until the addressed
+///     process has exited (plan 09-13); an unknown verb errors loudly.
 ///
 /// Returns the byte count taken.
 pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
@@ -572,6 +578,21 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     if arg.is_some() || extra.is_some() {
                         return Err("devproc: malformed ctl write");
                     }
+                    Ok(buf.len() as u64)
+                }
+                // "waitstop" (the donor's CMwaitstop, `procstopwait`): the
+                // write returns when the addressed process has stopped or
+                // exited.  r9 has no stop, so it returns when the process
+                // has exited, however it exited — a thread's join is made
+                // of it (plan 09-13).  One waiter at a time, the donor's
+                // `p->pdbg`; the wait itself is the arch side's, and a
+                // process that is already gone is found so at once.
+                Some("waitstop") => {
+                    if arg.is_some() || extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let hooks = proc_hooks()?;
+                    (hooks.waitstop)(pid)?;
                     Ok(buf.len() as u64)
                 }
                 _ => Err("devproc: unknown ctl verb"),

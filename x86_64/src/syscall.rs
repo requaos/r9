@@ -2438,6 +2438,9 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     if !proc.nowait {
         proc::post_wait_record(proc.parent, pid, msg);
     }
+    // And whoever waits for this exit through `#p/<pid>/ctl`'s `waitstop`
+    // (plan 09-13) — a thread's joiner, whatever ended the thread.
+    proc::wake_exit_waiter(proc.table_slot, pid);
     // Last frees — the PML4, the kstack pages, and their tables — are
     // DEFERRED to this CPU's sched loop (defer_root_kstack_reap, 05-24,
     // the aarch64 05-22 port): the handler is STILL running on the

@@ -3718,6 +3718,13 @@ pub fn proc_set_private(pid: u64) -> Result<()> {
     Ok(())
 }
 
+/// devproc's ctl hook for `waitstop` (plan 09-13): refused here until the
+/// x86_64 half is ported — aarch64's exit tail, `sched` and wake critical
+/// section are its own, and the std's threads come with plan 09-14.
+pub fn proc_wait_stop(_pid: u64) -> Result<()> {
+    Err("devproc: waitstop is not on aarch64 until plan 09-14")
+}
+
 /// The note-queue append shared by post_note (per-pid) and the
 /// note-group post: Moribund targets and full queues are skipped per the
 /// donor's postnote failure shape (the caller's group post ignores

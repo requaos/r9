@@ -131,6 +131,18 @@ fn hook_post(pid: u64, msg: &[u8]) -> port::Result<()> {
     Ok(())
 }
 
+/// The last pid a `waitstop` write asked for (plan 09-13): the arch side's
+/// hook blocks until that process exits; the fake records and returns.  A
+/// thread-local `Cell`, so the write it records costs no heap traffic.
+thread_local! {
+    static WAITED_ON: Cell<u64> = const { Cell::new(0) };
+}
+
+fn hook_wait_stop(pid: u64) -> port::Result<()> {
+    WAITED_ON.with(|waited| waited.set(pid));
+    Ok(())
+}
+
 /// Parse a directory read's stat(5) wire records into (name, qid path,
 /// mode) triples (libc dirread's dirpackage shape: records are
 /// self-delimiting via the size prefix — m = 2 + GBIT16(buf)).
@@ -190,6 +202,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
         info: hook_info,
         set_pri: hook_set_pri,
         set_private: hook_set_private,
+        waitstop: hook_wait_stop,
     });
     devproc::set_post_hook(hook_post);
 
@@ -266,6 +279,21 @@ fn devproc_root_status_args_ctl_and_note_surface() {
     assert_eq!(fields[11], "10", "pri reports the recorded value");
     let err = devproc::write(&mut c, b"frob 1").expect_err("an unknown ctl verb errors loudly");
     assert!(err.contains("ctl"), "the error names the ctl path: {err}");
+
+    // -- waitstop (plan 09-13, the donor's CMwaitstop): a verb of one word,
+    //    taken to the arch side for the ADDRESSED pid, and the dispatch
+    //    costs no heap traffic on this side (the wait itself is the arch
+    //    side's); a word after it is the malformed write every verb's is.
+    let before = allocations();
+    let n = devproc::write(&mut c, b"waitstop").expect("the waitstop write reaches the arch side");
+    assert_eq!(allocations() - before, 0, "the verb's dispatch allocates nothing");
+    assert_eq!(n, 8, "the write takes the verb's bytes");
+    assert_eq!(WAITED_ON.with(Cell::get), 2, "for the ADDRESSED pid");
+    assert_eq!(
+        devproc::write(&mut c, b"waitstop now"),
+        Err("devproc: malformed ctl write"),
+        "the verb takes nothing after it"
+    );
 
     // -- note: the 04-08 path is byte-identical (Pitfall 5) — a write
     //    posts the message to the addressed pid via the post hook.
