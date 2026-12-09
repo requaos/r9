@@ -181,7 +181,7 @@ Gate evidence (Harvey `.planning/phases/05-shell-boot-one-command-integration/05
 
 The kernel-side surface the milestone needs is complete: devproc serves ps(1)'s data source (D-09), init's `pri 10` write lands, the dispatch table is closed against the 05-03 measured set, and the Harvey expect driver now asserts the full scripted sweep interactively.
 
-- **devproc beyond the note slice** (`port/src/devproc.rs`): the `/proc` root is a directory now — a read emits one stat(5) wire entry per LIVE (non-Moribund) pid, named by the decimal pid (ps's `chdir("/proc")` + `open(".")` + dirreadall shape); a pid dir lists `args/ctl/note/status`; `status` emits 12 whitespace-separated fields in devproc.c's order (name user state + six zero time fields + zero memory + basepri + pri — the field COUNT and order are ps.c's tokenizer contract, zero-filled where r9 has no analog, per the plan's sanction); `args` serves the argv the kernel RECORDED AT EXEC (proc.rs's `Proc.argv` — NUL-joined, ARGV_CAP 256, a documented truncation rule; install_image fills it at EVERY exec, so both the bootstrap and exec_replace paths record; a never-exec'd pid reads EMPTY, never garbage), space-joined at the read per the donor's procargs (the %q quoting is a no-measured-caller era limit); `ctl` accepts `pri N` — parsed and RECORDED on the proc (`Proc.pri`; accepting+storing is the plan's honest degradation: no scheduler priority exists this era), an unknown verb errors loudly; the 04-08 note path is byte-identical (Pitfall 5 — virtnotes stays green).  The qid scheme is re-encoded `pid*8 + slot` (documented, never-collide; qids are transient kernel internals).  Proc-table data crosses via the injected `ProcHooks` (list/info/set_pri/set_private — the set_post_hook dependency-inversion idiom; registered at boot under dev_exec).  `info` LENDS (2026-12-06): it hands a pid's name and arguments to a callback as slices of the process's own, good only inside the call (the arch side holds its table meanwhile), and `status` and `args` are served part by part into the caller's buffer — a stat counts the parts, a read copies them — so a `ps` line's stat and read allocate nothing on the heap (each used to clone the name and the arguments and build the line).  rfork inherits `pri`, NOT `argv` (a fork child's args are empty until its own exec — the plan's truthful-args contract).
+- **devproc beyond the note slice** (`port/src/devproc.rs`): the `/proc` root is a directory now — a read emits one stat(5) wire entry per LIVE (non-Moribund) pid, named by the decimal pid (ps's `chdir("/proc")` + `open(".")` + dirreadall shape); a pid dir lists `args/ctl/note/status`; `status` emits 12 whitespace-separated fields in devproc.c's order (name user state + six zero time fields + zero memory + basepri + pri — the field COUNT and order are ps.c's tokenizer contract, zero-filled where r9 has no analog, per the plan's sanction); `args` serves the argv the kernel RECORDED AT EXEC (proc.rs's `Proc.argv` — NUL-joined, ARGV_CAP 256, a documented truncation rule; install_image fills it at EVERY exec, so both the bootstrap and exec_replace paths record; a never-exec'd pid reads EMPTY, never garbage), space-joined at the read per the donor's procargs (the %q quoting is a no-measured-caller era limit); `ctl` accepts `pri N` — parsed and RECORDED on the proc (`Proc.pri`; accepting+storing is the plan's honest degradation: no scheduler priority exists this era) — `private` and `noswap` the same way, and `waitstop` (plan 09-13; the donor's `procstopwait`): the write blocks until the addressed process has EXITED, however it exited (r9 has no stop), one waiter to a process, a writer that comes after the exit answered at once, the waiter woken from `exit_tail` in `post_wait_record`'s critical-section shape (`x86_64/src/proc.rs`: `proc_wait_stop`, `wake_exit_waiter`; aarch64's hook refuses until plan 09-14) — and an unknown verb errors loudly; the 04-08 note path is byte-identical (Pitfall 5 — virtnotes stays green).  The qid scheme is re-encoded `pid*8 + slot` (documented, never-collide; qids are transient kernel internals).  Proc-table data crosses via the injected `ProcHooks` (list/info/set_pri/set_private/waitstop — the set_post_hook dependency-inversion idiom; registered at boot under dev_exec).  `info` LENDS (2026-12-06): it hands a pid's name and arguments to a callback as slices of the process's own, good only inside the call (the arch side holds its table meanwhile), and `status` and `args` are served part by part into the caller's buffer — a stat counts the parts, a read copies them — so a `ps` line's stat and read allocate nothing on the heap (each used to clone the name and the arguments and build the line).  rfork inherits `pri`, NOT `argv` (a fork child's args are empty until its own exec — the plan's truthful-args contract).
 - **The process name is one rule on both architectures** (the owner's word of 2026-12-06: names do not go back to a fixed field): the executed file's last element, kept whole up to `KNAMELEN = port::namec::PATHMAX` (16 KiB, a path element's bound) in a `Vec<u8>`, read through `Proc::name_str()`; a name past the bound is cut on a character boundary, so it still reads as itself.  A fork copies the parent's name into its child — one allocation of the name's length, one of a fork's eleven allocations and 64 of its 44,804 bytes for a 64-byte name (the host harness, 2026-12-06), so nothing is built around it.  Until that day aarch64 still held Plan 9's `[u8; 28]` and cut every longer name at 27 characters, where x86_64 had held the path bound since 2026-11-27 (`5f0b9c5`), and both cut at the bound by the byte.
 - **`#c/pid`** (devcons's Qpid — the phase's deferred item, this plan's wiring): a read returns the OPERATING proc's pid as decimal ASCII via a devproc-style injected current-pid hook — libc's getpid() resolves, so init's `#p/N/ctl` "pri 10" write names the REAL pid and the designed-degradation warning is GONE from the boot log.
 - **namec's `.` accept** (the ps wiring): `.` is the donor devwalk's Accept arm, AFTER the mount consultation — ps's `open(".")` from the chdir'd `/proc` resolves to the devproc union head.
@@ -267,8 +267,10 @@ overlay:
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/{os,sys}/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  twenty-eight exact-string edits to `std`'s dispatch files, each a
-  `cfg_select!` arm selecting an r9 backend (`xtask/src/std_overlay.rs`; every anchor is
+  twenty-nine exact-string edits to `std`'s files — twenty-eight a
+  `cfg_select!` arm or a dependency line selecting an r9 backend, and one
+  (plan 09-13) a join's answer in `thread/lifecycle.rs`
+  (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
   arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
@@ -307,7 +309,8 @@ overlay:
   program had; each exited through `process::exit`, and `wc`'s port found
   it).
 - **Threads** (`pal/r9/rt.rs`, `thread/r9.rs`, plan 09-08; `RFSTACK`,
-  plan 09-16): a thread is a process the std forks with
+  plan 09-16; the join and the exit, `pal/r9/family.rs`, plan 09-13): a
+  thread is a process the std forks with
   `rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)` — the heap and the statics shared
   by physical page (the kernel moves every member's break together when
   one grows it), no wait record to the parent, and (r9's own flag) the
@@ -319,17 +322,29 @@ overlay:
   kernel starts it on its own stack's top — the `rfork`'s second argument
   — at the entry the spawn named, with the packet in a register.  A join
   is that packet on the
-  shared heap: the joiner parks on the kernel's rendezvous (symmetric —
-  whichever comes second wakes the first), and the thread's last step says
-  it is done, freeing the packet if nobody waits.  Thread-locals: a
+  shared heap: the thread's last step says it is done, freeing the packet
+  if nobody waits, and a join that finds the word takes no syscall.  Any
+  other join asks the kernel (plan 09-13): `waitstop` on the thread's
+  `#p/<pid>/ctl` returns when the thread's process has exited, however it
+  went, and the join is `Err` if the last step never came — until the
+  plan the join was a rendezvous on the packet, which a thread dying
+  without its last step never woke.  Thread-locals: a
   256-slot table per thread, found through the pointer in the top eight
   bytes of the thread's own Tos page (the kernel writes nothing there; two
   host tests pin it), the family's destructors in one list and run at a
-  thread's exit.  A panicking thread dies alone.  The gate's leg is
-  `/bin/thrtest` (twenty checks, four of them a scoped thread writing and
-  reading its spawner's frame); its last is a
+  thread's exit.  A panicking thread dies alone, and its join answers
+  `Err`.  A program's exit ends its threads, as every platform's does:
+  the pids of the family's threads sit in one table of the memory the
+  family shares (plain atomics, one slot per process the kernel's table
+  holds, a count that lets a program with no thread take no syscall), and
+  `std::process::exit` and the main thread's abort post `kill` to each
+  and wait, bounded, until they are gone.  The gate's leg is
+  `/bin/thrtest` (twenty-five checks, four of them a scoped thread
+  writing and reading its spawner's frame); its twentieth is a
   detached thread descending past its guard: the kernel names its death by
-  the pid the program printed, and the family goes on to pass.
+  the pid the program printed, and the family goes on; the last five are
+  plan 09-13's — a join answered for a panicked, a faulted and a killed
+  thread, and a child's exit and its abort each ending a sleeping thread.
 - **Sync** (`pal/r9/futex.rs`, `pal/r9/waiters.rs`, plan 09-09): `std`'s
   mutexes, condition variables, `Once`, the channels and the thread parker
   are upstream's futex-shaped locks, compiled as they are over a futex of

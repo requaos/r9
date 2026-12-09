@@ -7,11 +7,12 @@ their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and twenty-eight exact-string
-edits to `std`'s dispatch files, each selecting an r9 arm (the nine of
+over `std`'s own tree (`overlay/files/`), and twenty-nine exact-string
+edits to `std`'s files — twenty-eight selecting an r9 arm, and one
+(plan 09-13) a join's answer (the nine of
 plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
 plan 09-09, the one of plan 09-10, the four of plan 09-11, the two of
-plan 09-12, the two of plan 09-19).  The backends speak
+plan 09-12, the two of plan 09-19, the one of plan 09-13).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -222,7 +223,7 @@ mounts `/mnt` `MBEFORE` in the parent before exiting 0.  On x86_64 it
 replaces Harvey's `/amd64/bin/hfactotum` in `cpu`, `auth`, `services`, and
 `tier` (`aarch64` waits for plan 09-14).  The example `factotumtest`
 (`#![forbid(unsafe_code)]`, 12 checks) is leg 4l of the x86_64 std gate
-(340 stages total).
+(355 stages total).
 
 **Threads (plan 09-08, STD-04; the spawner's stack shared since plan
 09-16).**  `std::thread` and `thread_local!` work: a thread is a process
@@ -237,13 +238,42 @@ other way now); each thread has a stack of its own (a `memory` segment
 with a read-only guard page below it, which the kernel starts the thread
 on) and a thread-local table of its own, found through the pointer in the
 top of its Tos page — the one page of the spawner's stack that stays its
-own copy; a join is a rendezvous on a packet of the shared heap; a
-thread that panics dies alone while its joiner waits.
+own copy; a join is made on a packet of the shared heap.
 `available_parallelism` reads `#c/sysstat` — Plan 9's file (cons(3))
 since 2026-12-04: one line per processor, ten numbers each, and nothing
-else, a write resetting the counts — and answers the number of lines.  The
-example `thrtest` is the gate's leg (16 checks, a guard-page death named
-by pid among them).
+else, a write resetting the counts — and answers the number of lines.
+
+**The join and the exit (plan 09-13, STD-07).**  Two things a thread
+could not do until this plan, and the std's test suite could not run
+without: a join ANSWERS a thread that died without its last step, and a
+program's exit ends its threads.  A thread's last step says it is done
+on the packet, and a join that finds the word takes no syscall.  Any
+other join asks the kernel: `#p/<pid>/ctl` takes `waitstop` (proc(3),
+the donor's `procstopwait`; the kernel's own half of the plan), whose
+write returns when the process has exited, however it exited — a panic
+aborts the thread (the profile aborts, and a thread is a process), a
+fault or a `kill` note kills it — and the join is then `Err`, a
+panicked thread's answer on every platform.  Until the plan the join was
+a rendezvous the last step woke, and such a joiner waited for good.
+The exit: the pids of the family's threads sit in one table of the
+memory the family shares
+(`overlay/files/std/src/sys/pal/r9/family.rs`, plain atomics, compiled
+on the host too — `xtask/tests/family_threads.rs`), and
+`std::process::exit` and the main thread's abort post the note `kill`
+to each and wait, bounded, until they are gone: a child with a thread
+asleep ends at once, where it waited the thread out with its pipes in
+the thread's hand.  A fork that stays in the image (`std::os::r9::fork`)
+clears its copy of the table: the child's exit must not end its
+parent's threads.  What stays as it was, and is the plan's record of
+what is not built: a thread that ends without its last step runs no
+destructor of its own and leaks its closure; a `thread::scope` does not
+return round such a thread (the scope counts a packet only the last
+step closes); a main thread the kernel kills outright leaves its
+threads; and a thread no note ends — a child waiter in `await(2)` on a
+live child — is left by the exit.  The example `thrtest` is the gate's
+leg (25 checks: the plan's five are a join answered for a panicked, a
+faulted and a killed thread, and a child's exit and abort each ending a
+sleeping thread).
 
 **Sync (plan 09-09, STD-04).**  `std::sync` works: the mutexes, the
 condition variables, `Once`, the channels and the thread parker are

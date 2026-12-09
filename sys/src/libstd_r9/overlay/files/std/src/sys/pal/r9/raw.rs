@@ -58,8 +58,9 @@ mod nr {
     pub const CREATE: usize = 22;
     pub const FD2PATH: usize = 23;
     pub const REMOVE: usize = 25;
-    // The thread backend's (plan 09-08, STD-04): the wait and the
-    // rendezvous a join is made of.
+    // The thread backend's (plan 09-08, STD-04): a sleep, and the
+    // rendezvous — a join's own until plan 09-13 (a join waits on `#p`'s
+    // `waitstop` since), the sync backend's parking since plan 09-09.
     pub const SLEEP: usize = 17;
     pub const RENDEZVOUS: usize = 34;
     // The sync backend's (plan 09-09, STD-04): a timed park is woken by a

@@ -23,16 +23,32 @@
 //! it —, the fork, the packet a join is made of and the handshake on it.
 //! This module is the protocol's shape around it.
 //!
-//! What this backend does not do until the plans that follow:
+//! The join (plan 09-13, STD-07).  A thread's last step says `DONE` on the
+//! packet, and a join whose thread has said it takes no syscall.  For any
+//! other the joiner asks the kernel: `waitstop` written to the thread's
+//! `#p/<pid>/ctl` returns when the thread's process has exited, however it
+//! exited — a thread's panic aborts it (the profile aborts, and a thread is
+//! a process), a fault or a note kills it — and the join is then `Err`, a
+//! panicked thread's answer on every platform.  Until plan 09-13 the join
+//! was a rendezvous the last step woke, and a thread that never reached it
+//! left its joiner waiting for good.
 //!
-//! * park.  `std`'s mutexes and condition variables are single-threaded
-//!   ones until plan 09-09, so threads must not contend on them — the
-//!   standard output's lock among them: threads that print at once meet
-//!   there;
-//! * outlive a death.  A thread that panics dies alone (the profile
-//!   aborts) and its joiner waits; the gate's timeout names the stage.  A
-//!   thread killed while it holds the allocator's lock leaves the family's
-//!   heap locked — nothing under that lock can fault but a stack's guard;
+//! The exit (plan 09-13).  A program's exit ends its threads, as every
+//! platform's does: `std::process::exit` posts the note `kill` to each
+//! thread of the family and waits, bounded, until they are gone
+//! (`sys::pal::r9::family`, `os::end`).  A thread that outlives it is one
+//! no note ends — the child waiter of a live child, in `await(2)`.
+//!
+//! What this backend does not do:
+//!
+//! * run a dead thread's destructors.  A thread that ends without its
+//!   last step — by a panic, a fault or a note — takes none of its
+//!   thread-locals' with it, and its closure is leaked; a thread killed
+//!   while it holds the allocator's lock leaves the family's heap locked —
+//!   nothing under that lock can fault but a stack's guard;
+//! * end a `thread::scope` round such a thread: the scope counts the
+//!   packets not yet closed, and only the thread's last step closes its
+//!   own;
 //! * name a thread to the kernel: the child has the spawning process's
 //!   name, which the kernel's own lines carry.
 //!

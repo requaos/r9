@@ -45,7 +45,7 @@ last_mapped_at: 2026-11-30
 cargo xtask test                                   # the whole host suite (CI's `tests` job)
 nix develop -c cargo test -p port <filter>         # quick: one crate, one module or test name
 cargo test -p ds tpht                              # the TPHT module only
-cargo test -p xtask                                # xtask's own unit tests + tests/threat_model.rs
+cargo test -p xtask                                # xtask's own unit tests, the overlay's by-path tests and tests/threat_model.rs
 cargo xtask test-9p                                # 9P2000.aead wire pins, one leg per file + scalar twins
 cargo xtask check                                  # every check leg (arch bins, lib+tests, bare-metal cross legs)
 cargo xtask clippy                                 # default leg
@@ -57,6 +57,8 @@ cargo xtask ureg-check                              # Harvey ureg.h layouts matc
 cargo xtask boot-test --arch aarch64 --config virt # QEMU boot + ordered-marker assertion
 cargo xtask gate --arch x86-64 [--accel tcg|kvm]  # golden invariant: boots to rio on q35, tree unmodified
 cargo xtask gate --arch x86-64 --full              # every moved gate app in sequence
+cargo xtask std --arch x86-64 --program thrtest      # one r9-built std program, into target/std/x86_64
+cargo xtask std --arch x86-64 --test tests --program stdsuite   # a libtest target of sys/src/libstd_r9 (plan 09-13)
 nix run .#boot-r9-smoke                            # a packaged expect gate (see gates.yml for all names)
 R9_SMP=1 R9_ACCEL=tcg nix run .#boot-r9-smoke-x64  # the retained single-CPU leg
 ```
@@ -96,7 +98,8 @@ R9_SMP=1 R9_ACCEL=tcg nix run .#boot-r9-smoke-x64  # the retained single-CPU leg
   `aead_negotiate.rs` and the device tests `devcons_test.rs`,
   `devmnt_test.rs`, `namespace_test.rs`, `paqfs_test.rs`, `fdt_test.rs`,
   `rfork_test.rs`, …), `crypto/tests/*.rs` (6 files),
-  `xtask/tests/threat_model.rs` (a document check).
+  `xtask/tests/threat_model.rs` (a document check), and three of the std
+  overlay's plain-memory files compiled by path (below).
 - Shared helpers: `port/tests/common/mod.rs` + `port/tests/common/aead_link.rs`
   (an in-memory duplex 9P link); pulled in with `mod common;`
   (`port/tests/aead_negotiate.rs`, `port/tests/aead_transport.rs`).
@@ -136,7 +139,9 @@ crypto/tests/vectors/blake3_test_vectors.json
 ds/src/<module>.rs              # in-file tests incl. differential models
 xtask/src/<module>.rs           # in-file tests over scratch trees
 xtask/tests/threat_model.rs
+xtask/tests/{futex_waiters,process_waitmsg,family_threads}.rs   # the overlay's plain memory, by path
 <arch>/src/<module>.rs          # in-file tests; host legs run by cargo xtask test
+sys/src/libstd_r9/tests/stdsuite/*.rs   # r9's std suite, libtest in a guest (plan 09-13)
 gates/{aarch64,x86_64}/*.expect # boot-gate drivers
 nix/gates/*.sh                  # their wrappers (flake apps)
 .github/workflows/{xtask,gates}.yml
@@ -405,6 +410,16 @@ cargo xtask test --verbose                            # the legs as they run
   `set_hooks` setters; they are where the "hooks not registered" error path
   is real.
 - `cargo xtask test` runs them with `--lib --tests` per package.
+- **The std overlay's plain memory, by path** (plan 09-13's third): a file of
+  `sys/src/libstd_r9/overlay/files/std/src/` that is plain memory under its
+  caller's lock is compiled on the host with `#[path = "..."] mod <name>;`,
+  and one shim module answers the `std` paths it names (`mod boxed` for
+  `waiters.rs`, `mod sync` for `family.rs`) — `xtask/tests/futex_waiters.rs`,
+  `process_waitmsg.rs`, `family_threads.rs`.  In a guest a lost waiter or a
+  lost slot is only a hang; here it is a failed assertion.  A file that calls
+  a syscall cannot be compiled this way, so what is asked of the kernel about
+  a table's entry stays in a file that can (`os.rs`), and the guest's leg is
+  the check that exercises both (`thrtest`).
 
 **Arch-crate host tests:**
 - `cargo xtask test` runs `cargo test --package <arch> --bins --target <host triple>`

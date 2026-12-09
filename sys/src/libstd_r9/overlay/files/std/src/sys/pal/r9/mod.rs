@@ -17,6 +17,9 @@
 //! be under `std`'s own locks.
 
 pub mod futex;
+// The family's threads (plan 09-13): plain memory, and so tested on the
+// host too (`xtask`'s `family_threads`, as `waiters` is).
+mod family;
 pub mod os;
 pub mod r9err;
 pub mod raw;
@@ -88,8 +91,12 @@ pub fn unsupported_err() -> io::Error {
 }
 
 /// Abort the process.  There is no trap to raise on r9: the message says
-/// what happened, on the kernel's own terms.
+/// what happened, on the kernel's own terms.  The family's threads end
+/// with it, as they do with an exit — unless the caller is one of them,
+/// which aborts alone (plan 09-13: a thread's panic is answered by its
+/// joiner, `Err`).
 pub fn abort_internal() -> ! {
+    os::end_unless_thread();
     raw::exits(b"rust: abort")
 }
 

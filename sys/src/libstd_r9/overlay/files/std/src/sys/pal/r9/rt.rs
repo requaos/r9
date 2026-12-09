@@ -1,7 +1,8 @@
 //! The entry point of every r9 user program, the kernel's seed block read
 //! back, and — since plan 09-08 — the raw half of the thread backend: the
-//! fork, the packet a join is made of, and the entry the thread runs on
-//! the stack of its own; and — since plan 09-11 — the raw half of the
+//! fork, the packet a join is made of (its wait the kernel's own since
+//! plan 09-13), and the entry the thread runs on the stack of its own;
+//! and — since plan 09-11 — the raw half of the
 //! process backend: the fork a child is made by and the exec that makes
 //! it its own image; and — since plan 09-19 — the three ways a raw
 //! descriptor number becomes one of `std::os::fd`'s types.  It lives in
@@ -11,17 +12,19 @@
 //! and the seed block, the Tos page's slot and the packet are reached
 //! through raw pointers.  Every `unsafe` is under its `SAFETY:` comment.
 
+use crate::any::Any;
 use crate::boxed::Box;
 use crate::ffi::OsString;
 use crate::io;
 use crate::mem::ManuallyDrop;
 use crate::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use crate::ptr::{self, null_mut};
-use crate::sync::atomic::AtomicUsize;
-use crate::sync::atomic::Ordering::AcqRel;
+use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use crate::sync::atomic::{AtomicU32, AtomicUsize};
 use crate::thread::ThreadInit;
 use crate::vec::Vec;
 
+use super::family;
 use super::os;
 use super::raw;
 use super::{ARGC, ARGV, cvt};
@@ -73,18 +76,41 @@ extern "C" fn r9_main_returned(code: i32) -> ! {
 // packet on the heap is one object in the spawning thread and the thread.
 // What is raw in it lives here; `sys::thread::r9` holds the rest and no
 // `unsafe`.
+//
+// The join (plan 09-13).  Until it, a join was a rendezvous on the packet:
+// the thread's last step woke its joiner, so a thread that never reached
+// that step — a panic aborts it, a fault or a note kills it — left its
+// joiner waiting for good.  The kernel answers now.  A join whose thread
+// has not said `DONE` writes `waitstop` to the thread's ctl, and the write
+// returns when the thread's process has exited, however it went
+// (`os::wait_for_exit`); the state is read once more, and a thread that
+// never said `DONE` is an `Err` to its joiner.  The wait is the kernel's
+// and level-triggered, so a thread that died before the join arrives is
+// found all the same.
 
 /// The packet's state, one word the thread and its joiner exchange.
 const RUNNING: usize = 0;
-const WAITING: usize = 1;
+/// The thread ran its last step: nothing of it will touch the packet
+/// again.
 const DONE: usize = 2;
 const DETACHED: usize = 3;
 
+/// What a joiner is told whose thread ended without its last step.  Which
+/// of the three it was is not the joiner's to know: a panic's message went
+/// to the standard error from the thread, and a kill is the kernel's line.
+const ENDED: &str =
+    "the thread ended without its last step: a panic aborted it, or a fault or a note killed it";
+
 /// What the spawning thread and the thread share for the join: the
 /// thread's start-up box until the thread takes it (then null), its entry,
-/// and the state.
+/// the state, and its pid.
 struct Packet {
     state: AtomicUsize,
+    /// The thread's pid, as the fork answered it.  The spawner writes it
+    /// before any handle exists; a joiner reads it through the handle, and
+    /// the thread at its last step — where it may still be `0`, a thread
+    /// that out-ran its own fork's return.
+    pid: AtomicU32,
     init: *mut ThreadInit,
     start: fn(JoinPacket) -> !,
 }
@@ -151,9 +177,10 @@ impl Thread {
         Ok(Thread(spawn(stack, init, thread_start)?))
     }
 
-    /// Wait for the thread to end, and free what the join shared.
-    pub fn join(self) {
-        self.0.join();
+    /// Wait for the thread to end, and free what the join shared: `Err`
+    /// when the thread ended without its last step, the payload saying so.
+    pub fn join(self) -> Result<(), Box<dyn Any + Send>> {
+        self.0.join()
     }
 }
 
@@ -192,8 +219,27 @@ pub(crate) fn spawn(
     start: fn(JoinPacket) -> !,
 ) -> io::Result<JoinPacket> {
     let page = os::page_size();
+    // The family's table first (plan 09-13): the exit ends the threads it
+    // names, so one is named before there is a thread to miss.  A table
+    // full of the gone — a thread a fault killed whose handle nobody
+    // joined — lets them out; one full of the living is the kernel's own
+    // limit, every thread being a process.
+    let slot = match family::reserve() {
+        Some(slot) => slot,
+        None => {
+            family::evict(&mut |pid| !os::thread_live(pid));
+            family::reserve().ok_or_else(|| {
+                // The kind a spawn's refusal has on unix, EAGAIN's.
+                io::const_error!(
+                    io::ErrorKind::WouldBlock,
+                    "the family's threads fill the kernel's process table"
+                )
+            })?
+        }
+    };
     let packet = Box::into_raw(Box::new(Packet {
         state: AtomicUsize::new(RUNNING),
+        pid: AtomicU32::new(0),
         init: Box::into_raw(init),
         start,
     }));
@@ -202,6 +248,7 @@ pub(crate) fn spawn(
         Err(err) => {
             // SAFETY: the spawn never happened: this process is the packet's last.
             unsafe { Packet::free(packet) };
+            family::release(slot);
             return Err(err);
         }
     };
@@ -212,6 +259,7 @@ pub(crate) fn spawn(
         unsafe { raw::segdetach(base) };
         // SAFETY: no thread was made: this process is the packet's last.
         unsafe { Packet::free(packet) };
+        family::release(slot);
         return Err(cvt(-1).unwrap_err());
     }
     // The fork (plan 09-16): RFSTACK shares this thread's stack pages
@@ -241,8 +289,16 @@ pub(crate) fn spawn(
     if pid == -1 {
         // SAFETY: the spawn failed: this process is the packet's last.
         unsafe { Packet::free(packet) };
+        family::release(slot);
         return Err(cvt(-1).unwrap_err());
     }
+    let pid = pid as u32;
+    family::fill(slot, pid);
+    // SAFETY: the fork answered and no handle is out yet: the thread does
+    // not write `pid` — it reads it once, at its last step, where it may
+    // still find `0`, a thread that out-ran its own fork's return; its
+    // leave is then its joiner's, or its handle's.
+    unsafe { (*packet).pid.store(pid, Relaxed) };
     Ok(JoinPacket(packet))
 }
 
@@ -273,46 +329,66 @@ impl JoinPacket {
     }
 
     /// The thread's last step, after its last code: its thread-locals'
-    /// destructors, the join's last word, and `exits` — with the empty
-    /// message, as a thread that ended has nothing to say.
+    /// destructors, the join's last word, its leave of the family, and
+    /// `exits` — with the empty message, as a thread that ended has
+    /// nothing to say.
     pub(crate) fn exit(self) -> ! {
         // The handle is consumed without its drop: the packet is freed
         // here, once, if at all.
         let this = ManuallyDrop::new(self);
         // SAFETY: the handle is this thread's, and no joiner frees the
-        // packet before the state says `DONE` — the line below is the
-        // last that reads it.
+        // packet before the state says `DONE` — the lines below are the
+        // last that read it, and `pid` is read first.
         unsafe {
             key::destroy_tls();
+            let pid = (*this.0).pid.load(Relaxed);
             match (*this.0).state.swap(DONE, AcqRel) {
-                WAITING => {
-                    raw::rendezvous(this.0 as usize, 0);
-                }
                 DETACHED => Packet::free(this.0),
                 _ => {}
             }
+            // Out of the family: no exit will end this thread now.
+            family::leave(pid);
             raw::exits(b"");
         }
     }
 
-    /// Wait for the thread to end, and free what the join shared.
+    /// Wait for the thread to end, and free what the join shared: `Err`
+    /// when the thread ended without its last step.
     ///
     /// The handle is consumed without its drop: the packet is freed here,
     /// once.
-    pub(crate) fn join(self) {
+    pub(crate) fn join(self) -> Result<(), Box<dyn Any + Send>> {
         let this = ManuallyDrop::new(self);
-        // SAFETY: the handle is consumed here, so no other joiner exists;
-        // the packet is live until the last line frees it — the thread
-        // leaves it alone once the state says `DONE`.
+        // SAFETY: the handle is consumed here, so no other joiner exists,
+        // and the packet is this one's to free: a thread that said `DONE`
+        // never reads it again, and one that did not is out of the kernel
+        // once `wait_for_exit` answers `Ok`.  A wait refused frees nothing
+        // and leaves the family as it was: its thread may be alive.
         unsafe {
             let packet = this.0;
-            if (*packet).state.swap(WAITING, AcqRel) == RUNNING {
-                // The thread has not ended: it finds `WAITING` and
-                // rendezvouses.  (It may have parked first: the kernel's
-                // rendezvous is symmetric.)
-                raw::rendezvous(packet as usize, 0);
+            let pid = (*packet).pid.load(Relaxed);
+            let mut ended = (*packet).state.load(Acquire) == DONE;
+            if ended {
+                Packet::free(packet);
+            } else {
+                // The thread is alive, or it died without its last step:
+                // the kernel's answer ends the wait, and the state is read
+                // once more.
+                match os::wait_for_exit(pid) {
+                    Ok(()) => {
+                        ended = (*packet).state.load(Acquire) == DONE;
+                        Packet::free(packet);
+                    }
+                    Err(e) => {
+                        return Err(Box::new(format!(
+                            "the thread's end could not be waited for: {e}"
+                        )));
+                    }
+                }
             }
-            Packet::free(packet);
+            // The thread is gone: nobody's to end.
+            family::leave(pid);
+            if ended { Ok(()) } else { Err(Box::new(ENDED)) }
         }
     }
 }
@@ -321,9 +397,13 @@ impl Drop for JoinPacket {
     fn drop(&mut self) {
         // SAFETY: the handle is being dropped; the packet is live until
         // the thread's last step or this one, whichever comes last, frees
-        // it — the state word decides which.
+        // it — the state word decides which — and `pid` is read first.
         unsafe {
+            let pid = (*self.0).pid.load(Relaxed);
             if (*self.0).state.swap(DETACHED, AcqRel) == DONE {
+                // Past its last word: out of the family, whatever its own
+                // leave found.
+                family::leave(pid);
                 Packet::free(self.0);
             }
         }
@@ -478,6 +558,10 @@ pub(crate) fn fork_under(flag: usize, child: impl FnOnce() -> !) -> io::Result<u
     // child's return goes into `child`, which never returns.
     let pid = unsafe { raw::rfork(flag) };
     if pid == 0 {
+        // This child stays in the image, and its copy of the family's
+        // threads names the parent's (plan 09-13): its exit must not end
+        // them.
+        family::clear();
         crate::sys::alloc::left_the_parent();
         child();
     }

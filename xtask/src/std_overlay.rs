@@ -1,8 +1,9 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: twenty-eight exact-string
+//! r9's `std` is upstream `std` with a small overlay: twenty-nine exact-string
 //! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
-//! dependency line selecting an r9 backend — and the r9 files placed
+//! dependency line selecting an r9 backend, and the last (plan 09-13) a
+//! join's answer — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
 //! (`sys/src/libstd_r9/overlay/files/`).  cargo's `-Zbuild-std` takes its
 //! sources from one place, the sysroot's `lib/rustlib/src/rust/library`, or
@@ -40,7 +41,9 @@ pub struct Edit {
 /// arm with the module its iterator lives in), and the two of plan 09-12
 /// (`std::net`'s conversations, and the host's name), and the two of plan
 /// 09-19 (`std::os::fd`, upstream's module declared for r9, and
-/// `std::os::r9`, r9's own module declared beside upstream's `os::xous`).
+/// `std::os::r9`, r9's own module declared beside upstream's `os::xous`),
+/// and the one of plan 09-13 (`thread::lifecycle`'s join: a thread that
+/// ended without its last step is answered from the kernel).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -216,6 +219,17 @@ pub const EDITS: &[Edit] = &[
         file: "src/os/mod.rs",
         anchor: "#[cfg(target_os = \"xous\")]\npub mod xous;\n",
         replacement: "#[cfg(target_os = \"xous\")]\npub mod xous;\n\n#[cfg(target_os = \"r9\")]\npub mod r9;\n",
+    },
+    // The join (plan 09-13, STD-07): a thread of r9 may end without its
+    // last step — a panic aborts it, a fault or a note kills it — and the
+    // packet is never written.  The backend answers that from the kernel
+    // (`waitstop`), the payload is the backend's, and the packet is not
+    // read past that answer.  r9's arm alone: every other backend's join
+    // is infallible, as this line was.
+    Edit {
+        file: "src/thread/lifecycle.rs",
+        anchor: "    pub(super) fn join(mut self) -> Result<T> {\n        self.native.join();\n",
+        replacement: "    pub(super) fn join(mut self) -> Result<T> {\n        #[cfg(target_os = \"r9\")]\n        // A thread of r9 may end without its last step: the backend answers\n        // that from the kernel, and the packet was never written.\n        if let Err(payload) = self.native.join() {\n            return Err(payload);\n        }\n        #[cfg(not(target_os = \"r9\"))]\n        self.native.join();\n",
     },
 ];
 
@@ -415,9 +429,9 @@ mod tests {
     #[test]
     fn the_edits_are_the_plans() {
         // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
-        // 09-09's five, plan 09-10's one, plan 09-11's four, and plan
-        // 09-12's two.
-        assert_eq!(EDITS.len(), 28);
+        // 09-09's five, plan 09-10's one, plan 09-11's four, plan 09-12's
+        // two, plan 09-19's two, and plan 09-13's one.
+        assert_eq!(EDITS.len(), 29);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its
@@ -458,6 +472,7 @@ mod tests {
             "std/src/sys/fs/r9.rs",
             "std/src/sys/pal/r9/futex.rs",
             "std/src/sys/pal/r9/waiters.rs",
+            "std/src/sys/pal/r9/family.rs",
             "std/src/sys/time/r9.rs",
             "std/src/sys/process/r9.rs",
             "std/src/sys/process/r9/waitmsg.rs",
