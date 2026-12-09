@@ -1,0 +1,231 @@
+//! `std::process`: a child is a fork and an exec (plan 09-11), its status
+//! is the exit message, and its exit ends its threads (plan 09-13).  The
+//! fixtures here are this program again, each run by the test named in its
+//! `ignore` through libtest's own way (`support::again`).
+
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::support;
+
+// --- the fixtures: run by their tests, never by the gate ----------------
+
+/// A fixture: exits with the code 7.
+#[test]
+#[ignore = "the child of a_child_exits_with_its_code: that test runs it"]
+fn child_exits_with_7() {
+    std::process::exit(7);
+}
+
+/// A fixture: its main thread panics.
+#[test]
+#[ignore = "the child of a_child_that_panics_in_its_main_thread_ends_in_an_abort: that test runs it"]
+fn child_panics_in_its_main_thread() {
+    panic!("the suite's child, panicking on purpose");
+}
+
+/// A fixture: a line on each stream.
+#[test]
+#[ignore = "the child of output_keeps_the_two_streams_apart: that test runs it"]
+fn child_prints_to_both_streams() {
+    println!("the suite's standard output");
+    eprintln!("the suite's standard error");
+}
+
+/// A fixture: its variable and its directory, on one line.
+#[test]
+#[ignore = "the child of a_child_s_variable_and_directory_are_the_ones_its_parent_gave: that test runs it"]
+fn child_tells_its_variable_and_its_directory() {
+    let variable = std::env::var("STD_SUITE_VARIABLE").unwrap_or_default();
+    let directory = std::env::current_dir().unwrap();
+    println!("{variable}|{}", directory.display());
+}
+
+/// A fixture: one line of its standard input, back on its standard output.
+#[test]
+#[ignore = "the child of a_pipe_to_the_child_is_its_stdin_and_one_back_its_stdout: that test runs it"]
+fn child_echoes_one_line() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    print!("echo: {line}");
+}
+
+/// A fixture: asleep for eight seconds.
+#[test]
+#[ignore = "the child of kill_ends_a_child_with_the_note_as_its_message: that test runs it"]
+fn child_sleeps() {
+    thread::sleep(Duration::from_secs(8));
+}
+
+/// A fixture: a thread asleep for eight seconds, and the main thread
+/// exits.
+#[test]
+#[ignore = "the child of a_child_s_exit_ends_its_threads_the_pipes_close_at_once: that test runs it"]
+fn child_exits_with_a_thread_asleep() {
+    drop(thread::spawn(|| thread::sleep(Duration::from_secs(8))));
+    std::process::exit(7);
+}
+
+/// A fixture: a thread asleep for eight seconds, and the main thread
+/// aborts.
+#[test]
+#[ignore = "the child of a_child_s_abort_ends_its_threads_too: that test runs it"]
+fn child_aborts_with_a_thread_asleep() {
+    drop(thread::spawn(|| thread::sleep(Duration::from_secs(8))));
+    std::process::abort();
+}
+
+// --- the tests ----------------------------------------------------------
+
+/// A child's code is its status.
+#[test]
+fn a_child_exits_with_its_code() {
+    let output =
+        support::again("process::child_exits_with_7").output().expect("the child is spawned");
+    assert_eq!(output.status.code(), Some(7), "{}", output.status);
+    assert!(!output.status.success(), "a code of 7 is success");
+}
+
+/// A child that panics in its main thread ends in an abort: a message,
+/// not a code — and the panic's own lines are on its standard error.
+#[test]
+fn a_child_that_panics_in_its_main_thread_ends_in_an_abort() {
+    let output = support::again("process::child_panics_in_its_main_thread")
+        .output()
+        .expect("the child is spawned");
+    let status = output.status;
+    assert!(status.code().is_none(), "a child that panicked exited with {status}");
+    assert!(status.to_string().contains("abort"), "{status}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("panicked at") && said.contains("panicking on purpose"), "{said}");
+}
+
+/// `output()` keeps the two streams apart.
+#[test]
+fn output_keeps_the_two_streams_apart() {
+    let output = support::again("process::child_prints_to_both_streams")
+        .output()
+        .expect("the child is spawned");
+    assert_eq!(output.status.code(), Some(support::PASSED), "{}", output.status);
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(out.contains("standard output") && !out.contains("standard error"), "{out}");
+    assert!(err.contains("standard error") && !err.contains("standard output"), "{err}");
+}
+
+/// The variable and the directory a child has are the ones its parent gave
+/// it.
+#[test]
+fn a_child_s_variable_and_directory_are_the_ones_its_parent_gave() {
+    let scratch = support::scratch("cwd");
+    let output = support::again("process::child_tells_its_variable_and_its_directory")
+        .env("STD_SUITE_VARIABLE", "from-the-parent")
+        .current_dir(scratch.path())
+        .output()
+        .expect("the child is spawned");
+    assert_eq!(output.status.code(), Some(support::PASSED), "{}", output.status);
+    let said = String::from_utf8_lossy(&output.stdout);
+    let directory = scratch.path().to_str().unwrap();
+    assert!(said.contains("from-the-parent") && said.contains(directory), "{said}");
+}
+
+/// A pipe to the child is its standard input, and a pipe from it carries
+/// what it wrote.
+#[test]
+fn a_pipe_to_the_child_is_its_stdin_and_one_back_its_stdout() {
+    let mut child = support::again("process::child_echoes_one_line")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the child is spawned");
+    child.stdin.take().unwrap().write_all(b"a line through a pipe\n").unwrap();
+    let mut said = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    assert_eq!(said, "echo: a line through a pipe\n");
+    assert_eq!(child.wait().unwrap().code(), Some(support::PASSED));
+}
+
+/// A program that is not there is no child: the spawn is refused, and the
+/// refusal is the kernel's.
+#[test]
+fn a_spawn_of_a_program_that_is_not_there_is_refused() {
+    let scratch = support::scratch("no-such");
+    let err = Command::new(scratch.join("never-a-program")).spawn().err().expect("no such program");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "a program that is not there: {err}");
+    println!("a program that is not there: {err}");
+}
+
+/// What is not built, pinned (plan 09-13's record): `Command` does not
+/// search a path for a bare name — there is no `PATH` convention built —
+/// and takes its program as written, here a name in the test's directory.
+#[test]
+fn not_built_a_bare_program_name_is_not_searched_for_in_a_path() {
+    let scratch = support::scratch("bare");
+    let err = Command::new("never-a-bare-name")
+        .current_dir(scratch.path())
+        .spawn()
+        .err()
+        .expect("a bare name is not searched for");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "a bare name: {err}");
+}
+
+/// A child's id is a pid, it is running until it is not (`try_wait`), and
+/// `kill` ends it with the note as its message.
+#[test]
+fn kill_ends_a_child_with_the_note_as_its_message() {
+    let mut child = support::again("process::child_sleeps").spawn().expect("the child is spawned");
+    let id = child.id();
+    assert!(id > 0, "a child's id is {}", child.id());
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/{id}/status")).is_ok(),
+        true,
+        "pid {id} has no status file"
+    );
+    assert!(
+        child.try_wait().expect("the child is asked").is_none(),
+        "the child is gone before its eight seconds"
+    );
+    child.kill().expect("the child is killed");
+    let status = child.wait().expect("the child is waited for");
+    assert!(status.code().is_none(), "a killed child exited with a code: {status}");
+    assert!(status.to_string().contains("kill"), "{status}");
+}
+
+/// A child's exit ends its threads (plan 09-13): a child with a thread
+/// asleep for eight seconds ends inside `ANSWER` with its code — where a
+/// thread that outlived the exit held the pipes `output()` reads.
+#[test]
+fn a_child_s_exit_ends_its_threads_the_pipes_close_at_once() {
+    let start = Instant::now();
+    let output = support::again("process::child_exits_with_a_thread_asleep")
+        .output()
+        .expect("the child is spawned");
+    assert_eq!(output.status.code(), Some(7), "{}", output.status);
+    let took = start.elapsed();
+    assert!(took < support::ANSWER, "the child took {took:?} to end: its thread outlived its exit");
+}
+
+/// An abort ends them too: the main thread's abort is the family's.
+#[test]
+fn a_child_s_abort_ends_its_threads_too() {
+    let start = Instant::now();
+    let output = support::again("process::child_aborts_with_a_thread_asleep")
+        .output()
+        .expect("the child is spawned");
+    assert!(output.status.code().is_none(), "{}", output.status);
+    assert!(output.status.to_string().contains("abort"), "{}", output.status);
+    let took = start.elapsed();
+    assert!(
+        took < support::ANSWER,
+        "the child took {took:?} to end: its thread outlived its abort"
+    );
+}
+
+/// `current_exe` is the name the exec spelled, and it is a file.
+#[test]
+fn current_exe_is_the_name_the_exec_spelled_and_it_is_a_file() {
+    let exe = std::env::current_exe().unwrap();
+    assert!(exe.is_absolute() && exe.is_file(), "{}", exe.display());
+}

@@ -420,6 +420,24 @@ cargo xtask test --verbose                            # the legs as they run
   a syscall cannot be compiled this way, so what is asked of the kernel about
   a table's entry stays in a file that can (`os.rs`), and the guest's leg is
   the check that exercises both (`thrtest`).
+- **The std's own suite, in a guest** (plan 09-13, STD-07): `sys/src/libstd_r9/tests`
+  is a package of its own — `stdsuite`, one libtest target, a module per
+  backend (`alloc`, `env`, `fs`, `io`, `net`, `os_r9`, `path`, `process`,
+  `sync`, `thread`, `time`, and `pal`, the kernel's own verbs) — built by
+  `cargo xtask std --arch x86-64 --test tests --program stdsuite` and a
+  member of the chain image at `/amd64/bin/stdsuite`.  libtest runs every
+  test in a process of its own (`-Zpanic-abort-tests`), so a test's death
+  is its own failure.  A test that needs a child runs one of the
+  `#[ignore]`d fixtures — this program again — the way libtest runs any
+  test, with `__RUST_TEST_INVOKE` naming it (`support::again`); a fixture
+  that returns exits 50, libtest's own answer for a passed test
+  (`support::PASSED`).  A test's name says what it pins: `not_built_…` is
+  what the std does not build (`Command` searches no `PATH`, `home_dir` is
+  `None`), `limit_…` what the kernel keeps as it has it (a sleep may end a
+  tick early; a note pulls nothing out of `rendezvous(2)`), each with its
+  reason in its comment.  No test draws a random number; no timing is
+  asserted tighter than a kernel tick (`support::TICK`); a test's own
+  directory under `/tmp` is `support::scratch`, removed at its end.
 
 **Arch-crate host tests:**
 - `cargo xtask test` runs `cargo test --package <arch> --bins --target <host triple>`

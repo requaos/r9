@@ -1,0 +1,231 @@
+//! `std::os::fd` (plan 09-19) and r9's own `std::os::r9`: the descriptor,
+//! the name space, the fork and the wait — what the kernel promises
+//! userland beyond Plan 9's files, through the std's surface.  A fact of
+//! the kernel the std keeps as it has it is pinned here with its reason.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::r9::{self, MountFlags, Rfork};
+use std::path::PathBuf;
+
+use crate::support;
+
+/// The standard streams are the kernel's descriptors 0, 1 and 2, and
+/// their locks answer the same numbers.
+#[test]
+fn the_standard_streams_are_the_kernel_s_descriptors_0_1_and_2() {
+    assert_eq!(io::stdin().as_raw_fd(), 0);
+    assert_eq!(io::stdout().as_raw_fd(), 1);
+    assert_eq!(io::stderr().as_raw_fd(), 2);
+    assert_eq!(io::stdin().lock().as_raw_fd(), 0);
+    assert_eq!(io::stdout().lock().as_raw_fd(), 1);
+    assert_eq!(io::stderr().lock().as_raw_fd(), 2);
+}
+
+/// An `OwnedFd` closes its descriptor at its drop, and the kernel's next
+/// open takes the lowest number that is free.
+#[test]
+fn an_owned_fd_closes_its_descriptor_and_the_next_open_takes_its_number() {
+    let scratch = support::scratch("owned");
+    let file = scratch.join("f");
+    fs::write(&file, b"1").unwrap();
+    let owned: OwnedFd = fs::File::open(&file).unwrap().into();
+    let number = owned.as_raw_fd();
+    drop(owned);
+    let again = fs::File::open(&file).unwrap();
+    println!("a descriptor closed was {number}; the next open took {}", again.as_raw_fd());
+    assert_eq!(again.as_raw_fd(), number, "the lowest free descriptor was not taken");
+}
+
+/// A fact of the kernel, pinned as it has it (`port/src/dat.rs`,
+/// `Chan::dup`): a dup is a value copy of the channel — the copy begins
+/// where the original stood, and the two offsets part after it, where
+/// Plan 9 keeps the one.
+#[test]
+fn a_dup_is_a_value_copy_of_the_channel_and_the_two_offsets_part() {
+    let scratch = support::scratch("dup");
+    let file = scratch.join("six");
+    fs::write(&file, b"abcdef").unwrap();
+    let mut first = fs::File::open(&file).unwrap();
+    let mut two = [0u8; 2];
+    first.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"ab");
+    let mut copy = first.try_clone().unwrap();
+    assert_ne!(first.as_raw_fd(), copy.as_raw_fd(), "a dup is a descriptor of its own");
+    copy.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"cd", "the copy did not begin where the original stood");
+    first.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"cd", "the original's offset did not stay its own");
+}
+
+/// `OwnedFd::try_clone` is a `dup`, and a file made of the copy writes
+/// through to the same file.
+#[test]
+fn an_owned_fd_try_clones_by_dup_and_the_copy_writes_to_the_file() {
+    let scratch = support::scratch("clone");
+    let file = scratch.join("f");
+    let owned: OwnedFd =
+        OpenOptions::new().write(true).create(true).truncate(true).open(&file).unwrap().into();
+    let copy = owned.try_clone().unwrap();
+    assert_ne!(owned.as_raw_fd(), copy.as_raw_fd());
+    let mut through = fs::File::from(copy);
+    through.write_all(b"through the copy").unwrap();
+    drop(through);
+    drop(owned);
+    assert_eq!(fs::read(&file).unwrap(), b"through the copy");
+}
+
+/// A file's mode is asked through `OpenOptionsExt` and read back through
+/// `PermissionsExt` (the file server keeps what it keeps of the bits).
+#[test]
+fn a_file_s_mode_is_asked_through_open_options_and_read_back() {
+    let scratch = support::scratch("mode");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(scratch.join("own"))
+        .unwrap();
+    let asked = file.metadata().unwrap().permissions().mode();
+    assert_eq!(asked & 0o777, 0o600, "a file asked 0600 has mode {asked:o}");
+}
+
+/// A file opened remove-on-close goes with its dup's last close — a file
+/// of `/env`, as the service device's postings do.
+#[test]
+fn a_file_opened_remove_on_close_goes_with_its_dup_s_last_close() {
+    let name = PathBuf::from(format!("/env/STD_SUITE_ROC-{}", std::process::id()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .truncate(true)
+        .remove_on_close(true)
+        .open(&name)
+        .unwrap();
+    assert!(name.exists());
+    let copy = file.try_clone().unwrap();
+    drop(file);
+    assert!(name.exists(), "the file went with its first close");
+    drop(copy);
+    assert!(!name.exists(), "the file outlived its dup's last close");
+}
+
+/// `bind` puts a file at a name that is there, and `unmount` takes it away
+/// by the name it was bound from: what was under the binding is again.
+#[test]
+fn bind_and_unmount_put_a_file_at_a_name_and_take_it_away() {
+    let scratch = support::scratch("bind");
+    let (was, now) = (scratch.join("was"), scratch.join("now"));
+    fs::write(&was, b"bound").unwrap();
+    fs::write(&now, b"the file that was there").unwrap();
+    r9::bind(&was, &now, MountFlags::MREPL).unwrap();
+    assert_eq!(fs::read(&now).unwrap(), b"bound", "what was bound is not at the new name");
+    r9::unmount(Some(&was), &now).unwrap();
+    assert_eq!(fs::read(&now).unwrap(), b"the file that was there", "the binding did not leave");
+    assert_eq!(fs::read(&was).unwrap(), b"bound");
+}
+
+/// A binding is made at a name that is there, as bind(2) says (`old` is
+/// the name of an existing file): at a name that is not, the call is
+/// `NotFound` and nothing is bound.
+#[test]
+fn bind_at_a_name_that_is_not_there_is_not_found() {
+    let scratch = support::scratch("nobind");
+    let (was, now) = (scratch.join("was"), scratch.join("now"));
+    fs::write(&was, b"bound").unwrap();
+    let err = r9::bind(&was, &now, MountFlags::MREPL)
+        .expect_err("a bind at a name that is not there was taken");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+    assert!(!now.exists(), "something was bound at the name");
+    assert_eq!(r9::unmount(Some(&was), &now).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+/// A union directory lists each of its members, bound before or after,
+/// and a lookup falls through the chain (plan 13-01's fix: until it, the
+/// listing showed the head alone).
+#[test]
+fn a_union_directory_lists_each_member_and_lookups_fall_through() {
+    let scratch = support::scratch("union");
+    let (head, behind) = (scratch.join("head"), scratch.join("behind"));
+    fs::create_dir(&head).unwrap();
+    fs::create_dir(&behind).unwrap();
+    fs::write(head.join("in-head"), b"h").unwrap();
+    fs::write(behind.join("in-behind"), b"b").unwrap();
+    r9::bind(&head, &behind, MountFlags::MBEFORE).unwrap();
+    assert_eq!(fs::read(behind.join("in-head")).unwrap(), b"h");
+    assert_eq!(
+        fs::read(behind.join("in-behind")).unwrap(),
+        b"b",
+        "the lookup did not fall through"
+    );
+    let mut listed: Vec<String> = fs::read_dir(&behind)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["in-behind", "in-head"]);
+}
+
+/// `rfork_self(RFFDG)` makes the caller's descriptor table a copy: what
+/// it held still works, and what it opens from there is its own.
+#[test]
+fn rfork_self_copies_the_descriptor_table_and_what_it_held_still_works() {
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    r9::rfork_self(Rfork::RFFDG).unwrap();
+    writer.write_all(b"after the rfork").unwrap();
+    drop(writer);
+    let mut said = String::new();
+    reader.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "after the rfork");
+    let scratch = support::scratch("rfork");
+    fs::write(scratch.join("f"), b"after").unwrap();
+    assert_eq!(fs::read(scratch.join("f")).unwrap(), b"after");
+}
+
+/// A service is posted under `/srv`, opened by its name, and the name is
+/// one: a second posting of it is refused — by the kernel's `create(2)`
+/// before the service device is reached (`create: file exists`; the
+/// device's own words are `devsrv: name exists`).
+#[test]
+fn a_service_is_posted_and_opened_by_its_name() {
+    let (mut reader, writer) = io::pipe().unwrap();
+    let name = format!("stdsuite-{}", std::process::id());
+    let posting = r9::post_service(&name, writer.as_fd()).unwrap();
+    let err = r9::post_service(&name, writer.as_fd())
+        .expect_err("a second posting of the name was taken");
+    assert!(err.to_string().contains("file exists"), "a name posted twice: {err}");
+    let mut client = OpenOptions::new().write(true).open(format!("/srv/{name}")).unwrap();
+    drop(writer);
+    drop(posting);
+    client.write_all(b"through the service").unwrap();
+    drop(client);
+    let mut said = String::new();
+    reader.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "through the service");
+}
+
+/// `fork` gives a child its parent waits for: the pid, the exit message,
+/// and the code it spells.
+#[test]
+fn fork_gives_a_child_its_parent_waits_for() {
+    // SAFETY: this process has the one thread (libtest runs a test on its
+    // child's main thread, and nothing is spawned before the fork); the
+    // child exits at once and touches nothing of the parent's but its own
+    // copy.
+    let pid = unsafe { r9::fork(|| std::process::exit(9)) }.unwrap();
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!((told.pid(), told.message(), told.code()), (pid, b"9".as_slice(), Some(9)));
+    assert!(told.code() != Some(0));
+}
+
+/// `wait` answers `None` when no child is left: a `Command`'s child is
+/// awaited by the thread the std started for it, and is no child of this
+/// call's.
+#[test]
+fn wait_answers_none_when_no_child_is_left() {
+    let output = support::again("process::child_exits_with_7").output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(r9::wait().unwrap(), None, "a Command's child was left for wait");
+}

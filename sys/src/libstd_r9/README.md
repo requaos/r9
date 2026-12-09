@@ -280,6 +280,24 @@ leg (25 checks: the plan's five are a join answered for a panicked, a
 faulted and a killed thread, and a child's exit and abort each ending a
 sleeping thread).
 
+**The suite (plan 09-13, STD-07).**  This file's claims are executable:
+`sys/src/libstd_r9/tests` is `stdsuite`, one libtest binary with a module
+per backend, a member of the chain image (`/amd64/bin/stdsuite`), libtest
+running each test in a process of its own.  Its first run in a guest
+found two defects of the std's own — `create_dir` leaked a descriptor a
+directory, and `Path::is_absolute` answered false on r9 — both fixed in
+the plan; and three of the kernel's, pinned as they stand with their
+reasons in the tests: a sleep may end a tick early (`sleep(2)` counts
+ticks from the one running, where the donor's timer counts nanoseconds
+from now; std promises a sleep is never short), a note pulls no process
+out of `rendezvous(2)` (so `Child::kill` does not end a child parked on
+a mutex, a channel or a condvar; the donor's `postnote` pulls it out),
+and through a mount a file server's error is `devmnt: server error`
+(the server's own words go to the console, so the kind is none the std
+can read).  A test named `not_built_…` is what the std does not build
+(`Command` searches no `PATH`, `home_dir` is `None`), `limit_…` what the
+kernel keeps as it has it.
+
 **Sync (plan 09-09, STD-04).**  `std::sync` works: the mutexes, the
 condition variables, `Once`, the channels and the thread parker are
 upstream's futex-shaped locks, compiled as they are over
