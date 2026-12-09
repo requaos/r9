@@ -26,6 +26,13 @@ pub enum GenerationError {
     InvalidManifestField { record: &'static str, field: &'static str },
     UnknownManifestField { record: &'static str, field: String },
     InvalidHash { field: &'static str, value: String },
+    UnknownGeneration(String),
+    DuplicateGeneration(String),
+    InsertFailed(String),
+    PromotionFailed(String),
+    NoPreviousGeneration,
+    AlreadyCurrent(String),
+    CannotPrune(String),
 }
 
 impl fmt::Display for GenerationError {
@@ -51,6 +58,15 @@ impl fmt::Display for GenerationError {
             Self::InvalidHash { field, value } => {
                 write!(f, "manifest field '{field}' is not a valid hex digest: {value}")
             }
+            Self::UnknownGeneration(id) => write!(f, "unknown generation '{id}'"),
+            Self::DuplicateGeneration(id) => write!(f, "generation '{id}' already exists"),
+            Self::InsertFailed(message) => write!(f, "generation insertion failed: {message}"),
+            Self::PromotionFailed(message) => {
+                write!(f, "generation pointer promotion failed: {message}")
+            }
+            Self::NoPreviousGeneration => write!(f, "no previous generation is available"),
+            Self::AlreadyCurrent(id) => write!(f, "generation '{id}' is already current"),
+            Self::CannotPrune(message) => write!(f, "retention refused: {message}"),
         }
     }
 }
@@ -908,4 +924,225 @@ fn truncate_tag_csv(tags: &[String], max_bytes: usize) -> String {
         out.push_str(tag);
     }
     if out.is_empty() { "r9".to_owned() } else { out }
+}
+
+/// In-memory generation store with explicit current/previous pointers.
+pub trait GenerationStore {
+    fn insert_bundle(&mut self, bundle: GenerationBundle) -> Result<(), GenerationError>;
+    fn promote(&mut self, gen_id: &str) -> Result<(), GenerationError>;
+    fn get(&self, gen_id: &str) -> Option<&GenerationBundle>;
+    fn current_generation(&self) -> Option<&str>;
+    fn previous_generation(&self) -> Option<&str>;
+    fn generation_ids(&self) -> Vec<String>;
+    fn prune(&mut self, retention: usize) -> Result<Vec<String>, GenerationError>;
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryGenerationStore {
+    bundles: BTreeMap<String, GenerationBundle>,
+    current: Option<String>,
+    previous: Option<String>,
+    fail_next_insert: bool,
+    fail_next_promotion: bool,
+}
+
+impl Default for MemoryGenerationStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryGenerationStore {
+    pub fn new() -> Self {
+        Self {
+            bundles: BTreeMap::new(),
+            current: None,
+            previous: None,
+            fail_next_insert: false,
+            fail_next_promotion: false,
+        }
+    }
+
+    pub fn inject_insert_failure(&mut self) {
+        self.fail_next_insert = true;
+    }
+
+    pub fn inject_promotion_failure(&mut self) {
+        self.fail_next_promotion = true;
+    }
+}
+
+impl GenerationStore for MemoryGenerationStore {
+    fn insert_bundle(&mut self, bundle: GenerationBundle) -> Result<(), GenerationError> {
+        if self.fail_next_insert {
+            self.fail_next_insert = false;
+            return Err(GenerationError::InsertFailed("injected insertion failure".to_owned()));
+        }
+        let id = bundle.compiled.gen_id.clone();
+        if self.bundles.contains_key(&id) {
+            return Err(GenerationError::DuplicateGeneration(id));
+        }
+        self.bundles.insert(id, bundle);
+        Ok(())
+    }
+
+    fn promote(&mut self, gen_id: &str) -> Result<(), GenerationError> {
+        if self.fail_next_promotion {
+            self.fail_next_promotion = false;
+            return Err(GenerationError::PromotionFailed(
+                "injected pointer-promotion failure".to_owned(),
+            ));
+        }
+        if !self.bundles.contains_key(gen_id) {
+            return Err(GenerationError::UnknownGeneration(gen_id.to_owned()));
+        }
+        self.previous = self.current.clone();
+        self.current = Some(gen_id.to_owned());
+        Ok(())
+    }
+
+    fn get(&self, gen_id: &str) -> Option<&GenerationBundle> {
+        self.bundles.get(gen_id)
+    }
+
+    fn current_generation(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    fn previous_generation(&self) -> Option<&str> {
+        self.previous.as_deref()
+    }
+
+    fn generation_ids(&self) -> Vec<String> {
+        self.bundles.keys().cloned().collect()
+    }
+
+    fn prune(&mut self, retention: usize) -> Result<Vec<String>, GenerationError> {
+        let keep = retention.max(1);
+        let current = self.current.clone();
+        let previous = self.previous.clone();
+        let mut ids: Vec<String> = self.bundles.keys().cloned().collect();
+        ids.sort_by_key(|id| std::cmp::Reverse(gen_number(id).unwrap_or(0)));
+        let mut kept: BTreeSet<String> = ids.iter().take(keep).cloned().collect();
+        if let Some(id) = current {
+            kept.insert(id);
+        }
+        if let Some(id) = previous {
+            kept.insert(id);
+        }
+        let mut removed = Vec::new();
+        for id in ids {
+            if !kept.contains(&id) {
+                self.bundles.remove(&id);
+                removed.push(id);
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitReport {
+    pub gen_id: String,
+    pub previous: Option<String>,
+    pub removed: Vec<String>,
+}
+
+/// Inserts, promotes, then prunes.  A promotion failure leaves the newly
+/// inserted bundle present but the old current/previous pointers active.
+pub fn commit_generation(
+    store: &mut dyn GenerationStore,
+    bundle: GenerationBundle,
+    retention: usize,
+) -> Result<CommitReport, GenerationError> {
+    let gen_id = bundle.compiled.gen_id.clone();
+    store.insert_bundle(bundle)?;
+    store.promote(&gen_id)?;
+    let previous = store.previous_generation().map(ToOwned::to_owned);
+    let removed = store.prune(retention)?;
+    Ok(CommitReport { gen_id, previous, removed })
+}
+
+/// Explicit rollback-target validation.  `None` means the tracked previous
+/// generation; a named target must still exist.
+pub fn resolve_rollback_target(
+    store: &dyn GenerationStore,
+    explicit: Option<&str>,
+) -> Result<String, GenerationError> {
+    let target = match explicit {
+        Some(id) => id.to_owned(),
+        None => {
+            store.previous_generation().ok_or(GenerationError::NoPreviousGeneration)?.to_owned()
+        }
+    };
+    if store.get(&target).is_none() {
+        return Err(GenerationError::UnknownGeneration(target));
+    }
+    if store.current_generation() == Some(target.as_str()) {
+        return Err(GenerationError::AlreadyCurrent(target));
+    }
+    Ok(target)
+}
+
+fn gen_number(gen_id: &str) -> Option<u32> {
+    gen_id.strip_prefix("gen-")?.parse().ok()
+}
+
+/// Synthesizes the host-model `plan9.ini` stanza set.  The bootloader does
+/// not consume this yet; this function is a deterministic projection only.
+pub fn synthesize_plan9_ini(
+    store: &dyn GenerationStore,
+    default_gen: &str,
+    max_generations: usize,
+) -> Result<String, GenerationError> {
+    if store.get(default_gen).is_none() {
+        return Err(GenerationError::UnknownGeneration(default_gen.to_owned()));
+    }
+    let mut ids = store.generation_ids();
+    ids.sort_by_key(|id| std::cmp::Reverse(gen_number(id).unwrap_or(0)));
+    let keep = max_generations.max(1);
+    let mut selected: Vec<String> = ids.into_iter().take(keep).collect();
+    if !selected.iter().any(|id| id == default_gen) {
+        selected.push(default_gen.to_owned());
+    }
+    selected.sort_by_key(|id| std::cmp::Reverse(gen_number(id).unwrap_or(0)));
+
+    let mut ini = String::from(
+        "# r9-rebuild plan9.ini projection (host model; bootloader wiring deferred)\n[menu]\n",
+    );
+    for id in &selected {
+        let bundle = store.get(id).ok_or_else(|| GenerationError::UnknownGeneration(id.clone()))?;
+        let number = bundle.compiled.gen_num;
+        ini.push_str(&format!(
+            "menuitem=gen{number:04}, Plan r9 Generation {number:04} ({})\n",
+            bundle.spec.sysname
+        ));
+    }
+    let default_bundle = store
+        .get(default_gen)
+        .ok_or_else(|| GenerationError::UnknownGeneration(default_gen.to_owned()))?;
+    ini.push_str(&format!("menudefault=gen{:04},3\n\n", default_bundle.compiled.gen_num));
+
+    for id in &selected {
+        let bundle = store.get(id).ok_or_else(|| GenerationError::UnknownGeneration(id.clone()))?;
+        let spec = &bundle.spec;
+        let number = bundle.compiled.gen_num;
+        let kernel = match spec.arch {
+            Arch::X86_64 => "9pc64",
+            Arch::Aarch64 => "9virt64",
+        };
+        ini.push_str(&format!("[gen{number:04}]\n"));
+        ini.push_str(&format!("bootfile={kernel}\n"));
+        ini.push_str(&format!("sysname={}\n", spec.sysname));
+        ini.push_str(&format!("r9.generation={}\n", bundle.compiled.gen_id));
+        ini.push_str(&format!("r9.nvram={}\n", spec.nvram_partition));
+        if let Some(rootfs) = &spec.rootfs_score {
+            ini.push_str(&format!("r9.rootfs={rootfs}\n"));
+        }
+        for param in &spec.kernel_params {
+            ini.push_str(&format!("{param}\n"));
+        }
+        ini.push('\n');
+    }
+    Ok(ini)
 }

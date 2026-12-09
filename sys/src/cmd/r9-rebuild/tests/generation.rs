@@ -447,3 +447,173 @@ fn manifest_serialization_is_stable_across_repeated_calls() {
     assert_eq!(first, second);
     assert_eq!(first, bundle.manifest);
 }
+
+use r9_rebuild::generation::{
+    GenerationStore, MemoryGenerationStore, commit_generation, resolve_rollback_target,
+    synthesize_plan9_ini,
+};
+
+fn store_with_generations(count: u32) -> MemoryGenerationStore {
+    let mut store = MemoryGenerationStore::new();
+    for gen_num in 1..=count {
+        let bundle = compile(gen_num, &join_with_services(false));
+        commit_generation(&mut store, bundle, 10).unwrap();
+    }
+    store
+}
+
+fn boot_projection_config() -> String {
+    format!(
+        r#"
+        {{ ... }}:
+        {{
+          networking = {{ sysname = "node"; domain = "acme.r9"; }};
+          mesh.join.enable = true;
+          boot.kernelParams = [ "console=0" "baud=115200" ];
+          system.rootfsScore = "{ROOT_CA}";
+          system.stateVersion = "2026.12";
+        }}
+        "#
+    )
+}
+
+#[test]
+fn commit_promotes_current_and_tracks_previous() {
+    let store = store_with_generations(3);
+    assert_eq!(store.current_generation(), Some("gen-0003"));
+    assert_eq!(store.previous_generation(), Some("gen-0002"));
+    assert_eq!(
+        store.generation_ids(),
+        vec!["gen-0001".to_owned(), "gen-0002".to_owned(), "gen-0003".to_owned()]
+    );
+}
+
+#[test]
+fn failed_promotion_leaves_the_previous_generation_active() {
+    let mut store = store_with_generations(1);
+    assert_eq!(store.current_generation(), Some("gen-0001"));
+    store.inject_promotion_failure();
+    let bundle = compile(2, &join_with_services(false));
+    let err = commit_generation(&mut store, bundle, 10).unwrap_err();
+    assert!(matches!(err, GenerationError::PromotionFailed(_)));
+    assert_eq!(store.current_generation(), Some("gen-0001"));
+    assert_eq!(store.previous_generation(), None);
+    assert!(store.get("gen-0002").is_some());
+}
+
+#[test]
+fn failed_insertion_does_not_promote() {
+    let mut store = store_with_generations(1);
+    store.inject_insert_failure();
+    let bundle = compile(2, &join_with_services(false));
+    let err = commit_generation(&mut store, bundle, 10).unwrap_err();
+    assert!(matches!(err, GenerationError::InsertFailed(_)));
+    assert_eq!(store.current_generation(), Some("gen-0001"));
+    assert!(store.get("gen-0002").is_none());
+}
+
+#[test]
+fn named_and_previous_rollback_targets_validate() {
+    let store = store_with_generations(3);
+    assert_eq!(resolve_rollback_target(&store, None).unwrap(), "gen-0002");
+    assert_eq!(resolve_rollback_target(&store, Some("gen-0001")).unwrap(), "gen-0001");
+    assert!(matches!(
+        resolve_rollback_target(&store, Some("gen-0003")),
+        Err(GenerationError::AlreadyCurrent(_))
+    ));
+    assert!(matches!(
+        resolve_rollback_target(&store, Some("gen-9999")),
+        Err(GenerationError::UnknownGeneration(_))
+    ));
+}
+
+#[test]
+fn no_previous_generation_is_an_error() {
+    let store = store_with_generations(1);
+    assert!(matches!(
+        resolve_rollback_target(&store, None),
+        Err(GenerationError::NoPreviousGeneration)
+    ));
+}
+
+#[test]
+fn retention_protects_current_and_previous_generations() {
+    let mut store = MemoryGenerationStore::new();
+    for gen_num in 1..=5 {
+        let bundle = compile(gen_num, &join_with_services(false));
+        commit_generation(&mut store, bundle, 2).unwrap();
+    }
+    assert_eq!(store.current_generation(), Some("gen-0005"));
+    assert_eq!(store.previous_generation(), Some("gen-0004"));
+    assert_eq!(store.generation_ids(), vec!["gen-0004".to_owned(), "gen-0005".to_owned()]);
+    store.prune(1).unwrap();
+    assert_eq!(store.generation_ids(), vec!["gen-0004".to_owned(), "gen-0005".to_owned()]);
+    assert!(matches!(
+        resolve_rollback_target(&store, Some("gen-0001")),
+        Err(GenerationError::UnknownGeneration(_))
+    ));
+}
+
+#[test]
+fn duplicate_generation_insertion_is_rejected() {
+    let mut store = MemoryGenerationStore::new();
+    let bundle = compile(1, &join_with_services(false));
+    store.insert_bundle(bundle.clone()).unwrap();
+    let err = store.insert_bundle(bundle).unwrap_err();
+    assert!(matches!(err, GenerationError::DuplicateGeneration(_)));
+}
+
+#[test]
+fn unknown_promotion_is_rejected() {
+    let mut store = MemoryGenerationStore::new();
+    let err = store.promote("gen-9999").unwrap_err();
+    assert!(matches!(err, GenerationError::UnknownGeneration(_)));
+}
+
+#[test]
+fn plan9_ini_projection_orders_generations_and_includes_kernel_parameters() {
+    let mut store = MemoryGenerationStore::new();
+    let source = boot_projection_config();
+    for gen_num in 1..=4 {
+        commit_generation(&mut store, compile(gen_num, &source), 10).unwrap();
+    }
+    let first = synthesize_plan9_ini(&store, "gen-0003", 2).unwrap();
+    let second = synthesize_plan9_ini(&store, "gen-0003", 2).unwrap();
+    assert_eq!(first, second);
+    assert!(first.starts_with("# r9-rebuild plan9.ini projection"));
+    let menu_4 = first.find("menuitem=gen0004").unwrap();
+    let menu_3 = first.find("menuitem=gen0003").unwrap();
+    assert!(menu_4 < menu_3);
+    assert!(first.contains("menudefault=gen0003,3"));
+    let stanza_4 = first.find("[gen0004]").unwrap();
+    let stanza_3 = first.find("[gen0003]").unwrap();
+    assert!(stanza_4 < stanza_3);
+    assert!(first.contains("bootfile=9pc64"));
+    assert!(first.contains(&format!("r9.rootfs={ROOT_CA}")));
+    assert!(first.contains("console=0"));
+    assert!(first.contains("baud=115200"));
+}
+
+#[test]
+fn plan9_ini_includes_the_default_even_when_retention_is_small() {
+    let mut store = MemoryGenerationStore::new();
+    for gen_num in 1..=4 {
+        commit_generation(&mut store, compile(gen_num, &join_with_services(false)), 10).unwrap();
+    }
+    let ini = synthesize_plan9_ini(&store, "gen-0001", 2).unwrap();
+    assert!(ini.contains("menuitem=gen0004"));
+    assert!(ini.contains("menuitem=gen0003"));
+    assert!(ini.contains("menuitem=gen0001"));
+    assert!(ini.contains("menudefault=gen0001,3"));
+    let menu_4 = ini.find("menuitem=gen0004").unwrap();
+    let menu_3 = ini.find("menuitem=gen0003").unwrap();
+    let menu_1 = ini.find("menuitem=gen0001").unwrap();
+    assert!(menu_4 < menu_3 && menu_3 < menu_1);
+}
+
+#[test]
+fn plan9_ini_rejects_unknown_default_generation() {
+    let store = MemoryGenerationStore::new();
+    let err = synthesize_plan9_ini(&store, "gen-0001", 2).unwrap_err();
+    assert!(matches!(err, GenerationError::UnknownGeneration(_)));
+}
