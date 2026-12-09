@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod emit;
 pub mod error;
 pub mod eval;
 pub mod imports;
@@ -15,6 +16,9 @@ pub mod parser;
 pub mod schema;
 pub mod value;
 
+pub use emit::{
+    emit_configuration_nix, emit_frozen_evaluated_nix, format_nix_value, patch_nix_attr_lossless,
+};
 pub use error::{NixCfgError, SourceSpan};
 pub use eval::{
     EmptyFixpoint, Env, EvalBudget, FixpointInterface, deep_eq_forced, evaluate_module_root,
@@ -43,6 +47,8 @@ pub struct EvaluatedGeneration {
     /// BLAKE3 of the canonical JSON normal form.  It is stable across
     /// whitespace, import order, and evaluator implementation.
     pub generation_blake3: String,
+    /// A self-contained `evaluated.nix` with every import resolved inline.
+    pub frozen_nix: String,
 }
 
 /// Evaluates an entry `.nix` configuration and all transitive static
@@ -59,7 +65,8 @@ pub fn evaluate_node_config(
     let spec = NodeSpec::from_evaluated_nix(&raw_merged, default_arch)?;
     let canonical_json = spec.to_canonical_json();
     let generation_blake3 = blake3::hash(canonical_json.as_bytes()).to_hex().to_string();
-    Ok(EvaluatedGeneration { spec, raw_merged, generation_blake3 })
+    let frozen_nix = emit_frozen_evaluated_nix(&raw_merged, &generation_blake3);
+    Ok(EvaluatedGeneration { spec, raw_merged, generation_blake3, frozen_nix })
 }
 
 #[cfg(test)]
