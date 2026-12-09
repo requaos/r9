@@ -1,9 +1,9 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: twenty-nine exact-string
-//! edits to `std`'s dispatch files — each a `cfg_select!` arm or one
-//! dependency line selecting an r9 backend, and the last (plan 09-13) a
-//! join's answer — and the r9 files placed
+//! r9's `std` is upstream `std` with a small overlay: thirty exact-string
+//! edits to `std`'s files — each a `cfg_select!` arm or one
+//! dependency line selecting an r9 backend, and the last two (plan 09-13)
+//! a join's answer and a path's being absolute — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
 //! (`sys/src/libstd_r9/overlay/files/`).  cargo's `-Zbuild-std` takes its
 //! sources from one place, the sysroot's `lib/rustlib/src/rust/library`, or
@@ -42,8 +42,9 @@ pub struct Edit {
 /// (`std::net`'s conversations, and the host's name), and the two of plan
 /// 09-19 (`std::os::fd`, upstream's module declared for r9, and
 /// `std::os::r9`, r9's own module declared beside upstream's `os::xous`),
-/// and the one of plan 09-13 (`thread::lifecycle`'s join: a thread that
-/// ended without its last step is answered from the kernel).
+/// and the two of plan 09-13 (`thread::lifecycle`'s join: a thread that
+/// ended without its last step is answered from the kernel; and
+/// `Path::is_absolute`, false on r9 until the std's own suite asked it).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -230,6 +231,17 @@ pub const EDITS: &[Edit] = &[
         file: "src/thread/lifecycle.rs",
         anchor: "    pub(super) fn join(mut self) -> Result<T> {\n        self.native.join();\n",
         replacement: "    pub(super) fn join(mut self) -> Result<T> {\n        #[cfg(target_os = \"r9\")]\n        // A thread of r9 may end without its last step: the backend answers\n        // that from the kernel, and the packet was never written.\n        if let Err(payload) = self.native.join() {\n            return Err(payload);\n        }\n        #[cfg(not(target_os = \"r9\"))]\n        self.native.join();\n",
+    },
+    // A path is absolute by its root alone (plan 09-13, the std's own
+    // suite): upstream's `sys/path/unix.rs` keeps a list of the targets
+    // that take it without the unix family — hermit, wasi, motor — and
+    // r9, which comes to it through the path module's last arm, was not
+    // on it.  So every r9 path answered `is_absolute()` false, held to a
+    // window's rule: a root and a prefix.
+    Edit {
+        file: "src/sys/path/unix.rs",
+        anchor: "    if cfg!(any(unix, target_os = \"hermit\", target_os = \"wasi\", target_os = \"motor\")) {\n",
+        replacement: "    if cfg!(any(unix, target_os = \"hermit\", target_os = \"wasi\", target_os = \"motor\", target_os = \"r9\")) {\n",
     },
 ];
 
@@ -430,8 +442,8 @@ mod tests {
     fn the_edits_are_the_plans() {
         // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
         // 09-09's five, plan 09-10's one, plan 09-11's four, plan 09-12's
-        // two, plan 09-19's two, and plan 09-13's one.
-        assert_eq!(EDITS.len(), 29);
+        // two, plan 09-19's two, and plan 09-13's two.
+        assert_eq!(EDITS.len(), 30);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its

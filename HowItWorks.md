@@ -267,9 +267,10 @@ overlay:
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/{os,sys}/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  twenty-nine exact-string edits to `std`'s files — twenty-eight a
-  `cfg_select!` arm or a dependency line selecting an r9 backend, and one
-  (plan 09-13) a join's answer in `thread/lifecycle.rs`
+  thirty exact-string edits to `std`'s files — twenty-eight a
+  `cfg_select!` arm or a dependency line selecting an r9 backend, and two
+  (plan 09-13) a join's answer in `thread/lifecycle.rs` and a path's being
+  absolute in `sys/path/unix.rs`
   (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the

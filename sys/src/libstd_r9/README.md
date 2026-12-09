@@ -7,12 +7,12 @@ their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and twenty-nine exact-string
-edits to `std`'s files — twenty-eight selecting an r9 arm, and one
-(plan 09-13) a join's answer (the nine of
+over `std`'s own tree (`overlay/files/`), and thirty exact-string
+edits to `std`'s files — twenty-eight selecting an r9 arm, and two
+(plan 09-13) a join's answer and a path's being absolute (the nine of
 plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
 plan 09-09, the one of plan 09-10, the four of plan 09-11, the two of
-plan 09-12, the two of plan 09-19, the one of plan 09-13).  The backends speak
+plan 09-12, the two of plan 09-19, the two of plan 09-13).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -96,7 +96,12 @@ by reading its records at growing offsets.  A name's `..` is resolved
 only where the resolved name opens the same file (through a mount point
 the file server's `..` is not the lexical parent).  `rename`,
 `set_permissions` and `set_times` are `wstat`, which every device of the
-kernel refuses today: they answer with the kernel's words.  The example
+kernel refuses today: they answer with the kernel's words.  A path is
+absolute by its root alone, as it is on every unix (`sys/path/unix.rs`
+keeps a list of the targets that take it without the family, and r9 was
+not on it until plan 09-13's suite asked), and `create_dir` closes the
+directory's descriptor the `create(2)` opens (until the same suite, one
+leaked a directory, and a chain of them filled the table).  The example
 `fstest` is the gate's leg (32 checks), run against a `ramfs` the gate
 mounts on `/tmp`.
 

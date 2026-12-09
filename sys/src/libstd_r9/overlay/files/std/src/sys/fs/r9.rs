@@ -735,8 +735,16 @@ impl DirBuilder {
         DirBuilder {}
     }
 
+    /// The directory is made by a `create(2)`, which opens it: the
+    /// descriptor is the call's alone to close.  Until plan 09-13's suite
+    /// it leaked, one a directory — a chain of them filled the table
+    /// (`create: no free fd`).
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
-        named(p, &|name| cvt(raw::create(name, raw::OREAD | raw::OEXCL, raw::DMDIR | 0o755)).map(|_| ()))
+        named(p, &|name| {
+            cvt(raw::create(name, raw::OREAD | raw::OEXCL, raw::DMDIR | 0o755)).map(|fd| {
+                raw::close(fd);
+            })
+        })
     }
 }
 
