@@ -1,0 +1,23 @@
+[package]
+name = "r9-nixcfg"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure-Rust NixOS-subset module evaluator, schema validator, and lossless CST emitter for Plan r9"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.  The host
+# tests run with the ordinary host std; the r9 ELF64 consumer builds through
+# `cargo xtask std`.
+[workspace]
+
+[dependencies]
+rnix = { version = "0.11", default-features = false }
+rowan = { version = "0.15", default-features = false }
+# `pure` keeps BLAKE3 on its portable Rust intrinsics path: no C or assembly
+# objects, matching the plan's zero-C/C++ userland contract.
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
