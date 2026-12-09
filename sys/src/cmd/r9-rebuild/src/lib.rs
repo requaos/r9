@@ -362,3 +362,86 @@ mod tests {
         assert_eq!(evaluated.spec.domain, "acme.r9");
     }
 }
+
+#[cfg(test)]
+mod cli_compile_tests {
+    use super::*;
+    use r9_nixcfg::MemoryLoader;
+
+    fn compile_config_source() -> &'static str {
+        r#"
+        { ... }:
+        {
+          networking = { sysname = "node"; domain = "acme.r9"; };
+          mesh.join.enable = true;
+          services.venti = {
+            enable = true;
+            arenas = [ "/dev/does-not-exist/arenas0" ];
+            index = [ "/dev/does-not-exist/isect0" ];
+          };
+          system.stateVersion = "2026.12";
+        }
+        "#
+    }
+
+    fn loader() -> MemoryLoader {
+        let mut loader = MemoryLoader::new();
+        loader.insert("/cfg/r9/configuration.nix", compile_config_source());
+        loader
+    }
+
+    #[test]
+    fn compile_prints_the_manifest_without_touching_a_disk() {
+        let loader = loader();
+        let output = run_cli(
+            &[
+                "compile".to_owned(),
+                "--config".to_owned(),
+                "/cfg/r9/configuration.nix".to_owned(),
+                "--generation".to_owned(),
+                "42".to_owned(),
+                "--arch".to_owned(),
+                "x86_64".to_owned(),
+            ],
+            &loader,
+        )
+        .unwrap();
+        assert!(output.starts_with("# version=1 gen=42 "));
+        assert!(output.contains("UNIT id=discover"));
+        assert!(output.contains("UNIT id=venti"));
+        assert!(output.contains("UNIT id=beacon.venti"));
+        assert!(!output.contains("/dev/does-not-exist/arenas0"));
+    }
+
+    #[test]
+    fn compile_does_not_require_live_binaries_or_paths() {
+        let loader = loader();
+        let bundle = compile_config(&loader, "/cfg/r9/configuration.nix", "x86_64", 7).unwrap();
+        assert_eq!(bundle.compiled.gen_num, 7);
+        assert!(bundle.compiled.units.iter().any(|unit| unit.bin == "/bin/venti/venti"));
+        assert!(!bundle.compiled.units.iter().any(|unit| unit.bin.is_empty()));
+    }
+
+    #[test]
+    fn compile_and_check_fail_on_unknown_configuration_without_mutating() {
+        let loader = loader();
+        let err = run_cli(
+            &[
+                "compile".to_owned(),
+                "--config".to_owned(),
+                "/cfg/r9/missing.nix".to_owned(),
+                "--generation".to_owned(),
+                "1".to_owned(),
+            ],
+            &loader,
+        )
+        .unwrap_err();
+        assert!(err.contains("io error") || err.contains("not found"));
+        let err = run_cli(
+            &["check".to_owned(), "--config".to_owned(), "/cfg/r9/missing.nix".to_owned()],
+            &loader,
+        )
+        .unwrap_err();
+        assert!(err.contains("io error") || err.contains("not found"));
+    }
+}
