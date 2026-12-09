@@ -3489,16 +3489,23 @@ static EMPTY_FDGROUP: Lock<Option<Arc<Lock<FdGroup<MAX_FDS>>>>> = Lock::new("emp
 /// clunk_if_last (a strong-count test on the fid Arc) never saw the last
 /// reference and the Tclunk never fired — the donor closefgrp nils each
 /// slot before its cclose.
+///
+/// The last reference out CLAIMS the group in one atomic step
+/// (`Arc::into_inner`; plan 09-13, x86_64's own comment says what a
+/// count read while the reader still held its reference did to a
+/// family's threads leaving their table together).  Nothing holds a
+/// `Weak` of an fd group: a weak one would keep the claim from ever
+/// succeeding.
 pub(crate) fn release_fd_group(
     slot: &mut Arc<Lock<FdGroup<MAX_FDS>>>,
     empty: Arc<Lock<FdGroup<MAX_FDS>>>,
     mut close: impl FnMut(&Chan),
 ) {
     let detached = core::mem::replace(slot, empty);
-    if Arc::strong_count(&detached) == 1 {
+    if let Some(group) = Arc::into_inner(detached) {
         let mut drained = {
             let node = LockNode::new();
-            detached.lock(&node).drain_all()
+            group.lock(&node).drain_all()
         };
         for c in drained.drain(..) {
             close(&c);
@@ -5257,6 +5264,46 @@ mod fdgrp_release_tests {
         });
         assert_eq!(closes, 1);
         assert!(at_eof(&mut reader));
+    }
+
+    /// Sharers leaving TOGETHER (plan 09-13; x86_64's own test of it):
+    /// the last reference out drains, exactly once — never nobody, never
+    /// twice.  A count read while the reader still held its own
+    /// reference let two leaving in the same instant each see the other.
+    #[test]
+    fn sharers_leaving_together_drain_exactly_once() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        for round in 0..4000 {
+            let (group, mut reader) = group_with_pipe_writer();
+            let go = Arc::new(Barrier::new(3));
+            let closes = Arc::new(AtomicUsize::new(0));
+            let leavers: Vec<_> = (0..2)
+                .map(|_| {
+                    let mut mine = group.clone();
+                    let (go, closes) = (go.clone(), closes.clone());
+                    std::thread::spawn(move || {
+                        go.wait();
+                        release_fd_group(&mut mine, empty(), |ch| {
+                            closes.fetch_add(1, SeqCst);
+                            namec::close_chan(ch);
+                        });
+                    })
+                })
+                .collect();
+            drop(group);
+            go.wait();
+            for leaver in leavers {
+                leaver.join().unwrap();
+            }
+            let closed = closes.load(SeqCst);
+            assert_eq!(closed, 1, "round {round}: the writer was closed {closed} times");
+            assert!(
+                at_eof(&mut reader),
+                "round {round}: the reader saw no end — a reference outlived every sharer"
+            );
+        }
     }
 
     /// Bare rfork(RFCFDG) (split_fd_group_in_place, copy = false): the
