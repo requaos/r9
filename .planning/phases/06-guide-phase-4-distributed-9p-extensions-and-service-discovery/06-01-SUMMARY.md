@@ -51,8 +51,10 @@ from the timings alone, to check against that log: the job took 20 min 52 s
 here and 16 min 15 s, green, on `2e47428` — 4 min 37 s longer — and in the
 driver the stages from the service leg's banner to its end, and the factotum
 leg's twelve checks after it, wait under a timeout of 300 s; every other
-stage under 600, 120 or 30.  The red stands open, to be read from CI's own
-log or reproduced.
+stage under 600, 120 or 30.  CI's next run, on `0513a9a`, was green
+(35 of 35); what reproduces here is another stage, the exit
+sweep's, under host contention (`13-01-DEFERRED-SUMMARY.md`, "CI's second
+run").
 
 ## Commits on `plan-06-01-factotum` (over `main` at `2dd55ae`)
 

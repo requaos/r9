@@ -8,8 +8,10 @@ standing word ("Don't ask for my approval to land the four deferred kernel
 fixes into main and pushing"; the two unmount findings joined the list by
 the owner's decision of the same day).  The landing pass `verify-all.sh` ran
 green on the landed tip the same day, by the same word (the paragraph "The
-landing pass" below).  CI on that tip is red in one job — `boot-r9-std-x64`
-— and the stage is not named from here (the same paragraph).  Three records
+landing pass" below).  CI's std gate, under TCG, was red once on that tip
+and green on the next run; what reproduces here is another stage, the
+exit sweep's, under host contention — a reading the CI log has yet to
+confirm ("CI's second run", below).  Three records
 were settled with the list (`13-CONTEXT.md`, D-07): STD-04's line follows
 what is built, aarch64's factotum and `USER-05`'s tick are plan 09-14's, and
 the unmount findings are items 5 and 6.
@@ -47,8 +49,31 @@ returning every time.  A reading from the timings alone, to check against
 that log: the job took 20 min 52 s here and 16 min 15 s, green, on `2e47428`
 — 4 min 37 s longer — and in the driver the stages from the service leg's
 banner to its end, and the factotum leg's twelve checks after it, wait under
-a timeout of 300 s; every other stage under 600, 120 or 30.  The red stands
-open, to be read from CI's own log or reproduced.
+a timeout of 300 s; every other stage under 600, 120 or 30.  The red stood
+open when this was written; the paragraph after this one has what came
+of it.
+
+**CI's second run, and what reproduces here (2026-12-08).**  CI's next run
+was on `0513a9a`, the tip after the pass's records — it changes no byte a
+gate builds: green on both workflows, 35 of 35, the std gate's job in 13 min
+54 s (its gate step 13 min 36 s).  So the red did not recur: once in two
+runs.  What reproduces here is another stage.  With the gate under TCG on
+two of this host's E-cores and one busy loop on the same cores, the std gate
+goes red at `spawn-loop`, the exit sweep's 2,176 forks (plan 09-02), by the
+stage's own timeout of 600 s — 1,844 and 1,977 forks done in the 600 s,
+about three a second, the kernel's `sched: switch` lines 3.9 and 3.4 a fork
+against 0.2 for the whole sweep unloaded (444 to 486 in three runs on four
+E-cores); under contention each fork's hand-offs between the guest's two
+cpus wait for a starved virtual cpu.  On an idle host the whole gate, the
+sweep included, ran in 249 s under TCG in the pass and 332 s to 334 s on
+four E-cores, a rebuild included.  The timings fit CI's red if its failed
+run built as fast as the `0513a9a` run did — the failed step is 7 min over
+that run's 13 min 36 s, a 600 s stage's timeout less about 180 s of legs
+after the sweep — and they do not name it: CI's log has yet to be read.  The
+reading from the timings in the pass's records, the last two legs' 300 s
+stages, is the less likely one now.  The stage's budget is sized for an idle
+host; whether it is widened, or the kernel's hand-offs looked at, is the
+owner's, put to them with this record.
 
 ## The owner's words, and what they ordered
 
@@ -321,6 +346,14 @@ the same minute, changed `Ok(())` to `Ok(_)` in both `sys_unmount`s —
   * **An MREPL bind's replaced chans are dropped unclosed**, and **the
     underlying directory's entry is not removable by name** (the donor's
     `cunmount` would match it; items 5 and 6).
+
+**CI's std gate under TCG, red once — and the exit sweep's stage under
+contention (2026-12-08).**  Not the fixes' own: the red on `aed9471` did not
+recur on the next run, and what reproduces here is the exit sweep's stage
+timing out when the host's cpus are contended ("CI's second run", above).
+The stage's 600 s budget is sized for an idle host.  Put to the owner: widen
+it, or look at the kernel's hand-offs under contention; nothing is changed
+here.
 
 **Records settled by the owner's decisions of 2026-12-08**
 (`13-CONTEXT.md`, D-07): STD-04's line in `REQUIREMENTS.md` reads
