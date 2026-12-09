@@ -1487,9 +1487,11 @@ fn sys_close(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 }
 
 /// PIPE(21): fd-array-ptr.  Attach a FRESH pipe, walk data/data1, open
-/// both ORDWR, install the pair at the two lowest free slots, and
-/// write the two fds back through the validated user array (two 32-bit
-/// ints — the width discipline).
+/// both ORDWR, and install the pair at the two lowest free slots — found
+/// and filled under the one lock, the donor's order (newfd2), since the
+/// table is the family's threads' one — then write the two fds back
+/// through the validated user array (two 32-bit ints — the width
+/// discipline).
 fn sys_pipe(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "pipe: bad argument block");
@@ -1508,9 +1510,6 @@ fn sys_pipe(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
     };
-    let Some(pair) = proc.fd_free_pair() else {
-        return err(proc, "pipe: no free fd pair");
-    };
     let e0 = match namec::open_chan(&c0, port::dat::ORDWR) {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
@@ -1523,7 +1522,9 @@ fn sys_pipe(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             return err(proc, msg);
         }
     };
-    proc.fd_install_pair(pair, e0, e1);
+    let Some(pair) = proc.fd_install_pair(e0, e1) else {
+        return err(proc, "pipe: no free fd pair");
+    };
     let out = arr.as_slice_mut();
     out[0..4].copy_from_slice(&(pair.0 as u32).to_le_bytes());
     out[4..8].copy_from_slice(&(pair.1 as u32).to_le_bytes());

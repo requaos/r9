@@ -1663,9 +1663,8 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
     };
-    let Some(pair) = proc.fd_free_pair() else {
-        return err(proc, "pipe: no free fd pair");
-    };
+    // Both ends opened, then the pair found AND filled under the one
+    // lock (the donor's newfd2): the table is the family's threads' one.
     let e0 = match namec::open_chan(&c0, port::dat::ORDWR) {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
@@ -1678,7 +1677,9 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             return err(proc, msg);
         }
     };
-    proc.fd_install_pair(pair, e0, e1);
+    let Some(pair) = proc.fd_install_pair(e0, e1) else {
+        return err(proc, "pipe: no free fd pair");
+    };
     let out = arr.as_slice_mut();
     out[0..4].copy_from_slice(&(pair.0 as u32).to_le_bytes());
     out[4..8].copy_from_slice(&(pair.1 as u32).to_le_bytes());

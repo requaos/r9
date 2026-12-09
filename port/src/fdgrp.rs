@@ -133,13 +133,37 @@ impl<const N: usize> FdGroup<N> {
         Some(slot as u64)
     }
 
-    /// Two free slots at once (sys_pipe's pair — donor newfd2): find
-    /// BOTH before installing anything (a one-slot table must fail the
-    /// pipe without consuming an fd).
-    pub fn free_pair(&self) -> Option<(usize, usize)> {
-        let first = self.fds.iter().position(|s| s.is_none())?;
-        let second = self.fds.iter().skip(first + 1).position(|s| s.is_none())? + first + 1;
-        Some((first, second))
+    /// sys_pipe's pair (donor newfd2): the two lowest free slots found
+    /// AND filled in the one visit, under the caller's one lock.  The
+    /// table is shared by a family's threads, so a slot found under one
+    /// lock and filled under another is a free slot to a sibling's
+    /// open or dup in between — that chan was then replaced here without
+    /// being closed, and its fd named a pipe end.  Both slots or
+    /// neither: with fewer than two free slots nothing is installed (a
+    /// one-slot table fails the pipe without consuming an fd).  The
+    /// chans arrive in the caller's two `Option`s and are taken from
+    /// them as they are installed; refused, each `Option` still holds
+    /// its chan for the caller to close after the lock.
+    pub fn install_pair(
+        &mut self,
+        c0: &mut Option<Chan>,
+        c1: &mut Option<Chan>,
+    ) -> Option<(usize, usize)> {
+        let first = self.fds.iter().position(|s| s.is_none());
+        let second = match first {
+            Some(first) => {
+                self.fds[first + 1..].iter().position(|s| s.is_none()).map(|s| s + first + 1)
+            }
+            None => None,
+        };
+        match (first, second) {
+            (Some(a), Some(b)) => {
+                self.fds[a] = c0.take();
+                self.fds[b] = c1.take();
+                Some((a, b))
+            }
+            _ => None,
+        }
     }
 
     /// The RFFDG arm (donor dupfgrp): a fresh table, each occupied slot

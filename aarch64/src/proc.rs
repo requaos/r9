@@ -1825,20 +1825,31 @@ impl Proc {
         Some(self.fd_group.lock(&node).store(fd, c))
     }
 
-    /// sys_pipe's pair allocation (donor newfd2): two free slots found
-    /// BEFORE anything installs (a one-slot table fails the pipe without
-    /// consuming an fd).
-    pub fn fd_free_pair(&mut self) -> Option<(usize, usize)> {
+    /// sys_pipe's pair (donor newfd2): the two lowest free slots found
+    /// AND filled under the one lock.  The table is a family's threads'
+    /// one, so slots found under one lock and filled under another were
+    /// free to a sibling's open or dup in between — that chan was then
+    /// replaced without a close, and its fd named a pipe end (a
+    /// one-slot table still fails the pipe without consuming an fd).  On
+    /// a table without two free slots both chans are close-dispatched
+    /// HERE, after the lock (an opened-but-never-installed end's count
+    /// must not leak), and None returns.
+    pub fn fd_install_pair(&mut self, c0: Chan, c1: Chan) -> Option<(usize, usize)> {
         let node = LockNode::new();
-        self.fd_group.lock(&node).free_pair()
-    }
-
-    /// Install a pair at the slots fd_free_pair found.
-    pub fn fd_install_pair(&mut self, pair: (usize, usize), c0: Chan, c1: Chan) {
-        let node = LockNode::new();
-        let mut g = self.fd_group.lock(&node);
-        g.fds[pair.0] = Some(c0);
-        g.fds[pair.1] = Some(c1);
+        let (mut e0, mut e1) = (Some(c0), Some(c1));
+        let pair = {
+            let mut g = self.fd_group.lock(&node);
+            g.install_pair(&mut e0, &mut e1)
+        };
+        // Refused: each Option still holds its end.  Close-dispatched
+        // here, the lock gone.
+        if let Some(end) = e0.take() {
+            port::namec::close_chan(&end);
+        }
+        if let Some(end) = e1.take() {
+            port::namec::close_chan(&end);
+        }
+        pair
     }
 
     /// Set the errstr string (Plan 9 ERRMAX-bounded, NUL-terminated) — the

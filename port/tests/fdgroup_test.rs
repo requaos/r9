@@ -22,7 +22,7 @@
 //! wiring mirrors (the 05-05 devenv pattern), and the pipe-queue
 //! interplay that Pitfall 4 makes load-bearing.
 
-use port::dat::{Chan, Qid, DEV_CONS, ORDWR};
+use port::dat::{Chan, DEV_CONS, DEV_PIPE, ORDWR, Qid};
 use port::devpipe;
 use port::fdgrp::FdGroup;
 use port::namec;
@@ -46,6 +46,46 @@ fn open_pipe_end() -> (Chan, Chan) {
     (e0, e1)
 }
 
+/// What `install_pair` did with the two chans it was handed: a pair
+/// naming the slots, or both handed back for the caller to close once the
+/// lock is gone.
+enum Installed {
+    Pair(usize, usize),
+    Back(Chan, Chan),
+}
+
+/// `install_pair` over owned chans — the kernel caller's own shape: the
+/// chans in two `Option`s, taken from them as they are installed.
+fn install(g: &mut FdGroup<N>, e0: Chan, e1: Chan) -> Installed {
+    let (mut e0, mut e1) = (Some(e0), Some(e1));
+    match g.install_pair(&mut e0, &mut e1) {
+        Some((a, b)) => {
+            assert!(e0.is_none() && e1.is_none(), "installed: both Options are spent");
+            Installed::Pair(a, b)
+        }
+        None => Installed::Back(
+            e0.take().expect("refused: the first end is handed back"),
+            e1.take().expect("refused: the second end is handed back"),
+        ),
+    }
+}
+
+/// The pair an install made; anything else ends the test.
+fn pair_of(outcome: Installed, why: &str) -> (usize, usize) {
+    match outcome {
+        Installed::Pair(a, b) => (a, b),
+        Installed::Back(..) => panic!("{why}"),
+    }
+}
+
+/// The two chans a refused install handed back; anything else ends the test.
+fn back_of(outcome: Installed, why: &str) -> (Chan, Chan) {
+    match outcome {
+        Installed::Back(e0, e1) => (e0, e1),
+        Installed::Pair(..) => panic!("{why}"),
+    }
+}
+
 /// Slot mechanics: install at the lowest free slot, pairwise allocation
 /// (sys_pipe's two-at-once), take/store round-trip, and the loud
 /// exhaustion path (a full table allocs None — never a silent -1).
@@ -67,17 +107,104 @@ fn fd_group_slot_mechanics() {
     g.take(1);
     assert_eq!(g.alloc_lowest(cons_chan()), Some(1));
 
-    // free_pair finds two free slots (skipping occupied ones).
+    // The pair takes two free slots (skipping occupied ones).
     g.take(0);
-    assert_eq!(g.free_pair(), Some((0, 3)));
+    let pair = pair_of(install(&mut g, cons_chan(), cons_chan()), "two slots free");
+    assert_eq!(pair, (0, 3));
+    assert!(
+        g.get(0).is_some() && g.get(3).is_some(),
+        "the pair is installed by the time the call returns"
+    );
+    assert_eq!(g.get(0).unwrap().dev, DEV_CONS);
+    assert_eq!(g.get(3).unwrap().dev, DEV_CONS);
 
-    // Exhaustion: fill the table, then alloc_lowest/free_pair fail.
+    // Exhaustion: fill the table, then alloc_lowest/install_pair fail.
     let mut full = FdGroup::<N>::new();
     for i in 0..N {
         assert_eq!(full.alloc_lowest(cons_chan()), Some(i as u64));
     }
     assert_eq!(full.alloc_lowest(cons_chan()), None, "a full table has no free fd");
-    assert_eq!(full.free_pair(), None);
+    let (back0, back1) =
+        back_of(install(&mut full, cons_chan(), cons_chan()), "a full table has no free fd pair");
+    assert_eq!((back0.dev, back1.dev), (DEV_CONS, DEV_CONS), "both chans are handed back");
+    assert_eq!(full.list_open().len(), N, "the refused pair installed nothing");
+}
+
+/// Plan 09-13's pipe race (the std suite's `sync` hung on it): the pair
+/// is found AND installed in the one visit — the donor's newfd2, both
+/// under one lock.  Until then the two slots were found under one lock
+/// and filled under another, and on a table a family's threads share a
+/// sibling's open or dup landed in a found-but-unfilled slot in between
+/// and was replaced without a close: its fd named a pipe end.  The pair
+/// lands in the two lowest free slots — the first, then the next after
+/// it — each end in its own slot, and the next single install goes past
+/// both.
+#[test]
+fn fd_group_pair_is_found_and_installed_together() {
+    let (e0, e1) = open_pipe_end();
+    let (p0, p1) = (e0.qid.path, e1.qid.path);
+    let mut g = FdGroup::<N>::new();
+    for fd in [0u64, 1, 3, 5, 7] {
+        assert!(g.store(fd, cons_chan()).is_none());
+    }
+    let pair = pair_of(install(&mut g, e0, e1), "six slots free");
+    assert_eq!(pair, (2, 4));
+    assert_eq!(
+        (g.get(2).unwrap().dev, g.get(2).unwrap().qid.path),
+        (DEV_PIPE, p0),
+        "the first end in the first slot"
+    );
+    assert_eq!(
+        (g.get(4).unwrap().dev, g.get(4).unwrap().qid.path),
+        (DEV_PIPE, p1),
+        "the second end in the second slot"
+    );
+    for fd in [0u64, 1, 3, 5, 7] {
+        assert_eq!(g.get(fd).unwrap().dev, DEV_CONS, "slot {fd} keeps its chan");
+    }
+    assert_eq!(g.alloc_lowest(cons_chan()), Some(6), "the next install goes past the pair");
+    assert_eq!(g.get(6).unwrap().dev, DEV_CONS);
+
+    // A fresh table pairs fds 0 and 1.
+    let (e0, e1) = open_pipe_end();
+    let mut fresh = FdGroup::<N>::new();
+    assert_eq!(pair_of(install(&mut fresh, e0, e1), "every slot free"), (0, 1));
+    assert!(fresh.get(2).is_none());
+}
+
+/// The pair's other half (the donor's findfreefd twice, both or
+/// neither): with one free slot NOTHING is installed — the slot stays
+/// free for a single fd, every other chan stays, and both pipe ends come
+/// back to the caller, who closes them after the lock (the opened ends'
+/// counts do not leak).  A full table refuses the pair the same way.
+#[test]
+fn fd_group_pair_needs_two_free_slots_or_takes_none() {
+    let mut g = FdGroup::<N>::new();
+    for fd in (0..N as u64).filter(|&fd| fd != 2) {
+        assert!(g.store(fd, cons_chan()).is_none());
+    }
+    let (e0, e1) = open_pipe_end();
+    let (p0, p1) = (e0.qid.path, e1.qid.path);
+    let (back0, back1) = back_of(install(&mut g, e0, e1), "one slot free");
+    assert_eq!((back0.dev, back0.qid.path), (DEV_PIPE, p0), "the first end comes back");
+    assert_eq!((back1.dev, back1.qid.path), (DEV_PIPE, p1), "the second end comes back");
+    assert!(g.get(2).is_none(), "the one free slot is still free");
+    assert_eq!(g.list_open().len(), N - 1, "the refused pair installed nothing");
+    assert_eq!(g.alloc_lowest(cons_chan()), Some(2), "a single fd still fits");
+    namec::close_chan(&back0);
+    namec::close_chan(&back1);
+
+    let mut full = FdGroup::<N>::new();
+    for fd in 0..N as u64 {
+        assert!(full.store(fd, cons_chan()).is_none());
+    }
+    let (e0, e1) = open_pipe_end();
+    let (p0, p1) = (e0.qid.path, e1.qid.path);
+    let (back0, back1) = back_of(install(&mut full, e0, e1), "no slot free");
+    assert_eq!((back0.qid.path, back1.qid.path), (p0, p1), "both ends come back");
+    assert_eq!(full.list_open().len(), N, "the table is as it was");
+    namec::close_chan(&back0);
+    namec::close_chan(&back1);
 }
 
 /// The rfork fd-group matrix (DONOR semantics — see the header):
