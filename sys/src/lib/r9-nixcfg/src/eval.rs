@@ -257,7 +257,7 @@ fn force_thunk(
     result
 }
 
-fn deep_eq_forced(
+pub fn deep_eq_forced(
     lhs: NixValue,
     rhs: NixValue,
     fixpoint: &mut dyn FixpointInterface,
