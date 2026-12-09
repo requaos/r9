@@ -7,6 +7,7 @@
 //! No function in this module reads `/dev/random`, opens a disk, or writes
 //! `/mnt/factotum/ctl`.  Entropy is supplied through [`EntropySource`].
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crypto::kdf::{hkdf_expand, hkdf_extract};
@@ -25,6 +26,9 @@ pub const MAX_KDF_BYTES: usize = 64 * 1024 * 1024;
 
 pub const MAGIC_PRIMARY: [u8; 8] = *b"R9NVRAM1";
 pub const MAGIC_OPERATOR: [u8; 8] = *b"R9NVOPR1";
+
+/// The authenticated `(tx_seq, plaintext)` pair returned by an unseal.
+pub type UnsealedVault = (u64, Zeroizing<Vec<u8>>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VaultError {
@@ -470,7 +474,7 @@ pub fn unseal_vault_record(
     kind: VaultKind,
     raw_record: &[u8],
     unlock_secret: &[u8],
-) -> Result<(u64, Zeroizing<Vec<u8>>), VaultError> {
+) -> Result<UnsealedVault, VaultError> {
     unseal_impl(kind, raw_record, unlock_secret, None)
 }
 
@@ -480,7 +484,7 @@ pub fn unseal_vault_record_with_params(
     raw_record: &[u8],
     unlock_secret: &[u8],
     params: &KdfParams,
-) -> Result<(u64, Zeroizing<Vec<u8>>), VaultError> {
+) -> Result<UnsealedVault, VaultError> {
     unseal_impl(kind, raw_record, unlock_secret, Some(params))
 }
 
@@ -489,7 +493,7 @@ fn unseal_impl(
     raw_record: &[u8],
     unlock_secret: &[u8],
     params: Option<&KdfParams>,
-) -> Result<(u64, Zeroizing<Vec<u8>>), VaultError> {
+) -> Result<UnsealedVault, VaultError> {
     if raw_record.len() < HEADER_LEN {
         return Err(VaultError::InvalidLength { expected: HEADER_LEN, found: raw_record.len() });
     }
@@ -544,4 +548,358 @@ pub fn deterministic_salt_nonce(seed: &[u8]) -> ([u8; 32], [u8; 12]) {
 /// commit without owning storage.
 pub fn slot_offsets(kind: VaultKind) -> [u64; 2] {
     [SLOT_A_OFFSET + kind.relative_offset(), SLOT_B_OFFSET + kind.relative_offset()]
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VaultSlot {
+    A,
+    B,
+}
+
+impl VaultSlot {
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+pub fn slot_offset(kind: VaultKind, slot: VaultSlot) -> u64 {
+    let base = match slot {
+        VaultSlot::A => SLOT_A_OFFSET,
+        VaultSlot::B => SLOT_B_OFFSET,
+    };
+    base + kind.relative_offset()
+}
+
+/// Minimal block-storage surface used by the A/B transaction model.  Real
+/// disks, `#S`, and Plan 9 files are deliberately absent.
+pub trait BlockStore {
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), VaultError>;
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), VaultError>;
+    fn sync(&mut self) -> Result<(), VaultError>;
+}
+
+/// Fault-injecting in-memory block store.
+#[derive(Clone, Debug)]
+pub struct MemoryBlockStore {
+    data: Vec<u8>,
+    fail_reads: BTreeSet<u64>,
+    fail_writes: BTreeSet<u64>,
+    corrupt_writes: BTreeSet<u64>,
+    fail_next_sync: bool,
+}
+
+impl MemoryBlockStore {
+    pub fn new(size: usize) -> Self {
+        Self {
+            data: vec![0u8; size],
+            fail_reads: BTreeSet::new(),
+            fail_writes: BTreeSet::new(),
+            corrupt_writes: BTreeSet::new(),
+            fail_next_sync: false,
+        }
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            fail_reads: BTreeSet::new(),
+            fail_writes: BTreeSet::new(),
+            corrupt_writes: BTreeSet::new(),
+            fail_next_sync: false,
+        }
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn inject_read_failure(&mut self, offset: u64) {
+        self.fail_reads.insert(offset);
+    }
+
+    pub fn inject_write_failure(&mut self, offset: u64) {
+        self.fail_writes.insert(offset);
+    }
+
+    pub fn inject_sync_failure(&mut self) {
+        self.fail_next_sync = true;
+    }
+
+    pub fn inject_readback_corruption(&mut self, offset: u64) {
+        self.corrupt_writes.insert(offset);
+    }
+
+    fn bounds(&self, offset: u64, length: usize) -> Result<usize, VaultError> {
+        let start = usize::try_from(offset)
+            .map_err(|_| VaultError::Io("offset does not fit usize".to_owned()))?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| VaultError::Io("offset + length overflow".to_owned()))?;
+        if end > self.data.len() {
+            return Err(VaultError::Io(format!(
+                "block store access [{start}..{end}) exceeds {} bytes",
+                self.data.len()
+            )));
+        }
+        Ok(start)
+    }
+}
+
+impl Default for MemoryBlockStore {
+    fn default() -> Self {
+        Self::new(4 * 1024 * 1024)
+    }
+}
+
+impl BlockStore for MemoryBlockStore {
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), VaultError> {
+        if self.fail_reads.remove(&offset) {
+            return Err(VaultError::Io(format!("injected read failure at {offset}")));
+        }
+        let start = self.bounds(offset, out.len())?;
+        out.copy_from_slice(&self.data[start..start + out.len()]);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), VaultError> {
+        if self.fail_writes.remove(&offset) {
+            return Err(VaultError::Io(format!("injected write failure at {offset}")));
+        }
+        let start = self.bounds(offset, data.len())?;
+        self.data[start..start + data.len()].copy_from_slice(data);
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.corrupt_writes.remove(&offset) {
+            self.data[start] ^= 0xff;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), VaultError> {
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            return Err(VaultError::Io("injected sync failure".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+fn read_slot_record(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    slot: VaultSlot,
+) -> Result<Option<(VaultHeader, Vec<u8>)>, VaultError> {
+    let offset = slot_offset(kind, slot);
+    let mut raw_header = [0u8; HEADER_LEN];
+    store.read_at(offset, &mut raw_header)?;
+    if raw_header.iter().all(|byte| *byte == 0) {
+        return Ok(None);
+    }
+    let header = match VaultHeader::decode(&raw_header, kind.magic()) {
+        Ok(header) => header,
+        Err(_) => return Ok(None),
+    };
+    let total = HEADER_LEN + header.ciphertext_len as usize;
+    let mut record = vec![0u8; total];
+    record[..HEADER_LEN].copy_from_slice(&raw_header);
+    store.read_at(offset + HEADER_LEN as u64, &mut record[HEADER_LEN..])?;
+    Ok(Some((header, record)))
+}
+
+/// Reports the structurally valid sequence stored in one slot without
+/// authenticating it.  Useful for deterministic commit-order assertions.
+pub fn slot_sequence(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    slot: VaultSlot,
+) -> Result<Option<u64>, VaultError> {
+    Ok(read_slot_record(store, kind, slot)?.map(|(header, _)| header.tx_seq))
+}
+
+struct SelectedVault {
+    slot: VaultSlot,
+    seq: u64,
+    plaintext: Zeroizing<Vec<u8>>,
+}
+
+fn try_slot(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    slot: VaultSlot,
+    secret: &[u8],
+    params: Option<&KdfParams>,
+) -> Result<Option<UnsealedVault>, VaultError> {
+    let Some((header, record)) = read_slot_record(store, kind, slot)? else {
+        return Ok(None);
+    };
+    let policy = header.policy()?;
+    let production;
+    let params = match params {
+        Some(params) => params,
+        None => {
+            production = KdfParams::production_for(policy);
+            &production
+        }
+    };
+    match unseal_impl(kind, &record, secret, Some(params)) {
+        Ok(result) => Ok(Some(result)),
+        Err(VaultError::AuthenticationFailed) => Err(VaultError::AuthenticationFailed),
+        Err(VaultError::InvalidMagic)
+        | Err(VaultError::InvalidPolicy(_))
+        | Err(VaultError::InvalidLength { .. })
+        | Err(VaultError::ReservedNonZero)
+        | Err(VaultError::CorruptOrUninitialized) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn select_latest(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    secret: &[u8],
+    params: Option<&KdfParams>,
+) -> Result<Option<SelectedVault>, VaultError> {
+    let mut candidates = Vec::new();
+    let mut first_error: Option<VaultError> = None;
+    let mut authentication_failed = false;
+
+    for slot in [VaultSlot::A, VaultSlot::B] {
+        match try_slot(store, kind, slot, secret, params) {
+            Ok(Some((seq, plaintext))) => {
+                candidates.push(SelectedVault { slot, seq, plaintext });
+            }
+            Ok(None) => {}
+            Err(VaultError::AuthenticationFailed) => authentication_failed = true,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        if authentication_failed {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        return Ok(None);
+    }
+
+    // Highest sequence wins; on a tie the later slot (B) is preferred,
+    // matching the documented newest-slot ordering.
+    candidates
+        .sort_by(|left, right| left.seq.cmp(&right.seq).then_with(|| left.slot.cmp(&right.slot)));
+    Ok(candidates.pop())
+}
+
+/// Reads and authenticates the newest valid record.  Production parameters
+/// are selected from the header policy.
+pub fn read_latest_vault_record(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    secret: &[u8],
+) -> Result<UnsealedVault, VaultError> {
+    match select_latest(store, kind, secret, None)? {
+        Some(selected) => Ok((selected.seq, selected.plaintext)),
+        None => Err(VaultError::CorruptOrUninitialized),
+    }
+}
+
+/// Reads and authenticates the newest valid record with explicit test KDF
+/// parameters.
+pub fn read_latest_vault_record_with_params(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    secret: &[u8],
+    params: &KdfParams,
+) -> Result<UnsealedVault, VaultError> {
+    match select_latest(store, kind, secret, Some(params))? {
+        Some(selected) => Ok((selected.seq, selected.plaintext)),
+        None => Err(VaultError::CorruptOrUninitialized),
+    }
+}
+
+fn store_is_pristine(store: &mut dyn BlockStore, kind: VaultKind) -> Result<bool, VaultError> {
+    for slot in [VaultSlot::A, VaultSlot::B] {
+        let mut raw = [0u8; HEADER_LEN];
+        store.read_at(slot_offset(kind, slot), &mut raw)?;
+        if raw.iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Commits a new record to the inactive/older slot, syncs, and verifies the
+/// read-back.  On a post-write failure the target slot is restored where
+/// possible; the newest valid record always remains in the other slot.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_vault_record(
+    store: &mut dyn BlockStore,
+    kind: VaultKind,
+    policy: UnlockPolicy,
+    secret: &[u8],
+    plaintext: &[u8],
+    entropy: &mut dyn EntropySource,
+    params: &KdfParams,
+) -> Result<u64, VaultError> {
+    if plaintext.is_empty() || plaintext.len() > MAX_VAULT_PAYLOAD {
+        return Err(VaultError::PayloadTooLarge(plaintext.len()));
+    }
+
+    let latest = select_latest(store, kind, secret, Some(params))?;
+    let (target_slot, next_seq) = match latest {
+        Some(selected) => (
+            selected.slot.other(),
+            selected.seq.checked_add(1).ok_or(VaultError::SequenceOverflow)?,
+        ),
+        None => {
+            if !store_is_pristine(store, kind)? {
+                return Err(VaultError::CorruptOrUninitialized);
+            }
+            (VaultSlot::A, 1)
+        }
+    };
+
+    let mut material = Zeroizing::new([0u8; 44]);
+    entropy.fill(&mut material[..])?;
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&material[..32]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&material[32..]);
+
+    let sealed = seal_vault_record_with_params(
+        kind, next_seq, policy, secret, salt, nonce, plaintext, params,
+    )?;
+    let offset = slot_offset(kind, target_slot);
+
+    let mut backup = vec![0u8; sealed.len()];
+    let had_backup = store.read_at(offset, &mut backup).is_ok();
+
+    let result = (|| {
+        store.write_at(offset, &sealed)?;
+        store.sync()?;
+        let mut readback = vec![0u8; sealed.len()];
+        store.read_at(offset, &mut readback)?;
+        if readback != sealed {
+            return Err(VaultError::ReadBackMismatch);
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        if had_backup {
+            let _ = store.write_at(offset, &backup);
+            let _ = store.sync();
+        }
+        return Err(error);
+    }
+    Ok(next_seq)
 }

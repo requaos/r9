@@ -361,3 +361,495 @@ fn plaintext_is_zeroized_on_drop() {
     .unwrap();
     let _: Zeroizing<Vec<u8>> = plaintext;
 }
+
+use r9_rebuild::nvram::{
+    BlockStore, DeterministicEntropy as AbEntropy, MemoryBlockStore, VaultSlot,
+    commit_vault_record, read_latest_vault_record_with_params, slot_offset, slot_sequence,
+};
+
+fn store() -> MemoryBlockStore {
+    MemoryBlockStore::new(4 * 1024 * 1024)
+}
+
+fn ab_params(policy: UnlockPolicy) -> KdfParams {
+    KdfParams::reduced_for_tests(policy)
+}
+
+fn ab_commit(
+    store: &mut MemoryBlockStore,
+    kind: VaultKind,
+    policy: UnlockPolicy,
+    secret: &[u8],
+    payload: &[u8],
+    entropy: &mut AbEntropy,
+) -> Result<u64, VaultError> {
+    commit_vault_record(store, kind, policy, secret, payload, entropy, &ab_params(policy))
+}
+
+#[test]
+fn empty_store_initializes_slot_a() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"empty");
+    let seq = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(
+        slot_sequence(&mut store, VaultKind::PrimaryNodeKeys, VaultSlot::A).unwrap(),
+        Some(1)
+    );
+    assert_eq!(slot_sequence(&mut store, VaultKind::PrimaryNodeKeys, VaultSlot::B).unwrap(), None);
+    let (read_seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(read_seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+}
+
+#[test]
+fn commit_order_is_a_then_b_then_a() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"abab");
+    for expected in 1..=3 {
+        let seq = ab_commit(
+            &mut store,
+            VaultKind::PrimaryNodeKeys,
+            UnlockPolicy::PlatformSeed,
+            SECRET,
+            PAYLOAD,
+            &mut entropy,
+        )
+        .unwrap();
+        assert_eq!(seq, expected);
+    }
+    assert_eq!(
+        slot_sequence(&mut store, VaultKind::PrimaryNodeKeys, VaultSlot::A).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        slot_sequence(&mut store, VaultKind::PrimaryNodeKeys, VaultSlot::B).unwrap(),
+        Some(2)
+    );
+    let (seq, _) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 3);
+}
+
+#[test]
+fn corrupt_newest_slot_falls_back_to_the_older_valid_slot() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"fallback");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"second",
+        &mut entropy,
+    )
+    .unwrap();
+    let b_offset = slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::B);
+    store.write_at(b_offset, &[0u8; HEADER_LEN]).unwrap();
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+
+    let seq = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"third",
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(seq, 2);
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 2);
+    assert_eq!(&plaintext[..], b"third");
+}
+
+#[test]
+fn read_failure_on_newest_slot_falls_back_to_older_slot() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"read-fallback");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"second",
+        &mut entropy,
+    )
+    .unwrap();
+    store.inject_read_failure(slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::B));
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+}
+
+#[test]
+fn both_slots_invalid_are_rejected_and_not_overwritten() {
+    let mut store = store();
+    for slot in [VaultSlot::A, VaultSlot::B] {
+        store.write_at(slot_offset(VaultKind::PrimaryNodeKeys, slot), &[0xaa; HEADER_LEN]).unwrap();
+    }
+    let err = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap_err();
+    assert_eq!(err, VaultError::CorruptOrUninitialized);
+    let mut entropy = AbEntropy::from_label(b"invalid");
+    let err = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap_err();
+    assert_eq!(err, VaultError::CorruptOrUninitialized);
+}
+
+#[test]
+fn forged_sequence_cannot_displace_a_valid_record() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"forged");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    let forged = seal_vault_record_with_params(
+        VaultKind::PrimaryNodeKeys,
+        100,
+        UnlockPolicy::PlatformSeed,
+        b"different-secret",
+        SALT,
+        NONCE,
+        PAYLOAD,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    store.write_at(slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::B), &forged).unwrap();
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+
+    let seq = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"after-forged",
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(seq, 2);
+    assert_eq!(
+        slot_sequence(&mut store, VaultKind::PrimaryNodeKeys, VaultSlot::B).unwrap(),
+        Some(2)
+    );
+}
+
+#[test]
+fn write_failure_preserves_the_previous_record() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"write-fail");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    store.inject_write_failure(slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::B));
+    let err = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"new",
+        &mut entropy,
+    )
+    .unwrap_err();
+    assert!(matches!(err, VaultError::Io(_)));
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+}
+
+#[test]
+fn sync_failure_preserves_the_previous_record() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"sync-fail");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    store.inject_sync_failure();
+    let err = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"new",
+        &mut entropy,
+    )
+    .unwrap_err();
+    assert!(matches!(err, VaultError::Io(_)));
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+}
+
+#[test]
+fn readback_mismatch_preserves_the_previous_record() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"readback-fail");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    store.inject_readback_corruption(slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::B));
+    let err = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"new",
+        &mut entropy,
+    )
+    .unwrap_err();
+    assert_eq!(err, VaultError::ReadBackMismatch);
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+}
+
+#[test]
+fn wrong_secret_is_rejected_by_read_and_commit() {
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"wrong-secret");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        PAYLOAD,
+        &mut entropy,
+    )
+    .unwrap();
+    let err = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        b"wrong",
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap_err();
+    assert_eq!(err, VaultError::AuthenticationFailed);
+    let err = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        b"wrong",
+        b"new",
+        &mut entropy,
+    )
+    .unwrap_err();
+    assert_eq!(err, VaultError::AuthenticationFailed);
+    let (seq, plaintext) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(&plaintext[..], PAYLOAD);
+}
+
+#[test]
+fn sequence_overflow_is_refused() {
+    let mut store = store();
+    let max_record = seal_vault_record_with_params(
+        VaultKind::PrimaryNodeKeys,
+        u64::MAX,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        SALT,
+        NONCE,
+        PAYLOAD,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    store.write_at(slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::A), &max_record).unwrap();
+    let mut entropy = AbEntropy::from_label(b"overflow");
+    let err = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"new",
+        &mut entropy,
+    )
+    .unwrap_err();
+    assert_eq!(err, VaultError::SequenceOverflow);
+}
+
+#[test]
+fn primary_and_operator_regions_are_independent() {
+    assert_eq!(
+        slot_offset(VaultKind::OperatorAuthorityKeys, VaultSlot::A)
+            - slot_offset(VaultKind::PrimaryNodeKeys, VaultSlot::A),
+        0x0010_0000
+    );
+    let mut store = store();
+    let mut entropy = AbEntropy::from_label(b"independent");
+    ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"primary",
+        &mut entropy,
+    )
+    .unwrap();
+    ab_commit(
+        &mut store,
+        VaultKind::OperatorAuthorityKeys,
+        UnlockPolicy::PlatformSeed,
+        b"operator-secret",
+        b"operator",
+        &mut entropy,
+    )
+    .unwrap();
+    let (primary_seq, primary) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        SECRET,
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    let (operator_seq, operator) = read_latest_vault_record_with_params(
+        &mut store,
+        VaultKind::OperatorAuthorityKeys,
+        b"operator-secret",
+        &ab_params(UnlockPolicy::PlatformSeed),
+    )
+    .unwrap();
+    assert_eq!(primary_seq, 1);
+    assert_eq!(operator_seq, 1);
+    assert_eq!(&primary[..], b"primary");
+    assert_eq!(&operator[..], b"operator");
+
+    let primary_seq = ab_commit(
+        &mut store,
+        VaultKind::PrimaryNodeKeys,
+        UnlockPolicy::PlatformSeed,
+        SECRET,
+        b"primary-2",
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(primary_seq, 2);
+    assert_eq!(
+        slot_sequence(&mut store, VaultKind::OperatorAuthorityKeys, VaultSlot::A).unwrap(),
+        Some(1)
+    );
+}
