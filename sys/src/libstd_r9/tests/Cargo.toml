@@ -1,0 +1,25 @@
+[package]
+name = "stdsuite"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own, as every r9-built program's: `cargo xtask std`
+# builds its test target through the kernel's builder (plan 09-13).
+[workspace]
+
+# The examples' profile, and for the same reasons: the profile aborts, and
+# the ELF64 keeps its symbols.
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
+
+# The suite is one libtest binary: a module per backend under `stdsuite/`.
+# It is built as a test target (`cargo rustc --test`), so it has no `main`
+# of its own — libtest's is it — and a manifest's `test` key names this
+# package (`xtask/manifests/*/chain.toml`).
+[[test]]
+name = "stdsuite"
+path = "stdsuite/main.rs"

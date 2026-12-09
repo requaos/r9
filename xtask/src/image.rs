@@ -38,6 +38,12 @@
 //!                                         # an std build's (cargo xtask std)
 //!
 //! [[file]]
+//! path = "/amd64/bin/stdsuite"            # a TEST target (plan 09-13, STD-07): `test` names
+//! source = "rust"                         # the package's directory under sys/src/libstd_r9
+//! from = "target/std/x86_64/stdsuite.elf" # whose `--test` target the program is
+//! test = "tests"
+//!
+//! [[file]]
 //! path = "/etc/generated"
 //! source = "generated"
 //! generator = "UNRESOLVED"                # rejected until plan 01-16 registers generators
@@ -130,6 +136,13 @@ pub struct FileEntry {
     /// build stands in for (HARN-05's provenance comparison).
     #[serde(default)]
     pub replaces: Option<String>,
+    /// For `source = "rust"`: the entry is a TEST target of a package under
+    /// `sys/src/libstd_r9/` — this is the package's directory, and the
+    /// target's name is the program's (`from`'s file name).  The std's test
+    /// suite (plan 09-13): r9's own (`tests`), the upstream files'
+    /// (`upstream`).  Without it the entry is an example program's.
+    #[serde(default)]
+    pub test: Option<String>,
     /// For `source = "generated"`: the registered generator name.
     #[serde(default)]
     pub generator: Option<String>,
@@ -403,6 +416,7 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
             }
             reject_field(file, image, file.generator.as_deref(), "generator", "harvey")?;
             reject_field(file, image, file.replaces.as_deref(), "replaces", "harvey")?;
+            reject_field(file, image, file.test.as_deref(), "test", "harvey")?;
             reject_generator_fields(file, image, "harvey")?;
         }
         Source::Rust => {
@@ -414,6 +428,18 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
             // path nothing else occupies.
             if let Some(replaces) = file.replaces.as_deref() {
                 validate_relative(replaces, image, &format!("entry {} `replaces`", file.path))?;
+            }
+            // `test` names a package's directory under the std's own: one
+            // name, with nothing of a path in it.
+            if let Some(test) = file.test.as_deref()
+                && (test.contains(['/', '\\']) || test == "." || test == "..")
+            {
+                return Err(format!(
+                    "image manifest for \"{image}\": entry {} `test` = {test:?} is not a \
+                     package's directory under sys/src/libstd_r9 (one name, as `tests`)",
+                    file.path
+                )
+                .into());
             }
             reject_field(file, image, file.generator.as_deref(), "generator", "rust")?;
             reject_generator_fields(file, image, "rust")?;
@@ -429,6 +455,7 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
                 )
                 .into());
             }
+            reject_field(file, image, file.test.as_deref(), "test", "generated")?;
             match generator {
                 "authdomain" => {
                     let from = require_field(file, image, "from")?;
@@ -562,6 +589,7 @@ fn file_from<'a>(file: &'a FileEntry, field: &str) -> Option<&'a str> {
         "replaces" => file.replaces.as_deref(),
         "generator" => file.generator.as_deref(),
         "seam" => file.seam.as_deref(),
+        "test" => file.test.as_deref(),
         _ => None,
     };
     value.filter(|v| !v.is_empty())
@@ -2097,19 +2125,15 @@ pub fn bake(mkpaqfs: &Path, stage_dir: &Path, out: &Path) -> Result<()> {
 /// `wc`'s port stands in for Harvey's), since the provenance check reads
 /// the artifact's bytes.  The artifact is the ELF the build links,
 /// `<program>.elf` (plan 09-18).  An artifact from somewhere else
-/// (`probe/…`) is not the assembler's to build.
+/// (`probe/…`) is not the assembler's to build.  A test target's entry
+/// (`test`, plan 09-13) names its program the same way.
 pub fn std_programs(manifest: &Manifest) -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
     for file in &manifest.file {
         if file.source != Source::Rust {
             continue;
         }
-        let Some(from) = file.from.as_deref() else { continue };
-        let Some(program) = from
-            .strip_prefix("target/std/")
-            .and_then(|rest| rest.rsplit('/').next())
-            .and_then(|name| name.strip_suffix(".elf"))
-        else {
+        let Some(program) = file.from.as_deref().and_then(std_program_name) else {
             continue;
         };
         if !programs.iter().any(|p| p == program) {
@@ -2117,6 +2141,29 @@ pub fn std_programs(manifest: &Manifest) -> Vec<String> {
         }
     }
     programs
+}
+
+/// The package a manifest's `rust` entry names a test target of — its
+/// `test` (plan 09-13) — for the program `program`; `None` when the entry is
+/// an example program's.
+pub fn std_test_package(manifest: &Manifest, program: &str) -> Option<String> {
+    manifest
+        .file
+        .iter()
+        .find(|file| {
+            file.source == Source::Rust
+                && file.from.as_deref().and_then(std_program_name) == Some(program)
+        })?
+        .test
+        .clone()
+}
+
+/// The program an artifact under `target/std/` is (`<program>.elf`), the
+/// name `std_programs` collects.
+fn std_program_name(from: &str) -> Option<&str> {
+    from.strip_prefix("target/std/")
+        .and_then(|rest| rest.rsplit('/').next())
+        .and_then(|name| name.strip_suffix(".elf"))
 }
 
 /// The paths a manifest's bake depends on (the staleness check reads their
@@ -2714,6 +2761,36 @@ mode = \"0775\"
         let text = rust_manifest().replace("from = \"probe/ps.aout\"\n", "");
         let err = parse_manifest(&text).unwrap_err().to_string();
         assert!(err.contains("requires `from`"), "{err}");
+    }
+
+    /// A `rust` entry's `test` names the package whose test target the
+    /// program is (plan 09-13): one name, and no other source carries it.
+    #[test]
+    fn a_rust_entry_names_its_test_package_and_no_other_source_does() {
+        let suite = rust_manifest()
+            .replace("replaces = \"amd64/bin/ps\"\n", "test = \"tests\"\n")
+            .replace("probe/ps.aout", "target/std/x86_64/stdsuite.elf");
+        let manifest = parse_manifest(&suite).unwrap();
+        assert_eq!(manifest.file[0].test.as_deref(), Some("tests"));
+        assert_eq!(std_test_package(&manifest, "stdsuite").as_deref(), Some("tests"));
+        assert_eq!(std_test_package(&manifest, "other"), None);
+
+        // An example program's entry names no package.
+        let examples = parse_manifest(&rust_manifest()).unwrap();
+        assert_eq!(examples.file[0].test, None);
+        assert_eq!(std_test_package(&examples, "ps"), None);
+
+        for (text, what) in [
+            (suite.replace("test = \"tests\"", "test = \"tests/stdsuite\""), "a path in `test`"),
+            (suite.replace("test = \"tests\"", "test = \"..\""), "`..` as `test`"),
+            (
+                sample_manifest().replace("mode = \"0755\"", "mode = \"0755\"\ntest = \"tests\""),
+                "`test` on a harvey entry",
+            ),
+        ] {
+            let err = parse_manifest(&text).unwrap_err().to_string();
+            assert!(err.contains("`test`"), "{what}: {err}");
+        }
     }
 
     #[test]

@@ -259,6 +259,18 @@ path = "/amd64/bin/factotumtest"
 source = "rust"
 from = "target/std/x86_64/factotumtest.elf"
 
+# Plan 09-13 (STD-07): the std's test suite — r9's own tests of every
+# backend, run by libtest in the guest.  A test target of the package
+# sys/src/libstd_r9/tests (`test`, the manifests' third rust shape), built by
+# the same step as rhello; the suite gate runs it (gates/x86_64/
+# std-suite.expect).  The owner's D-07 stands: an r9-built program enters the
+# chain image.
+[[file]]
+path = "/amd64/bin/stdsuite"
+source = "rust"
+from = "target/std/x86_64/stdsuite.elf"
+test = "tests"
+
 [[file]]
 path = "/amd64/bin/rc"
 source = "harvey"

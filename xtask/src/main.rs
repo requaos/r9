@@ -344,9 +344,12 @@ fn main() {
                 .args(&[
                     clap::arg!(--arch <arch> "Target architecture (x86-64 today; aarch64 with plan 09-14)")
                         .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
-                    clap::arg!(--program <name> "The example under sys/src/libstd_r9/examples/")
+                    clap::arg!(--program <name> "The example under sys/src/libstd_r9/examples/, or — with --test — the test target's name")
                         .value_parser(clap::builder::NonEmptyStringValueParser::new())
                         .default_value("rhello"),
+                    clap::arg!(--test <package> "Build a test target, not an example: the package's \
+                            directory under sys/src/libstd_r9/ (plan 09-13, the std's test suite)")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new()),
                     clap::arg!(--verbose "Print the cargo command"),
                 ]),
         )
@@ -4278,9 +4281,18 @@ fn assemble_named_image(
     // The manifest's r9-built members are built first (Phase 9, STD-K05): a
     // `rust` entry whose artifact is under target/std/ names an example
     // program, and the assembler builds it here, so every gate that
-    // assembles the image stages a fresh artifact.
+    // assembles the image stages a fresh artifact.  An entry with `test`
+    // names a libtest target of a package under the std's own instead
+    // (plan 09-13).
     for program in image::std_programs(&manifest) {
-        xtask::std_build::build(&ws, arch, &program, verbose)?;
+        match image::std_test_package(&manifest, &program) {
+            Some(package) => {
+                xtask::std_build::build_test(&ws, arch, &package, &program, verbose)?;
+            }
+            None => {
+                xtask::std_build::build(&ws, arch, &program, verbose)?;
+            }
+        }
     }
     let tree = harvey::harvey_dir(arch)?;
     let mkpaqfs = mkpaqfs_path()?;
@@ -5053,10 +5065,12 @@ impl TestUserStep {
     }
 }
 
-/// `cargo xtask std`: a program with std for r9, end to end (Phase 9, STD-01).
+/// `cargo xtask std`: a program with std for r9, end to end (Phase 9, STD-01)
+/// — or, with `--test`, a libtest target (plan 09-13).
 struct StdStep {
     arch: Arch,
     program: String,
+    test: Option<String>,
     verbose: bool,
 }
 
@@ -5065,12 +5079,22 @@ impl StdStep {
         Self {
             arch: Arch::from(matches),
             program: matches.get_one::<String>("program").cloned().unwrap_or_default(),
+            test: matches.get_one::<String>("test").cloned(),
             verbose: verbose(matches),
         }
     }
 
     fn run(self) -> Result<()> {
-        let elf = xtask::std_build::build(&workspace(), self.arch, &self.program, self.verbose)?;
+        let elf = match &self.test {
+            Some(package) => xtask::std_build::build_test(
+                &workspace(),
+                self.arch,
+                package,
+                &self.program,
+                self.verbose,
+            )?,
+            None => xtask::std_build::build(&workspace(), self.arch, &self.program, self.verbose)?,
+        };
         println!("== std: {} built — {}", self.program, elf.display());
         Ok(())
     }

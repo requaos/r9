@@ -25,11 +25,18 @@
 //! and names its syscalls through the overlay's `raw.rs`, included by path; it
 //! is built against `core` alone, by the same three steps and to the same
 //! ELF.
+//!
+//! A TEST TARGET (plan 09-13, STD-07) is built by the same three steps with
+//! the test crate beside the std and `--test` naming the target
+//! (`build_test`): r9's own suite (`sys/src/libstd_r9/tests`) and the
+//! upstream files' (`std_upstream`).  The executable is libtest's harness,
+//! and cargo files it under a name of its own, so the build reads its path
+//! from cargo's JSON.
 
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use crate::{Arch, env_or, std_overlay};
@@ -151,8 +158,6 @@ pub fn build(
     program: &str,
     verbose: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let spec = target_spec(workspace, arch);
-    let ld = link_script(workspace, arch);
     let example = example_dir(workspace, program);
     if !example.join("Cargo.toml").is_file() {
         return Err(format!(
@@ -165,54 +170,32 @@ pub fn build(
     if arch != Arch::X86_64 && !raw {
         return Err(format!(
             "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
-        ).into());
-    }
-    for (what, path) in [("the target spec", &spec), ("the linker script", &ld)] {
-        if !path.is_file() {
-            return Err(format!("{what} is missing: {}", path.display()).into());
-        }
+        )
+        .into());
     }
 
     // 1. The overlay over a fresh copy of the toolchain's library/.
-    let src = std_overlay::library_src(&sysroot()?);
-    let overlay = workspace.join("target/std-overlay/library");
-    println!("== std: applying the r9 overlay to a copy of {}", src.display());
-    std_overlay::apply(&src, &overlay, &libstd(workspace).join("overlay/files"))?;
+    let overlay = apply_overlay(workspace, arch)?;
 
     // 2. std (or core alone, for a raw program) and the program, by
     //    build-std against that copy.
     let build_std = if raw { "core" } else { "std,panic_abort" };
-    let target_dir = workspace.join("target/std").join(arch_dir(arch));
-    let mut cmd = Command::new(env_or("CARGO", "cargo"));
-    // This binary as cargo's rustc wrapper: the lints of `LINTED_CRATE`
-    // read (the cap, `uncapped`).
-    cmd.env("RUSTC_WRAPPER", std::env::current_exe()?)
-        .env(WRAPPER_ENV, "1")
-        .current_dir(&example)
-        .env("__CARGO_TESTS_ONLY_SRC_ROOT", &overlay)
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .args([
-            "rustc",
-            &format!("-Zbuild-std={build_std}"),
-            "-Zbuild-std-features=compiler-builtins-mem",
-        ])
-        // The one target the arguments after `--` reach.  A program with
-        // a pure core (`lib.rs`) and a shell (`main.rs`) is a library and
-        // a binary, and cargo refuses extra rustc arguments for a command
-        // that builds more than one target; the library is built as the
-        // binary's dependency, where it needs no linker script.
-        .arg("--bin")
-        .arg(program)
-        .arg("--target")
-        .arg(&spec)
-        .arg("--")
-        .arg(format!("-Clink-arg=-T{}", ld.display()));
-    if arch == Arch::Aarch64 {
-        // lld lays an aarch64 image out as if a page were 64 KiB, and keeps
-        // that much of the file before the first load for its offset to
-        // agree with its address; r9's page is 4 KiB on both architectures.
-        cmd.arg("-Clink-arg=-zmax-page-size=4096");
-    }
+    let mut cmd = cargo(workspace, arch, &example, &overlay)?;
+    // The one target the arguments after `--` reach.  A program with a pure
+    // core (`lib.rs`) and a shell (`main.rs`) is a library and a binary, and
+    // cargo refuses extra rustc arguments for a command that builds more
+    // than one target; the library is built as the binary's dependency,
+    // where it needs no linker script.
+    cmd.args([
+        "rustc",
+        &format!("-Zbuild-std={build_std}"),
+        "-Zbuild-std-features=compiler-builtins-mem",
+    ])
+    .arg("--bin")
+    .arg(program)
+    .arg("--target")
+    .arg(target_spec(workspace, arch))
+    .args(final_rustc_args(workspace, arch, false));
     if verbose {
         println!("Executing {cmd:?}");
     }
@@ -221,21 +204,293 @@ pub fn build(
         return Err(format!("cargo build failed: {status}").into());
     }
     // cargo files a custom target's artifacts under the spec's file stem.
-    let stem = spec.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown-r9");
-    let elf = target_dir.join(stem).join("debug").join(program);
+    let stem = target_spec(workspace, arch);
+    let stem = stem.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown-r9");
+    let elf =
+        workspace.join("target/std").join(arch_dir(arch)).join(stem).join("debug").join(program);
     if !elf.is_file() {
         return Err(format!("the program was not built where expected: {}", elf.display()).into());
     }
 
     // 3. The ELF where the manifests name it.
-    let bytes = std::fs::read(&elf)?;
-    let out = elf_path(workspace, arch, program);
+    stage(workspace, arch, program, &elf)
+}
+
+/// A test target's package: `sys/src/libstd_r9/<package>`, a directory with
+/// a Cargo.toml whose `[[test]]` targets the builder builds (plan 09-13).
+pub fn test_package_dir(workspace: &Path, package: &str) -> PathBuf {
+    libstd(workspace).join(package)
+}
+
+/// Build the test target `target` of the package `package` for `arch`
+/// (plan 09-13, STD-07): a libtest binary — r9's own suite (`tests`), or
+/// one of the upstream files' (`upstream`).  The same three steps as a
+/// program's (`build`), with the test crate built beside the std and the
+/// target selected by `--test`: the executable is then libtest's harness
+/// over the target's tests.  It has no name of its own — cargo files it as
+/// `deps/<target>-<hash>` — so the build reads where it is from cargo's own
+/// account of what it built.  The answer is the ELF64 it leaves, where the
+/// manifests' `rust` entries with a `test` key name it.
+pub fn build_test(
+    workspace: &Path,
+    arch: Arch,
+    package: &str,
+    target: &str,
+    verbose: bool,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let dir = test_package_dir(workspace, package);
+    if !dir.join("Cargo.toml").is_file() {
+        return Err(format!(
+            "no package at {} (a test target's package is a directory under sys/src/libstd_r9 with \
+             a Cargo.toml)",
+            dir.display()
+        )
+        .into());
+    }
+    if arch != Arch::X86_64 {
+        return Err(format!(
+            "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
+        )
+        .into());
+    }
+
+    // 1. The overlay over a fresh copy of the toolchain's library/.
+    let overlay = apply_overlay(workspace, arch)?;
+
+    // 2. The std, the test crate beside it, and the target, by build-std
+    //    against that copy.  A test target has cargo build the `test` crate
+    //    on its own; it is named here so the list says what is built.
+    //    `-Zpanic-abort-tests` is rustc's, and it chooses the harness: with
+    //    it the generated main is libtest's `test_main_static_abort`, which
+    //    runs each test in a process of its own — under a profile that
+    //    aborts, the only way a test that panics is that test's failure.
+    //    Without it the main is `test_main_static` (measured, the suite's
+    //    first guest run): every test runs on a thread of the harness's own
+    //    process, a test that panics kills its thread and nothing else, and
+    //    the harness waits for a result that never comes.  What cargo built
+    //    is asked of cargo: the JSON puts every artifact's path on the
+    //    standard output.
+    let mut cmd = cargo(workspace, arch, &dir, &overlay)?;
+    cmd.args([
+        "rustc",
+        "-Zbuild-std=std,test,panic_abort",
+        "-Zbuild-std-features=compiler-builtins-mem",
+    ])
+    .arg("--test")
+    .arg(target)
+    .arg("--message-format=json")
+    .arg("--target")
+    .arg(target_spec(workspace, arch));
+    cmd.args(final_rustc_args(workspace, arch, true));
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let out = cmd.stderr(Stdio::inherit()).output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    print!("{}", diagnostics(&stdout));
+    if !out.status.success() {
+        return Err(format!("cargo build failed: {}", out.status).into());
+    }
+    let Some(elf) = test_executable(&stdout, target) else {
+        return Err(format!(
+            "cargo's account of the build names no executable for the test target {target:?} of {}",
+            dir.display()
+        )
+        .into());
+    };
+
+    // 3. The ELF where the manifests name it.
+    stage(workspace, arch, target, &elf)
+}
+
+/// The overlay over a fresh copy of the toolchain's `library/`, what every
+/// build stands on: the target spec and the linker script are there to
+/// check, the copy is `target/std-overlay/library`, and the answer is it —
+/// the library a build's cargo takes the std's sources from.
+fn apply_overlay(workspace: &Path, arch: Arch) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let spec = target_spec(workspace, arch);
+    let ld = link_script(workspace, arch);
+    for (what, path) in [("the target spec", &spec), ("the linker script", &ld)] {
+        if !path.is_file() {
+            return Err(format!("{what} is missing: {}", path.display()).into());
+        }
+    }
+    let src = std_overlay::library_src(&sysroot()?);
+    let overlay = workspace.join("target/std-overlay/library");
+    println!("== std: applying the r9 overlay to a copy of {}", src.display());
+    std_overlay::apply(&src, &overlay, &libstd(workspace).join("overlay/files"))?;
+    Ok(overlay)
+}
+
+/// cargo as a build of the std runs it, before a target is named: this
+/// binary as cargo's rustc wrapper (the lints of `LINTED_CRATE` read — the
+/// cap, `uncapped`), the overlay as the library the std is built from, the
+/// artifacts under `target/std/<arch>`, and `dir` as the package the
+/// command runs in.
+fn cargo(
+    workspace: &Path,
+    arch: Arch,
+    dir: &Path,
+    overlay: &Path,
+) -> Result<Command, Box<dyn std::error::Error>> {
+    let target_dir = workspace.join("target/std").join(arch_dir(arch));
+    let mut cmd = Command::new(env_or("CARGO", "cargo"));
+    cmd.env("RUSTC_WRAPPER", std::env::current_exe()?)
+        .env(WRAPPER_ENV, "1")
+        .current_dir(dir)
+        .env("__CARGO_TESTS_ONLY_SRC_ROOT", overlay)
+        .env("CARGO_TARGET_DIR", target_dir);
+    Ok(cmd)
+}
+
+/// What the final crate's rustc takes after `--`, which reach one target:
+/// the user linker script; — lld lays an aarch64 image out as if a page
+/// were 64 KiB, and keeps that much of the file before the first load for
+/// its offset to agree with its address; r9's page is 4 KiB on both
+/// architectures — the page size; and, for a test target alone,
+/// `-Zpanic-abort-tests`, which chooses the harness (`build_test`).
+fn final_rustc_args(workspace: &Path, arch: Arch, test: bool) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--"),
+        OsString::from(format!("-Clink-arg=-T{}", link_script(workspace, arch).display())),
+    ];
+    if arch == Arch::Aarch64 {
+        args.push(OsString::from("-Clink-arg=-zmax-page-size=4096"));
+    }
+    if test {
+        args.push(OsString::from("-Zpanic-abort-tests"));
+    }
+    args
+}
+
+/// The ELF where the manifests name it (`elf_path`), from the bytes the
+/// build linked.
+fn stage(
+    workspace: &Path,
+    arch: Arch,
+    name: &str,
+    elf: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(elf)?;
+    let out = elf_path(workspace, arch, name);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&out, &bytes)?;
     println!("== std: {} -> {} ({} bytes)", elf.display(), out.display(), bytes.len());
     Ok(out)
+}
+
+/// The executable a test build leaves for `target`: in cargo's JSON
+/// (`--message-format=json`), the `compiler-artifact` message of the test
+/// target — its `kind` says `test` and its `executable` is a path (a
+/// library's is null).  The tree holds no JSON crate (TESTING.md), and one
+/// line is read by its fields.
+pub(crate) fn test_executable(stdout: &str, target: &str) -> Option<PathBuf> {
+    stdout.lines().find_map(|line| {
+        let says = |key: &str, value: &str| json_field(line, key) == Some(value);
+        if !says("reason", "\"compiler-artifact\"")
+            || !says("name", &format!("\"{target}\""))
+            || !json_field(line, "kind")?.contains("test")
+        {
+            return None;
+        }
+        let executable = json_field(line, "executable")?;
+        if executable == "null" {
+            return None;
+        }
+        json_unquote(executable).map(PathBuf::from)
+    })
+}
+
+/// What the build's compilers said, rendered.  cargo's JSON carries every
+/// diagnostic with its rendered text, and a build that printed nothing but
+/// a status would hide a warning of the suite's own.  A line is taken by
+/// its rendered text alone: the notes and helps are inside it, and a
+/// child's level is not the message's.
+fn diagnostics(stdout: &str) -> String {
+    let mut out = String::new();
+    for line in stdout.lines() {
+        if json_field(line, "reason") != Some("\"compiler-message\"") {
+            continue;
+        }
+        if let Some(rendered) = json_field(line, "rendered").and_then(json_unquote)
+            && !rendered.trim().is_empty()
+        {
+            out.push_str(&rendered);
+        }
+    }
+    out
+}
+
+/// A JSON field's value as cargo wrote it: the text from after `"key":` to
+/// the value's end — a string's closing quote (an escaped one is passed
+/// over), an array's bracket, or `null`.
+fn json_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let start = line.find(&format!("\"{key}\":"))? + key.len() + 3;
+    let rest = &line[start..];
+    let bytes = rest.as_bytes();
+    let end = match bytes.first()? {
+        b'"' => {
+            let mut i = 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    return Some(&rest[..i + 1]);
+                } else {
+                    i += 1;
+                }
+            }
+            return None;
+        }
+        b'[' => rest.find(']')? + 1,
+        b'n' => "null".len(),
+        _ => return None,
+    };
+    Some(&rest[..end])
+}
+
+/// A JSON string as text: the two-character escapes are let back, a
+/// `\u` is its code point (a high surrogate takes the low one after it),
+/// and a path's separators stay what they are.
+fn json_unquote(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            escaped @ ('\\' | '"' | '/') => out.push(escaped),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'u' => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let point = u32::from_str_radix(&hex, 16).ok()?;
+                let point = if (0xd800..0xdc00).contains(&point) {
+                    let low: String = chars.by_ref().take(2).collect();
+                    if low != "\\u" {
+                        return None;
+                    }
+                    let low: String = chars.by_ref().take(4).collect();
+                    0x10000
+                        + ((point - 0xd800) << 10)
+                        + (u32::from_str_radix(&low, 16).ok()? - 0xdc00)
+                } else {
+                    point
+                };
+                out.push(char::from_u32(point)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -329,8 +584,140 @@ mod tests {
 
     #[test]
     fn the_overlay_directory_is_where_the_edits_expect_std() {
-        let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sys/src/libstd_r9/overlay/files");
+        let files =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sys/src/libstd_r9/overlay/files");
         assert!(files.join("std/src/sys").is_dir());
         assert!(!files.join("std/Cargo.toml").exists(), "Cargo.toml is an edit, not a file");
+    }
+
+    /// A test target's package is under the std's directory, as an
+    /// example's is.
+    #[test]
+    fn a_test_targets_package_is_under_the_std() {
+        let ws = Path::new("/w");
+        assert_eq!(test_package_dir(ws, "tests"), PathBuf::from("/w/sys/src/libstd_r9/tests"));
+        assert_eq!(
+            test_package_dir(ws, "upstream"),
+            PathBuf::from("/w/sys/src/libstd_r9/upstream")
+        );
+    }
+
+    /// What the final crate takes after `--`: the linker script always, the
+    /// page size on aarch64, and the harness choice for a test target alone
+    /// — a program built with it would be linked against libtest's abort
+    /// entry for nothing, and a test target built without it would run its
+    /// tests on threads of its own process.
+    #[test]
+    fn the_harness_choice_reaches_a_test_target_alone() {
+        let ws = Path::new("/w");
+        assert_eq!(
+            final_rustc_args(ws, Arch::X86_64, false),
+            os(&["--", "-Clink-arg=-T/w/sys/src/libstd_r9/ld/x86_64-r9-user.ld"])
+        );
+        assert_eq!(
+            final_rustc_args(ws, Arch::X86_64, true),
+            os(&[
+                "--",
+                "-Clink-arg=-T/w/sys/src/libstd_r9/ld/x86_64-r9-user.ld",
+                "-Zpanic-abort-tests",
+            ])
+        );
+        assert_eq!(
+            final_rustc_args(ws, Arch::Aarch64, false),
+            os(&[
+                "--",
+                "-Clink-arg=-T/w/sys/src/libstd_r9/ld/aarch64-r9-user.ld",
+                "-Clink-arg=-zmax-page-size=4096",
+            ])
+        );
+    }
+
+    /// One `compiler-artifact` line as cargo wrote it for the suite's test
+    /// target at its first build with the harness flag (cargo
+    /// 1.95.0-nightly, 2026-01-30): the tree's directory standing for `/w`,
+    /// the hash cargo's own.
+    const ARTIFACT: &str = concat!(
+        "{\"reason\":\"compiler-artifact\",",
+        "\"package_id\":\"path+file:///w/sys/src/libstd_r9/tests#stdsuite@0.1.0\",",
+        "\"manifest_path\":\"/w/sys/src/libstd_r9/tests/Cargo.toml\",",
+        "\"target\":{\"kind\":[\"test\"],\"crate_types\":[\"bin\"],\"name\":\"stdsuite\",",
+        "\"src_path\":\"/w/sys/src/libstd_r9/tests/stdsuite/main.rs\",\"edition\":\"2024\",",
+        "\"doc\":false,\"doctest\":false,\"test\":true},",
+        "\"profile\":{\"opt_level\":\"1\",\"debuginfo\":0,\"debug_assertions\":true,",
+        "\"overflow_checks\":true,\"test\":true},\"features\":[],",
+        "\"filenames\":[\"/w/target/std/x86_64/x86_64-unknown-r9/debug/deps/stdsuite-fa87b240c0b3145e\"],",
+        "\"executable\":\"/w/target/std/x86_64/x86_64-unknown-r9/debug/deps/stdsuite-fa87b240c0b3145e\",",
+        "\"fresh\":true}",
+    );
+
+    /// The test target's executable is read from cargo's own account of the
+    /// build: the artifact message whose target is the one named.
+    #[test]
+    fn the_test_executable_is_cargos_own_account() {
+        assert_eq!(
+            test_executable(ARTIFACT, "stdsuite").as_deref(),
+            Some(Path::new(
+                "/w/target/std/x86_64/x86_64-unknown-r9/debug/deps/stdsuite-fa87b240c0b3145e"
+            ))
+        );
+        // Another target's artifact is not this one's, and a library has
+        // no executable.
+        assert_eq!(test_executable(ARTIFACT, "other"), None);
+        assert_eq!(test_executable(ARTIFACT, "uit"), None, "`name` is read whole, not as a part");
+        let lib = r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"crate_types":["lib"],"name":"stdsuite"},"executable":null}"#;
+        assert_eq!(test_executable(lib, "stdsuite"), None);
+        // Of several artifacts, the test's: the lines before and after it
+        // are the std's and a build script's.
+        let all = format!(
+            "{{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"lib\"],\"name\":\"std\"}},\"executable\":null}}\n\
+             {{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"custom-build\"],\"name\":\"getopts\"}},\"executable\":\"/w/debug/build/getopts/out\"}}\n\
+             {ARTIFACT}\n"
+        );
+        assert!(test_executable(&all, "stdsuite").is_some());
+    }
+
+    /// One `compiler-message` line in cargo's shape: the rendered text
+    /// first, the children's levels before the message's own.
+    const MESSAGE: &str = concat!(
+        "{\"reason\":\"compiler-message\",\"package_id\":\"path+file:///w/sys/src/libstd_r9/tests#stdsuite@0.1.0\",",
+        "\"message\":{\"rendered\":\"warning: unused variable: `x`\\n --> stdsuite/main.rs:1:9\\n\",",
+        "\"children\":[{\"children\":[],\"code\":null,\"level\":\"help\",",
+        "\"message\":\"if this is intentional, prefix it with an underscore\"}],",
+        "\"code\":{\"code\":\"unused_variables\",\"explanation\":null},\"level\":\"warning\",",
+        "\"message\":\"unused variable: `x`\",\"spans\":[]}}",
+    );
+
+    /// Every compiler message's rendered text, and nothing else on the
+    /// stream: a child's level does not hide the message it belongs to, an
+    /// artifact line is no message, and the escapes are let back.
+    #[test]
+    fn the_diagnostics_are_the_rendered_texts() {
+        let stream = format!("{ARTIFACT}\n{MESSAGE}\n{ARTIFACT}\n");
+        assert_eq!(
+            diagnostics(&stream),
+            "warning: unused variable: `x`\n --> stdsuite/main.rs:1:9\n"
+        );
+        assert_eq!(diagnostics(ARTIFACT), "");
+    }
+
+    /// A field is read by its key and to its value's end: a string with an
+    /// escaped quote in it, an array, and a null.
+    #[test]
+    fn a_json_field_is_read_to_its_ends() {
+        let line = r#"{"a":"x \"y\" z","b":["test", "x"],"c":null,"d":"after"}"#;
+        assert_eq!(json_field(line, "a"), Some(r#""x \"y\" z""#));
+        assert_eq!(json_field(line, "b"), Some(r#"["test", "x"]"#));
+        assert_eq!(json_field(line, "c"), Some("null"));
+        assert_eq!(json_field(line, "e"), None);
+        assert_eq!(json_field(r#"{"a":"never closed"#, "a"), None);
+        // A key is whole: `name` is not `src_path`.
+        assert_eq!(json_field(r#"{"src_path":"x","name":"y"}"#, "name"), Some("\"y\""));
+        assert_eq!(json_unquote(r#""x \"y\" z""#).as_deref(), Some("x \"y\" z"));
+        assert_eq!(
+            json_unquote(r#""a\nb\u2026c\ud83d\ude00d\\e""#).as_deref(),
+            Some("a\nb\u{2026}c\u{1f600}d\\e")
+        );
+        assert_eq!(json_unquote("null"), None);
+        assert_eq!(json_unquote(r#""\q""#), None);
     }
 }
