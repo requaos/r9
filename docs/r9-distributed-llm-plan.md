@@ -153,7 +153,7 @@ Traditional distributed inference platforms suffer from slow startup times due t
 
 ### 4. Pure-Rust Compute Engine & Kernel Architecture
 
-The inference engine, **`r9-infer`**, is structured as a `#![no_std]` compatible userland binary compiled for Plan 9 `a.out` format.
+The inference engine, **`r9-infer`**, is structured as a `#![no_std]` compatible userland binary linked as native static ELF64 and loaded directly by the r9 kernel.
 
 #### 4.1 Subsystem Layout (`cmd/infer/`)
 ```text

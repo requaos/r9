@@ -3,7 +3,7 @@
 * **Document ID:** `PLAN-NIXCFG-02`
 * **Companion Spec:** `docs/r9-nixcfg-rebuild-plan.md` (`PLAN-NIXCFG-01`)
 * **Date:** 2026-12-09
-* **Target Crate:** `sys/src/lib/r9-nixcfg/` (compiles against `sys/src/libstd_r9/` $\rightarrow$ Plan 9 `a.out` & host `xtask`)
+* **Target Crate:** `sys/src/lib/r9-nixcfg/` (compiles against `sys/src/libstd_r9/` $\rightarrow$ native static ELF64 & host `xtask`)
 * **Safety & Dependency Contract:** `#![forbid(unsafe_code)]`, zero `libc`, zero C++ `libnixexpr`, zero `syn`/`proc-macro` runtime deps; depends strictly on `rnix`, `rowan`, and `blake3`.
 
 ---

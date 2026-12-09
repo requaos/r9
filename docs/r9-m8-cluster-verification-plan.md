@@ -11,7 +11,7 @@
   * **Phase M.5:** `sys/src/cmd/migd/`, `sys/src/cmd/migctl/`, and `ds/src/aead_pager.rs` (`AeadStageTable` + `FreezeRollbackGuard` + `MeshBeaconV1` proactive evacuation)
   * **Phase M.6:** `#G` (`port/src/devgpu.rs` + `sys/src/lib/r9-venus` `R9VENUS1` + `GRES_FLAG_VENTI_SCORE` + `rio` / `#i` surface mobility)
   * **Phase M.7:** `#V` (`port/src/vmm.rs` + `port/src/devvm.rs` + `user/r9sl` EPT/Stage-2 dirty tracking, monotonic guest clocks & `r9-waybridge` Wayland windows)
-* **Governed By:** v3.0 Agentic Developer Rules (Closed syscall table, `a.out` via `elf2aout`, `#![forbid(unsafe_code)]` in `port/`, `ds/`, `crypto/`, `xtask/`, and guest verification tools, symmetric `x86_64` + `aarch64` gates, `UNSAFE-AUDIT.md` lockstep, owner diff review on `port/src/`)
+* **Governed By:** v3.0 Agentic Developer Rules (Closed syscall table, native static ELF64 via `rust-lld`, `#![forbid(unsafe_code)]` in `port/`, `ds/`, `crypto/`, `xtask/`, and guest verification tools, symmetric `x86_64` + `aarch64` gates, `UNSAFE-AUDIT.md` lockstep, owner diff review on `port/src/`)
 
 ---
 
@@ -57,7 +57,7 @@ Our earlier repository viability audit flagged two concrete DX/CI asymmetries be
 
 Phase M.8 normalizes both cleanly inside `xtask/src/test_mig.rs`:
 * **Canonical Architecture Parser:** Accepts both `--arch x86_64` and `--arch x86-64` interchangeably (normalizing internally to `MigTargetArch::X86_64` and `MigTargetArch::Aarch64`), while providing symmetric Nix flake checks (`.#gate-mig-all-x86_64` and `.#gate-mig-all-aarch64`, keeping `.#gate-mig-all-x64` / `arm64` aliases for backward script compatibility).
-* **Self-Contained Pure-Rust `mig-initrd` Profile:** `cargo xtask test-mig` packs a pure-Rust CPIO boot archive (`r9-mig-gate.cpio`) containing `factotum.aout`, `domctl.aout`, `beacon.aout`, `discover.aout`, `r9-cc.aout`, `migd.aout`, `migctl.aout`, `mig-probe.aout`, and a minimal native Rust init runner—requiring **zero external Harvey C artifacts** for Tier 1 CI gates!
+* **Self-Contained Pure-Rust `mig-initrd` Profile:** `cargo xtask test-mig` packs a pure-Rust CPIO boot archive (`r9-mig-gate.cpio`) containing the native static ELF64 programs `factotum.elf`, `domctl.elf`, `beacon.elf`, `discover.elf`, `r9-cc.elf`, `migd.elf`, `migctl.elf`, `mig-probe.elf`, and a minimal native Rust init runner—requiring **zero external Harvey C artifacts** for Tier 1 CI gates!
 
 ---
 
@@ -968,7 +968,7 @@ To lock prevent regressions across `x86_64` and `aarch64` permanently in CI, `fl
    * Confirm `cargo xtask test` fails (`RED`) against stubbed bodies.
 2. **Step M.8b (`GREEN` — Land `xtask/src/test_mig.rs`, `sys/src/cmd/mig-probe/`, `cluster_topology.mm`, `mesh_mig_test.rc`, `run_cluster_tests.sh`, & `flake.nix`):**
    * Wire subcommands `test-mig`, `cc-exec`, `cc-put`, and `pcap-verify` into `xtask/src/main.rs`.
-   * Build `sys/src/cmd/mig-probe/` (`#![forbid(unsafe_code)]`, `libstd_r9` $\to$ `elf2aout`) for both `x86_64` and `aarch64`.
+   * Build `sys/src/cmd/mig-probe/` (`#![forbid(unsafe_code)]`, `libstd_r9` $\to$ native static ELF64 via `rust-lld`) for both `x86_64` and `aarch64`.
    * Confirm **zero `port/src/` modifications** are needed in Phase M.8 (all kernel hooks landed and owner-reviewed in Phases M.1–M.7) and verify `UNSAFE-AUDIT.md` passes `cargo xtask check` in 1:1 lockstep.
 3. **Step M.8c (`2x GREEN` — Full ADR-008 Rev 2 Milestone Sign-Off):**
    * Pass `M8-G1` (`cargo xtask check`), `M8-G2` (`cargo xtask test` `2x GREEN`), `M8-G3` (`cargo xtask test-mig` on **both** `x86_64` and `aarch64` with `--repeat 2`), and `M8-G4` (`REPEAT=2 scripts/run_cluster_tests.sh`).

@@ -6,7 +6,7 @@
   * `docs/r9-nixcfg-crate-design.md` (`PLAN-NIXCFG-02` — `sys/src/lib/r9-nixcfg/` `rnix` Evaluator & Lossless CST Emitter)
   * `docs/r9-rebuild-cmd-design.md` (`PLAN-NIXCFG-03` — `sys/src/cmd/r9-rebuild/` `r9nvram` Vault, Generation Compiler & Supervisor)
 * **Date:** 2026-12-09
-* **Target Binary:** `sys/src/cmd/inst/` (compiles via `cargo xtask std --arch <x86-64|aarch64> --program inst` against `sys/src/libstd_r9/` $\rightarrow$ Plan 9 `a.out`)
+* **Target Binary:** `sys/src/cmd/inst/` (compiles via `cargo xtask std --arch <x86-64|aarch64> --program inst` against `sys/src/libstd_r9/` $\rightarrow$ native static ELF64)
 * **Safety & Dependency Contract:** `#![forbid(unsafe_code)]` at crate root (0 new `UNSAFE-AUDIT.md` entries), zero `libc`, zero C `tree-sitter` (uses `gpui-kit` pure-Rust `syntect` Nix syntax highlighting in GUI mode), and zero imperative system mutations—`inst` strictly synthesizes `/tmp/inst-stage/{hardware,configuration}.nix` and delegates realization to `/bin/r9-rebuild install`.
 
 ---

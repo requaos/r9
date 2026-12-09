@@ -4,7 +4,7 @@
 * **Date:** 2026-12-09
 * **Status:** Proposed Architecture & Implementation Plan
 * **Target Workspace Paths:** `sys/src/lib/r9-nixcfg/`, `sys/src/cmd/r9-rebuild/`, `sys/src/cmd/inst/`, `nix/modules/`
-* **Baseline Context:** `requaos/r9` (`libstd_r9` userland -> Plan 9 `a.out`, `9P2000.aead`, `MeshCert` / `revoked.roar`, BLAKE3 Venti CAS, Snapshot Fossil `QTLEASED`, `#G` VirtIO-GPU Venus, `r9-gpui`, `#V` `r9SL`, `r9-cc`)
+* **Baseline Context:** `requaos/r9` (`libstd_r9` userland -> native static ELF64, `9P2000.aead`, `MeshCert` / `revoked.roar`, BLAKE3 Venti CAS, Snapshot Fossil `QTLEASED`, `#G` VirtIO-GPU Venus, `r9-gpui`, `#V` `r9SL`, `r9-cc`)
 * **Governed By:** v3.0 Standing Rules (Closed syscall table, `#![forbid(unsafe_code)]` across all new userland crates, zero `libc` / zero C++ `libnixexpr`, `UNSAFE-AUDIT.md` lockstep, symmetric `x86_64` and `aarch64` gates)
 
 ---
@@ -32,7 +32,7 @@ Plan r9 unifies **interactive installation**, **unattended headless provisioning
 
 ## 2. Workspace Layout & Crate Boundaries
 
-All components compile against `sys/src/libstd_r9/` (`cargo xtask std --arch <x86-64|aarch64>`) into native Plan 9 `a.out` binaries with `#![forbid(unsafe_code)]` and zero C/C++ dependencies.
+All components compile against `sys/src/libstd_r9/` (`cargo xtask std --arch <x86-64|aarch64>`) into native static ELF64 binaries with `#![forbid(unsafe_code)]` and zero C/C++ dependencies. The kernel loads the linked ELF64 directly; no binary-format conversion is involved.
 
 ```text
 sys/src/
@@ -596,6 +596,6 @@ All phases enforce `#![forbid(unsafe_code)]` and must pass **2x consecutive GREE
 
 * **Closed Syscall Table:** `0` syscalls added (`r9-nixcfg`, `r9-rebuild`, and `inst` operate strictly over standard `libstd_r9` file I/O, `/dev/sd*`, `/mnt/factotum/ctl`, `/srv`, and `#|`).
 * **Zero `unsafe` Footprint:** `#![forbid(unsafe_code)]` at crate root of `r9-nixcfg`, `r9-rebuild`, and `inst`; `0` new entries required in `UNSAFE-AUDIT.md`.
-* **Zero `libc` / Zero C++ `libnixexpr`:** Pure Rust `rnix` + `rowan` + `blake3`; compiles natively to Plan 9 `a.out` via `cargo -Zbuild-std` + `elf2aout`.
+* **Zero `libc` / Zero C++ `libnixexpr`:** Pure Rust `rnix` + `rowan` + `blake3`; compiles to native static ELF64 via `cargo -Zbuild-std` + `rust-lld`, which the kernel loads directly.
 * **128-Byte `exec` Argv Invariant:** Enforced statically during `service.manifest` generation in `r9-rebuild`.
 * **Cross-Architecture Parity:** Identical option schema, `r9nvram` binary endianness (little-endian), and `xtask` verification gates on `x86_64` and `aarch64`.

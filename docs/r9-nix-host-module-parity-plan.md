@@ -15,7 +15,7 @@
 ## 1. Architectural Purpose: Dual-Evaluator Lockstep
 
 Plan r9 evaluates `.nix` node configurations in two distinct environments:
-1. **On-Node (`sys/src/lib/r9-nixcfg/` on `libstd_r9` $\rightarrow$ Plan 9 `a.out`):** `r9-rebuild` and `cmd/inst` parse `.nix` Concrete Syntax Trees via `rnix`/`rowan` and compute the module fixpoint in safe Rust with zero C++ `libnixexpr` or `/nix/store` dependencies.
+1. **On-Node (`sys/src/lib/r9-nixcfg/` on `libstd_r9` $\rightarrow$ native static ELF64):** `r9-rebuild` and `cmd/inst` parse `.nix` Concrete Syntax Trees via `rnix`/`rowan` and compute the module fixpoint in safe Rust with zero C++ `libnixexpr` or `/nix/store` dependencies.
 2. **On-Host (`flake.nix` on Linux/macOS Developer Workstations & CI):** Operators author fleet configurations (`fleet/nodes/*.nix`), build `minimega` cluster topologies, and run `nix flake check` before pushing updates to `/n/dom/<domain>/nodes/`.
 
 Without a formal host-side `nixpkgs.lib.evalModules` option schema and an automated equivalence gate, subtle drift can creep in over time—for example, a default value (`services.venti.compression = "zstd:3"`), dynamic cross-option default (`services.gpu.headless = !config.services.desktop.enable`), or validation assertion (`E_DMZ_PRIVILEGE_LEAK`) behaving slightly differently under `nix flake check` vs. `r9-rebuild switch`.

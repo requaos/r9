@@ -38,9 +38,9 @@ Execute these five surgical tasks first to align HEAD (`900f58b`) with v3.0 and 
 | **Track P (Scoped)** | **Pure-Rust Harvey Port (No C Compilers):** Kernel devices, core libraries, and essential userland commands. **Explicitly excludes porting `6c`/`6a`/`6l` and Classic APE.** | Concurrent (3–5) | System boots Rust kernel + ported userland with Harvey C tools used strictly as bootstrap artifacts. |
 | **Phase 6** | **Storage Engine:** BLAKE3 Venti CAS (Chained-TPHT score index, full 32B verify), Fossil GFS snapshotting (Roaring mark-and-sweep GC), NVMe TRIM | Phases 3, 4, Track P | Venti dedup & collision-resistance pins green; Fossil snapshot GC verified under SMP. |
 | **Phase 7** | **Graphics:** 2D framebuffer, `devdraw`, `#G` VirtIO-GPU Venus (bits 0, 3, 4 + Capset 4), `draw(3)` host-blit bridge | Track P (`draw`/`rio`) | Hardware triangle rendered in `rio` window on QEMU. |
-| **Phase 8** | **Self-Hosting Rust Toolchain:** `rustc` + `rust-lld` + vendored APEX + `elf2aout` (zero `mmap`) | Phase 6, Track P | `r9` compiles its own kernel and core userland natively on `r9`. |
+| **Phase 8** | **Self-Hosting Rust Toolchain:** `rustc` + `rust-lld` + vendored APEX, linking native static ELF64 (zero `mmap`) | Phase 6, Track P | `r9` compiles its own kernel and core userland natively on `r9`. |
 
-**Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner ("I want to reverse my decision on only supporting `a.out` binaries, as we should execute our rust userland binaries as ELF64 natively for better metadata and debug handling"):** the `elf2aout` clause of the Phase 8 row is superseded. The kernel loads a static ELF64 natively (Phase 9's plan 09-18; Plan 9's `a.out` stays for Harvey's binaries, so the binary format is no longer `a.out` alone), so the self-hosted toolchain links ELF64 and wraps nothing. `rustc`'s whole-file metadata reads (zero `mmap`) stand.
+**Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner:** the Phase 8 row now reflects native static ELF64 userland. The kernel loads the linked ELF64 directly (Phase 9's plan 09-18), while Plan 9's `a.out` stays for Harvey's binaries; no converter or wrapper is involved. `rustc`'s whole-file metadata reads (zero `mmap`) stand.
 
 ---
 

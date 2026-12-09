@@ -3,9 +3,9 @@
 * **Series:** ADR-008 (Rev 2) Live Migration & Mesh Cluster Verification — Phase M.1 of M.8
 * **Date:** 2026-12-08
 * **Status:** Ready for Implementation (`RED` $\to$ Implement $\to$ `2x GREEN` on `x86_64` & `aarch64`)
-* **Depends On:** `port/src/virtio.rs` (`CommonCfg` / `RingMem` safe DMA arena), `sys/src/libstd_r9/` (`std` + `elf2aout`), `xtask` QEMU runner
-* **Unlocks:** Phases M.2–M.8 automated 2-node QEMU socket harness (`cargo xtask test-mig`) and 12-node Sandia `minimega` Mesh testbed (`cluster_topology.mm`) without porting Go or `miniccc` to Plan 9 `a.out`
-* **Governed By:** v3.0 Agentic Developer Rules (Closed syscall table, `a.out` via `elf2aout`, `#![forbid(unsafe_code)]` in `port/` & `sys/src/cmd/r9-cc/`, symmetric `x86_64` + `aarch64` PCI/MMIO transport parity, `UNSAFE-AUDIT.md` lockstep, **owner diff review required on `port/src/devvirtioport.rs`**)
+* **Depends On:** `port/src/virtio.rs` (`CommonCfg` / `RingMem` safe DMA arena), `sys/src/libstd_r9/` (`std` + native ELF64 toolchain), `xtask` QEMU runner
+* **Unlocks:** Phases M.2–M.8 automated 2-node QEMU socket harness (`cargo xtask test-mig`) and 12-node Sandia `minimega` Mesh testbed (`cluster_topology.mm`) without porting Go or `miniccc` to r9 userland
+* **Governed By:** v3.0 Agentic Developer Rules (Closed syscall table, native static ELF64 via `rust-lld`, `#![forbid(unsafe_code)]` in `port/` & `sys/src/cmd/r9-cc/`, symmetric `x86_64` + `aarch64` PCI/MMIO transport parity, `UNSAFE-AUDIT.md` lockstep, **owner diff review required on `port/src/devvirtioport.rs`**)
 
 ---
 
@@ -13,7 +13,7 @@
 
 Both the **12-node Mesh Permissions Testbed** (`da01`, `fossil01`, `venti01..03`, `cpu01..06`, `term01..02`) and the **ADR-008 Live Migration Harness** orchestrate multi-VM cluster actions out-of-band so test control traffic never perturbs in-band `/net/mesh` `9P2000.aead` timings, packet captures (`pcap`), or `revoked.roar` fault-injection tests.
 
-Sandia `minimega` injects out-of-band guest commands, staged test scripts, and file artifacts through a VirtIO Console Multiport device (`virtio-serial-pci` on `x86_64` `q35`, `virtio-serial-device` / `virtio-serial-pci` on `aarch64` `virt`) carrying a named port (`org.sandia.minimega.cc` or `cc`). Historically, guests ran `miniccc` (a monolithic Go agent). Porting Go's runtime to Plan r9 `a.out` violates binary minimalism and duplicates `sys/src/libstd_r9/`.
+Sandia `minimega` injects out-of-band guest commands, staged test scripts, and file artifacts through a VirtIO Console Multiport device (`virtio-serial-pci` on `x86_64` `q35`, `virtio-serial-device` / `virtio-serial-pci` on `aarch64` `virt`) carrying a named port (`org.sandia.minimega.cc` or `cc`). Historically, guests ran `miniccc` (a monolithic Go agent). Porting Go's runtime to Plan r9 violates binary minimalism and duplicates `sys/src/libstd_r9/`; the pure-Rust responder is linked as native static ELF64 instead.
 
 Phase M.1 delivers a zero-`unsafe`, two-part pure-Rust stack:
 
@@ -45,7 +45,7 @@ Phase M.1 delivers a zero-`unsafe`, two-part pure-Rust stack:
     │     /dev/virtio-ports/<port_N>
     └── Ring-buffered blocking Read + chunked DMA Write + host-open EOF/flow-control
     ▼
-  [Userspace: /bin/r9-cc (libstd_r9 -> elf2aout -> Plan 9 a.out)]
+  [Userspace: /bin/r9-cc (libstd_r9 -> rust-lld -> native static ELF64)]
     ├── Auto-detects wire framing per message:
     │     • 0x4D 'M' ("MMCC"): Binary 20-byte header + TLV payload
     │     • 0x7B '{' (NDJSON): Line-delimited JSON for direct xtask socket gates
@@ -1194,7 +1194,7 @@ fn main() {
    cargo xtask std --arch x86-64 --program r9-cc
    cargo xtask std --arch aarch64 --program r9-cc
    ```
-   compiles `sys/src/cmd/r9-cc/` against `sys/src/libstd_r9/`, links via `rust-lld`, and converts the static binary via `xtask/src/elf2aout.rs` into `target/std/{x86_64,aarch64}/r9-cc.aout` installed at `/bin/r9-cc` inside `r9-bootproto.cpio`.
+   compiles `sys/src/cmd/r9-cc/` against `sys/src/libstd_r9/` and links native static ELF64 via `rust-lld`, producing `target/std/{x86_64,aarch64}/r9-cc.elf` installed directly at `/bin/r9-cc` inside `r9-bootproto.cpio`.
 2. **Early Boot Binding (`/rc/bin/cpurc` & `/rc/bin/termrc`):**
    ```rc
    # Bind VirtIO Multiport Console (#P) if present and launch out-of-band cluster responder
@@ -1229,7 +1229,7 @@ Because `devvirtioport.rs` aliases `org.sandia.minimega.cc` $\to$ `/dev/virtio-p
 2. **Step M.1b (Kernel Driver & Owner Diff Review):**
    * Wire `VirtioPortController` into `port/src/devvirtioport.rs`, register `#P` in `port/src/dev.rs`, and hook PCI/MMIO device ID `3` discovery in `{x86_64,aarch64}` VirtIO bus enumeration.
    * **Pause for mandatory owner diff review on `port/src/` changes** and verify `UNSAFE-AUDIT.md` remains untouched (zero new `unsafe` blocks).
-3. **Step M.1c (`r9-cc` `a.out` Build & Symmetric QEMU Gate — `2x GREEN`):**
+3. **Step M.1c (`r9-cc` Native ELF64 Build & Symmetric QEMU Gate — `2x GREEN`):**
    * Add `xtask/src/test_cc.rs` (`cargo xtask test-cc --arch x86-64` and `--arch aarch64`) and Nix check derivations `.#gate-r9-cc-x64` and `.#gate-r9-cc-arm64` in `flake.nix`.
 
 ### Mandatory Exit Gate Matrix
@@ -1249,5 +1249,5 @@ Because `devvirtioport.rs` aliases `org.sandia.minimega.cc` $\to$ `/dev/virtio-p
 * `port/src/virtio_pci.rs` & `port/src/virtio_mmio.rs` *(Match VirtIO Device ID `3` — owner diff review required)*
 * `sys/src/cmd/r9-cc/Cargo.toml` *(New — zero external crate deps)*
 * `sys/src/cmd/r9-cc/src/{main.rs,wire.rs,exec_r9.rs}` *(New — `#![forbid(unsafe_code)]`)*
-* `xtask/src/{std_build.rs,test_cc.rs,main.rs}` *(Register `r9-cc` `elf2aout` target + `test-cc` QEMU socket harness)*
+* `xtask/src/{std_build.rs,test_cc.rs,main.rs}` *(Register `r9-cc` native-ELF64 target + `test-cc` QEMU socket harness)*
 * `flake.nix` *(Add `.#gate-r9-cc-x64` and `.#gate-r9-cc-arm64`)*

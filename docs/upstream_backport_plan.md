@@ -1,6 +1,6 @@
 # Upstream Backport Implementation Plan (`r9os/r9` -> `requaos/r9`)
 
-**Target Repository:** `requaos/r9` (v3.0 baseline: early 2-CPU SMP, `libstd_r9`, `a.out`-only userland)  
+**Target Repository:** `requaos/r9` (early 2-CPU SMP, `libstd_r9`, native static ELF64 r9 userland; Plan 9 `a.out` remains for Harvey compatibility)
 **Donor Reference:** `r9os/r9` (`main` @ `b9728df`)  
 **Scope:** Cherry-pick and adapt three targeted ergonomics and hygiene wins from upstream `r9os/r9` without regressing `requaos/r9` architectural invariants.
 
@@ -12,7 +12,7 @@ Before touching any module in `requaos/r9`, all three backports must conform to 
 
 1. **Strict `unsafe` Containment:** `port/` enforces `#![forbid(unsafe_code)]` on every module except its two audited floors (`globalalloc` and `mcslock`). None of these three features require new `unsafe` blocks in `port/`. Any hardware UART/CSR touch stays in `x86_64/`, `aarch64/`, or `riscv64/` behind `// SAFETY:` comments reconciled in `UNSAFE-AUDIT.md`.
 2. **2-CPU SMP Readiness (`-smp 2`):** All locking designs must hold up under real multi-core concurrency on QEMU `q35` (`x86_64`) and `virt` (`aarch64`) without single-CPU assumptions or spin-deadlocks across IRQ boundaries.
-3. **No Upstream Drift:** Do **not** pull upstream's ELF loader (`elftest`), `#![no_std]` `r9-libc` bump allocator, or `R9_USER_BIN` `include_bytes!` kernel embedding. Userland remains strictly Plan 9 `a.out` built via `cargo xtask std` + `elf2aout` and Harvey image manifests.
+3. **No Upstream Drift:** Do **not** replace r9's native ELF64 loader with upstream's (`elftest`), or pull the `#![no_std]` `r9-libc` bump allocator or `R9_USER_BIN` `include_bytes!` kernel embedding. r9 userland is native static ELF64 built via `cargo xtask std` + `rust-lld`; Plan 9 `a.out` remains supported for Harvey binaries.
 4. **Verification Discipline:** Follow `RED -> Implement -> 2x GREEN` across `cargo xtask check`, `cargo xtask test`, and `cargo xtask boot-test` (`-smp 2`).
 
 ---
@@ -126,7 +126,7 @@ pub type ProcText = KStr<32>;
   * On `Proc::new()` / `init`: initialize to `KStr::from_str_trunc("*init*")` or empty.
   * On `rfork(RFPROC)`: `ProcText` derives `Copy`, so child process inheritance is a trivial 33-byte struct copy with zero allocator calls.
 * `port/src/exec.rs` (and `*/src/exec.rs` if arch-split):
-  * On successful `a.out` header validation during `sys_exec`, update `proc.text.kstrcpy_lossy_basename(path_bytes)` after the point of no return.
+  * On successful executable-image validation (Plan 9 `a.out` or native ELF64) during `sys_exec`, update `proc.text.kstrcpy_lossy_basename(path_bytes)` after the point of no return.
 * `port/src/devproc.rs`:
   * Update `/proc/<pid>/status` formatting (`StatWriter` / status text formatter, which formats the fixed 28-column Plan 9 process name slot) to read `proc.text.as_str()` directly without cloning a `String`.
 
@@ -145,7 +145,7 @@ pub type ProcText = KStr<32>;
 ### 3.1 Upstream Context & Problem Statement
 In `r9os/r9`, every Rust userland tool (`user/echo`, `user/sleep`, `user/factor`, `user/sh`) separates its pure parsing, tokenization, and state-machine logic into a library target (`lib.rs`) that compiles and runs `cargo test` natively on the developer's host OS (Linux/macOS), while `main.rs` remains a thin OS wrapper performing syscalls and descriptor I/O.
 
-In `requaos/r9`, we already have real `std` support via `sys/src/libstd_r9` (`cargo xtask std` -> `x86_64-unknown-r9.json` + `elf2aout`), and **Track P** will port Harvey's core userland utilities (`rc` helpers, text filters, `cmd/beacon`, `cmd/discover`, etc.) to idiomatic Rust. However:
+In `requaos/r9`, we already have real `std` support via `sys/src/libstd_r9` (`cargo xtask std` -> `x86_64-unknown-r9.json` + native static ELF64), and **Track P** will port Harvey's core userland utilities (`rc` helpers, text filters, `cmd/beacon`, `cmd/discover`, etc.) to idiomatic Rust. However:
 * Booting QEMU + Harvey initrd to test edge cases in `rc` quoting, `DiscoveryBeaconV2` wire parsing, or Plan 9 command flag parsing (`ARGBEGIN`/`ARGEND` equivalents) takes seconds per iteration.
 * Directly importing raw Plan 9 `/net` or `#c` paths inside algorithmic code couples business logic to the `r9` target, blocking native `cargo test` execution on the host.
 
@@ -174,11 +174,11 @@ user/<tool>/                 (or sys/src/cmd/<tool>/ per manifest convention)
    * **`rc`-Style Quoting & `tokenize`:** Single-quote lexical splitting (`'foo''bar'` -> `foo'bar`) and `%q` quoting used across Plan 9 control files (`/net/tcp/*/ctl`, `/srv`, `Waitmsg`, `factotum` key tuples).
 3. **`xtask` Integration:**
    * Exclude `user/*` from bare-metal kernel target specs (matching upstream's workspace exclusion rule so kernel `--target aarch64-unknown-none` builds never touch `std` user crates).
-   * Extend `cargo xtask test` with a `test-user` leg (or include `user/cmdlib` + `user/*` `--lib` targets directly in `cargo xtask test`) so every PR runs host unit tests on all userland library cores before building `x86_64-unknown-r9` `a.out` images via `cargo xtask std`.
+   * Extend `cargo xtask test` with a `test-user` leg (or include `user/cmdlib` + `user/*` `--lib` targets directly in `cargo xtask test`) so every PR runs host unit tests on all userland library cores before building `x86_64-unknown-r9` native ELF64 images via `cargo xtask std`.
 
 ### 3.3 Pilot Targets in `requaos/r9`
 1. **`user/cmdlib`:** Build and host-test `ArgParser` (`ARGBEGIN` semantics) and `tokenize` / `quote_rc` (`Waitmsg` & ctl-file tokenizer).
-2. **Existing `rhello` / First Track P Utility (e.g., `echo` or `factor` / `cmd/beacon` parser):** Refactor into `src/lib.rs` + `src/main.rs`, register in `xtask/manifests/amd64/chain.toml`, verify `< 50 ms` host `cargo test` execution AND end-to-end execution as a Plan 9 `a.out` inside QEMU via `cargo xtask std` + `boot-test`.
+2. **Existing `rhello` / First Track P Utility (e.g., `echo` or `factor` / `cmd/beacon` parser):** Refactor into `src/lib.rs` + `src/main.rs`, register in `xtask/manifests/amd64/chain.toml`, verify `< 50 ms` host `cargo test` execution AND end-to-end execution as native static ELF64 inside QEMU via `cargo xtask std` + `boot-test`.
 
 ---
 

@@ -15,7 +15,7 @@
 | **Memory Isolation** | Software RAM encryption on `#PF` (`cryptpage.rs`, `ShadowFrame`, `ymm0-ymm5` asm, `PKEYs`) | **Dropped.** Standard hardware MMU isolation (`CR3`/`TTBR0`/`satp` + PTE `RO`/`RW`) uniformly across `x86_64`, `aarch64`, and `riscv64`. |
 | **9P `FidTable`** | `FlattenedTphtShard<u32, FidEntry>` with `TinyPtr` | **Sharded Generational Slab** (`FidShard` with direct slot indexing + `RoaringBitmap` active/reclaimed sets). Zero bucket clustering; deterministic allocation. |
 | **SMP Bring-Up** | Deferred to `Milestone S` (after Phase 3 & Track P) | **Pulled forward to Phase 3.** Minimal 2-CPU SMP (`q35 -smp 2`, `virt -smp 2`) lands *before* distributed 9P extensions and storage. |
-| **Native Toolchain** | Port `6c`/`6a`/`6l` to Rust + dual Classic APE / APEX | **`rustc` + `rust-lld` + vendored APEX + `elf2aout`** as primary native toolchain. Harvey C compilers remain a bootstrap/compatibility layer only (no Rust rewrite). |
+| **Native Toolchain** | Port `6c`/`6a`/`6l` to Rust + dual Classic APE / APEX | **`rustc` + `rust-lld` + vendored APEX** as primary native toolchain, linking r9 userland as native static ELF64. Harvey C compilers remain a bootstrap/compatibility layer only (no Rust rewrite). |
 | **`ds/` Unsafe Policy** | Contradictory (`forbid` vs. `tpht` exception) | **Per-module `#![forbid(unsafe_code)]` layout** matching commit `25af196`. Only `ds/src/tpht/` (and one reserved Roaring SIMD module) permits audited `unsafe`. `crypto/` is crate-wide `#![forbid(unsafe_code)]`; `port/` is per-module forbid with the three named floor modules `globalalloc`, `mcslock` and `devip_waker` (corrected 2026-11-25, Phase 5 CORR-05 / owner D-02 — this row's earlier wording named `port/` crate-wide). |
 
 ### Impact Summary: Dropping Software Cryptographic Memory
@@ -29,8 +29,8 @@
 
 ### Unchanged Non-Negotiable Invariants
 
-* **Binary Format:** Plan 9 `a.out` exclusively (static ELF emitted by `rust-lld` is converted via in-tree `elf2aout`).
-  **Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner ("I want to reverse my decision on only supporting `a.out` binaries, as we should execute our rust userland binaries as ELF64 natively for better metadata and debug handling"):** the kernel loads a static ELF64 itself, beside Plan 9's `a.out` — any static executable, by its program headers, each load with exactly its own permission — and nothing converts it: the in-tree converter is deleted (Phase 9's plan 09-18, `09-18-SUMMARY.md`). Harvey's `a.out` binaries are unchanged by it, the closed syscall table is untouched, and what needs a program interpreter, a dynamic section or a thread pointer is refused by name. The same amendment covers the Native Toolchain row's `elf2aout` (the table above, in this section), the tree listing's (section 2), and section 7's item 3.
+* **Binary Format:** r9-built userland is **native static ELF64**. The kernel loads it directly by its program headers, each load with exactly its own permission; no converter is involved. Plan 9 `a.out` remains supported for Harvey's binaries. Images needing a program interpreter, a dynamic section or a thread pointer are refused by name.
+  **Decision record (2026-12-06 — Phase 9's `09-CONTEXT.md` D-21):** the owner reversed the earlier `a.out`-only rule for Rust userland; plan 09-18 implemented native ELF64 loading and deleted the in-tree converter (`09-18-SUMMARY.md`). The closed syscall table is untouched.
 * **Closed Syscall Table:** No POSIX `mmap`, `ioctl`, or `io_uring` syscalls. Shared rings and GPU transport are exposed as synthetic file trees (`#M`, `#G`) and `segattach`.
 * **Multi-Architecture Parity:** Portable kernel logic lives strictly in `port/`; architecture crates (`x86_64/`, `aarch64/`, `riscv64/`) implement clean traits without leaking x86-only assumptions into `port/`.
 * **Single Source of Truth:** Planning, Nix composition, and CI gate legs live in `requaos/r9` (`gates/`, `nix/`, `.planning/`).
@@ -55,7 +55,7 @@ r9/
 ├── aarch64/        # Audited unsafe (deny undocumented_unsafe_blocks) — PSCI CPU_ON, GICv2/v3 IPI, MMU, traps
 ├── riscv64/        # Audited unsafe — SBI HSM, PLIC/CLINT, MMU, typed MMIO
 ├── sys/include/    # Generated ABI headers (e.g., rfork.h from port::rfork)
-├── xtask/          # Build, host tests, test-9p, boot-test, ureg-check, elf2aout
+├── xtask/          # Build, host tests, test-9p, boot-test, ureg-check, native ELF64, symbolize
 ├── gates/ & nix/   # Relocated Harvey-composed boot/net/auth/rio gate legs
 └── UNSAFE-AUDIT.md # Mandatory ledger for every unsafe block in ds/src/tpht/ and arch crates
 ```
@@ -308,7 +308,7 @@ Pulling minimal 2-CPU SMP ahead of distributed 9P, Track P, and storage ensures 
 * **Primary Native Toolchain (Phase 8):**
   1. **`rustc` + `rust-lld`:** Primary compiler and linker. `rustc`'s metadata loader uses whole-file reads (zero `mmap` dependency).
   2. **APEX (vendored):** Musl-based ANSI C runtime over Plan 9 syscalls for LLVM/C++ tooling.
-  3. **`elf2aout`:** In-tree converter wrapping static ELF output into Plan 9 `a.out`.
+  3. **Native static ELF64:** `rust-lld` links the image the kernel loads directly; no converter or wrapper follows it.
   4. **Harvey C Compilers (`6c`/`6a`/`6l`) & Classic APE:** Retained strictly as a bootstrap/compatibility binary layer; **removed from Track P Rust porting scope**.
 
-**Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner:** item 3 is superseded. The converter is deleted, and the self-hosted toolchain of Phase 15 links the static ELF64 the kernel loads itself (section 1's dated note); items 1, 2 and 4 are not touched by it.
+**Amended 2026-12-06 — Phase 9's `09-CONTEXT.md` D-21, the owner:** item 3 records the native-ELF64 toolchain introduced by plan 09-18; items 1, 2 and 4 are not touched by it.

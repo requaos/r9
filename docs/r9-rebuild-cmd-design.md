@@ -5,7 +5,7 @@
   * `docs/r9-nixcfg-rebuild-plan.md` (`PLAN-NIXCFG-01` — Option Reference & Pipeline Overview)
   * `docs/r9-nixcfg-crate-design.md` (`PLAN-NIXCFG-02` — `sys/src/lib/r9-nixcfg/` Evaluator & Lossless CST Emitter)
 * **Date:** 2026-12-09
-* **Target Binary:** `sys/src/cmd/r9-rebuild/` (compiles via `cargo xtask std --arch <x86-64|aarch64> --program r9-rebuild` against `sys/src/libstd_r9/` $\rightarrow$ Plan 9 `a.out`)
+* **Target Binary:** `sys/src/cmd/r9-rebuild/` (compiles via `cargo xtask std --arch <x86-64|aarch64> --program r9-rebuild` against `sys/src/libstd_r9/` $\rightarrow$ native static ELF64)
 * **Safety & Dependency Contract:** `#![forbid(unsafe_code)]` across all modules (0 new `UNSAFE-AUDIT.md` entries; `rfork(RFNOLEGACY)` / `/proc/self/ctl` hardening via standard file I/O), RFC 8439 ChaCha20 (32-bit block counter, 96-bit nonce) + Keyed BLAKE3 MAC matching `crypto/` (`9P2000.aead` D-05..D-08), zero Poly1305, zero `libc`, and strict enforcement of Plan r9's $\le 96$-byte safe `exec` `argv` element ceiling.
 
 ---

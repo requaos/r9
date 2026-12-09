@@ -4,7 +4,7 @@
 * **Series:** Plan r9 Graphical Architecture (`r9-gpui` + `gpui-kit` + `#G` VirtIO-GPU Venus)
 * **Sequel To:** `r9-gpui-2-rio-plan.md` (Phase GPUI.2 — `sys/src/cmd/rio/`)
 * **Target Workspace Paths:** `sys/src/cmd/vdbar/`, `sys/src/cmd/rio/src/{vdesk.rs, remote_rio.rs, wsys.rs}`
-* **Governed By:** Plan r9 v3.1 Invariants (Closed syscall table, `#![forbid(unsafe_code)]` in userland & `port/`, Plan 9 `a.out` via `libstd_r9` + `elf2aout`, `RFNOLEGACY` enforcement, symmetric `x86_64` & `aarch64` parity)
+* **Governed By:** Plan r9 v3.1 Invariants (Closed syscall table, `#![forbid(unsafe_code)]` in userland & `port/`, native static ELF64 via `libstd_r9` + `rust-lld`, `RFNOLEGACY` enforcement, symmetric `x86_64` & `aarch64` parity)
 
 ---
 
@@ -1901,7 +1901,7 @@ acme &
 
 ### 9.1 `xtask` Build Targets
 
-Add `vdbar` to the standard userland `a.out` manifest in `xtask/src/std_programs.rs`:
+Add `vdbar` to the standard userland native-ELF64 build registration in `xtask/src/std_programs.rs`:
 
 ```bash
 cargo xtask std --arch x86-64 --program rio

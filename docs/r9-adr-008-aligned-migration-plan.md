@@ -4,7 +4,7 @@
 * **Status:** Aligned & Proposed (Supersedes ADR-008 Draft v1; scheduled post-Phase 7 & Mesh/9P2000.aead consolidation)
 * **Milestone Target:** Post-Phase 7 (`#G` Venus + `r9-gpui`/`rio`), Mesh Discovery (`cmd/beacon` + `cmd/discover`), and `#V` (`devvm.rs` / `user/r9sl`)
 * **Baseline Context:** `requaos/r9` v3.1 (`9P2000.aead` RFC 9200, Mesh Service Discovery v1, `r9-venus` / `r9-gpui`, `r9SL` `#V`)
-* **Governed By:** v3.0 Agentic Developer Rules (Closed syscall table, `a.out` via `elf2aout`, `#![forbid(unsafe_code)]` in `port/`, `ds/`, and `crypto/`, symmetric `x86_64` + `aarch64` gates, `UNSAFE-AUDIT.md` lockstep, owner diff review on `port/src/`)
+* **Governed By:** v3.0 Agentic Developer Rules (Closed syscall table, native static ELF64 via `rust-lld`, `#![forbid(unsafe_code)]` in `port/`, `ds/`, and `crypto/`, symmetric `x86_64` + `aarch64` gates, `UNSAFE-AUDIT.md` lockstep, owner diff review on `port/src/`)
 
 ---
 
@@ -34,7 +34,7 @@ Reviewing the original ADR-008 draft against our finalized **9P2000.aead RFC**, 
 
   [Source Node: NodeId_A (cpu01 / gpu01)]                 [Target Node: NodeId_B (cpu02 / gpu02)]
   ┌─────────────────────────────────────────┐             ┌─────────────────────────────────────────┐
-  │ user/migd (a.out, RFNOLEGACY-aware)     │             │ user/migd (discovered via MeshBeaconV1) │
+  │ user/migd (ELF64, RFNOLEGACY-aware)     │             │ user/migd (discovered via MeshBeaconV1) │
   │  ├── #p: /proc/<pid>/{ctl,dirty,ns,fd}  │             │  ├── Pre-stages BackingStore slots      │
   │  ├── #G: /dev/gpu/<ctx>/{ctl,state.bin} │             │  ├── ds/aead_pager.rs (Lazy #PF Decrypt)│
   │  │       + r9-venus "R9VR" shadow log   │             │  ├── #G: Replays "R9VR" + Venti scores  │
@@ -227,7 +227,7 @@ Because `user/r9sl` is a pure-Rust `libstd_r9` userspace process whose 4 GB gues
 
 Preserved and tightened from ADR-008 v1 to power the **12-node Mesh Verification Harness** without Go `miniccc`:
 * **Kernel Transport (`port/src/devvirtioport.rs`):** Safe `#![forbid(unsafe_code)]` VirtIO Multiport Console driver built on `port/src/virtio.rs`'s `CommonCfg`/`RingMem` index-arena idiom, exposing named host-to-guest ports at `/dev/virtio-ports/<name>` (specifically `/dev/virtio-ports/cc`).
-* **Userspace Daemon (`sys/src/cmd/r9-cc/`):** Pure-Rust `libstd_r9` binary (`#![forbid(unsafe_code)]`, compiled via `rustc` + `rust-lld` + `elf2aout`).
+* **Userspace Daemon (`sys/src/cmd/r9-cc/`):** Pure-Rust `libstd_r9` binary (`#![forbid(unsafe_code)]`, compiled and linked as native static ELF64 via `rustc` + `rust-lld`).
   * Speaks minimega `vm cc` length-prefixed TLV packets **and** newline-delimited JSON frames (for standalone `cargo xtask test-mig` 2-node QEMU socket runs without requiring a full minimega host daemon).
   * Rejects `../` path traversal, stages `vm cc copy` files under `/tmp/miniccc/files/`, spills commands $> 96$ bytes to `/tmp/miniccc/cmd_<id>.rc` (respecting `r9`'s 128-byte per-arg `exec` limit), and runs with clean namespace inheritance so `vm cc cpu01 exec rc -c /sys/src/tests/mesh_mig_test.rc` works identically across `x86_64` and `aarch64`.
 
@@ -272,7 +272,7 @@ Source migd (NodeId_A)                   Target migd (NodeId_B)                 
 
 | Phase | Subsystem | Target Path(s) | Safety & Architecture Contract | Owner Diff Review? |
 |---|---|---|---|---|
-| **M.1** | `r9-cc` & VirtIO Console Port | `port/src/devvirtioport.rs`, `sys/src/cmd/r9-cc/` | `#![forbid(unsafe_code)]` (`CommonCfg`/`RingMem`); `a.out` on `x86_64` + `aarch64` | **Yes** (`devvirtioport.rs` in `port/src/`) |
+| **M.1** | `r9-cc` & VirtIO Console Port | `port/src/devvirtioport.rs`, `sys/src/cmd/r9-cc/` | `#![forbid(unsafe_code)]` (`CommonCfg`/`RingMem`); native static ELF64 on `x86_64` + `aarch64` | **Yes** (`devvirtioport.rs` in `port/src/`) |
 | **M.2** | Safe `EXT_OBINARY` Migration Wire Codecs | `port/src/migration_wire.rs` | `#![forbid(unsafe_code)]`; 64B headers, bounds-checked LE codecs | **Yes** (`port/src/`) |
 | **M.3** | `#p` Dirty Tracking, Freeze & SMP Shootdown | `port/src/devproc.rs`, `{x86_64,aarch64}/src/mmu.rs` | `port/` `#![forbid(unsafe_code)]`; symmetric `x86_64` + `aarch64` shootdown audited in `UNSAFE-AUDIT.md` | **Yes** (`devproc.rs` in `port/src/`) |
 | **M.4** | Revoke-Free `Treclaim(LIVE_SWAP)` & `ClientSet` | `port/src/lease.rs`, `port/src/reclaim_batch.rs`, `port/src/exportfs.rs` | `#![forbid(unsafe_code)]`; sorted 2PL over `ds/src/slab.rs` shards + `LeaseRecord` TPHT | **Yes** (`port/src/`) |
