@@ -134,7 +134,7 @@ where
 /// a note — is an `Err` from it (plan 09-13); until then its joiner waited
 /// for good.
 fn join<T>(handle: thread::JoinHandle<T>) -> Result<T, String> {
-    handle.join().map_err(|_| "the thread panicked".to_string())
+    handle.join().map_err(|_| "the thread ended without its last step".to_string())
 }
 
 /// Stack each level takes: 64 bytes of its own frame, never optimised
@@ -566,11 +566,13 @@ fn victim(what: &str) -> Result<usize, String> {
 /// A thread that panics dies alone — the profile aborts it, and on r9 a
 /// thread is a process — and its join ANSWERS: an `Err`, a panicked
 /// thread's answer on every platform.  The thread's message is taken by a
-/// hook for the check's length: the std gate's wire must carry no `panic`
-/// (its net is the bare word), and the kernel's line names the abort, by
-/// the pid printed before it.  The hook is the family's — one static, the
-/// memory shared — and is taken back once the join has answered.
-fn join_panic() -> R {
+/// hook for the check's length, and this check's own lines say `abort`
+/// where they would say `panic`: the std gate's net is the bare word
+/// `panic`, and it reads it out of `panicking` too.  The kernel's line
+/// names the abort, by the pid printed before it.  The hook is the
+/// family's — one static, the memory shared — and is taken back once the
+/// join has answered.
+fn join_abort() -> R {
     use std::sync::mpsc;
     let (told_pid, pid) = mpsc::channel();
     let (go, go_ahead) = mpsc::channel();
@@ -586,11 +588,11 @@ fn join_panic() -> R {
             return Err(what);
         }
     };
-    let pid = pid.recv().map_err(|_| "the panicking thread never told its pid".to_owned())?;
-    println!("thrtest: the panicking thread is pid {pid}");
-    go.send(()).map_err(|_| "the panicking thread is gone before its go-ahead".to_owned())?;
+    let pid = pid.recv().map_err(|_| "the aborting thread never told its pid".to_owned())?;
+    println!("thrtest: the aborting thread is pid {pid}");
+    go.send(()).map_err(|_| "the aborting thread is gone before its go-ahead".to_owned())?;
     let joined = match handle.join() {
-        Ok(()) => Err("the join said Ok of a thread that panicked".to_owned()),
+        Ok(()) => Err("the join said Ok of a thread that aborted".to_owned()),
         Err(payload) => Ok(payload),
     };
     drop(std::panic::take_hook());
@@ -734,7 +736,7 @@ fn main() {
         ("parallelism", parallelism),
         ("sysstat-reset", sysstat_reset),
         ("guard-death", guard_death),
-        ("join-panic", join_panic),
+        ("join-abort", join_abort),
         ("join-guard", join_guard),
         ("join-kill", join_kill),
         ("exit-ends-threads", exit_ends_threads),

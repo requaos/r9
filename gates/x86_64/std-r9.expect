@@ -747,12 +747,16 @@ stage thr-guard-ok {thrtest: ok guard-death}
 # that died without its last step — a panic aborts it, its guard page
 # kills it, a kill note ends it — is an `Err` to the join that waited for
 # it (until the plan, the joiner waited for good), and the kernel names
-# each end by the pid the program printed the line before.  The panicking
-# thread's own message is taken by a hook: this gate's net is the bare
-# word `panic`.
-set panic_pid [stage_take thr-panic-pid {thrtest: the panicking thread is pid ([0-9]+)\r}]
-stage thr-panic-aborted "process $panic_pid exited: \"rust: abort\""
-stage thr-join-panic {thrtest: ok join-panic\r}
+# each end by the pid the program printed the line before.  The aborting
+# thread's own message is taken by a hook, and the program's lines say
+# `abort`, not `panic`: this gate's net is the bare word `panic`, it reads
+# the word out of `panicking`, and an `expect_before` pattern wins over a
+# stage's own even when the stage's starts earlier in the buffer (both
+# measured, p9-13/net/net.tcl; the first run of these stages died on
+# `the panicking thread is pid`, p9-13/std-gate-s3-kvm.log).
+set abort_pid [stage_take thr-abort-pid {thrtest: the aborting thread is pid ([0-9]+)\r}]
+stage thr-abort-exited "process $abort_pid exited: \"rust: abort\""
+stage thr-join-abort {thrtest: ok join-abort\r}
 set join_guard_pid [stage_take thr-join-guard-pid {thrtest: the join's guard thread is pid ([0-9]+)\r}]
 stage thr-join-guard-kill "user fault: unresolvable addr=0x\[0-9a-f\]+ pc=0x\[0-9a-f\]+ write to a read-only segment pid=$join_guard_pid name=thrtest"
 stage thr-join-guard-dead "process $join_guard_pid exited: \"fault\""
