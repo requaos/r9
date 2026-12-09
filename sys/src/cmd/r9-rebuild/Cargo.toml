@@ -1,0 +1,19 @@
+[package]
+name = "r9-rebuild"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Host-only computational core of Plan r9 r9-rebuild"
+
+# Standalone workspace — never a member of the kernel workspace.
+[workspace]
+
+[dependencies]
+r9-nixcfg = { path = "../../lib/r9-nixcfg" }
+crypto = { path = "../../../../crypto", default-features = false }
+blake3 = { version = "=1.8.7", default-features = false, features = ["std", "pure"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
