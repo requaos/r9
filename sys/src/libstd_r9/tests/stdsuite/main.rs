@@ -15,3 +15,4 @@
 //! D-10): two processors, `/tmp` a `ramfs`, the loopback addressed.
 
 mod harness;
+mod pal;
