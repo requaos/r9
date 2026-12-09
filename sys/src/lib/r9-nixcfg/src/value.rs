@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -60,6 +61,58 @@ pub enum NixCallable {
     },
 }
 
+/// A deferred attribute value.  Module bodies are built as trees of thunks so
+/// that collecting `config.services.gpu.enable` never forces an unrelated
+/// sibling such as `services.venti.arenas` (and never turns a legitimate
+/// lazy cross-reference into a false cycle).
+pub struct Thunk {
+    pub label: String,
+    pub state: RefCell<ThunkState>,
+}
+
+pub enum ThunkState {
+    Pending(ThunkExpr),
+    Evaluating,
+    Done(NixValue),
+    Failed(NixCfgError),
+}
+
+/// The immutable expression context a pending thunk needs in order to be
+/// forced.  It is deliberately acyclic: plain attribute sets capture their
+/// outer environment, and `let`/`rec` bindings are resolved in dependency
+/// order before the body's thunks are built.
+pub struct ThunkExpr {
+    pub file: SharedSource,
+    pub node: rnix::SyntaxNode,
+    pub env: crate::eval::Env,
+}
+
+pub type ThunkRef = Rc<Thunk>;
+
+impl Thunk {
+    pub fn new_expr(
+        file: SharedSource,
+        node: rnix::SyntaxNode,
+        env: crate::eval::Env,
+        label: impl Into<String>,
+    ) -> ThunkRef {
+        Rc::new(Self {
+            label: label.into(),
+            state: RefCell::new(ThunkState::Pending(ThunkExpr { file, node, env })),
+        })
+    }
+
+    pub fn new_value(value: NixValue, label: impl Into<String>) -> ThunkRef {
+        Rc::new(Self { label: label.into(), state: RefCell::new(ThunkState::Done(value)) })
+    }
+}
+
+impl std::fmt::Debug for Thunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<thunk {}>", self.label)
+    }
+}
+
 #[derive(Clone)]
 pub enum NixValue {
     Null,
@@ -76,6 +129,8 @@ pub enum NixValue {
     ConfigView {
         prefix: AttrPath,
     },
+    /// A deferred expression value (see [`Thunk`]).
+    Thunk(ThunkRef),
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +152,7 @@ impl std::fmt::Debug for NixValue {
             Self::Combinator(c) => write!(f, "combinator({c:?})"),
             Self::Callable(_) => write!(f, "<function>"),
             Self::ConfigView { prefix } => write!(f, "<config.{}>", prefix.join(".")),
+            Self::Thunk(t) => write!(f, "<thunk {}>", t.label),
         }
     }
 }
@@ -114,6 +170,7 @@ impl NixValue {
             Self::Combinator(_) => "module-combinator",
             Self::Callable(_) => "function",
             Self::ConfigView { .. } => "config-attrset",
+            Self::Thunk(_) => "thunk",
         }
     }
 
@@ -136,6 +193,7 @@ impl NixValue {
                     && a.iter()
                         .all(|(k, va)| b.get(k).is_some_and(|vb| va.value.deep_eq(&vb.value)))
             }
+            (Self::Thunk(a), Self::Thunk(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }

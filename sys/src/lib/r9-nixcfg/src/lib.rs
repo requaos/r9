@@ -8,15 +8,21 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod eval;
 pub mod imports;
 pub mod parser;
 pub mod value;
 
 pub use error::{NixCfgError, SourceSpan};
+pub use eval::{
+    EmptyFixpoint, Env, EvalBudget, FixpointInterface, evaluate_module_root, evaluate_standalone,
+    force_deep, force_value,
+};
 pub use imports::{
     MemoryLoader, SourceLoader, StdFsLoader, normalize_nix_path, resolve_import_path,
 };
 pub use parser::{parse_nix_source, span_of_offset};
 pub use value::{
-    AnnotatedValue, AttrPath, Combinator, NixCallable, NixValue, ParsedFile, Priority, SharedSource,
+    AnnotatedValue, AttrPath, Combinator, NixCallable, NixValue, ParsedFile, Priority,
+    SharedSource, Thunk, ThunkRef, ThunkState,
 };
