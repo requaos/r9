@@ -1383,8 +1383,8 @@ pub struct Proc {
     /// dup/close choreography requires.)  fd 0/1/2 are devcons chans,
     /// preopened at construction (Plan 9 convention).  The group
     /// Lock is a LEAF (syscall context only, briefly; never from IRQ
-    /// context, never held across a blocking pipe op — the checked-out
-    /// chan pattern, fdgrp.rs).  At exit, exit_tail detaches the dying
+    /// context, never held across a blocking pipe op — the ops ride
+    /// op-references, fdgrp.rs).  At exit, exit_tail detaches the dying
     /// proc's group and,
     /// when it was the LAST sharer (Arc::strong_count == 1), drains every
     /// occupied slot and close-dispatches each chan AFTER the lock drops
@@ -1732,26 +1732,28 @@ impl Proc {
     }
 
     // -------------------------------------------------------------------
-    // fd ops — the checked-out-chan pattern (fdgrp.rs's header):
-    // read/write/stat TAKE the chan out of its slot and put it back, so a
-    // blocking pipe op never holds the group lock.  Take/store are move
-    // semantics (no open-count effects); ref_clone is the
-    // reference-creating dup (Chan::dup's pipe rule); close dispatch
-    // (namec::close_chan) fires when an open chan leaves a slot.
+    // fd ops (fdgrp.rs's header): an op on an open fd rides an
+    // op-reference and the slot keeps its chan (fd_op_ref/fd_op_done), so
+    // a blocking pipe op never holds the group lock.  fd_take/fd_store
+    // are close's pop and the two syscalls that transform a chan in
+    // place, fversion and mount (move semantics, no open-count
+    // effects); ref_clone is the reference-creating dup (Chan::dup's
+    // pipe rule); close dispatch (namec::close_chan) fires when an open
+    // chan leaves a slot.
     // -------------------------------------------------------------------
 
-    /// Take the chan OUT of fd's slot (the checkout's removal half).
-    /// None for out-of-range/closed (callers map that to errstr + -1).
+    /// Take the chan OUT of fd's slot (close, and the checkout of the
+    /// two syscalls that transform a chan).  None for
+    /// out-of-range/closed (callers map that to errstr + -1).
     pub fn fd_take(&mut self, fd: u64) -> Option<Chan> {
         let node = LockNode::new();
         self.fd_group.lock(&node).take(fd)
     }
 
-    /// Put a checked-out chan BACK after its op.  An occupied slot means
-    /// a shared-group sibling interleaved during a blocking op (no caller
-    /// this era: the only blocking op — a pipe read — has no
-    /// shared-table user); the evictee is close-dispatched defensively
-    /// and the anomaly is logged, loudly.
+    /// Put a checked-out chan BACK (fversion's and mount's return
+    /// half).  A slot occupied meanwhile — a sibling thread's open or
+    /// dup landed in it while it stood empty — has that chan
+    /// close-dispatched defensively, and the anomaly is logged, loudly.
     pub fn fd_store(&mut self, fd: u64, c: Chan) {
         let node = LockNode::new();
         if let Some(evicted) = self.fd_group.lock(&node).store(fd, c) {
@@ -1768,10 +1770,11 @@ impl Proc {
         self.fd_group.lock(&node).ref_clone(fd)
     }
 
-    /// The transient op-reference pair for blocking-capable syscalls
-    /// (pread/pwrite): the slot keeps its chan (a shared-group sibling's
-    /// concurrent op on the same fd never sees an emptied slot) and the
-    /// op rides a count-free clone.  fdgrp.rs's op_ref/op_done.
+    /// The transient op-reference pair for the syscalls that operate on
+    /// an open fd (pread/pwrite, fstat/fwstat/seek): the slot keeps its
+    /// chan (a sibling thread's concurrent op on the same fd never sees
+    /// an emptied slot, and no sibling's install lands in it) and the op
+    /// rides a count-free clone.  fdgrp.rs's op_ref/op_done.
     pub fn fd_op_ref(&mut self, fd: u64) -> Option<Chan> {
         let node = LockNode::new();
         self.fd_group.lock(&node).op_ref(fd)

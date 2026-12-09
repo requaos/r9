@@ -207,6 +207,50 @@ fn fd_group_pair_needs_two_free_slots_or_takes_none() {
     namec::close_chan(&back1);
 }
 
+/// The other way plan 09-13's probe met a pipe where a file had been
+/// opened (the commit after the pair's): `fstat`, `fwstat` and `seek`
+/// took the fd's chan OUT of its slot for the op's duration, and for
+/// that long the slot was free to a sibling thread's pipe.  The write-
+/// back then closed the pipe's end and put the file back, and the
+/// pipe-making thread's next close closed the other thread's file (the
+/// kernel: `proc: fd 3 occupied at write-back`; the program:
+/// `fstat: bad fd`).  An op rides a reference and the slot keeps its
+/// chan: while the reference is out a second op finds the fd, a single
+/// install and a pair both go past the slot, the offset moved through
+/// the reference is the slot's, and an op whose fd was closed meanwhile
+/// puts nothing back.
+#[test]
+fn fd_group_an_op_reference_leaves_the_slot_occupied() {
+    let mut g = FdGroup::<N>::new();
+    assert!(g.store(3, cons_chan()).is_none());
+
+    let mut held = g.op_ref(3).expect("the op's reference");
+    assert!(g.get(3).is_some(), "the slot keeps its chan while the op runs");
+    assert!(g.op_ref(3).is_some(), "a second op on the same fd finds it");
+    assert_eq!(g.alloc_lowest(cons_chan()), Some(0), "a single install goes past the slot");
+    let (e0, e1) = open_pipe_end();
+    let (p0, p1) = (e0.qid.path, e1.qid.path);
+    assert_eq!(pair_of(install(&mut g, e0, e1), "the pair has room elsewhere"), (1, 2));
+    assert_eq!(g.get(1).unwrap().qid.path, p0, "the pipe takes neither fd 3 nor the file's place");
+    assert_eq!(g.get(2).unwrap().qid.path, p1);
+
+    held.offset = 4096;
+    g.op_done(3, held);
+    assert_eq!(g.get(3).unwrap().dev, DEV_CONS, "the slot's chan is the file's");
+    assert_eq!(
+        g.get(3).unwrap().offset,
+        4096,
+        "the offset moved through the reference is the slot's"
+    );
+
+    let mut held = g.op_ref(3).expect("a second reference");
+    drop(g.take(3).expect("the fd is closed while the op runs"));
+    held.offset = 8;
+    g.op_done(3, held);
+    assert!(g.get(3).is_none(), "an op whose fd was closed meanwhile puts nothing back");
+    assert!(g.op_ref(3).is_none(), "and the fd answers no further op");
+}
+
 /// The rfork fd-group matrix (DONOR semantics — see the header):
 /// NEITHER shares the parent's table OBJECT (a child's install is visible
 /// via the parent's handle); RFFDG deep-copies (distinct slots, same

@@ -19,13 +19,20 @@
 //! rfork(RFPROC|RFFDG|RFREND) = COPY, which is exactly what
 //! connectembed's dup/close choreography requires.)
 //!
-//! Slot ops use the CHECKED-OUT-CHAN pattern (the donor's fdtochan
-//! incref + fgrp unlock): read/write/stat TAKE the chan out of its slot
-//! (`take`) and put it back after the op (`store`) — a blocking pipe op
-//! never holds the group lock, so a sibling in a shared group can never
-//! deadlock behind it.  `ref_clone` is the reference-creating dup (the
-//! pipe end's open count bumps — dat.rs's dup rule); `take`/`store` are
-//! move semantics and never touch open counts.
+//! The table is a family's threads' one, so no slot may stand empty
+//! while an fd lives in it: a sibling's open or pipe would take it.  An
+//! op on an open fd — a read, a write, a stat, a wstat, a seek — rides a
+//! transient OP-REFERENCE (`op_ref`/`op_done`: the donor's fdtochan
+//! incref + fgrp unlock) and the slot KEEPS its chan; a blocking pipe
+//! op never holds the group lock, so a sibling's op on the same fd
+//! neither finds it closed nor deadlocks behind it.  A pipe's pair is
+//! found and filled in one visit (`install_pair`).  `take`/`store`
+//! remain for close, and for fversion and mount, the two syscalls that
+//! transform a chan: there a slot IS empty for the op's duration, the
+//! one window a shared table still has (`store` hands an occupant
+//! back).  `ref_clone` is the reference-creating dup (the pipe end's
+//! open count bumps — dat.rs's dup rule); the rest are move semantics
+//! and never touch open counts.
 
 extern crate alloc;
 
@@ -58,18 +65,17 @@ impl<const N: usize> FdGroup<N> {
         self.fds.get(fd as usize)?.as_ref()
     }
 
-    /// Take the chan OUT of its slot (move semantics — the checked-out
-    /// pattern's removal half; sys_close's pop).  None for
-    /// out-of-range/closed.
+    /// Take the chan OUT of its slot (move semantics: close's pop, and
+    /// fversion's and mount's checkout).  None for out-of-range/closed.
     pub fn take(&mut self, fd: u64) -> Option<Chan> {
         self.fds.get_mut(fd as usize)?.take()
     }
 
-    /// Put a checked-out chan BACK after its op (the pattern's return
+    /// Put a checked-out chan BACK (fversion's and mount's return
     /// half).  Returns the EVICTED chan if the slot was meanwhile
-    /// occupied (a shared-group interleave — impossible this era because
-    /// the only blocking op (pipe) has no shared-table caller; the
-    /// caller close-dispatches the evictee defensively).
+    /// occupied: a sibling thread's open or dup landed in it while it
+    /// stood empty — the CALLER close-dispatches the evictee, after the
+    /// lock, and says so.
     pub fn store(&mut self, fd: u64, c: Chan) -> Option<Chan> {
         self.fds.get_mut(fd as usize)?.replace(c)
     }
@@ -99,14 +105,17 @@ impl<const N: usize> FdGroup<N> {
         self.get(fd).map(|c| c.dup())
     }
 
-    /// The transient op-reference pair for blocking-capable syscalls
-    /// (pread/pwrite — the donor's fdtochan incref + fgrp-unlock): the
-    /// slot KEEPS its chan the whole time and the op rides a clone with
-    /// NO open-count effects (Chan::op_clone — not an open).  The
-    /// take/store pattern emptied the slot for the op's duration, so a
-    /// shared-group sibling's concurrent op on the SAME fd saw a closed
-    /// fd ("pwrite: bad fd") — the libthread shape (aan's blocked reader
-    /// + writer procs ride one netfd) is exactly that interleave.
+    /// The transient op-reference pair for the syscalls that operate on
+    /// an open fd (pread/pwrite, fstat/fwstat/seek — the donor's
+    /// fdtochan incref + fgrp-unlock): the slot KEEPS its chan the whole
+    /// time and the op rides a clone with NO open-count effects
+    /// (Chan::op_clone — not an open).  The take/store pattern emptied
+    /// the slot for the op's duration, so a shared-group sibling's
+    /// concurrent op on the SAME fd saw a closed fd ("pwrite: bad fd")
+    /// — the libthread shape (aan's blocked reader + writer procs ride
+    /// one netfd) is exactly that interleave — and, the table a family's
+    /// threads' one (plan 09-08), a sibling's pipe took the empty slot
+    /// (plan 09-13: fstat, fwstat and seek still checked their chan out).
     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
         self.get(fd).map(|c| c.op_clone())
     }

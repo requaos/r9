@@ -968,7 +968,10 @@ fn sys_stat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 }
 
 /// FSTAT(43): fd, buf, n — the open fd's chan stats through the same
-/// device dispatch.
+/// device dispatch.  The fd is held by a transient OP-REFERENCE
+/// (fd_op_ref/fd_op_done, pread's shape — the donor's fdtochan incref):
+/// the slot keeps its chan while the stat runs, so on a table a
+/// family's threads share it is never seen empty.
 fn sys_fstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 3) else {
         return err(proc, "fstat: bad argument block");
@@ -978,11 +981,11 @@ fn sys_fstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Ok(b) => b,
         Err(_) => return err(proc, "fstat: bad user buffer"),
     };
-    let Some(chan) = proc.fd_take(fd) else {
+    let Some(chan) = proc.fd_op_ref(fd) else {
         return err(proc, "fstat: bad fd");
     };
     let result = namec::stat_chan(&chan, sb.as_slice_mut());
-    proc.fd_store(fd, chan);
+    proc.fd_op_done(fd, chan);
     match result {
         Ok(count) => count,
         Err(msg) => err(proc, msg),
@@ -1104,7 +1107,8 @@ fn sys_wstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 
 /// FWSTAT(45) and _FWSTAT(27): fd, edir, nedir — donor sysfwstat
 /// (sysfile.c:1425-1448): validate the buffer first, then the fd's
-/// chan through the same device wstat routing.
+/// chan through the same device wstat routing — the fd held by a
+/// transient op-reference, as fstat holds it.
 fn sys_fwstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 3) else {
         return err(proc, "fwstat: bad argument block");
@@ -1115,11 +1119,11 @@ fn sys_fwstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Ok(v) => v,
         Err(msg) => return err(proc, msg),
     };
-    let Some(chan) = proc.fd_take(fd) else {
+    let Some(chan) = proc.fd_op_ref(fd) else {
         return err(proc, "fwstat: bad fd");
     };
     let result = wstat_chan(&chan, &stat);
-    proc.fd_store(fd, chan);
+    proc.fd_op_done(fd, chan);
     match result {
         Ok(v) => v,
         Err(msg) => err(proc, msg),
@@ -1808,7 +1812,9 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// base)`; the amd64 _seek TEXT rename carries the same number).  The
 /// result offset is WRITTEN through the validated rv pointer; the wire
 /// result is 0.  Base 0 absolute, 1 relative, 2 from-end via the
-/// chan's stat length.  Stream devices (pipes) always error.
+/// chan's stat length.  Stream devices (pipes) always error.  The fd
+/// is held by a transient op-reference, as fstat holds it; the offset
+/// the seek sets is the slot's chan's once the op is done.
 fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "seek: bad argument block");
@@ -1823,7 +1829,7 @@ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Ok(s) => s,
         Err(_) => return err(proc, "seek: bad result pointer"),
     };
-    let Some(mut chan) = proc.fd_take(fd) else {
+    let Some(mut chan) = proc.fd_op_ref(fd) else {
         return err(proc, "seek: bad fd");
     };
     let result = (|chan: &mut Chan| {
@@ -1865,7 +1871,7 @@ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         chan.offset = new as u64;
         Ok(new as u64)
     })(&mut chan);
-    proc.fd_store(fd, chan);
+    proc.fd_op_done(fd, chan);
     match result {
         Ok(v) => {
             // The donor's *rv write-back (the wrapper's real return).

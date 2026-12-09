@@ -2654,8 +2654,10 @@ impl Proc {
     }
 
     // -------------------------------------------------------------------
-    // fd ops — the checked-out-chan pattern (fdgrp.rs's header): the
-    // aarch64 port's set, verbatim.
+    // fd ops (fdgrp.rs's header): an op on an open fd rides an
+    // op-reference and the slot keeps its chan (fd_op_ref/fd_op_done);
+    // fd_take/fd_store are close's pop and the two syscalls that
+    // transform a chan in place, fversion and mount.
     // -------------------------------------------------------------------
 
     /// Take the chan OUT of fd's slot.  None for out-of-range/closed.
@@ -2664,8 +2666,10 @@ impl Proc {
         self.fd_group.lock(&node).take(fd)
     }
 
-    /// Put a checked-out chan BACK after its op.  An occupied slot is
-    /// close-dispatched defensively and the anomaly logged, loudly.
+    /// Put a checked-out chan BACK (fversion's and mount's return
+    /// half).  A slot occupied meanwhile — a sibling thread's open or
+    /// dup landed in it while it stood empty — has that chan
+    /// close-dispatched defensively, and the anomaly is logged, loudly.
     pub fn fd_store(&mut self, fd: u64, c: Chan) {
         let node = LockNode::new();
         if let Some(evicted) = self.fd_group.lock(&node).store(fd, c) {
@@ -2680,7 +2684,8 @@ impl Proc {
         self.fd_group.lock(&node).ref_clone(fd)
     }
 
-    /// The transient op-reference pair for blocking-capable syscalls.
+    /// The transient op-reference pair for the syscalls that operate on
+    /// an open fd (pread, pwrite, fstat, fwstat, seek).
     pub fn fd_op_ref(&mut self, fd: u64) -> Option<Chan> {
         let node = LockNode::new();
         self.fd_group.lock(&node).op_ref(fd)
