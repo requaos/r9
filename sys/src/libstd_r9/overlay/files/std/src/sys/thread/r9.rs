@@ -37,7 +37,11 @@
 //! platform's does: `std::process::exit` posts the note `kill` to each
 //! thread of the family and waits, bounded, until they are gone
 //! (`sys::pal::r9::family`, `os::end`).  A thread that outlives it is one
-//! no note ends — the child waiter of a live child, in `await(2)`.
+//! the kernel's note does not reach where it waits: parked in
+//! `rendezvous(2)` — on a mutex, a channel's receive, a condvar.  A child
+//! waiter is not one: its `await(2)` ends "interrupted" on a note (the
+//! kernel's fix of the same plan, the donor's `sleep`), and the `kill` is
+//! delivered at that return.
 //!
 //! What this backend does not do:
 //!

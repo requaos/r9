@@ -274,8 +274,12 @@ what is not built: a thread that ends without its last step runs no
 destructor of its own and leaks its closure; a `thread::scope` does not
 return round such a thread (the scope counts a packet only the last
 step closes); a main thread the kernel kills outright leaves its
-threads; and a thread no note ends — a child waiter in `await(2)` on a
-live child — is left by the exit.  The example `thrtest` is the gate's
+threads; and a thread parked in `rendezvous(2)` — on a mutex, a
+channel's receive, a condvar — is left by the exit, the kernel looking
+for no note there where the donor's `postnote` pulls the sleeper out.
+A child waiter of a live child is not one of these: `await(2)` takes a
+note since the plan's kernel fix, and the `kill` ends it where it
+waits.  The example `thrtest` is the gate's
 leg (25 checks: the plan's five are a join answered for a panicked, a
 faulted and a killed thread, and a child's exit and abort each ending a
 sleeping thread).
@@ -283,7 +287,10 @@ sleeping thread).
 **The suite (plan 09-13, STD-07).**  This file's claims are executable:
 `sys/src/libstd_r9/tests` is `stdsuite`, one libtest binary with a module
 per backend, a member of the chain image (`/amd64/bin/stdsuite`), libtest
-running each test in a process of its own.  Its first run in a guest
+running each test in a process of its own and reading its output through
+pipes — the mode the suite's gate keeps, where a descriptor a thread
+holds past its test's exit is the harness's hang, not a test's failure.
+Its first run in a guest
 found two defects of the std's own — `create_dir` leaked a descriptor a
 directory, and `Path::is_absolute` answered false on r9 — both fixed in
 the plan; and three of the kernel's, pinned as they stand with their
@@ -297,6 +304,35 @@ and through a mount a file server's error is `devmnt: server error`
 can read).  A test named `not_built_…` is what the std does not build
 (`Command` searches no `PATH`, `home_dir` is `None`), `limit_…` what the
 kernel keeps as it has it.
+
+**Upstream's tests (plan 09-13).**  Upstream's own tests of the std —
+`library/std/tests` of the pinned nightly, twenty-eight programs — are
+built for r9 into an image of the gate's own
+(`xtask/manifests/amd64/suite.toml`, `/t/<name>`), and
+`upstream/RESULTS.md` has a row each from the gate's last capture
+(`cargo xtask std-upstream-report`).  Running them found four defects of
+the kernel's, each fixed in the plan with its red kept, all on the one
+descriptor table a family's threads share: `pipe` found its two slots
+under one lock and filled them under another, so a sibling thread's open
+landed in a slot about to be filled and was replaced unclosed (the donor
+opens both ends first and installs the pair under the one lock); `fstat`,
+`fwstat` and `seek` took the fd's chan out of its slot for the op's
+duration, and a pipe's end took the slot; the last sharer of a table
+decided "last" by a count it read while still holding its own reference,
+so two threads leaving together drained it nobody and every pipe end in
+it stayed open; and `await(2)` took no note, so a `Command`'s child
+waiter outlived the exit that killed it, with the table.  The suite pins
+the first two
+(`thread::a_descriptor_is_its_own_thread_s_while_other_threads_make_pipes`)
+and the last
+(`process::a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole`);
+the kernel's host tests hold the third.  Two things the run showed stand
+as the plan's record: a thread parked in `rendezvous(2)` takes no `kill`
+(three tests of `sync` whose receiver parks are left out of the gate's
+run, named in `RESULTS.md`), and upstream's zero-capacity channel keeps
+each message in a packet on the blocking side's stack, which on r9 a
+thread maps alone — twenty-two tests of `sync`'s `mpsc_sync` are left
+out for it.
 
 **Sync (plan 09-09, STD-04).**  `std::sync` works: the mutexes, the
 condition variables, `Once`, the channels and the thread parker are

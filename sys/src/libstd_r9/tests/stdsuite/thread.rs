@@ -2,6 +2,9 @@
 //! its join asks the kernel (plan 09-13).  What a program asks of a thread
 //! on any platform, and what r9 answers where it answers its own way.
 
+use std::fs;
+use std::io;
+use std::os::r9::fs::PermissionsExt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -198,6 +201,53 @@ fn limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous() {
         assert!(child.try_wait().expect("the child is asked").is_none(), "the killed child ended");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The family's threads share one descriptor table (plan 09-08), and a
+/// descriptor is the thread's that opened it.  Two threads make pipes and
+/// drop them while this one opens `#c/pid` again and again: every
+/// descriptor this one holds names the file, by its mode.  Until plan
+/// 09-13's kernel fixes a pipe's end took the slot of a file a thread had
+/// just opened — the pipe's two slots were found under one lock and
+/// filled under another — or, `fstat` holding its chan out of its slot
+/// for the op's duration, a pipe took that slot and the pipe-making
+/// thread's next close closed this thread's file (`fstat: bad fd`).
+#[test]
+fn a_descriptor_is_its_own_thread_s_while_other_threads_make_pipes() {
+    const FILE: &str = "#c/pid";
+    fn mode(file: &fs::File) -> u32 {
+        PermissionsExt::mode(&file.metadata().expect("the open file stats").permissions())
+    }
+    let base = mode(&fs::File::open(FILE).expect("the file opens"));
+
+    // Statics: a thread's closure may borrow nothing of this frame's.
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let makers: Vec<_> = (0..2)
+        .map(|_| {
+            thread::spawn(|| {
+                while !STOP.load(Ordering::Relaxed) {
+                    let (reader, writer) = io::pipe().expect("a pipe");
+                    drop(writer);
+                    drop(reader);
+                    MADE.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    let start = Instant::now();
+    let mut opened = 0u32;
+    while start.elapsed() < Duration::from_secs(2) {
+        let file = fs::File::open(FILE).expect("the file opens");
+        assert_eq!(mode(&file), base, "after {opened} opens: a descriptor names another file");
+        drop(file);
+        opened += 1;
+    }
+    STOP.store(true, Ordering::Relaxed);
+    for maker in makers {
+        maker.join().unwrap();
+    }
+    assert!(opened > 0 && MADE.load(Ordering::Relaxed) > 0, "nothing ran");
 }
 
 /// `available_parallelism` is `#c/sysstat`'s line count — the gate's two

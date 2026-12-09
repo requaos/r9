@@ -113,8 +113,11 @@ pub fn exit(code: i32) -> ! {
 /// How long the exit waits for a killed thread to be gone.  A thread that
 /// takes a `kill` ends at its next return to user space or its next wake —
 /// milliseconds, under TCG too — so one still there after this stands in a
-/// wait no note ends: the child waiter of a live child, in `await(2)` (the
-/// donor's `pwait` takes no note either).  It is left, and the exit goes on.
+/// wait the kernel's note does not end: a park, `rendezvous(2)` (the donor's
+/// `postnote` pulls the sleeper out; the kernel looks for no note there).
+/// It is left, and the exit goes on.  A child waiter of a live child is not
+/// one: `await(2)` ends "interrupted" on a note since the plan's kernel
+/// fix, and the `kill` is delivered at that return.
 const END_LIMIT: Duration = Duration::from_millis(250);
 
 /// "/proc/", ten digits, the longest of `/status`, and the NUL.

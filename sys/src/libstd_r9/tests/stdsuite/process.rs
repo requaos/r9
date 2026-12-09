@@ -59,6 +59,20 @@ fn child_sleeps() {
     thread::sleep(Duration::from_secs(8));
 }
 
+/// A fixture: a child of its own that stays, then its return — so the
+/// thread that awaits that child is waiting for a child that lives when
+/// the exit comes.
+#[test]
+#[ignore = "the child of a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole: that test runs it"]
+fn child_leaves_a_grandchild_running() {
+    let _grandchild = support::again("thread::child_parks")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the grandchild is spawned");
+}
+
 /// A fixture: a thread asleep for eight seconds, and the main thread
 /// exits.
 #[test]
@@ -191,6 +205,33 @@ fn kill_ends_a_child_with_the_note_as_its_message() {
     let status = child.wait().expect("the child is waited for");
     assert!(status.code().is_none(), "a killed child exited with a code: {status}");
     assert!(status.to_string().contains("kill"), "{status}");
+}
+
+/// A program that leaves a child running ends all the same, and a parent
+/// reading its output to the end reads it whole: the exit ends the child
+/// waiter too.  The thread `Command::spawn` awaits its child in (`await(2)`
+/// answers only the process that forked) is one of the program's threads,
+/// and the exit's `kill` has to reach it where it waits.  Until plan
+/// 09-13's kernel fix `await(2)` took no note (the donor's `sleep`: a
+/// pending note keeps a caller from sleeping, and a sleeper a note woke
+/// answers `Eintr`), so the waiter outlived the exit holding the family's
+/// one descriptor table — the two pipes of the program's output among
+/// what it held — and this wait never returned.
+#[test]
+fn a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole() {
+    let child = support::again("process::child_leaves_a_grandchild_running")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the child is spawned");
+    let output = child.wait_with_output().expect("the child is waited for");
+    assert_eq!(output.status.code(), Some(support::PASSED), "{}", output.status);
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "the child left words: {:?} {:?}",
+        output.stdout,
+        output.stderr
+    );
 }
 
 /// A child's exit ends its threads (plan 09-13): a child with a thread
