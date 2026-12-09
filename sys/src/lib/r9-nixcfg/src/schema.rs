@@ -554,3 +554,1443 @@ mod tests {
         assert_eq!(normalize_arch("riscv64"), None);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "x86_64" | "amd64" => Some(Self::X86_64),
+            "aarch64" | "arm64" => Some(Self::Aarch64),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlockPolicy {
+    Passphrase,
+    PlatformSeed,
+    Ephemeral,
+    DualOperator,
+}
+
+impl UnlockPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passphrase => "passphrase",
+            Self::PlatformSeed => "platform-seed",
+            Self::Ephemeral => "ephemeral",
+            Self::DualOperator => "dual-operator",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityMode {
+    CompanySeed,
+    Standalone,
+    SubordinateEnroll,
+}
+
+impl AuthorityMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CompanySeed => "company-seed",
+            Self::Standalone => "standalone",
+            Self::SubordinateEnroll => "subordinate-enroll",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrollmentMethod {
+    InteractiveSas,
+    TokenFile,
+    OfflineBundle,
+}
+
+impl EnrollmentMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InteractiveSas => "interactive-sas",
+            Self::TokenFile => "token-file",
+            Self::OfflineBundle => "offline-bundle",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthoritySpec {
+    pub enable: bool,
+    pub mode: AuthorityMode,
+    pub root_ca_pub: Option<String>,
+    pub active_signing_kid: u32,
+    pub cluster_psk_ref: Option<String>,
+    pub fleet_nodes_dir: Option<String>,
+    pub groups: BTreeMap<String, u8>,
+    pub attenuated_groups: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinSpec {
+    pub enable: bool,
+    pub authority_endpoints: Vec<String>,
+    pub root_ca_pub: Option<String>,
+    pub enrollment_method: EnrollmentMethod,
+    pub token_file: Option<String>,
+    pub bundle_file: Option<String>,
+    pub requested_groups: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VentiRole {
+    pub enable: bool,
+    pub listen_addr: String,
+    pub arenas: Vec<String>,
+    pub index: Vec<String>,
+    pub compression: String,
+    pub beacon_tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FossilRole {
+    pub enable: bool,
+    pub partition: Option<String>,
+    pub venti_target: String,
+    pub snapshot_interval: String,
+    pub listen_addr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuRole {
+    pub enable: bool,
+    pub export_root: String,
+    pub required_groups: Vec<String>,
+    pub migration_enable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuRole {
+    pub enable: bool,
+    pub headless: bool,
+    pub required_groups: Vec<String>,
+    pub infer_daemon: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopRole {
+    pub enable: bool,
+    pub vdbar_enable: bool,
+    pub local_workspaces: u32,
+    pub auto_launch: Vec<String>,
+    pub export_remote_rio: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioRole {
+    pub enable: bool,
+    pub export_sink: bool,
+    pub instance: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct R9SlRole {
+    pub enable: bool,
+    pub vcpus: u32,
+    pub memory_mib: u32,
+    pub seamless_wayland: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmzRoles {
+    pub web_enable: bool,
+    pub enroll_enable: bool,
+    pub edge_enable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceRoles {
+    pub venti: VentiRole,
+    pub fossil: FossilRole,
+    pub cpu: CpuRole,
+    pub gpu: GpuRole,
+    pub desktop: DesktopRole,
+    pub audio: AudioRole,
+    pub r9sl: R9SlRole,
+    pub dmz: DmzRoles,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSpec {
+    pub state_version: String,
+    pub arch: Arch,
+    pub rootfs_score: Option<String>,
+    pub auto_upgrade: bool,
+    pub sysname: String,
+    pub domain: String,
+    pub require_no_legacy: bool,
+    pub nvram_partition: String,
+    pub unlock_policy: UnlockPolicy,
+    pub kernel_params: Vec<String>,
+    pub authority: AuthoritySpec,
+    pub join: JoinSpec,
+    pub services: ServiceRoles,
+}
+
+impl NodeSpec {
+    pub fn from_evaluated_nix(root: &NixValue, default_arch: &str) -> Result<Self, NixCfgError> {
+        let NixValue::Attrs(top) = root else {
+            return Err(NixCfgError::TypeMismatch {
+                attr_path: "<root>".to_owned(),
+                expected: "attrset",
+                found: root.type_name().to_owned(),
+                span: None,
+            });
+        };
+
+        let system = get_submap(top, "system")?;
+        let boot = get_submap(top, "boot")?;
+        let networking = get_submap(top, "networking")?;
+        let mesh = get_submap(top, "mesh")?;
+        let services = get_submap(top, "services")?;
+
+        let state_version = req_str(&system, "system.stateVersion", "stateVersion")?;
+        let arch_str =
+            opt_str(&system, "system.arch", "arch")?.unwrap_or_else(|| default_arch.to_owned());
+        let arch = Arch::parse(&arch_str).ok_or_else(|| NixCfgError::SchemaInvariant {
+            code: "E_INVALID_ARCH",
+            message: format!("unsupported system.arch '{arch_str}' (expected x86_64 or aarch64)"),
+        })?;
+        let rootfs_score = opt_str(&system, "system.rootfsScore", "rootfsScore")?;
+        let auto_upgrade_map = get_submap(&system, "autoUpgrade")?;
+        let auto_upgrade =
+            opt_bool(&auto_upgrade_map, "system.autoUpgrade.enable", "enable")?.unwrap_or(false);
+
+        let sysname = req_str(&networking, "networking.sysname", "sysname")?;
+        let domain = req_str(&networking, "networking.domain", "domain")?;
+        let require_no_legacy =
+            opt_bool(&networking, "networking.requireNoLegacy", "requireNoLegacy")?.unwrap_or(true);
+
+        let authority_map = get_submap(&mesh, "authority")?;
+        let authority_enable =
+            opt_bool(&authority_map, "mesh.authority.enable", "enable")?.unwrap_or(false);
+        let mode_str = opt_str(&authority_map, "mesh.authority.mode", "mode")?
+            .unwrap_or_else(|| "standalone".to_owned());
+        let mode = match mode_str.as_str() {
+            "company-seed" => AuthorityMode::CompanySeed,
+            "standalone" => AuthorityMode::Standalone,
+            "subordinate-enroll" => AuthorityMode::SubordinateEnroll,
+            other => {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_INVALID_AUTH_MODE",
+                    message: format!("unknown mesh.authority.mode '{other}'"),
+                });
+            }
+        };
+        let default_signing_kid = if mode == AuthorityMode::CompanySeed { 2 } else { 1 };
+        let active_signing_kid =
+            opt_u32(&authority_map, "mesh.authority.activeSigningKid", "activeSigningKid")?
+                .unwrap_or(default_signing_kid);
+        let root_ca_pub = opt_str(&authority_map, "mesh.authority.rootCaPub", "rootCaPub")?;
+        let cluster_psk_ref =
+            opt_str(&authority_map, "mesh.authority.clusterPskRef", "clusterPskRef")?;
+        let fleet_nodes_dir =
+            opt_path_or_str(&authority_map, "mesh.authority.fleetNodesDir", "fleetNodesDir")?;
+        let attenuated_groups =
+            opt_str_list(&authority_map, "mesh.authority.attenuatedGroups", "attenuatedGroups")?
+                .unwrap_or_default();
+        let groups = parse_groups(&authority_map)?;
+
+        let join_map = get_submap(&mesh, "join")?;
+        let join_enable = opt_bool(&join_map, "mesh.join.enable", "enable")?.unwrap_or(false);
+        let authority_endpoints =
+            opt_str_list(&join_map, "mesh.join.authorityEndpoints", "authorityEndpoints")?
+                .unwrap_or_else(|| vec!["ff02::9:9!9999".to_owned(), "239.9.9.9!9999".to_owned()]);
+        let join_root_ca_pub = opt_str(&join_map, "mesh.join.rootCaPub", "rootCaPub")?;
+        let enrollment_str = opt_str(&join_map, "mesh.join.enrollmentMethod", "enrollmentMethod")?
+            .unwrap_or_else(|| "interactive-sas".to_owned());
+        let enrollment_method = match enrollment_str.as_str() {
+            "interactive-sas" => EnrollmentMethod::InteractiveSas,
+            "token-file" => EnrollmentMethod::TokenFile,
+            "offline-bundle" => EnrollmentMethod::OfflineBundle,
+            other => {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_INVALID_ENROLL_METHOD",
+                    message: format!("unknown mesh.join.enrollmentMethod '{other}'"),
+                });
+            }
+        };
+        let token_file = opt_path_or_str(&join_map, "mesh.join.tokenFile", "tokenFile")?;
+        let bundle_file = opt_path_or_str(&join_map, "mesh.join.bundleFile", "bundleFile")?;
+        let requested_groups =
+            opt_str_list(&join_map, "mesh.join.requestedGroups", "requestedGroups")?
+                .unwrap_or_default();
+
+        let nvram_map = get_submap(&boot, "nvram")?;
+        let nvram_partition = opt_path_or_str(&nvram_map, "boot.nvram.partition", "partition")?
+            .unwrap_or_else(|| "/dev/sdC0/r9nvram".to_owned());
+        let default_unlock = if authority_enable && mode == AuthorityMode::CompanySeed {
+            "dual-operator"
+        } else if join_enable {
+            "platform-seed"
+        } else {
+            "passphrase"
+        };
+        let unlock_str = opt_str(&nvram_map, "boot.nvram.unlockPolicy", "unlockPolicy")?
+            .unwrap_or_else(|| default_unlock.to_owned());
+        let unlock_policy = match unlock_str.as_str() {
+            "passphrase" => UnlockPolicy::Passphrase,
+            "platform-seed" => UnlockPolicy::PlatformSeed,
+            "ephemeral" => UnlockPolicy::Ephemeral,
+            "dual-operator" => UnlockPolicy::DualOperator,
+            other => {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_INVALID_UNLOCK_POLICY",
+                    message: format!("unknown boot.nvram.unlockPolicy '{other}'"),
+                });
+            }
+        };
+        let kernel_params =
+            opt_str_list(&boot, "boot.kernelParams", "kernelParams")?.unwrap_or_default();
+
+        let venti_map = get_submap(&services, "venti")?;
+        let venti_enable =
+            opt_bool(&venti_map, "services.venti.enable", "enable")?.unwrap_or(false);
+        let venti_beacon = get_submap(&venti_map, "beacon")?;
+        let venti = VentiRole {
+            enable: venti_enable,
+            listen_addr: opt_str(&venti_map, "services.venti.listenAddr", "listenAddr")?
+                .unwrap_or_else(|| "tcp!*!17034".to_owned()),
+            arenas: opt_path_list(&venti_map, "services.venti.arenas", "arenas")?
+                .unwrap_or_default(),
+            index: opt_path_list(&venti_map, "services.venti.index", "index")?.unwrap_or_default(),
+            compression: opt_str(&venti_map, "services.venti.compression", "compression")?
+                .unwrap_or_else(|| "zstd:3".to_owned()),
+            beacon_tags: opt_str_list(&venti_beacon, "services.venti.beacon.tags", "tags")?
+                .unwrap_or_else(|| vec!["blake3".to_owned(), "zstd".to_owned()]),
+        };
+
+        let fossil_map = get_submap(&services, "fossil")?;
+        let fossil_enable =
+            opt_bool(&fossil_map, "services.fossil.enable", "enable")?.unwrap_or(false);
+        let default_venti_target = if venti_enable { "local" } else { "discover" };
+        let fossil = FossilRole {
+            enable: fossil_enable,
+            partition: opt_path_or_str(&fossil_map, "services.fossil.partition", "partition")?,
+            venti_target: opt_str(&fossil_map, "services.fossil.ventiTarget", "ventiTarget")?
+                .unwrap_or_else(|| default_venti_target.to_owned()),
+            snapshot_interval: opt_str(
+                &fossil_map,
+                "services.fossil.snapshotInterval",
+                "snapshotInterval",
+            )?
+            .unwrap_or_else(|| "15m".to_owned()),
+            listen_addr: opt_str(&fossil_map, "services.fossil.listenAddr", "listenAddr")?
+                .unwrap_or_else(|| "tcp!*!564".to_owned()),
+        };
+
+        let cpu_map = get_submap(&services, "cpu")?;
+        let cpu_migration = get_submap(&cpu_map, "migration")?;
+        let cpu = CpuRole {
+            enable: opt_bool(&cpu_map, "services.cpu.enable", "enable")?.unwrap_or(false),
+            export_root: opt_path_or_str(&cpu_map, "services.cpu.exportRoot", "exportRoot")?
+                .unwrap_or_else(|| "/".to_owned()),
+            required_groups: opt_str_list(
+                &cpu_map,
+                "services.cpu.requiredGroups",
+                "requiredGroups",
+            )?
+            .unwrap_or_else(|| vec!["compute".to_owned()]),
+            migration_enable: opt_bool(&cpu_migration, "services.cpu.migration.enable", "enable")?
+                .unwrap_or(true),
+        };
+
+        let desktop_map = get_submap(&services, "desktop")?;
+        let desktop_enable =
+            opt_bool(&desktop_map, "services.desktop.enable", "enable")?.unwrap_or(false);
+        let vdbar_map = get_submap(&desktop_map, "vdbar")?;
+        let desktop = DesktopRole {
+            enable: desktop_enable,
+            vdbar_enable: opt_bool(&vdbar_map, "services.desktop.vdbar.enable", "enable")?
+                .unwrap_or(true),
+            local_workspaces: opt_u32(
+                &vdbar_map,
+                "services.desktop.vdbar.localWorkspaces",
+                "localWorkspaces",
+            )?
+            .unwrap_or(4),
+            auto_launch: opt_str_list(&desktop_map, "services.desktop.autoLaunch", "autoLaunch")?
+                .unwrap_or_else(|| vec!["acme".to_owned()]),
+            export_remote_rio: opt_bool(
+                &desktop_map,
+                "services.desktop.exportRemoteRio",
+                "exportRemoteRio",
+            )?
+            .unwrap_or(false),
+        };
+
+        let gpu_map = get_submap(&services, "gpu")?;
+        let gpu_infer = get_submap(&gpu_map, "inferDaemon")?;
+        let gpu = GpuRole {
+            enable: opt_bool(&gpu_map, "services.gpu.enable", "enable")?.unwrap_or(false),
+            headless: opt_bool(&gpu_map, "services.gpu.headless", "headless")?
+                .unwrap_or(!desktop_enable),
+            required_groups: opt_str_list(
+                &gpu_map,
+                "services.gpu.requiredGroups",
+                "requiredGroups",
+            )?
+            .unwrap_or_else(|| vec!["gpu".to_owned()]),
+            infer_daemon: opt_bool(&gpu_infer, "services.gpu.inferDaemon.enable", "enable")?
+                .unwrap_or(false),
+        };
+
+        let audio_map = get_submap(&services, "audio")?;
+        let audio = AudioRole {
+            enable: opt_bool(&audio_map, "services.audio.enable", "enable")?
+                .unwrap_or(desktop_enable),
+            export_sink: opt_bool(&audio_map, "services.audio.exportSink", "exportSink")?
+                .unwrap_or(false),
+            instance: opt_str(&audio_map, "services.audio.instance", "instance")?
+                .unwrap_or_else(|| sysname.clone()),
+        };
+
+        let r9sl_map = get_submap(&services, "r9sl")?;
+        let r9sl = R9SlRole {
+            enable: opt_bool(&r9sl_map, "services.r9sl.enable", "enable")?.unwrap_or(false),
+            vcpus: opt_u32(&r9sl_map, "services.r9sl.vcpus", "vcpus")?.unwrap_or(4),
+            memory_mib: opt_u32(&r9sl_map, "services.r9sl.memoryMiB", "memoryMiB")?.unwrap_or(4096),
+            seamless_wayland: opt_bool(
+                &r9sl_map,
+                "services.r9sl.seamlessWayland",
+                "seamlessWayland",
+            )?
+            .unwrap_or(true),
+        };
+
+        let dmz_map = get_submap(&services, "dmz")?;
+        let dmz_web = get_submap(&dmz_map, "web")?;
+        let dmz_enroll = get_submap(&dmz_map, "enroll")?;
+        let dmz_edge = get_submap(&dmz_map, "edge")?;
+        let dmz = DmzRoles {
+            web_enable: opt_bool(&dmz_web, "services.dmz.web.enable", "enable")?.unwrap_or(false),
+            enroll_enable: opt_bool(&dmz_enroll, "services.dmz.enroll.enable", "enable")?
+                .unwrap_or(false),
+            edge_enable: opt_bool(&dmz_edge, "services.dmz.edge.enable", "enable")?
+                .unwrap_or(false),
+        };
+
+        let spec = Self {
+            state_version,
+            arch,
+            rootfs_score,
+            auto_upgrade,
+            sysname,
+            domain,
+            require_no_legacy,
+            nvram_partition,
+            unlock_policy,
+            kernel_params,
+            authority: AuthoritySpec {
+                enable: authority_enable,
+                mode,
+                root_ca_pub,
+                active_signing_kid,
+                cluster_psk_ref,
+                fleet_nodes_dir,
+                groups,
+                attenuated_groups,
+            },
+            join: JoinSpec {
+                enable: join_enable,
+                authority_endpoints,
+                root_ca_pub: join_root_ca_pub,
+                enrollment_method,
+                token_file,
+                bundle_file,
+                requested_groups,
+            },
+            services: ServiceRoles { venti, fossil, cpu, gpu, desktop, audio, r9sl, dmz },
+        };
+        spec.validate_invariants()?;
+        Ok(spec)
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), NixCfgError> {
+        if self.sysname.is_empty()
+            || self.sysname.len() > 63
+            || !self
+                .sysname
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(NixCfgError::SchemaInvariant {
+                code: "E_INVALID_SYSNAME",
+                message: format!(
+                    "networking.sysname '{}' must be 1..=63 chars of [a-z0-9-]",
+                    self.sysname
+                ),
+            });
+        }
+
+        if self.authority.enable && self.join.enable {
+            return Err(NixCfgError::SchemaInvariant {
+                code: "E_TOPOLOGY_CONFLICT",
+                message: "mesh.authority.enable and mesh.join.enable cannot both be true"
+                    .to_owned(),
+            });
+        }
+        if !self.authority.enable && !self.join.enable {
+            return Err(NixCfgError::SchemaInvariant {
+                code: "E_TOPOLOGY_UNSET",
+                message: "either mesh.authority.enable or mesh.join.enable must be true".to_owned(),
+            });
+        }
+
+        if let Some(root_ca_pub) = &self.authority.root_ca_pub {
+            validate_64_hex("mesh.authority.rootCaPub", root_ca_pub)?;
+        }
+        if let Some(root_ca_pub) = &self.join.root_ca_pub {
+            validate_64_hex("mesh.join.rootCaPub", root_ca_pub)?;
+        }
+        if let Some(psk_ref) = &self.authority.cluster_psk_ref
+            && !psk_ref.starts_with("nvram://")
+            && !psk_ref.starts_with('/')
+        {
+            return Err(NixCfgError::SchemaInvariant {
+                code: "E_INLINE_SECRET_FORBIDDEN",
+                message: "mesh.authority.clusterPskRef must be an 'nvram://' URI or file path, never an inline key".to_owned(),
+            });
+        }
+        if self.join.enable && self.join.enrollment_method == EnrollmentMethod::TokenFile {
+            match &self.join.token_file {
+                Some(token_file) if token_file.starts_with('/') => {}
+                _ => {
+                    return Err(NixCfgError::SchemaInvariant {
+                        code: "E_MISSING_TOKEN_FILE",
+                        message: "mesh.join.tokenFile must be an absolute path when enrollmentMethod == \"token-file\"".to_owned(),
+                    });
+                }
+            }
+        }
+
+        if self.services.venti.enable
+            && (self.services.venti.arenas.is_empty() || self.services.venti.index.is_empty())
+        {
+            return Err(NixCfgError::SchemaInvariant {
+                code: "E_VENTI_MISSING_PARTITIONS",
+                message: "services.venti.enable requires non-empty `arenas` and `index` lists"
+                    .to_owned(),
+            });
+        }
+        if !["zstd:1", "zstd:3", "zstd:9", "none"]
+            .contains(&self.services.venti.compression.as_str())
+        {
+            return Err(NixCfgError::SchemaInvariant {
+                code: "E_INVALID_COMPRESSION",
+                message: format!(
+                    "services.venti.compression '{}' is not one of zstd:1, zstd:3, zstd:9, none",
+                    self.services.venti.compression
+                ),
+            });
+        }
+        if self.services.fossil.enable {
+            if self.services.fossil.partition.is_none() {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_FOSSIL_MISSING_PARTITION",
+                    message: "services.fossil.enable requires `services.fossil.partition`"
+                        .to_owned(),
+                });
+            }
+            if self.services.fossil.venti_target == "local" && !self.services.venti.enable {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_FOSSIL_MISSING_LOCAL_VENTI",
+                    message: "services.fossil.ventiTarget == \"local\" requires services.venti.enable = true".to_owned(),
+                });
+            }
+        }
+
+        if self.services.dmz.enroll_enable {
+            if !self.authority.enable || self.authority.mode != AuthorityMode::SubordinateEnroll {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_DMZ_REQUIRES_SUBORDINATE_MODE",
+                    message: "services.dmz.enroll.enable requires mesh.authority.mode = \"subordinate-enroll\"".to_owned(),
+                });
+            }
+            let privileged = ["wheel", "compute", "storage", "gpu"];
+            if self.authority.attenuated_groups.is_empty()
+                || self
+                    .authority
+                    .attenuated_groups
+                    .iter()
+                    .any(|group| privileged.contains(&group.as_str()))
+            {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_DMZ_PRIVILEGE_LEAK",
+                    message: "DMZ subordinate-enroll authority must declare non-empty attenuatedGroups disjoint from wheel/compute/storage/gpu".to_owned(),
+                });
+            }
+        }
+
+        for kernel_param in &self.kernel_params {
+            if kernel_param.len() > 96 {
+                return Err(NixCfgError::SchemaInvariant {
+                    code: "E_ARGV_LIMIT_128B",
+                    message: format!(
+                        "boot.kernelParams entry '{kernel_param}' exceeds 96-byte safe ceiling"
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Compact, lexicographically key-sorted JSON matching `builtins.toJSON`
+    /// of `config.system.build.normalizedSpec` in the host Nix module.
+    pub fn to_canonical_json(&self) -> String {
+        let groups_kv: Vec<String> = self
+            .authority
+            .groups
+            .iter()
+            .map(|(name, bit)| format!("{}:{bit}", json_str(name)))
+            .collect();
+
+        let authority_json = format!(
+            "{{\"activeSigningKid\":{},\"attenuatedGroups\":{},\"clusterPskRef\":{},\"enable\":{},\"fleetNodesDir\":{},\"groups\":{{{}}},\"mode\":{},\"rootCaPub\":{}}}",
+            self.authority.active_signing_kid,
+            json_str_list(&self.authority.attenuated_groups),
+            json_opt_str(&self.authority.cluster_psk_ref),
+            self.authority.enable,
+            json_opt_str(&self.authority.fleet_nodes_dir),
+            groups_kv.join(","),
+            json_str(self.authority.mode.as_str()),
+            json_opt_str(&self.authority.root_ca_pub),
+        );
+
+        let join_json = format!(
+            "{{\"authorityEndpoints\":{},\"bundleFile\":{},\"enable\":{},\"enrollmentMethod\":{},\"requestedGroups\":{},\"rootCaPub\":{},\"tokenFile\":{}}}",
+            json_str_list(&self.join.authority_endpoints),
+            json_opt_str(&self.join.bundle_file),
+            self.join.enable,
+            json_str(self.join.enrollment_method.as_str()),
+            json_str_list(&self.join.requested_groups),
+            json_opt_str(&self.join.root_ca_pub),
+            json_opt_str(&self.join.token_file),
+        );
+
+        let services = &self.services;
+        let audio_json = format!(
+            "{{\"enable\":{},\"exportSink\":{},\"instance\":{}}}",
+            services.audio.enable,
+            services.audio.export_sink,
+            json_str(&services.audio.instance),
+        );
+        let cpu_json = format!(
+            "{{\"enable\":{},\"exportRoot\":{},\"migrationEnable\":{},\"requiredGroups\":{}}}",
+            services.cpu.enable,
+            json_str(&services.cpu.export_root),
+            services.cpu.migration_enable,
+            json_str_list(&services.cpu.required_groups),
+        );
+        let desktop_json = format!(
+            "{{\"autoLaunch\":{},\"enable\":{},\"exportRemoteRio\":{},\"localWorkspaces\":{},\"vdbarEnable\":{}}}",
+            json_str_list(&services.desktop.auto_launch),
+            services.desktop.enable,
+            services.desktop.export_remote_rio,
+            services.desktop.local_workspaces,
+            services.desktop.vdbar_enable,
+        );
+        let dmz_json = format!(
+            "{{\"edgeEnable\":{},\"enrollEnable\":{},\"webEnable\":{}}}",
+            services.dmz.edge_enable, services.dmz.enroll_enable, services.dmz.web_enable,
+        );
+        let fossil_json = format!(
+            "{{\"enable\":{},\"listenAddr\":{},\"partition\":{},\"snapshotInterval\":{},\"ventiTarget\":{}}}",
+            services.fossil.enable,
+            json_str(&services.fossil.listen_addr),
+            json_opt_str(&services.fossil.partition),
+            json_str(&services.fossil.snapshot_interval),
+            json_str(&services.fossil.venti_target),
+        );
+        let gpu_json = format!(
+            "{{\"enable\":{},\"headless\":{},\"inferDaemon\":{},\"requiredGroups\":{}}}",
+            services.gpu.enable,
+            services.gpu.headless,
+            services.gpu.infer_daemon,
+            json_str_list(&services.gpu.required_groups),
+        );
+        let r9sl_json = format!(
+            "{{\"enable\":{},\"memoryMiB\":{},\"seamlessWayland\":{},\"vcpus\":{}}}",
+            services.r9sl.enable,
+            services.r9sl.memory_mib,
+            services.r9sl.seamless_wayland,
+            services.r9sl.vcpus,
+        );
+        let venti_json = format!(
+            "{{\"arenas\":{},\"beaconTags\":{},\"compression\":{},\"enable\":{},\"index\":{},\"listenAddr\":{}}}",
+            json_str_list(&services.venti.arenas),
+            json_str_list(&services.venti.beacon_tags),
+            json_str(&services.venti.compression),
+            services.venti.enable,
+            json_str_list(&services.venti.index),
+            json_str(&services.venti.listen_addr),
+        );
+
+        let services_json = format!(
+            "{{\"audio\":{audio_json},\"cpu\":{cpu_json},\"desktop\":{desktop_json},\"dmz\":{dmz_json},\"fossil\":{fossil_json},\"gpu\":{gpu_json},\"r9sl\":{r9sl_json},\"venti\":{venti_json}}}"
+        );
+
+        format!(
+            "{{\"arch\":{},\"authority\":{authority_json},\"autoUpgrade\":{},\"domain\":{},\"join\":{join_json},\"kernelParams\":{},\"nvramPartition\":{},\"requireNoLegacy\":{},\"rootfsScore\":{},\"services\":{services_json},\"stateVersion\":{},\"sysname\":{},\"unlockPolicy\":{}}}",
+            json_str(self.arch.as_str()),
+            self.auto_upgrade,
+            json_str(&self.domain),
+            json_str_list(&self.kernel_params),
+            json_str(&self.nvram_partition),
+            self.require_no_legacy,
+            json_opt_str(&self.rootfs_score),
+            json_str(&self.state_version),
+            json_str(&self.sysname),
+            json_str(self.unlock_policy.as_str()),
+        )
+    }
+}
+
+fn parse_groups(
+    authority_map: &BTreeMap<String, AnnotatedValue>,
+) -> Result<BTreeMap<String, u8>, NixCfgError> {
+    let mut groups = default_group_registry();
+    match authority_map.get("groups") {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => {}
+        Some(AnnotatedValue { value: NixValue::Attrs(map), .. }) => {
+            groups.clear();
+            for (name, annotated) in map {
+                let NixValue::Int(bit) = &annotated.value else {
+                    return Err(NixCfgError::TypeMismatch {
+                        attr_path: format!("mesh.authority.groups.{name}"),
+                        expected: "int (0..63)",
+                        found: annotated.value.type_name().to_owned(),
+                        span: Some(annotated.span.clone()),
+                    });
+                };
+                if !(0..=63).contains(bit) {
+                    return Err(NixCfgError::SchemaInvariant {
+                        code: "E_GROUP_BIT_RANGE",
+                        message: format!("group '{name}' bit index {bit} out of 0..=63 range"),
+                    });
+                }
+                groups.insert(name.clone(), *bit as u8);
+            }
+        }
+        Some(annotated) => {
+            return Err(NixCfgError::TypeMismatch {
+                attr_path: "mesh.authority.groups".to_owned(),
+                expected: "attrset of bit indices (0..63)",
+                found: annotated.value.type_name().to_owned(),
+                span: Some(annotated.span.clone()),
+            });
+        }
+    }
+    Ok(groups)
+}
+
+fn default_group_registry() -> BTreeMap<String, u8> {
+    let mut groups = BTreeMap::new();
+    groups.insert("wheel".to_owned(), 0);
+    groups.insert("compute".to_owned(), 1);
+    groups.insert("storage".to_owned(), 2);
+    groups.insert("gpu".to_owned(), 3);
+    groups.insert("members".to_owned(), 4);
+    groups
+}
+
+fn validate_64_hex(attr_path: &'static str, value: &str) -> Result<(), NixCfgError> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(NixCfgError::SchemaInvariant {
+            code: "E_INVALID_ED25519_PUB_HEX",
+            message: format!(
+                "{attr_path} must be exactly 64 hex characters (32-byte Ed25519 pubkey)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn get_submap(
+    parent: &BTreeMap<String, AnnotatedValue>,
+    key: &str,
+) -> Result<BTreeMap<String, AnnotatedValue>, NixCfgError> {
+    match parent.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(BTreeMap::new()),
+        Some(AnnotatedValue { value: NixValue::Attrs(map), .. }) => Ok(map.clone()),
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: key.to_owned(),
+            expected: "attrset",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn req_str(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<String, NixCfgError> {
+    opt_str(map, full_path, key)?.ok_or_else(|| NixCfgError::TypeMismatch {
+        attr_path: full_path.to_owned(),
+        expected: "non-null string",
+        found: "unset".to_owned(),
+        span: None,
+    })
+}
+
+fn opt_str(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<Option<String>, NixCfgError> {
+    match map.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(None),
+        Some(AnnotatedValue { value: NixValue::Str(value), .. }) => Ok(Some(value.clone())),
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: full_path.to_owned(),
+            expected: "string",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn opt_path_or_str(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<Option<String>, NixCfgError> {
+    match map.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(None),
+        Some(AnnotatedValue { value: NixValue::Str(value) | NixValue::Path(value), .. }) => {
+            Ok(Some(value.clone()))
+        }
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: full_path.to_owned(),
+            expected: "path or string",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn opt_bool(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<Option<bool>, NixCfgError> {
+    match map.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(None),
+        Some(AnnotatedValue { value: NixValue::Bool(flag), .. }) => Ok(Some(*flag)),
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: full_path.to_owned(),
+            expected: "bool",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn opt_u32(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<Option<u32>, NixCfgError> {
+    match map.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(None),
+        Some(AnnotatedValue { value: NixValue::Int(number), span }) => {
+            u32::try_from(*number).map(Some).map_err(|_| NixCfgError::TypeMismatch {
+                attr_path: full_path.to_owned(),
+                expected: "u32",
+                found: format!("int({number})"),
+                span: Some(span.clone()),
+            })
+        }
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: full_path.to_owned(),
+            expected: "int",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn opt_str_list(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<Option<Vec<String>>, NixCfgError> {
+    match map.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(None),
+        Some(AnnotatedValue { value: NixValue::List(items), span }) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    NixValue::Str(value) => out.push(value.clone()),
+                    other => {
+                        return Err(NixCfgError::TypeMismatch {
+                            attr_path: full_path.to_owned(),
+                            expected: "list of strings",
+                            found: other.type_name().to_owned(),
+                            span: Some(span.clone()),
+                        });
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: full_path.to_owned(),
+            expected: "list",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn opt_path_list(
+    map: &BTreeMap<String, AnnotatedValue>,
+    full_path: &str,
+    key: &str,
+) -> Result<Option<Vec<String>>, NixCfgError> {
+    match map.get(key) {
+        None | Some(AnnotatedValue { value: NixValue::Null, .. }) => Ok(None),
+        Some(AnnotatedValue { value: NixValue::List(items), span }) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    NixValue::Str(value) | NixValue::Path(value) => out.push(value.clone()),
+                    other => {
+                        return Err(NixCfgError::TypeMismatch {
+                            attr_path: full_path.to_owned(),
+                            expected: "list of paths",
+                            found: other.type_name().to_owned(),
+                            span: Some(span.clone()),
+                        });
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(annotated) => Err(NixCfgError::TypeMismatch {
+            attr_path: full_path.to_owned(),
+            expected: "list",
+            found: annotated.value.type_name().to_owned(),
+            span: Some(annotated.span.clone()),
+        }),
+    }
+}
+
+fn json_str(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt_str(value: &Option<String>) -> String {
+    match value {
+        Some(value) => json_str(value),
+        None => "null".to_owned(),
+    }
+}
+
+fn json_str_list(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|value| json_str(value)).collect();
+    format!("[{}]", items.join(","))
+}
+
+#[cfg(test)]
+mod node_spec_tests {
+    use super::*;
+    use crate::imports::MemoryLoader;
+    use crate::merge::ModuleFixpoint;
+
+    fn loader(files: &[(&str, &str)]) -> MemoryLoader {
+        let mut loader = MemoryLoader::new();
+        for (path, contents) in files {
+            loader.insert(*path, *contents);
+        }
+        loader
+    }
+
+    fn spec(files: &[(&str, &str)]) -> NodeSpec {
+        let loader = loader(files);
+        let mut fixpoint =
+            ModuleFixpoint::load_closure(&loader, "/cfg/r9/configuration.nix", "x86_64")
+                .expect("load closure");
+        let root = fixpoint.evaluate_all().expect("evaluate");
+        NodeSpec::from_evaluated_nix(&root, "x86_64").expect("node spec")
+    }
+
+    fn spec_err(files: &[(&str, &str)]) -> NixCfgError {
+        let loader = loader(files);
+        let mut fixpoint =
+            match ModuleFixpoint::load_closure(&loader, "/cfg/r9/configuration.nix", "x86_64") {
+                Ok(fixpoint) => fixpoint,
+                Err(err) => return err,
+            };
+        let root = match fixpoint.evaluate_all() {
+            Ok(root) => root,
+            Err(err) => return err,
+        };
+        NodeSpec::from_evaluated_nix(&root, "x86_64").expect_err("must fail")
+    }
+
+    fn valid_authority(body: &str) -> String {
+        format!(
+            r#"
+            {{ ... }}:
+            {{
+              networking.sysname = "node";
+              networking.domain = "acme.r9";
+              mesh.authority.enable = true;
+              system.stateVersion = "2026.12";
+              {body}
+            }}
+            "#
+        )
+    }
+
+    fn valid_join(body: &str) -> String {
+        format!(
+            r#"
+            {{ ... }}:
+            {{
+              networking.sysname = "node";
+              networking.domain = "acme.r9";
+              mesh.join.enable = true;
+              system.stateVersion = "2026.12";
+              {body}
+            }}
+            "#
+        )
+    }
+
+    fn expect_code(err: NixCfgError, code: &'static str) {
+        match err {
+            NixCfgError::SchemaInvariant { code: actual, .. } => assert_eq!(actual, code),
+            other => panic!("expected [{code}], got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scenario_1a_seed_authority_deserializes() {
+        let node = spec(&[(
+            "/cfg/r9/configuration.nix",
+            r#"
+            { ... }:
+            {
+              networking.sysname = "da01";
+              networking.domain = "acme.r9";
+              mesh.authority = {
+                enable = true;
+                mode = "company-seed";
+                rootCaPub = "8f1c4d902b7e61a3c5d8091f2a4b6c8d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f7";
+                clusterPskRef = "nvram://acme.r9/cluster-psk";
+                fleetNodesDir = "/cfg/fleet/nodes";
+              };
+              system.stateVersion = "2026.12";
+            }
+            "#,
+        )]);
+        assert_eq!(node.sysname, "da01");
+        assert_eq!(node.domain, "acme.r9");
+        assert!(node.authority.enable);
+        assert_eq!(node.authority.mode, AuthorityMode::CompanySeed);
+        assert_eq!(node.authority.active_signing_kid, 2);
+        assert_eq!(node.unlock_policy, UnlockPolicy::DualOperator);
+        assert_eq!(node.authority.groups.len(), 5);
+        assert!(node.services.gpu.headless);
+        assert!(!node.services.audio.enable);
+    }
+
+    #[test]
+    fn scenario_1b_standalone_deserializes_with_dynamic_defaults() {
+        let node = spec(&[(
+            "/cfg/r9/configuration.nix",
+            r#"
+            { ... }:
+            {
+              networking = { sysname = "desk"; domain = "glenda.r9"; };
+              mesh.authority = {
+                enable = true;
+                mode = "standalone";
+                rootCaPub = "3a92b10c44e87d12f009a8b7c6d5e4f312233445566778899aabbccddeeff001";
+              };
+              services.venti = {
+                enable = true;
+                arenas = [ "/dev/nvme0n1/arenas0" ];
+                index = [ "/dev/nvme0n1/isect0" ];
+              };
+              services.fossil = {
+                enable = true;
+                partition = "/dev/nvme0n1/fossil";
+              };
+              services.cpu.enable = true;
+              services.gpu.enable = true;
+              services.desktop.enable = true;
+              services.r9sl.enable = true;
+              system.stateVersion = "2026.12";
+            }
+            "#,
+        )]);
+        assert_eq!(node.sysname, "desk");
+        assert_eq!(node.authority.mode, AuthorityMode::Standalone);
+        assert_eq!(node.authority.active_signing_kid, 1);
+        assert_eq!(node.unlock_policy, UnlockPolicy::Passphrase);
+        assert!(node.services.venti.enable);
+        assert!(node.services.fossil.enable);
+        assert_eq!(node.services.fossil.venti_target, "local");
+        assert!(!node.services.gpu.headless);
+        assert!(node.services.audio.enable);
+        assert_eq!(node.services.audio.instance, "desk");
+    }
+
+    #[test]
+    fn scenario_2_join_gpu_uses_profile_and_mk_if() {
+        let node = spec(&[
+            (
+                "/cfg/r9/profiles/datacenter-common.nix",
+                r#"
+                { config, lib, ... }:
+                {
+                  networking.domain = lib.mkDefault "acme.r9";
+                  boot.kernelParams = [ "console=0" ];
+                  services.gpu = lib.mkIf config.services.cpu.enable {
+                    enable = lib.mkDefault true;
+                    requiredGroups = [ "gpu" ];
+                  };
+                  system.stateVersion = "2026.12";
+                }
+                "#,
+            ),
+            (
+                "/cfg/r9/configuration.nix",
+                r#"
+                { ... }:
+                let slot = 4;
+                in
+                {
+                  imports = [ ./profiles/datacenter-common.nix ];
+                  networking.sysname = "gpu0${toString slot}";
+                  boot.kernelParams = [ "baud=115200" ];
+                  system.autoUpgrade.enable = true;
+                  mesh.join = {
+                    enable = true;
+                    authorityEndpoints = [ "10.20.0.2:564" ];
+                    rootCaPub = "8f1c4d902b7e61a3c5d8091f2a4b6c8d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f7";
+                    enrollmentMethod = "token-file";
+                    tokenFile = "/tmp/bootstrap.r9tok";
+                    requestedGroups = [ "compute" "storage" "gpu" ];
+                  };
+                  services.venti = {
+                    enable = true;
+                    arenas = [ "/dev/nvme0n1/arenas0" ];
+                    index = [ "/dev/nvme0n1/isect0" ];
+                    beacon.tags = [ "blake3" "zstd" "tier=nvme" ];
+                  };
+                  services.cpu.enable = true;
+                }
+                "#,
+            ),
+        ]);
+        assert_eq!(node.sysname, "gpu04");
+        assert_eq!(node.domain, "acme.r9");
+        assert!(node.join.enable);
+        assert!(!node.authority.enable);
+        assert_eq!(node.unlock_policy, UnlockPolicy::PlatformSeed);
+        assert_eq!(node.kernel_params, vec!["console=0".to_owned(), "baud=115200".to_owned()]);
+        assert!(node.services.gpu.enable);
+        assert!(node.services.gpu.headless);
+        assert_eq!(
+            node.services.venti.beacon_tags,
+            vec!["blake3".to_owned(), "zstd".to_owned(), "tier=nvme".to_owned()]
+        );
+        assert!(node.auto_upgrade);
+    }
+
+    #[test]
+    fn missing_required_state_version_is_a_type_error() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            r#"{ ... }: { networking.sysname = "node"; networking.domain = "acme.r9"; mesh.authority.enable = true; }"#,
+        )]);
+        assert!(
+            matches!(err, NixCfgError::TypeMismatch { attr_path, .. } if attr_path == "system.stateVersion")
+        );
+    }
+
+    #[test]
+    fn wrong_sysname_type_is_a_type_error() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            r#"{ ... }: { networking.sysname = 42; networking.domain = "acme.r9"; mesh.authority.enable = true; system.stateVersion = "v"; }"#,
+        )]);
+        assert!(matches!(err, NixCfgError::TypeMismatch { .. }));
+    }
+
+    #[test]
+    fn invalid_sysname_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            r#"{ ... }: { networking.sysname = "Bad_Name"; networking.domain = "acme.r9"; mesh.authority.enable = true; system.stateVersion = "v"; }"#,
+        )]);
+        expect_code(err, "E_INVALID_SYSNAME");
+    }
+
+    #[test]
+    fn topology_conflict_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority("mesh.join.enable = true;"),
+        )]);
+        expect_code(err, "E_TOPOLOGY_CONFLICT");
+    }
+
+    #[test]
+    fn unset_topology_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            r#"{ ... }: { networking.sysname = "node"; networking.domain = "acme.r9"; system.stateVersion = "v"; }"#,
+        )]);
+        expect_code(err, "E_TOPOLOGY_UNSET");
+    }
+
+    #[test]
+    fn malformed_authority_public_key_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(r#"mesh.authority.rootCaPub = "abcd";"#),
+        )]);
+        expect_code(err, "E_INVALID_ED25519_PUB_HEX");
+    }
+
+    #[test]
+    fn inline_authority_psk_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(
+                r#"
+                mesh.authority.mode = "company-seed";
+                mesh.authority.clusterPskRef = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+                "#,
+            ),
+        )]);
+        expect_code(err, "E_INLINE_SECRET_FORBIDDEN");
+    }
+
+    #[test]
+    fn token_file_enrollment_requires_an_absolute_path() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_join(
+                r#"
+                mesh.join.enrollmentMethod = "token-file";
+                "#,
+            ),
+        )]);
+        expect_code(err, "E_MISSING_TOKEN_FILE");
+    }
+
+    #[test]
+    fn venti_requires_arenas_and_index() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority("services.venti.enable = true;"),
+        )]);
+        expect_code(err, "E_VENTI_MISSING_PARTITIONS");
+    }
+
+    #[test]
+    fn fossil_requires_a_partition() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority("services.fossil.enable = true;"),
+        )]);
+        expect_code(err, "E_FOSSIL_MISSING_PARTITION");
+    }
+
+    #[test]
+    fn fossil_local_target_requires_local_venti() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(
+                r#"
+                services.fossil = {
+                  enable = true;
+                  partition = "/dev/sdC0/fossil";
+                  ventiTarget = "local";
+                };
+                services.venti.enable = false;
+                "#,
+            ),
+        )]);
+        expect_code(err, "E_FOSSIL_MISSING_LOCAL_VENTI");
+    }
+
+    #[test]
+    fn dmz_enrollment_requires_subordinate_authority_mode() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority("services.dmz.enroll.enable = true;"),
+        )]);
+        expect_code(err, "E_DMZ_REQUIRES_SUBORDINATE_MODE");
+    }
+
+    #[test]
+    fn dmz_privilege_leak_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(
+                r#"
+                mesh.authority.mode = "subordinate-enroll";
+                mesh.authority.attenuatedGroups = [ "members" "wheel" ];
+                services.dmz.enroll.enable = true;
+                "#,
+            ),
+        )]);
+        expect_code(err, "E_DMZ_PRIVILEGE_LEAK");
+    }
+
+    #[test]
+    fn kernel_params_have_a_96_byte_safe_ceiling() {
+        let long = "x".repeat(97);
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(&format!(r#"boot.kernelParams = [ "{long}" ];"#)),
+        )]);
+        expect_code(err, "E_ARGV_LIMIT_128B");
+    }
+
+    #[test]
+    fn group_bit_indices_are_in_range() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority("mesh.authority.groups = { wheel = 64; };"),
+        )]);
+        expect_code(err, "E_GROUP_BIT_RANGE");
+    }
+
+    #[test]
+    fn invalid_compression_enum_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(
+                r#"
+                services.venti = {
+                  enable = true;
+                  arenas = [ "/dev/a" ];
+                  index = [ "/dev/i" ];
+                  compression = "lz4";
+                };
+                "#,
+            ),
+        )]);
+        expect_code(err, "E_INVALID_COMPRESSION");
+    }
+
+    #[test]
+    fn invalid_topology_enums_are_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(r#"mesh.authority.mode = "bogus";"#),
+        )]);
+        expect_code(err, "E_INVALID_AUTH_MODE");
+
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_join(r#"mesh.join.enrollmentMethod = "bogus";"#),
+        )]);
+        expect_code(err, "E_INVALID_ENROLL_METHOD");
+
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(r#"boot.nvram.unlockPolicy = "bogus";"#),
+        )]);
+        expect_code(err, "E_INVALID_UNLOCK_POLICY");
+    }
+
+    #[test]
+    fn invalid_architecture_is_rejected() {
+        let err = spec_err(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority(r#"system.arch = "riscv64";"#),
+        )]);
+        expect_code(err, "E_INVALID_ARCH");
+    }
+
+    #[test]
+    fn canonical_json_is_deterministic_and_has_sorted_keys() {
+        let node = spec(&[("/cfg/r9/configuration.nix", &valid_authority(""))]);
+        let first = node.to_canonical_json();
+        let second = node.to_canonical_json();
+        assert_eq!(first, second);
+        assert!(first.starts_with(r#"{"arch":"x86_64","authority":"#));
+        assert!(first.contains(r#""autoUpgrade":false"#));
+        assert!(
+            first.contains(r#""groups":{"compute":1,"gpu":3,"members":4,"storage":2,"wheel":0}"#)
+        );
+        assert!(first.contains(r#""stateVersion":"2026.12""#));
+        assert!(first.contains(r#""unlockPolicy":"passphrase""#));
+    }
+
+    #[test]
+    fn canonical_json_escapes_nix_compatible_strings() {
+        let mut node = spec(&[(
+            "/cfg/r9/configuration.nix",
+            &valid_authority_with_domain(r#"networking.domain = "a\"b\\c\td";"#),
+        )]);
+        node.state_version = "v\u{1}".to_owned();
+        let json = node.to_canonical_json();
+        assert!(json.contains(r#""domain":"a\"b\\c\td""#));
+        assert!(json.contains(r#""stateVersion":"v\u0001""#));
+    }
+
+    fn valid_authority_with_domain(domain_line: &str) -> String {
+        format!(
+            r#"
+            {{ ... }}:
+            {{
+              networking.sysname = "node";
+              {domain_line}
+              mesh.authority.enable = true;
+              system.stateVersion = "2026.12";
+            }}
+            "#
+        )
+    }
+}
