@@ -72,6 +72,11 @@ pub fn evaluate_node_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).expect("repo root").to_path_buf()
+    }
 
     #[test]
     fn evaluates_a_complete_node_and_hashes_canonical_json() {
@@ -142,5 +147,41 @@ mod tests {
         let a = evaluate_node_config(&compact, "/cfg/r9/configuration.nix", "x86_64").unwrap();
         let b = evaluate_node_config(&spaced, "/cfg/r9/configuration.nix", "x86_64").unwrap();
         assert_eq!(a.generation_blake3, b.generation_blake3);
+    }
+
+    #[test]
+    fn shared_valid_fixtures_evaluate_for_both_architectures() {
+        let root = repo_root();
+        let loader = StdFsLoader;
+        for fixture in [
+            "gates/nixcfg/fixtures/valid-1a-seed-da.nix",
+            "gates/nixcfg/fixtures/valid-1b-standalone.nix",
+            "gates/nixcfg/fixtures/valid-2-join-gpu.nix",
+            "gates/nixcfg/fixtures/valid-dmz-enroll.nix",
+        ] {
+            let path = root.join(fixture);
+            for arch in ["x86_64", "aarch64"] {
+                evaluate_node_config(&loader, path.to_str().unwrap(), arch)
+                    .unwrap_or_else(|err| panic!("{fixture} ({arch}): {err}"));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_negative_fixtures_report_the_documented_codes() {
+        let root = repo_root();
+        let loader = StdFsLoader;
+        for (fixture, expected) in [
+            ("gates/nixcfg/fixtures/invalid-dmz-leak.nix", "E_DMZ_PRIVILEGE_LEAK"),
+            ("gates/nixcfg/fixtures/invalid-inline-psk.nix", "E_INLINE_SECRET_FORBIDDEN"),
+            ("gates/nixcfg/fixtures/invalid-venti-missing.nix", "E_FOSSIL_MISSING_LOCAL_VENTI"),
+        ] {
+            let path = root.join(fixture);
+            for arch in ["x86_64", "aarch64"] {
+                let err = evaluate_node_config(&loader, path.to_str().unwrap(), arch)
+                    .expect_err("negative fixture must fail");
+                assert_eq!(err.schema_code(), Some(expected), "{fixture} ({arch}) reported {err}");
+            }
+        }
     }
 }
