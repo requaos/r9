@@ -2084,7 +2084,8 @@ fn quote_status(msg: &str) -> alloc::string::String {
 /// then write the Plan-9-shaped wait message `{pid} 0 0 0 {status}`
 /// (the status %q-quoted) NUL-terminated into the validated user
 /// buffer and return the record length.  No children ever -> loud -1
-/// errstr.
+/// errstr.  A note ends the wait: -1 with `interrupted`, the note
+/// delivered at the syscall's return (plan 09-13).
 fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "await: bad argument block");
@@ -2113,6 +2114,18 @@ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         }
         if proc.children_live == 0 {
             return err(proc, "await: no children");
+        }
+        // A note ends the wait (plan 09-13), once the record and the
+        // children are looked at: the donor's `sleep` — a pending note
+        // keeps a caller from sleeping, and a sleeper a note woke answers
+        // `Eintr` (`sys/src/9k/port/proc.c`: pwait's sleep on
+        // `up->notepending`).  The note itself is delivered at the return
+        // to ring 3.  Until plan 09-13 the wait took none, so nothing ended
+        // a process in `await(2)` while its child lived: the std's exit
+        // kills its threads and goes on, and a `Command`'s child waiter
+        // outlived the exit holding the family's descriptor table.
+        if !proc.note_queue.is_empty() {
+            return err(proc, "interrupted");
         }
         // Block mid-syscall: the frame on this proc's own kstack
         // survives other processes' traps meanwhile.
@@ -3642,6 +3655,54 @@ mod tests {
         assert_eq!(ms_to_ticks(11), 2);
         assert_eq!(ms_to_ticks(50), 5, "fpprobe's alarm(50) is 50 ms = 5 ticks, not 50");
         assert_eq!(ms_to_ticks(1_000), 100);
+    }
+
+    /// AWAIT(47) ends on a note, once the record and the children are
+    /// looked at (plan 09-13): the donor's `sleep` — a pending note keeps
+    /// a caller from sleeping, and a sleeper a note woke answers `Eintr`.
+    /// A record that is here with the note is taken first; a caller with
+    /// no child is told so whatever is queued; only then does the note end
+    /// the wait.  Until plan 09-13 the wait took no note, so a process
+    /// awaiting a child that stayed could be ended by nothing.
+    #[test]
+    fn await_ends_on_a_note_once_the_record_and_the_children_are_looked_at() {
+        let mut mock = MockStack::new("tawait");
+        // One AWAIT call: the wait message's buffer at 64, its length
+        // after it; the wire result.
+        let call = |mock: &mut MockStack| -> u64 {
+            let mut frame = Ureg::zeroed();
+            frame.bp = AWAIT;
+            frame.sp = mock.base();
+            mock.put(8, mock.base() + 64);
+            mock.put(16, 96);
+            dispatch_proc(frame.bp, &mut frame, mock.proc());
+            frame.ax
+        };
+        let note = |proc: &mut crate::proc::Proc, text: &[u8]| {
+            let mut note = crate::proc::Note { buf: [0; crate::proc::ERRMAX], len: text.len() };
+            note.buf[..text.len()].copy_from_slice(text);
+            proc.note_queue.push_back(note);
+        };
+        // A child live, no record, a kill note: the wait ends.
+        mock.proc().children_live = 1;
+        note(mock.proc(), b"kill");
+        assert_eq!(call(&mut mock), u64::MAX);
+        assert_eq!(errstr_of(mock.proc()), "interrupted");
+        assert_eq!(mock.proc().children_live, 1, "the note took no record");
+        // A record that is here with the note is the caller's first: the
+        // wait message, NUL-terminated after.
+        let mut record =
+            crate::proc::WaitRecord { pid: 7, msg: [0; crate::proc::ERRMAX], msg_len: 4 };
+        record.msg[..4].copy_from_slice(b"kill");
+        mock.proc().wait_records.push_back(record);
+        mock.buf[64..].fill(0);
+        let n = call(&mut mock) as usize;
+        assert_eq!(&mock.buf[64..64 + n], b"7 0 0 0 kill");
+        assert_eq!(mock.buf[64 + n], 0);
+        assert_eq!(mock.proc().children_live, 0);
+        // No child left, the note still queued: the children are answered.
+        assert_eq!(call(&mut mock), u64::MAX);
+        assert_eq!(errstr_of(mock.proc()), "await: no children");
     }
 }
 

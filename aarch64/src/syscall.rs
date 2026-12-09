@@ -2302,7 +2302,9 @@ fn quote_status(msg: &str) -> alloc::string::String {
 /// that shape; anything else arrives as literal bytes and rc's status
 /// branches invert) NUL-terminated into
 /// the validated user buffer and return the record length.  No children
-/// ever → loud -1 errstr (donor pwait's "no children").
+/// ever → loud -1 errstr (donor pwait's "no children").  A note ends the
+/// wait: -1 "interrupted", the note delivered at the syscall's return
+/// (plan 09-13).
 ///
 /// SMP-03 (Pitfall 4): the wake condition (wait_records / children_live)
 /// is THIS proc's own state, mutated by post_wait_record inside its
@@ -2348,6 +2350,14 @@ fn sys_await(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         }
         if proc.children_live == 0 {
             return err(proc, "await: no children");
+        }
+        // A note ends the wait (plan 09-13), once the record and the
+        // children are looked at — x86_64's `sys_await` has the donor's
+        // lines (`sleep`'s `notepending` and `Eintr`) and the host test;
+        // this arch's MockStack is not host-runnable, so the twin is read
+        // here and covered by the suite's pin in a guest.
+        if !proc.note_queue.is_empty() {
+            return err(proc, "interrupted");
         }
         // Block mid-syscall: the wake_pending consume + Blocked
         // transition under PROC_TABLE, then swtch to this CPU's scheduler
