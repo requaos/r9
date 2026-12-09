@@ -125,7 +125,7 @@ Read in `main` at `d5ebd72`:
   `13-01-DEFERRED-SUMMARY.md`, `13-01-DEFERRED-RED.log`, the kernel half one
   diff in `13-01-DEFERRED-DIFF.patch`); they land on `main` and push on that
   standing word the same day, without asking, and the landing pass
-  `verify-all.sh` runs after them.  The second and third decisions are records: REQUIREMENTS'
+  `verify-all.sh` ran green on the landed tip after them, the same day.  The second and third decisions are records: REQUIREMENTS'
   STD-04 line reads as built (`rfork(RFPROC|RFMEM|RFNOWAIT|RFSTACK)`, the
   descriptor group shared — its tick stays the owner's), aarch64's Rust
   factotum and `USER-05`'s tick are plan 09-14's, and 09-19's three pinned

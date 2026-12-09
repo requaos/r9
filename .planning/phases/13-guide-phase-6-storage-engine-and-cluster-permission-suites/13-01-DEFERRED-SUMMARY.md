@@ -3,14 +3,16 @@
 **Status (2026-12-08).**  Built and verified on the branch
 `plan-13-deferred-fixes` over `main` at `2e47428`: six commits, `0711c42` to
 `c6c1c66`, their kernel half shown as one diff (`13-01-DEFERRED-DIFF.patch`,
-17 files).  **Landed on `main` and pushed the same day, on the owner's standing
-word ("Don't ask for my approval to land the four deferred kernel fixes
-into main and pushing"; the two unmount findings joined the list by the
-owner's decision of the same day).  The landing pass `verify-all.sh` runs
-on the landed tip next, by the same word.  Three records were settled with
-the list (`13-CONTEXT.md`, D-07): STD-04's line follows what is built,
-aarch64's factotum and `USER-05`'s tick are plan 09-14's, and the unmount
-findings are items 5 and 6.
+17 files).  **Landed on `main` and pushed the same day, on the owner's
+standing word ("Don't ask for my approval to land the four deferred kernel
+fixes into main and pushing"; the two unmount findings joined the list by
+the owner's decision of the same day).  The landing pass `verify-all.sh` ran
+green on the landed tip the same day, by the same word (the paragraph "The
+landing pass" below).  CI on that tip is red in one job — `boot-r9-std-x64`
+— and the stage is not named from here (the same paragraph).  Three records
+were settled with the list (`13-CONTEXT.md`, D-07): STD-04's line follows
+what is built, aarch64's factotum and `USER-05`'s tick are plan 09-14's, and
+the unmount findings are items 5 and 6.
 
 **Landed (2026-12-08).**  On the owner's standing word ("Don't ask for my
 approval to land the four deferred kernel fixes into main and pushing"):
@@ -19,7 +21,34 @@ commits (`0711c42` to `c6c1c66`) and their records (`d30c770`), each keeping
 its hash — and is pushed to `origin/main` with these landing records.  The
 landing pass (`verify-all.sh`) is not run before the push, by the owner's
 word ("don't run verify-all.sh until after the four Phase 13 deferred kernel fixes land"):
-it runs on the landed tip next, and its result is STATE.md's to record.
+it ran on the landed tip after it.
+
+**The landing pass (2026-12-08).**  `verify-all.sh` on `aed9471` — the
+landed tip: the six fixes, their records and the landing records — from the
+clean worktree `wt-land-1301`, the clippy baseline at `2e47428`, with
+nothing else running a gate on the host: 8 of 8 commits checked and built
+four ways, clippy's warning sets the base's on the four legs, the host suite
+1841 passed, 0 failed, 4 ignored, aarch64's host tests 125 and 148, both
+boot tests, the quick gate under KVM (186 s) and TCG (190 s), the std gate's
+340 stages under KVM and TCG, and the 16 flake gates — the three storage
+gates among them (boot-r9-sd-x64 58 s, boot-r9-sd-high-frames-x64 58 s,
+boot-r9-sd 1 min 52 s).  CI on `aed9471`, read 2026-12-09 00:24 UTC: `xtask`
+10 of 10 green and `gates` 24 of 25 — RED, `boot-r9-std-x64` (`gates`,
+failure): its failing step took 20 min 36 s, where the whole job took 16 min
+15 s, green, on `2e47428`; the job's log is not readable from this host, so
+the stage is not named.  Here the same gate is green at this tip under KVM
+and TCG in the pass, and 3 runs of the std gate under TCG with the gate's
+processes pinned to 8-11 of this host's cpus (332 s to 334 s each, the build
+included), all green; 50 runs of `/bin/srvtest` in one guest under TCG with
+the gate's processes pinned to 8,9 of this host's cpus (the gate's venue set
+first, a fresh ramfs on /tmp before each run; the slowest 4761 ms from the
+typed line to its verdict), the 28 checks each and the server's read
+returning every time.  A reading from the timings alone, to check against
+that log: the job took 20 min 52 s here and 16 min 15 s, green, on `2e47428`
+— 4 min 37 s longer — and in the driver the stages from the service leg's
+banner to its end, and the factotum leg's twelve checks after it, wait under
+a timeout of 300 s; every other stage under 600, 120 or 30.  The red stands
+open, to be read from CI's own log or reproduced.
 
 ## The owner's words, and what they ordered
 

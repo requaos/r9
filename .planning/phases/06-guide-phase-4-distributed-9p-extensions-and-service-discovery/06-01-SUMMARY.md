@@ -23,6 +23,37 @@ the records commit `afdfa67` alone from a clean worktree (`cargo xtask check` rc
 suite 1824/0/4, clippy IDENTICAL ×4; it changes no byte a gate builds).  `USER-05` stays
 unticked until `aarch64` (the owner: "Leave `USER-05` unticked until `aarch64`").
 
+**The landing pass ran (2026-12-08).**  By that standing word the six
+deferred kernel fixes landed and pushed the same day
+(`13-01-DEFERRED-SUMMARY.md` in Phase 13's directory), and `verify-all.sh`
+ran on the tip that carries plan 06-01 and them, `aed9471` — from the clean
+worktree `wt-land-1301`, the clippy baseline at `2e47428`: 8 of 8 commits
+checked and built four ways, clippy's warning sets the base's on the four
+legs, the host suite 1841 passed, 0 failed, 4 ignored, aarch64's host tests
+125 and 148, both boot tests, the quick gate under KVM (186 s) and TCG
+(190 s), the std gate's 340 stages under KVM and TCG, and the 16 flake gates —
+the three storage gates among them (boot-r9-sd-x64 58 s,
+boot-r9-sd-high-frames-x64 58 s, boot-r9-sd 1 min 52 s).  The quick gate is
+the `cpu` image's — its Rust factotum and its live `drawterm` session — and
+`auth`, `services` and `tier1` are three of the flake gates.  CI on
+`aed9471`, read 2026-12-09 00:24 UTC: `xtask` 10 of 10 green and `gates` 24
+of 25 — RED, `boot-r9-std-x64` (`gates`, failure): its failing step took 20
+min 36 s, where the whole job took 16 min 15 s, green, on `2e47428`; the
+job's log is not readable from this host, so the stage is not named.  Here
+the same gate is green at this tip under KVM and TCG in the pass, and 3 runs
+of the std gate under TCG with the gate's processes pinned to 8-11 of this
+host's cpus (332 s to 334 s each, the build included), all green; 50 runs of
+`/bin/srvtest` in one guest under TCG with the gate's processes pinned to
+8,9 of this host's cpus (the gate's venue set first, a fresh ramfs on /tmp
+before each run; the slowest 4761 ms from the typed line to its verdict),
+the 28 checks each and the server's read returning every time.  A reading
+from the timings alone, to check against that log: the job took 20 min 52 s
+here and 16 min 15 s, green, on `2e47428` — 4 min 37 s longer — and in the
+driver the stages from the service leg's banner to its end, and the factotum
+leg's twelve checks after it, wait under a timeout of 300 s; every other
+stage under 600, 120 or 30.  The red stands open, to be read from CI's own
+log or reproduced.
+
 ## Commits on `plan-06-01-factotum` (over `main` at `2dd55ae`)
 
 1. **`28197eb`** — *feat(user,xtask): `factotum` crypto and wire codecs, oracle-pinned against Harvey's C, and `r9-replaced:` in `compare_members` (plan 06-01, step 1)*
