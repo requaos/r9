@@ -52,7 +52,7 @@ sys/src/libstd_r9/
 │   │   ├── net/hostname/r9.rs   the host's name: #c/sysname
 │   │   ├── stdio/r9.rs          descriptors 0, 1, 2
 │   │   └── args/r9.rs           the [argc][argv…] block
-├── targets/                     the target specs (x86_64 now; aarch64 with plan 09-14)
+├── targets/                     the target specs (x86_64 and aarch64)
 ├── ld/                          the user link layouts (an ELF64's: the text
 │                                executable from 0x200000, the rodata read-only
 │                                and the data writable, each on pages of its own)
@@ -81,7 +81,12 @@ sys/src/libstd_r9/
 `source = "rust"` and `from = "target/std/<arch>/<name>.elf"`
 (`xtask/manifests/amd64/chain.toml`); the chain image carries the
 examples, and the gate `nix run .#boot-r9-std-x64` builds one, assembles
-the image, boots it at `-smp 2` and requires the program's lines.
+the image, boots it at `-smp 2` and requires the program's lines.  On
+aarch64 the arm64 tree has no chain image: `bootfs` is its chain, the
+examples are staged there under `/arm64/bin`, and the gates are
+`nix run .#boot-r9-std-a64` and `nix run .#boot-r9-std-suite-a64`
+(plan 09-14).  Its `_start` is the ELF entry at 0x10000, and the kernel
+enters with x0 = the Tos and SP on the `[argc][argv…]` block.
 
 **A program is `fn main` and nothing else.**  The entry point is in the
 overlay (`pal/r9/rt.rs`): the ELF header names `_start`, the image's
@@ -227,7 +232,10 @@ one `unsafe` block (`std::os::r9::fork` while single-threaded), opens
 daemon child (`RFNAMEG | RFNOTEG`, `#p/<pid>/ctl` `private`/`noswap`), and
 mounts `/mnt` `MBEFORE` in the parent before exiting 0.  On x86_64 it
 replaces Harvey's `/amd64/bin/hfactotum` in `cpu`, `auth`, `services`, and
-`tier` (`aarch64` waits for plan 09-14).  The example `factotumtest`
+`tier`.  Plan 09-14 builds it for aarch64 and starts it from the std
+gate; its live `factotumtest` leg is not a stage there — the
+p9sk1-over-loopback check answers an empty cap on aarch64 where x86_64
+passes all 12, recorded as the plan's finding for the owner.  The example `factotumtest`
 (`#![forbid(unsafe_code)]`, 12 checks) is leg 4l of the x86_64 std gate
 (355 stages total).
 
@@ -329,6 +337,9 @@ pipes — the mode the suite's gate keeps, where a descriptor a thread
 held past its test's exit was the harness's hang, not a test's failure
 (the exit closes them now: "The join and the exit").
 Its first run in a guest
+(on x86_64; plan 09-14 built it for aarch64, where `/arm64/bin/stdsuite`
+came to 137 passed, 0 failed and 15 ignored, and upstream's 28 tests to
+29 of 29 held with one x86-only target pinned at zero)
 found two defects of the std's own — `create_dir` leaked a descriptor a
 directory, and `Path::is_absolute` answered false on r9 — both fixed in
 the plan; and three of the kernel's, pinned as they stand with their
@@ -395,9 +406,10 @@ in a guest a waiter the queue drops is only a hang.  The example
 `synctest` is the gate's leg (12 checks).
 
 **Time (plan 09-10, STD-06).**  `std::time` works on the kernel's two
-clocks.  `Instant::now` reads the processor's time-stamp counter and
-scales it by the rate the kernel publishes in the Tos (`tos->cyclefreq`,
-read once): no syscall, about 20–40 ns under KVM.  `SystemTime::now` is
+clocks.  `Instant::now` reads the processor's time-stamp counter (the
+TSC on x86_64, `CNTVCT_EL0` on aarch64, which the kernel lets EL0 read)
+and scales it by the rate the kernel publishes in the Tos
+(`tos->cyclefreq`, read once): no syscall, about 20–40 ns under KVM.  `SystemTime::now` is
 `#c/bintime`'s nanoseconds since the epoch — the file opened, read once
 from its start and closed, three syscalls, about 5 µs — in the unix
 shape (seconds signed, so the day before the epoch is one `SystemTime`).
