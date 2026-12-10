@@ -155,14 +155,33 @@ slow "/arm64/bin/elftest"
 stage elftest-pass {elftest: PASS}
 stage elftest-prompt {% }
 
-# Rust factotum: rc starts it and it posts /srv/factotum.  Its live
-# factotumtest leg is NOT a stage yet: the p9sk1-over-loopback check fails
-# on aarch64 with an empty cap where the x86_64 gate passes it (measured
-# 2026-12-10; the first four checks — the mount, the service, ctl masking
-# and pass — pass here).  Recorded as the plan's finding for the owner.
+# --- 5b. the factotum leg (plan 06-02, USER-05): Rust factotum & its 12 checks ---
+# `#¤` (dev_cap) rides the virtshell kernel since plan 06-02, so the
+# capability half of factotum is live.  rc starts `/arm64/bin/factotum`
+# (parent posts /srv/factotum, forks the daemon, mounts /mnt MBEFORE,
+# exits 0 only once /mnt/factotum is live), then `/arm64/bin/factotumtest`
+# runs the same twelve checks as the x86_64 gate's leg 4l.
 slow "/arm64/bin/factotum -s factotum"
 stage factotum-start {process [0-9]+ exited: ""}
 stage factotum-prompt {% }
+slow "/arm64/bin/factotumtest"
+set timeout 300
+stage factotum-banner {factotumtest: live Rust /bin/factotum over r9 9P, loopback TCP authsrv, and #¤/capuse\r}
+stage factotum-rc-mounted {factotumtest: ok rc-mounted-factotum\r}
+stage factotum-spawn-srv {factotumtest: ok spawn-and-srv-mount\r}
+stage factotum-ctl-masking {factotumtest: ok ctl-masking-and-delkey\r}
+stage factotum-pass-proto {factotumtest: ok pass-protocol\r}
+stage factotum-p9any-p9sk1 {factotumtest: ok p9any-p9sk1-tcp-authsrv\r}
+stage factotum-p9any-v2 {factotumtest: ok p9any-v2-client\r}
+stage factotum-wrong-pw {factotumtest: ok wrong-password-disables\r}
+stage factotum-tampered {factotumtest: ok tampered-ticket-rejected\r}
+stage factotum-self-ticket {factotumtest: ok mkserverticket-fallback\r}
+stage factotum-dmexcl {factotumtest: ok dmexcl-lock\r}
+stage factotum-g-refused {factotumtest: ok g-flag-refused\r}
+stage factotum-capuse {factotumtest: ok caphash-capuse-uid-transition\r}
+stage factotum-pass {factotumtest: PASS 12 checks\r+\n(?:[^\n]*\n)*?process [0-9]+ exited: ""}
+set timeout 120
+stage factotum-prompt2 {% }
 
 puts stderr "std-r9-a64: ALL STAGES PASS"
 puts stderr "std-r9-a64: capture at $env(R9_STD_LOG)"
