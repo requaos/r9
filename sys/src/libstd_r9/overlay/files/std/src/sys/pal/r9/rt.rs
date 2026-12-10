@@ -57,6 +57,30 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// aarch64's entry, the same contract (`trap.rs::seed_el0_entry`): the
+// kernel enters with x0 = the Tos address and SP on the seed page's
+// `[argc][argv…]` block.  `main` is the C symbol rustc generates for
+// `fn main`; the frame is 16-byte aligned for the call.  The kernel
+// restores x30 (0 on entry) only if the program returns to it, which
+// nothing does: `r9_main_returned` exits with main's code.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".section .text._start, \"ax\", %progbits",
+    ".globl _start",
+    ".type _start, %function",
+    "_start:",
+    "ldr x0, [sp]",       // argc
+    "add x1, sp, #8",     // argv
+    "mov x9, #-16",       // 16-byte align the stack for the call
+    "mov x10, sp",
+    "and x9, x10, x9",
+    "mov sp, x9",
+    "bl main",
+    // main's code is in w0: the exit takes it, and never returns.
+    "bl r9_main_returned",
+    ".size _start, . - _start",
+);
+
 /// `_start`'s last call, with what the C `main` returned: `main`'s code,
 /// which the runtime's start-up hands back.  `exit` spells it in the exit
 /// message.  Never returns.

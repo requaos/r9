@@ -29,15 +29,19 @@ use crate::sync::atomic::{AtomicPtr, AtomicUsize};
 pub type Key = usize;
 pub type Dtor = unsafe extern "C" fn(*mut u8);
 
-/// The top of the user stack, the kernel's own (`USTACKTOP`,
-/// `x86_64/src/exec.rs`): exclusive, so the stack's top page is the one
-/// below it.
+/// The top of the user stack, the kernel's own — exclusive, so the stack's
+/// top page is the one below it — where the Tos lives: x86_64's
+/// (`x86_64/src/exec.rs`) and aarch64's (`aarch64/src/exec.rs`; its Tos
+/// is the top page since plan 09-14, the seed page below it).
+#[cfg(target_arch = "x86_64")]
 const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
+#[cfg(target_arch = "aarch64")]
+const USTACKTOP: usize = 0x0000_8000_0000_0000;
 
-/// That page's last eight bytes, above the 88-byte `Tos` struct.  The
+/// The Tos page's last eight bytes, above the 88-byte `Tos` struct.  The
 /// kernel's seed writes nothing there — its test
-/// `the_seed_leaves_the_tos_page_top_to_userland` pins it, and so does the
-/// first thread-local access of every std program.
+/// `the_seed_leaves_the_tos_page_top_to_userland` pins it — and neither
+/// does the first thread-local access of every std program.
 const TOS_SLOT: usize = USTACKTOP - 8;
 
 /// Keys start at 1; 0 is "no key", the protocol's sentinel.

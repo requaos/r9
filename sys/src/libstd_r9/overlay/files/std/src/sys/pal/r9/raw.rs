@@ -1,13 +1,18 @@
-//! r9's syscall wire form, raw (amd64) — the overlay's floor for the kernel.
+//! r9's syscall wire form, raw — the overlay's floor for the kernel, on
+//! both architectures the std builds for (x86_64 since plan 09-01,
+//! aarch64 since plan 09-14).
 //!
-//! The contract r9's kernel freezes (x86_64/src/syscall.rs; Harvey
-//! amd64/ABI.md, "Wire contract"): the syscall number rides in BP, the
-//! arguments sit in 8-byte slots at user SP+8 upward (SP+0 is the stub's
-//! return-address slot), the trap is `SYSCALL`, and the result returns in
-//! AX — -1 with a message for `errstr(2)` on failure.  `SYSCALL` clobbers
-//! RCX and R11 and the kernel reloads BP with the number, so a wrapper
-//! written against the C ABI moves its register arguments onto the stack
-//! itself: every wrapper is a naked function.
+//! The contracts r9's kernel freezes (x86_64/src/syscall.rs and
+//! aarch64/src/syscall.rs; Harvey amd64/ABI.md and arm64/ABI.md, "Wire
+//! contract"): on x86_64 the syscall number rides in BP, the arguments sit
+//! in 8-byte slots at user SP+8 upward (SP+0 is the stub's return-address
+//! slot), the trap is `SYSCALL`, and the result returns in AX — -1 with a
+//! message for `errstr(2)` on failure.  On aarch64 the number rides in x0,
+//! the arguments at user SP+8 upward (SP+0 is the reserved LR slot), the
+//! trap is `SVC #0`, and the result returns in x0.  Neither ABI takes the
+//! arguments in registers, so a wrapper written against the C ABI moves
+//! its register arguments onto the stack itself: every wrapper is a naked
+//! function.
 //!
 //! This is the one module that names a syscall.  Everything it offers the
 //! rest of the overlay is safe to call — the buffers are slices, a name is
@@ -175,16 +180,29 @@ pub const NDFLT: usize = 1;
 /// `note_handler` answers `NCONT`.
 pub const WAKE_NOTE: &[u8] = b"r9std: wake";
 
-// The wire itself.  Each wrapper pushes its arguments below a copy of its
-// return address, so that at the `syscall` the kernel finds the
-// return-address slot at [rsp] and the arguments from [rsp+8] upward; BP,
-// which carries the number, is saved and restored around it.
+// The wire itself.  The kernel's two shapes:
+//
+// - x86_64 (`x86_64/src/syscall.rs`): the number rides in BP, the
+//   arguments sit in 8-byte slots at user SP+8 upward (SP+0 is the
+//   stub's return-address slot), the trap is `SYSCALL`, and the result
+//   returns in AX.  Each x86_64 wrapper pushes its arguments below a copy
+//   of its return address, so that at the `syscall` the kernel finds the
+//   return-address slot at [rsp] and the arguments from [rsp+8] upward;
+//   BP, which carries the number, is saved and restored around it.
+// - aarch64 (`aarch64/src/syscall.rs`, Harvey `arm64/ABI.md`): the
+//   number rides in x0, the arguments sit at user SP+8 upward (SP+0 is
+//   the reserved LR slot), the trap is `SVC #0`, and the result returns
+//   in x0.  Each aarch64 wrapper lowers SP by a 16-byte-aligned frame and
+//   stores its C-ABI argument registers at [sp+8] upward; x0 already
+//   carries the number.  The kernel restores x30 from the trap frame, so
+//   the stub's `ret` goes back where its caller left it.
 
 /// The trap with no argument.
 ///
 /// # Safety
 ///
 /// `nr` must be a syscall the kernel answers with no arguments.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn sys0(nr: usize) -> isize {
     core::arch::naked_asm!(
@@ -203,6 +221,7 @@ unsafe extern "C" fn sys0(nr: usize) -> isize {
 /// # Safety
 ///
 /// `nr` must be a syscall the kernel answers with one argument.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn sys1(nr: usize, a0: usize) -> isize {
     core::arch::naked_asm!(
@@ -222,6 +241,7 @@ unsafe extern "C" fn sys1(nr: usize, a0: usize) -> isize {
 /// # Safety
 ///
 /// `nr` must be a syscall the kernel answers with two arguments.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn sys2(nr: usize, a0: usize, a1: usize) -> isize {
     core::arch::naked_asm!(
@@ -242,6 +262,7 @@ unsafe extern "C" fn sys2(nr: usize, a0: usize, a1: usize) -> isize {
 /// # Safety
 ///
 /// `nr` must be a syscall the kernel answers with three arguments.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn sys3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
     core::arch::naked_asm!(
@@ -263,6 +284,7 @@ unsafe extern "C" fn sys3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
 /// # Safety
 ///
 /// `nr` must be a syscall the kernel answers with four arguments.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
     core::arch::naked_asm!(
@@ -286,6 +308,7 @@ unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize)
 /// # Safety
 ///
 /// `nr` must be a syscall the kernel answers with five arguments.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn sys5(
     nr: usize,
@@ -307,6 +330,127 @@ unsafe extern "C" fn sys5(
         "syscall",
         "add rsp, 48",
         "pop rbp",
+        "ret",
+    )
+}
+
+/// The aarch64 trap with no argument.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with no arguments.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys0(nr: usize) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #16",
+        "svc #0",
+        "add sp, sp, #16",
+        "ret",
+    )
+}
+
+/// The aarch64 trap with one argument (the frame holds the reserved LR
+/// slot and the one argument).
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with one argument.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys1(nr: usize, a0: usize) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #16",
+        "str x1, [sp, #8]",
+        "svc #0",
+        "add sp, sp, #16",
+        "ret",
+    )
+}
+
+/// The aarch64 trap with two arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with two arguments.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys2(nr: usize, a0: usize, a1: usize) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #32",
+        "str x1, [sp, #8]",
+        "str x2, [sp, #16]",
+        "svc #0",
+        "add sp, sp, #32",
+        "ret",
+    )
+}
+
+/// The aarch64 trap with three arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with three arguments.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys3(nr: usize, a0: usize, a1: usize, a2: usize) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #32",
+        "str x1, [sp, #8]",
+        "str x2, [sp, #16]",
+        "str x3, [sp, #24]",
+        "svc #0",
+        "add sp, sp, #32",
+        "ret",
+    )
+}
+
+/// The aarch64 trap with four arguments.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with four arguments.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys4(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #48",
+        "str x1, [sp, #8]",
+        "str x2, [sp, #16]",
+        "str x3, [sp, #24]",
+        "str x4, [sp, #32]",
+        "svc #0",
+        "add sp, sp, #48",
+        "ret",
+    )
+}
+
+/// The aarch64 trap with five arguments — `mount(2)`'s, the kernel's
+/// widest (`sargs` reads at most five): the reserved LR slot and five
+/// arguments are 48 bytes exactly.
+///
+/// # Safety
+///
+/// `nr` must be a syscall the kernel answers with five arguments.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn sys5(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #48",
+        "str x1, [sp, #8]",
+        "str x2, [sp, #16]",
+        "str x3, [sp, #24]",
+        "str x4, [sp, #32]",
+        "str x5, [sp, #40]",
+        "svc #0",
+        "add sp, sp, #48",
         "ret",
     )
 }
@@ -414,6 +558,7 @@ pub unsafe fn rfork(flag: usize) -> isize {
 /// address lands at `sp - 8`.  `entry` must never return, and takes one
 /// pointer argument.  The child's stack pointer is `sp` before its first
 /// instruction — nothing of the caller's own stack is the child's to use.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn rfork_stack(
     flag: usize,
@@ -445,6 +590,46 @@ pub unsafe extern "C" fn rfork_stack(
         "mov rdi, r13",
         "call r12",                   // never returns
         "ud2",
+        rfork = const nr::RFORK,
+    )
+}
+
+/// `rfork(2)` for a thread, aarch64's wire: the flag and the child's
+/// stack pointer go into the kernel's two argument slots; the entry
+/// (x2) and the packet (x3) stay in the registers the trap restores, so
+/// the child finds them as the caller left them.  The parent returns
+/// with the child's pid; the child never returns from here — it calls
+/// `entry(packet)` on the stack `sp` names.
+///
+/// # Safety
+///
+/// As the x86_64 twin: `flag` must carry `RFPROC | RFMEM | RFSTACK`;
+/// `sp` must be the top of a stack the child may write and no other
+/// thread runs on, 16 bytes aligned, with room for one call under it;
+/// `entry` must never return, and takes one pointer argument.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn rfork_stack(
+    flag: usize,
+    sp: usize,
+    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> !,
+    packet: *mut core::ffi::c_void,
+) -> isize {
+    core::arch::naked_asm!(
+        "sub sp, sp, #32",
+        "str x0, [sp, #8]",   // the first wire argument: the flags
+        "str x1, [sp, #16]",  // the second: the child's stack pointer
+        "mov x0, {rfork}",    // the trap's number
+        "svc #0",
+        "cbnz x0, 2f",
+        // The child: its stack is `sp` already, by the kernel.
+        "mov x0, x3",
+        "blr x2",             // never returns
+        "brk #0",
+        // The parent.
+        "2:",
+        "add sp, sp, #32",
+        "ret",
         rfork = const nr::RFORK,
     )
 }
@@ -556,6 +741,33 @@ unsafe extern "C" fn note_handler() -> ! {
     );
 }
 
+/// aarch64's handler frame (`trap.rs::deliver_notes`): x0 is the saved
+/// Ureg's address, the note's text's home is at SP+16 (the second
+/// argument's home per the arm64 ABI), and the stack is 8-aligned by the
+/// builder — so it is aligned to 16 here before the call.  The Rust half
+/// never returns.
+///
+/// # Safety
+///
+/// Never called from Rust: the kernel enters it with the frame
+/// `deliver_notes` built — the note's address at SP+16, and the stack
+/// below it the thread's own to run a call on.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn note_handler() -> ! {
+    core::arch::naked_asm!(
+        "ldr x0, [sp, #16]", // the note's text: the second argument
+        "mov x9, #-16",      // 16-byte align the stack for the call
+        "mov x10, sp",
+        "and x9, x10, x9",
+        "mov sp, x9",
+        // The call never returns: what stands after it is only for form.
+        "bl {}",
+        "brk #0",
+        sym note_taken,
+    );
+}
+
 /// What the handler does with a note: the sync backend's wake note is
 /// answered `NCONT` — the code the note found goes on, and nothing else
 /// happens — and any other note is given `NDFLT`, the process's default,
@@ -575,25 +787,34 @@ extern "C" fn note_taken(note: *const u8) -> ! {
     unreachable!("noted(NCONT) resumes the interrupted code and does not return")
 }
 
-// The clocks (plan 09-10, STD-06): the TSC for `Instant`, at the rate the
-// kernel publishes in the Tos.
+// The clocks (plan 09-10, STD-06; aarch64's the plan 09-14): the
+// processor's counter for `Instant`, at the rate the kernel publishes in
+// the Tos — x86_64's TSC, aarch64's CNTVCT_EL0.
 
 /// The top of the user stack, the kernel's own (`USTACKTOP`,
 /// `x86_64/src/exec.rs`): exclusive, so the stack's top page is the one
 /// below it.
+#[cfg(target_arch = "x86_64")]
 const USTACKTOP: usize = 0x0000_7fff_ffff_f000;
 
-/// `tos->cyclefreq`: where the kernel writes the TSC's rate at every
-/// exec.  Harvey's `Tos` is 88 bytes, which the kernel places 16-aligned
-/// at the very top of the stack's seed page — 96 bytes below `USTACKTOP`
-/// (`exec.rs`: `seed_tos_va`) — and `cyclefreq` follows its 40-byte `prof`
-/// struct (`TOS_CYCLEFREQ`): `USTACKTOP - 96 + 40`.  The time leg's rate
-/// check against `sleep` is what holds this address to the kernel's.
+/// aarch64's `USTACKTOP` (`aarch64/src/exec.rs`).  Its Tos page is the
+/// top page and the seed page is just below it (plan 09-14: the stack
+/// grows down from the seed block, so the Tos must lie above it — until
+/// the plan the Tos page was the one below the seed, inside the stack's
+/// growth window).
+#[cfg(target_arch = "aarch64")]
+const USTACKTOP: usize = 0x0000_8000_0000_0000;
+
+/// `tos->cyclefreq`: where the kernel writes the counter's rate at every
+/// exec.  Harvey's `Tos` is 88 bytes, placed 16-aligned at the top of the
+/// stack's top page, and `cyclefreq` follows its 40-byte `prof` struct —
+/// `USTACKTOP - 96 + 40` on both architectures (`exec.rs`:
+/// `seed_tos_va`/`seed_user_pages`).  The time leg's rate check against
+/// `sleep` is what holds this address to the kernel's.
 const TOS_CYCLEFREQ: usize = USTACKTOP - 96 + 40;
 
-/// The processor's time-stamp counter, for `Instant`: it counts at the
-/// rate `cyclefreq` names, on every processor alike.  x86_64's counter
-/// and instruction; aarch64 reads its own with plan 09-14.
+/// The processor's counter, for `Instant`: it counts at the rate
+/// `cyclefreq` names, on every processor alike.
 #[cfg(target_arch = "x86_64")]
 pub fn rdtsc() -> u64 {
     // SAFETY: RDTSC needs no privilege and touches no memory — the kernel
@@ -601,17 +822,36 @@ pub fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// `tos->cyclefreq`: the TSC's rate in Hz as the kernel measured it at
-/// boot — CPUID's answer only while a PIT measurement agrees with it, so
-/// it is trusted under TCG too (`timer::tsc_hz`) — or 0 when the kernel
-/// has none.  The kernel writes it at exec and never again.
-#[cfg(target_arch = "x86_64")]
+/// aarch64's counter: CNTVCT_EL0, the virtual count at `CNTFRQ_EL0`'s
+/// rate.  EL0 may read it because the kernel clears CNTKCTL_EL1's traps
+/// at bring-up (`platform/virt/timer.rs`, plan 09-14); the read touches
+/// no memory and changes nothing.
+#[cfg(target_arch = "aarch64")]
+pub fn rdtsc() -> u64 {
+    let count: u64;
+    // SAFETY: `mrs` of a counter register has no side effect; the trap is
+    // cleared by the kernel as above.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, cntvct_el0",
+            out(reg) count,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    count
+}
+
+/// `tos->cyclefreq`: the counter's rate in Hz as the kernel resolved it at
+/// boot — x86_64's CPUID answer only while a PIT measurement agrees with
+/// it, so it is trusted under TCG too (`timer::tsc_hz`); aarch64's
+/// CNTFRQ_EL0, the generic timer's runtime frequency — or 0 when the
+/// kernel has none.  The kernel writes it at exec and never again.
 pub fn cyclefreq() -> u64 {
-    // SAFETY: the kernel maps the stack's top page for the process's life
-    // and writes these eight bytes at every exec, before the program runs
-    // (`x86_64/src/exec.rs`: `write_stack_bytes(proc, tos_va +
-    // TOS_CYCLEFREQ, …)`): the word is aligned, initialised, and this
-    // process's own.
+    // SAFETY: the kernel maps the Tos page for the process's life and
+    // writes these eight bytes at every exec, before the program runs
+    // (`exec.rs`: `write_stack_bytes(…, tos_va + TOS_CYCLEFREQ, …)` on
+    // x86_64; aarch64's `seed_user_pages`): the word is aligned,
+    // initialised, and this process's own.
     unsafe { core::ptr::with_exposed_provenance::<u64>(TOS_CYCLEFREQ).read() }
 }
 
