@@ -1,0 +1,1408 @@
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index 1fc7174..4d91005 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -928,6 +928,7 @@ pub(crate) fn exec_prologue_with_bootargs(
+         info: proc::proc_info,
+         set_pri: proc::proc_set_pri,
+         set_private: proc::proc_set_private,
++        waitstop: proc::proc_wait_stop,
+     });
+     port::devcons::set_pid_hook(proc::current_pid);
+     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 00c73a8..97cf9d8 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -1383,8 +1383,8 @@ pub struct Proc {
+     /// dup/close choreography requires.)  fd 0/1/2 are devcons chans,
+     /// preopened at construction (Plan 9 convention).  The group
+     /// Lock is a LEAF (syscall context only, briefly; never from IRQ
+-    /// context, never held across a blocking pipe op — the checked-out
+-    /// chan pattern, fdgrp.rs).  At exit, exit_tail detaches the dying
++    /// context, never held across a blocking pipe op — the ops ride
++    /// op-references, fdgrp.rs).  At exit, exit_tail detaches the dying
+     /// proc's group and,
+     /// when it was the LAST sharer (Arc::strong_count == 1), drains every
+     /// occupied slot and close-dispatches each chan AFTER the lock drops
+@@ -1732,26 +1732,28 @@ impl Proc {
+     }
+ 
+     // -------------------------------------------------------------------
+-    // fd ops — the checked-out-chan pattern (fdgrp.rs's header):
+-    // read/write/stat TAKE the chan out of its slot and put it back, so a
+-    // blocking pipe op never holds the group lock.  Take/store are move
+-    // semantics (no open-count effects); ref_clone is the
+-    // reference-creating dup (Chan::dup's pipe rule); close dispatch
+-    // (namec::close_chan) fires when an open chan leaves a slot.
++    // fd ops (fdgrp.rs's header): an op on an open fd rides an
++    // op-reference and the slot keeps its chan (fd_op_ref/fd_op_done), so
++    // a blocking pipe op never holds the group lock.  fd_take/fd_store
++    // are close's pop and the two syscalls that transform a chan in
++    // place, fversion and mount (move semantics, no open-count
++    // effects); ref_clone is the reference-creating dup (Chan::dup's
++    // pipe rule); close dispatch (namec::close_chan) fires when an open
++    // chan leaves a slot.
+     // -------------------------------------------------------------------
+ 
+-    /// Take the chan OUT of fd's slot (the checkout's removal half).
+-    /// None for out-of-range/closed (callers map that to errstr + -1).
++    /// Take the chan OUT of fd's slot (close, and the checkout of the
++    /// two syscalls that transform a chan).  None for
++    /// out-of-range/closed (callers map that to errstr + -1).
+     pub fn fd_take(&mut self, fd: u64) -> Option<Chan> {
+         let node = LockNode::new();
+         self.fd_group.lock(&node).take(fd)
+     }
+ 
+-    /// Put a checked-out chan BACK after its op.  An occupied slot means
+-    /// a shared-group sibling interleaved during a blocking op (no caller
+-    /// this era: the only blocking op — a pipe read — has no
+-    /// shared-table user); the evictee is close-dispatched defensively
+-    /// and the anomaly is logged, loudly.
++    /// Put a checked-out chan BACK (fversion's and mount's return
++    /// half).  A slot occupied meanwhile — a sibling thread's open or
++    /// dup landed in it while it stood empty — has that chan
++    /// close-dispatched defensively, and the anomaly is logged, loudly.
+     pub fn fd_store(&mut self, fd: u64, c: Chan) {
+         let node = LockNode::new();
+         if let Some(evicted) = self.fd_group.lock(&node).store(fd, c) {
+@@ -1768,10 +1770,11 @@ impl Proc {
+         self.fd_group.lock(&node).ref_clone(fd)
+     }
+ 
+-    /// The transient op-reference pair for blocking-capable syscalls
+-    /// (pread/pwrite): the slot keeps its chan (a shared-group sibling's
+-    /// concurrent op on the same fd never sees an emptied slot) and the
+-    /// op rides a count-free clone.  fdgrp.rs's op_ref/op_done.
++    /// The transient op-reference pair for the syscalls that operate on
++    /// an open fd (pread/pwrite, fstat/fwstat/seek): the slot keeps its
++    /// chan (a sibling thread's concurrent op on the same fd never sees
++    /// an emptied slot, and no sibling's install lands in it) and the op
++    /// rides a count-free clone.  fdgrp.rs's op_ref/op_done.
+     pub fn fd_op_ref(&mut self, fd: u64) -> Option<Chan> {
+         let node = LockNode::new();
+         self.fd_group.lock(&node).op_ref(fd)
+@@ -1825,20 +1828,31 @@ impl Proc {
+         Some(self.fd_group.lock(&node).store(fd, c))
+     }
+ 
+-    /// sys_pipe's pair allocation (donor newfd2): two free slots found
+-    /// BEFORE anything installs (a one-slot table fails the pipe without
+-    /// consuming an fd).
+-    pub fn fd_free_pair(&mut self) -> Option<(usize, usize)> {
++    /// sys_pipe's pair (donor newfd2): the two lowest free slots found
++    /// AND filled under the one lock.  The table is a family's threads'
++    /// one, so slots found under one lock and filled under another were
++    /// free to a sibling's open or dup in between — that chan was then
++    /// replaced without a close, and its fd named a pipe end (a
++    /// one-slot table still fails the pipe without consuming an fd).  On
++    /// a table without two free slots both chans are close-dispatched
++    /// HERE, after the lock (an opened-but-never-installed end's count
++    /// must not leak), and None returns.
++    pub fn fd_install_pair(&mut self, c0: Chan, c1: Chan) -> Option<(usize, usize)> {
+         let node = LockNode::new();
+-        self.fd_group.lock(&node).free_pair()
+-    }
+-
+-    /// Install a pair at the slots fd_free_pair found.
+-    pub fn fd_install_pair(&mut self, pair: (usize, usize), c0: Chan, c1: Chan) {
+-        let node = LockNode::new();
+-        let mut g = self.fd_group.lock(&node);
+-        g.fds[pair.0] = Some(c0);
+-        g.fds[pair.1] = Some(c1);
++        let (mut e0, mut e1) = (Some(c0), Some(c1));
++        let pair = {
++            let mut g = self.fd_group.lock(&node);
++            g.install_pair(&mut e0, &mut e1)
++        };
++        // Refused: each Option still holds its end.  Close-dispatched
++        // here, the lock gone.
++        if let Some(end) = e0.take() {
++            port::namec::close_chan(&end);
++        }
++        if let Some(end) = e1.take() {
++            port::namec::close_chan(&end);
++        }
++        pair
+     }
+ 
+     /// Set the errstr string (Plan 9 ERRMAX-bounded, NUL-terminated) — the
+@@ -3475,16 +3489,23 @@ static EMPTY_FDGROUP: Lock<Option<Arc<Lock<FdGroup<MAX_FDS>>>>> = Lock::new("emp
+ /// clunk_if_last (a strong-count test on the fid Arc) never saw the last
+ /// reference and the Tclunk never fired — the donor closefgrp nils each
+ /// slot before its cclose.
++///
++/// The last reference out CLAIMS the group in one atomic step
++/// (`Arc::into_inner`; plan 09-13, x86_64's own comment says what a
++/// count read while the reader still held its reference did to a
++/// family's threads leaving their table together).  Nothing holds a
++/// `Weak` of an fd group: a weak one would keep the claim from ever
++/// succeeding.
+ pub(crate) fn release_fd_group(
+     slot: &mut Arc<Lock<FdGroup<MAX_FDS>>>,
+     empty: Arc<Lock<FdGroup<MAX_FDS>>>,
+     mut close: impl FnMut(&Chan),
+ ) {
+     let detached = core::mem::replace(slot, empty);
+-    if Arc::strong_count(&detached) == 1 {
++    if let Some(group) = Arc::into_inner(detached) {
+         let mut drained = {
+             let node = LockNode::new();
+-            detached.lock(&node).drain_all()
++            group.lock(&node).drain_all()
+         };
+         for c in drained.drain(..) {
+             close(&c);
+@@ -3718,6 +3739,13 @@ pub fn proc_set_private(pid: u64) -> Result<()> {
+     Ok(())
+ }
+ 
++/// devproc's ctl hook for `waitstop` (plan 09-13): refused here until the
++/// x86_64 half is ported — aarch64's exit tail, `sched` and wake critical
++/// section are its own, and the std's threads come with plan 09-14.
++pub fn proc_wait_stop(_pid: u64) -> Result<()> {
++    Err("devproc: waitstop is not on aarch64 until plan 09-14")
++}
++
+ /// The note-queue append shared by post_note (per-pid) and the
+ /// note-group post: Moribund targets and full queues are skipped per the
+ /// donor's postnote failure shape (the caller's group post ignores
+@@ -5238,6 +5266,46 @@ mod fdgrp_release_tests {
+         assert!(at_eof(&mut reader));
+     }
+ 
++    /// Sharers leaving TOGETHER (plan 09-13; x86_64's own test of it):
++    /// the last reference out drains, exactly once — never nobody, never
++    /// twice.  A count read while the reader still held its own
++    /// reference let two leaving in the same instant each see the other.
++    #[test]
++    fn sharers_leaving_together_drain_exactly_once() {
++        use std::sync::Barrier;
++        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++
++        for round in 0..4000 {
++            let (group, mut reader) = group_with_pipe_writer();
++            let go = Arc::new(Barrier::new(3));
++            let closes = Arc::new(AtomicUsize::new(0));
++            let leavers: Vec<_> = (0..2)
++                .map(|_| {
++                    let mut mine = group.clone();
++                    let (go, closes) = (go.clone(), closes.clone());
++                    std::thread::spawn(move || {
++                        go.wait();
++                        release_fd_group(&mut mine, empty(), |ch| {
++                            closes.fetch_add(1, SeqCst);
++                            namec::close_chan(ch);
++                        });
++                    })
++                })
++                .collect();
++            drop(group);
++            go.wait();
++            for leaver in leavers {
++                leaver.join().unwrap();
++            }
++            let closed = closes.load(SeqCst);
++            assert_eq!(closed, 1, "round {round}: the writer was closed {closed} times");
++            assert!(
++                at_eof(&mut reader),
++                "round {round}: the reader saw no end — a reference outlived every sharer"
++            );
++        }
++    }
++
+     /// Bare rfork(RFCFDG) (split_fd_group_in_place, copy = false): the
+     /// caller gets a PRIVATE fresh table — never the exit husks'
+     /// singleton, never another RFCFDG caller's — and its old private
+diff --git a/aarch64/src/syscall.rs b/aarch64/src/syscall.rs
+index ad9609b..cfca8ae 100644
+--- a/aarch64/src/syscall.rs
++++ b/aarch64/src/syscall.rs
+@@ -1053,7 +1053,11 @@ fn sys_stat(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+ /// chan stats through the same device dispatch (the donor sysfstat shape
+ /// — no namec, no mount crossing: the chan already resolved at open).
+ /// devroot's stat reads the chan's paqfs entry, so DEV_ROOT stats go
+-/// through the LIVE fd slot; the other devices' stats read qid/dev only.
++/// through the OPEN fd's chan, never a fresh walk; the other devices'
++/// stats read qid/dev only.  The fd is held by a transient op-reference
++/// (fd_op_ref/fd_op_done, pread's shape — the donor's fdtochan incref):
++/// the slot keeps its chan while the stat runs, so on a table a
++/// family's threads share it is never seen empty.
+ fn sys_fstat(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 3) else {
+         return err(proc, "fstat: bad argument block");
+@@ -1065,11 +1069,11 @@ fn sys_fstat(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         Ok(b) => b,
+         Err(_) => return err(proc, "fstat: bad user buffer"),
+     };
+-    let Some(chan) = proc.fd_take(fd) else {
++    let Some(chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "fstat: bad fd");
+     };
+     let result = namec::stat_chan(&chan, sb.as_slice_mut());
+-    proc.fd_store(fd, chan);
++    proc.fd_op_done(fd, chan);
+     match result {
+         Ok(count) => count,
+         Err(msg) => err(proc, msg),
+@@ -1187,7 +1191,8 @@ fn sys_wstat(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+ 
+ /// FWSTAT(45) and _FWSTAT(27): fd, edir, nedir — donor sysfwstat
+ /// (sysfile.c:1425-1448): validate the buffer first, then the fd's
+-/// chan through the same device wstat routing.
++/// chan through the same device wstat routing — the fd held by a
++/// transient op-reference, as fstat holds it.
+ fn sys_fwstat(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 3) else {
+         return err(proc, "fwstat: bad argument block");
+@@ -1198,11 +1203,11 @@ fn sys_fwstat(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         Ok(v) => v,
+         Err(msg) => return err(proc, msg),
+     };
+-    let Some(chan) = proc.fd_take(fd) else {
++    let Some(chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "fwstat: bad fd");
+     };
+     let result = wstat_chan(&chan, &stat);
+-    proc.fd_store(fd, chan);
++    proc.fd_op_done(fd, chan);
+     match result {
+         Ok(v) => v,
+         Err(msg) => err(proc, msg),
+@@ -1663,9 +1668,8 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         Ok(c) => c,
+         Err(msg) => return err(proc, msg),
+     };
+-    let Some(pair) = proc.fd_free_pair() else {
+-        return err(proc, "pipe: no free fd pair");
+-    };
++    // Both ends opened, then the pair found AND filled under the one
++    // lock (the donor's newfd2): the table is the family's threads' one.
+     let e0 = match namec::open_chan(&c0, port::dat::ORDWR) {
+         Ok(c) => c,
+         Err(msg) => return err(proc, msg),
+@@ -1678,7 +1682,9 @@ fn sys_pipe(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+             return err(proc, msg);
+         }
+     };
+-    proc.fd_install_pair(pair, e0, e1);
++    let Some(pair) = proc.fd_install_pair(e0, e1) else {
++        return err(proc, "pipe: no free fd pair");
++    };
+     let out = arr.as_slice_mut();
+     out[0..4].copy_from_slice(&(pair.0 as u32).to_le_bytes());
+     out[4..8].copy_from_slice(&(pair.1 as u32).to_le_bytes());
+@@ -2054,7 +2060,9 @@ fn sys_rfork(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+ /// (An earlier version read fd/offset/base from slots 0/1/2 and returned
+ /// the offset on the wire — wrong for this ABI; every early caller's
+ /// seek was bio's in-buffer fast path, so nothing exercised it.  paqfs's
+-/// blockRead seeks for real.)
++/// blockRead seeks for real.)  The fd is held by a transient
++/// op-reference, as fstat holds it; the offset the seek sets is the
++/// slot's chan's once the op is done.
+ fn sys_seek(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 4) else {
+         return err(proc, "seek: bad argument block");
+@@ -2069,7 +2077,7 @@ fn sys_seek(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         Ok(s) => s,
+         Err(_) => return err(proc, "seek: bad result pointer"),
+     };
+-    let Some(mut chan) = proc.fd_take(fd) else {
++    let Some(mut chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "seek: bad fd");
+     };
+     let result = (|chan: &mut Chan| {
+@@ -2115,7 +2123,7 @@ fn sys_seek(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         chan.offset = new as u64;
+         Ok(new as u64)
+     })(&mut chan);
+-    proc.fd_store(fd, chan);
++    proc.fd_op_done(fd, chan);
+     match result {
+         Ok(v) => {
+             // The donor's *rv write-back (the wrapper's real return).
+@@ -2294,7 +2302,9 @@ fn quote_status(msg: &str) -> alloc::string::String {
+ /// that shape; anything else arrives as literal bytes and rc's status
+ /// branches invert) NUL-terminated into
+ /// the validated user buffer and return the record length.  No children
+-/// ever → loud -1 errstr (donor pwait's "no children").
++/// ever → loud -1 errstr (donor pwait's "no children").  A note ends the
++/// wait: -1 "interrupted", the note delivered at the syscall's return
++/// (plan 09-13).
+ ///
+ /// SMP-03 (Pitfall 4): the wake condition (wait_records / children_live)
+ /// is THIS proc's own state, mutated by post_wait_record inside its
+@@ -2341,6 +2351,14 @@ fn sys_await(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
+         if proc.children_live == 0 {
+             return err(proc, "await: no children");
+         }
++        // A note ends the wait (plan 09-13), once the record and the
++        // children are looked at — x86_64's `sys_await` has the donor's
++        // lines (`sleep`'s `notepending` and `Eintr`) and the host test;
++        // this arch's MockStack is not host-runnable, so the twin is read
++        // here and covered by the suite's pin in a guest.
++        if !proc.note_queue.is_empty() {
++            return err(proc, "interrupted");
++        }
+         // Block mid-syscall: the wake_pending consume + Blocked
+         // transition under PROC_TABLE, then swtch to this CPU's scheduler
+         // context; resumes here when a child's EXITS posts a record and
+diff --git a/port/src/devproc.rs b/port/src/devproc.rs
+index ac308ea..e743225 100644
+--- a/port/src/devproc.rs
++++ b/port/src/devproc.rs
+@@ -135,6 +135,11 @@ pub struct ProcHooks {
+     /// p->privatemem = 1; the /proc mem exclusions ride the donor's
+     /// arms when /proc mem files land).
+     pub set_private: fn(u64) -> Result<()>,
++    /// `waitstop` on the addressed pid (the donor's `procstopwait`): the
++    /// call returns when that process has exited, and answers an error to
++    /// a second waiter.  It blocks — in the writing process's own syscall
++    /// (plan 09-13).
++    pub waitstop: fn(u64) -> Result<()>,
+ }
+ 
+ /// The arch-side proc hooks.  Same one-time-publish idiom as POST_HOOK.
+@@ -499,8 +504,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+ ///     size, NUL-padded) and hand it to the arch-side post hook.
+ ///   * ctl (kind 4): parse `pri N` and record it via the arch-side
+ ///     hooks (accepting + storing is the honest degradation — no
+-///     scheduler priority exists this era); an unknown verb errors
+-///     loudly.
++///     scheduler priority exists this era), `private` and `noswap` the
++///     same way; `waitstop` blocks the writer until the addressed
++///     process has exited (plan 09-13); an unknown verb errors loudly.
+ ///
+ /// Returns the byte count taken.
+ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+@@ -574,6 +580,21 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+                     }
+                     Ok(buf.len() as u64)
+                 }
++                // "waitstop" (the donor's CMwaitstop, `procstopwait`): the
++                // write returns when the addressed process has stopped or
++                // exited.  r9 has no stop, so it returns when the process
++                // has exited, however it exited — a thread's join is made
++                // of it (plan 09-13).  One waiter at a time, the donor's
++                // `p->pdbg`; the wait itself is the arch side's, and a
++                // process that is already gone is found so at once.
++                Some("waitstop") => {
++                    if arg.is_some() || extra.is_some() {
++                        return Err("devproc: malformed ctl write");
++                    }
++                    let hooks = proc_hooks()?;
++                    (hooks.waitstop)(pid)?;
++                    Ok(buf.len() as u64)
++                }
+                 _ => Err("devproc: unknown ctl verb"),
+             }
+         }
+diff --git a/port/src/fdgrp.rs b/port/src/fdgrp.rs
+index 3b23f1c..fd01c1d 100644
+--- a/port/src/fdgrp.rs
++++ b/port/src/fdgrp.rs
+@@ -19,13 +19,20 @@
+ //! rfork(RFPROC|RFFDG|RFREND) = COPY, which is exactly what
+ //! connectembed's dup/close choreography requires.)
+ //!
+-//! Slot ops use the CHECKED-OUT-CHAN pattern (the donor's fdtochan
+-//! incref + fgrp unlock): read/write/stat TAKE the chan out of its slot
+-//! (`take`) and put it back after the op (`store`) — a blocking pipe op
+-//! never holds the group lock, so a sibling in a shared group can never
+-//! deadlock behind it.  `ref_clone` is the reference-creating dup (the
+-//! pipe end's open count bumps — dat.rs's dup rule); `take`/`store` are
+-//! move semantics and never touch open counts.
++//! The table is a family's threads' one, so no slot may stand empty
++//! while an fd lives in it: a sibling's open or pipe would take it.  An
++//! op on an open fd — a read, a write, a stat, a wstat, a seek — rides a
++//! transient OP-REFERENCE (`op_ref`/`op_done`: the donor's fdtochan
++//! incref + fgrp unlock) and the slot KEEPS its chan; a blocking pipe
++//! op never holds the group lock, so a sibling's op on the same fd
++//! neither finds it closed nor deadlocks behind it.  A pipe's pair is
++//! found and filled in one visit (`install_pair`).  `take`/`store`
++//! remain for close, and for fversion and mount, the two syscalls that
++//! transform a chan: there a slot IS empty for the op's duration, the
++//! one window a shared table still has (`store` hands an occupant
++//! back).  `ref_clone` is the reference-creating dup (the pipe end's
++//! open count bumps — dat.rs's dup rule); the rest are move semantics
++//! and never touch open counts.
+ 
+ extern crate alloc;
+ 
+@@ -58,18 +65,17 @@ impl<const N: usize> FdGroup<N> {
+         self.fds.get(fd as usize)?.as_ref()
+     }
+ 
+-    /// Take the chan OUT of its slot (move semantics — the checked-out
+-    /// pattern's removal half; sys_close's pop).  None for
+-    /// out-of-range/closed.
++    /// Take the chan OUT of its slot (move semantics: close's pop, and
++    /// fversion's and mount's checkout).  None for out-of-range/closed.
+     pub fn take(&mut self, fd: u64) -> Option<Chan> {
+         self.fds.get_mut(fd as usize)?.take()
+     }
+ 
+-    /// Put a checked-out chan BACK after its op (the pattern's return
++    /// Put a checked-out chan BACK (fversion's and mount's return
+     /// half).  Returns the EVICTED chan if the slot was meanwhile
+-    /// occupied (a shared-group interleave — impossible this era because
+-    /// the only blocking op (pipe) has no shared-table caller; the
+-    /// caller close-dispatches the evictee defensively).
++    /// occupied: a sibling thread's open or dup landed in it while it
++    /// stood empty — the CALLER close-dispatches the evictee, after the
++    /// lock, and says so.
+     pub fn store(&mut self, fd: u64, c: Chan) -> Option<Chan> {
+         self.fds.get_mut(fd as usize)?.replace(c)
+     }
+@@ -99,14 +105,17 @@ impl<const N: usize> FdGroup<N> {
+         self.get(fd).map(|c| c.dup())
+     }
+ 
+-    /// The transient op-reference pair for blocking-capable syscalls
+-    /// (pread/pwrite — the donor's fdtochan incref + fgrp-unlock): the
+-    /// slot KEEPS its chan the whole time and the op rides a clone with
+-    /// NO open-count effects (Chan::op_clone — not an open).  The
+-    /// take/store pattern emptied the slot for the op's duration, so a
+-    /// shared-group sibling's concurrent op on the SAME fd saw a closed
+-    /// fd ("pwrite: bad fd") — the libthread shape (aan's blocked reader
+-    /// + writer procs ride one netfd) is exactly that interleave.
++    /// The transient op-reference pair for the syscalls that operate on
++    /// an open fd (pread/pwrite, fstat/fwstat/seek — the donor's
++    /// fdtochan incref + fgrp-unlock): the slot KEEPS its chan the whole
++    /// time and the op rides a clone with NO open-count effects
++    /// (Chan::op_clone — not an open).  The take/store pattern emptied
++    /// the slot for the op's duration, so a shared-group sibling's
++    /// concurrent op on the SAME fd saw a closed fd ("pwrite: bad fd")
++    /// — the libthread shape (aan's blocked reader + writer procs ride
++    /// one netfd) is exactly that interleave — and, the table a family's
++    /// threads' one (plan 09-08), a sibling's pipe took the empty slot
++    /// (plan 09-13: fstat, fwstat and seek still checked their chan out).
+     pub fn op_ref(&self, fd: u64) -> Option<Chan> {
+         self.get(fd).map(|c| c.op_clone())
+     }
+@@ -133,13 +142,37 @@ impl<const N: usize> FdGroup<N> {
+         Some(slot as u64)
+     }
+ 
+-    /// Two free slots at once (sys_pipe's pair — donor newfd2): find
+-    /// BOTH before installing anything (a one-slot table must fail the
+-    /// pipe without consuming an fd).
+-    pub fn free_pair(&self) -> Option<(usize, usize)> {
+-        let first = self.fds.iter().position(|s| s.is_none())?;
+-        let second = self.fds.iter().skip(first + 1).position(|s| s.is_none())? + first + 1;
+-        Some((first, second))
++    /// sys_pipe's pair (donor newfd2): the two lowest free slots found
++    /// AND filled in the one visit, under the caller's one lock.  The
++    /// table is shared by a family's threads, so a slot found under one
++    /// lock and filled under another is a free slot to a sibling's
++    /// open or dup in between — that chan was then replaced here without
++    /// being closed, and its fd named a pipe end.  Both slots or
++    /// neither: with fewer than two free slots nothing is installed (a
++    /// one-slot table fails the pipe without consuming an fd).  The
++    /// chans arrive in the caller's two `Option`s and are taken from
++    /// them as they are installed; refused, each `Option` still holds
++    /// its chan for the caller to close after the lock.
++    pub fn install_pair(
++        &mut self,
++        c0: &mut Option<Chan>,
++        c1: &mut Option<Chan>,
++    ) -> Option<(usize, usize)> {
++        let first = self.fds.iter().position(|s| s.is_none());
++        let second = match first {
++            Some(first) => {
++                self.fds[first + 1..].iter().position(|s| s.is_none()).map(|s| s + first + 1)
++            }
++            None => None,
++        };
++        match (first, second) {
++            (Some(a), Some(b)) => {
++                self.fds[a] = c0.take();
++                self.fds[b] = c1.take();
++                Some((a, b))
++            }
++            _ => None,
++        }
+     }
+ 
+     /// The RFFDG arm (donor dupfgrp): a fresh table, each occupied slot
+diff --git a/port/tests/devproc_test.rs b/port/tests/devproc_test.rs
+index 42a1c65..83c6c54 100644
+--- a/port/tests/devproc_test.rs
++++ b/port/tests/devproc_test.rs
+@@ -131,6 +131,18 @@ fn hook_post(pid: u64, msg: &[u8]) -> port::Result<()> {
+     Ok(())
+ }
+ 
++/// The last pid a `waitstop` write asked for (plan 09-13): the arch side's
++/// hook blocks until that process exits; the fake records and returns.  A
++/// thread-local `Cell`, so the write it records costs no heap traffic.
++thread_local! {
++    static WAITED_ON: Cell<u64> = const { Cell::new(0) };
++}
++
++fn hook_wait_stop(pid: u64) -> port::Result<()> {
++    WAITED_ON.with(|waited| waited.set(pid));
++    Ok(())
++}
++
+ /// Parse a directory read's stat(5) wire records into (name, qid path,
+ /// mode) triples (libc dirread's dirpackage shape: records are
+ /// self-delimiting via the size prefix — m = 2 + GBIT16(buf)).
+@@ -190,6 +202,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+         info: hook_info,
+         set_pri: hook_set_pri,
+         set_private: hook_set_private,
++        waitstop: hook_wait_stop,
+     });
+     devproc::set_post_hook(hook_post);
+ 
+@@ -267,6 +280,21 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+     let err = devproc::write(&mut c, b"frob 1").expect_err("an unknown ctl verb errors loudly");
+     assert!(err.contains("ctl"), "the error names the ctl path: {err}");
+ 
++    // -- waitstop (plan 09-13, the donor's CMwaitstop): a verb of one word,
++    //    taken to the arch side for the ADDRESSED pid, and the dispatch
++    //    costs no heap traffic on this side (the wait itself is the arch
++    //    side's); a word after it is the malformed write every verb's is.
++    let before = allocations();
++    let n = devproc::write(&mut c, b"waitstop").expect("the waitstop write reaches the arch side");
++    assert_eq!(allocations() - before, 0, "the verb's dispatch allocates nothing");
++    assert_eq!(n, 8, "the write takes the verb's bytes");
++    assert_eq!(WAITED_ON.with(Cell::get), 2, "for the ADDRESSED pid");
++    assert_eq!(
++        devproc::write(&mut c, b"waitstop now"),
++        Err("devproc: malformed ctl write"),
++        "the verb takes nothing after it"
++    );
++
+     // -- note: the 04-08 path is byte-identical (Pitfall 5) — a write
+     //    posts the message to the addressed pid via the post hook.
+     let nn = devproc::walk(&d, b"note").expect("walk note");
+diff --git a/port/tests/fdgroup_test.rs b/port/tests/fdgroup_test.rs
+index 5ea005b..67389b8 100644
+--- a/port/tests/fdgroup_test.rs
++++ b/port/tests/fdgroup_test.rs
+@@ -22,7 +22,7 @@
+ //! wiring mirrors (the 05-05 devenv pattern), and the pipe-queue
+ //! interplay that Pitfall 4 makes load-bearing.
+ 
+-use port::dat::{Chan, Qid, DEV_CONS, ORDWR};
++use port::dat::{Chan, DEV_CONS, DEV_PIPE, ORDWR, Qid};
+ use port::devpipe;
+ use port::fdgrp::FdGroup;
+ use port::namec;
+@@ -46,6 +46,46 @@ fn open_pipe_end() -> (Chan, Chan) {
+     (e0, e1)
+ }
+ 
++/// What `install_pair` did with the two chans it was handed: a pair
++/// naming the slots, or both handed back for the caller to close once the
++/// lock is gone.
++enum Installed {
++    Pair(usize, usize),
++    Back(Chan, Chan),
++}
++
++/// `install_pair` over owned chans — the kernel caller's own shape: the
++/// chans in two `Option`s, taken from them as they are installed.
++fn install(g: &mut FdGroup<N>, e0: Chan, e1: Chan) -> Installed {
++    let (mut e0, mut e1) = (Some(e0), Some(e1));
++    match g.install_pair(&mut e0, &mut e1) {
++        Some((a, b)) => {
++            assert!(e0.is_none() && e1.is_none(), "installed: both Options are spent");
++            Installed::Pair(a, b)
++        }
++        None => Installed::Back(
++            e0.take().expect("refused: the first end is handed back"),
++            e1.take().expect("refused: the second end is handed back"),
++        ),
++    }
++}
++
++/// The pair an install made; anything else ends the test.
++fn pair_of(outcome: Installed, why: &str) -> (usize, usize) {
++    match outcome {
++        Installed::Pair(a, b) => (a, b),
++        Installed::Back(..) => panic!("{why}"),
++    }
++}
++
++/// The two chans a refused install handed back; anything else ends the test.
++fn back_of(outcome: Installed, why: &str) -> (Chan, Chan) {
++    match outcome {
++        Installed::Back(e0, e1) => (e0, e1),
++        Installed::Pair(..) => panic!("{why}"),
++    }
++}
++
+ /// Slot mechanics: install at the lowest free slot, pairwise allocation
+ /// (sys_pipe's two-at-once), take/store round-trip, and the loud
+ /// exhaustion path (a full table allocs None — never a silent -1).
+@@ -67,17 +107,148 @@ fn fd_group_slot_mechanics() {
+     g.take(1);
+     assert_eq!(g.alloc_lowest(cons_chan()), Some(1));
+ 
+-    // free_pair finds two free slots (skipping occupied ones).
++    // The pair takes two free slots (skipping occupied ones).
+     g.take(0);
+-    assert_eq!(g.free_pair(), Some((0, 3)));
++    let pair = pair_of(install(&mut g, cons_chan(), cons_chan()), "two slots free");
++    assert_eq!(pair, (0, 3));
++    assert!(
++        g.get(0).is_some() && g.get(3).is_some(),
++        "the pair is installed by the time the call returns"
++    );
++    assert_eq!(g.get(0).unwrap().dev, DEV_CONS);
++    assert_eq!(g.get(3).unwrap().dev, DEV_CONS);
+ 
+-    // Exhaustion: fill the table, then alloc_lowest/free_pair fail.
++    // Exhaustion: fill the table, then alloc_lowest/install_pair fail.
+     let mut full = FdGroup::<N>::new();
+     for i in 0..N {
+         assert_eq!(full.alloc_lowest(cons_chan()), Some(i as u64));
+     }
+     assert_eq!(full.alloc_lowest(cons_chan()), None, "a full table has no free fd");
+-    assert_eq!(full.free_pair(), None);
++    let (back0, back1) =
++        back_of(install(&mut full, cons_chan(), cons_chan()), "a full table has no free fd pair");
++    assert_eq!((back0.dev, back1.dev), (DEV_CONS, DEV_CONS), "both chans are handed back");
++    assert_eq!(full.list_open().len(), N, "the refused pair installed nothing");
++}
++
++/// Plan 09-13's pipe race (the std suite's `sync` hung on it): the pair
++/// is found AND installed in the one visit — the donor's newfd2, both
++/// under one lock.  Until then the two slots were found under one lock
++/// and filled under another, and on a table a family's threads share a
++/// sibling's open or dup landed in a found-but-unfilled slot in between
++/// and was replaced without a close: its fd named a pipe end.  The pair
++/// lands in the two lowest free slots — the first, then the next after
++/// it — each end in its own slot, and the next single install goes past
++/// both.
++#[test]
++fn fd_group_pair_is_found_and_installed_together() {
++    let (e0, e1) = open_pipe_end();
++    let (p0, p1) = (e0.qid.path, e1.qid.path);
++    let mut g = FdGroup::<N>::new();
++    for fd in [0u64, 1, 3, 5, 7] {
++        assert!(g.store(fd, cons_chan()).is_none());
++    }
++    let pair = pair_of(install(&mut g, e0, e1), "six slots free");
++    assert_eq!(pair, (2, 4));
++    assert_eq!(
++        (g.get(2).unwrap().dev, g.get(2).unwrap().qid.path),
++        (DEV_PIPE, p0),
++        "the first end in the first slot"
++    );
++    assert_eq!(
++        (g.get(4).unwrap().dev, g.get(4).unwrap().qid.path),
++        (DEV_PIPE, p1),
++        "the second end in the second slot"
++    );
++    for fd in [0u64, 1, 3, 5, 7] {
++        assert_eq!(g.get(fd).unwrap().dev, DEV_CONS, "slot {fd} keeps its chan");
++    }
++    assert_eq!(g.alloc_lowest(cons_chan()), Some(6), "the next install goes past the pair");
++    assert_eq!(g.get(6).unwrap().dev, DEV_CONS);
++
++    // A fresh table pairs fds 0 and 1.
++    let (e0, e1) = open_pipe_end();
++    let mut fresh = FdGroup::<N>::new();
++    assert_eq!(pair_of(install(&mut fresh, e0, e1), "every slot free"), (0, 1));
++    assert!(fresh.get(2).is_none());
++}
++
++/// The pair's other half (the donor's findfreefd twice, both or
++/// neither): with one free slot NOTHING is installed — the slot stays
++/// free for a single fd, every other chan stays, and both pipe ends come
++/// back to the caller, who closes them after the lock (the opened ends'
++/// counts do not leak).  A full table refuses the pair the same way.
++#[test]
++fn fd_group_pair_needs_two_free_slots_or_takes_none() {
++    let mut g = FdGroup::<N>::new();
++    for fd in (0..N as u64).filter(|&fd| fd != 2) {
++        assert!(g.store(fd, cons_chan()).is_none());
++    }
++    let (e0, e1) = open_pipe_end();
++    let (p0, p1) = (e0.qid.path, e1.qid.path);
++    let (back0, back1) = back_of(install(&mut g, e0, e1), "one slot free");
++    assert_eq!((back0.dev, back0.qid.path), (DEV_PIPE, p0), "the first end comes back");
++    assert_eq!((back1.dev, back1.qid.path), (DEV_PIPE, p1), "the second end comes back");
++    assert!(g.get(2).is_none(), "the one free slot is still free");
++    assert_eq!(g.list_open().len(), N - 1, "the refused pair installed nothing");
++    assert_eq!(g.alloc_lowest(cons_chan()), Some(2), "a single fd still fits");
++    namec::close_chan(&back0);
++    namec::close_chan(&back1);
++
++    let mut full = FdGroup::<N>::new();
++    for fd in 0..N as u64 {
++        assert!(full.store(fd, cons_chan()).is_none());
++    }
++    let (e0, e1) = open_pipe_end();
++    let (p0, p1) = (e0.qid.path, e1.qid.path);
++    let (back0, back1) = back_of(install(&mut full, e0, e1), "no slot free");
++    assert_eq!((back0.qid.path, back1.qid.path), (p0, p1), "both ends come back");
++    assert_eq!(full.list_open().len(), N, "the table is as it was");
++    namec::close_chan(&back0);
++    namec::close_chan(&back1);
++}
++
++/// The other way plan 09-13's probe met a pipe where a file had been
++/// opened (the commit after the pair's): `fstat`, `fwstat` and `seek`
++/// took the fd's chan OUT of its slot for the op's duration, and for
++/// that long the slot was free to a sibling thread's pipe.  The write-
++/// back then closed the pipe's end and put the file back, and the
++/// pipe-making thread's next close closed the other thread's file (the
++/// kernel: `proc: fd 3 occupied at write-back`; the program:
++/// `fstat: bad fd`).  An op rides a reference and the slot keeps its
++/// chan: while the reference is out a second op finds the fd, a single
++/// install and a pair both go past the slot, the offset moved through
++/// the reference is the slot's, and an op whose fd was closed meanwhile
++/// puts nothing back.
++#[test]
++fn fd_group_an_op_reference_leaves_the_slot_occupied() {
++    let mut g = FdGroup::<N>::new();
++    assert!(g.store(3, cons_chan()).is_none());
++
++    let mut held = g.op_ref(3).expect("the op's reference");
++    assert!(g.get(3).is_some(), "the slot keeps its chan while the op runs");
++    assert!(g.op_ref(3).is_some(), "a second op on the same fd finds it");
++    assert_eq!(g.alloc_lowest(cons_chan()), Some(0), "a single install goes past the slot");
++    let (e0, e1) = open_pipe_end();
++    let (p0, p1) = (e0.qid.path, e1.qid.path);
++    assert_eq!(pair_of(install(&mut g, e0, e1), "the pair has room elsewhere"), (1, 2));
++    assert_eq!(g.get(1).unwrap().qid.path, p0, "the pipe takes neither fd 3 nor the file's place");
++    assert_eq!(g.get(2).unwrap().qid.path, p1);
++
++    held.offset = 4096;
++    g.op_done(3, held);
++    assert_eq!(g.get(3).unwrap().dev, DEV_CONS, "the slot's chan is the file's");
++    assert_eq!(
++        g.get(3).unwrap().offset,
++        4096,
++        "the offset moved through the reference is the slot's"
++    );
++
++    let mut held = g.op_ref(3).expect("a second reference");
++    drop(g.take(3).expect("the fd is closed while the op runs"));
++    held.offset = 8;
++    g.op_done(3, held);
++    assert!(g.get(3).is_none(), "an op whose fd was closed meanwhile puts nothing back");
++    assert!(g.op_ref(3).is_none(), "and the fd answers no further op");
+ }
+ 
+ /// The rfork fd-group matrix (DONOR semantics — see the header):
+diff --git a/x86_64/src/main.rs b/x86_64/src/main.rs
+index 08225c6..8d466d6 100644
+--- a/x86_64/src/main.rs
++++ b/x86_64/src/main.rs
+@@ -829,6 +829,7 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
+         info: proc::proc_info,
+         set_pri: proc::proc_set_pri,
+         set_private: proc::proc_set_private,
++        waitstop: proc::proc_wait_stop,
+     });
+     port::devcons::set_pid_hook(proc::current_pid);
+     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
+diff --git a/x86_64/src/proc.rs b/x86_64/src/proc.rs
+index f60713a..1fd17a0 100644
+--- a/x86_64/src/proc.rs
++++ b/x86_64/src/proc.rs
+@@ -2400,6 +2400,11 @@ pub struct Proc {
+     pub children_live: usize,
+     /// rfork(RFNOWAIT) child: EXITS posts no wait record.
+     pub nowait: bool,
++    /// Who waits for this proc's exit through `#p/<pid>/ctl`'s
++    /// `waitstop` (plan 09-13): the waiter's table slot and pid, kept as a
++    /// parent's are.  `None` for none — and taken by the exit that wakes
++    /// it.
++    pub exit_waiter: Option<ParentRef>,
+     pub note_queue: VecDeque<Note>,
+     pub notify_handler: Option<u64>,
+     /// The saved-Ureg user VA of the most recently delivered note
+@@ -2551,6 +2556,7 @@ impl Proc {
+             parent: None,
+             children_live: 0,
+             nowait: false,
++            exit_waiter: None,
+             wake_pending: AtomicBool::new(false),
+             on_cpu: AtomicBool::new(false),
+             frame_wait: AtomicUsize::new(0),
+@@ -2648,8 +2654,10 @@ impl Proc {
+     }
+ 
+     // -------------------------------------------------------------------
+-    // fd ops — the checked-out-chan pattern (fdgrp.rs's header): the
+-    // aarch64 port's set, verbatim.
++    // fd ops (fdgrp.rs's header): an op on an open fd rides an
++    // op-reference and the slot keeps its chan (fd_op_ref/fd_op_done);
++    // fd_take/fd_store are close's pop and the two syscalls that
++    // transform a chan in place, fversion and mount.
+     // -------------------------------------------------------------------
+ 
+     /// Take the chan OUT of fd's slot.  None for out-of-range/closed.
+@@ -2658,8 +2666,10 @@ impl Proc {
+         self.fd_group.lock(&node).take(fd)
+     }
+ 
+-    /// Put a checked-out chan BACK after its op.  An occupied slot is
+-    /// close-dispatched defensively and the anomaly logged, loudly.
++    /// Put a checked-out chan BACK (fversion's and mount's return
++    /// half).  A slot occupied meanwhile — a sibling thread's open or
++    /// dup landed in it while it stood empty — has that chan
++    /// close-dispatched defensively, and the anomaly is logged, loudly.
+     pub fn fd_store(&mut self, fd: u64, c: Chan) {
+         let node = LockNode::new();
+         if let Some(evicted) = self.fd_group.lock(&node).store(fd, c) {
+@@ -2674,7 +2684,8 @@ impl Proc {
+         self.fd_group.lock(&node).ref_clone(fd)
+     }
+ 
+-    /// The transient op-reference pair for blocking-capable syscalls.
++    /// The transient op-reference pair for the syscalls that operate on
++    /// an open fd (pread, pwrite, fstat, fwstat, seek).
+     pub fn fd_op_ref(&mut self, fd: u64) -> Option<Chan> {
+         let node = LockNode::new();
+         self.fd_group.lock(&node).op_ref(fd)
+@@ -2722,19 +2733,30 @@ impl Proc {
+         Some(self.fd_group.lock(&node).store(fd, c))
+     }
+ 
+-    /// sys_pipe's pair allocation (two free slots found BEFORE
+-    /// anything installs).
+-    pub fn fd_free_pair(&mut self) -> Option<(usize, usize)> {
++    /// sys_pipe's pair (donor newfd2): the two lowest free slots found
++    /// AND filled under the one lock.  The table is a family's threads'
++    /// one, so slots found under one lock and filled under another were
++    /// free to a sibling's open or dup in between — that chan was then
++    /// replaced without a close, and its fd named a pipe end.  On a
++    /// table without two free slots both chans are close-dispatched
++    /// HERE, after the lock (an opened-but-never-installed end's count
++    /// must not leak), and None returns.
++    pub fn fd_install_pair(&mut self, c0: Chan, c1: Chan) -> Option<(usize, usize)> {
+         let node = LockNode::new();
+-        self.fd_group.lock(&node).free_pair()
+-    }
+-
+-    /// Install a pair at the slots fd_free_pair found.
+-    pub fn fd_install_pair(&mut self, pair: (usize, usize), c0: Chan, c1: Chan) {
+-        let node = LockNode::new();
+-        let mut g = self.fd_group.lock(&node);
+-        g.fds[pair.0] = Some(c0);
+-        g.fds[pair.1] = Some(c1);
++        let (mut e0, mut e1) = (Some(c0), Some(c1));
++        let pair = {
++            let mut g = self.fd_group.lock(&node);
++            g.install_pair(&mut e0, &mut e1)
++        };
++        // Refused: each Option still holds its end.  Close-dispatched
++        // here, the lock gone.
++        if let Some(end) = e0.take() {
++            port::namec::close_chan(&end);
++        }
++        if let Some(end) = e1.take() {
++            port::namec::close_chan(&end);
++        }
++        pair
+     }
+ 
+     /// Set the errstr string (Plan 9 ERRMAX-bounded,
+@@ -4350,16 +4372,28 @@ static EMPTY_FDGROUP: Lock<Option<Arc<Lock<FdGroup<MAX_FDS>>>>> = Lock::new("emp
+ /// donor closefgrp's nil-the-slot-then-cclose cascade).  A RETURNING
+ /// function on purpose (17-02 #44): exit_tail diverges, so a local it
+ /// held — the detached Arc above all — would never drop.
++///
++/// The last reference out CLAIMS the group in one atomic step
++/// (`Arc::into_inner`).  Until plan 09-13 the last sharer was decided by
++/// a count read while the reader still held its own reference: the
++/// std's exit kills its threads and then exits, so a family's sharers
++/// leave their one table within a moment, and two leaving in the same
++/// instant each saw the other — neither drained, the table was dropped
++/// with its chans unclosed, and every pipe end in it kept an open count
++/// (libtest's reader of a test's output, a test that had PASSED, never
++/// saw its end).  Nothing holds a `Weak` of an fd group: a weak one
++/// would keep the claim from ever succeeding.  The claim failing means
++/// another sharer holds the table: it drains.
+ pub(crate) fn release_fd_group(
+     slot: &mut Arc<Lock<FdGroup<MAX_FDS>>>,
+     fresh: Arc<Lock<FdGroup<MAX_FDS>>>,
+     mut close: impl FnMut(&Chan),
+ ) {
+     let detached = core::mem::replace(slot, fresh);
+-    if Arc::strong_count(&detached) == 1 {
++    if let Some(group) = Arc::into_inner(detached) {
+         let mut drained = {
+             let node = LockNode::new();
+-            detached.lock(&node).drain_all()
++            group.lock(&node).drain_all()
+         };
+         for c in drained.drain(..) {
+             close(&c);
+@@ -4804,6 +4838,129 @@ fn push_wait_record(parent: &mut Proc, pid: u64, msg: &[u8]) {
+     wake_locked(parent);
+ }
+ 
++/// What a `waitstop` writer finds, under PROC_TABLE (plan 09-13): the
++/// process is gone (or going — Moribund), the writer is recorded on it, or
++/// another writer is recorded there still.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum WaitExit {
++    Gone,
++    Waiting,
++    InUse,
++}
++
++/// `waitstop`'s writer's half, on the table the caller holds: the writer
++/// `waiter` is recorded on the process `pid`, unless that process is gone
++/// or going, or another writer that is still there is recorded on it (the
++/// donor's `p->pdbg`, one debugger: its Einuse).  A writer that is itself
++/// gone left its place, as far as this can see: found by table slot AND
++/// pid, as a parent is.
++fn record_exit_waiter(table: &mut ProcTable, pid: u64, waiter: ParentRef) -> WaitExit {
++    let live = |id: ParentRef| {
++        table
++            .procs
++            .get(usize::from(id.slot))
++            .and_then(|slot| slot.as_ref())
++            .is_some_and(|p| p.pid == id.pid && p.state != ProcState::Moribund)
++    };
++    let Some(index) = table.procs.iter().position(|p| p.as_ref().is_some_and(|p| p.pid == pid))
++    else {
++        return WaitExit::Gone;
++    };
++    let target = table.procs[index].as_ref().expect("the index is of a proc");
++    if target.state == ProcState::Moribund {
++        return WaitExit::Gone;
++    }
++    if let Some(first) = target.exit_waiter
++        && first.pid != waiter.pid
++        && live(first)
++    {
++        return WaitExit::InUse;
++    }
++    table.procs[index].as_mut().expect("the index is of a proc").exit_waiter = Some(waiter);
++    WaitExit::Waiting
++}
++
++/// `waitstop`'s writer's retreat: a writer that is not waiting after all
++/// (a note came) takes its record off the process `pid`.
++fn forget_exit_waiter(table: &mut ProcTable, pid: u64, waiter: ParentRef) {
++    if let Some(target) =
++        table.procs.iter_mut().flatten().find(|p| p.pid == pid && p.exit_waiter == Some(waiter))
++    {
++        target.exit_waiter = None;
++    }
++}
++
++/// devproc's ctl hook: `waitstop` on `pid` — the writer blocks until the
++/// process has exited, however it exits (the donor's `procstopwait`, whose
++/// verb also returns on a stop; r9 has no stop).  The writer is recorded
++/// on the process it waits for, and `exit_tail` wakes it: every death goes
++/// through there, a thread's by a fault or a kill no less than a return's.
++/// The wait is level-triggered — the record and the state it is read
++/// against share PROC_TABLE with the wake — so a writer that comes after
++/// the exit finds the process gone and returns at once.  The lost-wakeup
++/// contract is the table's: the flag is cleared before the record, and
++/// `sched` consumes it under the lock.  A note is answered before the wait
++/// is taken again, as every blocking loop's is; a process does not wait
++/// for itself (the donor's would sleep for ever).
++pub fn proc_wait_stop(pid: u64) -> Result<()> {
++    let me = {
++        let me = current().ok_or("devproc: no current process")?;
++        ParentRef::of(&me)
++    };
++    if pid == me.pid {
++        return Err("devproc: a process cannot wait for itself");
++    }
++    loop {
++        port::smp::prepare_block();
++        let found = {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            record_exit_waiter(&mut table, pid, me)
++        };
++        match found {
++            WaitExit::Gone => return Ok(()),
++            WaitExit::InUse => return Err("devproc: wait in use"),
++            WaitExit::Waiting => {}
++        }
++        if note_pending() {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            forget_exit_waiter(&mut table, pid, me);
++            return Err("interrupted");
++        }
++        sched();
++    }
++}
++
++/// `waitstop`'s other end (plan 09-13): the process in table slot `slot`
++/// with `pid` is exiting — the writer recorded on it, if one is, is found
++/// by table slot AND pid (as a parent is) and woken in the wake critical
++/// section; the record is taken under the lock a writer records under, so
++/// one that landed before is seen and one that lands after finds the
++/// process going.  The donor's `pexit`: `if(up->pdbg) wakeup(&up->pdbg->sleep)`.
++pub fn wake_exit_waiter(slot: u16, pid: u64) {
++    let node = LockNode::new();
++    let mut table = PROC_TABLE.lock(&node);
++    let Some(waiter) = table
++        .procs
++        .get_mut(usize::from(slot))
++        .and_then(|entry| entry.as_mut())
++        .filter(|p| p.pid == pid)
++        .and_then(|p| p.exit_waiter.take())
++    else {
++        return;
++    };
++    let Some(p) = table
++        .procs
++        .get_mut(usize::from(waiter.slot))
++        .and_then(|entry| entry.as_mut())
++        .filter(|p| p.pid == waiter.pid && p.state != ProcState::Moribund)
++    else {
++        return;
++    };
++    wake_locked(p);
++}
++
+ /// RFORK: clone `parent` — a fresh proc (new kernel stack + PML4 via
+ /// new_user_proc), the address space per the donor dupseg shape (an
+ /// EAGER page-for-page copy without RFMEM; with RFMEM the Data/Bss
+@@ -5766,6 +5923,71 @@ mod tests {
+         next.state = ProcState::Moribund;
+     }
+ 
++    /// `waitstop`'s two ends (plan 09-13): a writer recorded on a process
++    /// is woken by that process's exit — found by table slot AND pid, as a
++    /// parent is — and nobody else is; the record is gone with the exit,
++    /// and the process going is answered so.  A second writer is the
++    /// donor's "in use" while the first is there; a writer's retreat takes
++    /// its own record off and no other's.
++    #[test]
++    fn a_waitstop_writer_is_woken_by_the_exit_it_waits_for() {
++        let mut first = new_user_proc("first-writer").expect("construction succeeds");
++        let mut second = new_user_proc("second-writer").expect("construction succeeds");
++        let mut target = new_user_proc("waited-for").expect("construction succeeds");
++        let mut later = new_user_proc("waited-for-later").expect("construction succeeds");
++        first.state = ProcState::Blocked;
++        second.state = ProcState::Blocked;
++        let (me, you) = (ParentRef::of(&first), ParentRef::of(&second));
++        {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            assert_eq!(record_exit_waiter(&mut table, target.pid, me), WaitExit::Waiting);
++            // A second writer, the first still there.
++            assert_eq!(record_exit_waiter(&mut table, target.pid, you), WaitExit::InUse);
++            // The same writer again: its loop, after a wake.
++            assert_eq!(record_exit_waiter(&mut table, target.pid, me), WaitExit::Waiting);
++            // A pid nobody has.
++            assert_eq!(record_exit_waiter(&mut table, u64::MAX, me), WaitExit::Gone);
++        }
++        assert_eq!(target.exit_waiter, Some(me));
++        // A wake that names another pid in the slot wakes nobody.
++        wake_exit_waiter(target.table_slot, target.pid.wrapping_add(1));
++        assert_eq!(first.state, ProcState::Blocked);
++        assert!(!first.wake_pending.load(Ordering::Acquire));
++        assert_eq!(target.exit_waiter, Some(me), "and moved no record");
++        // The exit: the writer is woken, and only the writer.
++        target.state = ProcState::Moribund;
++        wake_exit_waiter(target.table_slot, target.pid);
++        assert_eq!(first.state, ProcState::Ready, "the Blocked writer was woken");
++        assert!(first.wake_pending.load(Ordering::Acquire));
++        assert_eq!(target.exit_waiter, None, "the record is gone with the exit");
++        assert_eq!(second.state, ProcState::Blocked);
++        assert!(!second.wake_pending.load(Ordering::Acquire));
++        {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            // The process going is answered so, and takes no writer.
++            assert_eq!(record_exit_waiter(&mut table, target.pid, you), WaitExit::Gone);
++            // A retreat takes its own record off, and no other's.
++            assert_eq!(record_exit_waiter(&mut table, later.pid, me), WaitExit::Waiting);
++            forget_exit_waiter(&mut table, later.pid, you);
++            assert_eq!(later.exit_waiter, Some(me));
++            forget_exit_waiter(&mut table, later.pid, me);
++            assert_eq!(later.exit_waiter, None);
++        }
++        // A writer that is gone left its place: the record is not "in use".
++        second.state = ProcState::Moribund;
++        {
++            let node = LockNode::new();
++            let mut table = PROC_TABLE.lock(&node);
++            assert_eq!(record_exit_waiter(&mut table, later.pid, you), WaitExit::Waiting);
++            assert_eq!(later.exit_waiter, Some(you), "a gone writer's record is replaced");
++        }
++        for proc in [&mut first, &mut target, &mut later] {
++            proc.state = ProcState::Moribund;
++        }
++    }
++
+     /// A brk arm holds its family's members for its life and no longer:
+     /// the count is up while the arm lives; a member that leaves the
+     /// family UNDER an arm waits the arm out before its mappings go; one
+@@ -6984,6 +7206,52 @@ mod fdgrp_release_tests {
+         assert!(at_eof(&mut reader));
+     }
+ 
++    /// Sharers leaving TOGETHER (plan 09-13: the std's exit kills its
++    /// threads and then exits, so a family's three leave their one table
++    /// within a moment, on two processors): the last reference out
++    /// drains, exactly once — never nobody, never twice.  Until plan
++    /// 09-13 the last sharer was decided by a count read while the
++    /// reader still held its own reference: two leaving in the same
++    /// instant each saw the other, neither drained, the table was dropped
++    /// with its chans, and every pipe end in it kept an open count —
++    /// libtest's reader of a test's output, a test that had passed and
++    /// exited, never saw its end.
++    #[test]
++    fn sharers_leaving_together_drain_exactly_once() {
++        use std::sync::Barrier;
++        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++
++        for round in 0..4000 {
++            let (group, mut reader) = group_with_pipe_writer();
++            let go = Arc::new(Barrier::new(3));
++            let closes = Arc::new(AtomicUsize::new(0));
++            let leavers: Vec<_> = (0..2)
++                .map(|_| {
++                    let mut mine = group.clone();
++                    let (go, closes) = (go.clone(), closes.clone());
++                    std::thread::spawn(move || {
++                        go.wait();
++                        release_fd_group(&mut mine, empty(), |ch| {
++                            closes.fetch_add(1, SeqCst);
++                            namec::close_chan(ch);
++                        });
++                    })
++                })
++                .collect();
++            drop(group);
++            go.wait();
++            for leaver in leavers {
++                leaver.join().unwrap();
++            }
++            let closed = closes.load(SeqCst);
++            assert_eq!(closed, 1, "round {round}: the writer was closed {closed} times");
++            assert!(
++                at_eof(&mut reader),
++                "round {round}: the reader saw no end — a reference outlived every sharer"
++            );
++        }
++    }
++
+     /// Bare rfork(RFCFDG) (split_fd_group_in_place, copy = false): the
+     /// caller gets a PRIVATE fresh table — never the exit husks'
+     /// singleton, never another RFCFDG caller's — and its old private
+diff --git a/x86_64/src/syscall.rs b/x86_64/src/syscall.rs
+index c890cdf..4c9155a 100644
+--- a/x86_64/src/syscall.rs
++++ b/x86_64/src/syscall.rs
+@@ -968,7 +968,10 @@ fn sys_stat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+ }
+ 
+ /// FSTAT(43): fd, buf, n — the open fd's chan stats through the same
+-/// device dispatch.
++/// device dispatch.  The fd is held by a transient OP-REFERENCE
++/// (fd_op_ref/fd_op_done, pread's shape — the donor's fdtochan incref):
++/// the slot keeps its chan while the stat runs, so on a table a
++/// family's threads share it is never seen empty.
+ fn sys_fstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 3) else {
+         return err(proc, "fstat: bad argument block");
+@@ -978,11 +981,11 @@ fn sys_fstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         Ok(b) => b,
+         Err(_) => return err(proc, "fstat: bad user buffer"),
+     };
+-    let Some(chan) = proc.fd_take(fd) else {
++    let Some(chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "fstat: bad fd");
+     };
+     let result = namec::stat_chan(&chan, sb.as_slice_mut());
+-    proc.fd_store(fd, chan);
++    proc.fd_op_done(fd, chan);
+     match result {
+         Ok(count) => count,
+         Err(msg) => err(proc, msg),
+@@ -1104,7 +1107,8 @@ fn sys_wstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+ 
+ /// FWSTAT(45) and _FWSTAT(27): fd, edir, nedir — donor sysfwstat
+ /// (sysfile.c:1425-1448): validate the buffer first, then the fd's
+-/// chan through the same device wstat routing.
++/// chan through the same device wstat routing — the fd held by a
++/// transient op-reference, as fstat holds it.
+ fn sys_fwstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 3) else {
+         return err(proc, "fwstat: bad argument block");
+@@ -1115,11 +1119,11 @@ fn sys_fwstat(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         Ok(v) => v,
+         Err(msg) => return err(proc, msg),
+     };
+-    let Some(chan) = proc.fd_take(fd) else {
++    let Some(chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "fwstat: bad fd");
+     };
+     let result = wstat_chan(&chan, &stat);
+-    proc.fd_store(fd, chan);
++    proc.fd_op_done(fd, chan);
+     match result {
+         Ok(v) => v,
+         Err(msg) => err(proc, msg),
+@@ -1487,9 +1491,11 @@ fn sys_close(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+ }
+ 
+ /// PIPE(21): fd-array-ptr.  Attach a FRESH pipe, walk data/data1, open
+-/// both ORDWR, install the pair at the two lowest free slots, and
+-/// write the two fds back through the validated user array (two 32-bit
+-/// ints — the width discipline).
++/// both ORDWR, and install the pair at the two lowest free slots — found
++/// and filled under the one lock, the donor's order (newfd2), since the
++/// table is the family's threads' one — then write the two fds back
++/// through the validated user array (two 32-bit ints — the width
++/// discipline).
+ fn sys_pipe(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 1) else {
+         return err(proc, "pipe: bad argument block");
+@@ -1508,9 +1514,6 @@ fn sys_pipe(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         Ok(c) => c,
+         Err(msg) => return err(proc, msg),
+     };
+-    let Some(pair) = proc.fd_free_pair() else {
+-        return err(proc, "pipe: no free fd pair");
+-    };
+     let e0 = match namec::open_chan(&c0, port::dat::ORDWR) {
+         Ok(c) => c,
+         Err(msg) => return err(proc, msg),
+@@ -1523,7 +1526,9 @@ fn sys_pipe(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+             return err(proc, msg);
+         }
+     };
+-    proc.fd_install_pair(pair, e0, e1);
++    let Some(pair) = proc.fd_install_pair(e0, e1) else {
++        return err(proc, "pipe: no free fd pair");
++    };
+     let out = arr.as_slice_mut();
+     out[0..4].copy_from_slice(&(pair.0 as u32).to_le_bytes());
+     out[4..8].copy_from_slice(&(pair.1 as u32).to_le_bytes());
+@@ -1807,7 +1812,9 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+ /// base)`; the amd64 _seek TEXT rename carries the same number).  The
+ /// result offset is WRITTEN through the validated rv pointer; the wire
+ /// result is 0.  Base 0 absolute, 1 relative, 2 from-end via the
+-/// chan's stat length.  Stream devices (pipes) always error.
++/// chan's stat length.  Stream devices (pipes) always error.  The fd
++/// is held by a transient op-reference, as fstat holds it; the offset
++/// the seek sets is the slot's chan's once the op is done.
+ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 4) else {
+         return err(proc, "seek: bad argument block");
+@@ -1822,7 +1829,7 @@ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         Ok(s) => s,
+         Err(_) => return err(proc, "seek: bad result pointer"),
+     };
+-    let Some(mut chan) = proc.fd_take(fd) else {
++    let Some(mut chan) = proc.fd_op_ref(fd) else {
+         return err(proc, "seek: bad fd");
+     };
+     let result = (|chan: &mut Chan| {
+@@ -1864,7 +1871,7 @@ fn sys_seek(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         chan.offset = new as u64;
+         Ok(new as u64)
+     })(&mut chan);
+-    proc.fd_store(fd, chan);
++    proc.fd_op_done(fd, chan);
+     match result {
+         Ok(v) => {
+             // The donor's *rv write-back (the wrapper's real return).
+@@ -2077,7 +2084,8 @@ fn quote_status(msg: &str) -> alloc::string::String {
+ /// then write the Plan-9-shaped wait message `{pid} 0 0 0 {status}`
+ /// (the status %q-quoted) NUL-terminated into the validated user
+ /// buffer and return the record length.  No children ever -> loud -1
+-/// errstr.
++/// errstr.  A note ends the wait: -1 with `interrupted`, the note
++/// delivered at the syscall's return (plan 09-13).
+ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+     let Some(args) = sargs(frame, proc, 2) else {
+         return err(proc, "await: bad argument block");
+@@ -2107,6 +2115,18 @@ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
+         if proc.children_live == 0 {
+             return err(proc, "await: no children");
+         }
++        // A note ends the wait (plan 09-13), once the record and the
++        // children are looked at: the donor's `sleep` — a pending note
++        // keeps a caller from sleeping, and a sleeper a note woke answers
++        // `Eintr` (`sys/src/9k/port/proc.c`: pwait's sleep on
++        // `up->notepending`).  The note itself is delivered at the return
++        // to ring 3.  Until plan 09-13 the wait took none, so nothing ended
++        // a process in `await(2)` while its child lived: the std's exit
++        // kills its threads and goes on, and a `Command`'s child waiter
++        // outlived the exit holding the family's descriptor table.
++        if !proc.note_queue.is_empty() {
++            return err(proc, "interrupted");
++        }
+         // Block mid-syscall: the frame on this proc's own kstack
+         // survives other processes' traps meanwhile.
+         proc::sched();
+@@ -2438,6 +2458,9 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
+     if !proc.nowait {
+         proc::post_wait_record(proc.parent, pid, msg);
+     }
++    // And whoever waits for this exit through `#p/<pid>/ctl`'s `waitstop`
++    // (plan 09-13) — a thread's joiner, whatever ended the thread.
++    proc::wake_exit_waiter(proc.table_slot, pid);
+     // Last frees — the PML4, the kstack pages, and their tables — are
+     // DEFERRED to this CPU's sched loop (defer_root_kstack_reap, 05-24,
+     // the aarch64 05-22 port): the handler is STILL running on the
+@@ -3633,6 +3656,54 @@ mod tests {
+         assert_eq!(ms_to_ticks(50), 5, "fpprobe's alarm(50) is 50 ms = 5 ticks, not 50");
+         assert_eq!(ms_to_ticks(1_000), 100);
+     }
++
++    /// AWAIT(47) ends on a note, once the record and the children are
++    /// looked at (plan 09-13): the donor's `sleep` — a pending note keeps
++    /// a caller from sleeping, and a sleeper a note woke answers `Eintr`.
++    /// A record that is here with the note is taken first; a caller with
++    /// no child is told so whatever is queued; only then does the note end
++    /// the wait.  Until plan 09-13 the wait took no note, so a process
++    /// awaiting a child that stayed could be ended by nothing.
++    #[test]
++    fn await_ends_on_a_note_once_the_record_and_the_children_are_looked_at() {
++        let mut mock = MockStack::new("tawait");
++        // One AWAIT call: the wait message's buffer at 64, its length
++        // after it; the wire result.
++        let call = |mock: &mut MockStack| -> u64 {
++            let mut frame = Ureg::zeroed();
++            frame.bp = AWAIT;
++            frame.sp = mock.base();
++            mock.put(8, mock.base() + 64);
++            mock.put(16, 96);
++            dispatch_proc(frame.bp, &mut frame, mock.proc());
++            frame.ax
++        };
++        let note = |proc: &mut crate::proc::Proc, text: &[u8]| {
++            let mut note = crate::proc::Note { buf: [0; crate::proc::ERRMAX], len: text.len() };
++            note.buf[..text.len()].copy_from_slice(text);
++            proc.note_queue.push_back(note);
++        };
++        // A child live, no record, a kill note: the wait ends.
++        mock.proc().children_live = 1;
++        note(mock.proc(), b"kill");
++        assert_eq!(call(&mut mock), u64::MAX);
++        assert_eq!(errstr_of(mock.proc()), "interrupted");
++        assert_eq!(mock.proc().children_live, 1, "the note took no record");
++        // A record that is here with the note is the caller's first: the
++        // wait message, NUL-terminated after.
++        let mut record =
++            crate::proc::WaitRecord { pid: 7, msg: [0; crate::proc::ERRMAX], msg_len: 4 };
++        record.msg[..4].copy_from_slice(b"kill");
++        mock.proc().wait_records.push_back(record);
++        mock.buf[64..].fill(0);
++        let n = call(&mut mock) as usize;
++        assert_eq!(&mock.buf[64..64 + n], b"7 0 0 0 kill");
++        assert_eq!(mock.buf[64 + n], 0);
++        assert_eq!(mock.proc().children_live, 0);
++        // No child left, the note still queued: the children are answered.
++        assert_eq!(call(&mut mock), u64::MAX);
++        assert_eq!(errstr_of(mock.proc()), "await: no children");
++    }
+ }
+ 
+ // D-20: the reserved flags stay outside the mask until Phase 6 makes

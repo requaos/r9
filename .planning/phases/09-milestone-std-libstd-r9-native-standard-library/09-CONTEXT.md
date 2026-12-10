@@ -340,6 +340,8 @@ detaching the parent's shared arena via `alloc::left_the_parent()`), `r9-9p` is 
 alone), and `post_service` is the donor's `postfd` (0600, `OCEXEC|ORCLOSE`, returning
 the posting `File`, decimal digits alone).
 
+**D-23 — The std's test suite: three decisions for plan 09-13.**  *(The owner, 2026-12-09, on the plan's two findings — a join that never answers a thread that died without its last step, and an exit that leaves its threads: "Suite in chain, rest apart (Recommended)"; "Fix the join inside 09-13"; "Exit ends the threads (Recommended)".)*  The std's own suite is built with the chain's members and staged in the chain image as `/amd64/bin/stdsuite`; upstream's own `library/std/tests` go into a gate image of their own, the suite gate's.  The join is answered in the kernel: `#p/<pid>/ctl` takes the donor's `waitstop` (Harvey's `procstopwait`), and on r9, where there is no stop, the write returns when the process has exited, however it exited.  A program's exit ends its threads: the note `kill` to each, a bounded wait, and — where a thread is left the exit cannot end — the program's descriptors closed, so a parent reading its output sees the end.  The kernel half is five commits on the branch `plan-09-13-kernel` (`aa61f89` the verb, `6dd8fe4` to `2bb29ab` four defects the suite found on the one descriptor table a family's threads share), one diff for the owner's word as `port`'s rule is: nothing of the plan lands or pushes without it (`09-13-SUMMARY.md`).
+
 ## Specific Ideas
 
 - **The committed slice first (STD-01).**  `sys/src/libstd_r9/` holds the

@@ -1,0 +1,285 @@
+# Plan 09-13 — the RED, kept (the std test suite on r9, x86_64; `STD-07`)
+
+Each red is the evidence's own lines, read from the file named under
+`target/ap-debug/p9-13/` (a path a later session may find gone: the lines
+are here).  A green beside a red is the same probe after its fix.
+
+## Step 1 — a test target would not build, and libtest's harness without `-Zpanic-abort-tests`
+
+`red-step1.log` — the builder's refusal, the tree before:
+    error: no bin target named `stdsuite`
+    error: none of the predicates in this `cfg_select` evaluated to true
+      --> /nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs:1:1
+    error[E0432]: unresolved imports `error::decode_error_kind`, `error::errno`, `error::error_string`, `error::is_interrupted`
+    error: none of the predicates in this `cfg_select` evaluated to true
+      --> /nix/store/ypvsp48ial67d5frhk4y86crjsy764mp-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs:1:1
+
+Without `-Zpanic-abort-tests` every test runs on a thread of the harness's
+own process, and a test that aborts leaves the harness waiting for a
+result that never comes (`probe-step1.capture.log`):
+    process 13 exited: "rust: abort"
+    test harness::a_panic_the_test_expects has been running for over 60 seconds
+
+## Step 2 — `#p/<pid>/ctl` knows no `waitstop`
+
+`probe-step2-red2.capture.log` (a guest under KVM, the kernel before):
+    devproc: unknown ctl verb (os error 3)
+    called `Result::unwrap()` on an `Err` value: Os { code: 3, kind: Uncategorized, message: "devproc: unknown ctl verb" }
+    devproc: unknown ctl verb (os error 3)
+
+`probe-step2-green.capture.log` (the kernel with the verb):
+    test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.00s
+
+The mutation, the wake removed from `exit_tail` (`mut-step2.record`):
+    # plan 09-13, step 2: the kernel half's mutation (2026-12-09)
+    # applied with p9-13/mut-wake.py: the wake in exit_tail removed (its comment with it)
+    before   f8454dc6e41b3c8c089f07ee5d825b6d952b0d6d250e3fa39f1dce359d26dc1a  (x86_64/src/syscall.rs, the staged bytes)
+    mutated  06b300ff5ed45bedd67e7d98f4953b917530dc839d52ac1c696dd7268170edb2
+    restored f8454dc6e41b3c8c089f07ee5d825b6d952b0d6d250e3fa39f1dce359d26dc1a
+    staged   f8454dc6e41b3c8c089f07ee5d825b6d952b0d6d250e3fa39f1dce359d26dc1a
+    # the run (KVM, the kernel rebuilt from the mutated file; probe-step2-mut.*):
+    probe: booted (kvm, cpu host, 2026-12-09T12:14:56Z)
+    CMD 2 TIMEOUT 180s /bin/stdsuite waitstop --test-threads 1 --nocapture
+    probe: TIMEOUT at command 2: /bin/stdsuite waitstop --test-threads 1 --nocapture
+    # the capture from the suite's line (probe-step2-mut.capture.log):
+    % /bin/stdsuite waitstop --test-threads 1 --nocapture
+    running 3 tests
+    test pal::waitstop_admits_one_waiter_at_a_time ... exec: releasing 5 attached segment(s), keeping 0
+
+## Step 3 — a join that never answers, an exit that leaves its threads
+
+`family-red-threads-hold-the-pipes.capture.log` — a test that aborted with
+two of its threads asleep held libtest's pipes:
+    % /bin/stdsuite waitstop --test-threads 1
+    test pal::waitstop_admits_one_waiter_at_a_time ... exec: releasing 5 attached segment(s), keeping 0
+    process 18 exited: ""
+    process 15 exited: "rust: abort"
+    process 14 exited: ""
+    CMD 2 TIMEOUT 180s /bin/stdsuite waitstop --test-threads 1
+    probe: TIMEOUT at command 2: /bin/stdsuite waitstop --test-threads 1
+
+`step3-green.thrtest.txt` — thrtest's five new checks:
+    thrtest: PASS 25 checks
+
+A `thread::scope` does not return round a thread that died without its
+last step (`step3-scope-limit.txt`; left as it is, the README says so):
+    # plan 09-13, step 3: the limit observed — a thread::scope whose thread ended without its last step does not return
+    # (the scratch test scratch::a_scope_whose_thread_panics, not kept; the probe's last command)
+    CMD 7 TIMEOUT 60s /bin/stdsuite a_scope_whose_thread_panics --test-threads 1 --nocapture
+    probe: TIMEOUT at command 7: /bin/stdsuite a_scope_whose_thread_panics --test-threads 1 --nocapture
+    % /bin/stdsuite a_scope_whose_thread_panics --test-threads 1 --nocapture
+    test scratch::a_scope_whose_thread_panics ... exec: releasing 5 attached segment(s), keeping 0
+
+The std gate's net is the bare word `panic`, and thrtest's own line carried
+it (`std-gate-s3-kvm.log`), so the check is `join-abort`:
+    thrtest: the panicking thread is pid 165std-r9-x64: FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting
+
+The mutations (`mut-step3.record`):
+    # plan 09-13, step 3: the std half's mutations (2026-12-09) — p9-13/mut-step3.py; KVM; thrtest alone
+    join: before   ada22dea8a4ca918d5d28f1fe2304b5bf9a3bc0f2235c7c51871aefbe6a35b75  (sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/rt.rs)
+    join: mutated  6c5100f50b6a4003c98b1ea627bc9ea21bf907c8d980cf678e1d720e86c81cd9
+    join: restored ada22dea8a4ca918d5d28f1fe2304b5bf9a3bc0f2235c7c51871aefbe6a35b75
+    probe: 2 of 3 lines came back to the prompt
+    thrtest: the panicking thread is pid 117
+    exit: before   6fe24ac0204249dd0cb5d836cb1fbd9c48bbbf2e08919cbbde8d2fe72277fafd  (sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs)
+    exit: mutated  d290e05ea7d3e254a900b3681b45f6f94a1aa80b3dfd3f1b6fdae15d9c83fdd6
+    exit: restored 6fe24ac0204249dd0cb5d836cb1fbd9c48bbbf2e08919cbbde8d2fe72277fafd
+    probe: 2 of 3 lines came back to the prompt
+    thrtest: the child exit-with-thread ended in 8176 ms with exit status: 7
+    thrtest: FAIL exit-ends-threads: the child took 8.176892515s to end, want under 4s: a thread outlived it
+    # join — the mutated join says Ok of a thread whose packet was never written, and thread/lifecycle's own `expect("threads should not terminate unexpectedly")` panics: the main thread (12) aborted — its message taken by the check's silent ho
+    # exit — the child waited its sleeping thread out: 8.18 s against the check's bound of 4, the thread holding the pipes (FAIL exit-ends-threads).
+
+## Step 4 — two defects of the std's own, found by the suite's first run
+
+`probe-step4-all.capture.log` (133 tests, 12 failed):
+    called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: OutOfMemory, message: "create: no free fd" }
+    assertion failed: plain.is_absolute() && through.is_absolute()
+    assertion failed: path.is_absolute()
+    CMD 2 TIMEOUT 420s /bin/stdsuite --test-threads 2 --nocapture
+    probe: TIMEOUT at command 2: /bin/stdsuite --test-threads 2 --nocapture
+
+The same suite against the std before the join and the exit
+(`probe-red-oldstd.capture.log`):
+    the child took 8.200610861s to end: its thread outlived its exit
+    the child took 8.482549251s to end: its thread outlived its abort
+    test sync::a_thread_that_panics_after_its_send_is_an_err_to_its_joiner has been running for over 60 seconds
+    test sync::no_lock_is_poisoned_the_profile_aborts_and_a_thread_dies_alone has been running for over 60 seconds
+    test thread::a_join_is_err_for_a_thread_a_kill_note_ends_and_comes_back_at_once has been running for over 60 seconds
+    test thread::a_join_is_err_for_a_thread_its_guard_page_kills has been running for over 60 seconds
+
+## Step 5 — four defects of the kernel's, on the one descriptor table a family's threads share
+
+`pipe(2)` — `piperace-red-1.capture.log`:
+    piperace: RED — after 1 opens, #c/pid came back with mode 384
+
+`fstat`, `fwstat`, `seek` — `piperace-k5red-2.capture.log` (the kernel with
+`pipe`'s fix alone):
+    proc: fd 3 occupied at write-back — closing the evicted chan
+    called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: Uncategorized, message: "fstat: bad fd" }
+
+Both fixed — `piperace-k5green-1.capture.log`:
+    piperace: #c/pid opens with mode 292; pipes for 8 s
+    piperace: 498951 opens in 8 s, every one mode 292
+    piperace: PASS
+
+The suite's own pin on the kernel with `waitstop` alone
+(`suitepin-old-fail.log`):
+    FAILED
+    assertion `left == right` failed: after 2 opens: a descriptor names another file
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 137 filtered out; finished in 0.02s
+
+`await(2)` — `probe-k7-red.capture.log` (before) and
+`probe-k7-green.capture.log` (after):
+    % /bin/stdsuite --test-threads 1 a_program_that_leaves_a_grandchild_running
+    test process::a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole ... exec: releasing 5 attached segment(s), keeping 0
+    process 18 exited: "50"
+    process 17 exited: ""
+    CMD 1 TIMEOUT 100s /bin/stdsuite --test-threads 1 a_program_that_leaves_a_grandchild_running
+    probe: TIMEOUT at command 1: /bin/stdsuite --test-threads 1 a_program_that_leaves_a_grandchild_running
+
+    note: pid 20 has no notify handler
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 139 filtered out; finished in 0.10s
+
+The suite in libtest's own mode on the kernel before the fix
+(`k7-full-tip.capture.log`):
+    test thread::limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous has been running for over 60 seconds
+    test thread::limit_a_scope_does_not_return_round_a_thread_that_died_without_its_last_step has been running for over 60 seconds
+
+The mutation, a `TEST_EDITS` anchor dropped (`mut-step5.record`):
+    # plan 09-13, step 5: the upstream test edits' mutation (2026-12-09) — p9-13/mut-step5.py; the host
+    apply: xtask/src/std_overlay.rs
+      before a5bf148e3d4640a3da792417f7ed170911fec1aab38ece9fa739ef037f99ad2a
+      after  64a6036333c45acb420490135b99b32ef7b65756311fe3d72be00151e7794a64  (the rwlock edit, 181 bytes, gone)
+    ## cargo test -p xtask std_overlay::tests::the_test_edits_are_the_plans (p9-13/mut-step5-host.log)
+    rc=101
+    ---- std_overlay::tests::the_test_edits_are_the_plans stdout ----
+    thread 'std_overlay::tests::the_test_edits_are_the_plans' (2206677) panicked at xtask/src/std_overlay.rs:642:9:
+    assertion `left == right` failed
+      left: 5
+     right: 6
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    test std_overlay::tests::the_test_edits_are_the_plans ... FAILED
+    thread 'std_overlay::tests::the_test_edits_are_the_plans' (2206677) panicked at xtask/src/std_overlay.rs:642:9:
+
+## The rendezvous channel's packet
+
+`suite-run-zred1.capture.log` — a sender parked, the hand-over from its
+spawner:
+    user fault: unresolvable addr=0x7ffefefffdbd pc=0x238def unmapped pid=16 name=stdsuite
+
+`suite-run-zred2.capture.log` — a receiver parked:
+    user fault: unresolvable addr=0x7ffefefffdbc pc=0x239202 unmapped pid=16 name=stdsuite
+
+`suite-run-zred3.capture.log` and `suite-run-zred6.capture.log` — two
+siblings; three senders against a receiver: no fault to see, the harness
+waiting on the test's pipes to the gate's budget:
+    % /amd64/bin/stdsuite --test-threads 1 a_zero_channel_hands_over_between_sibling >/tmp/stdsuite.out >[2=1] && echo 0 >/tmp/stdsuite.done || echo $status >/tmp/stdsuite.done
+    exec: releasing 5 attached segment(s), keeping 0
+    suite: TIMEOUT after `cat /tmp/stdsuite.out'
+
+    % /amd64/bin/stdsuite --test-threads 1 a_zero_channel_hands_over_among_three >/tmp/stdsuite.out >[2=1] && echo 0 >/tmp/stdsuite.done || echo $status >/tmp/stdsuite.done
+    note: pid 18 has no notify handler
+    process 18 exited: "kill"
+    process 16 exited: "rust: abort"
+    process 15 exited: ""
+    std-suite-x64: FAILED — TIMEOUT after `cat /tmp/stdsuite.out'
+
+## The exit's release
+
+`rel-red-abort-unfixed.capture.log` — a child that leaves a thread parked
+and aborts:
+    % /amd64/bin/stdsuite --test-threads 1 a_child_that_leaves_a_thread_parked >/tmp/stdsuite.out >[2=1] && echo 0 >/tmp/stdsuite.done || echo $status >/tmp/stdsuite.done
+    process 19 exited: "rust: abort"
+    process 18 exited: ""
+    SU stdsuite TIMEOUT after 45s
+    suite: TIMEOUT at stage: stdsuite — /amd64/bin/stdsuite --test-threads 1 a_child_that_leaves_a_thread_parked did not exit in 45s (its output so far is in the capture; a thread parked in the kernel's rendezvous takes no note, so the guest is
+
+The first cut of the release, a NAMED thread alone: upstream's `sync` ran
+out its budget (`suite-run-final3-hang.results`):
+    SU sync TIMEOUT after 600s
+    suite: TIMEOUT at stage: sync — /t/sync --test-threads 2 did not exit in 600s (its output so far is in the capture; a thread parked in the kernel's rendezvous takes no note, so the guest is killed here)
+
+The held guest (`z2.bt.out`): the receiver `Blocked` in `RendezGroup::park`
+under `sys_rendezvous`, no note queued:
+           +0 std::sys::pal::r9::futex::futex_wait + 514
+           +0 std::sys::pal::r9::futex::futex_wait + 300
+
+Its table (`z11.pipes.out`): fds 1 and 2 the write ends of the two pipes
+the harness sat on, one reference each:
+    pipe 0xffffffff8508fc00 id 127 qref=[1, 1] q0(len=0 hungup=0 closed=0 waiters=1 wwaiters=0) q1(len=0 hungup=0 closed=0 waiters=0 wwaiters=0)
+    pipe 0xffffffff850b8000 id 128 qref=[1, 1] q0(len=0 hungup=0 closed=0 waiters=1 wwaiters=0) q1(len=0 hungup=0 closed=0 waiters=0 wwaiters=0)
+    pipe 0xffffffff850bd800 id 298 qref=[1, 1] q0(len=0 hungup=0 closed=0 waiters=1 wwaiters=0) q1(len=0 hungup=0 closed=0 waiters=0 wwaiters=0)
+    pipe 0xffffffff85131a00 id 299 qref=[1, 1] q0(len=0 hungup=0 closed=0 waiters=1 wwaiters=0) q1(len=0 hungup=0 closed=0 waiters=0 wwaiters=0)
+
+A loop of the new test on the first cut
+(`diagc-rel2rate-unfixed.capture.log`):
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 151 filtered out; finished in 0.28s
+
+## Step 6 — the gate's own reds
+
+The mutation, `num`'s count unpinned (`mut-step6.verdict.txt`,
+`mut-step6.record`):
+    2026-12-10T02:28:52Z 0. the saved capture before the mutation: 29 held, exit exit 0
+    apply:     ("num", Pin::tests(… , 0, 25, 0, 0, 0)), -> , 0, 26, 0, 0, 0)),; sha256 eabf4a48fbb73e73870b92e52e7313cd36247bd3763b0d148aed1f52b356718f -> 01df7448ef1760a915a2aa4c5d181df95db073dd74fed6c782642db448202fda
+    2026-12-10T02:28:53Z 1. the saved capture with num pinned at 26: suite num: NOT HELD — 25 passed; 0 failed; 0 ignored; 0 filtered out, pinned 26 passed; 0 failed; 0 ignored; 0 filtered out
+    2026-12-10T02:28:53Z 1. … exit exit 1, 1 NOT HELD line(s) over the file
+    == 2. the gate live (KVM), the app from this tree
+    2026-12-10T02:34:25Z 2. … suite num: NOT HELD — 25 passed; 0 failed; 0 ignored; 0 filtered out, pinned 26 passed; 0 failed; 0 ignored; 0 filtered out
+    2026-12-10T02:34:25Z 2. … error: suite FAILED — a binary is not at its pin (the checker named each above; capture: /home/req/code/r9/target/ap-debug/wt-0913-step6/target/gates/std-suite-x64/std-suite-x64.log)
+    restore: sha256 01df7448ef1760a915a2aa4c5d181df95db073dd74fed6c782642db448202fda -> eabf4a48fbb73e73870b92e52e7313cd36247bd3763b0d148aed1f52b356718f; EQUAL to the original apply recorded
+    2026-12-10T02:34:26Z 3. after the restore: 86 held over the file (29 + 28 + 29 = 86 expected), exit exit 0
+    2026-12-10T02:34:26Z eabf4a48fbb73e73870b92e52e7313cd36247bd3763b0d148aed1f52b356718f is the file's sha256 now
+    2026-12-10T02:34:26Z done
+
+A budget of three seconds on the suite under KVM, where tests end
+throughout its nine (`smoke-budget.verdict.txt`):
+    2026-12-10T02:35:54Z tree=d1438e9 tree-sha=e09c0aef3399 budget=3 rc=1 88s :: suite: TIMEOUT at stage: stdsuite — /amd64/bin/stdsuite --test-threads 2 did not exit in 3s (295 processes exited meanwhile: many, a slow runner's day; none, a sta
+    SU stdsuite TIMEOUT after 3s (295 exits)
+    suite: TIMEOUT at stage: stdsuite — /amd64/bin/stdsuite --test-threads 2 did not exit in 3s (295 processes exited meanwhile: many, a slow runner's day; none, a standstill; the guest is killed here; its output so far is in the capture)
+
+## The rig (two E-cores beside one busy loop): three tests with a bound on time that failed there
+
+The rig's whole run, every binary's cap lifted to measure it
+(`loaded-lb-1.results`; `path`'s and `process_spawning`'s 101 are their
+pins):
+    SU stdsuite 1220433 status=101
+    SU path 53898 status=101
+    SU process_spawning 11760 status=101
+    SU sync 1528709 status=101
+    suite: 29 of 29 binaries came back
+
+The two of the suite's, by the kernel's lines at the driver's receive
+times (`rig-stall.exits.out`, over `loaded-lb-1.capture.log` and
+`loaded-lb-1.progress`): the sleeper is `kill`ed before the fixture's own
+exit, and the harness's reader of the child's output leaves 15.6 s and
+9.9 s after it by those times — which the tests' own clock forbids, the
+whole `output()` having taken 8.46 s and 5.36 s; the probe below did not
+show it again:
+    * exit  339 pid   357 at  1020.92s    +0.01s  "kill"
+    * exit  340 pid   355 at  1020.99s    +0.07s  "rust: abort"
+    * exit  341 pid   356 at  1036.58s   +15.58s  ""
+    * exit  351 pid   363 at  1037.32s    +0.02s  "7"
+    * exit  353 pid   364 at  1047.74s    +9.88s  ""
+    * exit  354 pid   362 at  1048.24s    +0.50s  ""
+    test process::a_child_s_abort_ends_its_threads_too ... FAILED
+    test process::a_child_s_exit_ends_its_threads_the_pipes_close_at_once ... FAILED
+    the child took 8.457641239s to end: its thread outlived its abort
+    the child took 5.356861009s to end: its thread outlived its exit
+
+Upstream's, `sync` (`loaded-lb-1.capture.log`): a receiver's timeout of
+100 ms, returned after more than 300 ms there:
+    test oneshot::recv_time_passed ... FAILED
+    assertion failed: start.elapsed() < timeout * 3
+    test oneshot::recv_time_passed ... FAILED
+    assertion failed: start.elapsed() < timeout * 3
+
+The probe on the same rig (`e1-summary.out`; `e1b.sh`): the three
+`a_child_s_` tests, eight runs in one guest, libtest's own time for each
+(`-Z unstable-options --report-time`; the guest's clock is `rdtsc`), the
+driver on the rig's cores (P) and off them (U):
+    # P: the driver on the rig's two cores too, as the rig's whole run had it; U: the driver on cpus 0-7, qemu alone on the rig's.  The guest's clock is rdtsc.
+    -- e1p: 8 runs; the two bounded tests, 16 run: 13 over the bound (the guest's clock, 4.025 s to 6.511 s), 3 under
+    -- e1p: from a fixture's exit to the next exit, 48 samples, at most 0.49 s; the driver's time for a run past libtest's own, +2.84 s to +3.06 s
+    -- e1u: 8 runs; the two bounded tests, 16 run: 11 over the bound (the guest's clock, 4.084 s to 5.980 s), 5 under
+    -- e1u: from a fixture's exit to the next exit, 48 samples, at most 0.78 s; the driver's time for a run past libtest's own, +2.92 s to +3.18 s

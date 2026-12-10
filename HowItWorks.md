@@ -148,7 +148,7 @@ Gate evidence (Harvey `.planning/phases/05-shell-boot-one-command-integration/05
 The pipe substrate connectembed rides is real: devpipe (`port/src/devpipe.rs`, registry rune `'|'`), sys_pipe/sys_dup/sys_create/sys_fd2path/sys_seek, and the fd-group rfork semantics — gated by boot's real `connectembed` completing to the loud FVERSION wall with a live paqfs server parked on its pipe read.
 
 - **A pipe is ONE shared object both ends reference** (`Arc<Lock<Pipe>>` on the chan — Pitfall 4's anti-deadlock property: dat.rs's value-copy dup would diverge the ends into per-chan bytes and the 9P exchange would never cross).  The Pipe holds the donor's TWO bounded cross-connected queues (devpipe.c + qio.c): end `i` reads `q[i]` / writes `q[1-i]` — paqfs's stdio mode (`io(1)` reads AND writes fd 1) is only coherent with the direction pair (a single FIFO would let a server consume its own replies).  4 KiB per direction with a named `pipe full` errstr (atomic — never partial, never silent); blocking reads ride the 04-07 block/wake machinery via injected hooks (register-waiter-under-lock + serialized syscalls make the wakeup un-losable by construction); the last write-end close hangs the peer's read queue up (EOF after drain) and `write on closed pipe` errors once the read side is gone; both closed → the donor's qreopen reset.  `Chan` grew the `pipe` Arc slot + `copen` (the donor's COPEN): `Chan::dup` of an open pipe end is a NEW open reference (the open-end count bumps — cclone+incref), and `namec::close_chan` (the donor devclose dispatch) decrements from sys_close, sys_dup's evictions, and the install-failure paths.
-- **fd groups are real** (`port/src/fdgrp.rs`'s `FdGroup<N>` behind `Arc<Lock<_>>` on the Proc): rfork's fd semantics per fork(2)/9k sysproc.c — NEITHER flag SHARES the handle, RFFDG deep-COPIES slot-by-slot (pipe chans Arc-share their queue), RFCFDG starts EMPTY.  (The plan's bullet inverted RFFDG vs default — the phase's third flag inversion; the donor governs.  libc `fork()` = `rfork(RFPROC|RFFDG|RFREND)` = COPY, exactly what connectembed's child dup/close choreography needs.)  fd ops use the checked-out-chan pattern (`fd_take`/`fd_store`): a blocking pipe op never holds the group lock.  The slots are heap-backed by a Vec — an inline `[Option<Chan>; 32]` materialized ~5.7 KB on the 16 KiB kstack inside Proc::new and the rfork-chain construction overflowed into the proc's root-table page (the debug trail: SP reads returned UART-register bytes mid-print).  MAX_PROCS 8→16 / MAX_FDS 16→32 (Pitfall 3: init's closefds closes 3..29; pipelines hold several fds), exhaustion paths named.
+- **fd groups are real** (`port/src/fdgrp.rs`'s `FdGroup<N>` behind `Arc<Lock<_>>` on the Proc): rfork's fd semantics per fork(2)/9k sysproc.c — NEITHER flag SHARES the handle, RFFDG deep-COPIES slot-by-slot (pipe chans Arc-share their queue), RFCFDG starts EMPTY.  (The plan's bullet inverted RFFDG vs default — the phase's third flag inversion; the donor governs.  libc `fork()` = `rfork(RFPROC|RFFDG|RFREND)` = COPY, exactly what connectembed's child dup/close choreography needs.)  Since plan 09-13 (2026-12-09) no op on an open fd empties a slot: read, write, `pread`, `pwrite`, `fstat`, `fwstat` and `seek` ride an op-reference (`fd_op_ref`/`fd_op_done`) and the slot keeps its chan — `close`, and `fversion` and `mount`, which transform the fd's chan itself, still take it out — and a blocking pipe op never holds the group lock.  The slot matters because a family's threads share the one table: a sibling's pipe, its two slots found and filled in one visit (`FdGroup::install_pair`), could take a slot an op had emptied (`09-13-SUMMARY.md`).  The slots are heap-backed by a Vec — an inline `[Option<Chan>; 32]` materialized ~5.7 KB on the 16 KiB kstack inside Proc::new and the rfork-chain construction overflowed into the proc's root-table page (the debug trail: SP reads returned UART-register bytes mid-print).  MAX_PROCS 8→16 / MAX_FDS 16→32 (Pitfall 3: init's closefds closes 3..29; pipelines hold several fds), exhaustion paths named.
 - **devdup `#d` + devsrv `#s`** (registry runes `'d'`/`'s'`): devdup's open of `#d/N` resolves the CALLING proc's fd N through an injected hook and returns ITS chan (donor dupopen — rcmain's `. -i '#d/0'` rides it); devsrv is the create + fd-number-write registry boot's FATAL-on-failure `srvcreate("boot", fd)` needs — the write binds a REFERENCE CLONE of the caller's fd chan (T-05-11: the Arc keeps the queue alive past the registrant), and open returns the posted chan's clone (05-07's settime path).  sys_create is the donor's Acreate (parent walk, existing-file → OTRUNC-open fallback per OEXCL, device create dispatch — devenv/devsrv are the two creators); sys_fd2path serves the chan's walk-maintained path.
 - **The gate's two trace-settled gaps, closed per the plan's carried discipline** (the loud error names the number; never silenced): SEEK(39) (paqfs's libbio Bseek — measured ×72 in the 05-03 trace; the donor sysseek: base 0/1, Eisdir, Enegoff; SEEK_END loud-unsupported — no measured pre-wall caller) and the COLD-SYSCALL-BUFFER class (the gate's first run died at an EL1h DataAbort on paqfs's emalloc'd readBlocks buffer — brk_-grown heap pages' first touch was the kernel's pread write; phase-04 deferred #3's class).  `fault::ensure_user_resident` generalizes 04-08's note-delivery residency (T-04-16): after validate_user_range, the buffer's pages are explicitly paged in (zeroed, classified Bss/Stack) BEFORE any kernel deref — never a nested fault from syscall context, so T-05-06 holds.  Wired into pread/pwrite/errstr/await/fd2path/pipe's buffer paths.
 
@@ -267,10 +267,11 @@ overlay:
   panic abort, no native thread-local storage, an SSE userland.
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/{os,sys}/…`): the r9
   files placed path-for-path over a copy of the pinned `library/`, and
-  thirty exact-string edits to `std`'s files — twenty-eight a
-  `cfg_select!` arm or a dependency line selecting an r9 backend, and two
-  (plan 09-13) a join's answer in `thread/lifecycle.rs` and a path's being
-  absolute in `sys/path/unix.rs`
+  thirty-three exact-string edits to `std`'s files — twenty-eight a
+  `cfg_select!` arm or a dependency line selecting an r9 backend, and five
+  (plan 09-13): a join's answer in `thread/lifecycle.rs`, a path's being
+  absolute in `sys/path/unix.rs`, and three that put a rendezvous channel's
+  packet in the heap (`sync/mpmc/zero.rs`)
   (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
   Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
@@ -602,7 +603,9 @@ overlay:
 Four kernel plans stand between the first std program and the backends
 that follow (09-07 to 09-12).  Each is gated in the std gate
 (`gates/x86_64/std-r9.expect`, the flake app `boot-r9-std-x64`) and on
-aarch64 in its smoke gate.
+aarch64 in its smoke gate; since plan 09-13 the std's own suite holds the
+same behaviour in the suite gate (`gates/x86_64/std-suite.expect`), and
+two of this phase's kernel fixes are pinned there by behaviour.
 
 - **The exit sweep** (09-02 x86_64, 09-03 aarch64).  A process table
   slot is used again.  Exit's last step — the root table and the kernel
@@ -951,6 +954,35 @@ aarch64 in its smoke gate.
   guard reads and the stack keeps a write, a child dies by name on the
   guard and is reaped, `segfree`'s zeros, a shared segment shows a
   child's write, the three refusals, detach.
+
+- **The std's test suite** (`sys/src/libstd_r9/tests`, the package
+  `stdsuite`, plan 09-13): one libtest target, a member of the chain image
+  as `/amd64/bin/stdsuite`, run with `--test-threads 2` — each test a
+  process of its own (`-Zpanic-abort-tests`; a child that exits `50` has
+  passed), a module per backend, and a fixture an `#[ignore]`d test that
+  the test naming it runs through `__RUST_TEST_INVOKE`.  What the kernel
+  keeps as it has it is pinned with the mechanism in the comment
+  (`limit_…`: a sleep may end a tick early; a note pulls no process out of
+  `rendezvous(2)`; through a mount a file server's error is the kernel's
+  own line), and what the std does not build is pinned by name
+  (`not_built_…`).  Upstream's own `library/std/tests` of the pinned
+  nightly — twenty-eight programs — are built over the overlay into the
+  suite gate's image (`/t/<name>`), their results in
+  `sys/src/libstd_r9/upstream/RESULTS.md`.  The gate
+  `boot-r9-std-suite-x64` holds every binary to a pin
+  (`xtask::std_upstream::PINS`: rc's status and libtest's counts): the
+  suite's 137 tests pass and 461 of upstream's, three failing for the
+  tests' own lists.  A join is `#p/<pid>/ctl`'s `waitstop` — the donor's
+  `procstopwait`, returning at the exit on r9, where there is no stop; a
+  program's exit posts `kill` to its threads and, where one is left
+  (parked in `rendezvous(2)`, where the kernel's note does not reach, or
+  never named by a spawner the `kill` took first), closes the program's
+  descriptors itself.  Building the suite found four defects of the
+  kernel's on the one descriptor table a family's threads share, each
+  fixed with its red kept: `pipe(2)`'s pair under one lock, `fstat`,
+  `fwstat` and `seek` riding a reference, the last sharer's claim in one
+  step (`Arc::into_inner`), and `await(2)` taking a note
+  (`09-13-SUMMARY.md`).
 
 ### The image table and native ELF64 (Phase 9, plan 09-18)
 

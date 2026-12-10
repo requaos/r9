@@ -1,0 +1,30 @@
+diff --git a/aarch64/src/main.rs b/aarch64/src/main.rs
+index 1fc7174..4d91005 100644
+--- a/aarch64/src/main.rs
++++ b/aarch64/src/main.rs
+@@ -928,6 +928,7 @@ pub(crate) fn exec_prologue_with_bootargs(
+         info: proc::proc_info,
+         set_pri: proc::proc_set_pri,
+         set_private: proc::proc_set_private,
++        waitstop: proc::proc_wait_stop,
+     });
+     port::devcons::set_pid_hook(proc::current_pid);
+     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
+diff --git a/aarch64/src/proc.rs b/aarch64/src/proc.rs
+index 00c73a8..61002a4 100644
+--- a/aarch64/src/proc.rs
++++ b/aarch64/src/proc.rs
+@@ -3718,6 +3718,13 @@ pub fn proc_set_private(pid: u64) -> Result<()> {
+     Ok(())
+ }
+ 
++/// devproc's ctl hook for `waitstop` (plan 09-13): refused here until the
++/// x86_64 half is ported — aarch64's exit tail, `sched` and wake critical
++/// section are its own, and the std's threads come with plan 09-14.
++pub fn proc_wait_stop(_pid: u64) -> Result<()> {
++    Err("devproc: waitstop is not on aarch64 until plan 09-14")
++}
++
+ /// The note-queue append shared by post_note (per-pid) and the
+ /// note-group post: Moribund targets and full queues are skipped per the
+ /// donor's postnote failure shape (the caller's group post ignores

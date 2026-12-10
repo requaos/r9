@@ -1724,6 +1724,34 @@ such a thread; a main thread the kernel kills outright leaves its threads; and a
 thread no note ends — a child waiter in `await(2)` on a live child — is left by
 an exit once its bound is past.
 
+### Suite delta, the rest of the plan — the four kernel fixes, the suite, upstream's tests and the gate (Phase 9, 2026-12-09; `09-13`)
+
+The kernel half whole — five commits, `aa61f89` to `2bb29ab` — adds no `unsafe` and
+removes none: none of its added or removed lines holds the word, and the
+comment-stripping static scan (`names/unsafe-crate-totals.py`) reads the
+base's totals at the tip: aarch64 293 lint-visible blocks+impls (17
+signatures) and 26 test-only; x86_64 261 (38 signatures) and 44 test-only;
+port 68 (12 signatures) and 0 test-only.
+
+Measured at the std branch's tip by the overlay scanner
+(`xtask::overlay_lints`: `findings` empty, 0 undocumented sites):
+
+- **Overlay totals** (29 files under `std/src`): 83 unsafe blocks, 37 unsafe
+  fns, 6 unsafe impls, 0 unsafe traits, 1 extern block, 1 `global_asm!`.
+  Since the entry above: +0 — the three edits to `sync/mpmc/zero.rs` borrow
+  the packet by `&raw`, which is no unsafe operation, and the exit's release
+  is `raw`'s safe wrappers.
+- **The suite** (`sys/src/libstd_r9/tests`, the crate `stdsuite`): 6 `unsafe`
+  sites, a `SAFETY` comment above each — both read from the tip by
+  `git grep`: `env.rs`'s 3, the std's `set_var` and `remove_var` on the
+  test process's one thread; `alloc.rs`'s 2, `alloc` and `dealloc` by a
+  layout; and `os_r9.rs`'s 1, `r9::fork`, the child exiting at once.
+- **Upstream's own tests** carry what upstream wrote: the scanner reads the
+  overlay's `std/src` alone, and `library/std/tests` is not under it — their
+  `unsafe` is upstream's, and uncounted here.
+- **The example** (`examples/thrtest`) holds no `unsafe`, as it did not: the
+  word is in none of its lines at the tip.
+
 ## ds/ and crypto/ (Phase 3)
 
 Both crates take `[lints] workspace = true`, so

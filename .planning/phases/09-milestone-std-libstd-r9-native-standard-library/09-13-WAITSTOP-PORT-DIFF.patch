@@ -1,0 +1,103 @@
+diff --git a/port/src/devproc.rs b/port/src/devproc.rs
+index ac308ea..e743225 100644
+--- a/port/src/devproc.rs
++++ b/port/src/devproc.rs
+@@ -135,6 +135,11 @@ pub struct ProcHooks {
+     /// p->privatemem = 1; the /proc mem exclusions ride the donor's
+     /// arms when /proc mem files land).
+     pub set_private: fn(u64) -> Result<()>,
++    /// `waitstop` on the addressed pid (the donor's `procstopwait`): the
++    /// call returns when that process has exited, and answers an error to
++    /// a second waiter.  It blocks — in the writing process's own syscall
++    /// (plan 09-13).
++    pub waitstop: fn(u64) -> Result<()>,
+ }
+ 
+ /// The arch-side proc hooks.  Same one-time-publish idiom as POST_HOOK.
+@@ -499,8 +504,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+ ///     size, NUL-padded) and hand it to the arch-side post hook.
+ ///   * ctl (kind 4): parse `pri N` and record it via the arch-side
+ ///     hooks (accepting + storing is the honest degradation — no
+-///     scheduler priority exists this era); an unknown verb errors
+-///     loudly.
++///     scheduler priority exists this era), `private` and `noswap` the
++///     same way; `waitstop` blocks the writer until the addressed
++///     process has exited (plan 09-13); an unknown verb errors loudly.
+ ///
+ /// Returns the byte count taken.
+ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+@@ -574,6 +580,21 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
+                     }
+                     Ok(buf.len() as u64)
+                 }
++                // "waitstop" (the donor's CMwaitstop, `procstopwait`): the
++                // write returns when the addressed process has stopped or
++                // exited.  r9 has no stop, so it returns when the process
++                // has exited, however it exited — a thread's join is made
++                // of it (plan 09-13).  One waiter at a time, the donor's
++                // `p->pdbg`; the wait itself is the arch side's, and a
++                // process that is already gone is found so at once.
++                Some("waitstop") => {
++                    if arg.is_some() || extra.is_some() {
++                        return Err("devproc: malformed ctl write");
++                    }
++                    let hooks = proc_hooks()?;
++                    (hooks.waitstop)(pid)?;
++                    Ok(buf.len() as u64)
++                }
+                 _ => Err("devproc: unknown ctl verb"),
+             }
+         }
+diff --git a/port/tests/devproc_test.rs b/port/tests/devproc_test.rs
+index 42a1c65..83c6c54 100644
+--- a/port/tests/devproc_test.rs
++++ b/port/tests/devproc_test.rs
+@@ -131,6 +131,18 @@ fn hook_post(pid: u64, msg: &[u8]) -> port::Result<()> {
+     Ok(())
+ }
+ 
++/// The last pid a `waitstop` write asked for (plan 09-13): the arch side's
++/// hook blocks until that process exits; the fake records and returns.  A
++/// thread-local `Cell`, so the write it records costs no heap traffic.
++thread_local! {
++    static WAITED_ON: Cell<u64> = const { Cell::new(0) };
++}
++
++fn hook_wait_stop(pid: u64) -> port::Result<()> {
++    WAITED_ON.with(|waited| waited.set(pid));
++    Ok(())
++}
++
+ /// Parse a directory read's stat(5) wire records into (name, qid path,
+ /// mode) triples (libc dirread's dirpackage shape: records are
+ /// self-delimiting via the size prefix — m = 2 + GBIT16(buf)).
+@@ -190,6 +202,7 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+         info: hook_info,
+         set_pri: hook_set_pri,
+         set_private: hook_set_private,
++        waitstop: hook_wait_stop,
+     });
+     devproc::set_post_hook(hook_post);
+ 
+@@ -267,6 +280,21 @@ fn devproc_root_status_args_ctl_and_note_surface() {
+     let err = devproc::write(&mut c, b"frob 1").expect_err("an unknown ctl verb errors loudly");
+     assert!(err.contains("ctl"), "the error names the ctl path: {err}");
+ 
++    // -- waitstop (plan 09-13, the donor's CMwaitstop): a verb of one word,
++    //    taken to the arch side for the ADDRESSED pid, and the dispatch
++    //    costs no heap traffic on this side (the wait itself is the arch
++    //    side's); a word after it is the malformed write every verb's is.
++    let before = allocations();
++    let n = devproc::write(&mut c, b"waitstop").expect("the waitstop write reaches the arch side");
++    assert_eq!(allocations() - before, 0, "the verb's dispatch allocates nothing");
++    assert_eq!(n, 8, "the write takes the verb's bytes");
++    assert_eq!(WAITED_ON.with(Cell::get), 2, "for the ADDRESSED pid");
++    assert_eq!(
++        devproc::write(&mut c, b"waitstop now"),
++        Err("devproc: malformed ctl write"),
++        "the verb takes nothing after it"
++    );
++
+     // -- note: the 04-08 path is byte-identical (Pitfall 5) — a write
+     //    posts the message to the addressed pid via the post hook.
+     let nn = devproc::walk(&d, b"note").expect("walk note");
