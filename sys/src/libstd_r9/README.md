@@ -4,10 +4,11 @@ Phase 9 (Milestone STD).  Ordinary Rust — `std`, no `#![no_std]`, no
 libc — for programs that run on r9 as ELF64, which the kernel loads by
 their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 
-**What this is.**  Upstream `std` plus a small overlay: a custom target
-(`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
-and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and thirty-three exact-string
+**What this is.**  Upstream `std` plus a small overlay: custom targets
+(`targets/x86_64-unknown-r9.json` and `targets/aarch64-unknown-r9.json`,
+`"os": "r9"` — a name rustc accepts and has never heard of), a set of r9
+backend files placed path-for-path over `std`'s own tree (`overlay/files/`,
+29 `.rs` files), and thirty-three exact-string
 edits to `std`'s files — twenty-eight selecting an r9 arm, and five
 (plan 09-13) a join's answer, a path's being absolute and a rendezvous
 channel's packet (the nine of plan 09-01, the three of plan 09-07, the
@@ -477,7 +478,8 @@ linger on, the read half of a shutdown, a listener for v6 alone,
 broadcast and the multicast knobs.  No name is resolved: the kernel has
 no resolver, a literal address never asks, and `(hostname, port)` is
 refused.  `std::net::hostname` — unstable upstream — reads `#c/sysname`
-and answers `r9` while the kernel has no such file.  The example
+(implemented in `port/src/devcons.rs` since 2026-12-08) and falls back to
+`r9` if empty.  The example
 `nettest` is the gate's leg (15 checks), after the process leg, on a
 loopback venue the gate sets through `#I0` first.
 

@@ -71,6 +71,10 @@ prints no result line, and a run the capture never ended has none.
   `pipe-subprocess` (built without the harness), `switch-stdout`,
   `win_delete_self` and `windows`; `ambiguous-hash_map` has no test to run.
 
+## aarch64 parity (plan 09-14, 2026-12-10)
+
+`cargo xtask std-upstream-manifest` generates `xtask/manifests/arm64/suite.toml` alongside `amd64/suite.toml`, and `boot-r9-std-suite-a64` (`gates/aarch64/std-suite.expect`) runs `/arm64/bin/stdsuite` plus all 28 upstream programs under HVF and TCG at `-smp 2`. Every binary holds its pin (`29 of 29` held under both HVF and TCG): `stdsuite` matches `137 passed; 0 failed; 15 ignored`, and the 28 upstream binaries match x86_64 identically except `run-time-detect`, which is `#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]` and therefore pinned at `0` passed on aarch64 (`460 passed; 3 failed; 35 ignored` across the 28 upstream programs).
+
 ## What running them found
 
 Four defects of the kernel's, all on the one descriptor table a family's

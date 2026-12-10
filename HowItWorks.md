@@ -181,7 +181,7 @@ Gate evidence (Harvey `.planning/phases/05-shell-boot-one-command-integration/05
 
 The kernel-side surface the milestone needs is complete: devproc serves ps(1)'s data source (D-09), init's `pri 10` write lands, the dispatch table is closed against the 05-03 measured set, and the Harvey expect driver now asserts the full scripted sweep interactively.
 
-- **devproc beyond the note slice** (`port/src/devproc.rs`): the `/proc` root is a directory now — a read emits one stat(5) wire entry per LIVE (non-Moribund) pid, named by the decimal pid (ps's `chdir("/proc")` + `open(".")` + dirreadall shape); a pid dir lists `args/ctl/note/status`; `status` emits 12 whitespace-separated fields in devproc.c's order (name user state + six zero time fields + zero memory + basepri + pri — the field COUNT and order are ps.c's tokenizer contract, zero-filled where r9 has no analog, per the plan's sanction); `args` serves the argv the kernel RECORDED AT EXEC (proc.rs's `Proc.argv` — NUL-joined, ARGV_CAP 256, a documented truncation rule; install_image fills it at EVERY exec, so both the bootstrap and exec_replace paths record; a never-exec'd pid reads EMPTY, never garbage), space-joined at the read per the donor's procargs (the %q quoting is a no-measured-caller era limit); `ctl` accepts `pri N` — parsed and RECORDED on the proc (`Proc.pri`; accepting+storing is the plan's honest degradation: no scheduler priority exists this era) — `private` and `noswap` the same way, and `waitstop` (plan 09-13; the donor's `procstopwait`): the write blocks until the addressed process has EXITED, however it exited (r9 has no stop), one waiter to a process, a writer that comes after the exit answered at once, the waiter woken from `exit_tail` in `post_wait_record`'s critical-section shape (`x86_64/src/proc.rs`: `proc_wait_stop`, `wake_exit_waiter`; aarch64's hook refuses until plan 09-14) — and an unknown verb errors loudly; the 04-08 note path is byte-identical (Pitfall 5 — virtnotes stays green).  The qid scheme is re-encoded `pid*8 + slot` (documented, never-collide; qids are transient kernel internals).  Proc-table data crosses via the injected `ProcHooks` (list/info/set_pri/set_private/waitstop — the set_post_hook dependency-inversion idiom; registered at boot under dev_exec).  `info` LENDS (2026-12-06): it hands a pid's name and arguments to a callback as slices of the process's own, good only inside the call (the arch side holds its table meanwhile), and `status` and `args` are served part by part into the caller's buffer — a stat counts the parts, a read copies them — so a `ps` line's stat and read allocate nothing on the heap (each used to clone the name and the arguments and build the line).  rfork inherits `pri`, NOT `argv` (a fork child's args are empty until its own exec — the plan's truthful-args contract).
+- **devproc beyond the note slice** (`port/src/devproc.rs`): the `/proc` root is a directory now — a read emits one stat(5) wire entry per LIVE (non-Moribund) pid, named by the decimal pid (ps's `chdir("/proc")` + `open(".")` + dirreadall shape); a pid dir lists `args/ctl/note/status`; `status` emits 12 whitespace-separated fields in devproc.c's order (name user state + six zero time fields + zero memory + basepri + pri — the field COUNT and order are ps.c's tokenizer contract, zero-filled where r9 has no analog, per the plan's sanction); `args` serves the argv the kernel RECORDED AT EXEC (proc.rs's `Proc.argv` — NUL-joined, ARGV_CAP 256, a documented truncation rule; install_image fills it at EVERY exec, so both the bootstrap and exec_replace paths record; a never-exec'd pid reads EMPTY, never garbage), space-joined at the read per the donor's procargs (the %q quoting is a no-measured-caller era limit); `ctl` accepts `pri N` — parsed and RECORDED on the proc (`Proc.pri`; accepting+storing is the plan's honest degradation: no scheduler priority exists this era) — `private` and `noswap` the same way, and `waitstop` (plan 09-13; the donor's `procstopwait`): the write blocks until the addressed process has EXITED, however it exited (r9 has no stop), one waiter to a process, a writer that comes after the exit answered at once, the waiter woken from `exit_tail` in `post_wait_record`'s critical-section shape (`{x86_64,aarch64}/src/proc.rs`: `proc_wait_stop`, `wake_exit_waiter`; x86_64 in plan 09-13, aarch64 in plan 09-14) — and an unknown verb errors loudly; the 04-08 note path is byte-identical (Pitfall 5 — virtnotes stays green).  The qid scheme is re-encoded `pid*8 + slot` (documented, never-collide; qids are transient kernel internals).  Proc-table data crosses via the injected `ProcHooks` (list/info/set_pri/set_private/waitstop — the set_post_hook dependency-inversion idiom; registered at boot under dev_exec).  `info` LENDS (2026-12-06): it hands a pid's name and arguments to a callback as slices of the process's own, good only inside the call (the arch side holds its table meanwhile), and `status` and `args` are served part by part into the caller's buffer — a stat counts the parts, a read copies them — so a `ps` line's stat and read allocate nothing on the heap (each used to clone the name and the arguments and build the line).  rfork inherits `pri`, NOT `argv` (a fork child's args are empty until its own exec — the plan's truthful-args contract).
 - **The process name is one rule on both architectures** (the owner's word of 2026-12-06: names do not go back to a fixed field): the executed file's last element, kept whole up to `KNAMELEN = port::namec::PATHMAX` (16 KiB, a path element's bound) in a `Vec<u8>`, read through `Proc::name_str()`; a name past the bound is cut on a character boundary, so it still reads as itself.  A fork copies the parent's name into its child — one allocation of the name's length, one of a fork's eleven allocations and 64 of its 44,804 bytes for a 64-byte name (the host harness, 2026-12-06), so nothing is built around it.  Until that day aarch64 still held Plan 9's `[u8; 28]` and cut every longer name at 27 characters, where x86_64 had held the path bound since 2026-11-27 (`5f0b9c5`), and both cut at the bound by the byte.
 - **`#c/pid`** (devcons's Qpid — the phase's deferred item, this plan's wiring): a read returns the OPERATING proc's pid as decimal ASCII via a devproc-style injected current-pid hook — libc's getpid() resolves, so init's `#p/N/ctl` "pri 10" write names the REAL pid and the designed-degradation warning is GONE from the boot log.
 - **namec's `.` accept** (the ps wiring): `.` is the donor devwalk's Accept arm, AFTER the mount consultation — ps's `open(".")` from the chdir'd `/proc` resolves to the devproc union head.
@@ -253,7 +253,7 @@ with the unit found from it in the handler.  `sd` in `lib/config_virtshell.toml`
 carries the device in that profile, and a disk-less boot is legal.  The
 transport and the device are described under `port` below (`devsd`).  The
 storage gate on this arch types Plan 9's own tools at rc's prompt
-(`boot-r9-sd`): no std is built for aarch64 before plan 09-14.
+(`boot-r9-sd`), written before plan 09-14 brought `libstd_r9` to aarch64.
 
 ## userland — a program with std
 
@@ -262,11 +262,13 @@ A Rust program using ordinary `std` runs on r9 as a static ELF64
 Plan 9 `a.out` that a converter made).  It is upstream `std` plus an
 overlay:
 
-- **The target** (`sys/src/libstd_r9/targets/x86_64-unknown-r9.json`):
+- **The targets** (`sys/src/libstd_r9/targets/{x86_64,aarch64}-unknown-r9.json`):
   `"os": "r9"` — a name rustc accepts and does not know — static, rust-lld,
-  panic abort, no native thread-local storage, an SSE userland.
+  panic abort, no native thread-local storage, SSE on x86_64 and NEON on
+  aarch64 (`09-01` x86_64, `09-14` aarch64).
 - **The overlay** (`sys/src/libstd_r9/overlay/files/std/src/{os,sys}/…`): the r9
-  files placed path-for-path over a copy of the pinned `library/`, and
+  files (29 files: 5 floors, 2 signature directories, 19 `#![forbid(unsafe_code)]`
+  files) placed path-for-path over a copy of the pinned `library/`, and
   thirty-three exact-string edits to `std`'s files — twenty-eight a
   `cfg_select!` arm or a dependency line selecting an r9 backend, and five
   (plan 09-13): a join's answer in `thread/lifecycle.rs`, a path's being
@@ -274,8 +276,9 @@ overlay:
   packet in the heap (`sync/mpmc/zero.rs`)
   (`xtask/src/std_overlay.rs`; every anchor is
   counted, so a toolchain that moved fails by name).  The backends speak
-  Plan 9 syscalls directly (`pal/r9/raw.rs`: the number in BP, the
-  arguments at SP+8, `SYSCALL`, the result in AX): dlmalloc over `brk` for
+  Plan 9 syscalls directly (`pal/r9/raw.rs`: on x86_64 number in BP,
+  arguments at SP+8, `SYSCALL`, result in AX; on aarch64 number in X0,
+  arguments at SP+8, `SVC #0`, result in X0): dlmalloc over `brk` for
   the heap — and, for a layout of two mebibytes or more, whole pages of
   one shared segment (the allocator bullet below, plan 09-17) — `errstr`
   interned for `io::Error`, `#c/urandom` for random
@@ -559,9 +562,11 @@ overlay:
   forks the daemon child (`RFNAMEG | RFNOTEG`, `#p/<pid>/ctl` `private` + `noswap`,
   `r9_9p::serve`), mounts `/mnt` `MBEFORE` in the parent before exiting 0 so `rc`
   scripts immediately see `/mnt/factotum/*`.  Replaces Harvey's `/amd64/bin/hfactotum`
-  across all four x86_64 manifests (`cpu`, `auth`, `services`, `tier`); `aarch64`
-  keeps Harvey's C binary until plan 09-14.  Exercised by `examples/factotumtest`
-  (std gate leg 4l, 12 checks; 340 stages total) and live end to end by
+  across all four x86_64 manifests (`cpu`, `auth`, `services`, `tier`), and
+  plan 09-14 stages and boots it on `aarch64` `bootfs` (with `factotumtest`'s
+  `p9any-p9sk1-tcp-authsrv` empty-cap check remaining open before `USER-05`
+  is ticked).  Exercised by `examples/factotumtest`
+  (std gate leg 4l, 12 checks; 355 stages total on x86_64) and live end to end by
   real `drawterm` (`p9 rc4_256 sha1`) -> `cpu -R` -> Rust `factotum` -> `#¤/caphash` /
   `#¤/capuse` -> `rio` in `cargo xtask gate`.
 - **The build** (`cargo xtask std`): the overlay applied to
@@ -968,12 +973,16 @@ two of this phase's kernel fixes are pinned there by behaviour.
   (`not_built_…`).  Upstream's own `library/std/tests` of the pinned
   nightly — twenty-eight programs — are built over the overlay into the
   suite gate's image (`/t/<name>`), their results in
-  `sys/src/libstd_r9/upstream/RESULTS.md`.  The gate
-  `boot-r9-std-suite-x64` holds every binary to a pin
+  `sys/src/libstd_r9/upstream/RESULTS.md`.  The gates
+  `boot-r9-std-suite-x64` (plan 09-13) and `boot-r9-std-suite-a64` (plan
+  09-14) hold every binary to a pin
   (`xtask::std_upstream::PINS`: rc's status and libtest's counts): the
-  suite's 137 tests pass and 461 of upstream's, three failing for the
-  tests' own lists.  A join is `#p/<pid>/ctl`'s `waitstop` — the donor's
-  `procstopwait`, returning at the exit on r9, where there is no stop; a
+  suite's 137 tests pass on both architectures, and 28 of 28 upstream
+  binaries hold on both (461 passed / 3 failed on x86_64; 460 passed / 3
+  failed on aarch64, where x86-only `run-time-detect` is pinned 0; 29 of 29
+  binaries held under KVM/HVF and TCG).  A join is `#p/<pid>/ctl`'s `waitstop` — the donor's
+  `procstopwait`, returning at the exit on r9, where there is no stop (on
+  both x86_64 and aarch64 since plan 09-14); a
   program's exit posts `kill` to its threads and, where one is left
   (parked in `rendezvous(2)`, where the kernel's note does not reach, or
   never named by a spawner the `kill` took first), closes the program's
