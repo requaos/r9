@@ -1,0 +1,58 @@
+# Phase 6 Execution Plan Index — Handoff Guide
+
+**Phase:** 6 — Guide Phase 4: Distributed `9P2000.aead` Mesh Extensions & Service Discovery
+**Prepared:** 2026-12-10 (on `main` at `8ea8c29a`, Phase 9 closed 20/20, Phase 6 aligned with Dec 2026 RFC & `docs/`)
+**Requirements:** `DIST-01`..`DIST-16` + `USER-05` (17 requirements; `06-01` x86_64 Rust `factotum` already landed)
+
+---
+
+## Standing Rules for Every Plan (Read Before Starting Any Plan)
+
+1. **IG-V01 Verification Discipline:** Every plan follows **RED first** (committed or saved `06-XX-RED.log` proving the test/gate fails before the fix), **implementation**, **GREEN twice consecutively**, and **pin advance**. Never weaken an existing pin or skip a failing test.
+2. **Golden Invariant:** `main` boots to `rio` on QEMU `q35` at every commit. Never leave a broken intermediate commit.
+3. **Commit Hygiene:** **NEVER** add AI/Claude attribution trailers (`Co-Authored-By: ...`, "Generated with ..."). Keep comments concise (one-line where non-obvious; omit obvious comments).
+4. **No Push Without Owner Approval:** Never run `git push` unless the owner explicitly says so.
+5. **Owner Stops & `port/src` Waiver (D-01, D-15):** The per-commit `port/src` diff-first rule is waived within each wave; instead, **stop at every Owner Stop** (`06-08`, `06-11`, `06-13`, `06-14`), generate the cumulative `port/src` diff patch (`06-WAVE-N-PORT-DIFF.patch`), write `06-OWNER-STOP-N.md`, and wait for the owner's review before starting the next wave.
+6. **Unsafe Policy (CORR-05, `UNSAFE-AUDIT.md`):**
+   - `crypto/`: crate-level `#![forbid(unsafe_code)]` (0 sites).
+   - `ds/`: per-module `#[forbid(unsafe_code)]` except `ds/src/tpht/` and `ds/src/setops_simd.rs` — **no third unsafe module** (`ds/src/aead_pager.rs` MUST be `#![forbid(unsafe_code)]`).
+   - `port/`: per-module `#[forbid(unsafe_code)]` except the 4 named floors (`globalalloc`, `mcslock`, `devip_waker`, `framestore`) — **no fifth floor without owner approval**. All new Phase 6 `port/` modules (`exportfs`, `legacy_9p`, `lease`, `union`, `pager_bridge`) MUST carry `#[forbid(unsafe_code)]`.
+   - `x86_64/` and `aarch64/`: every `unsafe` block/impl MUST carry a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = "deny"`). Kernel SIMD MUST run inside `fpu::with_simd()`.
+   - Userland (`sys/src/libstd_r9/examples/{domctl,beacon,discover}`): standalone Cargo workspaces (NEVER add to root `Cargo.toml` workspace), `#![forbid(unsafe_code)]`, native static ELF64 via `cargo xtask std --arch <arch> --program <name>`, pure core registered in `xtask/src/testuser.rs::USER_CORES`.
+7. **Lock Ranks (`port/src/smp.rs::LockRank`):** Always respect strict ascending rank order:
+   `DevTop(10) < DevMid(12) < DevNetStack(14) < PageCache(20) < KernelVm(25) < VmShared(30) < FidShard(40) < ProcTable(50) < SwapStore(55) < SwapIndex(56) < PageOut(57) < RunQueue(60) < PageAlloc(70) < HeapAlloc(80) < NetIrq(90) < BlkIrq(91) < Console(100)`.
+   **Never allocate on the heap while holding any lock `>= HeapAlloc(80)`** (`NetIrq`, `BlkIrq`, `Console`).
+8. **Scope Boundary:** Software RAM encryption, `PKEY`/`WRPKRU`, and shadow frames remain **permanently retired**. `06-14` (`DIST-16`) decrypts wire-ciphertext `MeshLane::BulkPage` DMA frames on `#PF` only.
+
+---
+
+## Plan Dependency & Execution Matrix
+
+| Plan | Wave | Depends On | Requirements | Primary Deliverable | Gate / Stop |
+|---|---|---|---|---|---|
+| `06-01` | Pre | `09-19` | `USER-05` (x86_64) | **DONE (`afdfa67`)** — Rust `factotum` on x86_64 | Landed 2026-12-08 |
+| `06-02` | 0 | `09-14` | `USER-05` (aarch64) | Enable `#¤` (`dev_cap`) in `virtshell`, pass 12-check `factotumtest` on aarch64, tick `USER-05` | `boot-r9-std-a64` |
+| `06-03` | 1 | `06-02` | `DIST-13` | Multi-lane `9P2000.aead` wire, 2-stage Header/Payload MAC, 36B `StatelessCap`, `AFID_REKEY=0xFFFFFFFD`/`FID_CURRENT=0xFFFFFFFE`, callback tags, mandatory/advisory `ExtMask`, relative `EXT_DEADLINE` | `cargo xtask test-9p` + §15.C pins 1–3 |
+| `06-04` | 1 | `06-03` | `DIST-14` (Part A) | `crypto/src/{noise_ik,cert}.rs`: X25519 + Ed25519, `Noise_IKpsk2`, 152B `MeshCert`, 144B `SignedCrlHeader` + `revoked.roar`, 48B `CapGrant` | `cargo xtask test-9p` + 4 crypto/cert pins |
+| `06-05` | 1 | `06-04` | `DIST-14` (Part B) | `factotum` `proto=noise_ik` + `MeshCert`/CRL hot-reload; `examples/domctl` CLI (`init-ca`, `gen-node`, `issue-cert`, `pack-crl`, `inspect`) | `cargo xtask test-user` + 2 factotum/CRL pins |
+| `06-06` | 1 | `06-05` | `DIST-15` (Part A) | `port/src/exportfs.rs` (`Rversion` `epoch[2]`, `H_0`, `Noise_IKpsk2`, O(1) CRL check), TCP/mesh `devmnt` (`fversion`, in-band re-key, callback demux, `Session::poll` tick hook), kernel 9P listener | Host + loopback + TCP mount tests |
+| `06-07` | 1 | `06-06` | `DIST-07` | `port/src/legacy_9p.rs` (bounce frames + `CLFLUSHOPT`/`DC CIVAC`), `rfork(RFNOLEGACY)` (`bit 18`) + `Chan::untrusted_wire`, plan9port hostfwd interop gate, `docs/threat-model.md` update | `boot-r9-legacy-9p-x64` + `threat_model` |
+| `06-08` | 1 | `06-07` | `DIST-15` (Part B) | Unprivileged 2-VM `-netdev socket,udp=…` harness (`x86_64` & `aarch64`), `aead_exportfs_two_vm_virtionet_mount_and_exec` | **OWNER STOP 1** (`06-OWNER-STOP-1.md`) |
+| `06-09` | 2 | `06-08` | `DIST-01`, `DIST-02`, `DIST-05` | Prefix-atomic `Tcompound`, bidirectional 20B-param `Tstream`/`Rstream` + O(1) 3-lane scheduler, `Treclaim`/`Rreclaim` (30 s grace) | `cargo xtask test-9p` + 2-VM semantics tests |
+| `06-10` | 2 | `06-09` | `DIST-03`, `DIST-04` | Geometric chunk spine in `framestore`, 64B `LeaseRecord` + `ClientSet` + `Tlease_revoke` (5 s per-client fencing), client `EXT_QID_VOLATILITY` caching | Host + 2-CPU lease revoke gate |
+| `06-11` | 2 | `06-10` | `DIST-06`, `DIST-08`, `DIST-12` | `port/src/union.rs` (Roaring `entry_hashes`, 32B `UnionRouteEntry`, `MNT_MESH_SOFT`), `#M` `healthy_replicas` bitmap, `#M` ring bypass (`/dev/mnt/<conn>/ring` + `segattach`), 2-CPU stress gate | **OWNER STOP 2** (`06-OWNER-STOP-2.md`) |
+| `06-12` | 3 | `06-11` | `DIST-09` (prereq) | Kernel multicast RX (`netif`/`devether`/`devip` v4+v6), `meshscale=` boot token (D-13), `factotum` `MeshBeaconV1` Ed25519 sign/verify RPC | Host + net-smoke multicast tests |
+| `06-13` | 3 | `06-12` | `DIST-09`, `DIST-10`, `DIST-11` | `examples/beacon` & `examples/discover` (`#![forbid(unsafe_code)]`, `libstd_r9`), 208B signed `MeshBeaconV1`, overlay relay, `/srv/{node_hex}_…` + `/n/dom/…`, 30s/330s multi-path lifecycle | 2-VM discovery gate + **OWNER STOP 3** (`06-OWNER-STOP-3.md`) |
+| `06-14` | 4 | `06-13` | `DIST-16` | `ds/src/aead_pager.rs` (`#![forbid(unsafe_code)]`), `port/src/pager_bridge.rs`, `{x86_64,aarch64}/src/aead_fault.rs`, §15.C pins 6–8, Phase 6 closing records | Final 2-VM demand-paged exec + **OWNER STOP 4** (`06-OWNER-STOP-4.md`) |
+
+---
+
+## Canonical Specification Map (Read the Named Sections Only)
+
+- **Wire, Framing, Lanes, Semantics, BulkPage:** `.planning/rfc-9p2000-aead.md` (Dec 2026 revision)
+- **Kernel & Userland Architecture (11 modules + §15 harness):** `docs/factotum-mesh-bringup.md`
+- **Certificates & Roaring CRL:** `docs/meshcerts_roaringbitmap_crl_integration.md`
+- **Domain Authority CLI:** `docs/domctl_domain_authority_cli_libstd_r9.md`
+- **Service Discovery (`MeshBeaconV1`, `beacon`, `discover`):** `docs/r9-mesh-service-discovery.md`
+- **Permissions & Suite 4 Tests:** `docs/r9-mesh-permissions-and-test-plan.md`
+- **Phase 6 Owner Decisions:** `.planning/phases/06-guide-phase-4-distributed-9p-extensions-and-service-discovery/06-CONTEXT.md`

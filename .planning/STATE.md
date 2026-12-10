@@ -5,11 +5,11 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 6
 current_phase_name: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
 status: ready_for_phase_6
-stopped_at: plan 09-15 executed and Phase 9 closed (20/20 plans complete, STD-01..STD-07 & STD-K01..STD-K06 all ticked, UNSAFE-AUDIT.md & docs reconciled, 09-OWNER-STOP.md written); ready for Phase 6 Wave 1 planning (aligned 2026-12-10 at 27aa5933) and the open aarch64 factotumtest empty-cap fix for USER-05
-last_updated: "2026-12-10T22:30:00.000Z"
+stopped_at: Phase 6 fully planned for handoff (06-PLAN-INDEX.md + 06-02..06-14-PLAN.md); Phase 9 closed (20/20); next plan is 06-02 (enable dev_cap in aarch64 virtshell + 12-check factotumtest + tick USER-05)
+last_updated: "2026-12-10T23:00:00.000Z"
 last_activity: 2026-12-10
-last_activity_desc: plan 09-15 executed — Phase 9 closed (20/20, 13/13 STD + STD-K ticked, UNSAFE-AUDIT.md reconciled, HowItWorks/README/RESULTS synced, 09-OWNER-STOP.md & 09-15-SUMMARY.md written); ready for Phase 6
-state_head: 27aa5933
+last_activity_desc: Phase 6 planned end to end (06-PLAN-INDEX.md + 06-02..06-14-PLAN.md across Waves 0-4 with 4 owner stops) for smaller-model handoff
+state_head: 8ea8c29a
 progress:
   total_phases: 3
   completed_phases: 1
