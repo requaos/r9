@@ -345,10 +345,12 @@ pub fn pin(name: &str) -> Option<&'static Pin> {
 /// plan had them set from the `ci-repro` rig — the same two cores beside
 /// one busy loop, where the std gate's one red at CI was reproduced — and
 /// there they cannot come from: a binary that forks a process a test
-/// takes tens of times its idle time on the rig, the whole image hours,
-/// so no budget makes the gate green on such a day inside a job.  That
-/// day is red by name instead: the budget spent, and how many processes
-/// exited meanwhile (many: a slow runner; none: a standstill).
+/// takes tens of times its idle time on the rig (`stdsuite` 1220 s
+/// against 55 s, `sync` 1529 s against 72 s), so the rule would give its
+/// two largest hours a binary, more than a job waits; the whole image is
+/// fifty-eight minutes there, and red at its first budget.  What the
+/// driver can say of that day it does: the budget spent, and how many
+/// processes exited meanwhile (many: a slow runner; none: a standstill).
 pub const PINS: &[(&str, Pin)] = &[
     ("stdsuite", Pin::tests(600, 0, 137, 0, 15, 0)),
     ("ambiguous-hash_map", Pin::tests(600, 0, 0, 0, 0, 0)),

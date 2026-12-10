@@ -22,8 +22,8 @@
 #
 # The leg asks the host for a boot and nothing more.  CI runs it under
 # explicit TCG: the whole image is eight minutes on two E-cores alone, and
-# hours beside a busy loop — a day that is red by name, at its first
-# budget.
+# fifty-eight beside a busy loop — where its first two binaries take twice
+# the floor: a day that is red by name, at its first budget.
 #
 # Env contract:
 #   R9_HARVEY_DIR_AMD64 REQUIRED — the read-only amd64 tree (harvey-tree-amd64).
