@@ -226,26 +226,25 @@ fn session_packet_mac_verify_rejects_each_flipped_tag_byte() {
 #[test]
 fn session_cap_tag_is_truncated_keyed_blake3_of_label_and_body() {
     let domain_bytes: [u8; 32] = core::array::from_fn(|i| 0x40 + i as u8);
-    let body: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let body: [u8; 20] = core::array::from_fn(|i| i as u8);
 
     let tag = cap_tag(&Key::from_bytes(domain_bytes), &body);
 
     // The expected side is a direct keyed-BLAKE3 call with the label typed
-    // here as a literal (the DECISION P8 value), never a helper from
-    // `crypto::session`.
+    // here as a literal (RFC §5.2), never a helper from `crypto::session`.
     let mut message = Vec::new();
-    message.extend_from_slice(b"r9 StatelessCap1");
+    message.extend_from_slice(b"r9 stateless cap");
     message.extend_from_slice(&body);
     let full = crypto::mac::blake3_keyed(&domain_bytes, &message);
 
-    assert_eq!(tag, full[..8], "the capability tag is the first 8 bytes of keyed BLAKE3");
+    assert_eq!(tag, full[..16], "the capability tag is the first 16 bytes of keyed BLAKE3");
 
-    let last_eight: [u8; 8] =
-        full[24..32].try_into().expect("the last 8 bytes of a 32-byte tag");
+    let last_sixteen: [u8; 16] =
+        full[16..32].try_into().expect("the last 16 bytes of a 32-byte tag");
     assert_eq!(
-        cap_verify(&Key::from_bytes(domain_bytes), &body, &last_eight),
+        cap_verify(&Key::from_bytes(domain_bytes), &body, &last_sixteen),
         Err(Error::TagMismatch),
-        "the last 8 bytes are not the tag"
+        "the last 16 bytes are not the tag"
     );
 }
 
@@ -253,12 +252,12 @@ fn session_cap_tag_is_truncated_keyed_blake3_of_label_and_body() {
 fn session_cap_tag_roundtrip_and_reject() {
     let domain_bytes: [u8; 32] = core::array::from_fn(|i| 0x40 + i as u8);
     let domain = Key::from_bytes(domain_bytes);
-    let body: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let body: [u8; 20] = core::array::from_fn(|i| i as u8);
 
     let tag = cap_tag(&domain, &body);
     assert_eq!(cap_verify(&domain, &body, &tag), Ok(()), "the tag verifies");
 
-    for byte in 0..16 {
+    for byte in 0..20 {
         let mut flipped = body;
         flipped[byte] ^= 1;
         assert_eq!(
@@ -267,7 +266,7 @@ fn session_cap_tag_roundtrip_and_reject() {
             "flipping body byte {byte} must fail verification"
         );
     }
-    for byte in 0..8 {
+    for byte in 0..16 {
         let mut flipped = tag;
         flipped[byte] ^= 1;
         assert_eq!(

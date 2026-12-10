@@ -79,24 +79,7 @@ const INFO_LEN: usize = 18;
 /// The derived nonce prefix length (D-08).
 const PREFIX_LEN: usize = 4;
 
-/// One direction of a connection.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    /// Client to server.
-    ClientToServer,
-    /// Server to client.
-    ServerToClient,
-}
-
-impl Direction {
-    /// The direction byte in the derivation `info` (P2).
-    fn byte(self) -> u8 {
-        match self {
-            Direction::ClientToServer => 0x01,
-            Direction::ServerToClient => 0x02,
-        }
-    }
-}
+pub use crate::lane::Direction;
 
 /// The keys of one direction: a cipher key, a MAC key and the nonce prefix.
 ///
@@ -132,15 +115,15 @@ impl SessionKeys {
     }
 }
 
-/// The capability body length in bytes: the first 16 bytes of a
-/// `StatelessCap` (P8, D-14).
-pub const CAP_BODY_LEN: usize = 16;
-/// The capability tag length in bytes: the 8-byte truncation of keyed BLAKE3
-/// (P8, D-14).
-pub const CAP_TAG_LEN: usize = 8;
+/// The capability body length in bytes: the RFC's 20-byte `mac_tag` input
+/// (DIST-13, RFC §5.2).
+pub const CAP_BODY_LEN: usize = 20;
+/// The capability tag length in bytes: the 128-bit truncation of keyed BLAKE3
+/// (DIST-13, RFC §5.2).
+pub const CAP_TAG_LEN: usize = 16;
 
-/// The capability tag label (P8, D-14): 16 bytes, followed by the body.
-const CAP_LABEL: &[u8; 16] = b"r9 StatelessCap1";
+/// The capability tag label (RFC §5.2): 16 bytes, followed by the body.
+const CAP_LABEL: &[u8; 16] = b"r9 stateless cap";
 /// The re-key confirm label (P3): 12 bytes, followed by the generation LE.
 const REKEY_LABEL: &[u8; 12] = b"r9 rekey ack";
 
@@ -251,11 +234,7 @@ fn derive_direction(
     expand(prk, direction, PURPOSE_CIPHER, generation, &mut k_enc[..]);
     expand(prk, direction, PURPOSE_MAC, generation, &mut k_mac[..]);
     expand(prk, direction, PURPOSE_PREFIX, generation, &mut prefix[..]);
-    DirectionKeys {
-        k_enc: Key::from_bytes(k_enc),
-        k_mac: Key::from_bytes(k_mac),
-        prefix: Zeroizing::new(prefix),
-    }
+    DirectionKeys::from_parts(k_enc, k_mac, prefix)
 }
 
 /// An incremental keyed BLAKE3 packet MAC (D-07, T-04-05).
@@ -276,10 +255,16 @@ impl PacketMac {
 
     /// Verify the tag in constant time (T-04-05).
     pub fn verify(self, tag: &[u8; 32]) -> crate::Result<()> {
+        self.verify_truncated(tag)
+    }
+
+    /// Verify a tag of 1 to 32 bytes in constant time: a shorter tag is the
+    /// truncated keyed-BLAKE3 output (RFC §4.2's 16-byte Header MAC).
+    pub fn verify_truncated(self, tag: &[u8]) -> crate::Result<()> {
+        if tag.is_empty() || tag.len() > crate::mac::BLAKE3_OUT_LEN {
+            return Err(crate::Error::BadTagLength);
+        }
         let computed = self.h.finalize();
-        // Accumulator fold with no early exit: `acc` is zero exactly when
-        // every byte matched, and the loop's running time does not depend on
-        // where two tags first differ.
         let mut acc = 0u8;
         for (computed_byte, tag_byte) in computed.iter().zip(tag.iter()) {
             acc |= computed_byte ^ tag_byte;
@@ -289,6 +274,41 @@ impl PacketMac {
 }
 
 impl DirectionKeys {
+    /// Build a direction's keys from raw parts (crate-internal: the lane
+    /// derivation and the in-crate byte pins are the only callers).
+    pub(crate) fn from_parts(cipher: [u8; 32], mac: [u8; 32], prefix: [u8; PREFIX_LEN]) -> DirectionKeys {
+        DirectionKeys {
+            k_enc: Key::from_bytes(cipher),
+            k_mac: Key::from_bytes(mac),
+            prefix: Zeroizing::new(prefix),
+        }
+    }
+
+    /// The 12-byte ChaCha20 nonce for `seq`: the prefix then the sequence
+    /// little-endian (D-08).
+    pub fn nonce(&self, seq: u64) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[..PREFIX_LEN].copy_from_slice(&self.prefix[..]);
+        nonce[PREFIX_LEN..].copy_from_slice(&seq.to_le_bytes());
+        nonce
+    }
+
+    /// Keyed BLAKE3 under this direction's MAC key over `domain || data`.
+    pub fn domain_tag(&self, domain: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut mac = self.mac();
+        mac.update(domain);
+        mac.update(data);
+        mac.finalize()
+    }
+
+    /// Verify a (possibly truncated) keyed BLAKE3 tag over `domain || data`.
+    pub fn verify_domain_tag(&self, domain: &[u8], data: &[u8], tag: &[u8]) -> crate::Result<()> {
+        let mut mac = self.mac();
+        mac.update(domain);
+        mac.update(data);
+        mac.verify_truncated(tag)
+    }
+
     /// A packet MAC under this direction's MAC key.
     pub fn mac(&self) -> PacketMac {
         PacketMac { h: crate::mac::Blake3::new_keyed(self.k_mac.bytes()) }
@@ -480,11 +500,7 @@ mod tests {
         mac: [u8; 32],
         prefix: [u8; PREFIX_LEN],
     ) -> DirectionKeys {
-        DirectionKeys {
-            k_enc: Key::from_bytes(cipher),
-            k_mac: Key::from_bytes(mac),
-            prefix: Zeroizing::new(prefix),
-        }
+        DirectionKeys::from_parts(cipher, mac, prefix)
     }
 
     #[test]

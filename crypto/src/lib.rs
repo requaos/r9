@@ -18,6 +18,7 @@
 
 pub mod kdf;
 pub mod key;
+pub mod lane;
 pub mod mac;
 pub mod page;
 pub mod session;
