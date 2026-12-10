@@ -1314,6 +1314,20 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-std-x64";
           };
+          # Plan 09-13 (STD-07): the suite gate — the std's own test suite
+          # and upstream's own tests of the std, each held to what is
+          # pinned for it.  The suite image carries both; assembling it
+          # builds them (cargo xtask image: build-std over the overlay), so
+          # the app needs what the std gate's does.
+          boot-r9-std-suite-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-std-suite-x64" ./nix/gates/std-suite-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-std-suite-x64";
+          };
           # SCALE-01: the large-memory gate — the kernel manages and uses a
           # machine's RAM at R9_MEM_SIZES (8G by default; the scale audit's
           # series is the KVM host's: 8G 32G 100G 128G).  The wrapper reads

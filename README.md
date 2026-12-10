@@ -45,6 +45,20 @@ owner's decision of 2026-11-29) — and requires what it prints.  The overlay,
 the target, the link layout and the unsafe policy are described in
 `sys/src/libstd_r9/README.md`.
 
+The `std` has a test suite of its own (plan 09-13, STD-07):
+`sys/src/libstd_r9/tests` is one libtest binary, a member of the chain
+image (`/amd64/bin/stdsuite`), and the suite gate runs it and then
+upstream's own tests of the `std` — `library/std/tests` of the pinned
+nightly, built for r9 into an image of the gate's own — holding each
+binary to what is pinned for it:
+
+```
+cargo xtask std --arch x86-64 --test tests --program stdsuite
+nix run .#boot-r9-std-suite-x64
+```
+
+What upstream's tests came to is `sys/src/libstd_r9/upstream/RESULTS.md`.
+
 Right now, r9 is not self-hosting.
 
 ## Runtime Dependencies

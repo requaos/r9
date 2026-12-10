@@ -360,9 +360,22 @@ fn main() {
         ))
         .subcommand(clap::Command::new("suite-args").about(
             "Print what the suite gate runs (plan 09-13, STD-07): a line per binary — its \
-             name, a tab, its program, a tab, its arguments after its own.  The std's own suite \
-             first, then upstream's own tests of the std (xtask::std_upstream)",
+             name, its program, its arguments, its budget (seconds), the status pinned for it \
+             and its pinned counts, a tab apart.  The std's own suite first, then upstream's \
+             own tests of the std (xtask::std_upstream)",
         ))
+        .subcommand(
+            clap::Command::new("suite-check")
+                .about(
+                    "Judge the suite gate's capture against its pins (plan 09-13, STD-07): every \
+                     binary began and ended, and rc's status and libtest's counts are the pinned \
+                     ones (xtask::std_upstream::PINS) — a binary a line, and a failure where one is not",
+                )
+                .args(&[clap::Arg::new("capture")
+                    .value_name("CAPTURE")
+                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                    .help("The suite gate's capture (its console log)")]),
+        )
         .subcommand(
             clap::Command::new("std-upstream-report")
                 .about(
@@ -411,6 +424,7 @@ fn main() {
         Some(("std", m)) => StdStep::new(m).run(),
         Some(("std-upstream-manifest", _)) => StdUpstreamManifestStep::new().run(),
         Some(("suite-args", _)) => SuiteArgsStep::new().run(),
+        Some(("suite-check", m)) => SuiteCheckStep::new(m).run(),
         Some(("std-upstream-report", m)) => StdUpstreamReportStep::new(m).run(),
         Some(("initrd", m)) => InitrdStep::new(m).run(),
         Some(("image", m)) => ImageStep::new(m).run(),
@@ -5129,8 +5143,9 @@ impl StdUpstreamManifestStep {
 }
 
 /// `cargo xtask suite-args`: what the suite gate runs (plan 09-13,
-/// STD-07) — a line per binary: its name, its program and its arguments.
-/// The gate's script hands the lines to its driver.
+/// STD-07) — a line per binary: its name, its program, its arguments, its
+/// budget (seconds), the status pinned for it and its pinned counts.  The
+/// gate's script hands the lines to its driver.
 struct SuiteArgsStep;
 
 impl SuiteArgsStep {
@@ -5140,6 +5155,29 @@ impl SuiteArgsStep {
 
     fn run(self) -> Result<()> {
         print!("{}", xtask::std_upstream::gate_programs());
+        Ok(())
+    }
+}
+
+/// `cargo xtask suite-check <capture>`: the suite gate's verdict, read
+/// off the driver's capture against the pins (plan 09-13, STD-07) — a
+/// binary a line, and an error where one is not at its pin.
+struct SuiteCheckStep {
+    capture: String,
+}
+
+impl SuiteCheckStep {
+    fn new(matches: &clap::ArgMatches) -> Self {
+        Self { capture: matches.get_one::<String>("capture").cloned().unwrap_or_default() }
+    }
+
+    fn run(self) -> Result<()> {
+        let capture = std::fs::read_to_string(&self.capture)
+            .map_err(|e| format!("the capture {}: {e}", self.capture))?;
+        print!("{}", xtask::std_upstream::verdict_text(&capture));
+        if !xtask::std_upstream::all_held(&xtask::std_upstream::verdicts(&capture)) {
+            return Err("a binary is not at its pin".into());
+        }
         Ok(())
     }
 }

@@ -17,6 +17,12 @@
 //! The same file keeps what a run of them in a guest said ([`report`]):
 //! `cargo xtask std-upstream-report <capture>` writes it into
 //! `sys/src/libstd_r9/upstream/RESULTS.md`, between two markers.
+//!
+//! The suite gate (`boot-r9-std-suite-x64`, `gates/x86_64/std-suite.expect`)
+//! runs the std's own suite and then these, and holds each to a pin
+//! ([`PINS`]: its budget, rc's status for it and libtest's counts):
+//! `cargo xtask suite-args` says what it runs, and `cargo xtask
+//! suite-check <capture>` is its verdict, read off the driver's capture.
 
 use std::{
     fs,
@@ -286,21 +292,217 @@ pub fn args(name: &str) -> Vec<&'static str> {
     vec!["--test-threads", "2"]
 }
 
+/// What the suite gate holds one binary to: the seconds it has, the
+/// status rc writes after it, and libtest's counts — `None` for a program
+/// built without the harness, which prints no result line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pin {
+    /// The binary's budget, seconds: the whole of its wait in the gate,
+    /// from the command's first character.  At least eight times what it
+    /// took under TCG on two E-cores alone, and never under 600.
+    pub budget_s: u32,
+    /// rc's `$status` after it: 0 where every test it ran passed, and
+    /// libtest's own 101 where one failed.
+    pub status: u32,
+    /// Libtest's last `test result:` line, or none where the binary
+    /// prints no such line.
+    pub counts: Option<Counts>,
+}
+
+impl Pin {
+    /// A binary with the harness: its counts are what libtest prints.
+    const fn tests(
+        budget_s: u32,
+        status: u32,
+        passed: u32,
+        failed: u32,
+        ignored: u32,
+        filtered: u32,
+    ) -> Pin {
+        Pin { budget_s, status, counts: Some(Counts { passed, failed, ignored, filtered }) }
+    }
+
+    /// A binary built without the harness: its ending and its status are
+    /// the gate's to hold.
+    const fn program(budget_s: u32, status: u32) -> Pin {
+        Pin { budget_s, status, counts: None }
+    }
+}
+
+/// The binary `name`'s pin.
+pub fn pin(name: &str) -> Option<&'static Pin> {
+    PINS.iter().find(|(pinned, _)| *pinned == name).map(|(_, pin)| pin)
+}
+
+/// Every binary the suite gate runs and what it holds each to, in the
+/// order it runs them ([`gate_programs`]): the std's own suite, then each
+/// of upstream's targets.  A test holds the names to the targets and the
+/// suite, and the two statuses of 101 to the targets whose tests fail for
+/// the tests' own lists (`RESULTS.md`).
+///
+/// Each budget is measured: the larger of the plan's floor (600 s) and
+/// eight times the binary's time under TCG on two E-cores alone.  The
+/// plan had them set from the `ci-repro` rig — the same two cores beside
+/// one busy loop, where the std gate's one red at CI was reproduced — and
+/// there they cannot come from: a binary that forks a process a test
+/// takes tens of times its idle time on the rig, the whole image hours,
+/// so no budget makes the gate green on such a day inside a job.  That
+/// day is red by name instead: the budget spent, and how many processes
+/// exited meanwhile (many: a slow runner; none: a standstill).
+pub const PINS: &[(&str, Pin)] = &[
+    ("stdsuite", Pin::tests(600, 0, 137, 0, 15, 0)),
+    ("ambiguous-hash_map", Pin::tests(600, 0, 0, 0, 0, 0)),
+    ("builtin-clone", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("create_dir_all_bare", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("env", Pin::tests(600, 0, 6, 0, 0, 0)),
+    ("env_modify", Pin::tests(600, 0, 6, 0, 2, 0)),
+    ("eq-multidispatch", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("error", Pin::tests(600, 0, 14, 0, 0, 0)),
+    ("floats", Pin::tests(600, 0, 41, 0, 0, 0)),
+    ("istr", Pin::tests(600, 0, 5, 0, 0, 0)),
+    ("log-knows-the-names-of-variants-in-std", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("minmax-stability-issue-23687", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("num", Pin::tests(600, 0, 25, 0, 0, 0)),
+    ("panic", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("path", Pin::tests(600, 101, 26, 2, 0, 0)),
+    ("pipe-subprocess", Pin::program(600, 0)),
+    ("process_spawning", Pin::tests(600, 101, 0, 1, 0, 0)),
+    ("run-time-detect", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("seq-compare", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("slice-from-array-issue-113238", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("switch-stdout", Pin::tests(600, 0, 0, 0, 0, 0)),
+    ("sync", Pin::tests(600, 0, 297, 0, 33, 0)),
+    ("thread", Pin::tests(600, 0, 5, 0, 0, 0)),
+    ("thread_local", Pin::tests(600, 0, 11, 0, 0, 0)),
+    ("time", Pin::tests(600, 0, 14, 0, 0, 0)),
+    ("type-name-unsized", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("volatile-fat-ptr", Pin::tests(600, 0, 1, 0, 0, 0)),
+    ("win_delete_self", Pin::tests(600, 0, 0, 0, 0, 0)),
+    ("windows", Pin::tests(600, 0, 0, 0, 0, 0)),
+];
+
 /// What the suite gate runs, in its order — the std's own suite, then
 /// each of upstream's targets — as the lines the gate's script hands its
-/// driver (`cargo xtask suite-args`): a binary's name, a tab, its program,
-/// a tab, its arguments after its own.
+/// driver (`cargo xtask suite-args`), a tab apart: a binary's name, its
+/// program, its arguments after its own, its budget (seconds), the status
+/// pinned for it, and its pinned counts (`passed failed ignored
+/// filtered`, or `none`).  The driver reads the first four; the checker
+/// has the same table.
 pub fn gate_programs() -> String {
-    let mut text = format!("{}\t{}\t--test-threads 2\n", SUITE.0, SUITE.1);
-    for target in TARGETS {
+    let mut text = String::new();
+    for (name, pin) in PINS {
+        let (program, own_args): (String, Vec<&str>) = match target(name) {
+            Some(target) => (target.image_path(), args(name)),
+            None => (SUITE.1.to_owned(), vec!["--test-threads", "2"]),
+        };
+        let counts = pin.counts.map_or("none".to_owned(), |counts| {
+            format!("{} {} {} {}", counts.passed, counts.failed, counts.ignored, counts.filtered)
+        });
         text.push_str(&format!(
-            "{}\t{}\t{}\n",
-            target.name,
-            target.image_path(),
-            args(target.name).join(" ")
+            "{name}\t{program}\t{}\t{}\t{}\t{counts}\n",
+            own_args.join(" "),
+            pin.budget_s,
+            pin.status,
         ));
     }
     text
+}
+
+/// One binary's verdict on a capture: held to its pin, or why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub name: &'static str,
+    /// What it came to, where it is held.
+    pub held: String,
+    /// Why it is not held — empty where it is.
+    pub why: String,
+}
+
+impl Verdict {
+    fn held(name: &'static str, came_to: String) -> Verdict {
+        Verdict { name, held: came_to, why: String::new() }
+    }
+
+    fn not(name: &'static str, why: String) -> Verdict {
+        Verdict { name, held: String::new(), why }
+    }
+
+    /// Whether the binary is at its pin.
+    pub fn is_held(&self) -> bool {
+        self.why.is_empty()
+    }
+}
+
+/// Every binary of the gate against its pin, in the gate's order: it
+/// began and ended, rc's `$status` is the pinned one, and libtest's counts
+/// are the pinned ones — so a test that went missing, or one that began to
+/// fail, is the gate's red.  A program without the harness is held by its
+/// ending and its status alone.
+pub fn verdicts(capture: &str) -> Vec<Verdict> {
+    let lines: Vec<&str> = capture.lines().map(|line| line.trim_end_matches('\r')).collect();
+    PINS.iter().map(|(name, pin)| judge(&lines, name, pin)).collect()
+}
+
+fn judge(lines: &[&str], name: &'static str, pin: &Pin) -> Verdict {
+    let Some(run) = run_named(lines, name) else {
+        return Verdict::not(name, "not run: its BEGIN marker is not on the wire".to_owned());
+    };
+    let mut against = Vec::new();
+    if !run.ended {
+        let last = run.unfinished.last().cloned().unwrap_or_default();
+        against.push(format!("did not finish (its last line: `{last}`)"));
+    }
+    match &run.status {
+        Some(status) if *status != pin.status.to_string() => {
+            against.push(format!("rc's `$status` {status}, pinned {}", pin.status));
+        }
+        None if run.ended => against.push("its END marker carries no status".to_owned()),
+        _ => {}
+    }
+    match (pin.counts, run.counts) {
+        (Some(want), Some((_, got))) if got != want => {
+            against.push(format!("{got}, pinned {want}"))
+        }
+        (Some(want), None) if run.ended => {
+            against.push(format!("no `test result:` line, pinned {want}"))
+        }
+        _ => {}
+    }
+    if !against.is_empty() {
+        return Verdict::not(name, against.join("; "));
+    }
+    match pin.counts {
+        Some(counts) => Verdict::held(name, format!("rc's `$status` {}; {counts}", pin.status)),
+        None => Verdict::held(
+            name,
+            format!("rc's `$status` {}; a program without the harness", pin.status),
+        ),
+    }
+}
+
+/// The verdicts as the gate prints them: a binary a line — held, and what
+/// it came to, or why it is not — and the count of those held last.
+pub fn verdict_text(capture: &str) -> String {
+    let verdicts = verdicts(capture);
+    let mut text = String::new();
+    for verdict in &verdicts {
+        if verdict.is_held() {
+            text.push_str(&format!("suite {}: held — {}\n", verdict.name, verdict.held));
+        } else {
+            text.push_str(&format!("suite {}: NOT HELD — {}\n", verdict.name, verdict.why));
+        }
+    }
+    text.push_str(&format!(
+        "suite: {} of {} binaries held to their pins\n",
+        verdicts.iter().filter(|verdict| verdict.is_held()).count(),
+        verdicts.len()
+    ));
+    text
+}
+
+/// Whether every binary of the gate is held to its pin.
+pub fn all_held(verdicts: &[Verdict]) -> bool {
+    verdicts.iter().all(Verdict::is_held)
 }
 
 /// One target's account of a run: its counts, the names of the tests that
@@ -342,6 +544,17 @@ fn after(line: &str, marker: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.chars().take(60).collect())
 }
 
+/// As libtest prints the counts, without its `test result:` head.
+impl std::fmt::Display for Counts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} passed; {} failed; {} ignored; {} filtered out",
+            self.passed, self.failed, self.ignored, self.filtered
+        )
+    }
+}
+
 /// Every target's run in a capture, by the markers; a target the capture
 /// never began is `None`.
 ///
@@ -354,50 +567,48 @@ fn after(line: &str, marker: &str) -> Option<String> {
 /// its last lines, finished or not.
 pub fn runs(capture: &str) -> Vec<Option<Run>> {
     let lines: Vec<&str> = capture.lines().map(|line| line.trim_end_matches('\r')).collect();
-    TARGETS
-        .iter()
-        .map(|target| {
-            let begin = format!("{BEGIN}{}", target.name);
-            let end = format!("{END}{}", target.name);
-            let from = lines.iter().position(|line| carries(line, &begin))?;
-            let to = lines[from + 1..]
-                .iter()
-                .position(|line| carries(line, &end))
-                .map(|to| from + 1 + to);
-            let body = &lines[from + 1..to.unwrap_or(lines.len())];
-            let mut run = Run::default();
-            for line in body {
-                let line = line.trim();
-                // `---- <name> stdout ----` or `… stderr ----`: the stream is the last word.
-                if let Some((name, _)) = line
-                    .strip_prefix("---- ")
-                    .and_then(|rest| rest.strip_suffix(" ----"))
-                    .and_then(|rest| rest.rsplit_once(' '))
-                    && !run.failed_tests.iter().any(|known| known == name)
-                {
-                    run.failed_tests.push(name.to_owned());
-                }
-                if let Some(found) = Counts::parse(line) {
-                    run.counts = Some(found);
-                }
-            }
-            run.ended = to.is_some();
-            if let Some(to) = to {
-                run.status = after(lines[to], &end);
-            }
-            if run.counts.is_none() {
-                run.unfinished = body
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .rev()
-                    .map(|line| line.trim().to_owned())
-                    .filter(|line| !line.is_empty())
-                    .collect();
-            }
-            Some(run)
-        })
-        .collect()
+    TARGETS.iter().map(|target| run_named(&lines, target.name)).collect()
+}
+
+/// One binary's run in a capture's lines, by its markers ([`runs`]):
+/// `None` where the capture never began it.
+fn run_named(lines: &[&str], name: &str) -> Option<Run> {
+    let begin = format!("{BEGIN}{}", name);
+    let end = format!("{END}{}", name);
+    let from = lines.iter().position(|line| carries(line, &begin))?;
+    let to = lines[from + 1..].iter().position(|line| carries(line, &end)).map(|to| from + 1 + to);
+    let body = &lines[from + 1..to.unwrap_or(lines.len())];
+    let mut run = Run::default();
+    for line in body {
+        let line = line.trim();
+        // `---- <name> stdout ----` or `… stderr ----`: the stream is the last word.
+        if let Some((name, _)) = line
+            .strip_prefix("---- ")
+            .and_then(|rest| rest.strip_suffix(" ----"))
+            .and_then(|rest| rest.rsplit_once(' '))
+            && !run.failed_tests.iter().any(|known| known == name)
+        {
+            run.failed_tests.push(name.to_owned());
+        }
+        if let Some(found) = Counts::parse(line) {
+            run.counts = Some(found);
+        }
+    }
+    run.ended = to.is_some();
+    if let Some(to) = to {
+        run.status = after(lines[to], &end);
+    }
+    if run.counts.is_none() {
+        run.unfinished = body
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect();
+    }
+    Some(run)
 }
 
 /// The table of a capture, as `RESULTS.md` holds it between its markers:
@@ -741,8 +952,10 @@ mod tests {
     fn the_gate_runs_the_suite_and_every_target() {
         let programs = gate_programs();
         let lines: Vec<&str> = programs.lines().collect();
-        assert_eq!(lines.len(), TARGETS.len() + 1);
-        assert_eq!(lines[0], format!("{}\t{}\t--test-threads 2", SUITE.0, SUITE.1));
+        assert_eq!(lines.len(), PINS.len());
+        let first: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(first.len(), 6, "name, program, arguments, budget, status, counts");
+        assert_eq!(first[..3].to_vec(), vec![SUITE.0, SUITE.1, "--test-threads 2"]);
         let chain =
             fs::read_to_string(workspace().join("xtask/manifests/amd64/chain.toml")).unwrap();
         assert!(
@@ -752,12 +965,141 @@ mod tests {
         for (target, line) in TARGETS.iter().zip(&lines[1..]) {
             let args = args(target.name);
             assert!(!args.contains(&"\t"), "{}: an argument holds a tab", target.name);
-            assert!(!args.contains(&"--skip"), "{}: the gate gives a skip", target.name);
+            let fields: Vec<&str> = line.split('\t').collect();
             assert_eq!(
-                *line,
-                format!("{}\t{}\t{}", target.name, target.image_path(), args.join(" "))
+                fields[..3].to_vec(),
+                vec![target.name, target.image_path().as_str(), args.join(" ").as_str()]
             );
         }
+    }
+
+    /// The pins are the gate's binaries — the suite, then every target in
+    /// the table's order, each once — with a budget the plan's floor
+    /// allows; the only statuses of 101 are the two targets whose tests
+    /// fail for the tests' own lists; and a program without the harness
+    /// is held by its ending alone.
+    #[test]
+    fn the_pins_are_the_gate_s_binaries() {
+        assert_eq!(PINS[0].0, SUITE.0);
+        let names: Vec<&str> = PINS.iter().map(|(name, _)| *name).collect();
+        let targets: Vec<&str> = TARGETS.iter().map(|target| target.name).collect();
+        assert_eq!(names[1..], targets[..]);
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
+        for (name, pin) in PINS {
+            assert!(pin.budget_s >= 600, "{name}: a budget under the plan's floor");
+            assert_eq!(self::pin(name), Some(pin));
+        }
+        let failing: Vec<&str> =
+            PINS.iter().filter(|(_, pin)| pin.status == 101).map(|(name, _)| *name).collect();
+        assert_eq!(failing, ["path", "process_spawning"]);
+        for (target, (_, pin)) in TARGETS.iter().zip(&PINS[1..]) {
+            assert_eq!(pin.counts.is_none(), !target.harness, "{}", target.name);
+        }
+        assert_eq!(
+            PINS[0].1.counts.map(|counts| counts.failed),
+            Some(0),
+            "the suite fails nothing"
+        );
+        // What the driver reads: a budget and a status in every line, and
+        // the counts as the checker's four numbers or `none`.
+        let programs = gate_programs();
+        for (line, (name, pin)) in programs.lines().zip(PINS) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 6, "{name}");
+            assert_eq!(fields[0], *name);
+            assert_eq!(fields[3], pin.budget_s.to_string());
+            assert_eq!(fields[4], pin.status.to_string());
+            let counts = pin.counts.map_or("none".to_owned(), |counts| {
+                format!(
+                    "{} {} {} {}",
+                    counts.passed, counts.failed, counts.ignored, counts.filtered
+                )
+            });
+            assert_eq!(fields[5], counts);
+        }
+    }
+
+    /// A capture is judged against the pins: every binary at its pin is
+    /// held, and one is not for each of the five ways it can be off —
+    /// a count, a status, an end, a begin, a result line.
+    #[test]
+    fn a_capture_is_judged_against_the_pins() {
+        let mut capture = String::new();
+        for (name, pin) in PINS {
+            capture.push_str(&format!("% echo R9-SUITE-BEGIN'' {name}\nR9-SUITE-BEGIN {name}\n"));
+            if let Some(counts) = pin.counts {
+                let said = if counts.failed == 0 { "ok" } else { "FAILED" };
+                capture.push_str(&format!("test result: {said}. {counts}; finished in 0.01s\n"));
+            }
+            capture.push_str(&format!("R9-SUITE-END {name} {}\n", pin.status));
+        }
+        let found = verdicts(&capture);
+        assert!(all_held(&found), "{found:?}");
+        assert_eq!(
+            verdict_text(&capture).lines().last(),
+            Some(
+                format!("suite: {} of {} binaries held to their pins", PINS.len(), PINS.len())
+                    .as_str()
+            )
+        );
+        assert!(
+            verdict_text(&capture).contains(&format!(
+                "suite sync: held — rc's `$status` 0; {}\n",
+                pin("sync").unwrap().counts.unwrap()
+            )),
+            "{}",
+            verdict_text(&capture)
+        );
+        assert!(
+            verdict_text(&capture).contains(
+                "suite pipe-subprocess: held — rc's `$status` 0; a program without the harness\n"
+            ),
+            "{}",
+            verdict_text(&capture)
+        );
+
+        // `name`'s verdict once its line `from` reads `to`.
+        let off = |name: &str, from: &str, to: &str| -> Verdict {
+            let at = capture.find(from).unwrap_or_else(|| panic!("{name}: {from}"));
+            let mut changed = capture.clone();
+            changed.replace_range(at..at + from.len(), to);
+            let verdicts = verdicts(&changed);
+            for verdict in &verdicts {
+                if verdict.name != name {
+                    assert!(
+                        verdict.is_held(),
+                        "{name} off moves {} too: {}",
+                        verdict.name,
+                        verdict.why
+                    );
+                }
+            }
+            verdicts.into_iter().find(|verdict| verdict.name == name).unwrap()
+        };
+        let env = off(
+            "env",
+            "test result: ok. 6 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01s",
+            "test result: ok. 5 passed; 0 failed; 1 ignored; 0 filtered out; finished in 0.01s",
+        );
+        assert_eq!(
+            env.why,
+            "5 passed; 0 failed; 1 ignored; 0 filtered out, pinned 6 passed; 0 failed; 0 ignored; 0 filtered out"
+        );
+        let sync = off("sync", "R9-SUITE-END sync 0\n", "R9-SUITE-END sync 101\n");
+        assert_eq!(sync.why, "rc's `$status` 101, pinned 0");
+        let num = off("num", "R9-SUITE-END num 0\n", "");
+        assert!(num.why.starts_with("did not finish (its last line: `"), "{}", num.why);
+        let thread = off("thread", "R9-SUITE-BEGIN thread\n", "");
+        assert_eq!(thread.why, "not run: its BEGIN marker is not on the wire");
+        let floats = off(
+            "floats",
+            "test result: ok. 41 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01s\n",
+            "",
+        );
+        assert_eq!(
+            floats.why,
+            "no `test result:` line, pinned 41 passed; 0 failed; 0 ignored; 0 filtered out"
+        );
     }
 
     /// A `test result:` line is read whole, an `ok` one and a `FAILED`

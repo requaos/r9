@@ -1,0 +1,357 @@
+#!/usr/bin/env expect
+# gates/x86_64/std-suite.expect — the suite gate's driver (plan 09-13,
+# STD-07): the std's test suite passes on r9 under two CPUs, and
+# upstream's own tests of the std come to what is pinned for each.
+#
+# It boots the suite image (xtask/manifests/amd64/suite.toml: the chain's
+# entries, and upstream's own tests of the std under /t) as
+# gates/x86_64/std-r9.expect boots the chain, sets the gate's venue (the
+# ramfs on /tmp, the loopback medium and its two addresses), and runs each
+# binary R9_SUITE_PROGRAMS names — `cargo xtask suite-args`: the std's own
+# suite, /amd64/bin/stdsuite, then each of upstream's — in turn, each
+# within its budget (a column of the same file).  What each came to — its
+# status and libtest's counts against the pins — is judged from the
+# capture by `cargo xtask suite-check`, the gate's script's last step:
+# one reader for the gate's verdict and for RESULTS.md.
+#
+# A binary's output is kept in a FILE, and the console is never asked to
+# carry a whole line of it while the kernel prints beside it: a second
+# processor prints a process's exit (`process N exited`, `churngate: heap
+# exit`) while the program writes its last line, and in a capture of
+# upstream's `sync` libtest's `test result:` line came out as `test result:
+# ` | a kernel line | `ok` | a kernel line | `. 273 passed; …`.  So, a
+# binary `<name>`:
+#   1. `echo R9-SUITE-BEGIN'' <name>` — the marker typed as
+#      `R9-SUITE-BEGIN''`, so rc's own echo of the line never carries it:
+#      only its output does.
+#   2. `program args >/tmp/<name>.out >[2=1] && echo 0 >/tmp/<name>.done ||
+#      echo $status >/tmp/<name>.done`: in the foreground, its output and
+#      its error to one file; the status the program exited with goes to
+#      /tmp/<name>.done (rc's `$status` after a program that exited 0 is
+#      one empty word: written as 0; otherwise rc's own string, a code's
+#      decimal).  A parenthesised group is no use — this rc refuses a `;`
+#      and a redirection inside one.
+#   3. rc's prompt comes back when the program has exited: the wait is the
+#      foreground's, and nothing is typed into the console meanwhile (a
+#      `cat` typed while a binary loaded both processors answered in no 60 s
+#      under TCG).  The binary's budget (the program file's column, seconds)
+#      bounds the wait from the command's first character, whatever comes
+#      on the way; at its end the output so far is asked for once, best
+#      effort, and the guest is killed.  Each process the guest ends on the
+#      way is counted — a test in libtest's capture mode is a process of
+#      its own, and the kernel prints its end (`process <pid> exited:`) —
+#      so that a budget spent says which it was: many exits, a slow
+#      runner's day; none, a hang.
+#   4. a settle (the last of the family's exits printed), then
+#      `cat /tmp/<name>.out` twice: a line one copy lost to a kernel line
+#      the other has.
+#   5. `echo R9-SUITE-END'' <name> <n>` — the status as the marker's one
+#      word after the name, and never `status=<n>`: this rc refuses an `=`
+#      inside any word but an assignment (`echo a b=1` and `echo a "b=1"`
+#      are both syntax errors), and that shape put no END marker on the
+#      wire.
+# The reader of the wire (xtask::std_upstream) takes any whole line.
+#
+# The driver's own lines go to stderr in the gates' shape
+# (`std-suite-x64: stage ok — <name>`, `… FAILED — …`) and to
+# R9_SUITE_RESULTS:
+#   SU <name> <ms> status=<n>       came back to the prompt
+#   SU <name> TIMEOUT after <s> (<n> exits)
+#                                   its budget spent: the guest is killed
+#                                   there and the driver exits 1
+# and the last line: suite: N of M binaries came back.
+# With R9_SUITE_PROGRESS set to a file, one line per exit lands there as it
+# comes — `<name> exit <n> at <ms>` — a measurement's record of how a
+# runner's time is spent, and a hang's last moments.
+#
+# The fatal vocabulary is the plan's: the kernel's panic at the start of a
+# line — a user's has `thread '<name>' (<pid>)` before `panicked at`, and
+# libtest prints it for every failed test — WATCHDOG:, lock rank,
+# unresolvable fault, proc: table full.  The `expect_before` net ends the
+# run at the word (armed once, it holds for every wait: p9-13/net.out), and
+# the whole capture is read back for the same words before the driver's
+# last word.  A user fault is none of it: `user fault: unresolvable
+# addr=…` is a test dying — libtest's to count, the pins to refuse.
+#
+# Contract: R9_ISO, R9_SUITE_LOG, R9_SUITE_PROGRAMS, R9_SUITE_RESULTS
+# required; R9_QEMU, R9_MACHINE, R9_CPU, R9_ACCEL, R9_MEM, R9_RUN_TAG,
+# R9_STD_TYPE_MS (the venue's lines), R9_PROBE_TYPE_MS (the driver's
+# lines; default 10) as the std gate's driver reads them.  Optional, for
+# a probe through the gate's app:
+#   R9_SUITE_ONLY        the binaries to run (space-separated; default: all)
+#   R9_SUITE_BUDGET      every binary's budget, seconds (default: the
+#                        program file's column)
+#   R9_SUITE_PROGRESS    a file to take one line per exit (default: none)
+set timeout 600                    ;# boot, TCG-sized
+foreach v {R9_ISO R9_SUITE_LOG R9_SUITE_PROGRAMS R9_SUITE_RESULTS} {
+    if {![info exists env($v)]} {
+        puts stderr "std-suite-x64: \$$v unset — run through nix run .#boot-r9-std-suite-x64"
+        exit 2
+    }
+}
+set rf [open $env(R9_SUITE_RESULTS) w]
+proc say {line} {
+    global rf
+    puts $rf $line
+    flush $rf
+}
+set gf ""
+if {[info exists env(R9_SUITE_PROGRESS)]} {
+    set gf [open $env(R9_SUITE_PROGRESS) w]
+}
+proc progress {line} {
+    global gf
+    if {$gf ne ""} {
+        puts $gf $line
+        flush $gf
+    }
+}
+# A line of the driver's own, in the gates' shape.
+proc note {line} {
+    puts stderr "std-suite-x64: $line"
+    flush stderr
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64suite-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+
+# The binaries: name, program, arguments and budget (seconds), a tab apart
+# (`cargo xtask suite-args`); what follows the budget is the checker's.
+set names {}
+set pf [open $env(R9_SUITE_PROGRAMS) r]
+while {[gets $pf line] >= 0} {
+    set fields [split $line "\t"]
+    if {[llength $fields] < 2 || [lindex $fields 0] eq ""} {
+        continue
+    }
+    set name [lindex $fields 0]
+    lappend names $name
+    set prog_of($name) [lindex $fields 1]
+    set args_of($name) [expr {[llength $fields] > 2 ? [lindex $fields 2] : ""}]
+    set budget_of($name) [expr {[llength $fields] > 3 ? [lindex $fields 3] : 600}]
+}
+close $pf
+if {[info exists env(R9_SUITE_BUDGET)]} {
+    foreach name $names {
+        set budget_of($name) $env(R9_SUITE_BUDGET)
+    }
+}
+set only [expr {[info exists env(R9_SUITE_ONLY)] ? $env(R9_SUITE_ONLY) : ""}]
+
+exec rm -f $env(R9_SUITE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SUITE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    note "FAILED — $why"
+    say "suite: $why"
+    cleanup
+    exit 1
+}
+
+# A line typed a character at a time, `ms` between characters.
+proc slow {line ms} {
+    foreach c [split $line ""] {
+        send -- $c
+        after $ms
+    }
+    send -- "\r"
+}
+
+# To rc's prompt — a `% ` at the start of a line.
+proc to_prompt {what} {
+    expect {
+        -re {\n% } {}
+        timeout { stop "TIMEOUT after $what" }
+        eof { stop "qemu exited (EOF) after $what" }
+    }
+}
+
+# One line typed, and what came back before the prompt.  Asked softly, no
+# answer is an empty one and the caller says so; otherwise it is the end.
+proc asked {line ms {soft 0}} {
+    slow $line $ms
+    expect {
+        -re {\n(.*?)\n% } { return $expect_out(1,string) }
+        timeout {
+            if {$soft} { return "" }
+            stop "TIMEOUT after `$line'"
+        }
+        eof {
+            if {$soft} { return "" }
+            stop "qemu exited (EOF) after `$line'"
+        }
+    }
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|lock rank|unresolvable fault|proc: table full} {
+        stop "FATAL marker on the wire (WATCHDOG/panic/lock-rank/unresolvable-fault/table-full) — aborting"
+    }
+}
+
+expect {
+    -re {% } {}
+    timeout { stop "TIMEOUT at the boot prompt" }
+    eof { stop "qemu exited (EOF) at the boot prompt" }
+}
+set venue_ms [expr {[info exists env(R9_STD_TYPE_MS)] ? $env(R9_STD_TYPE_MS) : 100}]
+set type_ms [expr {[info exists env(R9_PROBE_TYPE_MS)] ? $env(R9_PROBE_TYPE_MS) : 10}]
+set poll_ms [expr {[info exists env(R9_SUITE_POLL_MS)] ? $env(R9_SUITE_POLL_MS) : 2000}]
+set settle_ms [expr {[info exists env(R9_SUITE_SETTLE_MS)] ? $env(R9_SUITE_SETTLE_MS) : 1500}]
+
+# The venue, as the gate has it before its fs, net and service legs.
+set timeout 120
+slow "ramfs" $venue_ms
+to_prompt "ramfs"
+slow "cat '#I0/ipifc/clone'" $venue_ms
+to_prompt "the ipifc clone"
+slow "echo bind loopback > '#I0/ipifc/0/ctl'" $venue_ms
+to_prompt "bind loopback"
+slow "echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'" $venue_ms
+to_prompt "add 127.0.0.1"
+slow "echo add ::1 /128 > '#I0/ipifc/0/ctl'" $venue_ms
+to_prompt "add ::1"
+note "stage ok — venue (ramfs on /tmp, the loopback bound, 127.0.0.1/8 and ::1 added)"
+say "suite: booted ($R9_ACCEL, cpu $R9_CPU, [clock format [clock seconds] -format {%Y-%m-%dT%H:%M:%SZ} -gmt 1], type ${type_ms}ms)"
+
+set ran 0
+set done 0
+set wanted 0
+foreach name $names {
+    if {$only ne "" && [lsearch -exact $only $name] < 0} {
+        continue
+    }
+    incr wanted
+    set out "/tmp/$name.out"
+    set done_file "/tmp/$name.done"
+    set prog $prog_of($name)
+    set args $args_of($name)
+    set budget $budget_of($name)
+
+    if {$ran == 0} {
+        # The venue's own processes are gone, their exits printed.
+        after $settle_ms
+    }
+    slow "echo R9-SUITE-BEGIN'' $name" $type_ms
+    set timeout 60
+    to_prompt "$name's BEGIN marker"
+    set t0 [clock milliseconds]
+    set run "$prog $args"
+    set cmd "$run >$out >\[2=1\] && echo 0 >$done_file || echo \$status >$done_file"
+    slow $cmd $type_ms
+    incr ran
+
+    # The program runs in the FOREGROUND: rc's prompt comes back when it
+    # has exited, and nothing is typed into the console meanwhile — a
+    # `cat` typed while a binary loads both processors answered in no 60 s
+    # under TCG (p9-13/suite-run-tcg1.*).  The budget is the whole wait's,
+    # from the command's first character: an exit restarts expect's timer
+    # (exp_continue) only with what is LEFT of it (/tmp/p9-13-expect-timer
+    # {,2}.exp: the timer restarts per match, and `-continue_timer` lets
+    # what comes next answer before a timer already spent), and an exit
+    # past it ends the stage there.
+    set exits 0
+    set timeout $budget
+    expect {
+        -re {\n% } {}
+        -re {\nprocess [0-9]+ exited:} {
+            incr exits
+            set ran_ms [expr {[clock milliseconds] - $t0}]
+            progress "$name exit $exits at $ran_ms"
+            set left [expr {$budget - $ran_ms / 1000}]
+            if {$left <= 0} {
+                # The budget is spent: as the timeout below.
+                set timeout 60
+                asked "cat $out" $type_ms 1
+                say "SU $name TIMEOUT after ${budget}s ($exits exits)"
+                stop "TIMEOUT at stage: $name — $run did not exit in ${budget}s ($exits processes exited meanwhile: many, a slow runner's day; none, a standstill; the guest is killed here; its output so far is in the capture)"
+            }
+            set timeout $left
+            exp_continue
+        }
+        timeout {
+            # Best effort, before the guest goes: the output so far, if
+            # the guest still answers — a hang's capture names its tests.
+            # Asked softly (the third argument true): a guest too busy to
+            # answer is no reason of its own; the stage's is reported.
+            set timeout 60
+            asked "cat $out" $type_ms 1
+            say "SU $name TIMEOUT after ${budget}s ($exits exits)"
+            stop "TIMEOUT at stage: $name — $run did not exit in ${budget}s ($exits processes exited meanwhile: many, a slow runner's day; none, a standstill; the guest is killed here; its output so far is in the capture)"
+        }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+    set ms [expr {[clock milliseconds] - $t0}]
+    set timeout 120
+    # The status the program exited with, as rc wrote it.
+    set status ""
+    foreach aline [split [asked "cat $done_file" $type_ms] "\r\n"] {
+        if {[regexp {^[0-9]{1,3}$} $aline]} {
+            set status $aline
+        }
+    }
+    if {$status eq ""} {
+        say "SU $name no status in $done_file"
+        stop "FAILED at stage: $name — rc wrote no status to $done_file (the capture has what `cat` answered)"
+    }
+    set ms [expr {[clock milliseconds] - $t0}]
+    after $settle_ms
+    set timeout 120
+    asked "cat $out" $type_ms
+    asked "cat $out" $type_ms
+    after $settle_ms
+    slow "echo R9-SUITE-END'' $name $status" $type_ms
+    set timeout 60
+    to_prompt "$name's END marker"
+    incr done
+    note "stage ok — $name ($ms ms, \$status $status)"
+    say "SU $name $ms status=$status"
+}
+send -- "\001x"
+set timeout 30
+expect {
+    timeout { cleanup }
+}
+
+# The whole capture, read back once logging is stopped: the kernel's
+# failure words are not in it.  The net above ends a run at the word as it
+# comes; this holds the output read back from the guest's files to the same
+# words, and is the verdict where one came in a form the net did not see.
+# The kernel's panic is `panicked at` at the start of a line
+# (x86_64/src/runtime.rs prints the panic's own text); a test's is
+# libtest's line, `thread '<name>' (<pid>) panicked at`, never bare.
+log_file
+set fh [open $env(R9_SUITE_LOG) r]
+set whole [read $fh]
+close $fh
+foreach bad {"WATCHDOG:" "KERNEL PANIC" "lock rank" "unresolvable fault" "proc: table full"} {
+    if {[string first $bad $whole] >= 0} {
+        stop "forbidden marker '$bad' in the capture"
+    }
+}
+if {[regexp {\npanicked at} $whole]} {
+    stop "the kernel's panic in the capture: a `panicked at` at the start of a line"
+}
+note "stage ok — the capture: none of the kernel's failure words in it"
+note "stage ok — $done of $wanted binaries came back (each to its pin is the checker's: cargo xtask suite-check)"
+say "suite: $done of $wanted binaries came back"
+close $rf
+exit [expr {$done == $wanted ? 0 : 1}]

@@ -59,6 +59,8 @@ cargo xtask gate --arch x86-64 [--accel tcg|kvm]  # golden invariant: boots to r
 cargo xtask gate --arch x86-64 --full              # every moved gate app in sequence
 cargo xtask std --arch x86-64 --program thrtest      # one r9-built std program, into target/std/x86_64
 cargo xtask std --arch x86-64 --test tests --program stdsuite   # a libtest target of sys/src/libstd_r9 (plan 09-13)
+cargo xtask suite-args                            # what the suite gate runs (plan 09-13): a binary a line, with its budget
+cargo xtask suite-check <capture>                 # the suite gate's verdict: a capture held to the pins
 nix run .#boot-r9-smoke                            # a packaged expect gate (see gates.yml for all names)
 R9_SMP=1 R9_ACCEL=tcg nix run .#boot-r9-smoke-x64  # the retained single-CPU leg
 ```
@@ -144,6 +146,8 @@ xtask/tests/{futex_waiters,process_waitmsg,family_threads}.rs   # the overlay's 
 sys/src/libstd_r9/tests/stdsuite/*.rs   # r9's std suite, libtest in a guest (plan 09-13)
 gates/{aarch64,x86_64}/*.expect # boot-gate drivers
 nix/gates/*.sh                  # their wrappers (flake apps)
+xtask/src/std_upstream.rs       # upstream's own tests of the std: the targets, the suite gate's pins and its verdict
+sys/src/libstd_r9/upstream/RESULTS.md   # what they came to in the gate's capture
 .github/workflows/{xtask,gates}.yml
 ```
 
@@ -438,6 +442,34 @@ cargo xtask test --verbose                            # the legs as they run
   reason in its comment.  No test draws a random number; no timing is
   asserted tighter than a kernel tick (`support::TICK`); a test's own
   directory under `/tmp` is `support::scratch`, removed at its end.
+- **Upstream's own tests of the std, and the suite gate** (plan 09-13,
+  STD-07): `library/std/tests` of the pinned nightly — twenty-eight
+  programs — are built for r9 into the suite image
+  (`xtask/manifests/amd64/suite.toml`, `/t/<name>`) over the overlaid
+  copy, with six edits in four files (`TEST_EDITS` in
+  `xtask/src/std_overlay.rs`: `rand` is a xorshift, the tree building no
+  crate of the registry; one test takes an ignore its neighbours carry).
+  The gate `boot-r9-std-suite-x64` (`nix/gates/std-suite-x64.sh`,
+  `gates/x86_64/std-suite.expect`) boots it at -smp 2 and runs
+  `/amd64/bin/stdsuite` and then each upstream binary in the foreground —
+  nothing is typed into the console while a binary runs — with its output
+  kept in a file and read back between two markers; each binary has a
+  budget, at least eight times its time under TCG on two E-cores alone
+  and never under 600 s (`xtask::std_upstream::PINS`), and a budget
+  spent says how many processes exited meanwhile — many, a slow runner's
+  day; none, a hang.  The verdict is the capture's, read by
+  `cargo xtask suite-check`: every binary is held to a pin
+  (`xtask::std_upstream::PINS` — rc's status and libtest's counts), so a
+  test that goes missing, or one that begins to fail, is red.  What they
+  came to is `sys/src/libstd_r9/upstream/RESULTS.md` (its table is
+  `cargo xtask std-upstream-report <capture>`'s).  No test is left out:
+  the gate gives libtest no `--skip`, and a row that says a target
+  filtered some is a finding.  The gate's mode is libtest's own:
+  `--nocapture` gives a test's process the harness's streams, and what a
+  thread left behind holds of the test's pipes is not seen there — it
+  hung the suite for good in the gate's mode until the exit closed the
+  program's descriptors (`sys/src/libstd_r9/README.md`, "The join and the
+  exit").
 
 **Arch-crate host tests:**
 - `cargo xtask test` runs `cargo test --package <arch> --bins --target <host triple>`
