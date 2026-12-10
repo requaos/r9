@@ -1128,6 +1128,33 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-sd";
           };
+          # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 std gate — a
+          # program written with ordinary std runs on r9, and the std's
+          # examples each come to their own PASS line.  The bootfs image
+          # carries them; assembling it builds the rust members, so the
+          # app needs the toolchain rust-src rides in.
+          boot-r9-std-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-std-a64" ./nix/gates/std-r9-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-std-a64";
+          };
+          # Plan 09-14 (STD-01/STD-04/STD-07): the aarch64 suite gate — the
+          # std's own test suite and upstream's own tests of the std, each
+          # held to what is pinned for it, on the suite image (bootfs's
+          # entries and upstream's tests under /t).  Assembling the image
+          # builds the rust members (cargo xtask image), so the app needs
+          # the toolchain rust-src rides in.
+          boot-r9-std-suite-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-std-suite-a64" ./nix/gates/std-suite-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-std-suite-a64";
+          };
         }
         # 01-18 (D-07/D-09/HARN-08): the moved drawterm gate app.  The
         # header is Harvey's drawtermGateX64Pkg env contract re-keyed

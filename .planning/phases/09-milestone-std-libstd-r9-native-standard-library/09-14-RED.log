@@ -1,0 +1,51 @@
+# Plan 09-14 — RED, taken 2026-12-10 on the host that executes it (aarch64-darwin)
+
+The plan's RED is its first truth: the aarch64 std target cannot build
+today.  Read from `main` at `ac8d41bc` (the tick fix), with the plan's
+stub grounded against the tree:
+
+    $ cargo xtask std --arch aarch64 --program rhello
+    Aarch64: the std target comes with plan 09-14; today the overlay builds for x86-64 only
+
+and the same refusal stands in `xtask::std_build::build_test` and
+`build_upstream_tests` for every suite target.  The aarch64 tree has the
+planning stub's target spec and linker script
+(`sys/src/libstd_r9/targets/aarch64-unknown-r9.json`,
+`ld/aarch64-r9-user.ld`), but the overlay's floor is x86_64's alone:
+`pal/r9/raw.rs` names `syscall`/`rbp` and `pal/r9/rt.rs` has an x86_64
+`_start`; there is no aarch64 arm for the Tos-page slot in
+`thread_local/key/r9.rs`; and aarch64's `#p/<pid>/ctl` refuses
+`waitstop` (`aarch64/src/proc.rs`: "devproc: waitstop is not on aarch64
+until plan 09-14").
+
+What the plan starts from, read from the tree (D-24):
+
+* aarch64's syscall wire: `SVC`, the number in x0, arguments at SP+8 in
+  8-byte slots, the result back in x0 (`aarch64/src/trap.rs`,
+  `aarch64/src/syscall.rs`).  The stub shape already exists in the raw
+  program `examples/elftest` (`mod raw` for aarch64) and is the model
+  for `pal/r9/raw.rs`.
+* aarch64's exec: ELF64 by program headers (plan 09-18); the ELF entry
+  is the linker script's `_start` at 0x10000 (the aout-era 0x10028 is
+  history), data is on 4 KiB pages (the linker script passes
+  `-zmax-page-size=4096`), and the kernel enters EL0 with x0 = tos_va,
+  SP at the seed page's `[argc][argv…]` block, PC = entry
+  (`aarch64/src/exec.rs`, `trap.rs::seed_el0_entry`).
+* the Tos page is `[USTACKTOP − 2·4 KiB, USTACKTOP − 4 KiB)`, its top
+  eight bytes free above the 88-byte `Tos`; the seed page is the top
+  page.  That free slot is the thread-locals' pointer (research item 3).
+* `Instant` needs a counter at EL0 and its rate: aarch64's kernel reads
+  `CNTPCT_EL0`/`CNTFRQ_EL0` at EL1 but has never enabled EL0's reads
+  (`CNTKCTL_EL1`) and writes no `tos->cyclefreq`; x86_64's exec writes
+  the rate (plan 09-04) and its `raw.rs` reads the Tos.
+* the aarch64 tree's images are `bootfs`, `smoke` and `swap`; there is
+  no `chain` (the plan's note), and the examples join `bootfs`.
+* `waitstop`'s x86_64 half (plan 09-13) is `Proc::exit_waiter`,
+  `proc_wait_stop`, `record_exit_waiter`, `forget_exit_waiter` and
+  `wake_exit_waiter`, woken from `exit_tail`; aarch64 has the same
+  `ParentRef`, `wake_locked`, `sched` and `ProcTable` shapes, and its
+  `exit_tail` posts the wait record at the same point.
+* the suite gate's pins are x86_64's (`xtask::std_upstream::PINS`);
+  aarch64's budgets are to be measured on this host, and the driver's
+  command lines must fit aarch64's exec limit — 32 arguments of 128
+  bytes (`aarch64/src/syscall.rs`, `MAX_EXEC_ARGS`/`MAX_ARGS`).

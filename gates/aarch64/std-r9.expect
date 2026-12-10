@@ -1,0 +1,170 @@
+#!/usr/bin/expect -f
+# std-r9.expect — the aarch64 std gate's driver (plan 09-14, STD-01,
+# STD-04 and STD-07).
+#
+# Boots the composed BOOTFS image — the arm64 tree's chain, now carrying
+# the std's examples under /arm64/bin — under `-smp 2`, sets the gate's
+# venue (the ramfs on /tmp, the loopback medium and its two addresses),
+# and proves that programs written with ordinary Rust `std` run on r9:
+#
+#   * /arm64/bin/rhello prints its lines (the standard streams, the heap,
+#     HashMap, env::args, process::id), an argument reaches it, and an
+#     exit code reaches rc's $status;
+#   * thrtest (25 checks), timetest (11), synctest (12), fstest (32),
+#     alloctest (12), proctest (16), nettest (15), srvtest (28),
+#     factotumtest (12), semrace's three counts and elftest's image
+#     checks — every program's own PASS line is a stage;
+#   * Rust factotum starts from rc and mounts its /srv service.
+#
+# The std's own suite is the other gate's (boot-r9-std-suite-a64,
+# gates/aarch64/std-suite.expect): it runs /arm64/bin/stdsuite and
+# upstream's own tests with libtest in the guest.
+#
+# Env: R9_KERNEL, R9_DTB, R9_INITRD, R9_STD_LOG required; R9_QEMU,
+# R9_MACHINE, R9_CPU, R9_ACCEL, R9_SMP, R9_MEM, R9_RUN_TAG as the smoke
+# driver reads them.
+#
+# usage: env R9_KERNEL=… R9_DTB=… R9_INITRD=… R9_STD_LOG=… \
+#          expect gates/aarch64/std-r9.expect
+
+set timeout 900
+match_max -d 65536
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_STD_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "std-r9-a64: \$$v unset — run via the flake app (nix run .#boot-r9-std-a64)"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9a64std-[pid]-[clock seconds]"}]
+set r9_smp [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : 2}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "1024M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "hvf"}]
+
+exec rm -f $env(R9_STD_LOG)
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m $r9_mem \
+    -accel $R9_ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 1048576
+log_file $env(R9_STD_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+proc stop {why} {
+    puts stderr "std-r9-a64: FAILED — $why"
+    cleanup
+    exit 1
+}
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "std-r9-a64: stage ok — $name" }
+        timeout { stop "TIMEOUT at stage: $name" }
+        eof { stop "qemu exited (EOF) at stage: $name" }
+    }
+}
+proc slow {line} {
+    send -- $line
+    send -- "\r"
+}
+
+expect_before {
+    -re {WATCHDOG:|\npanicked at|KERNEL PANIC|lock rank|unresolvable fault|proc: table full} {
+        stop "FATAL marker on the wire — aborting"
+    }
+    -re {\n[^\n]*: FAIL } {
+        stop "a program's FAIL on the wire — aborting"
+    }
+}
+
+stage banner {r9 from the Internet}
+stage prompt {% }
+
+# The venue (the x86_64 std gate's): a writable ramfs on /tmp, the
+# loopback medium, 127.0.0.1/8 and ::1.
+slow "/arm64/bin/ramfs"
+stage ramfs-prompt {% }
+slow "cat '#I0/ipifc/clone'"
+stage ipifc-clone {% }
+slow "echo bind loopback > '#I0/ipifc/0/ctl'"
+stage bind-loopback {% }
+slow "echo add 127.0.0.1 255.0.0.0 > '#I0/ipifc/0/ctl'"
+stage add-v4 {% }
+slow "echo add ::1 /128 > '#I0/ipifc/0/ctl'"
+stage add-v6 {% }
+
+# rhello: the standard streams, the heap, a HashMap, args and the code.
+slow "/arm64/bin/rhello"
+stage rhello-banner {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+stage rhello-heap {heap works: 100 elements, sum 14950}
+stage rhello-hashmap {hashmap works: m\[answer\] = 42}
+stage rhello-stderr {stderr works too}
+stage rhello-exited {process [0-9]+ exited: ""}
+stage rhello-prompt {% }
+slow "/arm64/bin/rhello extra"
+stage rhello-two-args {hello from std on r9: 2 argument\(s\), pid [0-9]+}
+stage rhello-two-exited {process [0-9]+ exited: ""}
+stage rhello-two-prompt {% }
+slow "/arm64/bin/rhello 7"
+stage rhello-code {process [0-9]+ exited: "7"}
+stage rhello-code-prompt {% }
+slow "echo \$status"
+stage rhello-status {7}
+stage rhello-status-prompt {% }
+
+# The std's examples, each its own PASS line.
+slow "/arm64/bin/thrtest"
+stage thrtest-pass {thrtest: PASS 25 checks}
+stage thrtest-prompt {% }
+slow "/arm64/bin/timetest"
+stage timetest-pass {timetest: PASS 11 checks}
+stage timetest-prompt {% }
+slow "/arm64/bin/synctest"
+stage synctest-pass {synctest: PASS 12 checks}
+stage synctest-prompt {% }
+slow "/arm64/bin/fstest"
+stage fstest-pass {fstest: PASS 32 checks}
+stage fstest-prompt {% }
+slow "/arm64/bin/alloctest"
+stage alloctest-pass {alloctest: PASS 12 checks}
+stage alloctest-prompt {% }
+slow "/arm64/bin/proctest"
+stage proctest-pass {proctest: PASS 16 checks}
+stage proctest-prompt {% }
+slow "/arm64/bin/nettest"
+stage nettest-pass {nettest: PASS 15 checks}
+stage nettest-prompt {% }
+slow "/arm64/bin/srvtest"
+stage srvtest-pass {srvtest: PASS 28 checks}
+stage srvtest-prompt {% }
+slow "/arm64/bin/semrace"
+stage semrace-pass {semrace: PASS}
+stage semrace-prompt {% }
+slow "/arm64/bin/elftest"
+stage elftest-pass {elftest: PASS}
+stage elftest-prompt {% }
+
+# Rust factotum: rc starts it, it posts /srv/factotum, and the 12 live
+# checks run against it.
+slow "/arm64/bin/factotum -s factotum"
+stage factotum-start {process [0-9]+ exited: ""}
+stage factotum-prompt {% }
+slow "/arm64/bin/factotumtest"
+stage factotum-pass {factotumtest: PASS 12 checks}
+stage factotum-prompt {% }
+
+puts stderr "std-r9-a64: ALL STAGES PASS"
+puts stderr "std-r9-a64: capture at $env(R9_STD_LOG)"
+cleanup
+exit 0
