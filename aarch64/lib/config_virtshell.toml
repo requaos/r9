@@ -26,7 +26,9 @@ platform = "virt"
 # ipconfig static/dhcp against /net).  Inert until a bind #I lands.
 # sd — 13-01 (STOR-14): `#S` is part of the standard boot too (a disk-less
 # boot prints one line and goes on).
-dev = ["exec", "bootchain", "ether", "ip", "sd"]
+# cap — 06-02 (USER-05): `#¤` (dev_cap) is part of the standard boot; the
+# aarch64 factotum's `#¤/caphash` and `#¤/capuse` need it.
+dev = ["exec", "bootchain", "ether", "ip", "sd", "cap"]
 
 [qemu]
 machine = "virt,gic-version=2"
