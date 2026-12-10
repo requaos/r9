@@ -345,6 +345,87 @@ same day ("get both branches merged into main and push"; "and fold the two lines
 fast-forwarded to them, the landed tip verified again from a clean worktree, and the two
 lines of deviation 13 folded in (`09-13-SUMMARY.md`, "The landing").
 
+**D-24 — Plan 09-14 starts from here; it is executed on another host.**
+*(The owner, 2026-12-09, at plan 09-13's landing: "I want to execute plan
+09-14 on another host, so make sure you stop before then and record where we
+are in the plan so the other host can resume execution right at plan
+09-14".)*  Nothing of plan 09-14 is begun.
+Its stub (`09-14-PLAN.md`) is the phase's own, written at the phase's
+planning, and it is grounded and approved on the host that executes it, as
+every plan is: its truths read against `main`, the owner's questions
+asked, the plan approved before any of it is built.  What the stub does
+not yet hold, each read from `main` at this record:
+
+1. **aarch64's `waitstop`.**  Plan 09-13 put the donor's verb in
+   `#p/<pid>/ctl` for the std's join (D-23).  x86_64 has it —
+   `x86_64/src/proc.rs`, `Proc::exit_waiter` and `proc_wait_stop`, the wake
+   in the exit tail, the host test
+   `a_waitstop_writer_is_woken_by_the_exit_it_waits_for` — and aarch64's
+   hook refuses: `aarch64/src/proc.rs`, `proc_wait_stop`, answers
+   `devproc: waitstop is not on aarch64 until plan 09-14`.
+   So on aarch64 today a join of a thread that has not finished answers
+   `Err` at once and frees nothing (`pal/r9/rt.rs`, `join` — "the thread's
+   end could not be waited for"): its thread may be alive.  Nothing joins a
+   thread on aarch64 in the tree — there is no aarch64 std gate, and the
+   std programs the arm64 images carry
+   (`bigblock`, `elftest`, `perfbench`, `swapstress`)
+   spawn none — so nothing is red; the first one that does needs the hook.
+   aarch64's exit tail, its `sched` and its wake critical section are its
+   own, and its MockStack is not host-runnable: the hook's proof is the
+   suite's, in a guest.
+2. **What plan 09-13 built for the std, on x86_64 and untried on aarch64:**
+   the join through `waitstop`; a program's exit ending its threads
+   (`pal/r9/family.rs`, `os::end`, `os::release`); the rendezvous channel's
+   packet in the heap; and four kernel fixes made on both architectures and
+   held by host tests on both — `pipe(2)` under one lock,
+   `fstat`/`fwstat`/`seek` riding a reference, the last sharer's claim,
+   `await(2)` taking a note — but run in a guest on x86_64 alone.  The
+   suite's pins of them (`stdsuite`: `thread::limit_a_kill_note_…`,
+   `process::a_program_that_leaves_a_grandchild_running_ends…`) are their
+   aarch64 proof once the suite has its leg; `thrtest` has 25 checks since
+   09-13, five of them the join's and the exit's.
+3. **The suite on aarch64.**  `stdsuite` and upstream's twenty-eight
+   programs are built and run on x86_64 alone
+   (`xtask/manifests/amd64/{chain,suite}.toml`, the gate
+   `boot-r9-std-suite-x64`, the pins `xtask::std_upstream::PINS`); the
+   overlay builds for x86-64 only (`xtask::std_build::build_test` refuses
+   another architecture in so many words), and the flake has no aarch64
+   std app.  The pins and the budgets for aarch64 are to be measured
+   there; x86_64's are the larger of 600 s and eight times a binary's time
+   under TCG on two E-cores alone (`09-13-SUMMARY.md`, "The gate").  The
+   stub's third truth still stands for the driver's argument lines:
+   aarch64's exec takes 32 arguments of 128 bytes.
+4. **The Rust factotum and `USER-05`** (Phase 6's D-16, Phase 13's D-07):
+   aarch64's `bootfs` and `swap` images still stage Harvey's `hfactotum`
+   (`xtask/manifests/arm64/`); they take r9's Rust `factotum`
+   (`sys/src/libstd_r9/examples/factotum` — `#![forbid(unsafe_code)]`, no
+   crate of the registry) and its `factotumtest` leg once the std reaches
+   aarch64, and the tick is the owner's.
+5. **The ticks are the owner's:** STD-01 (aarch64's proof), STD-04 (its
+   line follows what is built), STD-07 (after aarch64's leg of the suite) —
+   REQUIREMENTS' lines and rows say so.
+6. **Open and the owner's, to carry** (`09-13-SUMMARY.md`, "What running it
+   found" and "The landing"): a note pulls no process out of `rendezvous(2)`
+   (`port/src/rendez.rs`, both architectures), so the std's exit leaves a
+   parked thread behind and one a killed spawner never named is leaked;
+   `fversion` and `mount` still take the fd's chan out of its slot; three
+   tests with a bound on time fail on two E-cores beside a busy loop; and
+   upstream's `mpsc::stress_recv_timeout_two_threads` is unsteady on
+   x86_64 — the landing pass's suite gate was red on it once, in four
+   runs — because the kernel counts a sleep in ticks and x86_64's is ten
+   milliseconds, so the test's 5 ms `recv_timeout` and its other
+   thread's 10 ms `sleep` are one tick each, readied together.  It is
+   recorded, not fixed, and CI's suite job runs under TCG and can go
+   red on it.  aarch64's tick is a millisecond (`stdsuite`'s
+   `support::TICK`), so whether the test is steady there is the
+   suite's aarch64 leg's to show.
+7. **The evidence is where it was made.**  Plan 09-13's runs, captures and
+   scripts are under `target/ap-debug/p9-13/` on the host that built it —
+   not tracked, not on another host — and its records name the commits the
+   runs were taken at, the pre-landing ones, kept only there
+   (`refs/backup/plan-09-13-{kernel,std-suite}-pre-landing`).  The landed
+   hashes are in `09-13-SUMMARY.md`, "The landing".
+
 ## Specific Ideas
 
 - **The committed slice first (STD-01).**  `sys/src/libstd_r9/` holds the
