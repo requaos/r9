@@ -1,0 +1,82 @@
+# Plan 06-03 — RED pin: the December 2026 RFC's two-stage envelope, lanes and 36-byte cap
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, from
+`main` at `86f56bb4` (plan 06-02's records).  Toolchain 1.95.0-nightly,
+`cargo xtask test-9p` and the five `port/tests` files.
+
+The pins were added to the existing test files first and run against the
+unmodified Phase 5 wire.  The run stops at the first failing leg by
+design (`test-9p`), so each file was also run on its own; the excerpts
+below are the exact failures.
+
+## `port/tests/aead_wire.rs` — the two-stage frame lengths
+
+```
+test aead_wire_two_stage_frame_lengths ... FAILED
+thread 'aead_wire_two_stage_frame_lengths' panicked at port/tests/aead_wire.rs:1399:5:
+assertion `left == right` failed
+  left: 60
+ right: 44
+```
+
+The Phase 5 frame is `28 header + body + 32 MAC`; the RFC's empty frame
+is `28 header + 16 Header MAC` (44), and a payload frame adds the body
+and a 32-byte Payload MAC.
+
+## `port/tests/aead_tlv.rs` — the advisory zone and the relative deadline
+
+```
+test aead_tlv_advisory_zone_record_is_skipped ... FAILED
+thread 'aead_tlv_advisory_zone_record_is_skipped' panicked at port/tests/aead_tlv.rs:512:10:
+an unknown advisory record must be skipped, not refused: "chan: tlv unknown extension bit"
+```
+
+The Phase 5 parser rejects every bit outside `EXT_KNOWN (0x003F)`.
+RFC §4.5's advisory zone (`0xFF00`) must skip an unknown record after
+the order, reserved and padding checks.  A zero `EXT_DEADLINE` value is
+also not yet an expired request.
+
+## `port/tests/aead_fid.rs` — the 36-byte StatelessCap
+
+```
+error[E0609]: no field `authority_id` on type `StatelessCap`
+   --> port/tests/aead_fid.rs:1063:17
+error: could not compile `port` (test "aead_fid") due to 1 previous error
+```
+
+The Phase 5 capability is 24 bytes: a 16-byte body and an 8-byte tag,
+with no `authority_id`.  RFC §5.2 is 36 bytes: a 20-byte body (the old
+16 plus `authority_id_le[4]`) and a 128-bit tag under
+`"r9 stateless cap"`.
+
+## `port/tests/aead_transport.rs` — the three §15.C pins
+
+```
+error[E0432]: unresolved import `crypto::lane`
+error[E0432]: unresolved import `crypto::lane`
+error[E0432]: unresolved import `crypto::lane`
+error[E0425]: cannot find value `HEADER_MAC_LEN` in module `port::chan`
+error[E0425]: cannot find function `is_client_tag` in module `port::chan`
+error[E0425]: cannot find function `is_server_callback_tag` in module `port::chan`
+error[E0599]: no method named `verify_header_stage` found for struct `Session`
+error[E0599]: no method named `verify_header_stage` found for struct `Session`
+error[E0599]: no method named `verify_header_stage` found for struct `Session`
+error: could not compile `port` (test "aead_transport") due to 10 previous errors
+```
+
+The three §15.C pins are `aead_transport_header_mac_rejects_oversized_msize_before_alloc`,
+`aead_transport_lanes_derive_disjoint_keystreams_at_seq_zero` and
+`aead_transport_datagram_replay_window_accepts_reordered_4k_pages`; the
+old wire has no lane module, no 16-byte Header MAC, no stage-1 entry
+point, no 64-packet window, and no tag-partition helpers.  The
+re-key-afid pin (`aead_transport_rekey_afid_is_the_private_sentinel`)
+also compiles against the old API: `is_rekey_traffic` accepts
+`0xFFFF_FFFE` (the value that collides with `FID_CURRENT`) and rejects
+`0xFFFF_FFFD`.
+
+## RED log files
+
+- `target/red06/red-06-03.log` — the `cargo xtask test-9p` run.
+- The per-file runs for `aead_tlv`, `aead_fid` and `aead_transport`
+  are in the session's shell history; the excerpts above are copied
+  from them.
