@@ -116,6 +116,7 @@ echo "== image ok: $R9_INITRD"
 TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
 R9_RUN_TAG="r9a64suite-$$-$(date +%s)"
 export R9_RUN_TAG
+# shellcheck disable=SC2329  # invoked by the EXIT trap
 cleanup() {
 	status=$?
 	pkill -f "[q]emu-system-aarch64.*${R9_RUN_TAG}" 2>/dev/null || true
@@ -139,9 +140,13 @@ chmod u+w "$DTB"
 SIZE=$(wc -c < "$R9_INITRD" | tr -d ' ')
 START=$((0x48000000))
 END=$((START + SIZE))
-fdtput -t x "$DTB" /chosen linux,initrd-start $(printf '0x%x' $((START >> 32))) $(printf '0x%x' $((START & 0xffffffff))) \
+HI=$(printf '0x%x' $((START >> 32)))
+LO=$(printf '0x%x' $((START & 0xffffffff)))
+fdtput -t x "$DTB" /chosen linux,initrd-start "$HI" "$LO" \
 	|| err "fdtput linux,initrd-start patch failed"
-fdtput -t x "$DTB" /chosen linux,initrd-end $(printf '0x%x' $((END >> 32))) $(printf '0x%x' $((END & 0xffffffff))) \
+HI=$(printf '0x%x' $((END >> 32)))
+LO=$(printf '0x%x' $((END & 0xffffffff)))
+fdtput -t x "$DTB" /chosen linux,initrd-end "$HI" "$LO" \
 	|| err "fdtput linux,initrd-end patch failed"
 R9_DTB="$DTB"
 export R9_KERNEL R9_DTB R9_INITRD R9_SUITE_DTB
