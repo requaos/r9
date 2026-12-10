@@ -1,17 +1,24 @@
 # Plan 09-13 — the std test suite on r9, x86_64 (`STD-07`): summary
 
-**Status (2026-12-09).**  Built and verified on two branches over `main` at
-`f98b345`, not landed, not pushed: `plan-09-13-kernel`, five commits
-(`aa61f89` to `2bb29ab`), and `plan-09-13-std-suite` on top of it, thirteen
-commits (`f2e8014` to `b5d6ba6`) plus these records.  The
-kernel half is put to the owner first as its diffs
+**Status (2026-12-10).**  Built on two branches over `main` at `f98b345`
+— `plan-09-13-kernel`, five commits (`aa61f89` to `2bb29ab`), and
+`plan-09-13-std-suite` on top of it, thirteen commits (`f2e8014` to
+`b5d6ba6`) plus these records — and **landed on `main` at the owner's
+word** ("get both branches merged into main and push"; "and fold the two
+lines in for deviation 13"; the word on 2026-12-09 and the landing the
+next day): each branch onto `main` at `cc5fc01`, `main` fast-forwarded
+to the landed tip, verified again from a clean worktree there — every
+step green but one run of the suite gate, red by one unsteady upstream
+test and landed on the owner's word ("The landing").  The kernel half
+was put to the owner first as its diffs
 (`09-13-WAITSTOP-PORT-DIFF.patch`, `09-13-WAITSTOP-X86-64-DIFF.patch`,
-`09-13-WAITSTOP-AARCH64-DIFF.patch` for the verb, `09-13-FIXES-DIFF.patch`
-for the four fixes after it): nothing lands or pushes without their word.
-`main` == `origin/main` == `cc5fc01`: the owner pushed 16
-commits after `f98b345` while this plan was built (their documents and
-the `nixcfg` and `rebuild` crates; no file in common with these branches),
-so at landing each branch goes onto the tip.
+`09-13-WAITSTOP-AARCH64-DIFF.patch` for the verb,
+`09-13-FIXES-DIFF.patch` for the four fixes after it).  The tables below
+and the red log name the pre-landing hashes by design — they are the
+commits the runs were taken at; "The landing" gives each its hash on
+`main`.  Not pushed at the writing; pushed right after the landing
+records were committed, as the word asked.  STD-07's tick waits for
+aarch64 (plan 09-14).
 
 **What stands.**  The std's own suite — `stdsuite`, 152 tests
 in a module per backend, a member of the chain image — passes in a guest
@@ -47,6 +54,9 @@ kernel's stands, pinned: a note pulls no process out of `rendezvous(2)`.
    found", below).
 
 ## Commits on `plan-09-13-kernel` (over `main` at `f98b345`)
+
+The hashes in this table and the next are the branches' before the landing;
+"The landing" gives those on `main`.
 
 | Commit | Files | + | − | What |
 |---|---|---|---|---|
@@ -365,6 +375,9 @@ Each is in the report to the owner with this summary.
     `main.rs`), which `b1d5291` set right.  The plan's "zero new rustfmt
     hunks" is not met at that one commit; the two lines are to be folded
     into it at the landing rebase, when every hash changes anyway.
+    **Closed at the landing**, on the owner's word ("and fold the two lines in for deviation 13"): the lines
+    are folded into the commit, which reads no hunk on `main`, and the
+    next commit's patch no longer touches the file ("The landing").
 
 ## Mutations
 
@@ -399,9 +412,9 @@ after in the record named.
 | `b4a0c76` | IDENTICAL | rc 0 | 1881 passed, 0 failed, 4 ignored | 126 passed, 0 failed, 149 passed, 0 failed | `xtask/src/main.rs` 100 |
 | `b5d6ba6` | IDENTICAL | rc 0 | 1881 passed, 0 failed, 4 ignored | 126 passed, 0 failed, 149 passed, 0 failed | none |
 
-One commit added a rustfmt hunk, named below; no other did — each file's count held against the console before it, the first against the base's own count (`fmt-base.json`).  The hunks listed are the tree's before the plan: `xtask/src/std_overlay.rs`'s seven, the two `syscall.rs`', `main.rs`'s and `image.rs`'s drift.  Every console above is its commit's at the hash the commit has now (`cleanverify-09-13-*.out` under `p9-13/`); six of the std's were taken first at earlier hashes of their own, the branch having been rebuilt over an amended kernel commit, and again at these.
+Before the landing one commit added a rustfmt hunk, named below; no other did — each file's count held against the console before it, the first against the base's own count (`fmt-base.json`).  The hunks listed are the tree's before the plan: `xtask/src/std_overlay.rs`'s seven, the two `syscall.rs`', `main.rs`'s and `image.rs`'s drift.  Every console above is its commit's at the hash the commit had before the landing (`cleanverify-09-13-*.out` under `p9-13/`); six of the std's were taken first at earlier hashes of their own, the branch having been rebuilt over an amended kernel commit, and again at these.
 
-The one commit: `abc8e07`'s console reads one hunk in the suite's `main.rs` — the hunk itself is in `pal.rs`, two `use` lines in the other order — where the console before it read none; `b1d5291`, the next commit to touch either file, reads none, and both files are unchanged from it to the tip.  The two lines are to be folded into `abc8e07` at the landing rebase, when every hash changes anyway; it is a deviation, put to the owner with this summary.
+The one commit: `abc8e07`'s console reads one hunk in the suite's `main.rs` — the hunk itself is in `pal.rs`, two `use` lines in the other order — where the console before it read none; `b1d5291`, the next commit to touch either file, reads none, and both files are unchanged from it to the tip.  The two lines were folded into that commit at the landing, on the owner's word; on `main` the commit reads no hunk ("The landing").
 
 The guests:
 
@@ -410,7 +423,112 @@ The guests:
 - **the quick gate** at the kernel tip `2bb29ab` (`quick-gates-k7.out`), under KVM and under TCG: `ALL STAGES PASS` — and at each kernel commit before it.
 - **two E-cores alone**, at `d1438e9`'s tree: the whole image under TCG through the std gate's app with the suite gate's driver, 29 of 29 came back (`loaded-c.verdict.txt`).
 
-The landing pass (`verify-all.sh`) is run on the tip after these records, and is recorded by the landing records.
+## The landing (2026-12-10)
+
+The owner's word of 2026-12-09, in answer to the report that put the kernel
+half's diffs first: "get both branches merged into main and push"
+and "and fold the two lines in for deviation 13".  `main` stood at `origin/main` = `cc5fc01`,
+16 commits past the base these branches were built on and sharing no
+file with them; each branch went onto that tip — the kernel branch
+first, the std's onto it — and `main` fast-forwarded to the std
+branch's tip.  The hashes before the landing and on `main`:
+
+| before | on `main` | the commit |
+|---|---|---|
+| `aa61f89` | `ce585aa` | feat(kernel): #p/<pid>/ctl takes waitstop — the write returns when the process has exited, however it exited (plan 09-13, step 2) |
+| `6dd8fe4` | `cace953` | fix(kernel): pipe(2) finds and fills its two descriptors under one lock — the table is a family's threads' one (plan 09-13, step 5) |
+| `67c0db9` | `72a19f7` | fix(kernel): fstat, fwstat and seek keep the fd's chan in its slot — the op rides a reference (plan 09-13, step 5) |
+| `2f0b551` | `d461d7b` | fix(kernel): the last sharer of a descriptor table claims it in one step — two leaving together drained it nobody (plan 09-13, step 5) |
+| `2bb29ab` | `e60ee41` | fix(kernel): `await(2)` takes a note — a process awaiting a child that stayed could be ended by nothing (plan 09-13, step 5) |
+| `f2e8014` | `9270ffe` | feat(std): a test target builds and runs on r9 — libtest's harness runs each test in a process of its own (plan 09-13, step 1, STD-07) |
+| `abc8e07` | `e662042` | test(suite): three tests of #p/<pid>/ctl's waitstop — the suite's first module (plan 09-13, step 2's leg) |
+| `a88b43c` | `9e357f8` | feat(std): a join answers a thread that died without its last step, and a program's exit ends its threads (plan 09-13, step 3) |
+| `b65d1aa` | `2135866` | fix(std): thrtest's join check says `abort` — the std gate's net reads `panic` out of `panicking` (plan 09-13, step 3) |
+| `f3162a7` | `bdecf61` | fix(std): create_dir closes the directory's descriptor, and a path is absolute by its root on r9 — two defects the std's own suite found (plan 09-13, step 4) |
+| `b1d5291` | `64edb49` | test(suite): the std's own suite — a module per backend, green in a guest, the kernel's facts pinned (plan 09-13, step 4, STD-07) |
+| `8a7c9a8` | `c5ee6c7` | test(suite): the suite pins plan 09-13's kernel fixes — a descriptor is its own thread's, and a program that leaves a grandchild running ends (plan 09-13, step 5) |
+| `e47f906` | `6649482` | feat(std): upstream's own tests of the std, built for r9 and run in a guest — what they found (plan 09-13, step 5) |
+| `8ec7397` | `b89d50b` | fix(std): a rendezvous channel's packet is in the heap the family shares — upstream keeps it on the parked side's stack, which no other thread maps on r9 (plan 09-13, step 5) |
+| `093c37a` | `fb9f89a` | fix(std): the exit releases the program's descriptors where a thread is left — named in the family's table or only taken for (plan 09-13, step 5) |
+| `d1438e9` | `11eee9b` | test(std): no test of upstream's is left out of the suite's run — the gate's table gives libtest the threads alone (plan 09-13, step 5) |
+| `b4a0c76` | `eae41d2` | feat(gate): the suite gate `boot-r9-std-suite-x64` and its CI job — every binary held to what is pinned for it (plan 09-13, step 6, STD-07) |
+| `b5d6ba6` | `1277e03` | docs(gate): say what the rig measured — its whole image is fifty-eight minutes, and the rule would give a binary hours there |
+| `1a60f88` | `b941acc` | docs(planning): plan 09-13's records — the std test suite on r9, x86_64 (`STD-07`), built and verified on two branches for the owner's word on the kernel half |
+
+Seventeen of the nineteen are their before-commit's patch by patch-id
+and every one keeps its author; no code commit's message names a hash
+of its own branch, and the records commit's does — the pre-landing ones,
+as the tables and the red log above do, by design.
+
+**Deviation 13, closed here — the fold.**  The two others are the
+commits it was folded across.  On `main` `e662042` carries `pal.rs` as `64edb49`
+leaves it — its diff is its before-commit's in every path but that file,
+where the two `use` lines stand in rustfmt's order — and `64edb49`'s patch no
+longer touches the file (its diff is its before-commit's outside it; its
+message loses the one clause that claimed the import order).  From `64edb49`
+on every tree is its commit's own, and the landed tip's tree is the
+pre-landing tip's with the base's changes and nothing else: `git diff`
+from the one to the other is equal, byte for byte, to the diff of
+`f98b345..cc5fc01`, the base's change.  rustfmt, read through the suite's
+`main.rs` at the landed `e662042`, reports no hunk in either file, where the
+pre-landing `abc8e07` reports one in each (`p9-13/fold-fmt.out`;
+`p9-13/fold-13.py` did the fold and holds these proofs).
+
+The landing's pass, from a clean worktree at `b941acc` with nothing else
+running a gate (`e-quick/land/verify-all.sh`, the clippy baseline at
+`cc5fc01`):
+
+- Every commit of `cc5fc01..b941acc` checked and built four ways: 19 of 19 green, the builds' warning counts 26/41/38/45 on each.
+- The host suite 1,881 passed, 0 failed, 4 ignored; aarch64's host tests 126 and 149 passed on the two cfg legs.
+- Clippy's warning sets: the base's on each of the four legs (101 → 101, 117 → 117, 125 → 125, 137 → 137 warnings by message and path).
+- Both boot tests green (27 s, 11 s).
+- CI's quick gate command green under KVM (188 s) and TCG (192 s).
+- The std gate's 355 stages green under KVM (188 s) and TCG (225 s).
+- The suite gate green under KVM twice (273 s, 261 s) and under TCG once (328 s): 29 of 29 binaries held to their pins each time.
+- The suite gate's TCG run 1 is **red** (354 s), and is **landed with
+  it, on the owner's word** ("wrap this up so I can move to the other
+  hos to continue 09-14", given 2026-12-10 after the pass): 28 of 29
+  binaries held to its pins.  Upstream's `sync` came back at status 101
+  — 296 passed; 1 failed; 33 ignored; 0 filtered out — where its pin is
+  297 passed; 0 failed; 33 ignored; 0 filtered out
+  (`e-quick/names/verify-0913L.out.suite-tcg-1.log`); its one failure
+  is `mpsc::stress_recv_timeout_two_threads`, `assertion failed:
+  got_timeout` at `library/std/tests/sync/mpsc.rs:457`.
+- The flake's gates, one after another: 16 green.
+
+**The red run's one test is unsteady on r9; it is recorded here, not fixed.**
+Read from the code, and measured no further than by the counts here:
+the kernel counts a sleep in ticks and rounds up
+(`x86_64/src/syscall.rs`, `ms_to_ticks`; the q35 tick is ten
+milliseconds), so the receiver's 5 ms `recv_timeout` — a `sleep(2)` in
+the std — and the other thread's 10 ms `thread::sleep` are one tick
+each, and when they begin in one tick, as they nearly always do here,
+the one tick interrupt readies them both (`x86_64/src/proc.rs`,
+`tick_timeouts`).  Whichever of the two gets to its check first decides
+that cycle: the receiver first finds the channel empty and reports the
+timeout, as the test asks; the other thread first lands both its sends
+before the receiver looks, and that cycle reports a value instead.  The
+test fails only when no cycle of the run reports a timeout — a run
+fails whole or passes whole — and what tips a run one way was not
+measured.  It is not a defect this plan brought: the suite carried the
+test to r9, and the tick's accounting is the one the suite's own
+`support::TICK` states and its `limit_` tests pin ("a sleep is counted
+in ticks from the one that is running, so it may end as much as one
+tick early").  It failed in one of the landing pass's four runs of the
+gate and in none of the other three.  Before it, in step 6's four runs
+of the whole gate on this same kernel and std (two under KVM, two under
+TCG) and in 12 further runs of that binary in one guest under TCG at
+the landed tip, it failed not once (`p9-13/gate-6.verdict.txt`,
+`p9-13/sync-series.verdict.txt`).  CI runs this gate under TCG, so its
+job can go red on this test.  The owner's to decide, not done here: the
+kernel's sleep accounting (kernel bytes, on its own word), or the
+gate's pin of that one binary learning the second outcome.
+
+A pass begun on the pre-landing tip was stopped at the owner's word, since
+that tip would not land: it had built 19 commits green five ways with
+clippy's sets the base's on the four legs and the host suite at 1,881 passed
+(`e-quick/names/verify-0913-prelanding.out`), and went no further.
+
 
 ## Not built, recorded
 
