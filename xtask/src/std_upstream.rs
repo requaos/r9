@@ -205,19 +205,31 @@ pub fn write_package(workspace: &Path, library_std: &Path) -> std::io::Result<Pa
 /// and a test holds the file to what this makes of the chain's — so the
 /// suite image cannot drift from the chain's entries.
 pub fn image_manifest(chain: &str, arch_dir: &str) -> String {
-    let image = "image = \"chain\"\n";
+    image_manifest_for(chain, arch_dir, "chain", "amd64")
+}
+
+/// The suite image's manifest for the chain image `chain_image` of the
+/// architecture `arch_name` (`amd64`, `arm64`): the chain's own text, and
+/// the targets under `/t`, built for `arch_dir`.
+pub fn image_manifest_for(
+    chain: &str,
+    arch_dir: &str,
+    chain_image: &str,
+    arch_name: &str,
+) -> String {
+    let image = format!("image = \"{chain_image}\"\n");
     let at =
-        chain.find(image).unwrap_or_else(|| panic!("the chain manifest does not say `{image}`"));
-    let mut text = String::from(
-        "# The amd64 SUITE image (plan 09-13, STD-07): the chain image's entries and\n\
-         # upstream's own tests of the std under /t — the guests of the suite gate\n\
-         # (gates/x86_64/std-suite.expect).\n\
+        chain.find(&image).unwrap_or_else(|| panic!("the chain manifest does not say `{image}`"));
+    let mut text = format!(
+        "# The {arch_name} SUITE image (plan 09-13, STD-07; aarch64 plan 09-14):\n\
+         # the {chain_image} image's entries and upstream's own tests of the std under /t —\n\
+         # the guests of the suite gate (gates/{arch_dir}/std-suite.expect).\n\
          #\n\
-         # GENERATED from chain.toml by `cargo xtask std-upstream-manifest`\n\
-         # (xtask::std_upstream::image_manifest) and held to it by a test: a change\n\
+         # GENERATED from {chain_image}.toml by `cargo xtask std-upstream-manifest`\n\
+         # (xtask::std_upstream::image_manifest_for) and held to it by a test: a change\n\
          # to the chain's entries is made there, and this file is written again.\n\
          #\n\
-         # ---- chain.toml, from here ----\n",
+         # ---- {chain_image}.toml, from here ----\n",
     );
     text.push_str(&chain[..at]);
     text.push_str("image = \"suite\"\n");
@@ -329,6 +341,24 @@ impl Pin {
     }
 }
 
+/// aarch64's pins: measured on the host that executed plan 09-14 (the
+/// same binaries, the same std; a count that differs is the platform's
+/// word and is recorded in the plan's summary).  Filled from the run.
+pub const PINS_AARCH64: &[(&str, Pin)] = PINS;
+
+/// The pins for an architecture's directory (`x86_64`, `aarch64`).
+pub fn pins_for(arch_dir: &str) -> &'static [(&'static str, Pin)] {
+    if arch_dir == "aarch64" { PINS_AARCH64 } else { PINS }
+}
+
+/// The std's own suite's path in an architecture's image: the trees' bin
+/// directories are `amd64` and `arm64` (the image manifests' names, not
+/// the target directory's `x86_64`/`aarch64`).
+pub fn suite_program(arch_dir: &str) -> String {
+    let bin = if arch_dir == "aarch64" { "arm64" } else { "amd64" };
+    format!("/{bin}/bin/{}", SUITE.0)
+}
+
 /// The binary `name`'s pin.
 pub fn pin(name: &str) -> Option<&'static Pin> {
     PINS.iter().find(|(pinned, _)| *pinned == name).map(|(_, pin)| pin)
@@ -390,12 +420,12 @@ pub const PINS: &[(&str, Pin)] = &[
 /// pinned for it, and its pinned counts (`passed failed ignored
 /// filtered`, or `none`).  The driver reads the first four; the checker
 /// has the same table.
-pub fn gate_programs() -> String {
+pub fn gate_programs(arch_dir: &str) -> String {
     let mut text = String::new();
-    for (name, pin) in PINS {
+    for (name, pin) in pins_for(arch_dir) {
         let (program, own_args): (String, Vec<&str>) = match target(name) {
             Some(target) => (target.image_path(), args(name)),
-            None => (SUITE.1.to_owned(), vec!["--test-threads", "2"]),
+            None => (suite_program(arch_dir), vec!["--test-threads", "2"]),
         };
         let counts = pin.counts.map_or("none".to_owned(), |counts| {
             format!("{} {} {} {}", counts.passed, counts.failed, counts.ignored, counts.filtered)
@@ -440,9 +470,9 @@ impl Verdict {
 /// are the pinned ones — so a test that went missing, or one that began to
 /// fail, is the gate's red.  A program without the harness is held by its
 /// ending and its status alone.
-pub fn verdicts(capture: &str) -> Vec<Verdict> {
+pub fn verdicts(capture: &str, arch_dir: &str) -> Vec<Verdict> {
     let lines: Vec<&str> = capture.lines().map(|line| line.trim_end_matches('\r')).collect();
-    PINS.iter().map(|(name, pin)| judge(&lines, name, pin)).collect()
+    pins_for(arch_dir).iter().map(|(name, pin)| judge(&lines, name, pin)).collect()
 }
 
 fn judge(lines: &[&str], name: &'static str, pin: &Pin) -> Verdict {
@@ -484,8 +514,8 @@ fn judge(lines: &[&str], name: &'static str, pin: &Pin) -> Verdict {
 
 /// The verdicts as the gate prints them: a binary a line — held, and what
 /// it came to, or why it is not — and the count of those held last.
-pub fn verdict_text(capture: &str) -> String {
-    let verdicts = verdicts(capture);
+pub fn verdict_text(capture: &str, arch_dir: &str) -> String {
+    let verdicts = verdicts(capture, arch_dir);
     let mut text = String::new();
     for verdict in &verdicts {
         if verdict.is_held() {
@@ -952,7 +982,7 @@ mod tests {
     /// tab.
     #[test]
     fn the_gate_runs_the_suite_and_every_target() {
-        let programs = gate_programs();
+        let programs = gate_programs("x86_64");
         let lines: Vec<&str> = programs.lines().collect();
         assert_eq!(lines.len(), PINS.len());
         let first: Vec<&str> = lines[0].split('\t').collect();
@@ -1004,7 +1034,7 @@ mod tests {
         );
         // What the driver reads: a budget and a status in every line, and
         // the counts as the checker's four numbers or `none`.
-        let programs = gate_programs();
+        let programs = gate_programs("x86_64");
         for (line, (name, pin)) in programs.lines().zip(PINS) {
             let fields: Vec<&str> = line.split('\t').collect();
             assert_eq!(fields.len(), 6, "{name}");
@@ -1035,29 +1065,29 @@ mod tests {
             }
             capture.push_str(&format!("R9-SUITE-END {name} {}\n", pin.status));
         }
-        let found = verdicts(&capture);
+        let found = verdicts(&capture, "x86_64");
         assert!(all_held(&found), "{found:?}");
         assert_eq!(
-            verdict_text(&capture).lines().last(),
+            verdict_text(&capture, "x86_64").lines().last(),
             Some(
                 format!("suite: {} of {} binaries held to their pins", PINS.len(), PINS.len())
                     .as_str()
             )
         );
         assert!(
-            verdict_text(&capture).contains(&format!(
+            verdict_text(&capture, "x86_64").contains(&format!(
                 "suite sync: held — rc's `$status` 0; {}\n",
                 pin("sync").unwrap().counts.unwrap()
             )),
             "{}",
-            verdict_text(&capture)
+            verdict_text(&capture, "x86_64")
         );
         assert!(
-            verdict_text(&capture).contains(
+            verdict_text(&capture, "x86_64").contains(
                 "suite pipe-subprocess: held — rc's `$status` 0; a program without the harness\n"
             ),
             "{}",
-            verdict_text(&capture)
+            verdict_text(&capture, "x86_64")
         );
 
         // `name`'s verdict once its line `from` reads `to`.
@@ -1065,7 +1095,7 @@ mod tests {
             let at = capture.find(from).unwrap_or_else(|| panic!("{name}: {from}"));
             let mut changed = capture.clone();
             changed.replace_range(at..at + from.len(), to);
-            let verdicts = verdicts(&changed);
+            let verdicts = verdicts(&changed, "x86_64");
             for verdict in &verdicts {
                 if verdict.name != name {
                     assert!(

@@ -358,12 +358,17 @@ fn main() {
              upstream's own tests of the std under /t, from chain.toml and xtask::std_upstream. \
              A test holds the file to what this writes",
         ))
-        .subcommand(clap::Command::new("suite-args").about(
-            "Print what the suite gate runs (plan 09-13, STD-07): a line per binary — its \
-             name, its program, its arguments, its budget (seconds), the status pinned for it \
-             and its pinned counts, a tab apart.  The std's own suite first, then upstream's \
-             own tests of the std (xtask::std_upstream)",
-        ))
+        .subcommand(
+            clap::Command::new("suite-args")
+                .about(
+                    "Print what the suite gate runs (plan 09-13, STD-07): a line per binary — its \
+                     name, its program, its arguments, its budget (seconds), the status pinned for it \
+                     and its pinned counts, a tab apart.  The std's own suite first, then upstream's \
+                     own tests of the std (xtask::std_upstream)",
+                )
+                .args(&[clap::arg!(--arch <arch> "The image's architecture (default x86-64)")
+                    .value_parser(clap::builder::EnumValueParser::<Arch>::new())]),
+        )
         .subcommand(
             clap::Command::new("suite-check")
                 .about(
@@ -371,10 +376,14 @@ fn main() {
                      binary began and ended, and rc's status and libtest's counts are the pinned \
                      ones (xtask::std_upstream::PINS) — a binary a line, and a failure where one is not",
                 )
-                .args(&[clap::Arg::new("capture")
-                    .value_name("CAPTURE")
-                    .value_parser(clap::builder::NonEmptyStringValueParser::new())
-                    .help("The suite gate's capture (its console log)")]),
+                .args(&[
+                    clap::Arg::new("capture")
+                        .value_name("CAPTURE")
+                        .value_parser(clap::builder::NonEmptyStringValueParser::new())
+                        .help("The suite gate's capture (its console log)"),
+                    clap::arg!(--arch <arch> "The image's architecture (default x86-64)")
+                        .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
+                ]),
         )
         .subcommand(
             clap::Command::new("std-upstream-report")
@@ -423,7 +432,7 @@ fn main() {
         Some(("test-user", m)) => TestUserStep::new(m).run(),
         Some(("std", m)) => StdStep::new(m).run(),
         Some(("std-upstream-manifest", _)) => StdUpstreamManifestStep::new().run(),
-        Some(("suite-args", _)) => SuiteArgsStep::new().run(),
+        Some(("suite-args", m)) => SuiteArgsStep::new(m).run(),
         Some(("suite-check", m)) => SuiteCheckStep::new(m).run(),
         Some(("std-upstream-report", m)) => StdUpstreamReportStep::new(m).run(),
         Some(("initrd", m)) => InitrdStep::new(m).run(),
@@ -5127,14 +5136,31 @@ impl StdUpstreamManifestStep {
     }
 
     fn run(self) -> Result<()> {
-        let manifests = workspace().join("xtask/manifests/amd64");
-        let chain = std::fs::read_to_string(manifests.join("chain.toml"))?;
+        let ws = workspace();
+        let amd64 = ws.join("xtask/manifests/amd64");
+        let chain = std::fs::read_to_string(amd64.join("chain.toml"))?;
         let suite =
             xtask::std_upstream::image_manifest(&chain, xtask::std_build::arch_dir(Arch::X86_64));
-        std::fs::write(manifests.join("suite.toml"), &suite)?;
+        std::fs::write(amd64.join("suite.toml"), &suite)?;
         println!(
             "== std-upstream-manifest: {} written — chain.toml and {} targets under {}",
-            manifests.join("suite.toml").display(),
+            amd64.join("suite.toml").display(),
+            xtask::std_upstream::TARGETS.len(),
+            xtask::std_upstream::IMAGE_DIR
+        );
+        // aarch64 (plan 09-14): the tree's chain is `bootfs`.
+        let arm64 = ws.join("xtask/manifests/arm64");
+        let bootfs = std::fs::read_to_string(arm64.join("bootfs.toml"))?;
+        let suite = xtask::std_upstream::image_manifest_for(
+            &bootfs,
+            xtask::std_build::arch_dir(Arch::Aarch64),
+            "bootfs",
+            "arm64",
+        );
+        std::fs::write(arm64.join("suite.toml"), &suite)?;
+        println!(
+            "== std-upstream-manifest: {} written — bootfs.toml and {} targets under {}",
+            arm64.join("suite.toml").display(),
             xtask::std_upstream::TARGETS.len(),
             xtask::std_upstream::IMAGE_DIR
         );
@@ -5146,15 +5172,17 @@ impl StdUpstreamManifestStep {
 /// STD-07) — a line per binary: its name, its program, its arguments, its
 /// budget (seconds), the status pinned for it and its pinned counts.  The
 /// gate's script hands the lines to its driver.
-struct SuiteArgsStep;
+struct SuiteArgsStep {
+    arch: Arch,
+}
 
 impl SuiteArgsStep {
-    fn new() -> Self {
-        Self
+    fn new(matches: &clap::ArgMatches) -> Self {
+        Self { arch: Arch::from(matches) }
     }
 
     fn run(self) -> Result<()> {
-        print!("{}", xtask::std_upstream::gate_programs());
+        print!("{}", xtask::std_upstream::gate_programs(xtask::std_build::arch_dir(self.arch)));
         Ok(())
     }
 }
@@ -5164,18 +5192,23 @@ impl SuiteArgsStep {
 /// binary a line, and an error where one is not at its pin.
 struct SuiteCheckStep {
     capture: String,
+    arch: Arch,
 }
 
 impl SuiteCheckStep {
     fn new(matches: &clap::ArgMatches) -> Self {
-        Self { capture: matches.get_one::<String>("capture").cloned().unwrap_or_default() }
+        Self {
+            capture: matches.get_one::<String>("capture").cloned().unwrap_or_default(),
+            arch: Arch::from(matches),
+        }
     }
 
     fn run(self) -> Result<()> {
         let capture = std::fs::read_to_string(&self.capture)
             .map_err(|e| format!("the capture {}: {e}", self.capture))?;
-        print!("{}", xtask::std_upstream::verdict_text(&capture));
-        if !xtask::std_upstream::all_held(&xtask::std_upstream::verdicts(&capture)) {
+        let arch_dir = xtask::std_build::arch_dir(self.arch);
+        print!("{}", xtask::std_upstream::verdict_text(&capture, arch_dir));
+        if !xtask::std_upstream::all_held(&xtask::std_upstream::verdicts(&capture, arch_dir)) {
             return Err("a binary is not at its pin".into());
         }
         Ok(())

@@ -167,12 +167,6 @@ pub fn build(
         .into());
     }
     let raw = is_raw(&std::fs::read_to_string(example.join("src").join("main.rs"))?);
-    if arch != Arch::X86_64 && !raw {
-        return Err(format!(
-            "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
-        )
-        .into());
-    }
 
     // 1. The overlay over a fresh copy of the toolchain's library/.
     let overlay = apply_overlay(workspace, arch)?;
@@ -238,13 +232,6 @@ pub fn build_test(
     target: &str,
     verbose: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if arch != Arch::X86_64 {
-        return Err(format!(
-            "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
-        )
-        .into());
-    }
-
     // 1. The overlay over a fresh copy of the toolchain's library/.
     let overlay = apply_overlay(workspace, arch)?;
     // Upstream's own tests (plan 09-13, `std_upstream`) have a package
@@ -351,12 +338,6 @@ pub fn build_upstream_tests(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if targets.is_empty() {
         return Ok(());
-    }
-    if arch != Arch::X86_64 {
-        return Err(format!(
-            "{arch}: the std target comes with plan 09-14; today the overlay builds for x86-64 only"
-        )
-        .into());
     }
     for target in targets {
         if std_upstream::target(target).is_none() {

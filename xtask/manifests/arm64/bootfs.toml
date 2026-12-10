@@ -594,12 +594,6 @@ from = "arm64/bin/test"
 mode = "0755"
 
 [[file]]
-path = "/arm64/bin/wc"
-source = "harvey"
-from = "arm64/bin/wc"
-mode = "0755"
-
-[[file]]
 path = "/arm64/init"
 source = "harvey"
 from = "arm64/init"
@@ -838,3 +832,96 @@ path = "/usr/glenda/lib/profile"
 source = "harvey"
 from = "build/aarch64/root-tree/usr/glenda/lib/profile"
 mode = "0644"
+
+# ---- r9-built members (plan 09-14, STD-01/STD-07) ----
+# The aarch64 tree has no `chain` image; `bootfs` is its chain, and the
+# std's programs join it here.  The assembler builds each first (cargo
+# xtask std: the overlay, build-std for aarch64, the ELF64 it links).
+
+# The std's own examples, as the x86_64 chain carries them (the raw
+# programs that name their own entry for aarch64 live in swap.toml, the
+# arm64 tree's other r9-built members).
+
+# The std gate's hello leg: the standard streams, the heap, a HashMap,
+# env::args and process::id.
+[[file]]
+path = "/arm64/bin/rhello"
+source = "rust"
+from = "target/std/aarch64/rhello.elf"
+
+# std::fs, std::io and paths over Plan 9 files (plan 09-07, STD-02).
+[[file]]
+path = "/arm64/bin/fstest"
+source = "rust"
+from = "target/std/aarch64/fstest.elf"
+
+# std::thread and thread-local storage (plan 09-08, STD-04).
+[[file]]
+path = "/arm64/bin/thrtest"
+source = "rust"
+from = "target/std/aarch64/thrtest.elf"
+
+# std::sync over threads (plan 09-09, STD-04).
+[[file]]
+path = "/arm64/bin/synctest"
+source = "rust"
+from = "target/std/aarch64/synctest.elf"
+
+# std::time on the generic counter and #c/bintime (plan 09-10, STD-06).
+[[file]]
+path = "/arm64/bin/timetest"
+source = "rust"
+from = "target/std/aarch64/timetest.elf"
+
+# std::process, std::env, pipes and stdio (plan 09-11, STD-05).
+[[file]]
+path = "/arm64/bin/proctest"
+source = "rust"
+from = "target/std/aarch64/proctest.elf"
+
+# std::net over the kernel's conversations (plan 09-12, STD-03).
+[[file]]
+path = "/arm64/bin/nettest"
+source = "rust"
+from = "target/std/aarch64/nettest.elf"
+
+# std::alloc's large buffers (plan 09-17, STD-06).
+[[file]]
+path = "/arm64/bin/alloctest"
+source = "rust"
+from = "target/std/aarch64/alloctest.elf"
+
+# std::os::fd, std::os::r9 and a Rust 9P service (plan 09-19, STD-02).
+[[file]]
+path = "/arm64/bin/srvtest"
+source = "rust"
+from = "target/std/aarch64/srvtest.elf"
+
+# Plan 9's word count, the first real tool port (the backport plan's
+# Initiative 3): it stands in for Harvey's.
+[[file]]
+path = "/arm64/bin/wc"
+source = "rust"
+from = "target/std/aarch64/wc.elf"
+replaces = "arm64/bin/wc"
+
+# Rust factotum and its leg (Phase 6, USER-05; plan 09-14 builds them for
+# aarch64 — the tick is the owner's).
+[[file]]
+path = "/arm64/bin/factotum"
+source = "rust"
+from = "target/std/aarch64/factotum.elf"
+
+[[file]]
+path = "/arm64/bin/factotumtest"
+source = "rust"
+from = "target/std/aarch64/factotumtest.elf"
+
+# The std's own test suite (plan 09-13, STD-07): a libtest target, run by
+# libtest in the guest.  It is built here with the rest and run by the
+# suite gate.
+[[file]]
+path = "/arm64/bin/stdsuite"
+source = "rust"
+from = "target/std/aarch64/stdsuite.elf"
+test = "tests"

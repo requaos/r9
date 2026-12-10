@@ -1,9 +1,9 @@
-# The amd64 SUITE image (plan 09-13, STD-07): the chain image's entries and
-# upstream's own tests of the std under /t — the guests of the suite gate
-# (gates/x86_64/std-suite.expect).
+# The amd64 SUITE image (plan 09-13, STD-07; aarch64 plan 09-14):
+# the chain image's entries and upstream's own tests of the std under /t —
+# the guests of the suite gate (gates/x86_64/std-suite.expect).
 #
 # GENERATED from chain.toml by `cargo xtask std-upstream-manifest`
-# (xtask::std_upstream::image_manifest) and held to it by a test: a change
+# (xtask::std_upstream::image_manifest_for) and held to it by a test: a change
 # to the chain's entries is made there, and this file is written again.
 #
 # ---- chain.toml, from here ----
