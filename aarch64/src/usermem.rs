@@ -117,11 +117,15 @@ fn pin_user_span(
 fn pin_page(proc: &mut Proc, page: usize, writable: bool) -> Result<u64, &'static str> {
     for _ in 0..PIN_TRIES {
         // A 2 MiB record names the block: the page's frame is inside it.
-        let phys = proc
-            .mapping_log
-            .get(page)
-            .map(|rec| rec.phys as u64 + (page - rec.va) as u64)
+        // A 2 MiB record names the block: the page's frame is inside it.
+        // `lookup_mapping` resolves that cover (the exact page first, then
+        // its 2 MiB window); `.get(page)` alone missed a page in a promoted
+        // block, and srvtest's fork-arena leg found it: the child's pipe
+        // write from the last byte of a 3 MiB arena refused "bad user
+        // buffer" (plan 09-14).
+        let rec = crate::maplog::lookup_mapping(&proc.mapping_log, page)
             .ok_or("usermem: page not resident")?;
+        let phys = rec.phys as u64 + (page - rec.va) as u64;
         if crate::pagealloc::pin_frame(phys).is_err() {
             return Err("usermem: pin failed");
         }

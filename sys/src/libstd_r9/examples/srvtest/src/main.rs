@@ -278,13 +278,19 @@ fn fork_arenas_apart() -> R {
         fork(move || {
             let mut theirs = theirs;
             let own = vec![0xcd_u8; LARGE];
-            let _ = theirs.write_all(&own[LARGE - 1..]);
+            let wrote = theirs.write_all(&own[LARGE - 1..]);
+            eprintln!("srvtest: the child's one-byte write: {wrote:?}");
             process::exit(0)
         })
     })?;
     let mut last = [0u8];
-    go(mine.read_exact(&mut last))?;
+    let got = go(mine.read(&mut last))?;
     let gone = go(wait())?;
+    println!(
+        "srvtest: the parent's read: {got:?} of {:02x?}; the child's end {:?}",
+        last,
+        gone.as_ref().map(|w| (w.pid(), w.code(), String::from_utf8_lossy(w.message()).into_owned()))
+    );
     let fresh = vec![0u8; LARGE];
     let whole = kept.iter().all(|&byte| byte == 0x5a);
     let zeros = fresh.iter().all(|&byte| byte == 0);

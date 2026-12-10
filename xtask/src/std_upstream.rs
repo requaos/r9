@@ -341,14 +341,20 @@ impl Pin {
     }
 }
 
-/// aarch64's pins: measured on the host that executed plan 09-14 (the
-/// same binaries, the same std; a count that differs is the platform's
-/// word and is recorded in the plan's summary).  Filled from the run.
-pub const PINS_AARCH64: &[(&str, Pin)] = PINS;
-
-/// The pins for an architecture's directory (`x86_64`, `aarch64`).
-pub fn pins_for(arch_dir: &str) -> &'static [(&'static str, Pin)] {
-    if arch_dir == "aarch64" { PINS_AARCH64 } else { PINS }
+/// The pins for an architecture's directory (`x86_64`, `aarch64`).  The
+/// same binaries and the same std; the one count aarch64 changes is
+/// measured (plan 09-14, the host that executed it): upstream's
+/// `run-time-detect` is the x86 feature-detection test — its file is
+/// `#![cfg(any(target_arch = "x86", target_arch = "x86_64"))]` — so it
+/// runs no test there, where x86_64 runs one.
+pub fn pins_for(arch_dir: &str) -> Vec<(&'static str, Pin)> {
+    let mut pins = PINS.to_vec();
+    if arch_dir == "aarch64"
+        && let Some((_, pin)) = pins.iter_mut().find(|(name, _)| *name == "run-time-detect")
+    {
+        *pin = Pin::tests(600, 0, 0, 0, 0, 0);
+    }
+    pins
 }
 
 /// The std's own suite's path in an architecture's image: the trees' bin
@@ -472,7 +478,7 @@ impl Verdict {
 /// ending and its status alone.
 pub fn verdicts(capture: &str, arch_dir: &str) -> Vec<Verdict> {
     let lines: Vec<&str> = capture.lines().map(|line| line.trim_end_matches('\r')).collect();
-    pins_for(arch_dir).iter().map(|(name, pin)| judge(&lines, name, pin)).collect()
+    pins_for(arch_dir).into_iter().map(|(name, pin)| judge(&lines, name, &pin)).collect()
 }
 
 fn judge(lines: &[&str], name: &'static str, pin: &Pin) -> Verdict {

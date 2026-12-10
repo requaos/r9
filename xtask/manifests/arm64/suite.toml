@@ -914,6 +914,20 @@ source = "rust"
 from = "target/std/aarch64/wc.elf"
 replaces = "arm64/bin/wc"
 
+# semacquire(2) and semrelease(2) under contention (a raw program, both
+# architectures).
+[[file]]
+path = "/arm64/bin/semrace"
+source = "rust"
+from = "target/std/aarch64/semrace.elf"
+
+# Plan 09-18's leg (STD-K06): the raw program that states its own ELF64
+# image and refuses the 25 images r9 does not run.
+[[file]]
+path = "/arm64/bin/elftest"
+source = "rust"
+from = "target/std/aarch64/elftest.elf"
+
 # Rust factotum and its leg (Phase 6, USER-05; plan 09-14 builds them for
 # aarch64 — the tick is the owner's).
 [[file]]
