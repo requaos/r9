@@ -3547,8 +3547,8 @@ impl DerefMut for ProcGuard {
 //   and resume via swtch from the sched loop; their syscall handler
 //   then returns through the SYSCALL return tail.
 //
-// Time slice: the LAPIC timer tick is the preemption source (100 Hz =
-// 10 ms this era).
+// Time slice: the LAPIC timer tick is the preemption source (1 kHz =
+// 1 ms this era).
 //
 // Ring-3 frame placement invariant: interrupts fire only at ring 3
 // (kernel context runs IF=0), and the IDT delivery loads rsp0 — so a
@@ -4321,13 +4321,14 @@ pub fn mnt_contention_wait() {
 }
 
 /// Timed sleep for a kernel process or blocking kernel path (`MEM-20`,
-/// plan 17-02): park for at least `ms` milliseconds on the 100 Hz q35 tick
-/// (10 ms/tick, minimum 1 tick), wakeable early via [`pipe_wake`].
+/// plan 17-02): park for at least `ms` milliseconds on the 1 kHz q35 tick
+/// (1 ms/tick, minimum 1 tick), wakeable early via [`pipe_wake`].
 pub fn kproc_sleep_ms(ms: u64) {
     #[cfg(dev_exec)]
     {
         port::smp::prepare_block();
-        let delta_ticks = ms.div_ceil(10).max(1);
+        let delta_ticks =
+            ms.div_ceil(crate::platform::q35::timer::TICK_MS).max(1);
         let deadline = crate::platform::q35::timer::ticks().saturating_add(delta_ticks);
         if let Some(mut cur) = current() {
             cur.sleep_until = deadline;

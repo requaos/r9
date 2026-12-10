@@ -1363,7 +1363,8 @@ pub fn wait_for_pager_briefly(mut try_alloc: impl FnMut() -> Option<PhysAddr>) -
 /// 2. Clean page-cache frames (unmapped without flush, mapped via epoch + quarantine).
 /// 3. Anonymous pages (Pass A -> zero-IPI epoch -> Pass B).
 ///
-/// Sleeps 1 ms between active passes (never bounded by a 100 Hz tick) and
+/// Sleeps 1 ms between active passes (the tick it rides is a millisecond on
+/// both architectures since 2026-12-10) and
 /// parks via `kproc::block_here` when memory is above target and quarantine is
 /// empty.  Never returns; never issues a 9P RPC.
 pub fn pager_entry() -> ! {

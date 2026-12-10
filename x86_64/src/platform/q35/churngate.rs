@@ -95,15 +95,15 @@ pub const SEM_EVERY: u32 = 35;
 /// teeth).
 pub const CEILING_BYTES_PER_EXEC: u64 = 1772;
 
-/// Watchdog for one waited exec child (timer ticks, 100 Hz — 3 s of
+/// Watchdog for one waited exec child (timer ticks, 1 kHz — 3 s of
 /// wall clock; a churnmark cycle completes in single-digit
 /// milliseconds, so expiry names a wedge, never slowness).
 #[cfg(dev_churn)]
-const WATCH_TICKS: u64 = 300;
+const WATCH_TICKS: u64 = 3000;
 /// The final drain's budget (30 s): every churnsem generation's
 /// contenders finish inside it or the gate names them.
 #[cfg(dev_churn)]
-const DRAIN_TICKS: u64 = 3000;
+const DRAIN_TICKS: u64 = 30_000;
 
 /// The per-exec cursor delta over `n` execs, saturating (a shrinking
 /// cursor is impossible by the doctrine; 0 means flat — no leak).

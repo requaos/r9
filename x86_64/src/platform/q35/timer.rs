@@ -37,14 +37,19 @@ use crate::trap;
 /// from the BSP's published calibration (SMP-01).
 pub(crate) const MSR_IA32_TSC_DEADLINE: u32 = 0x6E0;
 
-/// Tick rate: 100 Hz (the 10 ms slice — generous enough that TCG's
-/// slower tick paths still reach the gate's marker counts inside the
-/// overall budget; order, never timings, is what the gate asserts).
-const TICKS_PER_SEC: u64 = 100;
+/// Tick rate: 1000 Hz (the 1 ms slice) — the same unit as aarch64's
+/// tick and the syscall layer's milliseconds, so a sleep counted in
+/// ticks is a sleep counted in milliseconds on both architectures.
+/// Until 2026-12-10 q35 ticked at 100 Hz, and a 5 ms timeout and a
+/// 10 ms sleep were one tick each: upstream's
+/// `mpsc::stress_recv_timeout_two_threads` could not be steady on r9
+/// (plan 09-13's record).  The 10 ms slice had been chosen so TCG's
+/// slower tick paths would still reach the gates' marker counts inside
+/// their budgets; order, never timings, is what those gates assert.
+const TICKS_PER_SEC: u64 = 1000;
 /// The tick interval in milliseconds (the syscall layer's ms→tick
-/// conversion consumes it: q35 ticks at 100 Hz, so ONE tick is 10 ms —
-/// the aarch64 twin ticks at 1 kHz where the two units are the same
-/// number, which is why the inherited `now + ms` was invisible there).
+/// conversion consumes it: q35 ticks at 1 kHz, so ONE tick is 1 ms and
+/// the conversion is the identity — the aarch64 twin's shape).
 pub(crate) const TICK_MS: u64 = 1000 / TICKS_PER_SEC;
 /// Print divider: one console line per second of ticks (the aarch64
 /// pacing).
@@ -124,7 +129,7 @@ pub fn tick_plan(state: &TimerState, now: u64, ticks: &AtomicU64) -> (Rearm, u64
 
 /// The re-arm half of the tick core (SMP-01): EVERY online CPU's LAPIC
 /// timer re-arms itself per tick, but only CPU 0 bumps TICKS (two
-/// increments per slice would double the 100 Hz timebase every
+/// increments per slice would double the 1 kHz timebase every
 /// sleep/timeout deadline rides on — the aarch64 05-22 discipline).
 pub fn tick_rearm(state: &TimerState, now: u64) -> Rearm {
     match state.mode {
@@ -144,12 +149,12 @@ pub fn ticks() -> u64 {
 
 /// The tick count in milliseconds: what a clock registered with the
 /// `port` side must count in.  The network stack's is
-/// `Instant::from_millis(value)` (devip/stack.rs), true of aarch64's
-/// tick, which is one millisecond; the q35 tick is ten.  Until
-/// 2026-11-29 the tick count itself was registered there, so every
-/// smoltcp timer on x86_64 — retransmission, keepalive, the connect
-/// deadline — ran ten times slow in wall-clock terms; the gates assert
-/// the order of events, never timings, so nothing saw it.
+/// `Instant::from_millis(value)` (devip/stack.rs).  The q35 tick is one
+/// millisecond since 2026-12-10 (it was ten; until 2026-11-29 the tick
+/// count itself was registered there, so every smoltcp timer on x86_64 —
+/// retransmission, keepalive, the connect deadline — ran ten times slow
+/// in wall-clock terms; the gates assert the order of events, never
+/// timings, so nothing saw it).
 #[allow(dead_code)] // read by the network stack's clock (the ip key)
 pub fn millis() -> u64 {
     TICKS.load(Ordering::Relaxed) * TICK_MS
@@ -223,14 +228,15 @@ pub fn init() {
             lapic::timer_init_count(icr);
             // Unmask LAST: the LVT carried the mask through calibration.
             lapic::timer_lvt(trap::TIMER_VECTOR, lapic::LVT_PERIODIC);
-            // tsc_delta is recorded in BOTH modes: start_one_ap paces the
-            // AP bring-up (the INIT→SIPI 10 ms, the online timeout) with
-            // it, and the TSC rate is resolved above regardless of how
-            // the tick is armed.  Published as 0 here it collapsed both
-            // delays on the periodic venue (TCG's qemu64 has no
-            // TSC-deadline timer): the SIPI went out one cycle after
-            // INIT and the online poll gave up ~0.4 ms later, before
-            // the AP had run ap_main (measured live, TCG, 27-11).
+            // tsc_delta is recorded in BOTH modes (one tick's worth) and
+            // tsc_hz always: start_one_ap derives its SDM 10 ms INIT→SIPI
+            // delay and 100 ms online timeout from the rate, and the TSC
+            // rate is resolved above regardless of how the tick is armed.
+            // Published as 0 here it collapsed both delays on the periodic
+            // venue (TCG's qemu64 has no TSC-deadline timer): the SIPI
+            // went out one cycle after INIT and the online poll gave up
+            // ~0.4 ms later, before the AP had run ap_main (measured live,
+            // TCG, 27-11).
             TimerState { mode, tsc_delta: tsc_delta(tsc_hz, TICK_MS).unwrap_or(0), icr, tsc_hz }
         }
     };
@@ -256,7 +262,7 @@ pub fn tsc_hz() -> Option<u64> {
 /// per-CPU discipline:
 ///
 /// - The global TICKS bumps on CPU 0 ONLY (`dat::this_mach().cpu_id` —
-///   two increments per slice would double the 100 Hz timebase every
+///   two increments per slice would double the 1 kHz timebase every
 ///   sleep/timeout deadline rides on; the aarch64 05-22 discipline).
 /// - Every CPU bumps its own watchdog heartbeat (SMP-12); CPU 0's tick
 ///   additionally runs the cross-CPU watchdog check and the shared-state
@@ -294,10 +300,10 @@ pub fn tick() {
     port::smp::watchdog_heartbeat();
     // MEM-23 (D-08): service any pending zero-IPI TLB epoch (or missed
     // shootdown) on every CPU's tick so quarantined frames are bounded by
-    // at most one tick (10 ms on q35).
+    // at most one tick (1 ms on q35).
     port::smp::poll_shootdown_if_pending();
     let cpu0 = crate::dat::this_mach().cpu_id == 0;
-    // The global 100 Hz timebase: CPU 0 only (SMP-01).
+    // The global 1 kHz timebase: CPU 0 only (SMP-01).
     let prev = if cpu0 {
         TICKS.fetch_add(1, Ordering::Relaxed)
     } else {
@@ -367,14 +373,14 @@ pub fn tick() {
 }
 
 /// The SMP-12 (D-26) cross-CPU deadlock watchdog threshold, in ticks
-/// (1 tick = 10 ms at the q35 100 Hz slice): 500 ticks (5 s) is hugely
+/// (1 tick = 1 ms at the q35 1 kHz slice): 5000 ticks (5 s) is hugely
 /// generous against the microsecond-scale critical sections on KVM;
 /// TCG stretches every guest critical section under emulation (the
-/// 05-RESEARCH §3.2 x6 scaling), so the TCG leg gets 3000 (30 s).  The
+/// 05-RESEARCH §3.2 x6 scaling), so the TCG leg gets 30,000 (30 s).  The
 /// venue read is the CPUID hypervisor signature ("TCGTCGTCGTCG" under
 /// QEMU's software emulation).
 fn watchdog_threshold_ticks() -> u64 {
-    if is_tcg() { 3_000 } else { 500 }
+    if is_tcg() { 30_000 } else { 5_000 }
 }
 
 /// True under QEMU's TCG software emulation (vs KVM hardware
@@ -625,7 +631,9 @@ mod tests {
         assert_eq!(tsc_delta(1_024_000_000, 1000), Some(1_024_000_000));
         // 2.4 GHz, ten seconds
         assert_eq!(tsc_delta(2_400_000_000, 10_000), Some(24_000_000_000));
-        // the 10 ms tick slice at 2.4 GHz
+        // the 1 ms tick slice at 2.4 GHz
+        assert_eq!(tsc_delta(2_400_000_000, 1), Some(2_400_000));
+        // the AP bring-up's 10 ms INIT-to-SIPI wait at 2.4 GHz
         assert_eq!(tsc_delta(2_400_000_000, 10), Some(24_000_000));
         // 1 ms at 1 GHz lands on an exact count
         assert_eq!(tsc_delta(1_000_000_000, 1), Some(1_000_000));

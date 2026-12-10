@@ -162,17 +162,18 @@ fn busy_wait_tsc(tsc_ticks: u64) {
 /// Start one AP (SMP-01): allocate its Mach (zeroed, 64 KiB-aligned,
 /// shared kernel half), publish the mailbox, and run INIT → 10 ms →
 /// SIPI(0x08) → poll `mach.online` with a ~100 ms timeout — a single
-/// SIPI, no retry (see the comment at the send site).  The 10 ms delay
-/// derives from the BSP's published timer calibration (TICK_MS = 10 ms,
-/// so tsc_delta is exactly 10 ms of TSC ticks) — the AP bring-up never
-/// re-calibrates.
+/// SIPI, no retry (see the comment at the send site).  The delays are
+/// SDM wall-clock values (10 ms and ten of them), computed from the
+/// BSP's published TSC rate — the AP bring-up never re-calibrates.  They
+/// are independent of the tick interval: TICK_MS was 10 ms when this
+/// arithmetic was written, and it is 1 ms now.
 #[cfg(not(test))]
 fn start_one_ap(cpu_id: usize, apic_id: u32, bootpml4_pa: u64) -> Result<(), &'static str> {
     let Some(timer) = crate::platform::q35::timer::state() else {
         return Err("no BSP timer calibration (the delays need the TSC rate)");
     };
-    let ten_ms = timer.tsc_delta.max(1);
-    let online_timeout = timer.tsc_delta.saturating_mul(10).max(1_000_000);
+    let ten_ms = crate::platform::q35::timer::tsc_delta(timer.tsc_hz, 10).unwrap_or(0).max(1);
+    let online_timeout = ten_ms.saturating_mul(10).max(1_000_000);
 
     // The AP's Mach — a zeroed heap block in the shared kernel half.
     let layout = Layout::new::<Mach>();
@@ -433,7 +434,7 @@ fn local_tlb_flush(va: Option<usize>) {
 }
 
 /// The arch timer's tick count (the watchdog's clock) — the q35 timer's
-/// 100 Hz TICKS.
+/// 1 kHz TICKS.
 fn arch_ticks() -> u64 {
     crate::platform::q35::timer::ticks()
 }
@@ -524,9 +525,10 @@ fn note_epoch(_turns: u32, _slept: bool) {}
 /// and not in a spin loop's poll) is waited for exactly as before.
 ///
 /// Until 2026-12-03 every waiter slept from its first check, and on q35
-/// (100 Hz) that is one tick, 10 ms: a shared segment's promotion paid it
-/// once a window, on the faulting thread's own path (measured: 9.6 ms of
-/// a 9.6 ms promotion, 95 per cent of a shared segment's first touch).
+/// (then 100 Hz) that is one tick, 10 ms: a shared segment's promotion
+/// paid it once a window, on the faulting thread's own path (measured:
+/// 9.6 ms of a 9.6 ms promotion, 95 per cent of a shared segment's first
+/// touch).  At 1 kHz a tick is 1 ms.
 ///
 /// The caller holds no lock: the spin runs with this CPU's interrupts
 /// masked wherever the caller masks them, as the sleep did.

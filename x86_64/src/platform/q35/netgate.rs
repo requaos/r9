@@ -46,9 +46,9 @@ pub const PINGPONG_N: u32 = 256;
 /// the backpressure path (ring full -> bounded wait for retire) is
 /// exercised dozens of times over.
 pub const TXBULK_N: u32 = 4096;
-/// Per-reply wait bound, in 100 Hz timer ticks (3 s each — generous for
-/// a TCG leg; the IRQ path under load still lands well inside).
-const WAIT_TICKS: u64 = 300;
+/// Per-reply wait bound, in 1 kHz timer ticks (3 s — generous for a TCG
+/// leg; the IRQ path under load still lands well inside).
+const WAIT_TICKS: u64 = 3000;
 
 /// println with interrupts masked: the netgate runs at boot context
 /// AFTER sti, and the console's MCS lock is not preempt-safe against an
@@ -278,7 +278,7 @@ fn wait_rx_retired(ops: &port::devether::EtherDriverOps, base: u16, n: u32) -> b
             return false;
         }
         // SAFETY: hlt faults nowhere and parks until any interrupt (the
-        // reply's IRQ or the 100 Hz timer); the loop re-checks on wake.
+        // reply's IRQ or the 1 kHz timer); the loop re-checks on wake.
         unsafe { core::arch::asm!("hlt") };
     }
 }

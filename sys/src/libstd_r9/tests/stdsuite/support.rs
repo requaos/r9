@@ -24,13 +24,11 @@ pub const ANSWER: Duration = Duration::from_secs(4);
 /// its status — not 0.
 pub const PASSED: i32 = 50;
 
-/// The kernel's timer tick (`x86_64/src/platform/q35/timer.rs`'s
-/// `TICK_MS`; the aarch64 clock's is a millisecond): a sleep is counted in
-/// ticks from the one that is running, so it may end as much as one tick
-/// early — the pins in `thread`, `sync` and `time` hold that bound.
-#[cfg(target_arch = "x86_64")]
-pub const TICK: Duration = Duration::from_millis(10);
-#[cfg(target_arch = "aarch64")]
+/// The kernel's timer tick (`x86_64/src/platform/q35/timer.rs`'s and
+/// `aarch64/src/platform/virt/timer.rs`'s: a millisecond on both): a sleep
+/// is counted in ticks from the one that is running, so it may end as much
+/// as one tick early — the pins in `thread`, `sync` and `time` hold that
+/// bound.
 pub const TICK: Duration = Duration::from_millis(1);
 
 /// The directories this process handed out.

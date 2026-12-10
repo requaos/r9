@@ -1937,7 +1937,8 @@ fn sleep_wake(now: u64, deadline: u64, note_pending: bool) -> SleepWake {
 }
 
 /// SLEEP(17): millisecs (an int — the width discipline).  ms<=0
-/// yields; ms>0 blocks until the tick count passes now+ms.  The
+/// yields; ms>0 blocks until the tick count passes now+ms (the q35
+/// tick is 1 ms, so the two are the same number).  The
 /// note-interruptible shape: a pending-note PRE-CHECK fails the sleep
 /// immediately, a note that arrives while it sleeps returns -1
 /// "interrupted", expiry returns 0.
@@ -1959,9 +1960,11 @@ fn sys_sleep(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             return err(proc, "interrupted");
         }
         // MILLISECONDS → ticks through the ceiling conversion: q35's
-        // slice is 10 ms, so the inherited aarch64-shaped `ticks() + ms`
-        // slept ten times too long (and, symmetrically with sys_alarm,
-        // made a "50 ms" alarm a 500 ms one — 01-34's fpprobe finding).
+        // slice is 1 ms (until 2026-12-10 it was 10 ms, and the
+        // inherited aarch64-shaped `ticks() + ms` slept ten times too
+        // long — 01-34's fpprobe finding).  The conversion is the
+        // identity now, and the round-up still holds for a coarser
+        // tick if one ever comes back.
         let deadline = crate::platform::q35::timer::ticks() + ms_to_ticks(ms);
         // Block until the deadline passes or a note arrives.  Like
         // every other blocking syscall here (the note-interruptible
@@ -2005,10 +2008,12 @@ fn sys_sleep(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 /// previously-REMAINING ms.
 ///
 /// The deadline is TICKS, the argument is MILLISECONDS: q35's timer
-/// slice is `TICK_MS` = 10 ms (100 Hz), so `now + ms` armed every
-/// alarm ten times late.  The aarch64 twin inherited the same shape
-/// harmlessly (its tick is 1 ms — tick-identical), which is why the
-/// x86_64 port's copy was invisible until stop C's KVM run: fpprobe's
+/// slice is `TICK_MS` = 1 ms (1 kHz) since 2026-12-10, so the
+/// conversion is the identity; until then it was 10 ms (100 Hz) and
+/// `now + ms` armed every alarm ten times late.  The aarch64 twin
+/// inherited the same shape harmlessly (its tick was already 1 ms —
+/// tick-identical), which is why the x86_64 port's copy was invisible
+/// until stop C's KVM run: fpprobe's
 /// two ring-3 spin rounds (`note-spin` 200M volatile adds,
 /// `note-regs` 2^31 asm decrements) are sub-second on a KVM host and
 /// finished before the 500 ms late alarm, while the same rounds passed
@@ -2038,10 +2043,9 @@ fn sys_alarm(frame: &mut Ureg, proc: &mut Proc) -> u64 {
 }
 
 /// Milliseconds → q35 timer ticks.  CEILING, so a sub-tick request still
-/// parks for one tick rather than degenerating into a zero-time yield
-/// (`sleep(1)` at 100 Hz is one 10 ms tick, the resolution the slice
-/// has).  The q35 slice's rate is `timer::TICK_MS`; the aarch64 twin is
-/// 1 kHz, where this conversion is the identity.
+/// parks for one tick rather than degenerating into a zero-time yield.
+/// The q35 slice's rate is `timer::TICK_MS`; it is 1 ms since
+/// 2026-12-10 (aarch64's shape), where this conversion is the identity.
 const fn ms_to_ticks(ms: u64) -> u64 {
     (ms + crate::platform::q35::timer::TICK_MS - 1) / crate::platform::q35::timer::TICK_MS
 }
@@ -2052,14 +2056,13 @@ const fn ms_to_ticks(ms: u64) -> u64 {
 // where the x86_64 host-test leg does not run (the Mac).  The unit test
 // below repeats them on the owner's x86_64 host.
 const _: () = {
-    assert!(crate::platform::q35::timer::TICK_MS == 10);
+    assert!(crate::platform::q35::timer::TICK_MS == 1);
     assert!(ms_to_ticks(0) == 0);
     assert!(ms_to_ticks(1) == 1);
-    assert!(ms_to_ticks(9) == 1);
-    assert!(ms_to_ticks(10) == 1);
-    assert!(ms_to_ticks(11) == 2);
-    assert!(ms_to_ticks(50) == 5);
-    assert!(ms_to_ticks(1_000) == 100);
+    assert!(ms_to_ticks(5) == 5);
+    assert!(ms_to_ticks(10) == 10);
+    assert!(ms_to_ticks(50) == 50);
+    assert!(ms_to_ticks(1_000) == 1_000);
 };
 
 /// The %q quoting of a wait-record status (libc fmtquote's rule).
@@ -3638,23 +3641,24 @@ mod tests {
         );
     }
 
-    /// 01-34: the q35 slice is 100 Hz (one tick = 10 ms), so the
-    /// sleep/alarm arguments — MILLISECONDS — need a conversion.  The
-    /// inherited aarch64-shaped `now + ms` armed a "50 ms" alarm at
-    /// 500 ms; fpprobe's two ring-3 spin rounds then finished before the
-    /// alarm on a KVM host and reported "handler ran 0 times".  The
-    /// ceiling keeps a sub-tick request from collapsing into a yield.
+    /// 01-34: the q35 slice is 1 kHz (one tick = 1 ms) since 2026-12-10,
+    /// so the sleep/alarm arguments — MILLISECONDS — are tick counts
+    /// verbatim.  Until then the slice was 100 Hz and the inherited
+    /// aarch64-shaped `now + ms` armed a "50 ms" alarm at 500 ms;
+    /// fpprobe's two ring-3 spin rounds then finished before the alarm on
+    /// a KVM host and reported "handler ran 0 times".  The ceiling keeps
+    /// a sub-tick request from collapsing into a yield if the slice ever
+    /// coarsens again.
     #[test]
-    fn sleep_and_alarm_convert_milliseconds_to_the_100hz_slice() {
+    fn sleep_and_alarm_convert_milliseconds_to_the_1khz_slice() {
         use crate::platform::q35::timer::TICK_MS;
-        assert_eq!(TICK_MS, 10, "the q35 slice is 100 Hz; the conversion below depends on it");
+        assert_eq!(TICK_MS, 1, "the q35 slice is 1 kHz; the conversion below depends on it");
         assert_eq!(ms_to_ticks(0), 0);
         assert_eq!(ms_to_ticks(1), 1, "a sub-tick sleep parks for one tick");
-        assert_eq!(ms_to_ticks(9), 1);
-        assert_eq!(ms_to_ticks(10), 1);
-        assert_eq!(ms_to_ticks(11), 2);
-        assert_eq!(ms_to_ticks(50), 5, "fpprobe's alarm(50) is 50 ms = 5 ticks, not 50");
-        assert_eq!(ms_to_ticks(1_000), 100);
+        assert_eq!(ms_to_ticks(5), 5, "a 5 ms recv_timeout is 5 ticks, not one");
+        assert_eq!(ms_to_ticks(10), 10);
+        assert_eq!(ms_to_ticks(50), 50, "fpprobe's alarm(50) is 50 ms = 50 ticks, not 5");
+        assert_eq!(ms_to_ticks(1_000), 1_000);
     }
 
     /// AWAIT(47) ends on a note, once the record and the children are

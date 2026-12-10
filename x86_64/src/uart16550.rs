@@ -157,7 +157,7 @@ mod cons_rx {
     /// The tick's non-empty peek for the cons-wake hook (timer.rs →
     /// proc::cons_input_wake) — a LOCKED read under RING (SMP-03):
     /// brief, IRQ-safe from tick context; a wake that misses a mid-poll
-    /// byte retries at the next tick (10 ms), and a spurious wake just
+    /// byte retries at the next tick (1 ms), and a spurious wake just
     /// re-blocks after the reader's drain finds nothing.
     pub fn cons_rx_pending() -> bool {
         let node = LockNode::new();
