@@ -9,7 +9,9 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use aarch64_cpu::registers::{CNTFRQ_EL0, CNTP_CTL_EL0, CNTP_TVAL_EL0, CNTPCT_EL0, Readable, Writeable};
+use aarch64_cpu::registers::{
+    CNTFRQ_EL0, CNTKCTL_EL1, CNTP_CTL_EL0, CNTP_TVAL_EL0, CNTPCT_EL0, Readable, Writeable,
+};
 use port::fdt::DeviceTree;
 
 #[cfg(not(dev_exec))]
@@ -74,10 +76,21 @@ pub fn init(dt: &DeviceTree) {
         println!("timer: DTB reports CNTP intid {intid}, expected {CNTP_INTID}");
     }
 
+    enable_el0_counter_reads();
     arm();
 
     // ENABLE with IMASK clear: assert the interrupt when the countdown ends.
     CNTP_CTL_EL0.write(CNTP_CTL_EL0::ENABLE::SET);
+}
+
+/// Let EL0 read the virtual counter and the frequency register — the
+/// std's `Instant` (plan 09-14): `mrs x, cntvct_el0` and
+/// `mrs x, cntfrq_el0`, scaled together.  Both are trapped at EL0
+/// otherwise (CNTKCTL_EL1 resets to trapping), and the register is
+/// per-CPU, so every CPU runs this in its own bring-up.  The kernel
+/// publishes the same rate at exec as the Tos's `cyclefreq`.
+fn enable_el0_counter_reads() {
+    CNTKCTL_EL1.write(CNTKCTL_EL1::EL0VCTEN::TrappedNone + CNTKCTL_EL1::EL0PCTEN::TrappedNone);
 }
 
 /// Arm a SECONDARY CPU's own generic timer (SMP-04).  The CNTP registers
@@ -87,6 +100,7 @@ pub fn init(dt: &DeviceTree) {
 /// GIC-side PPI 30 enable for this CPU already ran in
 /// gic::init_secondary_cpu (the banked ISENABLER0 write).
 pub fn init_secondary() {
+    enable_el0_counter_reads();
     arm();
     CNTP_CTL_EL0.write(CNTP_CTL_EL0::ENABLE::SET);
 }

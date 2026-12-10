@@ -1,8 +1,9 @@
 //! Plan 9 a.out loader + exec image management: parse
 //! and validate the big-endian header, record the segment map, map the
 //! data+bss pages EAGERLY (see install_image), and seed exactly
-//! TWO eager stack-side pages (the top-of-stack seed page and the zeroed
-//! Tos page) + the forkret-shaped TrapFrame on the proc's kernel stack.
+//! TWO eager stack-side pages (the zeroed Tos page at the top and the
+//! seed page below it — the stack grows down away from the Tos) + the
+//! forkret-shaped TrapFrame on the proc's kernel stack.
 //! Text/stack/tos fault in on demand: text pages arrive via
 //! fault.rs from the paqfs byte source; stack/tos faults map zero pages.
 //!
@@ -54,6 +55,12 @@ pub const TEXT_MAP_BASE: usize = 0x10000;
 /// page is mapped zeroed; r9 never writes Tos fields this phase (Harvey
 /// getpid reads #c/pid, not Tos — cheap insurance only).
 const TOS_SIZE: usize = 88;
+/// `tos->cyclefreq`'s offset in Tos: after the 40-byte `prof` struct
+/// (x86_64/src/exec.rs's constant; plan 09-04's one written field).  The
+/// kernel writes the generic counter's rate here at every exec so the
+/// std's `Instant` can scale CNTVCT_EL0 (plan 09-14).
+#[cfg(platform = "virt")]
+const TOS_CYCLEFREQ: usize = 40;
 /// Cap on exec args — the initial stack frame must fit the seed page
 /// (the byte-fit check in check_seed_fit is the REAL constraint; this
 /// pre-cap just keeps the slots array honest).  Measured need: the
@@ -349,8 +356,16 @@ fn aout_loaded(aout: &AoutHeader, file_len: u64) -> Result<Loaded> {
 /// The segment map a loaded image makes: its table, its heap, the stack
 /// window and its Tos, and the attached segments an exec leaves in place.
 fn segments_for(loaded: Loaded, attached: Vec<AttachedSeg>) -> Segments {
-    let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP);
-    let tos = VirtRange::with_end(USTACKTOP - 2 * PAGE_SIZE_4K, USTACKTOP - PAGE_SIZE_4K);
+    // The Tos page is the TOP page and the seed page is just below it
+    // (plan 09-14): the stack grows DOWN from the seed block, so the
+    // kernel's Tos page must lie above it.  Until plan 09-14 the Tos was
+    // the page BELOW the seed page, inside the stack's growth window:
+    // a process a few KiB deep into its stack wrote over the Tos's
+    // cyclefreq and the thread-locals' slot (measured: `#c/sysstat`'s
+    // read through `fs::read_to_string` pushed the std's stack across
+    // the page boundary).
+    let stack = VirtRange::with_end(USTACKTOP - USTKSIZE, USTACKTOP - PAGE_SIZE_4K);
+    let tos = VirtRange::with_end(USTACKTOP - PAGE_SIZE_4K, USTACKTOP);
     Segments { image: loaded.image, heap: loaded.heap, stack, tos, attached }
 }
 
@@ -407,8 +422,8 @@ fn install_image(
     proc.text_source = Some(source);
     map_private_eager(proc)?;
 
-    // SEED: the two eager stack-side pages — the top-of-stack
-    // seed page and the zeroed Tos page just below it.
+    // SEED: the two eager stack-side pages — the zeroed Tos page at the
+    // top and the seed page just below it.
     seed_user_pages(proc, args)
 }
 
@@ -785,21 +800,38 @@ fn seed_user_pages(proc: &mut Proc, args: &[&[u8]]) -> Result<(usize, usize)> {
     if args.len() > MAX_ARGS {
         return Err("exec: too many args");
     }
-    let stack_va = USTACKTOP - PAGE_SIZE_4K;
+    let stack_va = USTACKTOP - 2 * PAGE_SIZE_4K;
     let stack_pa = map_one_user_page(proc, stack_va, Entry::rw_user_data(), SegKind::Stack)?;
-    let tos_page_va = USTACKTOP - 2 * PAGE_SIZE_4K;
-    map_one_user_page(proc, tos_page_va, Entry::rw_user_data(), SegKind::Tos)?;
+    let tos_page_va = USTACKTOP - PAGE_SIZE_4K;
+    let _tos_page_pa = map_one_user_page(proc, tos_page_va, Entry::rw_user_data(), SegKind::Tos)?;
 
-    // Tos sits 16-aligned at the top of its page, just below the seed stack
-    // page (9front shape; the page is zeroed — r9 writes no Tos fields).
-    let tos_va = (USTACKTOP - PAGE_SIZE_4K - TOS_SIZE) & !0xf;
+    // Tos sits 16-aligned at the top of the top page, the seed page just
+    // below it (the stack grows down away from both; see segments_for).
+    // Of Tos the kernel writes one field, cyclefreq (plan 09-04): the
+    // generic counter's rate, which the std's `Instant` scales CNTVCT_EL0
+    // by (plan 09-14).  The rest is zeroed (getpid reads #c/pid).
+    let tos_va = (USTACKTOP - TOS_SIZE) & !0xf;
+    // virt is the userland venue (dev_exec); the other boards compile this
+    // loader for their host-test leg and have no generic timer module.
+    #[cfg(platform = "virt")]
+    {
+        let cyclefreq = crate::platform::timer::raw_counter_freq();
+        // SAFETY: tos_page_pa's KZERO+PA alias is mapped r/w by
+        // map_one_user_page above, and tos_va + TOS_CYCLEFREQ + 8 lies
+        // inside the Tos page (EFA0+40+8 = EFD0 < F000 on virt's USTACKTOP).
+        unsafe {
+            let kbase = physaddr_as_ptr_mut_offset_from_kzero::<u8>(_tos_page_pa) as usize;
+            ((kbase + (tos_va + TOS_CYCLEFREQ - tos_page_va)) as *mut u64)
+                .write_unaligned(cyclefreq);
+        }
+    }
 
     // Write [argc][argv0]…[nil] + strings into the seed page via its kernel
     // alias.  Layout ascending from user_sp (the 9front execregs contract —
     // libc main9.s/_callmain consumes exactly this):
     //   user_sp+0: argc; then the argv pointers; then nil; strings above.
     let kbase = physaddr_as_ptr_mut_offset_from_kzero::<u8>(stack_pa) as usize;
-    let mut cursor = USTACKTOP; // one past the seed page's top
+    let mut cursor = USTACKTOP - PAGE_SIZE_4K; // one past the seed page's top
     let mut arg_ptrs = [0usize; MAX_ARGS];
     for (i, arg) in args.iter().enumerate() {
         let room = cursor - stack_va;

@@ -1980,7 +1980,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                         if ncand >= priv_pick || picked_this_proc >= proc_quota {
                             return;
                         }
-                        if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
+                        // The Tos is the kernel's own page: its cyclefreq
+                        // and the thread-locals' slot are seeded at exec, and
+                        // no image or zero-fill restores them (the same rule
+                        // `is_own_private_anon` keeps).
+                        if matches!(rec.kind, SegKind::Text | SegKind::Rodata | SegKind::Tos) {
                             return;
                         }
                         if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)
@@ -2238,7 +2242,11 @@ fn pager_reclaim_anon_batch(want: usize) -> usize {
                     if ncand >= max_pick || picked_this_proc >= proc_quota {
                         return;
                     }
-                    if matches!(rec.kind, SegKind::Text | SegKind::Rodata) {
+                    // The Tos is the kernel's own page: its cyclefreq
+                    // and the thread-locals' slot are seeded at exec, and
+                    // no image or zero-fill restores them (the same rule
+                    // `is_own_private_anon` keeps).
+                    if matches!(rec.kind, SegKind::Text | SegKind::Rodata | SegKind::Tos) {
                         return;
                     }
                     if matches!(rec.kind, SegKind::Attached | SegKind::AttachedReadOnly)

@@ -1438,6 +1438,11 @@ pub struct Proc {
     /// record there.  `None` for the staged init and for the churn
     /// driver's first proc (their exits post nothing).
     pub parent: Option<ParentRef>,
+    /// Who waits for this proc's exit through `#p/<pid>/ctl`'s
+    /// `waitstop` (plan 09-13, ported here by plan 09-14): the waiter's
+    /// table slot and pid, kept as a parent's are.  `None` for none —
+    /// and taken by the exit that wakes it.
+    pub exit_waiter: Option<ParentRef>,
     /// rfork'd children not yet reaped by AWAIT (live or with a pending
     /// wait record) — AWAIT's block-vs-"no children" pivot.  RFNOWAIT
     /// children are excluded: they post no record and are
@@ -1627,6 +1632,7 @@ impl Proc {
             fpsave: crate::fpu::FpState::ZERO,
             note_fpsave: crate::fpu::FpState::ZERO,
             parent: None,
+            exit_waiter: None,
             children_live: 0,
             nowait: false,
             wait_records: VecDeque::new(),
@@ -3739,11 +3745,131 @@ pub fn proc_set_private(pid: u64) -> Result<()> {
     Ok(())
 }
 
-/// devproc's ctl hook for `waitstop` (plan 09-13): refused here until the
-/// x86_64 half is ported — aarch64's exit tail, `sched` and wake critical
-/// section are its own, and the std's threads come with plan 09-14.
-pub fn proc_wait_stop(_pid: u64) -> Result<()> {
-    Err("devproc: waitstop is not on aarch64 until plan 09-14")
+/// What a `waitstop` writer finds, under PROC_TABLE (plan 09-13): the
+/// process is gone (or going — Moribund), the writer is recorded on it, or
+/// another writer is recorded there still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitExit {
+    Gone,
+    Waiting,
+    InUse,
+}
+
+/// `waitstop`'s writer's half, on the table the caller holds: the writer
+/// `waiter` is recorded on the process `pid`, unless that process is gone
+/// or going, or another writer that is still there is recorded on it (the
+/// donor's `p->pdbg`, one debugger: its Einuse).  A writer that is itself
+/// gone left its place, as far as this can see: found by table slot AND
+/// pid, as a parent is.
+fn record_exit_waiter(table: &mut ProcTable, pid: u64, waiter: ParentRef) -> WaitExit {
+    let live = |id: ParentRef| {
+        table
+            .procs
+            .get(usize::from(id.slot))
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|p| p.pid == id.pid && p.state != ProcState::Moribund)
+    };
+    let Some(index) = table.procs.iter().position(|p| p.as_ref().is_some_and(|p| p.pid == pid))
+    else {
+        return WaitExit::Gone;
+    };
+    let target = table.procs[index].as_ref().expect("the index is of a proc");
+    if target.state == ProcState::Moribund {
+        return WaitExit::Gone;
+    }
+    if let Some(first) = target.exit_waiter
+        && first.pid != waiter.pid
+        && live(first)
+    {
+        return WaitExit::InUse;
+    }
+    table.procs[index].as_mut().expect("the index is of a proc").exit_waiter = Some(waiter);
+    WaitExit::Waiting
+}
+
+/// `waitstop`'s writer's retreat: a writer that is not waiting after all
+/// (a note came) takes its record off the process `pid`.
+fn forget_exit_waiter(table: &mut ProcTable, pid: u64, waiter: ParentRef) {
+    if let Some(target) =
+        table.procs.iter_mut().flatten().find(|p| p.pid == pid && p.exit_waiter == Some(waiter))
+    {
+        target.exit_waiter = None;
+    }
+}
+
+/// devproc's ctl hook: `waitstop` on `pid` — the writer blocks until the
+/// process has exited, however it exits (the donor's `procstopwait`, whose
+/// verb also returns on a stop; r9 has no stop).  The writer is recorded
+/// on the process it waits for, and `exit_tail` wakes it: every death goes
+/// through there, a thread's by a fault or a kill no less than a return's.
+/// The wait is level-triggered — the record and the state it is read
+/// against share PROC_TABLE with the wake — so a writer that comes after
+/// the exit finds the process gone and returns at once.  The lost-wakeup
+/// contract is the table's: the flag is cleared before the record, and
+/// `block` consumes it under the lock.  A note is answered before the wait
+/// is taken again, as every blocking loop's is; a process does not wait
+/// for itself (the donor's would sleep for ever).
+///
+/// The x86_64 half is plan 09-13's; this is its port, plan 09-14's — its
+/// proof is the suite's in a guest (aarch64 has no host-runnable
+/// MockStack).
+pub fn proc_wait_stop(pid: u64) -> Result<()> {
+    let me = {
+        let me = current().ok_or("devproc: no current process")?;
+        ParentRef::of(&me)
+    };
+    if pid == me.pid {
+        return Err("devproc: a process cannot wait for itself");
+    }
+    loop {
+        port::smp::prepare_block();
+        let found = {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            record_exit_waiter(&mut table, pid, me)
+        };
+        match found {
+            WaitExit::Gone => return Ok(()),
+            WaitExit::InUse => return Err("devproc: wait in use"),
+            WaitExit::Waiting => {}
+        }
+        if note_pending() {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            forget_exit_waiter(&mut table, pid, me);
+            return Err("interrupted");
+        }
+        block();
+    }
+}
+
+/// `waitstop`'s other end (plan 09-13): the process in table slot `slot`
+/// with `pid` is exiting — the writer recorded on it, if one is, is found
+/// by table slot AND pid (as a parent is) and woken in the wake critical
+/// section; the record is taken under the lock a writer records under, so
+/// one that landed before is seen and one that lands after finds the
+/// process going.  The donor's `pexit`: `if(up->pdbg) wakeup(&up->pdbg->sleep)`.
+pub fn wake_exit_waiter(slot: u16, pid: u64) {
+    let node = LockNode::new();
+    let mut table = PROC_TABLE.lock(&node);
+    let Some(waiter) = table
+        .procs
+        .get_mut(usize::from(slot))
+        .and_then(|entry| entry.as_mut())
+        .filter(|p| p.pid == pid)
+        .and_then(|p| p.exit_waiter.take())
+    else {
+        return;
+    };
+    let Some(p) = table
+        .procs
+        .get_mut(usize::from(waiter.slot))
+        .and_then(|entry| entry.as_mut())
+        .filter(|p| p.pid == waiter.pid && p.state != ProcState::Moribund)
+    else {
+        return;
+    };
+    wake_locked(p);
 }
 
 /// The note-queue append shared by post_note (per-pid) and the

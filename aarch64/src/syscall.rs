@@ -2199,6 +2199,33 @@ fn errstr_swap(proc: &mut Proc, buf: &mut [u8]) -> u64 {
 /// the post-dispatch note boundary still targets the frame that owns the
 /// note (the OLD proc's — delivery before its next EL0 entry is the
 /// correct ordering).
+/// Why a timed sleeper woke, judged once `block` returned (the x86_64
+/// `sleep_wake`, plan 09-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepWake {
+    /// The deadline has passed: the sleep succeeded.
+    Expired,
+    /// A note is queued before the deadline: the sleep is interrupted
+    /// (the note is delivered at the syscall's return).
+    Noted,
+    /// Neither: a wake for another reason — the sleeper sleeps on.
+    TooEarly,
+}
+
+/// Judge a timed sleeper's wake from the tick count `now`, its
+/// `deadline` and whether a note is queued.  A note at or after the
+/// deadline does not fail the sleep: expiry returns 0, and the note is
+/// still delivered at the syscall's return.
+fn sleep_wake(now: u64, deadline: u64, note_pending: bool) -> SleepWake {
+    if now >= deadline {
+        SleepWake::Expired
+    } else if note_pending {
+        SleepWake::Noted
+    } else {
+        SleepWake::TooEarly
+    }
+}
+
 fn sys_sleep(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 1) else {
         return err(proc, "sleep: bad argument block");
@@ -2220,24 +2247,34 @@ fn sys_sleep(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         if !proc.note_queue.is_empty() {
             return err(proc, "interrupted");
         }
-        // SMP-03: clear any stale wake_pending before arming — this sleep
-        // blocks ONCE (no re-check loop), so a leftover flag from an
-        // unrelated earlier wake would otherwise make block() return
-        // immediately and misreport "interrupted".  Safe here (and only
-        // because) the waker re-evaluates the condition every tick:
-        // tick_timeouts re-reads sleep_until/note_queue under PROC_TABLE
-        // on each tick, so a wake landing after this clear is re-published
-        // at the next tick and consumed by block() below.
-        port::smp::prepare_block();
+        // The deadline is TICKS; this clock is 1 ms (timer.rs), so the
+        // millisecond argument is a tick count verbatim.
         let deadline = crate::platform::timer::ticks() + ms;
-        proc.sleep_until = deadline;
-        proc::block();
-        // An early wake is always a posted note this era (see the doc
-        // comment's waker inventory); expiry returns 0.
-        if crate::platform::timer::ticks() < deadline {
-            return err(proc, "interrupted");
+        // Block until the deadline passes or a note arrives.  A wake is
+        // not by itself a reason to return: the kernel wakes a blocked
+        // proc for reasons that are not notes — a child's exit posts its
+        // wait record and wakes the parent whatever the parent is blocked
+        // on (proc.rs's post_wait_record).  The x86_64 twin loops for the
+        // same reason (plan 09-13); until plan 09-14 this arm blocked
+        // once and reported every early wake as "interrupted".
+        loop {
+            // SMP-03: clear any stale wake_pending before arming — a
+            // leftover flag from an unrelated earlier wake would otherwise
+            // make block() return at once; here that costs one more turn
+            // of the loop and nothing else.  A wake landing after this
+            // clear is not lost: tick_timeouts re-reads
+            // sleep_until/note_queue under PROC_TABLE on each tick and
+            // re-publishes it at the next tick.
+            port::smp::prepare_block();
+            proc.sleep_until = deadline;
+            proc::block();
+            match sleep_wake(crate::platform::timer::ticks(), deadline, !proc.note_queue.is_empty()) {
+                SleepWake::Expired => return 0,
+                SleepWake::Noted => return err(proc, "interrupted"),
+                // Woken for another reason: sleep on to the deadline.
+                SleepWake::TooEarly => {}
+            }
         }
-        0
     }
     #[cfg(not(dev_exec))]
     {
@@ -2732,6 +2769,10 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
     if !proc.nowait {
         proc::post_wait_record(proc.parent, pid, msg);
     }
+    // And whoever waits for this exit through `#p/<pid>/ctl`'s `waitstop`
+    // (plan 09-13, ported by plan 09-14) — a thread's joiner, whatever
+    // ended the thread.
+    proc::wake_exit_waiter(proc.table_slot, pid);
     // Last frees — the root-table page and the kstack pages — are
     // DEFERRED to this CPU's sched loop (defer_root_kstack_reap): the
     // handler is STILL running on the kstack and TTBR0 still names the
