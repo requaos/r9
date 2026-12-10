@@ -29,7 +29,7 @@ use port::chan::transport::{
 };
 use port::chan::tlv::{self, Exts};
 use port::chan::wire;
-use port::chan::{HEADER_LEN, MAC_LEN, VERSION_AEAD};
+use port::chan::{HEADER_LEN, HEADER_MAC_LEN, PAYLOAD_MAC_LEN, VERSION_AEAD};
 use port::dat::Qid;
 use port::devmnt::{Dialect, Mnt, MntIo, Negotiated};
 use port::fid::{FidEntry, FidHandle, FidTable, StatefulHandle};
@@ -760,36 +760,51 @@ pub fn seal_bypass(
     seq: u64,
     typ: u8,
     tag: u16,
-    pad: u8,
+    flags: u8,
     fid_handle: [u8; 8],
     ext_mask: u16,
     tlv_area: &[u8],
     body: &[u8],
 ) -> Vec<u8> {
-    let size = HEADER_LEN + tlv_area.len() + body.len() + MAC_LEN;
+    let lane_keys = crypto::lane::LaneKeys::from_direction(keys.clone());
+    let has_payload = !body.is_empty();
+    let mut flags = flags;
+    if has_payload {
+        flags |= wire::FrameFlags::HAS_PAYLOAD;
+    }
+    let size = HEADER_LEN
+        + tlv_area.len()
+        + HEADER_MAC_LEN
+        + body.len()
+        + if has_payload { PAYLOAD_MAC_LEN } else { 0 };
     let header = wire::Header {
         size: size as u32,
         typ,
         tag,
-        pad,
+        flags,
         fid_handle,
         seq,
         ext_mask,
         ext_len: tlv_area.len() as u16,
     };
+    let hdr_end = HEADER_LEN + tlv_area.len();
+    let ct_start = hdr_end + HEADER_MAC_LEN;
+    let body_end = ct_start + body.len();
     let mut packet = vec![0u8; size];
     let mut encoded = [0u8; HEADER_LEN];
     header.encode(&mut encoded);
     packet[..HEADER_LEN].copy_from_slice(&encoded);
-    let tlv_end = HEADER_LEN + tlv_area.len();
-    packet[HEADER_LEN..tlv_end].copy_from_slice(tlv_area);
-    let body_end = size - MAC_LEN;
-    packet[tlv_end..body_end].copy_from_slice(body);
-    keys.keystream(seq, 0, &mut packet[tlv_end..body_end])
+    packet[HEADER_LEN..hdr_end].copy_from_slice(tlv_area);
+    let header_mac = lane_keys.header_mac(&packet[..hdr_end]);
+    packet[hdr_end..ct_start].copy_from_slice(&header_mac);
+    packet[ct_start..body_end].copy_from_slice(body);
+    lane_keys
+        .keystream(seq, 0, &mut packet[ct_start..body_end])
         .expect("a non-data body fits one keystream");
-    let mut mac = keys.mac();
-    mac.update(&packet[..size - MAC_LEN]);
-    packet[size - MAC_LEN..].copy_from_slice(&mac.finalize());
+    if has_payload {
+        let payload_mac = lane_keys.payload_mac(&packet[..body_end]);
+        packet[body_end..size].copy_from_slice(&payload_mac);
+    }
     packet
 }
 
@@ -817,7 +832,7 @@ pub struct E2eOpened {
     /// The 8-byte header handle, always carried (D-11).
     pub handle: [u8; 8],
     /// The capability TLV, when the packet carried one.
-    pub cap: Option<[u8; 24]>,
+    pub cap: Option<[u8; 36]>,
     /// The decrypted body length (the padded page for a data message).
     pub body_len: usize,
 }

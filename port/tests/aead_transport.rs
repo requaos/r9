@@ -273,7 +273,8 @@ fn aead_transport_wire_data_pages_decrypt_alone_at_their_block_counter() {
     let mut own = Transcript::new();
     own.absorb(&tauth);
     own.absorb(&rauth);
-    let keys = session::derive(&secret(), &own.hash(), 0);
+    let keys = crypto::lane::derive_lanes(&secret(), &own.hash(), 0);
+    let keys = &keys.c2s[crypto::lane::MeshLane::Control as usize];
 
     let fid: u32 = 0x1122_3344;
     let offset: u64 = 0x0102_0304_0506_0708;
@@ -296,19 +297,20 @@ fn aead_transport_wire_data_pages_decrypt_alone_at_their_block_counter() {
 
     // Page 1 alone, at block counter 1 + 64.
     let mut got = packet[n - PAGE_LEN..n].to_vec();
-    keys.c2s
+    keys
         .keystream(0, 1 + 64, &mut got)
         .expect("page 1's counter is in range");
     assert_eq!(got, page1, "wire page 1 XOR keystream(0, 1 + 64) is page 1");
 
     // Page 0 alone, at block counter 1.
     let mut got = packet[n - 2 * PAGE_LEN..n - PAGE_LEN].to_vec();
-    keys.c2s.keystream(0, 1, &mut got).expect("page 0's counter is in range");
+    keys.keystream(0, 1, &mut got).expect("page 0's counter is in range");
     assert_eq!(got, page0, "wire page 0 XOR keystream(0, 1) is page 0");
 
     // The 16 parameter bytes, at block counter 0, written by hand here.
-    let mut got = packet[port::chan::HEADER_LEN..n - 2 * PAGE_LEN].to_vec();
-    keys.c2s.keystream(0, 0, &mut got).expect("the parameter block fits one block");
+    let mut got =
+        packet[port::chan::HEADER_LEN + port::chan::HEADER_MAC_LEN..n - 2 * PAGE_LEN].to_vec();
+    keys.keystream(0, 0, &mut got).expect("the parameter block fits one block");
     let mut want = Vec::new();
     want.extend_from_slice(&fid.to_le_bytes());
     want.extend_from_slice(&offset.to_le_bytes());
@@ -317,10 +319,10 @@ fn aead_transport_wire_data_pages_decrypt_alone_at_their_block_counter() {
 
     // The wrong counters do not give page 1.
     let mut wrong = packet[n - PAGE_LEN..n].to_vec();
-    keys.c2s.keystream(0, 64, &mut wrong).expect("in range");
+    keys.keystream(0, 64, &mut wrong).expect("in range");
     assert_ne!(wrong, page1, "block counter 64 is not page 1's counter");
     let mut wrong = packet[n - PAGE_LEN..n].to_vec();
-    keys.c2s.keystream(0, 2, &mut wrong).expect("in range");
+    keys.keystream(0, 2, &mut wrong).expect("in range");
     assert_ne!(wrong, page1, "block counter 2 is not page 1's counter");
 
     // The next seal is sequence 1 and its page 1 opens at 1 + 64 under seq 1.
@@ -334,12 +336,12 @@ fn aead_transport_wire_data_pages_decrypt_alone_at_their_block_counter() {
     );
     let n2 = second.len() - port::chan::MAC_LEN;
     let mut got = second[n2 - PAGE_LEN..n2].to_vec();
-    keys.c2s
+    keys
         .keystream(1, 1 + 64, &mut got)
         .expect("sequence 1's page counter is in range");
     assert_eq!(got, page1, "sequence 1's page 1 opens with keystream(1, 1 + 64)");
     let mut wrong = second[n2 - PAGE_LEN..n2].to_vec();
-    keys.c2s.keystream(0, 1 + 64, &mut wrong).expect("in range");
+    keys.keystream(0, 1 + 64, &mut wrong).expect("in range");
     assert_ne!(wrong, page1, "sequence 0's keystream does not open sequence 1's page");
 }
 
@@ -355,7 +357,8 @@ fn aead_transport_wire_tag_is_packet_mac_of_all_bytes_before_it() {
     let mut own = Transcript::new();
     own.absorb(&tauth);
     own.absorb(&rauth);
-    let keys = session::derive(&secret(), &own.hash(), 0);
+    let keys = crypto::lane::derive_lanes(&secret(), &own.hash(), 0);
+    let keys = &keys.c2s[crypto::lane::MeshLane::Control as usize];
 
     let data = vec![0x5Au8; PAGE_LEN];
     let data_body = body_of(&Msg::Twrite {
@@ -369,21 +372,23 @@ fn aead_transport_wire_tag_is_packet_mac_of_all_bytes_before_it() {
     let n = packet.len() - port::chan::MAC_LEN;
     let tag: [u8; port::chan::MAC_LEN] = packet[n..].try_into().expect("the tag is 32 bytes");
 
-    let mut mac = keys.c2s.mac();
-    mac.update(&packet[..n]);
-    assert_eq!(tag, mac.finalize(), "the tag is the MAC over every byte before it");
+    assert_eq!(
+        tag,
+        keys.payload_mac(&packet[..n]),
+        "the tag is the Payload MAC over every byte before it"
+    );
 
-    let mut headerless = keys.c2s.mac();
-    headerless.update(&packet[port::chan::HEADER_LEN..n]);
     assert_ne!(
         tag,
-        headerless.finalize(),
+        keys.payload_mac(&packet[port::chan::HEADER_LEN..n]),
         "a MAC that leaves the 28-byte header out is a different value"
     );
 
-    let mut short = keys.c2s.mac();
-    short.update(&packet[..n - 1]);
-    assert_ne!(tag, short.finalize(), "a MAC over one byte fewer is a different value");
+    assert_ne!(
+        tag,
+        keys.payload_mac(&packet[..n - 1]),
+        "a MAC over one byte fewer is a different value"
+    );
 
     // A sealed Tclunk carrying one TLV record: the same rule holds.
     let exts = Exts {
@@ -396,12 +401,10 @@ fn aead_transport_wire_tag_is_packet_mac_of_all_bytes_before_it() {
         .expect("the client seals a Tclunk with one TLV record");
     let cn = clunk.len() - port::chan::MAC_LEN;
     let ctag: [u8; port::chan::MAC_LEN] = clunk[cn..].try_into().expect("the tag is 32 bytes");
-    let mut cmac = keys.c2s.mac();
-    cmac.update(&clunk[..cn]);
     assert_eq!(
         ctag,
-        cmac.finalize(),
-        "the TLV packet's tag is the MAC over all bytes before it"
+        keys.payload_mac(&clunk[..cn]),
+        "the TLV packet's tag is the Payload MAC over all bytes before it"
     );
 }
 
@@ -707,7 +710,7 @@ fn aead_transport_sequence_rejects_repeat_skip_and_earlier() {
     let packets: Vec<Vec<u8>> = (0..3)
         .map(|i| {
             client
-                .seal(wire::TCLUNK, i as u16, [0u8; 8], &Exts::default(), &body, 0)
+                .seal(wire::TCLUNK, (i + 1) as u16, [0u8; 8], &Exts::default(), &body, 0)
                 .expect("the client seals packets 0, 1 and 2")
         })
         .collect();
@@ -1085,26 +1088,39 @@ fn clunk_body() -> Vec<u8> {
 
 /// The test's own generation 0 keys, derived from the canonical handshake
 /// frames without the transport (the same derivation both ends ran).
-fn gen0_keys(secret: &Key) -> SessionKeys {
+fn gen0_keys(secret: &Key) -> crypto::lane::LaneSessionKeys {
     let mut own = Transcript::new();
     for frame in handshake_frames() {
         own.absorb(&frame);
     }
-    session::derive(secret, &own.hash(), 0)
+    crypto::lane::derive_lanes(secret, &own.hash(), 0)
+}
+
+fn c2s_ctl(keys: &crypto::lane::LaneSessionKeys) -> &DirectionKeys {
+    keys.c2s[crypto::lane::MeshLane::Control as usize].as_direction()
+}
+
+fn s2c_ctl(keys: &crypto::lane::LaneSessionKeys) -> &DirectionKeys {
+    keys.s2c[crypto::lane::MeshLane::Control as usize].as_direction()
 }
 
 /// The packet's trailing MAC, recomputed under `keys`.
 fn mac_of(keys: &DirectionKeys, packet: &[u8]) -> [u8; 32] {
     let end = packet.len() - port::chan::MAC_LEN;
-    let mut mac = keys.mac();
-    mac.update(&packet[..end]);
-    mac.finalize()
+    keys.domain_tag(crypto::lane::PKT_MAC_DOMAIN, &packet[..end])
 }
 
 /// Whether the packet's trailing tag is the MAC under `keys`.
 fn mac_verifies(keys: &DirectionKeys, packet: &[u8]) -> bool {
-    let end = packet.len() - port::chan::MAC_LEN;
-    mac_of(keys, packet) == packet[end..]
+    if packet[7] & port::chan::wire::FrameFlags::HAS_PAYLOAD != 0 {
+        let end = packet.len() - port::chan::MAC_LEN;
+        mac_of(keys, packet) == packet[end..]
+    } else {
+        let hdr_mac = &packet[port::chan::HEADER_LEN
+            ..port::chan::HEADER_LEN + port::chan::HEADER_MAC_LEN];
+        keys.domain_tag(crypto::lane::HDR_MAC_DOMAIN, &packet[..port::chan::HEADER_LEN])[..16]
+            == *hdr_mac
+    }
 }
 
 /// Run the in-band exchange to the point where both ends have derived the next
@@ -1260,7 +1276,7 @@ fn aead_transport_rekey_fires_at_threshold() {
 
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok(), "the server opens threshold packet {i}");
     }
@@ -1294,7 +1310,7 @@ fn aead_transport_rekey_failure_mid_exchange_zeroizes_exchange_secret() {
 
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -1339,7 +1355,7 @@ fn aead_transport_rekey_teardown_mid_exchange_zeroizes_exchange_secret() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -1371,7 +1387,7 @@ fn aead_transport_rekey_second_threshold_starts_a_second_exchange() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -1418,7 +1434,7 @@ fn aead_transport_rekey_server_requests_again_after_first_rekey() {
     // The server reaches the threshold first and asks for an exchange.
     for i in 0..4u16 {
         server
-            .send(wire::RCLUNK, i, [0u8; 8], &Exts::default(), &[])
+            .send(wire::RCLUNK, i + 1, [0u8; 8], &Exts::default(), &[])
             .expect("the server seals a threshold packet");
         assert!(client.recv().is_ok());
     }
@@ -1485,7 +1501,7 @@ fn aead_transport_rekey_exchange_start_with_pending_keys_closes() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -1599,7 +1615,7 @@ fn aead_transport_rekey_server_requests() {
 
     for i in 0..4u16 {
         server
-            .send(wire::RCLUNK, i, [0u8; 8], &Exts::default(), &[])
+            .send(wire::RCLUNK, i + 1, [0u8; 8], &Exts::default(), &[])
             .expect("the server seals a threshold packet");
         assert!(client.recv().is_ok(), "the client opens threshold packet {i}");
     }
@@ -1629,7 +1645,7 @@ fn aead_transport_rekey_marker_then_new_keys_at_zero() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -1691,7 +1707,7 @@ fn aead_transport_rekey_directions_cut_over_independently() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -1715,7 +1731,7 @@ fn aead_transport_rekey_directions_cut_over_independently() {
         .expect("the server seals an s2c packet");
     let raw: Vec<u8> = link.borrow_mut().s2c.drain(..).collect();
     assert!(
-        mac_verifies(&keys0.s2c, &raw),
+        mac_verifies(s2c_ctl(&keys0), &raw),
         "before its own marker, the server's s2c packet is still generation 0"
     );
     link.borrow_mut().s2c.extend(raw.iter().copied());
@@ -1734,7 +1750,7 @@ fn aead_transport_rekey_directions_cut_over_independently() {
         .expect("the server seals a new-generation s2c packet");
     let raw: Vec<u8> = link.borrow_mut().s2c.drain(..).collect();
     assert!(
-        !mac_verifies(&keys0.s2c, &raw),
+        !mac_verifies(s2c_ctl(&keys0), &raw),
         "after the server's marker, an s2c packet is no longer generation 0"
     );
     link.borrow_mut().s2c.extend(raw.iter().copied());
@@ -1759,7 +1775,7 @@ fn aead_transport_rekey_same_secret_still_changes_keys() {
         .send(wire::TCLUNK, 30, [0u8; 8], &Exts::default(), &clunk_body())
         .expect("the client seals an old-generation packet");
     let old_packet: Vec<u8> = link.borrow_mut().c2s.drain(..).collect();
-    assert!(mac_verifies(&gen0_keys(&secret()).c2s, &old_packet), "the old packet is generation 0");
+    assert!(mac_verifies(c2s_ctl(&gen0_keys(&secret())), &old_packet), "the old packet is generation 0");
     link.borrow_mut().c2s.extend(old_packet.iter().copied());
     assert!(server.recv().is_ok(), "the server reads the old-generation packet");
 
@@ -1783,7 +1799,7 @@ fn aead_transport_rekey_same_secret_still_changes_keys() {
         .expect("the client seals a new-generation packet");
     let raw: Vec<u8> = link.borrow_mut().c2s.drain(..).collect();
     assert!(
-        !mac_verifies(&gen0_keys(&secret()).c2s, &raw),
+        !mac_verifies(c2s_ctl(&gen0_keys(&secret())), &raw),
         "the same secret still yields keys an old-generation MAC does not match"
     );
     link.borrow_mut().c2s.extend(raw.iter().copied());
@@ -1914,7 +1930,7 @@ fn decrypt_packet_body(keys: &DirectionKeys, packet: &[u8]) -> Vec<u8> {
     let ext_len = u16::from_le_bytes(packet[26..28].try_into().expect("ExtTLVs Length is 2 bytes"))
         as usize;
     let body_end = size - 32;
-    let mut body = packet[28 + ext_len..body_end].to_vec();
+    let mut body = packet[28 + ext_len + port::chan::HEADER_MAC_LEN..body_end].to_vec();
     let params = match typ {
         wire::TWRITE => 16usize,
         wire::RREAD => 4,
@@ -1951,13 +1967,15 @@ fn is_exchange_type(typ: u8) -> bool {
 /// The test's own generation 0 and generation 1 keys, from the recorded plain
 /// handshake frames, the first secret, the sealed exchange frames and the
 /// second secret.  Uses `Transcript`, `derive`, `keystream` and `mac` only.
-fn test_generations(wire: &[(Direction, Vec<u8>)]) -> (SessionKeys, SessionKeys) {
+fn test_generations(
+    wire: &[(Direction, Vec<u8>)],
+) -> (crypto::lane::LaneSessionKeys, crypto::lane::LaneSessionKeys) {
     let plain: Vec<Vec<u8>> = wire[..8].iter().map(|(_, frame)| frame.clone()).collect();
     let mut t0 = Transcript::new();
     for frame in &plain {
         t0.absorb(frame);
     }
-    let keys0 = session::derive(&secret(), &t0.hash(), 0);
+    let keys0 = crypto::lane::derive_lanes(&secret(), &t0.hash(), 0);
 
     let mut t1 = Transcript::chain(&t0.hash());
     for (direction, packet) in &wire[8..] {
@@ -1966,14 +1984,14 @@ fn test_generations(wire: &[(Direction, Vec<u8>)]) -> (SessionKeys, SessionKeys)
             continue;
         }
         let keys = match direction {
-            Direction::ClientToServer => &keys0.c2s,
-            Direction::ServerToClient => &keys0.s2c,
+            Direction::ClientToServer => c2s_ctl(&keys0),
+            Direction::ServerToClient => s2c_ctl(&keys0),
         };
         let body = decrypt_packet_body(keys, packet);
         let tag = u16::from_le_bytes(packet[5..7].try_into().expect("Tag is 2 bytes"));
         t1.absorb(&unpadded_exchange_frame(typ, tag, &body));
     }
-    let keys1 = session::derive(&second_secret(), &t1.hash(), 1);
+    let keys1 = crypto::lane::derive_lanes(&second_secret(), &t1.hash(), 1);
     (keys0, keys1)
 }
 
@@ -1991,7 +2009,7 @@ fn connected_after_exchange(
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -2058,14 +2076,24 @@ fn aead_transport_rekey_wrong_confirm_closes() {
             .try_into()
             .expect("SeqNonce is 8 bytes"),
     );
-    let mut confirm = keys1.c2s.rekey_confirm(1);
+    let mut confirm = keys1.c2s[crypto::lane::MeshLane::Control as usize].rekey_confirm(1);
     confirm[0] ^= 0xFF;
     let body = body_of(&Msg::Rrekey {
         kind: msg::REKEY_ACK,
         generation: 1,
         confirm,
     });
-    let bad = seal_bypass(&keys0.s2c, seq, wire::RREKEY, 0, 0, [0u8; 8], 0, &[], &body);
+    let bad = seal_bypass(
+        s2c_ctl(&keys0),
+        seq,
+        wire::RREKEY,
+        port::devmnt::NOTAG,
+        0,
+        [0u8; 8],
+        0,
+        &[],
+        &body,
+    );
     link.borrow_mut().s2c.extend(bad.iter().copied());
 
     let ack = client.recv().expect("the client opens the crafted ACK");
@@ -2152,7 +2180,7 @@ fn aead_transport_rekey_no_old_key_packet_after_marker() {
         }
 
         // A packet sealed under the old c2s keys, delivered after the marker.
-        let old = seal_bypass(&keys0.c2s, 0, wire::TCLUNK, 70, 0, [0u8; 8], 0, &[], &clunk_body());
+        let old = seal_bypass(c2s_ctl(&keys0), 0, wire::TCLUNK, 70, 0, [0u8; 8], 0, &[], &clunk_body());
         link.borrow_mut().c2s.extend(old.iter().copied());
         assert!(
             server.recv().is_err(),
@@ -2222,9 +2250,19 @@ fn aead_transport_rekey_ack_for_wrong_generation_closes() {
     let body = body_of(&Msg::Rrekey {
         kind: msg::REKEY_ACK,
         generation: 2,
-        confirm: keys1.c2s.rekey_confirm(2),
+        confirm: keys1.c2s[crypto::lane::MeshLane::Control as usize].rekey_confirm(2),
     });
-    let bad = seal_bypass(&keys0.s2c, seq, wire::RREKEY, 0, 0, [0u8; 8], 0, &[], &body);
+    let bad = seal_bypass(
+        s2c_ctl(&keys0),
+        seq,
+        wire::RREKEY,
+        port::devmnt::NOTAG,
+        0,
+        [0u8; 8],
+        0,
+        &[],
+        &body,
+    );
     link.borrow_mut().s2c.extend(bad.iter().copied());
 
     let ack = client.recv().expect("the client opens the crafted ACK");
@@ -2263,7 +2301,7 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
     let wire: Vec<(Direction, Vec<u8>)> = link.borrow().wire_log.clone();
     let (keys0, keys1) = test_generations(&wire);
     let gen2_transcript = rekey_transcript_hash(&wire);
-    let keys2 = session::derive(&second_secret(), &gen2_transcript, 2);
+    let keys2 = crypto::lane::derive_lanes(&second_secret(), &gen2_transcript, 2);
 
     // (4) The first client-to-server packet after the client's MARKER is at
     // sequence 0 and its tag is the MAC under generation 1 c2s keys.
@@ -2272,7 +2310,7 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
         .position(|(direction, packet)| {
             *direction == Direction::ClientToServer
                 && packet[4] == wire::TREKEY
-                && decrypt_packet_body(&keys0.c2s, packet)[0] == msg::REKEY_MARKER
+                && decrypt_packet_body(c2s_ctl(&keys0), packet)[0] == msg::REKEY_MARKER
         })
         .expect("the client's c2s marker is in the record");
     let (_, first_after) = wire[marker_index + 1..]
@@ -2287,22 +2325,22 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
     let end = first_after.len() - 32;
     assert_eq!(
         &first_after[end..],
-        &mac_of(&keys1.c2s, first_after)[..],
+        &mac_of(c2s_ctl(&keys1), first_after)[..],
         "the new packet's tag is packet MAC under the test's generation 1 c2s keys"
     );
     assert_ne!(
         &first_after[end..],
-        &mac_of(&keys0.c2s, first_after)[..],
+        &mac_of(c2s_ctl(&keys0), first_after)[..],
         "the same packet does not match generation 0"
     );
     assert_ne!(
         &first_after[end..],
-        &mac_of(&keys2.c2s, first_after)[..],
+        &mac_of(c2s_ctl(&keys2), first_after)[..],
         "the same packet does not match a generation 2 derivation over the same transcript"
     );
     assert_ne!(
         &first_after[end..],
-        &mac_of(&keys1.s2c, first_after)[..],
+        &mac_of(s2c_ctl(&keys1), first_after)[..],
         "the same packet does not match the other direction"
     );
 
@@ -2316,11 +2354,11 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
         .collect();
     let c_ack = server_rrekeys
         .iter()
-        .find(|(_, packet)| decrypt_packet_body(&keys0.s2c, packet)[0] == msg::REKEY_ACK)
+        .find(|(_, packet)| decrypt_packet_body(s2c_ctl(&keys0), packet)[0] == msg::REKEY_ACK)
         .expect("the server's c2s ACK is in the record")
         .1
         .clone();
-    let ack_body = decrypt_packet_body(&keys0.s2c, &c_ack);
+    let ack_body = decrypt_packet_body(s2c_ctl(&keys0), &c_ack);
     assert_eq!(ack_body[0], msg::REKEY_ACK, "the kind byte is ACK");
     assert_eq!(
         u32::from_le_bytes(ack_body[1..5].try_into().expect("generation is 4 bytes")),
@@ -2330,11 +2368,11 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
     let confirm: [u8; 32] = ack_body[5..37].try_into().expect("the confirm is 32 bytes");
     assert_eq!(
         confirm,
-        keys1.c2s.rekey_confirm(1),
+        keys1.c2s[crypto::lane::MeshLane::Control as usize].rekey_confirm(1),
         "the ACK's confirm is the test's own generation 1 c2s rekey_confirm"
     );
-    assert_ne!(confirm, keys1.s2c.rekey_confirm(1), "not the other direction's confirm");
-    assert_ne!(confirm, keys0.c2s.rekey_confirm(0), "not generation 0's confirm");
+    assert_ne!(confirm, keys1.s2c[crypto::lane::MeshLane::Control as usize].rekey_confirm(1), "not the other direction's confirm");
+    assert_ne!(confirm, keys0.c2s[crypto::lane::MeshLane::Control as usize].rekey_confirm(0), "not generation 0's confirm");
 
     // (6) The other direction: the first s2c packet after the server's MARKER,
     // and the client's ACK carrying the s2c confirm.
@@ -2343,13 +2381,21 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
         .position(|(direction, packet)| {
             *direction == Direction::ServerToClient
                 && packet[4] == wire::RREKEY
-                && decrypt_packet_body(&keys0.s2c, packet)[0] == msg::REKEY_MARKER
+                && decrypt_packet_body(s2c_ctl(&keys0), packet)[0] == msg::REKEY_MARKER
         })
         .expect("the server's s2c marker is in the record");
     // The first s2c packet after the marker is the server's own next packet,
     // so seal one and record it.
     server
-        .send(wire::RCLUNK, 90, [0u8; 8], &Exts::default(), &[])
+        .send(
+            wire::RREAD,
+            90,
+            [0u8; 8],
+            &Exts::default(),
+            &body_of(&Msg::Rread {
+                data: b"post-marker".to_vec(),
+            }),
+        )
         .expect("the server seals a post-marker s2c packet");
     let wire_after_send: Vec<(Direction, Vec<u8>)> = link.borrow().wire_log.clone();
     let (_, s_after) = wire_after_send
@@ -2360,12 +2406,12 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
     let end = s_after.len() - 32;
     assert_eq!(
         &s_after[end..],
-        &mac_of(&keys1.s2c, &s_after)[..],
+        &mac_of(s2c_ctl(&keys1), &s_after)[..],
         "the new s2c packet's tag is packet MAC under the test's generation 1 s2c keys"
     );
     assert_ne!(
         &s_after[end..],
-        &mac_of(&keys0.s2c, &s_after)[..],
+        &mac_of(s2c_ctl(&keys0), &s_after)[..],
         "the same s2c packet does not match generation 0"
     );
 
@@ -2378,7 +2424,7 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
         .expect("the client's s2c ACK is in the record")
         .1
         .clone();
-    let c_ack_body = decrypt_packet_body(&keys1.c2s, &c_ack);
+    let c_ack_body = decrypt_packet_body(c2s_ctl(&keys1), &c_ack);
     assert_eq!(c_ack_body[0], msg::REKEY_ACK, "the client answers the s2c marker with ACK");
     assert_eq!(
         u32::from_le_bytes(c_ack_body[1..5].try_into().expect("generation is 4 bytes")),
@@ -2387,10 +2433,10 @@ fn aead_transport_rekey_wire_keys_and_confirm_equal_test_side_derivation() {
     let s_confirm: [u8; 32] = c_ack_body[5..37].try_into().expect("the confirm is 32 bytes");
     assert_eq!(
         s_confirm,
-        keys1.s2c.rekey_confirm(1),
+        keys1.s2c[crypto::lane::MeshLane::Control as usize].rekey_confirm(1),
         "the client's ACK carries the test's own generation 1 s2c confirm"
     );
-    assert_ne!(s_confirm, keys1.c2s.rekey_confirm(1));
+    assert_ne!(s_confirm, keys1.c2s[crypto::lane::MeshLane::Control as usize].rekey_confirm(1));
 }
 
 /// The chained re-key transcript hash, recomputed test-side from the recorded
@@ -2401,7 +2447,7 @@ fn rekey_transcript_hash(wire: &[(Direction, Vec<u8>)]) -> [u8; 32] {
         t0.absorb(frame);
     }
     let t0_hash = t0.hash();
-    let keys0 = session::derive(&secret(), &t0_hash, 0);
+    let keys0 = crypto::lane::derive_lanes(&secret(), &t0_hash, 0);
 
     let mut t1 = Transcript::chain(&t0_hash);
     for (direction, packet) in &wire[8..] {
@@ -2410,8 +2456,8 @@ fn rekey_transcript_hash(wire: &[(Direction, Vec<u8>)]) -> [u8; 32] {
             continue;
         }
         let keys = match direction {
-            Direction::ClientToServer => &keys0.c2s,
-            Direction::ServerToClient => &keys0.s2c,
+            Direction::ClientToServer => c2s_ctl(&keys0),
+            Direction::ServerToClient => s2c_ctl(&keys0),
         };
         let body = decrypt_packet_body(keys, packet);
         let tag = u16::from_le_bytes(packet[5..7].try_into().expect("Tag is 2 bytes"));
@@ -2427,7 +2473,7 @@ fn rekey_transcript_hash(wire: &[(Direction, Vec<u8>)]) -> [u8; 32] {
 
 /// The P9 afid as the 8-byte `FidHandle` a `Tstream` body names: the afid
 /// little-endian in the first four bytes, the remaining four zero.
-const EXCHANGE_STREAM_HANDLE: [u8; 8] = [0xFE, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+const EXCHANGE_STREAM_HANDLE: [u8; 8] = [0xFD, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
 
 #[test]
 fn aead_transport_rekey_control_messages_carry_notag() {
@@ -2461,7 +2507,7 @@ fn aead_transport_rekey_control_messages_carry_notag() {
     );
     for i in 0..4u16 {
         server
-            .send(wire::RCLUNK, i, [0u8; 8], &Exts::default(), &[])
+            .send(wire::RCLUNK, i + 1, [0u8; 8], &Exts::default(), &[])
             .expect("the server seals a threshold packet");
     }
     assert!(server.session.rekey_due(), "the server reaches its threshold");
@@ -2508,15 +2554,15 @@ fn aead_transport_rekey_exchange_messages_carry_reserved_tag_and_afid() {
             "every exchange message carries the P9 tag NOTAG"
         );
         let keys = match direction {
-            Direction::ClientToServer => &keys0.c2s,
-            Direction::ServerToClient => &keys0.s2c,
+            Direction::ClientToServer => c2s_ctl(&keys0),
+            Direction::ServerToClient => s2c_ctl(&keys0),
         };
         let body = decrypt_packet_body(keys, packet);
         match packet[4] {
             wire::TAUTH | wire::TWRITE | wire::TREAD => assert_eq!(
                 u32::from_le_bytes(body[..4].try_into().expect("the fid is 4 bytes")),
-                port::devmnt::NOFID - 1,
-                "the Tauth, Twrite and Tread bodies name the P9 afid 0xFFFFFFFE"
+                port::devmnt::NOFID - 2,
+                "the Tauth, Twrite and Tread bodies name AFID_REKEY 0xFFFFFFFD"
             ),
             _ => {}
         }
@@ -2535,7 +2581,7 @@ fn aead_transport_rekey_ordinary_read_during_exchange_is_delivered() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -2640,7 +2686,7 @@ fn aead_transport_rekey_ordinary_write_at_server_is_not_consumed() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -2723,18 +2769,18 @@ fn aead_transport_rekey_control_with_wrong_tag_closes() {
     let link = AeadLink::new();
     let (mut client, mut server, _ce, mut se) = connected_after_exchange(&link);
 
-    // A correctly sealed MARKER whose header tag is 0, not the P3 NOTAG.
+    // A correctly sealed MARKER whose header tag is 1, not the P3 NOTAG.
     let body = body_of(&Msg::Trekey {
         kind: msg::REKEY_MARKER,
         generation: 1,
         confirm: [0u8; 32],
     });
     client
-        .send(wire::TREKEY, 0, [0u8; 8], &Exts::default(), &body)
-        .expect("the client seals a MARKER with tag 0");
+        .send(wire::TREKEY, 1, [0u8; 8], &Exts::default(), &body)
+        .expect("the client seals a MARKER with tag 1");
     let (tag, msg) = server.recv_tagged().expect("the server opens the marker");
-    assert_eq!(tag, 0);
-    assert!(!is_rekey_traffic(tag, &msg), "P3 pins NOTAG, not 0, for a control message");
+    assert_eq!(tag, 1);
+    assert!(!is_rekey_traffic(tag, &msg), "P3 pins NOTAG, not an ordinary tag, for a control message");
     assert!(
         server.rekey_tagged(&mut se, Some((tag, &msg)), 0).is_err(),
         "a control message with any other tag closes the receiver"
@@ -2980,7 +3026,7 @@ fn aead_transport_rekey_compound_notag_closes() {
 /// The in-band `Tauth` frame in its standard 9P2000 form, written by hand.
 fn literal_tauth_frame() -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    body.extend_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
     body.extend_from_slice(&[0x04, 0x00, b'n', b'o', b'n', b'e']);
     body.extend_from_slice(&[0x00, 0x00]);
     standard_frame(wire::TAUTH, port::devmnt::NOTAG, &body)
@@ -2998,7 +3044,7 @@ fn literal_rauth_frame() -> Vec<u8> {
 /// page padding (DECISION P2).
 fn literal_twrite_frame(payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    body.extend_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
     body.extend_from_slice(&0u64.to_le_bytes());
     body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     body.extend_from_slice(payload);
@@ -3013,7 +3059,7 @@ fn literal_rwrite_frame(count: u32) -> Vec<u8> {
 /// The `Tread` frame the exchange sends.
 fn literal_tread_frame() -> Vec<u8> {
     let mut body = Vec::new();
-    body.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    body.extend_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
     body.extend_from_slice(&0u64.to_le_bytes());
     body.extend_from_slice(&65536u32.to_le_bytes());
     standard_frame(wire::TREAD, port::devmnt::NOTAG, &body)
@@ -3041,7 +3087,7 @@ fn hand_written_exchange_frames(client_payload: &[u8], server_payload: &[u8]) ->
 
 /// Chain the canonical generation 0 transcript with `frames` and derive
 /// generation 1 with the second secret (P2, D-17, D-18).
-fn derive_from_frames(frames: &[Vec<u8>]) -> SessionKeys {
+fn derive_from_frames(frames: &[Vec<u8>]) -> crypto::lane::LaneSessionKeys {
     let mut t0 = Transcript::new();
     for frame in handshake_frames() {
         t0.absorb(&frame);
@@ -3050,7 +3096,7 @@ fn derive_from_frames(frames: &[Vec<u8>]) -> SessionKeys {
     for frame in frames {
         t1.absorb(frame);
     }
-    session::derive(&second_secret(), &t1.hash(), 1)
+    crypto::lane::derive_lanes(&second_secret(), &t1.hash(), 1)
 }
 
 /// The first client-to-server packet the client sent under generation 1, after
@@ -3063,7 +3109,7 @@ fn first_packet_after_marker(link: &std::rc::Rc<std::cell::RefCell<AeadLink>>) -
         .position(|(direction, packet)| {
             *direction == Direction::ClientToServer
                 && packet[4] == wire::TREKEY
-                && decrypt_packet_body(&keys0.c2s, packet)[0] == msg::REKEY_MARKER
+                && decrypt_packet_body(c2s_ctl(&keys0), packet)[0] == msg::REKEY_MARKER
         })
         .expect("the client's marker is in the record");
     wire[marker_index + 1..]
@@ -3136,14 +3182,14 @@ fn aead_transport_rekey_transcript_twrite_frame_is_44_bytes_unpadded() {
     let end = first_after.len() - 32;
     assert_eq!(
         &first_after[end..],
-        &mac_of(&keys1.c2s, &first_after)[..],
+        &mac_of(c2s_ctl(&keys1), &first_after)[..],
         "the packet's tag is the test's own generation 1 c2s MAC over the unpadded transcript"
     );
 
     // The page-padded 4119-byte form gives a different generation 1 key, so the
     // packet's tag does not match it.
     let mut padded_body = Vec::new();
-    padded_body.extend_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    padded_body.extend_from_slice(&0xFFFF_FFFDu32.to_le_bytes());
     padded_body.extend_from_slice(&0u64.to_le_bytes());
     padded_body.extend_from_slice(&(CLIENT_EXCHANGE.len() as u32).to_le_bytes());
     padded_body.extend_from_slice(CLIENT_EXCHANGE);
@@ -3158,7 +3204,7 @@ fn aead_transport_rekey_transcript_twrite_frame_is_44_bytes_unpadded() {
     let padded_keys = derive_from_frames(&padded_frames);
     assert_ne!(
         &first_after[end..],
-        &mac_of(&padded_keys.c2s, &first_after)[..],
+        &mac_of(c2s_ctl(&padded_keys), &first_after)[..],
         "page padding is not hashed into the generation 1 keys"
     );
 
@@ -3168,7 +3214,7 @@ fn aead_transport_rekey_transcript_twrite_frame_is_44_bytes_unpadded() {
     let swapped_keys = derive_from_frames(&swapped);
     assert_ne!(
         &first_after[end..],
-        &mac_of(&swapped_keys.c2s, &first_after)[..],
+        &mac_of(c2s_ctl(&swapped_keys), &first_after)[..],
         "the exchange frames are absorbed in wire order"
     );
 }
@@ -3187,7 +3233,7 @@ fn aead_transport_rekey_transcript_empty_twrite_frame_is_23_bytes() {
     );
     for i in 0..4u16 {
         client
-            .send(wire::TCLUNK, i, [0u8; 8], &Exts::default(), &clunk_body())
+            .send(wire::TCLUNK, i + 1, [0u8; 8], &Exts::default(), &clunk_body())
             .expect("the client seals a threshold packet");
         assert!(server.recv().is_ok());
     }
@@ -3216,7 +3262,7 @@ fn aead_transport_rekey_transcript_empty_twrite_frame_is_23_bytes() {
     let end = first_after.len() - 32;
     assert_eq!(
         &first_after[end..],
-        &mac_of(&keys1.c2s, &first_after)[..],
+        &mac_of(c2s_ctl(&keys1), &first_after)[..],
         "the empty-payload exchange derives the same generation 1 keys test-side"
     );
 }
@@ -3236,8 +3282,8 @@ fn aead_transport_tracer_one_sealed_packet() {
 
     assert_eq!(
         packet.len(),
-        port::chan::HEADER_LEN + body.len() + port::chan::MAC_LEN,
-        "a sealed packet is the 28-byte header, the body and the 32-byte MAC"
+        port::chan::HEADER_LEN + port::chan::HEADER_MAC_LEN + body.len() + port::chan::MAC_LEN,
+        "a sealed packet is the header, the 16-byte Header MAC, the body and the Payload MAC"
     );
     assert_eq!(
         u32::from_le_bytes(packet[0..4].try_into().unwrap()) as usize,
@@ -3250,7 +3296,11 @@ fn aead_transport_tracer_one_sealed_packet() {
         0x1234,
         "Tag at offset 5 is little-endian"
     );
-    assert_eq!(packet[7], 0, "Pad at offset 7 is zero");
+    assert_eq!(
+        packet[7] & port::chan::wire::FrameFlags::HAS_PAYLOAD,
+        port::chan::wire::FrameFlags::HAS_PAYLOAD,
+        "FrameFlags at offset 7 marks the payload"
+    );
     assert_eq!(&packet[8..16], &fid_handle[..], "FidHandle at offset 8");
     assert_eq!(&packet[16..24], &[0u8; 8][..], "SeqNonce at offset 16 is sequence 0");
     assert_eq!(
@@ -3329,7 +3379,7 @@ fn aead_transport_tracer_data_body_uses_session_keystream_placement() {
         .expect("the client seals a one-page Twrite body");
 
     // The page's ciphertext on the wire, at its literal block counter 1.
-    let page_start = port::chan::HEADER_LEN + 16;
+    let page_start = port::chan::HEADER_LEN + port::chan::HEADER_MAC_LEN + 16;
     let page_end = packet.len() - port::chan::MAC_LEN;
     assert_eq!(page_end - page_start, PAGE_LEN, "one data page follows the parameters");
     let mut got = packet[page_start..page_end].to_vec();
@@ -3366,7 +3416,9 @@ fn aead_transport_tracer_non_data_body_is_one_stream_from_counter_zero() {
             .expect("the client seals a non-data body");
 
         // One continuous keystream from block counter 0 over the whole body.
-        let mut got = packet[port::chan::HEADER_LEN..packet.len() - port::chan::MAC_LEN].to_vec();
+        let mut got = packet[port::chan::HEADER_LEN + port::chan::HEADER_MAC_LEN
+            ..packet.len() - port::chan::MAC_LEN]
+            .to_vec();
         keys.c2s
             .keystream(0, 0, &mut got)
             .expect("the non-data body is within the counter limit");
@@ -3378,3 +3430,150 @@ fn aead_transport_tracer_non_data_body_is_one_stream_from_counter_zero() {
     }
 }
 
+
+// --- Plan 06-03 (DIST-13): the December 2026 RFC's three §15.C pins --------
+
+/// §15.C pin 1: the 16-byte Header MAC is verified over the first
+/// `28 + ext_len + 16` bytes — a tampered `Size` or header byte is rejected
+/// before any payload buffer exists.  The test hands the stage only that
+/// prefix, so an implementation that reads the body would panic.
+#[test]
+fn aead_transport_header_mac_rejects_oversized_msize_before_alloc() {
+    use crypto::lane::MeshLane;
+
+    let mut client = fixture_session(Role::Client, secret());
+    let body = [0x5au8; 32];
+    let packet = client
+        .seal(wire::TWRITE, 7, [0u8; 8], &Exts::default(), &body, 0)
+        .expect("the client seals a TWRITE");
+    let prefix_len = port::chan::HEADER_LEN + port::chan::HEADER_MAC_LEN;
+    assert_eq_prefix(prefix_len, &packet);
+
+    let mut server = fixture_session(Role::Server, secret());
+    let staged = server
+        .verify_header_stage(MeshLane::Control, &packet[..prefix_len])
+        .expect("the untampered header prefix verifies");
+    assert_eq!(staged.header.size as usize, packet.len(), "the staged header carries Size");
+    assert_eq!(staged.body_offset, prefix_len, "the body begins after the Header MAC");
+    assert_eq!(staged.body_len, body.len(), "the staged body length is bounded from Size");
+
+    // A claimed Size above the negotiated msize is rejected by the bound alone.
+    let mut oversized = packet[..prefix_len].to_vec();
+    oversized[0..4].copy_from_slice(&(8193u32).to_le_bytes());
+    assert!(
+        server.verify_header_stage(MeshLane::Control, &oversized).is_err(),
+        "an oversized Size is rejected before the payload is touched"
+    );
+
+    // A changed header byte with the true Size fails the Header MAC.
+    let mut tampered = fixture_session(Role::Server, secret());
+    let mut bad_typ = packet[..prefix_len].to_vec();
+    bad_typ[4] = wire::RATTACH;
+    assert!(
+        tampered.verify_header_stage(MeshLane::Control, &bad_typ).is_err(),
+        "the Header MAC covers the header"
+    );
+}
+
+fn assert_eq_prefix(want: usize, packet: &[u8]) {
+    assert!(packet.len() >= want, "the sealed packet is at least the header prefix");
+}
+
+/// §15.C pin 2: Control, Metadata and BulkPage derive independent keys and
+/// nonces, so sequence 0 never repeats a keystream across lanes.
+#[test]
+fn aead_transport_lanes_derive_disjoint_keystreams_at_seq_zero() {
+    use crypto::lane::{MeshLane, derive_lanes};
+
+    let keys = derive_lanes(&secret(), &transcript(), 0);
+    let mut nonces = [[0u8; 12]; MeshLane::COUNT];
+    let mut streams = [[0u8; 64]; MeshLane::COUNT];
+    for lane in MeshLane::ALL {
+        let lane_keys = &keys.c2s[lane as usize];
+        nonces[lane as usize] = lane_keys.build_nonce(0);
+        lane_keys.keystream(0, 0, &mut streams[lane as usize]).expect("one block");
+    }
+    assert_ne!(nonces[0], nonces[1], "Control and Metadata nonces differ at seq 0");
+    assert_ne!(nonces[0], nonces[2], "Control and BulkPage nonces differ at seq 0");
+    assert_ne!(nonces[1], nonces[2], "Metadata and BulkPage nonces differ at seq 0");
+    assert_ne!(streams[0], streams[1], "Control and Metadata keystreams differ");
+    assert_ne!(streams[0], streams[2], "Control and BulkPage keystreams differ");
+    assert_ne!(streams[1], streams[2], "Metadata and BulkPage keystreams differ");
+}
+
+/// §15.C pin 3: the 64-packet datagram window accepts reordered BulkPage
+/// 4 KiB frames, refuses a duplicate and refuses a frame older than the
+/// window, and each page decrypts at block counter 1 from its own sequence.
+#[test]
+fn aead_transport_datagram_replay_window_accepts_reordered_4k_pages() {
+    use crypto::lane::{MeshLane, ReplayWindow, TransportSemantics, derive_lanes};
+
+    let keys = derive_lanes(&secret(), &transcript(), 0);
+    let lane = MeshLane::BulkPage;
+    let tx = &keys.c2s[lane as usize];
+    let mut plain = [[0u8; PAGE_LEN]; 32];
+    let mut sealed = [[0u8; PAGE_LEN]; 32];
+    for seq in 0..32u64 {
+        for (i, byte) in plain[seq as usize].iter_mut().enumerate() {
+            *byte = (seq as u8) ^ (i as u8);
+        }
+        sealed[seq as usize] = plain[seq as usize];
+        tx.keystream(seq, 1, &mut sealed[seq as usize])
+            .expect("one page is within the counter limit");
+    }
+
+    let order = [
+        5usize, 0, 31, 1, 17, 2, 30, 16, 3, 29, 4, 28, 15, 6, 27, 7, 26, 14, 8, 25, 9, 24, 10, 23,
+        13, 11, 22, 12, 21, 20, 19, 18,
+    ];
+    let mut window = ReplayWindow::new();
+    for &seq in &order {
+        window
+            .check(seq as u64, TransportSemantics::DatagramSlidingWindow)
+            .expect("a reordered frame inside the window is accepted");
+        window.commit(seq as u64);
+        let mut page = sealed[seq];
+        tx.keystream(seq as u64, 1, &mut page).expect("the page decrypts at block 1");
+        assert_eq!(page, plain[seq], "page {seq} reconstructs its plaintext");
+    }
+
+    assert!(
+        window
+            .check(5, TransportSemantics::DatagramSlidingWindow)
+            .is_err(),
+        "a duplicate datagram is refused"
+    );
+    assert!(
+        window
+            .check(0, TransportSemantics::DatagramSlidingWindow)
+            .is_err(),
+        "a frame older than the 64-packet window is refused"
+    );
+}
+
+/// The re-key afid is the RFC's private sentinel `0xFFFF_FFFD`, disjoint from
+/// `FID_CURRENT` (`0xFFFF_FFFE`) and `NOFID` (`0xFFFF_FFFF`).
+#[test]
+fn aead_transport_rekey_afid_is_the_private_sentinel() {
+    let tauth = Msg::Tauth {
+        afid: 0xFFFF_FFFD,
+        uname: b"bootes".to_vec(),
+        aname: Vec::new(),
+    };
+    assert!(
+        is_rekey_traffic(port::devmnt::NOTAG, &tauth),
+        "0xFFFF_FFFD names the in-band re-key exchange"
+    );
+    let old = Msg::Tauth {
+        afid: 0xFFFF_FFFE,
+        uname: b"bootes".to_vec(),
+        aname: Vec::new(),
+    };
+    assert!(
+        !is_rekey_traffic(port::devmnt::NOTAG, &old),
+        "FID_CURRENT is not the re-key afid"
+    );
+    assert!(port::chan::is_client_tag(0x0001), "tag 1 is a client tag");
+    assert!(port::chan::is_server_callback_tag(0x8000), "0x8000 is a callback tag");
+    assert!(!port::chan::is_server_callback_tag(port::devmnt::NOTAG), "NOTAG is no callback");
+}

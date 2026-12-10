@@ -53,7 +53,8 @@
 use alloc::vec::Vec;
 
 use crypto::key::Key;
-use crypto::session::{self, Direction, DirectionKeys, SessionKeys, Transcript};
+use crypto::lane::{self, LaneKeys, MeshLane, ReplayWindow, TransportSemantics};
+use crypto::session::{Direction, DirectionKeys, Transcript};
 
 use crate::dat::Qid;
 use crate::mcslock::{Lock, LockNode};
@@ -61,13 +62,15 @@ use crate::mcslock::{Lock, LockNode};
 use super::msg;
 use super::tlv::{self, Exts};
 use super::wire::{self, Header, Unverified, Verified, check_header, frame_size, packet_len};
-use super::{HEADER_LEN, MAC_LEN, PAGE_LEN};
+use super::{
+    AFID_REKEY, HEADER_LEN, HEADER_MAC_LEN, MIN_PACKET_LEN, PAGE_LEN, PAYLOAD_MAC_LEN,
+};
 
-/// The auth fid the in-band re-key exchange rides (P9, D-18).
+/// The auth fid the in-band re-key exchange rides (RFC §4.3, settling D-06).
 ///
-/// `0xFFFFFFFE` is one below `devmnt::NOFID`, which the allocator never issues,
-/// and it is the afid the in-band `Tauth`, `Twrite` and `Tread` name.
-const REKEY_AFID: u32 = 0xFFFF_FFFE;
+/// `0xFFFF_FFFD` is two below `devmnt::NOFID`; `0xFFFF_FFFE` is
+/// `FID_CURRENT`, so the two sentinels never collide.
+const REKEY_AFID: u32 = AFID_REKEY;
 
 /// The reserved tag every in-band exchange message carries (P9).
 ///
@@ -194,8 +197,9 @@ enum ExPhase {
 /// The re-key state: the running exchange, the pending keys, the superseded
 /// receive slot and the flags that decide when the next marker goes out.
 struct Rekey {
-    /// The derived generation `g + 1` keys, one slot per direction.
-    pending: [Option<DirectionKeys>; 2],
+    /// The derived generation `g + 1` keys, one slot per direction, each
+    /// holding all three lanes.
+    pending: [Option<[LaneKeys; MeshLane::COUNT]>; 2],
     /// The chained transcript of the exchange in progress.
     transcript: Option<Transcript>,
     /// Our secret from the seam, once it returned `Done`.
@@ -211,8 +215,8 @@ struct Rekey {
     ready: bool,
     /// This end has sent its own direction's marker for this generation.
     own_marker_sent: bool,
-    /// The old receive keys of the direction that was cut over.
-    recv_superseded: Option<DirectionKeys>,
+    /// The old receive lanes of the direction that was cut over.
+    recv_superseded: Option<[LaneKeys; MeshLane::COUNT]>,
 }
 
 impl Rekey {
@@ -249,10 +253,14 @@ impl Rekey {
         self.out.clear();
         self.transcript = None;
         if let Some(keys) = &mut self.recv_superseded {
-            keys.zeroize();
+            for lane in keys.iter_mut() {
+                lane.zeroize();
+            }
         }
         for keys in self.pending.iter_mut().flatten() {
-            keys.zeroize();
+            for lane in keys.iter_mut() {
+                lane.zeroize();
+            }
         }
     }
 
@@ -264,8 +272,14 @@ impl Rekey {
     fn keys_zeroized(&self) -> bool {
         self.secret.is_none()
             && self.out.iter().all(|&byte| byte == 0)
-            && self.recv_superseded.as_ref().is_none_or(DirectionKeys::is_zeroized)
-            && self.pending.iter().all(|slot| slot.as_ref().is_none_or(DirectionKeys::is_zeroized))
+            && self
+                .recv_superseded
+                .as_ref()
+                .is_none_or(|lanes| lanes.iter().all(LaneKeys::is_zeroized))
+            && self
+                .pending
+                .iter()
+                .all(|slot| slot.as_ref().is_none_or(|lanes| lanes.iter().all(LaneKeys::is_zeroized)))
     }
 
     /// Begin an exchange: chain the previous transcript and reset the flags.
@@ -305,6 +319,9 @@ pub struct TransportConfig {
     pub rekey_after_packets: u64,
     /// How long to wait for a re-key acknowledgement (plan 04-08).
     pub rekey_ack_timeout_ms: u64,
+    /// Whether Metadata and BulkPage use the 64-packet datagram window
+    /// (RFC §4.4).  Control stays ReliableOrdered in either mode.
+    pub datagram_mesh: bool,
 }
 
 impl Default for TransportConfig {
@@ -313,6 +330,7 @@ impl Default for TransportConfig {
             msize: 8192,
             rekey_after_packets: REKEY_AFTER_PACKETS,
             rekey_ack_timeout_ms: REKEY_ACK_TIMEOUT_MS,
+            datagram_mesh: false,
         }
     }
 }
@@ -347,12 +365,12 @@ pub struct Closed;
 /// The mutable sending side one direction owns: the direction's keys and the
 /// next sequence number (D-21).
 struct SendState {
-    keys: DirectionKeys,
-    seq: u64,
+    keys: [LaneKeys; MeshLane::COUNT],
+    seq: [u64; MeshLane::COUNT],
     closed: bool,
-    /// The old keys of this direction after a cutover; `Held` until the ack,
+    /// The old lanes of this direction after a cutover; `Held` until the ack,
     /// then zeroized, or zeroized at once if this end is the receiver side.
-    superseded: Option<DirectionKeys>,
+    superseded: Option<[LaneKeys; MeshLane::COUNT]>,
     /// The re-key ack deadline, in the caller's `now` milliseconds (D-20, F4).
     deadline: Option<u64>,
 }
@@ -361,18 +379,26 @@ impl SendState {
     /// Zeroize this direction's keys (and any superseded slot), reset the
     /// counter and close.
     fn fail(&mut self) {
-        self.keys.zeroize();
-        if let Some(keys) = &mut self.superseded {
-            keys.zeroize();
+        for lane in self.keys.iter_mut() {
+            lane.zeroize();
         }
-        self.seq = 0;
+        if let Some(keys) = &mut self.superseded {
+            for lane in keys.iter_mut() {
+                lane.zeroize();
+            }
+        }
+        self.seq = [0; MeshLane::COUNT];
         self.deadline = None;
         self.closed = true;
     }
 
-    /// Whether this direction's keys and any superseded slot are zero.
+    /// Whether this direction's lanes and any superseded slot are zero.
     fn is_zeroized(&self) -> bool {
-        self.keys.is_zeroized() && self.superseded.as_ref().is_none_or(DirectionKeys::is_zeroized)
+        self.keys.iter().all(LaneKeys::is_zeroized)
+            && self
+                .superseded
+                .as_ref()
+                .is_none_or(|lanes| lanes.iter().all(LaneKeys::is_zeroized))
     }
 }
 
@@ -423,15 +449,17 @@ impl SendHalf {
             state.fail();
             return Err(Closed);
         }
-        let seq = state.seq;
-        let packet = seal_into(&mut state, self.msize, seq, typ, tag, fid_handle, exts, body)?;
+        let control = MeshLane::Control as usize;
+        let seq = state.seq[control];
+        let packet =
+            seal_into(&mut state, self.msize, control, seq, typ, tag, fid_handle, exts, body)?;
         // The seal, the write and the advance all sit inside this one lock
         // scope, so two senders cannot put packets on the wire out of order
         // (D-21).  A write that does not land whole closes the direction.
         match io.write_msg(&packet) {
             Ok(written) if written as usize == packet.len() => {
                 if let Some(next) = seq.checked_add(1) {
-                    state.seq = next;
+                    state.seq[control] = next;
                 } else {
                     state.fail();
                     return Err(Closed);
@@ -449,6 +477,7 @@ impl SendHalf {
     /// single-owner sending through the same lock and counter.
     fn seal_single(
         &self,
+        lane: MeshLane,
         typ: u8,
         tag: u16,
         fid_handle: [u8; 8],
@@ -457,9 +486,11 @@ impl SendHalf {
     ) -> core::result::Result<Vec<u8>, Closed> {
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
-        let seq = state.seq;
-        let packet = seal_into(&mut state, self.msize, seq, typ, tag, fid_handle, exts, body)?;
-        state.seq = seq.checked_add(1).ok_or(Closed)?;
+        let lane_idx = lane as usize;
+        let seq = state.seq[lane_idx];
+        let packet =
+            seal_into(&mut state, self.msize, lane_idx, seq, typ, tag, fid_handle, exts, body)?;
+        state.seq[lane_idx] = seq.checked_add(1).ok_or(Closed)?;
         Ok(packet)
     }
 
@@ -474,17 +505,27 @@ impl SendHalf {
         typ: u8,
         tag: u16,
         body: &[u8],
-        new_keys: DirectionKeys,
+        new_keys: [LaneKeys; MeshLane::COUNT],
         deadline: u64,
     ) -> core::result::Result<Vec<u8>, Closed> {
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
-        let seq = state.seq;
-        let packet =
-            seal_into(&mut state, self.msize, seq, typ, tag, [0u8; 8], &Exts::default(), body)?;
+        let control = MeshLane::Control as usize;
+        let seq = state.seq[control];
+        let packet = seal_into(
+            &mut state,
+            self.msize,
+            control,
+            seq,
+            typ,
+            tag,
+            [0u8; 8],
+            &Exts::default(),
+            body,
+        )?;
         let old = core::mem::replace(&mut state.keys, new_keys);
         state.superseded = Some(old);
-        state.seq = 0;
+        state.seq = [0; MeshLane::COUNT];
         state.deadline = Some(deadline);
         Ok(packet)
     }
@@ -492,7 +533,7 @@ impl SendHalf {
     /// Whether the send counter has reached `threshold` (plan 04-08).
     fn seq_reached(&self, threshold: u64) -> bool {
         let node = LockNode::new();
-        self.state.lock(&node).seq >= threshold
+        self.state.lock(&node).seq.iter().any(|seq| *seq >= threshold)
     }
 
     /// The state of this direction's superseded key slot.
@@ -501,7 +542,7 @@ impl SendHalf {
         let state = self.state.lock(&node);
         match &state.superseded {
             None => Superseded::None,
-            Some(keys) if keys.is_zeroized() => Superseded::Zeroized,
+            Some(keys) if keys.iter().all(LaneKeys::is_zeroized) => Superseded::Zeroized,
             Some(_) => Superseded::Held,
         }
     }
@@ -510,7 +551,9 @@ impl SendHalf {
     fn verify_confirm(&self, generation: u32, confirm: &[u8; 32]) -> bool {
         let node = LockNode::new();
         let state = self.state.lock(&node);
-        state.keys.verify_rekey_confirm(generation, confirm).is_ok()
+        state.keys[MeshLane::Control as usize]
+            .verify_rekey_confirm(generation, confirm)
+            .is_ok()
     }
 
     /// Zeroize the superseded slot after a valid acknowledgement (D-20 step 3).
@@ -518,7 +561,9 @@ impl SendHalf {
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
         if let Some(keys) = &mut state.superseded {
-            keys.zeroize();
+            for lane in keys.iter_mut() {
+                lane.zeroize();
+            }
         }
     }
 
@@ -543,7 +588,7 @@ impl SendHalf {
     #[allow(dead_code)]
     fn set_seq(&self, seq: u64) {
         let node = LockNode::new();
-        self.state.lock(&node).seq = seq;
+        self.state.lock(&node).seq = [seq; MeshLane::COUNT];
     }
 
     /// Zeroize the sending keys and close this direction.
@@ -575,6 +620,7 @@ impl SendHalf {
 fn seal_into(
     state: &mut SendState,
     msize: u32,
+    lane_idx: usize,
     seq: u64,
     typ: u8,
     tag: u16,
@@ -601,34 +647,49 @@ fn seal_into(
         return Err(Closed);
     };
     let size = size as usize;
+    let has_payload = !body.is_empty();
+    let page_aligned = has_payload
+        && msg::data_layout(typ, body)
+            .is_some_and(|layout| layout.params_len < body.len());
+    let mut flags = 0u8;
+    if has_payload {
+        flags |= wire::FrameFlags::HAS_PAYLOAD;
+    }
+    if page_aligned {
+        flags |= wire::FrameFlags::PAGE_ALIGNED;
+    }
     let header = Header {
         size: size as u32,
         typ,
         tag,
-        pad: 0,
+        flags,
         fid_handle,
         seq,
         ext_mask: exts.mask(),
         ext_len,
     };
-    let mut packet = Vec::with_capacity(size);
+    let hdr_end = HEADER_LEN + tlv_len;
+    let ct_start = hdr_end + HEADER_MAC_LEN;
+    let ct_end = ct_start + body.len();
+    let mut packet = alloc::vec![0u8; size];
     let mut encoded = [0u8; HEADER_LEN];
     header.encode(&mut encoded);
-    packet.extend_from_slice(&encoded);
-    tlv::encode(exts, &mut packet);
-    packet.extend_from_slice(body);
-    packet.resize(size, 0);
+    packet[..HEADER_LEN].copy_from_slice(&encoded);
+    let mut tlv_bytes = Vec::with_capacity(tlv_len);
+    tlv::encode(exts, &mut tlv_bytes);
+    packet[HEADER_LEN..hdr_end].copy_from_slice(&tlv_bytes);
+    let header_mac = state.keys[lane_idx].header_mac(&packet[..hdr_end]);
+    packet[hdr_end..ct_start].copy_from_slice(&header_mac);
+    packet[ct_start..ct_end].copy_from_slice(body);
 
-    let body_start = HEADER_LEN + tlv_len;
-    let body_end = size - MAC_LEN;
-    if crypt_body(&state.keys, seq, typ, &mut packet[body_start..body_end]).is_err() {
+    if crypt_body(&state.keys[lane_idx], seq, typ, &mut packet[ct_start..ct_end]).is_err() {
         state.fail();
         return Err(Closed);
     }
-
-    let mut mac = state.keys.mac();
-    mac.update(&packet[..size - MAC_LEN]);
-    packet[size - MAC_LEN..].copy_from_slice(&mac.finalize());
+    if has_payload {
+        let payload_mac = state.keys[lane_idx].payload_mac(&packet[..ct_end]);
+        packet[ct_end..size].copy_from_slice(&payload_mac);
+    }
     Ok(packet)
 }
 
@@ -676,12 +737,20 @@ impl Handshake {
     /// material, and generation 0 is the initial generation (P2).
     pub fn finish(self, secret: Key) -> Session {
         let transcript = self.transcript.hash();
-        let keys = session::derive(&secret, &transcript, 0);
+        let lanes = lane::derive_lanes(&secret, &transcript, 0);
         let authenticated = self.seen_auth && self.seen_rauth;
-        let SessionKeys { c2s, s2c } = keys;
         let (send_keys, recv_keys) = match self.role {
-            Role::Client => (c2s, s2c),
-            Role::Server => (s2c, c2s),
+            Role::Client => (lanes.c2s, lanes.s2c),
+            Role::Server => (lanes.s2c, lanes.c2s),
+        };
+        let semantics = if self.config.datagram_mesh {
+            [
+                TransportSemantics::ReliableOrdered,
+                TransportSemantics::DatagramSlidingWindow,
+                TransportSemantics::DatagramSlidingWindow,
+            ]
+        } else {
+            [TransportSemantics::ReliableOrdered; MeshLane::COUNT]
         };
         let send = SendHalf {
             msize: self.config.msize,
@@ -690,7 +759,7 @@ impl Handshake {
                 "chan-send",
                 SendState {
                     keys: send_keys,
-                    seq: 0,
+                    seq: [0; MeshLane::COUNT],
                     closed: false,
                     superseded: None,
                     deadline: None,
@@ -704,7 +773,8 @@ impl Handshake {
             send_direction: send_direction_of(self.role),
             send,
             recv_keys,
-            recv_seq: 0,
+            recv_window: [ReplayWindow::new(); MeshLane::COUNT],
+            semantics,
             authenticated,
             rekey: Rekey::new(),
         }
@@ -769,6 +839,19 @@ impl Handoff {
     }
 }
 
+/// The result of Stage 1: a header whose Header MAC, window check and TLVs
+/// verified, with the payload's offset and length bounded from `Size`.
+pub struct StagedHeader<'a> {
+    /// The authenticated header.
+    pub header: Header,
+    /// The parsed (and borrowed) extension values.
+    pub extensions: Exts<'a>,
+    /// The ciphertext body's offset in the packet.
+    pub body_offset: usize,
+    /// The ciphertext body's length.
+    pub body_len: usize,
+}
+
 /// One end of an established connection (D-15).
 pub struct Session {
     config: TransportConfig,
@@ -781,9 +864,12 @@ pub struct Session {
     /// The sending direction: its keys, sequence counter and closed state,
     /// behind one lock so concurrent senders stay in counter order (D-21).
     send: SendHalf,
-    /// The receiving direction's keys; the receive side is single-reader.
-    recv_keys: DirectionKeys,
-    recv_seq: u64,
+    /// The receiving direction's lanes; the receive side is single-reader.
+    recv_keys: [LaneKeys; MeshLane::COUNT],
+    /// Per-lane anti-replay windows.
+    recv_window: [ReplayWindow; MeshLane::COUNT],
+    /// Per-lane transport semantics (Control is always ReliableOrdered).
+    semantics: [TransportSemantics; MeshLane::COUNT],
     /// Whether `Tauth` and `Rauth` were both absorbed (D-16, D-17).
     authenticated: bool,
     /// The re-key state: pending keys, the running exchange and the received
@@ -792,15 +878,30 @@ pub struct Session {
 }
 
 impl Session {
-    /// Seal one message and return the whole packet.
-    ///
-    /// The header is written field by field, the TLV area appended cleartext,
-    /// the body encrypted — parameters from block counter 0 and data page `i`
-    /// from `1 + 64 * i` (P5) — and the MAC over `[0, size - MAC_LEN)` appended
-    /// last (D-07).  Every failure closes the connection: the only error this
-    /// signature can return is [`Closed`].
+    /// The sending half, shareable across threads: every `send` seals, writes
+    /// and advances under the one per-direction lock (D-21).
+    pub fn send_half(&self) -> &SendHalf {
+        &self.send
+    }
+
+    /// Seal one Control-lane message (the Phase 4 entry point).
     pub fn seal(
         &mut self,
+        typ: u8,
+        tag: u16,
+        fid_handle: [u8; 8],
+        exts: &Exts<'_>,
+        body: &[u8],
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, Closed> {
+        self.seal_lane(MeshLane::Control, typ, tag, fid_handle, exts, body, now)
+    }
+
+    /// Seal one message on `lane`; every failure closes the connection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_lane(
+        &mut self,
+        lane: MeshLane,
         typ: u8,
         tag: u16,
         fid_handle: [u8; 8],
@@ -812,21 +913,14 @@ impl Session {
             return Err(Closed);
         }
         if self.send.is_closed() {
-            // The send half can close on its own (a deadline, a failed write),
-            // so the session finishes the zeroization it cannot do (WR-02).
             self.fail();
             return Err(Closed);
         }
-        // A re-key acknowledgement that never arrived closes the connection on
-        // the next send (D-20 step 4).  A deadline only fires when something
-        // calls in (F4).
         if self.send.deadline_passed(now) {
             self.fail();
             return Err(Closed);
         }
-        // Single-owner sending takes the same per-direction lock and advances
-        // the same counter a shared `SendHalf` would (D-21).
-        match self.send.seal_single(typ, tag, fid_handle, exts, body) {
+        match self.send.seal_single(lane, typ, tag, fid_handle, exts, body) {
             Ok(packet) => Ok(packet),
             Err(closed) => {
                 self.fail();
@@ -835,68 +929,114 @@ impl Session {
         }
     }
 
-    /// The sending half, shareable across threads: every `send` seals, writes
-    /// and advances under the one per-direction lock (D-21).
-    pub fn send_half(&self) -> &SendHalf {
-        &self.send
-    }
-
-    /// Open one packet: MAC first, then the sequence, the header fields, TLVs
-    /// and body (D-07, D-26, WIRE-04).
-    ///
-    /// `Size` is the only field read before the MAC verifies.  Immediately
-    /// after it does, the sequence number must be the value this direction
-    /// expects next; a repeat, a skip or an earlier value closes the
-    /// connection through `fail()` (P7, WIRE-04).
+    /// Open one Control-lane packet: Header MAC first, then the sequence,
+    /// TLVs, Payload MAC and body (RFC §4.4).
     pub fn open<'a>(
         &mut self,
         packet: Unverified<'a>,
         now: u64,
     ) -> core::result::Result<Verified<'a>, Closed> {
+        self.open_lane(MeshLane::Control, packet, now, true)
+    }
+
+    /// Open one packet on `lane` (RFC §4.4's two stages).
+    ///
+    /// Stage 1 bounds `Size`, decodes the header, checks the lane's replay
+    /// window without mutating it and verifies the 16-byte Header MAC over
+    /// `header || TLVs`.  Stage 2 verifies the 32-byte Payload MAC, commits
+    /// the sequence and decrypts in place when asked.
+    pub fn open_lane<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: Unverified<'a>,
+        now: u64,
+        decrypt_inline: bool,
+    ) -> core::result::Result<Verified<'a>, Closed> {
         if !self.authenticated {
             return Err(Closed);
         }
         if self.send.is_closed() {
-            // The session finishes the zeroization of a self-closed send half
-            // (WR-02).
             self.fail();
             return Err(Closed);
         }
-        // A missing acknowledgement closes the connection on the next receive
-        // too (D-20 step 4); the deadline uses only the caller's `now` (F4).
         if self.send.deadline_passed(now) {
             self.fail();
             return Err(Closed);
         }
         let buf = packet.take();
-        let size = buf.len();
-        if size < HEADER_LEN + MAC_LEN {
+        let (header, ct_start, body_end) = self.stage1_header(lane, buf)?;
+        let flags = header.flags;
+        let seq = header.seq;
+        if wire::FrameFlags::has_payload(flags) {
+            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(&buf[body_end..body_end + PAYLOAD_MAC_LEN])
+            else {
+                self.fail();
+                return Err(Closed);
+            };
+            if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
+                self.fail();
+                return Err(Closed);
+            }
+            if decrypt_inline
+                && crypt_body(
+                    &self.recv_keys[lane as usize],
+                    seq,
+                    header.typ,
+                    &mut buf[ct_start..body_end],
+                )
+                .is_err()
+            {
+                self.fail();
+                return Err(Closed);
+            }
+        }
+        self.recv_window[lane as usize].commit(seq);
+        match Verified::new_verified(header, buf) {
+            Ok(verified) => Ok(verified),
+            Err(_) => {
+                self.fail();
+                Err(Closed)
+            }
+        }
+    }
+
+    /// Stage 1 of the ingress: bound, header MAC, header rules, replay check
+    /// and TLV parse, all before any payload buffer is allocated (RFC §4.4).
+    pub fn verify_header_stage<'a>(
+        &mut self,
+        lane: MeshLane,
+        prefix: &'a [u8],
+    ) -> core::result::Result<StagedHeader<'a>, Closed> {
+        if !self.authenticated {
+            return Err(Closed);
+        }
+        if prefix.len() < HEADER_LEN {
             self.fail();
             return Err(Closed);
         }
-
-        // Verify before acting on any field but Size (D-07).
-        let mut mac = self.recv_keys.mac();
-        mac.update(&buf[..size - MAC_LEN]);
-        let Ok(tag) = <[u8; MAC_LEN]>::try_from(&buf[size - MAC_LEN..]) else {
+        let Ok(size_prefix) = <[u8; 4]>::try_from(&prefix[..4]) else {
             self.fail();
             return Err(Closed);
         };
-        if mac.verify(&tag).is_err() {
+        let Ok(size) = frame_size(&size_prefix, self.config.msize) else {
             self.fail();
             return Err(Closed);
-        }
-
-        // Only now read the header, and check the sequence number before any
-        // other field is used: a repeat, a skip or an earlier value is a
-        // protocol error, and P7 says it closes the connection (WIRE-04).
-        let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
+        };
+        let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&prefix[..HEADER_LEN]) else {
             self.fail();
             return Err(Closed);
         };
         let header = Header::decode(header_bytes);
-        let seq = header.seq;
-        if seq != self.recv_seq {
+        let ext_len = header.ext_len as usize;
+        let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
+            self.fail();
+            return Err(Closed);
+        };
+        let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
+            self.fail();
+            return Err(Closed);
+        };
+        if prefix.len() < ct_start {
             self.fail();
             return Err(Closed);
         }
@@ -904,12 +1044,96 @@ impl Session {
             self.fail();
             return Err(Closed);
         }
-
-        let Some(tlv_end) = HEADER_LEN.checked_add(header.ext_len as usize) else {
+        if self.recv_window[lane as usize]
+            .check(header.seq, self.semantics[lane as usize])
+            .is_err()
+        {
+            self.fail();
+            return Err(Closed);
+        }
+        let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&prefix[hdr_end..ct_start]) else {
             self.fail();
             return Err(Closed);
         };
-        let Some(tlv_area) = buf.get(HEADER_LEN..tlv_end) else {
+        if self.recv_keys[lane as usize]
+            .verify_header_mac(&prefix[..hdr_end], &header_mac)
+            .is_err()
+        {
+            self.fail();
+            return Err(Closed);
+        }
+        let Some(tlv_area) = prefix.get(HEADER_LEN..hdr_end) else {
+            self.fail();
+            return Err(Closed);
+        };
+        let Ok(extensions) = tlv::parse(header.ext_mask, tlv_area) else {
+            self.fail();
+            return Err(Closed);
+        };
+        let body_len = if wire::FrameFlags::has_payload(header.flags) {
+            size.checked_sub(ct_start + PAYLOAD_MAC_LEN).ok_or(Closed).map_err(|_| {
+                self.fail();
+                Closed
+            })?
+        } else {
+            0
+        };
+        Ok(StagedHeader { header, extensions, body_offset: ct_start, body_len })
+    }
+
+    /// Stage 1 shared by `open_lane`: the same checks, with the TLV value
+    /// dropped so the caller can mutate the packet.
+    fn stage1_header(
+        &mut self,
+        lane: MeshLane,
+        buf: &[u8],
+    ) -> core::result::Result<(Header, usize, usize), Closed> {
+        let size = buf.len();
+        if size < MIN_PACKET_LEN {
+            self.fail();
+            return Err(Closed);
+        }
+        let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
+            self.fail();
+            return Err(Closed);
+        };
+        let header = Header::decode(header_bytes);
+        let ext_len = header.ext_len as usize;
+        let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
+            self.fail();
+            return Err(Closed);
+        };
+        let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
+            self.fail();
+            return Err(Closed);
+        };
+        if size < ct_start {
+            self.fail();
+            return Err(Closed);
+        }
+        if check_header(&header, size).is_err() {
+            self.fail();
+            return Err(Closed);
+        }
+        if self.recv_window[lane as usize]
+            .check(header.seq, self.semantics[lane as usize])
+            .is_err()
+        {
+            self.fail();
+            return Err(Closed);
+        }
+        let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&buf[hdr_end..ct_start]) else {
+            self.fail();
+            return Err(Closed);
+        };
+        if self.recv_keys[lane as usize]
+            .verify_header_mac(&buf[..hdr_end], &header_mac)
+            .is_err()
+        {
+            self.fail();
+            return Err(Closed);
+        }
+        let Some(tlv_area) = buf.get(HEADER_LEN..hdr_end) else {
             self.fail();
             return Err(Closed);
         };
@@ -917,33 +1141,37 @@ impl Session {
             self.fail();
             return Err(Closed);
         }
-
-        let body_end = size - MAC_LEN;
-        if tlv_end > body_end {
+        let has_payload = wire::FrameFlags::has_payload(header.flags);
+        let Some(body_end) = (if has_payload {
+            size.checked_sub(PAYLOAD_MAC_LEN)
+        } else {
+            Some(ct_start)
+        }) else {
             self.fail();
             return Err(Closed);
-        }
-        if crypt_body(
-            &self.recv_keys,
-            seq,
-            header.typ,
-            &mut buf[tlv_end..body_end],
-        )
-        .is_err()
-        {
-            self.fail();
-            return Err(Closed);
-        }
-
-        let verified = match Verified::new_verified(header, buf) {
-            Ok(verified) => verified,
-            Err(_) => {
-                self.fail();
-                return Err(Closed);
-            }
         };
-        self.recv_seq = seq.wrapping_add(1);
-        Ok(verified)
+        if body_end < ct_start {
+            self.fail();
+            return Err(Closed);
+        }
+        Ok((header, ct_start, body_end))
+    }
+
+    /// Decrypt one 4 KiB DMA page of a BulkPage frame at ChaCha20 counter
+    /// `1 + 64 * page_idx` (RFC §9.1; DIST-16's lazy path in 06-14).
+    pub fn decrypt_single_dma_page(
+        &self,
+        lane: MeshLane,
+        packet_seq_nonce: u64,
+        page_idx: u32,
+        frame: &mut [u8; PAGE_LEN],
+    ) -> crate::Result<()> {
+        let counter = 1u32
+            .checked_add(64u32.checked_mul(page_idx).ok_or("chan: DMA page index overflows")?)
+            .ok_or("chan: DMA block counter overflows")?;
+        self.recv_keys[lane as usize]
+            .keystream(packet_seq_nonce, counter, frame)
+            .map_err(|_| "chan: DMA keystream counter overflow")
     }
 
     /// Frame a received packet from its 4-byte `Size` prefix (WIRE-03).
@@ -997,8 +1225,10 @@ impl Session {
         // zeroized directly (D-15, D-21).  The re-key state's pending and
         // superseded keys join the same path.
         self.send.fail();
-        self.recv_keys.zeroize();
-        self.recv_seq = 0;
+        for lane in self.recv_keys.iter_mut() {
+            lane.zeroize();
+        }
+        self.recv_window = [ReplayWindow::new(); MeshLane::COUNT];
         self.rekey.fail();
     }
 
@@ -1022,7 +1252,9 @@ impl Session {
     /// exists so an orderly teardown can be checked (D-15).  The send keys are
     /// read through the per-direction lock (D-21).
     pub fn keys_zeroized(&self) -> bool {
-        self.send.keys_zeroized() && self.recv_keys.is_zeroized() && self.rekey.keys_zeroized()
+        self.send.keys_zeroized()
+            && self.recv_keys.iter().all(LaneKeys::is_zeroized)
+            && self.rekey.keys_zeroized()
     }
 
     /// Whether the in-band exchange secret and the seam's output buffer are
@@ -1066,7 +1298,7 @@ impl Session {
         } else {
             match &self.rekey.recv_superseded {
                 None => Superseded::None,
-                Some(keys) if keys.is_zeroized() => Superseded::Zeroized,
+                Some(keys) if keys.iter().all(LaneKeys::is_zeroized) => Superseded::Zeroized,
                 Some(_) => Superseded::Held,
             }
         }
@@ -1312,9 +1544,11 @@ impl Session {
         let old = core::mem::replace(&mut self.recv_keys, new_keys);
         self.rekey.recv_superseded = Some(old);
         if let Some(keys) = &mut self.rekey.recv_superseded {
-            keys.zeroize();
+            for lane in keys.iter_mut() {
+                lane.zeroize();
+            }
         }
-        self.recv_seq = 0;
+        self.recv_window = [ReplayWindow::new(); MeshLane::COUNT];
         self.send_ack(generation, packets)
     }
 
@@ -1328,7 +1562,7 @@ impl Session {
         // The confirm is made under the new receive-direction MAC key: sealing
         // the ACK under the other direction's keys proves nothing about the
         // new ones (D-20 step 2, P3).
-        let confirm = self.recv_keys.rekey_confirm(generation);
+        let confirm = self.recv_keys[MeshLane::Control as usize].rekey_confirm(generation);
         let ack = match self.send_direction {
             Direction::ClientToServer => msg::Msg::Trekey {
                 kind: msg::REKEY_ACK,
@@ -1417,7 +1651,9 @@ impl Session {
             }
         };
         self.absorb_frame(&frame);
-        let packet = self.send.seal_single(typ, tag, [0u8; 8], &Exts::default(), &body)?;
+        let packet =
+            self.send
+                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body)?;
         packets.push(packet);
         Ok(())
     }
@@ -1434,7 +1670,9 @@ impl Session {
             return Err(Closed);
         }
         let (typ, tag) = self.control_type_tag();
-        let packet = self.send.seal_single(typ, tag, [0u8; 8], &Exts::default(), &body)?;
+        let packet =
+            self.send
+                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body)?;
         packets.push(packet);
         Ok(())
     }
@@ -1642,7 +1880,7 @@ impl Session {
         };
         let hash = transcript.hash();
         let next = self.generation.saturating_add(1);
-        let keys = session::derive(&secret, &hash, next);
+        let keys = lane::derive_lanes(&secret, &hash, next);
         self.rekey.pending[0] = Some(keys.c2s);
         self.rekey.pending[1] = Some(keys.s2c);
         self.generation = next;
@@ -1733,7 +1971,7 @@ const PAGE_BLOCKS: usize = PAGE_LEN / 64;
 ///
 /// Parameters encrypt from block counter 0; data page `i` from `1 + 64 * i`,
 /// so one page decrypts on its own.  Decryption is the same XOR.
-fn crypt_body(keys: &DirectionKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate::Result<()> {
+fn crypt_body(keys: &LaneKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate::Result<()> {
     let Some(layout) = msg::data_layout(typ, body) else {
         return keys
             .keystream(seq, 0, body)
@@ -1762,14 +2000,11 @@ fn crypt_body(keys: &DirectionKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate
 // compile and pass unchanged (the session engine above is their successor).
 // ---------------------------------------------------------------------------
 
-/// Seal one packet: header, encrypted body, MAC (D-06, D-07, P5).
+/// Seal one Control-lane packet: header, Header MAC, encrypted body,
+/// Payload MAC (RFC §4.2, P5).
 ///
-/// The header is written field by field at the pinned offsets, the body is
-/// encrypted in place through [`crypt_body`] — parameters from ChaCha20 block
-/// counter 0 and data page `i` from `1 + 64 * i`, the same placement
-/// [`Session::seal`] uses — and the MAC covers the one contiguous slice
-/// `[0, size - MAC_LEN)` and is appended last.  It is the tracer's thin path
-/// beside `Session` (WR-03).
+/// The tracer's thin path beside [`Session`]: it holds a `DirectionKeys` and
+/// no session state, and always uses lane Control's derivation.
 pub fn seal_packet(
     keys: &DirectionKeys,
     seq: u64,
@@ -1778,75 +2013,88 @@ pub fn seal_packet(
     fid_handle: [u8; 8],
     body: &[u8],
 ) -> crate::Result<Vec<u8>> {
-    // No TLV area travels in this plan, and no negotiated msize is known at
-    // this layer, so only the 32-bit `Size` bound applies here.
+    let lane_keys = LaneKeys::from_direction(keys.clone());
     let size = packet_len(0, body.len(), u32::MAX)? as usize;
-    let header = Header {
+    let has_payload = !body.is_empty();
+    let mut header = Header {
         size: size as u32,
         typ,
         tag,
-        pad: 0,
+        flags: 0,
         fid_handle,
         seq,
         ext_mask: 0,
         ext_len: 0,
     };
+    if has_payload {
+        header.flags |= wire::FrameFlags::HAS_PAYLOAD;
+        if msg::data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len()) {
+            header.flags |= wire::FrameFlags::PAGE_ALIGNED;
+        }
+    }
+    let ct_start = HEADER_LEN + HEADER_MAC_LEN;
+    let body_end = ct_start + body.len();
     let mut packet = alloc::vec![0u8; size];
     header.encode((&mut packet[..HEADER_LEN]).try_into().expect("the header slice is 28 bytes"));
-    packet[HEADER_LEN..HEADER_LEN + body.len()].copy_from_slice(body);
-
-    crypt_body(keys, seq, typ, &mut packet[HEADER_LEN..HEADER_LEN + body.len()])?;
-
-    let mut mac = keys.mac();
-    mac.update(&packet[..size - MAC_LEN]);
-    let tag_bytes = mac.finalize();
-    packet[size - MAC_LEN..].copy_from_slice(&tag_bytes);
+    let header_mac = lane_keys.header_mac(&packet[..HEADER_LEN]);
+    packet[HEADER_LEN..ct_start].copy_from_slice(&header_mac);
+    packet[ct_start..body_end].copy_from_slice(body);
+    crypt_body(&lane_keys, seq, typ, &mut packet[ct_start..body_end])?;
+    if has_payload {
+        let payload_mac = lane_keys.payload_mac(&packet[..body_end]);
+        packet[body_end..size].copy_from_slice(&payload_mac);
+    }
     Ok(packet)
 }
 
-/// Open one packet: bounds, MAC, sequence, header rules, then decrypt
-/// (D-07, WIRE-03, P5).
-///
-/// `Size` is the only field read before the MAC verifies, and only to bound
-/// the packet; every other field is acted on only after verification
-/// (T-04-11, T-04-12).  The body is decrypted through [`crypt_body`], the same
-/// P5 placement [`Session::open`] uses, and the returned body is the decrypted
-/// plaintext.  It is the tracer's thin path beside `Session` (WR-03).
+/// Open one Control-lane packet: bounds, Header MAC, header rules, sequence,
+/// Payload MAC and then decrypt (RFC §4.4, P5).
 pub fn open_packet(
     keys: &DirectionKeys,
     expected_seq: u64,
     msize: u32,
     packet: &[u8],
 ) -> crate::Result<(u8, u16, [u8; 8], Vec<u8>)> {
-    // The receive path decrypts in place and the public signature is
-    // read-only (the tracer passes a shared slice), so one copy is made
-    // here.  It is not a second parse: `Unverified::new` applies the bounds
-    // to the copy first, exactly as `frame_one` does for plain 9P.
+    let lane_keys = LaneKeys::from_direction(keys.clone());
     let mut buf = packet.to_vec();
     let unverified = Unverified::new(&mut buf, msize)?;
     let size = unverified.len();
-
-    // Verify before acting on any field but Size (D-07).
-    let mut mac = keys.mac();
-    mac.update(&buf[..size - MAC_LEN]);
-    let tag: [u8; MAC_LEN] =
-        buf[size - MAC_LEN..].try_into().expect("the tag slice is exactly MAC_LEN bytes");
-    mac.verify(&tag).map_err(|_| "chan: packet MAC does not verify")?;
-
-    // Only now read the header, check every field, and compare the sequence
-    // number (RESEARCH Pattern 2 steps 3 and 4; WIRE-04).
     let header = Header::decode(
         (&buf[..HEADER_LEN]).try_into().expect("the header slice is exactly HEADER_LEN bytes"),
     );
+    let hdr_end = HEADER_LEN + header.ext_len as usize;
+    let ct_start = hdr_end + HEADER_MAC_LEN;
+    if size < ct_start {
+        return Err("chan: packet below its header MAC");
+    }
+    let header_mac: [u8; HEADER_MAC_LEN] = buf[hdr_end..ct_start]
+        .try_into()
+        .expect("the header MAC slice is exactly 16 bytes");
+    lane_keys
+        .verify_header_mac(&buf[..hdr_end], &header_mac)
+        .map_err(|_| "chan: Header MAC does not verify")?;
     if header.seq != expected_seq {
         return Err("chan: unexpected sequence number");
     }
     check_header(&header, size)?;
-
-    // Decrypt the body only: the TLV area travels cleartext and is covered by
-    // the MAC.  Then hand the split packet to the decoder (WIRE-03).
-    let body_start = HEADER_LEN + header.ext_len as usize;
-    crypt_body(keys, header.seq, header.typ, &mut buf[body_start..size - MAC_LEN])?;
+    let has_payload = wire::FrameFlags::has_payload(header.flags);
+    let body_end = if has_payload {
+        size.checked_sub(PAYLOAD_MAC_LEN).ok_or("chan: payload frame below its MAC")?
+    } else {
+        ct_start
+    };
+    if body_end < ct_start {
+        return Err("chan: packet below its structural length");
+    }
+    if has_payload {
+        let payload_mac: [u8; PAYLOAD_MAC_LEN] = buf[body_end..size]
+            .try_into()
+            .expect("the payload MAC slice is exactly 32 bytes");
+        lane_keys
+            .verify_payload_mac(&buf[..body_end], &payload_mac)
+            .map_err(|_| "chan: Payload MAC does not verify")?;
+    }
+    crypt_body(&lane_keys, header.seq, header.typ, &mut buf[ct_start..body_end])?;
     let verified = Verified::new_verified(header, &buf)?;
     Ok((header.typ, header.tag, header.fid_handle, verified.body().to_vec()))
 }
