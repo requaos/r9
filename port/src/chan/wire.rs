@@ -15,8 +15,10 @@
 //! module stays inside `port`'s per-module forbid.
 
 use super::{
-    EXT_KNOWN, EXT_STATELESS_CAP, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN, OFF_EXTLEN, OFF_EXTMASK,
-    OFF_FIDHANDLE, OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
+    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_STATELESS_CAP, HEADER_LEN,
+    HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG, OFF_EXTLEN,
+    OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
+    PAYLOAD_MAC_LEN,
 };
 
 /// The fixed 28-byte envelope header (D-06).
@@ -35,8 +37,8 @@ pub struct Header {
     pub typ: u8,
     /// The 9P tag, little-endian.
     pub tag: u16,
-    /// Must be zero (D-06).
-    pub pad: u8,
+    /// The authenticated `FrameFlags` byte (RFC §4.3; Phase 4's `Pad`).
+    pub flags: u8,
     /// The 8-byte handle field.
     pub fid_handle: [u8; 8],
     /// The per-direction sequence number.
@@ -53,7 +55,7 @@ impl Header {
         out[OFF_SIZE..OFF_SIZE + 4].copy_from_slice(&self.size.to_le_bytes());
         out[OFF_TYPE] = self.typ;
         out[OFF_TAG..OFF_TAG + 2].copy_from_slice(&self.tag.to_le_bytes());
-        out[OFF_PAD] = self.pad;
+        out[OFF_FLAGS] = self.flags;
         out[OFF_FIDHANDLE..OFF_FIDHANDLE + 8].copy_from_slice(&self.fid_handle);
         out[OFF_SEQ..OFF_SEQ + 8].copy_from_slice(&self.seq.to_le_bytes());
         out[OFF_EXTMASK..OFF_EXTMASK + 2].copy_from_slice(&self.ext_mask.to_le_bytes());
@@ -71,7 +73,7 @@ impl Header {
             tag: u16::from_le_bytes(
                 bytes[OFF_TAG..OFF_TAG + 2].try_into().expect("the Tag slice is 2 bytes"),
             ),
-            pad: bytes[OFF_PAD],
+            flags: bytes[OFF_FLAGS],
             fid_handle: bytes[OFF_FIDHANDLE..OFF_FIDHANDLE + 8]
                 .try_into()
                 .expect("the FidHandle slice is 8 bytes"),
@@ -90,9 +92,10 @@ impl Header {
 
 /// Bound a claimed `Size` before any body byte is read (T-04-11).
 ///
-/// The lower bound is [`MIN_PACKET_LEN`] (60) — the header plus the MAC with
-/// an empty body — and the upper bound is the negotiated msize.  `frame_one`
-/// in `devmnt` applies the same discipline with its plain-9P lower bound.
+/// The lower bound is [`MIN_PACKET_LEN`] (44) — the header plus the 16-byte
+/// Header MAC with an empty body — and the upper bound is the negotiated
+/// msize, itself capped at [`MAX_MSIZE_CEILING`] (RFC §4.3).  `frame_one` in
+/// `devmnt` applies the same discipline with its plain-9P lower bound.
 pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
     if msize < MIN_PACKET_LEN as u32 {
         return Err("chan: negotiated msize below the minimum packet");
@@ -101,7 +104,8 @@ pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
     if (size as usize) < MIN_PACKET_LEN {
         return Err("chan: runt packet");
     }
-    if size > msize {
+    let cap = msize.min(MAX_MSIZE_CEILING);
+    if size > cap {
         return Err("chan: packet exceeds negotiated msize");
     }
     Ok(size as usize)
@@ -116,11 +120,13 @@ pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
 pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<u32> {
     let total = HEADER_LEN
         .checked_add(tlv_len)
+        .and_then(|n| n.checked_add(HEADER_MAC_LEN))
         .and_then(|n| n.checked_add(body_len))
-        .and_then(|n| n.checked_add(MAC_LEN))
+        .and_then(|n| n.checked_add(if body_len > 0 { PAYLOAD_MAC_LEN } else { 0 }))
         .ok_or("chan: packet length overflows usize")?;
     let size = u32::try_from(total).map_err(|_| "chan: packet exceeds the 32-bit size field")?;
-    if size > msize {
+    let cap = msize.min(MAX_MSIZE_CEILING);
+    if size > cap {
         return Err("chan: packet exceeds negotiated msize");
     }
     Ok(size)
@@ -323,18 +329,26 @@ impl<'a> Verified<'a> {
     /// value that came off the wire.
     pub(crate) fn new_verified(header: Header, packet: &'a [u8]) -> crate::Result<Verified<'a>> {
         let size = header.size as usize;
-        if size < MAC_LEN {
-            return Err("chan: verified packet length below the MAC length");
+        if size < HEADER_LEN + HEADER_MAC_LEN {
+            return Err("chan: verified packet length below the header MAC");
         }
         let tlv_end = HEADER_LEN
             .checked_add(header.ext_len as usize)
             .ok_or("chan: TLV area length overflows usize")?;
-        let body_end = size - MAC_LEN;
+        let body_start = tlv_end
+            .checked_add(HEADER_MAC_LEN)
+            .ok_or("chan: body offset overflows usize")?;
+        let has_payload = (header.flags & FrameFlags::HAS_PAYLOAD) != 0;
+        let body_end = if has_payload {
+            size.checked_sub(PAYLOAD_MAC_LEN).ok_or("chan: payload frame below its MAC")?
+        } else {
+            body_start
+        };
         let Some(tlvs) = packet.get(HEADER_LEN..tlv_end) else {
             return Err("chan: TLV area runs past the packet");
         };
-        let Some(body) = packet.get(tlv_end..body_end) else {
-            return Err("chan: TLV area runs past the packet");
+        let Some(body) = packet.get(body_start..body_end) else {
+            return Err("chan: body runs past the packet");
         };
         Ok(Verified { header, tlvs, body })
     }
@@ -362,14 +376,38 @@ impl<'a> Verified<'a> {
 /// the MAC.  Any failure here is a protocol error: both ends agreed the exact
 /// dialect string, so there is nothing to skip gracefully.
 pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
-    if header.pad != 0 {
-        return Err("chan: nonzero Pad");
-    }
+    FrameFlags::validate(header.flags)?;
     if opcode_name(header.typ).is_none() {
         return Err("chan: unknown opcode");
     }
-    if header.ext_mask & !EXT_KNOWN != 0 {
-        return Err("chan: ExtMask bit outside EXT_KNOWN");
+    if header.tag == 0 {
+        return Err("chan: tag 0 is not a valid correlation identifier");
+    }
+    if header.tag == NOTAG
+        && !matches!(
+            header.typ,
+            TVERSION
+                | RVERSION
+                | TAUTH
+                | RAUTH
+                | TREAD
+                | RREAD
+                | TWRITE
+                | RWRITE
+                | TREKEY
+                | RREKEY
+                | TSTREAM
+                | RSTREAM
+                | TCOMPOUND
+                | RCOMPOUND
+        )
+    {
+        return Err("chan: NOTAG on an opcode outside version/re-key exchange space");
+    }
+    // The mandatory zone fails closed on an unknown bit; the advisory zone may
+    // carry records this receiver does not know (RFC §4.5).
+    if header.ext_mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
+        return Err("chan: ExtMask unknown mandatory bit");
     }
     let ext_len = header.ext_len as usize;
     if header.ext_mask == 0 && ext_len != 0 {
@@ -381,9 +419,13 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
     if !ext_len.is_multiple_of(8) {
         return Err("chan: TLV area length is not a multiple of 8");
     }
-    let tlv_end = HEADER_LEN + ext_len;
-    if packet_len < MAC_LEN || tlv_end > packet_len - MAC_LEN {
-        return Err("chan: TLV area runs past the packet");
+    let has_payload = FrameFlags::has_payload(header.flags);
+    let min_len = HEADER_LEN
+        + ext_len
+        + HEADER_MAC_LEN
+        + if has_payload { PAYLOAD_MAC_LEN } else { 0 };
+    if packet_len < min_len {
+        return Err("chan: packet below its structural length");
     }
     // D-12: the capability bit is the discriminator between the two handle
     // kinds, and a stateful handle is never all zero because its generation
@@ -392,4 +434,106 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
         return Err("chan: capability bit with a nonzero header handle");
     }
     Ok(())
+}
+
+/// The authenticated flags at byte 7 (RFC §4.3).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameFlags(pub u8);
+
+impl FrameFlags {
+    /// The ciphertext body is a parameter block plus whole 4 KiB pages.
+    pub const PAGE_ALIGNED: u8 = 1 << 0;
+    /// The frame carries a non-empty ciphertext body and a Payload MAC.
+    pub const HAS_PAYLOAD: u8 = 1 << 1;
+    /// The caller mounted with `MNT_MESH_SOFT` semantics.
+    pub const SOFT_MOUNT: u8 = 1 << 2;
+    /// The frame is sealed in-band re-key traffic.
+    pub const REKEY_EXCHANGE: u8 = 1 << 3;
+    /// Every bit this dialect knows.
+    pub const KNOWN: u8 = Self::PAGE_ALIGNED | Self::HAS_PAYLOAD | Self::SOFT_MOUNT | Self::REKEY_EXCHANGE;
+
+    /// Validate the flag byte: unknown bits and PAGE_ALIGNED without a payload
+    /// are refused (RFC §4.3).
+    pub fn validate(flags: u8) -> crate::Result<()> {
+        if flags & !(Self::PAGE_ALIGNED | Self::HAS_PAYLOAD | Self::SOFT_MOUNT | Self::REKEY_EXCHANGE)
+            != 0
+        {
+            return Err("chan: unknown FrameFlags bit");
+        }
+        if flags & Self::PAGE_ALIGNED != 0 && flags & Self::HAS_PAYLOAD == 0 {
+            return Err("chan: PAGE_ALIGNED without HAS_PAYLOAD");
+        }
+        Ok(())
+    }
+
+    /// Whether the flags carry a payload.
+    pub const fn has_payload(flags: u8) -> bool {
+        flags & Self::HAS_PAYLOAD != 0
+    }
+
+    /// Whether the payload is page-aligned.
+    pub const fn is_page_aligned(flags: u8) -> bool {
+        flags & Self::PAGE_ALIGNED != 0
+    }
+}
+
+/// The optional 40-byte mesh overlay routing shim (RFC §4.1).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MeshRouteHeader {
+    /// `BLAKE3_128("r9 mesh node id" || pub_dst)`.
+    pub dst_node: [u8; 16],
+    /// `BLAKE3_128("r9 mesh node id" || pub_src)`.
+    pub src_node: [u8; 16],
+    /// The enclosed frame's byte length.
+    pub payload_len_le: [u8; 4],
+    /// A route / key-generation hint.
+    pub path_epoch_le: [u8; 2],
+    /// The lane: 0 Control, 1 Metadata, 2 BulkPage.
+    pub lane: u8,
+    /// Decremented per hop; a zero hop limit is dropped.
+    pub hop_limit: u8,
+}
+
+impl MeshRouteHeader {
+    /// The 40-byte wire form.
+    pub fn to_bytes(&self) -> [u8; MESH_ROUTE_HDR_LEN] {
+        let mut out = [0u8; MESH_ROUTE_HDR_LEN];
+        out[0..16].copy_from_slice(&self.dst_node);
+        out[16..32].copy_from_slice(&self.src_node);
+        out[32..36].copy_from_slice(&self.payload_len_le);
+        out[36..38].copy_from_slice(&self.path_epoch_le);
+        out[38] = self.lane;
+        out[39] = self.hop_limit;
+        out
+    }
+
+    /// Decode the 40-byte wire form; an unknown lane or zero hop limit is
+    /// refused (RFC §4.1).
+    pub fn from_bytes(buf: &[u8]) -> crate::Result<MeshRouteHeader> {
+        if buf.len() < MESH_ROUTE_HDR_LEN {
+            return Err("chan: truncated MeshRouteHeader");
+        }
+        if crypto::lane::MeshLane::from_u8(buf[38]).is_none() {
+            return Err("chan: MeshRouteHeader lane outside 0..=2");
+        }
+        if buf[39] == 0 {
+            return Err("chan: MeshRouteHeader hop limit 0");
+        }
+        let mut dst_node = [0u8; 16];
+        let mut src_node = [0u8; 16];
+        let mut payload_len_le = [0u8; 4];
+        let mut path_epoch_le = [0u8; 2];
+        dst_node.copy_from_slice(&buf[0..16]);
+        src_node.copy_from_slice(&buf[16..32]);
+        payload_len_le.copy_from_slice(&buf[32..36]);
+        path_epoch_le.copy_from_slice(&buf[36..38]);
+        Ok(MeshRouteHeader {
+            dst_node,
+            src_node,
+            payload_len_le,
+            path_epoch_le,
+            lane: buf[38],
+            hop_limit: buf[39],
+        })
+    }
 }

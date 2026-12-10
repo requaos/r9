@@ -18,8 +18,9 @@ use port::dat::Qid;
 #[test]
 fn aead_wire_header_offsets_and_length() {
     assert_eq!(HEADER_LEN, 28, "the header is 28 bytes, not 24 (D-06, Pitfall 1)");
-    assert_eq!(MAC_LEN, 32, "the packet MAC is 32 bytes (D-01)");
-    assert_eq!(MIN_PACKET_LEN, 60, "an empty packet is the header plus the MAC");
+    assert_eq!(MAC_LEN, 32, "the Payload MAC is 32 bytes (RFC §4.2)");
+    assert_eq!(port::chan::HEADER_MAC_LEN, 16, "the Header MAC is 16 bytes");
+    assert_eq!(MIN_PACKET_LEN, 44, "an empty packet is the header plus the Header MAC");
     assert_eq!(
         [OFF_SIZE, OFF_TYPE, OFF_TAG, OFF_PAD, OFF_FIDHANDLE, OFF_SEQ, OFF_EXTMASK, OFF_EXTLEN],
         [0, 4, 5, 7, 8, 16, 24, 26],
@@ -33,10 +34,10 @@ fn aead_wire_header_hand_vector_decodes() {
     // swapped offset cannot pass.  Size 0x3C (60), Type 118, Tag 0x1234,
     // Pad 0, handle 01..08, sequence 0x1122334455667788, mask 0, TLV 0.
     let bytes: [u8; HEADER_LEN] = [
-        0x3C, 0x00, 0x00, 0x00, // Size = 0x0000003C
+        0x2C, 0x00, 0x00, 0x00, // Size = 0x0000002C
         118, // Type
         0x34, 0x12, // Tag = 0x1234, little-endian
-        0x00, // Pad
+        0x00, // FrameFlags
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // FidHandle
         0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // SeqNonce = 0x1122334455667788
         0x00, 0x00, // ExtMask
@@ -44,10 +45,10 @@ fn aead_wire_header_hand_vector_decodes() {
     ];
 
     let header = Header::decode(&bytes);
-    assert_eq!(header.size, 0x0000_003C, "Size decodes little-endian from offset 0");
+    assert_eq!(header.size, 0x0000_002C, "Size decodes little-endian from offset 0");
     assert_eq!(header.typ, 118, "Type decodes from offset 4");
     assert_eq!(header.tag, 0x1234, "Tag decodes little-endian from offset 5");
-    assert_eq!(header.pad, 0, "Pad decodes from offset 7");
+    assert_eq!(header.flags, 0, "FrameFlags decodes from offset 7");
     assert_eq!(header.fid_handle, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08], "FidHandle is 8 bytes at offset 8");
     assert_eq!(header.seq, 0x1122_3344_5566_7788, "SeqNonce decodes little-endian from offset 16");
     assert_eq!(header.ext_mask, 0, "ExtMask decodes from offset 24");
@@ -65,7 +66,7 @@ fn aead_wire_header_roundtrip() {
             size: 0,
             typ: 0,
             tag: 0,
-            pad: 0,
+            flags: 0,
             fid_handle: [0u8; 8],
             seq: 0,
             ext_mask: 0,
@@ -75,7 +76,7 @@ fn aead_wire_header_roundtrip() {
             size: u32::MAX,
             typ: u8::MAX,
             tag: u16::MAX,
-            pad: u8::MAX,
+            flags: u8::MAX,
             fid_handle: [0xFF; 8],
             seq: u64::MAX,
             ext_mask: u16::MAX,
@@ -85,7 +86,7 @@ fn aead_wire_header_roundtrip() {
             size: 60,
             typ: 118,
             tag: 0x1234,
-            pad: 0,
+            flags: 0,
             fid_handle: [1, 2, 3, 4, 5, 6, 7, 8],
             seq: 0x1122_3344_5566_7788,
             ext_mask: 0,
@@ -105,11 +106,11 @@ fn aead_wire_header_size_bounds() {
     let msize = 8192u32;
     let claimed = |n: u32| n.to_le_bytes();
 
-    assert!(wire::frame_size(&claimed(59), msize).is_err(), "a claimed Size of 59 is a runt packet");
+    assert!(wire::frame_size(&claimed(43), msize).is_err(), "a claimed Size of 43 is a runt packet");
     assert_eq!(
-        wire::frame_size(&claimed(60), msize).expect("60 is the empty packet"),
-        60,
-        "60 bytes (header plus MAC, empty body) is accepted"
+        wire::frame_size(&claimed(44), msize).expect("44 is the empty packet"),
+        44,
+        "44 bytes (header plus Header MAC, empty body) is accepted"
     );
     assert_eq!(
         wire::frame_size(&claimed(msize), msize).expect("Size equal to msize is accepted"),
@@ -118,7 +119,7 @@ fn aead_wire_header_size_bounds() {
     );
     assert!(wire::frame_size(&claimed(msize + 1), msize).is_err(), "msize plus 1 is rejected");
     assert!(
-        wire::frame_size(&claimed(60), 59).is_err(),
+        wire::frame_size(&claimed(44), 43).is_err(),
         "an msize below the minimum packet is rejected"
     );
 }
@@ -128,21 +129,21 @@ fn aead_wire_header_empty_tlv_and_body() {
     let msize = 8192u32;
     assert_eq!(
         wire::packet_len(0, 0, msize).expect("an empty packet fits any real msize"),
-        60,
-        "a zero-length TLV area and a zero-length body encode to exactly 60 bytes"
+        44,
+        "a zero-length TLV area and a zero-length body encode to exactly 44 bytes"
     );
 
-    let mut bytes = [0u8; 60];
-    bytes[..4].copy_from_slice(&60u32.to_le_bytes());
+    let mut bytes = [0u8; 44];
+    bytes[..4].copy_from_slice(&44u32.to_le_bytes());
     let prefix: [u8; 4] = bytes[..4].try_into().expect("the first four bytes are Size");
-    assert_eq!(wire::frame_size(&prefix, msize), Ok(60), "the empty packet frames at 60 bytes");
+    assert_eq!(wire::frame_size(&prefix, msize), Ok(44), "the empty packet frames at 44 bytes");
 
     let header = Header::decode((&bytes[..HEADER_LEN]).try_into().expect("the first 28 bytes"));
     let tlv_start = HEADER_LEN;
     let tlv_end = tlv_start + header.ext_len as usize;
-    let body_end = 60 - MAC_LEN;
+    let body_start = tlv_end + port::chan::HEADER_MAC_LEN;
     assert_eq!(&bytes[tlv_start..tlv_end], &[] as &[u8], "the TLV area is empty");
-    assert_eq!(&bytes[tlv_end..body_end], &[] as &[u8], "the body is empty");
+    assert_eq!(body_start, bytes.len(), "the header MAC ends the empty frame");
 }
 
 #[test]
@@ -251,55 +252,54 @@ fn aead_wire_registry_rejects_terror_and_gaps() {
 
 #[test]
 fn aead_wire_header_rules_after_verification() {
-    fn h(typ: u8, pad: u8, ext_mask: u16, ext_len: u16, fid_handle: [u8; 8]) -> Header {
-        Header { size: 60, typ, tag: 7, pad, fid_handle, seq: 3, ext_mask, ext_len }
+    fn h(typ: u8, flags: u8, ext_mask: u16, ext_len: u16, fid_handle: [u8; 8]) -> Header {
+        Header { size: 44, typ, tag: 7, flags, fid_handle, seq: 3, ext_mask, ext_len }
     }
 
-    // Accepted: a plain header (a non-zero handle with no capability bit is
-    // legal), and the capability bit with an all-zero handle (D-12).
-    assert!(wire::check_header(&h(118, 0, 0, 0, [9; 8]), 60).is_ok(), "a plain Twrite header is accepted");
+    // Accepted: a plain header, a deadline TLV, an advisory-only mask, and the
+    // capability bit with an all-zero handle (D-12, RFC §4.5).
+    assert!(wire::check_header(&h(118, 0, 0, 0, [9; 8]), 44).is_ok(), "a plain Twrite header is accepted");
     assert!(
-        wire::check_header(&h(118, 0, EXT_DEADLINE, 16, [9; 8]), 76).is_ok(),
+        wire::check_header(&h(118, 0, EXT_DEADLINE, 16, [9; 8]), 60).is_ok(),
         "a deadline TLV of its padded 16 bytes is accepted"
     );
     assert!(
-        wire::check_header(&h(118, 0, EXT_STATELESS_CAP, 32, [0; 8]), 92).is_ok(),
+        wire::check_header(&h(118, 0, 1 << 9, 8, [9; 8]), 52).is_ok(),
+        "an unknown advisory bit is not a structural error"
+    );
+    assert!(
+        wire::check_header(&h(118, 0, EXT_STATELESS_CAP, 40, [0; 8]), 84).is_ok(),
         "the capability bit with an all-zero handle is accepted"
     );
 
-    // Rejected: a non-zero Pad.
-    assert!(wire::check_header(&h(118, 1, 0, 0, [0; 8]), 60).is_err(), "a non-zero Pad is rejected");
+    // Rejected: an unknown FrameFlags bit, or PAGE_ALIGNED without a payload.
+    assert!(wire::check_header(&h(118, 0x80, 0, 0, [0; 8]), 44).is_err(), "an unknown flag bit is rejected");
+    assert!(
+        wire::check_header(&h(118, wire::FrameFlags::PAGE_ALIGNED, 0, 0, [0; 8]), 44).is_err(),
+        "PAGE_ALIGNED without HAS_PAYLOAD is rejected"
+    );
     // Rejected: an unknown or illegal opcode.
-    assert!(wire::check_header(&h(106, 0, 0, 0, [0; 8]), 60).is_err(), "Terror (106) is rejected");
-    assert!(wire::check_header(&h(140, 0, 0, 0, [0; 8]), 60).is_err(), "opcode 140 is rejected");
-    // Rejected: a mask bit outside EXT_KNOWN.
+    assert!(wire::check_header(&h(106, 0, 0, 0, [0; 8]), 44).is_err(), "Terror (106) is rejected");
+    assert!(wire::check_header(&h(140, 0, 0, 0, [0; 8]), 44).is_err(), "opcode 140 is rejected");
+    // Rejected: an unknown mandatory mask bit; allowed: an advisory one.
     assert!(
-        wire::check_header(&h(118, 0, EXT_DEADLINE | 0x0040, 8, [0; 8]), 68).is_err(),
-        "an ExtMask bit outside EXT_KNOWN is rejected"
+        wire::check_header(&h(118, 0, 1 << 6, 8, [0; 8]), 52).is_err(),
+        "an unknown mandatory ExtMask bit fails closed"
     );
-    // Rejected: a TLV length inconsistent with the mask.
+    // Rejected: the capability bit with a nonzero handle.
     assert!(
-        wire::check_header(&h(118, 0, 0, 8, [0; 8]), 68).is_err(),
-        "a non-zero TLV length with a zero mask is rejected"
+        wire::check_header(&h(118, 0, EXT_STATELESS_CAP, 40, [9; 8]), 84).is_err(),
+        "the capability bit requires the all-zero handle"
     );
+    // Rejected: a tag of 0, and NOTAG on an opcode outside version/re-key space.
+    let mut zero_tag = h(118, 0, 0, 0, [0; 8]);
+    zero_tag.tag = 0;
+    assert!(wire::check_header(&zero_tag, 44).is_err(), "tag 0 is invalid");
+    let mut notag = h(104, 0, 0, 0, [0; 8]);
+    notag.tag = port::chan::NOTAG;
     assert!(
-        wire::check_header(&h(118, 0, EXT_DEADLINE, 0, [0; 8]), 60).is_err(),
-        "a zero TLV length with a non-zero mask is rejected"
-    );
-    // Rejected: a TLV area that is not a multiple of 8, or that runs past the
-    // packet.
-    assert!(
-        wire::check_header(&h(118, 0, EXT_STREAM_PRIO, 4, [0; 8]), 64).is_err(),
-        "a TLV area length that is not a multiple of 8 is rejected"
-    );
-    assert!(
-        wire::check_header(&h(118, 0, EXT_DEADLINE, 8, [0; 8]), 60).is_err(),
-        "a TLV area that runs past the packet is rejected"
-    );
-    // Rejected: the capability bit with a non-zero header handle (D-12).
-    assert!(
-        wire::check_header(&h(118, 0, EXT_STATELESS_CAP, 32, [1, 0, 0, 0, 0, 0, 0, 0]), 92).is_err(),
-        "the capability bit with a non-zero header handle is rejected"
+        wire::check_header(&notag, 44).is_err(),
+        "NOTAG is reserved for version and re-key traffic"
     );
 }
 
@@ -1388,4 +1388,32 @@ fn aead_wire_messages_data_split_matches_layout() {
             "opcode {typ} parameters fit one block"
         );
     }
+}
+
+// --- Plan 06-03 (DIST-13): the two-stage frame's lengths -------------------
+
+/// The smallest complete frame is the 28-byte header plus the 16-byte Header
+/// MAC; a payload frame adds its body and the 32-byte Payload MAC (RFC §4.2).
+#[test]
+fn aead_wire_two_stage_frame_lengths() {
+    assert_eq!(
+        wire::packet_len(0, 0, 8192).expect("an empty frame fits"),
+        44,
+        "an empty frame is 28 header + 16 header MAC bytes"
+    );
+    let claimed = |size: u32| size.to_le_bytes();
+    assert_eq!(
+        wire::frame_size(&claimed(44), 8192).expect("44 is the empty frame"),
+        44,
+        "44 bytes is the structural minimum"
+    );
+    assert!(
+        wire::frame_size(&claimed(43), 8192).is_err(),
+        "43 bytes is below the structural minimum"
+    );
+    assert_eq!(
+        wire::packet_len(0, 4096, 8192).expect("a page frame fits"),
+        28 + 16 + 4096 + 32,
+        "a payload frame is header + header MAC + body + payload MAC"
+    );
 }

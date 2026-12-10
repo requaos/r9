@@ -119,8 +119,8 @@ use crate::smp::LockRank;
 /// The `StatefulHandle` wire length in bytes (WIRE-07).
 pub const STATEFUL_HANDLE_LEN: usize = 8;
 
-/// The `StatelessCap` wire length in bytes (WIRE-07, D-14).
-pub const STATELESS_CAP_LEN: usize = 24;
+/// The `StatelessCap` wire length in bytes (DIST-13, RFC §5.2).
+pub const STATELESS_CAP_LEN: usize = 36;
 
 /// The stateful half of a [`FidHandle`]: an 8-byte, **server-assigned**
 /// generational index into one shard's slab (WIRE-07, amended by Phase 5 D-07
@@ -173,8 +173,8 @@ impl StatefulHandle {
     }
 }
 
-/// The stateless half: a 24-byte capability that a replica verifies with the
-/// domain secret and no FID memory (WIRE-07, D-13, D-14).
+/// The stateless half: a 36-byte capability that a replica verifies with the
+/// domain/volume secret and no FID memory (WIRE-07, D-13, D-14; DIST-13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatelessCap {
     /// The content-addressed qid path.
@@ -187,13 +187,16 @@ pub struct StatelessCap {
     pub mode: u8,
     /// The server generation epoch.
     pub epoch: u16,
-    /// The 8-byte truncated keyed BLAKE3 tag (D-14).
-    pub mac_tag: [u8; 8],
+    /// The per-volume HKDF key / principal scope (RFC §5.2).
+    pub authority_id: u32,
+    /// The 128-bit truncated keyed BLAKE3 tag (RFC §5.2).
+    pub mac_tag: [u8; 16],
 }
 
 impl StatelessCap {
-    /// The 24-byte wire form:
-    /// `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) mac_tag(8)`.
+    /// The 36-byte wire form:
+    /// `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2)
+    /// authority_id(4) mac_tag(16)`.
     pub fn to_wire(&self) -> [u8; STATELESS_CAP_LEN] {
         let mut out = [0u8; STATELESS_CAP_LEN];
         out[0..8].copy_from_slice(&self.qid_path.to_le_bytes());
@@ -201,11 +204,12 @@ impl StatelessCap {
         out[12] = self.qid_type;
         out[13] = self.mode;
         out[14..16].copy_from_slice(&self.epoch.to_le_bytes());
-        out[16..24].copy_from_slice(&self.mac_tag);
+        out[16..20].copy_from_slice(&self.authority_id.to_le_bytes());
+        out[20..36].copy_from_slice(&self.mac_tag);
         out
     }
 
-    /// Decode the 24-byte wire form.
+    /// Decode the 36-byte wire form.
     pub fn from_wire(bytes: &[u8; STATELESS_CAP_LEN]) -> StatelessCap {
         StatelessCap {
             qid_path: u64::from_le_bytes([
@@ -215,15 +219,20 @@ impl StatelessCap {
             qid_type: bytes[12],
             mode: bytes[13],
             epoch: u16::from_le_bytes([bytes[14], bytes[15]]),
-            mac_tag: [bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23]],
+            authority_id: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            mac_tag: [
+                bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
+                bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33],
+                bytes[34], bytes[35],
+            ],
         }
     }
 
-    /// The first 16 wire bytes: the part the `mac_tag` covers.
-    pub fn body(&self) -> [u8; 16] {
+    /// The first 20 wire bytes: the part the `mac_tag` covers (RFC §5.2).
+    pub fn body(&self) -> [u8; 20] {
         let wire = self.to_wire();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&wire[0..16]);
+        let mut out = [0u8; 20];
+        out.copy_from_slice(&wire[0..20]);
         out
     }
 }
@@ -764,7 +773,8 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             qid_type: qid.typ,
             mode,
             epoch: self.epoch,
-            mac_tag: [0u8; 8],
+            authority_id: 0,
+            mac_tag: [0u8; 16],
         };
         // The tag computation and the key bytes stay in `crypto/`: `port` never
         // sees either (T-04-03, P8).

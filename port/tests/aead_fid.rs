@@ -43,7 +43,7 @@ fn boundary_entry() -> FidEntry {
 #[test]
 fn aead_fid_layout_sizes_and_alignment() {
     assert_eq!(STATEFUL_HANDLE_LEN, 8, "a stateful handle is 8 bytes on the wire");
-    assert_eq!(STATELESS_CAP_LEN, 24, "a stateless capability is 24 bytes on the wire (D-14)");
+    assert_eq!(STATELESS_CAP_LEN, 36, "a stateless capability is 36 bytes on the wire (RFC §5.2)");
     assert_eq!(
         core::mem::size_of::<FidEntry>(),
         56,
@@ -71,14 +71,16 @@ fn aead_fid_layout_wire_forms_roundtrip() {
     assert_eq!(handle.to_wire(), handle_bytes, "a handle encodes back to the same bytes");
 
     // qid_path 0x0102030405060708, qid_vers 0xAABBCCDD, qid_type 0x80,
-    // mode 0x02, epoch 0x1357, tag DE AD BE EF 01 02 03 04.
+    // mode 0x02, epoch 0x1357, authority_id 0x12345678, tag DE AD BE EF 01..0C.
     let cap_bytes: [u8; STATELESS_CAP_LEN] = [
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // qid_path
         0xDD, 0xCC, 0xBB, 0xAA, // qid_vers
         0x80, // qid_type
         0x02, // mode
         0x57, 0x13, // epoch
-        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, // mac_tag
+        0x78, 0x56, 0x34, 0x12, // authority_id
+        0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, // mac_tag 0..8
+        0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, // mac_tag 8..16
     ];
     let cap = StatelessCap::from_wire(&cap_bytes);
     assert_eq!(cap.qid_path, 0x0102_0304_0506_0708, "qid_path is little-endian at offset 0");
@@ -86,17 +88,23 @@ fn aead_fid_layout_wire_forms_roundtrip() {
     assert_eq!(cap.qid_type, 0x80, "qid_type is one byte at offset 12");
     assert_eq!(cap.mode, 0x02, "mode is one byte at offset 13");
     assert_eq!(cap.epoch, 0x1357, "epoch is little-endian at offset 14");
+    assert_eq!(cap.authority_id, 0x1234_5678, "authority_id is little-endian at offset 16");
     assert_eq!(
         cap.mac_tag,
-        [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04],
-        "the tag is the last 8 bytes at offset 16"
+        [
+            0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+            0x0B, 0x0C
+        ],
+        "the 128-bit tag is the last 16 bytes at offset 20"
     );
     assert_eq!(cap.to_wire(), cap_bytes, "a capability encodes back to the same bytes");
     assert_eq!(
         cap.body(),
-        [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xDD, 0xCC, 0xBB, 0xAA, 0x80, 0x02, 0x57,
-         0x13],
-        "the tagged body is the first 16 wire bytes"
+        [
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xDD, 0xCC, 0xBB, 0xAA, 0x80, 0x02,
+            0x57, 0x13, 0x78, 0x56, 0x34, 0x12
+        ],
+        "the tagged body is the first 20 wire bytes"
     );
 
     let entry = boundary_entry();
@@ -1071,28 +1079,30 @@ fn aead_fid_stateless_tag_is_keyed_blake3_of_label_and_wire_body() {
         .expect("a one-shard table forms");
     let cap = table.issue_cap(&fixed_qid(), 0x02);
 
-    // The 24-byte wire form of the layout, written by hand:
-    // qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) then the tag.
-    const BODY: [u8; 16] = [
+    // The 36-byte wire form of the layout, written by hand:
+    // qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) authority_id(4),
+    // then the 16-byte tag.
+    const BODY: [u8; 20] = [
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // qid_path LE
         0xDD, 0xCC, 0xBB, 0xAA, // qid_vers LE
         0x80, // qid_type
         0x02, // mode
         0x57, 0x13, // epoch LE
+        0x00, 0x00, 0x00, 0x00, // authority_id 0 until a volume names one
     ];
     let wire = cap.to_wire();
-    assert_eq!(&wire[0..16], &BODY[..], "the capability's first 16 bytes are the field layout");
+    assert_eq!(&wire[0..20], &BODY[..], "the capability's first 20 bytes are the field layout");
 
-    // The tag is the first 8 bytes of keyed BLAKE3 under the domain key over
-    // the literal label followed by those 16 bytes.
-    let mut message = [0u8; 32];
-    message[..16].copy_from_slice(b"r9 StatelessCap1");
+    // The tag is the first 16 bytes of keyed BLAKE3 under the domain key over
+    // the literal label followed by those 20 bytes (RFC §5.2).
+    let mut message = [0u8; 36];
+    message[..16].copy_from_slice(b"r9 stateless cap");
     message[16..].copy_from_slice(&BODY);
     let expected = crypto::mac::blake3_keyed(&key_bytes, &message);
     assert_eq!(
-        &wire[16..24],
-        &expected[..8],
-        "the 8-byte tag is the truncation of keyed BLAKE3 over the label and the wire body (P8)"
+        &wire[20..36],
+        &expected[..16],
+        "the 128-bit tag is the truncation of keyed BLAKE3 over the label and the wire body"
     );
 }
 
@@ -1134,4 +1144,30 @@ fn aead_loop_public_api_reads_a_deterministic_file() {
     }
     drop(walked);
     port::namec::close_chan(&opened);
+}
+
+// --- Plan 06-03 (DIST-13): the 36-byte volume-scoped StatelessCap ----------
+
+/// The capability is 36 bytes: 20 bytes of body (the 16-byte Phase 4 body plus
+/// the 4-byte `authority_id`) and a 128-bit tag (RFC §5.2).
+#[test]
+fn aead_fid_stateless_cap_is_36_bytes_with_authority_and_128_bit_tag() {
+    assert_eq!(STATELESS_CAP_LEN, 36, "a stateless capability is 36 bytes on the wire");
+    let table = FidTable::new(1, 8, domain_key(0x42), 1).expect("a one-shard table forms");
+    let cap = table.issue_cap(&fixed_qid(), 0x02);
+    let wire = cap.to_wire();
+    assert_eq!(wire.len(), 36, "the wire form is 36 bytes");
+    assert_eq!(
+        u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]),
+        0,
+        "the default authority scope is 0 until a volume names one"
+    );
+    assert_eq!(&wire[20..36], &cap.mac_tag[..], "the final 16 bytes are the tag");
+    assert!(table.verify_cap(&cap).is_ok(), "a freshly issued capability verifies");
+    let mut other = cap;
+    other.authority_id = 9;
+    assert!(table.verify_cap(&other).is_err(), "the authority scope is under the tag");
+    let mut flipped = cap;
+    flipped.mac_tag[0] ^= 1;
+    assert!(table.verify_cap(&flipped).is_err(), "the 128-bit tag verifies every bit");
 }

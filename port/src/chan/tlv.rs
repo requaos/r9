@@ -49,8 +49,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
-    EXT_STREAM_PRIO,
+    EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
+    EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
 };
 
 /// The fixed record header length: `type[1] reserved[1] len[2]`.
@@ -66,8 +66,8 @@ pub const LEN_QID_VOLATILITY: usize = 10;
 pub const LEN_STREAM_PRIO: usize = 4;
 /// `EXT_OBINARY`'s fixed value length: the record carries no value.
 pub const LEN_OBINARY: usize = 0;
-/// `EXT_STATELESS_CAP`'s fixed value length (D-11, D-12).
-pub const LEN_STATELESS_CAP: usize = 24;
+/// `EXT_STATELESS_CAP`'s fixed value length (DIST-13, RFC §5.2).
+pub const LEN_STATELESS_CAP: usize = 36;
 
 /// The `EXT_QID_VOLATILITY` value: the volatility class, the lease generation
 /// and the granted mode (D-27).
@@ -97,8 +97,10 @@ pub struct Exts<'a> {
     pub stream_prio: Option<u32>,
     /// `EXT_OBINARY`: the binary-open marker.
     pub obinary: bool,
-    /// `EXT_STATELESS_CAP`: the 24-byte capability (D-11, D-12).
+    /// `EXT_STATELESS_CAP`: the 36-byte capability (RFC §5.2).
     pub stateless_cap: Option<&'a [u8; LEN_STATELESS_CAP]>,
+    /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
+    pub skipped_advisory_mask: u16,
 }
 
 impl Exts<'_> {
@@ -175,71 +177,80 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
 /// nothing is allocated.  Every malformed area is a distinct error naming the
 /// rule broken; the caller closes the connection on any of them.
 pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
-    if mask & !EXT_KNOWN != 0 {
-        return Err("chan: tlv unknown extension bit");
+    if mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
+        return Err("chan: tlv unknown mandatory extension bit");
     }
     let mut exts = Exts::default();
     let mut pos = 0usize;
-    for bit_index in 0..6u8 {
-        let bit = 1u16 << bit_index;
-        if mask & bit == 0 {
-            continue;
-        }
+    let mut seen_mask = 0u16;
+    let mut prev_type: Option<u8> = None;
+
+    while pos < area.len() {
         let Some(header) = area.get(pos..pos + TLV_HEADER_LEN) else {
-            return Err("chan: tlv set bit has no record");
+            return Err("chan: tlv trailing bytes");
         };
         let rec_type = header[0];
         let reserved = header[1];
         let len = u16::from_le_bytes([header[2], header[3]]) as usize;
 
-        if rec_type > 5 {
-            return Err("chan: tlv record type outside EXT_KNOWN");
+        if reserved != 0 {
+            return Err("chan: tlv nonzero reserved byte");
+        }
+        if rec_type >= 16 {
+            return Err("chan: tlv record type outside 0..=15");
+        }
+        if let Some(prev) = prev_type {
+            if rec_type == prev {
+                return Err("chan: tlv duplicate record type");
+            }
+            if rec_type < prev {
+                return Err("chan: tlv record type out of order");
+            }
         }
         let rec_bit = 1u16 << rec_type;
         if rec_bit & mask == 0 {
             return Err("chan: tlv record type not in mask");
         }
-        if rec_type < bit_index {
-            return Err("chan: tlv duplicate record type");
-        }
-        if rec_type > bit_index {
-            return Err("chan: tlv record type out of order");
-        }
-        if reserved != 0 {
-            return Err("chan: tlv nonzero reserved byte");
-        }
-        let Some(expected_len) = fixed_value_len(bit) else {
-            return Err("chan: tlv unknown extension bit");
-        };
-        if len != expected_len {
+        if fixed_value_len(rec_bit).is_some_and(|expected| len != expected) {
             return Err("chan: tlv wrong value length");
         }
-
-        let padded = record_len(expected_len);
+        let padded = record_len(len);
         let Some(rec_end) = pos.checked_add(padded) else {
             return Err("chan: tlv record length overflow");
         };
         let Some(record) = area.get(pos..rec_end) else {
             return Err("chan: tlv record value truncated");
         };
-        let value = &record[TLV_HEADER_LEN..TLV_HEADER_LEN + expected_len];
-        if record[TLV_HEADER_LEN + expected_len..].iter().any(|&b| b != 0) {
+        if record[TLV_HEADER_LEN + len..].iter().any(|&b| b != 0) {
             return Err("chan: tlv nonzero padding byte");
         }
+        let value = &record[TLV_HEADER_LEN..TLV_HEADER_LEN + len];
 
-        match bit {
+        match rec_bit {
             EXT_DEADLINE => {
-                let bytes: [u8; LEN_DEADLINE] = value
-                    .try_into()
-                    .map_err(|_| "chan: tlv wrong value length")?;
-                exts.deadline = Some(u64::from_le_bytes(bytes));
+                if len != LEN_DEADLINE {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: [u8; LEN_DEADLINE] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                let budget = u64::from_le_bytes(bytes);
+                if budget == 0 {
+                    return Err("chan: tlv deadline is already expired");
+                }
+                exts.deadline = Some(budget);
             }
             EXT_CAP_TOKEN => {
+                if len != LEN_CAP_TOKEN {
+                    return Err("chan: tlv wrong value length");
+                }
                 let bytes: &[u8; LEN_CAP_TOKEN] =
                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
                 exts.cap_token = Some(bytes);
             }
             EXT_QID_VOLATILITY => {
+                if len != LEN_QID_VOLATILITY {
+                    return Err("chan: tlv wrong value length");
+                }
                 let class = value[0];
                 if !matches!(class, 0x20 | 0x40 | 0x80) {
                     return Err("chan: tlv invalid volatility class");
@@ -253,25 +264,78 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
                 });
             }
             EXT_STREAM_PRIO => {
-                let bytes: [u8; LEN_STREAM_PRIO] = value
-                    .try_into()
-                    .map_err(|_| "chan: tlv wrong value length")?;
+                if len != LEN_STREAM_PRIO {
+                    return Err("chan: tlv wrong value length");
+                }
+                let bytes: [u8; LEN_STREAM_PRIO] =
+                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
                 exts.stream_prio = Some(u32::from_le_bytes(bytes));
             }
-            EXT_OBINARY => exts.obinary = true,
+            EXT_OBINARY => {
+                if len != LEN_OBINARY {
+                    return Err("chan: tlv wrong value length");
+                }
+                exts.obinary = true;
+            }
             EXT_STATELESS_CAP => {
+                if len != LEN_STATELESS_CAP {
+                    return Err("chan: tlv wrong value length");
+                }
                 let bytes: &[u8; LEN_STATELESS_CAP] =
                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
                 exts.stateless_cap = Some(bytes);
             }
-            _ => return Err("chan: tlv unknown extension bit"),
+            _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
+                exts.skipped_advisory_mask |= rec_bit;
+            }
+            _ => return Err("chan: tlv unknown mandatory extension bit"),
         }
+
+        seen_mask |= rec_bit;
+        prev_type = Some(rec_type);
         pos = rec_end;
     }
-    if pos != area.len() {
+    if seen_mask != mask {
+        if mask & !seen_mask != 0 {
+            return Err("chan: tlv set bit has no record");
+        }
         return Err("chan: tlv trailing bytes");
     }
     Ok(exts)
+}
+
+/// Subtract local residence nanoseconds from a relative `EXT_DEADLINE` record
+/// before a proxy re-seals the frame (RFC §4.5).  Returns `u64::MAX` when the
+/// frame carries no deadline, and refuses a record that would reach zero.
+pub fn deduct_deadline(area: &mut [u8], mask: u16, elapsed_ns: u64) -> crate::Result<u64> {
+    if mask & EXT_DEADLINE == 0 {
+        return Ok(u64::MAX);
+    }
+    let mut pos = 0usize;
+    while pos + TLV_HEADER_LEN <= area.len() {
+        let rec_type = area[pos];
+        let len = u16::from_le_bytes([area[pos + 2], area[pos + 3]]) as usize;
+        let rec_len = record_len(len);
+        if pos + rec_len > area.len() {
+            return Err("chan: tlv truncated record");
+        }
+        if rec_type == EXT_DEADLINE.trailing_zeros() as u8 {
+            if len != LEN_DEADLINE {
+                return Err("chan: tlv wrong deadline length");
+            }
+            let mut bytes = [0u8; LEN_DEADLINE];
+            bytes.copy_from_slice(&area[pos + TLV_HEADER_LEN..pos + TLV_HEADER_LEN + len]);
+            let remaining = u64::from_le_bytes(bytes).saturating_sub(elapsed_ns);
+            if remaining == 0 {
+                return Err("chan: tlv deadline expired at this hop");
+            }
+            area[pos + TLV_HEADER_LEN..pos + TLV_HEADER_LEN + len]
+                .copy_from_slice(&remaining.to_le_bytes());
+            return Ok(remaining);
+        }
+        pos += rec_len;
+    }
+    Err("chan: tlv deadline bit set but no record")
 }
 
 /// Append the encoded records for `exts` to `out`, in ascending type order.

@@ -112,13 +112,14 @@ const OBINARY_RECORD: [u8; 8] = [
     0x00, 0x00, 0x00, 0x00, // padding to 8
 ];
 
-/// `EXT_STATELESS_CAP`: type 5, 24 value bytes 0xa0..=0xb7, padded to 32.
-const STATELESS_CAP_RECORD: [u8; 32] = [
-    0x05, 0x00, 0x18, 0x00, // type 5, reserved 0, len 24 LE
+/// `EXT_STATELESS_CAP`: type 5, 36 value bytes 0xa0..=0xc3, padded to 40.
+const STATELESS_CAP_RECORD: [u8; 40] = [
+    0x05, 0x00, 0x24, 0x00, // type 5, reserved 0, len 36 LE
     0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, // value 0xa0..=0xa7
     0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, // value 0xa8..=0xaf
     0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, // value 0xb0..=0xb7
-    0x00, 0x00, 0x00, 0x00, // padding to 32
+    0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, // value 0xb8..=0xbf
+    0xc0, 0xc1, 0xc2, 0xc3, // value 0xc0..=0xc3
 ];
 
 /// The 32-byte capability value in [`CAP_TOKEN_RECORD`].
@@ -128,10 +129,11 @@ const CAP_TOKEN_VALUE: [u8; 32] = [
     0x1e, 0x1f,
 ];
 
-/// The 24-byte capability value in [`STATELESS_CAP_RECORD`].
-const STATELESS_CAP_VALUE: [u8; 24] = [
+/// The 36-byte capability value in [`STATELESS_CAP_RECORD`].
+const STATELESS_CAP_VALUE: [u8; 36] = [
     0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae,
-    0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+    0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd,
+    0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3,
 ];
 
 /// Build one record from a type index and value, exactly as P1 lays it out.
@@ -211,10 +213,10 @@ fn aead_tlv_each_extension_roundtrips() {
     assert_eq!(out.as_slice(), OBINARY_RECORD, "obinary re-encodes to its hand-written bytes");
     assert_eq!(out.len(), 8, "the zero-length obinary record is still 8 bytes");
 
-    // EXT_STATELESS_CAP (24-byte value, borrowed in place).
+    // EXT_STATELESS_CAP (36-byte value, borrowed in place).
     let exts =
         tlv::parse(EXT_STATELESS_CAP, &STATELESS_CAP_RECORD).expect("stateless cap record parses");
-    assert_eq!(exts.stateless_cap, Some(&STATELESS_CAP_VALUE), "the 24-byte capability decodes");
+    assert_eq!(exts.stateless_cap, Some(&STATELESS_CAP_VALUE), "the 36-byte capability decodes");
     assert_eq!(
         exts.stateless_cap.unwrap().as_ptr(),
         STATELESS_CAP_RECORD[TLV_HEADER_LEN..].as_ptr(),
@@ -227,12 +229,12 @@ fn aead_tlv_each_extension_roundtrips() {
         STATELESS_CAP_RECORD,
         "stateless cap re-encodes to its hand-written bytes"
     );
-    assert_eq!(out.len(), 32, "the stateless cap record is 32 padded bytes");
+    assert_eq!(out.len(), 40, "the stateless cap record is 40 padded bytes");
 }
 
 #[test]
 fn aead_tlv_all_64_masks_roundtrip() {
-    const RECORD_LENS: [usize; 6] = [16, 40, 16, 8, 8, 32];
+    const RECORD_LENS: [usize; 6] = [16, 40, 16, 8, 8, 40];
     let cap = CAP_TOKEN_VALUE;
     let stateless = STATELESS_CAP_VALUE;
 
@@ -248,6 +250,7 @@ fn aead_tlv_all_64_masks_roundtrip() {
             stream_prio: (mask & EXT_STREAM_PRIO != 0).then_some(0x8000_1234),
             obinary: mask & EXT_OBINARY != 0,
             stateless_cap: (mask & EXT_STATELESS_CAP != 0).then_some(&stateless),
+            skipped_advisory_mask: 0,
         };
         assert_eq!(exts.mask(), mask, "mask() is the OR of the set fields");
 
@@ -325,18 +328,18 @@ fn qid_record(class: u8) -> Vec<u8> {
 fn aead_tlv_rejects_unknown_bit() {
     assert_eq!(
         tlv::parse(0x0040, &[]).err(),
-        Some("chan: tlv unknown extension bit"),
-        "bit 6 is outside EXT_KNOWN"
+        Some("chan: tlv unknown mandatory extension bit"),
+        "bit 6 is an unknown mandatory bit"
     );
     assert_eq!(
-        tlv::parse(0x8000, &DEADLINE_RECORD).err(),
-        Some("chan: tlv unknown extension bit"),
-        "the top bit is outside EXT_KNOWN whatever the area holds"
+        tlv::parse(0x8000, &[]).err(),
+        Some("chan: tlv set bit has no record"),
+        "advisory bit 15 is allowed, but a set bit with no record is not"
     );
     assert_eq!(
         tlv::parse(EXT_DEADLINE | 0x0040, &DEADLINE_RECORD).err(),
-        Some("chan: tlv unknown extension bit"),
-        "one unknown bit rejects the whole mask"
+        Some("chan: tlv unknown mandatory extension bit"),
+        "one unknown mandatory bit rejects the whole mask"
     );
 }
 
@@ -367,7 +370,7 @@ fn aead_tlv_rejects_bad_len_reserved_and_padding() {
         (EXT_QID_VOLATILITY, QID_VOLATILITY_RECORD.to_vec(), LEN_QID_VOLATILITY, 16),
         (EXT_STREAM_PRIO, STREAM_PRIO_RECORD.to_vec(), LEN_STREAM_PRIO, 8),
         (EXT_OBINARY, OBINARY_RECORD.to_vec(), LEN_OBINARY, 8),
-        (EXT_STATELESS_CAP, STATELESS_CAP_RECORD.to_vec(), LEN_STATELESS_CAP, 32),
+        (EXT_STATELESS_CAP, STATELESS_CAP_RECORD.to_vec(), LEN_STATELESS_CAP, 40),
     ];
 
     for (bit, record, fixed_len, padded_len) in cases {
@@ -436,8 +439,8 @@ fn aead_tlv_rejects_mask_area_mismatch() {
     eight.extend_from_slice(&[0u8; 8]);
     assert_eq!(
         tlv::parse(EXT_DEADLINE, &eight).err(),
-        Some("chan: tlv trailing bytes"),
-        "eight trailing bytes are rejected"
+        Some("chan: tlv duplicate record type"),
+        "a second deadline record is a duplicate, not a second deadline"
     );
 
     let truncated = &DEADLINE_RECORD[..TLV_HEADER_LEN + 6];
@@ -494,3 +497,35 @@ const _: [usize; 6] = [
     LEN_OBINARY,
     LEN_STATELESS_CAP,
 ];
+
+// --- Plan 06-03 (DIST-13): the advisory ExtMask zone -----------------------
+
+/// An unknown advisory-zone record (bit 9) is skipped cleanly after its
+/// header, order, reserved and padding checks; the known records still parse.
+#[test]
+fn aead_tlv_advisory_zone_record_is_skipped() {
+    let mut area = Vec::new();
+    // A known EXT_DEADLINE record, bit 0: value 5_000_000 ns, padded to 16.
+    area.extend_from_slice(&[0, 0, 8, 0]);
+    area.extend_from_slice(&5_000_000u64.to_le_bytes());
+    area.extend_from_slice(&[0, 0, 0, 0]);
+    // An unknown advisory record, bit 9: type 9, reserved 0, len 4, value 0xA5.
+    area.extend_from_slice(&[9, 0, 4, 0, 0xA5, 0x5A, 0x00, 0x00]);
+
+    let exts = tlv::parse(EXT_DEADLINE | (1 << 9), &area)
+        .expect("an unknown advisory record must be skipped, not refused");
+    assert_eq!(exts.deadline, Some(5_000_000), "the known deadline still parses");
+}
+
+/// A deadline of zero is already expired: the relative-budget contract says
+/// the request is cancelled immediately (RFC §4.5).
+#[test]
+fn aead_tlv_zero_deadline_is_expired() {
+    let mut area = Vec::new();
+    area.extend_from_slice(&[0, 0, 8, 0]);
+    area.extend_from_slice(&0u64.to_le_bytes());
+    assert!(
+        tlv::parse(EXT_DEADLINE, &area).is_err(),
+        "a zero relative deadline is an expired request"
+    );
+}
