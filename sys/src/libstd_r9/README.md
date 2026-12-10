@@ -278,6 +278,24 @@ step closes); a main thread the kernel kills outright leaves its
 threads; and a thread parked in `rendezvous(2)` — on a mutex, a
 channel's receive, a condvar — is left by the exit, the kernel looking
 for no note there where the donor's `postnote` pulls the sleeper out.
+So is a thread taken for but never named: a slot is reserved for a
+thread before its fork and filled with its pid after the fork answers,
+and a spawner the `kill` takes on that answer's return to user space
+never fills it — the thread it forked is in the kernel, and no kill of
+the exit's names it (upstream's `sync` leaves a receiver so: its spawner
+killed on its fork's return, its sender gone with a thread killed before
+it dropped it, and it parked for good with no note ever posted to it).
+Where a thread is left — named or not — the exit closes the program's
+descriptors itself (`os::release`): it asks the family's table whether
+any slot is still taken, and closes all 32.  The thread holds no pipe of
+the program's, and a parent reading its output sees the end; the suite
+pins each shape
+(`process::a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_exit`,
+its abort, and
+`process::a_child_that_leaves_a_thread_its_thread_spawned_answers_output_whole_at_its_exit`).
+The thread itself stays — a process of the kernel's, its stack and its
+slot in the family's table — until a note reaches a sleeper: the donor's
+answer, and not built here.
 A child waiter of a live child is not one of these: `await(2)` takes a
 note since the plan's kernel fix, and the `kill` ends it where it
 waits.  The example `thrtest` is the gate's
@@ -309,7 +327,8 @@ allocation more.
 per backend, a member of the chain image (`/amd64/bin/stdsuite`), libtest
 running each test in a process of its own and reading its output through
 pipes — the mode the suite's gate keeps, where a descriptor a thread
-holds past its test's exit is the harness's hang, not a test's failure.
+held past its test's exit was the harness's hang, not a test's failure
+(the exit closes them now: "The join and the exit").
 Its first run in a guest
 found two defects of the std's own — `create_dir` leaked a descriptor a
 directory, and `Path::is_absolute` answered false on r9 — both fixed in

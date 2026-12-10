@@ -8,7 +8,13 @@
 //! that read its child's output to the end waited for the thread too.
 //! Every other platform's exit ends the process's threads; here they are
 //! the kernel's processes, so the exit ends them itself: `os::exit` posts
-//! the note `kill` to each and waits, bounded, until they are gone.
+//! the note `kill` to each and waits, bounded, until they are gone.  A
+//! thread the note cannot end — one parked in `rendezvous(2)`, where the
+//! kernel looks for no note — is left; the exit then closes the program's
+//! descriptors itself (`os::release`), so the parent's read ends all the
+//! same.  A thread only TAKEN FOR — its spawner killed between its fork
+//! and its naming — is left the same way, and is held to as well: the exit
+//! asks whether any slot is still taken, not whether it can name a thread.
 //!
 //! Plain memory, and nothing else — atomics under no lock — so this file is
 //! compiled on the host too, by `xtask`'s test `family_threads`, the way
@@ -22,7 +28,9 @@
 //! own handshake is its packet's (`rt`).
 //!
 //! What the table does not hold: a thread whose fork has not answered —
-//! nothing names it yet, so one forked while the family exits may escape —
+//! nothing names it yet, so one forked while the family exits may escape
+//! (its slot stays taken for good if the spawner is the one the exit's
+//! kill takes there; the exit closes the descriptors all the same) —
 //! and a process that is nobody's thread, a child a `Command` forked
 //! (another image's).  A fork that stays in THIS image clears its copy
 //! (`rt::fork_under`): the child's exit must not end its parent's threads.

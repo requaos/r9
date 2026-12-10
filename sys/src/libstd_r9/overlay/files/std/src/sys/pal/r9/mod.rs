@@ -94,9 +94,12 @@ pub fn unsupported_err() -> io::Error {
 /// what happened, on the kernel's own terms.  The family's threads end
 /// with it, as they do with an exit — unless the caller is one of them,
 /// which aborts alone (plan 09-13: a thread's panic is answered by its
-/// joiner, `Err`).
+/// joiner, `Err`).  A thread the kernel's note cannot end is left, and
+/// the program's descriptors are closed, as at an exit.
 pub fn abort_internal() -> ! {
-    os::end_unless_thread();
+    if os::end_unless_thread() {
+        os::release();
+    }
     raw::exits(b"rust: abort")
 }
 

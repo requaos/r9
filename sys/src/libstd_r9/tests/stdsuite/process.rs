@@ -91,6 +91,69 @@ fn child_aborts_with_a_thread_asleep() {
     std::process::abort();
 }
 
+/// A fixture's thread: it tells its pid, then parks for good in a channel's
+/// receive — where the exit's `kill` does not reach it (the kernel's fact
+/// `thread`'s pin names).
+fn park_a_thread() -> impl FnOnce() {
+    let (tell, told) = std::sync::mpsc::channel();
+    // The sender goes WITH the thread: the channel is never disconnected,
+    // and the receive is a park for good.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    drop(thread::spawn(move || {
+        tell.send(std::process::id()).unwrap();
+        let _sender = tx;
+        rx.recv().unwrap();
+    }));
+    // The thread is parked, not on its way: the kernel's own word for it.
+    let pid = told.recv().unwrap();
+    move || support::wait_blocked(pid)
+}
+
+/// A fixture: a thread parked for good, a last line, and the main thread
+/// returns.
+#[test]
+#[ignore = "the child of a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_exit: that test runs it"]
+fn child_leaves_a_thread_parked() {
+    let parked = park_a_thread();
+    println!("the child's last line");
+    parked();
+}
+
+/// A fixture: a thread's thread is left, as upstream's `sync` leaves one —
+/// one no kill of the exit's names.  Upstream's shape
+/// (`tests/sync/mpsc_sync.rs`, `oneshot_multi_thread_recv_close_stress`):
+/// two threads are spawned and the main thread returns at once, so the
+/// exit's `kill` finds each in its first steps.  The first forks and then
+/// joins what it forked; the second forks a thread to drop the sender.  A
+/// spawner the `kill` takes on its fork's return never names what it
+/// forked (a slot is reserved before the fork and filled after it
+/// answers), and a second spawner taken before its own fork leaves the
+/// sender never dropped: the receiver parks for good, in no kill's way.
+#[test]
+#[ignore = "the child of a_child_that_leaves_a_thread_its_thread_spawned_answers_output_whole_at_its_exit: that test runs it"]
+fn child_leaves_a_thread_its_thread_spawned() {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
+    drop(thread::spawn(move || {
+        let receiver = thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let _ = receiver.join();
+    }));
+    drop(thread::spawn(move || {
+        let _dropper = thread::spawn(move || drop(tx));
+    }));
+    println!("the child's last line");
+}
+
+/// A fixture: a thread parked for good, and the main thread aborts.
+#[test]
+#[ignore = "the child of a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_abort: that test runs it"]
+fn child_aborts_with_a_thread_parked() {
+    let parked = park_a_thread();
+    parked();
+    std::process::abort();
+}
+
 // --- the tests ----------------------------------------------------------
 
 /// A child's code is its status.
@@ -262,6 +325,60 @@ fn a_child_s_abort_ends_its_threads_too() {
         took < support::ANSWER,
         "the child took {took:?} to end: its thread outlived its abort"
     );
+}
+
+/// A child that leaves a thread PARKED — one the exit's `kill` cannot end,
+/// and the kernel's to answer for (`thread`'s pin) — still answers
+/// `output()` with its output whole (plan 09-13): the exit closes the
+/// program's descriptors itself.  Until it did, the thread held the pipes
+/// the parent reads, and this wait never returned.
+#[test]
+fn a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_exit() {
+    let output = support::again("process::child_leaves_a_thread_parked")
+        .output()
+        .expect("the child is spawned");
+    let said = String::from_utf8_lossy(&output.stdout);
+    let left = String::from_utf8_lossy(&output.stderr);
+    let status = &output.status;
+    assert_eq!(status.code(), Some(support::PASSED), "{status}: {left}");
+    assert!(said.contains("the child's last line"), "{said}");
+    assert!(output.stderr.is_empty(), "the child left words: {left}");
+}
+
+/// The same at an abort.
+#[test]
+fn a_child_that_leaves_a_thread_parked_answers_output_whole_at_its_abort() {
+    let output = support::again("process::child_aborts_with_a_thread_parked")
+        .output()
+        .expect("the child is spawned");
+    assert!(output.status.code().is_none(), "{}", output.status);
+    assert!(output.status.to_string().contains("abort"), "{}", output.status);
+    assert!(output.stdout.is_empty(), "the child left words: {:?}", output.stdout);
+}
+
+/// A child that leaves a thread's THREAD — one the exit never named, since
+/// the kill took its spawner on its fork's return — answers `output()`
+/// with its output whole (plan 09-13): the exit asks the table whether a
+/// slot is still taken, and releases the descriptors then.  Until it asked
+/// so, a thread only taken for held the pipes the parent reads and this
+/// wait never returned: what upstream's `sync` did under the harness
+/// (`mpmc::` and `mpsc_sync::oneshot_multi_thread_recv_close_stress`).
+/// Whether the kill lands on a spawner's fork return is a race of
+/// microseconds — on the exit before the fix the second child of a loop
+/// hung, and the first did not — so the child is run eight times.
+#[test]
+fn a_child_that_leaves_a_thread_its_thread_spawned_answers_output_whole_at_its_exit() {
+    for _ in 0..8 {
+        let output = support::again("process::child_leaves_a_thread_its_thread_spawned")
+            .output()
+            .expect("the child is spawned");
+        let said = String::from_utf8_lossy(&output.stdout);
+        let left = String::from_utf8_lossy(&output.stderr);
+        let status = &output.status;
+        assert_eq!(status.code(), Some(support::PASSED), "{status}: {left}");
+        assert!(said.contains("the child's last line"), "{said}");
+        assert!(output.stderr.is_empty(), "the child left words: {left}");
+    }
 }
 
 /// `current_exe` is the name the exec spelled, and it is a file.

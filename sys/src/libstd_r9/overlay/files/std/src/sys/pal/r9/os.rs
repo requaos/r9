@@ -1,5 +1,6 @@
 //! The `std::sys::pal::os` items for r9 — and, since plan 09-13, the exit's
-//! first half: the family's threads end with the program.
+//! first half: the family's threads end with the program, and where the
+//! kernel's note cannot end one, the program's descriptors go anyway.
 
 #![forbid(unsafe_code)]
 
@@ -82,9 +83,13 @@ pub fn home_dir() -> Option<PathBuf> {
 /// any other code its decimal — what `rc` shows as `$status`, and what a
 /// Rust parent reads back from `await(2)` (Phase 9's D-06).
 ///
-/// The family's threads end with it first (plan 09-13): [`end`].
+/// The family's threads end with it first (plan 09-13): [`end`].  A thread
+/// the kernel's note cannot end is left, and the program's descriptors are
+/// closed anyway: [`release`].
 pub fn exit(code: i32) -> ! {
-    end();
+    if end() {
+        release();
+    }
     if code == 0 {
         raw::exits(b"")
     }
@@ -120,6 +125,10 @@ pub fn exit(code: i32) -> ! {
 /// fix, and the `kill` is delivered at that return.
 const END_LIMIT: Duration = Duration::from_millis(250);
 
+/// The kernel's descriptor table, as `sys::process::r9` closes at an exec
+/// (`x86_64/src/proc.rs`: `MAX_FDS`).
+const MAX_FDS: usize = 32;
+
 /// "/proc/", ten digits, the longest of `/status`, and the NUL.
 const PROC_NAME: usize = 6 + 10 + 7 + 1;
 
@@ -130,10 +139,9 @@ const PROC_NAME: usize = 6 + 10 + 7 + 1;
 /// the kernel, by its status.  Nothing here allocates and no lock of
 /// `std`'s is taken — an abort may come from under the allocator's.  A
 /// family with no thread is through with no syscall: the count says so.
-pub(super) fn end() {
-    if let Some(me) = family_pid() {
-        end_from(me);
-    }
+/// Whether a thread is left.
+pub(super) fn end() -> bool {
+    family_pid().is_some_and(end_from)
 }
 
 /// The exit's first half for an abort: the family's threads are ended
@@ -141,11 +149,10 @@ pub(super) fn end() {
 /// alone — the profile aborts, and on r9 a thread is a process — and its
 /// joiner is answered `Err`, a panicked thread's answer on every platform.
 /// The main thread's abort is the family's.
-pub(super) fn end_unless_thread() {
-    if let Some(me) = family_pid()
-        && !family::holds(me)
-    {
-        end_from(me);
+pub(super) fn end_unless_thread() -> bool {
+    match family_pid() {
+        Some(me) if !family::holds(me) => end_from(me),
+        _ => false,
     }
 }
 
@@ -154,16 +161,43 @@ fn family_pid() -> Option<u32> {
     family::any().then(getpid)
 }
 
-fn end_from(me: u32) {
+/// Whether a thread is left after the wait — or only taken for.  A thread
+/// is named in the table when its spawner's fork ANSWERS (a slot is
+/// reserved before the fork and filled after it), and a spawner the `kill`
+/// takes on that answer's return to user space never fills it: the thread
+/// it forked is in the kernel, and nothing here names it.  Upstream's
+/// `sync` leaves one so — a receiver whose sender went with its own
+/// spawner, parked for good, the exit's note never posted to it — and it
+/// holds the table as any thread does.  So the question is the table's —
+/// is any slot still taken — and not what can be named.  A thread the
+/// kernel ended keeps its slot too (it runs no last step): that is no
+/// thread left, and it costs the exit its closes of descriptors nobody
+/// holds.
+fn end_from(me: u32) -> bool {
     family::others(me, &mut |pid| post_kill(pid));
     let start = Instant::now();
-    while start.elapsed() < END_LIMIT {
+    loop {
         let mut live = false;
         family::others(me, &mut |pid| live |= thread_live(pid));
-        if !live {
-            return;
+        if !live || start.elapsed() >= END_LIMIT {
+            return family::any();
         }
         raw::sleep(1);
+    }
+}
+
+/// Close the program's descriptors — what a process's exit does with them
+/// on every platform, and what the kernel's exit does here for a process
+/// that is the last of its family to leave.  A thread left behind keeps
+/// the family's one descriptor table, and with it the pipes a parent reads
+/// this program's output through: libtest's harness, reading a test that
+/// passed, never saw their end.  So the exit closes them itself, and a
+/// thread that is left holds no descriptor of the program's.  The streams
+/// go too, after what was written to them (the caller flushed); a refusal
+/// — a descriptor not open — is not this exit's to report.
+pub(super) fn release() {
+    for fd in 0..MAX_FDS {
+        raw::close(fd);
     }
 }
 
