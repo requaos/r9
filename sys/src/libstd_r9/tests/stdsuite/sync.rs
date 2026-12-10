@@ -44,6 +44,137 @@ fn a_sync_channel_of_zero_hands_over_at_the_meeting() {
     sender.join().unwrap();
 }
 
+/// A thread that tells its pid and then runs `act`: the pid is what the
+/// kernel is asked about while the thread is parked (`support::wait_blocked`).
+fn telling<T: Send + 'static>(
+    act: impl FnOnce() -> T + Send + 'static,
+) -> (mpsc::Receiver<u32>, thread::JoinHandle<T>) {
+    let (tell, told) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        tell.send(std::process::id()).unwrap();
+        act()
+    });
+    (told, handle)
+}
+
+/// The side that parks first offers the channel its packet, and the side
+/// that comes later reaches into it.  Upstream keeps the packet on the
+/// parked side's stack, and on r9 a thread maps its own stack and its
+/// spawner's, not another thread's — so until plan 09-13 moved the packet
+/// into the heap (the overlay's edits to `sync/mpmc/zero.rs`) this receive
+/// was a fault: the sender is parked in its send when it comes.
+#[test]
+fn a_zero_channel_hands_over_from_a_sender_parked_in_its_send() {
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let (told, sender) = telling(move || tx.send(7).unwrap());
+    support::wait_blocked(told.recv().unwrap());
+    assert_eq!(rx.recv().unwrap(), 7);
+    sender.join().unwrap();
+}
+
+/// The other way: a receive parked in the kernel when its spawner sends.
+#[test]
+fn a_zero_channel_hands_over_to_a_receiver_parked_in_its_recv() {
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let (told, receiver) = telling(move || rx.recv().unwrap());
+    support::wait_blocked(told.recv().unwrap());
+    tx.send(9).unwrap();
+    assert_eq!(receiver.join().unwrap(), 9);
+}
+
+/// Two threads of one spawner: neither maps the other's stack.  A
+/// regression here is a sender woken by a hand-over that never came, so
+/// the join is waited for with a bound.
+#[test]
+fn a_zero_channel_hands_over_between_sibling_threads() {
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let (told, sender) = telling(move || tx.send(11).unwrap());
+    support::wait_blocked(told.recv().unwrap());
+    let receiver = thread::spawn(move || rx.recv_timeout(support::ANSWER).unwrap());
+    assert_eq!(receiver.join().unwrap(), 11);
+    let start = Instant::now();
+    while !sender.is_finished() {
+        assert!(start.elapsed() < support::ANSWER, "the sender never came back from its send");
+        thread::yield_now();
+    }
+    sender.join().unwrap();
+}
+
+/// A timed receive on a channel nobody sends to ends in its timeout — the
+/// packet of a parked wait is let go when the wait ends — and the channel
+/// is whole after.
+#[test]
+fn a_zero_channel_s_timed_receive_times_out_and_it_is_whole_after() {
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let asked = Duration::from_millis(40);
+    let start = Instant::now();
+    let answered = rx.recv_timeout(asked);
+    assert!(matches!(answered, Err(mpsc::RecvTimeoutError::Timeout)), "{answered:?}");
+    let waited = start.elapsed();
+    assert!(waited >= asked - support::TICK, "the wait lasted {waited:?}");
+    assert!(waited < asked + Duration::from_secs(5), "the wait lasted {waited:?}");
+    // Whole after: a hand-over, the sender parked first.
+    let (told, sender) = telling(move || tx.send(2).unwrap());
+    support::wait_blocked(told.recv().unwrap());
+    assert_eq!(rx.recv().unwrap(), 2);
+    sender.join().unwrap();
+}
+
+/// A side parked in the channel is answered when the other side is
+/// dropped: `SendError` and `RecvError`, the message given back.
+#[test]
+fn a_side_parked_in_a_zero_channel_is_answered_when_the_other_is_dropped() {
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let (told, sender) = telling(move || tx.send(3));
+    support::wait_blocked(told.recv().unwrap());
+    drop(rx);
+    assert!(matches!(sender.join().unwrap(), Err(mpsc::SendError(3))), "the parked send's answer");
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let (told, receiver) = telling(move || rx.recv());
+    support::wait_blocked(told.recv().unwrap());
+    drop(tx);
+    assert!(
+        matches!(receiver.join().unwrap(), Err(mpsc::RecvError)),
+        "the parked receive's answer"
+    );
+}
+
+/// Three senders around one receiver thread, sixty-four hand-overs each:
+/// whichever side is there first, every message arrives once.
+#[test]
+fn a_zero_channel_hands_over_among_three_senders_and_a_receiver() {
+    const SENDERS: u32 = 3;
+    const MESSAGES: u32 = 64;
+    let (tx, rx) = mpsc::sync_channel::<u32>(0);
+    let (told, receiver) = telling(move || {
+        let mut sum = 0;
+        for _ in 0..SENDERS * MESSAGES {
+            sum += rx.recv().unwrap();
+        }
+        sum
+    });
+    support::wait_blocked(told.recv().unwrap());
+    let senders: Vec<_> = (0..SENDERS)
+        .map(|sender| {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for message in 0..MESSAGES {
+                    tx.send(sender * MESSAGES + message).unwrap();
+                }
+            })
+        })
+        .collect();
+    let start = Instant::now();
+    while !receiver.is_finished() {
+        assert!(start.elapsed() < support::SPIN, "the receiver never took every message");
+        thread::yield_now();
+    }
+    assert_eq!(receiver.join().unwrap(), (0..SENDERS * MESSAGES).sum());
+    for sender in senders {
+        sender.join().unwrap();
+    }
+}
+
 /// A thread that panics after its send is an `Err` to its joiner, the
 /// shape of upstream's `oneshot` tests (a value handed over, then a death).
 #[test]

@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a thread of a test's may take to get where the test waits for
 /// it without sleeping: what takes microseconds under KVM takes thirty
@@ -80,6 +80,33 @@ pub fn again(test: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("this program's own name"));
     command.arg("--list").env("__RUST_TEST_INVOKE", test);
     command
+}
+
+/// The kernel's word for what a process is doing, as `ps` reads it: the
+/// third field of `/proc/<pid>/status` (proc(3)) — `Ready`, `Running`,
+/// `Blocked` (in the kernel, waiting: a sleep or a rendezvous) or
+/// `Moribund`.
+pub fn state(pid: u32) -> String {
+    let status =
+        std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the process's status file");
+    status.split_whitespace().nth(2).expect("the status line's state field").to_owned()
+}
+
+/// Waits until the kernel says the process is `Blocked` — a thread parked
+/// in a sleep or a rendezvous, a channel's send or receive among them —
+/// without sleeping: what takes microseconds under KVM takes far longer
+/// under TCG.  A thread that is never there is the test's failure, not its
+/// hang.
+pub fn wait_blocked(pid: u32) {
+    let start = Instant::now();
+    loop {
+        let state = state(pid);
+        if state == "Blocked" {
+            return;
+        }
+        assert!(start.elapsed() < SPIN, "pid {pid} is {state} after {:?}", start.elapsed());
+        std::thread::yield_now();
+    }
 }
 
 /// The note `kill`, as `Child::kill` posts it (proc(3): it cannot be

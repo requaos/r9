@@ -1,9 +1,10 @@
 //! The r9 std overlay (Phase 9, STD-01; the decision: Phase 9's D-01).
 //!
-//! r9's `std` is upstream `std` with a small overlay: thirty exact-string
-//! edits to `std`'s files — each a `cfg_select!` arm or one
-//! dependency line selecting an r9 backend, and the last two (plan 09-13)
-//! a join's answer and a path's being absolute — and the r9 files placed
+//! r9's `std` is upstream `std` with a small overlay: thirty-three
+//! exact-string edits to `std`'s files — each a `cfg_select!` arm or one
+//! dependency line selecting an r9 backend, and the last five (plan 09-13)
+//! a join's answer, a path's being absolute and a rendezvous channel's
+//! packet — and the r9 files placed
 //! path-for-path over a copy of the toolchain's `library/` tree
 //! (`sys/src/libstd_r9/overlay/files/`).  cargo's `-Zbuild-std` takes its
 //! sources from one place, the sysroot's `lib/rustlib/src/rust/library`, or
@@ -42,9 +43,12 @@ pub struct Edit {
 /// (`std::net`'s conversations, and the host's name), and the two of plan
 /// 09-19 (`std::os::fd`, upstream's module declared for r9, and
 /// `std::os::r9`, r9's own module declared beside upstream's `os::xous`),
-/// and the two of plan 09-13 (`thread::lifecycle`'s join: a thread that
-/// ended without its last step is answered from the kernel; and
-/// `Path::is_absolute`, false on r9 until the std's own suite asked it).
+/// and the five of plan 09-13 (`thread::lifecycle`'s join: a thread that
+/// ended without its last step is answered from the kernel;
+/// `Path::is_absolute`, false on r9 until the std's own suite asked it;
+/// and `sync::mpmc::zero`'s three, a rendezvous channel's packet in the
+/// heap the family shares, where upstream keeps it on the parked side's
+/// stack — one the thread that comes later does not map on r9).
 pub const EDITS: &[Edit] = &[
     // dlmalloc is a dependency of std for r9 (the allocator backend uses it).
     Edit {
@@ -242,6 +246,34 @@ pub const EDITS: &[Edit] = &[
         file: "src/sys/path/unix.rs",
         anchor: "    if cfg!(any(unix, target_os = \"hermit\", target_os = \"wasi\", target_os = \"motor\")) {\n",
         replacement: "    if cfg!(any(unix, target_os = \"hermit\", target_os = \"wasi\", target_os = \"motor\", target_os = \"r9\")) {\n",
+    },
+    // A channel of capacity zero (plan 09-13, STD-07): upstream's
+    // rendezvous channel (`sync::mpmc::zero`) passes each message in a
+    // packet the side that parks first offers — on its own stack — and
+    // the side that comes later writes the message into it or reads it
+    // out.  A thread of r9 maps its own stack and its spawner's
+    // (`sys/pal/r9/rt.rs`, `RFSTACK`), not another thread's: the spawner's
+    // receive from a sender already parked, or its send to a receiver
+    // already parked, was a fault (`unresolvable address`), and between
+    // two sibling threads the one that came later faulted and the parked
+    // one, woken into a hand-over that never came, span for good.  The
+    // three put the packet in the heap, which the family shares; the
+    // field keeps its one meaning — the parked side frees the packet once
+    // the other is done with it.
+    Edit {
+        file: "src/sync/mpmc/zero.rs",
+        anchor: "    /// Creates an empty packet on the stack.\n    fn empty_on_stack() -> Packet<T> {\n        Packet { on_stack: true, ready: AtomicBool::new(false), msg: UnsafeCell::new(None) }\n    }\n\n    /// Creates a packet on the stack, containing a message.\n    fn message_on_stack(msg: T) -> Packet<T> {\n        Packet { on_stack: true, ready: AtomicBool::new(false), msg: UnsafeCell::new(Some(msg)) }\n    }\n",
+        replacement: "    // r9: a thread maps its own stack and its spawner's, not another\n    // thread's, and this packet is the other side's to reach — the message\n    // written into a parked receive, or read out of a parked send.  So it\n    // is in the heap, which the threads of one program share there, and\n    // `on_stack` keeps its one meaning: the parked side frees the packet\n    // once the other is done with it.\n    /// Creates an empty packet.\n    fn empty_on_heap() -> Box<Packet<T>> {\n        Box::new(Packet {\n            on_stack: true,\n            ready: AtomicBool::new(false),\n            msg: UnsafeCell::new(None),\n        })\n    }\n\n    /// Creates a packet containing a message.\n    fn message_on_heap(msg: T) -> Box<Packet<T>> {\n        Box::new(Packet {\n            on_stack: true,\n            ready: AtomicBool::new(false),\n            msg: UnsafeCell::new(Some(msg)),\n        })\n    }\n",
+    },
+    Edit {
+        file: "src/sync/mpmc/zero.rs",
+        anchor: "            let mut packet = Packet::<T>::message_on_stack(msg);\n            inner.senders.register_with_packet(oper, (&raw mut packet) as *mut (), cx);\n",
+        replacement: "            // r9: in the heap the family shares (`Packet`).\n            let mut packet = Packet::<T>::message_on_heap(msg);\n            inner.senders.register_with_packet(oper, (&raw mut *packet) as *mut (), cx);\n",
+    },
+    Edit {
+        file: "src/sync/mpmc/zero.rs",
+        anchor: "            let mut packet = Packet::<T>::empty_on_stack();\n            inner.receivers.register_with_packet(oper, (&raw mut packet) as *mut (), cx);\n",
+        replacement: "            // r9: in the heap the family shares (`Packet`).\n            let mut packet = Packet::<T>::empty_on_heap();\n            inner.receivers.register_with_packet(oper, (&raw mut *packet) as *mut (), cx);\n",
     },
 ];
 
@@ -503,8 +535,8 @@ mod tests {
     fn the_edits_are_the_plans() {
         // Plan 09-01's nine, plan 09-07's three, plan 09-08's two, plan
         // 09-09's five, plan 09-10's one, plan 09-11's four, plan 09-12's
-        // two, plan 09-19's two, and plan 09-13's two.
-        assert_eq!(EDITS.len(), 30);
+        // two, plan 09-19's two, and plan 09-13's five.
+        assert_eq!(EDITS.len(), 33);
         assert!(EDITS.iter().all(|e| e.replacement.contains("r9")));
         // No anchor is inside another edit's anchor of the same file, and
         // none contains a replacement there: every edit still finds its
@@ -585,6 +617,41 @@ mod tests {
             make_writable(&to, false).unwrap();
         }
         apply_edits(&dir).expect("the toolchain's std moved under the overlay");
+        remove_tree(&dir).unwrap();
+    }
+
+    /// The rendezvous channel's packet is the heap's (plan 09-13): the
+    /// three edits of `zero.rs` on the toolchain's own file — both
+    /// constructors hand out a `Box`, both registrations offer the packet's
+    /// own address, and the parked side still frees it (`on_stack`).
+    #[test]
+    fn the_zero_channel_s_packet_is_the_heap_s() {
+        let Ok(output) = std::process::Command::new("rustc").arg("--print").arg("sysroot").output()
+        else {
+            eprintln!("the_zero_channel_s_packet_is_the_heap_s: no rustc on the PATH; skipped");
+            return;
+        };
+        assert!(output.status.success());
+        let sysroot = String::from_utf8(output.stdout).unwrap();
+        let src = library_src(Path::new(sysroot.trim()));
+        if !src.join("std/src/sync/mpmc/zero.rs").exists() {
+            eprintln!("the_zero_channel_s_packet_is_the_heap_s: no rust-src in {src:?}; skipped");
+            return;
+        }
+        let dir = temp_tree("zero");
+        for edit in EDITS {
+            let to = dir.join("std").join(edit.file);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(src.join("std").join(edit.file), &to).unwrap();
+            make_writable(&to, false).unwrap();
+        }
+        apply_edits(&dir).expect("the toolchain's std moved under the overlay");
+        let now = fs::read_to_string(dir.join("std/src/sync/mpmc/zero.rs")).unwrap();
+        assert!(now.contains("fn empty_on_heap() -> Box<Packet<T>>"), "{now}");
+        assert!(now.contains("fn message_on_heap(msg: T) -> Box<Packet<T>>"), "{now}");
+        assert_eq!(now.matches("(&raw mut *packet) as *mut ()").count(), 2, "{now}");
+        assert!(!now.contains("_on_stack("), "{now}");
+        assert_eq!(now.matches("on_stack: true").count(), 2, "{now}");
         remove_tree(&dir).unwrap();
     }
 

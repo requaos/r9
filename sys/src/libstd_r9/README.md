@@ -7,12 +7,13 @@ their program headers (plan 09-18; until it, as Plan 9 `a.out`).
 **What this is.**  Upstream `std` plus a small overlay: a custom target
 (`targets/x86_64-unknown-r9.json`, `"os": "r9"` — a name rustc accepts
 and has never heard of), a set of r9 backend files placed path-for-path
-over `std`'s own tree (`overlay/files/`), and thirty exact-string
-edits to `std`'s files — twenty-eight selecting an r9 arm, and two
-(plan 09-13) a join's answer and a path's being absolute (the nine of
-plan 09-01, the three of plan 09-07, the two of plan 09-08, the five of
-plan 09-09, the one of plan 09-10, the four of plan 09-11, the two of
-plan 09-12, the two of plan 09-19, the two of plan 09-13).  The backends speak
+over `std`'s own tree (`overlay/files/`), and thirty-three exact-string
+edits to `std`'s files — twenty-eight selecting an r9 arm, and five
+(plan 09-13) a join's answer, a path's being absolute and a rendezvous
+channel's packet (the nine of plan 09-01, the three of plan 09-07, the
+two of plan 09-08, the five of plan 09-09, the one of plan 09-10, the
+four of plan 09-11, the two of plan 09-12, the two of plan 09-19, the
+five of plan 09-13).  The backends speak
 Plan 9 syscalls directly (`overlay/files/std/src/sys/pal/r9/raw.rs`):
 no POSIX layer, as the design's IG-L01 says.  The decision and the
 reasoning are in `.planning/phases/09-milestone-std-libstd-r9-native-standard-library/09-CONTEXT.md`
@@ -284,6 +285,25 @@ leg (25 checks: the plan's five are a join answered for a panicked, a
 faulted and a killed thread, and a child's exit and abort each ending a
 sleeping thread).
 
+**A channel of capacity zero (plan 09-13, STD-07).**  `sync_channel(0)`
+— `sync::mpmc::zero`, the rendezvous channel — hands each message over
+in a packet the side that parks first offers, and the side that comes
+later writes the message into or reads it out.  Upstream keeps that
+packet on the parked side's stack, and on r9 a thread maps its own stack
+and its spawner's, not another thread's (the threads paragraph above).
+From a thread's spawner the hand-over was a user fault (`user fault:
+unresolvable addr=…`: the receive reading a sender already parked, the
+send writing a receiver already parked), and between two sibling
+threads there was no fault to see: the side that came later found no
+packet of the other's, and the two spun for good — a silent hang, with
+the test's pipes in a thread's hand and the harness waiting on them.
+The std's own suite lost that race under TCG, and twenty-two of
+upstream's `mpsc_sync` tests stood out of the gate's run for it.  The
+overlay's three edits to `sync/mpmc/zero.rs` put the packet in the heap,
+which the family shares: the parked side frees it once the other is done
+with it, as upstream's leaves its frame.  A hand-over is the one small
+allocation more.
+
 **The suite (plan 09-13, STD-07).**  This file's claims are executable:
 `sys/src/libstd_r9/tests` is `stdsuite`, one libtest binary with a module
 per backend, a member of the chain image (`/amd64/bin/stdsuite`), libtest
@@ -326,13 +346,12 @@ the first two
 (`thread::a_descriptor_is_its_own_thread_s_while_other_threads_make_pipes`)
 and the last
 (`process::a_program_that_leaves_a_grandchild_running_ends_and_its_output_is_whole`);
-the kernel's host tests hold the third.  Two things the run showed stand
-as the plan's record: a thread parked in `rendezvous(2)` takes no `kill`
-(three tests of `sync` whose receiver parks are left out of the gate's
-run, named in `RESULTS.md`), and upstream's zero-capacity channel keeps
-each message in a packet on the blocking side's stack, which on r9 a
-thread maps alone — twenty-two tests of `sync`'s `mpsc_sync` are left
-out for it.
+the kernel's host tests hold the third.  A third defect the run showed
+was the std's own, not the kernel's — the rendezvous channel's packet on
+a stack the other thread does not map ("A channel of capacity zero",
+above), fixed in the overlay, and the gate's table still leaves the
+tests that stood out for it out of its run, with the three whose
+receiver parks: twenty-four, named in `RESULTS.md`.
 
 **Sync (plan 09-09, STD-04).**  `std::sync` works: the mutexes, the
 condition variables, `Once`, the channels and the thread parker are
