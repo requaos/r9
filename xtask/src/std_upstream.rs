@@ -269,134 +269,21 @@ impl Counts {
     }
 }
 
-/// What the gate leaves out of a target's run: libtest's own `--skip`
-/// patterns (a test's whole path, matched as a substring), the tests they
-/// leave out, and why.
-///
-/// A test is left out only for a fact of the kernel's, never for a
-/// failure of the std's, and each stands in `RESULTS.md` with its
-/// mechanism and where it was measured.  The gate pins how many tests a
-/// target filtered out, so a filter that stops matching — upstream
-/// renames, or adds a test — is seen; and one leaves this table when what
-/// it names is fixed.
-pub struct Filter {
-    /// The target the patterns are given to.
-    pub target: &'static str,
-    /// The patterns, as `--skip` takes them: the fewest that leave out
-    /// exactly `tests` and nothing else of the target.
-    pub skips: &'static [&'static str],
-    /// Every test the patterns leave out, by its whole path.
-    pub tests: &'static [&'static str],
-    /// Why, in a line: the mechanism.
-    pub why: &'static str,
-}
-
-pub const FILTERS: &[Filter] = &[
-    Filter {
-        target: "sync",
-        skips: &["oneshot_multi_thread_recv_close_stress"],
-        tests: &[
-            "mpmc::oneshot_multi_thread_recv_close_stress",
-            "mpsc::oneshot_multi_thread_recv_close_stress",
-            "mpsc_sync::oneshot_multi_thread_recv_close_stress",
-        ],
-        why: "three tests whose receiver thread is parked in rendezvous(2) when the \
-              test's process exits: a kill note pulls no process out of a rendezvous \
-              (x86_64/src/syscall.rs, sys_rendezvous's re-check loop looks for a \
-              sleeper and never for a note; the donor's postnote readies it), so the \
-              thread is left with the note queued, outlives its family's exit and \
-              holds the family's descriptor table — and libtest's reader of the \
-              test's output, of a test that PASSED, never sees the pipe's end",
-    },
-    Filter {
-        target: "sync",
-        skips: &[
-            "mpsc_sync::smoke_threads",
-            "mpsc_sync::port_gone_concurrent",
-            "mpsc_sync::chan_gone_concurrent",
-            "mpsc_sync::stress",
-            "mpsc_sync::oneshot_multi_task",
-            "mpsc_sync::oneshot_multi_thread",
-            "mpsc_sync::stream_send_recv_stress",
-            "mpsc_sync::shared_chan_stress",
-            "mpsc_sync::test_nested_recv_iter",
-            "mpsc_sync::test_recv_iter_break",
-            "mpsc_sync::destroy_upgraded",
-            "mpsc_sync::send1",
-            "mpsc_sync::send2",
-            "mpsc_sync::send4",
-        ],
-        tests: &[
-            "mpsc_sync::smoke_threads",
-            "mpsc_sync::port_gone_concurrent",
-            "mpsc_sync::port_gone_concurrent_shared",
-            "mpsc_sync::chan_gone_concurrent",
-            "mpsc_sync::stress",
-            "mpsc_sync::stress_recv_timeout_two_threads",
-            "mpsc_sync::stress_recv_timeout_shared",
-            "mpsc_sync::stress_shared",
-            "mpsc_sync::oneshot_multi_task_recv_then_send",
-            "mpsc_sync::oneshot_multi_task_recv_then_close",
-            "mpsc_sync::oneshot_multi_thread_close_stress",
-            "mpsc_sync::oneshot_multi_thread_send_close_stress",
-            "mpsc_sync::oneshot_multi_thread_recv_close_stress",
-            "mpsc_sync::oneshot_multi_thread_send_recv_stress",
-            "mpsc_sync::stream_send_recv_stress",
-            "mpsc_sync::shared_chan_stress",
-            "mpsc_sync::test_nested_recv_iter",
-            "mpsc_sync::test_recv_iter_break",
-            "mpsc_sync::destroy_upgraded_shared_port_when_sender_still_active",
-            "mpsc_sync::send1",
-            "mpsc_sync::send2",
-            "mpsc_sync::send4",
-        ],
-        why: "twenty-two tests of mpsc_sync whose channel has capacity zero: \
-              upstream's rendezvous channel (sync::mpmc::zero) passes each message \
-              in a packet it keeps on the BLOCKING side's stack, and on r9 a \
-              thread's stack is mapped in that thread alone (sys/pal/r9/rt.rs: the \
-              spawner detaches its own copy at the spawn) — when the thread is the \
-              one that blocks first the spawner's pairing writes a stack it cannot \
-              see (a user fault: unresolvable address), and between two sibling \
-              threads the write lands in a copy and the receiver spins for good",
-    },
-];
-
-/// The zero-capacity tests that are left in: each keeps its channel inside
-/// the one thread that uses it, with the reading unable to tell.
-pub const ZERO_CAPACITY_KEPT: &[(&str, &str)] = &[(
-    "oneshot_single_thread_recv_chan_close",
-    "its channel is made inside the one thread that uses it",
-)];
-
-/// The tests of the target `name` the filters leave out, each once.
-pub fn left_out(name: &str) -> Vec<&'static str> {
-    let mut tests: Vec<&str> =
-        filters(name).flat_map(|filter| filter.tests.iter().copied()).collect();
-    tests.sort_unstable();
-    tests.dedup();
-    tests
-}
-
-/// The filters of the target `name`.
-pub fn filters(name: &str) -> impl Iterator<Item = &'static Filter> {
-    FILTERS.iter().filter(move |filter| filter.target == name)
-}
-
 /// The arguments the gate gives the target `name` after its own: none
 /// where it has no harness to read them (`pipe-subprocess`); otherwise
-/// two test threads (the suite's venue is two processors), and a `--skip`
-/// for each pattern of its filters.
+/// two test threads (the suite's venue is two processors).  No test is
+/// left out.  Two things the first run stood on are answered in the std:
+/// the rendezvous channel's packet is in the heap the family shares (the
+/// overlay's edits to `sync/mpmc/zero.rs`), and the exit closes the
+/// program's descriptors where the kernel's note leaves a thread parked
+/// (`pal/r9/os.rs`).  The kernel's fact stands — a rendezvous sleeper
+/// takes no note — and the std's own suite pins it
+/// (`thread::limit_a_kill_note_does_not_end_a_process_parked_in_rendezvous`).
 pub fn args(name: &str) -> Vec<&'static str> {
     if target(name).is_none_or(|target| !target.harness) {
         return Vec::new();
     }
-    let mut args = vec!["--test-threads", "2"];
-    for filter in filters(name) {
-        for skip in filter.skips {
-            args.extend(["--skip", skip]);
-        }
-    }
-    args
+    vec!["--test-threads", "2"]
 }
 
 /// What the suite gate runs, in its order — the std's own suite, then
@@ -414,68 +301,6 @@ pub fn gate_programs() -> String {
         ));
     }
     text
-}
-
-/// The tests of a test file that make a channel of capacity zero and
-/// spawn a thread, by name — the file read as text (upstream's
-/// `tests/sync/mpsc_sync.rs`): a test is `#[test]` and then `fn <name>()
-/// {`, and its body runs to the next one.  The reading cannot tell a
-/// channel made inside the one thread that uses it ([`ZERO_CAPACITY_KEPT`]).
-pub fn zero_capacity_across_threads(source: &str) -> Vec<String> {
-    const HEAD: &str = "#[test]\nfn ";
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(at) = source[from..].find(HEAD) {
-        let start = from + at + HEAD.len();
-        let Some(open) = source[start..].find("() {") else { break };
-        let name = source[start..start + open].trim_end();
-        let end = source[start..].find("\n#[test]\n").map_or(source.len(), |to| start + to);
-        let body = &source[start..end];
-        if zero_capacity(body) && body.contains("thread::spawn") {
-            found.push(name.to_owned());
-        }
-        from = end;
-    }
-    found
-}
-
-/// Whether the text makes a channel of capacity zero: a `sync_channel(0)`,
-/// with or without `::<T>` — `T` itself generic, `Box<i32>`.
-fn zero_capacity(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(at) = rest.find("sync_channel") {
-        let after = rest[at + "sync_channel".len()..].trim_start();
-        let after = match after.strip_prefix("::<") {
-            Some(generics) => &generics[close_of(generics)..],
-            None => after,
-        };
-        if let Some((arg, _)) =
-            after.trim_start().strip_prefix('(').and_then(|rest| rest.split_once(')'))
-            && arg.trim() == "0"
-        {
-            return true;
-        }
-        rest = &rest[at + 1..];
-    }
-    false
-}
-
-/// Where the `<` that `text` continues opens ends: past its matching `>`.
-fn close_of(text: &str) -> usize {
-    let mut depth = 1usize;
-    for (i, c) in text.char_indices() {
-        match c {
-            '<' => depth += 1,
-            '>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    0
 }
 
 /// One target's account of a run: its counts, the names of the tests that
@@ -649,22 +474,12 @@ pub fn report(capture: &str, size: impl Fn(&str) -> Option<u64>) -> String {
                 } else {
                     format!("{} failed ({})", counts.failed, run.failed_tests.join(", "))
                 };
-                // What the driver left out, and what the table says it
-                // left: one number while the toolchain and the table
-                // agree; a target that filtered with no filter of its own
-                // says that too.
-                let n = filters(target.name).count();
-                if counts.filtered > 0 || n > 0 {
-                    let by = match n {
-                        0 => "",
-                        1 => " by the driver's filter",
-                        _ => " by the driver's filters",
-                    };
+                // The gate gives no skip, so a test filtered out is not
+                // the gate's doing: the row carries libtest's number.
+                if counts.filtered > 0 {
                     came_to.push_str(&format!(
-                        "; {} filtered out{by} — the table holds {} — \
-                         RESULTS.md names them and says why",
-                        counts.filtered,
-                        left_out(target.name).len()
+                        "; {} filtered out — the gate gives no skip",
+                        counts.filtered
                     ));
                 }
                 passed = counts.passed.to_string();
@@ -917,87 +732,6 @@ mod tests {
         assert_eq!(crate_attrs("env").count(), 0, "a target with no row takes none");
     }
 
-    /// The toolchain's `library/std`, where a rustc names it: `None` where
-    /// no rustc is on the PATH or no rust-src is installed.
-    fn library_std() -> Option<PathBuf> {
-        let output =
-            std::process::Command::new("rustc").arg("--print").arg("sysroot").output().ok()?;
-        assert!(output.status.success());
-        let sysroot = String::from_utf8(output.stdout).unwrap();
-        Some(crate::std_overlay::library_src(Path::new(sysroot.trim())).join("std"))
-    }
-
-    /// The reading of a test file: a test is found by its zero-capacity
-    /// channel and its thread, with or without `::<T>` (`T` itself
-    /// generic); one without either is not, nor is a helper.
-    #[test]
-    fn a_test_file_is_read_for_its_zero_capacity_channels() {
-        let file = concat!(
-            "pub fn stress_factor() -> usize { 1 }\n\n",
-            "#[test]\nfn smoke() {\n    let (tx, rx) = sync_channel::<i32>(1);\n}\n\n",
-            "#[test]\nfn alone() {\n    let (tx, rx) = sync_channel::<()>(0);\n    drop(rx);\n}\n\n",
-            "#[test]\nfn across() {\n    let (tx, rx) = sync_channel::<Box<i32>>(0);\n",
-            "    thread::spawn(move || tx.send(Box::new(1)).unwrap());\n}\n\n",
-            "#[test]\nfn bounded() {\n    let (tx, rx) = sync_channel(10);\n",
-            "    thread::spawn(move || tx.send(1).unwrap());\n}\n",
-        );
-        assert_eq!(zero_capacity_across_threads(file), ["across"]);
-    }
-
-    /// Each filter leaves out exactly what it says: every test of it is
-    /// matched by one of its patterns, none is listed twice, and the
-    /// target's arguments carry each pattern once — after the two threads
-    /// every target is given.
-    #[test]
-    fn each_filter_skips_what_it_names() {
-        assert!(
-            FILTERS.iter().all(|filter| target(filter.target).is_some()),
-            "a filter names no target"
-        );
-        for filter in FILTERS {
-            assert!(!filter.tests.is_empty() && !filter.skips.is_empty());
-            for test in filter.tests {
-                assert!(
-                    filter.skips.iter().any(|skip| test.contains(skip)),
-                    "{test} is left out by none of {}'s patterns",
-                    filter.target
-                );
-            }
-            let mut named = filter.tests.to_vec();
-            named.sort_unstable();
-            named.dedup();
-            assert_eq!(named.len(), filter.tests.len(), "a test is named twice");
-        }
-        assert_eq!(
-            args("env"),
-            ["--test-threads", "2"],
-            "a target with no filter takes the threads alone"
-        );
-        assert!(args("pipe-subprocess").is_empty(), "a target with no harness reads no arguments");
-        assert!(args("no-such-target").is_empty());
-        let sync = args("sync");
-        assert_eq!(&sync[..2], ["--test-threads", "2"]);
-        let mut patterns: Vec<&str> = sync[2..]
-            .chunks(2)
-            .map(|pair| {
-                assert_eq!(pair[0], "--skip");
-                pair[1]
-            })
-            .collect();
-        patterns.sort_unstable();
-        let mut said: Vec<&str> =
-            filters("sync").flat_map(|filter| filter.skips.iter().copied()).collect();
-        said.sort_unstable();
-        said.dedup();
-        assert_eq!(patterns, said, "one --skip a pattern, and none twice");
-        assert_eq!(
-            left_out("sync").len(),
-            24,
-            "three parked-receiver tests and twenty-two zero-capacity ones, one shared"
-        );
-        assert!(left_out("env").is_empty());
-    }
-
     /// The gate's table of programs is the suite's and the targets': the
     /// std's own suite first, at the chain image's path, then every target
     /// once at its path in the image with the arguments `args` gives it —
@@ -1018,64 +752,11 @@ mod tests {
         for (target, line) in TARGETS.iter().zip(&lines[1..]) {
             let args = args(target.name);
             assert!(!args.contains(&"\t"), "{}: an argument holds a tab", target.name);
+            assert!(!args.contains(&"--skip"), "{}: the gate gives a skip", target.name);
             assert_eq!(
                 *line,
                 format!("{}\t{}\t{}", target.name, target.image_path(), args.join(" "))
             );
-        }
-    }
-
-    /// The zero-capacity filter is the toolchain's own file's: every test
-    /// of `mpsc_sync.rs` that makes a channel of capacity zero and spawns
-    /// a thread is left out — one upstream adds is seen — and nothing
-    /// else is, bar the one kept and named.
-    #[test]
-    fn the_zero_capacity_filter_is_the_toolchain_s_own_file_s() {
-        let Some(std) = library_std() else {
-            eprintln!(
-                "the_zero_capacity_filter_is_the_toolchain_s_own_file_s: no rustc or no rust-src; skipped"
-            );
-            return;
-        };
-        let file = std.join(target("sync").unwrap().path).with_file_name("mpsc_sync.rs");
-        let source = fs::read_to_string(&file).unwrap();
-        let mut read = zero_capacity_across_threads(&source);
-        read.sort_unstable();
-        let filter = filters("sync")
-            .find(|filter| filter.skips.contains(&"mpsc_sync::send1"))
-            .expect("the zero-capacity filter");
-        let mut left: Vec<String> = filter
-            .tests
-            .iter()
-            .filter(|test| test.starts_with("mpsc_sync::"))
-            .map(|test| test.trim_start_matches("mpsc_sync::").to_owned())
-            .collect();
-        left.extend(ZERO_CAPACITY_KEPT.iter().map(|(name, _)| (*name).to_owned()));
-        left.sort_unstable();
-        assert_eq!(
-            read, left,
-            "mpsc_sync.rs and the zero-capacity filter disagree: a test moved under it, or is left out that keeps its channel to one thread"
-        );
-    }
-
-    /// `RESULTS.md` names every test the driver leaves out of `sync`, in
-    /// its prose and not in the table — the table's row promises it does —
-    /// and holds the two marks the table is written between.
-    #[test]
-    fn results_names_what_is_left_out() {
-        let results =
-            fs::read_to_string(workspace().join("sys/src/libstd_r9/upstream/RESULTS.md")).unwrap();
-        assert!(
-            results.contains("<!-- r9-upstream-results:begin -->")
-                && results.contains("<!-- r9-upstream-results:end -->"),
-            "RESULTS.md lacks its two marks"
-        );
-        for test in left_out("sync") {
-            let named = results
-                .lines()
-                .filter(|line| !line.starts_with('|'))
-                .any(|line| line.contains(test));
-            assert!(named, "RESULTS.md does not name {test}");
         }
     }
 
@@ -1215,33 +896,27 @@ mod tests {
         assert_eq!(spawning.status.as_deref(), Some("101"));
     }
 
-    /// A filtered target's row says how many the driver left out and how
-    /// many the table holds: one number while the table and the toolchain
-    /// agree, and both in the row when they do not.
+    /// A target that filtered tests says how many, though the gate gives no
+    /// skip: the row carries libtest's number, and one that filtered none
+    /// says nothing of it.
     #[test]
-    fn a_filtered_target_s_row_counts_what_the_table_holds() {
+    fn a_filtered_target_s_row_says_how_many() {
         let capture = concat!(
             "R9-SUITE-BEGIN sync\nrunning 306 tests\n",
             "test result: ok. 273 passed; 0 failed; 33 ignored; 24 filtered out; finished in 7.29s\n",
             "R9-SUITE-END sync\n\n",
             "R9-SUITE-BEGIN env\nrunning 2 tests\n",
-            "test result: ok. 2 passed; 0 failed; 0 ignored; 50 filtered out; finished in 0.01s\n",
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.01s\n",
             "R9-SUITE-END env\n\n",
         );
-        let held = left_out("sync").len();
         let table = report(capture, |_| None);
         assert!(
-            table.contains(&format!(
-                "| sync | — | 273 | 0 | 33 | 24 | ok; 24 filtered out by the driver's filters — the table holds {held} — RESULTS.md names them and says why |\n"
-            )),
+            table.contains(
+                "| sync | — | 273 | 0 | 33 | 24 | ok; 24 filtered out — the gate gives no skip |\n"
+            ),
             "{table}"
         );
-        assert!(
-            table.contains(
-                "| env | — | 2 | 0 | 0 | 50 | ok; 50 filtered out — the table holds 0 — RESULTS.md names them and says why |\n"
-            ),
-            "a target that filtered tests with no filter of its own: {table}"
-        );
+        assert!(table.contains("| env | — | 2 | 0 | 0 | 0 | ok |\n"), "{table}");
     }
 
     /// A table goes between the markers and the old one leaves; a file

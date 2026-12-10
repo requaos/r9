@@ -315,12 +315,11 @@ send writing a receiver already parked), and between two sibling
 threads there was no fault to see: the side that came later found no
 packet of the other's, and the two spun for good — a silent hang, with
 the test's pipes in a thread's hand and the harness waiting on them.
-The std's own suite lost that race under TCG, and twenty-two of
-upstream's `mpsc_sync` tests stood out of the gate's run for it.  The
-overlay's three edits to `sync/mpmc/zero.rs` put the packet in the heap,
-which the family shares: the parked side frees it once the other is done
-with it, as upstream's leaves its frame.  A hand-over is the one small
-allocation more.
+The std's own suite lost that race under TCG.  The overlay's three
+edits to `sync/mpmc/zero.rs` put the packet in the heap, which the
+family shares: the parked side frees it once the other is done with it,
+as upstream's leaves its frame.  A hand-over is the one small allocation
+more.
 
 **The suite (plan 09-13, STD-07).**  This file's claims are executable:
 `sys/src/libstd_r9/tests` is `stdsuite`, one libtest binary with a module
@@ -368,9 +367,17 @@ and the last
 the kernel's host tests hold the third.  A third defect the run showed
 was the std's own, not the kernel's — the rendezvous channel's packet on
 a stack the other thread does not map ("A channel of capacity zero",
-above), fixed in the overlay, and the gate's table still leaves the
-tests that stood out for it out of its run, with the three whose
-receiver parks: twenty-four, named in `RESULTS.md`.
+above), fixed in the overlay.  No test is left out of the gate's run:
+the gate gives no skip, and the suite's own table says so of its
+arguments (`cargo xtask suite-args` gives the threads alone).  One thing
+of the kernel's stands as the plan's record: a thread parked in
+`rendezvous(2)` takes no `kill`, and upstream's `sync` leaves threads
+parked at a test's exit — a receiver whose sender never comes, and a
+thread's thread no kill of the exit's names ("The join and the exit").
+The std answers it where the harness stood: the exit releases the
+program's descriptors, and the pipes the harness reads close.  The
+kernel's answer is the donor's (`postnote` readies a sleeper), and the
+owner's to decide.
 
 **Sync (plan 09-09, STD-04).**  `std::sync` works: the mutexes, the
 condition variables, `Once`, the channels and the thread parker are
