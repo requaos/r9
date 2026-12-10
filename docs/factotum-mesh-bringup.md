@@ -27,7 +27,7 @@ To preserve r9's workspace dependency graph—where crypto and ds have zero depe
 `1. Open /mnt/factotum/rpc ──► write("start proto=noise_ik role=client dom=mesh node=<hex>")`  
                               `◄── read() == "ok"`
 
-`2. Tversion("9P2000.aead") ────────────────────────────────────────────► Rversion("9P2000.aead")`  
+`2. Tversion("9P2000.aead") ────────────────────────────────────────────► Rversion("9P2000.aead", epoch[2])`  
    `Tauth(afid, uname, aname) ──────────────────────────────────────────► Rauth(aqid)   [starts server factotum rpc]`
 
 `3.                            ◄── read() == "write <144B Msg1>"`  
@@ -2861,6 +2861,7 @@ To preserve r9's workspace dependency graph—where crypto and ds have zero depe
     `step: BootstrapStep<H>,`  
     `requested_msize: u32,`  
     `datagram_mesh: bool,`  
+    `advertised_epoch: u16,`  
 `}`
 
 `impl<H: TranscriptHasher> ClientBootstrapDriver<H> {`  
@@ -2890,6 +2891,7 @@ To preserve r9's workspace dependency graph—where crypto and ds have zero depe
             `step: BootstrapStep::SendTversion { hasher: H::new() },`  
             `requested_msize,`  
             `datagram_mesh,`  
+            `advertised_epoch: 0,`  
         `})`  
     `}`
 
@@ -2989,6 +2991,13 @@ To preserve r9's workspace dependency graph—where crypto and ds have zero depe
                 `if body.len() < 6 + ver_len || &body[6..6 + ver_len] != DIALECT_AEAD {`  
                     `return Err(MntAuthError::VersionDowngradeRejected);`  
                 `}`  
+                `let tail = &body[6 + ver_len..];`  
+                `let advertised_epoch = match tail.len() {`  
+                    `0 => 0u16,`  
+                    `2 => u16::from_le_bytes([tail[0], tail[1]]),`  
+                    `_ => return Err(MntAuthError::MalformedPlainFrame),`  
+                `};`  
+                `self.advertised_epoch = advertised_epoch;`  
                 `hasher.update(rx_frame);`  
                 `self.step = BootstrapStep::SendTauth {`  
                     `hasher,`  
@@ -3611,15 +3620,22 @@ enum ResponderBootstrapStep<H: TranscriptHasher> {
 pub struct ServerBootstrapDriver<H: TranscriptHasher> {
     step: ResponderBootstrapStep<H>,
     max_msize: u32,
+    server_epoch: u16,
     forbid_legacy: bool,
     datagram_mesh: bool,
 }
 
 impl<H: TranscriptHasher> ServerBootstrapDriver<H> {
-    pub const fn new(max_msize: u32, forbid_legacy: bool, datagram_mesh: bool) -> Self {
+    pub const fn new(
+        max_msize: u32,
+        server_epoch: u16,
+        forbid_legacy: bool,
+        datagram_mesh: bool,
+    ) -> Self {
         Self {
             step: ResponderBootstrapStep::ExpectTversion,
             max_msize,
+            server_epoch,
             forbid_legacy,
             datagram_mesh,
         }
@@ -3662,7 +3678,13 @@ impl<H: TranscriptHasher> ServerBootstrapDriver<H> {
                 let mut hasher = H::new();
                 hasher.update(rx_frame);
 
-                let n = encode_plain_rversion(negotiated_msize, DIALECT_AEAD, tx_out)?;
+                // Emit Rversion with trailing server_epoch[2] (Phase 6 D-05 / DIST-05); H_0 absorbs the full frame.
+                let n = encode_plain_rversion(
+                    negotiated_msize,
+                    DIALECT_AEAD,
+                    self.server_epoch,
+                    tx_out,
+                )?;
                 hasher.update(&tx_out[..n]);
 
                 self.step = ResponderBootstrapStep::ExpectTauth { hasher, negotiated_msize };
@@ -4268,15 +4290,22 @@ fn parse_plain_frame(buf: &[u8]) -> Result<(u8, u16, &[u8]), MntAuthError> {
     Ok((buf[4], u16::from_le_bytes([buf[5], buf[6]]), &buf[7..]))
 }
 
-fn encode_plain_rversion(msize: u32, dialect: &[u8], out: &mut [u8]) -> Result<usize, MntAuthError> {
-    let total = 7 + 4 + 2 + dialect.len();
+fn encode_plain_rversion(
+    msize: u32,
+    dialect: &[u8],
+    server_epoch: u16,
+    out: &mut [u8],
+) -> Result<usize, MntAuthError> {
+    let total = 7 + 4 + 2 + dialect.len() + 2;
     if out.len() < total { return Err(MntAuthError::Wire(WireError::BufferTooSmall)); }
     out[0..4].copy_from_slice(&(total as u32).to_le_bytes());
     out[4] = Opcode::Rversion as u8;
     out[5..7].copy_from_slice(&NOTAG.to_le_bytes());
     out[7..11].copy_from_slice(&msize.to_le_bytes());
     out[11..13].copy_from_slice(&(dialect.len() as u16).to_le_bytes());
-    out[13..total].copy_from_slice(dialect);
+    let ver_end = 13 + dialect.len();
+    out[13..ver_end].copy_from_slice(dialect);
+    out[ver_end..total].copy_from_slice(&server_epoch.to_le_bytes());
     Ok(total)
 }
 

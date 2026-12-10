@@ -268,7 +268,7 @@ The test matrix comprises six automated verification suites covering every opera
 1. **Suite 1: Mesh VFS Discretionary Sharing:** Pairwise enclaves, group bitmasks, and per-transaction `EXT_CAP_TOKEN` enforcement.
 2. **Suite 2: 9P2000.aead Leases & Cache Coherence:** Distributed `QTLEASED` contracts, asynchronous `Tlease_revoke` callbacks, and single-tenant lease fencing.
 3. **Suite 3: Multi-Domain Federation & Cryptographic Boundaries:** Cross-domain ticket negotiation via `factotum` and domain hash isolation (`lab.r9` vs. `archive.r9`).
-4. **Suite 4: Kernel Memory Micro-Isolation & Cryptographic Paging:** Heap partitioning via `rfork(RFCKEY)`, SIMD register scrubbing, and lazy demand paging.
+4. **Suite 4: Hardware MMU Isolation, `RFNOLEGACY` & `BulkPage` Demand Paging:** Process address-space isolation (`CR3`/`TTBR0`), `rfork(RFNOLEGACY)` (`bit 18`) enforcement on `CHAN_UNTRUSTED_WIRE` channels, SIMD register scrubbing, and lazy `MeshLane::BulkPage` demand decryption.
 5. **Suite 5: Mesh Messaging & Multi-Lane Stream Visibility:** Private `chat-rs` threads and multi-lane 9P transport streams (`MeshLane::Control`, `Metadata`, and `BulkPage`).
 6. **Suite 6: Delegated Authority Lifecycle & Emergency Revocation:** Subordinate certificate issuance, non-authority signature rejection, and emergency invalidation via Roaring Bitmap CRLs.
 
@@ -368,18 +368,18 @@ The test matrix comprises six automated verification suites covering every opera
 
 ---
 
-### Test Suite 4: Kernel Memory Micro-Isolation & Cryptographic Paging
+### Test Suite 4: Hardware MMU Isolation, `RFNOLEGACY` & `BulkPage` Demand Paging
 
-#### Test 4.1: Sibling Memory Partitioning via `rfork(RFCKEY)`
-* **Goal:** Verify that child tasks sharing an address space cannot read each other's private heap pages.
+#### Test 4.1: Hardware MMU Process Isolation & `rfork(RFNOLEGACY)` Enforcement
+* **Goal:** Verify that independent processes stay isolated by hardware MMU page tables (`CR3` / `TTBR0`) and that processes opting out of cleartext legacy peers via `rfork(RFNOLEGACY)` (`1 << 18`) cannot bind, mount, walk, or inherit `CHAN_UNTRUSTED_WIRE` channels (replacing the retired software RAM encryption / `rfork(RFCKEY)` test per v3.0 compendium §1 and CORR-04).
 * **Execution Sequence:**
-  1. A parent process spawns two sibling threads with `rfork(RFPROC | RFMEM | RFCKEY)`.
-  2. Child 1 allocates a heap frame encrypted under key $K_{\text{RW,B1}}$. Child 2 holds $K_{\text{RW,B2}}$.
-  3. Child 2 attempts to read Child 1's heap address.
+  1. A parent process forks two independent address spaces (`rfork(RFPROC)`); Child 1 writes a secret buffer into its private heap and passes its virtual address to Child 2.
+  2. Child 2 attempts to read that address, and also spawns a restricted child with `rfork(RFPROC | RFNOLEGACY)` (bit 18).
+  3. The `RFNOLEGACY` child attempts to bind, mount, open, and walk a channel bridged through `port/src/legacy_9p.rs` (`CHAN_UNTRUSTED_WIRE`).
 * **Assertions:**
-  * Hardware MMU page protection traps the access.
-  * Direct DMA access yields encrypted ciphertext, failing Keyed BLAKE3 integrity verification.
-  * Kernel terminates Child 2 with a `sys: crypto integrity violation` note.
+  * Hardware MMU translation isolates Child 1's private mapping from Child 2 (`#PF` / translation fault on cross-process access, with zero software RAM encryption overhead).
+  * The `RFNOLEGACY` flag is inherited across `rfork` and preserved across `exec`, and every `bind`, `mount`, `open`, or `walk` targeting a `CHAN_UNTRUSTED_WIRE` channel fails with `Eperm`.
+  * Legacy gateway bounce frames are zeroized and cache-cleaned (`CLFLUSHOPT` on x86_64, `DC CIVAC + DSB ISH` on aarch64) immediately after translation.
 
 #### Test 4.2: Zero-Copy Demand Paging & SIMD Register Scrubbing
 * **Goal:** Verify that bulk data received on `MeshLane::BulkPage` is placed into un-zeroed physical frames without decryption, decrypting only on page fault with non-temporal streaming and register scrubbing.
@@ -620,7 +620,8 @@ In accordance with Phase 5 verification standards, the automated CI test pipelin
 | `TEST_LEASE_REVOKE` | Cache Coherence | Conflicting write triggers `Tlease_revoke`; cache invalidated; fresh data read over `BulkPage`. |
 | `TEST_POOLED_FENCE` | Channel Multiplexing | Unresponsive tenant on `cpu05` fenced in constant time $\mathcal{O}(1)$; shared node transport survives. |
 | `TEST_DOMAIN_ATTEN` | Federation Boundary | `archive.r9` certificate rejected with `CertError::DomainMismatch` when presented to `lab.r9`. |
-| `TEST_RFCKEY_ISOL` | Kernel Memory | Sibling threads with `RFCKEY` receive MMU trap and BLAKE3 MAC failure on cross-read. |
+| `TEST_MMU_RFNOLEGACY` | Isolation & Legacy Guard | Hardware MMU isolates process address spaces; `rfork(RFNOLEGACY)` (bit 18) blocks `CHAN_UNTRUSTED_WIRE` bind/mount/walk/open with `Eperm`. |
+| `TEST_BULKPAGE_PAGER` | `BulkPage` Demand Paging | Wire-ciphertext `BulkPage` DMA frames decrypt once on `#PF` at counter `1 + 64i` with non-temporal writes and SIMD register scrub. |
 | `TEST_AUTH_SUB_ISSUE` | Delegated Authority | User with `CertFlags::AUTHORITY` issues valid sub-certificate; leaf node mounts successfully. |
 | `TEST_AUTH_NON_ESC` | Role Separation | Standard user (`0x02`) attempting to sign certificate fails `MissingRequiredRole(0x04)`. |
 | `TEST_ROARING_REVOKE` | Emergency Revocation | Revoking authority serial in `revoked.roar` terminates active `EXT_CAP_TOKEN` sessions in constant time $\mathcal{O}(1)$. |

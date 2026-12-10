@@ -3,9 +3,13 @@
 **Gathered:** 2026-11-29
 **Decided:** 2026-11-29 — the owner answered all fifteen questions below
 (D-01 to D-15); the plans come next.  D-16 is the owner's word of
-2026-12-08, at plan 06-01's landing.  One decision reaches beyond this
-phase: the Rust std for r9 (Phase 9's `libstd_r9`) is built FIRST, and
-factotum is its first consumer (D-03).
+2026-12-08, at plan 06-01's landing.  **Aligned:** 2026-12-10 — updated
+with the December 2026 RFC (`.planning/rfc-9p2000-aead.md`, `d5ebd728`),
+the `docs/` mesh specifications, Phase 9's landed prerequisites, and the
+owner's 2026-12-06 ordering (`09-CONTEXT.md` D-21); see the **2026-12-10
+Alignment Addendum** at the end of this file.  One decision reaches beyond
+this phase: the Rust std for r9 (Phase 9's `libstd_r9`) is built FIRST,
+and factotum is its first consumer (D-03).
 
 Research: `06-RESEARCH.md` beside this file (five read-only passes over
 `main` at `23b863f` plus the records commit).
@@ -308,3 +312,139 @@ D-12.
 7. For the phase before this one: what factotum needs of `std` first
    (D-03), and how `std` is built for the r9 target — Phase 9's open
    question.
+
+---
+
+## 2026-12-10 Alignment Addendum (December 2026 RFC & `docs/` Mesh Specs)
+
+Between 2026-11-29 and 2026-12-10, three major things changed:
+1. **Phase 9 (`libstd_r9`) and Plan `06-01` landed:** static native ELF64
+   execution (`09-18`, `STD-K06`), `segattach`/`segdetach`/`segfree`
+   (`09-05`/`09-05b`, `STD-K03`), x86_64 wall clock + `#c/bintime`
+   (`09-04`, `STD-K02`) + 1 ms tick (`ac8d41bc`), IPv6 TCP/UDP (`09-06`,
+   `STD-K04`), `std::os::r9` + `r9-9p` (`09-19`), `stdsuite` on x86_64 &
+   aarch64 (`09-13`, `09-14`), and Rust `factotum` (`06-01`, x86_64
+   landed + aarch64 staged in `09-14`; `USER-05` remains unticked until
+   aarch64's `p9any-p9sk1-tcp-authsrv` empty-cap check is resolved).
+2. **December 2026 RFC & `docs/` Mesh Specifications (`d5ebd728`, `06c7bf83`,
+   `72e4ce15`):** `.planning/rfc-9p2000-aead.md` was substantially expanded
+   and five companion specifications were added under `docs/`:
+   - `docs/factotum-mesh-bringup.md` (11-module architecture, wire/TLV/mux,
+     `Noise_IKpsk2`, `devmnt`, `exportfs`, `ds/src/aead_pager.rs`,
+     `{x86_64,aarch64}/src/aead_fault.rs`, two-VM `virtio-net` harness, 8
+     gate pins)
+   - `docs/meshcerts_roaringbitmap_crl_integration.md` (152B Ed25519
+     `MeshCert`, `CertFlags`, 144B `SignedCrlHeader` + `revoked.roar`
+     Roaring CRL, 296B Msg1 / 112B Msg2, 48B `CapGrant`, 3 gate pins)
+   - `docs/domctl_domain_authority_cli_libstd_r9.md` (`sys/src/cmd/domctl`
+     CLI on `libstd_r9`, `#![forbid(unsafe_code)]`)
+   - `docs/r9-mesh-service-discovery.md` (208B Ed25519-signed
+     `MeshBeaconV1` `R9MSH1`, `NodeId`-keyed `/srv` + `/n/dom` hierarchy,
+     mesh overlay relaying, multi-path `Unhealthy` probes, 7-test matrix)
+   - `docs/r9-mesh-permissions-and-test-plan.md` (mesh permissions,
+     64-bit `groups_mask_le`, delegated `AUTHORITY` certs, 12-node test
+     plan; Suite 4 Test 4.1 updated 2026-12-10 to hardware MMU isolation
+     + `rfork(RFNOLEGACY)` enforcement, with Test 4.2 covering `DIST-16`)
+3. **Owner ordering (`09-CONTEXT.md` D-21, 2026-12-06):** `noise_ik` is
+   its own plan after `06-01`, and the `BulkPage` sealed-frame demand
+   pager is its own plan **last**, after live sessions exist.
+
+### How D-01..D-16 Map Under the Alignment
+
+- **Requirements (`DIST-01`..`DIST-16`):** `REQUIREMENTS.md` and
+  `ROADMAP.md` now carry dated alignment notes on `DIST-01`..`DIST-11`
+  and add `DIST-13` (multi-lane wire / 2-stage Header+Payload MAC / 36B
+  `StatelessCap` / `AFID_REKEY` & `FID_CURRENT`), `DIST-14`
+  (`Noise_IKpsk2` + `MeshCert` + `revoked.roar` CRL + `domctl`),
+  `DIST-15` (`exportfs` + TCP/mesh `devmnt` + unprivileged two-VM
+  `virtio-net` harness), and `DIST-16` (`BulkPage` sealed-frame demand
+  pager, last).
+- **D-01 (Wave ordering):** Preserves network-first with an owner stop
+  after each wave (D-15 waiver), refined to fit D-21:
+  - *Wave 1 (Wire, Auth & Network — DIST-13, DIST-14, DIST-15, DIST-07):*
+    multi-lane wire + Header MAC + 36B `StatelessCap` + `AFID_REKEY =
+    0xFFFF_FFFD`; `Noise_IKpsk2` + `MeshCert` + Roaring CRL (`factotum` +
+    `crypto/src/{lane,noise_ik,cert}.rs` + `domctl`); `exportfs`,
+    TCP/mesh `devmnt` (with `NOTAG`+`AFID_REKEY` in-band re-key and
+    callback tag demux `0x8000..=0xFFFE`), legacy bounce gateway
+    (`RFNOLEGACY`, `CLFLUSHOPT` / `DC CIVAC + DSB ISH`), plan9port /
+    9front interop, and unprivileged two-VM `virtio-net` UDP socket gate
+    (`aead_exportfs_two_vm_virtionet_mount_and_exec`) on both arches.
+  - *Wave 2 (Distributed Semantics & Ring — DIST-01..06, DIST-08, DIST-12):*
+    prefix-atomic `Tcompound` (`FID_CURRENT = 0xFFFF_FFFE`), bidirectional
+    20B-param `Tstream`/`Rstream`, per-client fenced `LeaseRecord` /
+    `Tlease_revoke` (on geometric chunk spine, D-14), volatility rules
+    (including `Immutable` peer cache fetches & unpadded `Volatile`),
+    `Treclaim`/`Rreclaim`, `MNT_MESH_SOFT` partition-isolated parallel
+    union mounts (`port/src/union.rs`), `#M` `healthy_replicas` bitmap,
+    and `#M` ring-bypass nodes (`segattach(SG_SHARED, …)`).
+  - *Wave 3 (Signed Discovery — DIST-09..11):* multicast receive,
+    `cmd/beacon` & `cmd/discover` (ELF64 on `libstd_r9`, D-09) speaking
+    208B Ed25519-signed `MeshBeaconV1` (`R9MSH1`) over IPv4/IPv6/mesh
+    relays, `/srv/{node_hex}_{res_class}_{res_instance}` +
+    `/n/dom/{domain}/services/…`, and 30 s / 330 s multi-path lifecycle.
+  - *Wave 4 (Last, per 2026-12-06 `09-CONTEXT.md` D-21 — DIST-16):*
+    `BulkPage` zero-copy sealed-frame demand pager (`ds/src/aead_pager.rs`
+    `#![forbid(unsafe_code)]`, `port/src/pager_bridge.rs`,
+    `{x86_64,aarch64}/src/aead_fault.rs`), strictly for wire-ciphertext
+    `BulkPage` DMA frames (not the retired software RAM encryption).
+- **D-02 (W7 beacon format):** Superseded by 208-byte Ed25519-signed
+  `MeshBeaconV1` (`R9MSH1`, 144B TBS + 64B sig; `docs/r9-mesh-service-discovery.md` §2).
+  Closes threat-model beacon spoofing (`docs/threat-model.md` line 94).
+- **D-03 / D-16 (`factotum`):** `06-01` shipped x86_64 Rust `factotum`;
+  `09-14` staged it on aarch64 (`p9any-p9sk1-tcp-authsrv` empty-cap check
+  still open before ticking `USER-05`). `Noise_IKpsk2` + `MeshCert` +
+  Roaring CRLs extend Rust `factotum` in `DIST-14`.
+- **D-04 (Venue):** Two-VM unprivileged venue is now concretely specified
+  in `docs/factotum-mesh-bringup.md` §15.B using QEMU
+  `-netdev socket,id=mesh0,udp=127.0.0.1:19565,localaddr=127.0.0.1:19564`
+  (mirrored across `x86_64` `virtio-net-pci` and `aarch64`
+  `virtio-net-device`).
+- **D-05 (`Rversion` epoch):** Resolved 2026-12-10 (owner decision):
+  `docs/factotum-mesh-bringup.md` §§10–11 now emits `msize[4] version[]
+  epoch[2]` in `encode_plain_rversion`, treats an omitted trailing
+  `epoch[2]` as epoch `0` on decode, and hashes the full `Rversion`
+  frame (including `epoch[2]`) into `Noise_IKpsk2` transcript `H_0`.
+- **D-06 (`NOFID_CURRENT` vs re-key afid):** Concrete values are now
+  settled by RFC §4.3: `AFID_REKEY = 0xFFFF_FFFD`, `FID_CURRENT =
+  0xFFFF_FFFE`, `NOFID = 0xFFFF_FFFF`.
+- **D-09 (Userland binaries):** Resolved 2026-12-10 (owner decision):
+  `cmd/beacon`, `cmd/discover`, and `cmd/domctl` are all native static
+  **ELF64** `#![forbid(unsafe_code)]` binaries built on `libstd_r9`
+  (`STD-K06`), and `docs/r9-mesh-service-discovery.md` §§7–8 have been
+  rewritten to idiomatic `libstd_r9` Rust matching `domctl` and `factotum`.
+- **D-12 / D-13:** `segattach`/`segdetach`/`segfree` (`STD-K03`),
+  x86_64 wall clock + `#c/bintime` (`STD-K02`), 1 ms x86_64 tick
+  (`ac8d41bc`), and IPv6 TCP/UDP (`STD-K04`) are already landed; only the
+  ring design/implementation and lifecycle scale boot token remain here.
+
+### Updated Canonical References
+
+- `.planning/rfc-9p2000-aead.md` (December 2026 revision, `d5ebd728`)
+- `docs/factotum-mesh-bringup.md`
+- `docs/meshcerts_roaringbitmap_crl_integration.md`
+- `docs/domctl_domain_authority_cli_libstd_r9.md`
+- `docs/r9-mesh-service-discovery.md`
+- `docs/r9-mesh-permissions-and-test-plan.md`
+- `docs/plan_r9_architecture_code_compendium_v3_0.md` &
+  `docs/r9_implementation_guide_for_agentic_developers_v3_0.md` (native
+  ELF64 update, `72e4ce15`)
+
+### Status of "Research must confirm" Items
+
+- **#3 (x86_64 RTC / boot clock):** Resolved in Phase 9 (`09-04`, `STD-K02`)
+  + 1 ms tick (`ac8d41bc`).
+- **#7 (`std` prerequisites for `factotum`):** Resolved in Phase 9
+  (`09-01`..`09-19`) and `06-01` (with aarch64 `p9any-p9sk1-tcp-authsrv`
+  empty-cap check remaining).
+- **#1 (two-guest venue without root):** Point-to-point UDP socket mesh
+  is specified via `-netdev socket,udp=…` (`factotum-mesh-bringup.md`
+  §15.B); multicast bus (`-netdev socket,mcast=…` + netif multicast
+  receive) remains to verify for Wave 3.
+- **#2, #4, #5, #6:** Still open for Wave 1–3 planning.
+- **Confirmed before Wave 1 (2026-12-10):** `Rversion` trailing `epoch[2]`
+  absorption into `H_0`, `libstd_r9` `cmd/beacon` & `cmd/discover`, and
+  Test Suite 4 MMU + `RFNOLEGACY` / `BulkPage` scope are all settled and
+  synced in `docs/`. Only upgrading `04-WIRE-DECISIONS.md` and existing
+  Phase 4 wire tests (`port/tests/aead_*.rs`) in place to `DIST-13` as
+  the first Wave 1 plan remains a Wave 1 planning detail.

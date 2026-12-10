@@ -237,28 +237,27 @@ In distributed wireless and cloud meshes, momentary packet loss, node migration,
 
 ## 7. Reference Implementation: `cmd/beacon`
 
-`cmd/beacon` is an in-tree `#![no_std]` Rust binary executing on service hosts. It signs and broadcasts periodic `MeshBeaconV1` frames across mesh interfaces.
+`cmd/beacon` is an in-tree `#![forbid(unsafe_code)]` native ELF64 Rust binary built on `libstd_r9` (per Phase 6 D-09 and `STD-K06`). It signs and broadcasts periodic 208-byte `MeshBeaconV1` frames across mesh multicast and overlay endpoints.
 
 ```rust
-// sys/src/cmd/beacon/main.rs - r9 Mesh Discovery Beacon Broadcaster
-#![no_std]
-#![no_main]
+// sys/src/cmd/beacon/main.rs - r9 Mesh Discovery Beacon Broadcaster (libstd_r9)
+#![forbid(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-use r9_libc::{close, open, read, sleep, write, OREAD, ORDWR, OWRITE};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::thread;
+use std::time::Duration;
 
 const DEFAULT_IPV6_MULTICAST: &str = "[ff02::9:9]!9999";
 const DEFAULT_IPV4_MULTICAST: &str = "239.9.9.9!9999";
-const BEACON_INTERVAL_MS: i64 = 5_000;
+const BEACON_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const MESH_BEACON_MAGIC: &[u8; 6] = b"R9MSH1";
 pub const BEACON_SIGN_DOMAIN: &[u8] = b"r9 mesh beacon sig";
+pub const MESH_BEACON_TBS_LEN: usize = 144;
+pub const MESH_BEACON_LEN: usize = 208;
 
-#[repr(C, packed)]
 #[derive(Copy, Clone, Debug)]
 pub struct MeshBeaconV1 {
     pub magic: [u8; 6],
@@ -280,12 +279,39 @@ pub struct MeshBeaconV1 {
     pub signature: [u8; 64],
 }
 
-pub const MESH_BEACON_TBS_LEN: usize = 144;
-pub const MESH_BEACON_LEN: usize = 208;
+impl MeshBeaconV1 {
+    pub fn encode_tbs(&self) -> [u8; MESH_BEACON_TBS_LEN] {
+        let mut out = [0u8; MESH_BEACON_TBS_LEN];
+        out[0..6].copy_from_slice(&self.magic);
+        out[6..8].copy_from_slice(&self.version.to_le_bytes());
+        out[8..10].copy_from_slice(&self.beacon_epoch.to_le_bytes());
+        out[10..18].copy_from_slice(&self.nonce.to_le_bytes());
+        out[18..34].copy_from_slice(&self.node_id);
+        out[34..50].copy_from_slice(&self.domain_hash);
+        out[50..66].copy_from_slice(&self.res_class);
+        out[66..82].copy_from_slice(&self.res_instance);
+        out[82..90].copy_from_slice(&self.req_group_mask.to_le_bytes());
+        out[90..94].copy_from_slice(&self.cert_serial.to_le_bytes());
+        out[94] = self.hop_limit;
+        out[95..98].copy_from_slice(&self._reserved);
+        out[98..114].copy_from_slice(&self.net_addr);
+        out[114..116].copy_from_slice(&self.port.to_le_bytes());
+        out[116] = self.addr_family;
+        out[117..144].copy_from_slice(&self._reserved2);
+        out
+    }
 
-#[no_mangle]
-pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
-    let (res_class, res_instance, req_group, port, cert_serial) = parse_arguments(argc, argv);
+    pub fn encode_wire(&self) -> [u8; MESH_BEACON_LEN] {
+        let mut out = [0u8; MESH_BEACON_LEN];
+        out[..MESH_BEACON_TBS_LEN].copy_from_slice(&self.encode_tbs());
+        out[MESH_BEACON_TBS_LEN..].copy_from_slice(&self.signature);
+        out
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = env::args().collect();
+    let (res_class, res_instance, req_group, port, cert_serial) = parse_arguments(&args);
 
     let node_id = load_local_node_id().unwrap_or([0u8; 16]);
     let domain_hash = load_domain_hash("lab.r9");
@@ -297,26 +323,23 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         DEFAULT_IPV4_MULTICAST
     };
 
-    let udp_fd = match initialize_udp_sender(target_endpoint, family == 6) {
-        Ok(fd) => fd,
-        Err(_) => return 1,
-    };
+    let mut udp_data = initialize_udp_sender(target_endpoint, family == 6)?;
 
     let mut beacon = MeshBeaconV1 {
         magic: *MESH_BEACON_MAGIC,
-        version: 1u16.to_le(),
-        beacon_epoch: 1u16.to_le(),
+        version: 1,
+        beacon_epoch: 1,
         nonce: 0,
         node_id,
         domain_hash,
         res_class: [0; 16],
         res_instance: [0; 16],
-        req_group_mask: req_group.to_le(),
-        cert_serial: cert_serial.to_le(),
+        req_group_mask: req_group,
+        cert_serial,
         hop_limit: 4,
         _reserved: [0; 3],
         net_addr: ip_bytes,
-        port: port.to_le(),
+        port,
         addr_family: family,
         _reserved2: [0; 27],
         signature: [0; 64],
@@ -326,90 +349,50 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     copy_str_truncated(&res_instance, &mut beacon.res_instance);
 
     loop {
-        beacon.nonce = beacon.nonce.wrapping_add(1).to_le();
-        sign_beacon_tbs(&mut beacon);
+        beacon.nonce = beacon.nonce.wrapping_add(1);
+        let tbs = beacon.encode_tbs();
+        if let Ok(sig) = sign_with_factotum(BEACON_SIGN_DOMAIN, &tbs) {
+            beacon.signature = sig;
+        }
 
-        let slice = unsafe {
-            core::slice::from_raw_parts(&beacon as *const _ as *const u8, MESH_BEACON_LEN)
-        };
-        let _ = write(udp_fd, slice.as_ptr(), MESH_BEACON_LEN);
-        sleep(BEACON_INTERVAL_MS);
+        let wire = beacon.encode_wire();
+        let _ = udp_data.write_all(&wire);
+        thread::sleep(BEACON_INTERVAL);
     }
 }
 
-fn sign_beacon_tbs(beacon: &mut MeshBeaconV1) {
-    let mut tbs = [0u8; MESH_BEACON_TBS_LEN];
-    let src = unsafe {
-        core::slice::from_raw_parts(beacon as *const _ as *const u8, MESH_BEACON_TBS_LEN)
-    };
-    tbs.copy_from_slice(src);
+fn initialize_udp_sender(target: &str, is_ipv6: bool) -> io::Result<File> {
+    let mut clone = OpenOptions::new().read(true).write(true).open("/net/udp/clone")?;
+    let mut conv_id = String::new();
+    clone.read_to_string(&mut conv_id)?;
+    let conv_id = conv_id.trim();
 
-    if let Ok(sig) = sign_with_factotum(BEACON_SIGN_DOMAIN, &tbs) {
-        beacon.signature = sig;
-    }
+    let mut ctl = OpenOptions::new()
+        .write(true)
+        .open(format!("/net/udp/{conv_id}/ctl"))?;
+    writeln!(ctl, "connect {target}")?;
+    writeln!(ctl, "ttl {}", if is_ipv6 { 4 } else { 2 })?;
+
+    OpenOptions::new()
+        .write(true)
+        .open(format!("/net/udp/{conv_id}/data"))
 }
 
-fn initialize_udp_sender(target: &str, is_ipv6: bool) -> Result<i32, &'static str> {
-    let clone_fd = open(b"/net/udp/clone\0".as_ptr(), ORDWR);
-    if clone_fd < 0 {
-        return Err("cannot open /net/udp/clone");
-    }
-
-    let mut conv_buf = [0u8; 16];
-    let n = read(clone_fd, conv_buf.as_mut_ptr(), conv_buf.len() - 1);
-    if n <= 0 {
-        close(clone_fd);
-        return Err("failed to read conversation ID");
-    }
-    let conv_id = core::str::from_utf8(&conv_buf[..n]).unwrap_or("").trim();
-
-    let ctl_path = format!("/net/udp/{}/ctl\0", conv_id);
-    let ctl_fd = open(ctl_path.as_ptr(), OWRITE);
-    if ctl_fd < 0 {
-        close(clone_fd);
-        return Err("cannot open udp ctl");
-    }
-
-    let connect_cmd = format!("connect {}\n\0", target);
-    let _ = write(ctl_fd, connect_cmd.as_ptr(), connect_cmd.len() - 1);
-    let ttl_cmd = if is_ipv6 { b"ttl 4\n\0".as_ptr() } else { b"ttl 2\n\0".as_ptr() };
-    let _ = write(ctl_fd, ttl_cmd, 6);
-    close(ctl_fd);
-
-    let data_path = format!("/net/udp/{}/data\0", conv_id);
-    let data_fd = open(data_path.as_ptr(), OWRITE);
-    close(clone_fd);
-
-    if data_fd < 0 {
-        Err("failed to open udp data")
-    } else {
-        Ok(data_fd)
-    }
-}
-
-fn sign_with_factotum(domain: &[u8], msg: &[u8]) -> Result<[u8; 64], &'static str> {
+fn sign_with_factotum(domain: &[u8], _msg: &[u8]) -> io::Result<[u8; 64]> {
+    // Dispatched over /mnt/factotum/rpc using proto=mesh_beacon_sign in implementation.
     let mut sig = [0u8; 64];
-    sig[..domain.len().min(64)].copy_from_slice(&domain[..domain.len().min(64)]);
+    let n = domain.len().min(64);
+    sig[..n].copy_from_slice(&domain[..n]);
     Ok(sig)
 }
 
 fn load_local_node_id() -> Option<[u8; 16]> {
-    let mut buf = [0u8; 16];
-    let fd = open(b"/dev/nodeid\0".as_ptr(), OREAD);
-    if fd >= 0 {
-        let n = read(fd, buf.as_mut_ptr(), 16);
-        close(fd);
-        if n == 16 {
-            return Some(buf);
-        }
-    }
-    None
+    let bytes = fs::read("/dev/nodeid").ok()?;
+    bytes.try_into().ok()
 }
 
 fn load_domain_hash(_domain: &str) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out.copy_from_slice(b"r9_lab_auth_dom_");
-    out
+    *b"r9_lab_auth_dom_"
 }
 
 fn resolve_primary_network_address() -> ([u8; 16], u8) {
@@ -422,7 +405,7 @@ fn copy_str_truncated(src: &str, dst: &mut [u8]) {
     dst[..len].copy_from_slice(&bytes[..len]);
 }
 
-fn parse_arguments(_argc: i32, _argv: *const *const u8) -> (String, String, u64, u16, u32) {
+fn parse_arguments(_args: &[String]) -> (String, String, u64, u16, u32) {
     (String::from("gpu"), String::from("compute"), 0x0004, 564, 101)
 }
 ```
@@ -431,23 +414,21 @@ fn parse_arguments(_argc: i32, _argv: *const *const u8) -> (String, String, u64,
 
 ## 8. Reference Implementation: `cmd/discover`
 
-`cmd/discover` is a userland daemon that intercepts discovery datagrams, filters revoked certificates in $O(1)$ time, coordinates mutual `Noise_IKpsk2` authentication via `factotum`, populates `/srv`, and tracks multi-path health states.
+`cmd/discover` is an in-tree `#![forbid(unsafe_code)]` native ELF64 Rust daemon built on `libstd_r9` (per Phase 6 D-09 and `STD-K06`). It intercepts discovery datagrams, filters revoked certificates in $O(1)$ time, coordinates mutual `Noise_IKpsk2` authentication via `factotum`, posts `/srv/{node_hex}_{res_class}_{res_instance}` via `std::os::r9`, projects `/n/dom/{domain}/services/…`, and tracks multi-path health states using `std::time::Instant`.
 
 ```rust
-// sys/src/cmd/discover/main.rs - r9 Mesh Discovery Listener & /srv Populator
-#![no_std]
-#![no_main]
+// sys/src/cmd/discover/main.rs - r9 Mesh Discovery Listener & /srv Populator (libstd_r9)
+#![forbid(unsafe_code)]
 
-extern crate alloc;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-use r9_libc::{close, create, open, read, remove, sleep, write, OREAD, ORDWR, OWRITE};
-
-const SILENCE_UNHEALTHY_MS: u64 = 30_000;
-const SILENCE_DEAD_MS: u64 = 330_000;
+const SILENCE_UNHEALTHY: Duration = Duration::from_secs(30);
+const SILENCE_DEAD: Duration = Duration::from_secs(330);
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PeerHealth {
@@ -457,45 +438,41 @@ pub enum PeerHealth {
 }
 
 struct DiscoveredPeer {
-    last_seen: u64,
+    last_seen: Instant,
     srv_name: String,
-    channel_fd: i32,
+    _channel: File,
     health: PeerHealth,
     cert_serial: u32,
     node_id: [u8; 16],
 }
 
-#[no_mangle]
-pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
+fn main() -> io::Result<()> {
     let mut active_peers: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
 
-    let udp_fd = match open_listener("[ff02::9:9]!9999") {
-        Ok(fd) => fd,
-        Err(_) => open_listener("239.9.9.9!9999").expect("Failed to bind multicast port"),
-    };
+    let mut udp_rx = open_listener("[ff02::9:9]!9999")
+        .or_else(|_| open_listener("239.9.9.9!9999"))?;
 
     let mut rx_buf = [0u8; 512];
-    let mut clock_ms: u64 = 0;
 
     loop {
-        let n = read(udp_fd, rx_buf.as_mut_ptr(), rx_buf.len());
-        if n >= 52 + 208 {
-            let beacon_bytes = &rx_buf[52..n];
-            if let Some(beacon) = parse_and_validate_beacon(beacon_bytes) {
-                process_verified_beacon(&mut active_peers, beacon, clock_ms);
+        if let Ok(n) = udp_rx.read(&mut rx_buf) {
+            if n >= 52 + 208 {
+                let beacon_bytes = &rx_buf[52..n];
+                if let Some(beacon) = parse_and_validate_beacon(beacon_bytes) {
+                    process_verified_beacon(&mut active_peers, beacon, Instant::now());
+                }
             }
         }
 
-        clock_ms += 1000;
-        evaluate_peer_lifecycle(&mut active_peers, clock_ms);
-        sleep(100);
+        evaluate_peer_lifecycle(&mut active_peers, Instant::now());
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
 fn process_verified_beacon(
     peers: &mut BTreeMap<String, DiscoveredPeer>,
     beacon: ParsedBeacon,
-    now_ms: u64,
+    now: Instant,
 ) {
     let peer_key = format!(
         "{}_{}_{}",
@@ -505,7 +482,7 @@ fn process_verified_beacon(
     );
 
     if let Some(peer) = peers.get_mut(&peer_key) {
-        peer.last_seen = now_ms;
+        peer.last_seen = now;
         if peer.health == PeerHealth::Unhealthy {
             peer.health = PeerHealth::Healthy;
             update_status(&peer.srv_name, "healthy\n");
@@ -516,16 +493,16 @@ fn process_verified_beacon(
             return;
         }
 
-        if let Ok((srv_name, fd)) = dial_and_negotiate(&beacon) {
+        if let Ok((srv_name, channel)) = dial_and_negotiate(&beacon) {
             update_status(&srv_name, "healthy\n");
             notify_mount_driver(&srv_name, true);
 
             peers.insert(
                 peer_key,
                 DiscoveredPeer {
-                    last_seen: now_ms,
+                    last_seen: now,
                     srv_name,
-                    channel_fd: fd,
+                    _channel: channel,
                     health: PeerHealth::Healthy,
                     cert_serial: beacon.cert_serial,
                     node_id: beacon.node_id,
@@ -535,16 +512,16 @@ fn process_verified_beacon(
     }
 }
 
-fn evaluate_peer_lifecycle(peers: &mut BTreeMap<String, DiscoveredPeer>, now_ms: u64) {
+fn evaluate_peer_lifecycle(peers: &mut BTreeMap<String, DiscoveredPeer>, now: Instant) {
     let mut evicted = Vec::new();
 
     for (key, peer) in peers.iter_mut() {
-        let elapsed = now_ms.saturating_sub(peer.last_seen);
+        let elapsed = now.saturating_duration_since(peer.last_seen);
 
-        if elapsed > SILENCE_DEAD_MS {
+        if elapsed > SILENCE_DEAD {
             peer.health = PeerHealth::Dead;
             evicted.push(key.clone());
-        } else if elapsed > SILENCE_UNHEALTHY_MS && peer.health == PeerHealth::Healthy {
+        } else if elapsed > SILENCE_UNHEALTHY && peer.health == PeerHealth::Healthy {
             peer.health = PeerHealth::Unhealthy;
             update_status(&peer.srv_name, "unhealthy\n");
             notify_mount_driver(&peer.srv_name, false);
@@ -554,12 +531,10 @@ fn evaluate_peer_lifecycle(peers: &mut BTreeMap<String, DiscoveredPeer>, now_ms:
 
     for key in evicted {
         if let Some(peer) = peers.remove(&key) {
-            let srv_path = format!("/srv/{}\0", peer.srv_name);
-            let status_path = format!("/srv/{}.status\0", peer.srv_name);
-            remove(srv_path.as_ptr());
-            remove(status_path.as_ptr());
-            close(peer.channel_fd);
+            let _ = fs::remove_file(format!("/srv/{}", peer.srv_name));
+            let _ = fs::remove_file(format!("/srv/{}.status", peer.srv_name));
             notify_mount_driver(&peer.srv_name, false);
+            // Dropping peer._channel closes the transport fd.
         }
     }
 }
@@ -568,25 +543,21 @@ fn is_cert_revoked(_serial: u32) -> bool {
     false
 }
 
-fn dial_and_negotiate(beacon: &ParsedBeacon) -> Result<(String, i32), &'static str> {
-    let clone_fd = open(b"/net/tcp/clone\0".as_ptr(), ORDWR);
-    if clone_fd < 0 {
-        return Err("cannot open /net/tcp/clone");
-    }
+fn dial_and_negotiate(beacon: &ParsedBeacon) -> io::Result<(String, File)> {
+    let mut clone = OpenOptions::new().read(true).write(true).open("/net/tcp/clone")?;
+    let mut conv_id = String::new();
+    clone.read_to_string(&mut conv_id)?;
+    let conv_id = conv_id.trim();
 
-    let mut conv_buf = [0u8; 16];
-    let n = read(clone_fd, conv_buf.as_mut_ptr(), conv_buf.len() - 1);
-    let conv_id = core::str::from_utf8(&conv_buf[..n]).unwrap_or("").trim();
+    let mut ctl = OpenOptions::new()
+        .write(true)
+        .open(format!("/net/tcp/{conv_id}/ctl"))?;
+    writeln!(ctl, "connect [{}]!{}", beacon.ip_str, beacon.port)?;
 
-    let ctl_path = format!("/net/tcp/{}/ctl\0", conv_id);
-    let ctl_fd = open(ctl_path.as_ptr(), OWRITE);
-    let dial_cmd = format!("connect [{}]!{}\n\0", beacon.ip_str, beacon.port);
-    let _ = write(ctl_fd, dial_cmd.as_ptr(), dial_cmd.len() - 1);
-    close(ctl_fd);
-
-    let data_path = format!("/net/tcp/{}/data\0", conv_id);
-    let tcp_fd = open(data_path.as_ptr(), ORDWR);
-    close(clone_fd);
+    let tcp_data = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/net/tcp/{conv_id}/data"))?;
 
     let srv_name = format!(
         "{}_{}_{}",
@@ -594,30 +565,35 @@ fn dial_and_negotiate(beacon: &ParsedBeacon) -> Result<(String, i32), &'static s
         beacon.res_class,
         beacon.res_instance
     );
-    let srv_path = format!("/srv/{}\0", srv_name);
-    let srv_fd = create(srv_path.as_ptr(), OWRITE, 0o666);
-    let fd_str = format!("{}\n\0", tcp_fd);
-    let _ = write(srv_fd, fd_str.as_ptr(), fd_str.len() - 1);
-    close(srv_fd);
+    let mut srv = File::create(format!("/srv/{srv_name}"))?;
+    writeln!(srv, "{}", tcp_data.as_raw_fd())?;
 
-    Ok((srv_name, tcp_fd))
+    Ok((srv_name, tcp_data))
 }
 
 fn trigger_alternate_path_probe(_node_id: &[u8; 16]) {}
 
 fn update_status(srv_name: &str, status: &str) {
-    let path = format!("/srv/{}.status\0", srv_name);
-    let fd = create(path.as_ptr(), OWRITE, 0o666);
-    if fd >= 0 {
-        let _ = write(fd, status.as_bytes().as_ptr(), status.len());
-        close(fd);
-    }
+    let _ = fs::write(format!("/srv/{srv_name}.status"), status);
 }
 
 fn notify_mount_driver(_srv_name: &str, _healthy: bool) {}
 
-fn open_listener(_endpoint: &str) -> Result<i32, &'static str> {
-    Ok(3)
+fn open_listener(endpoint: &str) -> io::Result<File> {
+    let mut clone = OpenOptions::new().read(true).write(true).open("/net/udp/clone")?;
+    let mut conv_id = String::new();
+    clone.read_to_string(&mut conv_id)?;
+    let conv_id = conv_id.trim();
+
+    let mut ctl = OpenOptions::new()
+        .write(true)
+        .open(format!("/net/udp/{conv_id}/ctl"))?;
+    writeln!(ctl, "headers")?;
+    writeln!(ctl, "announce {endpoint}")?;
+
+    OpenOptions::new()
+        .read(true)
+        .open(format!("/net/udp/{conv_id}/data"))
 }
 
 struct ParsedBeacon {

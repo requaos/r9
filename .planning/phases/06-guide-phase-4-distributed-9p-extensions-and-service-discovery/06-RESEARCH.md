@@ -14,6 +14,35 @@ The owner took them the same day (`06-CONTEXT.md`, D-01 to D-15): where
 this file says "recommend", it is the research's proposal — five were
 decided otherwise — and the decision is the context's.
 
+> **2026-12-10 Alignment Note (Historical Snapshot — Read Before Planning):**
+> This research snapshot was taken at `23b863f` (2026-11-29) before Phase 9
+> (`libstd_r9`), Plan `06-01` (Rust `factotum`), and the December 2026 RFC
+> and `docs/` mesh specifications (`d5ebd728`, `06c7bf83`, `72e4ce15`) landed.
+> When planning Phase 6 waves, note the following changes against §1–§9 below:
+> - **Closed since 2026-11-29:** §1 #9 IPv6 TCP/UDP (`09-06`, `STD-K04`;
+>   multicast receive #8 still open), #10 x86_64 wall clock + `#c/bintime`
+>   (`09-04`, `STD-K02`) and 1 ms tick (`ac8d41bc`; scale boot token still
+>   open), #11 `segattach`/`segdetach`/`segfree` (`09-05`/`09-05b`,
+>   `STD-K03`), #14 native static ELF64 staging (`09-18`, `STD-K06`),
+>   `std::os::r9` + `r9-9p` (`09-19`), and Rust `factotum` (`06-01` on
+>   x86_64, staged on aarch64 in `09-14`). §7's "`a.out` exclusively" is
+>   superseded by native static ELF64 (`IG-D02` amended 2026-12-06).
+> - **Spec deltas (`d5ebd728`):** The Phase 4 wire baseline described in §2
+>   (`28B` header without `FrameFlags` or 16B Header MAC, 24B `StatelessCap`,
+>   `REKEY_AFID = 0xFFFFFFFE`, single lane) is upgraded by `.planning/rfc-9p2000-aead.md`
+>   and `docs/factotum-mesh-bringup.md` (`DIST-13`..`DIST-16`): 2-stage
+>   Header+Payload MAC, `FrameFlags`, 40B `MeshRouteHeader`, 3 `MeshLane`s,
+>   36B `StatelessCap`, `AFID_REKEY = 0xFFFF_FFFD` / `FID_CURRENT = 0xFFFF_FFFE`,
+>   server callback tags `0x8000..=0xFFFE`, mandatory/advisory `ExtMask`,
+>   relative `EXT_DEADLINE`, prefix-atomic `Tcompound`, bidirectional 20B-param
+>   `Tstream`/`Rstream`, per-client lease timeout fencing, `MNT_MESH_SOFT`,
+>   `Noise_IKpsk2` + 152B `MeshCert` + `revoked.roar` Roaring CRL + `domctl`,
+>   signed 208B `MeshBeaconV1` (`R9MSH1`, `docs/r9-mesh-service-discovery.md`),
+>   unprivileged two-VM `-netdev socket,udp=…` harness, and lazy `#PF`
+>   `BulkPage` sealed-frame decryption (`ds/src/aead_pager.rs` `#![forbid(unsafe_code)]`,
+>   scheduled last per `09-CONTEXT.md` D-21). See `06-CONTEXT.md` (2026-12-10
+>   Alignment Addendum) and `REQUIREMENTS.md` (`DIST-01`..`DIST-16`).
+
 ## 0. The short version
 
 1. **The wire is done; the semantics are nothing.**  All ten new opcodes
