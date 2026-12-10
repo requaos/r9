@@ -1,0 +1,87 @@
+# Plan 06-02 — RED pin: `factotumtest` check 5 on aarch64's `virtshell`
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host (Apple
+silicon), QEMU 11.1.2, r9 at `8ea8c29a` with no kernel change in the
+working tree.
+
+**Shape:** `virt,gic-version=3`, `accel=hvf`, `cpu=host`, `-smp 2`,
+`1024M`.  Kernel: `nix build .#kernel-virt` of `8ea8c29a` →
+`/nix/store/6y7g20cckvfaidrx56rljbndmmyxcv3h-r9-kernel-virt-wip`.
+Image: `cargo xtask image --arch aarch64 --image bootfs` (the committed
+`xtask/manifests/arm64/bootfs.toml`).
+
+**Why minimal:** the full `gates/aarch64/std-r9.expect` was run first and
+reached the factotum leg, but two attempts were stopped earlier by an
+unrelated timing flake in `timetest` (`instant-advances`: a 100 ms sleep
+measured 148–151 ms under HVF on this host; the first run of the day
+passed it).  The RED driver below keeps the gate's boot and venue stages
+verbatim and runs only the factotum leg, so the pin is the empty cap and
+nothing else.
+
+**Invocation** (the gate script directly, with the devshell's QEMU,
+`expect`, `dtc`, Harvey tree and `mkpaqfs`; `nix run .#boot-r9-std-a64`
+currently fails to build its wrapper on this host because `shellcheck`
+rejects pre-existing `SC2046`/`SC2329` lines in `nix/gates/std-r9-a64.sh`
+— unrelated to this plan and recorded in `06-02-SUMMARY.md`):
+
+```
+nix develop -c env \
+  R9_KERNEL_PKG=/nix/store/6y7g20cckvfaidrx56rljbndmmyxcv3h-r9-kernel-virt-wip \
+  R9_STD_DRIVER=$PWD/target/red06/std-r9-red-min.expect \
+  R9_STD_LOG=$PWD/target/red06/std-r9-a64-red.log \
+  R9_ACCEL=hvf \
+  bash nix/gates/std-r9-a64.sh
+```
+
+**Driver stages** (`target/red06/std-r9-red-min.expect`, a copy of the
+gate's boot + venue stages, then `factotum` and `factotumtest`):
+banner, prompt, ramfs-prompt, ipifc-clone, bind-loopback, add-v4, add-v6,
+factotum-start, factotum-prompt, factotumtest-banner, checks 1–4.
+
+**Observed (serial capture, exact):**
+
+```
+% red-06-02: stage ok — prompt
+% red-06-02: stage ok — ramfs-prompt
+% red-06-02: stage ok — ipifc-clone
+% red-06-02: stage ok — bind-loopback
+% red-06-02: stage ok — add-v4
+% red-06-02: stage ok — add-v6
+% red-06-02: stage ok — factotum-start
+red-06-02: stage ok — factotum-prompt
+factotumtest: live Rust /bin/factotum over r9 9P, loopback TCP authsrv, and #¤/capuse
+red-06-02: stage ok — factotumtest-banner
+factotumtest: rc-mounted /mnt/factotum/proto="p9any,p9sk1,pass,"; /srv/factotum mode=666
+factotumtest: ok rc-mounted-factotum
+red-06-02: stage ok — factotumtest-1
+factotumtest: /srv/factotest mode=666 mounted; /mnt/factotum holds ["confirm", "ctl", "log", "needkey", "proto", "rpc"]
+factotumtest: ok spawn-and-srv-mount
+red-06-02: stage ok — factotumtest-2
+factotumtest: ctl loaded 3 keys, masked !password?, refused multiline and !private=val
+factotumtest: ok ctl-masking-and-delkey
+red-06-02: stage ok — factotumtest-3
+factotumtest: pass read="ok alice 's p'"; attr="ok proto=pass service=probe user=alice"; write="phase protocol phase error: write in state 0"
+factotumtest: ok pass-protocol
+red-06-02: stage ok — factotumtest-4
+factotumtest: FAIL p9any-p9sk1-tcp-authsrv: unexpected cap: ""
+red-06-02: reproduced — factotumtest: FAIL p9any-p9sk1-tcp-authsrv: unexpected cap: ""
+```
+
+Serial capture's exact line:
+
+```
+3318:factotumtest: FAIL p9any-p9sk1-tcp-authsrv: unexpected cap: ""
+```
+
+**Mechanism (verified in the tree):** `/arm64/bin/factotum`'s
+`#¤/caphash` path is compiled and wired in `aarch64/src/main.rs:958` and
+`aarch64/src/syscall.rs:378` behind `#[cfg(dev_cap)]`, and
+`port/src/namec.rs:119` attaches `#¤` only under the same cfg — but
+`aarch64/lib/config_virtshell.toml:29` lists
+`dev = ["exec", "bootchain", "ether", "ip", "sd"]` with no `"cap"`.
+Without `#¤`, `factotum` silently runs in no-cap mode and returns an empty
+`AuthInfo.cap`; checks 1–4 need no capability and pass.
+
+**Exit:** the driver exits 1 on the exact FAIL line; the capture is
+`target/red06/std-r9-a64-red.log` (kept on this host, not committed —
+this file is the pin).
