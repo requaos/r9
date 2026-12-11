@@ -79,6 +79,14 @@ mode = "0755"
 # into this image.  A new member — no Harvey file occupies the path, so
 # there is no `replaces`; the artifact is the std build's, which the
 # assembler builds first (cargo xtask std).
+# Plan 06-08 (DIST-15): the guest-side ipconfig the two-VM mesh gate
+# uses (the chain image had no /net tooling).
+[[file]]
+path = "/amd64/bin/hipconfig"
+source = "harvey"
+from = "amd64/bin/ip/ipconfig"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/rhello"
 source = "rust"

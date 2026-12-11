@@ -291,6 +291,33 @@ jobs:
       - name: aarch64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-std-suite-a64
 
+  # Plan 06-08 (DIST-15 Part B): the unprivileged two-guest mesh gate —
+  # slirp hostfwd on Node A, Node B mounts the sealed export and executes
+  # the remote ELF64.  Both arches under explicit TCG.
+  boot-r9-mesh-two-vm-a64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: aarch64 two-guest mesh — exportfs, sealed mount, remote exec (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-two-vm-a64
+
+  boot-r9-mesh-two-vm-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: x86_64 two-guest mesh — exportfs, sealed mount, remote exec (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-two-vm-x64
+
   # SCALE-01: the memory model at a large memory size.  8G is the size a
   # runner can back (the guest is a sparse file: QEMU writes only what the
   # guest writes); the audit's series up to 128 GiB is the owner's KVM host

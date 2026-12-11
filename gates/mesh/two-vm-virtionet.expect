@@ -1,0 +1,96 @@
+#!/usr/bin/env expect -f
+# two-vm-virtionet.expect — the unprivileged two-guest mesh gate
+# (DIST-15 Part B, plan 06-08).
+#
+# Venue: two QEMU guests on user-mode (slirp) networking, no root and no
+# host bridge.  Node A carries the hostfwd rule (host 19564 -> guest
+# 564); Node B dials the slirp host alias 10.0.2.2:19564.  This is the
+# venue the existing net gates prove on macOS; the RFC's direct
+# `-netdev socket,udp` pair did not forward frames on this host.
+#
+# Flow: A binds #l/#I, configures 10.0.2.15/24, and runs the kernel
+# exporter (`echo export 564 > '#m/ctl'`, which blocks in the serve
+# loop).  B configures the same address and runs `mount 10.0.2.2 19564
+# <target>` then executes the remote ELF64.
+#
+# Env:
+#   R9_KERNEL / R9_DTB / R9_INITRD   aarch64 boot (kernel mode)
+#   R9_ISO                           x86_64 boot (ISO mode)
+#   R9_QEMU, R9_MACHINE, R9_CPU, R9_ACCEL
+#   R9_IPCONFIG   the guest ipconfig path
+#   R9_BIN        the remote binary path (inside the exported root)
+#   R9_MOUNT      the mount target (default /mnt)
+#   R9_MESH_PORT  hostfwd host port (default 19564)
+#   R9_A_LOG / R9_B_LOG
+set timeout 300
+foreach v {R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_IPCONFIG R9_BIN R9_A_LOG R9_B_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "two-vm: \$$v unset"
+        exit 2
+    }
+}
+set port [expr {[info exists env(R9_MESH_PORT)] ? $env(R9_MESH_PORT) : 19564}]
+set nic [expr {[info exists env(R9_NIC)] ? $env(R9_NIC) : "virtio-net-pci-non-transitional"}]
+set target [expr {[info exists env(R9_MOUNT)] ? $env(R9_MOUNT) : "/mnt"}]
+
+proc cleanup {} {
+    global sidA sidB
+    foreach sid [list $sidA $sidB] {
+        if {[info exists sid]} {
+            catch { exec kill -KILL -- -$sid 2>/dev/null }
+            catch { exec kill -KILL $sid 2>/dev/null }
+        }
+    }
+}
+proc on {sid} { global spawn_id; set spawn_id $sid }
+proc stage {who name re} {
+    global expect_out
+    expect -re $re { puts stderr "$who: ok $name" } \
+        timeout { puts stderr "$who: TIMEOUT $name"; cleanup; exit 1 } \
+        eof { puts stderr "$who: EOF $name"; cleanup; exit 1 }
+}
+proc qemu_args {tag hostfwd} {
+    global env port nic
+    set a [list -M $env(R9_MACHINE) -cpu $env(R9_CPU) -smp 2 -m 1024M \
+        -accel $env(R9_ACCEL) -nographic -name $tag]
+    if {[info exists env(R9_ISO)] && $env(R9_ISO) ne ""} {
+        lappend a -cdrom $env(R9_ISO)
+    } else {
+        lappend a -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
+            -device loader,file=$env(R9_INITRD),addr=0x48000000
+    }
+    if {$hostfwd} {
+        lappend a -netdev user,id=mesh0,hostfwd=tcp:127.0.0.1:$port-:564
+    } else {
+        lappend a -netdev user,id=mesh0
+    }
+    lappend a -device $nic,netdev=mesh0
+    return $a
+}
+
+set sidA ""
+eval spawn $env(R9_QEMU) [qemu_args "mesh-a" 1]
+set sidA $spawn_id
+log_file $env(R9_A_LOG)
+expect_before -re {panic|Unhandled interrupt} { puts stderr "A: panic"; cleanup; exit 1 }
+stage A banner {r9 from the Internet}
+stage A prompt {\n% }
+# A: one 127-byte line (the console line buffer is 128): binds, address,
+# then the exporter.  The export write blocks in the serve loop.
+send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0;echo export 564>'#m/ctl'\r"
+stage A announce {mesh: announce ok}
+after 1500
+
+eval spawn $env(R9_QEMU) [qemu_args "mesh-b" 0]
+set sidB $spawn_id
+expect_before -re {panic|Unhandled interrupt} { puts stderr "B: panic"; cleanup; exit 1 }
+stage B banner {r9 from the Internet}
+stage B prompt {\n% }
+send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add 10.0.2.15 255.255.255.0\r"
+stage B net-prompt {\n% }
+send "echo mount 10.0.2.2 $port $target>'#m/ctl';$env(R9_BIN)\r"
+stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+
+cleanup
+puts stderr "two-vm: PASS — exportfs accepted, sealed mount, remote ELF64 executed"
+exit 0

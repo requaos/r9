@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# nix/gates/mesh-two-vm-x64.sh — the unprivileged two-guest mesh gate on
+# x86_64 (DIST-15 Part B, plan 06-08).
+#
+# Two q35 guests on slirp: Node A carries hostfwd host 19564 -> guest 564;
+# Node B dials 10.0.2.2:19564, mounts /mnt and executes
+# /mnt/amd64/bin/rhello.
+#
+# Env: R9_KERNEL_X64_PKG, R9_ISO_BUILDER, R9_HARVEY_DIR_AMD64,
+#      R9_MKPAQFS, R9_QEMU, R9_ACCEL (kvm|tcg), R9_CPU, R9_GATE_OUT.
+set -euo pipefail
+R9_ROOT="${R9_ROOT:-$PWD}"
+R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-x64}"
+HARVEY="${R9_HARVEY_DIR_AMD64:-}"
+err() { echo "error: $*" >&2; exit 1; }
+[ -n "$HARVEY" ] || err "R9_HARVEY_DIR_AMD64 unset — run via the flake app"
+[ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY is not the flake's amd64 tree"
+for v in R9_KERNEL_X64_PKG R9_ISO_BUILDER R9_MKPAQFS; do
+    [ -n "${!v:-}" ] || err "$v unset — run via the flake app"
+done
+R9_ACCEL="${R9_ACCEL:-tcg}"
+case "$R9_ACCEL" in
+    kvm) R9_CPU="${R9_CPU:-host}" ;;
+    tcg) R9_CPU="${R9_CPU:-qemu64}" ;;
+    *) err "R9_ACCEL=$R9_ACCEL: want kvm|tcg" ;;
+esac
+R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
+
+mkdir -p "$R9_GATE_OUT"
+echo "== step 1/3: assembling image chain"
+( cd "$R9_ROOT" && cargo xtask image --arch x86-64 --image chain ) \
+    || err "chain image assembly failed"
+PAQ="$R9_ROOT/target/images/x86_64/chain.paq"
+[ -s "$PAQ" ] || err "$PAQ missing/empty"
+
+KERNEL="$R9_KERNEL_X64_PKG/kernel-x64.elf"
+[ -f "$KERNEL" ] || KERNEL=$(find "$R9_KERNEL_X64_PKG" -name 'kernel-x64.elf' -type f | head -1)
+[ -n "$KERNEL" ] && [ -f "$KERNEL" ] || err "kernel-x64.elf not found"
+
+TMPD=$(mktemp -d "$R9_GATE_OUT/run.XXXXXX")
+R9_RUN_TAG="mesh-x64-$$-$(date +%s)"
+export R9_RUN_TAG
+# shellcheck disable=SC2329
+cleanup() {
+    status=$?
+    pkill -f "[q]emu-system-x86_64.*${R9_RUN_TAG}" 2>/dev/null || true
+    rm -rf "$TMPD"
+    exit "$status"
+}
+trap cleanup EXIT
+
+"$R9_ISO_BUILDER" "$KERNEL" "$TMPD" "$PAQ" bootfs.paq || err "iso-builder failed"
+ISO="$TMPD/boot.iso"
+[ -s "$ISO" ] || err "$ISO missing/empty"
+
+A_LOG="$R9_GATE_OUT/node-a.log"
+B_LOG="$R9_GATE_OUT/node-b.log"
+rm -f "$A_LOG" "$B_LOG"
+
+echo "== step 2/3: Node A exporter + Node B mount/exec (slirp, $R9_ACCEL)"
+export R9_ISO="$ISO" R9_KERNEL="" R9_DTB="" R9_INITRD=""
+export R9_QEMU R9_MACHINE="q35" R9_CPU R9_ACCEL
+export R9_IPCONFIG="/amd64/bin/hipconfig"
+export R9_BIN="/mnt/amd64/bin/rhello"
+export R9_MOUNT="/mnt"
+export R9_NIC="virtio-net-pci"
+export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG"
+
+echo "== step 3/3: the two-vm driver"
+set +e
+expect "$R9_ROOT/gates/mesh/two-vm-virtionet.expect"
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || err "mesh-two-vm-x64 FAILED (capture: $A_LOG)"
+echo "== mesh-two-vm-x64 PASS — capture retained at $A_LOG"
+exit 0
