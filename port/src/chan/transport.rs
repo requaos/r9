@@ -30,14 +30,13 @@
 //! `fail` takes `&mut self`, the closed state is one change no other caller
 //! can observe half-made (WIRE-03/concurrency).
 //!
-//! # The strict sequence check (WIRE-04)
+//! # The per-lane sequence checks (DIST-13, RFC §4.4)
 //!
-//! After the MAC verifies and before any other header field is used,
-//! `Session::open` compares the packet's `SeqNonce` with the one value that
-//! direction expects next.  A repeat, a skip or an earlier value is a
-//! protocol error: under the owner's P7 decision the connection is closed
-//! through the one `fail()` path and every key is zeroized, and the packet is
-//! never handed to the handler.
+//! Control is `ReliableOrdered`: a repeat, a skip or an earlier value is a
+//! protocol error and closes the connection through the one `fail()` path.
+//! Metadata and BulkPage use the 64-packet `DatagramSlidingWindow` for a
+//! datagram mesh, where a duplicate or an ancient frame is dropped without
+//! tearing the session down.
 //!
 //! # In-band re-keying (WIRE-04, D-18 to D-21)
 //!

@@ -1171,3 +1171,22 @@ fn aead_fid_stateless_cap_is_36_bytes_with_authority_and_128_bit_tag() {
     flipped.mac_tag[0] ^= 1;
     assert!(table.verify_cap(&flipped).is_err(), "the 128-bit tag verifies every bit");
 }
+
+/// RFC Appendix A.2's name for the 128-bit, volume-scoped tag pin.
+#[test]
+fn aead_fid_stateless_cap_verifies_128bit_volume_scoped_tag() {
+    let table = FidTable::new(1, 8, domain_key(0x43), 4).expect("a one-shard table forms");
+    let cap = table.issue_cap(&fixed_qid(), 0x02);
+    assert!(table.verify_cap(&cap).is_ok(), "the issued capability verifies");
+    for byte in 0..cap.mac_tag.len() {
+        let mut flipped = cap;
+        flipped.mac_tag[byte] ^= 1;
+        assert!(
+            table.verify_cap(&flipped).is_err(),
+            "flipping tag byte {byte} must fail verification"
+        );
+    }
+    let mut other_volume = cap;
+    other_volume.authority_id = cap.authority_id.wrapping_add(1);
+    assert!(table.verify_cap(&other_volume).is_err(), "the volume scope is under the tag");
+}

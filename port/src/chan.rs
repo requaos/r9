@@ -10,12 +10,13 @@
 //! pin every field, and [`HEADER_LEN`] pins the total.  [`wire`] holds the
 //! canonical codec for the same layout.
 //!
-//! # What the MAC covers (D-07)
+//! # What the MACs cover (DIST-13, RFC §4.2)
 //!
-//! Every byte of the packet before the MAC, as one contiguous slice from
-//! byte 0 of `Size` to the last ciphertext byte.  `Pad` and `ExtTLVs Length`
-//! are therefore authenticated, and [`open_packet`] verifies before it acts
-//! on any field but `Size` (which it reads only to bound the packet).
+//! The 16-byte Header MAC covers the header and the TLV area; the 32-byte
+//! Payload MAC covers everything before it, including the Header MAC.  The
+//! receiver verifies the Header MAC before parsing TLVs or allocating any
+//! payload buffer, and the `FrameFlags` byte and `ExtTLVs Length` are
+//! authenticated by it.
 //!
 //! # Module split (plan 04-04)
 //!

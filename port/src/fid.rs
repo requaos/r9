@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! fid — the `9P2000.aead` hybrid file-handle layouts and the sharded
-//! generational slab `FidTable`: the 8-byte `StatefulHandle`, the 24-byte
+//! generational slab `FidTable`: the 8-byte `StatefulHandle`, the 36-byte
 //! `StatelessCap`, the 56-byte `FidEntry`, the `FidHandle` discriminator, the
 //! volatility class and the qid codec (WIRE-07, WIRE-10, as amended by Phase 5
 //! decisions D-07 to D-13; CORR-03).
@@ -13,9 +13,10 @@
 //!   little endian.  `gen` is the slot's generation, which starts at 1 and
 //!   wraps 65535 -> 1, so it is never 0 and a stateful handle is never all
 //!   zero; [`StatefulHandle::from_wire`] rejects `gen == 0` (D-10).
-//! - [`StatelessCap`], [`STATELESS_CAP_LEN`] = 24 bytes:
-//!   `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) mac_tag(8)`.  The
-//!   tag is an 8-byte truncation of keyed BLAKE3 (D-14).
+//! - [`StatelessCap`], [`STATELESS_CAP_LEN`] = 36 bytes:
+//!   `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) authority_id(4)
+//!   mac_tag(16)`.  The tag is the 128-bit truncation of keyed BLAKE3 under
+//!   `"r9 stateless cap"` (DIST-13, RFC §5.2).
 //! - [`FidEntry`], 56 bytes packed field by field into the seven payload words
 //!   of one 64-byte slab slot (the slot's eighth word is its seqlock state).
 //!   The entry keeps the client's fid number as a record only (D-07): no path

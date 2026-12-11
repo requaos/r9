@@ -32,7 +32,7 @@
 //!   `dat::Qid`'s type byte.
 //! - `EXT_STREAM_PRIO`: 4 bytes, `tier << 30 | credit` ([`stream_prio_parts`]).
 //! - `EXT_OBINARY`: 0 bytes; the record's presence is the marker.
-//! - `EXT_STATELESS_CAP`: 24 bytes (D-11, D-12).
+//! - `EXT_STATELESS_CAP`: 36 bytes (DIST-13, RFC §5.2).
 //!
 //! # The rules (P1)
 //!

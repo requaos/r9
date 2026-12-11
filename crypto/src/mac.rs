@@ -16,7 +16,7 @@
 //!
 //! A capability tag may be shorter than the 32-byte output: [`verify_keyed`]
 //! accepts any tag length from 1 to 32 bytes and compares it in constant
-//! time, so the 8-byte `mac_tag` of the RFC's `StatelessCap` (§5.1) verifies
+//! time, so the 128-bit `mac_tag` of the RFC's `StatelessCap` (§5.2) verifies
 //! without a second primitive.
 
 use blake3::Hasher;
