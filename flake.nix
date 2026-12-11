@@ -1212,6 +1212,18 @@ EARLY
               export R9_AUTHDOMAIN_GEN="${self.packages.${system}.harvey-authdomain-gen}/bin/authdomain-gen"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-smoke-x64";
           };
+          # Plan 06-07 (DIST-07, D-04): the legacy 9P interop gate — the
+          # services image on hostfwd 564, the in-guest RFNOLEGACY probe,
+          # and a host plan9port `9p` mount of the guest's exportfs.
+          boot-r9-legacy-9p-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-legacy-9p-x64" ./nix/gates/legacy-9p-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' (bootR9X64RuntimeInputs ++ [ pkgs.plan9port ])}/bin/boot-r9-legacy-9p-x64";
+          };
           # 2026-11-30: the x64 composed smoke on the RELEASE-profile
           # kernel (kernel-x64-release) — the same gate; its own output
           # dir, as the aarch64 one's.

@@ -1,0 +1,109 @@
+#!/usr/bin/env expect -f
+# legacy-9p.expect — the r9-x64 legacy interop gate driver (plan 06-07,
+# DIST-07, D-04).
+#
+# The services image boots the chain (exportfs on TCP 564 from cpurc)
+# with a slirp hostfwd rule 564->564.  The driver:
+#
+#   1. waits for the services sweep's SVC-DONE and the interactive `%`
+#      prompt;
+#   2. runs the in-guest TEST_MMU_RFNOLEGACY probe
+#      (`/amd64/bin/factotumtest --probe-rfno-legacy`, bit 18 live and
+#      idempotent);
+#   3. mounts the guest's exportfs from the host with plan9port's `9p`
+#      over hostfwd 564 and requires a directory listing — the D-04
+#      interop leg.
+#
+# Env (exported by nix/gates/legacy-9p-x64.sh):
+#   R9_ISO            REQUIRED — the composed services ISO
+#   R9_LEGACY_LOG     REQUIRED — the serial capture (fresh per run)
+#   R9_NETDEV_ARGV    REQUIRED — the slirp netdev+device argv, ONE line
+#   R9_RUN_TAG        REQUIRED — the per-run qemu -name tag
+#   PLAN9             REQUIRED — plan9port root (the host `9p` client)
+#   R9_QEMU/R9_MACHINE/R9_CPU/R9_ACCEL — the caller-selected shape
+#
+# exit 0 on all-pass; exit 1 names the failed stage on stderr; exit 2 on
+# a contract violation (missing env).
+
+set timeout 900
+match_max -d 1048576
+
+foreach v {R9_ISO R9_LEGACY_LOG R9_NETDEV_ARGV R9_RUN_TAG PLAN9} {
+    if {![info exists env($v)]} {
+        puts stderr "legacy-9p-x64: \$$v unset — run via the flake app (nix run .#boot-r9-legacy-9p-x64)"
+        exit 2
+    }
+}
+
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+
+proc cleanup {} {
+    catch {exec kill -TERM -[exp_pid]}
+}
+proc stage {name pattern} {
+    global timeout
+    expect {
+        -re $pattern { puts stderr "legacy-9p-x64: stage $name ok" }
+        timeout {
+            puts stderr "legacy-9p-x64: stage $name TIMEOUT (last 4 KiB follows)"
+            puts stderr $expect_out(buffer)
+            cleanup
+            exit 1
+        }
+    }
+}
+
+log_file $env(R9_LEGACY_LOG)
+set netargs [split $env(R9_NETDEV_ARGV)]
+spawn $QEMU -M $MACHINE -cpu $CPU -accel $ACCEL -smp 2 -m 1024M \
+    -name $env(R9_RUN_TAG) \
+    -cdrom $env(R9_ISO) -nographic -serial stdio \
+    {*}$netargs
+set spawn_pid [exp_pid]
+
+expect_before {
+    -re {panic|Unhandled interrupt} {
+        puts stderr "legacy-9p-x64: kernel panic marker on the wire — aborting"
+        cleanup
+        exit 1
+    }
+}
+
+stage banner    {r9 from the Internet}
+stage services  {SVC-DONE}
+stage prompt    {% }
+
+# The in-guest containment probe: bit 18 is armed and idempotent.
+send -- "/amd64/bin/factotumtest --probe-rfno-legacy\r"
+stage rfno-legacy {factotumtest: TEST_MMU_RFNOLEGACY: ok}
+
+# The host-side plan9port interop leg: mount the guest's exportfs over
+# the committed hostfwd rule and list the root.
+log_file
+set ninep "$env(PLAN9)/bin/9p"
+if {![file executable $ninep]} {
+    puts stderr "legacy-9p-x64: $ninep is not executable (PLAN9=$env(PLAN9))"
+    cleanup
+    exit 2
+}
+set rc [catch {
+    exec $ninep -a "tcp!127.0.0.1!564" ls /
+} out]
+if {$rc != 0} {
+    puts stderr "legacy-9p-x64: host plan9port 9p mount/list FAILED: $out"
+    cleanup
+    exit 1
+}
+if {[string length $out] == 0} {
+    puts stderr "legacy-9p-x64: host 9p returned an empty root listing"
+    cleanup
+    exit 1
+}
+puts stderr "legacy-9p-x64: host plan9port 9p interop ok"
+
+cleanup
+puts stderr "legacy-9p-x64: PASS — SVC-DONE, RFNOLEGACY bit 18, host 9p mount over hostfwd 564"
+exit 0

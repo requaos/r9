@@ -336,10 +336,11 @@ fn threat_model_rows_and_bullets_are_cited_or_marked() {
     );
 }
 
-/// The one status a section 5 row may carry instead of `not implemented`: the
-/// Phase 4 wire protections, which are built and host-tested but reached by no
-/// kernel (D-23).
+/// The statuses a section 5 row may carry instead of `not implemented`: the
+/// Phase 4 wire protections (D-23) and the Phase 6 legacy gateway (DIST-07),
+/// both built and host-tested but reached by no booted kernel.
 const PHASE4_STATUS: &str = "implemented and host-tested in Phase 4; not used by a booted kernel";
+const PHASE6_STATUS: &str = "implemented and host-tested in Phase 6; not used by a booted kernel";
 const NOT_IMPLEMENTED: &str = "not implemented";
 const USED_CLAIM: &str = "used by a booted kernel";
 const NEGATION: &str = "not ";
@@ -371,12 +372,16 @@ fn threat_model_protections_are_not_overclaimed() {
     let wrong: Vec<&str> = rows
         .iter()
         .copied()
-        .filter(|r| !r.contains(NOT_IMPLEMENTED) && !r.contains(PHASE4_STATUS))
+        .filter(|r| {
+            !r.contains(NOT_IMPLEMENTED)
+                && !r.contains(PHASE4_STATUS)
+                && !r.contains(PHASE6_STATUS)
+        })
         .collect();
     assert!(
         wrong.is_empty(),
         "{} protection row(s) in section 5 carry neither the status `not implemented` nor the \
-         Phase 4 status `{PHASE4_STATUS}`:\n{}",
+         Phase 4 status `{PHASE4_STATUS}` nor the Phase 6 status `{PHASE6_STATUS}`:\n{}",
         wrong.len(),
         wrong.join("\n")
     );

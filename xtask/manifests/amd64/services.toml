@@ -293,6 +293,14 @@ source = "rust"
 from = "target/std/x86_64/factotum.elf"
 replaces = "amd64/bin/auth/factotum"
 
+# Plan 06-07 (DIST-07): the std gate's factotum leg, carried into the
+# services image for the legacy interop gate's in-guest
+# TEST_MMU_RFNOLEGACY probe (`factotumtest --probe-rfno-legacy`).
+[[file]]
+path = "/amd64/bin/factotumtest"
+source = "rust"
+from = "target/std/x86_64/factotumtest.elf"
+
 [[file]]
 path = "/amd64/bin/hfmt"
 source = "harvey"

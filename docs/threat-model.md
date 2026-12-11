@@ -142,13 +142,20 @@ host-tested but not yet used by a booted kernel.
 | A `StatelessCap` is accepted only if its MAC verifies under the cluster secret | Client that forges or alters a file handle | [AC 1] [RFC 5.2] | Phase 4 | implemented and host-tested in Phase 4; not used by a booted kernel (D-23) |
 | A capability token on a pooled connection is validated against a revocation list | Process on a shared connection using a revoked or forged token | [RFC 4.4] | Phase 4 | not implemented |
 | After failover, a reclaimed handle is restored only when the client's capability token validates; unreclaimed handles are freed and their keys zeroized | Client replaying a stale handle | [RFC 6.2.4] [RFC 5.2] | Phase 4 and Phase 6 | not implemented |
-| Legacy traffic exists as plaintext only in pre-pinned, non-pageable bounce frames that are scrubbed after each use | Cleartext legacy peer; local process hoping to find leftovers | [AC 5] [RFC 10.2] | Phase 6 | not implemented |
-| A process that calls `rfork(RFNOLEGACY)` cannot mount, bind or walk a channel that goes through the legacy gateway.  The flag is bit 18 and `rfork` rejects it until Phase 6 **[new]** | Cleartext legacy peer (accidental leakage to it) | [RFC 10.3] [AC 5] | Phase 6 | not implemented |
+| Legacy traffic exists as plaintext only in pre-pinned, non-pageable bounce frames that are zeroized and cache-cleaned (`CLFLUSHOPT`/`CLFLUSH` on x86_64, `DC CIVAC + DSB ISH` on aarch64) after each use (N10) | Cleartext legacy peer; local process hoping to find leftovers | [AC 5] [RFC 9.2] [RFC 10.2] | Phase 6 | implemented and host-tested in Phase 6; not used by a booted kernel |
+| A process that calls `rfork(RFNOLEGACY)` (bit 18) cannot mount, bind, walk, open or inherit a channel that goes through the legacy gateway; the refusal is `Eperm`.  `factotum` runs under it alongside `private` and `noswap` | Cleartext legacy peer (accidental leakage to it) | [RFC 10.3] [AC 5] [RFC 10.2] | Phase 6 | implemented and host-tested in Phase 6; not used by a booted kernel |
 | A client that does not acknowledge a lease revocation within the timeout (default 5 seconds) loses the lease and its channel | Malicious or unresponsive client holding leases | [RFC 11] [RFC 6.2.3] | Phase 6 | not implemented |
 | A discovered resource is authenticated before its channel is registered in `/srv` | Sender of forged discovery beacons | [new] (was [AC 5.9] of the superseded v4 compendium) | Phase 6 | not implemented |
 | A note is delivered only onto a real stack segment, with checked arithmetic inside the stack bounds | Malicious local process aiming its stack pointer | [AC 1] [IG 2] | Phase 7 | not implemented |
 | The kernel builds every VirtIO header for the `#G` device itself; user bytes never become a kernel header (the device is [AC 7]; the header rule is **[new]**) | Malicious local process writing crafted bytes | [AC 7] [new] | Phase 14 | not implemented |
 | File access follows owner and group permissions, only a group leader can change a group's membership, and a user with no local record is attenuated to `none` | Authenticated user without permission; user from another domain | [PT Test 1.1] [PT Test 1.3] [PT Test 3.2] | Phase 13 | not implemented |
+
+The two Phase 6 legacy rows are host-tested by `cargo xtask test` and `cargo xtask test-9p`
+(`port/tests/legacy_9p_test.rs` and the arch `rfork` mask pins) but are not reached by a live
+cleartext peer until the two-VM harness lands; the x86_64 interop gate is a CI/Linux-host task.
+The N10 boundary is therefore: cleartext exists only inside the gateway's two pre-allocated
+kernel bounce frames, and each frame is zeroized and cache-cleaned on release before the next
+frame may use it.
 
 The six Phase 4 wire protections above are host-tested by `cargo xtask test-9p` over an in-memory
 link and are not used by a booted kernel: `devmnt` still offers plain `9P2000` by default (D-23).
@@ -176,6 +183,11 @@ The rescope settled or voided most of the points this section used to track.  Th
 none of which this document settles by itself:
 
 - **Settled or void since 2026-11-25.**  The MAC primitive is keyed BLAKE3 only (W3, Phase 3); session keys are per connection and per direction (W4, Phase 4 D-15); ChaCha20 uses the RFC 8439 layout (N1, Phase 3 D-06); the `StatelessCap` travels in its own TLV under a sixth `ExtMask` bit (W2, Phase 4 D-11 to D-14); the wire MAC is verified on packet receipt before any field is acted on, and the fault-time check is void because frames are verified and decrypted on receive (N11, Phase 4 D-26); the stale-frame mechanism, the shadow-frame boundary sentence and `RFRANDMEM`'s semantics are void with software cryptographic memory (N8 to N10).  [RFC 3.1] [RFC 3.2] [RFC 4.4]
+- **The legacy bounce-frame boundary (N10).**  Settled 2026-12-10 by Phase 6 `DIST-07` [AC 5] [RFC 9.2] [RFC 10.2]: the
+  gateway's cleartext plaintext lives only in pre-pinned, non-pageable kernel bounce frames,
+  which are zeroized and cache-cleaned (`CLFLUSHOPT`/`CLFLUSH` on x86_64, `DC CIVAC + DSB ISH`
+  on aarch64) after every ingress and egress; `rfork(RFNOLEGACY)` keeps a flagged process from
+  walking, opening, binding, mounting or inheriting such a channel.  [AC 5] [RFC 9.2] [RFC 10.2]
 - **The retired `rfork` cryptographic bits.**  rfork bits 18-20 were retired with software cryptographic memory by the 2026-11-25 v3.0 rescope (CORR-04, D-02): `RFNOLEGACY` is bit 18 (`1 << 18`), and the adjacent bits 19-21 are free.  The compendium's eliminated list names the retired flags.  [AC 1] **[new]**
 - **`StatelessCap` contents and tag length.**  The wire form is settled (W2, Phase 4); the remaining gap is that no source gives the forgery bound the 8-byte capability tag is meant to provide or a limit on verification attempts.  [RFC 5.2] **[new]**
 - **Beacon spoofing.**  The discovery beacon has no authentication field, and no source says what a forged or replayed beacon can cause before the authentication step that precedes `/srv` registration: dialling an attacker's address, exhausting connections, or holding a dead node `Healthy`.  **[new]**

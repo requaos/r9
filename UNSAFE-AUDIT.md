@@ -2100,3 +2100,18 @@ remain byte-untouched (the gate's diff check).
 
 None at wave-1 completion.  (Any wave-2/3 descope records here as
 "attempted, reverted, reason" — never landed broken.)
+
+## Phase 6 plan 06-07 delta — legacy bounce-frame cache maintenance
+
+`port/src/legacy_9p.rs` is a new `#![forbid(unsafe_code)]` module (no
+floor, no approval).  The two arch cache-clean routines it registers are
+new unsafe-bearing files, every site SAFETY-commented:
+
+| File | Blocks | Surface |
+|---|---|---|
+| `x86_64/src/cache.rs` | 2 | CLFLUSHOPT/CLFLUSH over the bounce range (one CPUID-gated block), then MFENCE |
+| `aarch64/src/cache.rs` | 3 | CTR_EL0 line-size read, DC CIVAC loop, DSB ISH |
+
+No other file in the delta adds an unsafe site (`port/src/dat.rs`,
+`namec.rs`, `pgrp.rs`, `fdgrp.rs` are safe code; the arch `proc.rs` and
+`syscall.rs` edits add only plain fields and branches).
