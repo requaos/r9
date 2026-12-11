@@ -155,3 +155,39 @@ low threshold makes `rekey_due` true but no exchange starts.  The 31
 `aead_transport_rekey_*` host pins remain the re-key criterion; the
 live pump (client exchange, server control dispatch, factotum exchange
 seam) is the remaining end-to-end gap.
+
+## Live in-band re-key (2026-12-11, `229f6999`)
+
+The low-threshold boot switch alone changed nothing: the sealed
+client/server paths still had no `Session::rekey_step` caller.  The
+live pump now consists of:
+
+- `FactotumExchange` in `port/src/devmnt.rs`, mapping the transport's
+  opaque exchange steps to factotum `begin`/`exchange`/`session_secret`.
+- `ClientSealed` owning both raw halves; `Mnt::maybe_rekey` takes the
+  reader and writer tokens and drives the six-message exchange plus
+  both cutovers, routing ordinary replies to the tag queue.
+- `ExportSession::handle_packet` dispatching `NOTAG`/`AFID_REKEY`
+  traffic and returning the exchange's multiple sealed packets.
+
+The first live run reached both apply points and then failed the MACs
+on the new-generation acks.  The transcript hashes matched on both
+sides; the secrets did not.  `FactotumRpc::session_secret` cached the
+initial handshake's secret, and the server returned that cached value
+on the re-key instead of reading the new `ok done`.  `begin` now clears
+the cache for every new `start`.
+
+After the fix, the stream-rekey gate passes under HVF and TCG: B's
+threshold is 8, both ends print generation advances, and the sealed
+mount/ELF64 still run.  The two-VM driver is now two expect processes
+(A and B) so each guest's serial capture is clean; `node-a.log` and
+`node-b.log` are no longer interleaved.
+
+## Gate-driver split (same commit)
+
+The single combined expect driver could not separate A's and B's serial
+logs (Expect's `log_file` is process-global).  The gate now runs
+`gates/mesh/two-vm-l2-a.expect` and `-b.expect` as separate processes
+over `two-vm-l2-common.tcl`; A writes a ready file, B waits for it, and
+the wrapper touches the stop file after B exits.  This made the live
+re-key's client-side failure visible and is the certified shape.

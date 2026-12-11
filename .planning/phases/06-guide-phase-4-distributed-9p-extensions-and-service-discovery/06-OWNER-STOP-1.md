@@ -122,3 +122,16 @@ runs.  The signed `pack-crl` file form is a host pin
 re-key pump is not: `Session::rekey_step` still has no production
 caller, so the re-key criterion remains the 31 `aead_transport_rekey_*`
 host pins.
+
+---
+
+## Post-stop note 4 (2026-12-11) — live in-band re-key
+
+The re-key pump is now real (`229f6999`): factotum-backed
+`SessionExchange`, the client pump over both raw halves, server
+multi-packet dispatch, and the cached-secret reset.  The
+`boot-r9-mesh-two-vm-stream-rekey-a64` app (threshold 8, explicit TCG
+in CI) passes under HVF and TCG and asserts both generation advances
+while the mount/ELF64 continue.  The two-VM driver is split into A/B
+expect processes for clean per-guest logs.  `DIST-15` is eligible to
+tick after the x86_64 CI leg and the owner's review.

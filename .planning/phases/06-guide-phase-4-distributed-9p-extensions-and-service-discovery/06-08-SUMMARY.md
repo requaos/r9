@@ -4,9 +4,11 @@
 over the owner's `socket_vmnet` bridge with the factotum
 `proto=noise_ik` seam.**  The guests carry real Ethernet frames (no
 slirp hostfwd); A's factotum performs the Noise/MeshCert exchange, B
-mounts the sealed tree, and the remote ELF64 runs.  The fixed-seam
-slirp gate remains green.  `DIST-15` stays unticked pending the x86_64
-CI leg and the owner's review.
+mounts the sealed tree, and the remote ELF64 runs.  The live in-band
+re-key now fires at a lowered threshold and both ends advance generation
+while the mount/ELF64 continue.  The fixed-seam slirp gate remains
+green.  `DIST-15` stays unticked pending the x86_64 CI leg and the
+owner's review.
 
 The original Twrite hang was a kernel-stack overrun from the ~2 KiB
 BLAKE3 transcript in `ServerBootstrapDriver`; boxing the driver fixed
@@ -47,8 +49,11 @@ it.  The certified path then exposed a second one in
     `cargo xtask gate --stream-crl`.
 11. `e97fa3b8` — **the `mesh_rekey_after=N` boot switch**: exact-token
     parse, `TransportConfig` override, arch prologue call, host test,
-    and the gate's `-append`/`R9_MESH_REKEY_AFTER` plumbing.  The live
-    re-key pump remains open.
+    and the gate's `-append`/`R9_MESH_REKEY_AFTER` plumbing.
+12. `229f6999` — **the live in-band re-key**: a factotum-backed
+    `SessionExchange`, the client pump over both raw halves, server
+    dispatch of the multi-packet exchange, the cached-secret reset, the
+    A/B two-process driver, and the stream-rekey app/CI/xtask leg.
 
 ## The gates
 
@@ -130,15 +135,28 @@ host suite: the exact 144-byte `SignedCrlHeader` + Roaring bodies that
 
 `mesh_rekey_after=N` is parsed from the DTB/Multiboot2 command line and
 installs a lower `TransportConfig::rekey_after_packets` before any
-transport is built.  The gate forwards `R9_APPEND` and the wrapper maps
-`R9_MESH_REKEY_AFTER=N`; with `N=8`, both guests print
-`mesh: rekey after=8` and the sealed mount/ELF64 still pass.
+transport is built.  The wrapper puts the switch on **B only**
+(`R9_APPEND_B`), so the client initiates and the server answers.
 
-That is boot plumbing only.  The sealed client/server paths never call
-`Session::rekey_step` (and `poll_sessions` has no registered poller), so
-a low threshold does not make a live re-key happen.  The 31
-`aead_transport_rekey_*` host tests remain the re-key criterion until
-the live pump is wired.
+The live pump:
+- `FactotumExchange` (`port/src/devmnt.rs`) maps `SessionExchange::step`
+  to the factotum `begin`/`exchange`/`session_secret` seam.
+- `ClientSealed` owns both raw halves; `Mnt::maybe_rekey` takes the
+  reader/writer tokens and drives the six-message exchange plus both
+  cutovers, routing ordinary replies to the tag queue.
+- `ExportSession::handle_packet` recognizes `NOTAG`/`AFID_REKEY`
+  traffic, runs the server side of the exchange, and returns the
+  multiple sealed packets for the serve loop to write.
+- `FactotumRpc::begin` clears its cached secret: a second `start` on the
+  same RPC fid must return the new transcript's secret, not the
+  handshake's.  This was the live failure the new gate exposed.
+
+With `N=8`, both guests print `mesh: rekey after=8`; both report a
+generation advance (`mesh: rekey client/server generation=…`) and the
+sealed mount/ELF64 still pass.  The app is
+`boot-r9-mesh-two-vm-stream-rekey-a64`, the CI job is the same name
+under explicit TCG, and the local entry point is
+`cargo xtask gate --stream-rekey`.
 
 ## Verification
 
@@ -156,7 +174,8 @@ the live pump is wired.
 | `cargo xtask gate --stream-crl --accel hvf` | **PASS** — revoked client refused, no ELF64 |
 | `boot-r9-mesh-two-vm-stream-crl-a64` (TCG) | **PASS** — the CI-shaped negative run |
 | `boot-r9-mesh-two-vm-stream-a64` (TCG) | **PASS** — positive CI-shaped run, pid 36 |
-| `R9_MESH_REKEY_AFTER=8` stream gate (HVF) | **PASS** — both guests print `mesh: rekey after=8`, mount/exec still green |
+| `cargo xtask gate --stream-rekey --accel hvf` | **PASS** — `GATE PASS stream-rekey aarch64` |
+| `boot-r9-mesh-two-vm-stream-rekey-a64` (HVF/TCG) | **PASS** — boot switch, both generations, mount/exec pid 36 |
 | `cargo xtask test` | 1,969 passed, 0 failed, 4 ignored |
 | `cargo xtask test-9p` | 24 legs / 350 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
@@ -170,13 +189,11 @@ the live pump is wired.
   on this Mac.  The certified aarch64 `stream` job is wired into CI and
   has been reproduced locally under TCG; GitHub has not run it yet.
 - The live two-VM gate covers the positive `Noise_IKpsk2` + `MeshCert`
-  path and the inline-CRL fail-closed direction.  The signed-CRL file
-  form is the host pin above.
-- The live re-key pump is the remaining end-to-end gap:
-  `Session::rekey_step` still has no production caller, so the boot
-  switch sets the threshold but no re-key occurs.  The 31
-  `aead_transport_rekey_*` host pins remain the criterion until the
-  sealed client/server paths pump the exchange.
+  path, the inline-CRL fail-closed direction, and the live re-key.
+  The signed-CRL file form is the host pin above.
+- `DIST-15` is now eligible to tick once the x86_64 CI leg is green and
+  the owner reviews this stop; the a64 legs (positive, CRL, rekey) are
+  all green under HVF and TCG.
 - The legacy gateway's live interop and the x86_64 gates are CI tasks.
 
 ## Owner Stop 1
