@@ -906,6 +906,9 @@ pub(crate) fn exec_prologue_with_bootargs(
     let img = initrd_img.unwrap_or_else(|| {
         panic!("dev_exec: config carries no initrd image (set [qemu] initrd to target/bootfs.paq)")
     });
+    port::chan::transport::set_rekey_after_from_cmdline(
+        core::str::from_utf8(bootargs).unwrap_or(""),
+    );
 
     // The probed cache geometry the
     // fault handler's icache maintenance derives from (never hardcoded);

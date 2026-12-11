@@ -306,6 +306,45 @@ pub enum Role {
 /// The default packet threshold that triggers an in-band re-key (P3, D-19).
 pub const REKEY_AFTER_PACKETS: u64 = 1 << 48;
 
+/// The boot switch that lowers the re-key threshold (`mesh_rekey_after=N`).
+/// Host tests pass the override explicitly; the kernel parses it from the
+/// DTB/Multiboot2 command line before any transport is built.
+pub fn parse_rekey_after(cmdline: &str) -> Option<u64> {
+    cmdline.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix("mesh_rekey_after=")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+    })
+}
+
+static REKEY_AFTER_OVERRIDE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Install the boot switch's threshold.  Called once from the arch
+/// prologue; the default stays `REKEY_AFTER_PACKETS`.
+pub fn set_rekey_after_from_cmdline(cmdline: &str) {
+    if let Some(value) = parse_rekey_after(cmdline) {
+        REKEY_AFTER_OVERRIDE.store(value, core::sync::atomic::Ordering::Relaxed);
+        crate::println!("mesh: rekey after={value}");
+    }
+}
+
+fn rekey_after_default() -> u64 {
+    let value = REKEY_AFTER_OVERRIDE.load(core::sync::atomic::Ordering::Relaxed);
+    if value == 0 { REKEY_AFTER_PACKETS } else { value }
+}
+
+/// The transport config a boot command line asks for (the host-testable
+/// twin of [`set_rekey_after_from_cmdline`]).
+pub fn config_for_cmdline(cmdline: &str) -> TransportConfig {
+    let mut config = TransportConfig::default();
+    if let Some(value) = parse_rekey_after(cmdline) {
+        config.rekey_after_packets = value;
+    }
+    config
+}
+
 /// The default milliseconds to wait for a re-key acknowledgement (P3, D-19).
 pub const REKEY_ACK_TIMEOUT_MS: u64 = 5_000;
 
@@ -327,7 +366,7 @@ impl Default for TransportConfig {
     fn default() -> TransportConfig {
         TransportConfig {
             msize: 8192,
-            rekey_after_packets: REKEY_AFTER_PACKETS,
+            rekey_after_packets: rekey_after_default(),
             rekey_ack_timeout_ms: REKEY_ACK_TIMEOUT_MS,
             datagram_mesh: false,
         }

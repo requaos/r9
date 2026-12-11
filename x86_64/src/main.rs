@@ -449,6 +449,9 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     // default boot allocates nothing and exposes no #M.
     #[cfg(all(dev_exec, any(not(dev_churn), dev_bootchain)))]
     {
+        port::chan::transport::set_rekey_after_from_cmdline(
+            core::str::from_utf8(facts.cmdline()).unwrap_or(""),
+        );
         if port::aead_loop::maybe_start_from_cmdline(
             core::str::from_utf8(facts.cmdline()).unwrap_or(""),
         ) {

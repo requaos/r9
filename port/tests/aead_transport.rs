@@ -25,7 +25,8 @@ use crypto::session::{self, Direction, DirectionKeys, SessionKeys, Transcript};
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
 use port::chan::transport::{
-    ExchangeStep, Handshake, Role, SessionExchange, Superseded, is_rekey_traffic,
+    ExchangeStep, Handshake, REKEY_AFTER_PACKETS, Role, SessionExchange, Superseded,
+    config_for_cmdline, is_rekey_traffic, parse_rekey_after,
 };
 use port::chan::wire;
 use port::chan::PAGE_LEN;
@@ -3576,4 +3577,19 @@ fn aead_transport_rekey_afid_is_the_private_sentinel() {
     assert!(port::chan::is_client_tag(0x0001), "tag 1 is a client tag");
     assert!(port::chan::is_server_callback_tag(0x8000), "0x8000 is a callback tag");
     assert!(!port::chan::is_server_callback_tag(port::devmnt::NOTAG), "NOTAG is no callback");
+}
+
+
+#[test]
+fn rekey_boot_switch_parses_exact_tokens() {
+    assert_eq!(parse_rekey_after("console=ttyS0"), None);
+    assert_eq!(parse_rekey_after("mesh_rekey_after=0"), None);
+    assert_eq!(parse_rekey_after("mesh_rekey_after=8"), Some(8));
+    assert_eq!(parse_rekey_after("xmesh_rekey_after=8"), None);
+    assert_eq!(parse_rekey_after("mesh_rekey_after=8x"), None);
+    assert_eq!(config_for_cmdline("mesh_rekey_after=8").rekey_after_packets, 8);
+    assert_eq!(
+        config_for_cmdline("console=ttyS0").rekey_after_packets,
+        REKEY_AFTER_PACKETS
+    );
 }
