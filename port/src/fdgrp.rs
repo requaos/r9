@@ -60,6 +60,12 @@ impl<const N: usize> FdGroup<N> {
         FdGroup { fds }
     }
 
+    /// Whether any open slot carries a legacy-gateway chan (D-10's
+    /// inheritance refusal).
+    pub fn any_untrusted(&self) -> bool {
+        self.fds.iter().flatten().any(|c| c.untrusted_wire)
+    }
+
     /// The chan at `fd` (borrowed; None for out-of-range/closed).
     pub fn get(&self, fd: u64) -> Option<&Chan> {
         self.fds.get(fd as usize)?.as_ref()

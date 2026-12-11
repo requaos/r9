@@ -144,6 +144,10 @@ pub const RFPROC: usize = 1 << 4;
 pub const RFMEM: usize = 1 << 5;
 /// `rfork(2)`: the child posts no wait record to the parent.
 pub const RFNOWAIT: usize = 1 << 6;
+/// `rfork(2)`, r9's own (plan 06-07, D-10): the process refuses every
+/// channel backed by the cleartext legacy gateway — walk, open, bind and
+/// mount answer `permission denied`.
+pub const RFNOLEGACY: usize = 1 << 18;
 /// `rfork(2)`, r9's own (plan 09-16): with `RFPROC | RFMEM` the child is a
 /// thread of the parent's address space — the parent's stack pages are
 /// the child's (x86_64's Tos page excepted, and the attached segment the

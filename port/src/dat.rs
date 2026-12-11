@@ -110,6 +110,11 @@ pub struct MountEntry {
 pub struct Chan {
     /// This chan's current qid (file identity: path+vers+type).
     pub qid: Qid,
+    /// The channel is backed by the cleartext legacy gateway (D-10):
+    /// set by the gateway's attach and walk, threaded through every dup
+    /// and clone.  A process that took `RFNOLEGACY` may not walk, open,
+    /// bind or mount it.
+    pub untrusted_wire: bool,
     /// Open mode (the O* constants above; OEXEC marks exec-opens per donor
     /// convention).
     pub mode: u32,
@@ -206,6 +211,7 @@ impl Chan {
     pub fn new(dev: usize, qid: Qid, mode: u32) -> Chan {
         Chan {
             qid,
+            untrusted_wire: false,
             mode,
             offset: 0,
             dev,
@@ -286,6 +292,7 @@ impl Chan {
         }
         Chan {
             qid: self.qid,
+            untrusted_wire: self.untrusted_wire,
             mode: self.mode,
             offset: self.offset,
             dev: self.dev,
@@ -315,6 +322,7 @@ impl Chan {
     pub fn op_clone(&self) -> Chan {
         Chan {
             qid: self.qid,
+            untrusted_wire: self.untrusted_wire,
             mode: self.mode,
             offset: self.offset,
             dev: self.dev,

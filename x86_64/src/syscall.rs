@@ -98,13 +98,14 @@ const PWRITE: u64 = 51;
 const NSEC: u64 = 53;
 
 use port::rfork::{
-    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, RFREND,
-    RFSTACK,
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOLEGACY, RFNOTEG, RFNOWAIT,
+    RFPROC, RFREND, RFSTACK,
 };
 
 /// The rfork flags this kernel implements.  Any other bit is rejected
 /// with "rfork: unsupported flags".  `RFSTACK` (r9's, plan 09-16) rides
-/// with `RFPROC | RFMEM` and reads a second argument.
+/// with `RFPROC | RFMEM` and reads a second argument.  `RFNOLEGACY`
+/// (plan 06-07) is the bit-18 containment flag (D-10).
 pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFMEM
     | RFFDG
@@ -116,6 +117,7 @@ pub(crate) const RFORK_SUPPORTED: u64 = RFPROC
     | RFENVG
     | RFCENVG
     | RFCFDG
+    | RFNOLEGACY
     | RFSTACK;
 
 /// Plan 9 note actions (Harvey sys/include/libc.h — frozen values).
@@ -888,6 +890,11 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_take(fd) else {
         return err(proc, "mount: bad fd");
     };
+    let legacy_wire = chan.untrusted_wire;
+    if proc.no_legacy && legacy_wire {
+        proc.fd_store(fd, chan);
+        return err(proc, "mount: permission denied: RFNOLEGACY");
+    }
     // 19-08: a DEVSSL data chan is a mountable 9P connection too (cpu -R
     // mounts the client's exportfs at /mnt/term over the encrypted
     // session — the ssl fd fversion'd into a session just lines before).
@@ -916,6 +923,7 @@ fn sys_mount(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         Ok(c) => c,
         Err(msg) => return err(proc, msg),
     };
+    mnt_chan.untrusted_wire = legacy_wire;
 
     let (Some(slash), Some(dot)) = (proc.slash.as_ref(), proc.dot.as_ref()) else {
         return err(proc, "mount: no namespace (pre-exec)");
@@ -1764,6 +1772,11 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         if flag & (RFMEM | RFNOWAIT | RFSTACK) != 0 {
             return err(proc, "rfork: bad flags for non-RFPROC");
         }
+        // rfork_self(RFNOLEGACY): the CALLER takes the containment bit
+        // (factotum's daemon child, D-10).
+        if flag & RFNOLEGACY != 0 {
+            proc.no_legacy = true;
+        }
         if flag & (RFFDG | RFCFDG) != 0 {
             // A fresh table for the caller, then the old one is released
             // (closefgrp) — see proc::split_fd_group_in_place.
@@ -1782,6 +1795,14 @@ fn sys_rfork(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             proc::rfork_rendez_split(proc);
         }
         return 0;
+    }
+    // A flagged parent may not pass a legacy-gateway chan to a child;
+    // RFCFDG empties the table and is safe.
+    if (proc.no_legacy || flag & RFNOLEGACY != 0) && flag & RFCFDG == 0 {
+        let node = LockNode::new();
+        if proc.fd_group.lock(&node).any_untrusted() {
+            return err(proc, "rfork: legacy channel");
+        }
     }
     let child_sp = if flag & RFSTACK != 0 {
         if flag & RFMEM == 0 {
@@ -3710,20 +3731,22 @@ mod tests {
     }
 }
 
-// D-20: the reserved flags stay outside the mask until Phase 6 makes
-// RFNOLEGACY live; that phase must change this test on purpose.  The
-// three retired crypto flags (CORR-04) no longer exist to test.
+// Plan 06-07 made RFNOLEGACY (bit 18) live on purpose; RFNOMNT stays
+// outside the mask.  The three retired crypto flags (CORR-04) no longer
+// exist to test.
 #[cfg(test)]
 mod rfork_mask_tests {
     use super::RFORK_SUPPORTED;
     use port::rfork::{RFNOLEGACY, RFNOMNT, RFSTACK};
 
     #[test]
-    fn rfork_reserved_bits_are_unsupported() {
-        for (name, bit) in [("RFNOMNT", RFNOMNT), ("RFNOLEGACY", RFNOLEGACY)] {
-            assert_eq!(RFORK_SUPPORTED & bit, 0, "{name} must stay outside RFORK_SUPPORTED");
-        }
+    fn rfork_rfnolegacy_is_live() {
+        assert_eq!(RFORK_SUPPORTED & RFNOMNT, 0, "RFNOMNT must stay outside RFORK_SUPPORTED");
+        assert_eq!(
+            RFORK_SUPPORTED & RFNOLEGACY, RFNOLEGACY,
+            "RFNOLEGACY is armed (plan 06-07, D-10)"
+        );
         assert_eq!(RFORK_SUPPORTED & RFSTACK, RFSTACK, "RFSTACK is implemented (plan 09-16)");
-        assert_eq!(RFORK_SUPPORTED, 0x83c7f, "the implemented set is bits 0-6, 10-13 and 19");
+        assert_eq!(RFORK_SUPPORTED, 0xc3c7f, "the implemented set is bits 0-6, 10-13, 18 and 19");
     }
 }

@@ -8,6 +8,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod cache;
 mod deviceutil;
 mod io;
 mod kmem;
@@ -951,6 +952,12 @@ pub(crate) fn exec_prologue_with_bootargs(
         current: proc::current_user,
         set: proc::set_current_user,
     });
+    // RFNOLEGACY containment (plan 06-07, D-10): namec asks the arch
+    // whether the calling proc took bit 18; the legacy gateway's bounce
+    // frames clean their cache lines through the arch hook.
+    port::namec::set_no_legacy_hook(proc::current_no_legacy);
+    port::legacy_9p::set_cache_clean_hook(cache::clean_invalidate_range);
+    port::legacy_9p::reserve_bounces(2);
     // devcap's recorded-but-never-read ticks source (20-15, the x86_64
     // 18-02 registration; the devip set_clock idiom).  Gated on the cap
     // dev key: only a '#¤'-declaring config (virtcpu) can reach devcap,

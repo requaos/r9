@@ -1539,6 +1539,10 @@ pub struct Proc {
     /// recorded, never yet enforced: the /proc mem files are a later
     /// era).
     pub privatemem: bool,
+    /// `rfork(RFNOLEGACY)` (D-10): inherited across rfork, preserved
+    /// across exec.  A flagged process may not walk, open, bind or mount
+    /// a chan whose `untrusted_wire` is set.
+    pub no_legacy: bool,
     /// The rendezvous group handle (port::rendez; 9k's Rgrp).  rfork
     /// flag semantics per fork(2)/9k sysproc.c: RFPROC WITH RFREND gives
     /// the child a FRESH empty group; WITHOUT it the child SHARES this
@@ -1654,6 +1658,7 @@ impl Proc {
             argv: Vec::new(),
             pri: 0,
             privatemem: false,
+            no_legacy: false,
             rgrp: Arc::new(Lock::new("rendez", RendezGroup::new())),
             rendval: 0,
             rfmem_family: None,
@@ -3957,6 +3962,12 @@ pub fn set_current_user(user: Vec<u8>) {
     current().expect("user set with no current process").user = user;
 }
 
+/// The calling proc's `RFNOLEGACY` bit (namec's containment hook, D-10).
+/// A context with no current process is not flagged.
+pub fn current_no_legacy() -> bool {
+    current().map(|p| p.no_legacy).unwrap_or(false)
+}
+
 /// devcons's block hook: park the calling proc in its cons
 /// read until the tick's cons_input_wake readies it (input pending).  The
 /// register-then-block order cannot lose a wake (SMP-03): cons_waiting
@@ -5037,6 +5048,9 @@ fn rfork_copy(
     // until its own exec (Proc::new's construction), so /proc/N/args for
     // a pre-exec child reads EMPTY rather than the parent's.
     child.pri = parent.pri;
+    // D-10: RFNOLEGACY is inherited, and the flag on this fork arms the
+    // child; exec preserves it (no field reset there).
+    child.no_legacy = parent.no_legacy || flag & port::rfork::RFNOLEGACY != 0;
     Ok(())
 }
 

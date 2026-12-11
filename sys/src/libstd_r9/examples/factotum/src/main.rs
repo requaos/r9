@@ -5,7 +5,8 @@
 //! `#¤/caphash`, optionally loads `-S` NVRAM and posts `/srv/<service>`
 //! (`0666 | OCEXEC | ORCLOSE`), forks the daemon child (`std::os::r9::fork`,
 //! the single `unsafe` block in this crate), isolates the child with
-//! `RFNAMEG | RFNOTEG` and `#p/<pid>/ctl` `"private"`/`"noswap"`, serves 9P
+//! `RFNAMEG | RFNOTEG | RFNOLEGACY` and `#p/<pid>/ctl`
+//! `"private"`/`"noswap"`, serves 9P
 //! via `r9_9p::serve`, and mounts `/mnt` (`MBEFORE`) in the parent before
 //! exiting 0.
 
@@ -410,7 +411,12 @@ mod r9_shell {
         let fork_res = unsafe {
             fork(|| {
                 drop(client_opt.take());
-                let _ = rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG);
+                // RFC §10.3: factotum is mandatory RFNOLEGACY alongside
+                // private/noswap — it must never touch a cleartext link.
+                if let Err(e) = rfork_self(Rfork::RFNAMEG | Rfork::RFNOTEG | Rfork::RFNOLEGACY) {
+                    eprintln!("{argv0}: rfork_self(RFNOLEGACY): {e}");
+                    std::process::exit(1);
+                }
                 if dopriv {
                     mark_private(&argv0);
                 }

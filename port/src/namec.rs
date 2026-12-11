@@ -51,6 +51,44 @@ use crate::pgrp::Pgrp;
 /// Plan 9 Qid type byte (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
 
+// ---------------------------------------------------------------------------
+// RFNOLEGACY containment (D-10)
+// ---------------------------------------------------------------------------
+
+/// The arch-side answer to "did the calling process take `RFNOLEGACY`?".
+/// Port cannot see the arch proc table, so both arches register this at
+/// boot (the devcons user-hook idiom).  An unregistered hook means the
+/// calling context is not flagged.
+static NO_LEGACY: Lock<Option<fn() -> bool>> = Lock::new("nolegacy", None);
+
+/// Register the arch's current-process `RFNOLEGACY` reader.
+pub fn set_no_legacy_hook(hook: fn() -> bool) {
+    let node = LockNode::new();
+    *NO_LEGACY.lock(&node) = Some(hook);
+}
+
+fn current_no_legacy() -> bool {
+    let node = LockNode::new();
+    match *NO_LEGACY.lock(&node) {
+        Some(hook) => hook(),
+        None => false,
+    }
+}
+
+/// Whether `c` crosses the cleartext legacy gateway and the caller took
+/// `RFNOLEGACY` — the single predicate every refusal point shares.
+pub fn legacy_refused(c: &Chan) -> bool {
+    c.untrusted_wire && current_no_legacy()
+}
+
+fn legacy_gate(c: &Chan) -> core::result::Result<(), Words> {
+    if legacy_refused(c) {
+        Err(Words::from("permission denied: RFNOLEGACY"))
+    } else {
+        Ok(())
+    }
+}
+
 /// The longest path or name one system call takes from user memory, in
 /// bytes without the NUL.  Plan 9 has no path limit: a path is resolved an
 /// element at a time and never held whole, so this bounds only the one
@@ -427,7 +465,10 @@ pub fn namec(
     };
 
     let mut swept: alloc::vec::Vec<Chan> = alloc::vec::Vec::new();
-    let result = namec_walk(&mut c, path, rest_start, nomount, pg, mode, &mut swept);
+    let result = match legacy_gate(&c) {
+        Ok(()) => namec_walk(&mut c, path, rest_start, nomount, pg, mode, &mut swept),
+        Err(err) => Err(err),
+    };
     for s in swept.drain(..) {
         crate::devmnt::clunk_if_last(&s);
     }
@@ -488,6 +529,9 @@ fn namec_walk(
     let mut pos = rest_start;
     let mut prev_end = 0usize;
     while let Some((comp, end)) = next_component(path, &mut pos) {
+        if let Err(err) = legacy_gate(c) {
+            return Err(prefix_err(path, prev_end, err));
+        }
         if c.qid.typ & QTDIR == 0 {
             return Err(prefix_err(path, prev_end, Words::from("not a directory")));
         }
@@ -516,6 +560,7 @@ fn namec_walk(
                 // DEV_MNT heads are fid-CLONED, never bare-dup'd —
                 // the redirect's open/close lifecycle must not touch the
                 // mount table's server-side fid (devmnt::clone_chan).
+                legacy_gate(&head.to).map_err(|e| prefix_err(path, prev_end, e))?;
                 let mut nc = redirect_clone(&head.to)
                     .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
                 nc.path = c.path.clone();
@@ -534,6 +579,10 @@ fn namec_walk(
                 // Re-root the chain entry's path at the mount point so the
                 // walked chan carries the caller-visible path (fd2path's
                 // future input; deeper mount points match on it).
+                if legacy_gate(&entry.to).is_err() {
+                    last_err = Words::from("permission denied: RFNOLEGACY");
+                    continue;
+                }
                 let mut base = entry.to.dup();
                 base.path = c.path.clone();
                 // The donor's ewalk loop (9/port/chan.c:1071-1077): every
@@ -598,6 +647,9 @@ fn namec_walk(
             let Some(head) = chain.first() else {
                 return Err(prefix_err(path, prev_end, Words::from("namec: empty union chain")));
             };
+            if let Err(err) = legacy_gate(&head.to) {
+                return Err(prefix_err(path, prev_end, err));
+            }
             let mut nc =
                 redirect_clone(&head.to).map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
             nc.path = c.path.clone();
@@ -622,6 +674,7 @@ fn namec_walk(
 /// server-side fid — devmnt::clone_chan, the zero-name Twalk idiom); every
 /// other device value-dups as before.  pub for sys_create's dot redirect.
 pub fn redirect_clone(c: &Chan) -> Result<Chan> {
+    legacy_gate(c).map_err(|_| "permission denied: RFNOLEGACY")?;
     if c.dev == DEV_MNT {
         crate::devmnt::clone_chan(c)
     } else {
@@ -634,6 +687,7 @@ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
 /// mount-point consultation — the caller's parent already resolved with
 /// the union semantics it needed.
 pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
+    legacy_gate(c)?;
     dev_walk(c, name)
 }
 
@@ -662,6 +716,7 @@ pub fn walk_one_union(
     pg: &Lock<Pgrp>,
     nomount: bool,
 ) -> core::result::Result<Chan, Words> {
+    legacy_gate(c)?;
     if nomount {
         return dev_walk(c, name);
     }
@@ -675,6 +730,10 @@ pub fn walk_one_union(
     };
     let mut last_err = Words::from("namec: empty union chain");
     for entry in &chain {
+        if legacy_gate(&entry.to).is_err() {
+            last_err = Words::from("permission denied: RFNOLEGACY");
+            continue;
+        }
         // Re-root the member at the mount point (the multi-component
         // walker's shape: the walked chan carries the caller-visible
         // path so deeper mount points match on it).  Failed member
@@ -697,6 +756,7 @@ pub fn walk_one_union(
 /// devenv gets the FULL mode (its open honors OTRUNC — the setenv flow's
 /// create-on-existing → OTRUNC-open fallback per 9k chan.c Acreate).
 pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
+    legacy_gate(c).map_err(|_| "permission denied: RFNOLEGACY")?;
     let access = mode & crate::dat::OMASK;
     let mut opened = match c.dev {
         DEV_ROOT => {

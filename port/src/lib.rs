@@ -100,6 +100,7 @@ pub mod devroot;
 #[forbid(unsafe_code)]
 pub mod devsd;
 pub mod exportfs;
+pub mod legacy_9p;
 // elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
 // read into the image table.  Pure safe code.
 #[forbid(unsafe_code)]

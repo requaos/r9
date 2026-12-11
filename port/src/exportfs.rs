@@ -244,60 +244,9 @@ impl ExportSession {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
-        let (reply_type, reply) = match message {
-            Msg::Tattach { fid, .. } => {
-                let qid = vfs.root_qid();
-                self.fids.insert(fid, qid);
-                (wire::RATTACH, Msg::Rattach { qid })
-            }
-            Msg::Twalk { newfid, wname, .. } => {
-                let mut qids = Vec::new();
-                let mut last = vfs.root_qid();
-                for name in &wname {
-                    match vfs.walk(name) {
-                        Ok(qid) => {
-                            qids.push(qid);
-                            last = qid;
-                        }
-                        Err(_) => {
-                            return Ok(Some(self.seal_error(tag, handle, "no such file", now)?));
-                        }
-                    }
-                }
-                self.fids.insert(newfid, last);
-                (wire::RWALK, Msg::Rwalk { wqid: qids })
-            }
-            Msg::Topen { fid, .. } => {
-                let qid = self.fids.get(&fid).copied().unwrap_or(vfs.root_qid());
-                (wire::ROPEN, Msg::Ropen { qid, iounit: self.msize })
-            }
-            Msg::Tread { fid, offset, count } => {
-                let Some(qid) = self.fids.get(&fid).copied() else {
-                    return Ok(Some(self.seal_error(tag, handle, "bad fid", now)?));
-                };
-                let data = match vfs.read(&qid, offset, count) {
-                    Ok(data) => data,
-                    Err(_) => return Ok(Some(self.seal_error(tag, handle, "read failed", now)?)),
-                };
-                (wire::RREAD, Msg::Rread { data })
-            }
-            Msg::Twrite { fid, offset, data } => {
-                let Some(qid) = self.fids.get(&fid).copied() else {
-                    return Ok(Some(self.seal_error(tag, handle, "bad fid", now)?));
-                };
-                let count = match vfs.write(&qid, offset, &data) {
-                    Ok(count) => count,
-                    Err(_) => return Ok(Some(self.seal_error(tag, handle, "write failed", now)?)),
-                };
-                (wire::RWRITE, Msg::Rwrite { count })
-            }
-            Msg::Tclunk { fid } => {
-                if let Some(qid) = self.fids.remove(&fid) {
-                    vfs.clunk(&qid);
-                }
-                (wire::RCLUNK, Msg::Rclunk)
-            }
-            _ => return Ok(Some(self.seal_error(tag, handle, "unsupported", now)?)),
+        let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
+            Ok(pair) => pair,
+            Err(ename) => return Ok(Some(self.seal_error(tag, handle, ename, now)?)),
         };
         let body = msg_body(&reply)?;
         let frame = self
@@ -320,6 +269,64 @@ impl ExportSession {
             .map_err(|_| MntAuthError::Protocol)
     }
 }
+
+/// The base 9P operation set, shared by the sealed [`ExportSession`] and the
+/// cleartext legacy gateway.  `Err` names the `Rerror` text.
+pub(crate) fn dispatch_base(
+    message: Msg,
+    fids: &mut BTreeMap<u32, Qid>,
+    vfs: &mut dyn ExportVfs,
+    msize: u32,
+) -> core::result::Result<(u8, Msg), &'static str> {
+    let pair = match message {
+            Msg::Tattach { fid, .. } => {
+                let qid = vfs.root_qid();
+                fids.insert(fid, qid);
+                (wire::RATTACH, Msg::Rattach { qid })
+            }
+            Msg::Twalk { newfid, wname, .. } => {
+                let mut qids = Vec::new();
+                let mut last = vfs.root_qid();
+                for name in &wname {
+                    match vfs.walk(name) {
+                        Ok(qid) => {
+                            qids.push(qid);
+                            last = qid;
+                        }
+                        Err(_) => return Err("no such file"),
+                    }
+                }
+                fids.insert(newfid, last);
+                (wire::RWALK, Msg::Rwalk { wqid: qids })
+            }
+            Msg::Topen { fid, .. } => {
+                let qid = fids.get(&fid).copied().unwrap_or(vfs.root_qid());
+                (wire::ROPEN, Msg::Ropen { qid, iounit: msize })
+            }
+            Msg::Tread { fid, offset, count } => {
+                let Some(qid) = fids.get(&fid).copied() else {
+                    return Err("bad fid");
+                };
+                let data = vfs.read(&qid, offset, count)?;
+                (wire::RREAD, Msg::Rread { data })
+            }
+            Msg::Twrite { fid, offset, data } => {
+                let Some(qid) = fids.get(&fid).copied() else {
+                    return Err("bad fid");
+                };
+                let count = vfs.write(&qid, offset, &data)?;
+                (wire::RWRITE, Msg::Rwrite { count })
+            }
+            Msg::Tclunk { fid } => {
+                if let Some(qid) = fids.remove(&fid) {
+                    vfs.clunk(&qid);
+                }
+                (wire::RCLUNK, Msg::Rclunk)
+            }
+            _ => return Err("unsupported"),
+        };
+        Ok(pair)
+    }
 
 /// The O(1) mid-session capability revocation check (`verify_active_cap_entry`).
 pub fn verify_active_cap_entry(crl: &RoaringCrl, cert: &MeshCert) -> core::result::Result<(), CertError> {

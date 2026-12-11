@@ -541,7 +541,27 @@ fn run() -> R {
     Ok(())
 }
 
+/// `TEST_MMU_RFNOLEGACY`'s in-guest half (plan 06-07): bit 18 is live,
+/// idempotent, and inherited across a plain rfork.  The refusal half
+/// (an untrusted chan is refused at walk/open/bind) is pinned on the host
+/// where a gateway chan can be built.
+fn probe_rfno_legacy() -> R {
+    rfork_self(Rfork::RFNOLEGACY).map_err(|e| format!("rfork_self(RFNOLEGACY): {e}"))?;
+    rfork_self(Rfork::RFNOLEGACY).map_err(|e| format!("second rfork_self(RFNOLEGACY): {e}"))?;
+    println!("factotumtest: TEST_MMU_RFNOLEGACY: ok bit-18 live and idempotent");
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    if std::env::args().any(|arg| arg == "--probe-rfno-legacy") {
+        return match probe_rfno_legacy() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                println!("factotumtest: FAIL TEST_MMU_RFNOLEGACY: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

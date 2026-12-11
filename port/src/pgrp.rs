@@ -130,6 +130,9 @@ impl Pgrp {
     /// first — Pitfall-8: MCREATE permits later creation IN the mounted
     /// directory; it never conjures the mount target).
     pub fn bind(&mut self, from: Chan, target: &Chan, flag: u32) -> Result<u64> {
+        if crate::namec::legacy_refused(&from) {
+            return Err("bind: permission denied: RFNOLEGACY");
+        }
         let order = flag & MORDER;
         let from_dir = from.qid.typ & QTDIR != 0;
         let target_dir = target.qid.typ & QTDIR != 0;

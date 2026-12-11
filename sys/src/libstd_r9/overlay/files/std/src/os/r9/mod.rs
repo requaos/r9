@@ -186,6 +186,10 @@ impl Rfork {
     /// standard streams go with it, and nothing can be written after.
     #[stable(feature = "r9_ext", since = "1.95.0")]
     pub const RFCFDG: Self = Self::from_bits(raw::RFCFDG as u32);
+    /// The caller refuses every channel backed by the cleartext legacy
+    /// gateway (walk, open, bind and mount answer `permission denied`).
+    #[stable(feature = "r9_ext", since = "1.95.0")]
+    pub const RFNOLEGACY: Self = Self::from_bits(raw::RFNOLEGACY as u32);
 
     /// The kernel's word: these flags as the kernel's bits.
     #[inline]
