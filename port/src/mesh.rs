@@ -34,6 +34,7 @@ use alloc::vec::Vec;
 
 use crypto::key::Key;
 
+use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
 use crate::devmnt::{FactotumRpcChan, MntAuthError, MntIo};
 use crate::exportfs::{ExportVfs, ServerBootstrapDriver};
@@ -44,6 +45,17 @@ use crate::Result;
 
 /// The gate's fixed D-16 seam secret (both ends use the same 32 bytes).
 const SEAM_SECRET: [u8; 32] = [0x5a; 32];
+
+/// How a mesh endpoint obtains its session secret: the D-16 fixed seam,
+/// or a live `proto=noise_ik` exchange through factotum's RPC file.
+#[derive(Clone)]
+enum AuthMode {
+    /// The gate/test seam: the same 32 bytes on both ends.
+    Seam(Key),
+    /// A generated per-session secret: `start proto=noise_ik` over the
+    /// named RPC file, with the domain and (for a client) peer node.
+    Factotum { path: Vec<u8>, dom: Vec<u8>, node: Vec<u8> },
+}
 
 const MESH_DIR: u64 = 0;
 const MESH_CTL: u64 = 1;
@@ -154,23 +166,46 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     match verb {
         "export" => {
             let port = parse_u16(words.next().ok_or("mesh: export needs a port")?)?;
-            let secret = match words.next() {
-                Some(text) => parse_secret(text)?,
-                None => Key::from_bytes(SEAM_SECRET),
+            let auth = match words.next() {
+                Some("factotum") => {
+                    let path = words.next().ok_or("mesh: factotum needs an RPC path")?.as_bytes().to_vec();
+                    let (dom, node) = parse_auth_attrs(&mut words)?;
+                    AuthMode::Factotum { path, dom, node }
+                }
+                Some(text) if is_secret(text) => AuthMode::Seam(parse_secret(text)?),
+                None => AuthMode::Seam(Key::from_bytes(SEAM_SECRET)),
+                Some(_) => return Err("mesh: bad export auth"),
             };
-            export(port, secret)?;
+            export(port, auth)?;
         }
         "mount" => {
             let ip = words.next().ok_or("mesh: mount needs an address")?.as_bytes().to_vec();
             let port = parse_u16(words.next().ok_or("mesh: mount needs a port")?)?;
-            let (secret, at) = match words.next() {
-                Some(word) if word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                    (parse_secret(word)?, words.next().ok_or("mesh: mount needs a target")?)
+            let first = words.next().ok_or("mesh: mount needs a target")?;
+            let (auth, target) = if is_secret(first) {
+                let secret = parse_secret(first)?;
+                let target = words.next().ok_or("mesh: mount needs a target")?;
+                (AuthMode::Seam(secret), target)
+            } else if first == "factotum" {
+                let path = words.next().ok_or("mesh: factotum needs an RPC path")?.as_bytes().to_vec();
+                let (dom, node) = parse_auth_attrs(&mut words)?;
+                (AuthMode::Factotum { path, dom, node }, words.next().ok_or("mesh: mount needs a target")?)
+            } else {
+                let mut auth = AuthMode::Seam(Key::from_bytes(SEAM_SECRET));
+                if let Some(word) = words.next() {
+                    if word == "factotum" {
+                        let path = words.next().ok_or("mesh: factotum needs an RPC path")?.as_bytes().to_vec();
+                        let (dom, node) = parse_auth_attrs(&mut words)?;
+                        auth = AuthMode::Factotum { path, dom, node };
+                    } else if is_secret(word) {
+                        auth = AuthMode::Seam(parse_secret(word)?);
+                    } else {
+                        return Err("mesh: bad mount auth");
+                    }
                 }
-                Some(word) => (Key::from_bytes(SEAM_SECRET), word),
-                None => return Err("mesh: mount needs a target"),
+                (auth, first)
             };
-            mount(&ip, port, secret, at.as_bytes())?;
+            mount(&ip, port, auth, target.as_bytes())?;
         }
         _ => return Err("mesh: unknown ctl verb"),
     }
@@ -201,6 +236,16 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     w.string(b"glenda");
     w.string(b"glenda");
     Ok(w.finish())
+}
+
+fn is_secret(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_auth_attrs<'a, I: Iterator<Item = &'a str>>(words: &mut I) -> Result<(Vec<u8>, Vec<u8>)> {
+    let dom = words.next().ok_or("mesh: factotum needs a domain")?;
+    let node = words.next().unwrap_or("");
+    Ok((dom.as_bytes().to_vec(), node.as_bytes().to_vec()))
 }
 
 fn parse_u16(text: &str) -> Result<u16> {
@@ -344,7 +389,7 @@ impl MntIo for ChanRead {
 /// Serve `port` forever in the CALLING process's syscall context (the
 /// `export` ctl verb).  A user process blocked in a kernel syscall is the
 /// well-trodden context for devip's blocking reads; a kproc is not.
-fn export(port: u16, secret: Key) -> Result<()> {
+fn export(port: u16, auth: AuthMode) -> Result<()> {
     note("exporting", "export started");
     loop {
         // The wildcard announce rides the ether core only; a listener
@@ -355,7 +400,7 @@ fn export(port: u16, secret: Key) -> Result<()> {
         }
         match accept_one(port) {
             Ok((io_r, io_w)) => {
-                if let Err(e) = serve_one(io_r, io_w, secret.clone()) {
+                if let Err(e) = serve_one(io_r, io_w, auth.clone()) {
                     crate::println!("mesh: serve: {e}");
                     note("error", e);
                 } else {
@@ -410,6 +455,120 @@ fn accept_one(port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
     Ok((io_r, io_w))
 }
 
+/// A live `proto=noise_ik` client over factotum's RPC file.
+struct FactotumRpc {
+    chan: Chan,
+    role: Role,
+    dom: Vec<u8>,
+    node: Vec<u8>,
+    secret: Option<Key>,
+}
+
+impl FactotumRpc {
+    fn open(path: &[u8], dom: &[u8], node: &[u8]) -> Result<FactotumRpc> {
+        Ok(FactotumRpc {
+            chan: open_ns(path, ORDWR)?,
+            role: Role::Client,
+            dom: dom.to_vec(),
+            node: node.to_vec(),
+            secret: None,
+        })
+    }
+
+    fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
+        crate::devmnt::write(&mut self.chan, line, 0)?;
+        let mut buf = [0u8; 4096];
+        let n = crate::namec::pread(&mut self.chan, &mut buf, u64::MAX)? as usize;
+        Ok(buf[..n].to_vec())
+    }
+}
+
+fn strip_prefix<'a>(reply: &'a [u8], prefix: &[u8]) -> Result<&'a [u8]> {
+    reply.strip_prefix(prefix).ok_or("mesh: factotum reply shape")
+}
+
+fn done_secret(reply: &[u8]) -> Result<Key> {
+    let payload = strip_prefix(reply, b"ok done ")?;
+    if payload.len() < 32 {
+        return Err("mesh: short factotum done");
+    }
+    Ok(Key::from_bytes(payload[..32].try_into().map_err(|_| "mesh: done secret")?))
+}
+
+impl FactotumRpcChan for FactotumRpc {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Err(MntAuthError::Protocol)
+    }
+
+    fn begin(&mut self, role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
+        self.role = role;
+        let mut start = b"start proto=noise_ik role=".to_vec();
+        start.extend_from_slice(if role == Role::Client { b"client" } else { b"server" });
+        start.extend_from_slice(b" dom=");
+        start.extend_from_slice(&self.dom);
+        if role == Role::Client && !self.node.is_empty() {
+            start.extend_from_slice(b" node=");
+            start.extend_from_slice(&self.node);
+        }
+        let reply = self.req(&start).map_err(|_| MntAuthError::Protocol)?;
+        if reply != b"ok" {
+            return Err(MntAuthError::Protocol);
+        }
+        if role == Role::Client {
+            let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
+            Ok(strip_prefix(&reply, b"ok write ")
+                .map_err(|_| MntAuthError::Protocol)?
+                .to_vec())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let mut line = b"write ".to_vec();
+        line.extend_from_slice(inbound);
+        let reply = self.req(&line).map_err(|_| MntAuthError::Protocol)?;
+        if reply != b"ok" {
+            return Err(MntAuthError::Protocol);
+        }
+        let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
+        if self.role == Role::Client {
+            self.secret = Some(done_secret(&reply).map_err(|_| MntAuthError::Protocol)?);
+            Ok(Vec::new())
+        } else {
+            Ok(strip_prefix(&reply, b"ok write ")
+                .map_err(|_| MntAuthError::Protocol)?
+                .to_vec())
+        }
+    }
+
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        if let Some(secret) = &self.secret {
+            return Ok(secret.clone());
+        }
+        if self.role == Role::Server {
+            let reply = self.req(b"read").map_err(|_| MntAuthError::Protocol)?;
+            let secret = done_secret(&reply).map_err(|_| MntAuthError::Protocol)?;
+            self.secret = Some(secret.clone());
+            return Ok(secret);
+        }
+        Err(MntAuthError::NoSecret)
+    }
+}
+
+/// Open a path in the CALLING process's namespace (the factotum mount the
+/// shell set up), falling back to the synthetic boot root for host pins.
+fn open_ns(path: &[u8], mode: u32) -> Result<Chan> {
+    if let Ok(hooks) = ns_hooks()
+        && let (Some(pg), Some(slash), Some(dot)) = ((hooks.pgrp)(), (hooks.slash)(), (hooks.dot)())
+    {
+        let c = crate::namec::namec(path, &slash, &dot, &pg, NamecMode::Open)
+            .map_err(|_| "mesh: net path not found")?;
+        return crate::namec::open_chan(&c, mode);
+    }
+    net_open(path, mode)
+}
+
 /// The gate's D-16 seam: a fixed exchange and the ctl-supplied secret.
 struct SeamFactotum {
     secret: Key,
@@ -421,15 +580,39 @@ impl FactotumRpcChan for SeamFactotum {
         Ok(self.exchange.clone())
     }
 
+    fn exchange(&mut self, _inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(self.exchange.clone())
+    }
+
     fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
         Ok(self.secret.clone())
     }
 }
 
 fn serve_one(
+    io_r: Box<dyn MntIo>,
+    io_w: Box<dyn MntIo>,
+    auth: AuthMode,
+) -> Result<()> {
+    match auth {
+        AuthMode::Seam(secret) => {
+            let mut factotum =
+                SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
+            factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
+            serve_with(io_r, io_w, &mut factotum)
+        }
+        AuthMode::Factotum { path, dom, node } => {
+            let mut factotum = FactotumRpc::open(&path, &dom, &node)?;
+            factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
+            serve_with(io_r, io_w, &mut factotum)
+        }
+    }
+}
+
+fn serve_with(
     mut io_r: Box<dyn MntIo>,
     mut io_w: Box<dyn MntIo>,
-    secret: Key,
+    factotum: &mut dyn FactotumRpcChan,
 ) -> Result<()> {
     // The driver embeds the BLAKE3 transcript (~2 KiB); keep it on the
     // heap so the deep serve/read path does not exhaust the kstack.
@@ -438,13 +621,11 @@ fn serve_one(
         crate::chan::transport::TransportConfig::default(),
     ));
     let mut vfs = RootVfs::new()?;
-    let mut factotum =
-        SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
     let msize = crate::devmnt::DEFAULT_MSIZE;
     loop {
         let frame = read_frame(&mut *io_r, msize)?;
         let (reply, session, _) = driver
-            .on_plain_frame(&frame, &mut factotum)
+            .on_plain_frame(&frame, factotum)
             .map_err(|_| "mesh: bootstrap refused")?;
         crate::exportfs::stage(10);
         write_frame(&mut *io_w, &reply)?;
@@ -577,9 +758,9 @@ impl ExportVfs for RootVfs {
 
 /// Dial `ip!port`, seal with `secret`, attach, and bind at `at` in the
 /// calling process's name space (the `mount` ctl verb).
-fn mount(ip: &[u8], port: u16, secret: Key, at: &[u8]) -> Result<()> {
+fn mount(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     for _ in 0..3 {
-        match mount_once(ip, port, secret.clone(), at) {
+        match mount_once(ip, port, auth.clone(), at) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 crate::println!("mesh: mount retry: {e}");
@@ -590,7 +771,7 @@ fn mount(ip: &[u8], port: u16, secret: Key, at: &[u8]) -> Result<()> {
     Err("mesh: mount did not complete")
 }
 
-fn mount_once(ip: &[u8], port: u16, secret: Key, at: &[u8]) -> Result<()> {
+fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
     let mut clone = net_open(b"#I/tcp/clone", ORDWR)?;
     let mut nb = [0u8; 16];
@@ -608,7 +789,13 @@ fn mount_once(ip: &[u8], port: u16, secret: Key, at: &[u8]) -> Result<()> {
 
     let io_r: Box<dyn MntIo> = Box::new(ChanRead { c: open_data(id, OREAD)? });
     let io_w: Box<dyn MntIo> = Box::new(ChanWrite { c: open_data(id, OWRITE)? });
-    let mnt = crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?;
+    let mnt = match auth {
+        AuthMode::Seam(secret) => crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?,
+        AuthMode::Factotum { path, dom, node } => {
+            let mut factotum = FactotumRpc::open(&path, &dom, &node)?;
+            crate::aead_loop::finish_mount_noise(io_r, io_w, 0, &mut factotum)?
+        }
+    };
     crate::namec::close_chan(&clone);
     let mut root = crate::devmnt::attach(&mnt, b"")?;
 

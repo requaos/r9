@@ -42,7 +42,7 @@ use crate::chan::transport::{
 };
 use crate::chan::{self, wire, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
-use crate::devmnt::{Dialect, Mnt, MntIo, Negotiated};
+use crate::devmnt::{Dialect, FactotumRpcChan, Mnt, MntIo, Negotiated};
 use crate::fid::{FidEntry, FidTable, StatefulHandle};
 use crate::mcslock::{Lock, LockNode};
 use crate::smp::LockRank;
@@ -343,7 +343,7 @@ pub(crate) fn plain_step(
     io_r: &mut dyn MntIo,
     handshake: &mut Handshake,
     frame: &[u8],
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     handshake.absorb_plain(frame);
     let n = io_w.write_msg(frame)? as usize;
     if n != frame.len() {
@@ -351,7 +351,7 @@ pub(crate) fn plain_step(
     }
     let reply = read_plain_reply(io_r)?;
     handshake.absorb_plain(&reply);
-    Ok(())
+    Ok(reply)
 }
 
 // ---------------------------------------------------------------------------
@@ -447,7 +447,7 @@ impl LoopServer {
         self.absorb(&reply);
         self.link.push(false, &reply);
         if typ == wire::TREAD {
-            let handshake = self.handshake.take().ok_or("aeadloop: no running handshake")?;
+            let handshake = self.handshake.as_mut().ok_or("aeadloop: no running handshake")?;
             self.session = Some(handshake.finish(self.secret.clone()));
         }
         Ok(())
@@ -912,6 +912,55 @@ pub(crate) fn finish_mount(
     let sealed_w: alloc::boxed::Box<dyn MntIo> =
         alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
     Ok(Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize)))
+}
+
+/// Finish a live `9P2000.aead` client mount whose session secret comes from
+/// a real Noise exchange: `begin` yields Msg1, the server's `Tread` reply
+/// carries Msg2, `exchange` consumes it to `done`, and the secret is
+/// returned by `session_secret`.  The fixed-seam [`finish_mount`] is
+/// unchanged.
+pub(crate) fn finish_mount_noise(
+    io_r: alloc::boxed::Box<dyn MntIo>,
+    io_w: alloc::boxed::Box<dyn MntIo>,
+    offer: u32,
+    factotum: &mut dyn FactotumRpcChan,
+) -> Result<Arc<Mnt>> {
+    let negotiated = Mnt::negotiate_dialect(io_r, io_w, offer, Dialect::Aead)?;
+    let Negotiated::Aead(handoff) = negotiated else {
+        return Err("aead: an aead negotiation returned a plain session");
+    };
+    let msize = handoff.msize;
+    let (mut handshake, mut raw_r, mut raw_w) =
+        handoff.into_handshake(Role::Client, TransportConfig::default());
+    let msg1 = factotum.begin(Role::Client).map_err(|_| "aead: factotum begin refused")?;
+    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?)?;
+    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &twrite_frame(&msg1)?)?;
+    let rread = plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?)?;
+    let msg2 = rread_data(&rread)?;
+    factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
+    let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
+    let session = handshake.finish(secret);
+    let sealed = Arc::new(ClientSealed::new(session));
+    let sealed_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(SealedReadIo {
+        inner: raw_r,
+        sealed: Arc::clone(&sealed),
+        plain: VecDeque::new(),
+    });
+    let sealed_w: alloc::boxed::Box<dyn MntIo> =
+        alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
+    Ok(Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize)))
+}
+
+fn rread_data(frame: &[u8]) -> Result<Vec<u8>> {
+    if frame.len() < 11 || frame[4] != wire::RREAD {
+        return Err("aead: the exchange reply is not an Rread");
+    }
+    let count = u32::from_le_bytes(frame[7..11].try_into().unwrap()) as usize;
+    let data = &frame[11..];
+    if count > data.len() {
+        return Err("aead: the exchange count overruns the Rread");
+    }
+    Ok(data[..count].to_vec())
 }
 
 /// Build the full loopback: the server (real `FidTable` + real `Session`)

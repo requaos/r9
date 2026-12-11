@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use domctl::{
@@ -29,13 +30,14 @@ fn usage() {
 }
 
 fn random32() -> Result<[u8; 32], String> {
-    let mut seed = [0u8; 32];
+    // `/dev/urandom` is an endless stream on the host: read exactly 32
+    // bytes, never `fs::read` to EOF.
     for path in ["#c/urandom", "/dev/urandom"] {
-        if let Ok(bytes) = fs::read(path)
-            && bytes.len() >= 32
-        {
-            seed.copy_from_slice(&bytes[..32]);
-            return Ok(seed);
+        if let Ok(mut f) = fs::File::open(path) {
+            let mut seed = [0u8; 32];
+            if f.read_exact(&mut seed).is_ok() {
+                return Ok(seed);
+            }
         }
     }
     Err("no random source (#c/urandom or /dev/urandom)".to_string())

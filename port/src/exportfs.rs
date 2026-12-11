@@ -128,6 +128,7 @@ pub struct ServerBootstrapDriver {
     epoch: u16,
     msize: u32,
     session: Option<Session>,
+    server_exchange: Vec<u8>,
 }
 
 impl ServerBootstrapDriver {
@@ -138,6 +139,7 @@ impl ServerBootstrapDriver {
             epoch,
             msize: config.msize,
             session: None,
+            server_exchange: Vec::new(),
         }
     }
 
@@ -208,6 +210,7 @@ impl ServerBootstrapDriver {
                     &msg_body(&Msg::Rwrite { count: data.len() as u32 })?,
                 );
                 stage(4);
+                self.server_exchange = factotum.exchange(&data)?;
                 self.handshake.absorb_plain(frame);
                 stage(5);
                 self.handshake.absorb_plain(&reply);
@@ -216,18 +219,14 @@ impl ServerBootstrapDriver {
             }
             wire::TREAD => {
                 stage(7);
-                let exchange = factotum.rpc(b"read")?;
+                let exchange = core::mem::take(&mut self.server_exchange);
                 stage(8);
                 let reply = plain_frame(wire::RREAD, tag, &msg_body(&Msg::Rread { data: exchange })?);
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
                 let secret = factotum.session_secret()?;
                 stage(9);
-                let handshake = core::mem::replace(
-                    &mut self.handshake,
-                    Handshake::new(Role::Server, TransportConfig::default()),
-                );
-                self.session = Some(handshake.finish(secret));
+                self.session = Some(self.handshake.finish(secret));
                 let session = self.session.take().map(|session| ExportSession {
                     session,
                     msize: self.msize,

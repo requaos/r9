@@ -6,7 +6,7 @@ use crypto::cert::{CertError, MeshCert, RoaringCrl, RoaringSet};
 use crypto::key::Key;
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
-use port::chan::transport::{Role, Session, TransportConfig};
+use port::chan::transport::{Handshake, Role, Session, TransportConfig};
 use port::chan::wire::{self, Unverified};
 use port::chan::NOTAG;
 use port::devmnt::{ClientBootstrapDriver, FactotumRpcChan, MntAuthError};
@@ -207,4 +207,123 @@ fn exportfs_verify_active_cap_entry_is_o1() {
     cert.serial_id_le = 10u32.to_le_bytes();
     cert.principal_uid_le = 1002u32.to_le_bytes();
     assert_eq!(verify_active_cap_entry(&revoked, &cert), Ok(()));
+}
+
+/// A Noise-shaped mock: Msg1 leaves the client, Msg2 answers from the
+/// server, and both ends finish on the same generated session secret —
+/// distinct from the fixed seam's `SECRET`.
+struct NoiseFactotum {
+    role: Role,
+    secret: Key,
+    saw_msg1: bool,
+}
+
+impl FactotumRpcChan for NoiseFactotum {
+    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Err(MntAuthError::Protocol)
+    }
+    fn begin(&mut self, role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
+        self.role = role;
+        Ok(if role == Role::Client { b"noise msg1".to_vec() } else { Vec::new() })
+    }
+    fn exchange(&mut self, inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        if self.role == Role::Server {
+            assert_eq!(inbound, b"noise msg1");
+            self.saw_msg1 = true;
+            Ok(b"noise msg2".to_vec())
+        } else {
+            assert_eq!(inbound, b"noise msg2");
+            Ok(Vec::new())
+        }
+    }
+    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
+        Ok(self.secret.clone())
+    }
+}
+
+#[test]
+fn exportfs_noise_exchange_generates_the_session_secret() {
+    const NOISE_SECRET: [u8; 32] = [0x77; 32];
+    let config = TransportConfig::default();
+    let mut server_f = NoiseFactotum {
+        role: Role::Server,
+        secret: Key::from_bytes(NOISE_SECRET),
+        saw_msg1: false,
+    };
+    server_f.begin(Role::Server).expect("server begin");
+    let mut client_f = NoiseFactotum {
+        role: Role::Client,
+        secret: Key::from_bytes(NOISE_SECRET),
+        saw_msg1: false,
+    };
+    let msg1 = client_f.begin(Role::Client).expect("client begin");
+
+    let mut server = ServerBootstrapDriver::new(0, config);
+    let mut client_hs = Handshake::new(Role::Client, config);
+    let mut feed = |server: &mut ServerBootstrapDriver,
+                    client_hs: &mut Handshake,
+                    server_f: &mut NoiseFactotum,
+                    frame: Vec<u8>|
+     -> Vec<u8> {
+        client_hs.absorb_plain(&frame);
+        let (reply, _, _) = server.on_plain_frame(&frame, server_f).expect("server answers");
+        client_hs.absorb_plain(&reply);
+        reply
+    };
+
+    let tversion = frame(
+        wire::TVERSION,
+        NOTAG,
+        &body(&Msg::Tversion { msize: 8192, version: port::chan::VERSION_AEAD.to_vec() }),
+    );
+    let _ = feed(&mut server, &mut client_hs, &mut server_f, tversion);
+    let tauth = frame(
+        wire::TAUTH,
+        1,
+        &body(&Msg::Tauth { afid: 7, uname: b"glenda".to_vec(), aname: Vec::new() }),
+    );
+    let _ = feed(&mut server, &mut client_hs, &mut server_f, tauth);
+    let twrite = frame(
+        wire::TWRITE,
+        2,
+        &body(&Msg::Twrite { fid: 7, offset: 0, data: msg1 }),
+    );
+    let _ = feed(&mut server, &mut client_hs, &mut server_f, twrite);
+    assert!(server_f.saw_msg1, "the server consumed Msg1");
+    let tread = frame(wire::TREAD, 3, &body(&Msg::Tread { fid: 7, offset: 0, count: 512 }));
+    client_hs.absorb_plain(&tread);
+    let (rread, server_session, _) = server
+        .on_plain_frame(&tread, &mut server_f)
+        .expect("server answers the Tread");
+    client_hs.absorb_plain(&rread);
+    let msg2 = match msg::decode_body(wire::RREAD, &rread[7..]).expect("Rread") {
+        Msg::Rread { data } => data,
+        other => panic!("expected Rread, got {other:?}"),
+    };
+    client_f.exchange(&msg2).expect("client consumes Msg2");
+    let secret = client_f.session_secret().expect("client secret");
+    let server_secret = server_f.session_secret().expect("server secret");
+    assert!(secret.ct_eq(&server_secret), "both ends derive the same secret");
+
+    let mut client_session = client_hs.finish(secret);
+    let mut attach = client_session
+        .seal(
+            wire::TATTACH,
+            4,
+            [0u8; 8],
+            &Exts::default(),
+            &body(&Msg::Tattach { fid: 1, afid: 0, uname: b"glenda".to_vec(), aname: Vec::new() }),
+            0,
+        )
+        .expect("client seals");
+    let mut server_session = server_session.expect("server session");
+    let mut vfs = SimpleVfs::new();
+    let mut reply = server_session
+        .handle_packet(&mut attach, &mut vfs, 0)
+        .expect("server handles")
+        .expect("server replies");
+    let verified = client_session
+        .open(Unverified::new(&mut reply, 8192).expect("reply frames"), 0)
+        .expect("client opens");
+    assert_eq!(verified.header().typ, wire::RATTACH);
 }

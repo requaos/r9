@@ -1048,7 +1048,7 @@ impl E2eServer {
         self.absorb(&reply);
         self.link.borrow_mut().s2c.extend(reply.iter().copied());
         if typ == wire::TREAD {
-            let handshake = self.handshake.take().expect("the plain handshake is running");
+            let mut handshake = self.handshake.take().expect("the plain handshake is running");
             self.session = Some(handshake.finish(self.secret.clone()));
         }
         Ok(())

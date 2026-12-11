@@ -1240,6 +1240,17 @@ pub enum MntAuthError {
 pub trait FactotumRpcChan {
     /// Send one `rpc` payload and return the reply (the `ok ` prefix removed).
     fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError>;
+    /// Begin the authenticated exchange for `role`; returns the first
+    /// outbound message (empty for a responder).  The fixed-seam mocks
+    /// keep the default; the live adapter runs `start proto=noise_ik`.
+    fn begin(&mut self, _role: crate::chan::transport::Role) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(Vec::new())
+    }
+    /// Consume the peer's exchange message and return this side's next
+    /// outbound message (empty when the exchange is complete).
+    fn exchange(&mut self, _inbound: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
+        Ok(Vec::new())
+    }
     /// The 32-byte session secret the exchange produced.
     fn session_secret(&mut self) -> core::result::Result<crypto::key::Key, MntAuthError>;
 }
@@ -1289,7 +1300,7 @@ impl ClientBootstrapDriver {
     }
 
     /// Finish into a sealed session with the exchange's secret.
-    pub fn finish(self, secret: crypto::key::Key) -> Session {
+    pub fn finish(&mut self, secret: crypto::key::Key) -> Session {
         self.handshake.finish(secret)
     }
 }

@@ -734,7 +734,7 @@ impl Handshake {
     ///
     /// The transcript hash is the HKDF salt, the secret is the input keying
     /// material, and generation 0 is the initial generation (P2).
-    pub fn finish(self, secret: Key) -> Session {
+    pub fn finish(&mut self, secret: Key) -> Session {
         let transcript = self.transcript.hash();
         let lanes = lane::derive_lanes(&secret, &transcript, 0);
         let authenticated = self.seen_auth && self.seen_rauth;
@@ -786,7 +786,7 @@ impl Handshake {
     /// [`TransportConfig`] has no field for one.  Do not call this from kernel
     /// code.  [`Handshake::finish`] is unchanged and always starts at 0.
     #[doc(hidden)]
-    pub fn finish_with_send_seq(self, secret: Key, send_seq: u64) -> Session {
+    pub fn finish_with_send_seq(&mut self, secret: Key, send_seq: u64) -> Session {
         let session = self.finish(secret);
         session.send.set_seq(send_seq);
         session
