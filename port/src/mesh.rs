@@ -125,10 +125,11 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         let node = LockNode::new();
         let st = STATUS.lock(&node);
         format!(
-            "state={} accepts={} mounts={} last={}\n",
+            "state={} accepts={} mounts={} stage={} last={}\n",
             st.state,
             st.accepts,
             st.mounts,
+            crate::exportfs::boot_stage(),
             st.last.as_str()
         )
     };
@@ -440,20 +441,25 @@ fn serve_one(
         let (reply, session, _) = driver
             .on_plain_frame(&frame, &mut factotum)
             .map_err(|_| "mesh: bootstrap refused")?;
+        crate::exportfs::stage(10);
         write_frame(&mut *io_w, &reply)?;
+        crate::exportfs::stage(11);
         let Some(mut session) = session else { continue };
         loop {
             let mut packet = match read_frame(&mut *io_r, msize) {
                 Ok(packet) => packet,
                 Err(_) => return Ok(()),
             };
+            crate::exportfs::stage(12);
             let Some(reply) = session
                 .handle_packet(&mut packet, &mut vfs, 0)
                 .map_err(|_| "mesh: sealed handler failed")?
             else {
                 return Ok(());
             };
+            crate::exportfs::stage(13);
             write_frame(&mut *io_w, &reply)?;
+            crate::exportfs::stage(14);
         }
     }
 }

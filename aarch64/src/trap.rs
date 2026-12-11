@@ -724,6 +724,7 @@ fn trap(frame: &mut TrapFrame) {
             // untouched.
             iprintln!("esr_el1: {esr:#?}");
             iprintln!("far_el1: {far:#018x}");
+            iprintln!("boot stage={}", port::exportfs::boot_stage());
             iprintln!("Unhandled interrupt");
             // Deterministic clean halt: the full register state is on
             // the console, then the marker, then park in wfi -- a

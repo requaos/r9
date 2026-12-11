@@ -27,6 +27,21 @@ use crate::devmnt::{FactotumRpcChan, MntAuthError};
 use crate::chan::wire::{self, Unverified};
 use crate::dat::Qid;
 
+/// A non-console boot-stage marker (plan 06-08's live Twrite hunt): the
+/// live kernel cannot print once the console path is suspect, so each
+/// bootstrap step publishes a number that `#m/status` serves.
+pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+/// The current boot stage.
+pub fn boot_stage() -> u8 {
+    BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn stage(n: u8) {
+    BOOT_STAGE.store(n, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The responder's dialect decision after `Tversion` (D-08).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DialectDecision {
@@ -144,6 +159,7 @@ impl ServerBootstrapDriver {
         }
         let typ = frame[4];
         let tag = u16::from_le_bytes([frame[5], frame[6]]);
+        stage(1);
         match typ {
             wire::TVERSION => {
                 let Msg::Tversion { msize, version } =
@@ -179,26 +195,34 @@ impl ServerBootstrapDriver {
                 Ok((reply, None, None))
             }
             wire::TWRITE => {
+                stage(2);
                 let Msg::Twrite { data, .. } =
                     msg::decode_body(typ, &frame[7..]).map_err(|_| MntAuthError::Protocol)?
                 else {
                     return Err(MntAuthError::Protocol);
                 };
+                stage(3);
                 let reply = plain_frame(
                     wire::RWRITE,
                     tag,
                     &msg_body(&Msg::Rwrite { count: data.len() as u32 })?,
                 );
+                stage(4);
                 self.handshake.absorb_plain(frame);
+                stage(5);
                 self.handshake.absorb_plain(&reply);
+                stage(6);
                 Ok((reply, None, None))
             }
             wire::TREAD => {
+                stage(7);
                 let exchange = factotum.rpc(b"read")?;
+                stage(8);
                 let reply = plain_frame(wire::RREAD, tag, &msg_body(&Msg::Rread { data: exchange })?);
                 self.handshake.absorb_plain(frame);
                 self.handshake.absorb_plain(&reply);
                 let secret = factotum.session_secret()?;
+                stage(9);
                 let handshake = core::mem::replace(
                     &mut self.handshake,
                     Handshake::new(Role::Server, TransportConfig::default()),
