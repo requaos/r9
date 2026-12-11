@@ -139,7 +139,7 @@ fn exportfs_rversion_epoch_is_absorbed_and_legacy_defaults_to_zero() {
 fn exportfs_bootstrap_and_sealed_attach_walk_read() {
     let mut server = ServerBootstrapDriver::new(7, TransportConfig::default());
     let mut factotum = MockFactotum;
-    let mut client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
     let (mut server_session, mut client_session) =
         plain_exchange(&mut server, &mut factotum, client);
 
@@ -260,10 +260,10 @@ fn exportfs_noise_exchange_generates_the_session_secret() {
 
     let mut server = ServerBootstrapDriver::new(0, config);
     let mut client_hs = Handshake::new(Role::Client, config);
-    let mut feed = |server: &mut ServerBootstrapDriver,
-                    client_hs: &mut Handshake,
-                    server_f: &mut NoiseFactotum,
-                    frame: Vec<u8>|
+    let feed = |server: &mut ServerBootstrapDriver,
+                client_hs: &mut Handshake,
+                server_f: &mut NoiseFactotum,
+                frame: Vec<u8>|
      -> Vec<u8> {
         client_hs.absorb_plain(&frame);
         let (reply, _, _) = server.on_plain_frame(&frame, server_f).expect("server answers");

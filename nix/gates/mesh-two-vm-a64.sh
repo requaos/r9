@@ -45,9 +45,9 @@ chmod u+w "$DTB"
 SIZE=$(wc -c < "$INITRD" | tr -d ' ')
 START=$((0x48000000)); END=$((START + SIZE))
 fdtput -t x "$DTB" /chosen linux,initrd-start \
-    $(printf '0x%x' $((START >> 32))) $(printf '0x%x' $((START & 0xffffffff)))
+    "$(printf '0x%x' $((START >> 32)))" "$(printf '0x%x' $((START & 0xffffffff)))"
 fdtput -t x "$DTB" /chosen linux,initrd-end \
-    $(printf '0x%x' $((END >> 32))) $(printf '0x%x' $((END & 0xffffffff)))
+    "$(printf '0x%x' $((END >> 32)))" "$(printf '0x%x' $((END & 0xffffffff)))"
 
 R9_RUN_TAG="mesh-a64-$$-$(date +%s)"
 export R9_RUN_TAG

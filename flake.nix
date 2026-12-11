@@ -1165,6 +1165,20 @@ EARLY
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-a64";
           };
         }
+        # Plan 06-08 (DIST-15 Part B): the certified two-guest gate on the
+        # owner's socket_vmnet bridge.  macOS only — the daemon owns the
+        # vmnet entitlement and the guests carry real Ethernet frames.
+        // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          boot-r9-mesh-two-vm-vmnet-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-vmnet-a64" ./nix/gates/mesh-two-vm-vmnet-a64.sh ''
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+              export R9_SOCKET_VMNET_CLIENT="${pkgs.socket-vmnet}/bin/socket_vmnet_client"
+            '' (bootR9RuntimeInputs ++ [ pkgs.socket-vmnet ])}/bin/boot-r9-mesh-two-vm-vmnet-a64";
+          };
+        }
         # 01-18 (D-07/D-09/HARN-08): the moved drawterm gate app.  The
         # header is Harvey's drawtermGateX64Pkg env contract re-keyed
         # onto r9's supply: the kernel package, r9's iso-builder and

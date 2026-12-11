@@ -279,6 +279,7 @@ fn flake_system(arch: Arch) -> Result<&'static str> {
 pub struct GateStep {
     arch: Arch,
     full: bool,
+    vmnet: bool,
     force_no_rio: bool,
     serial_checks: Vec<String>,
     accel: Option<String>,
@@ -289,6 +290,7 @@ impl GateStep {
     pub fn new(matches: &clap::ArgMatches) -> Self {
         let arch = Arch::from(matches);
         let full = matches.get_flag("full");
+        let vmnet = matches.get_flag("vmnet");
         let force_no_rio = matches.get_flag("force-no-rio");
         let serial_checks = matches
             .get_many::<String>("serial-check")
@@ -302,12 +304,15 @@ impl GateStep {
             .or_else(|| env::var("R9_ACCEL").ok())
             .filter(|value| !value.trim().is_empty());
         let verbose = matches.get_flag("verbose");
-        Self { arch, full, force_no_rio, serial_checks, accel, verbose }
+        Self { arch, full, vmnet, force_no_rio, serial_checks, accel, verbose }
     }
 
     pub fn run(self) -> Result<()> {
         for check in &self.serial_checks {
             parse_serial_check(check)?;
+        }
+        if self.vmnet {
+            return self.run_vmnet();
         }
         if self.full {
             return self.run_full();
@@ -506,6 +511,39 @@ impl GateStep {
             return Ok((true, None));
         }
         Ok((false, driver_marker(&output)))
+    }
+
+    /// 06-08 (DIST-15 Part B): the certified two-guest venue.  The guests
+    /// ride the owner's socket_vmnet bridge, so this is the Mac hand-off
+    /// to the flake app — never part of the Linux full tier.
+    fn run_vmnet(self) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Err(
+                "GATE-VENUE vmnet — the socket_vmnet bridge is macOS-only (the daemon owns the \
+                 vmnet entitlement); run it on the Mac with the daemon started"
+                    .into(),
+            );
+        }
+        if command_in_path("nix").is_none() {
+            return Err(
+                "GATE-VENUE nix-missing — the vmnet gate drives the flake app with nix".into()
+            );
+        }
+        let mut cmd = Command::new("nix");
+        cmd.args(["run", ".#boot-r9-mesh-two-vm-vmnet-a64"]).current_dir(workspace());
+        if let Some(accel) = &self.accel {
+            cmd.env("R9_ACCEL", accel);
+        }
+        let ok = cmd.status().map(|status| status.success()).unwrap_or(false);
+        if !ok {
+            return Err(
+                "GATE-FAIL vmnet — the two-guest socket_vmnet gate failed (captures under \
+                 target/gates/mesh-two-vm-vmnet-a64)"
+                    .into(),
+            );
+        }
+        println!("GATE PASS vmnet aarch64");
+        Ok(())
     }
 
     fn run_full(self) -> Result<()> {
