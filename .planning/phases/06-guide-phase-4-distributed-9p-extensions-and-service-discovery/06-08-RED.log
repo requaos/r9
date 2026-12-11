@@ -50,3 +50,56 @@ moving the transcript to the heap.  The absorbs stay active.
 
 `DIST-15` Part B's transport half is done; the factotum-certified
 (`Noise_IKpsk2` + `MeshCert` + CRL revocation) leg remains open.
+
+---
+
+# Second RED — the factotum RPC reply buffer (2026-12-11)
+
+The factotum-mode gate reached `FactotumRpc::begin` on both guests and
+halted with the same shape as the first overrun:
+
+```
+far_el1: 0xffff900000020000   (kstack_top)
+Unhandled interrupt
+boot stage=4
+```
+
+## Root cause
+
+`FactotumRpc::req` held the 4 KiB RPC reply in `[0u8; 4096]` on the
+kernel stack.  `begin`/`exchange` run on the deep `#m/ctl` export
+(syscall write → export → accept → serve_one) and mount
+(`#m/ctl` → mount → finish_mount_noise) chains; the extra 4 KiB pushed
+both guests past the usable kstack.  The fixed seam never took this
+path, which is why the slirp gate stayed green.
+
+## Fix
+
+`ec37b4d3` allocates the reply with `alloc::vec![0u8; 4096]` (heap) in
+`req`; the buffer stays 4 KiB because factotum's `Maxrpc` is 4096.
+
+## Green after the fix
+
+- `cargo xtask gate --vmnet --accel hvf`: **PASS** — bridge, factotum
+  Noise/MeshCert exchange, sealed mount,
+  `hello from std on r9: 1 argument(s), pid 36`.
+- `nix run .#boot-r9-mesh-two-vm-vmnet-a64`: **PASS** (twice).
+- Fixed-seam slirp gate, TCG: **PASS**, pid 11.
+- `cargo test -p port --test aead_exportfs`: 4/4.
+- `cargo xtask test`: 1,965/0/4; `test-9p`: 24 legs / 348 tests;
+  `check`/`clippy` rc=0; both kernel builds rc=0.
+
+## Venue note — the `devmnt: not found` noise
+
+The live run's `devmnt: server error: not found` on every command was
+the shell's cwd being the factotum mount root (`cd /mnt/factotum`) and
+a relative `rpc`.  The gate now `cd /mnt` and passes
+`factotum/rpc`, and the mount line is split from the ELF exec so the
+serial console's ~128-byte line buffer is not overrun.  The factotum
+RPC itself was not returning the error.
+
+## What this certifies
+
+The positive `Noise_IKpsk2` + `MeshCert` path is live end-to-end on the
+aarch64 `socket_vmnet` bridge.  The CRL revocation and in-band re-key
+criteria remain host pins; the x86_64 gate remains the CI leg.

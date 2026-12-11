@@ -1,11 +1,17 @@
 # Plan 06-08 — two-VM harness and Owner Stop 1: summary
 
-**Status (2026-12-11).**  **The transport gate is green on aarch64;
-`DIST-15` Part B's certified-auth half remains open.**  Option 1's
-listener/dialer (`#m`), the shared sealed client, the TCP/AEAD mount and
-the two-guest gate are in.  The Twrite hang was a kernel-stack overrun
-from the ~2 KiB BLAKE3 transcript in `ServerBootstrapDriver`; boxing the
-driver fixed it (`06-08-RED.log`).
+**Status (2026-12-11).**  **The two-guest gate is certified on aarch64
+over the owner's `socket_vmnet` bridge with the factotum
+`proto=noise_ik` seam.**  The guests carry real Ethernet frames (no
+slirp hostfwd); A's factotum performs the Noise/MeshCert exchange, B
+mounts the sealed tree, and the remote ELF64 runs.  The fixed-seam
+slirp gate remains green.  `DIST-15` stays unticked pending the x86_64
+CI leg and the owner's review.
+
+The original Twrite hang was a kernel-stack overrun from the ~2 KiB
+BLAKE3 transcript in `ServerBootstrapDriver`; boxing the driver fixed
+it.  The certified path then exposed a second one in
+`FactotumRpc::req`'s 4 KiB reply buffer (`06-08-RED.log`).
 
 ## Commits
 
@@ -18,8 +24,19 @@ driver fixed it (`06-08-RED.log`).
 4. `e6e75d12` — the two-guest gate: `gates/mesh/two-vm-virtionet.expect`,
    the aarch64 and x86_64 wrappers, the flake apps, the two TCG CI jobs,
    the chain image's `hipconfig`, and the regenerated suite manifest.
+5. `d8514ad7` — the additive D-16 factotum seam: `FactotumRpcChan`
+   `begin`/`exchange`, `finish_mount_noise`, `#m` factotum grammar, live
+   `FactotumRpc`, and the generated-secret host pin.
+6. `ec37b4d3` — **heap-allocate the factotum RPC reply buffer**: the
+   second kstack overrun on the deep begin/exchange chains.
+7. `b6d1da0f` — **the certified `socket_vmnet` gate**:
+   `gates/mesh/two-vm-vmnet.expect`, the wrapper, the aarch64-darwin
+   flake app, `cargo xtask gate --vmnet`, per-run `domctl` domain/key/feed
+   generation, and the a64 wrapper's shellcheck quoting.
 
-## The gate
+## The gates
+
+### Fixed-seam slirp gate (unchanged, default)
 
 Two slirp guests, no root, no host bridge:
 
@@ -34,14 +51,42 @@ The driver is `gates/mesh/two-vm-virtionet.expect`; the wrappers are
 `boot-r9-mesh-two-vm-{a64,x64}`; the CI jobs are the same names under
 explicit TCG.
 
+### Certified `socket_vmnet` gate
+
+`socket_vmnet_client /var/run/socket_vmnet qemu-system-aarch64 …` with
+`-netdev socket,id=mesh0,fd=3` and distinct MACs
+`52:54:00:09:00:01`/`…:02`.  The clients use link-local
+`169.254.9.1/16` and `169.254.9.2/16`; the bridge forwards the ARP and
+the TCP session, so no slirp translation is in the path.
+
+- The client relies on its connected socket landing on **fd 3**.
+  Expect leaves fds 3..7 open, so the driver first closes them in a
+  shell (`for fd in $(seq 3 255); do eval "exec $fd>&-"; done`) and then
+  execs `socket_vmnet_client`.
+- Node A: `ramfs /tmp`, `factotum -s factotum -m /mnt`, CA + A identity
+  + peer PSK feed, `cd /mnt`, link-local address, then
+  `echo export 564 factotum factotum/rpc mesh > '#m/ctl'`.
+- Node B: the matching CA + B identity + A `mesh_peer` feed, then
+  `echo mount 169.254.9.1 564 /mnt factotum factotum/rpc mesh <A-node>
+  > '#m/ctl'`, `cd /mnt`, `/mnt/arm64/bin/rhello`.
+- The feeds are generated fresh per run by the host `domctl`: CA, both
+  X25519 keys/NodeIds, both `MeshCert`s, A's identity relabelled
+  `role=server`, and the domain PSK.  No private key is committed.
+- The wrapper is `nix/gates/mesh-two-vm-vmnet-a64.sh`; the app is
+  `boot-r9-mesh-two-vm-vmnet-a64` (aarch64-darwin only); the entry point
+  is `cargo xtask gate --vmnet --accel hvf`.
+
 ## Verification
 
 | Check | Result |
 |---|---|
-| `boot-r9-mesh-two-vm-a64` | **HVF ×2 and TCG ×2 — PASS**, remote `hello from std on r9: 1 argument(s), pid 11` |
-| host-driven TWRITE | `Rwrite` received after the fix |
-| `cargo xtask test` | 1,962 passed, 0 failed, 4 ignored — twice after the fix |
-| `cargo xtask test-9p` | 24 legs / 346 tests |
+| `cargo xtask gate --vmnet --accel hvf` | **PASS** — bridge, factotum Noise exchange, sealed mount, `hello from std on r9: 1 argument(s), pid 36` |
+| `nix run .#boot-r9-mesh-two-vm-vmnet-a64` | **PASS** twice (the direct app run and the xtask wrapper) |
+| `boot-r9-mesh-two-vm-a64` (fixed seam, TCG) | **PASS** — remote `hello from std on r9: 1 argument(s), pid 11` |
+| `boot-r9-mesh-two-vm-a64` (fixed seam, HVF ×2) | PASS (earlier green, unchanged) |
+| `cargo test -p port --test aead_exportfs` | 4/4 |
+| `cargo xtask test` | 1,965 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` | 24 legs / 348 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | `boot-r9-smoke` | ALL STAGES PASS |
@@ -49,14 +94,17 @@ explicit TCG.
 
 ## Open
 
-- `DIST-15` Part B's **Noise_IKpsk2 + MeshCert + CRL** leg: the gate
-  uses the D-16 fixed-secret seam.  The responder/dialer seam is the
-  `FactotumRpcChan` trait; the certified variant and `domctl` CA/certs
-  and the revocation leg are the remaining work.
+- The x86_64 two-guest gate is the Linux/KVM+TCG CI leg; it is not run
+  on this Mac.
+- The live two-VM gate covers the positive `Noise_IKpsk2` + `MeshCert`
+  path.  The CRL revocation pin and the in-band re-key threshold are
+  host tests (`factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl`,
+  `aead_transport` re-key).  A live revocation leg is the remaining
+  stretch item if the plan wants it end-to-end.
 - The legacy gateway's live interop and the x86_64 gates are CI tasks.
 
 ## Owner Stop 1
 
-`06-OWNER-STOP-1.md` and the regenerated
-`06-WAVE-1-PORT-DIFF.patch` carry the cumulative `port/src` diff.  The
-new commits are local (not pushed) pending the owner's word.
+`06-OWNER-STOP-1.md` and the regenerated `06-WAVE-1-PORT-DIFF.patch`
+carry the stop-time package.  The wave has since been pushed; the
+certified-vmnet commits are local pending the owner's word.

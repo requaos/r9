@@ -9,6 +9,13 @@ been pushed.
 `06-07-SUMMARY.md`, and `06-08-RED.log` / `06-08-SUMMARY.md` for the
 open blocker.
 
+> **Post-stop update (2026-12-11).** The owner pushed the wave.  The
+> certified `Noise_IKpsk2` + `MeshCert` leg is now green on the aarch64
+> `socket_vmnet` bridge (`b6d1da0f`, with the `ec37b4d3` kstack fix);
+> the fixed-seam slirp gate remains green.  The body below is retained
+> as the stop-time snapshot; `DIST-15` is not ticked pending the x86_64
+> CI leg and the owner's review.
+
 ---
 
 ## 1. What is done
