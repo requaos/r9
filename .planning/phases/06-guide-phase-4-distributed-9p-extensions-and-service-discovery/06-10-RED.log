@@ -1,0 +1,79 @@
+# Plan 06-10 RED — geometric spine, leases and volatility
+
+The pins are `port/tests/aead_lease.rs` (semantics) plus the framestore
+unit pins (frame layouts).  This log records the pre-implementation
+failures and the integration failures found while wiring the live seams.
+
+## RED iteration 1 — the plan's surfaces do not exist
+
+`cargo test -p port --test aead_lease` could not compile:
+
+- `port/src/lease.rs` did not exist: no `LeaseRecord`, `LeaseTable`,
+  `LeaseState`, `RevokePlan`, `TimeoutFence`, `LEASE_ACK_TIMEOUT_MS`,
+  `LEASE_RECORD_LEN` or volatility helpers.
+- `port/src/framestore.rs` built every overflow bank from
+  `ds::tpht::store::bank_layout::<WORDS>()`, whose compact node is 40
+  bytes for four-word values and 72 for eight-word values.  Neither
+  divides a 4 KiB frame, so `empty_overflow` asserted for the 32-byte
+  `UnionRouteEntry` and 64-byte `LeaseRecord` slots the plan needs.
+- `port/src/lib.rs` did not declare `lease`.
+- `port/src/devip/conv.rs::NCONV` was 16, so more than sixteen
+  concurrent `#I` convs returned Enodev (`no free devices`).
+
+## RED iteration 2 — expected lease failures
+
+With the module stubbed, the pins were written to fail on the missing
+semantics rather than only on the missing names:
+
+- a 3-reader `LeaseRecord` must report `ClientSet::Inline`, and a
+  fifth reader must spill to `ClientSet::Roaring`;
+- `upgrade_write` must name exactly `sharers \ {writer}` and must not
+  include the writer;
+- the 5 s timeout must fence only the unacknowledged `client_id`, bump
+  the generation and leave a sibling on the same pooled connection
+  reading other qids;
+- `EXT_QID_VOLATILITY` must round-trip its class in its own byte and
+  never alter `Qid.typ`;
+- a `Volatile` qid must never enter the page cache and must request
+  unpadded (`PAGE_ALIGNED == 0`) transmissions.
+
+## RED iteration 3 — wiring the real seams
+
+- The first `aead_lease` run after the module was written failed on
+  `port::devip::conv_capacity` (the helper did not exist yet) and on the
+  four/six-word framestore bank assertion.
+- The first live volatility pin read through `LoopServer`'s direct
+  `file_bytes` path, so the server-side read counter stayed 0.  The
+  loopback `Tread` now goes through `LoopVfs::read`, which is also what
+  makes the write overlay and the cache pin observable.
+- The `#I` conv table was 16 and the exporter closed its announcer
+  after one accept; the listener now stays announced and dispatches
+  accepted connections to a worker pool.
+- `Tlease_revoke`'s callback tag is 0x8000..=0xFFFE, not a fresh client
+  tag; the client ack carries the callback's own tag.
+
+## GREEN (Part 1)
+
+Pinned and passing:
+
+- framestore four- and eight-word value slots (64- and 128-byte padded
+  nodes, no frame straddling, every frame returned on drop);
+- the 64-byte `LeaseRecord`, inline `ClientSet` through four readers and
+  the Roaring spill on the fifth;
+- writer upgrade revoking exactly `sharers \ {writer}`, the encoded
+  `Tlease_revoke` (one start/end pair), ack-gated grant and the 5 s
+  per-client fence;
+- `EXT_QID_VOLATILITY` round-trips without touching `Qid.typ`;
+- `LeaseCache` immutable/leased caching, revoke flush and volatile
+  bypass;
+- a live loopback pin: an immutable data file's second read sends no
+  `Tread` (the server's read counter is unchanged), while a volatile
+  file's second read reaches the server again;
+- the client revoke callback flushes the leased range and sends
+  `Rlease_ack` with the callback tag;
+- `NCONV = 64`, the exporter's queue holding concurrent connections,
+  the `ChanGuard` drop/disarm path, and the fixed/stream/three-vm-vde
+  gates.
+
+The remaining live lease-transport and silent-drop pins are recorded in
+`06-10-SUMMARY.md`.
