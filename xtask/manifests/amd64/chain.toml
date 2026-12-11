@@ -254,6 +254,12 @@ path = "/amd64/bin/factotum"
 source = "rust"
 from = "target/std/x86_64/factotum.elf"
 
+# Plan 06-05 (DIST-14): the Domain Authority CLI.
+[[file]]
+path = "/amd64/bin/domctl"
+source = "rust"
+from = "target/std/x86_64/domctl.elf"
+
 [[file]]
 path = "/amd64/bin/factotumtest"
 source = "rust"
