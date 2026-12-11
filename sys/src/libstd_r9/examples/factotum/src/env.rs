@@ -30,6 +30,12 @@ pub trait Env {
         0
     }
 
+    /// Read a CRL or certificate file (`/n/dom/<dom>/revoked.roar` on r9).
+    /// The pure core defaults to refusing; the thin r9 shell reads the path.
+    fn read_file(&mut self, _path: &str) -> Result<Vec<u8>, String> {
+        Err("file reads are not available in this environment".to_string())
+    }
+
     /// Optional debug output sink when `debug` is enabled.
     fn debug_log(&mut self, _line: &str) {}
 }

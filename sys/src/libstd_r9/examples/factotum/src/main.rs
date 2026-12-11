@@ -200,6 +200,10 @@ mod r9_shell {
                 .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32)
         }
 
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+            std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+        }
+
         fn debug_log(&mut self, line: &str) {
             eprintln!("{line}");
         }

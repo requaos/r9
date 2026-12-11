@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 r9-9p = { path = "../r9-9p" }
 r9-cmdlib = { path = "../cmdlib" }
+crypto = { path = "../../../../../crypto" }
+ds = { path = "../../../../../ds" }
 
 [profile.dev]
 panic = "abort"

@@ -639,3 +639,183 @@ mod tests {
         assert_ne!(a, body_digest(b"serials-a", b"uids-b"));
     }
 }
+
+/// A minimal portable Roaring set: the array-container subset of the
+/// serialization format, enough for the CRL's serial and UID sets.
+///
+/// The wire form is the standard header (`SERIAL_COOKIE_NO_RUNCONTAINER =
+/// 12346`, container count, `(key, cardinality-1)` descriptors, optional
+/// offsets when there are four or more containers) followed by sorted
+/// `u16` values per container.  Runs and bitmap containers are refused:
+/// `domctl pack-crl` emits arrays, and a CRL that needs a bitmap is a
+/// deliberate future extension.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RoaringSet {
+    values: alloc::vec::Vec<u32>,
+}
+
+/// The no-run-container cookie (Roaring portable format).
+pub const ROARING_COOKIE_NO_RUN: u32 = 12346;
+
+impl RoaringSet {
+    /// An empty set.
+    pub fn new() -> RoaringSet {
+        RoaringSet { values: alloc::vec::Vec::new() }
+    }
+
+    /// Build from an iterator of values.
+    pub fn from_values(values: impl IntoIterator<Item = u32>) -> RoaringSet {
+        let mut set = RoaringSet { values: values.into_iter().collect() };
+        set.values.sort_unstable();
+        set.values.dedup();
+        set
+    }
+
+    /// Whether `value` is a member.
+    pub fn contains(&self, value: u32) -> bool {
+        self.values.binary_search(&value).is_ok()
+    }
+
+    /// The number of members.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether the set is empty.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// The sorted members.
+    pub fn values(&self) -> &[u32] {
+        &self.values
+    }
+
+    /// Serialize as the portable array-only Roaring form.
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        let mut containers: alloc::vec::Vec<(u16, alloc::vec::Vec<u16>)> = alloc::vec::Vec::new();
+        for value in &self.values {
+            let key = (value >> 16) as u16;
+            let low = *value as u16;
+            match containers.last_mut() {
+                Some((k, vals)) if *k == key => vals.push(low),
+                _ => containers.push((key, alloc::vec![low])),
+            }
+        }
+        let mut out = alloc::vec::Vec::new();
+        out.extend_from_slice(&ROARING_COOKIE_NO_RUN.to_le_bytes());
+        out.extend_from_slice(&(containers.len() as u32).to_le_bytes());
+        for (key, vals) in &containers {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&((vals.len() - 1) as u16).to_le_bytes());
+        }
+        let header_len = 8 + 4 * containers.len() + if containers.len() >= 4 { 4 * containers.len() } else { 0 };
+        if containers.len() >= 4 {
+            let mut offset = header_len as u32;
+            for (_, vals) in &containers {
+                out.extend_from_slice(&offset.to_le_bytes());
+                offset += (2 * vals.len()) as u32;
+            }
+        }
+        for (_, vals) in &containers {
+            for value in vals {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Parse the portable array-only Roaring form.
+    pub fn from_bytes(buf: &[u8]) -> Result<RoaringSet, CertError> {
+        if buf.len() < 8 {
+            return Err(CertError::Truncated);
+        }
+        let cookie = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if cookie != ROARING_COOKIE_NO_RUN {
+            return Err(CertError::CrlMagicOrVersionInvalid);
+        }
+        let count = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        if count > 65_536 {
+            return Err(CertError::Truncated);
+        }
+        let descriptors = 8 + 4 * count;
+        let offset_table = if count >= 4 { 4 * count } else { 0 };
+        let data_start = descriptors + offset_table;
+        if buf.len() < data_start {
+            return Err(CertError::Truncated);
+        }
+        let mut values = alloc::vec::Vec::new();
+        let mut at = data_start;
+        for i in 0..count {
+            let desc = 8 + 4 * i;
+            let key = u16::from_le_bytes([buf[desc], buf[desc + 1]]);
+            let card = u16::from_le_bytes([buf[desc + 2], buf[desc + 3]]) as usize + 1;
+            if card > 4096 {
+                return Err(CertError::CrlMagicOrVersionInvalid);
+            }
+            let end = at.checked_add(2 * card).ok_or(CertError::Truncated)?;
+            if end > buf.len() {
+                return Err(CertError::Truncated);
+            }
+            for j in 0..card {
+                let low = u16::from_le_bytes([buf[at + 2 * j], buf[at + 2 * j + 1]]);
+                values.push(((key as u32) << 16) | low as u32);
+            }
+            at = end;
+        }
+        if at != buf.len() {
+            return Err(CertError::Truncated);
+        }
+        values.sort_unstable();
+        values.dedup();
+        Ok(RoaringSet { values })
+    }
+}
+
+/// A CRL backed by two [`RoaringSet`]s and an epoch floor.
+#[derive(Clone, Debug, Default)]
+pub struct RoaringCrl {
+    /// Revoked certificate serials.
+    pub serials: RoaringSet,
+    /// Revoked principal UIDs.
+    pub uids: RoaringSet,
+    /// The emergency epoch floor.
+    pub min_valid_epoch: u16,
+}
+
+impl CrlChecker for RoaringCrl {
+    fn min_valid_epoch(&self) -> u16 {
+        self.min_valid_epoch
+    }
+    fn is_serial_revoked(&self, serial_id: u32) -> bool {
+        self.serials.contains(serial_id)
+    }
+    fn is_principal_revoked(&self, principal_uid: u32) -> bool {
+        self.uids.contains(principal_uid)
+    }
+}
+
+#[cfg(test)]
+mod roaring_tests {
+    use super::*;
+
+    #[test]
+    fn cert_roaring_array_round_trips_and_membership_is_o1() {
+        let set = RoaringSet::from_values([7u32, 1, 0x1_0001, 0x1_0003, 0x2_0000]);
+        let bytes = set.to_bytes();
+        let back = RoaringSet::from_bytes(&bytes).expect("the set decodes");
+        assert_eq!(back, set);
+        assert!(back.contains(1));
+        assert!(back.contains(0x1_0003));
+        assert!(!back.contains(2));
+        assert!(!back.contains(0x2_0001));
+    }
+
+    #[test]
+    fn cert_roaring_empty_set_round_trips() {
+        let set = RoaringSet::new();
+        let bytes = set.to_bytes();
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(RoaringSet::from_bytes(&bytes), Ok(set));
+    }
+}

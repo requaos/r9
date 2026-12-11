@@ -557,3 +557,285 @@ mod tests {
         assert_eq!(count, 512);
     }
 }
+
+#[cfg(test)]
+mod noise_ik_tests {
+    use crypto::cert::{
+        CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, hash_auth_domain,
+    };
+    use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+
+    use crate::env::Env;
+    use crate::keyring::KeyRing;
+    use crate::rpc::{CoreCtx, FsState, LogBuf, ctl_write, rpc_read, rpc_write};
+    use crate::wire::{TICKETLEN, TICKREQLEN};
+
+    const DOM: &str = "example.dom";
+    const AUTHORITY_SEED: [u8; 32] = [0x11; 32];
+    const CLIENT_SEED: [u8; 32] = [0x21; 32];
+    const SERVER_SEED: [u8; 32] = [0x31; 32];
+    const PSK: [u8; 32] = [0x41; 32];
+
+    struct MeshEnv {
+        rng: u32,
+    }
+
+    impl MeshEnv {
+        fn new() -> MeshEnv {
+            MeshEnv { rng: 0x1234_5678 }
+        }
+    }
+
+    impl Env for MeshEnv {
+        fn fill_random(&mut self, dst: &mut [u8]) {
+            for byte in dst.iter_mut() {
+                let mut x = self.rng;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.rng = x;
+                *byte = (x & 0xff) as u8;
+            }
+        }
+        fn register_caphash(&mut self, _hash: &[u8; 20]) -> bool {
+            false
+        }
+        fn get_as_tickets(
+            &mut self,
+            _authdom: &str,
+            _trbuf: &[u8; TICKREQLEN],
+        ) -> Result<[u8; 2 * TICKETLEN], String> {
+            Err("no auth server".to_string())
+        }
+        fn now_secs(&self) -> u32 {
+            1
+        }
+    }
+
+    struct Ctx {
+        ring: KeyRing,
+        env: MeshEnv,
+        debug: bool,
+        seqnum: u32,
+        log: LogBuf,
+        last_err: String,
+    }
+
+    impl Ctx {
+        fn new() -> Ctx {
+            Ctx {
+                ring: KeyRing::new(),
+                env: MeshEnv::new(),
+                debug: false,
+                seqnum: 0,
+                log: LogBuf::new(),
+                last_err: String::new(),
+            }
+        }
+
+        fn with<R>(&mut self, f: impl FnOnce(&mut CoreCtx<'_, MeshEnv>) -> R) -> R {
+            let mut ctx = CoreCtx {
+                ring: &mut self.ring,
+                owner: "glenda",
+                askforkeys: false,
+                sflag: false,
+                debug: &mut self.debug,
+                seqnum: &mut self.seqnum,
+                log: &mut self.log,
+                last_err: &mut self.last_err,
+                env: &mut self.env,
+            };
+            f(&mut ctx)
+        }
+
+        fn ctl(&mut self, line: &str) {
+            self.with(|ctx| ctl_write(ctx, line, false).expect("the ctl line parses"));
+        }
+
+        fn rpc(&mut self, fss: &mut FsState, line: &[u8]) -> Vec<u8> {
+            let mut out = [0u8; 4096];
+            let n = self.with(|ctx| {
+                rpc_write(fss, line).expect("the rpc write fits");
+                rpc_read(fss, ctx, &mut out).expect("the rpc read fits")
+            });
+            out[..n].to_vec()
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn authority_pub_hex() -> String {
+        hex(&DalekEd25519.pubkey_from_seed(&AUTHORITY_SEED))
+    }
+
+    fn cert_hex(seed: [u8; 32], serial: u32, uid: u32) -> String {
+        let pubkey = X25519.pubkey_from_secret(&seed);
+        let mut cert = MeshCert::empty();
+        cert.version = MESH_CERT_VERSION;
+        cert.cert_flags = CertFlags::NODE;
+        cert.valid_from_epoch_le = 1u16.to_le_bytes();
+        cert.expires_epoch_le = 100u16.to_le_bytes();
+        cert.issuer_key_id_le = 1u16.to_le_bytes();
+        cert.serial_id_le = serial.to_le_bytes();
+        cert.principal_uid_le = uid.to_le_bytes();
+        cert.groups_mask_le = 3u64.to_le_bytes();
+        cert.domain_hash = hash_auth_domain(DOM);
+        cert.node_id = node_id_from_pubkey(&pubkey);
+        cert.static_x25519_pub = pubkey;
+        cert.sign_in_place(&DalekEd25519, &AUTHORITY_SEED);
+        hex(&cert.to_bytes())
+    }
+
+    fn node_hex(seed: [u8; 32]) -> String {
+        hex(&node_id_from_pubkey(&X25519.pubkey_from_secret(&seed)))
+    }
+
+    fn add_mesh_keys(ctx: &mut Ctx) {
+        ctx.ctl(&format!(
+            "key proto=mesh_ca dom={DOM} kid=1 epoch=1 pub={}",
+            authority_pub_hex()
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_id role=client dom={DOM} !priv={} cert={}",
+            hex(&CLIENT_SEED),
+            cert_hex(CLIENT_SEED, 9, 1001)
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_id role=server dom={DOM} !priv={}",
+            hex(&SERVER_SEED)
+        ));
+        ctx.ctl(&format!(
+            "key proto=mesh_peer dom={DOM} node={} rs={} !psk={}",
+            node_hex(SERVER_SEED),
+            hex(&X25519.pubkey_from_secret(&SERVER_SEED)),
+            hex(&PSK)
+        ));
+        ctx.ctl(&format!("key proto=mesh_peer dom={DOM} !psk={}", hex(&PSK)));
+    }
+
+    fn strip<'a>(bytes: &'a [u8], prefix: &[u8]) -> &'a [u8] {
+        bytes.strip_prefix(prefix).expect("the rpc reply carries its prefix")
+    }
+
+    fn run_handshake(ctx: &mut Ctx) -> (Vec<u8>, Vec<u8>) {
+        let mut client = FsState::new("glenda".to_string());
+        let mut server = FsState::new("glenda".to_string());
+
+        assert_eq!(
+            ctx.rpc(
+                &mut client,
+                format!(
+                    "start proto=noise_ik role=client dom={DOM} node={}",
+                    node_hex(SERVER_SEED)
+                )
+                .as_bytes()
+            ),
+            b"ok"
+        );
+        let msg1 = ctx.rpc(&mut client, b"read");
+        let msg1 = strip(&msg1, b"ok write ").to_vec();
+
+        assert_eq!(
+            ctx.rpc(
+                &mut server,
+                format!("start proto=noise_ik role=server dom={DOM}").as_bytes()
+            ),
+            b"ok"
+        );
+        let mut write1 = b"write ".to_vec();
+        write1.extend_from_slice(&msg1);
+        assert_eq!(ctx.rpc(&mut server, &write1), b"ok");
+        let msg2 = ctx.rpc(&mut server, b"read");
+        let msg2 = strip(&msg2, b"ok write ").to_vec();
+        let mut write2 = b"write ".to_vec();
+        write2.extend_from_slice(&msg2);
+        assert_eq!(ctx.rpc(&mut client, &write2), b"ok");
+
+        let client_done = ctx.rpc(&mut client, b"read");
+        let server_done = ctx.rpc(&mut server, b"read");
+        (client_done, server_done)
+    }
+
+    #[test]
+    fn factotum_ctl_never_echoes_bang_prefixed_private_fields() {
+        let mut ctx = Ctx::new();
+        ctx.ctl(&format!(
+            "key proto=mesh_id dom={DOM} !priv={} !psk={}",
+            hex(&CLIENT_SEED),
+            hex(&PSK)
+        ));
+        let mut fss = FsState::new("glenda".to_string());
+        let mut out = [0u8; 4096];
+        let n = crate::rpc::read_key_list(&ctx.ring, "glenda", false, &mut fss, &mut out);
+        let text = String::from_utf8_lossy(&out[..n]);
+        assert!(text.contains("!priv?"), "the private seed is named, not echoed: {text}");
+        assert!(text.contains("!psk?"), "the psk is named, not echoed: {text}");
+        assert!(!text.contains(&hex(&CLIENT_SEED)), "the private seed never appears");
+        assert!(!text.contains(&hex(&PSK)), "the psk never appears");
+    }
+
+    #[test]
+    fn factotum_noise_ik_client_and_server_rpc_exchange() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        let (client_done, server_done) = run_handshake(&mut ctx);
+        assert!(client_done.starts_with(b"ok done "), "the client finishes: {client_done:?}");
+        assert!(server_done.starts_with(b"ok done "), "the server finishes: {server_done:?}");
+        assert_eq!(
+            &client_done[8..72],
+            &server_done[8..72],
+            "both ends derive the same S_session and cap token"
+        );
+        assert_eq!(
+            &client_done[72..88],
+            &node_id_from_pubkey(&X25519.pubkey_from_secret(&SERVER_SEED)),
+            "the client's peer node id is the server"
+        );
+        assert_eq!(
+            &server_done[72..88],
+            &node_id_from_pubkey(&X25519.pubkey_from_secret(&CLIENT_SEED)),
+            "the server's peer node id is the client"
+        );
+    }
+
+    #[test]
+    fn factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        // The client's certificate serial 9 is revoked inline (the same
+        // RoaringSet the file form decodes).
+        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} serials=9 floor=0"));
+        let mut client = FsState::new("glenda".to_string());
+        let mut server = FsState::new("glenda".to_string());
+        assert_eq!(
+            ctx.rpc(
+                &mut client,
+                format!(
+                    "start proto=noise_ik role=client dom={DOM} node={}",
+                    node_hex(SERVER_SEED)
+                )
+                .as_bytes()
+            ),
+            b"ok"
+        );
+        let msg1 = ctx.rpc(&mut client, b"read");
+        let msg1 = strip(&msg1, b"ok write ").to_vec();
+        assert_eq!(
+            ctx.rpc(
+                &mut server,
+                format!("start proto=noise_ik role=server dom={DOM}").as_bytes()
+            ),
+            b"ok"
+        );
+        let mut write1 = b"write ".to_vec();
+        write1.extend_from_slice(&msg1);
+        let reply = ctx.rpc(&mut server, &write1);
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains("peer certificate refused") && text.contains("RevokedSerial(9)"),
+            "the CRL revokes the client certificate: {text}"
+        );
+    }
+}
