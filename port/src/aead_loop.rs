@@ -573,6 +573,24 @@ impl LoopServer {
                 }
                 Err(_) => self.rerror(opened.tag),
             },
+            Msg::Treclaim { old_handle, target_epoch, client_token } => {
+                let parsed = match StatefulHandle::from_wire(&old_handle) {
+                    Ok(parsed) => parsed,
+                    Err(_) => return self.rerror(opened.tag),
+                };
+                match self.table.reclaim(self.client_id, &parsed, target_epoch, &client_token) {
+                    Ok(fresh) => self.reply(
+                        opened.tag,
+                        [0u8; 8],
+                        &Msg::Rreclaim { new_handle: fresh.to_wire(), recovery_status: 0 },
+                    ),
+                    Err(_) => self.reply(
+                        opened.tag,
+                        [0u8; 8],
+                        &Msg::Rreclaim { new_handle: [0u8; 8], recovery_status: 1 },
+                    ),
+                }
+            }
             Msg::Tclunk { .. } => {
                 let parsed = match StatefulHandle::from_wire(&opened.handle) {
                     Ok(parsed) => parsed,

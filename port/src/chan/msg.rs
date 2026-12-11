@@ -38,6 +38,13 @@ pub const REKEY_MARKER: u8 = 1;
 /// Re-key acknowledgement kind (P3).
 pub const REKEY_ACK: u8 = 2;
 
+/// `Tstream`/`Rstream` stream flags (RFC §6.3.2).
+pub const STREAM_OPEN_READ: u16 = 0x01;
+pub const STREAM_OPEN_WRITE: u16 = 0x02;
+pub const STREAM_DATA: u16 = 0x04;
+pub const STREAM_CREDIT: u16 = 0x08;
+pub const STREAM_FIN: u16 = 0x10;
+
 /// One 9P message body, in the `fcall.h` field order.
 ///
 /// `Qid` is `crate::dat::Qid`; equality is implemented by hand because that
@@ -159,6 +166,8 @@ pub enum Msg {
         stream_id: u32,
         flags: u16,
         offset: u64,
+        count: u32,
+        data: Vec<u8>,
     },
     Rstream {
         stream_id: u32,
@@ -370,14 +379,18 @@ impl PartialEq for Msg {
                     stream_id: ai,
                     flags: af,
                     offset: ao,
+                    count: ac,
+                    data: ad,
                 },
                 Msg::Tstream {
                     fid_handle: bh,
                     stream_id: bi,
                     flags: bf,
                     offset: bo,
+                    count: bc,
+                    data: bd,
                 },
-            ) => ah == bh && ai == bi && af == bf && ao == bo,
+            ) => ah == bh && ai == bi && af == bf && ao == bo && ac == bc && ad == bd,
             (
                 Msg::Rstream {
                     stream_id: ai,
@@ -701,11 +714,16 @@ pub fn encode_body(msg: &Msg, out: &mut Vec<u8>) -> crate::Result<()> {
             stream_id,
             flags,
             offset,
+            count,
+            data,
         } => {
             out.extend_from_slice(fid_handle);
             p32(out, *stream_id);
-            p16(out, *flags);
             p64(out, *offset);
+            p32(out, *count);
+            p16(out, *flags);
+            p16(out, 0);
+            write_padded(out, data);
         }
         Msg::Rstream {
             stream_id,
@@ -905,6 +923,21 @@ fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
     Ok(data[..count].to_vec())
 }
 
+/// Consume a `Tstream`'s padded data tail.  The block's `count` is the read
+/// count for an `OPEN_READ` request and the data length for a write, so the
+/// tail is returned as-is; the handler applies the flag semantics.
+fn take_stream_tail(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
+    let data = cur.rest();
+    if !data.len().is_multiple_of(PAGE_LEN) {
+        return Err("chan: stream data area is not a whole number of pages");
+    }
+    let end = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    if data[end..].iter().any(|&b| b != 0) {
+        return Err("chan: nonzero stream data padding");
+    }
+    Ok(data[..end].to_vec())
+}
+
 /// Decode one message body of type `typ` (no `size[4] type tag[2]`).
 pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
     let mut cur = Cur::new(body);
@@ -1016,12 +1049,16 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
             status: cur.u16()?,
             result_stream: cur.rest(),
         },
-        wire::TSTREAM => Msg::Tstream {
-            fid_handle: cur.array()?,
-            stream_id: cur.u32()?,
-            flags: cur.u16()?,
-            offset: cur.u64()?,
-        },
+        wire::TSTREAM => {
+            let fid_handle = cur.array()?;
+            let stream_id = cur.u32()?;
+            let offset = cur.u64()?;
+            let count = cur.u32()?;
+            let flags = cur.u16()?;
+            let _reserved = cur.u16()?;
+            let data = take_stream_tail(&mut cur)?;
+            Msg::Tstream { fid_handle, stream_id, flags, offset, count, data }
+        }
         wire::RSTREAM => Msg::Rstream {
             stream_id: cur.u32()?,
             chunk_seq: cur.u64()?,

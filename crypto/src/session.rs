@@ -143,6 +143,34 @@ pub fn cap_tag(domain: &Key, body: &[u8; CAP_BODY_LEN]) -> [u8; CAP_TAG_LEN] {
     tag
 }
 
+/// The 32-byte per-handle reclaim token the `Treclaim` client replays
+/// alongside its `StatefulHandle` (RFC §6.3.4).
+pub const RECLAIM_TOKEN_LEN: usize = 32;
+const RECLAIM_LABEL: &[u8] = b"r9 reclaim token";
+
+/// Derive the 32-byte reclaim token from a server's domain secret and an old
+/// handle.  The real client gets the token from the auth domain; the host
+/// pins use this derivation to avoid an unauthenticated placeholder.
+pub fn reclaim_tag(domain: &Key, handle: &[u8; 8]) -> [u8; RECLAIM_TOKEN_LEN] {
+    let mut hasher = crate::mac::Blake3::new_keyed(domain.bytes());
+    hasher.update(RECLAIM_LABEL);
+    hasher.update(handle);
+    let full = hasher.finalize();
+    let mut tag = [0u8; RECLAIM_TOKEN_LEN];
+    tag.copy_from_slice(&full);
+    tag
+}
+
+/// Verify the reclaim token in constant time.
+pub fn reclaim_verify(domain: &Key, handle: &[u8; 8], token: &[u8; RECLAIM_TOKEN_LEN]) -> crate::Result<()> {
+    let expected = reclaim_tag(domain, handle);
+    let mut acc = 0u8;
+    for (a, b) in expected.iter().zip(token.iter()) {
+        acc |= a ^ b;
+    }
+    if acc == 0 { Ok(()) } else { Err(crate::Error::TagMismatch) }
+}
+
 /// Verify a `StatelessCap` tag in constant time (P8, D-14).
 ///
 /// Builds `CAP_LABEL || body` in one fixed 32-byte buffer and defers the

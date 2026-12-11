@@ -88,6 +88,57 @@ const REKEY_TAG: u16 = crate::devmnt::NOTAG;
 /// the connection rather than wrap.
 pub const SEQ_HARD_LIMIT: u64 = u64::MAX;
 
+/// The O(1) three-lane egress scheduler (RFC §6.3.2): Control, Metadata and
+/// BulkPage in one occupancy word, with a starvation bound for bulk traffic.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LaneScheduler {
+    pending: u8,
+    bulk_waited: u8,
+}
+
+impl LaneScheduler {
+    /// A scheduler with no lane waiting.
+    pub fn new() -> LaneScheduler {
+        LaneScheduler::default()
+    }
+
+    /// Record one ready packet on `lane`.
+    pub fn mark(&mut self, lane: MeshLane) {
+        self.pending |= 1 << lane as u8;
+    }
+
+    /// Pop the next lane in O(1).  Control and Metadata beat BulkPage, but a
+    /// bulk lane that has waited two rounds wins the third.
+    pub fn next(&mut self) -> Option<MeshLane> {
+        if self.pending == 0 {
+            return None;
+        }
+        const BULK: u8 = 1 << MeshLane::BulkPage as u8;
+        if self.pending & !BULK != 0 {
+            if self.pending & BULK != 0 && self.bulk_waited >= 2 {
+                self.bulk_waited = 0;
+                self.pending &= !BULK;
+                return Some(MeshLane::BulkPage);
+            }
+            let bit = (self.pending & !BULK).trailing_zeros() as u8;
+            self.pending &= !(1 << bit);
+            if self.pending & BULK != 0 {
+                self.bulk_waited = self.bulk_waited.saturating_add(1);
+            } else {
+                self.bulk_waited = 0;
+            }
+            return Some(match bit {
+                0 => MeshLane::Control,
+                1 => MeshLane::Metadata,
+                _ => MeshLane::BulkPage,
+            });
+        }
+        self.bulk_waited = 0;
+        self.pending &= !BULK;
+        Some(MeshLane::BulkPage)
+    }
+}
+
 /// One message handed to the re-key router: its wire tag beside its decoded
 /// body (DECISION P9).
 ///

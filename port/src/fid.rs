@@ -835,6 +835,69 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         Ok(())
     }
 
+    /// The 32-byte reclaim token a client replays for `handle` (RFC
+    /// §6.3.4).  The real client obtains the equivalent token from the auth
+    /// domain; this derivation gives the host pins a verifiable seam.
+    pub fn reclaim_token(&self, handle: &StatefulHandle) -> [u8; 32] {
+        crypto::session::reclaim_tag(&self.domain_secret, &handle.to_wire())
+    }
+
+    /// Restore `old_handle` into the current epoch after a server restart.
+    ///
+    /// The old handle's epoch is deliberately allowed to differ from the
+    /// table's: the slot identity is the generation/shard pair, and the
+    /// reclaim token proves the client owned it.  The restored slot keeps its
+    /// payload, is marked in `reclaimed_fids`, and gets a handle carrying the
+    /// current epoch.  Everything not reclaimed by the grace deadline is
+    /// collected by [`Self::sweep_unreclaimed`].
+    pub fn reclaim(
+        &self,
+        client_id: u32,
+        old_handle: &StatefulHandle,
+        target_epoch: u16,
+        token: &[u8; 32],
+    ) -> crate::Result<StatefulHandle> {
+        if client_id == 0 {
+            return Err("fid: client id 0 is reserved and never reclaims an entry (D-08)");
+        }
+        if target_epoch != self.epoch {
+            return Err("fid: the reclaim target epoch is not the table's current epoch");
+        }
+        if crypto::session::reclaim_verify(&self.domain_secret, &old_handle.to_wire(), token)
+            .is_err()
+        {
+            return Err("fid: the reclaim token does not verify for this handle");
+        }
+        let Some(shard) = self.shards.get(old_handle.shard_id as usize) else {
+            return Err("fid: the handle's shard id is outside the table");
+        };
+        let node = LockNode::new();
+        let mut meta = shard.meta.lock(&node);
+        let words = shard
+            .slots
+            .resolve(old_handle.slot_idx, old_handle.r#gen)
+            .ok_or("fid: the handle's slot is unoccupied or its generation is stale (D-10, D-11)")?;
+        let mut entry = FidEntry::from_words(&words);
+        if entry.client_id != client_id {
+            return Err("fid: the handle names another client's entry (D-08)");
+        }
+        entry.client_id = client_id;
+        entry.epoch = self.epoch;
+        if !meta.update_slot(shard.slots.slots(), old_handle.slot_idx, old_handle.r#gen, entry.to_words()) {
+            return Err("fid: the slot changed before the reclaim could publish");
+        }
+        if !meta.mark_reclaimed(old_handle.slot_idx) {
+            return Err("fid: the handle's slot is not live, so it reclaims nothing (WIRE-09)");
+        }
+        Ok(StatefulHandle {
+            slot_idx: old_handle.slot_idx,
+            r#gen: old_handle.r#gen,
+            shard_id: old_handle.shard_id,
+            flags: old_handle.flags,
+            epoch: self.epoch,
+        })
+    }
+
     /// The failover sweep: clunk every active slot that was not marked
     /// reclaimed, returning the swept `(shard index, slot index)` pairs
     /// (WIRE-09 restated for the slab).

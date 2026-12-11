@@ -2808,6 +2808,8 @@ fn aead_transport_rekey_stream_ordinary_is_not_consumed() {
                 stream_id: 7,
                 flags: 0,
                 offset: 0,
+                count: 0,
+                data: Vec::new(),
             }),
         )
         .expect("the client seals an ordinary Tstream");
@@ -2866,6 +2868,8 @@ fn aead_transport_rekey_stream_notag_afid_is_exchange() {
                 stream_id: 7,
                 flags: 0,
                 offset: 0,
+                count: 0,
+                data: Vec::new(),
             }),
         )
         .expect("the client seals a reserved-tag Tstream on the exchange afid");

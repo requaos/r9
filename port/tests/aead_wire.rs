@@ -900,6 +900,8 @@ fn sample_message(typ: u8) -> Msg {
             stream_id: 4,
             flags: 0x0102,
             offset: 0x1122_3344_5566_7788,
+            count: 0,
+            data: Vec::new(),
         },
         wire::RSTREAM => Msg::Rstream {
             stream_id: 4,
@@ -1034,8 +1036,10 @@ fn aead_wire_messages_new_pairs_roundtrip() {
         let mut b = Vec::new();
         b.extend_from_slice(&fid_handle);
         pu32(&mut b, 0x0a0b_0c0d);
-        pu16(&mut b, 0x0102);
         pu64(&mut b, 0x1122_3344_5566_7788);
+        pu32(&mut b, 0);
+        pu16(&mut b, 0x0102);
+        pu16(&mut b, 0);
         cases.push((
             wire::TSTREAM,
             Msg::Tstream {
@@ -1043,6 +1047,8 @@ fn aead_wire_messages_new_pairs_roundtrip() {
                 stream_id: 0x0a0b_0c0d,
                 flags: 0x0102,
                 offset: 0x1122_3344_5566_7788,
+                count: 0,
+                data: Vec::new(),
             },
             b,
         ));

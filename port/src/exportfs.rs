@@ -19,9 +19,10 @@ use alloc::vec::Vec;
 
 use crypto::cert::{CertError, CrlChecker, MeshCert, RoaringCrl};
 use crypto::key::Key;
+use crypto::lane::MeshLane;
 
 use crate::chan::msg::{self, Msg};
-use crate::chan::tlv::Exts;
+use crate::chan::tlv::{self, Exts};
 use crate::chan::transport::{
     Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
@@ -34,6 +35,17 @@ use crate::dat::Qid;
 /// bootstrap step publishes a number that `#m/status` serves.
 pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
+
+/// The compound interpreter's bounded op count (plan 06-09: iterative, never
+/// recursive, on a 32 KiB kernel stack).
+pub const MAX_COMPOUND_OPS: usize = 16;
+
+/// `Rcompound.status` values.  The RFC leaves the namespace to the
+/// implementation; these are the 9P errno-shaped values the host pins assert.
+pub const COMPOUND_OK: u16 = 0;
+pub const COMPOUND_EINVAL: u16 = 22;
+pub const COMPOUND_ENOENT: u16 = 2;
+pub const COMPOUND_EIO: u16 = 5;
 
 /// The current boot stage.
 pub fn boot_stage() -> u8 {
@@ -51,6 +63,83 @@ pub enum DialectDecision {
     NativeAead { negotiated_msize: u32 },
     /// A plain `9P2000` peer: hand it to the legacy gateway (plan 06-07).
     DelegateLegacyGateway,
+}
+
+/// One open bulk stream's server state (RFC §6.3.2).
+#[derive(Clone, Copy, Debug)]
+struct StreamState {
+    qid: Qid,
+    credit: u32,
+    committed: u64,
+}
+
+/// The default post-restart reclaim grace window (RFC §6.3.4).
+pub const DEFAULT_RECLAIM_GRACE_MS: u64 = 30_000;
+
+/// The closed-open grace window a restarted server allows clients to replay
+/// their `StatefulHandle`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReclaimWindow {
+    deadline_ms: u64,
+}
+
+impl ReclaimWindow {
+    /// Open a window for `grace_ms` from `now_ms`.
+    pub fn new(now_ms: u64, grace_ms: u64) -> ReclaimWindow {
+        ReclaimWindow { deadline_ms: now_ms.saturating_add(grace_ms) }
+    }
+
+    /// The default 30 s window.
+    pub fn default_at(now_ms: u64) -> ReclaimWindow {
+        ReclaimWindow::new(now_ms, DEFAULT_RECLAIM_GRACE_MS)
+    }
+
+    /// Whether `now_ms` is still inside the window.
+    pub fn is_open(&self, now_ms: u64) -> bool {
+        now_ms < self.deadline_ms
+    }
+
+    /// The absolute deadline.
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+}
+
+/// The 20-byte `StreamParamBlock` the RFC pins for `Tstream`/`Rstream`.
+pub const STREAM_PARAM_LEN: usize = 20;
+
+/// `stream_id[4] offset[8] count[4] flags[2] reserved[2]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamParamBlock {
+    pub stream_id: u32,
+    pub offset: u64,
+    pub count: u32,
+    pub flags: u16,
+    pub reserved: u16,
+}
+
+impl StreamParamBlock {
+    /// The 20-byte wire form.
+    pub fn to_bytes(&self) -> [u8; STREAM_PARAM_LEN] {
+        let mut out = [0u8; STREAM_PARAM_LEN];
+        out[0..4].copy_from_slice(&self.stream_id.to_le_bytes());
+        out[4..12].copy_from_slice(&self.offset.to_le_bytes());
+        out[12..16].copy_from_slice(&self.count.to_le_bytes());
+        out[16..18].copy_from_slice(&self.flags.to_le_bytes());
+        out[18..20].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    /// Decode the pinned 20-byte form.
+    pub fn from_bytes(bytes: &[u8; STREAM_PARAM_LEN]) -> StreamParamBlock {
+        StreamParamBlock {
+            stream_id: u32::from_le_bytes(bytes[0..4].try_into().expect("4")),
+            offset: u64::from_le_bytes(bytes[4..12].try_into().expect("8")),
+            count: u32::from_le_bytes(bytes[12..16].try_into().expect("4")),
+            flags: u16::from_le_bytes(bytes[16..18].try_into().expect("2")),
+            reserved: u16::from_le_bytes(bytes[18..20].try_into().expect("2")),
+        }
+    }
 }
 
 /// The file operations an export session serves.
@@ -233,6 +322,7 @@ impl ServerBootstrapDriver {
                     session,
                     msize: self.msize,
                     fids: BTreeMap::new(),
+                    streams: BTreeMap::new(),
                     generation: 0,
                 });
                 Ok((reply, session, None))
@@ -247,6 +337,7 @@ pub struct ExportSession {
     session: Session,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
+    streams: BTreeMap<u32, StreamState>,
     generation: u32,
 }
 
@@ -254,6 +345,227 @@ impl ExportSession {
     /// The negotiated msize.
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
+    /// The request's `fid_handle` names a qid path; the live export session
+    /// has no separate handle table in this seam, so the test tree uses the
+    /// qid path as the handle and the kernel path uses the same translation.
+    fn handle_stream(
+        &mut self,
+        message: &Msg,
+        exts: &Exts<'_>,
+        tag: u16,
+        _header_handle: [u8; 8],
+        vfs: &mut dyn ExportVfs,
+        now: u64,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let Msg::Tstream { fid_handle, stream_id, flags, offset, count, data } = message else {
+            return Err(MntAuthError::Protocol);
+        };
+        let path = u64::from_le_bytes(*fid_handle);
+        let qid = self
+            .fids
+            .values()
+            .copied()
+            .find(|q| q.path == path)
+            .unwrap_or(Qid { path, vers: 0, typ: 0 });
+        let open = flags & (msg::STREAM_OPEN_READ | msg::STREAM_OPEN_WRITE);
+        if open != 0 && flags & (msg::STREAM_DATA | msg::STREAM_CREDIT) == 0 {
+            self.streams.insert(
+                *stream_id,
+                StreamState { qid, credit: self.msize, committed: *offset },
+            );
+            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), self.msize, now);
+        }
+        if flags & msg::STREAM_CREDIT != 0 {
+            let Some(state) = self.streams.get_mut(stream_id) else {
+                return self.stream_error(tag, "stream is not open", now);
+            };
+            state.credit = state.credit.saturating_add(*count);
+            let credit = state.credit;
+            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), credit, now);
+        }
+        if flags & msg::STREAM_FIN != 0 {
+            self.streams.remove(stream_id);
+            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), 0, now);
+        }
+        if flags & msg::STREAM_DATA == 0 {
+            return self.stream_error(tag, "stream flag has no data", now);
+        }
+        let Some(state) = self.streams.get(stream_id).copied() else {
+            return self.stream_error(tag, "stream is not open", now);
+        };
+        if *count > state.credit {
+            return self.stream_error(tag, "stream credit exceeded", now);
+        }
+        if flags & msg::STREAM_OPEN_WRITE != 0 && !data.is_empty() {
+            let written = vfs
+                .write(&state.qid, *offset, data)
+                .map_err(|_| MntAuthError::Protocol)?;
+            let credit = state.credit.saturating_sub(*count);
+            if let Some(s) = self.streams.get_mut(stream_id) {
+                s.credit = credit;
+                s.committed = offset.saturating_add(written as u64);
+            }
+            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), credit, now);
+        }
+        // A read request (or a write with no payload) answers with the file
+        // bytes; `count` is the requested read length.
+        let data = vfs
+            .read(&state.qid, *offset, *count)
+            .map_err(|_| MntAuthError::Protocol)?;
+        let credit = state.credit.saturating_sub(data.len() as u32);
+        if let Some(s) = self.streams.get_mut(stream_id) {
+            s.credit = credit;
+        }
+        self.stream_reply(tag, *stream_id, *offset, data, credit, now)
+    }
+
+    fn stream_reply(
+        &mut self,
+        tag: u16,
+        stream_id: u32,
+        offset: u64,
+        data: Vec<u8>,
+        credit: u32,
+        now: u64,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let reply = Msg::Rstream { stream_id, chunk_seq: offset / 4096, data };
+        let body = msg_body(&reply)?;
+        let exts = Exts { stream_prio: Some((2u32 << 30) | credit), ..Exts::default() };
+        let frame = self
+            .session
+            .seal_lane(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(alloc::vec![frame])
+    }
+
+    fn stream_error(
+        &mut self,
+        tag: u16,
+        ename: &str,
+        now: u64,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let body = msg_body(&Msg::Rerror { ename: ename.as_bytes().to_vec() })?;
+        let frame = self
+            .session
+            .seal_lane(MeshLane::BulkPage, wire::RERROR, tag, [0u8; 8], &Exts::default(), &body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(alloc::vec![frame])
+    }
+
+    /// Interpret one prefix-atomic `Tcompound` script (RFC §6.3.1).
+    ///
+    /// `op_stream` is a sequence of complete standard 9P request frames
+    /// (`size[4] type[1] tag[2] body`) and `result_stream` is the matching
+    /// sequence of complete reply frames.  The server's `CURRENT_FID`
+    /// register is the `FID_CURRENT` key in the session's fid map; a
+    /// handle-producing op whose `newfid` is `FID_CURRENT` updates it.
+    pub fn handle_compound(
+        &mut self,
+        num_ops: u16,
+        op_stream: &[u8],
+        vfs: &mut dyn ExportVfs,
+    ) -> (u16, u16, Vec<u8>) {
+        if num_ops as usize > MAX_COMPOUND_OPS {
+            return (0, COMPOUND_EINVAL, Vec::new());
+        }
+        let mut ops = Vec::new();
+        let mut rest = op_stream;
+        while !rest.is_empty() {
+            if rest.len() < 7 {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            let size = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            if size < 7 || size > rest.len() {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            let typ = rest[4];
+            let tag = u16::from_le_bytes([rest[5], rest[6]]);
+            let body = &rest[7..size];
+            let Ok(message) = msg::decode_body(typ, body) else {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            };
+            ops.push((tag, message));
+            rest = &rest[size..];
+        }
+        if ops.len() != num_ops as usize {
+            return (0, COMPOUND_EINVAL, Vec::new());
+        }
+        // Prefix-atomic shape: (Twalk|Tstat)*, at most one mutator, then
+        // (Tread|Tclunk) on FID_CURRENT.  The whole script is rejected before
+        // any side effect when the shape is wrong.
+        let mut seen_mutator = false;
+        let mut trailing = false;
+        for (_, message) in &ops {
+            let is_prefix = matches!(message, Msg::Twalk { .. } | Msg::Tstat { .. });
+            let is_mutator = matches!(
+                message,
+                Msg::Topen { .. }
+                    | Msg::Tcreate { .. }
+                    | Msg::Twrite { .. }
+                    | Msg::Tremove { .. }
+                    | Msg::Twstat { .. }
+            );
+            let is_trailing = matches!(
+                message,
+                Msg::Tread { fid, .. } | Msg::Tclunk { fid }
+                    if *fid == crate::chan::FID_CURRENT
+            );
+            if !is_prefix && !is_mutator && !is_trailing {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            if is_trailing {
+                trailing = true;
+                continue;
+            }
+            if trailing {
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+            if is_mutator {
+                if seen_mutator {
+                    return (0, COMPOUND_EINVAL, Vec::new());
+                }
+                seen_mutator = true;
+            } else if seen_mutator {
+                // A prefix op after the mutator breaks the prefix shape.
+                return (0, COMPOUND_EINVAL, Vec::new());
+            }
+        }
+        self.fids.remove(&crate::chan::FID_CURRENT);
+        let mut results = Vec::new();
+        let mut completed = 0u16;
+        for (tag, message) in ops.into_iter() {
+            match dispatch_base(message, &mut self.fids, vfs, self.msize) {
+                Ok((rtype, reply)) => {
+                    let body = match msg_body(&reply) {
+                        Ok(body) => body,
+                        Err(_) => {
+                            self.clunk_current(vfs);
+                            return (completed, COMPOUND_EIO, results);
+                        }
+                    };
+                    results.extend_from_slice(&plain_frame(rtype, tag, &body));
+                    completed += 1;
+                }
+                Err(ename) => {
+                    self.clunk_current(vfs);
+                    let status = match ename {
+                        "no such file" | "bad fid" => COMPOUND_ENOENT,
+                        _ => COMPOUND_EIO,
+                    };
+                    return (completed, status, results);
+                }
+            }
+        }
+        (completed, COMPOUND_OK, results)
+    }
+
+    fn clunk_current(&mut self, vfs: &mut dyn ExportVfs) {
+        if let Some(qid) = self.fids.remove(&crate::chan::FID_CURRENT) {
+            vfs.clunk(&qid);
+        }
     }
 
     /// Open one sealed request, dispatch it to `vfs`, and seal the reply.
@@ -266,17 +578,41 @@ impl ExportSession {
         now: u64,
         factotum: &mut dyn FactotumRpcChan,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let bulk = packet.len() >= 5 && packet[4] == wire::TSTREAM;
         let verified = {
             let unverified = Unverified::new(packet, self.msize).map_err(|_| MntAuthError::Protocol)?;
-            self.session.open(unverified, now).map_err(|_| MntAuthError::Protocol)?
+            if bulk {
+                self.session
+                    .open_lane(MeshLane::BulkPage, unverified, now, true)
+                    .map_err(|_| MntAuthError::Protocol)?
+            } else {
+                self.session.open(unverified, now).map_err(|_| MntAuthError::Protocol)?
+            }
         };
         let typ = verified.header().typ;
         let tag = verified.header().tag;
         let handle = verified.header().fid_handle;
+        let ext_mask = verified.header().ext_mask;
+        let tlvs = verified.tlvs().to_vec();
         let message = match msg::decode_body(typ, verified.body()) {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
+        if let Msg::Tcompound { num_ops, op_stream } = &message {
+            let (num_completed, status, result_stream) =
+                self.handle_compound(*num_ops, op_stream, vfs);
+            let reply = Msg::Rcompound { num_completed, status, result_stream };
+            let body = msg_body(&reply)?;
+            let frame = self
+                .session
+                .seal(wire::RCOMPOUND, tag, handle, &Exts::default(), &body, now)
+                .map_err(|_| MntAuthError::Protocol)?;
+            return Ok(alloc::vec![frame]);
+        }
+        if let Msg::Tstream { .. } = &message {
+            let exts = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
+            return self.handle_stream(&message, &exts, tag, handle, vfs, now);
+        }
         if is_rekey_traffic(tag, &message) {
             let mut exchange = FactotumExchange::new(factotum, Role::Server);
             let mut replies = self
