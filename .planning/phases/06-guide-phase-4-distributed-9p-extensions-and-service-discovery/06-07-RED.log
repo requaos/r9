@@ -1,0 +1,41 @@
+# Plan 06-07 — RED pin: no legacy gateway, no `Chan::untrusted_wire`, no `RFNOLEGACY`
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, from the
+pre-implementation tip `2162d3db` (plan 06-06's records), in the detached
+worktree `target/red06/wt-0607` with `port/tests/legacy_9p_test.rs` copied
+in.
+
+```
+cargo test -p port --test legacy_9p_test
+  error[E0432]: unresolved import `port::legacy_9p`
+  error[E0425]: cannot find function `set_no_legacy_hook` in module `namec`
+  error[E0609]: no field `untrusted_wire` on type `Chan`
+  error: could not compile `port` (test "legacy_9p_test") due to 7 previous errors
+```
+
+The pins that fail on `2162d3db`:
+
+- `legacy_dialects_are_exactly_the_four_cleartext_strings` — the gateway
+  recognizes exactly `9P2000`, `9P2000.u`, `9P2000.e` and `9P2000.L`, and
+  not `9P2000.aead`.
+- `legacy_session_negotiates_without_the_aead_epoch_tail_and_scrubs_every_frame`
+  — a cleartext `Tversion`/`Tattach`/`Twalk`/`Tread` served from
+  `SimpleVfs`, an `Rversion` with no D-05 `epoch[2]` tail, eight bounce
+  scrub cycles for four frames, and the arch cache-clean hook on every
+  release.
+- `legacy_session_refuses_an_aead_version_and_frames_before_negotiation` —
+  `9P2000.aead` is refused, and no operation runs before `Tversion`.
+- `bounce_frame_zeroizes_and_calls_the_cache_hook_on_release` — a bounce
+  frame is zeroized and the registered hook runs.
+- `untrusted_wire_survives_dup_and_clone_and_is_refused_under_no_legacy` —
+  `Chan::untrusted_wire` survives `dup`/`op_clone`, and `walk`, `open` and
+  `bind` refuse it while the process's `RFNOLEGACY` bit is set.
+
+The existing arch pin `rfork_reserved_bits_are_unsupported` also fails this
+plan by construction: it asserts `RFNOLEGACY` is outside `RFORK_SUPPORTED`,
+and `06-07` makes bit 18 live on purpose (the test is rewritten to pin the
+new mask, `0x87c7f`).
+
+The tree at `2162d3db` has no `port/src/legacy_9p.rs`, no `untrusted_wire`
+field on `Chan`, no `namec` no-legacy hook, and `RFNOLEGACY` is outside both
+arch `RFORK_SUPPORTED` masks.
