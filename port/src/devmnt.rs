@@ -224,6 +224,11 @@ impl<'a> RepCur<'a> {
         self.p += n;
         Ok(s)
     }
+    /// Bytes left after the fields read so far.
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
+
     /// The whole message must be consumed (convM2S's exact-size check).
     fn done(self) -> Result<()> {
         if self.p != self.b.len() {
@@ -845,6 +850,11 @@ impl Mnt {
             let mut cur = RepCur::new(&rversion[7..]);
             let msize = cur.u32()?;
             let version = cur.string()?;
+            // D-05's optional `epoch[2]` tail: a live server names its
+            // epoch; an old reply omits it and is epoch 0.
+            if cur.remaining() == 2 {
+                let _epoch = cur.u16()?;
+            }
             cur.done()?;
             (msize, version)
         };

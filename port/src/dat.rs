@@ -56,6 +56,8 @@ pub const DEV_SSL: usize = 11;
 /// dev_sd config key (namec's registry arm); the qid path packs the
 /// donor's four fields: type, partition index, unit, controller letter.
 pub const DEV_SD: usize = 12;
+/// `#m` — the live two-VM mesh export/dial control (DIST-15 Part B).
+pub const DEV_MESH: usize = 13;
 
 /// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
 /// two bits are an access-MODE field (not a bit set); the upper bits are

@@ -2769,9 +2769,19 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                             // is the graceful EOF.
                             Err(_) => R::Eof,
                         }
-                    } else if !s.may_recv() {
+                    } else if !s.may_recv()
+                        && !matches!(
+                            s.state(),
+                            tcp::State::Listen
+                                | tcp::State::SynSent
+                                | tcp::State::SynReceived
+                        )
+                    {
                         // Peer closed and the buffer is drained (or the
-                        // socket aborted) → the donor's EOF read.
+                        // socket aborted) → the donor's EOF read.  A
+                        // socket still MID-HANDSHAKE is not EOF: the
+                        // accepted connection's first read waits for
+                        // Established.
                         R::Eof
                     } else {
                         R::Block
@@ -2813,7 +2823,14 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                 match g.core_ref(sel) {
                     Some(core) => {
                         let s = core.sockets.get::<tcp::Socket>(h);
-                        s.can_recv() || !s.may_recv()
+                        s.can_recv()
+                            || (!s.may_recv()
+                                && !matches!(
+                                    s.state(),
+                                    tcp::State::Listen
+                                        | tcp::State::SynSent
+                                        | tcp::State::SynReceived
+                                ))
                     }
                     None => true,
                 }
@@ -2847,7 +2864,14 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
                     let s = core.sockets.get_mut::<tcp::Socket>(h);
                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
                     // Data, or the end of file — the loop's two (THE BLOCK SHAPE).
-                    ready = s.can_recv() || !s.may_recv();
+                    ready = s.can_recv()
+                        || (!s.may_recv()
+                            && !matches!(
+                                s.state(),
+                                tcp::State::Listen
+                                    | tcp::State::SynSent
+                                    | tcp::State::SynReceived
+                            ));
                 }
             }
         }

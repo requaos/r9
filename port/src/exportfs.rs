@@ -40,8 +40,8 @@ pub enum DialectDecision {
 pub trait ExportVfs {
     /// The tree's root qid.
     fn root_qid(&self) -> Qid;
-    /// Walk one component from the root.
-    fn walk(&mut self, name: &[u8]) -> core::result::Result<Qid, &'static str>;
+    /// Walk one component from `from` (the fid's current qid).
+    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str>;
     /// Read `count` bytes at `offset`.
     fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str>;
     /// Write `data` at `offset`, returning the byte count.
@@ -80,7 +80,10 @@ impl ExportVfs for SimpleVfs {
     fn root_qid(&self) -> Qid {
         self.root
     }
-    fn walk(&mut self, name: &[u8]) -> core::result::Result<Qid, &'static str> {
+    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
+        if from.path != self.root.path {
+            return Err("exportfs: no such file");
+        }
         self.entries.get(name).map(|(qid, _)| *qid).ok_or("exportfs: no such file")
     }
     fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str> {
@@ -284,19 +287,19 @@ pub(crate) fn dispatch_base(
                 fids.insert(fid, qid);
                 (wire::RATTACH, Msg::Rattach { qid })
             }
-            Msg::Twalk { newfid, wname, .. } => {
+            Msg::Twalk { fid, newfid, wname } => {
                 let mut qids = Vec::new();
-                let mut last = vfs.root_qid();
+                let mut from = fids.get(&fid).copied().unwrap_or(vfs.root_qid());
                 for name in &wname {
-                    match vfs.walk(name) {
+                    match vfs.walk(&from, name) {
                         Ok(qid) => {
                             qids.push(qid);
-                            last = qid;
+                            from = qid;
                         }
                         Err(_) => return Err("no such file"),
                     }
                 }
-                fids.insert(newfid, last);
+                fids.insert(newfid, from);
                 (wire::RWALK, Msg::Rwalk { wqid: qids })
             }
             Msg::Topen { fid, .. } => {

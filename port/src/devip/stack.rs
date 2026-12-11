@@ -788,6 +788,13 @@ pub(crate) fn install_test_ether(core: StackCore) {
     guard.ether = Some(core);
 }
 
+/// Whether the ETHER core is bound (a mesh listener must announce on it,
+/// never on the loopback fallback).
+pub fn ether_bound() -> bool {
+    let node = LockNode::new();
+    STACK.lock(&node).ether.is_some()
+}
+
 /// Enter the stack lock (pin surgery on the core under the real ownership
 /// discipline — the pins drive the seam's actual lock, never a side copy).
 /// The lock is a static; the guard borrows a per-call LEAKED LockNode (the

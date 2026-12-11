@@ -3968,6 +3968,21 @@ pub fn current_no_legacy() -> bool {
     current().map(|p| p.no_legacy).unwrap_or(false)
 }
 
+/// The calling proc's mount-table handle (`#m`'s dial seam, DIST-15).
+pub fn current_pgrp() -> Option<Arc<Lock<Pgrp>>> {
+    current().map(|p| p.pgrp.clone())
+}
+
+/// The calling proc's root chan (`#m`'s dial seam).
+pub fn current_slash() -> Option<Chan> {
+    current().and_then(|p| p.slash.as_ref().map(|c| c.dup()))
+}
+
+/// The calling proc's dot chan (`#m`'s dial seam).
+pub fn current_dot() -> Option<Chan> {
+    current().and_then(|p| p.dot.as_ref().map(|c| c.dup()))
+}
+
 /// devcons's block hook: park the calling proc in its cons
 /// read until the tick's cons_input_wake readies it (input pending).  The
 /// register-then-block order cannot lose a wake (SMP-03): cons_waiting

@@ -287,7 +287,7 @@ fn encoded_body(message: &Msg) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn tauth_frame() -> Result<Vec<u8>> {
+pub(crate) fn tauth_frame() -> Result<Vec<u8>> {
     Ok(plain_frame(
         wire::TAUTH,
         1,
@@ -299,7 +299,7 @@ fn tauth_frame() -> Result<Vec<u8>> {
     ))
 }
 
-fn twrite_frame(data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn twrite_frame(data: &[u8]) -> Result<Vec<u8>> {
     Ok(plain_frame(
         wire::TWRITE,
         2,
@@ -311,7 +311,7 @@ fn twrite_frame(data: &[u8]) -> Result<Vec<u8>> {
     ))
 }
 
-fn tread_frame() -> Result<Vec<u8>> {
+pub(crate) fn tread_frame() -> Result<Vec<u8>> {
     Ok(plain_frame(
         wire::TREAD,
         3,
@@ -323,7 +323,7 @@ fn tread_frame() -> Result<Vec<u8>> {
     ))
 }
 
-fn read_plain_reply(io: &mut dyn MntIo) -> Result<Vec<u8>> {
+pub(crate) fn read_plain_reply(io: &mut dyn MntIo) -> Result<Vec<u8>> {
     let mut hdr = [0u8; 4];
     read_exact(io, &mut hdr)?;
     let size = u32::from_le_bytes(hdr) as usize;
@@ -338,7 +338,7 @@ fn read_plain_reply(io: &mut dyn MntIo) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-fn plain_step(
+pub(crate) fn plain_step(
     io_w: &mut dyn MntIo,
     io_r: &mut dyn MntIo,
     handshake: &mut Handshake,
@@ -647,7 +647,7 @@ impl MntIo for LoopMntIo {
 
 /// The client's sealed state: the real `Session`, the client-fid to
 /// server-handle map, and the tags awaiting a new-fid reply.
-struct ClientSealed {
+pub(crate) struct ClientSealed {
     session: Lock<Session>,
     handles: Lock<Vec<(u32, [u8; 8])>>,
     pending: Lock<Vec<(u16, u32)>>,
@@ -735,7 +735,7 @@ fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// The plaintext-to-sealed write half the client `Mnt` sends through.
-struct SealedWriteIo {
+pub(crate) struct SealedWriteIo {
     inner: alloc::boxed::Box<dyn MntIo>,
     sealed: Arc<ClientSealed>,
 }
@@ -788,7 +788,7 @@ impl MntIo for SealedWriteIo {
 }
 
 /// The sealed-to-plaintext read half the client `Mnt` receives through.
-struct SealedReadIo {
+pub(crate) struct SealedReadIo {
     inner: alloc::boxed::Box<dyn MntIo>,
     sealed: Arc<ClientSealed>,
     plain: VecDeque<u8>,
@@ -877,6 +877,43 @@ impl Loopback {
     }
 }
 
+/// Finish a live `9P2000.aead` client mount over any two `MntIo` halves:
+/// negotiate, run the plain afid exchange, finish the Noise handshake with
+/// `secret`, and wrap the halves in the sealed adapters.  Shared by the
+/// gate-only loopback and the two-VM mesh dialer (`port/src/mesh.rs`).
+pub(crate) fn finish_mount(
+    io_r: alloc::boxed::Box<dyn MntIo>,
+    io_w: alloc::boxed::Box<dyn MntIo>,
+    offer: u32,
+    secret: Key,
+) -> Result<Arc<Mnt>> {
+    let negotiated = Mnt::negotiate_dialect(io_r, io_w, offer, Dialect::Aead)?;
+    let Negotiated::Aead(handoff) = negotiated else {
+        return Err("aead: an aead negotiation returned a plain session");
+    };
+    let msize = handoff.msize;
+    let (mut handshake, mut raw_r, mut raw_w) =
+        handoff.into_handshake(Role::Client, TransportConfig::default());
+    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?)?;
+    plain_step(
+        &mut *raw_w,
+        &mut *raw_r,
+        &mut handshake,
+        &twrite_frame(CLIENT_EXCHANGE)?,
+    )?;
+    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?)?;
+    let session = handshake.finish(secret);
+    let sealed = Arc::new(ClientSealed::new(session));
+    let sealed_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(SealedReadIo {
+        inner: raw_r,
+        sealed: Arc::clone(&sealed),
+        plain: VecDeque::new(),
+    });
+    let sealed_w: alloc::boxed::Box<dyn MntIo> =
+        alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
+    Ok(Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize)))
+}
+
 /// Build the full loopback: the server (real `FidTable` + real `Session`)
 /// over the duplex link, the client negotiation, the remaining plain
 /// handshake, the sealed adapters, and the mounted `DEV_MNT` root chan.
@@ -897,34 +934,7 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
         server: Arc::clone(&server),
     });
 
-    let negotiated = Mnt::negotiate_dialect(io_r, io_w, 0, Dialect::Aead)?;
-    let Negotiated::Aead(handoff) = negotiated else {
-        return Err("aeadloop: an aead negotiation returned a plain session");
-    };
-    let msize = handoff.msize;
-    let (mut handshake, mut raw_r, mut raw_w) =
-        handoff.into_handshake(Role::Client, TransportConfig::default());
-
-    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?)?;
-    plain_step(
-        &mut *raw_w,
-        &mut *raw_r,
-        &mut handshake,
-        &twrite_frame(CLIENT_EXCHANGE)?,
-    )?;
-    plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?)?;
-    let session = handshake.finish(secret);
-
-    let sealed = Arc::new(ClientSealed::new(session));
-    let sealed_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(SealedReadIo {
-        inner: raw_r,
-        sealed: Arc::clone(&sealed),
-        plain: VecDeque::new(),
-    });
-    let sealed_w: alloc::boxed::Box<dyn MntIo> =
-        alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
-
-    let mnt = Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize));
+    let mnt = finish_mount(io_r, io_w, 0, secret)?;
     let root = crate::devmnt::attach(&mnt, b"")?;
     Ok(Loopback { root, table })
 }

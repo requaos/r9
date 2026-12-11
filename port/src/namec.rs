@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 use crate::Result;
 use crate::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
+    DEV_MESH, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
 };
 use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
@@ -171,6 +171,10 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // without the key '#S' errors "unknown # device".
         #[cfg(dev_sd)]
         'S' => crate::devsd::attach(spec),
+        // '#m' — the live two-VM mesh export/dial control (DIST-15
+        // Part B): a ctl file starts the kernel listener or dials +
+        // mounts into the caller's namespace.
+        'm' => crate::mesh::attach(spec),
         // '#M' — the boot-switch-gated in-kernel 9P2000.aead loopback mount
         // (SMP-13, D-28).  Dormant on every default boot: attach_root returns
         // the donor Enodev shape ("namec: unknown # device") when the exact
@@ -226,6 +230,7 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_CAP => crate::devcap::walk(c, comp).map_err(Words::from),
         DEV_SSL => crate::devssl::walk(c, comp).map_err(Words::from),
         DEV_SD => crate::devsd::walk(c, comp).map_err(Words::from),
+        DEV_MESH => crate::mesh::walk(c, comp).map_err(Words::from),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
         DEV_MNT => crate::devmnt::walk(c, comp),
@@ -269,6 +274,7 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         DEV_CAP => crate::devcap::read(c, buf, offset),
         DEV_SSL => crate::devssl::read(c, buf, offset),
         DEV_SD => crate::devsd::read(c, buf, offset),
+        DEV_MESH => crate::mesh::read(c, buf, offset),
         _ => Err("pread: unknown device"),
     }
 }
@@ -778,6 +784,7 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
         DEV_CAP => crate::devcap::open(c, access)?,
         DEV_SSL => crate::devssl::open(c, access)?,
         DEV_SD => crate::devsd::open(c, access)?,
+        DEV_MESH => crate::mesh::open(c, mode)?,
         // Topen over the session (devmnt gets the FULL mode — it
         // masks the wire byte itself, OTRUNC included for the server to
         // refuse).
@@ -873,6 +880,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_CAP => crate::devcap::stat(c, sb),
         DEV_SSL => crate::devssl::stat(c, sb),
         DEV_SD => crate::devsd::stat(c, sb),
+        DEV_MESH => crate::mesh::stat(c, sb),
         // Tstat over the session (settime's stat of the /tmp mount).
         DEV_MNT => crate::devmnt::stat(c, sb),
         _ => Err("namec: chan with unknown device index"),

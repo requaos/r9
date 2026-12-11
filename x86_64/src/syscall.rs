@@ -28,8 +28,8 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use port::attach::{AttachError, Class, attach};
 use port::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
+    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MESH, DEV_MNT, DEV_PIPE,
+    DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, OEXEC, OTRUNC,
 };
 use port::mcslock::LockNode;
 use port::namec::{self, NamecMode, PATHMAX};
@@ -414,6 +414,7 @@ fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
         // devsd (plan 13-01): the #S unit ctl takes `part`/`delpart`;
         // `data` and the partitions take bytes at the offset.
         DEV_SD => port::devsd::write(&mut chan, src.as_slice(), off),
+        DEV_MESH => port::mesh::write(&mut chan, src.as_slice()),
         _ => Err("pwrite: unknown device"),
     };
     proc.fd_op_done(fd, chan);

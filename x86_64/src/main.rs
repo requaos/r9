@@ -855,6 +855,13 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     // whether the calling proc took bit 18; the legacy gateway's bounce
     // frames clean their cache lines through the arch hook.
     port::namec::set_no_legacy_hook(proc::current_no_legacy);
+    // #m's dial seam (DIST-15 Part B): a `mount` ctl write lands in the
+    // WRITING process's own namespace.
+    port::mesh::set_ns_hooks(port::mesh::MeshNsHooks {
+        pgrp: proc::current_pgrp,
+        slash: proc::current_slash,
+        dot: proc::current_dot,
+    });
     cache::probe();
     port::legacy_9p::set_cache_clean_hook(cache::clean_invalidate_range);
     port::legacy_9p::reserve_bounces(2);

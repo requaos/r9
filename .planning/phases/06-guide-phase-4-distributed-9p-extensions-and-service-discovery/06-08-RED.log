@@ -1,59 +1,69 @@
-# Plan 06-08 — RED: the two-VM `9P2000.aead` mount has no listener or AEAD client path
+# Plan 06-08 — RED: the two-VM `9P2000.aead` mount hangs in the plain bootstrap
 
-**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, at
-`1a497233` (plan 06-07's records).
+**Recorded:** 2026-12-11, on the owner's `aarch64-darwin` host, from
+`main` at `95582ceb` plus the option-1 implementation in this working
+tree (the owner chose option 1 at Owner Stop 1).
 
-## What the gate needs
+## What the owner authorized
 
-`boot-r9-mesh-two-vm-a64` / `-x64` must boot two unprivileged QEMU
-guests joined by `-netdev socket,id=mesh0,udp=127.0.0.1:19565,localaddr=127.0.0.1:19564`:
+Option 1: build the 06-06-deferred in-kernel 9P listener and the
+`devmnt` TCP/AEAD mount path as 06-08's implementation.
 
-- Node A (`10.9.0.1`) runs a `9P2000.aead` responder over TCP 564 with
-  `Noise_IKpsk2` and a `domctl`-generated `MeshCert`;
-- Node B (`10.9.0.2`) authenticates through the Rust `factotum`, mounts
-  `/n/remote`, and executes `/n/remote/bin/rhello`;
-- a `domctl pack-crl` revocation refuses Node B's next RPC in O(1).
+## What landed
 
-## What the tree has
+- `port/src/mesh.rs` (`#![forbid(unsafe_code)]`): `#m/ctl` with
+  `export <port>` and `mount <ip> <port> <at>`.  The exporter opens
+  `#I/tcp/clone`, announces, opens the accepted conv's `data` half, and
+  serves the real `ServerBootstrapDriver`/`ExportSession` over a
+  `RootVfs` (the boot paqfs root).  The dialer connects, uses
+  `aead_loop::finish_mount` (the shared sealed client), attaches, and
+  binds the mounted root into the writing process's namespace.
+- `#m` is a registry device (`namec` `'m'`), with read/write/stat/open
+  dispatch on both arches.
+- `devip::proto::tcp_read_data` no longer reports EOF for a socket
+  still in `Listen`/`SynSent`/`SynReceived`; the accepted connection's
+  first read waits for `Established`.
+- `Mnt::negotiate_dialect` accepts the D-05 optional `epoch[2]` tail.
+- `ExportVfs::walk` takes the fid's current qid, so a real tree walks
+  correctly.
+- aead_loop's sealed client (`ClientSealed`, the sealed adapters,
+  `finish_mount`) is shared with the live dialer.
+- The unprivileged venue is **slirp two-guest** (`-netdev user` on both,
+  A with `hostfwd=tcp:127.0.0.1:19564-:564`, B dialing `10.0.2.2:19564`):
+  the direct `-netdev socket,udp` pair did not forward frames on this
+  Mac under HVF or TCG (each guest's TX was proven with a host UDP
+  listener, but the pair never delivered), while slirp is the venue the
+  existing net gates already prove.
 
-- `port/src/exportfs.rs` has the responder core (`ServerBootstrapDriver`,
-  `ExportSession`, `ConnectionListener`, `serve_connection`), but its
-  `ConnectionListener` is a seam with no TCP adapter.  `#M`
-  (`port/src/aead_loop.rs`) is the gate-only in-memory loopback and is
-  started only by the `aeadloop=1` token; it binds no TCP port.
-- `port/src/devmnt.rs` has `ClientBootstrapDriver` and a
-  `FactotumRpcChan` seam, but `Mnt::negotiate_dialect`'s `Aead` handoff
-  is finished only inside `aead_loop`; `fversion`/`sys_mount` still
-  install a plain `Mnt`.  A TCP fd therefore negotiates no sealed
-  session and a `mount` of it stays plain.
-- There is no in-guest command that starts a kernel AEAD listener and no
-  userland AEAD server/client pair in the image.
+## Where it stops (the RED)
 
-## Why this is RED, not GREEN
+Node A announces on conv 0 and accepts Node B's connection.  The
+plaintext bootstrap then runs:
 
-Plan 06-06 assigned the "TCP/mesh `devmnt` + kernel 9P listener" half to
-its Part A.  That half was not built: 06-06 delivered the responder and
-bootstrap drivers and explicitly deferred the TCP adapter and the live
-negotiation to 06-08 (`06-06-SUMMARY.md`, "Deviations").  06-08 cannot
-boot a passing two-VM gate on top of a listener that does not exist.
+```
+A: serve frame typ=100 (Tversion) -> Rversion written
+A: serve frame typ=102 (Tauth)    -> Rauth written
+A: serve frame typ=118 (Twrite)   -> no Rwrite
+B: aeadloop: loopback eof before a message completed
+```
 
-The first failing assertion would be Node A's service stage: after
-`ipconfig` brings the socket-netdev link up, no process on Node A can
-accept TCP 564 in `9P2000.aead`.  Committing the two-VM flake apps and
-CI jobs in that state would red `main`/CI, against the standing Golden
-Invariant, so the harness scripts are not added until the listener and
-AEAD mount path exist.
+A hangs inside `ServerBootstrapDriver::on_plain_frame`'s TWRITE arm (the
+`replying typ=119` print immediately after it never runs), so B's next
+read sees EOF and the mount retries.  The same three messages pass in
+`port/tests/aead_exportfs.rs` over an in-memory link, so the residual is
+in the live TCP path / process context, not the 9P codec.
 
-## Decision requested
+## Not done
 
-Owner Stop 1 asks the owner to choose the landing order for the missing
-half:
+- No `gates/mesh/two-vm-virtionet.expect`, `nix/gates/mesh-two-vm-*.sh`,
+  flake apps or CI jobs: they would fail at the hang above and red
+  `main`/CI.  The topology and the two working drivers are recorded in
+  `06-08-SUMMARY.md`.
+- No CRL revocation leg (it follows the live session).
+- Nothing of this option-1 work is pushed.
 
-1. authorize the 06-06-deferred in-kernel listener + `devmnt` TCP/AEAD
-   mount as 06-08's implementation (the largest option; touches
-   `port/src/{exportfs,devmnt,devip,aead_loop}.rs` and the arch mount
-   paths), or
-2. keep 06-08's two-VM venue and move the missing half to a dedicated
-   plan before 06-09, or
-3. accept the host-pinned Wave 1 evidence, defer live two-VM to the
-   phase's closing plan, and proceed to Wave 2's semantics.
+## Evidence of the surrounding green
+
+`cargo xtask test` 1,962/0/4, `test-9p` 24 legs / 346 tests,
+`check`/`clippy` rc=0, both kernel builds rc=0, `boot-r9-smoke` ALL
+STAGES PASS.  The default boot never touches `#m`.
