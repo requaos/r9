@@ -1,0 +1,53 @@
+# Plan 06-09 RED — compound, stream and reclaim
+
+The pin is `port/tests/aead_semantics.rs`; it compiles against the real
+`Session`/`ExportSession`/`FidTable` surfaces, not a mock semantic layer.
+
+## RED iteration 1 — the extended handlers do not exist
+
+The first pin shape could not exercise the plan's semantics:
+
+- `ExportSession::handle_packet` dispatched only the base 9P set; a
+  `Tcompound` fell through to `unsupported`, and there was no
+  `FID_CURRENT` interpreter or `Rcompound` result stream.
+- `Msg::Tstream` carried no data/count at all (the codec was the
+  Phase-4 22-byte placeholder), so no `StreamParamBlock` could be
+  encoded or credited.
+- `FidTable` had `mark_reclaimed`/`sweep_unreclaimed` but no path that
+  accepted an old-epoch handle, a reclaim token, or returned a
+  new-epoch handle.
+
+## RED iteration 2 — the first live pin run
+
+After the initial handler sketch, `cargo test -p port --test
+aead_semantics` failed exactly at the stream write leg:
+
+```
+stream_read_write_respects_credit_and_resumes_at_4k ... FAILED
+```
+
+The write pin had not opened stream 8 before sending `DATA`; the server
+answered `stream is not open`.  The test was corrected to open each
+stream before its first data frame.  The same run also showed the
+`Tstream` reply must be sealed on `MeshLane::BulkPage`; sealing it on
+Control made the client's BulkPage open fail.
+
+## GREEN
+
+`aead_semantics` now runs 8 tests:
+
+- `compound_walk_open_read_clunk_uses_current_fid`
+- `compound_stops_on_first_error_and_reports_completed_prefix`
+- `compound_rejects_two_mutators_before_any_side_effect`
+- `stream_read_write_respects_credit_and_resumes_at_4k`
+- `stream_refuses_over_credit_and_replenishes_on_empty_credit`
+- `stream_param_block_is_the_pinned_20_bytes`
+- `lane_scheduler_is_o1_priority_with_bulk_starvation_bound`
+- `reclaim_restores_survivors_and_sweeps_unreclaimed`
+
+The full host suite is 1,993 passed / 0 failed / 4 ignored, and
+`test-9p` is 26 legs / 366 tests.  Both kernel builds are rc=0.
+
+The remaining integration items are recorded in `06-09-SUMMARY.md`:
+the client-side `devmnt` stream sender, the live `poll_sessions` grace
+timer, and wiring the scheduler helper into the real tag queue.
