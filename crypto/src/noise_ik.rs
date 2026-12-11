@@ -254,11 +254,11 @@ impl SymmetricState {
         let nonce = self.nonce();
         let (ct, tag_out) = out_ct_and_tag.split_at_mut(plaintext.len());
         ct.copy_from_slice(plaintext);
-        crate::page::chacha20_xor(&**k, &nonce, 1, ct)
+        crate::page::chacha20_xor(&k, &nonce, 1, ct)
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
 
         let mut mac_subkey = Zeroizing::new([0u8; 32]);
-        crate::page::chacha20_xor(&**k, &nonce, 0, &mut mac_subkey[..])
+        crate::page::chacha20_xor(&k, &nonce, 0, &mut mac_subkey[..])
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         let digest = pair(&self.h, ct);
         let tag = keyed_tag(&mac_subkey, b"r9 noise aead", &digest);
@@ -282,7 +282,7 @@ impl SymmetricState {
         let nonce = self.nonce();
         let (ct, wire_tag) = ct_and_tag.split_at(out_plain.len());
         let mut mac_subkey = Zeroizing::new([0u8; 32]);
-        crate::page::chacha20_xor(&**k, &nonce, 0, &mut mac_subkey[..])
+        crate::page::chacha20_xor(&k, &nonce, 0, &mut mac_subkey[..])
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         let digest = pair(&self.h, ct);
         let expected = keyed_tag(&mac_subkey, b"r9 noise aead", &digest);
@@ -290,7 +290,7 @@ impl SymmetricState {
             return Err(NoiseError::MacVerificationFailed);
         }
         out_plain.copy_from_slice(ct);
-        crate::page::chacha20_xor(&**k, &nonce, 1, out_plain)
+        crate::page::chacha20_xor(&k, &nonce, 1, out_plain)
             .map_err(|_| NoiseError::BufferSizeMismatch)?;
         self.mix_hash(ct_and_tag);
         self.n += 1;

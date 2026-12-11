@@ -3,7 +3,7 @@
 //! `docs/meshcerts_roaringbitmap_crl_integration.md` §2).
 
 use crypto::cert::{
-    CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, hash_auth_domain,
+    CertFlags, DalekEd25519, MESH_CERT_VERSION, MeshCert, hash_auth_domain,
 };
 use crypto::noise_ik::{
     AUTH_FLAG_HAS_CERT, CapGrant, ClientAuthPayload, Dh25519, InitiatorHandshake, MSG1_LEN,

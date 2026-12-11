@@ -306,10 +306,8 @@ impl MeshCert {
         if !ct_eq(&self.domain_hash, expected_domain_hash) {
             return Err(CertError::DomainMismatch);
         }
-        if let Some(expected) = expected_x25519_pub {
-            if !ct_eq(&self.static_x25519_pub, expected) {
-                return Err(CertError::PublicKeyMismatch);
-            }
+        if expected_x25519_pub.is_some_and(|expected| !ct_eq(&self.static_x25519_pub, expected)) {
+            return Err(CertError::PublicKeyMismatch);
         }
         let derived = node_id_from_pubkey(&self.static_x25519_pub);
         if !ct_eq(&self.node_id, &derived) {
@@ -427,6 +425,7 @@ impl SignedCrlHeader {
     }
 
     /// Build and sign a header for a body with the authority seed.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign<S: Ed25519Signer>(
         signer: &S,
         seed: &[u8; 32],
