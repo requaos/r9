@@ -19,7 +19,7 @@ Phase order is the owner's plan and overrides any order inferred from the source
 | 7 | Guide Phase 5 | | 15 | Guide Phase 8 |
 | 8 | SMP scale-out (owner, 2026-11-25) | | 16 | Final (Harvey retirement) |
 
-Structure note: the standard granularity band (4-6 phases) would compress this, but the owner's plan fixes the 16-phase structure. Phase 10 (Track P kernel devices) may run concurrently with Phases 6 and 7; Phases 11 and 12 wait for `libstd_r9`. Phases 10 to 12 are expected to split into many plans.
+Structure note: the standard granularity band (4-6 phases) would compress this, but the owner's plan fixes the 16-phase structure. Phase 10 (Track P kernel devices) may run concurrently with Phases 6 and 7; Phases 11 and 12 wait for `libstd_r9` (complete). The two **Parallel Tracks** below (`r9term` Android Terminal & Mesh Enrollment; Sovereign RBAC & `roads` Federated Identity) are decoupled userland/host workspaces that may also execute **in parallel** with Phases 6 Waves 2–4, 7–8, and 10–14 once their named Phase 6 Wave 1 prerequisites are landed. Phases 10 to 12 are expected to split into many plans.
 
 ## Milestones
 
@@ -434,6 +434,37 @@ Plans:
 **Plans**: TBD
 **Open questions**: The checklist was amended on 2026-11-25: the C compilers and classic APE are not ported, so they remain as carried bootstrap binaries and "zero Harvey C binaries" no longer applies to them; where r9 keeps those binaries once `vendor/harvey/` is removed is settled at planning. Note N4 (the composed gates are the main hidden dependency). Archiving the Harvey repository and any push need explicit owner approval.
 
+### Parallel Tracks (Decoupled — May Execute Concurrently With Core Kernel Phases)
+
+These tracks build on already-landed Phase 6 Wave 1 primitives (`crypto/src/{lane,noise_ik,cert}.rs`, `port/src/chan/`, `sys/src/libstd_r9/examples/{factotum,domctl,r9-9p}/`, `sys/src/lib/r9-nixcfg/`) and live in standalone host/userland workspaces (`tools/r9term/`, `sys/src/libstd_r9/examples/{domctl,enrollsrv,cpusrv,roadssrv}/`, `sys/src/lib/r9-rbac/`). They do **not** block and are **not** blocked by Phases 6 Waves 2–4, 7, 8, or 10–12 (except where a specific storage or GUI integration point is noted).
+
+#### Track M: Mobile Terminal (`r9term` Android) & Mesh Enrollment *(PARALLEL — Ready Now)*
+**Goal**: An Android terminal (`tools/r9term/`) enrolls into a `9P2000.aead` domain via camera QR (`R9QR1` / `EnrollBundle`), authenticates with 1-RTT `Noise_IKpsk2` + delegated `MeshCert` chain verification, performs single-socket `r9cpu` reverse-mount, and exports `/dev/draw` (`wgpu`), 3-button touch chords (`/dev/mouse`), audio, clipboard, and SAF storage to remote `cpu` nodes.
+**Parallelism & Dependencies**:
+- **Android client (`tools/r9term/` — `r9term-proto`, `r9term-draw`, `r9term-vfs`, `r9term-android-ffi`, Compose UI):** **Can execute in parallel immediately** (unblocked by Phase 6 Wave 1's landed `crypto/` + multi-lane `9P2000.aead` wire).
+- **Delegated chain verification (`crypto/src/cert.rs` `verify_chain` + `InlineAuthorityDir`) & `domctl invite` QR (`examples/domctl`):** **Can execute in parallel immediately** (`06-04` and `06-05` are already landed).
+- **Server daemons (`examples/enrollsrv`, `examples/cpusrv`):** **Can execute in parallel** with Phases 6 Waves 2–4, 7–8, and 10–12 once Phase 6 Wave 1's certified `Noise_IKpsk2` `#m`/`exportfs` path (`06-08`) is closed.
+**Specifications (`docs/`):**
+- [ ] `docs/r9term-android-plan.md` — `tools/r9term/` workspace, Camera2 QR scanner, `KeystoreFactotum`, Android SAF/audio/sensor VFS
+- [ ] `docs/cert-verify-chain-design.md` — Recursive `MeshCert::verify_chain`, group-mask attenuation, `InlineAuthorityDir`, ancestral CRL checks
+- [ ] `docs/domctl-qr-invite-design.md` — `domctl invite` (`--qr-utf8` & `--qr-draw`) zero-dep ISO/IEC 18004 QR encoder (`examples/domctl/`)
+- [ ] `docs/enrollsrv-claim-responder-design.md` — `enrollsrv` claim responder, one-time ticket redemption, `PENDING_POP` → `ACTIVE` Proof-of-Possession daemon (`examples/enrollsrv/`)
+- [ ] `docs/r9term-handshake-r9cpu-design.md` — 3-phase `r9cpu` single-socket role-inversion handshake (`r9term-proto/src/handshake.rs`)
+- [ ] `docs/cpusrv-r9cpu-daemon-design.md` — Server-side `cpusrv` reverse-mount session daemon over `#|` + `RFNOLEGACY` (`examples/cpusrv/`)
+- [ ] `docs/r9term-devdraw-wgpu-design.md` — `/dev/draw` binary opcode rasterizer + `wgpu` Android dirty-rect presenter
+- [ ] `docs/r9term-chord-design.md` — Multi-touch/stylus/chord-bar to Plan 9 49-byte `/dev/mouse` state machine
+
+#### Track R: Sovereign RBAC / Stacked ACLs & `roads` Federated Identity Fabric *(PARALLEL — Ready Now)*
+**Goal**: Decouple dynamic role/subtree authorization (`R9RBAC01` compiled losslessly from `/cfg/r9/rbac.nix` via `domctl rbac` + `QTLEASED` fleet push) from static `MeshCert`s, and enable polycentric internet/consortium federation (`roads` TLDs + `roadssrv` RFC 9591 FROST $k$-of-$n$ co-signed arbitrator with flat leaf issuance and pairwise unlinkable sub-certs).
+**Parallelism & Dependencies**:
+- **`r9-rbac` + `domctl rbac` (`sys/src/lib/r9-rbac/`, `sys/src/libstd_r9/examples/domctl/`):** **Can execute in parallel immediately** (`r9-nixcfg` at `sys/src/lib/r9-nixcfg/` and `domctl` at `examples/domctl/` are already landed); Fossil/VFS storage enforcement hooks wire into Phase 13 (`PERM-*`), and live `QTLEASED` policy push rides Phase 6 Wave 2 (`06-10`).
+- **`roads` & `roadssrv` (`sys/src/libstd_r9/examples/roadssrv/`):** **Can execute in parallel** with Phases 7–12 and 14 once `r9-rbac` and `enrollsrv`'s `R9EB1` / `PopProofRecord` contract are defined.
+**Specifications (`docs/`):**
+- [ ] `docs/r9-rbac-stacked-acl-spec.md` — `R9-RBAC-01` sovereign RBAC, stacked DAG inheritance, 16-bit subtree ACLs, zero-reconnect demotion
+- [ ] `docs/r9-domctl-rbac-design.md` — `R9-DOMCTL-RBAC-01` lossless `rnix`/`rowan` CST mutator, Kahn DAG compiler, `R9RBAC01` serializer (`examples/domctl/`)
+- [ ] `docs/r9-roads-federated-identity-spec.md` — `R9-ROADS-01` polycentric `roads` federation, Tier 0/1/2 capability amplification, flat leaf invariant
+- [ ] `docs/r9-roadssrv-daemon-design.md` — `R9-ROADSSRV-01` `roadssrv` RFC 9591 FROST $k$-of-$n$ co-signed arbitrator, anti-squatting `PENDING_POP`, pairwise vault (`examples/roadssrv/`)
+
 ## Progress
 
 **Execution Order:**
@@ -458,3 +489,5 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 0/TBD | Not started | - |
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
 | 16. Final - Harvey Retirement | v4.0 | 0/TBD | Not started | - |
+| Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; Android client, `cert::verify_chain` & `domctl invite` unblocked now by Phase 6 Wave 1) | - |
+| Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; `r9-rbac` & `domctl rbac` unblocked now; Fossil enforcement wires into Phase 13) | - |

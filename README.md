@@ -160,6 +160,10 @@ Run `cargo xtask help` or `cargo xtask <cmd> --help` for full option details.
 - [ ] **Phase 15 (Guide Phase 8):** Native `rustc`, `rust-lld` (ELF64 directly), vendored APEX + Clang, r9 builds r9
 - [ ] **Phase 16 (Final):** Deprecation checklist with Harvey absent, archive Harvey read-only
 
+### Parallel Tracks (Can Run Concurrently With Core Kernel Phases)
+- [ ] **Track M — Mobile Terminal (`r9term` Android) & Mesh Enrollment** *(unblocked now by Phase 6 Wave 1 `crypto/` + wire)*: `tools/r9term/` Android app (`wgpu` `/dev/draw`, touch-to-3-button chords, `r9cpu` reverse-mount, Camera2 QR onboarding), delegated `MeshCert::verify_chain`, `domctl invite` QR, `enrollsrv`, and `cpusrv` (`docs/r9term-*.md`, `docs/cert-verify-chain-design.md`, `docs/domctl-qr-invite-design.md`, `docs/enrollsrv-claim-responder-design.md`, `docs/cpusrv-r9cpu-daemon-design.md`)
+- [ ] **Track R — Sovereign RBAC / Stacked ACLs & `roads` Federation** *(unblocked now for `r9-rbac` / `domctl rbac`; Fossil hooks in Phase 13)*: `R9RBAC01` stacked role inheritance & lossless `rnix`/`rowan` CST mutator in `domctl rbac`, plus `roads` federated identity fabric and `roadssrv` RFC 9591 FROST co-signed arbitrator (`docs/r9-rbac-stacked-acl-spec.md`, `docs/r9-domctl-rbac-design.md`, `docs/r9-roads-federated-identity-spec.md`, `docs/r9-roadssrv-daemon-design.md`)
+
 ---
 
 ## Runtime Dependencies & Environment Contract
