@@ -30,6 +30,7 @@
 
 #![allow(dead_code)]
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -38,11 +39,13 @@ use crypto::key::Key;
 
 use crate::chan::msg::{self, Msg};
 use crate::chan::transport::{
-    Handshake, Role, Session, TransportConfig,
+    Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::chan::{self, wire, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
-use crate::devmnt::{Dialect, FactotumRpcChan, Mnt, MntIo, Negotiated};
+use crate::devmnt::{
+    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump,
+};
 use crate::fid::{FidEntry, FidTable, StatefulHandle};
 use crate::mcslock::{Lock, LockNode};
 use crate::smp::LockRank;
@@ -646,19 +649,33 @@ impl MntIo for LoopMntIo {
 // ---------------------------------------------------------------------------
 
 /// The client's sealed state: the real `Session`, the client-fid to
-/// server-handle map, and the tags awaiting a new-fid reply.
+/// server-handle map, the tags awaiting a new-fid reply, the raw link halves
+/// the live re-key pump drives, and the factotum seam for each exchange.
 pub(crate) struct ClientSealed {
     session: Lock<Session>,
     handles: Lock<Vec<(u32, [u8; 8])>>,
     pending: Lock<Vec<(u16, u32)>>,
+    raw_w: Arc<Lock<Box<dyn MntIo>>>,
+    raw_r: Arc<Lock<Box<dyn MntIo>>>,
+    exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
+    plain: Lock<VecDeque<u8>>,
 }
 
 impl ClientSealed {
-    fn new(session: Session) -> ClientSealed {
+    fn new(
+        session: Session,
+        exchange: Option<Box<dyn FactotumRpcChan>>,
+        raw_w: Arc<Lock<Box<dyn MntIo>>>,
+        raw_r: Arc<Lock<Box<dyn MntIo>>>,
+    ) -> ClientSealed {
         ClientSealed {
             session: Lock::new("aeadloop-client-session", session),
             handles: Lock::new("aeadloop-client-handles", Vec::new()),
             pending: Lock::new("aeadloop-client-pending", Vec::new()),
+            raw_w,
+            raw_r,
+            exchange: Lock::new("aeadloop-client-exchange", exchange),
+            plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
         }
     }
 
@@ -692,6 +709,109 @@ impl ClientSealed {
         } else {
             guard.push((fid, handle));
         }
+    }
+
+    /// Reconstruct the plaintext frame a base `Mnt` expects and record a
+    /// new-fid reply's server handle.  Shared by the ordinary reader and the
+    /// re-key pump (which must route ordinary replies, not drop them).
+    fn absorb_frame(&self, typ: u8, tag: u16, handle: [u8; 8], body: &[u8]) -> Result<Vec<u8>> {
+        if let Some(fid) = self.take_pending(tag) {
+            self.set_handle(fid, handle);
+        }
+        let message = msg::decode_body(typ, body)?;
+        let plain_body = plain_reply_body(&message)?;
+        let mut frame = Vec::with_capacity(7 + plain_body.len());
+        frame.extend_from_slice(&((7 + plain_body.len()) as u32).to_le_bytes());
+        frame.push(typ);
+        frame.extend_from_slice(&tag.to_le_bytes());
+        frame.extend_from_slice(&plain_body);
+        Ok(frame)
+    }
+
+    /// Read one sealed frame.  Re-key traffic is returned to the pump; an
+    /// ordinary reply is reconstructed and handed to `on_plain`.
+    fn read_rekey_message(
+        &self,
+        io: &mut dyn MntIo,
+        session: &mut Session,
+        msize: u32,
+        on_plain: &mut dyn FnMut(Vec<u8>),
+    ) -> Result<(u16, Msg)> {
+        loop {
+            let mut prefix = [0u8; 4];
+            read_exact(io, &mut prefix)?;
+            let len = session
+                .frame_len(&prefix)
+                .map_err(|_| "aeadloop: bad re-key reply length")?;
+            let mut packet = alloc::vec![0u8; len];
+            packet[..4].copy_from_slice(&prefix);
+            read_exact(io, &mut packet[4..])?;
+            let (typ, tag, handle, body) = {
+                let verified = match session.receive(&mut packet, NOW) {
+                    Ok(verified) => verified,
+                    Err(_) => {
+                        crate::println!("mesh: rekey client receive failed len={len}");
+                        return Err("aeadloop: re-key receive failed");
+                    }
+                };
+                let header = *verified.header();
+                (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
+            };
+            let message = msg::decode_body(typ, &body)?;
+            if is_rekey_traffic(tag, &message) {
+                return Ok((tag, message));
+            }
+            let frame = self.absorb_frame(typ, tag, handle, &body)?;
+            on_plain(frame);
+        }
+    }
+}
+
+impl RekeyPump for ClientSealed {
+    fn due(&self) -> bool {
+        let node = LockNode::new();
+        let due = self.session.lock(&node).rekey_due();
+        if !due {
+            return false;
+        }
+        self.exchange.lock(&node).is_some()
+    }
+
+    fn pump(&self, msize: u32, on_plain: &mut dyn FnMut(Vec<u8>)) -> Result<()> {
+        let node = LockNode::new();
+        let mut raw_w = self.raw_w.lock(&node);
+        let mut raw_r = self.raw_r.lock(&node);
+        let mut session = self.session.lock(&node);
+        let mut exchange_guard = self.exchange.lock(&node);
+        let Some(rpc) = exchange_guard.as_mut() else {
+            return Err("aeadloop: re-key without a factotum exchange");
+        };
+        let mut exchange = FactotumExchange::new(&mut **rpc, Role::Client);
+        let mut packets = session
+            .rekey_step(&mut exchange, None, NOW)
+            .map_err(|_| "aeadloop: re-key start refused")?;
+        loop {
+            for packet in &packets {
+                let written = raw_w.write_msg(packet)? as usize;
+                if written != packet.len() {
+                    return Err("aeadloop: short re-key write");
+                }
+            }
+            if !session.rekey_in_progress() {
+                break;
+            }
+            let (tag, message) =
+                self.read_rekey_message(&mut **raw_r, &mut session, msize, on_plain)?;
+            packets = session
+                .rekey_step(&mut exchange, Some(RekeyIncoming { tag, message: &message }), NOW)
+                .map_err(|_| "aeadloop: re-key step refused")?;
+            let mut extra = session
+                .rekey_step(&mut exchange, None, NOW)
+                .map_err(|_| "aeadloop: re-key marker refused")?;
+            packets.append(&mut extra);
+        }
+        crate::println!("mesh: rekey client generation={}", session.generation());
+        Ok(())
     }
 }
 
@@ -736,7 +856,7 @@ fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
 
 /// The plaintext-to-sealed write half the client `Mnt` sends through.
 pub(crate) struct SealedWriteIo {
-    inner: alloc::boxed::Box<dyn MntIo>,
+    inner: Arc<Lock<Box<dyn MntIo>>>,
     sealed: Arc<ClientSealed>,
 }
 
@@ -775,7 +895,11 @@ impl MntIo for SealedWriteIo {
         if let Some(newfid) = newfid {
             self.sealed.record_pending(tag, newfid);
         }
-        let written = self.inner.write_msg(&packet)? as usize;
+        let written = {
+            let node = LockNode::new();
+            let mut inner = self.inner.lock(&node);
+            inner.write_msg(&packet)? as usize
+        };
         if written != packet.len() {
             return Err("aeadloop: short sealed write on the loopback");
         }
@@ -789,9 +913,8 @@ impl MntIo for SealedWriteIo {
 
 /// The sealed-to-plaintext read half the client `Mnt` receives through.
 pub(crate) struct SealedReadIo {
-    inner: alloc::boxed::Box<dyn MntIo>,
+    inner: Arc<Lock<Box<dyn MntIo>>>,
     sealed: Arc<ClientSealed>,
-    plain: VecDeque<u8>,
 }
 
 impl SealedReadIo {
@@ -799,9 +922,10 @@ impl SealedReadIo {
     /// reconstructed plaintext 9P frame (recording a new-fid reply's handle).
     fn pull_one(&mut self) -> Result<()> {
         let mut prefix = [0u8; 4];
-        read_exact(&mut *self.inner, &mut prefix)?;
         let len = {
             let node = LockNode::new();
+            let mut inner = self.inner.lock(&node);
+            read_exact(&mut **inner, &mut prefix)?;
             let mut session = self.sealed.session.lock(&node);
             session
                 .frame_len(&prefix)
@@ -809,7 +933,11 @@ impl SealedReadIo {
         };
         let mut packet = alloc::vec![0u8; len];
         packet[..4].copy_from_slice(&prefix);
-        read_exact(&mut *self.inner, &mut packet[4..])?;
+        {
+            let node = LockNode::new();
+            let mut inner = self.inner.lock(&node);
+            read_exact(&mut **inner, &mut packet[4..])?;
+        }
         let (typ, tag, handle, body) = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
@@ -819,17 +947,9 @@ impl SealedReadIo {
             let header = *verified.header();
             (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
         };
-        if let Some(fid) = self.sealed.take_pending(tag) {
-            self.sealed.set_handle(fid, handle);
-        }
-        let message = msg::decode_body(typ, &body)?;
-        let plain_body = plain_reply_body(&message)?;
-        let mut frame = Vec::with_capacity(7 + plain_body.len());
-        frame.extend_from_slice(&((7 + plain_body.len()) as u32).to_le_bytes());
-        frame.push(typ);
-        frame.extend_from_slice(&tag.to_le_bytes());
-        frame.extend_from_slice(&plain_body);
-        self.plain.extend(frame);
+        let frame = self.sealed.absorb_frame(typ, tag, handle, &body)?;
+        let node = LockNode::new();
+        self.sealed.plain.lock(&node).extend(frame);
         Ok(())
     }
 }
@@ -840,14 +960,20 @@ impl MntIo for SealedReadIo {
     }
 
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
-        while self.plain.is_empty() {
-            self.pull_one()?;
+        loop {
+            let node = LockNode::new();
+            let mut plain = self.sealed.plain.lock(&node);
+            if plain.is_empty() {
+                drop(plain);
+                self.pull_one()?;
+                continue;
+            }
+            let n = plain.len().min(buf.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = plain.pop_front().unwrap_or(0);
+            }
+            return Ok(n as u64);
         }
-        let n = self.plain.len().min(buf.len());
-        for slot in buf.iter_mut().take(n) {
-            *slot = self.plain.pop_front().unwrap_or(0);
-        }
-        Ok(n as u64)
     }
 }
 
@@ -880,6 +1006,34 @@ impl Loopback {
 /// Finish a live `9P2000.aead` client mount over any two `MntIo` halves:
 /// negotiate, run the plain afid exchange, finish the Noise handshake with
 /// `secret`, and wrap the halves in the sealed adapters.  Shared by the
+/// Wrap the finished client session and the raw link halves in the sealed
+/// adapters and the live re-key pump.
+fn wrap_sealed(
+    session: Session,
+    exchange: Option<Box<dyn FactotumRpcChan>>,
+    raw_r: Box<dyn MntIo>,
+    raw_w: Box<dyn MntIo>,
+    msize: u32,
+) -> Arc<Mnt> {
+    let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
+    let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
+    let sealed = Arc::new(ClientSealed::new(
+        session,
+        exchange,
+        Arc::clone(&raw_w),
+        Arc::clone(&raw_r),
+    ));
+    let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
+        inner: Arc::clone(&raw_r),
+        sealed: Arc::clone(&sealed),
+    });
+    let sealed_w: Box<dyn MntIo> = Box::new(SealedWriteIo {
+        inner: Arc::clone(&raw_w),
+        sealed: Arc::clone(&sealed),
+    });
+    Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize, Some(sealed)))
+}
+
 /// gate-only loopback and the two-VM mesh dialer (`port/src/mesh.rs`).
 pub(crate) fn finish_mount(
     io_r: alloc::boxed::Box<dyn MntIo>,
@@ -903,15 +1057,7 @@ pub(crate) fn finish_mount(
     )?;
     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?)?;
     let session = handshake.finish(secret);
-    let sealed = Arc::new(ClientSealed::new(session));
-    let sealed_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(SealedReadIo {
-        inner: raw_r,
-        sealed: Arc::clone(&sealed),
-        plain: VecDeque::new(),
-    });
-    let sealed_w: alloc::boxed::Box<dyn MntIo> =
-        alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
-    Ok(Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize)))
+    Ok(wrap_sealed(session, None, raw_r, raw_w, msize))
 }
 
 /// Finish a live `9P2000.aead` client mount whose session secret comes from
@@ -923,7 +1069,7 @@ pub(crate) fn finish_mount_noise(
     io_r: alloc::boxed::Box<dyn MntIo>,
     io_w: alloc::boxed::Box<dyn MntIo>,
     offer: u32,
-    factotum: &mut dyn FactotumRpcChan,
+    mut factotum: Box<dyn FactotumRpcChan>,
 ) -> Result<Arc<Mnt>> {
     let negotiated = Mnt::negotiate_dialect(io_r, io_w, offer, Dialect::Aead)?;
     let Negotiated::Aead(handoff) = negotiated else {
@@ -940,15 +1086,7 @@ pub(crate) fn finish_mount_noise(
     factotum.exchange(&msg2).map_err(|_| "aead: factotum exchange refused")?;
     let secret = factotum.session_secret().map_err(|_| "aead: factotum secret refused")?;
     let session = handshake.finish(secret);
-    let sealed = Arc::new(ClientSealed::new(session));
-    let sealed_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(SealedReadIo {
-        inner: raw_r,
-        sealed: Arc::clone(&sealed),
-        plain: VecDeque::new(),
-    });
-    let sealed_w: alloc::boxed::Box<dyn MntIo> =
-        alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
-    Ok(Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize)))
+    Ok(wrap_sealed(session, Some(factotum), raw_r, raw_w, msize))
 }
 
 fn rread_data(frame: &[u8]) -> Result<Vec<u8>> {

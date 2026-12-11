@@ -1192,6 +1192,19 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-crl-a64";
           };
+          # The live in-band re-key leg: B's send threshold is lowered to 8,
+          # the mount/exec crosses it, and the gate asserts both ends' new
+          # generation while the session keeps serving.
+          boot-r9-mesh-two-vm-stream-rekey-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-stream-rekey-a64" ./nix/gates/mesh-two-vm-l2-a64.sh ''
+              export R9_MESH_VENUE=stream
+              export R9_MESH_REKEY_AFTER=8
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-rekey-a64";
+          };
         }
         # Plan 06-08 (DIST-15 Part B): the same certified gate on the
         # owner's socket_vmnet bridge.  macOS only — the daemon owns the

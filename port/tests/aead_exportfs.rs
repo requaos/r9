@@ -113,10 +113,11 @@ fn one_rpc(
     let mut packet = client
         .seal(typ, tag, [0u8; 8], &Exts::default(), &body(message), 0)
         .expect("the client seals");
-    let mut reply = server
-        .handle_packet(&mut packet, vfs, 0)
-        .expect("the server handles")
-        .expect("the server replies");
+    let mut factotum = MockFactotum;
+    let replies = server
+        .handle_packet(&mut packet, vfs, 0, &mut factotum)
+        .expect("the server handles");
+    let mut reply = replies.into_iter().next().expect("the server replies");
     let verified = client
         .open(Unverified::new(&mut reply, 8192).expect("the reply frames"), 0)
         .expect("the client opens the reply");
@@ -318,10 +319,11 @@ fn exportfs_noise_exchange_generates_the_session_secret() {
         .expect("client seals");
     let mut server_session = server_session.expect("server session");
     let mut vfs = SimpleVfs::new();
-    let mut reply = server_session
-        .handle_packet(&mut attach, &mut vfs, 0)
-        .expect("server handles")
-        .expect("server replies");
+    let mut factotum = MockFactotum;
+    let replies = server_session
+        .handle_packet(&mut attach, &mut vfs, 0, &mut factotum)
+        .expect("server handles");
+    let mut reply = replies.into_iter().next().expect("server replies");
     let verified = client_session
         .open(Unverified::new(&mut reply, 8192).expect("reply frames"), 0)
         .expect("client opens");

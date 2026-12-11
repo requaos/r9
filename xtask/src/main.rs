@@ -312,6 +312,9 @@ fn main() {
                     clap::arg!(--"stream-crl" "Run the revoked-client direction of the stream \
                                                gate: B's MeshCert is revoked and its mount must \
                                                be refused"),
+                    clap::arg!(--"stream-rekey" "Run the live in-band re-key direction: B's \
+                                                threshold is 8 and the mount/exec must continue \
+                                                across the new generation"),
                     clap::arg!(--"force-no-rio" "Exercise the failing direction: the rio assertion \
                                                  over a -G session, which must exit non-zero with \
                                                  GATE-FAIL rio-not-serving"),

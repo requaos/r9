@@ -504,6 +504,9 @@ impl FactotumRpcChan for FactotumRpc {
 
     fn begin(&mut self, role: Role) -> core::result::Result<Vec<u8>, MntAuthError> {
         self.role = role;
+        // A second `start` is a new exchange: the cached secret belongs to
+        // the previous one and must never be returned for the new transcript.
+        self.secret = None;
         let mut start = b"start proto=noise_ik role=".to_vec();
         start.extend_from_slice(if role == Role::Client { b"client" } else { b"server" });
         start.extend_from_slice(b" dom=");
@@ -643,14 +646,13 @@ fn serve_with(
                     Err(_) => return Ok(()),
                 };
                 crate::exportfs::stage(12);
-                let Some(reply) = session
-                    .handle_packet(&mut packet, &mut vfs, 0)
-                    .map_err(|_| "mesh: sealed handler failed")?
-                else {
-                    return Ok(());
-                };
+                let replies = session
+                    .handle_packet(&mut packet, &mut vfs, 0, factotum)
+                    .map_err(|_| "mesh: sealed handler failed")?;
                 crate::exportfs::stage(13);
-                write_frame(&mut *io_w, &reply)?;
+                for reply in &replies {
+                    write_frame(&mut *io_w, reply)?;
+                }
                 crate::exportfs::stage(14);
             }
         }
@@ -803,7 +805,7 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         AuthMode::Seam(secret) => crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?,
         AuthMode::Factotum { path, dom, node } => {
             let mut factotum = FactotumRpc::open(&path, &dom, &node)?;
-            crate::aead_loop::finish_mount_noise(io_r, io_w, 0, &mut factotum)?
+            crate::aead_loop::finish_mount_noise(io_r, io_w, 0, alloc::boxed::Box::new(factotum))?
         }
     };
     crate::namec::close_chan(&clone);

@@ -24,6 +24,8 @@ case "$R9_MESH_VENUE" in
     vmnet)
         if [ "$R9_MESH_EXPECT" = refused ]; then
             R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-crl-a64}"
+        elif [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-rekey-a64}"
         else
             R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-a64}"
         fi
@@ -31,6 +33,8 @@ case "$R9_MESH_VENUE" in
     stream)
         if [ "$R9_MESH_EXPECT" = refused ]; then
             R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-crl-a64}"
+        elif [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-rekey-a64}"
         else
             R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-a64}"
         fi
@@ -68,10 +72,11 @@ case "$R9_ACCEL" in
     *) err "R9_ACCEL=$R9_ACCEL: want hvf|tcg" ;;
 esac
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
+R9_APPEND_A="${R9_APPEND_A:-}"
+R9_APPEND_B="${R9_APPEND_B:-}"
 if [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
-    R9_APPEND="mesh_rekey_after=$R9_MESH_REKEY_AFTER"
+    R9_APPEND_B="mesh_rekey_after=$R9_MESH_REKEY_AFTER"
 fi
-R9_APPEND="${R9_APPEND:-}"
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/4: assembling image bootfs"
@@ -143,6 +148,9 @@ export R9_RUN_TAG
 # shellcheck disable=SC2329
 cleanup() {
     status=$?
+    if [ -n "${A_PID:-}" ]; then
+        kill "$A_PID" 2>/dev/null || true
+    fi
     pkill -f "[q]emu-system-aarch64.*${R9_RUN_TAG}" 2>/dev/null || true
     if [ "$R9_MESH_VENUE" = stream ]; then
         rm -f "$R9_MESH_SOCK"
@@ -151,14 +159,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-A_LOG="$R9_GATE_OUT/node.log"
-B_LOG="$A_LOG"
-rm -f "$A_LOG" "$B_LOG"
+A_LOG="$R9_GATE_OUT/node-a.log"
+B_LOG="$R9_GATE_OUT/node-b.log"
+R9_READY="$R9_GATE_OUT/ready"
+R9_STOP="$R9_GATE_OUT/stop"
+rm -f "$A_LOG" "$B_LOG" "$R9_READY" "$R9_STOP"
 
 echo "== step 3/4: Node A Noise exporter + Node B mount/exec ($R9_MESH_VENUE, $R9_ACCEL)"
 export R9_KERNEL="$KERNEL" R9_DTB="$DTB" R9_INITRD="$INITRD"
 export R9_QEMU R9_MACHINE="virt,gic-version=3" R9_CPU R9_ACCEL
-export R9_MESH_VENUE R9_MESH_EXPECT R9_APPEND
+export R9_MESH_VENUE R9_MESH_EXPECT R9_APPEND_A R9_APPEND_B
+export R9_READY R9_STOP
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/arm64/bin/hipconfig"
 export R9_RAMFS="/arm64/bin/ramfs"
@@ -176,15 +187,37 @@ export R9_A_MAC="52:54:00:09:00:01" R9_B_MAC="52:54:00:09:00:02"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG"
 
 echo "== step 4/4: the two-vm L2 driver"
+expect "$R9_ROOT/gates/mesh/two-vm-l2-a.expect" > "$R9_GATE_OUT/node-a.out" 2>&1 &
+A_PID=$!
+waited=0
+while [ ! -f "$R9_READY" ]; do
+    if ! kill -0 "$A_PID" 2>/dev/null; then
+        wait "$A_PID" 2>/dev/null || true
+        err "Node A exited before it announced (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
+    fi
+    sleep 1
+    waited=$((waited + 1))
+    [ "$waited" -lt 300 ] || err "Node A never announced (capture: $A_LOG)"
+done
 set +e
-expect "$R9_ROOT/gates/mesh/two-vm-l2.expect"
-RC=$?
+expect "$R9_ROOT/gates/mesh/two-vm-l2-b.expect" > "$R9_GATE_OUT/node-b.out" 2>&1
+RC_B=$?
+touch "$R9_STOP"
+wait "$A_PID"
+RC_A=$?
 set -e
 if [ "$R9_MESH_EXPECT" = refused ]; then
     LABEL="mesh-two-vm-$R9_MESH_VENUE-crl-a64"
+elif [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
+    LABEL="mesh-two-vm-$R9_MESH_VENUE-rekey-a64"
 else
     LABEL="mesh-two-vm-$R9_MESH_VENUE-a64"
 fi
-[ "$RC" -eq 0 ] || err "$LABEL FAILED (capture: $A_LOG)"
-echo "== $LABEL PASS ($R9_MESH_VENUE) — capture retained at $A_LOG"
+[ "$RC_A" -eq 0 ] || err "$LABEL: Node A failed (capture: $A_LOG, driver: $R9_GATE_OUT/node-a.out)"
+[ "$RC_B" -eq 0 ] || err "$LABEL: Node B failed (capture: $B_LOG, driver: $R9_GATE_OUT/node-b.out)"
+if [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
+    grep -q "mesh: rekey server generation=" "$A_LOG" \
+        || err "$LABEL: Node A never reported the server re-key generation"
+fi
+echo "== $LABEL PASS ($R9_MESH_VENUE) — captures retained at $A_LOG / $B_LOG"
 exit 0

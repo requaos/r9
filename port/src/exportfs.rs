@@ -22,8 +22,10 @@ use crypto::key::Key;
 
 use crate::chan::msg::{self, Msg};
 use crate::chan::tlv::Exts;
-use crate::chan::transport::{Handshake, Role, Session, TransportConfig};
-use crate::devmnt::{FactotumRpcChan, MntAuthError};
+use crate::chan::transport::{
+    Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
+};
+use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError};
 use crate::chan::wire::{self, Unverified};
 use crate::dat::Qid;
 
@@ -231,6 +233,7 @@ impl ServerBootstrapDriver {
                     session,
                     msize: self.msize,
                     fids: BTreeMap::new(),
+                    generation: 0,
                 });
                 Ok((reply, session, None))
             }
@@ -244,6 +247,7 @@ pub struct ExportSession {
     session: Session,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
+    generation: u32,
 }
 
 impl ExportSession {
@@ -253,12 +257,15 @@ impl ExportSession {
     }
 
     /// Open one sealed request, dispatch it to `vfs`, and seal the reply.
+    /// In-band re-key traffic goes to the session's exchange instead; it can
+    /// produce several sealed packets, so the return is a list.
     pub fn handle_packet(
         &mut self,
         packet: &mut [u8],
         vfs: &mut dyn ExportVfs,
         now: u64,
-    ) -> core::result::Result<Option<Vec<u8>>, MntAuthError> {
+        factotum: &mut dyn FactotumRpcChan,
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let verified = {
             let unverified = Unverified::new(packet, self.msize).map_err(|_| MntAuthError::Protocol)?;
             self.session.open(unverified, now).map_err(|_| MntAuthError::Protocol)?
@@ -270,16 +277,37 @@ impl ExportSession {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
+        if is_rekey_traffic(tag, &message) {
+            let mut exchange = FactotumExchange::new(factotum, Role::Server);
+            let mut replies = self
+                .session
+                .rekey_step(
+                    &mut exchange,
+                    Some(RekeyIncoming { tag, message: &message }),
+                    now,
+                )
+                .map_err(|_| MntAuthError::Protocol)?;
+            let mut extra = self
+                .session
+                .rekey_step(&mut exchange, None, now)
+                .map_err(|_| MntAuthError::Protocol)?;
+            replies.append(&mut extra);
+            if self.session.generation() > self.generation {
+                self.generation = self.session.generation();
+                crate::println!("mesh: rekey server generation={}", self.generation);
+            }
+            return Ok(replies);
+        }
         let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
             Ok(pair) => pair,
-            Err(ename) => return Ok(Some(self.seal_error(tag, handle, ename, now)?)),
+            Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
         let body = msg_body(&reply)?;
         let frame = self
             .session
             .seal(reply_type, tag, handle, &Exts::default(), &body, now)
             .map_err(|_| MntAuthError::Protocol)?;
-        Ok(Some(frame))
+        Ok(alloc::vec![frame])
     }
 
     fn seal_error(
@@ -428,10 +456,10 @@ pub fn serve_connection(
                     Ok(packet) => packet,
                     Err(_) => return Ok(()),
                 };
-                let Some(reply) = session.handle_packet(&mut packet, vfs, now)? else {
-                    return Ok(());
-                };
-                write_frame(&mut *io_w, &reply)?;
+                let replies = session.handle_packet(&mut packet, vfs, now, factotum)?;
+                for reply in &replies {
+                    write_frame(&mut *io_w, reply)?;
+                }
             }
         }
     }

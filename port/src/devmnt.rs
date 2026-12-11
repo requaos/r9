@@ -81,7 +81,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::Result;
-use crate::chan::transport::{Handshake, Session};
+use crate::chan::transport::{ExchangeStep, Handshake, Role, Session, SessionExchange};
 use crate::dat::{Chan, DEV_IP, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
 use crate::devpipe;
 use crate::errstr::Words;
@@ -368,6 +368,8 @@ pub struct Mnt {
     /// The negotiated version string (answered on re-version, the donor's
     /// c->mux replay in mntversion) — set-once, frozen.
     version: Vec<u8>,
+    /// The sealed session's live re-key pump (None for plain mounts).
+    rekey: Option<Arc<dyn RekeyPump>>,
     /// The session's device-instance id (the donor devmnt.c
     /// `c->devno = mntalloc.id++`): every chan this session mints carries
     /// it, making the mount-consult identity (dev, devno, qid.path —
@@ -679,9 +681,37 @@ impl Mnt {
         Ok(())
     }
 
+    /// Drive the sealed session's pending re-key before a new RPC queues.
+    /// The caller holds neither the reader nor the writer token here; the
+    /// pump takes both so no ordinary frame is read concurrently.
+    fn maybe_rekey(&self) -> Result<()> {
+        let Some(pump) = &self.rekey else { return Ok(()) };
+        if !pump.due() {
+            return Ok(());
+        }
+        loop {
+            let Some(_w) = self.io_w.enter() else {
+                contention_wait()?;
+                continue;
+            };
+            let Some(_r) = self.io_r.enter() else {
+                drop(_w);
+                contention_wait()?;
+                continue;
+            };
+            return pump.pump(self.msize, &mut |plain| {
+                let tag = u16::from_le_bytes([plain[5], plain[6]]);
+                if !self.route(plain, tag) {
+                    println!("devmnt: unexpected reply tag {tag} (dropped)");
+                }
+            });
+        }
+    }
+
     /// Queue the slot, send the T-message, and wait for the routed reply
     /// frame without validating `rtype` yet (shared by `rpc` and `walk`).
     fn transact_raw(&self, msg: &[u8], expect_tag: u16) -> Result<Vec<u8>> {
+        self.maybe_rekey()?;
         let slot = Arc::new(MntSlot::new(expect_tag));
         {
             let node = LockNode::new();
@@ -751,6 +781,7 @@ impl Mnt {
             callbacks: Lock::new("mntcallback", VecDeque::new()),
             msize,
             version,
+            rekey: None,
             id: {
                 let node = LockNode::new();
                 let mut g = NEXT_MNT_ID.lock(&node);
@@ -792,13 +823,16 @@ impl Mnt {
         io_r: alloc::boxed::Box<dyn MntIo>,
         io_w: alloc::boxed::Box<dyn MntIo>,
         msize: u32,
+        rekey: Option<Arc<dyn RekeyPump>>,
     ) -> Mnt {
-        Self::plain_session(
+        let mut mnt = Self::plain_session(
             MntIoBox(io_r),
             MntIoBox(io_w),
             msize,
             crate::chan::VERSION_AEAD.to_vec(),
-        )
+        );
+        mnt.rekey = rekey;
+        mnt
     }
 
     /// The dialect selection point (WIRE-12, D-23).
@@ -1253,6 +1287,61 @@ pub trait FactotumRpcChan {
     }
     /// The 32-byte session secret the exchange produced.
     fn session_secret(&mut self) -> core::result::Result<crypto::key::Key, MntAuthError>;
+}
+
+/// The live re-key pump a sealed `Mnt` drives when its send counter reaches
+/// the threshold.  The sealed adapter owns both raw halves, so the pump can
+/// exchange the control packets without the plain `Mnt` seeing them.
+pub trait RekeyPump: Send + Sync {
+    /// True when this session's send counter has reached the threshold and
+    /// no exchange is already in flight.
+    fn due(&self) -> bool;
+    /// Drive the exchange and its two cutovers to completion.  Ordinary
+    /// replies read while the exchange is in flight are handed to
+    /// `on_plain` (the `Mnt` tag router), never dropped.
+    fn pump(&self, msize: u32, on_plain: &mut dyn FnMut(Vec<u8>)) -> Result<()>;
+}
+
+/// The transport's re-key seam backed by a live factotum RPC.  One
+/// instance spans one exchange; the client calls it at `Rauth` and `Rread`,
+/// the server at `Twrite`.
+pub(crate) struct FactotumExchange<'a> {
+    rpc: &'a mut dyn FactotumRpcChan,
+    role: Role,
+    client_started: bool,
+}
+
+impl<'a> FactotumExchange<'a> {
+    pub(crate) fn new(rpc: &'a mut dyn FactotumRpcChan, role: Role) -> Self {
+        Self { rpc, role, client_started: false }
+    }
+}
+
+impl SessionExchange for FactotumExchange<'_> {
+    fn step(&mut self, incoming: &[u8], out: &mut Vec<u8>) -> crate::Result<ExchangeStep> {
+        let fail = |_| "mesh: factotum rekey refused";
+        match self.role {
+            Role::Client => {
+                if !self.client_started {
+                    self.client_started = true;
+                    let msg1 = self.rpc.begin(Role::Client).map_err(fail)?;
+                    out.extend_from_slice(&msg1);
+                    Ok(ExchangeStep::Continue)
+                } else {
+                    self.rpc.exchange(incoming).map_err(fail)?;
+                    let secret = self.rpc.session_secret().map_err(fail)?;
+                    Ok(ExchangeStep::Done(secret))
+                }
+            }
+            Role::Server => {
+                self.rpc.begin(Role::Server).map_err(fail)?;
+                let msg2 = self.rpc.exchange(incoming).map_err(fail)?;
+                let secret = self.rpc.session_secret().map_err(fail)?;
+                out.extend_from_slice(&msg2);
+                Ok(ExchangeStep::Done(secret))
+            }
+        }
+    }
 }
 
 /// The client half of the `9P2000.aead` bootstrap (DIST-15).

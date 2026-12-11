@@ -282,6 +282,7 @@ pub struct GateStep {
     vmnet: bool,
     stream: bool,
     stream_crl: bool,
+    stream_rekey: bool,
     force_no_rio: bool,
     serial_checks: Vec<String>,
     accel: Option<String>,
@@ -295,6 +296,7 @@ impl GateStep {
         let vmnet = matches.get_flag("vmnet");
         let stream = matches.get_flag("stream");
         let stream_crl = matches.get_flag("stream-crl");
+        let stream_rekey = matches.get_flag("stream-rekey");
         let force_no_rio = matches.get_flag("force-no-rio");
         let serial_checks = matches
             .get_many::<String>("serial-check")
@@ -308,7 +310,18 @@ impl GateStep {
             .or_else(|| env::var("R9_ACCEL").ok())
             .filter(|value| !value.trim().is_empty());
         let verbose = matches.get_flag("verbose");
-        Self { arch, full, vmnet, stream, stream_crl, force_no_rio, serial_checks, accel, verbose }
+        Self {
+            arch,
+            full,
+            vmnet,
+            stream,
+            stream_crl,
+            stream_rekey,
+            force_no_rio,
+            serial_checks,
+            accel,
+            verbose,
+        }
     }
 
     pub fn run(self) -> Result<()> {
@@ -323,6 +336,9 @@ impl GateStep {
         }
         if self.stream_crl {
             return self.run_mesh("stream-crl", "boot-r9-mesh-two-vm-stream-crl-a64", false);
+        }
+        if self.stream_rekey {
+            return self.run_mesh("stream-rekey", "boot-r9-mesh-two-vm-stream-rekey-a64", false);
         }
         if self.full {
             return self.run_full();

@@ -1314,6 +1314,21 @@ impl Session {
     /// are waiting for a marker, no request is outstanding, both pending slots
     /// are empty and no acknowledgement deadline is outstanding; a later
     /// threshold crossing then starts another exchange (WR-01).
+    /// The generation the session's keys currently belong to.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// True while an exchange, its markers, or an acknowledgement is still
+    /// outstanding.  The live pump uses this to know when to stop reading.
+    pub fn rekey_in_progress(&self) -> bool {
+        self.rekey.active
+            || self.rekey.ready
+            || self.rekey.request_sent
+            || self.rekey.pending[0].is_some()
+            || self.rekey.pending[1].is_some()
+    }
+
     pub fn rekey_due(&self) -> bool {
         !self.send.is_closed()
             && !self.rekey.active
