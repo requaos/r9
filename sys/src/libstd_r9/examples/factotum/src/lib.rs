@@ -561,7 +561,8 @@ mod tests {
 #[cfg(test)]
 mod noise_ik_tests {
     use crypto::cert::{
-        CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, hash_auth_domain,
+        CertFlags, DalekEd25519, Ed25519Signer, MESH_CERT_VERSION, MeshCert, RoaringSet,
+        SignedCrlHeader, hash_auth_domain,
     };
     use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
 
@@ -578,11 +579,12 @@ mod noise_ik_tests {
 
     struct MeshEnv {
         rng: u32,
+        files: std::collections::HashMap<String, Vec<u8>>,
     }
 
     impl MeshEnv {
         fn new() -> MeshEnv {
-            MeshEnv { rng: 0x1234_5678 }
+            MeshEnv { rng: 0x1234_5678, files: std::collections::HashMap::new() }
         }
     }
 
@@ -609,6 +611,9 @@ mod noise_ik_tests {
         }
         fn now_secs(&self) -> u32 {
             1
+        }
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+            self.files.get(path).cloned().ok_or_else(|| format!("{path}: not found"))
         }
     }
 
@@ -800,13 +805,9 @@ mod noise_ik_tests {
         );
     }
 
-    #[test]
-    fn factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl() {
-        let mut ctx = Ctx::new();
-        add_mesh_keys(&mut ctx);
-        // The client's certificate serial 9 is revoked inline (the same
-        // RoaringSet the file form decodes).
-        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} serials=9 floor=0"));
+    /// Drive the Noise client/server RPC through Msg1 and return the
+    /// server's reply text (the CRL refusal rides here).
+    fn noise_server_refusal(ctx: &mut Ctx) -> String {
         let mut client = FsState::new("glenda".to_string());
         let mut server = FsState::new("glenda".to_string());
         assert_eq!(
@@ -832,10 +833,51 @@ mod noise_ik_tests {
         let mut write1 = b"write ".to_vec();
         write1.extend_from_slice(&msg1);
         let reply = ctx.rpc(&mut server, &write1);
-        let text = String::from_utf8_lossy(&reply);
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[test]
+    fn factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        // The client's certificate serial 9 is revoked inline (the same
+        // RoaringSet the file form decodes).
+        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} serials=9 floor=0"));
+        let text = noise_server_refusal(&mut ctx);
         assert!(
             text.contains("peer certificate refused") && text.contains("RevokedSerial(9)"),
             "the CRL revokes the client certificate: {text}"
+        );
+    }
+
+    #[test]
+    fn factotum_noise_ik_loads_a_signed_crl_file_and_revokes() {
+        let mut ctx = Ctx::new();
+        add_mesh_keys(&mut ctx);
+        // The exact bytes `domctl pack-crl` writes: a signed 144-byte
+        // header followed by the two Roaring bodies.
+        let serials = RoaringSet::from_values([9u32]).to_bytes();
+        let uids = RoaringSet::from_values([]).to_bytes();
+        let header = SignedCrlHeader::sign(
+            &DalekEd25519,
+            &AUTHORITY_SEED,
+            1,
+            2,
+            0,
+            &hash_auth_domain(DOM),
+            &serials,
+            &uids,
+        );
+        let mut raw = header.to_bytes().to_vec();
+        raw.extend_from_slice(&serials);
+        raw.extend_from_slice(&uids);
+        let path = "/n/dom/example.dom/revoked.roar";
+        ctx.env.files.insert(path.to_string(), raw);
+        ctx.ctl(&format!("key proto=mesh_crl dom={DOM} path={path}"));
+        let text = noise_server_refusal(&mut ctx);
+        assert!(
+            text.contains("peer certificate refused") && text.contains("RevokedSerial(9)"),
+            "the signed CRL file revokes the client certificate: {text}"
         );
     }
 }
