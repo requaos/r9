@@ -135,3 +135,14 @@ in CI) passes under HVF and TCG and asserts both generation advances
 while the mount/ELF64 continue.  The two-VM driver is split into A/B
 expect processes for clean per-guest logs.  `DIST-15` is eligible to
 tick after the x86_64 CI leg and the owner's review.
+
+---
+
+## Post-stop note 5 (2026-12-11) — three-host vde chain
+
+The second L2 venue is in (`37487974`): A exports to B, B re-exports to
+C, and C executes B's ELF64 over an unprivileged `vde_switch`.  The
+`boot-r9-mesh-three-vm-vde-a64` app, its TCG CI job and
+`cargo xtask gate --three-vm-vde` are green under HVF and TCG.  This
+sits beside the QEMU `stream` venue, so both L2 setups now have live
+coverage.

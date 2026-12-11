@@ -191,3 +191,28 @@ logs (Expect's `log_file` is process-global).  The gate now runs
 over `two-vm-l2-common.tcl`; A writes a ready file, B waits for it, and
 the wrapper touches the stop file after B exits.  This made the live
 re-key's client-side failure visible and is the certified shape.
+
+## Three-host vde chain (2026-12-11, `37487974`)
+
+The second L2 venue is an unprivileged `vde_switch` rather than QEMU
+`stream`.  The first shape tried two concurrent exporters on A; the
+`#I` TCP conv pool (16) and a half-open exporter session made the third
+guest fail with `no free devices`.  The certified shape is a chain:
+
+- A exports its bootfs on `169.254.9.1:564`.
+- B mounts A at `/tmp`, runs A's `rhello`, then re-exports **B's** bootfs
+  on `169.254.9.2:565`.
+- C mounts B at `/tmp` and runs B's `rhello`.
+
+B's feed holds both `mesh_id role=client` (for A) and
+`mesh_id role=server` (for C), plus peer entries for A and the domain
+PSK; C's feed holds B's peer entry.  No session has to be torn down
+between hosts, so the vde switch, the three link-local addresses, and
+both Noise servers stay live for the whole check.
+
+The driver reuses the generic client script; the wrapper generates the
+third identity, starts `vde_switch -x -d` on a private ctl directory,
+runs A, B (chain exporter) and C, and kills the switch in the EXIT trap.
+`boot-r9-mesh-three-vm-vde-a64` and
+`cargo xtask gate --three-vm-vde` carry it; HVF and TCG both pass with
+B executing A's ELF64 and C executing B's ELF64.

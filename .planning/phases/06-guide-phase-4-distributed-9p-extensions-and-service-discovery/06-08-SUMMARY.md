@@ -6,8 +6,9 @@ over the owner's `socket_vmnet` bridge with the factotum
 slirp hostfwd); A's factotum performs the Noise/MeshCert exchange, B
 mounts the sealed tree, and the remote ELF64 runs.  The live in-band
 re-key now fires at a lowered threshold and both ends advance generation
-while the mount/ELF64 continue.  The fixed-seam slirp gate remains
-green.  `DIST-15` stays unticked pending the x86_64 CI leg and the
+while the mount/ELF64 continue.  A three-host vde chain adds a second
+L2 venue: A serves B, B re-exports to C, and C executes B's ELF64.  The
+fixed-seam slirp gate remains green.  `DIST-15` stays unticked pending the x86_64 CI leg and the
 owner's review.
 
 The original Twrite hang was a kernel-stack overrun from the ~2 KiB
@@ -54,6 +55,10 @@ it.  The certified path then exposed a second one in
     `SessionExchange`, the client pump over both raw halves, server
     dispatch of the multi-packet exchange, the cached-secret reset, the
     A/B two-process driver, and the stream-rekey app/CI/xtask leg.
+13. `37487974` — **the three-host vde chain**: A→B→C over an
+    unprivileged `vde_switch`; generic B/C client script, B's server
+    identity and C's peer feed, the `boot-r9-mesh-three-vm-vde-a64`
+    app/CI job, and `cargo xtask gate --three-vm-vde`.
 
 ## The gates
 
@@ -158,6 +163,23 @@ sealed mount/ELF64 still pass.  The app is
 under explicit TCG, and the local entry point is
 `cargo xtask gate --stream-rekey`.
 
+### Three-host vde chain
+
+The second L2 venue is an unprivileged `vde_switch` (from `pkgs.vde2`),
+started daemonized on a private control directory and killed by the EXIT
+trap.  The chain is:
+
+- A exports its bootfs on `169.254.9.1:564`;
+- B mounts A at `/tmp`, executes A's `rhello`, then re-exports **its own**
+  bootfs on `169.254.9.2:565`;
+- C mounts B at `/tmp` and executes B's `rhello`.
+
+B's feed carries both the client identity for A and a server identity
+for C, plus peer entries for A and the domain PSK; C's feed carries the
+peer entry for B.  The app is `boot-r9-mesh-three-vm-vde-a64`, the CI
+job is the same name under explicit TCG, and the local entry point is
+`cargo xtask gate --three-vm-vde`.
+
 ## Verification
 
 | Check | Result |
@@ -176,6 +198,8 @@ under explicit TCG, and the local entry point is
 | `boot-r9-mesh-two-vm-stream-a64` (TCG) | **PASS** — positive CI-shaped run, pid 36 |
 | `cargo xtask gate --stream-rekey --accel hvf` | **PASS** — `GATE PASS stream-rekey aarch64` |
 | `boot-r9-mesh-two-vm-stream-rekey-a64` (HVF/TCG) | **PASS** — boot switch, both generations, mount/exec pid 36 |
+| `boot-r9-mesh-three-vm-vde-a64` (HVF/TCG) | **PASS** — A→B→C chain; B executes A's ELF64, C executes B's ELF64 |
+| `cargo xtask gate --three-vm-vde --accel hvf` | **PASS** — `GATE PASS three-vm-vde aarch64` |
 | `cargo xtask test` | 1,969 passed, 0 failed, 4 ignored |
 | `cargo xtask test-9p` | 24 legs / 350 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
@@ -192,8 +216,8 @@ under explicit TCG, and the local entry point is
   path, the inline-CRL fail-closed direction, and the live re-key.
   The signed-CRL file form is the host pin above.
 - `DIST-15` is now eligible to tick once the x86_64 CI leg is green and
-  the owner reviews this stop; the a64 legs (positive, CRL, rekey) are
-  all green under HVF and TCG.
+  the owner reviews this stop; the a64 legs (positive, CRL, rekey, and
+  the three-host vde chain) are all green under HVF and TCG.
 - The legacy gateway's live interop and the x86_64 gates are CI tasks.
 
 ## Owner Stop 1
