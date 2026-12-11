@@ -1,0 +1,19 @@
+[package]
+name = "domctl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run via `cargo xtask test-user`; the r9 ELF64 binary
+# builds via `cargo xtask std --arch <arch> --program domctl`.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
