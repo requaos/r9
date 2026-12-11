@@ -1803,7 +1803,7 @@ There is no `unsafe fn`, `unsafe impl`, `unsafe extern` block or test-only
 
 ### Third-party dependency record (D-10 discretion item)
 
-`crypto/` wraps six pinned crates.io crates and `ds/` takes one dev-dependency
+`crypto/` wraps eight pinned crates.io crates and `ds/` takes one dev-dependency
 oracle; every one of them is compiled from upstream sources that contain
 `unsafe` of their own.  **Upstream sites are not enumerated or audited here**:
 the r9 contract governs r9's own code, and the pins, the committed `Cargo.lock`
@@ -1825,6 +1825,8 @@ pins, one provenance comment each in `crypto/Cargo.toml`):
 | `chacha20` | `=0.10.2` | `cipher` | yes — NEON/AVX2/SSE2 backends | 66 |
 | `blake3` | `=1.8.7` | `pure`, `no_sse2`, `no_sse41`, `no_avx2`, `no_avx512`, `no_neon` | yes — SIMD intrinsics and C/assembly backends | 238 |
 | `zeroize` | `=1.9.2` | none | yes — the volatile-write primitive | 21 |
+| `x25519-dalek` | `=2.0.1` | `static_secrets`, `zeroize` (no default features) | no in `src/` | 0 |
+| `ed25519-dalek` | `=2.1.1` | `zeroize` (no default features) | yes | 4 |
 
 Transitive crates the six above bring into `Cargo.lock` (version only; r9 sets
 no feature on any of them):
@@ -1848,6 +1850,13 @@ no feature on any of them):
 | `cc` | `1.11.3` | yes — `blake3`'s build dependency | 36 |
 | `shlex` | `2.0.1` | yes — `cc`'s dependency | 7 |
 | `find-msvc-tools` | `0.1.15` | yes — `cc`'s dependency | 55 |
+| `curve25519-dalek` | `4.1.3` | yes — field arithmetic and the serial backend | 37 |
+| `curve25519-dalek-derive` | `0.1.1` | no — a proc-macro build dependency | 0 |
+| `ed25519` | `2.2.3` | no | 0 |
+| `fiat-crypto` | `0.2.9` | no — the fiat field implementation | 0 |
+| `subtle` | `2.6.1` | yes — constant-time choice | 2 |
+| `rand_core` | `0.6.4` | yes — `x25519-dalek`'s static-secret helper | 2 |
+| `cpufeatures` | `0.2.17` | yes — CPUID / `mrs` feature detection | 11 |
 
 `roaring =0.11.5` is a **dev-dependency of `ds/` only**: it is a test oracle,
 it never links into a kernel, and it never reaches a `cargo build` or a

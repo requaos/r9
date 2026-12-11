@@ -83,6 +83,34 @@ blake3 = { version = "=1.8.7", default-features = false, features = [
 # Deliberately off: the default "alloc", "std" and "zeroize_derive" features.
 zeroize = { version = "=1.9.2", default-features = false }
 
+
+# X25519 Diffie-Hellman for the Noise_IKpsk2 handshake (DIST-14, plan 06-04).
+# Exact pin, no_std, static secrets and zeroizing key material.  The curve
+# backend is forced to the pure-Rust fiat arithmetic below so the soft-float
+# kernel targets emit no FP/SIMD instructions: curve25519-dalek's serial
+# integer backend is the default with no SIMD feature enabled.
+# Provenance: 2.0.1 pinned 2026-12-10 for lib/x86_64-unknown-none-elf.json and
+# lib/aarch64-unknown-none-elf.json with exactly this feature set.
+x25519-dalek = { version = "=2.0.1", default-features = false, features = [
+    "static_secrets",
+    "zeroize",
+] }
+
+# Ed25519 strict verification and signing for MeshCert and the signed CRL
+# envelope (DIST-14, plan 06-04).  Exact pin, no_std; the caller supplies
+# seeds, so no rand_core or getrandom feature is enabled.
+# Provenance: 2.1.1 pinned 2026-12-10 for lib/x86_64-unknown-none-elf.json and
+# lib/aarch64-unknown-none-elf.json with exactly this feature set.
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = [
+    "zeroize",
+] }
+
+
+# Pin the curve arithmetic below the 4.1.3 target-specific proc-macro
+# dependency (which the pinned Cargo's cross resolver mishandles); 4.1.2 is
+# the serial integer backend and has no SIMD/derive dependency.
+curve25519-dalek = { version = "=4.1.2", default-features = false }
+
 # Opt into the workspace clippy lints (undocumented_unsafe_blocks
 # = deny).  crypto/ itself contains no unsafe (D-10); the opt-in keeps the
 # contract uniform with port/ and ds/.

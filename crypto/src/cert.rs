@@ -1,0 +1,642 @@
+//! cert — the 152-byte Ed25519 `MeshCert`, the 144-byte `SignedCrlHeader` and
+//! the CRL lookup traits (DIST-14, `docs/meshcerts_roaringbitmap_crl_integration.md`
+//! §§1–2).
+//!
+//! Every structure is fixed-layout with `align == 1`: no ASN.1, no DER and no
+//! variable-length parsing.  Domain names are hashed to 16 bytes, a
+//! certificate carries a dense `u32` serial and a `u32` principal so a Roaring
+//! bitmap revocation set can answer in O(1), and the CRL envelope carries a
+//! strictly monotonic `crl_seq` for anti-rollback.
+//!
+//! Signatures are Ed25519 over `domain_sep || TBS`.  The backend is the pinned
+//! `ed25519-dalek` behind the [`Ed25519Verifier`]/[`Ed25519Signer`] traits, so
+//! callers never name the crate (Phase 3 D-18).  The CRL body's BLAKE3 digest
+//! and the certificate's NodeId are pure `crypto` functions.
+
+use zeroize::Zeroizing;
+
+use crate::mac::Blake3;
+use crate::noise_ik::node_id_from_pubkey;
+
+/// Certificate format version.
+pub const MESH_CERT_VERSION: u8 = 1;
+/// The signed body length: 88 bytes.
+pub const MESH_CERT_TBS_LEN: usize = 88;
+/// The whole certificate: 88-byte body + 64-byte Ed25519 signature.
+pub const MESH_CERT_LEN: usize = 152;
+
+/// The CRL envelope's magic.
+pub const SIGNED_CRL_MAGIC: [u8; 4] = *b"R9CR";
+/// The CRL envelope's version.
+pub const SIGNED_CRL_VERSION: u8 = 1;
+/// The signed CRL body length: 80 bytes.
+pub const SIGNED_CRL_TBS_LEN: usize = 80;
+/// The whole signed CRL header: 80-byte body + 64-byte signature.
+pub const SIGNED_CRL_HDR_LEN: usize = 144;
+
+/// The certificate signature domain separator.
+pub const CERT_SIGN_DOMAIN: &[u8] = b"r9 mesh cert sig";
+/// The CRL signature domain separator.
+pub const CRL_SIGN_DOMAIN: &[u8] = b"r9 mesh crl sig";
+/// The auth-domain hash domain separator.
+pub const AUTHDOM_HASH_DOMAIN: &[u8] = b"r9 mesh authdom";
+
+/// Certificate role flags.
+pub struct CertFlags;
+impl CertFlags {
+    /// Uncertified static/pinned mode.
+    pub const NONE: u8 = 0x00;
+    /// Authorized to terminate or initiate node channels.
+    pub const NODE: u8 = 0x01;
+    /// Carries a user principal and groups mask.
+    pub const USER: u8 = 0x02;
+    /// Permitted to sign sub-certificates and CRLs.
+    pub const AUTHORITY: u8 = 0x04;
+}
+
+/// Strict Ed25519 verification over `domain_sep || msg`.
+pub trait Ed25519Verifier {
+    /// Verify `signature` under `pubkey`; the implementation must reject
+    /// non-canonical `S` and small-order `R` (RFC 8032 / ZIP-215).
+    fn verify_strict(
+        &self,
+        pubkey: &[u8; 32],
+        domain_sep: &[u8],
+        msg: &[u8],
+        signature: &[u8; 64],
+    ) -> bool;
+}
+
+/// Ed25519 signing for the offline authority tools (`domctl`, plan 06-05).
+pub trait Ed25519Signer {
+    /// The public key for a 32-byte Ed25519 seed.
+    fn pubkey_from_seed(&self, seed: &[u8; 32]) -> [u8; 32];
+    /// Sign `domain_sep || msg` under a 32-byte seed.
+    fn sign(&self, seed: &[u8; 32], domain_sep: &[u8], msg: &[u8]) -> [u8; 64];
+}
+
+/// The O(1) revocation queries a verified CRL answers.
+pub trait CrlChecker {
+    /// The CRL's emergency epoch floor: a certificate older than this is
+    /// refused.
+    fn min_valid_epoch(&self) -> u16;
+    /// Whether a certificate serial is revoked.
+    fn is_serial_revoked(&self, serial_id: u32) -> bool;
+    /// Whether a principal UID is revoked.
+    fn is_principal_revoked(&self, principal_uid: u32) -> bool;
+}
+
+/// An empty CRL: nothing revoked, epoch floor 0.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoRevocations;
+
+impl CrlChecker for NoRevocations {
+    fn min_valid_epoch(&self) -> u16 {
+        0
+    }
+    fn is_serial_revoked(&self, _serial_id: u32) -> bool {
+        false
+    }
+    fn is_principal_revoked(&self, _principal_uid: u32) -> bool {
+        false
+    }
+}
+
+/// The certificate and CRL refusals.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CertError {
+    /// The input is shorter than the fixed layout.
+    Truncated,
+    /// A version other than [`MESH_CERT_VERSION`].
+    UnsupportedVersion(u8),
+    /// The certificate's domain hash is not the expected one.
+    DomainMismatch,
+    /// The issuer key id is not in the local authority set.
+    UnknownIssuerKey(u16),
+    /// The Ed25519 signature did not verify.
+    SignatureInvalid,
+    /// The certificate is not yet inside its validity window.
+    NotYetValid { current: u16, valid_from: u16 },
+    /// The certificate is past its expiry.
+    Expired { current: u16, expires: u16 },
+    /// The certificate predates the CRL's epoch floor.
+    BelowCrlEpochFloor { cert_epoch: u16, floor: u16 },
+    /// A required role bit is absent.
+    MissingRequiredRole(u8),
+    /// The Noise static X25519 key is not the certificate's bound key.
+    PublicKeyMismatch,
+    /// The certificate's NodeId is not derived from its X25519 key.
+    NodeIdMismatch,
+    /// The certificate serial is revoked.
+    RevokedSerial(u32),
+    /// The principal UID is revoked.
+    RevokedPrincipal(u32),
+    /// The CRL magic, version or reserved bytes are wrong.
+    CrlMagicOrVersionInvalid,
+    /// The CRL sequence is older than the accepted one.
+    CrlStaleSequence { incoming: u64, current: u64 },
+    /// The CRL body's BLAKE3 digest does not match the header.
+    CrlBodyDigestMismatch,
+}
+
+/// `BLAKE3_128("r9 mesh authdom" || domain)`.
+pub fn hash_auth_domain(domain: &str) -> [u8; 16] {
+    let mut hasher = Blake3::new();
+    hasher.update(AUTHDOM_HASH_DOMAIN);
+    hasher.update(domain.as_bytes());
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// The 152-byte fixed-layout Ed25519 certificate.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MeshCert {
+    /// 0: format version (1), or 0 for an empty slot.
+    pub version: u8,
+    /// 1: [`CertFlags`] bitmask.
+    pub cert_flags: u8,
+    /// 2..4: inclusive start epoch.
+    pub valid_from_epoch_le: [u8; 2],
+    /// 4..6: inclusive expiry epoch.
+    pub expires_epoch_le: [u8; 2],
+    /// 6..8: the active Domain Authority Ed25519 key id.
+    pub issuer_key_id_le: [u8; 2],
+    /// 8..12: dense `u32` certificate serial for the Roaring CRL.
+    pub serial_id_le: [u8; 4],
+    /// 12..16: the principal UID, mapped to `client_id`.
+    pub principal_uid_le: [u8; 4],
+    /// 16..24: 64-bit volume / group ACL mask.
+    pub groups_mask_le: [u8; 8],
+    /// 24..40: `BLAKE3_128("r9 mesh authdom" || domain)`.
+    pub domain_hash: [u8; 16],
+    /// 40..56: `BLAKE3_128("r9 mesh node id" || static_x25519_pub)`.
+    pub node_id: [u8; 16],
+    /// 56..88: the bound Noise_IK X25519 static public key.
+    pub static_x25519_pub: [u8; 32],
+    /// 88..152: the Ed25519 signature over bytes 0..88.
+    pub signature: [u8; 64],
+}
+
+const _: () = assert!(core::mem::size_of::<MeshCert>() == MESH_CERT_LEN);
+const _: () = assert!(core::mem::align_of::<MeshCert>() == 1);
+
+impl MeshCert {
+    /// The all-zero empty slot.
+    pub const fn empty() -> MeshCert {
+        MeshCert {
+            version: 0,
+            cert_flags: CertFlags::NONE,
+            valid_from_epoch_le: [0; 2],
+            expires_epoch_le: [0; 2],
+            issuer_key_id_le: [0; 2],
+            serial_id_le: [0; 4],
+            principal_uid_le: [0; 4],
+            groups_mask_le: [0; 8],
+            domain_hash: [0; 16],
+            node_id: [0; 16],
+            static_x25519_pub: [0; 32],
+            signature: [0; 64],
+        }
+    }
+
+    /// Whether this is the empty slot.
+    pub const fn is_empty(&self) -> bool {
+        self.version == 0 && self.cert_flags == CertFlags::NONE
+    }
+
+    /// The inclusive start epoch.
+    pub fn valid_from_epoch(&self) -> u16 {
+        u16::from_le_bytes(self.valid_from_epoch_le)
+    }
+    /// The inclusive expiry epoch.
+    pub fn expires_epoch(&self) -> u16 {
+        u16::from_le_bytes(self.expires_epoch_le)
+    }
+    /// The issuer key id.
+    pub fn issuer_key_id(&self) -> u16 {
+        u16::from_le_bytes(self.issuer_key_id_le)
+    }
+    /// The certificate serial.
+    pub fn serial_id(&self) -> u32 {
+        u32::from_le_bytes(self.serial_id_le)
+    }
+    /// The principal UID.
+    pub fn principal_uid(&self) -> u32 {
+        u32::from_le_bytes(self.principal_uid_le)
+    }
+    /// The groups mask.
+    pub fn groups_mask(&self) -> u64 {
+        u64::from_le_bytes(self.groups_mask_le)
+    }
+
+    /// The 88-byte signed body.
+    pub fn tbs_bytes(&self) -> [u8; MESH_CERT_TBS_LEN] {
+        let mut out = [0u8; MESH_CERT_TBS_LEN];
+        out[0] = self.version;
+        out[1] = self.cert_flags;
+        out[2..4].copy_from_slice(&self.valid_from_epoch_le);
+        out[4..6].copy_from_slice(&self.expires_epoch_le);
+        out[6..8].copy_from_slice(&self.issuer_key_id_le);
+        out[8..12].copy_from_slice(&self.serial_id_le);
+        out[12..16].copy_from_slice(&self.principal_uid_le);
+        out[16..24].copy_from_slice(&self.groups_mask_le);
+        out[24..40].copy_from_slice(&self.domain_hash);
+        out[40..56].copy_from_slice(&self.node_id);
+        out[56..88].copy_from_slice(&self.static_x25519_pub);
+        out
+    }
+
+    /// Sign the body in place with an authority seed.
+    pub fn sign_in_place<S: Ed25519Signer>(&mut self, signer: &S, authority_seed: &[u8; 32]) {
+        let tbs = self.tbs_bytes();
+        self.signature = signer.sign(authority_seed, CERT_SIGN_DOMAIN, &tbs);
+    }
+
+    /// The 152-byte wire form.
+    pub fn to_bytes(&self) -> [u8; MESH_CERT_LEN] {
+        let mut out = [0u8; MESH_CERT_LEN];
+        out[0..MESH_CERT_TBS_LEN].copy_from_slice(&self.tbs_bytes());
+        out[MESH_CERT_TBS_LEN..MESH_CERT_LEN].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// Decode the 152-byte wire form.
+    pub fn from_bytes(buf: &[u8]) -> Result<MeshCert, CertError> {
+        if buf.len() < MESH_CERT_LEN {
+            return Err(CertError::Truncated);
+        }
+        let mut cert = MeshCert::empty();
+        cert.version = buf[0];
+        cert.cert_flags = buf[1];
+        cert.valid_from_epoch_le.copy_from_slice(&buf[2..4]);
+        cert.expires_epoch_le.copy_from_slice(&buf[4..6]);
+        cert.issuer_key_id_le.copy_from_slice(&buf[6..8]);
+        cert.serial_id_le.copy_from_slice(&buf[8..12]);
+        cert.principal_uid_le.copy_from_slice(&buf[12..16]);
+        cert.groups_mask_le.copy_from_slice(&buf[16..24]);
+        cert.domain_hash.copy_from_slice(&buf[24..40]);
+        cert.node_id.copy_from_slice(&buf[40..56]);
+        cert.static_x25519_pub.copy_from_slice(&buf[56..88]);
+        cert.signature.copy_from_slice(&buf[88..152]);
+        Ok(cert)
+    }
+
+    /// Full offline verification: version, required role, domain, key/NodeId
+    /// binding, epoch window, CRL membership and the strict Ed25519 signature.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify<V: Ed25519Verifier, R: CrlChecker>(
+        &self,
+        ed25519: &V,
+        crl: &R,
+        expected_domain_hash: &[u8; 16],
+        authority_pubkey: &[u8; 32],
+        required_role_mask: u8,
+        current_epoch: u16,
+        expected_x25519_pub: Option<&[u8; 32]>,
+    ) -> Result<(), CertError> {
+        if self.version != MESH_CERT_VERSION {
+            return Err(CertError::UnsupportedVersion(self.version));
+        }
+        if (self.cert_flags & required_role_mask) != required_role_mask {
+            return Err(CertError::MissingRequiredRole(required_role_mask));
+        }
+        if !ct_eq(&self.domain_hash, expected_domain_hash) {
+            return Err(CertError::DomainMismatch);
+        }
+        if let Some(expected) = expected_x25519_pub {
+            if !ct_eq(&self.static_x25519_pub, expected) {
+                return Err(CertError::PublicKeyMismatch);
+            }
+        }
+        let derived = node_id_from_pubkey(&self.static_x25519_pub);
+        if !ct_eq(&self.node_id, &derived) {
+            return Err(CertError::NodeIdMismatch);
+        }
+        let valid_from = self.valid_from_epoch();
+        let expires = self.expires_epoch();
+        if current_epoch < valid_from {
+            return Err(CertError::NotYetValid { current: current_epoch, valid_from });
+        }
+        if current_epoch > expires {
+            return Err(CertError::Expired { current: current_epoch, expires });
+        }
+        let floor = crl.min_valid_epoch();
+        if valid_from < floor {
+            return Err(CertError::BelowCrlEpochFloor { cert_epoch: valid_from, floor });
+        }
+        let serial = self.serial_id();
+        if crl.is_serial_revoked(serial) {
+            return Err(CertError::RevokedSerial(serial));
+        }
+        let uid = self.principal_uid();
+        if uid != 0 && crl.is_principal_revoked(uid) {
+            return Err(CertError::RevokedPrincipal(uid));
+        }
+        let tbs = self.tbs_bytes();
+        if !ed25519.verify_strict(authority_pubkey, CERT_SIGN_DOMAIN, &tbs, &self.signature) {
+            return Err(CertError::SignatureInvalid);
+        }
+        Ok(())
+    }
+}
+
+/// The 144-byte signed header prefixing `/n/dom/<dom>/revoked.roar`.
+///
+/// The file layout is `[header 144][serials_roar][uids_roar]`; the header's
+/// lengths name the two slices and `body_blake3` covers their concatenation.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SignedCrlHeader {
+    /// 0..4: `b"R9CR"`.
+    pub magic: [u8; 4],
+    /// 4: [`SIGNED_CRL_VERSION`].
+    pub version: u8,
+    /// 5: reserved (0).
+    pub flags: u8,
+    /// 6..8: the signing Domain Authority key id.
+    pub issuer_key_id_le: [u8; 2],
+    /// 8..16: strictly monotonic CRL sequence.
+    pub crl_seq_le: [u8; 8],
+    /// 16..18: emergency domain-wide epoch floor.
+    pub min_valid_epoch_le: [u8; 2],
+    /// 18..24: zero.
+    pub reserved: [u8; 6],
+    /// 24..40: the auth-domain hash.
+    pub domain_hash: [u8; 16],
+    /// 40..44: the serials Roaring bitmap's byte length.
+    pub serials_roar_len_le: [u8; 4],
+    /// 44..48: the UIDs Roaring bitmap's byte length.
+    pub uids_roar_len_le: [u8; 4],
+    /// 48..80: BLAKE3 over `serials_roar || uids_roar`.
+    pub body_blake3: [u8; 32],
+    /// 80..144: the Ed25519 signature over bytes 0..80.
+    pub signature: [u8; 64],
+}
+
+const _: () = assert!(core::mem::size_of::<SignedCrlHeader>() == SIGNED_CRL_HDR_LEN);
+const _: () = assert!(core::mem::align_of::<SignedCrlHeader>() == 1);
+
+impl SignedCrlHeader {
+    /// The issuer key id.
+    pub fn issuer_key_id(&self) -> u16 {
+        u16::from_le_bytes(self.issuer_key_id_le)
+    }
+    /// The anti-rollback sequence.
+    pub fn crl_seq(&self) -> u64 {
+        u64::from_le_bytes(self.crl_seq_le)
+    }
+    /// The emergency epoch floor.
+    pub fn min_valid_epoch(&self) -> u16 {
+        u16::from_le_bytes(self.min_valid_epoch_le)
+    }
+    /// The serials bitmap's byte length.
+    pub fn serials_roar_len(&self) -> usize {
+        u32::from_le_bytes(self.serials_roar_len_le) as usize
+    }
+    /// The UIDs bitmap's byte length.
+    pub fn uids_roar_len(&self) -> usize {
+        u32::from_le_bytes(self.uids_roar_len_le) as usize
+    }
+
+    /// The 80-byte signed body.
+    pub fn tbs_bytes(&self) -> [u8; SIGNED_CRL_TBS_LEN] {
+        let mut out = [0u8; SIGNED_CRL_TBS_LEN];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4] = self.version;
+        out[5] = self.flags;
+        out[6..8].copy_from_slice(&self.issuer_key_id_le);
+        out[8..16].copy_from_slice(&self.crl_seq_le);
+        out[16..18].copy_from_slice(&self.min_valid_epoch_le);
+        out[18..24].copy_from_slice(&self.reserved);
+        out[24..40].copy_from_slice(&self.domain_hash);
+        out[40..44].copy_from_slice(&self.serials_roar_len_le);
+        out[44..48].copy_from_slice(&self.uids_roar_len_le);
+        out[48..80].copy_from_slice(&self.body_blake3);
+        out
+    }
+
+    /// The 144-byte wire form.
+    pub fn to_bytes(&self) -> [u8; SIGNED_CRL_HDR_LEN] {
+        let mut out = [0u8; SIGNED_CRL_HDR_LEN];
+        out[0..SIGNED_CRL_TBS_LEN].copy_from_slice(&self.tbs_bytes());
+        out[SIGNED_CRL_TBS_LEN..SIGNED_CRL_HDR_LEN].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// Build and sign a header for a body with the authority seed.
+    pub fn sign<S: Ed25519Signer>(
+        signer: &S,
+        seed: &[u8; 32],
+        issuer_key_id: u16,
+        crl_seq: u64,
+        min_valid_epoch: u16,
+        domain_hash: &[u8; 16],
+        serials_roar: &[u8],
+        uids_roar: &[u8],
+    ) -> SignedCrlHeader {
+        let mut body = Blake3::new();
+        body.update(serials_roar);
+        body.update(uids_roar);
+        let digest = body.finalize();
+        let mut header = SignedCrlHeader {
+            magic: SIGNED_CRL_MAGIC,
+            version: SIGNED_CRL_VERSION,
+            flags: 0,
+            issuer_key_id_le: issuer_key_id.to_le_bytes(),
+            crl_seq_le: crl_seq.to_le_bytes(),
+            min_valid_epoch_le: min_valid_epoch.to_le_bytes(),
+            reserved: [0; 6],
+            domain_hash: *domain_hash,
+            serials_roar_len_le: (serials_roar.len() as u32).to_le_bytes(),
+            uids_roar_len_le: (uids_roar.len() as u32).to_le_bytes(),
+            body_blake3: digest,
+            signature: [0; 64],
+        };
+        let tbs = header.tbs_bytes();
+        header.signature = signer.sign(seed, CRL_SIGN_DOMAIN, &tbs);
+        header
+    }
+
+    /// Verify the envelope and return the header and the two bitmap slices.
+    pub fn decode_and_verify<'a, V: Ed25519Verifier>(
+        ed25519: &V,
+        raw_file: &'a [u8],
+        expected_domain_hash: &[u8; 16],
+        min_accepted_seq: u64,
+        resolve_authority_key: impl FnOnce(u16) -> Option<[u8; 32]>,
+    ) -> Result<(SignedCrlHeader, &'a [u8], &'a [u8]), CertError> {
+        if raw_file.len() < SIGNED_CRL_HDR_LEN {
+            return Err(CertError::Truncated);
+        }
+        if raw_file[0..4] != SIGNED_CRL_MAGIC
+            || raw_file[4] != SIGNED_CRL_VERSION
+            || raw_file[5] != 0
+        {
+            return Err(CertError::CrlMagicOrVersionInvalid);
+        }
+        if raw_file[18..24] != [0u8; 6] {
+            return Err(CertError::CrlMagicOrVersionInvalid);
+        }
+        let mut header = SignedCrlHeader {
+            magic: SIGNED_CRL_MAGIC,
+            version: raw_file[4],
+            flags: raw_file[5],
+            issuer_key_id_le: [raw_file[6], raw_file[7]],
+            crl_seq_le: [0; 8],
+            min_valid_epoch_le: [raw_file[16], raw_file[17]],
+            reserved: [0; 6],
+            domain_hash: [0; 16],
+            serials_roar_len_le: [0; 4],
+            uids_roar_len_le: [0; 4],
+            body_blake3: [0; 32],
+            signature: [0; 64],
+        };
+        header.crl_seq_le.copy_from_slice(&raw_file[8..16]);
+        header.domain_hash.copy_from_slice(&raw_file[24..40]);
+        header.serials_roar_len_le.copy_from_slice(&raw_file[40..44]);
+        header.uids_roar_len_le.copy_from_slice(&raw_file[44..48]);
+        header.body_blake3.copy_from_slice(&raw_file[48..80]);
+        header.signature.copy_from_slice(&raw_file[80..144]);
+
+        if !ct_eq(&header.domain_hash, expected_domain_hash) {
+            return Err(CertError::DomainMismatch);
+        }
+        let seq = header.crl_seq();
+        if seq < min_accepted_seq {
+            return Err(CertError::CrlStaleSequence { incoming: seq, current: min_accepted_seq });
+        }
+        let serials_len = header.serials_roar_len();
+        let uids_len = header.uids_roar_len();
+        let expected_total = SIGNED_CRL_HDR_LEN
+            .checked_add(serials_len)
+            .and_then(|n| n.checked_add(uids_len))
+            .ok_or(CertError::Truncated)?;
+        if raw_file.len() != expected_total {
+            return Err(CertError::Truncated);
+        }
+        let authority = resolve_authority_key(header.issuer_key_id())
+            .ok_or(CertError::UnknownIssuerKey(header.issuer_key_id()))?;
+        if !ed25519.verify_strict(
+            &authority,
+            CRL_SIGN_DOMAIN,
+            &raw_file[0..SIGNED_CRL_TBS_LEN],
+            &header.signature,
+        ) {
+            return Err(CertError::SignatureInvalid);
+        }
+        let serials = &raw_file[SIGNED_CRL_HDR_LEN..SIGNED_CRL_HDR_LEN + serials_len];
+        let uids = &raw_file[SIGNED_CRL_HDR_LEN + serials_len..expected_total];
+        let mut body = Blake3::new();
+        body.update(serials);
+        body.update(uids);
+        if !ct_eq(&body.finalize(), &header.body_blake3) {
+            return Err(CertError::CrlBodyDigestMismatch);
+        }
+        Ok((header, serials, uids))
+    }
+}
+
+/// The pinned Ed25519 backend: 32-byte seeds, strict verification.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DalekEd25519;
+
+/// The domain separator plus a message must fit this stack buffer.  The
+/// certificate (88) and CRL (80) bodies leave ample room.
+const SIGNED_MESSAGE_MAX: usize = 256;
+
+impl Ed25519Signer for DalekEd25519 {
+    fn pubkey_from_seed(&self, seed: &[u8; 32]) -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes()
+    }
+
+    fn sign(&self, seed: &[u8; 32], domain_sep: &[u8], msg: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        let key = ed25519_dalek::SigningKey::from_bytes(seed);
+        let mut buf = Zeroizing::new([0u8; SIGNED_MESSAGE_MAX]);
+        let Some(len) = domain_sep.len().checked_add(msg.len()) else {
+            return [0u8; 64];
+        };
+        if len > SIGNED_MESSAGE_MAX {
+            return [0u8; 64];
+        }
+        buf[..domain_sep.len()].copy_from_slice(domain_sep);
+        buf[domain_sep.len()..len].copy_from_slice(msg);
+        key.sign(&buf[..len]).to_bytes()
+    }
+}
+
+impl Ed25519Verifier for DalekEd25519 {
+    fn verify_strict(
+        &self,
+        pubkey: &[u8; 32],
+        domain_sep: &[u8],
+        msg: &[u8],
+        signature: &[u8; 64],
+    ) -> bool {
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(pubkey) else {
+            return false;
+        };
+        let Some(len) = domain_sep.len().checked_add(msg.len()) else {
+            return false;
+        };
+        if len > SIGNED_MESSAGE_MAX {
+            return false;
+        }
+        let mut buf = [0u8; SIGNED_MESSAGE_MAX];
+        buf[..domain_sep.len()].copy_from_slice(domain_sep);
+        buf[domain_sep.len()..len].copy_from_slice(msg);
+        let signature = ed25519_dalek::Signature::from_bytes(signature);
+        key.verify_strict(&buf[..len], &signature).is_ok()
+    }
+}
+
+/// Constant-time byte equality with no early exit.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
+/// A trivial one-slice BLAKE3 helper kept for the CRL body's documentation.
+pub fn body_digest(serials: &[u8], uids: &[u8]) -> [u8; 32] {
+    let mut hasher = Blake3::new();
+    hasher.update(serials);
+    hasher.update(uids);
+    hasher.finalize()
+}
+
+/// The `MeshCert`'s 16-byte domain hash from a domain name.
+pub fn domain_hash(domain: &str) -> [u8; 16] {
+    hash_auth_domain(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_layout_lengths_are_fixed() {
+        assert_eq!(MESH_CERT_LEN, 152);
+        assert_eq!(MESH_CERT_TBS_LEN, 88);
+        assert_eq!(SIGNED_CRL_HDR_LEN, 144);
+        assert_eq!(SIGNED_CRL_TBS_LEN, 80);
+        assert_eq!(core::mem::size_of::<MeshCert>(), MESH_CERT_LEN);
+        assert_eq!(core::mem::size_of::<SignedCrlHeader>(), SIGNED_CRL_HDR_LEN);
+    }
+
+    #[test]
+    fn cert_body_digest_changes_with_each_bitmap() {
+        let a = body_digest(b"serials-a", b"uids-a");
+        assert_eq!(a, body_digest(b"serials-a", b"uids-a"));
+        assert_ne!(a, body_digest(b"serials-b", b"uids-a"));
+        assert_ne!(a, body_digest(b"serials-a", b"uids-b"));
+    }
+}

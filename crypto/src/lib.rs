@@ -16,9 +16,11 @@
 //! crate wraps: their `unsafe` is recorded in `UNSAFE-AUDIT.md` by version
 //! and feature set, not enumerated site by site.
 
+pub mod cert;
 pub mod kdf;
 pub mod key;
 pub mod lane;
+pub mod noise_ik;
 pub mod mac;
 pub mod page;
 pub mod session;
