@@ -1,0 +1,3056 @@
+diff --git a/port/src/chan.rs b/port/src/chan.rs
+index d201bde1..4a71026a 100644
+--- a/port/src/chan.rs
++++ b/port/src/chan.rs
+@@ -10,12 +10,13 @@
+ //! pin every field, and [`HEADER_LEN`] pins the total.  [`wire`] holds the
+ //! canonical codec for the same layout.
+ //!
+-//! # What the MAC covers (D-07)
++//! # What the MACs cover (DIST-13, RFC §4.2)
+ //!
+-//! Every byte of the packet before the MAC, as one contiguous slice from
+-//! byte 0 of `Size` to the last ciphertext byte.  `Pad` and `ExtTLVs Length`
+-//! are therefore authenticated, and [`open_packet`] verifies before it acts
+-//! on any field but `Size` (which it reads only to bound the packet).
++//! The 16-byte Header MAC covers the header and the TLV area; the 32-byte
++//! Payload MAC covers everything before it, including the Header MAC.  The
++//! receiver verifies the Header MAC before parsing TLVs or allocating any
++//! payload buffer, and the `FrameFlags` byte and `ExtTLVs Length` are
++//! authenticated by it.
+ //!
+ //! # Module split (plan 04-04)
+ //!
+@@ -43,8 +44,46 @@ pub use transport::{
+ /// The fixed envelope header length (D-06).
+ pub const HEADER_LEN: usize = 28;
+ 
+-/// The packet MAC length in bytes (D-01, D-06).
+-pub const MAC_LEN: usize = 32;
++/// The Payload MAC length in bytes (RFC §4.2).
++pub const PAYLOAD_MAC_LEN: usize = 32;
++/// The Header MAC length in bytes: the 16-byte truncation of keyed BLAKE3
++/// under `"r9 hdr mac"` (RFC §4.2).
++pub const HEADER_MAC_LEN: usize = 16;
++/// The Payload MAC length, kept under its Phase 4 name for the tracer pins.
++pub const MAC_LEN: usize = PAYLOAD_MAC_LEN;
++
++/// The RFC's structural ceiling on a negotiated msize (16 MiB).
++pub const MAX_MSIZE_CEILING: u32 = 16 * 1024 * 1024;
++
++/// The RFC's in-band re-key auth fid (RFC §4.3): `NOFID - 2`.
++pub const AFID_REKEY: u32 = 0xFFFF_FFFD;
++/// The RFC's active-handle register inside `Tcompound` (RFC §4.3).
++pub const FID_CURRENT: u32 = 0xFFFF_FFFE;
++/// The null / unauthenticated fid sentinel (RFC §4.3).
++pub const NOFID: u32 = 0xFFFF_FFFF;
++
++/// The reserved tag of version, re-key and in-band exchange traffic.
++pub const NOTAG: u16 = 0xFFFF;
++/// The bit that separates client request tags from server callbacks.
++pub const SERVER_TAG_BIT: u16 = 0x8000;
++
++/// Whether `tag` is a client-initiated request tag (`0x0001..=0x7FFF`).
++pub const fn is_client_tag(tag: u16) -> bool {
++    tag != 0 && (tag & SERVER_TAG_BIT) == 0
++}
++
++/// Whether `tag` is a server-initiated callback tag (`0x8000..=0xFFFE`).
++pub const fn is_server_callback_tag(tag: u16) -> bool {
++    (tag & SERVER_TAG_BIT) != 0 && tag != NOTAG
++}
++
++/// The optional 40-byte mesh overlay routing shim (RFC §4.1).
++pub const MESH_ROUTE_HDR_LEN: usize = 40;
++
++/// The mandatory ExtMask zone: an unknown bit here fails closed (RFC §4.5).
++pub const EXT_MANDATORY_MASK: u16 = 0x00FF;
++/// The advisory ExtMask zone: an unknown record here is skipped (RFC §4.5).
++pub const EXT_ADVISORY_MASK: u16 = 0xFF00;
+ 
+ /// The dialect version string (D-17).
+ pub const VERSION_AEAD: &[u8] = b"9P2000.aead";
+@@ -55,8 +94,11 @@ pub const OFF_SIZE: usize = 0;
+ pub const OFF_TYPE: usize = 4;
+ /// `Tag` offset: the 9P tag, little-endian (D-06).
+ pub const OFF_TAG: usize = 5;
+-/// `Pad` offset: must be zero (D-06).
+-pub const OFF_PAD: usize = 7;
++/// `FrameFlags` offset (byte 7; the Phase 4 `Pad` byte, now authenticated
++/// flags: RFC §4.3).
++pub const OFF_FLAGS: usize = 7;
++/// The Phase 4 name for the same byte; kept so older pins still compile.
++pub const OFF_PAD: usize = OFF_FLAGS;
+ /// `FidHandle` offset: the 8-byte handle (D-06).
+ pub const OFF_FIDHANDLE: usize = 8;
+ /// `SeqNonce` offset: the per-direction sequence number (D-06, D-08).
+@@ -69,8 +111,9 @@ pub const OFF_EXTLEN: usize = 26;
+ /// The 4 KiB page unit of every data body (D-09).
+ pub const PAGE_LEN: usize = 4096;
+ 
+-/// The smallest complete packet: the header and the MAC, with an empty body.
+-pub const MIN_PACKET_LEN: usize = HEADER_LEN + MAC_LEN;
++/// The smallest complete packet: the header and the 16-byte Header MAC, with
++/// no payload (RFC §4.2).
++pub const MIN_PACKET_LEN: usize = HEADER_LEN + HEADER_MAC_LEN;
+ 
+ /// `EXT_DEADLINE` (P1): the deadline extension bit; value 8 bytes.
+ pub const EXT_DEADLINE: u16 = 1 << 0;
+@@ -82,7 +125,7 @@ pub const EXT_QID_VOLATILITY: u16 = 1 << 2;
+ pub const EXT_STREAM_PRIO: u16 = 1 << 3;
+ /// `EXT_OBINARY` (P1): the binary-open marker; value 0 bytes.
+ pub const EXT_OBINARY: u16 = 1 << 4;
+-/// `EXT_STATELESS_CAP` (P1, D-11): the capability TLV bit; value 24 bytes.
++/// `EXT_STATELESS_CAP` (RFC §4.5): the capability TLV bit; value 36 bytes.
+ pub const EXT_STATELESS_CAP: u16 = 1 << 5;
+ /// Every `ExtMask` bit this dialect knows (P1): the OR of the six above.
+ pub const EXT_KNOWN: u16 = 0x003F;
+diff --git a/port/src/chan/tlv.rs b/port/src/chan/tlv.rs
+index ed5b7427..50fc2755 100644
+--- a/port/src/chan/tlv.rs
++++ b/port/src/chan/tlv.rs
+@@ -32,7 +32,7 @@
+ //!   `dat::Qid`'s type byte.
+ //! - `EXT_STREAM_PRIO`: 4 bytes, `tier << 30 | credit` ([`stream_prio_parts`]).
+ //! - `EXT_OBINARY`: 0 bytes; the record's presence is the marker.
+-//! - `EXT_STATELESS_CAP`: 24 bytes (D-11, D-12).
++//! - `EXT_STATELESS_CAP`: 36 bytes (DIST-13, RFC §5.2).
+ //!
+ //! # The rules (P1)
+ //!
+@@ -49,8 +49,8 @@
+ use alloc::vec::Vec;
+ 
+ use super::{
+-    EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_OBINARY, EXT_QID_VOLATILITY, EXT_STATELESS_CAP,
+-    EXT_STREAM_PRIO,
++    EXT_ADVISORY_MASK, EXT_CAP_TOKEN, EXT_DEADLINE, EXT_KNOWN, EXT_MANDATORY_MASK, EXT_OBINARY,
++    EXT_QID_VOLATILITY, EXT_STATELESS_CAP, EXT_STREAM_PRIO,
+ };
+ 
+ /// The fixed record header length: `type[1] reserved[1] len[2]`.
+@@ -66,8 +66,8 @@ pub const LEN_QID_VOLATILITY: usize = 10;
+ pub const LEN_STREAM_PRIO: usize = 4;
+ /// `EXT_OBINARY`'s fixed value length: the record carries no value.
+ pub const LEN_OBINARY: usize = 0;
+-/// `EXT_STATELESS_CAP`'s fixed value length (D-11, D-12).
+-pub const LEN_STATELESS_CAP: usize = 24;
++/// `EXT_STATELESS_CAP`'s fixed value length (DIST-13, RFC §5.2).
++pub const LEN_STATELESS_CAP: usize = 36;
+ 
+ /// The `EXT_QID_VOLATILITY` value: the volatility class, the lease generation
+ /// and the granted mode (D-27).
+@@ -97,8 +97,10 @@ pub struct Exts<'a> {
+     pub stream_prio: Option<u32>,
+     /// `EXT_OBINARY`: the binary-open marker.
+     pub obinary: bool,
+-    /// `EXT_STATELESS_CAP`: the 24-byte capability (D-11, D-12).
++    /// `EXT_STATELESS_CAP`: the 36-byte capability (RFC §5.2).
+     pub stateless_cap: Option<&'a [u8; LEN_STATELESS_CAP]>,
++    /// The unknown advisory-zone bits whose records were skipped (RFC §4.5).
++    pub skipped_advisory_mask: u16,
+ }
+ 
+ impl Exts<'_> {
+@@ -175,71 +177,80 @@ const fn fixed_value_len(bit: u16) -> Option<usize> {
+ /// nothing is allocated.  Every malformed area is a distinct error naming the
+ /// rule broken; the caller closes the connection on any of them.
+ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
+-    if mask & !EXT_KNOWN != 0 {
+-        return Err("chan: tlv unknown extension bit");
++    if mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
++        return Err("chan: tlv unknown mandatory extension bit");
+     }
+     let mut exts = Exts::default();
+     let mut pos = 0usize;
+-    for bit_index in 0..6u8 {
+-        let bit = 1u16 << bit_index;
+-        if mask & bit == 0 {
+-            continue;
+-        }
++    let mut seen_mask = 0u16;
++    let mut prev_type: Option<u8> = None;
++
++    while pos < area.len() {
+         let Some(header) = area.get(pos..pos + TLV_HEADER_LEN) else {
+-            return Err("chan: tlv set bit has no record");
++            return Err("chan: tlv trailing bytes");
+         };
+         let rec_type = header[0];
+         let reserved = header[1];
+         let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+ 
+-        if rec_type > 5 {
+-            return Err("chan: tlv record type outside EXT_KNOWN");
++        if reserved != 0 {
++            return Err("chan: tlv nonzero reserved byte");
++        }
++        if rec_type >= 16 {
++            return Err("chan: tlv record type outside 0..=15");
++        }
++        if let Some(prev) = prev_type {
++            if rec_type == prev {
++                return Err("chan: tlv duplicate record type");
++            }
++            if rec_type < prev {
++                return Err("chan: tlv record type out of order");
++            }
+         }
+         let rec_bit = 1u16 << rec_type;
+         if rec_bit & mask == 0 {
+             return Err("chan: tlv record type not in mask");
+         }
+-        if rec_type < bit_index {
+-            return Err("chan: tlv duplicate record type");
+-        }
+-        if rec_type > bit_index {
+-            return Err("chan: tlv record type out of order");
+-        }
+-        if reserved != 0 {
+-            return Err("chan: tlv nonzero reserved byte");
+-        }
+-        let Some(expected_len) = fixed_value_len(bit) else {
+-            return Err("chan: tlv unknown extension bit");
+-        };
+-        if len != expected_len {
++        if fixed_value_len(rec_bit).is_some_and(|expected| len != expected) {
+             return Err("chan: tlv wrong value length");
+         }
+-
+-        let padded = record_len(expected_len);
++        let padded = record_len(len);
+         let Some(rec_end) = pos.checked_add(padded) else {
+             return Err("chan: tlv record length overflow");
+         };
+         let Some(record) = area.get(pos..rec_end) else {
+             return Err("chan: tlv record value truncated");
+         };
+-        let value = &record[TLV_HEADER_LEN..TLV_HEADER_LEN + expected_len];
+-        if record[TLV_HEADER_LEN + expected_len..].iter().any(|&b| b != 0) {
++        if record[TLV_HEADER_LEN + len..].iter().any(|&b| b != 0) {
+             return Err("chan: tlv nonzero padding byte");
+         }
++        let value = &record[TLV_HEADER_LEN..TLV_HEADER_LEN + len];
+ 
+-        match bit {
++        match rec_bit {
+             EXT_DEADLINE => {
+-                let bytes: [u8; LEN_DEADLINE] = value
+-                    .try_into()
+-                    .map_err(|_| "chan: tlv wrong value length")?;
+-                exts.deadline = Some(u64::from_le_bytes(bytes));
++                if len != LEN_DEADLINE {
++                    return Err("chan: tlv wrong value length");
++                }
++                let bytes: [u8; LEN_DEADLINE] =
++                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
++                let budget = u64::from_le_bytes(bytes);
++                if budget == 0 {
++                    return Err("chan: tlv deadline is already expired");
++                }
++                exts.deadline = Some(budget);
+             }
+             EXT_CAP_TOKEN => {
++                if len != LEN_CAP_TOKEN {
++                    return Err("chan: tlv wrong value length");
++                }
+                 let bytes: &[u8; LEN_CAP_TOKEN] =
+                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                 exts.cap_token = Some(bytes);
+             }
+             EXT_QID_VOLATILITY => {
++                if len != LEN_QID_VOLATILITY {
++                    return Err("chan: tlv wrong value length");
++                }
+                 let class = value[0];
+                 if !matches!(class, 0x20 | 0x40 | 0x80) {
+                     return Err("chan: tlv invalid volatility class");
+@@ -253,27 +264,80 @@ pub fn parse(mask: u16, area: &[u8]) -> crate::Result<Exts<'_>> {
+                 });
+             }
+             EXT_STREAM_PRIO => {
+-                let bytes: [u8; LEN_STREAM_PRIO] = value
+-                    .try_into()
+-                    .map_err(|_| "chan: tlv wrong value length")?;
++                if len != LEN_STREAM_PRIO {
++                    return Err("chan: tlv wrong value length");
++                }
++                let bytes: [u8; LEN_STREAM_PRIO] =
++                    value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                 exts.stream_prio = Some(u32::from_le_bytes(bytes));
+             }
+-            EXT_OBINARY => exts.obinary = true,
++            EXT_OBINARY => {
++                if len != LEN_OBINARY {
++                    return Err("chan: tlv wrong value length");
++                }
++                exts.obinary = true;
++            }
+             EXT_STATELESS_CAP => {
++                if len != LEN_STATELESS_CAP {
++                    return Err("chan: tlv wrong value length");
++                }
+                 let bytes: &[u8; LEN_STATELESS_CAP] =
+                     value.try_into().map_err(|_| "chan: tlv wrong value length")?;
+                 exts.stateless_cap = Some(bytes);
+             }
+-            _ => return Err("chan: tlv unknown extension bit"),
++            _ if rec_bit & EXT_ADVISORY_MASK != 0 => {
++                exts.skipped_advisory_mask |= rec_bit;
++            }
++            _ => return Err("chan: tlv unknown mandatory extension bit"),
+         }
++
++        seen_mask |= rec_bit;
++        prev_type = Some(rec_type);
+         pos = rec_end;
+     }
+-    if pos != area.len() {
++    if seen_mask != mask {
++        if mask & !seen_mask != 0 {
++            return Err("chan: tlv set bit has no record");
++        }
+         return Err("chan: tlv trailing bytes");
+     }
+     Ok(exts)
+ }
+ 
++/// Subtract local residence nanoseconds from a relative `EXT_DEADLINE` record
++/// before a proxy re-seals the frame (RFC §4.5).  Returns `u64::MAX` when the
++/// frame carries no deadline, and refuses a record that would reach zero.
++pub fn deduct_deadline(area: &mut [u8], mask: u16, elapsed_ns: u64) -> crate::Result<u64> {
++    if mask & EXT_DEADLINE == 0 {
++        return Ok(u64::MAX);
++    }
++    let mut pos = 0usize;
++    while pos + TLV_HEADER_LEN <= area.len() {
++        let rec_type = area[pos];
++        let len = u16::from_le_bytes([area[pos + 2], area[pos + 3]]) as usize;
++        let rec_len = record_len(len);
++        if pos + rec_len > area.len() {
++            return Err("chan: tlv truncated record");
++        }
++        if rec_type == EXT_DEADLINE.trailing_zeros() as u8 {
++            if len != LEN_DEADLINE {
++                return Err("chan: tlv wrong deadline length");
++            }
++            let mut bytes = [0u8; LEN_DEADLINE];
++            bytes.copy_from_slice(&area[pos + TLV_HEADER_LEN..pos + TLV_HEADER_LEN + len]);
++            let remaining = u64::from_le_bytes(bytes).saturating_sub(elapsed_ns);
++            if remaining == 0 {
++                return Err("chan: tlv deadline expired at this hop");
++            }
++            area[pos + TLV_HEADER_LEN..pos + TLV_HEADER_LEN + len]
++                .copy_from_slice(&remaining.to_le_bytes());
++            return Ok(remaining);
++        }
++        pos += rec_len;
++    }
++    Err("chan: tlv deadline bit set but no record")
++}
++
+ /// Append the encoded records for `exts` to `out`, in ascending type order.
+ ///
+ /// Each record is padded to a multiple of 8 bytes, so appending to an 8-aligned
+diff --git a/port/src/chan/transport.rs b/port/src/chan/transport.rs
+index c67abf6d..40837639 100644
+--- a/port/src/chan/transport.rs
++++ b/port/src/chan/transport.rs
+@@ -30,14 +30,13 @@
+ //! `fail` takes `&mut self`, the closed state is one change no other caller
+ //! can observe half-made (WIRE-03/concurrency).
+ //!
+-//! # The strict sequence check (WIRE-04)
++//! # The per-lane sequence checks (DIST-13, RFC §4.4)
+ //!
+-//! After the MAC verifies and before any other header field is used,
+-//! `Session::open` compares the packet's `SeqNonce` with the one value that
+-//! direction expects next.  A repeat, a skip or an earlier value is a
+-//! protocol error: under the owner's P7 decision the connection is closed
+-//! through the one `fail()` path and every key is zeroized, and the packet is
+-//! never handed to the handler.
++//! Control is `ReliableOrdered`: a repeat, a skip or an earlier value is a
++//! protocol error and closes the connection through the one `fail()` path.
++//! Metadata and BulkPage use the 64-packet `DatagramSlidingWindow` for a
++//! datagram mesh, where a duplicate or an ancient frame is dropped without
++//! tearing the session down.
+ //!
+ //! # In-band re-keying (WIRE-04, D-18 to D-21)
+ //!
+@@ -53,7 +52,8 @@
+ use alloc::vec::Vec;
+ 
+ use crypto::key::Key;
+-use crypto::session::{self, Direction, DirectionKeys, SessionKeys, Transcript};
++use crypto::lane::{self, LaneKeys, MeshLane, ReplayWindow, TransportSemantics};
++use crypto::session::{Direction, DirectionKeys, Transcript};
+ 
+ use crate::dat::Qid;
+ use crate::mcslock::{Lock, LockNode};
+@@ -61,13 +61,15 @@ use crate::mcslock::{Lock, LockNode};
+ use super::msg;
+ use super::tlv::{self, Exts};
+ use super::wire::{self, Header, Unverified, Verified, check_header, frame_size, packet_len};
+-use super::{HEADER_LEN, MAC_LEN, PAGE_LEN};
++use super::{
++    AFID_REKEY, HEADER_LEN, HEADER_MAC_LEN, MIN_PACKET_LEN, PAGE_LEN, PAYLOAD_MAC_LEN,
++};
+ 
+-/// The auth fid the in-band re-key exchange rides (P9, D-18).
++/// The auth fid the in-band re-key exchange rides (RFC §4.3, settling D-06).
+ ///
+-/// `0xFFFFFFFE` is one below `devmnt::NOFID`, which the allocator never issues,
+-/// and it is the afid the in-band `Tauth`, `Twrite` and `Tread` name.
+-const REKEY_AFID: u32 = 0xFFFF_FFFE;
++/// `0xFFFF_FFFD` is two below `devmnt::NOFID`; `0xFFFF_FFFE` is
++/// `FID_CURRENT`, so the two sentinels never collide.
++const REKEY_AFID: u32 = AFID_REKEY;
+ 
+ /// The reserved tag every in-band exchange message carries (P9).
+ ///
+@@ -194,8 +196,9 @@ enum ExPhase {
+ /// The re-key state: the running exchange, the pending keys, the superseded
+ /// receive slot and the flags that decide when the next marker goes out.
+ struct Rekey {
+-    /// The derived generation `g + 1` keys, one slot per direction.
+-    pending: [Option<DirectionKeys>; 2],
++    /// The derived generation `g + 1` keys, one slot per direction, each
++    /// holding all three lanes.
++    pending: [Option<[LaneKeys; MeshLane::COUNT]>; 2],
+     /// The chained transcript of the exchange in progress.
+     transcript: Option<Transcript>,
+     /// Our secret from the seam, once it returned `Done`.
+@@ -211,8 +214,8 @@ struct Rekey {
+     ready: bool,
+     /// This end has sent its own direction's marker for this generation.
+     own_marker_sent: bool,
+-    /// The old receive keys of the direction that was cut over.
+-    recv_superseded: Option<DirectionKeys>,
++    /// The old receive lanes of the direction that was cut over.
++    recv_superseded: Option<[LaneKeys; MeshLane::COUNT]>,
+ }
+ 
+ impl Rekey {
+@@ -249,10 +252,14 @@ impl Rekey {
+         self.out.clear();
+         self.transcript = None;
+         if let Some(keys) = &mut self.recv_superseded {
+-            keys.zeroize();
++            for lane in keys.iter_mut() {
++                lane.zeroize();
++            }
+         }
+         for keys in self.pending.iter_mut().flatten() {
+-            keys.zeroize();
++            for lane in keys.iter_mut() {
++                lane.zeroize();
++            }
+         }
+     }
+ 
+@@ -264,8 +271,14 @@ impl Rekey {
+     fn keys_zeroized(&self) -> bool {
+         self.secret.is_none()
+             && self.out.iter().all(|&byte| byte == 0)
+-            && self.recv_superseded.as_ref().is_none_or(DirectionKeys::is_zeroized)
+-            && self.pending.iter().all(|slot| slot.as_ref().is_none_or(DirectionKeys::is_zeroized))
++            && self
++                .recv_superseded
++                .as_ref()
++                .is_none_or(|lanes| lanes.iter().all(LaneKeys::is_zeroized))
++            && self
++                .pending
++                .iter()
++                .all(|slot| slot.as_ref().is_none_or(|lanes| lanes.iter().all(LaneKeys::is_zeroized)))
+     }
+ 
+     /// Begin an exchange: chain the previous transcript and reset the flags.
+@@ -305,6 +318,9 @@ pub struct TransportConfig {
+     pub rekey_after_packets: u64,
+     /// How long to wait for a re-key acknowledgement (plan 04-08).
+     pub rekey_ack_timeout_ms: u64,
++    /// Whether Metadata and BulkPage use the 64-packet datagram window
++    /// (RFC §4.4).  Control stays ReliableOrdered in either mode.
++    pub datagram_mesh: bool,
+ }
+ 
+ impl Default for TransportConfig {
+@@ -313,6 +329,7 @@ impl Default for TransportConfig {
+             msize: 8192,
+             rekey_after_packets: REKEY_AFTER_PACKETS,
+             rekey_ack_timeout_ms: REKEY_ACK_TIMEOUT_MS,
++            datagram_mesh: false,
+         }
+     }
+ }
+@@ -347,12 +364,12 @@ pub struct Closed;
+ /// The mutable sending side one direction owns: the direction's keys and the
+ /// next sequence number (D-21).
+ struct SendState {
+-    keys: DirectionKeys,
+-    seq: u64,
++    keys: [LaneKeys; MeshLane::COUNT],
++    seq: [u64; MeshLane::COUNT],
+     closed: bool,
+-    /// The old keys of this direction after a cutover; `Held` until the ack,
++    /// The old lanes of this direction after a cutover; `Held` until the ack,
+     /// then zeroized, or zeroized at once if this end is the receiver side.
+-    superseded: Option<DirectionKeys>,
++    superseded: Option<[LaneKeys; MeshLane::COUNT]>,
+     /// The re-key ack deadline, in the caller's `now` milliseconds (D-20, F4).
+     deadline: Option<u64>,
+ }
+@@ -361,18 +378,26 @@ impl SendState {
+     /// Zeroize this direction's keys (and any superseded slot), reset the
+     /// counter and close.
+     fn fail(&mut self) {
+-        self.keys.zeroize();
++        for lane in self.keys.iter_mut() {
++            lane.zeroize();
++        }
+         if let Some(keys) = &mut self.superseded {
+-            keys.zeroize();
++            for lane in keys.iter_mut() {
++                lane.zeroize();
++            }
+         }
+-        self.seq = 0;
++        self.seq = [0; MeshLane::COUNT];
+         self.deadline = None;
+         self.closed = true;
+     }
+ 
+-    /// Whether this direction's keys and any superseded slot are zero.
++    /// Whether this direction's lanes and any superseded slot are zero.
+     fn is_zeroized(&self) -> bool {
+-        self.keys.is_zeroized() && self.superseded.as_ref().is_none_or(DirectionKeys::is_zeroized)
++        self.keys.iter().all(LaneKeys::is_zeroized)
++            && self
++                .superseded
++                .as_ref()
++                .is_none_or(|lanes| lanes.iter().all(LaneKeys::is_zeroized))
+     }
+ }
+ 
+@@ -423,15 +448,17 @@ impl SendHalf {
+             state.fail();
+             return Err(Closed);
+         }
+-        let seq = state.seq;
+-        let packet = seal_into(&mut state, self.msize, seq, typ, tag, fid_handle, exts, body)?;
++        let control = MeshLane::Control as usize;
++        let seq = state.seq[control];
++        let packet =
++            seal_into(&mut state, self.msize, control, seq, typ, tag, fid_handle, exts, body)?;
+         // The seal, the write and the advance all sit inside this one lock
+         // scope, so two senders cannot put packets on the wire out of order
+         // (D-21).  A write that does not land whole closes the direction.
+         match io.write_msg(&packet) {
+             Ok(written) if written as usize == packet.len() => {
+                 if let Some(next) = seq.checked_add(1) {
+-                    state.seq = next;
++                    state.seq[control] = next;
+                 } else {
+                     state.fail();
+                     return Err(Closed);
+@@ -449,6 +476,7 @@ impl SendHalf {
+     /// single-owner sending through the same lock and counter.
+     fn seal_single(
+         &self,
++        lane: MeshLane,
+         typ: u8,
+         tag: u16,
+         fid_handle: [u8; 8],
+@@ -457,9 +485,11 @@ impl SendHalf {
+     ) -> core::result::Result<Vec<u8>, Closed> {
+         let node = LockNode::new();
+         let mut state = self.state.lock(&node);
+-        let seq = state.seq;
+-        let packet = seal_into(&mut state, self.msize, seq, typ, tag, fid_handle, exts, body)?;
+-        state.seq = seq.checked_add(1).ok_or(Closed)?;
++        let lane_idx = lane as usize;
++        let seq = state.seq[lane_idx];
++        let packet =
++            seal_into(&mut state, self.msize, lane_idx, seq, typ, tag, fid_handle, exts, body)?;
++        state.seq[lane_idx] = seq.checked_add(1).ok_or(Closed)?;
+         Ok(packet)
+     }
+ 
+@@ -474,17 +504,27 @@ impl SendHalf {
+         typ: u8,
+         tag: u16,
+         body: &[u8],
+-        new_keys: DirectionKeys,
++        new_keys: [LaneKeys; MeshLane::COUNT],
+         deadline: u64,
+     ) -> core::result::Result<Vec<u8>, Closed> {
+         let node = LockNode::new();
+         let mut state = self.state.lock(&node);
+-        let seq = state.seq;
+-        let packet =
+-            seal_into(&mut state, self.msize, seq, typ, tag, [0u8; 8], &Exts::default(), body)?;
++        let control = MeshLane::Control as usize;
++        let seq = state.seq[control];
++        let packet = seal_into(
++            &mut state,
++            self.msize,
++            control,
++            seq,
++            typ,
++            tag,
++            [0u8; 8],
++            &Exts::default(),
++            body,
++        )?;
+         let old = core::mem::replace(&mut state.keys, new_keys);
+         state.superseded = Some(old);
+-        state.seq = 0;
++        state.seq = [0; MeshLane::COUNT];
+         state.deadline = Some(deadline);
+         Ok(packet)
+     }
+@@ -492,7 +532,7 @@ impl SendHalf {
+     /// Whether the send counter has reached `threshold` (plan 04-08).
+     fn seq_reached(&self, threshold: u64) -> bool {
+         let node = LockNode::new();
+-        self.state.lock(&node).seq >= threshold
++        self.state.lock(&node).seq.iter().any(|seq| *seq >= threshold)
+     }
+ 
+     /// The state of this direction's superseded key slot.
+@@ -501,7 +541,7 @@ impl SendHalf {
+         let state = self.state.lock(&node);
+         match &state.superseded {
+             None => Superseded::None,
+-            Some(keys) if keys.is_zeroized() => Superseded::Zeroized,
++            Some(keys) if keys.iter().all(LaneKeys::is_zeroized) => Superseded::Zeroized,
+             Some(_) => Superseded::Held,
+         }
+     }
+@@ -510,7 +550,9 @@ impl SendHalf {
+     fn verify_confirm(&self, generation: u32, confirm: &[u8; 32]) -> bool {
+         let node = LockNode::new();
+         let state = self.state.lock(&node);
+-        state.keys.verify_rekey_confirm(generation, confirm).is_ok()
++        state.keys[MeshLane::Control as usize]
++            .verify_rekey_confirm(generation, confirm)
++            .is_ok()
+     }
+ 
+     /// Zeroize the superseded slot after a valid acknowledgement (D-20 step 3).
+@@ -518,7 +560,9 @@ impl SendHalf {
+         let node = LockNode::new();
+         let mut state = self.state.lock(&node);
+         if let Some(keys) = &mut state.superseded {
+-            keys.zeroize();
++            for lane in keys.iter_mut() {
++                lane.zeroize();
++            }
+         }
+     }
+ 
+@@ -543,7 +587,7 @@ impl SendHalf {
+     #[allow(dead_code)]
+     fn set_seq(&self, seq: u64) {
+         let node = LockNode::new();
+-        self.state.lock(&node).seq = seq;
++        self.state.lock(&node).seq = [seq; MeshLane::COUNT];
+     }
+ 
+     /// Zeroize the sending keys and close this direction.
+@@ -575,6 +619,7 @@ impl SendHalf {
+ fn seal_into(
+     state: &mut SendState,
+     msize: u32,
++    lane_idx: usize,
+     seq: u64,
+     typ: u8,
+     tag: u16,
+@@ -601,34 +646,49 @@ fn seal_into(
+         return Err(Closed);
+     };
+     let size = size as usize;
++    let has_payload = !body.is_empty();
++    let page_aligned = has_payload
++        && msg::data_layout(typ, body)
++            .is_some_and(|layout| layout.params_len < body.len());
++    let mut flags = 0u8;
++    if has_payload {
++        flags |= wire::FrameFlags::HAS_PAYLOAD;
++    }
++    if page_aligned {
++        flags |= wire::FrameFlags::PAGE_ALIGNED;
++    }
+     let header = Header {
+         size: size as u32,
+         typ,
+         tag,
+-        pad: 0,
++        flags,
+         fid_handle,
+         seq,
+         ext_mask: exts.mask(),
+         ext_len,
+     };
+-    let mut packet = Vec::with_capacity(size);
++    let hdr_end = HEADER_LEN + tlv_len;
++    let ct_start = hdr_end + HEADER_MAC_LEN;
++    let ct_end = ct_start + body.len();
++    let mut packet = alloc::vec![0u8; size];
+     let mut encoded = [0u8; HEADER_LEN];
+     header.encode(&mut encoded);
+-    packet.extend_from_slice(&encoded);
+-    tlv::encode(exts, &mut packet);
+-    packet.extend_from_slice(body);
+-    packet.resize(size, 0);
+-
+-    let body_start = HEADER_LEN + tlv_len;
+-    let body_end = size - MAC_LEN;
+-    if crypt_body(&state.keys, seq, typ, &mut packet[body_start..body_end]).is_err() {
++    packet[..HEADER_LEN].copy_from_slice(&encoded);
++    let mut tlv_bytes = Vec::with_capacity(tlv_len);
++    tlv::encode(exts, &mut tlv_bytes);
++    packet[HEADER_LEN..hdr_end].copy_from_slice(&tlv_bytes);
++    let header_mac = state.keys[lane_idx].header_mac(&packet[..hdr_end]);
++    packet[hdr_end..ct_start].copy_from_slice(&header_mac);
++    packet[ct_start..ct_end].copy_from_slice(body);
++
++    if crypt_body(&state.keys[lane_idx], seq, typ, &mut packet[ct_start..ct_end]).is_err() {
+         state.fail();
+         return Err(Closed);
+     }
+-
+-    let mut mac = state.keys.mac();
+-    mac.update(&packet[..size - MAC_LEN]);
+-    packet[size - MAC_LEN..].copy_from_slice(&mac.finalize());
++    if has_payload {
++        let payload_mac = state.keys[lane_idx].payload_mac(&packet[..ct_end]);
++        packet[ct_end..size].copy_from_slice(&payload_mac);
++    }
+     Ok(packet)
+ }
+ 
+@@ -676,12 +736,20 @@ impl Handshake {
+     /// material, and generation 0 is the initial generation (P2).
+     pub fn finish(self, secret: Key) -> Session {
+         let transcript = self.transcript.hash();
+-        let keys = session::derive(&secret, &transcript, 0);
++        let lanes = lane::derive_lanes(&secret, &transcript, 0);
+         let authenticated = self.seen_auth && self.seen_rauth;
+-        let SessionKeys { c2s, s2c } = keys;
+         let (send_keys, recv_keys) = match self.role {
+-            Role::Client => (c2s, s2c),
+-            Role::Server => (s2c, c2s),
++            Role::Client => (lanes.c2s, lanes.s2c),
++            Role::Server => (lanes.s2c, lanes.c2s),
++        };
++        let semantics = if self.config.datagram_mesh {
++            [
++                TransportSemantics::ReliableOrdered,
++                TransportSemantics::DatagramSlidingWindow,
++                TransportSemantics::DatagramSlidingWindow,
++            ]
++        } else {
++            [TransportSemantics::ReliableOrdered; MeshLane::COUNT]
+         };
+         let send = SendHalf {
+             msize: self.config.msize,
+@@ -690,7 +758,7 @@ impl Handshake {
+                 "chan-send",
+                 SendState {
+                     keys: send_keys,
+-                    seq: 0,
++                    seq: [0; MeshLane::COUNT],
+                     closed: false,
+                     superseded: None,
+                     deadline: None,
+@@ -704,7 +772,8 @@ impl Handshake {
+             send_direction: send_direction_of(self.role),
+             send,
+             recv_keys,
+-            recv_seq: 0,
++            recv_window: [ReplayWindow::new(); MeshLane::COUNT],
++            semantics,
+             authenticated,
+             rekey: Rekey::new(),
+         }
+@@ -769,6 +838,19 @@ impl Handoff {
+     }
+ }
+ 
++/// The result of Stage 1: a header whose Header MAC, window check and TLVs
++/// verified, with the payload's offset and length bounded from `Size`.
++pub struct StagedHeader<'a> {
++    /// The authenticated header.
++    pub header: Header,
++    /// The parsed (and borrowed) extension values.
++    pub extensions: Exts<'a>,
++    /// The ciphertext body's offset in the packet.
++    pub body_offset: usize,
++    /// The ciphertext body's length.
++    pub body_len: usize,
++}
++
+ /// One end of an established connection (D-15).
+ pub struct Session {
+     config: TransportConfig,
+@@ -781,9 +863,12 @@ pub struct Session {
+     /// The sending direction: its keys, sequence counter and closed state,
+     /// behind one lock so concurrent senders stay in counter order (D-21).
+     send: SendHalf,
+-    /// The receiving direction's keys; the receive side is single-reader.
+-    recv_keys: DirectionKeys,
+-    recv_seq: u64,
++    /// The receiving direction's lanes; the receive side is single-reader.
++    recv_keys: [LaneKeys; MeshLane::COUNT],
++    /// Per-lane anti-replay windows.
++    recv_window: [ReplayWindow; MeshLane::COUNT],
++    /// Per-lane transport semantics (Control is always ReliableOrdered).
++    semantics: [TransportSemantics; MeshLane::COUNT],
+     /// Whether `Tauth` and `Rauth` were both absorbed (D-16, D-17).
+     authenticated: bool,
+     /// The re-key state: pending keys, the running exchange and the received
+@@ -792,13 +877,13 @@ pub struct Session {
+ }
+ 
+ impl Session {
+-    /// Seal one message and return the whole packet.
+-    ///
+-    /// The header is written field by field, the TLV area appended cleartext,
+-    /// the body encrypted — parameters from block counter 0 and data page `i`
+-    /// from `1 + 64 * i` (P5) — and the MAC over `[0, size - MAC_LEN)` appended
+-    /// last (D-07).  Every failure closes the connection: the only error this
+-    /// signature can return is [`Closed`].
++    /// The sending half, shareable across threads: every `send` seals, writes
++    /// and advances under the one per-direction lock (D-21).
++    pub fn send_half(&self) -> &SendHalf {
++        &self.send
++    }
++
++    /// Seal one Control-lane message (the Phase 4 entry point).
+     pub fn seal(
+         &mut self,
+         typ: u8,
+@@ -807,26 +892,34 @@ impl Session {
+         exts: &Exts<'_>,
+         body: &[u8],
+         now: u64,
++    ) -> core::result::Result<Vec<u8>, Closed> {
++        self.seal_lane(MeshLane::Control, typ, tag, fid_handle, exts, body, now)
++    }
++
++    /// Seal one message on `lane`; every failure closes the connection.
++    #[allow(clippy::too_many_arguments)]
++    pub fn seal_lane(
++        &mut self,
++        lane: MeshLane,
++        typ: u8,
++        tag: u16,
++        fid_handle: [u8; 8],
++        exts: &Exts<'_>,
++        body: &[u8],
++        now: u64,
+     ) -> core::result::Result<Vec<u8>, Closed> {
+         if !self.authenticated {
+             return Err(Closed);
+         }
+         if self.send.is_closed() {
+-            // The send half can close on its own (a deadline, a failed write),
+-            // so the session finishes the zeroization it cannot do (WR-02).
+             self.fail();
+             return Err(Closed);
+         }
+-        // A re-key acknowledgement that never arrived closes the connection on
+-        // the next send (D-20 step 4).  A deadline only fires when something
+-        // calls in (F4).
+         if self.send.deadline_passed(now) {
+             self.fail();
+             return Err(Closed);
+         }
+-        // Single-owner sending takes the same per-direction lock and advances
+-        // the same counter a shared `SendHalf` would (D-21).
+-        match self.send.seal_single(typ, tag, fid_handle, exts, body) {
++        match self.send.seal_single(lane, typ, tag, fid_handle, exts, body) {
+             Ok(packet) => Ok(packet),
+             Err(closed) => {
+                 self.fail();
+@@ -835,68 +928,185 @@ impl Session {
+         }
+     }
+ 
+-    /// The sending half, shareable across threads: every `send` seals, writes
+-    /// and advances under the one per-direction lock (D-21).
+-    pub fn send_half(&self) -> &SendHalf {
+-        &self.send
++    /// Open one Control-lane packet: Header MAC first, then the sequence,
++    /// TLVs, Payload MAC and body (RFC §4.4).
++    pub fn open<'a>(
++        &mut self,
++        packet: Unverified<'a>,
++        now: u64,
++    ) -> core::result::Result<Verified<'a>, Closed> {
++        self.open_lane(MeshLane::Control, packet, now, true)
+     }
+ 
+-    /// Open one packet: MAC first, then the sequence, the header fields, TLVs
+-    /// and body (D-07, D-26, WIRE-04).
++    /// Open one packet on `lane` (RFC §4.4's two stages).
+     ///
+-    /// `Size` is the only field read before the MAC verifies.  Immediately
+-    /// after it does, the sequence number must be the value this direction
+-    /// expects next; a repeat, a skip or an earlier value closes the
+-    /// connection through `fail()` (P7, WIRE-04).
+-    pub fn open<'a>(
++    /// Stage 1 bounds `Size`, decodes the header, checks the lane's replay
++    /// window without mutating it and verifies the 16-byte Header MAC over
++    /// `header || TLVs`.  Stage 2 verifies the 32-byte Payload MAC, commits
++    /// the sequence and decrypts in place when asked.
++    pub fn open_lane<'a>(
+         &mut self,
++        lane: MeshLane,
+         packet: Unverified<'a>,
+         now: u64,
++        decrypt_inline: bool,
+     ) -> core::result::Result<Verified<'a>, Closed> {
+         if !self.authenticated {
+             return Err(Closed);
+         }
+         if self.send.is_closed() {
+-            // The session finishes the zeroization of a self-closed send half
+-            // (WR-02).
+             self.fail();
+             return Err(Closed);
+         }
+-        // A missing acknowledgement closes the connection on the next receive
+-        // too (D-20 step 4); the deadline uses only the caller's `now` (F4).
+         if self.send.deadline_passed(now) {
+             self.fail();
+             return Err(Closed);
+         }
+         let buf = packet.take();
+-        let size = buf.len();
+-        if size < HEADER_LEN + MAC_LEN {
++        let (header, ct_start, body_end) = self.stage1_header(lane, buf)?;
++        let flags = header.flags;
++        let seq = header.seq;
++        if wire::FrameFlags::has_payload(flags) {
++            let Ok(tag) = <[u8; PAYLOAD_MAC_LEN]>::try_from(&buf[body_end..body_end + PAYLOAD_MAC_LEN])
++            else {
++                self.fail();
++                return Err(Closed);
++            };
++            if self.recv_keys[lane as usize].verify_payload_mac(&buf[..body_end], &tag).is_err() {
++                self.fail();
++                return Err(Closed);
++            }
++            if decrypt_inline
++                && crypt_body(
++                    &self.recv_keys[lane as usize],
++                    seq,
++                    header.typ,
++                    &mut buf[ct_start..body_end],
++                )
++                .is_err()
++            {
++                self.fail();
++                return Err(Closed);
++            }
++        }
++        self.recv_window[lane as usize].commit(seq);
++        match Verified::new_verified(header, buf) {
++            Ok(verified) => Ok(verified),
++            Err(_) => {
++                self.fail();
++                Err(Closed)
++            }
++        }
++    }
++
++    /// Stage 1 of the ingress: bound, header MAC, header rules, replay check
++    /// and TLV parse, all before any payload buffer is allocated (RFC §4.4).
++    pub fn verify_header_stage<'a>(
++        &mut self,
++        lane: MeshLane,
++        prefix: &'a [u8],
++    ) -> core::result::Result<StagedHeader<'a>, Closed> {
++        if !self.authenticated {
++            return Err(Closed);
++        }
++        if prefix.len() < HEADER_LEN {
+             self.fail();
+             return Err(Closed);
+         }
+-
+-        // Verify before acting on any field but Size (D-07).
+-        let mut mac = self.recv_keys.mac();
+-        mac.update(&buf[..size - MAC_LEN]);
+-        let Ok(tag) = <[u8; MAC_LEN]>::try_from(&buf[size - MAC_LEN..]) else {
++        let Ok(size_prefix) = <[u8; 4]>::try_from(&prefix[..4]) else {
++            self.fail();
++            return Err(Closed);
++        };
++        let Ok(size) = frame_size(&size_prefix, self.config.msize) else {
+             self.fail();
+             return Err(Closed);
+         };
+-        if mac.verify(&tag).is_err() {
++        let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&prefix[..HEADER_LEN]) else {
++            self.fail();
++            return Err(Closed);
++        };
++        let header = Header::decode(header_bytes);
++        let ext_len = header.ext_len as usize;
++        let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
++            self.fail();
++            return Err(Closed);
++        };
++        let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
++            self.fail();
++            return Err(Closed);
++        };
++        if prefix.len() < ct_start {
++            self.fail();
++            return Err(Closed);
++        }
++        if check_header(&header, size).is_err() {
++            self.fail();
++            return Err(Closed);
++        }
++        if self.recv_window[lane as usize]
++            .check(header.seq, self.semantics[lane as usize])
++            .is_err()
++        {
++            self.fail();
++            return Err(Closed);
++        }
++        let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&prefix[hdr_end..ct_start]) else {
++            self.fail();
++            return Err(Closed);
++        };
++        if self.recv_keys[lane as usize]
++            .verify_header_mac(&prefix[..hdr_end], &header_mac)
++            .is_err()
++        {
+             self.fail();
+             return Err(Closed);
+         }
++        let Some(tlv_area) = prefix.get(HEADER_LEN..hdr_end) else {
++            self.fail();
++            return Err(Closed);
++        };
++        let Ok(extensions) = tlv::parse(header.ext_mask, tlv_area) else {
++            self.fail();
++            return Err(Closed);
++        };
++        let body_len = if wire::FrameFlags::has_payload(header.flags) {
++            size.checked_sub(ct_start + PAYLOAD_MAC_LEN).ok_or(Closed).map_err(|_| {
++                self.fail();
++                Closed
++            })?
++        } else {
++            0
++        };
++        Ok(StagedHeader { header, extensions, body_offset: ct_start, body_len })
++    }
+ 
+-        // Only now read the header, and check the sequence number before any
+-        // other field is used: a repeat, a skip or an earlier value is a
+-        // protocol error, and P7 says it closes the connection (WIRE-04).
++    /// Stage 1 shared by `open_lane`: the same checks, with the TLV value
++    /// dropped so the caller can mutate the packet.
++    fn stage1_header(
++        &mut self,
++        lane: MeshLane,
++        buf: &[u8],
++    ) -> core::result::Result<(Header, usize, usize), Closed> {
++        let size = buf.len();
++        if size < MIN_PACKET_LEN {
++            self.fail();
++            return Err(Closed);
++        }
+         let Ok(header_bytes) = <&[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
+             self.fail();
+             return Err(Closed);
+         };
+         let header = Header::decode(header_bytes);
+-        let seq = header.seq;
+-        if seq != self.recv_seq {
++        let ext_len = header.ext_len as usize;
++        let Some(hdr_end) = HEADER_LEN.checked_add(ext_len) else {
++            self.fail();
++            return Err(Closed);
++        };
++        let Some(ct_start) = hdr_end.checked_add(HEADER_MAC_LEN) else {
++            self.fail();
++            return Err(Closed);
++        };
++        if size < ct_start {
+             self.fail();
+             return Err(Closed);
+         }
+@@ -904,12 +1114,25 @@ impl Session {
+             self.fail();
+             return Err(Closed);
+         }
+-
+-        let Some(tlv_end) = HEADER_LEN.checked_add(header.ext_len as usize) else {
++        if self.recv_window[lane as usize]
++            .check(header.seq, self.semantics[lane as usize])
++            .is_err()
++        {
++            self.fail();
++            return Err(Closed);
++        }
++        let Ok(header_mac) = <[u8; HEADER_MAC_LEN]>::try_from(&buf[hdr_end..ct_start]) else {
+             self.fail();
+             return Err(Closed);
+         };
+-        let Some(tlv_area) = buf.get(HEADER_LEN..tlv_end) else {
++        if self.recv_keys[lane as usize]
++            .verify_header_mac(&buf[..hdr_end], &header_mac)
++            .is_err()
++        {
++            self.fail();
++            return Err(Closed);
++        }
++        let Some(tlv_area) = buf.get(HEADER_LEN..hdr_end) else {
+             self.fail();
+             return Err(Closed);
+         };
+@@ -917,33 +1140,37 @@ impl Session {
+             self.fail();
+             return Err(Closed);
+         }
+-
+-        let body_end = size - MAC_LEN;
+-        if tlv_end > body_end {
++        let has_payload = wire::FrameFlags::has_payload(header.flags);
++        let Some(body_end) = (if has_payload {
++            size.checked_sub(PAYLOAD_MAC_LEN)
++        } else {
++            Some(ct_start)
++        }) else {
+             self.fail();
+             return Err(Closed);
+-        }
+-        if crypt_body(
+-            &self.recv_keys,
+-            seq,
+-            header.typ,
+-            &mut buf[tlv_end..body_end],
+-        )
+-        .is_err()
+-        {
++        };
++        if body_end < ct_start {
+             self.fail();
+             return Err(Closed);
+         }
++        Ok((header, ct_start, body_end))
++    }
+ 
+-        let verified = match Verified::new_verified(header, buf) {
+-            Ok(verified) => verified,
+-            Err(_) => {
+-                self.fail();
+-                return Err(Closed);
+-            }
+-        };
+-        self.recv_seq = seq.wrapping_add(1);
+-        Ok(verified)
++    /// Decrypt one 4 KiB DMA page of a BulkPage frame at ChaCha20 counter
++    /// `1 + 64 * page_idx` (RFC §9.1; DIST-16's lazy path in 06-14).
++    pub fn decrypt_single_dma_page(
++        &self,
++        lane: MeshLane,
++        packet_seq_nonce: u64,
++        page_idx: u32,
++        frame: &mut [u8; PAGE_LEN],
++    ) -> crate::Result<()> {
++        let counter = 1u32
++            .checked_add(64u32.checked_mul(page_idx).ok_or("chan: DMA page index overflows")?)
++            .ok_or("chan: DMA block counter overflows")?;
++        self.recv_keys[lane as usize]
++            .keystream(packet_seq_nonce, counter, frame)
++            .map_err(|_| "chan: DMA keystream counter overflow")
+     }
+ 
+     /// Frame a received packet from its 4-byte `Size` prefix (WIRE-03).
+@@ -997,8 +1224,10 @@ impl Session {
+         // zeroized directly (D-15, D-21).  The re-key state's pending and
+         // superseded keys join the same path.
+         self.send.fail();
+-        self.recv_keys.zeroize();
+-        self.recv_seq = 0;
++        for lane in self.recv_keys.iter_mut() {
++            lane.zeroize();
++        }
++        self.recv_window = [ReplayWindow::new(); MeshLane::COUNT];
+         self.rekey.fail();
+     }
+ 
+@@ -1022,7 +1251,9 @@ impl Session {
+     /// exists so an orderly teardown can be checked (D-15).  The send keys are
+     /// read through the per-direction lock (D-21).
+     pub fn keys_zeroized(&self) -> bool {
+-        self.send.keys_zeroized() && self.recv_keys.is_zeroized() && self.rekey.keys_zeroized()
++        self.send.keys_zeroized()
++            && self.recv_keys.iter().all(LaneKeys::is_zeroized)
++            && self.rekey.keys_zeroized()
+     }
+ 
+     /// Whether the in-band exchange secret and the seam's output buffer are
+@@ -1066,7 +1297,7 @@ impl Session {
+         } else {
+             match &self.rekey.recv_superseded {
+                 None => Superseded::None,
+-                Some(keys) if keys.is_zeroized() => Superseded::Zeroized,
++                Some(keys) if keys.iter().all(LaneKeys::is_zeroized) => Superseded::Zeroized,
+                 Some(_) => Superseded::Held,
+             }
+         }
+@@ -1312,9 +1543,11 @@ impl Session {
+         let old = core::mem::replace(&mut self.recv_keys, new_keys);
+         self.rekey.recv_superseded = Some(old);
+         if let Some(keys) = &mut self.rekey.recv_superseded {
+-            keys.zeroize();
++            for lane in keys.iter_mut() {
++                lane.zeroize();
++            }
+         }
+-        self.recv_seq = 0;
++        self.recv_window = [ReplayWindow::new(); MeshLane::COUNT];
+         self.send_ack(generation, packets)
+     }
+ 
+@@ -1328,7 +1561,7 @@ impl Session {
+         // The confirm is made under the new receive-direction MAC key: sealing
+         // the ACK under the other direction's keys proves nothing about the
+         // new ones (D-20 step 2, P3).
+-        let confirm = self.recv_keys.rekey_confirm(generation);
++        let confirm = self.recv_keys[MeshLane::Control as usize].rekey_confirm(generation);
+         let ack = match self.send_direction {
+             Direction::ClientToServer => msg::Msg::Trekey {
+                 kind: msg::REKEY_ACK,
+@@ -1417,7 +1650,9 @@ impl Session {
+             }
+         };
+         self.absorb_frame(&frame);
+-        let packet = self.send.seal_single(typ, tag, [0u8; 8], &Exts::default(), &body)?;
++        let packet =
++            self.send
++                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body)?;
+         packets.push(packet);
+         Ok(())
+     }
+@@ -1434,7 +1669,9 @@ impl Session {
+             return Err(Closed);
+         }
+         let (typ, tag) = self.control_type_tag();
+-        let packet = self.send.seal_single(typ, tag, [0u8; 8], &Exts::default(), &body)?;
++        let packet =
++            self.send
++                .seal_single(MeshLane::Control, typ, tag, [0u8; 8], &Exts::default(), &body)?;
+         packets.push(packet);
+         Ok(())
+     }
+@@ -1642,7 +1879,7 @@ impl Session {
+         };
+         let hash = transcript.hash();
+         let next = self.generation.saturating_add(1);
+-        let keys = session::derive(&secret, &hash, next);
++        let keys = lane::derive_lanes(&secret, &hash, next);
+         self.rekey.pending[0] = Some(keys.c2s);
+         self.rekey.pending[1] = Some(keys.s2c);
+         self.generation = next;
+@@ -1733,7 +1970,7 @@ const PAGE_BLOCKS: usize = PAGE_LEN / 64;
+ ///
+ /// Parameters encrypt from block counter 0; data page `i` from `1 + 64 * i`,
+ /// so one page decrypts on its own.  Decryption is the same XOR.
+-fn crypt_body(keys: &DirectionKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate::Result<()> {
++fn crypt_body(keys: &LaneKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate::Result<()> {
+     let Some(layout) = msg::data_layout(typ, body) else {
+         return keys
+             .keystream(seq, 0, body)
+@@ -1762,14 +1999,11 @@ fn crypt_body(keys: &DirectionKeys, seq: u64, typ: u8, body: &mut [u8]) -> crate
+ // compile and pass unchanged (the session engine above is their successor).
+ // ---------------------------------------------------------------------------
+ 
+-/// Seal one packet: header, encrypted body, MAC (D-06, D-07, P5).
++/// Seal one Control-lane packet: header, Header MAC, encrypted body,
++/// Payload MAC (RFC §4.2, P5).
+ ///
+-/// The header is written field by field at the pinned offsets, the body is
+-/// encrypted in place through [`crypt_body`] — parameters from ChaCha20 block
+-/// counter 0 and data page `i` from `1 + 64 * i`, the same placement
+-/// [`Session::seal`] uses — and the MAC covers the one contiguous slice
+-/// `[0, size - MAC_LEN)` and is appended last.  It is the tracer's thin path
+-/// beside `Session` (WR-03).
++/// The tracer's thin path beside [`Session`]: it holds a `DirectionKeys` and
++/// no session state, and always uses lane Control's derivation.
+ pub fn seal_packet(
+     keys: &DirectionKeys,
+     seq: u64,
+@@ -1778,75 +2012,88 @@ pub fn seal_packet(
+     fid_handle: [u8; 8],
+     body: &[u8],
+ ) -> crate::Result<Vec<u8>> {
+-    // No TLV area travels in this plan, and no negotiated msize is known at
+-    // this layer, so only the 32-bit `Size` bound applies here.
++    let lane_keys = LaneKeys::from_direction(keys.clone());
+     let size = packet_len(0, body.len(), u32::MAX)? as usize;
+-    let header = Header {
++    let has_payload = !body.is_empty();
++    let mut header = Header {
+         size: size as u32,
+         typ,
+         tag,
+-        pad: 0,
++        flags: 0,
+         fid_handle,
+         seq,
+         ext_mask: 0,
+         ext_len: 0,
+     };
++    if has_payload {
++        header.flags |= wire::FrameFlags::HAS_PAYLOAD;
++        if msg::data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len()) {
++            header.flags |= wire::FrameFlags::PAGE_ALIGNED;
++        }
++    }
++    let ct_start = HEADER_LEN + HEADER_MAC_LEN;
++    let body_end = ct_start + body.len();
+     let mut packet = alloc::vec![0u8; size];
+     header.encode((&mut packet[..HEADER_LEN]).try_into().expect("the header slice is 28 bytes"));
+-    packet[HEADER_LEN..HEADER_LEN + body.len()].copy_from_slice(body);
+-
+-    crypt_body(keys, seq, typ, &mut packet[HEADER_LEN..HEADER_LEN + body.len()])?;
+-
+-    let mut mac = keys.mac();
+-    mac.update(&packet[..size - MAC_LEN]);
+-    let tag_bytes = mac.finalize();
+-    packet[size - MAC_LEN..].copy_from_slice(&tag_bytes);
++    let header_mac = lane_keys.header_mac(&packet[..HEADER_LEN]);
++    packet[HEADER_LEN..ct_start].copy_from_slice(&header_mac);
++    packet[ct_start..body_end].copy_from_slice(body);
++    crypt_body(&lane_keys, seq, typ, &mut packet[ct_start..body_end])?;
++    if has_payload {
++        let payload_mac = lane_keys.payload_mac(&packet[..body_end]);
++        packet[body_end..size].copy_from_slice(&payload_mac);
++    }
+     Ok(packet)
+ }
+ 
+-/// Open one packet: bounds, MAC, sequence, header rules, then decrypt
+-/// (D-07, WIRE-03, P5).
+-///
+-/// `Size` is the only field read before the MAC verifies, and only to bound
+-/// the packet; every other field is acted on only after verification
+-/// (T-04-11, T-04-12).  The body is decrypted through [`crypt_body`], the same
+-/// P5 placement [`Session::open`] uses, and the returned body is the decrypted
+-/// plaintext.  It is the tracer's thin path beside `Session` (WR-03).
++/// Open one Control-lane packet: bounds, Header MAC, header rules, sequence,
++/// Payload MAC and then decrypt (RFC §4.4, P5).
+ pub fn open_packet(
+     keys: &DirectionKeys,
+     expected_seq: u64,
+     msize: u32,
+     packet: &[u8],
+ ) -> crate::Result<(u8, u16, [u8; 8], Vec<u8>)> {
+-    // The receive path decrypts in place and the public signature is
+-    // read-only (the tracer passes a shared slice), so one copy is made
+-    // here.  It is not a second parse: `Unverified::new` applies the bounds
+-    // to the copy first, exactly as `frame_one` does for plain 9P.
++    let lane_keys = LaneKeys::from_direction(keys.clone());
+     let mut buf = packet.to_vec();
+     let unverified = Unverified::new(&mut buf, msize)?;
+     let size = unverified.len();
+-
+-    // Verify before acting on any field but Size (D-07).
+-    let mut mac = keys.mac();
+-    mac.update(&buf[..size - MAC_LEN]);
+-    let tag: [u8; MAC_LEN] =
+-        buf[size - MAC_LEN..].try_into().expect("the tag slice is exactly MAC_LEN bytes");
+-    mac.verify(&tag).map_err(|_| "chan: packet MAC does not verify")?;
+-
+-    // Only now read the header, check every field, and compare the sequence
+-    // number (RESEARCH Pattern 2 steps 3 and 4; WIRE-04).
+     let header = Header::decode(
+         (&buf[..HEADER_LEN]).try_into().expect("the header slice is exactly HEADER_LEN bytes"),
+     );
++    let hdr_end = HEADER_LEN + header.ext_len as usize;
++    let ct_start = hdr_end + HEADER_MAC_LEN;
++    if size < ct_start {
++        return Err("chan: packet below its header MAC");
++    }
++    let header_mac: [u8; HEADER_MAC_LEN] = buf[hdr_end..ct_start]
++        .try_into()
++        .expect("the header MAC slice is exactly 16 bytes");
++    lane_keys
++        .verify_header_mac(&buf[..hdr_end], &header_mac)
++        .map_err(|_| "chan: Header MAC does not verify")?;
+     if header.seq != expected_seq {
+         return Err("chan: unexpected sequence number");
+     }
+     check_header(&header, size)?;
+-
+-    // Decrypt the body only: the TLV area travels cleartext and is covered by
+-    // the MAC.  Then hand the split packet to the decoder (WIRE-03).
+-    let body_start = HEADER_LEN + header.ext_len as usize;
+-    crypt_body(keys, header.seq, header.typ, &mut buf[body_start..size - MAC_LEN])?;
++    let has_payload = wire::FrameFlags::has_payload(header.flags);
++    let body_end = if has_payload {
++        size.checked_sub(PAYLOAD_MAC_LEN).ok_or("chan: payload frame below its MAC")?
++    } else {
++        ct_start
++    };
++    if body_end < ct_start {
++        return Err("chan: packet below its structural length");
++    }
++    if has_payload {
++        let payload_mac: [u8; PAYLOAD_MAC_LEN] = buf[body_end..size]
++            .try_into()
++            .expect("the payload MAC slice is exactly 32 bytes");
++        lane_keys
++            .verify_payload_mac(&buf[..body_end], &payload_mac)
++            .map_err(|_| "chan: Payload MAC does not verify")?;
++    }
++    crypt_body(&lane_keys, header.seq, header.typ, &mut buf[ct_start..body_end])?;
+     let verified = Verified::new_verified(header, &buf)?;
+     Ok((header.typ, header.tag, header.fid_handle, verified.body().to_vec()))
+ }
+diff --git a/port/src/chan/wire.rs b/port/src/chan/wire.rs
+index e64eced7..436e7772 100644
+--- a/port/src/chan/wire.rs
++++ b/port/src/chan/wire.rs
+@@ -15,8 +15,10 @@
+ //! module stays inside `port`'s per-module forbid.
+ 
+ use super::{
+-    EXT_KNOWN, EXT_STATELESS_CAP, HEADER_LEN, MAC_LEN, MIN_PACKET_LEN, OFF_EXTLEN, OFF_EXTMASK,
+-    OFF_FIDHANDLE, OFF_PAD, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
++    EXT_KNOWN, EXT_MANDATORY_MASK, EXT_STATELESS_CAP, HEADER_LEN,
++    HEADER_MAC_LEN, MAX_MSIZE_CEILING, MESH_ROUTE_HDR_LEN, MIN_PACKET_LEN, NOTAG, OFF_EXTLEN,
++    OFF_EXTMASK, OFF_FIDHANDLE, OFF_FLAGS, OFF_SEQ, OFF_SIZE, OFF_TAG, OFF_TYPE,
++    PAYLOAD_MAC_LEN,
+ };
+ 
+ /// The fixed 28-byte envelope header (D-06).
+@@ -35,8 +37,8 @@ pub struct Header {
+     pub typ: u8,
+     /// The 9P tag, little-endian.
+     pub tag: u16,
+-    /// Must be zero (D-06).
+-    pub pad: u8,
++    /// The authenticated `FrameFlags` byte (RFC §4.3; Phase 4's `Pad`).
++    pub flags: u8,
+     /// The 8-byte handle field.
+     pub fid_handle: [u8; 8],
+     /// The per-direction sequence number.
+@@ -53,7 +55,7 @@ impl Header {
+         out[OFF_SIZE..OFF_SIZE + 4].copy_from_slice(&self.size.to_le_bytes());
+         out[OFF_TYPE] = self.typ;
+         out[OFF_TAG..OFF_TAG + 2].copy_from_slice(&self.tag.to_le_bytes());
+-        out[OFF_PAD] = self.pad;
++        out[OFF_FLAGS] = self.flags;
+         out[OFF_FIDHANDLE..OFF_FIDHANDLE + 8].copy_from_slice(&self.fid_handle);
+         out[OFF_SEQ..OFF_SEQ + 8].copy_from_slice(&self.seq.to_le_bytes());
+         out[OFF_EXTMASK..OFF_EXTMASK + 2].copy_from_slice(&self.ext_mask.to_le_bytes());
+@@ -71,7 +73,7 @@ impl Header {
+             tag: u16::from_le_bytes(
+                 bytes[OFF_TAG..OFF_TAG + 2].try_into().expect("the Tag slice is 2 bytes"),
+             ),
+-            pad: bytes[OFF_PAD],
++            flags: bytes[OFF_FLAGS],
+             fid_handle: bytes[OFF_FIDHANDLE..OFF_FIDHANDLE + 8]
+                 .try_into()
+                 .expect("the FidHandle slice is 8 bytes"),
+@@ -90,9 +92,10 @@ impl Header {
+ 
+ /// Bound a claimed `Size` before any body byte is read (T-04-11).
+ ///
+-/// The lower bound is [`MIN_PACKET_LEN`] (60) — the header plus the MAC with
+-/// an empty body — and the upper bound is the negotiated msize.  `frame_one`
+-/// in `devmnt` applies the same discipline with its plain-9P lower bound.
++/// The lower bound is [`MIN_PACKET_LEN`] (44) — the header plus the 16-byte
++/// Header MAC with an empty body — and the upper bound is the negotiated
++/// msize, itself capped at [`MAX_MSIZE_CEILING`] (RFC §4.3).  `frame_one` in
++/// `devmnt` applies the same discipline with its plain-9P lower bound.
+ pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
+     if msize < MIN_PACKET_LEN as u32 {
+         return Err("chan: negotiated msize below the minimum packet");
+@@ -101,7 +104,8 @@ pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
+     if (size as usize) < MIN_PACKET_LEN {
+         return Err("chan: runt packet");
+     }
+-    if size > msize {
++    let cap = msize.min(MAX_MSIZE_CEILING);
++    if size > cap {
+         return Err("chan: packet exceeds negotiated msize");
+     }
+     Ok(size as usize)
+@@ -116,11 +120,13 @@ pub fn frame_size(prefix: &[u8; 4], msize: u32) -> crate::Result<usize> {
+ pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> crate::Result<u32> {
+     let total = HEADER_LEN
+         .checked_add(tlv_len)
++        .and_then(|n| n.checked_add(HEADER_MAC_LEN))
+         .and_then(|n| n.checked_add(body_len))
+-        .and_then(|n| n.checked_add(MAC_LEN))
++        .and_then(|n| n.checked_add(if body_len > 0 { PAYLOAD_MAC_LEN } else { 0 }))
+         .ok_or("chan: packet length overflows usize")?;
+     let size = u32::try_from(total).map_err(|_| "chan: packet exceeds the 32-bit size field")?;
+-    if size > msize {
++    let cap = msize.min(MAX_MSIZE_CEILING);
++    if size > cap {
+         return Err("chan: packet exceeds negotiated msize");
+     }
+     Ok(size)
+@@ -323,18 +329,26 @@ impl<'a> Verified<'a> {
+     /// value that came off the wire.
+     pub(crate) fn new_verified(header: Header, packet: &'a [u8]) -> crate::Result<Verified<'a>> {
+         let size = header.size as usize;
+-        if size < MAC_LEN {
+-            return Err("chan: verified packet length below the MAC length");
++        if size < HEADER_LEN + HEADER_MAC_LEN {
++            return Err("chan: verified packet length below the header MAC");
+         }
+         let tlv_end = HEADER_LEN
+             .checked_add(header.ext_len as usize)
+             .ok_or("chan: TLV area length overflows usize")?;
+-        let body_end = size - MAC_LEN;
++        let body_start = tlv_end
++            .checked_add(HEADER_MAC_LEN)
++            .ok_or("chan: body offset overflows usize")?;
++        let has_payload = (header.flags & FrameFlags::HAS_PAYLOAD) != 0;
++        let body_end = if has_payload {
++            size.checked_sub(PAYLOAD_MAC_LEN).ok_or("chan: payload frame below its MAC")?
++        } else {
++            body_start
++        };
+         let Some(tlvs) = packet.get(HEADER_LEN..tlv_end) else {
+             return Err("chan: TLV area runs past the packet");
+         };
+-        let Some(body) = packet.get(tlv_end..body_end) else {
+-            return Err("chan: TLV area runs past the packet");
++        let Some(body) = packet.get(body_start..body_end) else {
++            return Err("chan: body runs past the packet");
+         };
+         Ok(Verified { header, tlvs, body })
+     }
+@@ -362,14 +376,38 @@ impl<'a> Verified<'a> {
+ /// the MAC.  Any failure here is a protocol error: both ends agreed the exact
+ /// dialect string, so there is nothing to skip gracefully.
+ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
+-    if header.pad != 0 {
+-        return Err("chan: nonzero Pad");
+-    }
++    FrameFlags::validate(header.flags)?;
+     if opcode_name(header.typ).is_none() {
+         return Err("chan: unknown opcode");
+     }
+-    if header.ext_mask & !EXT_KNOWN != 0 {
+-        return Err("chan: ExtMask bit outside EXT_KNOWN");
++    if header.tag == 0 {
++        return Err("chan: tag 0 is not a valid correlation identifier");
++    }
++    if header.tag == NOTAG
++        && !matches!(
++            header.typ,
++            TVERSION
++                | RVERSION
++                | TAUTH
++                | RAUTH
++                | TREAD
++                | RREAD
++                | TWRITE
++                | RWRITE
++                | TREKEY
++                | RREKEY
++                | TSTREAM
++                | RSTREAM
++                | TCOMPOUND
++                | RCOMPOUND
++        )
++    {
++        return Err("chan: NOTAG on an opcode outside version/re-key exchange space");
++    }
++    // The mandatory zone fails closed on an unknown bit; the advisory zone may
++    // carry records this receiver does not know (RFC §4.5).
++    if header.ext_mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
++        return Err("chan: ExtMask unknown mandatory bit");
+     }
+     let ext_len = header.ext_len as usize;
+     if header.ext_mask == 0 && ext_len != 0 {
+@@ -381,9 +419,13 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
+     if !ext_len.is_multiple_of(8) {
+         return Err("chan: TLV area length is not a multiple of 8");
+     }
+-    let tlv_end = HEADER_LEN + ext_len;
+-    if packet_len < MAC_LEN || tlv_end > packet_len - MAC_LEN {
+-        return Err("chan: TLV area runs past the packet");
++    let has_payload = FrameFlags::has_payload(header.flags);
++    let min_len = HEADER_LEN
++        + ext_len
++        + HEADER_MAC_LEN
++        + if has_payload { PAYLOAD_MAC_LEN } else { 0 };
++    if packet_len < min_len {
++        return Err("chan: packet below its structural length");
+     }
+     // D-12: the capability bit is the discriminator between the two handle
+     // kinds, and a stateful handle is never all zero because its generation
+@@ -393,3 +435,105 @@ pub fn check_header(header: &Header, packet_len: usize) -> crate::Result<()> {
+     }
+     Ok(())
+ }
++
++/// The authenticated flags at byte 7 (RFC §4.3).
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
++pub struct FrameFlags(pub u8);
++
++impl FrameFlags {
++    /// The ciphertext body is a parameter block plus whole 4 KiB pages.
++    pub const PAGE_ALIGNED: u8 = 1 << 0;
++    /// The frame carries a non-empty ciphertext body and a Payload MAC.
++    pub const HAS_PAYLOAD: u8 = 1 << 1;
++    /// The caller mounted with `MNT_MESH_SOFT` semantics.
++    pub const SOFT_MOUNT: u8 = 1 << 2;
++    /// The frame is sealed in-band re-key traffic.
++    pub const REKEY_EXCHANGE: u8 = 1 << 3;
++    /// Every bit this dialect knows.
++    pub const KNOWN: u8 = Self::PAGE_ALIGNED | Self::HAS_PAYLOAD | Self::SOFT_MOUNT | Self::REKEY_EXCHANGE;
++
++    /// Validate the flag byte: unknown bits and PAGE_ALIGNED without a payload
++    /// are refused (RFC §4.3).
++    pub fn validate(flags: u8) -> crate::Result<()> {
++        if flags & !(Self::PAGE_ALIGNED | Self::HAS_PAYLOAD | Self::SOFT_MOUNT | Self::REKEY_EXCHANGE)
++            != 0
++        {
++            return Err("chan: unknown FrameFlags bit");
++        }
++        if flags & Self::PAGE_ALIGNED != 0 && flags & Self::HAS_PAYLOAD == 0 {
++            return Err("chan: PAGE_ALIGNED without HAS_PAYLOAD");
++        }
++        Ok(())
++    }
++
++    /// Whether the flags carry a payload.
++    pub const fn has_payload(flags: u8) -> bool {
++        flags & Self::HAS_PAYLOAD != 0
++    }
++
++    /// Whether the payload is page-aligned.
++    pub const fn is_page_aligned(flags: u8) -> bool {
++        flags & Self::PAGE_ALIGNED != 0
++    }
++}
++
++/// The optional 40-byte mesh overlay routing shim (RFC §4.1).
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++pub struct MeshRouteHeader {
++    /// `BLAKE3_128("r9 mesh node id" || pub_dst)`.
++    pub dst_node: [u8; 16],
++    /// `BLAKE3_128("r9 mesh node id" || pub_src)`.
++    pub src_node: [u8; 16],
++    /// The enclosed frame's byte length.
++    pub payload_len_le: [u8; 4],
++    /// A route / key-generation hint.
++    pub path_epoch_le: [u8; 2],
++    /// The lane: 0 Control, 1 Metadata, 2 BulkPage.
++    pub lane: u8,
++    /// Decremented per hop; a zero hop limit is dropped.
++    pub hop_limit: u8,
++}
++
++impl MeshRouteHeader {
++    /// The 40-byte wire form.
++    pub fn to_bytes(&self) -> [u8; MESH_ROUTE_HDR_LEN] {
++        let mut out = [0u8; MESH_ROUTE_HDR_LEN];
++        out[0..16].copy_from_slice(&self.dst_node);
++        out[16..32].copy_from_slice(&self.src_node);
++        out[32..36].copy_from_slice(&self.payload_len_le);
++        out[36..38].copy_from_slice(&self.path_epoch_le);
++        out[38] = self.lane;
++        out[39] = self.hop_limit;
++        out
++    }
++
++    /// Decode the 40-byte wire form; an unknown lane or zero hop limit is
++    /// refused (RFC §4.1).
++    pub fn from_bytes(buf: &[u8]) -> crate::Result<MeshRouteHeader> {
++        if buf.len() < MESH_ROUTE_HDR_LEN {
++            return Err("chan: truncated MeshRouteHeader");
++        }
++        if crypto::lane::MeshLane::from_u8(buf[38]).is_none() {
++            return Err("chan: MeshRouteHeader lane outside 0..=2");
++        }
++        if buf[39] == 0 {
++            return Err("chan: MeshRouteHeader hop limit 0");
++        }
++        let mut dst_node = [0u8; 16];
++        let mut src_node = [0u8; 16];
++        let mut payload_len_le = [0u8; 4];
++        let mut path_epoch_le = [0u8; 2];
++        dst_node.copy_from_slice(&buf[0..16]);
++        src_node.copy_from_slice(&buf[16..32]);
++        payload_len_le.copy_from_slice(&buf[32..36]);
++        path_epoch_le.copy_from_slice(&buf[36..38]);
++        Ok(MeshRouteHeader {
++            dst_node,
++            src_node,
++            payload_len_le,
++            path_epoch_le,
++            lane: buf[38],
++            hop_limit: buf[39],
++        })
++    }
++}
+diff --git a/port/src/dat.rs b/port/src/dat.rs
+index ce8e4bbc..c1cc3fa1 100644
+--- a/port/src/dat.rs
++++ b/port/src/dat.rs
+@@ -110,6 +110,11 @@ pub struct MountEntry {
+ pub struct Chan {
+     /// This chan's current qid (file identity: path+vers+type).
+     pub qid: Qid,
++    /// The channel is backed by the cleartext legacy gateway (D-10):
++    /// set by the gateway's attach and walk, threaded through every dup
++    /// and clone.  A process that took `RFNOLEGACY` may not walk, open,
++    /// bind or mount it.
++    pub untrusted_wire: bool,
+     /// Open mode (the O* constants above; OEXEC marks exec-opens per donor
+     /// convention).
+     pub mode: u32,
+@@ -206,6 +211,7 @@ impl Chan {
+     pub fn new(dev: usize, qid: Qid, mode: u32) -> Chan {
+         Chan {
+             qid,
++            untrusted_wire: false,
+             mode,
+             offset: 0,
+             dev,
+@@ -286,6 +292,7 @@ impl Chan {
+         }
+         Chan {
+             qid: self.qid,
++            untrusted_wire: self.untrusted_wire,
+             mode: self.mode,
+             offset: self.offset,
+             dev: self.dev,
+@@ -315,6 +322,7 @@ impl Chan {
+     pub fn op_clone(&self) -> Chan {
+         Chan {
+             qid: self.qid,
++            untrusted_wire: self.untrusted_wire,
+             mode: self.mode,
+             offset: self.offset,
+             dev: self.dev,
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index e2533976..c3e13b88 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -81,7 +81,8 @@ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+ use crate::Result;
+-use crate::dat::{Chan, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
++use crate::chan::transport::{Handshake, Session};
++use crate::dat::{Chan, DEV_IP, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
+ use crate::devpipe;
+ use crate::errstr::Words;
+ use crate::mcslock::{BusyCell, Lock, LockNode};
+@@ -354,6 +355,8 @@ pub struct Mnt {
+     alloc: Lock<MntAlloc>,
+     /// The outstanding-rpc registry (the donor's mnt->queue).
+     queue: Lock<VecDeque<Arc<MntSlot>>>,
++    /// Server-pushed callbacks (tags 0x8000..=0xFFFE), in arrival order.
++    callbacks: Lock<VecDeque<Vec<u8>>>,
+     /// The negotiated msize (the reply's answer, ≤ the offer) — set once
+     /// at negotiation, frozen after (plain shared reads, no guard).
+     msize: u32,
+@@ -569,6 +572,11 @@ impl Mnt {
+     /// regression).  Donor-faithful again: the reply is logged and
+     /// dropped; the reader keeps serving the live waiters.
+     fn route(&self, msg: Vec<u8>, tag: u16) -> bool {
++        if (0x8000..=0xFFFE).contains(&tag) {
++            let node = LockNode::new();
++            self.callbacks.lock(&node).push_back(msg);
++            return true;
++        }
+         let node = LockNode::new();
+         let mut q = self.queue.lock(&node);
+         for (i, s) in q.iter().enumerate() {
+@@ -735,6 +743,7 @@ impl Mnt {
+             io_w: BusyCell::new(io_w),
+             alloc: Lock::new("mntalloc", MntAlloc { next_fid: 1, next_tag: 1 }),
+             queue: Lock::new("mntqueue", VecDeque::new()),
++            callbacks: Lock::new("mntcallback", VecDeque::new()),
+             msize,
+             version,
+             id: {
+@@ -752,6 +761,18 @@ impl Mnt {
+         self.msize
+     }
+ 
++    /// Pop the oldest server-pushed callback, if any.
++    pub fn take_callback(&self) -> Option<Vec<u8>> {
++        let node = LockNode::new();
++        self.callbacks.lock(&node).pop_front()
++    }
++
++    /// How many callbacks are queued.
++    pub fn callback_len(&self) -> usize {
++        let node = LockNode::new();
++        self.callbacks.lock(&node).len()
++    }
++
+     /// Build a session over already-negotiated `9P2000.aead` io halves (the
+     /// in-kernel loopback's client, plan 05-20 / SMP-13 / D-28).  The dialect
+     /// negotiation and the plain handshake have already run on the raw halves;
+@@ -1165,7 +1186,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
+     // CLIENT's exportfs over the encrypted session — pushssl's returned
+     // fd).  The session io wraps either; only the shared-session probe
+     // above is pipe-specific.
+-    if chan.dev != DEV_PIPE && chan.dev != DEV_SSL {
++    if chan.dev != DEV_PIPE && chan.dev != DEV_SSL && chan.dev != DEV_IP {
+         return Err("fversion: fd is not a 9P-capable connection");
+     }
+     if chan.mode & OMASK != ORDWR {
+@@ -1194,6 +1215,102 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
+     Ok(len)
+ }
+ 
++/// Why a bootstrap exchange failed.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum MntAuthError {
++    /// The factotum RPC answered an error.
++    Factotum(&'static str),
++    /// A frame or an exchange message was malformed.
++    Protocol,
++    /// The exchange finished without a session secret.
++    NoSecret,
++}
++
++/// The factotum RPC seam the bootstrap driver reads the Noise secret from.
++pub trait FactotumRpcChan {
++    /// Send one `rpc` payload and return the reply (the `ok ` prefix removed).
++    fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError>;
++    /// The 32-byte session secret the exchange produced.
++    fn session_secret(&mut self) -> core::result::Result<crypto::key::Key, MntAuthError>;
++}
++
++/// The client half of the `9P2000.aead` bootstrap (DIST-15).
++///
++/// The exact `Rversion` bytes are absorbed into the plain transcript, with
++/// the optional trailing `epoch[2]` read as 0 when absent (D-05).  The
++/// caller then absorbs the afid exchange and calls [`Self::finish`].
++pub struct ClientBootstrapDriver {
++    handshake: Handshake,
++    epoch: u16,
++    msize: u32,
++}
++
++impl ClientBootstrapDriver {
++    /// A fresh client driver for the offered msize.
++    pub fn new(role: crate::chan::transport::Role, config: crate::chan::transport::TransportConfig) -> Self {
++        ClientBootstrapDriver {
++            handshake: Handshake::new(role, config),
++            epoch: 0,
++            msize: config.msize,
++        }
++    }
++
++    /// Absorb one cleartext frame; an `Rversion` also reads `epoch[2]`.
++    pub fn absorb(&mut self, frame: &[u8]) {
++        self.handshake.absorb_plain(frame);
++        if frame.get(4) == Some(&crate::chan::wire::RVERSION) && frame.len() >= 13 {
++            self.msize = u32::from_le_bytes(frame[7..11].try_into().unwrap());
++            let vlen = u16::from_le_bytes([frame[11], frame[12]]) as usize;
++            let epoch_at = 13 + vlen;
++            if frame.len() >= epoch_at + 2 {
++                self.epoch = u16::from_le_bytes([frame[epoch_at], frame[epoch_at + 1]]);
++            }
++        }
++    }
++
++    /// The epoch the server named, or 0 for a legacy `Rversion`.
++    pub fn epoch(&self) -> u16 {
++        self.epoch
++    }
++
++    /// The negotiated msize.
++    pub fn msize(&self) -> u32 {
++        self.msize
++    }
++
++    /// Finish into a sealed session with the exchange's secret.
++    pub fn finish(self, secret: crypto::key::Key) -> Session {
++        self.handshake.finish(secret)
++    }
++}
++
++/// The kernel tick's non-allocating `Session::poll(now)` hook (DIST-15).
++///
++/// The registered functions are plain `fn(u64)` pointers, so the tick path
++/// allocates nothing and holds no lock across I/O.
++static SESSION_POLLERS: Lock<Vec<fn(u64)>> = Lock::new("mntpoll", Vec::new());
++
++/// Register a session poller; `false` when it is already registered.
++pub fn register_session_poller(poll: fn(u64)) -> bool {
++    let node = LockNode::new();
++    let mut list = SESSION_POLLERS.lock(&node);
++    if list.contains(&poll) {
++        return false;
++    }
++    list.push(poll);
++    true
++}
++
++/// Drive every registered session's `poll(now)`; returns how many ran.
++pub fn poll_sessions(now_ms: u64) -> usize {
++    let node = LockNode::new();
++    let list = SESSION_POLLERS.lock(&node);
++    for poll in list.iter() {
++        poll(now_ms);
++    }
++    list.len()
++}
++
+ /// sys_mount's attach (donor mntattach via bindmount): attach the session's
+ /// tree root and return the mount-root chan (DEV_MNT, fresh fid, the
+ /// server's root qid).  The caller sets the path (the mount target's) and
+@@ -1501,3 +1618,42 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
+     }
+     Ok(out)
+ }
++
++#[cfg(test)]
++mod push_tests {
++    use super::*;
++
++    struct NullIo;
++
++    impl MntIo for NullIo {
++        fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
++            Ok(0)
++        }
++        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
++            Ok(0)
++        }
++    }
++
++    fn session() -> Mnt {
++        Mnt::plain_session(
++            MntIoBox(Box::new(NullIo)),
++            MntIoBox(Box::new(NullIo)),
++            8192,
++            crate::chan::VERSION_AEAD.to_vec(),
++        )
++    }
++
++    #[test]
++    fn server_push_tags_are_queued_not_dropped() {
++        let mnt = session();
++        let mut callback = vec![0u8; 7];
++        callback[4] = crate::chan::wire::TLEASE_REVOKE;
++        callback[5] = 0x00;
++        callback[6] = 0x80; // tag 0x8000
++        assert!(mnt.route(callback.clone(), 0x8000), "a server callback tag routes");
++        assert_eq!(mnt.take_callback(), Some(callback), "the callback is delivered intact");
++        assert!(mnt.take_callback().is_none());
++        assert!(!mnt.route(vec![0u8; 7], 1), "a client tag with no owner is still dropped");
++        assert_eq!(mnt.callback_len(), 0);
++    }
++}
+diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
+new file mode 100644
+index 00000000..5553627d
+--- /dev/null
++++ b/port/src/exportfs.rs
+@@ -0,0 +1,445 @@
++//! exportfs — the real `9P2000.aead` responder (DIST-15 Part A,
++//! `docs/factotum-mesh-bringup.md` §§10–11).
++//!
++//! [`ServerBootstrapDriver`] runs the cleartext half: a `Tversion` offer of
++//! `"9P2000.aead"` is answered with `msize[4] version[] epoch[2]` (D-05),
++//! every plain frame whole is absorbed into the bootstrap transcript, and the
++//! afid exchange's final `Tread` finishes the `Noise_IKpsk2` exchange through
++//! a [`FactotumRpcChan`] and produces an [`ExportSession`].  A plain
++//! `"9P2000"` offer is delegated to the legacy gateway (`06-07`).
++//!
++//! [`ExportSession`] opens sealed packets, dispatches the base 9P operations
++//! to an [`ExportVfs`], and seals the replies.  [`verify_active_cap_entry`]
++//! is the O(1) mid-session revocation check against a Roaring CRL.
++
++#![forbid(unsafe_code)]
++
++use alloc::collections::BTreeMap;
++use alloc::vec::Vec;
++
++use crypto::cert::{CertError, CrlChecker, MeshCert, RoaringCrl};
++use crypto::key::Key;
++
++use crate::chan::msg::{self, Msg};
++use crate::chan::tlv::Exts;
++use crate::chan::transport::{Handshake, Role, Session, TransportConfig};
++use crate::devmnt::{FactotumRpcChan, MntAuthError};
++use crate::chan::wire::{self, Unverified};
++use crate::dat::Qid;
++
++/// The responder's dialect decision after `Tversion` (D-08).
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum DialectDecision {
++    /// The peer speaks `9P2000.aead`; the reply carries this msize.
++    NativeAead { negotiated_msize: u32 },
++    /// A plain `9P2000` peer: hand it to the legacy gateway (plan 06-07).
++    DelegateLegacyGateway,
++}
++
++/// The file operations an export session serves.
++pub trait ExportVfs {
++    /// The tree's root qid.
++    fn root_qid(&self) -> Qid;
++    /// Walk one component from the root.
++    fn walk(&mut self, name: &[u8]) -> core::result::Result<Qid, &'static str>;
++    /// Read `count` bytes at `offset`.
++    fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str>;
++    /// Write `data` at `offset`, returning the byte count.
++    fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str>;
++    /// Release a fid's server state.
++    fn clunk(&mut self, _qid: &Qid) {}
++}
++
++/// A tiny in-memory tree used by the host pins.
++pub struct SimpleVfs {
++    root: Qid,
++    entries: BTreeMap<Vec<u8>, (Qid, Vec<u8>)>,
++    next_path: u64,
++}
++
++impl SimpleVfs {
++    /// An empty root.
++    pub fn new() -> SimpleVfs {
++        SimpleVfs { root: Qid { path: 1, vers: 0, typ: 0x80 }, entries: BTreeMap::new(), next_path: 2 }
++    }
++
++    /// Add a file.
++    pub fn add_file(&mut self, name: &[u8], bytes: &[u8]) -> Qid {
++        let qid = Qid { path: self.next_path, vers: 0, typ: 0 };
++        self.next_path += 1;
++        self.entries.insert(name.to_vec(), (qid, bytes.to_vec()));
++        qid
++    }
++
++    fn by_id(&self, id: u64) -> Option<&(Qid, Vec<u8>)> {
++        self.entries.values().find(|(qid, _)| qid.path == id)
++    }
++}
++
++impl ExportVfs for SimpleVfs {
++    fn root_qid(&self) -> Qid {
++        self.root
++    }
++    fn walk(&mut self, name: &[u8]) -> core::result::Result<Qid, &'static str> {
++        self.entries.get(name).map(|(qid, _)| *qid).ok_or("exportfs: no such file")
++    }
++    fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str> {
++        let (_, bytes) = self.by_id(qid.path).ok_or("exportfs: no such file")?;
++        let start = usize::try_from(offset).map_err(|_| "exportfs: offset")?;
++        if start >= bytes.len() {
++            return Ok(Vec::new());
++        }
++        let end = (start + count as usize).min(bytes.len());
++        Ok(bytes[start..end].to_vec())
++    }
++    fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str> {
++        let (_, bytes) = self.entries.values_mut().find(|(q, _)| q.path == qid.path).ok_or("exportfs: no such file")?;
++        let start = usize::try_from(offset).map_err(|_| "exportfs: offset")?;
++        if start + data.len() > bytes.len() {
++            bytes.resize(start + data.len(), 0);
++        }
++        bytes[start..start + data.len()].copy_from_slice(data);
++        Ok(data.len() as u32)
++    }
++    fn clunk(&mut self, _qid: &Qid) {}
++}
++
++/// The cleartext bootstrap for one server connection.
++pub struct ServerBootstrapDriver {
++    handshake: Handshake,
++    epoch: u16,
++    msize: u32,
++    session: Option<Session>,
++}
++
++impl ServerBootstrapDriver {
++    /// A fresh server driver whose `Rversion` names `epoch`.
++    pub fn new(epoch: u16, config: TransportConfig) -> ServerBootstrapDriver {
++        ServerBootstrapDriver {
++            handshake: Handshake::new(Role::Server, config),
++            epoch,
++            msize: config.msize,
++            session: None,
++        }
++    }
++
++    /// The epoch this driver answers with.
++    pub fn epoch(&self) -> u16 {
++        self.epoch
++    }
++
++    /// Handle one cleartext frame, returning the reply and (on the final
++    /// `Tread`) the sealed session.
++    pub fn on_plain_frame(
++        &mut self,
++        frame: &[u8],
++        factotum: &mut dyn crate::devmnt::FactotumRpcChan,
++    ) -> core::result::Result<(Vec<u8>, Option<ExportSession>, Option<DialectDecision>), MntAuthError>
++    {
++        if frame.len() < 7 {
++            return Err(MntAuthError::Protocol);
++        }
++        let typ = frame[4];
++        let tag = u16::from_le_bytes([frame[5], frame[6]]);
++        match typ {
++            wire::TVERSION => {
++                let Msg::Tversion { msize, version } =
++                    msg::decode_body(typ, &frame[7..]).map_err(|_| MntAuthError::Protocol)?
++                else {
++                    return Err(MntAuthError::Protocol);
++                };
++                if version != crate::chan::VERSION_AEAD {
++                    let reply = plain_frame(
++                        wire::RVERSION,
++                        tag,
++                        &msg_body(&Msg::Rversion { msize: self.msize, version: b"9P2000".to_vec() })?,
++                    );
++                    self.handshake.absorb_plain(frame);
++                    self.handshake.absorb_plain(&reply);
++                    return Ok((reply, None, Some(DialectDecision::DelegateLegacyGateway)));
++                }
++                let answer = msize.min(self.msize);
++                self.msize = answer;
++                let reply = plain_aead_rversion(tag, answer, self.epoch)?;
++                self.handshake.absorb_plain(frame);
++                self.handshake.absorb_plain(&reply);
++                Ok((reply, None, Some(DialectDecision::NativeAead { negotiated_msize: answer })))
++            }
++            wire::TAUTH => {
++                let reply = plain_frame(
++                    wire::RAUTH,
++                    tag,
++                    &msg_body(&Msg::Rauth { aqid: Qid { path: 0, vers: 0, typ: 0 } })?,
++                );
++                self.handshake.absorb_plain(frame);
++                self.handshake.absorb_plain(&reply);
++                Ok((reply, None, None))
++            }
++            wire::TWRITE => {
++                let Msg::Twrite { data, .. } =
++                    msg::decode_body(typ, &frame[7..]).map_err(|_| MntAuthError::Protocol)?
++                else {
++                    return Err(MntAuthError::Protocol);
++                };
++                let reply = plain_frame(
++                    wire::RWRITE,
++                    tag,
++                    &msg_body(&Msg::Rwrite { count: data.len() as u32 })?,
++                );
++                self.handshake.absorb_plain(frame);
++                self.handshake.absorb_plain(&reply);
++                Ok((reply, None, None))
++            }
++            wire::TREAD => {
++                let exchange = factotum.rpc(b"read")?;
++                let reply = plain_frame(wire::RREAD, tag, &msg_body(&Msg::Rread { data: exchange })?);
++                self.handshake.absorb_plain(frame);
++                self.handshake.absorb_plain(&reply);
++                let secret = factotum.session_secret()?;
++                let handshake = core::mem::replace(
++                    &mut self.handshake,
++                    Handshake::new(Role::Server, TransportConfig::default()),
++                );
++                self.session = Some(handshake.finish(secret));
++                let session = self.session.take().map(|session| ExportSession {
++                    session,
++                    msize: self.msize,
++                    fids: BTreeMap::new(),
++                });
++                Ok((reply, session, None))
++            }
++            _ => Err(MntAuthError::Protocol),
++        }
++    }
++}
++
++/// One sealed server session.
++pub struct ExportSession {
++    session: Session,
++    msize: u32,
++    fids: BTreeMap<u32, Qid>,
++}
++
++impl ExportSession {
++    /// The negotiated msize.
++    pub fn msize(&self) -> u32 {
++        self.msize
++    }
++
++    /// Open one sealed request, dispatch it to `vfs`, and seal the reply.
++    pub fn handle_packet(
++        &mut self,
++        packet: &mut [u8],
++        vfs: &mut dyn ExportVfs,
++        now: u64,
++    ) -> core::result::Result<Option<Vec<u8>>, MntAuthError> {
++        let verified = {
++            let unverified = Unverified::new(packet, self.msize).map_err(|_| MntAuthError::Protocol)?;
++            self.session.open(unverified, now).map_err(|_| MntAuthError::Protocol)?
++        };
++        let typ = verified.header().typ;
++        let tag = verified.header().tag;
++        let handle = verified.header().fid_handle;
++        let message = match msg::decode_body(typ, verified.body()) {
++            Ok(message) => message,
++            Err(_) => return Err(MntAuthError::Protocol),
++        };
++        let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
++            Ok(pair) => pair,
++            Err(ename) => return Ok(Some(self.seal_error(tag, handle, ename, now)?)),
++        };
++        let body = msg_body(&reply)?;
++        let frame = self
++            .session
++            .seal(reply_type, tag, handle, &Exts::default(), &body, now)
++            .map_err(|_| MntAuthError::Protocol)?;
++        Ok(Some(frame))
++    }
++
++    fn seal_error(
++        &mut self,
++        tag: u16,
++        handle: [u8; 8],
++        ename: &str,
++        now: u64,
++    ) -> core::result::Result<Vec<u8>, MntAuthError> {
++        let body = msg_body(&Msg::Rerror { ename: ename.as_bytes().to_vec() })?;
++        self.session
++            .seal(wire::RERROR, tag, handle, &Exts::default(), &body, now)
++            .map_err(|_| MntAuthError::Protocol)
++    }
++}
++
++/// The base 9P operation set, shared by the sealed [`ExportSession`] and the
++/// cleartext legacy gateway.  `Err` names the `Rerror` text.
++pub(crate) fn dispatch_base(
++    message: Msg,
++    fids: &mut BTreeMap<u32, Qid>,
++    vfs: &mut dyn ExportVfs,
++    msize: u32,
++) -> core::result::Result<(u8, Msg), &'static str> {
++    let pair = match message {
++            Msg::Tattach { fid, .. } => {
++                let qid = vfs.root_qid();
++                fids.insert(fid, qid);
++                (wire::RATTACH, Msg::Rattach { qid })
++            }
++            Msg::Twalk { newfid, wname, .. } => {
++                let mut qids = Vec::new();
++                let mut last = vfs.root_qid();
++                for name in &wname {
++                    match vfs.walk(name) {
++                        Ok(qid) => {
++                            qids.push(qid);
++                            last = qid;
++                        }
++                        Err(_) => return Err("no such file"),
++                    }
++                }
++                fids.insert(newfid, last);
++                (wire::RWALK, Msg::Rwalk { wqid: qids })
++            }
++            Msg::Topen { fid, .. } => {
++                let qid = fids.get(&fid).copied().unwrap_or(vfs.root_qid());
++                (wire::ROPEN, Msg::Ropen { qid, iounit: msize })
++            }
++            Msg::Tread { fid, offset, count } => {
++                let Some(qid) = fids.get(&fid).copied() else {
++                    return Err("bad fid");
++                };
++                let data = vfs.read(&qid, offset, count)?;
++                (wire::RREAD, Msg::Rread { data })
++            }
++            Msg::Twrite { fid, offset, data } => {
++                let Some(qid) = fids.get(&fid).copied() else {
++                    return Err("bad fid");
++                };
++                let count = vfs.write(&qid, offset, &data)?;
++                (wire::RWRITE, Msg::Rwrite { count })
++            }
++            Msg::Tclunk { fid } => {
++                if let Some(qid) = fids.remove(&fid) {
++                    vfs.clunk(&qid);
++                }
++                (wire::RCLUNK, Msg::Rclunk)
++            }
++            _ => return Err("unsupported"),
++        };
++        Ok(pair)
++    }
++
++/// The O(1) mid-session capability revocation check (`verify_active_cap_entry`).
++pub fn verify_active_cap_entry(crl: &RoaringCrl, cert: &MeshCert) -> core::result::Result<(), CertError> {
++    let serial = cert.serial_id();
++    if crl.is_serial_revoked(serial) {
++        return Err(CertError::RevokedSerial(serial));
++    }
++    let uid = cert.principal_uid();
++    if uid != 0 && crl.is_principal_revoked(uid) {
++        return Err(CertError::RevokedPrincipal(uid));
++    }
++    Ok(())
++}
++
++/// Encode one message body.
++fn msg_body(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
++    let mut out = Vec::new();
++    msg::encode_body(message, &mut out).map_err(|_| MntAuthError::Protocol)?;
++    Ok(out)
++}
++
++/// Frame one cleartext message.
++fn plain_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(7 + body.len());
++    out.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
++    out.push(typ);
++    out.extend_from_slice(&tag.to_le_bytes());
++    out.extend_from_slice(body);
++    out
++}
++
++/// The `Rversion` with the D-05 `epoch[2]` tail.
++fn plain_aead_rversion(tag: u16, msize: u32, epoch: u16) -> core::result::Result<Vec<u8>, MntAuthError> {
++    let mut body = Vec::new();
++    body.extend_from_slice(&msize.to_le_bytes());
++    body.extend_from_slice(&(crate::chan::VERSION_AEAD.len() as u16).to_le_bytes());
++    body.extend_from_slice(crate::chan::VERSION_AEAD);
++    body.extend_from_slice(&epoch.to_le_bytes());
++    Ok(plain_frame(wire::RVERSION, tag, &body))
++}
++
++/// The `Key` type is named in the trait re-export for callers.
++pub type SessionSecret = Key;
++
++/// An inbound connection source: the kernel listener's accepted TCP pairs,
++/// or an in-memory test queue.  The TCP adapter (`#M` ctl `listen`) is wired
++/// by the two-VM harness in 06-08; this trait is the seam it fills.
++pub trait ConnectionListener {
++    /// Accept one connection: the read and write halves of its byte stream.
++    fn accept(&mut self) -> Option<(alloc::boxed::Box<dyn crate::devmnt::MntIo>, alloc::boxed::Box<dyn crate::devmnt::MntIo>)>;
++}
++
++/// Serve one accepted connection: the plain bootstrap, then sealed requests
++/// until the peer closes.
++pub fn serve_connection(
++    listener: &mut dyn ConnectionListener,
++    factotum: &mut dyn FactotumRpcChan,
++    vfs: &mut dyn ExportVfs,
++    epoch: u16,
++    now: u64,
++) -> core::result::Result<(), MntAuthError> {
++    let (mut io_r, mut io_w) = listener.accept().ok_or(MntAuthError::Protocol)?;
++    let config = TransportConfig::default();
++    let mut driver = ServerBootstrapDriver::new(epoch, config);
++    let msize = config.msize;
++    loop {
++        let frame = read_frame(&mut *io_r, msize)?;
++        let (reply, session, _) = driver.on_plain_frame(&frame, factotum)?;
++        write_frame(&mut *io_w, &reply)?;
++        if let Some(mut session) = session {
++            loop {
++                let mut packet = match read_frame(&mut *io_r, msize) {
++                    Ok(packet) => packet,
++                    Err(_) => return Ok(()),
++                };
++                let Some(reply) = session.handle_packet(&mut packet, vfs, now)? else {
++                    return Ok(());
++                };
++                write_frame(&mut *io_w, &reply)?;
++            }
++        }
++    }
++}
++
++fn read_frame(io: &mut dyn crate::devmnt::MntIo, msize: u32) -> core::result::Result<Vec<u8>, MntAuthError> {
++    let mut prefix = [0u8; 4];
++    read_exact(io, &mut prefix)?;
++    let size = u32::from_le_bytes(prefix) as usize;
++    if size < 7 || size > msize as usize {
++        return Err(MntAuthError::Protocol);
++    }
++    let mut frame = alloc::vec![0u8; size];
++    frame[..4].copy_from_slice(&prefix);
++    read_exact(io, &mut frame[4..])?;
++    Ok(frame)
++}
++
++fn read_exact(io: &mut dyn crate::devmnt::MntIo, buf: &mut [u8]) -> core::result::Result<(), MntAuthError> {
++    let mut got = 0;
++    while got < buf.len() {
++        let n = io.read_some(&mut buf[got..]).map_err(|_| MntAuthError::Protocol)? as usize;
++        if n == 0 {
++            return Err(MntAuthError::Protocol);
++        }
++        got += n;
++    }
++    Ok(())
++}
++
++fn write_frame(io: &mut dyn crate::devmnt::MntIo, frame: &[u8]) -> core::result::Result<(), MntAuthError> {
++    let n = io.write_msg(frame).map_err(|_| MntAuthError::Protocol)? as usize;
++    if n != frame.len() {
++        return Err(MntAuthError::Protocol);
++    }
++    Ok(())
++}
+diff --git a/port/src/fdgrp.rs b/port/src/fdgrp.rs
+index fd01c1d9..285d7bbb 100644
+--- a/port/src/fdgrp.rs
++++ b/port/src/fdgrp.rs
+@@ -60,6 +60,12 @@ impl<const N: usize> FdGroup<N> {
+         FdGroup { fds }
+     }
+ 
++    /// Whether any open slot carries a legacy-gateway chan (D-10's
++    /// inheritance refusal).
++    pub fn any_untrusted(&self) -> bool {
++        self.fds.iter().flatten().any(|c| c.untrusted_wire)
++    }
++
+     /// The chan at `fd` (borrowed; None for out-of-range/closed).
+     pub fn get(&self, fd: u64) -> Option<&Chan> {
+         self.fds.get(fd as usize)?.as_ref()
+diff --git a/port/src/fid.rs b/port/src/fid.rs
+index 3d46e32c..f4175a92 100644
+--- a/port/src/fid.rs
++++ b/port/src/fid.rs
+@@ -1,7 +1,7 @@
+ #![forbid(unsafe_code)]
+ 
+ //! fid — the `9P2000.aead` hybrid file-handle layouts and the sharded
+-//! generational slab `FidTable`: the 8-byte `StatefulHandle`, the 24-byte
++//! generational slab `FidTable`: the 8-byte `StatefulHandle`, the 36-byte
+ //! `StatelessCap`, the 56-byte `FidEntry`, the `FidHandle` discriminator, the
+ //! volatility class and the qid codec (WIRE-07, WIRE-10, as amended by Phase 5
+ //! decisions D-07 to D-13; CORR-03).
+@@ -13,9 +13,10 @@
+ //!   little endian.  `gen` is the slot's generation, which starts at 1 and
+ //!   wraps 65535 -> 1, so it is never 0 and a stateful handle is never all
+ //!   zero; [`StatefulHandle::from_wire`] rejects `gen == 0` (D-10).
+-//! - [`StatelessCap`], [`STATELESS_CAP_LEN`] = 24 bytes:
+-//!   `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) mac_tag(8)`.  The
+-//!   tag is an 8-byte truncation of keyed BLAKE3 (D-14).
++//! - [`StatelessCap`], [`STATELESS_CAP_LEN`] = 36 bytes:
++//!   `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) authority_id(4)
++//!   mac_tag(16)`.  The tag is the 128-bit truncation of keyed BLAKE3 under
++//!   `"r9 stateless cap"` (DIST-13, RFC §5.2).
+ //! - [`FidEntry`], 56 bytes packed field by field into the seven payload words
+ //!   of one 64-byte slab slot (the slot's eighth word is its seqlock state).
+ //!   The entry keeps the client's fid number as a record only (D-07): no path
+@@ -119,8 +120,8 @@ use crate::smp::LockRank;
+ /// The `StatefulHandle` wire length in bytes (WIRE-07).
+ pub const STATEFUL_HANDLE_LEN: usize = 8;
+ 
+-/// The `StatelessCap` wire length in bytes (WIRE-07, D-14).
+-pub const STATELESS_CAP_LEN: usize = 24;
++/// The `StatelessCap` wire length in bytes (DIST-13, RFC §5.2).
++pub const STATELESS_CAP_LEN: usize = 36;
+ 
+ /// The stateful half of a [`FidHandle`]: an 8-byte, **server-assigned**
+ /// generational index into one shard's slab (WIRE-07, amended by Phase 5 D-07
+@@ -173,8 +174,8 @@ impl StatefulHandle {
+     }
+ }
+ 
+-/// The stateless half: a 24-byte capability that a replica verifies with the
+-/// domain secret and no FID memory (WIRE-07, D-13, D-14).
++/// The stateless half: a 36-byte capability that a replica verifies with the
++/// domain/volume secret and no FID memory (WIRE-07, D-13, D-14; DIST-13).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct StatelessCap {
+     /// The content-addressed qid path.
+@@ -187,13 +188,16 @@ pub struct StatelessCap {
+     pub mode: u8,
+     /// The server generation epoch.
+     pub epoch: u16,
+-    /// The 8-byte truncated keyed BLAKE3 tag (D-14).
+-    pub mac_tag: [u8; 8],
++    /// The per-volume HKDF key / principal scope (RFC §5.2).
++    pub authority_id: u32,
++    /// The 128-bit truncated keyed BLAKE3 tag (RFC §5.2).
++    pub mac_tag: [u8; 16],
+ }
+ 
+ impl StatelessCap {
+-    /// The 24-byte wire form:
+-    /// `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2) mac_tag(8)`.
++    /// The 36-byte wire form:
++    /// `qid_path(8) qid_vers(4) qid_type(1) mode(1) epoch(2)
++    /// authority_id(4) mac_tag(16)`.
+     pub fn to_wire(&self) -> [u8; STATELESS_CAP_LEN] {
+         let mut out = [0u8; STATELESS_CAP_LEN];
+         out[0..8].copy_from_slice(&self.qid_path.to_le_bytes());
+@@ -201,11 +205,12 @@ impl StatelessCap {
+         out[12] = self.qid_type;
+         out[13] = self.mode;
+         out[14..16].copy_from_slice(&self.epoch.to_le_bytes());
+-        out[16..24].copy_from_slice(&self.mac_tag);
++        out[16..20].copy_from_slice(&self.authority_id.to_le_bytes());
++        out[20..36].copy_from_slice(&self.mac_tag);
+         out
+     }
+ 
+-    /// Decode the 24-byte wire form.
++    /// Decode the 36-byte wire form.
+     pub fn from_wire(bytes: &[u8; STATELESS_CAP_LEN]) -> StatelessCap {
+         StatelessCap {
+             qid_path: u64::from_le_bytes([
+@@ -215,15 +220,20 @@ impl StatelessCap {
+             qid_type: bytes[12],
+             mode: bytes[13],
+             epoch: u16::from_le_bytes([bytes[14], bytes[15]]),
+-            mac_tag: [bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23]],
++            authority_id: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
++            mac_tag: [
++                bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
++                bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33],
++                bytes[34], bytes[35],
++            ],
+         }
+     }
+ 
+-    /// The first 16 wire bytes: the part the `mac_tag` covers.
+-    pub fn body(&self) -> [u8; 16] {
++    /// The first 20 wire bytes: the part the `mac_tag` covers (RFC §5.2).
++    pub fn body(&self) -> [u8; 20] {
+         let wire = self.to_wire();
+-        let mut out = [0u8; 16];
+-        out.copy_from_slice(&wire[0..16]);
++        let mut out = [0u8; 20];
++        out.copy_from_slice(&wire[0..20]);
+         out
+     }
+ }
+@@ -764,7 +774,8 @@ impl<P: SlabProbe + Clone> FidTable<P> {
+             qid_type: qid.typ,
+             mode,
+             epoch: self.epoch,
+-            mac_tag: [0u8; 8],
++            authority_id: 0,
++            mac_tag: [0u8; 16],
+         };
+         // The tag computation and the key bytes stay in `crypto/`: `port` never
+         // sees either (T-04-03, P8).
+diff --git a/port/src/legacy_9p.rs b/port/src/legacy_9p.rs
+new file mode 100644
+index 00000000..b3e6790c
+--- /dev/null
++++ b/port/src/legacy_9p.rs
+@@ -0,0 +1,328 @@
++//! legacy_9p — the cleartext 9P translation gateway (DIST-07, D-04, D-10,
++//! RFC §§9.2 and 10).
++//!
++//! A peer that offers `9P2000`, `9P2000.u`, `9P2000.e` or `9P2000.L` is
++//! served the same base operation set as the sealed responder, but every
++//! frame passes through two pre-allocated, non-pageable kernel bounce
++//! frames.  A frame is copied into the ingress bounce, decoded there, its
++//! reply encoded into the egress bounce, and both are released the same
++//! way: `zeroize` the whole frame, then run the architecture's cache-line
++//! clean/invalidate hook (RFC §9.2's cross-domain sanitization).
++//!
++//! The gateway marks every chan it hands out with
++//! [`Chan::untrusted_wire`](crate::dat::Chan::untrusted_wire); a process
++//! that took `rfork(RFNOLEGACY)` is refused by `namec`'s walk, open, bind
++//! and mount paths.
++//!
++//! `#[forbid(unsafe_code)]`: the cache instructions live in the arch
++//! crates behind [`set_cache_clean_hook`].
++
++#![forbid(unsafe_code)]
++
++use alloc::collections::BTreeMap;
++use alloc::vec;
++use alloc::vec::Vec;
++use core::sync::atomic::{AtomicU64, Ordering};
++
++use zeroize::Zeroize;
++
++use crate::chan::msg::{self, Msg};
++use crate::chan::wire;
++use crate::dat::{Chan, Qid};
++use crate::exportfs::{ExportVfs, dispatch_base};
++use crate::mcslock::{Lock, LockNode};
++
++/// The largest lenient frame the legacy gateway accepts, matching the
++/// transport's default `msize` plus envelope headroom.
++const BOUNCE_CAP: usize = 8192 + 184;
++
++/// The arch cache-clean hook: `(address, length)` of a released bounce
++/// frame.  Unregistered (host tests) is a no-op.
++static CACHE_CLEAN: Lock<Option<fn(usize, usize)>> = Lock::new("legacycache", None);
++
++/// How many bounce releases have run the cache hook — a monotonic counter
++/// so the pins can prove the hook is wired, not merely registered.
++static CLEAN_CALLS: AtomicU64 = AtomicU64::new(0);
++
++/// Register the architecture's cache-line clean/invalidate routine.
++pub fn set_cache_clean_hook(hook: fn(usize, usize)) {
++    let node = LockNode::new();
++    *CACHE_CLEAN.lock(&node) = Some(hook);
++}
++
++/// How many bounce releases have called the cache hook.
++pub fn cache_clean_count() -> u64 {
++    CLEAN_CALLS.load(Ordering::Relaxed)
++}
++
++fn clean_cache(addr: usize, len: usize) {
++    let node = LockNode::new();
++    let hook = *CACHE_CLEAN.lock(&node);
++    drop(node);
++    CLEAN_CALLS.fetch_add(1, Ordering::Relaxed);
++    if let Some(hook) = hook {
++        hook(addr, len);
++    }
++}
++
++/// A pre-allocated, non-pageable bounce frame.  The kernel heap is not
++/// pageable (only file-backed cache pages are evicted), so a retained
++/// `Vec<u8>` is the non-pageable carrier this era has.
++pub struct BounceFrame {
++    bytes: Vec<u8>,
++    scrubs: u64,
++}
++
++impl BounceFrame {
++    /// A zeroed frame of `capacity` bytes.
++    pub fn new(capacity: usize) -> BounceFrame {
++        BounceFrame { bytes: vec![0u8; capacity], scrubs: 0 }
++    }
++
++    /// The frame's capacity in bytes.
++    pub fn capacity(&self) -> usize {
++        self.bytes.len()
++    }
++
++    /// Copy `src` into the frame.
++    pub fn load(&mut self, src: &[u8]) {
++        assert!(src.len() <= self.bytes.len(), "legacy bounce frame overflow");
++        self.bytes[..src.len()].copy_from_slice(src);
++    }
++
++    /// The copied bytes, for the duration of one decode/encode.
++    pub fn as_slice(&self, len: usize) -> &[u8] {
++        &self.bytes[..len]
++    }
++
++    /// Zero the whole frame, then clean/invalidate its cache lines.
++    pub fn scrub(&mut self) {
++        self.bytes.as_mut_slice().zeroize();
++        clean_cache(self.bytes.as_ptr() as usize, self.bytes.len());
++        self.scrubs += 1;
++    }
++
++    /// Whether every byte is zero.
++    pub fn is_scrubbed(&self) -> bool {
++        self.bytes.iter().all(|b| *b == 0)
++    }
++
++    /// How many scrub/release cycles this frame has run.
++    pub fn scrubs(&self) -> u64 {
++        self.scrubs
++    }
++}
++
++static BOUNCE_POOL: Lock<Vec<BounceFrame>> = Lock::new("legacypool", Vec::new());
++
++/// Pre-allocate `count` bounce frames for the gateway (boot-time call; a
++/// second call only tops the pool up).
++pub fn reserve_bounces(count: usize) {
++    let node = LockNode::new();
++    let mut pool = BOUNCE_POOL.lock(&node);
++    while pool.len() < count {
++        pool.push(BounceFrame::new(BOUNCE_CAP));
++    }
++}
++
++fn take_bounce() -> BounceFrame {
++    let node = LockNode::new();
++    let mut pool = BOUNCE_POOL.lock(&node);
++    pool.pop().unwrap_or_else(|| BounceFrame::new(BOUNCE_CAP))
++}
++
++fn return_bounce(mut frame: BounceFrame) {
++    frame.scrub();
++    let node = LockNode::new();
++    let mut pool = BOUNCE_POOL.lock(&node);
++    if pool.len() < 4 {
++        pool.push(frame);
++    }
++}
++
++/// The four cleartext dialects the gateway accepts (RFC §10.1).
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum LegacyDialect {
++    /// `9P2000`.
++    P9p2000,
++    /// `9P2000.u`.
++    P9p2000u,
++    /// `9P2000.e`.
++    P9p2000e,
++    /// `9P2000.L`.
++    P9p2000L,
++}
++
++impl LegacyDialect {
++    /// The dialect named by a `Tversion` string, or `None`.
++    pub fn from_version(version: &[u8]) -> Option<LegacyDialect> {
++        match version {
++            b"9P2000" => Some(LegacyDialect::P9p2000),
++            b"9P2000.u" => Some(LegacyDialect::P9p2000u),
++            b"9P2000.e" => Some(LegacyDialect::P9p2000e),
++            b"9P2000.L" => Some(LegacyDialect::P9p2000L),
++            _ => None,
++        }
++    }
++
++    /// The dialect's wire string.
++    pub fn version(self) -> &'static [u8] {
++        match self {
++            LegacyDialect::P9p2000 => b"9P2000",
++            LegacyDialect::P9p2000u => b"9P2000.u",
++            LegacyDialect::P9p2000e => b"9P2000.e",
++            LegacyDialect::P9p2000L => b"9P2000.L",
++        }
++    }
++}
++
++/// One cleartext legacy conversation over a pair of bounce frames.
++pub struct LegacySession {
++    dialect: Option<LegacyDialect>,
++    max_msize: u32,
++    msize: u32,
++    fids: BTreeMap<u32, Qid>,
++    ingress: BounceFrame,
++    egress: BounceFrame,
++    scrub_cycles: u64,
++}
++
++impl LegacySession {
++    /// A session that will agree to at most `max_msize`.
++    pub fn new(max_msize: u32) -> LegacySession {
++        reserve_bounces(2);
++        LegacySession {
++            dialect: None,
++            max_msize,
++            msize: max_msize,
++            fids: BTreeMap::new(),
++            ingress: take_bounce(),
++            egress: take_bounce(),
++            scrub_cycles: 0,
++        }
++    }
++
++    /// The agreed dialect, once `Tversion` named one.
++    pub fn dialect(&self) -> Option<LegacyDialect> {
++        self.dialect
++    }
++
++    /// The agreed msize.
++    pub fn msize(&self) -> u32 {
++        self.msize
++    }
++
++    /// How many bounce frames this session has released.
++    pub fn scrub_cycles(&self) -> u64 {
++        self.scrub_cycles
++    }
++
++    /// Whether both retained bounce frames are zero right now.
++    pub fn bounce_scrubbed(&self) -> bool {
++        self.ingress.is_scrubbed() && self.egress.is_scrubbed()
++    }
++
++    /// Serve one whole cleartext frame.  Every inbound frame is answered,
++    /// including refusals (which are framed `Rerror`s).
++    pub fn handle_frame(
++        &mut self,
++        frame: &[u8],
++        vfs: &mut dyn ExportVfs,
++    ) -> core::result::Result<Vec<u8>, &'static str> {
++        if frame.len() < 7 {
++            return Err("legacy: short frame");
++        }
++        let size = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
++        if size != frame.len() || size > BOUNCE_CAP {
++            return Err("legacy: bad frame size");
++        }
++        let typ = frame[4];
++        let tag = u16::from_le_bytes([frame[5], frame[6]]);
++
++        self.ingress.load(frame);
++        let reply = self.dispatch(typ, tag, size, vfs);
++        let reply = reply.unwrap_or_else(|ename| error_frame(tag, ename));
++        self.ingress.scrub();
++        self.scrub_cycles += 1;
++
++        self.egress.load(&reply);
++        let out = self.egress.as_slice(reply.len()).to_vec();
++        self.egress.scrub();
++        self.scrub_cycles += 1;
++        Ok(out)
++    }
++
++    fn dispatch(
++        &mut self,
++        typ: u8,
++        tag: u16,
++        size: usize,
++        vfs: &mut dyn ExportVfs,
++    ) -> core::result::Result<Vec<u8>, &'static str> {
++        let body = self.ingress.as_slice(size)[7..].to_vec();
++        if typ == wire::TVERSION {
++            let Msg::Tversion { msize, version } =
++                msg::decode_body(typ, &body).map_err(|_| "legacy: bad Tversion")?
++            else {
++                return Err("legacy: bad Tversion");
++            };
++            let Some(dialect) = LegacyDialect::from_version(&version) else {
++                return Err("legacy: unsupported version");
++            };
++            self.dialect = Some(dialect);
++            self.msize = msize.min(self.max_msize);
++            return Ok(version_frame(tag, self.msize, dialect.version()));
++        }
++        if self.dialect.is_none() {
++            return Err("legacy: version not negotiated");
++        }
++        let message = msg::decode_body(typ, &body)?;
++        let (reply_type, reply) = dispatch_base(message, &mut self.fids, vfs, self.msize)?;
++        let body = encode_body(&reply)?;
++        Ok(frame(reply_type, tag, &body))
++    }
++}
++
++impl Drop for LegacySession {
++    fn drop(&mut self) {
++        let ingress = core::mem::replace(&mut self.ingress, BounceFrame::new(0));
++        let egress = core::mem::replace(&mut self.egress, BounceFrame::new(0));
++        return_bounce(ingress);
++        return_bounce(egress);
++    }
++}
++
++/// Mark a chan as backed by the cleartext gateway.  The gateway calls this
++/// at attach and at every walk; `dup` and `op_clone` carry it.
++pub fn mark_untrusted(c: &mut Chan) {
++    c.untrusted_wire = true;
++}
++
++fn encode_body(message: &Msg) -> core::result::Result<Vec<u8>, &'static str> {
++    let mut out = Vec::new();
++    msg::encode_body(message, &mut out).map_err(|_| "legacy: encode failed")?;
++    Ok(out)
++}
++
++fn frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(7 + body.len());
++    out.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
++    out.push(typ);
++    out.extend_from_slice(&tag.to_le_bytes());
++    out.extend_from_slice(body);
++    out
++}
++
++fn error_frame(tag: u16, ename: &str) -> Vec<u8> {
++    let mut body = Vec::new();
++    let _ = msg::encode_body(&Msg::Rerror { ename: ename.as_bytes().to_vec() }, &mut body);
++    frame(wire::RERROR, tag, &body)
++}
++
++fn version_frame(tag: u16, msize: u32, version: &[u8]) -> Vec<u8> {
++    let mut body = Vec::with_capacity(6 + version.len());
++    body.extend_from_slice(&msize.to_le_bytes());
++    body.extend_from_slice(&(version.len() as u16).to_le_bytes());
++    body.extend_from_slice(version);
++    frame(wire::RVERSION, tag, &body)
++}
+diff --git a/port/src/lib.rs b/port/src/lib.rs
+index 111f8df0..0a8048bd 100644
+--- a/port/src/lib.rs
++++ b/port/src/lib.rs
+@@ -99,6 +99,8 @@ pub mod devroot;
+ // publishes a driver the tree it attaches carries no unit.
+ #[forbid(unsafe_code)]
+ pub mod devsd;
++pub mod exportfs;
++pub mod legacy_9p;
+ // elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
+ // read into the image table.  Pure safe code.
+ #[forbid(unsafe_code)]
+diff --git a/port/src/namec.rs b/port/src/namec.rs
+index 4f3fba31..cde1b06b 100644
+--- a/port/src/namec.rs
++++ b/port/src/namec.rs
+@@ -51,6 +51,44 @@ use crate::pgrp::Pgrp;
+ /// Plan 9 Qid type byte (sys/include/libc.h).
+ const QTDIR: u8 = 0x80;
+ 
++// ---------------------------------------------------------------------------
++// RFNOLEGACY containment (D-10)
++// ---------------------------------------------------------------------------
++
++/// The arch-side answer to "did the calling process take `RFNOLEGACY`?".
++/// Port cannot see the arch proc table, so both arches register this at
++/// boot (the devcons user-hook idiom).  An unregistered hook means the
++/// calling context is not flagged.
++static NO_LEGACY: Lock<Option<fn() -> bool>> = Lock::new("nolegacy", None);
++
++/// Register the arch's current-process `RFNOLEGACY` reader.
++pub fn set_no_legacy_hook(hook: fn() -> bool) {
++    let node = LockNode::new();
++    *NO_LEGACY.lock(&node) = Some(hook);
++}
++
++fn current_no_legacy() -> bool {
++    let node = LockNode::new();
++    match *NO_LEGACY.lock(&node) {
++        Some(hook) => hook(),
++        None => false,
++    }
++}
++
++/// Whether `c` crosses the cleartext legacy gateway and the caller took
++/// `RFNOLEGACY` — the single predicate every refusal point shares.
++pub fn legacy_refused(c: &Chan) -> bool {
++    c.untrusted_wire && current_no_legacy()
++}
++
++fn legacy_gate(c: &Chan) -> core::result::Result<(), Words> {
++    if legacy_refused(c) {
++        Err(Words::from("permission denied: RFNOLEGACY"))
++    } else {
++        Ok(())
++    }
++}
++
+ /// The longest path or name one system call takes from user memory, in
+ /// bytes without the NUL.  Plan 9 has no path limit: a path is resolved an
+ /// element at a time and never held whole, so this bounds only the one
+@@ -427,7 +465,10 @@ pub fn namec(
+     };
+ 
+     let mut swept: alloc::vec::Vec<Chan> = alloc::vec::Vec::new();
+-    let result = namec_walk(&mut c, path, rest_start, nomount, pg, mode, &mut swept);
++    let result = match legacy_gate(&c) {
++        Ok(()) => namec_walk(&mut c, path, rest_start, nomount, pg, mode, &mut swept),
++        Err(err) => Err(err),
++    };
+     for s in swept.drain(..) {
+         crate::devmnt::clunk_if_last(&s);
+     }
+@@ -488,6 +529,9 @@ fn namec_walk(
+     let mut pos = rest_start;
+     let mut prev_end = 0usize;
+     while let Some((comp, end)) = next_component(path, &mut pos) {
++        if let Err(err) = legacy_gate(c) {
++            return Err(prefix_err(path, prev_end, err));
++        }
+         if c.qid.typ & QTDIR == 0 {
+             return Err(prefix_err(path, prev_end, Words::from("not a directory")));
+         }
+@@ -516,6 +560,7 @@ fn namec_walk(
+                 // DEV_MNT heads are fid-CLONED, never bare-dup'd —
+                 // the redirect's open/close lifecycle must not touch the
+                 // mount table's server-side fid (devmnt::clone_chan).
++                legacy_gate(&head.to).map_err(|e| prefix_err(path, prev_end, e))?;
+                 let mut nc = redirect_clone(&head.to)
+                     .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
+                 nc.path = c.path.clone();
+@@ -534,6 +579,10 @@ fn namec_walk(
+                 // Re-root the chain entry's path at the mount point so the
+                 // walked chan carries the caller-visible path (fd2path's
+                 // future input; deeper mount points match on it).
++                if legacy_gate(&entry.to).is_err() {
++                    last_err = Words::from("permission denied: RFNOLEGACY");
++                    continue;
++                }
+                 let mut base = entry.to.dup();
+                 base.path = c.path.clone();
+                 // The donor's ewalk loop (9/port/chan.c:1071-1077): every
+@@ -598,6 +647,9 @@ fn namec_walk(
+             let Some(head) = chain.first() else {
+                 return Err(prefix_err(path, prev_end, Words::from("namec: empty union chain")));
+             };
++            if let Err(err) = legacy_gate(&head.to) {
++                return Err(prefix_err(path, prev_end, err));
++            }
+             let mut nc =
+                 redirect_clone(&head.to).map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
+             nc.path = c.path.clone();
+@@ -622,6 +674,7 @@ fn namec_walk(
+ /// server-side fid — devmnt::clone_chan, the zero-name Twalk idiom); every
+ /// other device value-dups as before.  pub for sys_create's dot redirect.
+ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
++    legacy_gate(c).map_err(|_| "permission denied: RFNOLEGACY")?;
+     if c.dev == DEV_MNT {
+         crate::devmnt::clone_chan(c)
+     } else {
+@@ -634,6 +687,7 @@ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
+ /// mount-point consultation — the caller's parent already resolved with
+ /// the union semantics it needed.
+ pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
++    legacy_gate(c)?;
+     dev_walk(c, name)
+ }
+ 
+@@ -662,6 +716,7 @@ pub fn walk_one_union(
+     pg: &Lock<Pgrp>,
+     nomount: bool,
+ ) -> core::result::Result<Chan, Words> {
++    legacy_gate(c)?;
+     if nomount {
+         return dev_walk(c, name);
+     }
+@@ -675,6 +730,10 @@ pub fn walk_one_union(
+     };
+     let mut last_err = Words::from("namec: empty union chain");
+     for entry in &chain {
++        if legacy_gate(&entry.to).is_err() {
++            last_err = Words::from("permission denied: RFNOLEGACY");
++            continue;
++        }
+         // Re-root the member at the mount point (the multi-component
+         // walker's shape: the walked chan carries the caller-visible
+         // path so deeper mount points match on it).  Failed member
+@@ -697,6 +756,7 @@ pub fn walk_one_union(
+ /// devenv gets the FULL mode (its open honors OTRUNC — the setenv flow's
+ /// create-on-existing → OTRUNC-open fallback per 9k chan.c Acreate).
+ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
++    legacy_gate(c).map_err(|_| "permission denied: RFNOLEGACY")?;
+     let access = mode & crate::dat::OMASK;
+     let mut opened = match c.dev {
+         DEV_ROOT => {
+diff --git a/port/src/pgrp.rs b/port/src/pgrp.rs
+index ca911c5f..a8d57b18 100644
+--- a/port/src/pgrp.rs
++++ b/port/src/pgrp.rs
+@@ -130,6 +130,9 @@ impl Pgrp {
+     /// first — Pitfall-8: MCREATE permits later creation IN the mounted
+     /// directory; it never conjures the mount target).
+     pub fn bind(&mut self, from: Chan, target: &Chan, flag: u32) -> Result<u64> {
++        if crate::namec::legacy_refused(&from) {
++            return Err("bind: permission denied: RFNOLEGACY");
++        }
+         let order = flag & MORDER;
+         let from_dir = from.qid.typ & QTDIR != 0;
+         let target_dir = target.qid.typ & QTDIR != 0;

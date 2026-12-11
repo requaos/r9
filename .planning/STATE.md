@@ -5,11 +5,11 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 6
 current_phase_name: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
 status: executing
-stopped_at: Phase 6 Wave 1 in progress — plans 06-06 and 06-07 done (`exportfs`/bootstrap drivers; legacy bounce gateway, `RFNOLEGACY` and the N10 threat-model update); `DIST-07` ticked; next plan is 06-08 (unprivileged two-VM harness) then Owner Stop 1
+stopped_at: Phase 6 Owner Stop 1 — Wave 1 plans 06-02..06-07 done (`DIST-07`/`DIST-13`/`DIST-14` ticked, `DIST-15` Part A built); 06-08's two-VM gate is blocked on the deferred in-kernel 9P listener + `devmnt` TCP/AEAD mount; waiting for the owner's landing-order choice before Wave 2
 last_updated: "2026-12-11T04:00:00.000Z"
 last_activity: 2026-12-10
-last_activity_desc: Plan 06-07 executed — legacy 9P bounce gateway (zeroize + CLFLUSHOPT/DC CIVAC), RFNOLEGACY bit 18 + Chan::untrusted_wire, factotum containment, N10 threat-model update; host 1962/0/4 twice, smoke + aarch64 std gate green
-state_head: ee56df00
+last_activity_desc: Phase 6 Owner Stop 1 prepared — Wave 1 cumulative port/src diff (13 files, +1814/-297); 06-08 blocked on the missing 9P TCP listener/AEAD mount; work paused for owner review, nothing pushed
+state_head: 1a497233
 progress:
   total_phases: 3
   completed_phases: 1

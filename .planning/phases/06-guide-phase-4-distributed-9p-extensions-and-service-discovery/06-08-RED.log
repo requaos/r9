@@ -1,0 +1,59 @@
+# Plan 06-08 — RED: the two-VM `9P2000.aead` mount has no listener or AEAD client path
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, at
+`1a497233` (plan 06-07's records).
+
+## What the gate needs
+
+`boot-r9-mesh-two-vm-a64` / `-x64` must boot two unprivileged QEMU
+guests joined by `-netdev socket,id=mesh0,udp=127.0.0.1:19565,localaddr=127.0.0.1:19564`:
+
+- Node A (`10.9.0.1`) runs a `9P2000.aead` responder over TCP 564 with
+  `Noise_IKpsk2` and a `domctl`-generated `MeshCert`;
+- Node B (`10.9.0.2`) authenticates through the Rust `factotum`, mounts
+  `/n/remote`, and executes `/n/remote/bin/rhello`;
+- a `domctl pack-crl` revocation refuses Node B's next RPC in O(1).
+
+## What the tree has
+
+- `port/src/exportfs.rs` has the responder core (`ServerBootstrapDriver`,
+  `ExportSession`, `ConnectionListener`, `serve_connection`), but its
+  `ConnectionListener` is a seam with no TCP adapter.  `#M`
+  (`port/src/aead_loop.rs`) is the gate-only in-memory loopback and is
+  started only by the `aeadloop=1` token; it binds no TCP port.
+- `port/src/devmnt.rs` has `ClientBootstrapDriver` and a
+  `FactotumRpcChan` seam, but `Mnt::negotiate_dialect`'s `Aead` handoff
+  is finished only inside `aead_loop`; `fversion`/`sys_mount` still
+  install a plain `Mnt`.  A TCP fd therefore negotiates no sealed
+  session and a `mount` of it stays plain.
+- There is no in-guest command that starts a kernel AEAD listener and no
+  userland AEAD server/client pair in the image.
+
+## Why this is RED, not GREEN
+
+Plan 06-06 assigned the "TCP/mesh `devmnt` + kernel 9P listener" half to
+its Part A.  That half was not built: 06-06 delivered the responder and
+bootstrap drivers and explicitly deferred the TCP adapter and the live
+negotiation to 06-08 (`06-06-SUMMARY.md`, "Deviations").  06-08 cannot
+boot a passing two-VM gate on top of a listener that does not exist.
+
+The first failing assertion would be Node A's service stage: after
+`ipconfig` brings the socket-netdev link up, no process on Node A can
+accept TCP 564 in `9P2000.aead`.  Committing the two-VM flake apps and
+CI jobs in that state would red `main`/CI, against the standing Golden
+Invariant, so the harness scripts are not added until the listener and
+AEAD mount path exist.
+
+## Decision requested
+
+Owner Stop 1 asks the owner to choose the landing order for the missing
+half:
+
+1. authorize the 06-06-deferred in-kernel listener + `devmnt` TCP/AEAD
+   mount as 06-08's implementation (the largest option; touches
+   `port/src/{exportfs,devmnt,devip,aead_loop}.rs` and the arch mount
+   paths), or
+2. keep 06-08's two-VM venue and move the missing half to a dedicated
+   plan before 06-09, or
+3. accept the host-pinned Wave 1 evidence, defer live two-VM to the
+   phase's closing plan, and proceed to Wave 2's semantics.
