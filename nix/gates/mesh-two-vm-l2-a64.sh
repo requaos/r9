@@ -19,9 +19,22 @@
 set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
 R9_MESH_VENUE="${R9_MESH_VENUE:-stream}"
+R9_MESH_EXPECT="${R9_MESH_EXPECT:-mounted}"
 case "$R9_MESH_VENUE" in
-    vmnet) R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-a64}" ;;
-    stream) R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-a64}" ;;
+    vmnet)
+        if [ "$R9_MESH_EXPECT" = refused ]; then
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-crl-a64}"
+        else
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-a64}"
+        fi
+        ;;
+    stream)
+        if [ "$R9_MESH_EXPECT" = refused ]; then
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-crl-a64}"
+        else
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-a64}"
+        fi
+        ;;
     *) echo "error: R9_MESH_VENUE=$R9_MESH_VENUE: want vmnet|stream" >&2; exit 1 ;;
 esac
 HARVEY="${R9_HARVEY_DIR_ARM64:-}"
@@ -55,6 +68,10 @@ case "$R9_ACCEL" in
     *) err "R9_ACCEL=$R9_ACCEL: want hvf|tcg" ;;
 esac
 R9_QEMU="${R9_QEMU:-qemu-system-aarch64}"
+if [ -n "${R9_MESH_REKEY_AFTER:-}" ]; then
+    R9_APPEND="mesh_rekey_after=$R9_MESH_REKEY_AFTER"
+fi
+R9_APPEND="${R9_APPEND:-}"
 
 mkdir -p "$R9_GATE_OUT"
 echo "== step 1/4: assembling image bootfs"
@@ -98,16 +115,21 @@ BOUT=$("$DOMCTL" gen-node out="$KEYS/b.key")
 BPUB=$(printf '%s\n' "$BOUT" | sed -n 's/^pub=//p')
 BNODE=$(printf '%s\n' "$BOUT" | sed -n 's/^node=//p')
 [ -n "$APUB" ] && [ -n "$ANODE" ] && [ -n "$BPUB" ] && [ -n "$BNODE" ] || err "gen-node failed"
-AID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial=1 \
+A_SERIAL=1
+B_SERIAL=2
+AID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$APUB" serial="$A_SERIAL" \
     out_dir="$KEYS/peers" priv_file="$KEYS/a.key" | grep '^key proto=mesh_id ' \
     | sed 's/ role=client / role=server /')
-BID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial=2 \
+BID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" serial="$B_SERIAL" \
     out_dir="$KEYS/peers" priv_file="$KEYS/b.key" | grep '^key proto=mesh_id ')
 [ -n "$AID" ] && [ -n "$BID" ] || err "issue-cert failed"
 {
     echo "$CA_LINE"
     echo "$AID"
     echo "key proto=mesh_peer dom=mesh !psk=$PSK"
+    if [ "${R9_MESH_REVOKE_B:-0}" = 1 ]; then
+        echo "key proto=mesh_crl dom=mesh serials=$B_SERIAL floor=0"
+    fi
 } > "$KEYS/a.feed"
 {
     echo "$CA_LINE"
@@ -129,14 +151,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-A_LOG="$R9_GATE_OUT/node-a.log"
-B_LOG="$R9_GATE_OUT/node-b.log"
+A_LOG="$R9_GATE_OUT/node.log"
+B_LOG="$A_LOG"
 rm -f "$A_LOG" "$B_LOG"
 
 echo "== step 3/4: Node A Noise exporter + Node B mount/exec ($R9_MESH_VENUE, $R9_ACCEL)"
 export R9_KERNEL="$KERNEL" R9_DTB="$DTB" R9_INITRD="$INITRD"
 export R9_QEMU R9_MACHINE="virt,gic-version=3" R9_CPU R9_ACCEL
-export R9_MESH_VENUE
+export R9_MESH_VENUE R9_MESH_EXPECT R9_APPEND
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/arm64/bin/hipconfig"
 export R9_RAMFS="/arm64/bin/ramfs"
@@ -158,6 +180,11 @@ set +e
 expect "$R9_ROOT/gates/mesh/two-vm-l2.expect"
 RC=$?
 set -e
-[ "$RC" -eq 0 ] || err "mesh-two-vm-$R9_MESH_VENUE-a64 FAILED (captures: $A_LOG $B_LOG)"
-echo "== mesh-two-vm-$R9_MESH_VENUE-a64 PASS ($R9_MESH_VENUE) — captures retained at $A_LOG / $B_LOG"
+if [ "$R9_MESH_EXPECT" = refused ]; then
+    LABEL="mesh-two-vm-$R9_MESH_VENUE-crl-a64"
+else
+    LABEL="mesh-two-vm-$R9_MESH_VENUE-a64"
+fi
+[ "$RC" -eq 0 ] || err "$LABEL FAILED (capture: $A_LOG)"
+echo "== $LABEL PASS ($R9_MESH_VENUE) — capture retained at $A_LOG"
 exit 0

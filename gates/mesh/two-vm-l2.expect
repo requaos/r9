@@ -27,8 +27,13 @@
 #   R9_A_LOG / R9_B_LOG
 set timeout 300
 set venue [expr {[info exists env(R9_MESH_VENUE)] ? $env(R9_MESH_VENUE) : "vmnet"}]
+set expect_mode [expr {[info exists env(R9_MESH_EXPECT)] ? $env(R9_MESH_EXPECT) : "mounted"}]
 if {$venue ni {vmnet stream}} {
     puts stderr "two-vm-l2: R9_MESH_VENUE=$venue: want vmnet|stream"
+    exit 2
+}
+if {$expect_mode ni {mounted refused}} {
+    puts stderr "two-vm-l2: R9_MESH_EXPECT=$expect_mode: want mounted|refused"
     exit 2
 }
 foreach v {R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_IPCONFIG R9_BIN R9_A_LOG R9_B_LOG
@@ -94,13 +99,15 @@ proc qemu_args {tag mac server} {
     }
     lappend args -device "$nic,netdev=mesh0,mac=$mac" \
         -kernel $env(R9_KERNEL) -dtb $env(R9_DTB) \
-        -device loader,file=$env(R9_INITRD),addr=0x48000000 \
-        -nographic -name $name
+        -device loader,file=$env(R9_INITRD),addr=0x48000000
+    if {[info exists env(R9_APPEND)] && $env(R9_APPEND) ne ""} {
+        lappend args -append $env(R9_APPEND)
+    }
+    lappend args -nographic -name $name
     return $args
 }
 proc spawn_vm {tag mac log server} {
     global env venue
-    catch {log_file}
     if {$venue eq "stream"} {
         set args [list $env(R9_QEMU) {*}[qemu_args $tag $mac $server]]
     } else {
@@ -108,9 +115,7 @@ proc spawn_vm {tag mac log server} {
             $env(R9_SOCKET_VMNET_CLIENT) $env(R9_SOCKET_VMNET) $env(R9_QEMU) {*}[qemu_args $tag $mac $server]]
     }
     eval spawn $args
-    set sid $spawn_id
-    log_file $log
-    return $sid
+    return $spawn_id
 }
 proc load_feed {who feed tag} {
     set fh [open $feed r]
@@ -144,6 +149,7 @@ proc load_feed {who feed tag} {
 # Node A: factotum keys, link-local address, the Noise exporter.
 set sidA [spawn_vm "mesh-l2-a" $amac $env(R9_A_LOG) on]
 on $sidA
+log_file $env(R9_A_LOG)
 expect_before -re {panic|Unhandled interrupt} { puts stderr "A: panic"; cleanup; exit 1 }
 stage A banner {r9 from the Internet}
 stage A prompt {\n% }
@@ -180,10 +186,40 @@ stage B cd {\nCD-OK\r}
 send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0;cat /net/ipselftab;echo NET-OK\r"
 stage B net {\nNET-OK\r}
 send "echo mount $aip 564 $target factotum factotum/rpc mesh $env(R9_A_NODE)>'#m/ctl'\r"
+if {$expect_mode eq "refused"} {
+    # The revoked client's certificate must make the mount fail closed.
+    set timeout 60
+    stage B refused {mesh: mount retry|mesh: mount did not complete}
+    send "echo NEG-OK\r"
+    stage B neg {\nNEG-OK\r}
+    set timeout 300
+    set fh [open $env(R9_A_LOG) r]
+    set data [read $fh]
+    close $fh
+    if {[string first "hello from std" $data] >= 0} {
+        puts stderr "B: the revoked client still executed the remote ELF"
+        cleanup
+        exit 1
+    }
+    cleanup
+    puts stderr "two-vm-l2: PASS ($venue) — revoked client refused before the mount"
+    exit 0
+}
 stage B mounted {\n% }
 send "cd $target; $env(R9_BIN)\r"
 stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 
+if {[info exists env(R9_MESH_REKEY_AFTER)] && $env(R9_MESH_REKEY_AFTER) ne ""} {
+    set fh [open $env(R9_A_LOG) r]
+    set data [read $fh]
+    close $fh
+    if {[string first "mesh: rekey after=$env(R9_MESH_REKEY_AFTER)" $data] < 0} {
+        puts stderr "B: the rekey boot switch was not applied"
+        cleanup
+        exit 1
+    }
+    puts stderr "two-vm-l2: rekey boot switch mesh_rekey_after=$env(R9_MESH_REKEY_AFTER) applied"
+}
 cleanup
 puts stderr "two-vm-l2: PASS ($venue) — factotum Noise exchange, sealed mount, remote ELF64"
 exit 0

@@ -309,6 +309,9 @@ fn main() {
                                        socket_vmnet bridge (macOS; the daemon must be running)"),
                     clap::arg!(--stream "Run the certified two-guest mesh gate over QEMU's \
                                         stream netdev (no daemon, no root; the CI venue)"),
+                    clap::arg!(--"stream-crl" "Run the revoked-client direction of the stream \
+                                               gate: B's MeshCert is revoked and its mount must \
+                                               be refused"),
                     clap::arg!(--"force-no-rio" "Exercise the failing direction: the rio assertion \
                                                  over a -G session, which must exit non-zero with \
                                                  GATE-FAIL rio-not-serving"),

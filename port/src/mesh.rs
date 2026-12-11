@@ -616,40 +616,48 @@ fn serve_with(
     mut io_w: Box<dyn MntIo>,
     factotum: &mut dyn FactotumRpcChan,
 ) -> Result<()> {
-    // The driver embeds the BLAKE3 transcript (~2 KiB); keep it on the
-    // heap so the deep serve/read path does not exhaust the kstack.
-    let mut driver = alloc::boxed::Box::new(ServerBootstrapDriver::new(
-        0,
-        crate::chan::transport::TransportConfig::default(),
-    ));
-    let mut vfs = RootVfs::new()?;
-    let msize = crate::devmnt::DEFAULT_MSIZE;
-    loop {
-        let frame = read_frame(&mut *io_r, msize)?;
-        let (reply, session, _) = driver
-            .on_plain_frame(&frame, factotum)
-            .map_err(|_| "mesh: bootstrap refused")?;
-        crate::exportfs::stage(10);
-        write_frame(&mut *io_w, &reply)?;
-        crate::exportfs::stage(11);
-        let Some(mut session) = session else { continue };
+    // A bootstrap refusal has no Rerror on the wire, so the data halves
+    // must be closed here: otherwise the client's plain read waits forever
+    // for a reply that will never come.
+    let result = (|| -> Result<()> {
+        // The driver embeds the BLAKE3 transcript (~2 KiB); keep it on the
+        // heap so the deep serve/read path does not exhaust the kstack.
+        let mut driver = alloc::boxed::Box::new(ServerBootstrapDriver::new(
+            0,
+            crate::chan::transport::TransportConfig::default(),
+        ));
+        let mut vfs = RootVfs::new()?;
+        let msize = crate::devmnt::DEFAULT_MSIZE;
         loop {
-            let mut packet = match read_frame(&mut *io_r, msize) {
-                Ok(packet) => packet,
-                Err(_) => return Ok(()),
-            };
-            crate::exportfs::stage(12);
-            let Some(reply) = session
-                .handle_packet(&mut packet, &mut vfs, 0)
-                .map_err(|_| "mesh: sealed handler failed")?
-            else {
-                return Ok(());
-            };
-            crate::exportfs::stage(13);
+            let frame = read_frame(&mut *io_r, msize)?;
+            let (reply, session, _) = driver
+                .on_plain_frame(&frame, factotum)
+                .map_err(|_| "mesh: bootstrap refused")?;
+            crate::exportfs::stage(10);
             write_frame(&mut *io_w, &reply)?;
-            crate::exportfs::stage(14);
+            crate::exportfs::stage(11);
+            let Some(mut session) = session else { continue };
+            loop {
+                let mut packet = match read_frame(&mut *io_r, msize) {
+                    Ok(packet) => packet,
+                    Err(_) => return Ok(()),
+                };
+                crate::exportfs::stage(12);
+                let Some(reply) = session
+                    .handle_packet(&mut packet, &mut vfs, 0)
+                    .map_err(|_| "mesh: sealed handler failed")?
+                else {
+                    return Ok(());
+                };
+                crate::exportfs::stage(13);
+                write_frame(&mut *io_w, &reply)?;
+                crate::exportfs::stage(14);
+            }
         }
-    }
+    })();
+    io_r.close_chan();
+    io_w.close_chan();
+    result
 }
 
 fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {

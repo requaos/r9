@@ -1177,6 +1177,21 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-a64";
           };
+          # The revoked-client direction of the same gate: A carries the
+          # inline mesh_crl for B's certificate serial, B's mount must be
+          # refused and no ELF64 runs.  The daemon-free CI twin of the
+          # signed-CRL host pin.
+          boot-r9-mesh-two-vm-stream-crl-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-stream-crl-a64" ./nix/gates/mesh-two-vm-l2-a64.sh ''
+              export R9_MESH_VENUE=stream
+              export R9_MESH_EXPECT=refused
+              export R9_MESH_REVOKE_B=1
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-crl-a64";
+          };
         }
         # Plan 06-08 (DIST-15 Part B): the same certified gate on the
         # owner's socket_vmnet bridge.  macOS only — the daemon owns the
