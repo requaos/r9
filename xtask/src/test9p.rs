@@ -54,7 +54,7 @@ pub const PORT_TESTS: &[&str] =
     &["aead_wire", "aead_tlv", "aead_transport", "aead_fid", "aead_negotiate"];
 
 /// The `crypto` test targets the step runs, one `--test NAME` per entry.
-pub const CRYPTO_TESTS: &[&str] = &["session"];
+pub const CRYPTO_TESTS: &[&str] = &["session", "noise_ik", "cert"];
 
 /// The soft-backend `--config` value the scalar-backend twins carry.
 ///
@@ -93,22 +93,27 @@ pub struct LegOutcome {
 pub fn command_specs(cargo: &Path) -> Vec<CommandSpec> {
     let mut bases: Vec<Vec<String>> = Vec::new();
 
-    // Leg 1: the crypto library `session` pins.
-    let mut crypto_lib =
-        vec!["test".to_string(), "--package".to_string(), "crypto".to_string(), "--lib".to_string()];
+    // One library leg per crypto test module, then one integration leg per
+    // module.  A separate leg per module keeps the zero-test guard precise
+    // and gives each module its scalar-backend twin.
     for name in CRYPTO_TESTS {
-        crypto_lib.push((*name).to_string());
+        bases.push(vec![
+            "test".to_string(),
+            "--package".to_string(),
+            "crypto".to_string(),
+            "--lib".to_string(),
+            (*name).to_string(),
+        ]);
     }
-    bases.push(crypto_lib);
-
-    // Leg 2: the crypto `session` integration pins.
-    let mut crypto_tests =
-        vec!["test".to_string(), "--package".to_string(), "crypto".to_string()];
     for name in CRYPTO_TESTS {
-        crypto_tests.push("--test".to_string());
-        crypto_tests.push((*name).to_string());
+        bases.push(vec![
+            "test".to_string(),
+            "--package".to_string(),
+            "crypto".to_string(),
+            "--test".to_string(),
+            (*name).to_string(),
+        ]);
     }
-    bases.push(crypto_tests);
 
     // Legs 3 to 7: one leg per `port/tests` wire pin file.  A result line
     // carries no file name, so only a leg per file can tie a zero count to
@@ -272,8 +277,10 @@ mod tests {
     fn listed_files() -> Vec<String> {
         let mut listed: Vec<String> =
             PORT_TESTS.iter().map(|name| format!("port/tests/{name}.rs")).collect();
-        listed.push("crypto/src/session.rs".to_string());
-        listed.push("crypto/tests/session.rs".to_string());
+        for name in CRYPTO_TESTS {
+            listed.push(format!("crypto/src/{name}.rs"));
+            listed.push(format!("crypto/tests/{name}.rs"));
+        }
         listed
     }
 
@@ -281,12 +288,14 @@ mod tests {
     fn test9p_command_specs_name_every_listed_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 14, "seven legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 22, "eleven legs, each with a scalar twin: {specs:?}");
 
         // Order: `crypto --lib session`, its twin, `crypto --test session`,
         // its twin, then one leg per `PORT_TESTS` entry, each with its twin.
         assert_eq!(specs[0].args, ["test", "--package", "crypto", "--lib", "session"]);
-        assert_eq!(specs[2].args, ["test", "--package", "crypto", "--test", "session"]);
+        assert_eq!(specs[2].args, ["test", "--package", "crypto", "--lib", "noise_ik"]);
+        assert_eq!(specs[4].args, ["test", "--package", "crypto", "--lib", "cert"]);
+        assert_eq!(specs[6].args, ["test", "--package", "crypto", "--test", "session"]);
 
         for name in PORT_TESTS {
             let default_legs: Vec<&CommandSpec> = specs
@@ -311,17 +320,19 @@ mod tests {
     fn test9p_runs_one_leg_per_listed_port_file() {
         let cargo = Path::new("/usr/bin/cargo");
         let specs = command_specs(cargo);
-        assert_eq!(specs.len(), 14, "seven legs, each with a scalar twin: {specs:?}");
+        assert_eq!(specs.len(), 22, "eleven legs, each with a scalar twin: {specs:?}");
 
         // The default legs are every other spec, starting at the first.
         let defaults: Vec<&CommandSpec> = specs.iter().step_by(2).collect();
-        assert_eq!(defaults.len(), 7, "one leg per listed file, plus the two crypto pins");
+        assert_eq!(defaults.len(), 11, "one leg per listed file, plus the six crypto pins");
 
         assert_eq!(defaults[0].args, ["test", "--package", "crypto", "--lib", "session"]);
-        assert_eq!(defaults[1].args, ["test", "--package", "crypto", "--test", "session"]);
+        assert_eq!(defaults[1].args, ["test", "--package", "crypto", "--lib", "noise_ik"]);
+        assert_eq!(defaults[2].args, ["test", "--package", "crypto", "--lib", "cert"]);
+        assert_eq!(defaults[3].args, ["test", "--package", "crypto", "--test", "session"]);
 
         for (offset, name) in PORT_TESTS.iter().enumerate() {
-            let spec = defaults[2 + offset];
+            let spec = defaults[6 + offset];
             assert_eq!(
                 spec.args,
                 ["test", "--package", "port", "--test", *name],
@@ -369,7 +380,7 @@ mod tests {
         let specs = command_specs(cargo);
         assert!(!specs.is_empty(), "the step has legs to run");
         assert_eq!(specs.len() % 2, 0, "legs come in default/twin pairs: {specs:?}");
-        assert_eq!(specs.len() / 2, 7, "seven default/twin pairs: {specs:?}");
+        assert_eq!(specs.len() / 2, 11, "eleven default/twin pairs: {specs:?}");
 
         for pair in specs.chunks(2) {
             let default = &pair[0];
@@ -517,7 +528,7 @@ mod tests {
     fn test9p_uses_the_program_it_is_given() {
         let cargo = PathBuf::from("/nix/store/abc-cargo/bin/cargo");
         let specs = command_specs(&cargo);
-        assert_eq!(specs.len(), 14, "checks all fourteen specs: {specs:?}");
+        assert_eq!(specs.len(), 22, "checks all twenty-two specs: {specs:?}");
         for spec in specs {
             assert_eq!(spec.program, cargo, "every spec runs the cargo it is given");
         }

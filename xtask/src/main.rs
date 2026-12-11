@@ -3857,6 +3857,13 @@ impl ClippyStep {
         cmd.current_dir(workspace());
         cmd.arg("--workspace");
         exclude_other_arches(self.arch, &mut cmd);
+        // The x86_64 crate's per-package default target is a built-in triple;
+        // Cargo's resolver panics on its new curve25519 proc-macro dependency
+        // when the target is implicit, so that crate is linted in its own
+        // invocation with an explicit --target below.
+        if self.arch == Arch::X86_64 {
+            cmd.arg("--exclude").arg("x86_64");
+        }
         if self.profile == Profile::Release {
             cmd.arg("--release");
         }
@@ -3866,6 +3873,24 @@ impl ClippyStep {
         let status = annotated_status(&mut cmd)?;
         if !status.success() {
             return Err("clippy failed".into());
+        }
+        if self.arch == Arch::X86_64 {
+            let mut kernel = Command::new(cargo());
+            kernel.arg("clippy");
+            apply_to_clippy_step(&mut kernel, &self.config);
+            kernel.current_dir(workspace());
+            kernel.arg("--package").arg("x86_64").arg("--bins");
+            kernel.arg("--target").arg("x86_64-unknown-none");
+            if self.profile == Profile::Release {
+                kernel.arg("--release");
+            }
+            if self.verbose {
+                println!("Executing {kernel:?}");
+            }
+            let status = annotated_status(&mut kernel)?;
+            if !status.success() {
+                return Err("clippy failed".into());
+            }
         }
         Ok(())
     }
@@ -3897,18 +3922,24 @@ impl CheckStep {
                 "--package".to_string(),
                 "aarch64".to_string(),
                 "--bins".to_string(),
+                "--target".to_string(),
+                "aarch64-unknown-none".to_string(),
             ],
             vec![
                 "check".to_string(),
                 "--package".to_string(),
                 "riscv64".to_string(),
                 "--bins".to_string(),
+                "--target".to_string(),
+                "riscv64gc-unknown-none-elf".to_string(),
             ],
             vec![
                 "check".to_string(),
                 "--package".to_string(),
                 "x86_64".to_string(),
                 "--bins".to_string(),
+                "--target".to_string(),
+                "x86_64-unknown-none".to_string(),
             ],
             vec![
                 "check".to_string(),

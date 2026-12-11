@@ -374,6 +374,10 @@ fn apply_build(cmd: &mut Command, rustflags: &mut Vec<String>, config: &Configur
     if let Some(config) = &config.build {
         let target = &config.target;
         cmd.arg("--target").arg(target);
+        // curve25519-dalek's build script would select the SIMD backend on
+        // x86_64 by default; the kernel targets must stay on the serial
+        // integer backend (no FP/SIMD in the crypto path, plan 06-04).
+        cmd.env("CARGO_CFG_CURVE25519_DALEK_BACKEND", "serial");
 
         if let Some(flags) = &config.buildflags {
             // add the buildflags to the command
