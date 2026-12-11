@@ -1,0 +1,38 @@
+# Plan 06-05 — RED pin: `proto=noise_ik` and `domctl` do not exist
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, from the
+pre-implementation tip `a3699c42` (plan 06-04 Part A's records), in the
+detached worktree `target/red06/wt-0605` with the new factotum
+`src/lib.rs` and `src/proto/noise_ik.rs` copied in.
+
+**Factotum:**
+
+```
+cargo test --manifest-path sys/src/libstd_r9/examples/factotum/Cargo.toml
+  error[E0433]: failed to resolve: use of unresolved module or unlinked crate `crypto`
+  error[E0433]: failed to resolve: use of unresolved module or unlinked crate `crypto`
+  error: could not compile `factotum` (lib test) due to 2 previous errors
+```
+
+The new tests (`factotum_ctl_never_echoes_bang_prefixed_private_fields`,
+`factotum_noise_ik_client_and_server_rpc_exchange`,
+`factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl` — the
+last spelled `roaring` in the test itself) fail before any assertion:
+the old crate has no `crypto`/`ds` dependency, no `proto/noise_ik`
+module, no `ProtoKind::{NoiseIk,MeshCa,MeshId,MeshPeer,MeshCrl}`, no
+`Env::read_file`, and no mesh `ctl` handling.
+
+**Domctl:**
+
+```
+ls sys/src/libstd_r9/examples/domctl
+  No such file or directory
+```
+
+There is no `domctl` crate, so `init-ca`, `gen-node`, `issue-cert`,
+`pack-crl` and `inspect` cannot build or run, and the `test-user` list
+does not contain it.
+
+The implementation adds the mesh key types, the Noise RPC state, the
+`Env::read_file` hook, the `domctl` pure core and shell, the test-user
+registration, and the two manifests' `/bin/domctl` entries.
