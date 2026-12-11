@@ -477,7 +477,9 @@ impl FactotumRpc {
 
     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
         crate::devmnt::write(&mut self.chan, line, 0)?;
-        let mut buf = [0u8; 4096];
+        // Heap, not stack: the factotum begin/exchange runs on the deep
+        // ctl-write and mount call chains, where 4 KiB more kstack overruns.
+        let mut buf = alloc::vec![0u8; 4096];
         let n = crate::namec::pread(&mut self.chan, &mut buf, u64::MAX)? as usize;
         Ok(buf[..n].to_vec())
     }
