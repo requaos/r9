@@ -431,7 +431,12 @@ fn serve_one(
     mut io_w: Box<dyn MntIo>,
     secret: Key,
 ) -> Result<()> {
-    let mut driver = ServerBootstrapDriver::new(0, crate::chan::transport::TransportConfig::default());
+    // The driver embeds the BLAKE3 transcript (~2 KiB); keep it on the
+    // heap so the deep serve/read path does not exhaust the kstack.
+    let mut driver = alloc::boxed::Box::new(ServerBootstrapDriver::new(
+        0,
+        crate::chan::transport::TransportConfig::default(),
+    ));
     let mut vfs = RootVfs::new()?;
     let mut factotum =
         SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
