@@ -1,0 +1,737 @@
+//! lease — distributed `QTLEASED` coherence: a 64-byte lease record in the
+//! geometric TPHT spine, per-client revoke acknowledgement and fencing, and
+//! the client-side volatility cache (DIST-03, DIST-04; RFC §§6.3.3, 7.1,
+//! 11.4).
+//!
+//! One [`LeaseRecord`] is exactly eight TPHT value words.  Up to four readers
+//! stay inline (the same shape as [`ds::clientset::ClientSet`]); the fifth
+//! spills to a Roaring bitmap kept beside the shard, so the record itself
+//! never grows and the common case allocates nothing.  A writer upgrade
+//! revokes exactly `sharers \ {writer}`; each `Rlease_ack` removes one
+//! sharer, and the deadline path fences only the clients that stayed silent,
+//! never the pooled connection they share with healthy tenants.
+//!
+//! The module is `#[forbid(unsafe_code)]`; all state is reached through the
+//! safe `TphtStore` accessors.
+
+#![forbid(unsafe_code)]
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
+use ds::clientset::ClientSet;
+use ds::roaring::RoaringBitmap;
+use ds::tpht::TphtError;
+use ds::tpht::flattened::FlattenedTphtShard;
+use ds::tpht::store::TphtStore;
+use ds::tpht::NoProbe;
+
+use crate::chan::msg::Msg;
+use crate::fid::VolatilityClass;
+use crate::mcslock::{Lock, LockNode};
+use crate::smp::LockRank;
+
+/// The pinned `LeaseRecord` wire size.
+pub const LEASE_RECORD_LEN: usize = 64;
+/// The default `Rlease_ack` deadline (RFC §6.3.3).
+pub const LEASE_ACK_TIMEOUT_MS: u64 = 5_000;
+/// `Tlease_revoke.target_mode`: shared read.
+pub const LEASE_MODE_READ: u8 = 1;
+/// `Tlease_revoke.target_mode`: exclusive write.
+pub const LEASE_MODE_WRITE: u8 = 2;
+/// The first server-callback tag; the range is `0x8000..=0xFFFE`.
+pub const CALLBACK_TAG_FIRST: u16 = 0x8000;
+/// The last server-callback tag.
+pub const CALLBACK_TAG_LAST: u16 = 0xFFFE;
+
+const ROARING: u8 = 0x01;
+const PAGE: u64 = 4096;
+
+/// A lease's state.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseState {
+    /// No readers or writers.
+    Free = 0,
+    /// Shared readers.
+    Shared = 1,
+    /// A writer is waiting for the share set to acknowledge revocation.
+    Revoking = 2,
+    /// One exclusive writer.
+    Exclusive = 3,
+}
+
+impl LeaseState {
+    fn from_byte(byte: u8) -> LeaseState {
+        match byte {
+            1 => LeaseState::Shared,
+            2 => LeaseState::Revoking,
+            3 => LeaseState::Exclusive,
+            _ => LeaseState::Free,
+        }
+    }
+}
+
+/// The errors a lease operation reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseError {
+    /// The TPHT could not grow.
+    Table(TphtError),
+    /// The qid has no lease.
+    NotFound,
+    /// Another tenant holds a conflicting lease.
+    Conflict,
+    /// The client is fenced for this server epoch.
+    Fenced,
+}
+
+/// The 64-byte lease record that sits inline in the TPHT.
+///
+/// The inline reader array mirrors [`ClientSet`]'s `Empty`/`Single`/`Inline`
+/// forms; `ROARING` moves the authoritative set to the table's side bitmap
+/// and leaves `reader_count` as the total.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseRecord {
+    qid_path: u64,
+    lease_gen: u64,
+    dirty_blocks: u64,
+    revoked_start: u32,
+    revoked_end: u32,
+    target_mode: u8,
+    state: u8,
+    reader_count: u8,
+    flags: u8,
+    _reserved: [u8; 4],
+    readers: [u32; 4],
+    roaring_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<LeaseRecord>() == LEASE_RECORD_LEN);
+
+impl LeaseRecord {
+    fn new(qid_path: u64) -> LeaseRecord {
+        LeaseRecord {
+            qid_path,
+            lease_gen: 1,
+            dirty_blocks: 0,
+            revoked_start: 0,
+            revoked_end: u32::MAX,
+            target_mode: LEASE_MODE_READ,
+            state: LeaseState::Shared as u8,
+            reader_count: 0,
+            flags: 0,
+            _reserved: [0; 4],
+            readers: [0; 4],
+            roaring_id: 0,
+        }
+    }
+
+    /// The resource path.
+    pub fn qid_path(&self) -> u64 {
+        self.qid_path
+    }
+
+    /// The lease generation (bumped on a fenced timeout and on a grant).
+    pub fn lease_gen(&self) -> u64 {
+        self.lease_gen
+    }
+
+    /// The lease state.
+    pub fn state(&self) -> LeaseState {
+        LeaseState::from_byte(self.state)
+    }
+
+    /// `LEASE_MODE_READ` or `LEASE_MODE_WRITE`.
+    pub fn target_mode(&self) -> u8 {
+        self.target_mode
+    }
+
+    /// The dirty 4 KiB block bitmap (bit `n` = block `n`).
+    pub fn dirty_blocks(&self) -> u64 {
+        self.dirty_blocks
+    }
+
+    /// The revoked block range `[start, end)`.
+    pub fn revoked_range(&self) -> (u32, u32) {
+        (self.revoked_start, self.revoked_end)
+    }
+
+    /// The total reader count.
+    pub fn reader_count(&self) -> u8 {
+        self.reader_count
+    }
+
+    /// Whether the readers live in the side Roaring bitmap.
+    pub fn is_roaring(&self) -> bool {
+        self.flags & ROARING != 0
+    }
+
+    /// The inline reader set, or `None` when the readers spilled to Roaring.
+    pub fn inline_readers(&self) -> Option<ClientSet> {
+        if self.is_roaring() {
+            return None;
+        }
+        Some(match self.reader_count {
+            0 => ClientSet::Empty,
+            1 => ClientSet::Single(self.readers[0]),
+            2..=4 => ClientSet::Inline {
+                count: self.reader_count,
+                ids: self.readers,
+            },
+            _ => ClientSet::Empty,
+        })
+    }
+
+    fn contains(&self, client_id: u32) -> bool {
+        !self.is_roaring() && self.readers[..self.reader_count as usize].contains(&client_id)
+    }
+
+    /// Insert one inline reader; returns `true` when the fifth reader needs
+    /// the side bitmap.  The caller builds that bitmap from the four inline
+    /// ids plus `client_id`.
+    fn insert_inline(&mut self, client_id: u32) -> bool {
+        if self.contains(client_id) {
+            return false;
+        }
+        if self.reader_count < 4 {
+            let used = self.reader_count as usize;
+            let at = self.readers[..used].partition_point(|&existing| existing < client_id);
+            self.readers.copy_within(at..used, at + 1);
+            self.readers[at] = client_id;
+            self.reader_count += 1;
+            return false;
+        }
+        self.flags |= ROARING;
+        true
+    }
+
+    fn set_exclusive(&mut self, writer: u32) {
+        self.readers = [writer, 0, 0, 0];
+        self.reader_count = 1;
+        self.flags = 0;
+        self.roaring_id = 0;
+        self.state = LeaseState::Exclusive as u8;
+        self.target_mode = LEASE_MODE_WRITE;
+    }
+
+    fn set_shared(&mut self) {
+        self.state = LeaseState::Shared as u8;
+        self.target_mode = LEASE_MODE_READ;
+    }
+
+    fn to_words(&self) -> [u64; 8] {
+        let mut words = [0u64; 8];
+        words[0] = self.qid_path;
+        words[1] = self.lease_gen;
+        words[2] = self.dirty_blocks;
+        words[3] = self.revoked_start as u64 | (self.revoked_end as u64) << 32;
+        words[4] = self.target_mode as u64
+            | (self.state as u64) << 8
+            | (self.reader_count as u64) << 16
+            | (self.flags as u64) << 24;
+        words[5] = self.readers[0] as u64 | (self.readers[1] as u64) << 32;
+        words[6] = self.readers[2] as u64 | (self.readers[3] as u64) << 32;
+        words[7] = self.roaring_id;
+        words
+    }
+
+    fn from_words(words: &[u64; 8]) -> LeaseRecord {
+        LeaseRecord {
+            qid_path: words[0],
+            lease_gen: words[1],
+            dirty_blocks: words[2],
+            revoked_start: words[3] as u32,
+            revoked_end: (words[3] >> 32) as u32,
+            target_mode: words[4] as u8,
+            state: (words[4] >> 8) as u8,
+            reader_count: (words[4] >> 16) as u8,
+            flags: (words[4] >> 24) as u8,
+            _reserved: [0; 4],
+            readers: [
+                words[5] as u32,
+                (words[5] >> 32) as u32,
+                words[6] as u32,
+                (words[6] >> 32) as u32,
+            ],
+            roaring_id: words[7],
+        }
+    }
+}
+
+/// One in-flight writer revoke.
+struct Pending {
+    writer: u32,
+    targets: BTreeSet<u32>,
+    deadline_ms: u64,
+}
+
+struct Inner<S: TphtStore<8>> {
+    shard: FlattenedTphtShard<8, NoProbe, S>,
+    roaring: BTreeMap<u64, Box<RoaringBitmap>>,
+    pending: BTreeMap<u64, Pending>,
+    fenced: BTreeSet<u32>,
+    next_tag: u16,
+}
+
+/// The revoke request a writer upgrade produces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokePlan {
+    /// The server callback tag (`0x8000..=0xFFFE`).
+    pub tag: u16,
+    /// The resource.
+    pub qid_path: u64,
+    /// The lease generation the writer is taking.
+    pub lease_gen: u64,
+    /// `LEASE_MODE_WRITE`.
+    pub target_mode: u8,
+    /// The first revoked 4 KiB block.
+    pub revoked_start: u32,
+    /// The one-past-last revoked block.
+    pub revoked_end: u32,
+    /// Exactly the sharers that must acknowledge, never the writer.
+    pub clients: Vec<u32>,
+}
+
+impl RevokePlan {
+    /// The `Tlease_revoke` the server sends on Control: one block range
+    /// `start_le[4] end_le[4]` in `block_ranges`.
+    pub fn message(&self) -> Msg {
+        let mut block_ranges = Vec::with_capacity(8);
+        block_ranges.extend_from_slice(&self.revoked_start.to_le_bytes());
+        block_ranges.extend_from_slice(&self.revoked_end.to_le_bytes());
+        Msg::TleaseRevoke {
+            qid_path: self.qid_path,
+            lease_gen: self.lease_gen,
+            target_mode: self.target_mode,
+            num_blocks: 1,
+            block_ranges,
+        }
+    }
+}
+
+/// The result of a deadline expiry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeoutFence {
+    /// The resource.
+    pub qid_path: u64,
+    /// The generation after the timeout bump.
+    pub lease_gen: u64,
+    /// The writer that was waiting.
+    pub writer: u32,
+    /// The unresponsive clients, and only them.
+    pub fenced: Vec<u32>,
+}
+
+/// The distributed lease table.
+pub struct LeaseTable<S: TphtStore<8>> {
+    inner: Lock<Inner<S>>,
+}
+
+impl<S: TphtStore<8>> LeaseTable<S> {
+    /// Build a table for `blocks` TPHT home blocks.
+    pub fn new(blocks: usize) -> Result<LeaseTable<S>, LeaseError> {
+        let shard =
+            FlattenedTphtShard::<8, NoProbe, S>::new(blocks).map_err(LeaseError::Table)?;
+        Ok(LeaseTable {
+            inner: Lock::new_ranked(
+                "lease-table",
+                LockRank::DevMid,
+                Inner {
+                    shard,
+                    roaring: BTreeMap::new(),
+                    pending: BTreeMap::new(),
+                    fenced: BTreeSet::new(),
+                    next_tag: 0,
+                },
+            ),
+        })
+    }
+
+    /// A reader joins `qid`; returns the lease generation it observed.
+    pub fn acquire_read(
+        &self,
+        qid: u64,
+        client_id: u32,
+        _now_ms: u64,
+    ) -> Result<u64, LeaseError> {
+        if client_id == 0 {
+            return Err(LeaseError::Conflict);
+        }
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        if inner.fenced.contains(&client_id) {
+            return Err(LeaseError::Fenced);
+        }
+        let mut record = inner.load(qid).unwrap_or_else(|| LeaseRecord::new(qid));
+        if record.state() == LeaseState::Exclusive && !record.contains(client_id) {
+            return Err(LeaseError::Conflict);
+        }
+        if record.state() == LeaseState::Revoking && !record.contains(client_id) {
+            return Err(LeaseError::Conflict);
+        }
+        if record.reader_count == 0 {
+            record.set_shared();
+        }
+        inner.add_reader(&mut record, client_id);
+        inner.store(&record)?;
+        Ok(record.lease_gen)
+    }
+
+    /// A writer asks for `qid`.  `Some(plan)` means the caller must send the
+    /// revoke and wait for the acks; `None` means the lease is already
+    /// exclusive to the writer.
+    pub fn upgrade_write(
+        &self,
+        qid: u64,
+        client_id: u32,
+        now_ms: u64,
+    ) -> Result<Option<RevokePlan>, LeaseError> {
+        if client_id == 0 {
+            return Err(LeaseError::Conflict);
+        }
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        if inner.fenced.contains(&client_id) {
+            return Err(LeaseError::Fenced);
+        }
+        let Some(mut record) = inner.load(qid) else {
+            let mut fresh = LeaseRecord::new(qid);
+            fresh.set_exclusive(client_id);
+            inner.store(&fresh)?;
+            return Ok(None);
+        };
+        if record.state() == LeaseState::Exclusive {
+            return if record.contains(client_id) { Ok(None) } else { Err(LeaseError::Conflict) };
+        }
+        if record.state() == LeaseState::Revoking {
+            return if inner.pending.get(&qid).is_some_and(|pending| pending.writer == client_id) {
+                Ok(None)
+            } else {
+                Err(LeaseError::Conflict)
+            };
+        }
+        let sharers: Vec<u32> = inner.client_ids(&record).into_iter().filter(|id| *id != client_id).collect();
+        if sharers.is_empty() {
+            record.set_exclusive(client_id);
+            inner.roaring.remove(&qid);
+            inner.store(&record)?;
+            return Ok(None);
+        }
+        record.state = LeaseState::Revoking as u8;
+        record.target_mode = LEASE_MODE_WRITE;
+        let tag = inner.alloc_tag();
+        let (revoked_start, revoked_end) = (0, u32::MAX);
+        let pending = Pending {
+            writer: client_id,
+            targets: sharers.iter().copied().collect(),
+            deadline_ms: now_ms.saturating_add(LEASE_ACK_TIMEOUT_MS),
+        };
+        let plan = RevokePlan {
+            tag,
+            qid_path: qid,
+            lease_gen: record.lease_gen,
+            target_mode: LEASE_MODE_WRITE,
+            revoked_start,
+            revoked_end,
+            clients: sharers,
+        };
+        inner.pending.insert(qid, pending);
+        inner.store(&record)?;
+        Ok(Some(plan))
+    }
+
+    /// One `Rlease_ack`; `true` when the writer is now granted.
+    pub fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError> {
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        let Some(pending) = inner.pending.get_mut(&qid) else {
+            return Err(LeaseError::NotFound);
+        };
+        pending.targets.remove(&client_id);
+        if !pending.targets.is_empty() {
+            return Ok(false);
+        }
+        let writer = pending.writer;
+        inner.pending.remove(&qid);
+        inner.grant(qid, writer)?;
+        Ok(true)
+    }
+
+    /// Expire every revoke deadline at `now_ms`; only the silent clients are
+    /// fenced, and every writer is unblocked.
+    pub fn poll_timeouts(&self, now_ms: u64) -> Vec<TimeoutFence> {
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        let due: Vec<u64> = inner
+            .pending
+            .iter()
+            .filter(|(_, pending)| now_ms >= pending.deadline_ms)
+            .map(|(qid, _)| *qid)
+            .collect();
+        let mut fences = Vec::with_capacity(due.len());
+        for qid in due {
+            let Some(pending) = inner.pending.remove(&qid) else { continue };
+            let fenced: Vec<u32> = pending.targets.iter().copied().collect();
+            inner.fenced.extend(fenced.iter().copied());
+            if inner.grant(qid, pending.writer).is_err() {
+                continue;
+            }
+            let lease_gen = inner.load(qid).map_or(0, |record| record.lease_gen);
+            fences.push(TimeoutFence {
+                qid_path: qid,
+                lease_gen,
+                writer: pending.writer,
+                fenced,
+            });
+        }
+        fences
+    }
+
+    /// Whether `client_id` is fenced at the server.
+    pub fn is_client_fenced(&self, client_id: u32) -> bool {
+        let node = LockNode::new();
+        self.inner.lock(&node).fenced.contains(&client_id)
+    }
+
+    /// The reader/writer set, including the Roaring spill.
+    pub fn readers(&self, qid: u64) -> Option<ClientSet> {
+        let node = LockNode::new();
+        let inner = self.inner.lock(&node);
+        let record = inner.load(qid)?;
+        if record.is_roaring() {
+            inner.roaring.get(&qid).cloned().map(ClientSet::Roaring)
+        } else {
+            record.inline_readers()
+        }
+    }
+
+    /// The stored record.
+    pub fn record(&self, qid: u64) -> Option<LeaseRecord> {
+        let node = LockNode::new();
+        self.inner.lock(&node).load(qid)
+    }
+
+    /// A client releases its hold; the last release drops the record.
+    pub fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError> {
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        if inner
+            .pending
+            .get(&qid)
+            .is_some_and(|pending| pending.targets.contains(&client_id))
+        {
+            drop(inner);
+            let _ = self.on_revoke_ack(qid, client_id)?;
+            return Ok(());
+        }
+        let Some(mut record) = inner.load(qid) else { return Err(LeaseError::NotFound) };
+        if record.is_roaring() {
+            if let Some(bitmap) = inner.roaring.get_mut(&qid) {
+                if bitmap.remove(client_id) {
+                    record.reader_count = record.reader_count.saturating_sub(1);
+                }
+            }
+        } else if record.contains(client_id) {
+            let used = record.reader_count as usize;
+            let at = record.readers[..used]
+                .iter()
+                .position(|id| *id == client_id)
+                .ok_or(LeaseError::NotFound)?;
+            record.readers.copy_within(at + 1..used, at);
+            record.readers[used - 1] = 0;
+            record.reader_count -= 1;
+        }
+        if record.reader_count == 0 {
+            let _ = inner.shard.remove(qid, |_| true);
+            inner.roaring.remove(&qid);
+        } else {
+            inner.store(&record)?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: TphtStore<8>> Inner<S> {
+    fn load(&self, qid: u64) -> Option<LeaseRecord> {
+        self.shard
+            .lookup(qid, |value| value[0] == qid)
+            .map(|found| LeaseRecord::from_words(&found.value))
+    }
+
+    fn store(&mut self, record: &LeaseRecord) -> Result<(), LeaseError> {
+        let _ = self.shard.remove(record.qid_path, |_| true);
+        self.shard
+            .insert(record.qid_path, record.to_words(), |_| true)
+            .map_err(LeaseError::Table)?;
+        Ok(())
+    }
+
+    fn client_ids(&self, record: &LeaseRecord) -> Vec<u32> {
+        if record.is_roaring() {
+            self.roaring
+                .get(&record.qid_path)
+                .map(|bitmap| bitmap.iter().collect())
+                .unwrap_or_default()
+        } else {
+            record.readers[..record.reader_count as usize].to_vec()
+        }
+    }
+
+    fn add_reader(&mut self, record: &mut LeaseRecord, client_id: u32) {
+        if record.is_roaring() {
+            let bitmap = self
+                .roaring
+                .entry(record.qid_path)
+                .or_insert_with(|| Box::new(RoaringBitmap::new()));
+            if bitmap.insert(client_id) {
+                record.reader_count = record.reader_count.saturating_add(1);
+            }
+            return;
+        }
+        if record.insert_inline(client_id) {
+            let mut bitmap = Box::new(RoaringBitmap::new());
+            for id in record.readers {
+                if id != 0 {
+                    bitmap.insert(id);
+                }
+            }
+            bitmap.insert(client_id);
+            record.reader_count = 5;
+            record.readers = [0; 4];
+            record.roaring_id = record.qid_path;
+            self.roaring.insert(record.qid_path, bitmap);
+        }
+    }
+
+    fn grant(&mut self, qid: u64, writer: u32) -> Result<(), LeaseError> {
+        let Some(mut record) = self.load(qid) else { return Err(LeaseError::NotFound) };
+        record.set_exclusive(writer);
+        record.lease_gen = record.lease_gen.saturating_add(1);
+        self.roaring.remove(&qid);
+        self.store(&record)
+    }
+
+    fn alloc_tag(&mut self) -> u16 {
+        let tag = CALLBACK_TAG_FIRST | (self.next_tag & 0x7FFE);
+        self.next_tag = self.next_tag.wrapping_add(1) & 0x7FFE;
+        tag
+    }
+}
+
+/// The client-side volatility cache: `Immutable` and `Leased` pages are
+/// cached, `Volatile` pages never are, and a revoke drops the leased pages in
+/// its block range.
+#[derive(Default)]
+pub struct LeaseCache {
+    classes: BTreeMap<u64, (VolatilityClass, u64)>,
+    pages: BTreeMap<(u64, u64), Vec<u8>>,
+    dirty: BTreeMap<u64, u64>,
+}
+
+impl LeaseCache {
+    /// An empty cache.
+    pub fn new() -> LeaseCache {
+        LeaseCache::default()
+    }
+
+    /// Record the server's volatility class for `qid`.  A new lease
+    /// generation invalidates the qid's cached pages.
+    pub fn set_class(&mut self, qid: u64, class: VolatilityClass, lease_gen: u64) {
+        if let Some((_, previous)) = self.classes.get(&qid) {
+            if *previous != lease_gen {
+                self.pages.retain(|(cached, _), _| *cached != qid);
+            }
+        }
+        self.classes.insert(qid, (class, lease_gen));
+    }
+
+    /// The qid's class, if the server named one.
+    pub fn class(&self, qid: u64) -> Option<VolatilityClass> {
+        self.classes.get(&qid).map(|(class, _)| *class)
+    }
+
+    /// Cache one page.  Volatile pages are ignored.
+    pub fn store(&mut self, qid: u64, offset: u64, data: &[u8]) {
+        let Some((class, _)) = self.classes.get(&qid).copied() else { return };
+        if class == VolatilityClass::Volatile || data.is_empty() {
+            return;
+        }
+        self.pages.insert((qid, offset / PAGE), data.to_vec());
+    }
+
+    /// A cached read, or `None` when the range is not wholly cached (or the
+    /// qid is volatile).
+    pub fn lookup(&self, qid: u64, offset: u64, count: u32) -> Option<Vec<u8>> {
+        let (class, _) = self.classes.get(&qid).copied()?;
+        if class == VolatilityClass::Volatile || count == 0 {
+            return None;
+        }
+        let start = offset / PAGE;
+        let end = (offset.saturating_add(count as u64)).div_ceil(PAGE);
+        let mut out = Vec::new();
+        for page in start..end {
+            let data = self.pages.get(&(qid, page))?;
+            out.extend_from_slice(data);
+        }
+        let first = (offset % PAGE) as usize;
+        let last = first + count as usize;
+        if last > out.len() {
+            return None;
+        }
+        Some(out[first..last].to_vec())
+    }
+
+    /// Drop every cached page of `qid` in `[start_block, end_block)`.
+    pub fn invalidate(&mut self, qid: u64, start_block: u32, end_block: u32) -> usize {
+        let before = self.pages.len();
+        self.pages.retain(|(cached, page), _| {
+            *cached != qid || *page < start_block as u64 || *page >= end_block as u64
+        });
+        before - self.pages.len()
+    }
+
+    /// Drop the leased pages in the revoke range; returns how many left.
+    pub fn revoke(&mut self, qid: u64, start_block: u32, end_block: u32) -> usize {
+        let Some((class, _)) = self.classes.get(&qid).copied() else { return 0 };
+        if class != VolatilityClass::Leased {
+            return 0;
+        }
+        let removed = self.invalidate(qid, start_block, end_block);
+        if end_block >= 64 {
+            self.dirty.insert(qid, 0);
+        } else {
+            let mask = ((1u64 << end_block) - 1) & !((1u64 << start_block) - 1);
+            if let Some(dirty) = self.dirty.get_mut(&qid) {
+                *dirty &= !mask;
+            }
+        }
+        removed
+    }
+
+    /// Mark a leased page dirty.
+    pub fn mark_dirty(&mut self, qid: u64, offset: u64) {
+        let Some((class, _)) = self.classes.get(&qid).copied() else { return };
+        if class != VolatilityClass::Leased {
+            return;
+        }
+        let block = (offset / PAGE).min(63) as u64;
+        if let Some(dirty) = self.dirty.get_mut(&qid) {
+            *dirty |= 1 << block;
+        } else {
+            self.dirty.insert(qid, 1 << block);
+        }
+    }
+
+    /// The qid's dirty block bitmap.
+    pub fn dirty_blocks(&self, qid: u64) -> u64 {
+        self.dirty.get(&qid).copied().unwrap_or(0)
+    }
+}
+
+/// Whether a class may use `PAGE_ALIGNED` frames: volatile I/O travels
+/// unpadded (RFC §6.2, §7).
+pub fn page_aligned(class: VolatilityClass) -> bool {
+    class != VolatilityClass::Volatile
+}

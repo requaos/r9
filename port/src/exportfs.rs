@@ -22,13 +22,14 @@ use crypto::key::Key;
 use crypto::lane::MeshLane;
 
 use crate::chan::msg::{self, Msg};
-use crate::chan::tlv::{self, Exts};
+use crate::chan::tlv::{self, Exts, QidVolatility};
 use crate::chan::transport::{
     Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
 use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError};
 use crate::chan::wire::{self, Unverified};
 use crate::dat::Qid;
+use crate::fid::VolatilityClass;
 
 /// A non-console boot-stage marker (plan 06-08's live Twrite hunt): the
 /// live kernel cannot print once the console path is suspect, so each
@@ -232,6 +233,11 @@ pub trait ExportVfs {
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str>;
     /// Release a fid's server state.
     fn clunk(&mut self, _qid: &Qid) {}
+    /// The qid's volatility class (RFC §7).  The boot tree is read-only, so
+    /// the default is immutable; a mutable export overrides it.
+    fn volatility(&self, _qid: &Qid) -> VolatilityClass {
+        VolatilityClass::Immutable
+    }
 }
 
 /// A tiny in-memory tree used by the host pins.
@@ -675,9 +681,10 @@ impl ExportSession {
             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
         let body = msg_body(&reply)?;
+        let exts = reply_volatility(&reply, vfs);
         let frame = self
             .session
-            .seal(reply_type, tag, handle, &Exts::default(), &body, now)
+            .seal(reply_type, tag, handle, &exts, &body, now)
             .map_err(|_| MntAuthError::Protocol)?;
         Ok(alloc::vec![frame])
     }
@@ -693,6 +700,29 @@ impl ExportSession {
         self.session
             .seal(wire::RERROR, tag, handle, &Exts::default(), &body, now)
             .map_err(|_| MntAuthError::Protocol)
+    }
+}
+
+/// The `EXT_QID_VOLATILITY` record an R-message carries, when it names a
+/// qid: Rwalk (the last walked element), Ropen, Rcreate or Rattach.
+pub(crate) fn reply_volatility(reply: &Msg, vfs: &dyn ExportVfs) -> Exts<'static> {
+    let qid = match reply {
+        Msg::Rwalk { wqid } => wqid.last(),
+        Msg::Ropen { qid, .. } => Some(qid),
+        Msg::Rcreate { qid, .. } => Some(qid),
+        Msg::Rattach { qid } => Some(qid),
+        _ => None,
+    };
+    match qid {
+        Some(qid) => Exts {
+            qid_volatility: Some(QidVolatility {
+                class: vfs.volatility(qid).as_byte(),
+                lease_gen: 0,
+                granted_mode: 0,
+            }),
+            ..Exts::default()
+        },
+        None => Exts::default(),
     }
 }
 

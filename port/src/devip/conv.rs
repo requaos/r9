@@ -71,7 +71,13 @@ pub(crate) const MAX_TTL: u32 = 255;
 /// malloc's convs on demand up to Nchans=1024; 16 per proto is the
 /// era's generous bound: the gates hold ≤ a handful open at once).
 /// Clone exhaustion past the cap is Enodev (contract §3).
-pub(crate) const NCONV: usize = 16;
+pub(crate) const NCONV: usize = 64;
+
+/// The per-proto conv capacity (the fixed tables' length; host pins and
+/// gate diagnostics read it without exposing `NCONV`).
+pub fn conv_capacity() -> usize {
+    NCONV
+}
 
 /// Protocol indices — the donor's registration order (9k k10cpu's
 /// `ip +dev` section: tcp, udp, ipifc, icmp, icmp6), which fixes both

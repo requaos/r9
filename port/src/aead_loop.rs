@@ -42,13 +42,15 @@ use crate::chan::msg::{self, Msg};
 use crate::chan::transport::{
     Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
+use crate::chan::tlv::QidVolatility;
 use crate::chan::{self, tlv, wire, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
 use crate::devmnt::{
     Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, StreamCredit,
+    Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
-use crate::fid::{FidEntry, FidTable, StatefulHandle};
+use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
 use crate::mcslock::{Lock, LockNode};
 use crate::smp::LockRank;
 use crate::Result;
@@ -375,11 +377,12 @@ struct Opened {
 /// later read.
 struct LoopVfs {
     overlay: BTreeMap<u64, Vec<u8>>,
+    reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
 }
 
 impl LoopVfs {
-    fn new() -> LoopVfs {
-        LoopVfs { overlay: BTreeMap::new() }
+    fn new(reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>) -> LoopVfs {
+        LoopVfs { overlay: BTreeMap::new(), reads }
     }
 
     fn bytes(&self, path: u64, offset: u64, count: u32) -> Vec<u8> {
@@ -415,6 +418,7 @@ impl ExportVfs for LoopVfs {
         offset: u64,
         count: u32,
     ) -> core::result::Result<Vec<u8>, &'static str> {
+        self.reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(self.bytes(qid.path, offset, count))
     }
 
@@ -457,7 +461,13 @@ struct LoopServer {
 }
 
 impl LoopServer {
-    fn new(link: Arc<LoopLink>, table: Arc<FidTable>, client_id: u32, secret: Key) -> LoopServer {
+    fn new(
+        link: Arc<LoopLink>,
+        table: Arc<FidTable>,
+        client_id: u32,
+        secret: Key,
+        reads: alloc::sync::Arc<core::sync::atomic::AtomicU64>,
+    ) -> LoopServer {
         LoopServer {
             link,
             handshake: Some(Handshake::new(Role::Server, TransportConfig::default())),
@@ -466,7 +476,7 @@ impl LoopServer {
             config: TransportConfig::default(),
             table,
             client_id,
-            vfs: LoopVfs::new(),
+            vfs: LoopVfs::new(reads),
             streams: StreamEngine::new(MSIZE),
         }
     }
@@ -578,6 +588,30 @@ impl LoopServer {
         self.table.resolve(self.client_id, &parsed)
     }
 
+    /// The synthetic tree's volatility classes: the root and directories
+    /// are leased (walk/read may be invalidated), data files are immutable
+    /// (they never change, so repeat reads cache indefinitely).
+    fn class_for(path: u64) -> VolatilityClass {
+        if path == ROOT_PATH {
+            VolatilityClass::Leased
+        } else if path == ROOT_PATH + DATA_FILES as u64 {
+            VolatilityClass::Volatile
+        } else {
+            VolatilityClass::Immutable
+        }
+    }
+
+    fn vol_exts(path: u64, granted_mode: u8) -> crate::chan::tlv::Exts<'static> {
+        crate::chan::tlv::Exts {
+            qid_volatility: Some(QidVolatility {
+                class: Self::class_for(path).as_byte(),
+                lease_gen: 1,
+                granted_mode,
+            }),
+            ..crate::chan::tlv::Exts::default()
+        }
+    }
+
     fn serve(&mut self, opened: Opened) -> Result<()> {
         if let Msg::Tstream {
             fid_handle,
@@ -611,10 +645,11 @@ impl LoopServer {
                     .table
                     .alloc(self.client_id, entry(fid, ROOT_PATH, QTDIR))
                     .map_err(|_| "aeadloop: fid table full on attach")?;
-                self.reply(
+                self.reply_ext(
                     opened.tag,
                     fresh.to_wire(),
                     &Msg::Rattach { qid: qid_for(ROOT_PATH) },
+                    Self::vol_exts(ROOT_PATH, 0),
                 )
             }
             Msg::Twalk { newfid, wname, .. } => {
@@ -642,23 +677,31 @@ impl LoopServer {
                     Err(_) => return self.rerror(opened.tag),
                 };
                 let wqid = if wname.is_empty() { Vec::new() } else { alloc::vec![qid_for(next_path)] };
-                self.reply(opened.tag, fresh.to_wire(), &Msg::Rwalk { wqid })
-            }
-            Msg::Topen { .. } => match self.resolve(&opened.handle) {
-                Ok(source) => self.reply(
+                self.reply_ext(
                     opened.tag,
-                    opened.handle,
-                    &Msg::Ropen { qid: qid_for(source.qid_path), iounit: 0 },
-                ),
+                    fresh.to_wire(),
+                    &Msg::Rwalk { wqid },
+                    Self::vol_exts(next_path, 1),
+                )
+            }
+            Msg::Topen { mode, .. } => match self.resolve(&opened.handle) {
+                Ok(source) => {
+                    let granted = if mode & crate::dat::OWRITE as u8 != 0 { 2 } else { 1 };
+                    self.reply_ext(
+                        opened.tag,
+                        opened.handle,
+                        &Msg::Ropen { qid: qid_for(source.qid_path), iounit: 0 },
+                        Self::vol_exts(source.qid_path, granted),
+                    )
+                }
                 Err(_) => self.rerror(opened.tag),
             },
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
-                    let data = if source.qid_path == ROOT_PATH {
-                        directory_bytes(offset, count)
-                    } else {
-                        file_bytes(source.qid_path, offset, count)
-                    };
+                    let data = self
+                        .vfs
+                        .read(&qid_for(source.qid_path), offset, count)
+                        .unwrap_or_default();
                     self.reply(opened.tag, opened.handle, &Msg::Rread { data })
                 }
                 Err(_) => self.rerror(opened.tag),
@@ -747,12 +790,22 @@ impl LoopServer {
     }
 
     fn reply(&mut self, tag: u16, handle: [u8; 8], message: &Msg) -> Result<()> {
+        self.reply_ext(tag, handle, message, crate::chan::tlv::Exts::default())
+    }
+
+    fn reply_ext(
+        &mut self,
+        tag: u16,
+        handle: [u8; 8],
+        message: &Msg,
+        exts: crate::chan::tlv::Exts<'_>,
+    ) -> Result<()> {
         let body = encoded_body(message)?;
         let typ = msg::opcode(message);
         let packet = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
             session
-                .seal(typ, tag, handle, &crate::chan::tlv::Exts::default(), &body, NOW)
+                .seal(typ, tag, handle, &exts, &body, NOW)
                 .map_err(|_| "aeadloop: server seal failed")?
         };
         self.link.push(false, &packet);
@@ -811,6 +864,8 @@ pub(crate) struct ClientSealed {
     exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
     plain: Lock<VecDeque<u8>>,
     stream_credit: Lock<BTreeMap<u32, u32>>,
+    volatility: Option<Arc<Volatility>>,
+    pending_fid: Lock<Vec<(u16, u32)>>,
 }
 
 impl ClientSealed {
@@ -819,6 +874,7 @@ impl ClientSealed {
         exchange: Option<Box<dyn FactotumRpcChan>>,
         raw_w: Arc<Lock<Box<dyn MntIo>>>,
         raw_r: Arc<Lock<Box<dyn MntIo>>>,
+        volatility: Option<Arc<Volatility>>,
     ) -> ClientSealed {
         ClientSealed {
             session: Lock::new("aeadloop-client-session", session),
@@ -829,6 +885,8 @@ impl ClientSealed {
             exchange: Lock::new("aeadloop-client-exchange", exchange),
             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
+            volatility,
+            pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
         }
     }
 
@@ -852,6 +910,58 @@ impl ClientSealed {
         let mut guard = self.pending.lock(&node);
         let pos = guard.iter().position(|(pending, _)| *pending == tag)?;
         Some(guard.remove(pos).1)
+    }
+
+    fn record_pending_fid(&self, tag: u16, fid: u32) {
+        let node = LockNode::new();
+        self.pending_fid.lock(&node).push((tag, fid));
+    }
+
+    fn peek_pending(&self, tag: u16) -> Option<u32> {
+        let node = LockNode::new();
+        self.pending
+            .lock(&node)
+            .iter()
+            .find(|(pending, _)| *pending == tag)
+            .map(|(_, fid)| *fid)
+    }
+
+    fn peek_pending_fid(&self, tag: u16) -> Option<u32> {
+        let node = LockNode::new();
+        self.pending_fid
+            .lock(&node)
+            .iter()
+            .find(|(pending, _)| *pending == tag)
+            .map(|(_, fid)| *fid)
+    }
+
+    fn take_pending_fid(&self, tag: u16) -> Option<u32> {
+        let node = LockNode::new();
+        let mut guard = self.pending_fid.lock(&node);
+        let pos = guard.iter().position(|(pending, _)| *pending == tag)?;
+        Some(guard.remove(pos).1)
+    }
+
+    /// Record a reply's qid and `EXT_QID_VOLATILITY` class for its fid.
+    fn record_meta(&self, typ: u8, tag: u16, body: &[u8], ext_mask: u16, tlvs: &[u8]) {
+        let Some(volatility) = &self.volatility else { return };
+        let fid = self.peek_pending(tag).or_else(|| self.peek_pending_fid(tag));
+        let Some(fid) = fid else { return };
+        let Ok(message) = msg::decode_body(typ, body) else { return };
+        let qid = match message {
+            Msg::Rwalk { wqid } => wqid.last().copied(),
+            Msg::Ropen { qid, .. } => Some(qid),
+            Msg::Rcreate { qid, .. } => Some(qid),
+            Msg::Rattach { qid } => Some(qid),
+            _ => None,
+        };
+        if let Some(qid) = qid {
+            volatility.note_fid(fid, qid.path);
+        }
+        let Ok(exts) = tlv::parse(ext_mask, tlvs) else { return };
+        if let Some(value) = exts.qid_volatility {
+            volatility.set_fid_class(fid, value.class, value.lease_gen);
+        }
     }
 
     fn set_handle(&self, fid: u32, handle: [u8; 8]) {
@@ -883,6 +993,7 @@ impl ClientSealed {
         if let Some(fid) = self.take_pending(tag) {
             self.set_handle(fid, handle);
         }
+        let _ = self.take_pending_fid(tag);
         let message = msg::decode_body(typ, body)?;
         let plain_body = plain_reply_body(&message)?;
         let mut frame = Vec::with_capacity(7 + plain_body.len());
@@ -935,6 +1046,7 @@ impl ClientSealed {
                 )
             };
             self.record_credit(typ, &body, ext_mask, &tlvs);
+            self.record_meta(typ, tag, &body, ext_mask, &tlvs);
             let message = msg::decode_body(typ, &body)?;
             if is_rekey_traffic(tag, &message) {
                 return Ok((tag, message));
@@ -1088,6 +1200,11 @@ impl MntIo for SealedWriteIo {
         if let Some(newfid) = newfid {
             self.sealed.record_pending(tag, newfid);
         }
+        if (typ == wire::TOPEN || typ == wire::TCREATE)
+            && let Some(fid) = fid
+        {
+            self.sealed.record_pending_fid(tag, fid);
+        }
         let written = {
             let node = LockNode::new();
             let mut inner = self.inner.lock(&node);
@@ -1155,6 +1272,7 @@ impl SealedReadIo {
             )
         };
         self.sealed.record_credit(typ, &body, ext_mask, &tlvs);
+        self.sealed.record_meta(typ, tag, &body, ext_mask, &tlvs);
         let frame = self.sealed.absorb_frame(typ, tag, handle, &body)?;
         let node = LockNode::new();
         self.sealed.plain.lock(&node).extend(frame);
@@ -1193,6 +1311,7 @@ impl MntIo for SealedReadIo {
 pub struct Loopback {
     root: Chan,
     table: Arc<FidTable>,
+    reads: Arc<core::sync::atomic::AtomicU64>,
 }
 
 impl Loopback {
@@ -1208,6 +1327,12 @@ impl Loopback {
 
     pub(crate) fn table(&self) -> &Arc<FidTable> {
         &self.table
+    }
+
+    /// How many `LoopVfs::read` calls the synthetic server served (the
+    /// zero-network-packet cache pin).
+    pub(crate) fn data_reads(&self) -> u64 {
+        self.reads.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Arm the post-restart reclaim grace window on the loopback's real
@@ -1231,11 +1356,13 @@ fn wrap_sealed(
 ) -> Arc<Mnt> {
     let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
     let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
+    let volatility = Arc::new(Volatility::new());
     let sealed = Arc::new(ClientSealed::new(
         session,
         exchange,
         Arc::clone(&raw_w),
         Arc::clone(&raw_r),
+        Some(Arc::clone(&volatility)),
     ));
     let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
         inner: Arc::clone(&raw_r),
@@ -1251,6 +1378,7 @@ fn wrap_sealed(
         msize,
         Some(sealed.clone()),
         Some(sealed),
+        Some(volatility),
     ))
 }
 
@@ -1326,10 +1454,17 @@ fn rread_data(frame: &[u8]) -> Result<Vec<u8>> {
 /// handshake, the sealed adapters, and the mounted `DEV_MNT` root chan.
 fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopback> {
     let link = Arc::new(LoopLink::new());
+    let reads = Arc::new(core::sync::atomic::AtomicU64::new(0));
     let server = Arc::new(Lock::new_ranked(
         "aeadloop-server",
         LockRank::DevTop,
-        LoopServer::new(Arc::clone(&link), Arc::clone(&table), client_id, secret.clone()),
+        LoopServer::new(
+            Arc::clone(&link),
+            Arc::clone(&table),
+            client_id,
+            secret.clone(),
+            Arc::clone(&reads),
+        ),
     ));
 
     let io_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(LoopMntIo {
@@ -1343,7 +1478,7 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
 
     let mnt = finish_mount(io_r, io_w, 0, secret)?;
     let root = crate::devmnt::attach(&mnt, b"")?;
-    Ok(Loopback { root, table })
+    Ok(Loopback { root, table, reads })
 }
 
 /// Build the loopback when (and only when) the boot switch is active.
@@ -1658,6 +1793,43 @@ mod tests {
         );
         assert_eq!(table.reclaim_deadline(), None, "the window closes exactly once");
         crate::fid::clear_reclaim_watchers_for_test();
+    }
+
+    fn live_server_reads() -> u64 {
+        let node = LockNode::new();
+        ROOT.lock(&node).as_ref().map_or(0, Loopback::data_reads)
+    }
+
+    #[test]
+    fn aead_loop_immutable_reads_hit_the_client_cache_and_volatile_ones_do_not() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"), "the switch activates the loopback");
+        let root = attach_root(b"").expect("the active #M attach");
+        let mnt = root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **root.mnt_fid.as_ref().expect("the root carries a fid");
+
+        let (immutable, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
+        let before = live_server_reads();
+        let first = mnt.read(immutable, 0, 4096).expect("first immutable read");
+        let after_first = live_server_reads();
+        assert_eq!(after_first, before + 1, "the first read reaches the server");
+        let second = mnt.read(immutable, 0, 4096).expect("cached immutable read");
+        assert_eq!(second, first, "the cached bytes are identical");
+        assert_eq!(live_server_reads(), after_first, "the repeat read sends no Tread");
+
+        let (volatile, _) = mnt.walk(root_fid, b"data7").expect("walk data7");
+        let before = live_server_reads();
+        let one = mnt.read(volatile, 0, 4096).expect("first volatile read");
+        let two = mnt.read(volatile, 0, 4096).expect("second volatile read");
+        assert_eq!(one, two);
+        assert_eq!(
+            live_server_reads(),
+            before + 2,
+            "a volatile qid is never cached (D-07 classes are not qtypes)"
+        );
+        drop(root);
+        reset_global();
     }
 
     #[test]

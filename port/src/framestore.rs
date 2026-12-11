@@ -195,6 +195,37 @@ pub struct FrameStore<F: Frames> {
     source: PhantomData<fn() -> F>,
 }
 
+/// The stride between overflow nodes of `WORDS`-word values.  A compact
+/// node of four or eight words is 40 or 72 bytes, neither of which tiles a
+/// 4 KiB frame; the geometric spine rounds the stride up to the next power
+/// of two (64 or 128), so every node still starts inside one frame.
+const fn node_stride<const WORDS: usize>() -> usize {
+    let compact = core::mem::size_of::<OverflowNode<WORDS>>();
+    if compact != 0 && PAGE_SIZE_4K % compact == 0 {
+        return compact;
+    }
+    let mut stride = 1;
+    while stride < compact {
+        stride <<= 1;
+    }
+    stride
+}
+
+/// The bank layout a [`FrameStore`] builds to: the compact node size padded
+/// to [`node_stride`], with the two counters after the last node.
+const fn store_bank_layout<const WORDS: usize>() -> ds::tpht::store::BankLayout {
+    let node = node_stride::<WORDS>();
+    let used_at = node * bank_layout::<WORDS>().nodes;
+    let cursor_at = used_at + core::mem::size_of::<AtomicUsize>();
+    ds::tpht::store::BankLayout {
+        node,
+        nodes: bank_layout::<WORDS>().nodes,
+        used_at,
+        cursor_at,
+        bytes: cursor_at + core::mem::size_of::<AtomicUsize>(),
+    }
+}
+
 impl<F: Frames> FrameStore<F> {
     /// An empty store whose two regions hold `bytes` each, in `blocks`
     /// home blocks and `banks` banks (none for a home store).  Every frame
@@ -242,7 +273,7 @@ impl<F: Frames> FrameStore<F> {
     /// Each bank starts on a frame of its own, so its nodes (which tile a
     /// frame) and its two counters never straddle two.
     const fn bank_stride<const WORDS: usize>() -> usize {
-        bank_layout::<WORDS>().bytes.div_ceil(PAGE_SIZE_4K) * PAGE_SIZE_4K
+        store_bank_layout::<WORDS>().bytes.div_ceil(PAGE_SIZE_4K) * PAGE_SIZE_4K
     }
 
     fn bank_word<const WORDS: usize>(&self, bank: usize, at: usize) -> &AtomicUsize {
@@ -270,7 +301,7 @@ impl<F: Frames, const WORDS: usize> TphtStore<WORDS> for FrameStore<F> {
 
     fn empty_overflow(blocks: usize, banks: usize) -> Result<Self, TphtError> {
         assert_eq!(
-            PAGE_SIZE_4K % bank_layout::<WORDS>().node,
+            PAGE_SIZE_4K % store_bank_layout::<WORDS>().node,
             0,
             "an overflow node never straddles two frames"
         );
@@ -307,7 +338,7 @@ impl<F: Frames, const WORDS: usize> TphtStore<WORDS> for FrameStore<F> {
     }
 
     fn node(&self, bank: usize, index: usize) -> &OverflowNode<WORDS> {
-        let layout = bank_layout::<WORDS>();
+        let layout = store_bank_layout::<WORDS>();
         assert!(
             bank < self.banks && index < layout.nodes,
             "node {index} of bank {bank} in a store with {} banks",
@@ -317,11 +348,11 @@ impl<F: Frames, const WORDS: usize> TphtStore<WORDS> for FrameStore<F> {
     }
 
     fn bank_used(&self, bank: usize) -> &AtomicUsize {
-        self.bank_word::<WORDS>(bank, bank_layout::<WORDS>().used_at)
+        self.bank_word::<WORDS>(bank, store_bank_layout::<WORDS>().used_at)
     }
 
     fn bank_cursor(&self, bank: usize) -> &AtomicUsize {
-        self.bank_word::<WORDS>(bank, bank_layout::<WORDS>().cursor_at)
+        self.bank_word::<WORDS>(bank, store_bank_layout::<WORDS>().cursor_at)
     }
 }
 
@@ -413,6 +444,79 @@ mod tests {
     /// table has them.
     fn two(store: &Store) -> &dyn TphtStore<2> {
         store
+    }
+
+    /// Four-word and eight-word values get the geometric spine: their
+    /// compact overflow nodes (40 and 72 bytes) are padded to 64 and 128 so
+    /// every node fits wholly inside one frame, and the frames still come
+    /// back on drop.
+    #[test]
+    fn four_and_eight_word_values_use_the_geometric_spine() {
+        let before = outstanding();
+        assert_eq!(super::node_stride::<2>(), 32, "two-word values keep their compact node");
+        assert_eq!(super::node_stride::<4>(), 64, "a 40-byte node pads to 64");
+        assert_eq!(super::node_stride::<8>(), 128, "a 72-byte node pads to 128");
+
+        let four = <Store as TphtStore<4>>::empty_home(64).unwrap();
+        let (_, arena) = home_layout::<4>(64);
+        assert_eq!(arena, 64 * 16 * 4 * 8, "16 four-word slots a block");
+        assert_eq!(
+            four.held(),
+            1 + arena.div_ceil(PAGE_SIZE_4K) + 2,
+            "home frames plus one mid and one top directory frame"
+        );
+        for slot in 0..64 * 16 {
+            let at = <Store as TphtStore<4>>::slot(&four, slot) as *const _ as usize;
+            let offset = at % PAGE_SIZE_4K;
+            assert_eq!(offset % 32, 0, "a four-word slot is 32-byte aligned");
+            assert!(offset + 32 <= PAGE_SIZE_4K, "slot {slot} does not straddle a frame");
+        }
+        drop(four);
+
+        let four_overflow = <Store as TphtStore<4>>::empty_overflow(64, 3).unwrap();
+        let view: &dyn TphtStore<4> = &four_overflow;
+        let layout = super::store_bank_layout::<4>();
+        assert_eq!((layout.node, layout.nodes), (64, 255), "the padded four-word bank");
+        assert_eq!(four_overflow.held(), 1 + 3 * 4 + 2, "three banks of four frames plus a directory");
+        for bank in 0..3 {
+            for index in [0usize, 63, 127, 254] {
+                let at = view.node(bank, index) as *const _ as usize;
+                let offset = at % PAGE_SIZE_4K;
+                assert!(offset + 64 <= PAGE_SIZE_4K, "node {index} does not straddle a frame");
+            }
+        }
+        drop(four_overflow);
+
+        let eight = <Store as TphtStore<8>>::empty_home(64).unwrap();
+        let (_, arena) = home_layout::<8>(64);
+        assert_eq!(arena, 64 * 16 * 8 * 8, "16 eight-word slots a block");
+        assert_eq!(
+            eight.held(),
+            1 + arena.div_ceil(PAGE_SIZE_4K) + 2,
+            "home frames plus one mid and one top directory frame"
+        );
+        for slot in 0..64 * 16 {
+            let at = <Store as TphtStore<8>>::slot(&eight, slot) as *const _ as usize;
+            let offset = at % PAGE_SIZE_4K;
+            assert_eq!(offset % 64, 0, "an eight-word slot is 64-byte aligned");
+            assert!(offset + 64 <= PAGE_SIZE_4K, "slot {slot} does not straddle a frame");
+        }
+        drop(eight);
+
+        let eight_overflow = <Store as TphtStore<8>>::empty_overflow(64, 3).unwrap();
+        let view: &dyn TphtStore<8> = &eight_overflow;
+        let layout = super::store_bank_layout::<8>();
+        assert_eq!((layout.node, layout.nodes), (128, 255), "the padded eight-word bank");
+        assert_eq!(eight_overflow.held(), 1 + 3 * 8 + 2, "three banks of eight frames plus a directory");
+        for bank in 0..3 {
+            for index in [0usize, 63, 127, 254] {
+                let at = view.node(bank, index) as *const _ as usize;
+                let offset = at % PAGE_SIZE_4K;
+                assert!(offset + 128 <= PAGE_SIZE_4K, "node {index} does not straddle a frame");
+            }
+        }
+        drop(eight_overflow);
+        assert_eq!(outstanding(), before, "every frame comes back");
     }
 
     /// The words are where the layout facts put them, the frames come

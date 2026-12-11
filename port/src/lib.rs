@@ -239,6 +239,12 @@ pub mod tpht {
 // unsafe trait (a store's soundness rests on its contract), so it carries
 // no forbid, as `globalalloc` and `mcslock` do not.
 pub mod framestore;
+
+// lease (Phase 6, 06-10): the 64-byte QTLEASED record, per-client revoke
+// fencing and the client volatility cache (DIST-03, DIST-04).  Forbids
+// unsafe; the TPHT store is the safe generic seam.
+#[forbid(unsafe_code)]
+pub mod lease;
 // proclog (2026-11-28, the per-process mapping log): a process's per-page
 // records on a growing TPHT in frames, safe between two CPUs (reader
 // tickets, a walking flag, inserts and steps under the process table's

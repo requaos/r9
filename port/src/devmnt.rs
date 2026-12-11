@@ -79,10 +79,15 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crypto::lane::MeshLane;
 
+use crate::fid::VolatilityClass;
+use crate::lease::LeaseCache;
+
 use crate::Result;
+use crate::chan::msg::{self, Msg};
 use crate::chan::transport::{
     ExchangeStep, Handshake, LaneScheduler, Role, Session, SessionExchange,
 };
@@ -124,6 +129,7 @@ const TSTREAM: u8 = 132;
 const RSTREAM: u8 = 133;
 const TLEASE_REVOKE: u8 = 134;
 const TRECLAIM: u8 = 136;
+const RLEASE_ACK: u8 = 135;
 
 /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
 pub const NOTAG: u16 = 0xFFFF;
@@ -419,6 +425,94 @@ struct MntAlloc {
     next_tag: u16,
 }
 
+/// The client's volatility view: the qid behind each fid, the class the
+/// server named in `EXT_QID_VOLATILITY`, and the page cache those classes
+/// govern.  Shared by the sealed adapter (which records the TLV) and the
+/// plaintext `Mnt` (which consults it before a `Tread`).
+pub struct Volatility {
+    fids: Lock<BTreeMap<u32, u64>>,
+    classes: Lock<BTreeMap<u32, (VolatilityClass, u64)>>,
+    cache: Lock<LeaseCache>,
+    reads: AtomicU64,
+}
+
+impl Volatility {
+    /// An empty view.
+    pub fn new() -> Volatility {
+        Volatility {
+            fids: Lock::new("mnt-vol-fids", BTreeMap::new()),
+            classes: Lock::new("mnt-vol-classes", BTreeMap::new()),
+            cache: Lock::new("mnt-vol-cache", LeaseCache::new()),
+            reads: AtomicU64::new(0),
+        }
+    }
+
+    /// Remember the qid a fid names.
+    pub fn note_fid(&self, fid: u32, qid_path: u64) {
+        let node = LockNode::new();
+        self.fids.lock(&node).insert(fid, qid_path);
+        let class = self.classes.lock(&node).get(&fid).copied();
+        if let Some((class, lease_gen)) = class {
+            let mut cache = self.cache.lock(&node);
+            cache.set_class(qid_path, class, lease_gen);
+        }
+    }
+
+    /// Record the class the server named for `fid`.
+    pub fn set_fid_class(&self, fid: u32, class: u8, lease_gen: u64) {
+        let Ok(class) = VolatilityClass::from_byte(class) else { return };
+        let node = LockNode::new();
+        self.classes.lock(&node).insert(fid, (class, lease_gen));
+        let qid = self.fids.lock(&node).get(&fid).copied();
+        if let Some(qid) = qid {
+            self.cache.lock(&node).set_class(qid, class, lease_gen);
+        }
+    }
+
+    /// A cached read for `fid`, or `None` when the class forbids caching or
+    /// the range is not resident.
+    pub fn cached(&self, fid: u32, offset: u64, count: u32) -> Option<Vec<u8>> {
+        let node = LockNode::new();
+        let qid = *self.fids.lock(&node).get(&fid)?;
+        let data = self.cache.lock(&node).lookup(qid, offset, count);
+        if data.is_some() {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        data
+    }
+
+    /// Cache a read reply (the cache itself ignores volatile qids).
+    pub fn store(&self, fid: u32, offset: u64, data: &[u8]) {
+        let node = LockNode::new();
+        let Some(qid) = self.fids.lock(&node).get(&fid).copied() else { return };
+        self.cache.lock(&node).store(qid, offset, data);
+    }
+
+    /// A write invalidates the written range and marks its leased blocks
+    /// dirty.
+    pub fn wrote(&self, fid: u32, offset: u64, len: usize) {
+        let node = LockNode::new();
+        let Some(qid) = self.fids.lock(&node).get(&fid).copied() else { return };
+        let mut cache = self.cache.lock(&node);
+        let start = offset / 4096;
+        let end = (offset.saturating_add(len as u64)).div_ceil(4096);
+        cache.invalidate(qid, start as u32, end as u32);
+        cache.mark_dirty(qid, offset);
+    }
+
+    /// A `Tlease_revoke` range: flush the leased pages and return how many
+    /// left the cache.
+    pub fn revoke(&self, qid_path: u64, start_block: u32, end_block: u32) -> usize {
+        let node = LockNode::new();
+        self.cache.lock(&node).revoke(qid_path, start_block, end_block)
+    }
+
+    /// Cached reads served without a network round trip (host pins).
+    pub fn cached_reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
 /// One client-side stream's send state: the last granted window and the
 /// last committed byte offset.
 #[derive(Clone, Copy, Debug, Default)]
@@ -477,6 +571,8 @@ pub struct Mnt {
     pending: [Lock<VecDeque<Vec<u8>>>; MeshLane::COUNT],
     /// The O(1) occupancy mask over the three lanes.
     lanes: Lock<LaneScheduler>,
+    /// The sealed adapter's volatility view (None for a plain mount).
+    volatility: Option<Arc<Volatility>>,
 }
 
 /// The mount-session id sequence — 9k's mntalloc.id.
@@ -839,10 +935,60 @@ impl Mnt {
         }
     }
 
+    /// Drain the server-pushed callback queue.  A `Tlease_revoke` flushes
+    /// the leased pages in its block ranges and is answered with an
+    /// `Rlease_ack` carrying the callback tag; other callbacks stay queued
+    /// for their owner.
+    pub fn service_callbacks(&self) -> Result<usize> {
+        let mut served = 0usize;
+        let mut deferred = VecDeque::new();
+        while let Some(frame) = self.take_callback() {
+            if frame.len() < 7 || frame[4] != TLEASE_REVOKE {
+                deferred.push_back(frame);
+                continue;
+            }
+            let Ok(Msg::TleaseRevoke {
+                qid_path,
+                lease_gen,
+                target_mode: _,
+                num_blocks: _,
+                block_ranges,
+            }) = msg::decode_body(TLEASE_REVOKE, &frame[7..])
+            else {
+                continue;
+            };
+            if let Some(volatility) = &self.volatility {
+                let mut at = 0usize;
+                while at + 8 <= block_ranges.len() {
+                    let start = u32::from_le_bytes(block_ranges[at..at + 4].try_into().unwrap());
+                    let end = u32::from_le_bytes(block_ranges[at + 4..at + 8].try_into().unwrap());
+                    volatility.revoke(qid_path, start, end);
+                    at += 8;
+                }
+            }
+            let tag = u16::from_le_bytes([frame[5], frame[6]]);
+            let mut body = Vec::new();
+            pw64(&mut body, qid_path);
+            pw64(&mut body, lease_gen);
+            body.push(0);
+            self.send_lane(MeshLane::Control, &tmsg(RLEASE_ACK, tag, &body))?;
+            served += 1;
+        }
+        if !deferred.is_empty() {
+            let node = LockNode::new();
+            let mut queue = self.callbacks.lock(&node);
+            for frame in deferred {
+                queue.push_back(frame);
+            }
+        }
+        Ok(served)
+    }
+
     /// Queue the slot, send the T-message, and wait for the routed reply
     /// frame without validating `rtype` yet (shared by `rpc` and `walk`).
     fn transact_raw(&self, msg: &[u8], expect_tag: u16) -> Result<Vec<u8>> {
         self.maybe_rekey()?;
+        self.service_callbacks()?;
         let slot = Arc::new(MntSlot::new(expect_tag));
         {
             let node = LockNode::new();
@@ -928,6 +1074,7 @@ impl Mnt {
                 Lock::new("mnt-pending-bulk", VecDeque::new()),
             ],
             lanes: Lock::new("mnt-lanes", LaneScheduler::new()),
+            volatility: None,
         }
     }
 
@@ -964,6 +1111,7 @@ impl Mnt {
         msize: u32,
         rekey: Option<Arc<dyn RekeyPump>>,
         stream_credit: Option<Arc<dyn StreamCredit>>,
+        volatility: Option<Arc<Volatility>>,
     ) -> Mnt {
         let mut mnt = Self::plain_session(
             MntIoBox(io_r),
@@ -973,6 +1121,7 @@ impl Mnt {
         );
         mnt.rekey = rekey;
         mnt.stream_credit = stream_credit;
+        mnt.volatility = volatility;
         mnt
     }
 
@@ -1176,6 +1325,9 @@ impl Mnt {
         // writes mid-message).
         let cap = rpc_data_cap(self.msize) as u32;
         let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
+        if let Some(volatility) = &self.volatility {
+            volatility.note_fid(fid, qid.path);
+        }
         Ok((qid, iounit))
     }
 
@@ -1184,6 +1336,11 @@ impl Mnt {
     /// exactly cover the message body (convM2S's exact-size check) and is
     /// clamped to the request (the donor's silent clamp).
     pub fn read(&self, fid: u32, off: u64, count: u32) -> Result<Vec<u8>> {
+        if let Some(volatility) = &self.volatility {
+            if let Some(data) = volatility.cached(fid, off, count) {
+                return Ok(data);
+            }
+        }
         let tag = self.alloc_tag();
         let mut body = Vec::new();
         pw32(&mut body, fid);
@@ -1200,7 +1357,11 @@ impl Mnt {
         let keep = rcount.min(count as usize);
         let data = cur.bytes(rcount)?.to_vec();
         cur.done()?;
-        Ok(data[..keep].to_vec())
+        let data = data[..keep].to_vec();
+        if let Some(volatility) = &self.volatility {
+            volatility.store(fid, off, &data);
+        }
+        Ok(data)
     }
 
     /// One Twrite RPC (donor mntrdwr's write inner loop): count is clamped
@@ -1218,6 +1379,9 @@ impl Mnt {
         let mut cur = RepCur::new(&reply[7..]);
         let count = cur.u32()?;
         cur.done()?;
+        if let Some(volatility) = &self.volatility {
+            volatility.wrote(fid, off, data.len());
+        }
         Ok(count.min(data.len() as u32))
     }
 
@@ -2134,6 +2298,42 @@ mod push_tests {
         assert_eq!(order.len(), 2, "both frames crossed the wire");
         assert_eq!(order[0][5], 1, "the Control frame wins the first pop");
         assert_eq!(order[1][5], 2, "the queued BulkPage frame follows");
+    }
+
+    #[test]
+    fn lease_revoke_callback_flushes_the_range_and_acks_with_its_tag() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mnt = Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&order)))),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        );
+        let volatility = Arc::new(Volatility::new());
+        volatility.note_fid(5, 0x1000);
+        volatility.set_fid_class(5, 0x40, 1);
+        volatility.store(5, 0, &[7u8; 4096]);
+        assert!(volatility.cached(5, 0, 4096).is_some());
+        mnt.volatility = Some(Arc::clone(&volatility));
+
+        let revoke = Msg::TleaseRevoke {
+            qid_path: 0x1000,
+            lease_gen: 2,
+            target_mode: 2,
+            num_blocks: 1,
+            block_ranges: [0u8, 0, 0, 0, 1, 0, 0, 0].to_vec(),
+        };
+        let mut body = Vec::new();
+        msg::encode_body(&revoke, &mut body).unwrap();
+        let tag = 0x8123u16;
+        mnt.route(tmsg(TLEASE_REVOKE, tag, &body), tag);
+
+        assert_eq!(mnt.service_callbacks().unwrap(), 1);
+        assert!(volatility.cached(5, 0, 4096).is_none(), "the revoked page is flushed");
+        let wrote = order.lock().unwrap();
+        assert_eq!(wrote.len(), 1, "exactly one Rlease_ack");
+        assert_eq!(wrote[0][4], RLEASE_ACK);
+        assert_eq!(u16::from_le_bytes([wrote[0][5], wrote[0][6]]), tag);
     }
 
     #[test]

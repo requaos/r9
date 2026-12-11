@@ -29,8 +29,10 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::sync::Arc;
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crypto::key::Key;
 
@@ -45,6 +47,9 @@ use crate::Result;
 
 /// The gate's fixed D-16 seam secret (both ends use the same 32 bytes).
 const SEAM_SECRET: [u8; 32] = [0x5a; 32];
+
+/// The mesh TCP keepalive interval (the silent-drop liveness bound).
+const MESH_KEEPALIVE_MS: u64 = 5_000;
 
 /// How a mesh endpoint obtains its session secret: the D-16 fixed seam,
 /// or a live `proto=noise_ik` exchange through factotum's RPC file.
@@ -333,9 +338,56 @@ fn open_data(id: u64, mode: u32) -> Result<Chan> {
     net_open(path.as_bytes(), mode)
 }
 
+/// A `Chan` that is closed exactly once: on an explicit `disarm`, or when the
+/// guard drops.  Failed accepts, connects and mounts never leak an `#I/tcp`
+/// conv slot through an early `?`.
+struct ChanGuard {
+    chan: Option<Chan>,
+}
+
+impl ChanGuard {
+    fn new(chan: Chan) -> ChanGuard {
+        ChanGuard { chan: Some(chan) }
+    }
+
+    fn get(&self) -> &Chan {
+        self.chan.as_ref().expect("a live chan guard")
+    }
+
+    fn get_mut(&mut self) -> &mut Chan {
+        self.chan.as_mut().expect("a live chan guard")
+    }
+
+    /// Take the chan without closing it.
+    fn disarm(mut self) -> Chan {
+        self.chan.take().expect("a live chan guard")
+    }
+}
+
+impl Drop for ChanGuard {
+    fn drop(&mut self) {
+        if let Some(chan) = self.chan.take() {
+            crate::namec::close_chan(&chan);
+        }
+    }
+}
+
 /// The write half over one TCP data conv.
 struct ChanWrite {
     c: Chan,
+    closed: bool,
+}
+
+impl ChanWrite {
+    fn new(c: Chan) -> ChanWrite {
+        ChanWrite { c, closed: false }
+    }
+}
+
+impl Drop for ChanWrite {
+    fn drop(&mut self) {
+        self.close_chan();
+    }
 }
 
 impl MntIo for ChanWrite {
@@ -356,13 +408,29 @@ impl MntIo for ChanWrite {
     }
 
     fn close_chan(&mut self) {
-        crate::namec::close_chan(&self.c);
+        if !self.closed {
+            self.closed = true;
+            crate::namec::close_chan(&self.c);
+        }
     }
 }
 
 /// The read half over one TCP data conv.
 struct ChanRead {
     c: Chan,
+    closed: bool,
+}
+
+impl ChanRead {
+    fn new(c: Chan) -> ChanRead {
+        ChanRead { c, closed: false }
+    }
+}
+
+impl Drop for ChanRead {
+    fn drop(&mut self) {
+        self.close_chan();
+    }
 }
 
 impl MntIo for ChanRead {
@@ -378,7 +446,10 @@ impl MntIo for ChanRead {
     }
 
     fn close_chan(&mut self) {
-        crate::namec::close_chan(&self.c);
+        if !self.closed {
+            self.closed = true;
+            crate::namec::close_chan(&self.c);
+        }
     }
 }
 
@@ -386,11 +457,101 @@ impl MntIo for ChanRead {
 // The server: a kernel listener over #I/tcp and the boot paqfs root
 // ---------------------------------------------------------------------------
 
+/// How an exporter authenticates a connection: the fixed seam, or one
+/// pre-opened factotum RPC chan cloned per worker (a kproc has no namespace
+/// of its own, so the ctl context opens it once).
+enum ServerAuth {
+    Seam(Key),
+    Factotum { chan: Chan, dom: Vec<u8>, node: Vec<u8> },
+}
+
+impl ServerAuth {
+    fn prepare(auth: AuthMode) -> Result<ServerAuth> {
+        match auth {
+            AuthMode::Seam(secret) => Ok(ServerAuth::Seam(secret)),
+            AuthMode::Factotum { path, dom, node } => {
+                let chan = open_ns(&path, ORDWR)?;
+                Ok(ServerAuth::Factotum { chan, dom, node })
+            }
+        }
+    }
+
+    fn clone(&self) -> ServerAuth {
+        match self {
+            ServerAuth::Seam(secret) => ServerAuth::Seam(secret.clone()),
+            ServerAuth::Factotum { chan, dom, node } => ServerAuth::Factotum {
+                chan: chan.dup(),
+                dom: dom.clone(),
+                node: node.clone(),
+            },
+        }
+    }
+}
+
+/// One accepted connection handed to a worker.
+struct ServerWork {
+    io_r: Box<dyn MntIo + Send>,
+    io_w: Box<dyn MntIo + Send>,
+    auth: ServerAuth,
+}
+
+/// Connections waiting for a worker.
+static WORK_QUEUE: Lock<VecDeque<ServerWork>> = Lock::new("mesh-work", VecDeque::new());
+/// Workers started for this boot.
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+/// The fixed worker pool size (bounded by `#I`'s 64 convs per proto).
+const MESH_WORKERS: usize = 8;
+
+/// Start the worker pool once; a boot without kproc hooks keeps the inline
+/// fallback (the host tests never call `export`).
+fn start_workers() {
+    if WORKERS.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    for _ in 0..MESH_WORKERS {
+        if crate::kproc::kproc_create("mesh-serve", serve_worker).is_err() {
+            break;
+        }
+        WORKERS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_worker() -> ! {
+    loop {
+        let work = {
+            let node = LockNode::new();
+            WORK_QUEUE.lock(&node).pop_front()
+        };
+        match work {
+            Some(work) => {
+                if let Err(e) = serve_one(work.io_r, work.io_w, work.auth) {
+                    crate::println!("mesh: worker serve: {e}");
+                }
+            }
+            None => {
+                let _ = crate::kproc::sleep_ms(5);
+            }
+        }
+    }
+}
+
+fn dispatch(io_r: Box<dyn MntIo + Send>, io_w: Box<dyn MntIo + Send>, auth: ServerAuth) -> Result<()> {
+    if WORKERS.load(Ordering::Acquire) > 0 {
+        let node = LockNode::new();
+        WORK_QUEUE.lock(&node).push_back(ServerWork { io_r, io_w, auth });
+        Ok(())
+    } else {
+        serve_one(io_r, io_w, auth)
+    }
+}
+
 /// Serve `port` forever in the CALLING process's syscall context (the
-/// `export` ctl verb).  A user process blocked in a kernel syscall is the
-/// well-trodden context for devip's blocking reads; a kproc is not.
+/// `export` ctl verb).  The announced conv stays open across accepts; each
+/// accepted connection goes to the worker pool so the port keeps listening.
 fn export(port: u16, auth: AuthMode) -> Result<()> {
     note("exporting", "export started");
+    let auth = ServerAuth::prepare(auth)?;
+    start_workers();
     loop {
         // The wildcard announce rides the ether core only; a listener
         // started before ipconfig's bind would land on loopback.
@@ -398,61 +559,84 @@ fn export(port: u16, auth: AuthMode) -> Result<()> {
             let _ = crate::kproc::sleep_ms(100);
             continue;
         }
-        match accept_one(port) {
-            Ok((io_r, io_w)) => {
-                if let Err(e) = serve_one(io_r, io_w, auth.clone()) {
-                    crate::println!("mesh: serve: {e}");
-                    note("error", e);
-                } else {
-                    let node = LockNode::new();
-                    STATUS.lock(&node).accepts += 1;
-                    note("idle", "session ended");
-                }
-            }
+        let listener = match MeshListener::announce(port) {
+            Ok(listener) => listener,
             Err(e) => {
-                crate::println!("mesh: export: {e}");
+                crate::println!("mesh: announce: {e}");
                 note("error", e);
-                // The gate may start the exporter before ipconfig binds
-                // the medium (the serial console's line-buffer limit keeps
-                // the setup and the export on separate lines); retry.
                 let _ = crate::kproc::sleep_ms(250);
+                continue;
+            }
+        };
+        loop {
+            match listener.accept() {
+                Ok((io_r, io_w)) => {
+                    if let Err(e) = dispatch(io_r, io_w, auth.clone()) {
+                        crate::println!("mesh: dispatch: {e}");
+                        note("error", e);
+                    } else {
+                        let node = LockNode::new();
+                        STATUS.lock(&node).accepts += 1;
+                        note("accepted", "incoming call");
+                    }
+                }
+                Err(e) => {
+                    crate::println!("mesh: accept: {e}");
+                    note("error", e);
+                    // The announcer hung up (or the pool is gone): announce
+                    // a fresh listener after the medium settles.
+                    let _ = crate::kproc::sleep_ms(250);
+                    break;
+                }
             }
         }
     }
 }
 
-/// Announce `port`, wait for one incoming call, and return its data halves.
-fn accept_one(port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
-    let mut clone = net_open(b"#I/tcp/clone", ORDWR)?;
-    let mut nb = [0u8; 16];
-    let n = crate::namec::pread(&mut clone, &mut nb, u64::MAX)? as usize;
-    let id: u64 = core::str::from_utf8(&nb[..n])
-        .map_err(|_| "mesh: bad clone number")?
-        .trim()
-        .parse()
-        .map_err(|_| "mesh: bad clone number")?;
-    // The clone fd IS the new conv's ctl chan (Plan 9's clone
-    // convention): keep it alive across the announce.
-    let announce = format!("announce {port}\n");
-    crate::devip::write(&mut clone, announce.as_bytes(), u64::MAX)?;
+/// One announced TCP conv, kept open across accepts.
+struct MeshListener {
+    id: u64,
+    announcer: ChanGuard,
+}
 
-    crate::println!("mesh: announce ok conv={id}; waiting for a call");
-    let listen_path = format!("#I/tcp/{id}/listen");
-    let listen = net_open(listen_path.as_bytes(), OREAD)?;
-    crate::println!("mesh: incoming call accepted");
-    let conn = accepted_conv(&listen);
-    if conn == 0 {
-        return Err("mesh: accepted conv has no id");
+impl MeshListener {
+    fn announce(port: u16) -> Result<MeshListener> {
+        let mut clone = ChanGuard::new(net_open(b"#I/tcp/clone", ORDWR)?);
+        let mut nb = [0u8; 16];
+        let n = crate::namec::pread(clone.get_mut(), &mut nb, u64::MAX)? as usize;
+        let id: u64 = core::str::from_utf8(&nb[..n])
+            .map_err(|_| "mesh: bad clone number")?
+            .trim()
+            .parse()
+            .map_err(|_| "mesh: bad clone number")?;
+        // The clone fd IS the new conv's ctl chan (Plan 9's clone
+        // convention): it stays open across every accept.
+        let announce = format!("announce {port}\n");
+        crate::devip::write(clone.get_mut(), announce.as_bytes(), u64::MAX)?;
+        crate::println!("mesh: announce ok conv={id}; waiting for a call");
+        Ok(MeshListener { id, announcer: clone })
     }
 
-    // Open both data halves BEFORE releasing the accepted ctl: the new
-    // conv's inuse count must never reach zero here.
-    let io_r: Box<dyn MntIo> = Box::new(ChanRead { c: open_data(conn, OREAD)? });
-    let io_w: Box<dyn MntIo> = Box::new(ChanWrite { c: open_data(conn, OWRITE)? });
-    crate::namec::close_chan(&listen);
-    crate::namec::close_chan(&clone);
-    note("accepted", "incoming call");
-    Ok((io_r, io_w))
+    fn accept(&self) -> Result<(Box<dyn MntIo + Send>, Box<dyn MntIo + Send>)> {
+        let listen_path = format!("#I/tcp/{}/listen", self.id);
+        let mut listen = ChanGuard::new(net_open(listen_path.as_bytes(), OREAD)?);
+        let conn = accepted_conv(listen.get());
+        if conn == 0 {
+            return Err("mesh: accepted conv has no id");
+        }
+        // Arm TCP keepalive on the accepted conv before any data half is
+        // opened: a silent peer is then detected by smoltcp and the blocked
+        // reader wakes with Eio instead of parking forever.
+        let keepalive = format!("keepalive {MESH_KEEPALIVE_MS}\n");
+        let _ = crate::devip::write(listen.get_mut(), keepalive.as_bytes(), u64::MAX);
+        // Open both data halves BEFORE releasing the accepted ctl: the new
+        // conv's inuse count must never reach zero here.
+        let io_r: Box<dyn MntIo + Send> = Box::new(ChanRead::new(open_data(conn, OREAD)?));
+        let io_w: Box<dyn MntIo + Send> = Box::new(ChanWrite::new(open_data(conn, OWRITE)?));
+        crate::println!("mesh: incoming call accepted");
+        drop(listen);
+        Ok((io_r, io_w))
+    }
 }
 
 /// A live `proto=noise_ik` client over factotum's RPC file.
@@ -473,6 +657,10 @@ impl FactotumRpc {
             node: node.to_vec(),
             secret: None,
         })
+    }
+
+    fn from_chan(chan: Chan, dom: Vec<u8>, node: Vec<u8>) -> Result<FactotumRpc> {
+        Ok(FactotumRpc { chan, role: Role::Client, dom, node, secret: None })
     }
 
     fn req(&mut self, line: &[u8]) -> Result<Vec<u8>> {
@@ -597,17 +785,17 @@ impl FactotumRpcChan for SeamFactotum {
 fn serve_one(
     io_r: Box<dyn MntIo>,
     io_w: Box<dyn MntIo>,
-    auth: AuthMode,
+    auth: ServerAuth,
 ) -> Result<()> {
     match auth {
-        AuthMode::Seam(secret) => {
+        ServerAuth::Seam(secret) => {
             let mut factotum =
                 SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
             factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
             serve_with(io_r, io_w, &mut factotum)
         }
-        AuthMode::Factotum { path, dom, node } => {
-            let mut factotum = FactotumRpc::open(&path, &dom, &node)?;
+        ServerAuth::Factotum { chan, dom, node } => {
+            let mut factotum = FactotumRpc::from_chan(chan, dom, node)?;
             factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
             serve_with(io_r, io_w, &mut factotum)
         }
@@ -785,9 +973,9 @@ fn mount(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
 
 fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
-    let mut clone = net_open(b"#I/tcp/clone", ORDWR)?;
+    let mut clone = ChanGuard::new(net_open(b"#I/tcp/clone", ORDWR)?);
     let mut nb = [0u8; 16];
-    let n = crate::namec::pread(&mut clone, &mut nb, u64::MAX)? as usize;
+    let n = crate::namec::pread(clone.get_mut(), &mut nb, u64::MAX)? as usize;
     let id: u64 = core::str::from_utf8(&nb[..n])
         .map_err(|_| "mesh: bad clone number")?
         .trim()
@@ -797,10 +985,12 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     // chan stays open until the data halves hold their own references.
     let connect = format!("connect {ip}!{port}\n");
     crate::println!("mesh: dialing {ip}!{port}");
-    crate::devip::write(&mut clone, connect.as_bytes(), u64::MAX)?;
+    crate::devip::write(clone.get_mut(), connect.as_bytes(), u64::MAX)?;
+    let keepalive = format!("keepalive {MESH_KEEPALIVE_MS}\n");
+    let _ = crate::devip::write(clone.get_mut(), keepalive.as_bytes(), u64::MAX);
 
-    let io_r: Box<dyn MntIo> = Box::new(ChanRead { c: open_data(id, OREAD)? });
-    let io_w: Box<dyn MntIo> = Box::new(ChanWrite { c: open_data(id, OWRITE)? });
+    let io_r: Box<dyn MntIo> = Box::new(ChanRead::new(open_data(id, OREAD)?));
+    let io_w: Box<dyn MntIo> = Box::new(ChanWrite::new(open_data(id, OWRITE)?));
     let mnt = match auth {
         AuthMode::Seam(secret) => crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?,
         AuthMode::Factotum { path, dom, node } => {
@@ -808,22 +998,23 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
             crate::aead_loop::finish_mount_noise(io_r, io_w, 0, alloc::boxed::Box::new(factotum))?
         }
     };
-    crate::namec::close_chan(&clone);
+    drop(clone);
     let mut root = crate::devmnt::attach(&mnt, b"")?;
 
     let hooks = ns_hooks()?;
     let pg = (hooks.pgrp)().ok_or("mesh: mount from a context with no pgrp")?;
     let slash = (hooks.slash)().ok_or("mesh: mount from a context with no namespace")?;
     let dot = (hooks.dot)().ok_or("mesh: mount from a context with no namespace")?;
-    let tgt = crate::namec::namec(at, &slash, &dot, &pg, NamecMode::MountTarget)
-        .map_err(|_| "mesh: bad mount target")?;
-    root.path = tgt.path.clone();
+    let tgt = ChanGuard::new(
+        crate::namec::namec(at, &slash, &dot, &pg, NamecMode::MountTarget)
+            .map_err(|_| "mesh: bad mount target")?,
+    );
+    root.path = tgt.get().path.clone();
 
     let node = LockNode::new();
     let mut guard = pg.lock(&node);
-    let result = guard.bind(root, &tgt, 0);
+    let result = guard.bind(root, tgt.get(), 0);
     drop(guard);
-    crate::namec::close_chan(&tgt);
     result?;
     {
         let node = LockNode::new();
@@ -831,4 +1022,45 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     }
     note("mounted", "sealed mount bound");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dat::{DEV_MNT, Qid};
+
+    struct NullMeshIo;
+
+    impl MntIo for NullMeshIo {
+        fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+            Ok(0)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn exporter_queue_holds_concurrent_connections() {
+        WORKERS.store(1, Ordering::Release);
+        let auth = ServerAuth::Seam(Key::from_bytes([1u8; 32]));
+        for _ in 0..2 {
+            dispatch(Box::new(NullMeshIo), Box::new(NullMeshIo), auth.clone())
+                .expect("the connection queues");
+        }
+        let node = LockNode::new();
+        let mut queue = WORK_QUEUE.lock(&node);
+        assert!(queue.pop_front().is_some(), "the first client is queued");
+        assert!(queue.pop_front().is_some(), "the second client is queued while the first waits");
+        WORKERS.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn chan_guard_closes_on_drop_and_disarms_without_closing() {
+        let qid = Qid { path: 1, vers: 0, typ: 0 };
+        let guard = ChanGuard::new(Chan::new(DEV_MNT, qid, 0));
+        drop(guard);
+        let guard = ChanGuard::new(Chan::new(DEV_MNT, qid, 0));
+        let _ = guard.disarm();
+    }
 }
