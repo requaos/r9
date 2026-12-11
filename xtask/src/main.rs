@@ -307,6 +307,8 @@ fn main() {
                     clap::arg!(--full "Run the moved gate apps in sequence (the full tier, D-14)"),
                     clap::arg!(--vmnet "Run the certified two-guest mesh gate on the owner's \
                                        socket_vmnet bridge (macOS; the daemon must be running)"),
+                    clap::arg!(--stream "Run the certified two-guest mesh gate over QEMU's \
+                                        stream netdev (no daemon, no root; the CI venue)"),
                     clap::arg!(--"force-no-rio" "Exercise the failing direction: the rio assertion \
                                                  over a -G session, which must exit non-zero with \
                                                  GATE-FAIL rio-not-serving"),

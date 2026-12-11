@@ -306,6 +306,18 @@ jobs:
       - name: aarch64 two-guest mesh — exportfs, sealed mount, remote exec (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-two-vm-a64
 
+  boot-r9-mesh-two-vm-stream-a64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: aarch64 certified two-guest mesh — QEMU stream L2, factotum Noise, sealed mount, remote exec (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-two-vm-stream-a64
+
   boot-r9-mesh-two-vm-x64:
     runs-on: ubuntu-latest
     timeout-minutes: 120

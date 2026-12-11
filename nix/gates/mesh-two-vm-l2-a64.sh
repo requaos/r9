@@ -1,34 +1,54 @@
 #!/usr/bin/env bash
-# nix/gates/mesh-two-vm-vmnet-a64.sh — the certified two-guest mesh gate
-# on the owner's socket_vmnet bridge (DIST-15 Part B, plan 06-08).
+# nix/gates/mesh-two-vm-l2-a64.sh — the certified two-guest mesh gate
+# over a real layer-2 link (DIST-15 Part B, plan 06-08).
 #
-# Both guests ride the host's vmnet bridge with distinct MACs and
-# link-local addresses; the path carries real Ethernet frames, not slirp.
-# Node A exports through factotum's proto=noise_ik RPC, Node B mounts the
-# sealed tree and executes the remote ELF64.
+# Venues:
+#   R9_MESH_VENUE=vmnet   socket_vmnet_client on the owner's bridge
+#   R9_MESH_VENUE=stream  QEMU -netdev stream over a Unix socket (CI,
+#                         no daemon, no root, no host bridge)
 #
-# Requires a running socket_vmnet daemon (the owner starts it) and macOS.
+# Both guests use distinct MACs and link-local addresses; the path
+# carries real Ethernet frames, not slirp.  Node A exports through
+# factotum's proto=noise_ik RPC, Node B mounts the sealed tree and
+# executes the remote ELF64.
 #
 # Env: R9_KERNEL_PKG, R9_HARVEY_DIR_ARM64, R9_MKPAQFS, R9_QEMU,
-#      R9_ACCEL (hvf|tcg), R9_CPU, R9_SOCKET_VMNET_CLIENT,
-#      R9_SOCKET_VMNET, R9_GATE_OUT.
+#      R9_MESH_VENUE, R9_ACCEL (hvf|tcg), R9_CPU,
+#      R9_SOCKET_VMNET_CLIENT, R9_SOCKET_VMNET (vmnet),
+#      R9_MESH_SOCK (stream), R9_GATE_OUT.
 set -euo pipefail
 R9_ROOT="${R9_ROOT:-$PWD}"
-R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-a64}"
+R9_MESH_VENUE="${R9_MESH_VENUE:-stream}"
+case "$R9_MESH_VENUE" in
+    vmnet) R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vmnet-a64}" ;;
+    stream) R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-stream-a64}" ;;
+    *) echo "error: R9_MESH_VENUE=$R9_MESH_VENUE: want vmnet|stream" >&2; exit 1 ;;
+esac
 HARVEY="${R9_HARVEY_DIR_ARM64:-}"
 err() { echo "error: $*" >&2; exit 1; }
-[ "$(uname -s)" = Darwin ] || err "the vmnet venue is macOS-only"
 [ -n "$HARVEY" ] || err "R9_HARVEY_DIR_ARM64 unset — run via the flake app"
 [ -f "$HARVEY/HARVEY-TREE" ] || err "$HARVEY is not the flake's arm64 tree"
 [ -n "${R9_KERNEL_PKG:-}" ] || err "R9_KERNEL_PKG unset"
 [ -n "${R9_MKPAQFS:-}" ] || err "R9_MKPAQFS unset"
 [ -f "$R9_ROOT/Cargo.toml" ] || err "R9_ROOT is not an r9 checkout"
 
-R9_SOCKET_VMNET="${R9_SOCKET_VMNET:-/var/run/socket_vmnet}"
-R9_SOCKET_VMNET_CLIENT="${R9_SOCKET_VMNET_CLIENT:-socket_vmnet_client}"
-[ -S "$R9_SOCKET_VMNET" ] || err "no socket_vmnet daemon at $R9_SOCKET_VMNET — start it (sudo brew services start socket_vmnet, or the bridged-en0 launchd job)"
-command -v "$R9_SOCKET_VMNET_CLIENT" >/dev/null || err "$R9_SOCKET_VMNET_CLIENT not in PATH"
-R9_ACCEL="${R9_ACCEL:-hvf}"
+if [ "$R9_MESH_VENUE" = vmnet ]; then
+    [ "$(uname -s)" = Darwin ] || err "the vmnet venue is macOS-only"
+    R9_SOCKET_VMNET="${R9_SOCKET_VMNET:-/var/run/socket_vmnet}"
+    R9_SOCKET_VMNET_CLIENT="${R9_SOCKET_VMNET_CLIENT:-socket_vmnet_client}"
+    [ -S "$R9_SOCKET_VMNET" ] || err "no socket_vmnet daemon at $R9_SOCKET_VMNET — start it (sudo brew services start socket_vmnet, or the bridged-en0 launchd job)"
+    command -v "$R9_SOCKET_VMNET_CLIENT" >/dev/null || err "$R9_SOCKET_VMNET_CLIENT not in PATH"
+else
+    R9_MESH_SOCK="${R9_MESH_SOCK:-$R9_GATE_OUT/mesh.sock}"
+    rm -f "$R9_MESH_SOCK"
+fi
+if [ -z "${R9_ACCEL:-}" ]; then
+    if [ "$(uname -s)" = Darwin ]; then
+        R9_ACCEL=hvf
+    else
+        R9_ACCEL=tcg
+    fi
+fi
 case "$R9_ACCEL" in
     hvf) R9_CPU="${R9_CPU:-host}" ;;
     tcg) R9_CPU="${R9_CPU:-cortex-a72}" ;;
@@ -96,12 +116,15 @@ BID=$("$DOMCTL" issue-cert dom=mesh ca_key="$KEYS/ca.key" kid=1 pub="$BPUB" seri
 } > "$KEYS/b.feed"
 printf 'node=%s\n' "$ANODE" > "$KEYS/a.node"
 
-R9_RUN_TAG="mesh-vmnet-$$-$(date +%s)"
+R9_RUN_TAG="mesh-${R9_MESH_VENUE}-$$-$(date +%s)"
 export R9_RUN_TAG
 # shellcheck disable=SC2329
 cleanup() {
     status=$?
     pkill -f "[q]emu-system-aarch64.*${R9_RUN_TAG}" 2>/dev/null || true
+    if [ "$R9_MESH_VENUE" = stream ]; then
+        rm -f "$R9_MESH_SOCK"
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -110,26 +133,31 @@ A_LOG="$R9_GATE_OUT/node-a.log"
 B_LOG="$R9_GATE_OUT/node-b.log"
 rm -f "$A_LOG" "$B_LOG"
 
-echo "== step 3/4: Node A Noise exporter + Node B mount/exec (vmnet bridge, $R9_ACCEL)"
+echo "== step 3/4: Node A Noise exporter + Node B mount/exec ($R9_MESH_VENUE, $R9_ACCEL)"
 export R9_KERNEL="$KERNEL" R9_DTB="$DTB" R9_INITRD="$INITRD"
 export R9_QEMU R9_MACHINE="virt,gic-version=3" R9_CPU R9_ACCEL
+export R9_MESH_VENUE
 export R9_NIC="virtio-net-pci-non-transitional"
 export R9_IPCONFIG="/arm64/bin/hipconfig"
 export R9_RAMFS="/arm64/bin/ramfs"
 export R9_FACTOTUM="/arm64/bin/factotum"
 export R9_BIN="/mnt/arm64/bin/rhello"
 export R9_MOUNT="/mnt"
-export R9_SOCKET_VMNET_CLIENT R9_SOCKET_VMNET
+if [ "$R9_MESH_VENUE" = vmnet ]; then
+    export R9_SOCKET_VMNET_CLIENT R9_SOCKET_VMNET
+else
+    export R9_MESH_SOCK
+fi
 export R9_A_FEED="$KEYS/a.feed" R9_B_FEED="$KEYS/b.feed" R9_A_NODE="$ANODE"
 export R9_A_IP="169.254.9.1" R9_B_IP="169.254.9.2"
 export R9_A_MAC="52:54:00:09:00:01" R9_B_MAC="52:54:00:09:00:02"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG"
 
-echo "== step 4/4: the two-vm vmnet driver"
+echo "== step 4/4: the two-vm L2 driver"
 set +e
-expect "$R9_ROOT/gates/mesh/two-vm-vmnet.expect"
+expect "$R9_ROOT/gates/mesh/two-vm-l2.expect"
 RC=$?
 set -e
-[ "$RC" -eq 0 ] || err "mesh-two-vm-vmnet-a64 FAILED (captures: $A_LOG $B_LOG)"
-echo "== mesh-two-vm-vmnet-a64 PASS — captures retained at $A_LOG / $B_LOG"
+[ "$RC" -eq 0 ] || err "mesh-two-vm-$R9_MESH_VENUE-a64 FAILED (captures: $A_LOG $B_LOG)"
+echo "== mesh-two-vm-$R9_MESH_VENUE-a64 PASS ($R9_MESH_VENUE) — captures retained at $A_LOG / $B_LOG"
 exit 0

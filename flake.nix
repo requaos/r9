@@ -1164,14 +1164,28 @@ EARLY
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
             '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-a64";
           };
+          # Plan 06-08 (DIST-15 Part B): the certified factotum/Noise gate
+          # over QEMU's stream netdev — a point-to-point Unix-socket L2
+          # link with no daemon, no root and no host bridge.  This is the
+          # CI venue (and the local fallback when socket_vmnet is absent).
+          boot-r9-mesh-two-vm-stream-a64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-stream-a64" ./nix/gates/mesh-two-vm-l2-a64.sh ''
+              export R9_MESH_VENUE=stream
+              export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
+              export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9RuntimeInputs}/bin/boot-r9-mesh-two-vm-stream-a64";
+          };
         }
-        # Plan 06-08 (DIST-15 Part B): the certified two-guest gate on the
+        # Plan 06-08 (DIST-15 Part B): the same certified gate on the
         # owner's socket_vmnet bridge.  macOS only — the daemon owns the
-        # vmnet entitlement and the guests carry real Ethernet frames.
+        # vmnet entitlement.
         // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
           boot-r9-mesh-two-vm-vmnet-a64 = {
             type = "app";
-            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-vmnet-a64" ./nix/gates/mesh-two-vm-vmnet-a64.sh ''
+            program = "${mkScriptApp pkgs "boot-r9-mesh-two-vm-vmnet-a64" ./nix/gates/mesh-two-vm-l2-a64.sh ''
+              export R9_MESH_VENUE=vmnet
               export R9_KERNEL_PKG="${self.packages.${system}.kernel-virt}"
               export R9_HARVEY_DIR_ARM64="${harveyTreeArm64}"
               export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
