@@ -1,0 +1,45 @@
+# Plan 06-04 — RED pin: `crypto::cert` and `crypto::noise_ik` do not exist
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, from the
+pre-implementation tip `cbce5979` (plan 06-03's records), in the detached
+worktree `target/red06/wt-0604` with the two new test files copied in.
+
+**Commands and results:**
+
+```
+cargo test -p crypto --test cert --no-run
+  error[E0432]: unresolved import `crypto::cert`
+  error[E0432]: unresolved import `crypto::noise_ik`
+  error: could not compile `crypto` (test "cert") due to 2 previous errors
+
+cargo test -p crypto --test noise_ik --no-run
+  error[E0432]: unresolved import `crypto::cert`
+  error[E0432]: unresolved import `crypto::noise_ik`
+  error: could not compile `crypto` (test "noise_ik") due to 2 previous errors
+```
+
+**Pins the two files carry (all fail on `cbce5979`):**
+
+- `noise_ik_roundtrip_derives_matching_session_secret_and_cap_token` —
+  296-byte Message 1 and 112-byte Message 2, identical `S_session`, the
+  same 48-byte `CapGrant`, and the peer `NodeId` on both ends.
+- `noise_ik_rejects_single_bit_tampering_on_every_mix` — a flipped bit
+  on `es` (Message 1's ephemeral), `s` (the sealed static key), `ss`
+  (the sealed `ClientAuthPayload`), `ee`/`se` (Message 2's ephemeral),
+  the sealed `CapGrant`, and a wrong `psk`/`rs`.
+- `mesh_cert_layout_is_152_bytes_and_round_trips` —
+  `MESH_CERT_LEN = 152`, `MESH_CERT_TBS_LEN = 88`.
+- `mesh_cert_rejects_mismatched_x25519_key_and_expired_epoch` — a wrong
+  bound X25519 key is `PublicKeyMismatch`, an epoch past `expires` is
+  `Expired`, and a required role is `MissingRequiredRole`.
+- `mesh_cert_delegated_authority_chain_requires_the_role` — an
+  `AUTHORITY` certificate signs a child, while a `NODE`-only
+  certificate is refused as an issuer.
+- `signed_crl_rejects_stale_sequence_and_tampered_roaring_body` — 144B
+  `SignedCrlHeader` (`R9CR`), `crl_seq` anti-rollback, the body's
+  BLAKE3 digest, the authority signature and the `UnknownIssuerKey`
+  path.
+
+The implementation adds the pinned `x25519-dalek = 2.0.1` and
+`ed25519-dalek = 2.1.1` dependencies (no_std, exact pins) behind
+`crypto/`'s own traits, so the tests never import the dalek crates.
