@@ -107,3 +107,18 @@ The certified gate now also runs on QEMU's `stream` netdev
 `.github/workflows/gates.yml`) — no socket_vmnet daemon, no root, no
 host bridge.  Locally green under HVF and TCG (`f346e7b1`).  The
 owner's `vmnet` app remains the bridged venue.
+
+---
+
+## Post-stop note 3 (2026-12-11) — revoked client and re-key switch
+
+The live stream gate now has a fail-closed revoked-client direction
+(`boot-r9-mesh-two-vm-stream-crl-a64`, explicit TCG in CI): A carries
+an inline `mesh_crl` for B's serial, B's mount is refused, and no ELF64
+runs.  The signed `pack-crl` file form is a host pin
+(`factotum_noise_ik_loads_a_signed_crl_file_and_revokes`).
+
+`mesh_rekey_after=N` boot plumbing is in (`e97fa3b8`), but the live
+re-key pump is not: `Session::rekey_step` still has no production
+caller, so the re-key criterion remains the 31 `aead_transport_rekey_*`
+host pins.

@@ -122,3 +122,36 @@ Green locally: stream HVF and stream TCG both end in
 `two-vm-l2: PASS (stream)` with the remote ELF64 at pid 36;
 `cargo xtask gate --stream --accel hvf` prints `GATE PASS stream
 aarch64`.  The GitHub job is wired but has not run yet.
+
+## Live revoked-client gate (2026-12-11, `016e95c1`, `0eeea1b5`)
+
+A's feed gains `key proto=mesh_crl dom=mesh serials=2 floor=0`; B's
+certificate serial 2 is revoked.  The first negative run exposed a
+server-side hang: when `ServerBootstrapDriver::on_plain_frame` refused
+the bootstrap, `serve_with` returned without an Rerror, and the raw
+data halves stayed open, so B's plain read waited forever for a reply.
+The fix closes both `MntIo` halves on every `serve_with` return.
+
+After the fix B prints `mesh: mount retry: … bootstrap refused` and
+`mesh: mount did not complete`; the driver asserts no
+`hello from std` appears.  The stream-CRL app passes under HVF and TCG,
+and `cargo xtask gate --stream-crl` prints `GATE PASS stream-crl`.
+
+The signed file form is pinned separately:
+`factotum_noise_ik_loads_a_signed_crl_file_and_revokes` writes the same
+144-byte signed header + Roaring bodies as `domctl pack-crl`, serves
+them through `MeshEnv::read_file`, and asserts `RevokedSerial(9)`.
+
+## Re-key boot switch — plumbing, not yet a live pump (`e97fa3b8`)
+
+`mesh_rekey_after=N` is parsed exactly, installed in
+`TransportConfig::rekey_after_packets` by the arch prologue, and
+carried through the gate with `-append`.  With `N=8` both guests print
+`mesh: rekey after=8` and the mount/exec still pass.
+
+The sealed client/server paths still never call
+`Session::rekey_step`; `poll_sessions` has no registered poller.  So a
+low threshold makes `rekey_due` true but no exchange starts.  The 31
+`aead_transport_rekey_*` host pins remain the re-key criterion; the
+live pump (client exchange, server control dispatch, factotum exchange
+seam) is the remaining end-to-end gap.

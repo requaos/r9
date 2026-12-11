@@ -37,6 +37,18 @@ it.  The certified path then exposed a second one in
    `vmnet|stream`, A/B use QEMU's Unix-socket point-to-point L2 link,
    the all-systems `boot-r9-mesh-two-vm-stream-a64` app and the
    `ubuntu-latest` TCG CI job, and `cargo xtask gate --stream`.
+9. `0eeea1b5` — **the signed-CRL host pin**: `domctl pack-crl` bytes
+   through `mesh_crl path=...` and `MeshEnv::read_file`, asserting
+   `RevokedSerial(9)`.
+10. `016e95c1` — **the live revoked-client stream gate**: A's feed
+    carries an inline `mesh_crl` for B's serial, B's mount is refused
+    and no ELF64 runs; the bootstrap-refusal path closes its data
+    halves; the `stream-crl` app, CI job and
+    `cargo xtask gate --stream-crl`.
+11. `e97fa3b8` — **the `mesh_rekey_after=N` boot switch**: exact-token
+    parse, `TransportConfig` override, arch prologue call, host test,
+    and the gate's `-append`/`R9_MESH_REKEY_AFTER` plumbing.  The live
+    re-key pump remains open.
 
 ## The gates
 
@@ -96,6 +108,38 @@ now takes `R9_MESH_VENUE=stream`:
 - The wrapper defaults to `stream`; the owner's app explicitly selects
   `vmnet`.
 
+### Revoked client (stream-CRL)
+
+The same stream gate with `R9_MESH_EXPECT=refused` and
+`R9_MESH_REVOKE_B=1`: A's feed gains
+`key proto=mesh_crl dom=mesh serials=2 floor=0`, revoking B's
+certificate serial.  B's mount fails closed (`mesh: mount retry:
+… bootstrap refused`, then `mesh: mount did not complete`) and the
+driver asserts no `hello from std` ever appears.  The app is
+`boot-r9-mesh-two-vm-stream-crl-a64`, the CI job is the same name under
+explicit TCG, and the local entry point is
+`cargo xtask gate --stream-crl`.
+
+The signed-file direction is pinned by
+`factotum_noise_ik_loads_a_signed_crl_file_and_revokes` in the factotum
+host suite: the exact 144-byte `SignedCrlHeader` + Roaring bodies that
+`domctl pack-crl` writes, read through `mesh_crl path=...`, produce
+`RevokedSerial(9)`.
+
+### Re-key threshold
+
+`mesh_rekey_after=N` is parsed from the DTB/Multiboot2 command line and
+installs a lower `TransportConfig::rekey_after_packets` before any
+transport is built.  The gate forwards `R9_APPEND` and the wrapper maps
+`R9_MESH_REKEY_AFTER=N`; with `N=8`, both guests print
+`mesh: rekey after=8` and the sealed mount/ELF64 still pass.
+
+That is boot plumbing only.  The sealed client/server paths never call
+`Session::rekey_step` (and `poll_sessions` has no registered poller), so
+a low threshold does not make a live re-key happen.  The 31
+`aead_transport_rekey_*` host tests remain the re-key criterion until
+the live pump is wired.
+
 ## Verification
 
 | Check | Result |
@@ -108,8 +152,13 @@ now takes `R9_MESH_VENUE=stream`:
 | `boot-r9-mesh-two-vm-a64` (fixed seam, TCG) | **PASS** — remote `hello from std on r9: 1 argument(s), pid 11` |
 | `boot-r9-mesh-two-vm-a64` (fixed seam, HVF ×2) | PASS (earlier green, unchanged) |
 | `cargo test -p port --test aead_exportfs` | 4/4 |
-| `cargo xtask test` | 1,965 passed, 0 failed, 4 ignored |
-| `cargo xtask test-9p` | 24 legs / 348 tests |
+| signed `pack-crl` through `mesh_crl path=` | `factotum_noise_ik_loads_a_signed_crl_file_and_revokes` — PASS |
+| `cargo xtask gate --stream-crl --accel hvf` | **PASS** — revoked client refused, no ELF64 |
+| `boot-r9-mesh-two-vm-stream-crl-a64` (TCG) | **PASS** — the CI-shaped negative run |
+| `boot-r9-mesh-two-vm-stream-a64` (TCG) | **PASS** — positive CI-shaped run, pid 36 |
+| `R9_MESH_REKEY_AFTER=8` stream gate (HVF) | **PASS** — both guests print `mesh: rekey after=8`, mount/exec still green |
+| `cargo xtask test` | 1,969 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` | 24 legs / 350 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | `boot-r9-smoke` | ALL STAGES PASS |
@@ -121,15 +170,17 @@ now takes `R9_MESH_VENUE=stream`:
   on this Mac.  The certified aarch64 `stream` job is wired into CI and
   has been reproduced locally under TCG; GitHub has not run it yet.
 - The live two-VM gate covers the positive `Noise_IKpsk2` + `MeshCert`
-  path.  The CRL revocation pin and the in-band re-key threshold are
-  host tests (`factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl`,
-  `aead_transport` re-key).  A live revocation leg is the remaining
-  stretch item if the plan wants it end-to-end.
+  path and the inline-CRL fail-closed direction.  The signed-CRL file
+  form is the host pin above.
+- The live re-key pump is the remaining end-to-end gap:
+  `Session::rekey_step` still has no production caller, so the boot
+  switch sets the threshold but no re-key occurs.  The 31
+  `aead_transport_rekey_*` host pins remain the criterion until the
+  sealed client/server paths pump the exchange.
 - The legacy gateway's live interop and the x86_64 gates are CI tasks.
 
 ## Owner Stop 1
 
 `06-OWNER-STOP-1.md` and the regenerated `06-WAVE-1-PORT-DIFF.patch`
 carry the stop-time package.  The wave has since been pushed; the
-certified-venue commits (`b6d1da0f`, `f346e7b1`) are local pending the
-owner's word.
+certified-venue commits are local pending the owner's word.
