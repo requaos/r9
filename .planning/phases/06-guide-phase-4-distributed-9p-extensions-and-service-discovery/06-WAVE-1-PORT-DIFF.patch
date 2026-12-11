@@ -1,3 +1,166 @@
+diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
+index 42a8e407..13a499f6 100644
+--- a/port/src/aead_loop.rs
++++ b/port/src/aead_loop.rs
+@@ -287,7 +287,7 @@ fn encoded_body(message: &Msg) -> Result<Vec<u8>> {
+     Ok(body)
+ }
+ 
+-fn tauth_frame() -> Result<Vec<u8>> {
++pub(crate) fn tauth_frame() -> Result<Vec<u8>> {
+     Ok(plain_frame(
+         wire::TAUTH,
+         1,
+@@ -299,7 +299,7 @@ fn tauth_frame() -> Result<Vec<u8>> {
+     ))
+ }
+ 
+-fn twrite_frame(data: &[u8]) -> Result<Vec<u8>> {
++pub(crate) fn twrite_frame(data: &[u8]) -> Result<Vec<u8>> {
+     Ok(plain_frame(
+         wire::TWRITE,
+         2,
+@@ -311,7 +311,7 @@ fn twrite_frame(data: &[u8]) -> Result<Vec<u8>> {
+     ))
+ }
+ 
+-fn tread_frame() -> Result<Vec<u8>> {
++pub(crate) fn tread_frame() -> Result<Vec<u8>> {
+     Ok(plain_frame(
+         wire::TREAD,
+         3,
+@@ -323,7 +323,7 @@ fn tread_frame() -> Result<Vec<u8>> {
+     ))
+ }
+ 
+-fn read_plain_reply(io: &mut dyn MntIo) -> Result<Vec<u8>> {
++pub(crate) fn read_plain_reply(io: &mut dyn MntIo) -> Result<Vec<u8>> {
+     let mut hdr = [0u8; 4];
+     read_exact(io, &mut hdr)?;
+     let size = u32::from_le_bytes(hdr) as usize;
+@@ -338,7 +338,7 @@ fn read_plain_reply(io: &mut dyn MntIo) -> Result<Vec<u8>> {
+     Ok(frame)
+ }
+ 
+-fn plain_step(
++pub(crate) fn plain_step(
+     io_w: &mut dyn MntIo,
+     io_r: &mut dyn MntIo,
+     handshake: &mut Handshake,
+@@ -647,7 +647,7 @@ impl MntIo for LoopMntIo {
+ 
+ /// The client's sealed state: the real `Session`, the client-fid to
+ /// server-handle map, and the tags awaiting a new-fid reply.
+-struct ClientSealed {
++pub(crate) struct ClientSealed {
+     session: Lock<Session>,
+     handles: Lock<Vec<(u32, [u8; 8])>>,
+     pending: Lock<Vec<(u16, u32)>>,
+@@ -735,7 +735,7 @@ fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
+ }
+ 
+ /// The plaintext-to-sealed write half the client `Mnt` sends through.
+-struct SealedWriteIo {
++pub(crate) struct SealedWriteIo {
+     inner: alloc::boxed::Box<dyn MntIo>,
+     sealed: Arc<ClientSealed>,
+ }
+@@ -788,7 +788,7 @@ impl MntIo for SealedWriteIo {
+ }
+ 
+ /// The sealed-to-plaintext read half the client `Mnt` receives through.
+-struct SealedReadIo {
++pub(crate) struct SealedReadIo {
+     inner: alloc::boxed::Box<dyn MntIo>,
+     sealed: Arc<ClientSealed>,
+     plain: VecDeque<u8>,
+@@ -877,34 +877,23 @@ impl Loopback {
+     }
+ }
+ 
+-/// Build the full loopback: the server (real `FidTable` + real `Session`)
+-/// over the duplex link, the client negotiation, the remaining plain
+-/// handshake, the sealed adapters, and the mounted `DEV_MNT` root chan.
+-fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopback> {
+-    let link = Arc::new(LoopLink::new());
+-    let server = Arc::new(Lock::new_ranked(
+-        "aeadloop-server",
+-        LockRank::DevTop,
+-        LoopServer::new(Arc::clone(&link), Arc::clone(&table), client_id, secret.clone()),
+-    ));
+-
+-    let io_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(LoopMntIo {
+-        link: Arc::clone(&link),
+-        server: Arc::clone(&server),
+-    });
+-    let io_w: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(LoopMntIo {
+-        link: Arc::clone(&link),
+-        server: Arc::clone(&server),
+-    });
+-
+-    let negotiated = Mnt::negotiate_dialect(io_r, io_w, 0, Dialect::Aead)?;
++/// Finish a live `9P2000.aead` client mount over any two `MntIo` halves:
++/// negotiate, run the plain afid exchange, finish the Noise handshake with
++/// `secret`, and wrap the halves in the sealed adapters.  Shared by the
++/// gate-only loopback and the two-VM mesh dialer (`port/src/mesh.rs`).
++pub(crate) fn finish_mount(
++    io_r: alloc::boxed::Box<dyn MntIo>,
++    io_w: alloc::boxed::Box<dyn MntIo>,
++    offer: u32,
++    secret: Key,
++) -> Result<Arc<Mnt>> {
++    let negotiated = Mnt::negotiate_dialect(io_r, io_w, offer, Dialect::Aead)?;
+     let Negotiated::Aead(handoff) = negotiated else {
+-        return Err("aeadloop: an aead negotiation returned a plain session");
++        return Err("aead: an aead negotiation returned a plain session");
+     };
+     let msize = handoff.msize;
+     let (mut handshake, mut raw_r, mut raw_w) =
+         handoff.into_handshake(Role::Client, TransportConfig::default());
+-
+     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tauth_frame()?)?;
+     plain_step(
+         &mut *raw_w,
+@@ -914,7 +903,6 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
+     )?;
+     plain_step(&mut *raw_w, &mut *raw_r, &mut handshake, &tread_frame()?)?;
+     let session = handshake.finish(secret);
+-
+     let sealed = Arc::new(ClientSealed::new(session));
+     let sealed_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(SealedReadIo {
+         inner: raw_r,
+@@ -923,8 +911,30 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
+     });
+     let sealed_w: alloc::boxed::Box<dyn MntIo> =
+         alloc::boxed::Box::new(SealedWriteIo { inner: raw_w, sealed });
++    Ok(Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize)))
++}
++
++/// Build the full loopback: the server (real `FidTable` + real `Session`)
++/// over the duplex link, the client negotiation, the remaining plain
++/// handshake, the sealed adapters, and the mounted `DEV_MNT` root chan.
++fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopback> {
++    let link = Arc::new(LoopLink::new());
++    let server = Arc::new(Lock::new_ranked(
++        "aeadloop-server",
++        LockRank::DevTop,
++        LoopServer::new(Arc::clone(&link), Arc::clone(&table), client_id, secret.clone()),
++    ));
++
++    let io_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(LoopMntIo {
++        link: Arc::clone(&link),
++        server: Arc::clone(&server),
++    });
++    let io_w: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(LoopMntIo {
++        link: Arc::clone(&link),
++        server: Arc::clone(&server),
++    });
+ 
+-    let mnt = Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize));
++    let mnt = finish_mount(io_r, io_w, 0, secret)?;
+     let root = crate::devmnt::attach(&mnt, b"")?;
+     Ok(Loopback { root, table })
+ }
 diff --git a/port/src/chan.rs b/port/src/chan.rs
 index d201bde1..4a71026a 100644
 --- a/port/src/chan.rs
@@ -1705,10 +1868,19 @@ index e64eced7..436e7772 100644
 +    }
 +}
 diff --git a/port/src/dat.rs b/port/src/dat.rs
-index ce8e4bbc..c1cc3fa1 100644
+index ce8e4bbc..c5fe7c0f 100644
 --- a/port/src/dat.rs
 +++ b/port/src/dat.rs
-@@ -110,6 +110,11 @@ pub struct MountEntry {
+@@ -56,6 +56,8 @@ pub const DEV_SSL: usize = 11;
+ /// dev_sd config key (namec's registry arm); the qid path packs the
+ /// donor's four fields: type, partition index, unit, controller letter.
+ pub const DEV_SD: usize = 12;
++/// `#m` — the live two-VM mesh export/dial control (DIST-15 Part B).
++pub const DEV_MESH: usize = 13;
+ 
+ /// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
+ /// two bits are an access-MODE field (not a bit set); the upper bits are
+@@ -110,6 +112,11 @@ pub struct MountEntry {
  pub struct Chan {
      /// This chan's current qid (file identity: path+vers+type).
      pub qid: Qid,
@@ -1720,7 +1892,7 @@ index ce8e4bbc..c1cc3fa1 100644
      /// Open mode (the O* constants above; OEXEC marks exec-opens per donor
      /// convention).
      pub mode: u32,
-@@ -206,6 +211,7 @@ impl Chan {
+@@ -206,6 +213,7 @@ impl Chan {
      pub fn new(dev: usize, qid: Qid, mode: u32) -> Chan {
          Chan {
              qid,
@@ -1728,7 +1900,7 @@ index ce8e4bbc..c1cc3fa1 100644
              mode,
              offset: 0,
              dev,
-@@ -286,6 +292,7 @@ impl Chan {
+@@ -286,6 +294,7 @@ impl Chan {
          }
          Chan {
              qid: self.qid,
@@ -1736,7 +1908,7 @@ index ce8e4bbc..c1cc3fa1 100644
              mode: self.mode,
              offset: self.offset,
              dev: self.dev,
-@@ -315,6 +322,7 @@ impl Chan {
+@@ -315,6 +324,7 @@ impl Chan {
      pub fn op_clone(&self) -> Chan {
          Chan {
              qid: self.qid,
@@ -1744,8 +1916,84 @@ index ce8e4bbc..c1cc3fa1 100644
              mode: self.mode,
              offset: self.offset,
              dev: self.dev,
+diff --git a/port/src/devip/proto.rs b/port/src/devip/proto.rs
+index 5a7cde07..53cae9d7 100644
+--- a/port/src/devip/proto.rs
++++ b/port/src/devip/proto.rs
+@@ -2769,9 +2769,19 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                             // is the graceful EOF.
+                             Err(_) => R::Eof,
+                         }
+-                    } else if !s.may_recv() {
++                    } else if !s.may_recv()
++                        && !matches!(
++                            s.state(),
++                            tcp::State::Listen
++                                | tcp::State::SynSent
++                                | tcp::State::SynReceived
++                        )
++                    {
+                         // Peer closed and the buffer is drained (or the
+-                        // socket aborted) → the donor's EOF read.
++                        // socket aborted) → the donor's EOF read.  A
++                        // socket still MID-HANDSHAKE is not EOF: the
++                        // accepted connection's first read waits for
++                        // Established.
+                         R::Eof
+                     } else {
+                         R::Block
+@@ -2813,7 +2823,14 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                 match g.core_ref(sel) {
+                     Some(core) => {
+                         let s = core.sockets.get::<tcp::Socket>(h);
+-                        s.can_recv() || !s.may_recv()
++                        s.can_recv()
++                            || (!s.may_recv()
++                                && !matches!(
++                                    s.state(),
++                                    tcp::State::Listen
++                                        | tcp::State::SynSent
++                                        | tcp::State::SynReceived
++                                ))
+                     }
+                     None => true,
+                 }
+@@ -2847,7 +2864,14 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+                     let s = core.sockets.get_mut::<tcp::Socket>(h);
+                     s.register_recv_waker(&crate::devip_waker::waker_for(&super::TCP_RX_SLOTS[id]));
+                     // Data, or the end of file — the loop's two (THE BLOCK SHAPE).
+-                    ready = s.can_recv() || !s.may_recv();
++                    ready = s.can_recv()
++                        || (!s.may_recv()
++                            && !matches!(
++                                s.state(),
++                                tcp::State::Listen
++                                    | tcp::State::SynSent
++                                    | tcp::State::SynReceived
++                            ));
+                 }
+             }
+         }
+diff --git a/port/src/devip/stack.rs b/port/src/devip/stack.rs
+index ca90d2db..25df75dd 100644
+--- a/port/src/devip/stack.rs
++++ b/port/src/devip/stack.rs
+@@ -788,6 +788,13 @@ pub(crate) fn install_test_ether(core: StackCore) {
+     guard.ether = Some(core);
+ }
+ 
++/// Whether the ETHER core is bound (a mesh listener must announce on it,
++/// never on the loopback fallback).
++pub fn ether_bound() -> bool {
++    let node = LockNode::new();
++    STACK.lock(&node).ether.is_some()
++}
++
+ /// Enter the stack lock (pin surgery on the core under the real ownership
+ /// discipline — the pins drive the seam's actual lock, never a side copy).
+ /// The lock is a static; the guard borrows a per-call LEAKED LockNode (the
 diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
-index e2533976..c3e13b88 100644
+index e2533976..197254e9 100644
 --- a/port/src/devmnt.rs
 +++ b/port/src/devmnt.rs
 @@ -81,7 +81,8 @@ use alloc::sync::Arc;
@@ -1758,7 +2006,19 @@ index e2533976..c3e13b88 100644
  use crate::devpipe;
  use crate::errstr::Words;
  use crate::mcslock::{BusyCell, Lock, LockNode};
-@@ -354,6 +355,8 @@ pub struct Mnt {
+@@ -223,6 +224,11 @@ impl<'a> RepCur<'a> {
+         self.p += n;
+         Ok(s)
+     }
++    /// Bytes left after the fields read so far.
++    fn remaining(&self) -> usize {
++        self.b.len().saturating_sub(self.p)
++    }
++
+     /// The whole message must be consumed (convM2S's exact-size check).
+     fn done(self) -> Result<()> {
+         if self.p != self.b.len() {
+@@ -354,6 +360,8 @@ pub struct Mnt {
      alloc: Lock<MntAlloc>,
      /// The outstanding-rpc registry (the donor's mnt->queue).
      queue: Lock<VecDeque<Arc<MntSlot>>>,
@@ -1767,7 +2027,7 @@ index e2533976..c3e13b88 100644
      /// The negotiated msize (the reply's answer, ≤ the offer) — set once
      /// at negotiation, frozen after (plain shared reads, no guard).
      msize: u32,
-@@ -569,6 +572,11 @@ impl Mnt {
+@@ -569,6 +577,11 @@ impl Mnt {
      /// regression).  Donor-faithful again: the reply is logged and
      /// dropped; the reader keeps serving the live waiters.
      fn route(&self, msg: Vec<u8>, tag: u16) -> bool {
@@ -1779,7 +2039,7 @@ index e2533976..c3e13b88 100644
          let node = LockNode::new();
          let mut q = self.queue.lock(&node);
          for (i, s) in q.iter().enumerate() {
-@@ -735,6 +743,7 @@ impl Mnt {
+@@ -735,6 +748,7 @@ impl Mnt {
              io_w: BusyCell::new(io_w),
              alloc: Lock::new("mntalloc", MntAlloc { next_fid: 1, next_tag: 1 }),
              queue: Lock::new("mntqueue", VecDeque::new()),
@@ -1787,7 +2047,7 @@ index e2533976..c3e13b88 100644
              msize,
              version,
              id: {
-@@ -752,6 +761,18 @@ impl Mnt {
+@@ -752,6 +766,18 @@ impl Mnt {
          self.msize
      }
  
@@ -1806,7 +2066,19 @@ index e2533976..c3e13b88 100644
      /// Build a session over already-negotiated `9P2000.aead` io halves (the
      /// in-kernel loopback's client, plan 05-20 / SMP-13 / D-28).  The dialect
      /// negotiation and the plain handshake have already run on the raw halves;
-@@ -1165,7 +1186,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
+@@ -824,6 +850,11 @@ impl Mnt {
+             let mut cur = RepCur::new(&rversion[7..]);
+             let msize = cur.u32()?;
+             let version = cur.string()?;
++            // D-05's optional `epoch[2]` tail: a live server names its
++            // epoch; an old reply omits it and is epoch 0.
++            if cur.remaining() == 2 {
++                let _epoch = cur.u16()?;
++            }
+             cur.done()?;
+             (msize, version)
+         };
+@@ -1165,7 +1196,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
      // CLIENT's exportfs over the encrypted session — pushssl's returned
      // fd).  The session io wraps either; only the shared-session probe
      // above is pipe-specific.
@@ -1815,7 +2087,7 @@ index e2533976..c3e13b88 100644
          return Err("fversion: fd is not a 9P-capable connection");
      }
      if chan.mode & OMASK != ORDWR {
-@@ -1194,6 +1215,102 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
+@@ -1194,6 +1225,102 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
      Ok(len)
  }
  
@@ -1918,7 +2190,7 @@ index e2533976..c3e13b88 100644
  /// sys_mount's attach (donor mntattach via bindmount): attach the session's
  /// tree root and return the mount-root chan (DEV_MNT, fresh fid, the
  /// server's root qid).  The caller sets the path (the mount target's) and
-@@ -1501,3 +1618,42 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
+@@ -1501,3 +1628,42 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
      }
      Ok(out)
  }
@@ -1963,10 +2235,10 @@ index e2533976..c3e13b88 100644
 +}
 diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
 new file mode 100644
-index 00000000..5553627d
+index 00000000..0b69a060
 --- /dev/null
 +++ b/port/src/exportfs.rs
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,448 @@
 +//! exportfs — the real `9P2000.aead` responder (DIST-15 Part A,
 +//! `docs/factotum-mesh-bringup.md` §§10–11).
 +//!
@@ -2009,8 +2281,8 @@ index 00000000..5553627d
 +pub trait ExportVfs {
 +    /// The tree's root qid.
 +    fn root_qid(&self) -> Qid;
-+    /// Walk one component from the root.
-+    fn walk(&mut self, name: &[u8]) -> core::result::Result<Qid, &'static str>;
++    /// Walk one component from `from` (the fid's current qid).
++    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str>;
 +    /// Read `count` bytes at `offset`.
 +    fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str>;
 +    /// Write `data` at `offset`, returning the byte count.
@@ -2049,7 +2321,10 @@ index 00000000..5553627d
 +    fn root_qid(&self) -> Qid {
 +        self.root
 +    }
-+    fn walk(&mut self, name: &[u8]) -> core::result::Result<Qid, &'static str> {
++    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
++        if from.path != self.root.path {
++            return Err("exportfs: no such file");
++        }
 +        self.entries.get(name).map(|(qid, _)| *qid).ok_or("exportfs: no such file")
 +    }
 +    fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str> {
@@ -2253,19 +2528,19 @@ index 00000000..5553627d
 +                fids.insert(fid, qid);
 +                (wire::RATTACH, Msg::Rattach { qid })
 +            }
-+            Msg::Twalk { newfid, wname, .. } => {
++            Msg::Twalk { fid, newfid, wname } => {
 +                let mut qids = Vec::new();
-+                let mut last = vfs.root_qid();
++                let mut from = fids.get(&fid).copied().unwrap_or(vfs.root_qid());
 +                for name in &wname {
-+                    match vfs.walk(name) {
++                    match vfs.walk(&from, name) {
 +                        Ok(qid) => {
 +                            qids.push(qid);
-+                            last = qid;
++                            from = qid;
 +                        }
 +                        Err(_) => return Err("no such file"),
 +                    }
 +                }
-+                fids.insert(newfid, last);
++                fids.insert(newfid, from);
 +                (wire::RWALK, Msg::Rwalk { wqid: qids })
 +            }
 +            Msg::Topen { fid, .. } => {
@@ -2885,22 +3160,662 @@ index 00000000..b3e6790c
 +    frame(wire::RVERSION, tag, &body)
 +}
 diff --git a/port/src/lib.rs b/port/src/lib.rs
-index 111f8df0..0a8048bd 100644
+index 111f8df0..85c1862a 100644
 --- a/port/src/lib.rs
 +++ b/port/src/lib.rs
-@@ -99,6 +99,8 @@ pub mod devroot;
+@@ -99,6 +99,9 @@ pub mod devroot;
  // publishes a driver the tree it attaches carries no unit.
  #[forbid(unsafe_code)]
  pub mod devsd;
 +pub mod exportfs;
 +pub mod legacy_9p;
++pub mod mesh;
  // elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
  // read into the image table.  Pure safe code.
  #[forbid(unsafe_code)]
+diff --git a/port/src/mesh.rs b/port/src/mesh.rs
+new file mode 100644
+index 00000000..aa675a71
+--- /dev/null
++++ b/port/src/mesh.rs
+@@ -0,0 +1,624 @@
++//! mesh — the live two-VM `9P2000.aead` listener and dialer (`DIST-15`
++//! Part B, `docs/factotum-mesh-bringup.md` §15.B–C).
++//!
++//! `#m/ctl` is the seam a shell uses to start the two halves:
++//!
++//! ```text
++//! export <port> <secret-hex>          # a kernel kproc accepts on #I/tcp
++//! mount <ipv4> <port> <secret-hex> <at>   # dial, seal, attach, bind in the caller
++//! ```
++//!
++//! The listener opens `#I/tcp/<n>/listen` in a kproc, wraps the accepted
++//! data conv as the two [`MntIo`] halves, and serves the real
++//! [`ServerBootstrapDriver`]/[`ExportSession`] over [`RootVfs`] (the boot
++//! paqfs root).  The dialer runs in the calling process's syscall context:
++//! it connects, finishes the `Noise_IKpsk2` handshake through
++//! [`crate::aead_loop::finish_mount`], attaches, and binds the mounted root
++//! into the caller's namespace.
++//!
++//! The secret is the gate's D-16 test seam: the same 32 bytes are supplied
++//! to both ends through `#m/ctl`, so this plan proves the transport and the
++//! mount before the factotum-certified variant (the `proto=noise_ik` keys
++//! and the CRL) is wired to the same seam.
++//!
++//! `#[forbid(unsafe_code)]`.
++
++#![forbid(unsafe_code)]
++
++use alloc::boxed::Box;
++use alloc::collections::BTreeMap;
++use alloc::format;
++use alloc::sync::Arc;
++use alloc::vec;
++use alloc::vec::Vec;
++
++use crypto::key::Key;
++
++use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
++use crate::devmnt::{FactotumRpcChan, MntAuthError, MntIo};
++use crate::exportfs::{ExportVfs, ServerBootstrapDriver};
++use crate::mcslock::{Lock, LockNode};
++use crate::namec::NamecMode;
++use crate::pgrp::Pgrp;
++use crate::Result;
++
++/// The gate's fixed D-16 seam secret (both ends use the same 32 bytes).
++const SEAM_SECRET: [u8; 32] = [0x5a; 32];
++
++const MESH_DIR: u64 = 0;
++const MESH_CTL: u64 = 1;
++const MESH_STATUS: u64 = 2;
++
++/// The arch-side namespace seam: the calling process's mount table and its
++/// slash/dot chans, so a `mount` write lands in the writer's own name space.
++#[derive(Clone, Copy)]
++pub struct MeshNsHooks {
++    /// The calling proc's pgrp handle.
++    pub pgrp: fn() -> Option<Arc<Lock<Pgrp>>>,
++    /// The calling proc's root chan.
++    pub slash: fn() -> Option<Chan>,
++    /// The calling proc's dot chan.
++    pub dot: fn() -> Option<Chan>,
++}
++
++static NS_HOOKS: Lock<Option<MeshNsHooks>> = Lock::new("meshns", None);
++
++/// Register the arch namespace hooks (boot, beside the devcons user hooks).
++pub fn set_ns_hooks(hooks: MeshNsHooks) {
++    let node = LockNode::new();
++    *NS_HOOKS.lock(&node) = Some(hooks);
++}
++
++fn ns_hooks() -> Result<MeshNsHooks> {
++    let node = LockNode::new();
++    NS_HOOKS.lock(&node).ok_or("mesh: namespace hooks not registered")
++}
++
++/// The `#m` registry attach: an empty spec, the control directory.
++pub fn attach(spec: &[u8]) -> Result<Chan> {
++    if !spec.is_empty() {
++        return Err("mesh: #m takes no specification");
++    }
++    let mut c = Chan::new(DEV_MESH, Qid { path: MESH_DIR, vers: 0, typ: QTDIR }, 0);
++    c.path = b"#m".to_vec();
++    Ok(c)
++}
++
++/// Walk one `#m` name.
++pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
++    if c.qid.typ != QTDIR {
++        return Err("mesh: walk of a non-directory");
++    }
++    let (path, typ) = match name {
++        b"ctl" => (MESH_CTL, QTFILE),
++        b"status" => (MESH_STATUS, QTFILE),
++        _ => return Err("mesh: name not found"),
++    };
++    let mut nc = Chan::new(DEV_MESH, Qid { path, vers: 0, typ }, 0);
++    nc.path = c.path.clone();
++    nc.path.extend_from_slice(b"/");
++    nc.path.extend_from_slice(name);
++    Ok(nc)
++}
++
++/// Open a `#m` file (`ctl` write/read-write, `status` read-only).
++pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
++    let access = mode & OMASK;
++    if c.qid.path == MESH_STATUS && access != OREAD {
++        return Err("mesh: status is read-only");
++    }
++    if c.qid.path == MESH_CTL && access == OREAD {
++        return Err("mesh: ctl is write-only");
++    }
++    let mut nc = Chan::new(DEV_MESH, c.qid, mode);
++    nc.path = c.path.clone();
++    nc.copen = true;
++    Ok(nc)
++}
++
++/// Read `#m/status`.
++pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
++    if c.qid.path != MESH_STATUS {
++        return Err("mesh: not readable");
++    }
++    let text = {
++        let node = LockNode::new();
++        let st = STATUS.lock(&node);
++        format!(
++            "state={} accepts={} mounts={} last={}\n",
++            st.state,
++            st.accepts,
++            st.mounts,
++            st.last.as_str()
++        )
++    };
++    let off = if offset == u64::MAX { c.offset } else { offset };
++    let start = (off as usize).min(text.len());
++    let n = text.len().saturating_sub(start).min(buf.len());
++    buf[..n].copy_from_slice(&text.as_bytes()[start..start + n]);
++    if offset == u64::MAX {
++        c.offset += n as u64;
++    }
++    Ok(n as u64)
++}
++
++/// Write `#m/ctl`.
++pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
++    if c.qid.path != MESH_CTL {
++        return Err("mesh: not writable");
++    }
++    let text = core::str::from_utf8(buf).map_err(|_| "mesh: ctl is not utf-8")?;
++    let mut words = text.split_whitespace();
++    let verb = words.next().ok_or("mesh: empty ctl")?;
++    match verb {
++        "export" => {
++            let port = parse_u16(words.next().ok_or("mesh: export needs a port")?)?;
++            let secret = match words.next() {
++                Some(text) => parse_secret(text)?,
++                None => Key::from_bytes(SEAM_SECRET),
++            };
++            export(port, secret)?;
++        }
++        "mount" => {
++            let ip = words.next().ok_or("mesh: mount needs an address")?.as_bytes().to_vec();
++            let port = parse_u16(words.next().ok_or("mesh: mount needs a port")?)?;
++            let (secret, at) = match words.next() {
++                Some(word) if word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()) => {
++                    (parse_secret(word)?, words.next().ok_or("mesh: mount needs a target")?)
++                }
++                Some(word) => (Key::from_bytes(SEAM_SECRET), word),
++                None => return Err("mesh: mount needs a target"),
++            };
++            mount(&ip, port, secret, at.as_bytes())?;
++        }
++        _ => return Err("mesh: unknown ctl verb"),
++    }
++    Ok(buf.len() as u64)
++}
++
++/// Stat one `#m` file.
++pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
++    let name: &[u8] = match c.qid.path {
++        MESH_DIR => b"m",
++        MESH_CTL => b"ctl",
++        MESH_STATUS => b"status",
++        _ => return Err("mesh: unknown qid"),
++    };
++    let typ = if c.qid.typ == QTDIR { QTDIR } else { QTFILE };
++    let mut w = crate::dat::StatWriter::new(sb);
++    w.u16(0);
++    w.u32(DEV_MESH as u32);
++    w.u8(typ);
++    w.u32(0);
++    w.u64(c.qid.path);
++    w.u32(if c.qid.typ == QTDIR { 0o555 } else { 0o666 });
++    w.u32(0);
++    w.u32(0);
++    w.u64(0);
++    w.string(name);
++    w.string(b"glenda");
++    w.string(b"glenda");
++    w.string(b"glenda");
++    Ok(w.finish())
++}
++
++fn parse_u16(text: &str) -> Result<u16> {
++    text.parse::<u16>().map_err(|_| "mesh: bad port")
++}
++
++fn parse_secret(text: &str) -> Result<Key> {
++    if text.len() != 64 {
++        return Err("mesh: secret must be 64 hex characters");
++    }
++    let mut bytes = [0u8; 32];
++    for (i, slot) in bytes.iter_mut().enumerate() {
++        let hi = hex_nibble(text.as_bytes()[i * 2])?;
++        let lo = hex_nibble(text.as_bytes()[i * 2 + 1])?;
++        *slot = (hi << 4) | lo;
++    }
++    Ok(Key::from_bytes(bytes))
++}
++
++fn hex_nibble(b: u8) -> Result<u8> {
++    match b {
++        b'0'..=b'9' => Ok(b - b'0'),
++        b'a'..=b'f' => Ok(b - b'a' + 10),
++        b'A'..=b'F' => Ok(b - b'A' + 10),
++        _ => Err("mesh: bad hex"),
++    }
++}
++
++#[derive(Clone)]
++struct Status {
++    state: &'static str,
++    accepts: u64,
++    mounts: u64,
++    last: alloc::string::String,
++}
++
++static STATUS: Lock<Status> = Lock::new(
++    "meshstatus",
++    Status { state: "idle", accepts: 0, mounts: 0, last: alloc::string::String::new() },
++);
++
++fn note(state: &'static str, last: &str) {
++    let node = LockNode::new();
++    let mut st = STATUS.lock(&node);
++    st.state = state;
++    st.last.clear();
++    st.last.push_str(last);
++}
++
++// ---------------------------------------------------------------------------
++// The network channel halves
++// ---------------------------------------------------------------------------
++
++/// A synthetic namespace for the kernel side: the boot paqfs root.
++fn net_root() -> Result<(Chan, Arc<Lock<Pgrp>>)> {
++    let root = crate::devroot::root()
++        .ok_or("mesh: devroot not mounted")?
++        .attach_root()?;
++    Ok((root, Arc::new(Lock::new("meshns", Pgrp::new()))))
++}
++
++/// Resolve and open one `#I/tcp` path.
++fn net_open(path: &[u8], mode: u32) -> Result<Chan> {
++    let (root, pg) = net_root()?;
++    let c = crate::namec::namec(path, &root, &root, &pg, NamecMode::Open)
++        .map_err(|_| "mesh: net path not found")?;
++    crate::namec::open_chan(&c, mode).map_err(|e| {
++        crate::println!(
++            "mesh: open {} failed: {e}",
++            core::str::from_utf8(path).unwrap_or("?")
++        );
++        e
++    })
++}
++
++/// The conv id from the accepted connection's ctl qid.
++fn accepted_conv(c: &Chan) -> u64 {
++    crate::devip::qconv(c.qid.path)
++}
++
++/// Open the data half of conv `id` (a fresh open, so the read and write
++/// halves are independent conv references).
++fn open_data(id: u64, mode: u32) -> Result<Chan> {
++    let path = format!("#I/tcp/{id}/data");
++    net_open(path.as_bytes(), mode)
++}
++
++/// The write half over one TCP data conv.
++struct ChanWrite {
++    c: Chan,
++}
++
++impl MntIo for ChanWrite {
++    fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
++        let mut sent = 0usize;
++        while sent < buf.len() {
++            let n = crate::devip::write(&mut self.c, &buf[sent..], u64::MAX)? as usize;
++            if n == 0 {
++                return Err("mesh: short tcp write");
++            }
++            sent += n;
++        }
++        Ok(sent as u64)
++    }
++
++    fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
++        Err("mesh: the write half never reads")
++    }
++
++    fn close_chan(&mut self) {
++        crate::namec::close_chan(&self.c);
++    }
++}
++
++/// The read half over one TCP data conv.
++struct ChanRead {
++    c: Chan,
++}
++
++impl MntIo for ChanRead {
++    fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
++        Err("mesh: the read half never writes")
++    }
++
++    fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
++        let n = crate::devip::read(&mut self.c, buf, u64::MAX)?;
++        if n == 0 {
++        }
++        Ok(n)
++    }
++
++    fn close_chan(&mut self) {
++        crate::namec::close_chan(&self.c);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// The server: a kernel listener over #I/tcp and the boot paqfs root
++// ---------------------------------------------------------------------------
++
++/// Serve `port` forever in the CALLING process's syscall context (the
++/// `export` ctl verb).  A user process blocked in a kernel syscall is the
++/// well-trodden context for devip's blocking reads; a kproc is not.
++fn export(port: u16, secret: Key) -> Result<()> {
++    note("exporting", "export started");
++    loop {
++        // The wildcard announce rides the ether core only; a listener
++        // started before ipconfig's bind would land on loopback.
++        if !crate::devip::stack::ether_bound() {
++            let _ = crate::kproc::sleep_ms(100);
++            continue;
++        }
++        match accept_one(port) {
++            Ok((io_r, io_w)) => {
++                if let Err(e) = serve_one(io_r, io_w, secret.clone()) {
++                    crate::println!("mesh: serve: {e}");
++                    note("error", e);
++                } else {
++                    let node = LockNode::new();
++                    STATUS.lock(&node).accepts += 1;
++                    note("idle", "session ended");
++                }
++            }
++            Err(e) => {
++                crate::println!("mesh: export: {e}");
++                note("error", e);
++                // The gate may start the exporter before ipconfig binds
++                // the medium (the serial console's line-buffer limit keeps
++                // the setup and the export on separate lines); retry.
++                let _ = crate::kproc::sleep_ms(250);
++            }
++        }
++    }
++}
++
++/// Announce `port`, wait for one incoming call, and return its data halves.
++fn accept_one(port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
++    let mut clone = net_open(b"#I/tcp/clone", ORDWR)?;
++    let mut nb = [0u8; 16];
++    let n = crate::namec::pread(&mut clone, &mut nb, u64::MAX)? as usize;
++    let id: u64 = core::str::from_utf8(&nb[..n])
++        .map_err(|_| "mesh: bad clone number")?
++        .trim()
++        .parse()
++        .map_err(|_| "mesh: bad clone number")?;
++    // The clone fd IS the new conv's ctl chan (Plan 9's clone
++    // convention): keep it alive across the announce.
++    let announce = format!("announce {port}\n");
++    crate::devip::write(&mut clone, announce.as_bytes(), u64::MAX)?;
++
++    crate::println!("mesh: announce ok conv={id}; waiting for a call");
++    let listen_path = format!("#I/tcp/{id}/listen");
++    let listen = net_open(listen_path.as_bytes(), OREAD)?;
++    crate::println!("mesh: incoming call accepted");
++    let conn = accepted_conv(&listen);
++    if conn == 0 {
++        return Err("mesh: accepted conv has no id");
++    }
++
++    // Open both data halves BEFORE releasing the accepted ctl: the new
++    // conv's inuse count must never reach zero here.
++    let io_r: Box<dyn MntIo> = Box::new(ChanRead { c: open_data(conn, OREAD)? });
++    let io_w: Box<dyn MntIo> = Box::new(ChanWrite { c: open_data(conn, OWRITE)? });
++    crate::namec::close_chan(&listen);
++    crate::namec::close_chan(&clone);
++    note("accepted", "incoming call");
++    Ok((io_r, io_w))
++}
++
++/// The gate's D-16 seam: a fixed exchange and the ctl-supplied secret.
++struct SeamFactotum {
++    secret: Key,
++    exchange: Vec<u8>,
++}
++
++impl FactotumRpcChan for SeamFactotum {
++    fn rpc(&mut self, _request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError> {
++        Ok(self.exchange.clone())
++    }
++
++    fn session_secret(&mut self) -> core::result::Result<Key, MntAuthError> {
++        Ok(self.secret.clone())
++    }
++}
++
++fn serve_one(
++    mut io_r: Box<dyn MntIo>,
++    mut io_w: Box<dyn MntIo>,
++    secret: Key,
++) -> Result<()> {
++    let mut driver = ServerBootstrapDriver::new(0, crate::chan::transport::TransportConfig::default());
++    let mut vfs = RootVfs::new()?;
++    let mut factotum =
++        SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
++    let msize = crate::devmnt::DEFAULT_MSIZE;
++    loop {
++        let frame = read_frame(&mut *io_r, msize)?;
++        let (reply, session, _) = driver
++            .on_plain_frame(&frame, &mut factotum)
++            .map_err(|_| "mesh: bootstrap refused")?;
++        write_frame(&mut *io_w, &reply)?;
++        let Some(mut session) = session else { continue };
++        loop {
++            let mut packet = match read_frame(&mut *io_r, msize) {
++                Ok(packet) => packet,
++                Err(_) => return Ok(()),
++            };
++            let Some(reply) = session
++                .handle_packet(&mut packet, &mut vfs, 0)
++                .map_err(|_| "mesh: sealed handler failed")?
++            else {
++                return Ok(());
++            };
++            write_frame(&mut *io_w, &reply)?;
++        }
++    }
++}
++
++fn read_frame(io: &mut dyn MntIo, msize: u32) -> Result<Vec<u8>> {
++    let mut prefix = [0u8; 4];
++    read_exact(io, &mut prefix)?;
++    let size = u32::from_le_bytes(prefix) as usize;
++    if size < 7 || size > msize as usize {
++        return Err("mesh: bad frame size");
++    }
++    let mut frame = vec![0u8; size];
++    frame[..4].copy_from_slice(&prefix);
++    read_exact(io, &mut frame[4..])?;
++    Ok(frame)
++}
++
++fn read_exact(io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
++    let mut got = 0usize;
++    while got < buf.len() {
++        let n = io.read_some(&mut buf[got..])? as usize;
++        if n == 0 {
++            return Err("mesh: eof mid-frame");
++        }
++        got += n;
++    }
++    Ok(())
++}
++
++fn write_frame(io: &mut dyn MntIo, frame: &[u8]) -> Result<()> {
++    let n = io.write_msg(frame)? as usize;
++    if n != frame.len() {
++        return Err("mesh: short frame write");
++    }
++    Ok(())
++}
++
++/// The exported tree: the boot paqfs root, with one chan per walked qid.
++struct RootVfs {
++    root: Chan,
++    chans: BTreeMap<u64, Chan>,
++}
++
++impl RootVfs {
++    fn new() -> Result<RootVfs> {
++        let root = crate::devroot::root()
++            .ok_or("mesh: devroot not mounted")?
++            .attach_root()?;
++        Ok(RootVfs { root, chans: BTreeMap::new() })
++    }
++
++    fn opened(&mut self, qid: &Qid, mode: u32) -> core::result::Result<&mut Chan, &'static str> {
++        let c = self.chans.get_mut(&qid.path).ok_or("mesh: no such qid")?;
++        if !c.copen {
++            let opened = crate::namec::open_chan(c, mode).map_err(|_| "mesh: open failed")?;
++            *c = opened;
++        }
++        Ok(c)
++    }
++}
++
++impl ExportVfs for RootVfs {
++    fn root_qid(&self) -> Qid {
++        self.root.qid
++    }
++
++    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
++        let base = match self.chans.get(&from.path) {
++            Some(c) => c.dup(),
++            None => self.root.dup(),
++        };
++        let nc = crate::namec::walk_one(&base, name).map_err(|_| "mesh: no such file")?;
++        let qid = nc.qid;
++        self.chans.insert(qid.path, nc);
++        Ok(qid)
++    }
++
++    fn read(
++        &mut self,
++        qid: &Qid,
++        offset: u64,
++        count: u32,
++    ) -> core::result::Result<Vec<u8>, &'static str> {
++        let c = self.opened(qid, OREAD)?;
++        let mut buf = vec![0u8; count as usize];
++        let n = crate::namec::pread(c, &mut buf, offset).map_err(|_| "mesh: read failed")? as usize;
++        buf.truncate(n);
++        Ok(buf)
++    }
++
++    fn write(
++        &mut self,
++        _qid: &Qid,
++        _offset: u64,
++        _data: &[u8],
++    ) -> core::result::Result<u32, &'static str> {
++        Err("mesh: the boot tree is read-only")
++    }
++
++    fn clunk(&mut self, qid: &Qid) {
++        if let Some(c) = self.chans.remove(&qid.path) {
++            crate::namec::close_chan(&c);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// The client: dial, seal, attach, bind into the caller's namespace
++// ---------------------------------------------------------------------------
++
++/// Dial `ip!port`, seal with `secret`, attach, and bind at `at` in the
++/// calling process's name space (the `mount` ctl verb).
++fn mount(ip: &[u8], port: u16, secret: Key, at: &[u8]) -> Result<()> {
++    for _ in 0..3 {
++        match mount_once(ip, port, secret.clone(), at) {
++            Ok(()) => return Ok(()),
++            Err(e) => {
++                crate::println!("mesh: mount retry: {e}");
++                let _ = crate::kproc::sleep_ms(250);
++            }
++        }
++    }
++    Err("mesh: mount did not complete")
++}
++
++fn mount_once(ip: &[u8], port: u16, secret: Key, at: &[u8]) -> Result<()> {
++    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
++    let mut clone = net_open(b"#I/tcp/clone", ORDWR)?;
++    let mut nb = [0u8; 16];
++    let n = crate::namec::pread(&mut clone, &mut nb, u64::MAX)? as usize;
++    let id: u64 = core::str::from_utf8(&nb[..n])
++        .map_err(|_| "mesh: bad clone number")?
++        .trim()
++        .parse()
++        .map_err(|_| "mesh: bad clone number")?;
++    // The clone fd IS the conv's ctl chan; the connect rides it and the
++    // chan stays open until the data halves hold their own references.
++    let connect = format!("connect {ip}!{port}\n");
++    crate::println!("mesh: dialing {ip}!{port}");
++    crate::devip::write(&mut clone, connect.as_bytes(), u64::MAX)?;
++
++    let io_r: Box<dyn MntIo> = Box::new(ChanRead { c: open_data(id, OREAD)? });
++    let io_w: Box<dyn MntIo> = Box::new(ChanWrite { c: open_data(id, OWRITE)? });
++    let mnt = crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?;
++    crate::namec::close_chan(&clone);
++    let mut root = crate::devmnt::attach(&mnt, b"")?;
++
++    let hooks = ns_hooks()?;
++    let pg = (hooks.pgrp)().ok_or("mesh: mount from a context with no pgrp")?;
++    let slash = (hooks.slash)().ok_or("mesh: mount from a context with no namespace")?;
++    let dot = (hooks.dot)().ok_or("mesh: mount from a context with no namespace")?;
++    let tgt = crate::namec::namec(at, &slash, &dot, &pg, NamecMode::MountTarget)
++        .map_err(|_| "mesh: bad mount target")?;
++    root.path = tgt.path.clone();
++
++    let node = LockNode::new();
++    let mut guard = pg.lock(&node);
++    let result = guard.bind(root, &tgt, 0);
++    drop(guard);
++    crate::namec::close_chan(&tgt);
++    result?;
++    {
++        let node = LockNode::new();
++        STATUS.lock(&node).mounts += 1;
++    }
++    note("mounted", "sealed mount bound");
++    Ok(())
++}
 diff --git a/port/src/namec.rs b/port/src/namec.rs
-index 4f3fba31..cde1b06b 100644
+index 4f3fba31..4d5e4c6a 100644
 --- a/port/src/namec.rs
 +++ b/port/src/namec.rs
+@@ -42,7 +42,7 @@ use alloc::vec::Vec;
+ use crate::Result;
+ use crate::dat::{
+     Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
+-    DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
++    DEV_MESH, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
+ };
+ use crate::errstr::{Words, namelenerror};
+ use crate::mcslock::{BusyCell, Lock, LockNode};
 @@ -51,6 +51,44 @@ use crate::pgrp::Pgrp;
  /// Plan 9 Qid type byte (sys/include/libc.h).
  const QTDIR: u8 = 0x80;
@@ -2946,7 +3861,34 @@ index 4f3fba31..cde1b06b 100644
  /// The longest path or name one system call takes from user memory, in
  /// bytes without the NUL.  Plan 9 has no path limit: a path is resolved an
  /// element at a time and never held whole, so this bounds only the one
-@@ -427,7 +465,10 @@ pub fn namec(
+@@ -133,6 +171,10 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
+         // without the key '#S' errors "unknown # device".
+         #[cfg(dev_sd)]
+         'S' => crate::devsd::attach(spec),
++        // '#m' — the live two-VM mesh export/dial control (DIST-15
++        // Part B): a ctl file starts the kernel listener or dials +
++        // mounts into the caller's namespace.
++        'm' => crate::mesh::attach(spec),
+         // '#M' — the boot-switch-gated in-kernel 9P2000.aead loopback mount
+         // (SMP-13, D-28).  Dormant on every default boot: attach_root returns
+         // the donor Enodev shape ("namec: unknown # device") when the exact
+@@ -188,6 +230,7 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
+         DEV_CAP => crate::devcap::walk(c, comp).map_err(Words::from),
+         DEV_SSL => crate::devssl::walk(c, comp).map_err(Words::from),
+         DEV_SD => crate::devsd::walk(c, comp).map_err(Words::from),
++        DEV_MESH => crate::mesh::walk(c, comp).map_err(Words::from),
+         // A walk into a mounted tree is a Twalk RPC (devmnt — the
+         // mount entry's `to` chan carries the session + the attach fid).
+         DEV_MNT => crate::devmnt::walk(c, comp),
+@@ -231,6 +274,7 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+         DEV_CAP => crate::devcap::read(c, buf, offset),
+         DEV_SSL => crate::devssl::read(c, buf, offset),
+         DEV_SD => crate::devsd::read(c, buf, offset),
++        DEV_MESH => crate::mesh::read(c, buf, offset),
+         _ => Err("pread: unknown device"),
+     }
+ }
+@@ -427,7 +471,10 @@ pub fn namec(
      };
  
      let mut swept: alloc::vec::Vec<Chan> = alloc::vec::Vec::new();
@@ -2958,7 +3900,7 @@ index 4f3fba31..cde1b06b 100644
      for s in swept.drain(..) {
          crate::devmnt::clunk_if_last(&s);
      }
-@@ -488,6 +529,9 @@ fn namec_walk(
+@@ -488,6 +535,9 @@ fn namec_walk(
      let mut pos = rest_start;
      let mut prev_end = 0usize;
      while let Some((comp, end)) = next_component(path, &mut pos) {
@@ -2968,7 +3910,7 @@ index 4f3fba31..cde1b06b 100644
          if c.qid.typ & QTDIR == 0 {
              return Err(prefix_err(path, prev_end, Words::from("not a directory")));
          }
-@@ -516,6 +560,7 @@ fn namec_walk(
+@@ -516,6 +566,7 @@ fn namec_walk(
                  // DEV_MNT heads are fid-CLONED, never bare-dup'd —
                  // the redirect's open/close lifecycle must not touch the
                  // mount table's server-side fid (devmnt::clone_chan).
@@ -2976,7 +3918,7 @@ index 4f3fba31..cde1b06b 100644
                  let mut nc = redirect_clone(&head.to)
                      .map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
                  nc.path = c.path.clone();
-@@ -534,6 +579,10 @@ fn namec_walk(
+@@ -534,6 +585,10 @@ fn namec_walk(
                  // Re-root the chain entry's path at the mount point so the
                  // walked chan carries the caller-visible path (fd2path's
                  // future input; deeper mount points match on it).
@@ -2987,7 +3929,7 @@ index 4f3fba31..cde1b06b 100644
                  let mut base = entry.to.dup();
                  base.path = c.path.clone();
                  // The donor's ewalk loop (9/port/chan.c:1071-1077): every
-@@ -598,6 +647,9 @@ fn namec_walk(
+@@ -598,6 +653,9 @@ fn namec_walk(
              let Some(head) = chain.first() else {
                  return Err(prefix_err(path, prev_end, Words::from("namec: empty union chain")));
              };
@@ -2997,7 +3939,7 @@ index 4f3fba31..cde1b06b 100644
              let mut nc =
                  redirect_clone(&head.to).map_err(|e| prefix_err(path, prev_end, Words::from(e)))?;
              nc.path = c.path.clone();
-@@ -622,6 +674,7 @@ fn namec_walk(
+@@ -622,6 +680,7 @@ fn namec_walk(
  /// server-side fid — devmnt::clone_chan, the zero-name Twalk idiom); every
  /// other device value-dups as before.  pub for sys_create's dot redirect.
  pub fn redirect_clone(c: &Chan) -> Result<Chan> {
@@ -3005,7 +3947,7 @@ index 4f3fba31..cde1b06b 100644
      if c.dev == DEV_MNT {
          crate::devmnt::clone_chan(c)
      } else {
-@@ -634,6 +687,7 @@ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
+@@ -634,6 +693,7 @@ pub fn redirect_clone(c: &Chan) -> Result<Chan> {
  /// mount-point consultation — the caller's parent already resolved with
  /// the union semantics it needed.
  pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
@@ -3013,7 +3955,7 @@ index 4f3fba31..cde1b06b 100644
      dev_walk(c, name)
  }
  
-@@ -662,6 +716,7 @@ pub fn walk_one_union(
+@@ -662,6 +722,7 @@ pub fn walk_one_union(
      pg: &Lock<Pgrp>,
      nomount: bool,
  ) -> core::result::Result<Chan, Words> {
@@ -3021,7 +3963,7 @@ index 4f3fba31..cde1b06b 100644
      if nomount {
          return dev_walk(c, name);
      }
-@@ -675,6 +730,10 @@ pub fn walk_one_union(
+@@ -675,6 +736,10 @@ pub fn walk_one_union(
      };
      let mut last_err = Words::from("namec: empty union chain");
      for entry in &chain {
@@ -3032,7 +3974,7 @@ index 4f3fba31..cde1b06b 100644
          // Re-root the member at the mount point (the multi-component
          // walker's shape: the walked chan carries the caller-visible
          // path so deeper mount points match on it).  Failed member
-@@ -697,6 +756,7 @@ pub fn walk_one_union(
+@@ -697,6 +762,7 @@ pub fn walk_one_union(
  /// devenv gets the FULL mode (its open honors OTRUNC — the setenv flow's
  /// create-on-existing → OTRUNC-open fallback per 9k chan.c Acreate).
  pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
@@ -3040,6 +3982,22 @@ index 4f3fba31..cde1b06b 100644
      let access = mode & crate::dat::OMASK;
      let mut opened = match c.dev {
          DEV_ROOT => {
+@@ -718,6 +784,7 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
+         DEV_CAP => crate::devcap::open(c, access)?,
+         DEV_SSL => crate::devssl::open(c, access)?,
+         DEV_SD => crate::devsd::open(c, access)?,
++        DEV_MESH => crate::mesh::open(c, mode)?,
+         // Topen over the session (devmnt gets the FULL mode — it
+         // masks the wire byte itself, OTRUNC included for the server to
+         // refuse).
+@@ -813,6 +880,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+         DEV_CAP => crate::devcap::stat(c, sb),
+         DEV_SSL => crate::devssl::stat(c, sb),
+         DEV_SD => crate::devsd::stat(c, sb),
++        DEV_MESH => crate::mesh::stat(c, sb),
+         // Tstat over the session (settime's stat of the /tmp mount).
+         DEV_MNT => crate::devmnt::stat(c, sb),
+         _ => Err("namec: chan with unknown device index"),
 diff --git a/port/src/pgrp.rs b/port/src/pgrp.rs
 index ca911c5f..a8d57b18 100644
 --- a/port/src/pgrp.rs

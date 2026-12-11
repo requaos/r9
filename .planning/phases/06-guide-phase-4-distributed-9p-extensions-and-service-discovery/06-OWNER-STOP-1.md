@@ -21,7 +21,7 @@ open blocker.
 | 06-05 | `DIST-14` Part B | factotum `proto=noise_ik`, `mesh_ca`/`mesh_id`/`mesh_peer`/`mesh_crl`, cert/CRL verification with hot reload, `domctl`. `DIST-14` ticked. |
 | 06-06 | `DIST-15` Part A | `port/src/exportfs.rs` (`ServerBootstrapDriver` with `msize/version/epoch[2]`, full-frame `H_0`, `FactotumRpcChan` Noise completion, `ExportSession`, O(1) `verify_active_cap_entry`, listener seam); `devmnt` `ClientBootstrapDriver`, `DEV_IP` fversion, callback queue, `poll_sessions` on both arch ticks. |
 | 06-07 | `DIST-07` | `port/src/legacy_9p.rs` four cleartext dialects over two pre-allocated bounce frames (zeroize + `CLFLUSHOPT`/`CLFLUSH`+`MFENCE` / `DC CIVAC`+`DSB ISH`); `Chan::untrusted_wire` refused at walk/open/bind/mount/inherit under bit 18; factotum takes `RFNOLEGACY`; N10 recorded. Ticked. |
-| 06-08 | `DIST-15` Part B | **Blocked** (section 3). |
+| 06-08 | `DIST-15` Part B | **Option 1 implemented, gate RED** (section 3): `#m` listener/dialer, slirp venue, TCP fixes; Node A hangs before the plain `Rwrite`. |
 
 **Requirements status:** `DIST-07`, `DIST-13`, `DIST-14` ticked;
 `DIST-15` Part A built, Part B blocked; `USER-05` remains ticked.
@@ -31,21 +31,12 @@ open blocker.
 `06-WAVE-1-PORT-DIFF.patch` is `git diff 8ea8c29a..HEAD -- port/src/`:
 
 ```
-port/src/chan.rs           |  67 ++++-
-port/src/chan/tlv.rs       | 152 +++++++----
-port/src/chan/transport.rs | 633 +++++++++++++++++++++++++++++--------------
-port/src/chan/wire.rs      | 194 ++++++++++++++++--
-port/src/dat.rs            |   8 +
-port/src/devmnt.rs         | 160 +++++++++++++++-
-port/src/exportfs.rs       | 445 +++++++++++++++++++++++++++++++
-port/src/fdgrp.rs          |   6 +
-port/src/fid.rs            |  51 ++----
-port/src/legacy_9p.rs      | 328 +++++++++++++++++++++++++++++++
-port/src/lib.rs            |   2 +
-port/src/namec.rs          |  62 +++++++-
-port/src/pgrp.rs           |   3 +
-13 files changed, 1814 insertions(+), 297 deletions(-)
+17 files changed, 2541 insertions(+), 335 deletions(-)
 ```
+
+The new files are `exportfs.rs`, `legacy_9p.rs` and `mesh.rs`; the
+largest deltas are `chan/transport.rs`, `chan/wire.rs`, `devmnt.rs`,
+`exportfs.rs`, `mesh.rs` and `devip/proto.rs`.
 
 Every new Phase 6 `port/` module is `#![forbid(unsafe_code)]`
 (`exportfs.rs`, `legacy_9p.rs`).  No fifth unsafe floor was added.
@@ -57,38 +48,34 @@ recorded in `UNSAFE-AUDIT.md`.
 
 ## 3. Open blocker — `DIST-15` Part B / 06-08
 
-The two-VM gate needs a Node A that accepts `9P2000.aead` on TCP 564
-and a Node B `devmnt` that finishes the AEAD handshake over a TCP fd.
-Neither exists: 06-06 deferred the in-kernel listener adapter and the
-live TCP/AEAD mount path to 06-08, and that half was not built.  The
-responder core, the client bootstrap driver and the `ConnectionListener`
-seam are present; the adapter and mount wiring are the gap.
+The owner chose option 1, and the missing half is now built:
+`port/src/mesh.rs` (`#m` export/mount), the shared sealed client, the
+fid-aware `ExportVfs::walk`, the D-05 epoch tail in
+`negotiate_dialect`, and the devip pre-established read fix.  On this
+Mac's aarch64 TCG venue (slirp two-guest), Node A announces, accepts
+Node B's connection and completes `Tversion`/`Tauth`/`Twrite`; it then
+**hangs before the `Rwrite` reply**, so Node B's read sees EOF.  The
+same three messages pass in `port/tests/aead_exportfs.rs` over the
+in-memory link.
 
-No two-VM harness scripts, flake apps or CI jobs were committed,
-because they would fail at Node A's first service stage and red
-`main`/CI.  `06-08-RED.log` records the topology and asks for one of
-three landing orders:
-
-1. authorize the missing half as 06-08's implementation (touches
-   `port/src/{exportfs,devmnt,devip,aead_loop}.rs` and the arch mount
-   paths);
-2. move the missing half to a dedicated plan before 06-09; or
-3. keep the host-pinned evidence and defer live two-VM to the phase's
-   closing plan, proceeding to Wave 2.
+No two-VM harness app or CI job is committed while it would red
+`main`/CI.  `06-08-RED.log` records the exact point and the venue.
+`DIST-15` Part B remains open; the next move is to find the live-context
+block in the TWRITE arm (or to direct a different landing order).
 
 ## 4. Evidence at this stop
 
 | Check | Result |
 |---|---|
-| `cargo xtask test` | 1,962 passed, 0 failed, 4 ignored — twice |
-| `cargo xtask test-9p` | 24 legs / 346 tests — twice |
-| `cargo xtask check` / `clippy` | rc=0 — twice; both arch clippy legs rc=0 |
+| `cargo xtask test` | 1,962 passed, 0 failed, 4 ignored (twice on 06-07; again on the option-1 tip) |
+| `cargo xtask test-9p` | 24 legs / 346 tests (twice on 06-07; again on the tip) |
+| `cargo xtask check` / `clippy` | rc=0 (twice on 06-07; again on the tip) |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | `cargo xtask std --arch {aarch64,x86-64} --program factotumtest` | rc=0 |
 | `boot-r9-smoke` | ALL STAGES PASS |
 | `boot-r9-std-a64` | ALL STAGES PASS, `factotumtest: PASS 12 checks` |
 | `boot-r9-legacy-9p-x64` | committed; x86_64-Linux venue, unrun here |
-| two-VM gate | not written; blocked |
+| two-VM gate | not written; RED at the plain `Twrite` |
 
 The q35/x86_64 live gates remain CI/Linux-host tasks (the established
 venue rule); this host ran the aarch64 live gates.
@@ -98,8 +85,8 @@ venue rule); this host ran the aarch64 live gates.
 - The cumulative `port/src` diff in `06-WAVE-1-PORT-DIFF.patch`.
 - The Wave 1 requirement ticks (`DIST-07`, `DIST-13`, `DIST-14`) and
   `DIST-15`'s partial state.
-- One of the three landing orders for the missing listener/AEAD mount
-  half before Wave 2.
+- Direction on the residual plain-`Twrite` hang before Wave 2 (the
+  option-1 code is committed at `8cf7f79c`, not pushed).
 
 **Work is paused here.  No Wave 2 plan has started, and nothing has
 been pushed.**
