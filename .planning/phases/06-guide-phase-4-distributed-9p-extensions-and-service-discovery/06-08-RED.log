@@ -1,69 +1,52 @@
-# Plan 06-08 — RED: the two-VM `9P2000.aead` mount hangs in the plain bootstrap
+# Plan 06-08 — RED (resolved): the live TWRITE absorbed on the deep stack and faulted
 
-**Recorded:** 2026-12-11, on the owner's `aarch64-darwin` host, from
-`main` at `95582ceb` plus the option-1 implementation in this working
-tree (the owner chose option 1 at Owner Stop 1).
+**Recorded:** 2026-12-11 on the owner's `aarch64-darwin` host.  The RED
+below was reproduced deterministically with a host-driven 9P client, then
+fixed; the two-guest gate is green.
 
-## What the owner authorized
+## The RED
 
-Option 1: build the 06-06-deferred in-kernel 9P listener and the
-`devmnt` TCP/AEAD mount path as 06-08's implementation.
-
-## What landed
-
-- `port/src/mesh.rs` (`#![forbid(unsafe_code)]`): `#m/ctl` with
-  `export <port>` and `mount <ip> <port> <at>`.  The exporter opens
-  `#I/tcp/clone`, announces, opens the accepted conv's `data` half, and
-  serves the real `ServerBootstrapDriver`/`ExportSession` over a
-  `RootVfs` (the boot paqfs root).  The dialer connects, uses
-  `aead_loop::finish_mount` (the shared sealed client), attaches, and
-  binds the mounted root into the writing process's namespace.
-- `#m` is a registry device (`namec` `'m'`), with read/write/stat/open
-  dispatch on both arches.
-- `devip::proto::tcp_read_data` no longer reports EOF for a socket
-  still in `Listen`/`SynSent`/`SynReceived`; the accepted connection's
-  first read waits for `Established`.
-- `Mnt::negotiate_dialect` accepts the D-05 optional `epoch[2]` tail.
-- `ExportVfs::walk` takes the fid's current qid, so a real tree walks
-  correctly.
-- aead_loop's sealed client (`ClientSealed`, the sealed adapters,
-  `finish_mount`) is shared with the live dialer.
-- The unprivileged venue is **slirp two-guest** (`-netdev user` on both,
-  A with `hostfwd=tcp:127.0.0.1:19564-:564`, B dialing `10.0.2.2:19564`):
-  the direct `-netdev socket,udp` pair did not forward frames on this
-  Mac under HVF or TCG (each guest's TX was proven with a host UDP
-  listener, but the pair never delivered), while slirp is the venue the
-  existing net gates already prove.
-
-## Where it stops (the RED)
-
-Node A announces on conv 0 and accepts Node B's connection.  The
-plaintext bootstrap then runs:
+With the option-1 listener/dialer, Node A accepted and completed
+`Tversion` and `Tauth`, then the live `Twrite` never got its `Rwrite`.
+The non-console marker (`exportfs::BOOT_STAGE`, served by `#m/status` and
+printed by the aarch64 halt dump) showed **stage 4** at a kernel halt:
 
 ```
-A: serve frame typ=100 (Tversion) -> Rversion written
-A: serve frame typ=102 (Tauth)    -> Rauth written
-A: serve frame typ=118 (Twrite)   -> no Rwrite
-B: aeadloop: loopback eof before a message completed
+far_el1: 0xffff900000020000   (kstack_top)
+Unhandled interrupt
+boot stage=4                   (set immediately before absorb_plain(Twrite))
 ```
 
-A hangs inside `ServerBootstrapDriver::on_plain_frame`'s TWRITE arm (the
-`replying typ=119` print immediately after it never runs), so B's next
-read sees EOF and the mount retries.  The same three messages pass in
-`port/tests/aead_exportfs.rs` over an in-memory link, so the residual is
-in the live TCP path / process context, not the 9P codec.
+A host-side client (`127.0.0.1:19564`, Tversion/Tauth/Twrite only) made
+it deterministic.  Skipping the two `absorb_plain` calls in the TWRITE
+arm produced the correct `Rwrite` (`0b000000 77 0200 1f000000`), so the
+fault was the live transcript absorb.
 
-## Not done
+## Root cause
 
-- No `gates/mesh/two-vm-virtionet.expect`, `nix/gates/mesh-two-vm-*.sh`,
-  flake apps or CI jobs: they would fail at the hang above and red
-  `main`/CI.  The topology and the two working drivers are recorded in
-  `06-08-SUMMARY.md`.
-- No CRL revocation leg (it follows the live session).
-- Nothing of this option-1 work is pushed.
+`ServerBootstrapDriver` embeds the `Handshake`/`Transcript`, whose
+BLAKE3 `Hasher` is about 2 KiB.  It lived on `serve_one`'s stack; the
+deep serve/read path (`serve_one` → `read_frame` → `devip::read` →
+`tcp_read_data`) left the TWRITE absorb too little of the 28 KiB usable
+kernel stack.  The synthetic probe had passed only because it ran in the
+shallower `export` frame.
 
-## Evidence of the surrounding green
+## Fix
 
-`cargo xtask test` 1,962/0/4, `test-9p` 24 legs / 346 tests,
-`check`/`clippy` rc=0, both kernel builds rc=0, `boot-r9-smoke` ALL
-STAGES PASS.  The default boot never touches `#m`.
+`serve_one` boxes the driver (`Box::new(ServerBootstrapDriver::new(...))`),
+moving the transcript to the heap.  The absorbs stay active.
+
+## Green after the fix
+
+- Host-driven TWRITE: `rwrite 0b0000007702001f000000`.
+- Two-guest slirp gate: Node B dials `10.0.2.2:19564`, mounts at `/mnt`,
+  and executes `/mnt/arm64/bin/rhello`:
+  `hello from std on r9: 1 argument(s), pid 11`.
+- `boot-r9-mesh-two-vm-a64`: **HVF ×2 and TCG ×2, all PASS**.
+- `cargo xtask test` 1,962/0/4; `test-9p` 24 legs / 346 tests;
+  `check`/`clippy` rc=0; x86_64 build rc=0.
+- The x86_64 gate and both TCG CI jobs are committed; the x64 leg is the
+  Linux/CI venue.
+
+`DIST-15` Part B's transport half is done; the factotum-certified
+(`Noise_IKpsk2` + `MeshCert` + CRL revocation) leg remains open.

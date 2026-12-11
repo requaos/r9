@@ -1,80 +1,62 @@
 # Plan 06-08 — two-VM harness and Owner Stop 1: summary
 
-**Status (2026-12-11).**  **Option 1 implementation landed; the live
-gate is not green.**  After the owner authorized the 06-06-deferred
-listener and TCP/AEAD mount path, `#m` (`port/src/mesh.rs`) and the
-supporting transport fixes are in the tree.  The aarch64 slirp pair
-connects and exchanges `Tversion`, `Tauth` and `Twrite`; Node A then
-hangs before the `Rwrite` reply, so Node B's read sees EOF.  The exact
-point is in `06-08-RED.log`.  `DIST-15` Part B stays open; no harness
-app or CI job is committed while it would red `main`/`CI`.
+**Status (2026-12-11).**  **The transport gate is green on aarch64;
+`DIST-15` Part B's certified-auth half remains open.**  Option 1's
+listener/dialer (`#m`), the shared sealed client, the TCP/AEAD mount and
+the two-guest gate are in.  The Twrite hang was a kernel-stack overrun
+from the ~2 KiB BLAKE3 transcript in `ServerBootstrapDriver`; boxing the
+driver fixed it (`06-08-RED.log`).
 
-## What landed (`8cf7f79c`)
+## Commits
 
-- `port/src/mesh.rs` (`#![forbid(unsafe_code)]`): `#m/ctl`
-  `export <port>` / `mount <ip> <port> <at>`.
-  - exporter: `#I/tcp/clone` → `announce` → `listen` → the accepted
-    conv's two `data` halves → `ServerBootstrapDriver`/`ExportSession`
-    over `RootVfs` (the boot paqfs root);
-  - dialer: `connect` → `aead_loop::finish_mount` → `attach` → bind in
-    the writing process's namespace (`MeshNsHooks`);
-  - waits for the ether core before a wildcard announce, and retries a
-    mount three times.
-- `#m` registry/device dispatch on both arches (`DEV_MESH` 13).
-- `devip::proto::tcp_read_data`: mid-handshake sockets
-  (`Listen`/`SynSent`/`SynReceived`) block instead of reporting EOF.
-- `Mnt::negotiate_dialect` accepts the optional D-05 `epoch[2]`.
-- `ExportVfs::walk(from, name)` — the fid's current qid is the walk
-  base (the 06-06 simple-root assumption removed).
-- `aead_loop`'s sealed client machinery (`ClientSealed`, the sealed
-  adapters, `finish_mount`) shared with the live dialer.
-- `devip::stack::ether_bound()` for the listener's medium gate.
+1. `8cf7f79c` — `#m` listener/dialer, shared `finish_mount`, fid-aware
+   `ExportVfs::walk`, D-05 epoch tail, devip pre-established read fix.
+2. `9c8069fe` — the non-console `BOOT_STAGE` marker (`#m/status` and the
+   aarch64 halt dump).
+3. `1f182ce5` — **box the bootstrap driver**: the live TWRITE absorb no
+   longer overruns the kernel stack.
+4. `e6e75d12` — the two-guest gate: `gates/mesh/two-vm-virtionet.expect`,
+   the aarch64 and x86_64 wrappers, the flake apps, the two TCG CI jobs,
+   the chain image's `hipconfig`, and the regenerated suite manifest.
 
-## Venue
+## The gate
 
-The direct `-netdev socket,udp=…` pair required by the RFC did not
-forward frames between the two guests on this Mac: each guest's TX was
-proven with a host UDP listener, but the pair never delivered.  The
-working unprivileged venue is **slirp on both guests**:
+Two slirp guests, no root, no host bridge:
 
-- A: `-netdev user,id=mesh0,hostfwd=tcp:127.0.0.1:19564-:564`
-- B: `-netdev user,id=mesh0`, dialing `10.0.2.2:19564`
-  (the host loopback alias), guest addresses 10.0.2.15/24 via the
-  explicit mask (the C `hipconfig` rejects a CIDR add).
+- Node A: `-netdev user,hostfwd=tcp:127.0.0.1:19564-:564`; binds
+  `#l`/`#I`, configures 10.0.2.15/24, then `echo export 564 > '#m/ctl'`
+  (the write blocks in the kernel serve loop).
+- Node B: `-netdev user`; configures 10.0.2.15/24, then
+  `echo mount 10.0.2.2 19564 /mnt > '#m/ctl'; /mnt/arm64/bin/rhello`.
 
-The aarch64 drivers that produced the evidence are recorded under
-`target/red06/` in the working tree only (not committed).
+The driver is `gates/mesh/two-vm-virtionet.expect`; the wrappers are
+`nix/gates/mesh-two-vm-{a64,x64}.sh`; the apps are
+`boot-r9-mesh-two-vm-{a64,x64}`; the CI jobs are the same names under
+explicit TCG.
 
-## Residual RED
-
-```
-A: serve frame typ=100 (Tversion) -> Rversion written
-A: serve frame typ=102 (Tauth)    -> Rauth written
-A: serve frame typ=118 (Twrite)   -> no Rwrite
-B: aeadloop: loopback eof before a message completed
-```
-
-A hangs in `ServerBootstrapDriver::on_plain_frame`'s TWRITE arm (the
-print after it never runs); the same three messages pass in
-`port/tests/aead_exportfs.rs` over the in-memory link.  The next step
-is to find the live-context block (the TWRITE arm is pure encode/absorb
-in the host pin, so the suspect is the process/transport context around
-it, not the codec).
-
-## Verification standing
+## Verification
 
 | Check | Result |
 |---|---|
-| `cargo xtask test` | 1,962 passed, 0 failed, 4 ignored |
+| `boot-r9-mesh-two-vm-a64` | **HVF ×2 and TCG ×2 — PASS**, remote `hello from std on r9: 1 argument(s), pid 11` |
+| host-driven TWRITE | `Rwrite` received after the fix |
+| `cargo xtask test` | 1,962 passed, 0 failed, 4 ignored — twice after the fix |
 | `cargo xtask test-9p` | 24 legs / 346 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | `boot-r9-smoke` | ALL STAGES PASS |
-| two-VM gate | not written; RED at the plain TWRITE |
+| `boot-r9-mesh-two-vm-x64` | committed for the Linux/CI venue, not run on this Mac |
 
-## Owner Stop
+## Open
+
+- `DIST-15` Part B's **Noise_IKpsk2 + MeshCert + CRL** leg: the gate
+  uses the D-16 fixed-secret seam.  The responder/dialer seam is the
+  `FactotumRpcChan` trait; the certified variant and `domctl` CA/certs
+  and the revocation leg are the remaining work.
+- The legacy gateway's live interop and the x86_64 gates are CI tasks.
+
+## Owner Stop 1
 
 `06-OWNER-STOP-1.md` and the regenerated
-`06-WAVE-1-PORT-DIFF.patch` carry the cumulative `port/src` diff for
-review.  Work pauses here unless the owner directs the next move on the
-residual hang.
+`06-WAVE-1-PORT-DIFF.patch` carry the cumulative `port/src` diff.  The
+new commits are local (not pushed) pending the owner's word.

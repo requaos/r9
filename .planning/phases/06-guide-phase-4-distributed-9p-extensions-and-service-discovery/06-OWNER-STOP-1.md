@@ -21,7 +21,7 @@ open blocker.
 | 06-05 | `DIST-14` Part B | factotum `proto=noise_ik`, `mesh_ca`/`mesh_id`/`mesh_peer`/`mesh_crl`, cert/CRL verification with hot reload, `domctl`. `DIST-14` ticked. |
 | 06-06 | `DIST-15` Part A | `port/src/exportfs.rs` (`ServerBootstrapDriver` with `msize/version/epoch[2]`, full-frame `H_0`, `FactotumRpcChan` Noise completion, `ExportSession`, O(1) `verify_active_cap_entry`, listener seam); `devmnt` `ClientBootstrapDriver`, `DEV_IP` fversion, callback queue, `poll_sessions` on both arch ticks. |
 | 06-07 | `DIST-07` | `port/src/legacy_9p.rs` four cleartext dialects over two pre-allocated bounce frames (zeroize + `CLFLUSHOPT`/`CLFLUSH`+`MFENCE` / `DC CIVAC`+`DSB ISH`); `Chan::untrusted_wire` refused at walk/open/bind/mount/inherit under bit 18; factotum takes `RFNOLEGACY`; N10 recorded. Ticked. |
-| 06-08 | `DIST-15` Part B | **Option 1 implemented, gate RED** (section 3): `#m` listener/dialer, slirp venue, TCP fixes; Node A hangs before the plain `Rwrite`. |
+| 06-08 | `DIST-15` Part B | **Transport half GREEN**: `#m` listener/dialer, slirp two-guest gate, sealed mount and remote ELF64 exec (a64 HVF ×2 / TCG ×2); the certified `Noise_IKpsk2`+`MeshCert`+CRL leg remains open. |
 
 **Requirements status:** `DIST-07`, `DIST-13`, `DIST-14` ticked;
 `DIST-15` Part A built, Part B blocked; `USER-05` remains ticked.
@@ -31,7 +31,7 @@ open blocker.
 `06-WAVE-1-PORT-DIFF.patch` is `git diff 8ea8c29a..HEAD -- port/src/`:
 
 ```
-17 files changed, 2541 insertions(+), 335 deletions(-)
+17 files changed, 2600+ insertions(+), 335 deletions(-)
 ```
 
 The new files are `exportfs.rs`, `legacy_9p.rs` and `mesh.rs`; the
@@ -48,20 +48,18 @@ recorded in `UNSAFE-AUDIT.md`.
 
 ## 3. Open blocker — `DIST-15` Part B / 06-08
 
-The owner chose option 1, and the missing half is now built:
+The owner chose option 1, and the missing half is built:
 `port/src/mesh.rs` (`#m` export/mount), the shared sealed client, the
 fid-aware `ExportVfs::walk`, the D-05 epoch tail in
-`negotiate_dialect`, and the devip pre-established read fix.  On this
-Mac's aarch64 TCG venue (slirp two-guest), Node A announces, accepts
-Node B's connection and completes `Tversion`/`Tauth`/`Twrite`; it then
-**hangs before the `Rwrite` reply**, so Node B's read sees EOF.  The
-same three messages pass in `port/tests/aead_exportfs.rs` over the
-in-memory link.
+`negotiate_dialect`, and the devip pre-established read fix.
 
-No two-VM harness app or CI job is committed while it would red
-`main`/CI.  `06-08-RED.log` records the exact point and the venue.
-`DIST-15` Part B remains open; the next move is to find the live-context
-block in the TWRITE arm (or to direct a different landing order).
+The live TWRITE fault was the ~2 KiB BLAKE3 transcript in
+`ServerBootstrapDriver` overrunning the deep serve stack; boxing the
+driver fixed it (`06-08-RED.log` has the stage-4 halt and the
+host-driven reproduction).  The slirp two-guest gate now mounts and
+executes the remote ELF64 on aarch64 (HVF ×2, TCG ×2).  The
+`Noise_IKpsk2`/`MeshCert`/CRL certified variant remains open; the gate
+uses the D-16 seam.
 
 ## 4. Evidence at this stop
 
@@ -75,7 +73,8 @@ block in the TWRITE arm (or to direct a different landing order).
 | `boot-r9-smoke` | ALL STAGES PASS |
 | `boot-r9-std-a64` | ALL STAGES PASS, `factotumtest: PASS 12 checks` |
 | `boot-r9-legacy-9p-x64` | committed; x86_64-Linux venue, unrun here |
-| two-VM gate | not written; RED at the plain `Twrite` |
+| `boot-r9-mesh-two-vm-a64` | **HVF ×2 + TCG ×2 PASS**, remote `hello from std on r9` |
+| `boot-r9-mesh-two-vm-x64` | committed; Linux/CI venue, unrun here |
 
 The q35/x86_64 live gates remain CI/Linux-host tasks (the established
 venue rule); this host ran the aarch64 live gates.
@@ -85,8 +84,9 @@ venue rule); this host ran the aarch64 live gates.
 - The cumulative `port/src` diff in `06-WAVE-1-PORT-DIFF.patch`.
 - The Wave 1 requirement ticks (`DIST-07`, `DIST-13`, `DIST-14`) and
   `DIST-15`'s partial state.
-- Direction on the residual plain-`Twrite` hang before Wave 2 (the
-  option-1 code is committed at `8cf7f79c`, not pushed).
+- Direction on the certified (`Noise_IKpsk2` + `MeshCert` + CRL) leg
+  versus starting Wave 2; the transport commits are local
+  (`8cf7f79c`…`e6e75d12`), not pushed.
 
 **Work is paused here.  No Wave 2 plan has started, and nothing has
 been pushed.**

@@ -2235,10 +2235,10 @@ index e2533976..197254e9 100644
 +}
 diff --git a/port/src/exportfs.rs b/port/src/exportfs.rs
 new file mode 100644
-index 00000000..0b69a060
+index 00000000..a6427936
 --- /dev/null
 +++ b/port/src/exportfs.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,472 @@
 +//! exportfs — the real `9P2000.aead` responder (DIST-15 Part A,
 +//! `docs/factotum-mesh-bringup.md` §§10–11).
 +//!
@@ -2267,6 +2267,21 @@ index 00000000..0b69a060
 +use crate::devmnt::{FactotumRpcChan, MntAuthError};
 +use crate::chan::wire::{self, Unverified};
 +use crate::dat::Qid;
++
++/// A non-console boot-stage marker (plan 06-08's live Twrite hunt): the
++/// live kernel cannot print once the console path is suspect, so each
++/// bootstrap step publishes a number that `#m/status` serves.
++pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
++    core::sync::atomic::AtomicU8::new(0);
++
++/// The current boot stage.
++pub fn boot_stage() -> u8 {
++    BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed)
++}
++
++pub(crate) fn stage(n: u8) {
++    BOOT_STAGE.store(n, core::sync::atomic::Ordering::Relaxed);
++}
 +
 +/// The responder's dialect decision after `Tversion` (D-08).
 +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2385,6 +2400,7 @@ index 00000000..0b69a060
 +        }
 +        let typ = frame[4];
 +        let tag = u16::from_le_bytes([frame[5], frame[6]]);
++        stage(1);
 +        match typ {
 +            wire::TVERSION => {
 +                let Msg::Tversion { msize, version } =
@@ -2420,26 +2436,34 @@ index 00000000..0b69a060
 +                Ok((reply, None, None))
 +            }
 +            wire::TWRITE => {
++                stage(2);
 +                let Msg::Twrite { data, .. } =
 +                    msg::decode_body(typ, &frame[7..]).map_err(|_| MntAuthError::Protocol)?
 +                else {
 +                    return Err(MntAuthError::Protocol);
 +                };
++                stage(3);
 +                let reply = plain_frame(
 +                    wire::RWRITE,
 +                    tag,
 +                    &msg_body(&Msg::Rwrite { count: data.len() as u32 })?,
 +                );
++                stage(4);
 +                self.handshake.absorb_plain(frame);
++                stage(5);
 +                self.handshake.absorb_plain(&reply);
++                stage(6);
 +                Ok((reply, None, None))
 +            }
 +            wire::TREAD => {
++                stage(7);
 +                let exchange = factotum.rpc(b"read")?;
++                stage(8);
 +                let reply = plain_frame(wire::RREAD, tag, &msg_body(&Msg::Rread { data: exchange })?);
 +                self.handshake.absorb_plain(frame);
 +                self.handshake.absorb_plain(&reply);
 +                let secret = factotum.session_secret()?;
++                stage(9);
 +                let handshake = core::mem::replace(
 +                    &mut self.handshake,
 +                    Handshake::new(Role::Server, TransportConfig::default()),
@@ -3175,10 +3199,10 @@ index 111f8df0..85c1862a 100644
  #[forbid(unsafe_code)]
 diff --git a/port/src/mesh.rs b/port/src/mesh.rs
 new file mode 100644
-index 00000000..aa675a71
+index 00000000..bea6f18e
 --- /dev/null
 +++ b/port/src/mesh.rs
-@@ -0,0 +1,624 @@
+@@ -0,0 +1,635 @@
 +//! mesh — the live two-VM `9P2000.aead` listener and dialer (`DIST-15`
 +//! Part B, `docs/factotum-mesh-bringup.md` §15.B–C).
 +//!
@@ -3306,10 +3330,11 @@ index 00000000..aa675a71
 +        let node = LockNode::new();
 +        let st = STATUS.lock(&node);
 +        format!(
-+            "state={} accepts={} mounts={} last={}\n",
++            "state={} accepts={} mounts={} stage={} last={}\n",
 +            st.state,
 +            st.accepts,
 +            st.mounts,
++            crate::exportfs::boot_stage(),
 +            st.last.as_str()
 +        )
 +    };
@@ -3611,7 +3636,12 @@ index 00000000..aa675a71
 +    mut io_w: Box<dyn MntIo>,
 +    secret: Key,
 +) -> Result<()> {
-+    let mut driver = ServerBootstrapDriver::new(0, crate::chan::transport::TransportConfig::default());
++    // The driver embeds the BLAKE3 transcript (~2 KiB); keep it on the
++    // heap so the deep serve/read path does not exhaust the kstack.
++    let mut driver = alloc::boxed::Box::new(ServerBootstrapDriver::new(
++        0,
++        crate::chan::transport::TransportConfig::default(),
++    ));
 +    let mut vfs = RootVfs::new()?;
 +    let mut factotum =
 +        SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
@@ -3621,20 +3651,25 @@ index 00000000..aa675a71
 +        let (reply, session, _) = driver
 +            .on_plain_frame(&frame, &mut factotum)
 +            .map_err(|_| "mesh: bootstrap refused")?;
++        crate::exportfs::stage(10);
 +        write_frame(&mut *io_w, &reply)?;
++        crate::exportfs::stage(11);
 +        let Some(mut session) = session else { continue };
 +        loop {
 +            let mut packet = match read_frame(&mut *io_r, msize) {
 +                Ok(packet) => packet,
 +                Err(_) => return Ok(()),
 +            };
++            crate::exportfs::stage(12);
 +            let Some(reply) = session
 +                .handle_packet(&mut packet, &mut vfs, 0)
 +                .map_err(|_| "mesh: sealed handler failed")?
 +            else {
 +                return Ok(());
 +            };
++            crate::exportfs::stage(13);
 +            write_frame(&mut *io_w, &reply)?;
++            crate::exportfs::stage(14);
 +        }
 +    }
 +}

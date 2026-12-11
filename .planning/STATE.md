@@ -5,7 +5,7 @@ milestone_name: SMP Scale-Out and Native std
 current_phase: 6
 current_phase_name: Guide Phase 4 - Distributed 9P Extensions and Service Discovery
 status: executing
-stopped_at: Phase 6 Owner Stop 1 — Wave 1 plans 06-02..06-07 done (`DIST-07`/`DIST-13`/`DIST-14` ticked, `DIST-15` Part A built); 06-08 option 1's `#m` listener/dialer landed but the live aarch64 pair hangs before the plain `Rwrite`, so `DIST-15` Part B stays open; waiting for owner direction before Wave 2
+stopped_at: Phase 6 Owner Stop 1 — Wave 1 plans 06-02..06-07 done (`DIST-07`/`DIST-13`/`DIST-14` ticked, `DIST-15` Part A built); 06-08's `#m` two-guest transport gate is green (a64 HVF x2 + TCG x2, sealed mount + remote ELF64), with `DIST-15` Part B's certified Noise/MeshCert/CRL leg still open; waiting for owner direction before Wave 2
 last_updated: "2026-12-11T04:00:00.000Z"
 last_activity: 2026-12-10
 last_activity_desc: Phase 6 Owner Stop 1 prepared — Wave 1 cumulative port/src diff (13 files, +1814/-297); 06-08 blocked on the missing 9P TCP listener/AEAD mount; work paused for owner review, nothing pushed
