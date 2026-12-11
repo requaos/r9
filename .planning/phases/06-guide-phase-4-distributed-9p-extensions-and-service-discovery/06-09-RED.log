@@ -45,9 +45,36 @@ Control made the client's BulkPage open fail.
 - `lane_scheduler_is_o1_priority_with_bulk_starvation_bound`
 - `reclaim_restores_survivors_and_sweeps_unreclaimed`
 
-The full host suite is 1,993 passed / 0 failed / 4 ignored, and
-`test-9p` is 26 legs / 366 tests.  Both kernel builds are rc=0.
+## RED iteration 3 — wiring the integrations
 
-The remaining integration items are recorded in `06-09-SUMMARY.md`:
-the client-side `devmnt` stream sender, the live `poll_sessions` grace
-timer, and wiring the scheduler helper into the real tag queue.
+The three integration seams were then exercised for real, and each one
+failed first:
+
+1. **Client stream sender.**  The first live write looped forever: the
+   server put a page index in `Rstream.chunk_seq`, while the client
+   read the field as the committed byte offset, so the cursor never
+   advanced (`committed=1` after a 4 KiB write).  `chunk_seq` is now the
+   committed byte offset on both servers.
+2. **Sealed padding.**  `pad_client_body` still treated `Tstream` as
+   (fid offset count) with a 16-byte parameter block, so it padded
+   across the `StreamParamBlock`.  The parameter length is 28 bytes
+   (8-byte handle + 20-byte block).
+3. **Egress scheduler.**  The first pin waited for occupancy `0b011`,
+   but Control=0 and BulkPage=2 make the mask `0b101`; the corrected
+   pin holds the writer token, queues BulkPage then Control, and
+   asserts the Control frame is written first.
+4. **Reclaim timer.**  `poll_sessions` had no reclaim arm; the live pin
+   arms a 30 s window on the loopback's real `FidTable`, checks the
+   table is untouched at 30,999 ms, and observes the bulk sweep at
+   31,000 ms.
+
+## GREEN (host + live)
+
+`aead_semantics` runs 8 tests; the `port` lib adds 2 `devmnt` scheduler
+pins and 3 `aead_loop` live pins (stream round-trip, 4 KiB resume, and
+the reclaim grace sweep through `devmnt::poll_sessions`).
+
+The full host suite is 1,997 passed / 0 failed / 4 ignored (twice), and
+`test-9p` is 26 legs / 366 tests (twice).  Both kernel builds are rc=0.
+The fixed aarch64 mesh gate, the QEMU L2 `stream` gate, and the 3-host
+`vde` chain all pass after the changes.
