@@ -97,3 +97,13 @@ venue rule); this host ran the aarch64 live gates.
 
 **Work is paused here.  No Wave 2 plan has started, and nothing has
 been pushed.**
+
+---
+
+## Post-stop note 2 (2026-12-11) — CI venue
+
+The certified gate now also runs on QEMU's `stream` netdev
+(`boot-r9-mesh-two-vm-stream-a64`, explicit TCG in
+`.github/workflows/gates.yml`) — no socket_vmnet daemon, no root, no
+host bridge.  Locally green under HVF and TCG (`f346e7b1`).  The
+owner's `vmnet` app remains the bridged venue.

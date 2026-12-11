@@ -33,6 +33,10 @@ it.  The certified path then exposed a second one in
    `gates/mesh/two-vm-vmnet.expect`, the wrapper, the aarch64-darwin
    flake app, `cargo xtask gate --vmnet`, per-run `domctl` domain/key/feed
    generation, and the a64 wrapper's shellcheck quoting.
+8. `f346e7b1` — **the CI `stream` venue**: the shared L2 driver selects
+   `vmnet|stream`, A/B use QEMU's Unix-socket point-to-point L2 link,
+   the all-systems `boot-r9-mesh-two-vm-stream-a64` app and the
+   `ubuntu-latest` TCG CI job, and `cargo xtask gate --stream`.
 
 ## The gates
 
@@ -72,9 +76,25 @@ the TCP session, so no slirp translation is in the path.
 - The feeds are generated fresh per run by the host `domctl`: CA, both
   X25519 keys/NodeIds, both `MeshCert`s, A's identity relabelled
   `role=server`, and the domain PSK.  No private key is committed.
-- The wrapper is `nix/gates/mesh-two-vm-vmnet-a64.sh`; the app is
+- The wrapper is `nix/gates/mesh-two-vm-l2-a64.sh`; the vmnet app is
   `boot-r9-mesh-two-vm-vmnet-a64` (aarch64-darwin only); the entry point
   is `cargo xtask gate --vmnet --accel hvf`.
+
+### Certified `stream` venue (CI)
+
+CI cannot depend on the owner's `socket_vmnet` daemon.  The same driver
+now takes `R9_MESH_VENUE=stream`:
+
+- Node A: `-netdev stream,id=mesh0,server=on,addr.type=unix,addr.path=<socket>`.
+- Node B: the same with `server=off`.
+- Distinct MACs and the same link-local addresses; the Unix socket is
+  a point-to-point L2 link, so full Ethernet frames flow with no slirp,
+  no root, no bridge and no daemon.
+- The app is `boot-r9-mesh-two-vm-stream-a64` (all systems); the CI job
+  is the same name under explicit TCG; the local entry point is
+  `cargo xtask gate --stream`.
+- The wrapper defaults to `stream`; the owner's app explicitly selects
+  `vmnet`.
 
 ## Verification
 
@@ -82,6 +102,9 @@ the TCP session, so no slirp translation is in the path.
 |---|---|
 | `cargo xtask gate --vmnet --accel hvf` | **PASS** — bridge, factotum Noise exchange, sealed mount, `hello from std on r9: 1 argument(s), pid 36` |
 | `nix run .#boot-r9-mesh-two-vm-vmnet-a64` | **PASS** twice (the direct app run and the xtask wrapper) |
+| `nix run .#boot-r9-mesh-two-vm-stream-a64` (HVF) | **PASS** — `two-vm-l2: PASS (stream)`, pid 36 |
+| `nix run .#boot-r9-mesh-two-vm-stream-a64` (TCG) | **PASS** — the CI-shaped run, pid 36 |
+| `cargo xtask gate --stream --accel hvf` | **PASS** — `GATE PASS stream aarch64` |
 | `boot-r9-mesh-two-vm-a64` (fixed seam, TCG) | **PASS** — remote `hello from std on r9: 1 argument(s), pid 11` |
 | `boot-r9-mesh-two-vm-a64` (fixed seam, HVF ×2) | PASS (earlier green, unchanged) |
 | `cargo test -p port --test aead_exportfs` | 4/4 |
@@ -95,7 +118,8 @@ the TCP session, so no slirp translation is in the path.
 ## Open
 
 - The x86_64 two-guest gate is the Linux/KVM+TCG CI leg; it is not run
-  on this Mac.
+  on this Mac.  The certified aarch64 `stream` job is wired into CI and
+  has been reproduced locally under TCG; GitHub has not run it yet.
 - The live two-VM gate covers the positive `Noise_IKpsk2` + `MeshCert`
   path.  The CRL revocation pin and the in-band re-key threshold are
   host tests (`factotum_noise_ik_discovers_peer_cert_and_enforces_roaring_crl`,
@@ -107,4 +131,5 @@ the TCP session, so no slirp translation is in the path.
 
 `06-OWNER-STOP-1.md` and the regenerated `06-WAVE-1-PORT-DIFF.patch`
 carry the stop-time package.  The wave has since been pushed; the
-certified-vmnet commits are local pending the owner's word.
+certified-venue commits (`b6d1da0f`, `f346e7b1`) are local pending the
+owner's word.

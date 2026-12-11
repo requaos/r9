@@ -103,3 +103,22 @@ RPC itself was not returning the error.
 The positive `Noise_IKpsk2` + `MeshCert` path is live end-to-end on the
 aarch64 `socket_vmnet` bridge.  The CRL revocation and in-band re-key
 criteria remain host pins; the x86_64 gate remains the CI leg.
+
+## CI venue — QEMU stream (2026-12-11, `f346e7b1`)
+
+The owner's bridge needs a `socket_vmnet` daemon, which CI does not
+have.  The driver's second venue uses QEMU's point-to-point L2 stream
+netdev over a Unix socket:
+
+- A: `-netdev stream,id=mesh0,server=on,addr.type=unix,addr.path=<sock>`
+- B: `-netdev stream,id=mesh0,server=off,addr.type=unix,addr.path=<sock>`
+
+The guests keep the distinct MACs and link-local addresses, so ARP and
+IPv4 cross the link without slirp, root, a bridge or a daemon.  The
+wrapper defaults to `stream`; the owner app selects `vmnet`; CI runs
+`boot-r9-mesh-two-vm-stream-a64` under explicit TCG.
+
+Green locally: stream HVF and stream TCG both end in
+`two-vm-l2: PASS (stream)` with the remote ELF64 at pid 36;
+`cargo xtask gate --stream --accel hvf` prints `GATE PASS stream
+aarch64`.  The GitHub job is wired but has not run yet.
