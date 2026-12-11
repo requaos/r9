@@ -31,21 +31,23 @@
 #![allow(dead_code)]
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crypto::key::Key;
+use crypto::lane::MeshLane;
 
 use crate::chan::msg::{self, Msg};
 use crate::chan::transport::{
     Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
-use crate::chan::{self, wire, PAGE_LEN};
+use crate::chan::{self, tlv, wire, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
 use crate::devmnt::{
-    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump,
+    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, StreamCredit,
 };
+use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
 use crate::fid::{FidEntry, FidTable, StatefulHandle};
 use crate::mcslock::{Lock, LockNode};
 use crate::smp::LockRank;
@@ -368,6 +370,78 @@ struct Opened {
     handle: [u8; 8],
 }
 
+/// The loopback server's `ExportVfs`: the deterministic synthetic tree with
+/// a sparse write overlay, so a live stream write is observable through a
+/// later read.
+struct LoopVfs {
+    overlay: BTreeMap<u64, Vec<u8>>,
+}
+
+impl LoopVfs {
+    fn new() -> LoopVfs {
+        LoopVfs { overlay: BTreeMap::new() }
+    }
+
+    fn bytes(&self, path: u64, offset: u64, count: u32) -> Vec<u8> {
+        if path == ROOT_PATH {
+            return directory_bytes(offset, count);
+        }
+        let Some(data) = self.overlay.get(&path) else {
+            return file_bytes(path, offset, count);
+        };
+        let start = (offset as usize).min(data.len());
+        let end = (start + count as usize).min(data.len());
+        data[start..end].to_vec()
+    }
+}
+
+impl ExportVfs for LoopVfs {
+    fn root_qid(&self) -> Qid {
+        qid_for(ROOT_PATH)
+    }
+
+    fn walk(&mut self, from: &Qid, name: &[u8]) -> core::result::Result<Qid, &'static str> {
+        if from.path != ROOT_PATH {
+            return Err("aeadloop: not a directory");
+        }
+        file_index(name)
+            .map(|idx| qid_for(ROOT_PATH + 1 + idx as u64))
+            .ok_or("aeadloop: no such file")
+    }
+
+    fn read(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        count: u32,
+    ) -> core::result::Result<Vec<u8>, &'static str> {
+        Ok(self.bytes(qid.path, offset, count))
+    }
+
+    fn write(
+        &mut self,
+        qid: &Qid,
+        offset: u64,
+        data: &[u8],
+    ) -> core::result::Result<u32, &'static str> {
+        if qid.path == ROOT_PATH {
+            return Err("aeadloop: the root is a directory");
+        }
+        let mut bytes = self
+            .overlay
+            .get(&qid.path)
+            .cloned()
+            .unwrap_or_else(|| file_bytes(qid.path, 0, FILE_LEN as u32));
+        let start = usize::try_from(offset).map_err(|_| "aeadloop: offset")?;
+        if start + data.len() > bytes.len() {
+            bytes.resize(start + data.len(), 0);
+        }
+        bytes[start..start + data.len()].copy_from_slice(data);
+        self.overlay.insert(qid.path, bytes);
+        Ok(data.len() as u32)
+    }
+}
+
 /// The server end of the loopback: the real `FidTable`, the real `Session`,
 /// and the plain-handshake state, all behind one ranked `Lock` (DevTop).
 struct LoopServer {
@@ -378,6 +452,8 @@ struct LoopServer {
     config: TransportConfig,
     table: Arc<FidTable>,
     client_id: u32,
+    vfs: LoopVfs,
+    streams: StreamEngine,
 }
 
 impl LoopServer {
@@ -390,6 +466,8 @@ impl LoopServer {
             config: TransportConfig::default(),
             table,
             client_id,
+            vfs: LoopVfs::new(),
+            streams: StreamEngine::new(MSIZE),
         }
     }
 
@@ -481,8 +559,13 @@ impl LoopServer {
         read_link_exact(&link, false, &mut packet[4..])?;
         let (typ, tag, handle, body) = {
             let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
+            let lane = if packet.len() >= 5 && packet[4] == wire::TSTREAM {
+                MeshLane::BulkPage
+            } else {
+                MeshLane::Control
+            };
             let verified = session
-                .receive(&mut packet, NOW)
+                .receive_lane(&mut packet, NOW, lane)
                 .map_err(|_| "aeadloop: server receive failed")?;
             let header = *verified.header();
             (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
@@ -496,6 +579,32 @@ impl LoopServer {
     }
 
     fn serve(&mut self, opened: Opened) -> Result<()> {
+        if let Msg::Tstream {
+            fid_handle,
+            stream_id,
+            flags,
+            offset,
+            count,
+            data,
+        } = &opened.msg
+        {
+            let source = match self.resolve(&opened.handle) {
+                Ok(source) => source,
+                Err(_) => return self.rerror(opened.tag),
+            };
+            let message = Msg::Tstream {
+                fid_handle: *fid_handle,
+                stream_id: *stream_id,
+                flags: *flags,
+                offset: *offset,
+                count: *count,
+                data: data.clone(),
+            };
+            return match self.streams.serve(&message, qid_for(source.qid_path), &mut self.vfs) {
+                Ok(reply) => self.reply_stream(opened.tag, *stream_id, reply),
+                Err(_) => self.rerror(opened.tag),
+            };
+        }
         match opened.msg {
             Msg::Tattach { fid, .. } => {
                 let fresh = self
@@ -605,6 +714,30 @@ impl LoopServer {
         }
     }
 
+    /// Seal one `Rstream` on the BulkPage lane with its credit window in
+    /// `EXT_STREAM_PRIO` (the same shape the export session emits).
+    fn reply_stream(&mut self, tag: u16, stream_id: u32, reply: StreamReply) -> Result<()> {
+        let credit = reply.credit;
+        let message = Msg::Rstream {
+            stream_id,
+            chunk_seq: reply.committed,
+            data: reply.data,
+        };
+        let body = encoded_body(&message)?;
+        let exts = crate::chan::tlv::Exts {
+            stream_prio: Some((2u32 << 30) | credit),
+            ..crate::chan::tlv::Exts::default()
+        };
+        let packet = {
+            let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
+            session
+                .seal_lane(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, NOW)
+                .map_err(|_| "aeadloop: server stream seal failed")?
+        };
+        self.link.push(false, &packet);
+        Ok(())
+    }
+
     fn rerror(&mut self, tag: u16) -> Result<()> {
         self.reply(
             tag,
@@ -677,6 +810,7 @@ pub(crate) struct ClientSealed {
     raw_r: Arc<Lock<Box<dyn MntIo>>>,
     exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
     plain: Lock<VecDeque<u8>>,
+    stream_credit: Lock<BTreeMap<u32, u32>>,
 }
 
 impl ClientSealed {
@@ -694,6 +828,7 @@ impl ClientSealed {
             raw_r,
             exchange: Lock::new("aeadloop-client-exchange", exchange),
             plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
+            stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
         }
     }
 
@@ -727,6 +862,18 @@ impl ClientSealed {
         } else {
             guard.push((fid, handle));
         }
+    }
+
+    /// Record the `EXT_STREAM_PRIO` window an `Rstream` reply advertised.
+    fn record_credit(&self, typ: u8, body: &[u8], ext_mask: u16, tlvs: &[u8]) {
+        if typ != wire::RSTREAM || body.len() < 4 {
+            return;
+        }
+        let Ok(exts) = tlv::parse(ext_mask, tlvs) else { return };
+        let Some(prio) = exts.stream_prio else { return };
+        let stream_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let node = LockNode::new();
+        self.stream_credit.lock(&node).insert(stream_id, prio & 0x3fff_ffff);
     }
 
     /// Reconstruct the plaintext frame a base `Mnt` expects and record a
@@ -764,8 +911,13 @@ impl ClientSealed {
             let mut packet = alloc::vec![0u8; len];
             packet[..4].copy_from_slice(&prefix);
             read_exact(io, &mut packet[4..])?;
-            let (typ, tag, handle, body) = {
-                let verified = match session.receive(&mut packet, NOW) {
+            let (typ, tag, handle, body, ext_mask, tlvs) = {
+                let lane = if packet.len() >= 5 && packet[4] == wire::RSTREAM {
+                    MeshLane::BulkPage
+                } else {
+                    MeshLane::Control
+                };
+                let verified = match session.receive_lane(&mut packet, NOW, lane) {
                     Ok(verified) => verified,
                     Err(_) => {
                         crate::println!("mesh: rekey client receive failed len={len}");
@@ -773,8 +925,16 @@ impl ClientSealed {
                     }
                 };
                 let header = *verified.header();
-                (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
+                (
+                    header.typ,
+                    header.tag,
+                    header.fid_handle,
+                    verified.body().to_vec(),
+                    header.ext_mask,
+                    verified.tlvs().to_vec(),
+                )
             };
+            self.record_credit(typ, &body, ext_mask, &tlvs);
             let message = msg::decode_body(typ, &body)?;
             if is_rekey_traffic(tag, &message) {
                 return Ok((tag, message));
@@ -782,6 +942,13 @@ impl ClientSealed {
             let frame = self.absorb_frame(typ, tag, handle, &body)?;
             on_plain(frame);
         }
+    }
+}
+
+impl StreamCredit for ClientSealed {
+    fn credit(&self, stream_id: u32) -> Option<u32> {
+        let node = LockNode::new();
+        self.stream_credit.lock(&node).get(&stream_id).copied()
     }
 }
 
@@ -855,7 +1022,8 @@ fn plain_reply_body(message: &Msg) -> Result<Vec<u8>> {
 fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
     let params_len = match typ {
         wire::TWRITE => 16,
-        wire::TSTREAM => 16,
+        // Tstream: the 8-byte handle slot plus the 20-byte StreamParamBlock.
+        wire::TSTREAM => 28,
         _ => return body.to_vec(),
     };
     if body.len() < params_len {
@@ -897,12 +1065,19 @@ impl MntIo for SealedWriteIo {
             None
         };
         let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
-        let wire_body = pad_client_body(typ, body);
+        let mut wire_body = pad_client_body(typ, body);
+        if typ == wire::TSTREAM && wire_body.len() >= 8 {
+            // The plaintext body carries the client fid in its 8-byte handle
+            // slot; the sealed header carries the server-assigned handle, and
+            // the server mirrors it back in the body for its stream engine.
+            wire_body[0..8].copy_from_slice(&handle);
+        }
         let packet = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
+            let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
             session
-                .seal(typ, tag, handle, &crate::chan::tlv::Exts::default(), &wire_body, NOW)
+                .seal_lane(lane, typ, tag, handle, &crate::chan::tlv::Exts::default(), &wire_body, NOW)
                 .map_err(|_| "aeadloop: client seal failed")?
         };
         if typ == wire::TATTACH {
@@ -956,15 +1131,30 @@ impl SealedReadIo {
             let mut inner = self.inner.lock(&node);
             read_exact(&mut **inner, &mut packet[4..])?;
         }
-        let (typ, tag, handle, body) = {
+        let (typ, tag, handle, body, ext_mask, tlvs) = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
-            let verified = session
-                .receive(&mut packet, NOW)
-                .map_err(|_| "aeadloop: client receive failed")?;
+            let bulk = packet.len() >= 5 && packet[4] == wire::RSTREAM;
+            let verified = if bulk {
+                session
+                    .receive_lane(&mut packet, NOW, MeshLane::BulkPage)
+                    .map_err(|_| "aeadloop: client receive failed")?
+            } else {
+                session
+                    .receive(&mut packet, NOW)
+                    .map_err(|_| "aeadloop: client receive failed")?
+            };
             let header = *verified.header();
-            (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
+            (
+                header.typ,
+                header.tag,
+                header.fid_handle,
+                verified.body().to_vec(),
+                header.ext_mask,
+                verified.tlvs().to_vec(),
+            )
         };
+        self.sealed.record_credit(typ, &body, ext_mask, &tlvs);
         let frame = self.sealed.absorb_frame(typ, tag, handle, &body)?;
         let node = LockNode::new();
         self.sealed.plain.lock(&node).extend(frame);
@@ -1019,6 +1209,12 @@ impl Loopback {
     pub(crate) fn table(&self) -> &Arc<FidTable> {
         &self.table
     }
+
+    /// Arm the post-restart reclaim grace window on the loopback's real
+    /// `FidTable`; `devmnt::poll_sessions` sweeps at the deadline.
+    pub(crate) fn arm_reclaim(&self, now_ms: u64, grace_ms: u64) -> crate::fid::ReclaimWindow {
+        crate::fid::open_reclaim_window(&self.table, now_ms, grace_ms)
+    }
 }
 
 /// Finish a live `9P2000.aead` client mount over any two `MntIo` halves:
@@ -1049,7 +1245,13 @@ fn wrap_sealed(
         inner: Arc::clone(&raw_w),
         sealed: Arc::clone(&sealed),
     });
-    Arc::new(Mnt::sealed_session(sealed_r, sealed_w, msize, Some(sealed)))
+    Arc::new(Mnt::sealed_session(
+        sealed_r,
+        sealed_w,
+        msize,
+        Some(sealed.clone()),
+        Some(sealed),
+    ))
 }
 
 /// gate-only loopback and the two-VM mesh dialer (`port/src/mesh.rs`).
@@ -1316,6 +1518,146 @@ mod tests {
         crate::namec::close_chan(&opened);
         drop(opened);
         reset_global();
+    }
+
+    #[test]
+    fn aead_loop_stream_write_read_and_credit_replenish_use_real_handles() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"), "the switch activates the loopback");
+        let root = attach_root(b"").expect("the active #M attach");
+        let mnt = root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (file_fid, _) = mnt.walk(root_fid, b"data3").expect("walk data3");
+
+        let mut payload = vec![0u8; 3 * 4096];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let id = 0x5151;
+        let credit = mnt
+            .stream_open(file_fid, id, msg::STREAM_OPEN_WRITE)
+            .expect("open data3 for writing");
+        assert_eq!(credit, 8192, "the initial window is the negotiated msize");
+        let written = mnt.stream_write(file_fid, id, 0, &payload).expect("stream write");
+        assert_eq!(written as usize, payload.len(), "all three pages commit");
+        assert_eq!(
+            mnt.stream_committed(file_fid, id),
+            payload.len() as u64,
+            "the committed cursor lands on the last page boundary"
+        );
+        mnt.stream_fin(file_fid, id).expect("finish the write stream");
+
+        let (read_fid, _) = mnt.walk(root_fid, b"data3").expect("walk data3 again");
+        let read_id = 0x5152;
+        mnt.stream_open(read_fid, read_id, msg::STREAM_OPEN_READ)
+            .expect("open data3 for reading");
+        let mut got = Vec::new();
+        for offset in [0u64, 4096, 8192] {
+            let chunk = mnt
+                .stream_read(read_fid, read_id, offset, 4096)
+                .expect("read one page");
+            assert_eq!(chunk.len(), 4096);
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, payload, "the stream round-trips through the real handle");
+        drop(root);
+        reset_global();
+    }
+
+    #[test]
+    fn aead_loop_stream_resumes_at_the_committed_4k_offset() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"), "the switch activates the loopback");
+        let root = attach_root(b"").expect("the active #M attach");
+        let mnt = root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (file_fid, _) = mnt.walk(root_fid, b"data5").expect("walk data5");
+
+        let full: Vec<u8> = (0..(4 * 4096))
+            .map(|i| (i as u8).wrapping_mul(11).wrapping_add(5))
+            .collect();
+        let id = 0x6161;
+        mnt.stream_open(file_fid, id, msg::STREAM_OPEN_WRITE)
+            .expect("open data5");
+        let first = mnt
+            .stream_write(file_fid, id, 0, &full[..2 * 4096])
+            .expect("write the first two pages");
+        assert_eq!(first as usize, 2 * 4096);
+        let committed = mnt.stream_committed(file_fid, id);
+        assert_eq!(committed, 8192, "the first write stops on a 4 KiB boundary");
+
+        // Simulated interruption: re-open at the committed cursor and replay
+        // the whole buffer; the sender must skip the committed pages.
+        mnt.stream_open_at(file_fid, id, msg::STREAM_OPEN_WRITE, committed)
+            .expect("resume at the committed offset");
+        let second = mnt
+            .stream_write(file_fid, id, 0, &full)
+            .expect("replay the buffer from the committed offset");
+        assert_eq!(
+            second as usize,
+            full.len() - 2 * 4096,
+            "only the uncommitted pages are sent"
+        );
+        assert_eq!(mnt.stream_committed(file_fid, id), full.len() as u64);
+        mnt.stream_fin(file_fid, id).expect("finish the resumed stream");
+
+        mnt.stream_open(file_fid, id, msg::STREAM_OPEN_READ)
+            .expect("open data5 for reading");
+        let mut got = Vec::new();
+        for offset in [0u64, 4096, 8192, 12288] {
+            got.extend_from_slice(
+                &mnt.stream_read(file_fid, id, offset, 4096).expect("read one page"),
+            );
+        }
+        assert_eq!(got, full, "no page was duplicated or lost across the resume");
+        drop(root);
+        reset_global();
+    }
+
+    #[test]
+    fn aead_loop_reclaim_grace_window_sweeps_on_the_session_poll() {
+        let _g = global_guard();
+        reset_global();
+        crate::fid::clear_reclaim_watchers_for_test();
+        let mut table = FidTable::synthetic(domain_key(), 1);
+        let h1 = table
+            .alloc(CLIENT_ID, entry(11, ROOT_PATH + 1, 0))
+            .expect("old handle one");
+        let _h2 = table
+            .alloc(CLIENT_ID, entry(12, ROOT_PATH + 2, 0))
+            .expect("old handle two");
+        table.set_epoch(2);
+        let table = Arc::new(table);
+        let loopback = build_with(test_secret(), Arc::clone(&table), CLIENT_ID)
+            .expect("the restarted loopback mounts");
+
+        let token = table.reclaim_token(&h1);
+        let fresh = table.reclaim(CLIENT_ID, &h1, 2, &token).expect("h1 reclaims");
+        let before = table.bitmap_lens(fresh.shard_id).expect("h1's shard");
+        let window = loopback.arm_reclaim(1_000, 30_000);
+        assert_eq!(window.deadline_ms(), 31_000);
+        assert!(window.is_open(30_999));
+
+        crate::devmnt::poll_sessions(30_999);
+        assert_eq!(
+            table.bitmap_lens(fresh.shard_id).expect("h1's shard"),
+            before,
+            "nothing is swept before the deadline"
+        );
+        assert!(table.resolve(CLIENT_ID, &fresh).is_ok());
+
+        crate::devmnt::poll_sessions(31_000);
+        let after = table.bitmap_lens(fresh.shard_id).expect("h1's shard");
+        assert!(after.0 < before.0, "the unreclaimed slot is swept");
+        assert_eq!(after.1, 0, "no reclaimed slot survives the sweep");
+        assert!(
+            table.resolve(CLIENT_ID, &fresh).is_ok(),
+            "the reclaimed handle keeps its payload and new epoch"
+        );
+        assert_eq!(table.reclaim_deadline(), None, "the window closes exactly once");
+        crate::fid::clear_reclaim_watchers_for_test();
     }
 
     #[test]

@@ -76,12 +76,16 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crypto::lane::MeshLane;
+
 use crate::Result;
-use crate::chan::transport::{ExchangeStep, Handshake, Role, Session, SessionExchange};
+use crate::chan::transport::{
+    ExchangeStep, Handshake, LaneScheduler, Role, Session, SessionExchange,
+};
 use crate::dat::{Chan, DEV_IP, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
 use crate::devpipe;
 use crate::errstr::Words;
@@ -95,6 +99,7 @@ use crate::println;
 /// 9P2000 message types (fcall.h — frozen values).
 const TVERSION: u8 = 100;
 const RVERSION: u8 = 101;
+const TAUTH: u8 = 102;
 const TATTACH: u8 = 104;
 const RATTACH: u8 = 105;
 const RERROR: u8 = 107;
@@ -114,6 +119,11 @@ const TREMOVE: u8 = 122;
 const RREMOVE: u8 = 123;
 const TSTAT: u8 = 124;
 const RSTAT: u8 = 125;
+const TCOMPOUND: u8 = 130;
+const TSTREAM: u8 = 132;
+const RSTREAM: u8 = 133;
+const TLEASE_REVOKE: u8 = 134;
+const TRECLAIM: u8 = 136;
 
 /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
 pub const NOTAG: u16 = 0xFFFF;
@@ -164,6 +174,73 @@ fn tmsg(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
     pw16(&mut v, tag);
     v.extend_from_slice(body);
     v
+}
+
+/// Which mesh lane a T-message rides (RFC §3.3): control, metadata, or
+/// page-aligned bulk.
+fn lane_of(typ: u8) -> MeshLane {
+    match typ {
+        TVERSION | TAUTH | 108 /* Tflush */ | TRECLAIM | TLEASE_REVOKE => MeshLane::Control,
+        TREAD | TWRITE | TSTREAM => MeshLane::BulkPage,
+        TCOMPOUND => MeshLane::Metadata,
+        _ => MeshLane::Metadata,
+    }
+}
+
+/// The page unit every stream chunk and resume cursor is aligned to.
+const STREAM_CHUNK: usize = 4096;
+
+/// Encode one `Tstream` body: `fid_handle[8] stream_id[4] offset[8]
+/// count[4] flags[2] reserved[2] data[padded to 4 KiB]`.
+fn stream_body(
+    fid: u32,
+    stream_id: u32,
+    flags: u16,
+    offset: u64,
+    count: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(28 + data.len() + STREAM_CHUNK);
+    body.extend_from_slice(&(fid as u64).to_le_bytes());
+    pw32(&mut body, stream_id);
+    pw64(&mut body, offset);
+    pw32(&mut body, count);
+    pw16(&mut body, flags);
+    pw16(&mut body, 0);
+    body.extend_from_slice(data);
+    let rem = data.len() % STREAM_CHUNK;
+    if rem != 0 {
+        body.resize(body.len() + (STREAM_CHUNK - rem), 0);
+    }
+    body
+}
+
+/// Parse one plaintext `Rstream` reply: stream id, committed cursor, count,
+/// data and the zero padding the sealed codec appends.
+fn parse_stream_reply(reply: &[u8], stream_id: u32) -> Result<(Vec<u8>, u64)> {
+    if reply.len() < 7 || reply[4] != RSTREAM {
+        return Err("devmnt: stream reply is not an Rstream");
+    }
+    let mut cur = RepCur::new(&reply[7..]);
+    let sid = cur.u32()?;
+    if sid != stream_id {
+        return Err("devmnt: stream reply names another stream");
+    }
+    let committed = cur.u64()?;
+    let count = cur.u32()? as usize;
+    if count > cur.remaining() {
+        return Err("devmnt: stream reply count overruns the body");
+    }
+    let data = cur.bytes(count)?.to_vec();
+    let pad = cur.remaining();
+    if pad >= STREAM_CHUNK {
+        return Err("devmnt: stream reply has more than one page of padding");
+    }
+    if cur.bytes(pad)?.iter().any(|&b| b != 0) {
+        return Err("devmnt: stream reply has nonzero padding");
+    }
+    cur.done()?;
+    Ok((data, committed))
 }
 
 /// A checked little-endian cursor for parsing R-messages (the mini
@@ -342,6 +419,22 @@ struct MntAlloc {
     next_tag: u16,
 }
 
+/// One client-side stream's send state: the last granted window and the
+/// last committed byte offset.
+#[derive(Clone, Copy, Debug, Default)]
+struct StreamSend {
+    credit: u32,
+    committed: u64,
+}
+
+/// The sealed adapter's last advertised stream credit, keyed by stream id
+/// (the credit rides `EXT_STREAM_PRIO` on the sealed wire, which the plain
+/// 9P body cannot carry).
+pub trait StreamCredit: Send + Sync {
+    /// The last credit window the receiver advertised for `stream_id`.
+    fn credit(&self, stream_id: u32) -> Option<u32>;
+}
+
 /// A 9P client session (the donor's `Mnt`): one connection's
 /// negotiated state plus the fid/tag allocators and the tag-mux
 /// registry.  Shared by every chan in the mounted tree (and by the
@@ -376,6 +469,14 @@ pub struct Mnt {
     /// eqchanddq) unique per mounted tree even when two servers hand out
     /// colliding qids (19-10 Leg-1's identity keying).
     id: u32,
+    /// Per-stream sender state, keyed by (fid, stream id).
+    streams: Lock<BTreeMap<(u32, u32), StreamSend>>,
+    /// The sealed adapter's credit records (None for a plain mount).
+    stream_credit: Option<Arc<dyn StreamCredit>>,
+    /// The egress queues, one per mesh lane (RFC §6.3.2).
+    pending: [Lock<VecDeque<Vec<u8>>>; MeshLane::COUNT],
+    /// The O(1) occupancy mask over the three lanes.
+    lanes: Lock<LaneScheduler>,
 }
 
 /// The mount-session id sequence — 9k's mntalloc.id.
@@ -505,16 +606,46 @@ impl Mnt {
     /// anyway; this keeps ssl/TCP writes from interleaving record
     /// bodies).
     fn send(&self, msg: &[u8]) -> Result<()> {
+        self.send_lane(lane_of(msg[4]), msg)
+    }
+
+    /// Queue one whole T-message on `lane` and let the O(1) scheduler pick
+    /// the drain order.  Every caller that holds the write token drains all
+    /// queued lanes, so a Control message queued behind a BulkPage frame
+    /// still reaches the wire first.
+    fn send_lane(&self, lane: MeshLane, msg: &[u8]) -> Result<()> {
+        {
+            let node = LockNode::new();
+            self.pending[lane as usize].lock(&node).push_back(msg.to_vec());
+            self.lanes.lock(&node).mark(lane);
+        }
         loop {
             let Some(mut guard) = self.io_w.enter() else {
                 contention_wait()?;
                 continue;
             };
-            let w = guard.0.write_msg(msg)? as usize;
+            self.flush_lanes(&mut guard)?;
+            return Ok(());
+        }
+    }
+
+    /// Drain every marked lane in scheduler order (the write token is held).
+    fn flush_lanes(&self, io: &mut MntIoBox) -> Result<()> {
+        loop {
+            let lane = {
+                let node = LockNode::new();
+                self.lanes.lock(&node).next()
+            };
+            let Some(lane) = lane else { return Ok(()) };
+            let entry = {
+                let node = LockNode::new();
+                self.pending[lane as usize].lock(&node).pop_front()
+            };
+            let Some(msg) = entry else { continue };
+            let w = io.0.write_msg(&msg)? as usize;
             if w != msg.len() {
                 return Err("devmnt: short write on the 9P connection");
             }
-            return Ok(());
         }
     }
 
@@ -789,6 +920,14 @@ impl Mnt {
                 *g += 1;
                 id
             },
+            streams: Lock::new("mnt-streams", BTreeMap::new()),
+            stream_credit: None,
+            pending: [
+                Lock::new("mnt-pending-control", VecDeque::new()),
+                Lock::new("mnt-pending-metadata", VecDeque::new()),
+                Lock::new("mnt-pending-bulk", VecDeque::new()),
+            ],
+            lanes: Lock::new("mnt-lanes", LaneScheduler::new()),
         }
     }
 
@@ -824,6 +963,7 @@ impl Mnt {
         io_w: alloc::boxed::Box<dyn MntIo>,
         msize: u32,
         rekey: Option<Arc<dyn RekeyPump>>,
+        stream_credit: Option<Arc<dyn StreamCredit>>,
     ) -> Mnt {
         let mut mnt = Self::plain_session(
             MntIoBox(io_r),
@@ -832,6 +972,7 @@ impl Mnt {
             crate::chan::VERSION_AEAD.to_vec(),
         );
         mnt.rekey = rekey;
+        mnt.stream_credit = stream_credit;
         mnt
     }
 
@@ -1078,6 +1219,193 @@ impl Mnt {
         let count = cur.u32()?;
         cur.done()?;
         Ok(count.min(data.len() as u32))
+    }
+
+    /// Open one bulk stream (RFC §6.3.2) and return the receiver's initial
+    /// credit window.
+    pub fn stream_open(&self, fid: u32, stream_id: u32, flags: u16) -> Result<u32> {
+        self.stream_open_at(fid, stream_id, flags, 0)
+    }
+
+    /// Re-open `stream_id` at `offset` (the resume path).  The server starts
+    /// its committed cursor there, so a re-opened sender continues from the
+    /// last 4 KiB boundary it had acknowledged.
+    pub fn stream_open_at(
+        &self,
+        fid: u32,
+        stream_id: u32,
+        flags: u16,
+        offset: u64,
+    ) -> Result<u32> {
+        let open = flags & (crate::chan::msg::STREAM_OPEN_READ | crate::chan::msg::STREAM_OPEN_WRITE);
+        if open == 0 {
+            return Err("devmnt: a stream open names read or write");
+        }
+        let (_, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
+        let node = LockNode::new();
+        self.streams.lock(&node).insert((fid, stream_id), StreamSend { credit, committed: offset });
+        Ok(credit)
+    }
+
+    /// Send `data` as a run of 4 KiB `Tstream` chunks, never exceeding the
+    /// granted credit.  `offset` is the buffer's starting file offset; bytes
+    /// below the stream's committed cursor are skipped, so a caller can
+    /// replay the whole buffer after a drop without duplicating pages.
+    pub fn stream_write(&self, fid: u32, stream_id: u32, offset: u64, data: &[u8]) -> Result<u32> {
+        if !offset.is_multiple_of(STREAM_CHUNK as u64) {
+            return Err("devmnt: a stream write starts on a 4 KiB boundary");
+        }
+        let key = (fid, stream_id);
+        let end = offset.saturating_add(data.len() as u64);
+        let mut written = 0u32;
+        loop {
+            let mut state = self.stream_state(key)?;
+            if state.committed < offset || state.committed > end {
+                return Err("devmnt: the stream cursor is outside the write");
+            }
+            if state.committed == end {
+                return Ok(written);
+            }
+            let start = (state.committed - offset) as usize;
+            let chunk = (data.len() - start).min(STREAM_CHUNK);
+            if state.credit < chunk as u32 {
+                // The window is exhausted: an empty credit frame asks the
+                // receiver to advertise a fresh window (the RFC's pause).
+                let (_, credit) = self.stream_control(
+                    fid,
+                    stream_id,
+                    crate::chan::msg::STREAM_CREDIT,
+                    state.committed,
+                    0,
+                )?;
+                if credit < chunk as u32 {
+                    return Err("devmnt: stream credit is below one 4 KiB chunk");
+                }
+                state.credit = credit;
+                self.set_stream_state(key, state);
+                continue;
+            }
+            let (_, committed) = self.stream_data(
+                fid,
+                stream_id,
+                state.committed,
+                chunk as u32,
+                &data[start..start + chunk],
+            )?;
+            if committed <= state.committed {
+                return Err("devmnt: the stream reply did not advance the cursor");
+            }
+            let credit = self.credit_for(stream_id, state.credit.saturating_sub(chunk as u32));
+            self.set_stream_state(key, StreamSend { credit, committed });
+            written += chunk as u32;
+        }
+    }
+
+    /// Read one `Tstream` chunk (the caller asks for at most one 4 KiB page
+    /// per call so the resume cursor stays page-aligned).
+    pub fn stream_read(&self, fid: u32, stream_id: u32, offset: u64, count: u32) -> Result<Vec<u8>> {
+        let key = (fid, stream_id);
+        let state = self.stream_state(key)?;
+        if state.credit < count {
+            let (_, credit) = self.stream_control(
+                fid,
+                stream_id,
+                crate::chan::msg::STREAM_CREDIT,
+                offset,
+                0,
+            )?;
+            if credit < count {
+                return Err("devmnt: stream credit is below the read");
+            }
+        }
+        let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
+        let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
+        self.set_stream_state(key, StreamSend { credit, committed });
+        Ok(data)
+    }
+
+    /// Close one stream (`FIN`).
+    pub fn stream_fin(&self, fid: u32, stream_id: u32) -> Result<()> {
+        self.stream_control(fid, stream_id, crate::chan::msg::STREAM_FIN, 0, 0)?;
+        let node = LockNode::new();
+        self.streams.lock(&node).remove(&(fid, stream_id));
+        Ok(())
+    }
+
+    /// The last committed byte offset of `stream_id` (0 when unknown).
+    pub fn stream_committed(&self, fid: u32, stream_id: u32) -> u64 {
+        let node = LockNode::new();
+        self.streams
+            .lock(&node)
+            .get(&(fid, stream_id))
+            .map_or(0, |state| state.committed)
+    }
+
+    fn stream_state(&self, key: (u32, u32)) -> Result<StreamSend> {
+        let node = LockNode::new();
+        self.streams
+            .lock(&node)
+            .get(&key)
+            .copied()
+            .ok_or("devmnt: stream is not open")
+    }
+
+    fn set_stream_state(&self, key: (u32, u32), state: StreamSend) {
+        let node = LockNode::new();
+        self.streams.lock(&node).insert(key, state);
+    }
+
+    fn credit_for(&self, stream_id: u32, fallback: u32) -> u32 {
+        self.stream_credit
+            .as_ref()
+            .and_then(|credit| credit.credit(stream_id))
+            .unwrap_or(fallback)
+    }
+
+    /// Send one empty-data `Tstream` control frame and return the reply's
+    /// credit window and committed cursor.
+    fn stream_control(
+        &self,
+        fid: u32,
+        stream_id: u32,
+        flags: u16,
+        offset: u64,
+        count: u32,
+    ) -> Result<(u64, u32)> {
+        let tag = self.alloc_tag();
+        let body = stream_body(fid, stream_id, flags, offset, count, &[]);
+        let reply = self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?;
+        let (_, committed) = parse_stream_reply(&reply, stream_id)?;
+        let fallback = self.streams.lock(&LockNode::new()).get(&(fid, stream_id)).map_or(
+            self.msize,
+            |state| state.credit,
+        );
+        Ok((committed, self.credit_for(stream_id, fallback)))
+    }
+
+    /// Send one `Tstream` DATA frame; `data` empty means a read request.
+    fn stream_data(
+        &self,
+        fid: u32,
+        stream_id: u32,
+        offset: u64,
+        count: u32,
+        data: &[u8],
+    ) -> Result<(Vec<u8>, u64)> {
+        if !data.is_empty() && data.len() as u32 != count {
+            return Err("devmnt: stream write count does not match the payload");
+        }
+        let tag = self.alloc_tag();
+        let body = stream_body(
+            fid,
+            stream_id,
+            crate::chan::msg::STREAM_DATA,
+            offset,
+            count,
+            data,
+        );
+        let reply = self.rpc(&tmsg(TSTREAM, tag, &body), RSTREAM, tag)?;
+        parse_stream_reply(&reply, stream_id)
     }
 
     /// One Tcreate RPC (donor mntcreate): the perm is the FULL 32-bit
@@ -1411,14 +1739,16 @@ pub fn register_session_poller(poll: fn(u64)) -> bool {
     true
 }
 
-/// Drive every registered session's `poll(now)`; returns how many ran.
+/// Drive every registered session's `poll(now)` and every armed reclaim
+/// window; returns how many pollers ran (swept tables included).
 pub fn poll_sessions(now_ms: u64) -> usize {
+    let reclaimed = crate::fid::poll_reclaims(now_ms);
     let node = LockNode::new();
     let list = SESSION_POLLERS.lock(&node);
     for poll in list.iter() {
         poll(now_ms);
     }
-    list.len()
+    list.len() + reclaimed
 }
 
 /// sys_mount's attach (donor mntattach via bindmount): attach the session's
@@ -1751,6 +2081,59 @@ mod push_tests {
             8192,
             crate::chan::VERSION_AEAD.to_vec(),
         )
+    }
+
+    struct RecordIo(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl MntIo for RecordIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            self.0.lock().unwrap().push(buf.to_vec());
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    fn park_one_tick() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    #[test]
+    fn egress_scheduler_sends_control_before_a_queued_bulk_frame() {
+        set_contention_hook_for_test(park_one_tick);
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Arc::new(Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(RecordIo(Arc::clone(&order)))),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        ));
+        let guard = mnt.io_w.enter().expect("the write token starts free");
+        let mut bulk = vec![0u8; 7];
+        bulk[4] = TSTREAM;
+        bulk[5] = 2;
+        let mut control = vec![0u8; 7];
+        control[4] = TRECLAIM;
+        control[5] = 1;
+        std::thread::scope(|scope| {
+            let sender = Arc::clone(&mnt);
+            let msg = bulk.clone();
+            scope.spawn(move || sender.send_lane(MeshLane::BulkPage, &msg).expect("bulk send"));
+            let sender = Arc::clone(&mnt);
+            let msg = control.clone();
+            scope.spawn(move || sender.send_lane(MeshLane::Control, &msg).expect("control send"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while mnt.lanes.lock(&LockNode::new()).pending_mask() != 0b101 {
+                assert!(std::time::Instant::now() < deadline, "the two sends never queued");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(guard);
+        });
+        let order = order.lock().unwrap();
+        assert_eq!(order.len(), 2, "both frames crossed the wire");
+        assert_eq!(order[0][5], 1, "the Control frame wins the first pop");
+        assert_eq!(order[1][5], 2, "the queued BulkPage frame follows");
     }
 
     #[test]

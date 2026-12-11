@@ -109,6 +109,7 @@
 //! Phase 6 defines the real source.
 
 use alloc::boxed::Box;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use crypto::key::Key;
@@ -498,6 +499,88 @@ pub struct FidShard<P: SlabProbe = NoSlabProbe> {
     meta: Lock<AllocMeta>,
 }
 
+/// The default post-restart reclaim grace window (RFC §6.3.4).
+pub const DEFAULT_RECLAIM_GRACE_MS: u64 = 30_000;
+
+/// The closed-open grace window a restarted server allows clients to replay
+/// their `StatefulHandle`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReclaimWindow {
+    deadline_ms: u64,
+}
+
+impl ReclaimWindow {
+    /// Open a window for `grace_ms` from `now_ms`.
+    pub fn new(now_ms: u64, grace_ms: u64) -> ReclaimWindow {
+        ReclaimWindow { deadline_ms: now_ms.saturating_add(grace_ms) }
+    }
+
+    /// The default 30 s window.
+    pub fn default_at(now_ms: u64) -> ReclaimWindow {
+        ReclaimWindow::new(now_ms, DEFAULT_RECLAIM_GRACE_MS)
+    }
+
+    /// Whether `now_ms` is still inside the window.
+    pub fn is_open(&self, now_ms: u64) -> bool {
+        now_ms < self.deadline_ms
+    }
+
+    /// The absolute deadline.
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+}
+
+/// Every armed reclaim window, as a weak table reference beside its
+/// deadline.  The kernel tick's `poll_sessions(now)` drains this list, so
+/// the sweep is driven by the same timer that polls live sessions.
+static RECLAIM_WATCHERS: Lock<Vec<(Weak<FidTable>, u64)>> = Lock::new("fid-reclaim", Vec::new());
+
+/// Arm a reclaim window on `table` and register it with the session poller.
+/// The caller names the new server epoch (already set on the table) and the
+/// grace period; the returned window is the same deadline the poller uses.
+pub fn open_reclaim_window(
+    table: &Arc<FidTable>,
+    now_ms: u64,
+    grace_ms: u64,
+) -> ReclaimWindow {
+    let window = ReclaimWindow::new(now_ms, grace_ms);
+    *table.reclaim_deadline.lock(&LockNode::new()) = Some(window.deadline_ms());
+    let node = LockNode::new();
+    let mut watchers = RECLAIM_WATCHERS.lock(&node);
+    watchers.retain(|(weak, _)| weak.strong_count() > 0);
+    watchers.push((Arc::downgrade(table), window.deadline_ms()));
+    window
+}
+
+/// Sweep every table whose reclaim deadline has passed.  Returns how many
+/// tables were swept.  Called by `devmnt::poll_sessions` on every tick.
+pub fn poll_reclaims(now_ms: u64) -> usize {
+    let node = LockNode::new();
+    let mut watchers = RECLAIM_WATCHERS.lock(&node);
+    let mut swept = 0usize;
+    let mut keep = Vec::with_capacity(watchers.len());
+    for (weak, deadline) in watchers.drain(..) {
+        let Some(table) = weak.upgrade() else { continue };
+        if now_ms >= deadline {
+            table.sweep_unreclaimed();
+            *table.reclaim_deadline.lock(&LockNode::new()) = None;
+            swept += 1;
+        } else {
+            keep.push((weak, deadline));
+        }
+    }
+    *watchers = keep;
+    swept
+}
+
+/// Clear the armed-window registry (host pins only).
+#[doc(hidden)]
+pub fn clear_reclaim_watchers_for_test() {
+    let node = LockNode::new();
+    RECLAIM_WATCHERS.lock(&node).clear();
+}
+
 /// The server's FID table: a power-of-two number of [`FidShard`]s, the domain
 /// secret a capability is signed under (D-13), and the server generation
 /// epoch.  There is no table-wide lock and no all-shard probe (D-07).
@@ -505,6 +588,8 @@ pub struct FidTable<P: SlabProbe = NoSlabProbe> {
     shards: Box<[FidShard<P>]>,
     domain_secret: Key,
     epoch: u16,
+    /// The absolute deadline of an open post-restart reclaim window.
+    reclaim_deadline: Lock<Option<u64>>,
 }
 
 impl FidTable<NoSlabProbe> {
@@ -586,7 +671,12 @@ impl<P: SlabProbe + Clone> FidTable<P> {
                 meta: Lock::new_ranked("fid_shard", LockRank::FidShard, AllocMeta::new(slots_per_shard)),
             });
         }
-        Ok(FidTable { shards: built.into_boxed_slice(), domain_secret, epoch })
+        Ok(FidTable {
+            shards: built.into_boxed_slice(),
+            domain_secret,
+            epoch,
+            reclaim_deadline: Lock::new("fid_reclaim", None),
+        })
     }
 
     /// The number of shards.
@@ -896,6 +986,11 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             flags: old_handle.flags,
             epoch: self.epoch,
         })
+    }
+
+    /// The deadline of the table's open reclaim window, if any.
+    pub fn reclaim_deadline(&self) -> Option<u64> {
+        *self.reclaim_deadline.lock(&LockNode::new())
     }
 
     /// The failover sweep: clunk every active slot that was not marked

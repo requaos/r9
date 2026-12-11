@@ -5,6 +5,7 @@
 use crypto::key::Key;
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
+use crypto::lane::MeshLane;
 use port::chan::transport::{Handshake, Role, Session, TransportConfig};
 use port::chan::wire::{self, Unverified};
 use port::chan::{FID_CURRENT, NOTAG};
@@ -154,14 +155,27 @@ fn compound(
     let mut factotum = MockFactotum;
     let request = Msg::Tcompound { num_ops: ops.len() as u16, op_stream };
     let mut packet = client
-        .seal(wire::TCOMPOUND, 20, [0u8; 8], &Exts::default(), &body(&request), 0)
+        .seal_lane(
+            MeshLane::Metadata,
+            wire::TCOMPOUND,
+            20,
+            [0u8; 8],
+            &Exts::default(),
+            &body(&request),
+            0,
+        )
         .expect("the client seals Tcompound");
     let replies = server
         .handle_packet(&mut packet, vfs, 0, &mut factotum)
         .expect("the server handles Tcompound");
     let mut reply = replies.into_iter().next().expect("one Rcompound");
     let verified = client
-        .open(Unverified::new(&mut reply, 8192).expect("the compound reply frames"), 0)
+        .open_lane(
+            MeshLane::Metadata,
+            Unverified::new(&mut reply, 8192).expect("the compound reply frames"),
+            0,
+            true,
+        )
         .expect("the client opens Rcompound");
     let Msg::Rcompound { num_completed, status, result_stream } =
         msg::decode_body(verified.header().typ, verified.body()).expect("Rcompound decodes")

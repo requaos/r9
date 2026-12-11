@@ -69,41 +69,119 @@ pub enum DialectDecision {
 #[derive(Clone, Copy, Debug)]
 struct StreamState {
     qid: Qid,
+    readable: bool,
+    writable: bool,
     credit: u32,
     committed: u64,
 }
 
-/// The default post-restart reclaim grace window (RFC §6.3.4).
-pub const DEFAULT_RECLAIM_GRACE_MS: u64 = 30_000;
-
-/// The closed-open grace window a restarted server allows clients to replay
-/// their `StatefulHandle`s.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReclaimWindow {
-    deadline_ms: u64,
+/// One `Tstream` outcome: the reply payload, the receiver's remaining credit
+/// and the last committed byte offset.
+pub(crate) struct StreamReply {
+    pub data: Vec<u8>,
+    pub credit: u32,
+    pub committed: u64,
 }
 
-impl ReclaimWindow {
-    /// Open a window for `grace_ms` from `now_ms`.
-    pub fn new(now_ms: u64, grace_ms: u64) -> ReclaimWindow {
-        ReclaimWindow { deadline_ms: now_ms.saturating_add(grace_ms) }
+/// The shared server-side `Tstream` state machine (RFC §6.3.2).  The sealed
+/// export session and the in-kernel loopback server both drive it, so the
+/// open/data/credit/fin rules have exactly one implementation.
+pub(crate) struct StreamEngine {
+    ceiling: u32,
+    streams: BTreeMap<u32, StreamState>,
+}
+
+impl StreamEngine {
+    /// An engine whose initial and replenished window is `ceiling` bytes.
+    pub(crate) fn new(ceiling: u32) -> StreamEngine {
+        StreamEngine { ceiling, streams: BTreeMap::new() }
     }
 
-    /// The default 30 s window.
-    pub fn default_at(now_ms: u64) -> ReclaimWindow {
-        ReclaimWindow::new(now_ms, DEFAULT_RECLAIM_GRACE_MS)
-    }
-
-    /// Whether `now_ms` is still inside the window.
-    pub fn is_open(&self, now_ms: u64) -> bool {
-        now_ms < self.deadline_ms
-    }
-
-    /// The absolute deadline.
-    pub fn deadline_ms(&self) -> u64 {
-        self.deadline_ms
+    /// Serve one decoded `Tstream` against `qid`.  `Err` names the `Rerror`.
+    pub(crate) fn serve(
+        &mut self,
+        message: &Msg,
+        qid: Qid,
+        vfs: &mut dyn ExportVfs,
+    ) -> core::result::Result<StreamReply, &'static str> {
+        let Msg::Tstream { stream_id, flags, offset, count, data, .. } = message else {
+            return Err("not a Tstream");
+        };
+        let open = flags & (msg::STREAM_OPEN_READ | msg::STREAM_OPEN_WRITE);
+        if open != 0 && flags & (msg::STREAM_DATA | msg::STREAM_CREDIT) == 0 {
+            self.streams.insert(
+                *stream_id,
+                StreamState {
+                    qid,
+                    readable: flags & msg::STREAM_OPEN_READ != 0,
+                    writable: flags & msg::STREAM_OPEN_WRITE != 0,
+                    credit: self.ceiling,
+                    committed: *offset,
+                },
+            );
+            return Ok(StreamReply {
+                data: Vec::new(),
+                credit: self.ceiling,
+                committed: *offset,
+            });
+        }
+        if flags & msg::STREAM_CREDIT != 0 {
+            let stream = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+            // An empty credit frame replenishes the full window; a nonzero
+            // count extends it by that many bytes.
+            stream.credit = if *count == 0 {
+                self.ceiling
+            } else {
+                stream.credit.saturating_add(*count)
+            };
+            return Ok(StreamReply {
+                data: Vec::new(),
+                credit: stream.credit,
+                committed: stream.committed,
+            });
+        }
+        if flags & msg::STREAM_FIN != 0 {
+            let stream = self.streams.remove(stream_id).ok_or("stream is not open")?;
+            return Ok(StreamReply {
+                data: Vec::new(),
+                credit: 0,
+                committed: stream.committed,
+            });
+        }
+        if flags & msg::STREAM_DATA == 0 {
+            return Err("stream flag has no data");
+        }
+        let stream = *self.streams.get(stream_id).ok_or("stream is not open")?;
+        if *count > stream.credit {
+            return Err("stream credit exceeded");
+        }
+        if !data.is_empty() {
+            if !stream.writable {
+                return Err("stream is not open for writing");
+            }
+            if data.len() as u32 != *count {
+                return Err("stream write count does not match the payload");
+            }
+            let written = vfs.write(&stream.qid, *offset, data)?;
+            let credit = stream.credit.saturating_sub(written);
+            let committed = offset.saturating_add(written as u64);
+            let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+            state.credit = credit;
+            state.committed = committed;
+            return Ok(StreamReply { data: Vec::new(), credit, committed });
+        }
+        if !stream.readable {
+            return Err("stream is not open for reading");
+        }
+        let data = vfs.read(&stream.qid, *offset, *count)?;
+        let credit = stream.credit.saturating_sub(data.len() as u32);
+        let state = self.streams.get_mut(stream_id).ok_or("stream is not open")?;
+        state.credit = credit;
+        Ok(StreamReply { data, credit, committed: stream.committed })
     }
 }
+
+pub use crate::fid::{ReclaimWindow, DEFAULT_RECLAIM_GRACE_MS};
 
 /// The 20-byte `StreamParamBlock` the RFC pins for `Tstream`/`Rstream`.
 pub const STREAM_PARAM_LEN: usize = 20;
@@ -322,7 +400,7 @@ impl ServerBootstrapDriver {
                     session,
                     msize: self.msize,
                     fids: BTreeMap::new(),
-                    streams: BTreeMap::new(),
+                    streams: StreamEngine::new(self.msize),
                     generation: 0,
                 });
                 Ok((reply, session, None))
@@ -337,7 +415,7 @@ pub struct ExportSession {
     session: Session,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
-    streams: BTreeMap<u32, StreamState>,
+    streams: StreamEngine,
     generation: u32,
 }
 
@@ -354,13 +432,13 @@ impl ExportSession {
     fn handle_stream(
         &mut self,
         message: &Msg,
-        exts: &Exts<'_>,
+        _exts: &Exts<'_>,
         tag: u16,
         _header_handle: [u8; 8],
         vfs: &mut dyn ExportVfs,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        let Msg::Tstream { fid_handle, stream_id, flags, offset, count, data } = message else {
+        let Msg::Tstream { fid_handle, stream_id, .. } = message else {
             return Err(MntAuthError::Protocol);
         };
         let path = u64::from_le_bytes(*fid_handle);
@@ -370,68 +448,25 @@ impl ExportSession {
             .copied()
             .find(|q| q.path == path)
             .unwrap_or(Qid { path, vers: 0, typ: 0 });
-        let open = flags & (msg::STREAM_OPEN_READ | msg::STREAM_OPEN_WRITE);
-        if open != 0 && flags & (msg::STREAM_DATA | msg::STREAM_CREDIT) == 0 {
-            self.streams.insert(
-                *stream_id,
-                StreamState { qid, credit: self.msize, committed: *offset },
-            );
-            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), self.msize, now);
+        match self.streams.serve(message, qid, vfs) {
+            Ok(reply) => self.stream_reply(tag, *stream_id, reply, now),
+            Err(ename) => self.stream_error(tag, ename, now),
         }
-        if flags & msg::STREAM_CREDIT != 0 {
-            let Some(state) = self.streams.get_mut(stream_id) else {
-                return self.stream_error(tag, "stream is not open", now);
-            };
-            state.credit = state.credit.saturating_add(*count);
-            let credit = state.credit;
-            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), credit, now);
-        }
-        if flags & msg::STREAM_FIN != 0 {
-            self.streams.remove(stream_id);
-            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), 0, now);
-        }
-        if flags & msg::STREAM_DATA == 0 {
-            return self.stream_error(tag, "stream flag has no data", now);
-        }
-        let Some(state) = self.streams.get(stream_id).copied() else {
-            return self.stream_error(tag, "stream is not open", now);
-        };
-        if *count > state.credit {
-            return self.stream_error(tag, "stream credit exceeded", now);
-        }
-        if flags & msg::STREAM_OPEN_WRITE != 0 && !data.is_empty() {
-            let written = vfs
-                .write(&state.qid, *offset, data)
-                .map_err(|_| MntAuthError::Protocol)?;
-            let credit = state.credit.saturating_sub(*count);
-            if let Some(s) = self.streams.get_mut(stream_id) {
-                s.credit = credit;
-                s.committed = offset.saturating_add(written as u64);
-            }
-            return self.stream_reply(tag, *stream_id, *offset, Vec::new(), credit, now);
-        }
-        // A read request (or a write with no payload) answers with the file
-        // bytes; `count` is the requested read length.
-        let data = vfs
-            .read(&state.qid, *offset, *count)
-            .map_err(|_| MntAuthError::Protocol)?;
-        let credit = state.credit.saturating_sub(data.len() as u32);
-        if let Some(s) = self.streams.get_mut(stream_id) {
-            s.credit = credit;
-        }
-        self.stream_reply(tag, *stream_id, *offset, data, credit, now)
     }
 
     fn stream_reply(
         &mut self,
         tag: u16,
         stream_id: u32,
-        offset: u64,
-        data: Vec<u8>,
-        credit: u32,
+        reply: StreamReply,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        let reply = Msg::Rstream { stream_id, chunk_seq: offset / 4096, data };
+        let credit = reply.credit;
+        let reply = Msg::Rstream {
+            stream_id,
+            chunk_seq: reply.committed,
+            data: reply.data,
+        };
         let body = msg_body(&reply)?;
         let exts = Exts { stream_prio: Some((2u32 << 30) | credit), ..Exts::default() };
         let frame = self
@@ -578,16 +613,17 @@ impl ExportSession {
         now: u64,
         factotum: &mut dyn FactotumRpcChan,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
-        let bulk = packet.len() >= 5 && packet[4] == wire::TSTREAM;
+        let typ = packet.get(4).copied();
+        let lane = match typ {
+            Some(wire::TSTREAM) => MeshLane::BulkPage,
+            Some(wire::TCOMPOUND) => MeshLane::Metadata,
+            _ => MeshLane::Control,
+        };
         let verified = {
             let unverified = Unverified::new(packet, self.msize).map_err(|_| MntAuthError::Protocol)?;
-            if bulk {
-                self.session
-                    .open_lane(MeshLane::BulkPage, unverified, now, true)
-                    .map_err(|_| MntAuthError::Protocol)?
-            } else {
-                self.session.open(unverified, now).map_err(|_| MntAuthError::Protocol)?
-            }
+            self.session
+                .open_lane(lane, unverified, now, true)
+                .map_err(|_| MntAuthError::Protocol)?
         };
         let typ = verified.header().typ;
         let tag = verified.header().tag;
@@ -605,7 +641,7 @@ impl ExportSession {
             let body = msg_body(&reply)?;
             let frame = self
                 .session
-                .seal(wire::RCOMPOUND, tag, handle, &Exts::default(), &body, now)
+                .seal_lane(MeshLane::Metadata, wire::RCOMPOUND, tag, handle, &Exts::default(), &body, now)
                 .map_err(|_| MntAuthError::Protocol)?;
             return Ok(alloc::vec![frame]);
         }

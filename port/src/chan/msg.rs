@@ -924,18 +924,30 @@ fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
 }
 
 /// Consume a `Tstream`'s padded data tail.  The block's `count` is the read
-/// count for an `OPEN_READ` request and the data length for a write, so the
-/// tail is returned as-is; the handler applies the flag semantics.
-fn take_stream_tail(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
+/// count for a read request and the true data length for a write, so the
+/// padding bound is derived from it instead of the last nonzero byte.
+fn take_stream_tail(cur: &mut Cur<'_>, count: usize) -> crate::Result<Vec<u8>> {
     let data = cur.rest();
     if !data.len().is_multiple_of(PAGE_LEN) {
         return Err("chan: stream data area is not a whole number of pages");
     }
-    let end = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    if data[end..].iter().any(|&b| b != 0) {
+    if data.is_empty() {
+        // A read request carries no payload; `count` is the requested length.
+        return Ok(Vec::new());
+    }
+    if count > data.len() {
+        return Err("chan: stream count exceeds the data area");
+    }
+    let bound = count
+        .checked_add(PAGE_LEN)
+        .ok_or("chan: stream count overflows")?;
+    if data.len() >= bound {
+        return Err("chan: stream data area is more than one page beyond the count");
+    }
+    if data[count..].iter().any(|&b| b != 0) {
         return Err("chan: nonzero stream data padding");
     }
-    Ok(data[..end].to_vec())
+    Ok(data[..count].to_vec())
 }
 
 /// Decode one message body of type `typ` (no `size[4] type tag[2]`).
@@ -1056,7 +1068,7 @@ pub fn decode_body(typ: u8, body: &[u8]) -> crate::Result<Msg> {
             let count = cur.u32()?;
             let flags = cur.u16()?;
             let _reserved = cur.u16()?;
-            let data = take_stream_tail(&mut cur)?;
+            let data = take_stream_tail(&mut cur, count as usize)?;
             Msg::Tstream { fid_handle, stream_id, flags, offset, count, data }
         }
         wire::RSTREAM => Msg::Rstream {

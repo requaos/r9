@@ -107,6 +107,11 @@ impl LaneScheduler {
         self.pending |= 1 << lane as u8;
     }
 
+    /// The current 3-bit occupancy mask (host pins and observability).
+    pub fn pending_mask(&self) -> u8 {
+        self.pending
+    }
+
     /// Pop the next lane in O(1).  Control and Metadata beat BulkPage, but a
     /// bulk lane that has waited two rounds wins the third.
     pub fn next(&mut self) -> Option<MeshLane> {
@@ -1289,11 +1294,21 @@ impl Session {
         packet: &'a mut [u8],
         now: u64,
     ) -> core::result::Result<Verified<'a>, Closed> {
+        self.receive_lane(packet, now, MeshLane::Control)
+    }
+
+    /// Open one sized packet on `lane`; the lane-aware twin of [`Self::receive`].
+    pub fn receive_lane<'a>(
+        &mut self,
+        packet: &'a mut [u8],
+        now: u64,
+        lane: MeshLane,
+    ) -> core::result::Result<Verified<'a>, Closed> {
         if !self.authenticated {
             return Err(Closed);
         }
         match Unverified::new(packet, self.config.msize) {
-            Ok(unverified) => self.open(unverified, now),
+            Ok(unverified) => self.open_lane(lane, unverified, now, true),
             Err(_) => {
                 self.fail();
                 Err(Closed)
