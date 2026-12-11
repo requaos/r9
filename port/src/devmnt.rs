@@ -81,7 +81,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::Result;
-use crate::dat::{Chan, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
+use crate::chan::transport::{Handshake, Session};
+use crate::dat::{Chan, DEV_IP, DEV_MNT, DEV_PIPE, DEV_SSL, OMASK, ORDWR, OREAD, QTDIR, Qid};
 use crate::devpipe;
 use crate::errstr::Words;
 use crate::mcslock::{BusyCell, Lock, LockNode};
@@ -354,6 +355,8 @@ pub struct Mnt {
     alloc: Lock<MntAlloc>,
     /// The outstanding-rpc registry (the donor's mnt->queue).
     queue: Lock<VecDeque<Arc<MntSlot>>>,
+    /// Server-pushed callbacks (tags 0x8000..=0xFFFE), in arrival order.
+    callbacks: Lock<VecDeque<Vec<u8>>>,
     /// The negotiated msize (the reply's answer, ≤ the offer) — set once
     /// at negotiation, frozen after (plain shared reads, no guard).
     msize: u32,
@@ -569,6 +572,11 @@ impl Mnt {
     /// regression).  Donor-faithful again: the reply is logged and
     /// dropped; the reader keeps serving the live waiters.
     fn route(&self, msg: Vec<u8>, tag: u16) -> bool {
+        if (0x8000..=0xFFFE).contains(&tag) {
+            let node = LockNode::new();
+            self.callbacks.lock(&node).push_back(msg);
+            return true;
+        }
         let node = LockNode::new();
         let mut q = self.queue.lock(&node);
         for (i, s) in q.iter().enumerate() {
@@ -735,6 +743,7 @@ impl Mnt {
             io_w: BusyCell::new(io_w),
             alloc: Lock::new("mntalloc", MntAlloc { next_fid: 1, next_tag: 1 }),
             queue: Lock::new("mntqueue", VecDeque::new()),
+            callbacks: Lock::new("mntcallback", VecDeque::new()),
             msize,
             version,
             id: {
@@ -750,6 +759,18 @@ impl Mnt {
     /// The negotiated msize (a frozen set-once field — no guard).
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Pop the oldest server-pushed callback, if any.
+    pub fn take_callback(&self) -> Option<Vec<u8>> {
+        let node = LockNode::new();
+        self.callbacks.lock(&node).pop_front()
+    }
+
+    /// How many callbacks are queued.
+    pub fn callback_len(&self) -> usize {
+        let node = LockNode::new();
+        self.callbacks.lock(&node).len()
     }
 
     /// Build a session over already-negotiated `9P2000.aead` io halves (the
@@ -1165,7 +1186,7 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     // CLIENT's exportfs over the encrypted session — pushssl's returned
     // fd).  The session io wraps either; only the shared-session probe
     // above is pipe-specific.
-    if chan.dev != DEV_PIPE && chan.dev != DEV_SSL {
+    if chan.dev != DEV_PIPE && chan.dev != DEV_SSL && chan.dev != DEV_IP {
         return Err("fversion: fd is not a 9P-capable connection");
     }
     if chan.mode & OMASK != ORDWR {
@@ -1192,6 +1213,102 @@ pub fn fversion(chan: &mut Chan, offer: u32, out: &mut [u8]) -> Result<u64> {
     let len = version.len() as u64;
     chan.mnt = Some(mnt);
     Ok(len)
+}
+
+/// Why a bootstrap exchange failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MntAuthError {
+    /// The factotum RPC answered an error.
+    Factotum(&'static str),
+    /// A frame or an exchange message was malformed.
+    Protocol,
+    /// The exchange finished without a session secret.
+    NoSecret,
+}
+
+/// The factotum RPC seam the bootstrap driver reads the Noise secret from.
+pub trait FactotumRpcChan {
+    /// Send one `rpc` payload and return the reply (the `ok ` prefix removed).
+    fn rpc(&mut self, request: &[u8]) -> core::result::Result<Vec<u8>, MntAuthError>;
+    /// The 32-byte session secret the exchange produced.
+    fn session_secret(&mut self) -> core::result::Result<crypto::key::Key, MntAuthError>;
+}
+
+/// The client half of the `9P2000.aead` bootstrap (DIST-15).
+///
+/// The exact `Rversion` bytes are absorbed into the plain transcript, with
+/// the optional trailing `epoch[2]` read as 0 when absent (D-05).  The
+/// caller then absorbs the afid exchange and calls [`Self::finish`].
+pub struct ClientBootstrapDriver {
+    handshake: Handshake,
+    epoch: u16,
+    msize: u32,
+}
+
+impl ClientBootstrapDriver {
+    /// A fresh client driver for the offered msize.
+    pub fn new(role: crate::chan::transport::Role, config: crate::chan::transport::TransportConfig) -> Self {
+        ClientBootstrapDriver {
+            handshake: Handshake::new(role, config),
+            epoch: 0,
+            msize: config.msize,
+        }
+    }
+
+    /// Absorb one cleartext frame; an `Rversion` also reads `epoch[2]`.
+    pub fn absorb(&mut self, frame: &[u8]) {
+        self.handshake.absorb_plain(frame);
+        if frame.get(4) == Some(&crate::chan::wire::RVERSION) && frame.len() >= 13 {
+            self.msize = u32::from_le_bytes(frame[7..11].try_into().unwrap());
+            let vlen = u16::from_le_bytes([frame[11], frame[12]]) as usize;
+            let epoch_at = 13 + vlen;
+            if frame.len() >= epoch_at + 2 {
+                self.epoch = u16::from_le_bytes([frame[epoch_at], frame[epoch_at + 1]]);
+            }
+        }
+    }
+
+    /// The epoch the server named, or 0 for a legacy `Rversion`.
+    pub fn epoch(&self) -> u16 {
+        self.epoch
+    }
+
+    /// The negotiated msize.
+    pub fn msize(&self) -> u32 {
+        self.msize
+    }
+
+    /// Finish into a sealed session with the exchange's secret.
+    pub fn finish(self, secret: crypto::key::Key) -> Session {
+        self.handshake.finish(secret)
+    }
+}
+
+/// The kernel tick's non-allocating `Session::poll(now)` hook (DIST-15).
+///
+/// The registered functions are plain `fn(u64)` pointers, so the tick path
+/// allocates nothing and holds no lock across I/O.
+static SESSION_POLLERS: Lock<Vec<fn(u64)>> = Lock::new("mntpoll", Vec::new());
+
+/// Register a session poller; `false` when it is already registered.
+pub fn register_session_poller(poll: fn(u64)) -> bool {
+    let node = LockNode::new();
+    let mut list = SESSION_POLLERS.lock(&node);
+    if list.contains(&poll) {
+        return false;
+    }
+    list.push(poll);
+    true
+}
+
+/// Drive every registered session's `poll(now)`; returns how many ran.
+pub fn poll_sessions(now_ms: u64) -> usize {
+    let node = LockNode::new();
+    let list = SESSION_POLLERS.lock(&node);
+    for poll in list.iter() {
+        poll(now_ms);
+    }
+    list.len()
 }
 
 /// sys_mount's attach (donor mntattach via bindmount): attach the session's
@@ -1500,4 +1617,43 @@ pub fn read_all(c: &Chan, cap: usize) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+
+    struct NullIo;
+
+    impl MntIo for NullIo {
+        fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
+            Ok(0)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    fn session() -> Mnt {
+        Mnt::plain_session(
+            MntIoBox(Box::new(NullIo)),
+            MntIoBox(Box::new(NullIo)),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        )
+    }
+
+    #[test]
+    fn server_push_tags_are_queued_not_dropped() {
+        let mnt = session();
+        let mut callback = vec![0u8; 7];
+        callback[4] = crate::chan::wire::TLEASE_REVOKE;
+        callback[5] = 0x00;
+        callback[6] = 0x80; // tag 0x8000
+        assert!(mnt.route(callback.clone(), 0x8000), "a server callback tag routes");
+        assert_eq!(mnt.take_callback(), Some(callback), "the callback is delivered intact");
+        assert!(mnt.take_callback().is_none());
+        assert!(!mnt.route(vec![0u8; 7], 1), "a client tag with no owner is still dropped");
+        assert_eq!(mnt.callback_len(), 0);
+    }
 }

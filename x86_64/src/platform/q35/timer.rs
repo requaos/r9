@@ -341,6 +341,9 @@ pub fn tick() {
         // so its tick count is that clock already.
         #[cfg(dev_ip)]
         port::devip::stack::tick_check(millis());
+        // The sealed-session poll hook (DIST-15): non-blocking and
+        // allocation-free; a session's own deadline closes it.
+        port::devmnt::poll_sessions(millis());
     }
     // The console-RX sweep, cfg-keyed (aarch64's rx_irq echo/buffer
     // split re-keyed to the tick-polled 16550): the bring-up profile

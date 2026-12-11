@@ -99,6 +99,7 @@ pub mod devroot;
 // publishes a driver the tree it attaches carries no unit.
 #[forbid(unsafe_code)]
 pub mod devsd;
+pub mod exportfs;
 // elf (plan 09-18, STD-K06): what a static ELF64's program headers state,
 // read into the image table.  Pure safe code.
 #[forbid(unsafe_code)]
