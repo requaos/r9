@@ -1,0 +1,33 @@
+# Plan 06-06 — RED pin: `exportfs` and the bootstrap drivers do not exist
+
+**Recorded:** 2026-12-10, on the owner's `aarch64-darwin` host, from the
+pre-implementation tip `1f13e125` (plan 06-05's records), in the detached
+worktree `target/red06/wt-0606` with `port/tests/aead_exportfs.rs` copied
+in.
+
+```
+cargo test -p port --test aead_exportfs
+  error[E0432]: unresolved imports `port::devmnt::ClientBootstrapDriver`,
+                `port::devmnt::FactotumRpcChan`, `port::devmnt::MntAuthError`
+  error[E0432]: unresolved import `port::exportfs`
+  error: could not compile `port` (test "aead_exportfs") due to 2 previous errors
+```
+
+The pins that fail on `1f13e125`:
+
+- `exportfs_rversion_epoch_is_absorbed_and_legacy_defaults_to_zero` —
+  the `Rversion` tail `epoch[2]` is read, and an old `Rversion` without
+  it is epoch 0 (D-05).
+- `exportfs_bootstrap_and_sealed_attach_walk_read` — the cleartext
+  `Tversion`/`Tauth`/`Twrite`/`Tread` bootstrap, the epoch-carrying
+  `Rversion`, and a sealed `Tattach` → `Twalk` → `Tread` served by
+  `ExportSession` over a `SimpleVfs`.
+- `exportfs_verify_active_cap_entry_is_o1` — a revoked serial or
+  principal is refused from a `RoaringCrl` in O(1).
+- The `devmnt` unit test `server_push_tags_are_queued_not_dropped` —
+  tag `0x8000` lands in the callback queue while client tags still
+  route (or are dropped) as before.
+
+The tree at `1f13e125` has no `port/src/exportfs.rs`, no
+`ClientBootstrapDriver`/`FactotumRpcChan`/`MntAuthError` in `devmnt`, no
+callback queue and no `poll_sessions` hook.
