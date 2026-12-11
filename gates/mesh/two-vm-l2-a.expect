@@ -7,7 +7,7 @@ set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
 set amac [expr {[info exists env(R9_A_MAC)] ? $env(R9_A_MAC) : "52:54:00:09:00:01"}]
 set append_a [expr {[info exists env(R9_APPEND_A)] ? $env(R9_APPEND_A) : ""}]
 
-if {$venue eq "stream"} {
+if {$venue eq "stream" || $venue eq "vde"} {
     eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-l2-a" $amac on $append_a]
 } else {
     set args [list /bin/sh -c {for fd in $(seq 3 255); do eval "exec $fd>&-" 2>/dev/null; done; exec "$@"} -- \
@@ -40,8 +40,8 @@ send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 ad
 stage A net {\nNET-OK\r}
 send "echo export 564 factotum factotum/rpc mesh>'#m/ctl'\r"
 stage A announce {mesh: announce ok}
-puts stderr "A: noise exporter serving"
 exec touch $env(R9_READY)
+puts stderr "A: noise exporter serving"
 while {![file exists $env(R9_STOP)]} {
     after 500
     catch { expect -timeout 0 -re {.+} }

@@ -4,8 +4,12 @@
 
 set venue [expr {[info exists env(R9_MESH_VENUE)] ? $env(R9_MESH_VENUE) : "vmnet"}]
 set expect_mode [expr {[info exists env(R9_MESH_EXPECT)] ? $env(R9_MESH_EXPECT) : "mounted"}]
-if {$venue ni {vmnet stream}} {
-    puts stderr "two-vm-l2: R9_MESH_VENUE=$venue: want vmnet|stream"
+if {$venue ni {vmnet stream vde}} {
+    puts stderr "two-vm-l2: R9_MESH_VENUE=$venue: want vmnet|stream|vde"
+    exit 2
+}
+if {$venue eq "vde" && ![info exists env(R9_VDE_CTL)]} {
+    puts stderr "two-vm-l2: \$R9_VDE_CTL unset (vde venue)"
     exit 2
 }
 if {$expect_mode ni {mounted refused}} {
@@ -25,6 +29,8 @@ proc qemu_args {tag mac server append} {
         -accel $env(R9_ACCEL)]
     if {$venue eq "stream"} {
         lappend args -netdev "stream,id=mesh0,server=$server,addr.type=unix,addr.path=$env(R9_MESH_SOCK)"
+    } elseif {$venue eq "vde"} {
+        lappend args -netdev "vde,id=mesh0,sock=$env(R9_VDE_CTL)"
     } else {
         lappend args -netdev "socket,id=mesh0,fd=3"
     }
@@ -73,3 +79,5 @@ proc load_feed {who feed tag} {
     }
     puts stderr "$who: feed $tag loaded ($n keys)"
 }
+
+

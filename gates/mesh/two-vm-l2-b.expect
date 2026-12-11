@@ -1,93 +1,114 @@
 #!/usr/bin/env expect -f
-# Node B half of the certified two-guest mesh gate.  Its own process (and
+# One client half of the certified mesh gate.  Its own process (and
 # therefore its own serial log) so the client's re-key and mount output is
-# never interleaved with A's.
+# never interleaved with A's.  The same script serves B and C; the wrapper
+# supplies R9_CLIENT_{ID,IP,MAC,FEED,LOG}.
 source [file join [file dirname [info script]] two-vm-l2-common.tcl]
 set timeout 300
-set aip [expr {[info exists env(R9_A_IP)] ? $env(R9_A_IP) : "169.254.9.1"}]
-set bip [expr {[info exists env(R9_B_IP)] ? $env(R9_B_IP) : "169.254.9.2"}]
-set bmac [expr {[info exists env(R9_B_MAC)] ? $env(R9_B_MAC) : "52:54:00:09:00:02"}]
+set client_id [expr {[info exists env(R9_CLIENT_ID)] ? $env(R9_CLIENT_ID) : "B"}]
+set client_ip [expr {[info exists env(R9_CLIENT_IP)] ? $env(R9_CLIENT_IP) : $env(R9_B_IP)}]
+set client_mac [expr {[info exists env(R9_CLIENT_MAC)] ? $env(R9_CLIENT_MAC) : $env(R9_B_MAC)}]
+set client_feed [expr {[info exists env(R9_CLIENT_FEED)] ? $env(R9_CLIENT_FEED) : $env(R9_B_FEED)}]
+set client_log [expr {[info exists env(R9_CLIENT_LOG)] ? $env(R9_CLIENT_LOG) : $env(R9_B_LOG)}]
+set client_port [expr {[info exists env(R9_CLIENT_PORT)] ? $env(R9_CLIENT_PORT) : "564"}]
 set append_b [expr {[info exists env(R9_APPEND_B)] ? $env(R9_APPEND_B) : ""}]
+set tag "mesh-l2-[string tolower $client_id]"
 set waited 0
 while {![file exists $env(R9_READY)]} {
     after 500
     incr waited
     if {$waited > 600} {
-        puts stderr "B: A never ready"
+        puts stderr "$client_id: A never ready"
         exit 1
     }
 }
 
-if {$venue eq "stream"} {
-    eval spawn $env(R9_QEMU) {*}[qemu_args "mesh-l2-b" $bmac off $append_b]
+if {$venue eq "stream" || $venue eq "vde"} {
+    eval spawn $env(R9_QEMU) {*}[qemu_args $tag $client_mac off $append_b]
 } else {
     set args [list /bin/sh -c {for fd in $(seq 3 255); do eval "exec $fd>&-" 2>/dev/null; done; exec "$@"} -- \
         $env(R9_SOCKET_VMNET_CLIENT) $env(R9_SOCKET_VMNET) $env(R9_QEMU) \
-        {*}[qemu_args "mesh-l2-b" $bmac off $append_b]]
+        {*}[qemu_args $tag $client_mac off $append_b]]
     eval spawn $args
 }
 set spawn_pid [exp_pid]
 match_max 524288
-log_file $env(R9_B_LOG)
+log_file $client_log
 proc cleanup {} {
     global spawn_pid
     catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
     catch { exec kill -KILL $spawn_pid 2>/dev/null }
 }
 
-expect_before -re {panic|Unhandled interrupt} { puts stderr "B: panic"; cleanup; exit 1 }
-stage B banner {r9 from the Internet}
-stage B prompt {\n% }
+expect_before -re {panic|Unhandled interrupt} { puts stderr "$client_id: panic"; cleanup; exit 1 }
+stage $client_id banner {r9 from the Internet}
+stage $client_id prompt {\n% }
 send "$env(R9_RAMFS) /tmp\r"
-stage B ramfs {\n% }
+stage $client_id ramfs {\n% }
 send "$env(R9_FACTOTUM) -s factotum -m /mnt\r"
 after 2000
 send "ls /mnt/factotum/rpc >/dev/null; echo F-OK\r"
-stage B factotum {\nF-OK\r}
-load_feed B $env(R9_B_FEED) B
+stage $client_id factotum {\nF-OK\r}
+load_feed $client_id $client_feed $client_id
 send "cd /mnt; echo CD-OK\r"
-stage B cd {\nCD-OK\r}
-send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $bip 255.255.0.0;cat /net/ipselftab;echo NET-OK\r"
-stage B net {\nNET-OK\r}
-send "echo mount $aip 564 $target factotum factotum/rpc mesh $env(R9_A_NODE)>'#m/ctl'\r"
+stage $client_id cd {\nCD-OK\r}
+send "bind -a '#l' /net;bind -a '#I' /net;$env(R9_IPCONFIG) ether /net/ether0 add $client_ip 255.255.0.0;cat /net/ipselftab;echo NET-OK\r"
+stage $client_id net {\nNET-OK\r}
+send "echo mount $env(R9_A_IP) $client_port $target factotum factotum/rpc mesh $env(R9_A_NODE)>'#m/ctl'\r"
 
 if {$expect_mode eq "refused"} {
     set timeout 60
-    stage B refused {mesh: mount retry|mesh: mount did not complete}
+    stage $client_id refused {mesh: mount retry|mesh: mount did not complete}
     send "echo NEG-OK\r"
-    stage B neg {\nNEG-OK\r}
-    set fh [open $env(R9_B_LOG) r]
+    stage $client_id neg {\nNEG-OK\r}
+    set fh [open $client_log r]
     set data [read $fh]
     close $fh
     if {[string first "hello from std" $data] >= 0} {
-        puts stderr "B: the revoked client still executed the remote ELF"
+        puts stderr "$client_id: the revoked client still executed the remote ELF"
         cleanup
         exit 1
     }
+    send "exit\r"
+    after 1000
     cleanup
-    puts stderr "B: revoked client refused before the mount"
+    puts stderr "$client_id: revoked client refused before the mount"
     exit 0
 }
 
-stage B mounted {\n% }
+stage $client_id mounted {\n% }
 send "cd $target; $env(R9_BIN)\r"
-stage B hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
+stage $client_id hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 
 if {[info exists env(R9_MESH_REKEY_AFTER)] && $env(R9_MESH_REKEY_AFTER) ne ""} {
-    set fh [open $env(R9_B_LOG) r]
+    set fh [open $client_log r]
     set data [read $fh]
     close $fh
     if {[string first "mesh: rekey after=$env(R9_MESH_REKEY_AFTER)" $data] < 0} {
-        puts stderr "B: the rekey boot switch was not applied"
+        puts stderr "$client_id: the rekey boot switch was not applied"
         cleanup
         exit 1
     }
     if {[string first "mesh: rekey client generation=" $data] < 0} {
-        puts stderr "B: the live client re-key did not complete"
+        puts stderr "$client_id: the live client re-key did not complete"
         cleanup
         exit 1
     }
-    puts stderr "B: rekey boot switch and client generation observed"
+    puts stderr "$client_id: rekey boot switch and client generation observed"
 }
+if {[info exists env(R9_CHAIN_EXPORT)] && $env(R9_CHAIN_EXPORT) ne ""} {
+    set chain_port [expr {[info exists env(R9_CHAIN_PORT)] ? $env(R9_CHAIN_PORT) : "565"}]
+    send "echo export $chain_port factotum /mnt/factotum/rpc mesh>'#m/ctl'\r"
+    stage $client_id chain {mesh: announce ok}
+    exec touch $env(R9_B_READY)
+    while {![file exists $env(R9_STOP)]} {
+        after 500
+        catch { expect -timeout 0 -re {.+} }
+    }
+    cleanup
+    exit 0
+}
+send "exit\r"
+after 1000
 cleanup
 exit 0

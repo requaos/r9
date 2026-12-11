@@ -283,6 +283,7 @@ pub struct GateStep {
     stream: bool,
     stream_crl: bool,
     stream_rekey: bool,
+    three_vm_vde: bool,
     force_no_rio: bool,
     serial_checks: Vec<String>,
     accel: Option<String>,
@@ -297,6 +298,7 @@ impl GateStep {
         let stream = matches.get_flag("stream");
         let stream_crl = matches.get_flag("stream-crl");
         let stream_rekey = matches.get_flag("stream-rekey");
+        let three_vm_vde = matches.get_flag("three-vm-vde");
         let force_no_rio = matches.get_flag("force-no-rio");
         let serial_checks = matches
             .get_many::<String>("serial-check")
@@ -317,6 +319,7 @@ impl GateStep {
             stream,
             stream_crl,
             stream_rekey,
+            three_vm_vde,
             force_no_rio,
             serial_checks,
             accel,
@@ -329,16 +332,44 @@ impl GateStep {
             parse_serial_check(check)?;
         }
         if self.vmnet {
-            return self.run_mesh("vmnet", "boot-r9-mesh-two-vm-vmnet-a64", true);
+            return self.run_mesh(
+                "vmnet",
+                "boot-r9-mesh-two-vm-vmnet-a64",
+                true,
+                "mesh-two-vm-vmnet-a64",
+            );
         }
         if self.stream {
-            return self.run_mesh("stream", "boot-r9-mesh-two-vm-stream-a64", false);
+            return self.run_mesh(
+                "stream",
+                "boot-r9-mesh-two-vm-stream-a64",
+                false,
+                "mesh-two-vm-stream-a64",
+            );
         }
         if self.stream_crl {
-            return self.run_mesh("stream-crl", "boot-r9-mesh-two-vm-stream-crl-a64", false);
+            return self.run_mesh(
+                "stream-crl",
+                "boot-r9-mesh-two-vm-stream-crl-a64",
+                false,
+                "mesh-two-vm-stream-crl-a64",
+            );
         }
         if self.stream_rekey {
-            return self.run_mesh("stream-rekey", "boot-r9-mesh-two-vm-stream-rekey-a64", false);
+            return self.run_mesh(
+                "stream-rekey",
+                "boot-r9-mesh-two-vm-stream-rekey-a64",
+                false,
+                "mesh-two-vm-stream-rekey-a64",
+            );
+        }
+        if self.three_vm_vde {
+            return self.run_mesh(
+                "three-vm-vde",
+                "boot-r9-mesh-three-vm-vde-a64",
+                false,
+                "mesh-three-vm-vde-a64",
+            );
         }
         if self.full {
             return self.run_full();
@@ -543,7 +574,13 @@ impl GateStep {
     /// is the owner's socket_vmnet bridge (Mac only); `stream` is QEMU's
     /// point-to-point Unix-socket L2 link (no daemon/root, the CI leg).
     /// Neither belongs to the Linux full tier.
-    fn run_mesh(self, venue: &str, app: &str, macos_only: bool) -> Result<()> {
+    fn run_mesh(
+        self,
+        venue: &str,
+        app: &str,
+        macos_only: bool,
+        capture: &str,
+    ) -> Result<()> {
         if macos_only && !cfg!(target_os = "macos") {
             return Err(format!(
                 "GATE-VENUE {venue} — the socket_vmnet bridge is macOS-only (the daemon owns \
@@ -565,8 +602,8 @@ impl GateStep {
         let ok = cmd.status().map(|status| status.success()).unwrap_or(false);
         if !ok {
             return Err(format!(
-                "GATE-FAIL {venue} — the two-guest gate failed (captures under \
-                 target/gates/mesh-two-vm-{venue}-a64)"
+                "GATE-FAIL {venue} — the gate failed (captures under \
+                 target/gates/{capture})"
             )
             .into());
         }

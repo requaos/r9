@@ -342,6 +342,18 @@ jobs:
       - name: aarch64 certified two-guest mesh — live in-band re-key at threshold 8, mount/exec continues (explicit TCG)
         run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-two-vm-stream-rekey-a64
 
+  boot-r9-mesh-three-vm-vde-a64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nix (flakes enabled)
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: experimental-features = nix-command flakes
+      - name: aarch64 three-host mesh — vde_switch L2, A exports, B and C mount/exec (explicit TCG)
+        run: env R9_ACCEL=tcg nix run .#boot-r9-mesh-three-vm-vde-a64
+
   boot-r9-mesh-two-vm-x64:
     runs-on: ubuntu-latest
     timeout-minutes: 120
