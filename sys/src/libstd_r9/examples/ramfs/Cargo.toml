@@ -1,0 +1,20 @@
+[package]
+name = "ramfs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: a std crate is never a member of the kernel's
+# workspace, whose members are built with the kernel's target spec.
+# Host tests run with `cargo test --manifest-path`; the r9 ELF64 builds
+# with `cargo xtask std --arch <arch> --program ramfs`.
+[workspace]
+
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
