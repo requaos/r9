@@ -1,4 +1,5 @@
-//! gzip — RFC 1952 members over raw DEFLATE (RFC 1951).
+//! gzip — RFC 1952 members over raw DEFLATE (RFC 1951), the stream by
+//! `flate2`'s Rust backend and the checksum by `crc32fast`.
 //!
 //! A member is a ten-byte header, the optional extra, name and comment
 //! fields, a header CRC when `FHCRC` is set, the deflate stream, and the

@@ -12,6 +12,12 @@ r9-9p = { path = "../r9-9p" }
 # The archive readers: `archfs` mounts the same tar/zip trees as the
 # archive tools, and both crates stay pure Rust.
 archivetools = { path = "../archivetools" }
+crc32fast = "1"
+# FAT12/16/32 by `fatfs` (MIT, pure Rust).  There is no `lfn` feature in
+# 0.3.6 -- long names are always compiled in.  `alloc` alone cannot work:
+# fatfs's no_std path needs its optional `core_io` dependency, which no
+# feature enables, so `std` is required (r9's std is pure Rust).
+fatfs = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 
 [profile.dev]
 panic = "abort"

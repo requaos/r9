@@ -1,0 +1,112 @@
+#!/usr/bin/expect -f
+# gates/apex/apex-smoke-a64.expect — drives the live APEX gate.
+#
+# The driver boots the aarch64 virtshell kernel with the gate's disposable
+# bootfs overlay, waits for rc, runs the two static ELF64 APEX smoke
+# programs from /arm64/bin, and asserts their pass markers and a clean
+# exit-0 wait record.  Markers are CRLF-tolerant substrings; a kernel fault
+# or panic fails at once with a named message.
+#
+# Required env: R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG
+# Optional env: R9_QEMU R9_MACHINE R9_CPU R9_ACCEL R9_SMP R9_RUN_TAG
+
+set timeout 600
+match_max -d 65536
+
+foreach v {R9_KERNEL R9_DTB R9_INITRD R9_SMOKE_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "apex-smoke-a64: \$$v unset"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+set SMP [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : "2"}]
+set TAG [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "apex-[pid]-[clock seconds]"}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+spawn $QEMU -M $MACHINE -cpu $CPU -smp $SMP -m 1024M -accel $ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -nographic \
+    -name $TAG
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "apex-smoke-a64: stage ok — $name" }
+        timeout { puts stderr "apex-smoke-a64: TIMEOUT at stage: $name"; cleanup; exit 1 }
+        eof { puts stderr "apex-smoke-a64: qemu exited (EOF) at stage: $name"; cleanup; exit 1 }
+    }
+}
+
+expect_before {
+    -re {user fault|panicked at|KERNEL PANIC|DOUBLE FAULT|GENERAL PROTECTION|sync exception from EL1|exited: "fault"|exited: "abort"|bad fd|bad user buffer} {
+        puts stderr "apex-smoke-a64: FAIL — kernel fault/panic marker on the wire"
+        cleanup
+        exit 1
+    }
+}
+
+stage banner {r9 from the Internet}
+stage paqfs {paqfs\.\.\.}
+stage prompt {% }
+
+# The C smoke: every subsystem marker, then the clean exit-0 wait record.
+send "/arm64/bin/apex_c_smoke\r"
+stage c-malloc {apex-c: malloc ok}
+stage c-calloc {apex-c: calloc ok}
+stage c-realloc {apex-c: realloc ok}
+stage c-segattach {apex-c: segattach ok}
+stage c-free {apex-c: free ok}
+stage c-alloc {apex-c: alloc ok}
+stage c-string {apex-c: string ok}
+stage c-snprintf {apex-c: snprintf ok}
+stage c-printf {apex-c: printf ok}
+stage c-write {apex-c: write ok}
+stage c-stdio {apex-c: stdio ok}
+stage c-file {apex-c: file ok}
+stage c-sort {apex-c: sort ok}
+stage c-summary {apex c smoke: argc=1 argv0=/arm64/bin/apex_c_smoke failures=0}
+stage c-exit {process [0-9]+ exited: ""}
+stage c-prompt {% }
+
+# The C++ smoke: new/delete, virtual dispatch, RAII, strings, clean exit.
+send "/arm64/bin/apex_cpp_smoke\r"
+stage cpp-template {apex-cpp: new-template ok}
+stage cpp-virtual {apex-cpp: virtual ok}
+stage cpp-new-delete {apex-cpp: new-delete ok}
+stage cpp-string {apex-cpp: string ok}
+stage cpp-raii {apex-cpp: raii ok}
+stage cpp-summary {apex cpp smoke: apex-cpp:7 argc=1 argv0=/arm64/bin/apex_cpp_smoke failures=0}
+stage cpp-exit {process [0-9]+ exited: ""}
+stage cpp-prompt {% }
+
+log_file
+set fh [open $env(R9_SMOKE_LOG) r]
+set whole [read $fh]
+close $fh
+foreach bad {"user fault" "panicked at" "KERNEL PANIC" "DOUBLE FAULT" "GENERAL PROTECTION" \
+             "sync exception from EL1" {exited: "fault"} {exited: "abort"} "bad fd" \
+             "bad user buffer" "FAIL tests/apex_"} {
+    if {[string match "*$bad*" $whole]} {
+        puts stderr "apex-smoke-a64: FAIL — whole-capture scan found '$bad'"
+        cleanup
+        exit 1
+    }
+}
+
+puts stderr "apex-smoke-a64: ALL STAGES PASS — C and C++ static ELF64 APEX binaries ran on live r9 and exited 0"
+cleanup
+exit 0

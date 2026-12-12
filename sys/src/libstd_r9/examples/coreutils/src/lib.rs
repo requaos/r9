@@ -18,7 +18,6 @@ pub mod big;
 pub mod cmd;
 pub mod hash;
 pub mod regex;
-pub mod regexp;
 pub mod text;
 
 use std::io::{BufRead, Write};

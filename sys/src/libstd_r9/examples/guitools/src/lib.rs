@@ -20,6 +20,7 @@ pub mod png;
 pub mod ppm;
 pub mod tga;
 pub mod tools;
+pub mod upstream;
 pub mod viewers;
 pub mod vnc;
 pub mod vt;

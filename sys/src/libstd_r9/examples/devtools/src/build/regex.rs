@@ -1,11 +1,10 @@
-//! The regular-expression engine behind `mk`'s `:R:` rules and `lex`:
-//! Plan 9 syntax (with the Unix spellings accepted too), backtracking,
-//! leftmost-greedy, with numbered groups for `\1`…`\9` and `stem0`…`stem9`.
+//! `mk`'s `:R:` rules use the `regex` crate; the parser below keeps the
+//! small AST that `lex` needs to build its NFA and DFA.
 
-/// One group's matched span.
+use regex::Regex as Compiled;
+
+/// One group's matched span, in byte offsets.
 type Capture = Option<(usize, usize)>;
-/// One end position and the captures that reached it.
-type Ends = Vec<(usize, Vec<Capture>)>;
 
 /// One node of a compiled expression.
 #[derive(Clone, Debug)]
@@ -25,9 +24,9 @@ pub enum Node {
 /// A compiled expression and its group count.
 #[derive(Clone, Debug)]
 pub struct Regex {
-    pub node: Node,
     pub groups: usize,
     pub source: String,
+    inner: Compiled,
 }
 
 /// Where an expression matched.
@@ -36,17 +35,16 @@ pub struct Match {
     pub start: usize,
     pub end: usize,
     /// `captures[0]` is the whole match; `1..` are the parenthesised groups.
-    pub captures: Vec<Option<(usize, usize)>>,
+    pub captures: Vec<Capture>,
 }
 
-struct Parser<'a> {
+struct Parser {
     chars: Vec<char>,
     at: usize,
     groups: usize,
-    _text: &'a str,
 }
 
-impl<'a> Parser<'a> {
+impl Parser {
     fn peek(&self) -> Option<char> {
         self.chars.get(self.at).copied()
     }
@@ -211,152 +209,81 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Parse a Plan 9 expression into the AST `lex` determinizes.
+pub fn parse(source: &str) -> Result<Node, String> {
+    let mut parser = Parser { chars: source.chars().collect(), at: 0, groups: 0 };
+    let node = parser.alt()?;
+    if parser.at != parser.chars.len() {
+        return Err(format!("unexpected {} in regexp", parser.chars[parser.at]));
+    }
+    Ok(node)
+}
+
 impl Regex {
     pub fn compile(source: &str) -> Result<Regex, String> {
-        let mut parser =
-            Parser { chars: source.chars().collect(), at: 0, groups: 0, _text: source };
-        let node = parser.alt()?;
-        if parser.at != parser.chars.len() {
-            return Err(format!("unexpected {} in regexp", parser.chars[parser.at]));
-        }
-        Ok(Regex { node, groups: parser.groups, source: source.to_string() })
+        let translated = translate(source);
+        let inner = Compiled::new(&translated).map_err(|e| e.to_string())?;
+        Ok(Regex { groups: inner.captures_len() - 1, source: source.to_string(), inner })
     }
 
     /// The leftmost match, with its groups.
     pub fn find(&self, text: &str) -> Option<Match> {
-        let chars: Vec<char> = text.chars().collect();
-        for start in 0..=chars.len() {
-            let caps = vec![None; self.groups + 1];
-            let mut ends = Vec::new();
-            self.ends(&self.node, &chars, start, &caps, &mut ends);
-            if let Some((end, mut caps)) = ends.into_iter().next() {
-                caps[0] = Some((start, end));
-                return Some(Match { start, end, captures: caps });
-            }
-        }
-        None
+        let captures = self.inner.captures(text)?;
+        let whole = captures.get(0)?;
+        Some(Match {
+            start: whole.start(),
+            end: whole.end(),
+            captures: (0..captures.len())
+                .map(|index| captures.get(index).map(|m| (m.start(), m.end())))
+                .collect(),
+        })
     }
 
     /// Whether the expression matches anywhere in `text`.
     pub fn is_match(&self, text: &str) -> bool {
-        self.find(text).is_some()
+        self.inner.is_match(text)
     }
 
     /// The whole text matched from the first character.
     pub fn full_match(&self, text: &str) -> Option<Match> {
         let m = self.find(text)?;
-        if m.start == 0 && m.end == text.chars().count() { Some(m) } else { None }
+        if m.start == 0 && m.end == text.len() { Some(m) } else { None }
     }
+}
 
-    fn ends(
-        &self,
-        node: &Node,
-        text: &[char],
-        pos: usize,
-        caps: &[Option<(usize, usize)>],
-        out: &mut Ends,
-    ) {
-        match node {
-            Node::Empty => out.push((pos, caps.to_vec())),
-            Node::Char(c) => {
-                if text.get(pos) == Some(c) {
-                    out.push((pos + 1, caps.to_vec()));
-                }
-            }
-            Node::Any => {
-                if pos < text.len() && text[pos] != '\n' {
-                    out.push((pos + 1, caps.to_vec()));
-                }
-            }
-            Node::Class { ranges, negated } => {
-                if let Some(&c) = text.get(pos) {
-                    let inside = ranges.iter().any(|&(a, b)| c >= a && c <= b);
-                    if inside != *negated {
-                        out.push((pos + 1, caps.to_vec()));
-                    }
-                }
-            }
-            Node::Start => {
-                if pos == 0 {
-                    out.push((pos, caps.to_vec()));
-                }
-            }
-            Node::End => {
-                if pos == text.len() {
-                    out.push((pos, caps.to_vec()));
-                }
-            }
-            Node::Group(index, inner) => {
-                let mut ends = Vec::new();
-                self.ends(inner, text, pos, caps, &mut ends);
-                for (end, mut caps) in ends {
-                    caps[*index] = Some((pos, end));
-                    out.push((end, caps));
-                }
-            }
-            Node::Concat(parts) => {
-                let mut states = vec![(pos, caps.to_vec())];
-                for part in parts {
-                    let mut next = Vec::new();
-                    for (at, caps) in states {
-                        self.ends(part, text, at, &caps, &mut next);
-                        if next.len() > 4096 {
-                            break;
-                        }
-                    }
-                    states = next;
-                    if states.is_empty() {
-                        break;
-                    }
-                }
-                out.extend(states);
-            }
-            Node::Alt(arms) => {
-                for arm in arms {
-                    self.ends(arm, text, pos, caps, out);
-                }
-            }
-            Node::Repeat { node, min, max } => {
-                self.repeat_ends(node, text, pos, caps, *min, *max, 0, out);
-            }
+/// Plan 9 writes groups as `\(`/`\)` and alternation as `\|`; every other
+/// backslash escape is a literal character.
+fn translate(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        if c != '\\' {
+            out.push(c);
+            at += 1;
+            continue;
         }
+        let Some(&next) = chars.get(at + 1) else {
+            out.push_str("\\\\");
+            break;
+        };
+        match next {
+            '|' => out.push('|'),
+            '(' => out.push('('),
+            ')' => out.push(')'),
+            'n' => out.push_str("\\n"),
+            't' => out.push_str("\\t"),
+            'r' => out.push_str("\\r"),
+            other => out.push_str(&regex::escape(&other.to_string())),
+        }
+        at += 2;
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn repeat_ends(
-        &self,
-        node: &Node,
-        text: &[char],
-        pos: usize,
-        caps: &[Option<(usize, usize)>],
-        min: usize,
-        max: Option<usize>,
-        done: usize,
-        out: &mut Ends,
-    ) {
-        // Greedy: try one more repetition before accepting this count.
-        if max.is_none_or(|m| done < m) && done < text.len() + 1 {
-            let mut more = Vec::new();
-            self.ends(node, text, pos, caps, &mut more);
-            for (next, caps) in more {
-                if next == pos && done >= min {
-                    continue;
-                }
-                self.repeat_ends(node, text, next, &caps, min, max, done + 1, out);
-                if out.len() > 4096 {
-                    return;
-                }
-            }
-        }
-        if done >= min {
-            out.push((pos, caps.to_vec()));
-        }
-    }
+    out
 }
 
 /// Substitute `\1`…`\9` in `template` with the captures of `m`.
 pub fn expand(template: &str, text: &str, m: &Match) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut iter = template.chars().peekable();
     while let Some(c) = iter.next() {
@@ -366,10 +293,9 @@ pub fn expand(template: &str, text: &str, m: &Match) -> String {
                     iter.next();
                     let index = d.to_digit(10).unwrap_or(0) as usize;
                     if let Some(Some((a, b))) = m.captures.get(index)
-                        && *a <= *b
-                        && *b <= chars.len()
+                        && let Some(slice) = text.get(*a..*b)
                     {
-                        out.extend(&chars[*a..*b]);
+                        out.push_str(slice);
                     }
                 }
                 Some('\\') => {
@@ -405,8 +331,28 @@ mod tests {
     }
 
     #[test]
+    fn greedy_group_reaches_the_suffix() {
+        let r = Regex::compile("(.*).o").unwrap();
+        let m = r.find("foo.o").unwrap();
+        assert_eq!(m.captures[1], Some((0, 3)), "{m:?}");
+    }
+
+    #[test]
     fn plan9_group_spelling() {
         let r = Regex::compile("\\(ab\\)*c").unwrap();
         assert!(r.full_match("ababc").is_some());
+    }
+
+    #[test]
+    fn plan9_escapes_are_literals() {
+        let r = Regex::compile("a[|]b\\d").unwrap();
+        assert!(r.full_match("a|bd").is_some());
+        assert!(r.full_match("ad").is_none());
+    }
+
+    #[test]
+    fn the_ast_parser_feeds_lexgen() {
+        let node = parse("[a-z]+").unwrap();
+        assert!(matches!(node, Node::Repeat { min: 1, max: None, .. }));
     }
 }

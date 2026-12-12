@@ -1,0 +1,10 @@
+[package]
+name = "cc"
+version = "1.14.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Build-script shim that refuses C compilation on r9"
+
+[lib]
+path = "src/lib.rs"

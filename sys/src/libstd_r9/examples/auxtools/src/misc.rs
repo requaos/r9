@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// Escape the three HTML metacharacters, as `aux/htmlsanitize` does.
+/// Escape the three HTML metacharacters.
 pub fn html_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -18,6 +18,152 @@ pub fn html_escape(input: &str) -> String {
         }
     }
     out
+}
+
+const DANGEROUS_TAGS: &[&str] = &[
+    "applet", "base", "embed", "frame", "frameset", "iframe", "link", "meta", "object", "script",
+    "style",
+];
+
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "meta", "param",
+    "source", "track", "wbr",
+];
+
+const URL_ATTRIBUTES: &[&str] = &[
+    "action",
+    "background",
+    "cite",
+    "data",
+    "formaction",
+    "href",
+    "longdesc",
+    "poster",
+    "src",
+    "usemap",
+    "xlink:href",
+];
+
+/// Sanitise HTML with [`html5gum`]: drop executable elements and their
+/// contents, `on*` handlers and script URLs, and re-escape everything else.
+pub fn html_sanitize(input: &str) -> String {
+    let mut emitter = html5gum::DefaultEmitter::<()>::default();
+    emitter.naively_switch_states(true);
+    let mut out = String::with_capacity(input.len());
+    let mut skipping: Vec<String> = Vec::new();
+    for token in html5gum::Tokenizer::new_with_emitter(input, emitter).flatten() {
+        match token {
+            html5gum::Token::StartTag(tag) => {
+                let name = tag_name(tag.name.as_ref());
+                if name.is_empty() {
+                    continue;
+                }
+                if is_dangerous(&name) {
+                    if !VOID_TAGS.contains(&name.as_str()) {
+                        skipping.push(name);
+                    }
+                    continue;
+                }
+                if !skipping.is_empty() {
+                    continue;
+                }
+                out.push('<');
+                out.push_str(&name);
+                for (attribute, value) in &tag.attributes {
+                    let attribute = attribute_name(attribute.as_ref());
+                    if attribute.is_empty()
+                        || attribute.starts_with("on")
+                        || attribute == "srcdoc"
+                        || attribute == "style"
+                    {
+                        continue;
+                    }
+                    let value = String::from_utf8_lossy(value.value.as_ref());
+                    if URL_ATTRIBUTES.contains(&attribute.as_str()) && !safe_url(&value) {
+                        continue;
+                    }
+                    out.push(' ');
+                    out.push_str(&attribute);
+                    out.push_str("=\"");
+                    escape_attribute(&value, &mut out);
+                    out.push('"');
+                }
+                if tag.self_closing && !VOID_TAGS.contains(&name.as_str()) {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                }
+            }
+            html5gum::Token::EndTag(tag) => {
+                let name = tag_name(tag.name.as_ref());
+                if is_dangerous(&name) {
+                    if let Some(position) = skipping.iter().rposition(|open| *open == name) {
+                        skipping.truncate(position);
+                    }
+                    continue;
+                }
+                if !skipping.is_empty() || VOID_TAGS.contains(&name.as_str()) {
+                    continue;
+                }
+                out.push_str("</");
+                out.push_str(&name);
+                out.push('>');
+            }
+            html5gum::Token::String(text) => {
+                if skipping.is_empty() {
+                    out.push_str(&html_escape(&String::from_utf8_lossy(text.value.as_ref())));
+                }
+            }
+            html5gum::Token::Comment(_)
+            | html5gum::Token::Doctype(_)
+            | html5gum::Token::ProcessingInstruction(_)
+            | html5gum::Token::Error(_) => {}
+        }
+    }
+    out
+}
+
+fn is_dangerous(name: &str) -> bool {
+    DANGEROUS_TAGS.contains(&name)
+}
+
+fn tag_name(name: &[u8]) -> String {
+    String::from_utf8_lossy(name)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':'))
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn attribute_name(name: &[u8]) -> String {
+    String::from_utf8_lossy(name)
+        .chars()
+        .filter(|ch| !ch.is_ascii_control() && !matches!(ch, '"' | '\'' | '>' | '<' | '='))
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn safe_url(value: &str) -> bool {
+    let normalized: String = value
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !(normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:"))
+}
+
+fn escape_attribute(value: &str, out: &mut String) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 /// Copy every line unchanged.
@@ -287,6 +433,72 @@ mod tests {
         assert_eq!(html_escape("<a & b>"), "&lt;a &amp; b&gt;");
         assert_eq!(html_escape("plain"), "plain");
         assert_eq!(html_escape("café"), "café");
+    }
+
+    #[test]
+    fn html_sanitize_keeps_safe_markup_and_escapes_text() {
+        assert_eq!(
+            html_sanitize("<p>Hello <b>world</b> &amp; all</p>"),
+            "<p>Hello <b>world</b> &amp; all</p>"
+        );
+        assert_eq!(html_sanitize("1 < 2 & 3 > 2"), "1 &lt; 2 &amp; 3 &gt; 2");
+        assert_eq!(html_sanitize("&lt;script&gt;"), "&lt;script&gt;");
+        assert_eq!(html_sanitize("<br><img src=\"x.png\">"), "<br><img src=\"x.png\">");
+    }
+
+    #[test]
+    fn html_sanitize_strips_script_style_and_iframe_contents() {
+        let sanitized = html_sanitize(
+            "a<script>alert('x')</script>b<style>p{color:red}</style>\
+             c<iframe src=\"https://evil\">frame</iframe>d",
+        );
+        assert_eq!(sanitized, "abcd");
+        assert!(!sanitized.contains("alert"));
+        assert!(!sanitized.contains("color"));
+        assert!(!sanitized.contains("evil"));
+        assert_eq!(html_sanitize("<SCRIPT>alert(1)</SCRIPT>x"), "x");
+    }
+
+    #[test]
+    fn html_sanitize_drops_event_handlers_even_with_quoted_angles() {
+        let sanitized = html_sanitize(
+            "<img src=x onerror=\"alert('>') \" ONLOAD='steal()'><b onclick=x>ok</b>",
+        );
+        assert_eq!(sanitized, "<img src=\"x\"><b>ok</b>");
+        assert!(!sanitized.to_ascii_lowercase().contains("onerror"));
+        assert!(!sanitized.to_ascii_lowercase().contains("onload"));
+        assert!(!sanitized.to_ascii_lowercase().contains("onclick"));
+    }
+
+    #[test]
+    fn html_sanitize_drops_javascript_urls_even_entity_encoded() {
+        for link in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "java\tscript:alert(1)",
+            "java&#115;cript:alert(1)",
+            "javascript&colon;alert(1)",
+            "&#x6a;avascript:alert(1)",
+            "  javascript:alert(1)",
+        ] {
+            let html = format!("<a href=\"{link}\">click</a>");
+            let sanitized = html_sanitize(&html);
+            assert_eq!(sanitized, "<a>click</a>", "{link}");
+        }
+        assert_eq!(
+            html_sanitize("<a href=\"https://example.com/?a=1&amp;b=2\">ok</a>"),
+            "<a href=\"https://example.com/?a=1&amp;b=2\">ok</a>"
+        );
+        assert_eq!(html_sanitize("<a href=\"vbscript:x\">v</a>"), "<a>v</a>");
+        assert_eq!(html_sanitize("<div style=\"x\">s</div>"), "<div>s</div>");
+        assert_eq!(html_sanitize("<iframe srcdoc=\"<b>x</b>\">y</iframe>"), "");
+    }
+
+    #[test]
+    fn html_sanitize_handles_unterminated_and_nested_scripts() {
+        assert_eq!(html_sanitize("<script>one<b>two</b></script>three"), "three");
+        assert_eq!(html_sanitize("<script>one<script>two</script>"), "");
+        assert_eq!(html_sanitize("<script/>hidden</script>shown"), "shown");
     }
 
     #[test]

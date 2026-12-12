@@ -10,6 +10,10 @@ description = "Pure-Rust Plan 9 typesetting, character set and PostScript tools"
 # `cargo xtask std --arch <arch> --program doctools`.
 [workspace]
 
+[dependencies]
+encoding_rs = { version = "0.8", default-features = false, features = ["alloc"] }
+html5gum = { version = "0.9", default-features = false }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

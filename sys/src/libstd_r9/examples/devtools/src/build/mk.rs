@@ -414,6 +414,10 @@ impl MkEngine {
                 }
                 '\\' => {
                     if i + 1 < chars.len() {
+                        if chars[i + 1].is_ascii_digit() {
+                            // Regex rules keep \1…\9 for the match expander.
+                            word.push('\\');
+                        }
                         word.push(chars[i + 1]);
                         started = true;
                         i += 2;
@@ -1047,7 +1051,7 @@ fn match_rule(rule: &Rule, name: &str) -> Option<(String, Vec<String>, Option<Ma
         for i in 0..=regex.groups {
             let cap = m.captures.get(i).and_then(|c| *c);
             captures.push(match cap {
-                Some((a, b)) => name.chars().skip(a).take(b - a).collect(),
+                Some((a, b)) => name.get(a..b).unwrap_or_default().to_string(),
                 None => String::new(),
             });
         }

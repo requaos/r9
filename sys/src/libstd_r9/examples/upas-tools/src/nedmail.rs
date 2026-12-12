@@ -193,14 +193,10 @@ impl Nedmail {
         let mut out = Vec::new();
         for index in indices {
             let message = &self.messages[index];
-            let parsed = upas::Message::parse(&message.raw);
+            let subject = crate::mail::subject(&message.raw).unwrap_or_default();
+            let from = crate::mail::from(&message.raw).unwrap_or_default();
             let marker = if self.deleted.contains(&index) { 'D' } else { ' ' };
-            out.push(format!(
-                "{marker}{:>4} {:<45} {}",
-                index + 1,
-                truncate(&parsed.subject().unwrap_or_default(), 43),
-                parsed.from().unwrap_or_default()
-            ));
+            out.push(format!("{marker}{:>4} {:<45} {}", index + 1, truncate(&subject, 43), from));
         }
         if out.is_empty() {
             out.push(String::from("no messages"));
@@ -271,11 +267,10 @@ impl Nedmail {
             return vec![String::from("no message to reply to")];
         };
         let original = &self.messages[index];
-        let parsed = upas::Message::parse(&original.raw);
-        let from = parsed.from().unwrap_or_default();
-        let subject = parsed.subject().unwrap_or_default();
-        let date = parsed.date().unwrap_or_default();
-        let quoted: String = String::from_utf8_lossy(&parsed.body)
+        let from = crate::mail::from(&original.raw).unwrap_or_default();
+        let subject = crate::mail::subject(&original.raw).unwrap_or_default();
+        let date = crate::mail::header(&original.raw, "Date").unwrap_or_default();
+        let quoted: String = crate::mail::body_text(&original.raw)
             .lines()
             .map(|line| format!("> {line}\n"))
             .collect();
@@ -285,7 +280,7 @@ impl Nedmail {
             .subject(format!("Re: {subject}"))
             .body(body.into_bytes());
         builder.date = Some(now_unix());
-        if let Some(id) = parsed.message_id() {
+        if let Some(id) = crate::mail::message_id(&original.raw) {
             builder.extra_headers.push((String::from("In-Reply-To"), format!("<{id}>")));
         }
         self.drafts.push(builder.build());
@@ -371,9 +366,7 @@ fn truncate(text: &str, width: usize) -> String {
 
 /// Format a date for a saved message.
 pub fn formatted_date(message: &StoredMessage) -> String {
-    let parsed = upas::Message::parse(&message.raw);
-    parsed
-        .date_parsed()
+    crate::mail::date(&message.raw)
         .map(|date| {
             format!(
                 "{:02}-{}-{:04} {:02}:{:02}:{:02}",

@@ -1,14 +1,25 @@
-//! `tlsclient`/`tlssrv` — a framed, encrypted tunnel built on r9's own
-//! crypto substrate (ChaCha20 + keyed BLAKE3 + HKDF-SHA256).  The wire
-//! carries a magic, the frame kind and sequence, the ciphertext and a tag;
-//! a replayed sequence is refused.
+//! `tlsclient`/`tlssrv` — real TLS 1.2/1.3 through `rustls` and the
+//! pure-Rust `rustls-rustcrypto` provider.  `-a` keeps the legacy `R9TL`
+//! tunnel (ChaCha20 + keyed BLAKE3 + HKDF-SHA256) for old peers; its wire
+//! carries a magic, the frame kind and sequence, the ciphertext and a tag,
+//! and a replayed sequence is refused.
 
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
 
 use crypto::kdf::{hkdf_expand, hkdf_extract};
 use crypto::mac::{blake3_keyed, verify_keyed};
 use crypto::page::chacha20_xor;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore,
+    ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
+};
+use sha2::{Digest, Sha256};
+use spki::der::Decode as _;
 
 use crate::cli::Args;
 
@@ -196,10 +207,220 @@ fn handshake<S: Read + Write>(io: &mut S, client: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `tlsclient [-k key] [-t file] dialstring`: connect and pump standard
-/// streams through the tunnel.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls_rustcrypto::provider())
+}
+
+fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if data.starts_with(b"-----BEGIN") {
+        let mut reader = BufReader::new(&data[..]);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if certs.is_empty() {
+            return Err(format!("{}: no certificates", path.display()));
+        }
+        return Ok(certs);
+    }
+    Ok(vec![CertificateDer::from(data)])
+}
+
+fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if data.starts_with(b"-----BEGIN") {
+        let mut reader = BufReader::new(&data[..]);
+        return rustls_pemfile::private_key(&mut reader)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .ok_or_else(|| format!("{}: no private key", path.display()));
+    }
+    PrivateKeyDer::try_from(data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Policy for `-t` (pin a SHA-256 certificate thumbprint) and `-i`
+/// (accept any certificate).  Handshake signatures are still verified.
+#[derive(Debug)]
+struct PolicyVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    thumbprint: Option<[u8; 32]>,
+    insecure: bool,
+}
+
+impl PolicyVerifier {
+    fn verify_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+        tls13: bool,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let parsed = rustls::server::ParsedCertificate::try_from(cert)?;
+        let spki_der = parsed.subject_public_key_info();
+        let spki = spki::SubjectPublicKeyInfoRef::from_der(spki_der.as_ref())
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let key = spki.subject_public_key.raw_bytes();
+        let algs = self
+            .provider
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == dss.scheme)
+            .map(|(_, algs)| *algs)
+            .unwrap_or(&[]);
+        let accepted = if tls13 {
+            algs.first().is_some_and(|alg| alg.verify_signature(key, message, dss.signature()).is_ok())
+        } else {
+            algs.iter().any(|alg| alg.verify_signature(key, message, dss.signature()).is_ok())
+        };
+        if accepted {
+            Ok(HandshakeSignatureValid::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
+        }
+    }
+}
+
+impl ServerCertVerifier for PolicyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Some(want) = self.thumbprint {
+            let got: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+            if got != want {
+                return Err(rustls::Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+        } else if !self.insecure {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verify_signature(message, cert, dss, false)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verify_signature(message, cert, dss, true)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn client_config(
+    roots: Option<&Path>,
+    thumbprint: Option<[u8; 32]>,
+    insecure: bool,
+) -> Result<ClientConfig, String> {
+    let provider = provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls: {e}"))?;
+    if let Some(path) = roots {
+        let mut store = RootCertStore::empty();
+        for cert in read_certs(path)? {
+            store.add(cert).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        return Ok(builder.with_root_certificates(store).with_no_client_auth());
+    }
+    if insecure || thumbprint.is_some() {
+        let verifier = Arc::new(PolicyVerifier { provider, thumbprint, insecure });
+        return Ok(builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth());
+    }
+    Err("tlsclient: give -r roots.pem, -t sha256-thumbprint, or -i".into())
+}
+
+fn server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, String> {
+    ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("tls server cert: {e}"))
+}
+
+fn parse_thumbprint(text: &str) -> Option<[u8; 32]> {
+    let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn legacy_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|arg| if arg == "--r9-aead" { "-a".to_string() } else { arg.clone() })
+        .collect()
+}
+
+fn pump_tls<S: Read + Write>(
+    io: &mut S,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+) -> i32 {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if io.write_all(&buf[..n]).is_err() || io.flush().is_err() {
+            return 1;
+        }
+        loop {
+            match io.read(&mut buf) {
+                Ok(0) => return 0,
+                Ok(n) => {
+                    if stdout.write_all(&buf[..n]).is_err() {
+                        return 1;
+                    }
+                    let _ = stdout.flush();
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                Err(_) => return 1,
+            }
+        }
+    }
+    let _ = io.flush();
+    0
+}
+
+/// `tlsclient [-a] [-k key] [-r roots.pem] [-t thumbprint] [-i] dialstring`:
+/// a real TLS 1.2/1.3 client, or the legacy `R9TL` tunnel with `-a`.
 pub fn cmd_tlsclient(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "ktx") {
+    let args = legacy_args(args);
+    let a = match Args::parse(&args, "krt") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "tlsclient: {e}");
@@ -207,10 +428,9 @@ pub fn cmd_tlsclient(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Wri
         }
     };
     let Some(dial) = a.operand(0) else {
-        let _ = writeln!(stderr, "usage: tlsclient [-k key] host!port");
+        let _ = writeln!(stderr, "usage: tlsclient [-a|--r9-aead] [-k key] [-r roots.pem] [-t thumbprint] [-i] host!port");
         return 2;
     };
-    let secret = a.value('k').unwrap_or("r9-default-tunnel-key");
     let (host, port) = match crate::addr::parse_dial(dial) {
         Ok(v) => v,
         Err(e) => {
@@ -225,46 +445,102 @@ pub fn cmd_tlsclient(args: &[String], stdin: &mut dyn Read, stdout: &mut dyn Wri
             return 1;
         }
     };
-    if let Err(e) = handshake(&mut stream, true) {
-        let _ = writeln!(stderr, "tlsclient: {e}");
-        return 1;
-    }
-    let mut tunnel = Tunnel::new(stream, secret.as_bytes(), true);
-    let mut buf = [0u8; 8192];
-    loop {
-        match stdin.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if tunnel.write(Kind::Data, &buf[..n]).is_err() {
-                    break;
+    if a.has('a') {
+        let secret = a.value('k').unwrap_or("r9-default-tunnel-key");
+        if let Err(e) = handshake(&mut stream, true) {
+            let _ = writeln!(stderr, "tlsclient: {e}");
+            return 1;
+        }
+        let mut tunnel = Tunnel::new(stream, secret.as_bytes(), true);
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tunnel.write(Kind::Data, &buf[..n]).is_err() {
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
-        }
-        match tunnel.read() {
-            Ok(Some(frame)) if frame.kind == Kind::Data => {
-                let _ = stdout.write_all(&frame.payload);
-                let _ = stdout.flush();
+            match tunnel.read() {
+                Ok(Some(frame)) if frame.kind == Kind::Data => {
+                    let _ = stdout.write_all(&frame.payload);
+                    let _ = stdout.flush();
+                }
+                Ok(Some(frame)) if frame.kind == Kind::Close => break,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
             }
-            Ok(Some(frame)) if frame.kind == Kind::Close => break,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
         }
+        let _ = tunnel.write(Kind::Close, &[]);
+        return 0;
     }
-    let _ = tunnel.write(Kind::Close, &[]);
-    0
+    let thumbprint = match a.value('t').map(parse_thumbprint) {
+        Some(Some(t)) => Some(t),
+        Some(None) => {
+            let _ = writeln!(stderr, "tlsclient: -t needs a 64-digit SHA-256 thumbprint");
+            return 2;
+        }
+        None => None,
+    };
+    let config = match client_config(a.value('r').map(Path::new), thumbprint, a.has('i')) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(stderr, "tlsclient: {e}");
+            return 2;
+        }
+    };
+    let name = match ServerName::try_from(host.clone()) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = writeln!(stderr, "tlsclient: {host}: {e}");
+            return 1;
+        }
+    };
+    let conn = match ClientConnection::new(Arc::new(config), name) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(stderr, "tlsclient: {e}");
+            return 1;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    let mut tls = StreamOwned::new(conn, stream);
+    pump_tls(&mut tls, stdin, stdout)
 }
 
-/// `tlssrv [-k key] [-l addr] [-c cmd] [-1]`: accept tunneled connections.
+fn serve_tls(stream: TcpStream, config: Arc<ServerConfig>) {
+    let conn = match ServerConnection::new(config) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut tls = StreamOwned::new(conn, stream);
+    let mut buf = [0u8; 8192];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if tls.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+                let _ = tls.flush();
+            }
+        }
+    }
+}
+
+/// `tlssrv [-a] [-k key] [-c cert] [-K key] [-l addr] [-1]`: a real TLS
+/// 1.2/1.3 echo server, or the legacy `R9TL` tunnel with `-a`.
 pub fn cmd_tlssrv(args: &[String], stderr: &mut dyn Write) -> i32 {
-    let a = match Args::parse(args, "klcr") {
+    let args = legacy_args(args);
+    let a = match Args::parse(&args, "klcKr") {
         Ok(a) => a,
         Err(e) => {
             let _ = writeln!(stderr, "tlssrv: {e}");
             return 2;
         }
     };
-    let secret = a.value('k').unwrap_or("r9-default-tunnel-key");
     let addr = a.value('l').unwrap_or("0.0.0.0:443");
     let listener = match TcpListener::bind(addr) {
         Ok(l) => l,
@@ -274,13 +550,41 @@ pub fn cmd_tlssrv(args: &[String], stderr: &mut dyn Write) -> i32 {
         }
     };
     let one = a.has('1');
-    for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue };
-        if handshake(&mut stream, false).is_err() {
-            continue;
+    if a.has('a') {
+        let secret = a.value('k').unwrap_or("r9-default-tunnel-key");
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            if handshake(&mut stream, false).is_err() {
+                continue;
+            }
+            let mut tunnel = Tunnel::new(stream, secret.as_bytes(), false);
+            serve_tunnel(&mut tunnel);
+            if one {
+                return 0;
+            }
         }
-        let mut tunnel = Tunnel::new(stream, secret.as_bytes(), false);
-        serve_tunnel(&mut tunnel);
+        return 0;
+    }
+    let (Some(cert), Some(key)) = (a.value('c'), a.value('K')) else {
+        let _ = writeln!(stderr, "tlssrv: real TLS needs -c cert.pem and -K key.pem (or -a/--r9-aead for R9TL)");
+        return 2;
+    };
+    let config = match (read_certs(Path::new(cert)), read_key(Path::new(key))) {
+        (Ok(certs), Ok(key)) => match server_config(certs, key) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                let _ = writeln!(stderr, "tlssrv: {e}");
+                return 1;
+            }
+        },
+        (Err(e), _) | (_, Err(e)) => {
+            let _ = writeln!(stderr, "tlssrv: {e}");
+            return 1;
+        }
+    };
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else { continue };
+        serve_tls(stream, config.clone());
         if one {
             return 0;
         }
@@ -345,5 +649,119 @@ mod tests {
         let mut server = Tunnel::new(std::io::Cursor::new(doubled), b"secret", false);
         assert_eq!(server.read().unwrap().unwrap().payload, b"once");
         assert!(server.read().is_err());
+    }
+
+    fn tls_configs(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+        let cert = include_bytes!("../../tests/data/tls-cert.der").to_vec();
+        let key = include_bytes!("../../tests/data/tls-key.der").to_vec();
+        let certs = vec![CertificateDer::from(cert)];
+        let key = PrivateKeyDer::try_from(key).unwrap();
+        let server = ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let verifier = PolicyVerifier { provider: provider(), thumbprint: None, insecure: true };
+        let client = ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        (Arc::new(server), Arc::new(client))
+    }
+
+    #[test]
+    fn long_r9_aead_flag_maps_to_the_short_one() {
+        let args = legacy_args(&["--r9-aead".into(), "host!22".into()]);
+        let parsed = Args::parse(&args, "krt").unwrap();
+        assert!(parsed.has('a'));
+        assert_eq!(parsed.operand(0), Some("host!22"));
+    }
+
+    #[test]
+    fn pem_cert_key_and_thumbprint_parse() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        assert_eq!(read_certs(&data.join("tls-cert.pem")).unwrap().len(), 1);
+        assert!(read_key(&data.join("tls-key.pem")).is_ok());
+        assert_eq!(parse_thumbprint(&"ab".repeat(32)), Some([0xab; 32]));
+        assert!(parse_thumbprint("not-a-thumbprint").is_none());
+    }
+
+    #[test]
+    fn rustls_loopback_with_root_store() {
+        let cert = include_bytes!("../../tests/data/tls-cert.der").to_vec();
+        let key = include_bytes!("../../tests/data/tls-key.der").to_vec();
+        let ca = include_bytes!("../../tests/data/tls-ca-cert.der").to_vec();
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca)).unwrap();
+        let server = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert)], PrivateKeyDer::try_from(key).unwrap())
+            .unwrap();
+        let client = ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(Arc::new(server)).unwrap();
+            let mut tls = StreamOwned::new(conn, sock);
+            let mut buf = [0u8; 5];
+            tls.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hello");
+            tls.write_all(b"world").unwrap();
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut tls = StreamOwned::new(conn, sock);
+        tls.write_all(b"hello").unwrap();
+        tls.flush().unwrap();
+        let mut buf = [0u8; 5];
+        tls.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"world");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rustls_loopback_tls12_and_tls13() {
+        for (version, want) in [
+            (&rustls::version::TLS13, rustls::ProtocolVersion::TLSv1_3),
+            (&rustls::version::TLS12, rustls::ProtocolVersion::TLSv1_2),
+        ] {
+            let (server_config, client_config) = tls_configs(version);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                let conn = ServerConnection::new(server_config).unwrap();
+                let mut tls = StreamOwned::new(conn, sock);
+                let mut buf = [0u8; 5];
+                tls.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"hello");
+                tls.write_all(b"world").unwrap();
+                tls.flush().unwrap();
+            });
+            let sock = TcpStream::connect(addr).unwrap();
+            let name = ServerName::try_from("localhost").unwrap();
+            let conn = ClientConnection::new(client_config, name).unwrap();
+            let mut tls = StreamOwned::new(conn, sock);
+            tls.write_all(b"hello").unwrap();
+            tls.flush().unwrap();
+            let mut buf = [0u8; 5];
+            tls.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"world");
+            assert_eq!(tls.conn.protocol_version(), Some(want));
+            server.join().unwrap();
+        }
     }
 }

@@ -19,15 +19,16 @@ Run it as the tool name (`dossrv`, `fdisk`, `mk9660`, …) or as
 | `mbr` | the MBR view of `fdisk`. |
 | `prep` | reads/writes the Plan 9 text partition table in sector 1 (`part name start end`), `-d` writes a default layout, `-a` adds a partition. |
 | `partfs` | a 9P server over a backing image: a `ctl` table and one directory per partition with a bounded `data` file. Writes past a partition's end are refused. |
-| `format` | formats FAT12, FAT16 or FAT32 images (boot sector, two FATs, root area). |
+| `format` | formats FAT12, FAT16 or FAT32 images with `fatfs::format_volume`. |
 | `mkfs`, `mkext`, `exsort` | the mkfs archive format (header line then raw data), extraction, and path sorting; `mkfs -p proto -r root` reads the documented `dir`/`file` proto subset. |
 | `mk9660`, `dump9660` | ISO 9660 images with primary volume descriptor, both path tables, Rock Ridge `NM`/`PX`, and a reader for the same. |
 
 ## File systems as 9P servers
 
 - `9660srv` — ISO 9660 read-only, Rock Ridge names and modes.
-- `dossrv` — FAT12/16/32 read/write: walks, creates, reads, writes and
-  removes; long names are read (LFN), 8.3 names are written.
+- `dossrv` — FAT12/16/32 read/write through `fatfs`: cluster chains,
+  directory entries and long names are the crate's; walks, creates, reads,
+  writes and removes are exposed through the 9P handler.
 - `ext2srv` — ext2 read/write with a one-group formatter; direct and
   single-indirect blocks, 128-byte inodes.
 - `srvfs` — exports a host directory read/write, confined to the root.
@@ -58,8 +59,9 @@ real (ISO 9660). The module `stub.rs` is the single place they are named.
 
 ## Limitations, named
 
-- The FAT writer writes 8.3 names only (it reads long names), and the
-  formatter writes a minimal FSInfo-less FAT32.
+- `fatfs`'s `no_std` path needs its optional `core_io` dependency, which no
+  0.3.6 feature enables; r9 builds it with `std` plus `alloc` (long names),
+  still pure Rust and with no libc.
 - The ext2 backend is one block group, 1 KiB blocks, and refuses a file
   that needs a double-indirect block or a directory larger than one block.
 - ISO 9660 multi-extent files, Joliet and non-Rock-Ridge long names are

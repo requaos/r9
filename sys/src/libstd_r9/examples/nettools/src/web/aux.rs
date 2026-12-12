@@ -292,6 +292,8 @@ pub fn cmd_webls(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write
     0
 }
 
+// RFC 6455 framing stays local: tungstenite's non-optional `rand` pulls
+// `getrandom`'s OS backend, which has no libstd_r9 target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opcode {
     Continuation,

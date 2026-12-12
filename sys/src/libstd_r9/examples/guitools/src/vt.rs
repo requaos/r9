@@ -20,15 +20,6 @@ impl Default for Cell {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum State {
-    Ground,
-    Escape,
-    Csi,
-    Charset,
-}
-
-#[derive(Clone, Debug)]
 pub struct Terminal {
     pub cols: usize,
     pub rows: usize,
@@ -41,11 +32,44 @@ pub struct Terminal {
     pub cursor_visible: bool,
     pub wrapped: bool,
     pub bell: u32,
-    state: State,
-    params: Vec<u16>,
-    current: Option<u16>,
-    private: bool,
+    pub window_title: Option<String>,
+    parser: vte::Parser,
     pen: Cell,
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Terminal")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("cursor", &(self.cursor_x, self.cursor_y))
+            .field("window_title", &self.window_title)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for Terminal {
+    /// A clone resumes in the ground state: an escape sequence that was
+    /// half-fed stays with the original parser.
+    fn clone(&self) -> Self {
+        Self {
+            cols: self.cols,
+            rows: self.rows,
+            cells: self.cells.clone(),
+            cursor_x: self.cursor_x,
+            cursor_y: self.cursor_y,
+            saved_cursor: self.saved_cursor,
+            scroll_top: self.scroll_top,
+            scroll_bottom: self.scroll_bottom,
+            cursor_visible: self.cursor_visible,
+            wrapped: self.wrapped,
+            bell: self.bell,
+            window_title: self.window_title.clone(),
+            parser: vte::Parser::new(),
+            pen: self.pen,
+        }
+    }
 }
 
 impl Terminal {
@@ -64,10 +88,8 @@ impl Terminal {
             cursor_visible: true,
             wrapped: false,
             bell: 0,
-            state: State::Ground,
-            params: Vec::new(),
-            current: None,
-            private: false,
+            window_title: None,
+            parser: vte::Parser::new(),
             pen: Cell::default(),
         }
     }
@@ -85,60 +107,13 @@ impl Terminal {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.feed_byte(*byte);
-        }
+        let mut parser = std::mem::take(&mut self.parser);
+        parser.advance(self, bytes);
+        self.parser = parser;
     }
 
     pub fn feed_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                self.feed_byte(ch as u8);
-            } else {
-                self.state = State::Ground;
-                self.put_char(ch);
-            }
-        }
-    }
-
-    fn feed_byte(&mut self, byte: u8) {
-        match self.state {
-            State::Ground => self.ground(byte),
-            State::Escape => self.escape(byte),
-            State::Csi => self.csi(byte),
-            State::Charset => {
-                self.state = State::Ground;
-            }
-        }
-    }
-
-    fn ground(&mut self, byte: u8) {
-        match byte {
-            0x07 => self.bell += 1,
-            0x08 => {
-                if self.cursor_x > 0 {
-                    self.cursor_x -= 1;
-                }
-                self.wrapped = false;
-            }
-            0x09 => {
-                self.cursor_x = ((self.cursor_x / 8 + 1) * 8).min(self.cols - 1);
-            }
-            0x0A..=0x0C => self.line_feed(),
-            0x0D => {
-                self.cursor_x = 0;
-                self.wrapped = false;
-            }
-            0x1B => {
-                self.state = State::Escape;
-                self.params.clear();
-                self.current = None;
-                self.private = false;
-            }
-            0x20..=0x7E => self.put_char(byte as char),
-            0x00..=0x1F => {}
-            _ => self.put_char('\u{FFFD}'),
-        }
+        self.feed(text.as_bytes());
     }
 
     fn put_char(&mut self, ch: char) {
@@ -204,103 +179,44 @@ impl Terminal {
         }
     }
 
-    fn escape(&mut self, byte: u8) {
-        match byte {
-            b'[' => {
-                self.state = State::Csi;
-                self.params.clear();
-                self.current = None;
-                self.private = false;
-            }
-            b'(' | b')' | b'*' | b'+' => self.state = State::Charset,
-            b'7' => {
-                self.saved_cursor = (self.cursor_x, self.cursor_y);
-                self.state = State::Ground;
-            }
-            b'8' => {
-                self.cursor_x = self.saved_cursor.0;
-                self.cursor_y = self.saved_cursor.1;
-                self.state = State::Ground;
-            }
-            b'D' => {
-                self.line_feed();
-                self.state = State::Ground;
-            }
-            b'E' => {
-                self.cursor_x = 0;
-                self.line_feed();
-                self.state = State::Ground;
-            }
-            b'M' => {
-                if self.cursor_y == self.scroll_top {
-                    self.scroll_down(1);
-                } else if self.cursor_y > 0 {
-                    self.cursor_y -= 1;
-                }
-                self.state = State::Ground;
-            }
-            b'c' => {
-                let cols = self.cols;
-                let rows = self.rows;
-                *self = Terminal::new(cols, rows);
-            }
-            _ => self.state = State::Ground,
-        }
+    fn param(params: &[u16], index: usize, default: usize) -> usize {
+        params
+            .get(index)
+            .copied()
+            .filter(|value| *value != 0)
+            .map_or(default, |value| value as usize)
     }
 
-    fn push_param(&mut self) {
-        let value = self.current.take().unwrap_or(0);
-        self.params.push(value);
-    }
-
-    fn csi(&mut self, byte: u8) {
-        match byte {
-            b'0'..=b'9' => {
-                let digit = (byte - b'0') as u16;
-                self.current = Some(self.current.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+    fn dispatch(&mut self, action: char, params: &[u16], private: bool) {
+        match action {
+            'A' => self.cursor_y = self.cursor_y.saturating_sub(Self::param(params, 0, 1)),
+            'B' => {
+                self.cursor_y = (self.cursor_y + Self::param(params, 0, 1)).min(self.rows - 1);
             }
-            b';' | b':' => self.push_param(),
-            b'?' => self.private = true,
-            b' ' | b'!' | b'"' | b'\'' | b'#' | b'$' | b'%' | b'&' => {}
-            0x40..=0x7E => {
-                self.push_param();
-                self.state = State::Ground;
-                self.dispatch(byte);
+            'C' => {
+                self.cursor_x = (self.cursor_x + Self::param(params, 0, 1)).min(self.cols - 1);
             }
-            _ => self.state = State::Ground,
-        }
-    }
-
-    fn param(&self, index: usize, default: usize) -> usize {
-        self.params.get(index).copied().filter(|value| *value != 0).map_or(default, |value| value as usize)
-    }
-
-    fn dispatch(&mut self, final_byte: u8) {
-        match final_byte {
-            b'A' => self.cursor_y = self.cursor_y.saturating_sub(self.param(0, 1)),
-            b'B' => self.cursor_y = (self.cursor_y + self.param(0, 1)).min(self.rows - 1),
-            b'C' => self.cursor_x = (self.cursor_x + self.param(0, 1)).min(self.cols - 1),
-            b'D' => self.cursor_x = self.cursor_x.saturating_sub(self.param(0, 1)),
-            b'E' => {
-                self.cursor_y = (self.cursor_y + self.param(0, 1)).min(self.rows - 1);
+            'D' => self.cursor_x = self.cursor_x.saturating_sub(Self::param(params, 0, 1)),
+            'E' => {
+                self.cursor_y = (self.cursor_y + Self::param(params, 0, 1)).min(self.rows - 1);
                 self.cursor_x = 0;
             }
-            b'F' => {
-                self.cursor_y = self.cursor_y.saturating_sub(self.param(0, 1));
+            'F' => {
+                self.cursor_y = self.cursor_y.saturating_sub(Self::param(params, 0, 1));
                 self.cursor_x = 0;
             }
-            b'G' | b'`' => self.cursor_x = (self.param(0, 1) - 1).min(self.cols - 1),
-            b'd' => self.cursor_y = (self.param(0, 1) - 1).min(self.rows - 1),
-            b'H' | b'f' => {
-                self.cursor_y = (self.param(0, 1) - 1).min(self.rows - 1);
-                self.cursor_x = (self.param(1, 1) - 1).min(self.cols - 1);
+            'G' | '`' => self.cursor_x = (Self::param(params, 0, 1) - 1).min(self.cols - 1),
+            'd' => self.cursor_y = (Self::param(params, 0, 1) - 1).min(self.rows - 1),
+            'H' | 'f' => {
+                self.cursor_y = (Self::param(params, 0, 1) - 1).min(self.rows - 1);
+                self.cursor_x = (Self::param(params, 1, 1) - 1).min(self.cols - 1);
             }
-            b'J' => self.erase_display(self.params.first().copied().unwrap_or(0)),
-            b'K' => self.erase_line(self.params.first().copied().unwrap_or(0)),
-            b'm' => self.sgr(),
-            b'r' => {
-                let top = self.param(0, 1) - 1;
-                let bottom = self.param(1, self.rows).min(self.rows) - 1;
+            'J' => self.erase_display(params.first().copied().unwrap_or(0)),
+            'K' => self.erase_line(params.first().copied().unwrap_or(0)),
+            'm' => self.sgr(params),
+            'r' => {
+                let top = Self::param(params, 0, 1) - 1;
+                let bottom = Self::param(params, 1, self.rows).min(self.rows) - 1;
                 if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
@@ -308,19 +224,19 @@ impl Terminal {
                     self.cursor_y = top;
                 }
             }
-            b'L' => self.scroll_down(self.param(0, 1)),
-            b'M' => self.scroll_up(self.param(0, 1)),
-            b'P' => self.delete_chars(self.param(0, 1)),
-            b'@' => self.insert_chars(self.param(0, 1)),
-            b'X' => self.erase_chars(self.param(0, 1)),
-            b's' => self.saved_cursor = (self.cursor_x, self.cursor_y),
-            b'u' => {
+            'L' => self.scroll_down(Self::param(params, 0, 1)),
+            'M' => self.scroll_up(Self::param(params, 0, 1)),
+            'P' => self.delete_chars(Self::param(params, 0, 1)),
+            '@' => self.insert_chars(Self::param(params, 0, 1)),
+            'X' => self.erase_chars(Self::param(params, 0, 1)),
+            's' => self.saved_cursor = (self.cursor_x, self.cursor_y),
+            'u' => {
                 self.cursor_x = self.saved_cursor.0;
                 self.cursor_y = self.saved_cursor.1;
             }
-            b'h' | b'l' => {
-                if self.private && self.params.first() == Some(&25) {
-                    self.cursor_visible = final_byte == b'h';
+            'h' | 'l' => {
+                if private && params.first() == Some(&25) {
+                    self.cursor_visible = action == 'h';
                 }
             }
             _ => {}
@@ -378,11 +294,8 @@ impl Terminal {
         let base = self.cursor_y * self.cols;
         for x in self.cursor_x..self.cols {
             let source = x + count;
-            self.cells[base + x] = if source < self.cols {
-                self.cells[base + source]
-            } else {
-                Cell::default()
-            };
+            self.cells[base + x] =
+                if source < self.cols { self.cells[base + source] } else { Cell::default() };
         }
     }
 
@@ -404,13 +317,13 @@ impl Terminal {
         }
     }
 
-    fn sgr(&mut self) {
-        if self.params.is_empty() {
+    fn sgr(&mut self, params: &[u16]) {
+        if params.is_empty() {
             self.pen = Cell::default();
             return;
         }
-        for index in 0..self.params.len() {
-            match self.params[index] {
+        for value in params {
+            match *value {
                 0 => self.pen = Cell::default(),
                 1 => self.pen.bold = true,
                 4 => self.pen.underline = true,
@@ -418,12 +331,12 @@ impl Terminal {
                 21 | 22 => self.pen.bold = false,
                 24 => self.pen.underline = false,
                 27 => self.pen.reverse = false,
-                30..=37 => self.pen.fg = (self.params[index] - 30) as u8,
+                30..=37 => self.pen.fg = (*value - 30) as u8,
                 39 => self.pen.fg = 7,
-                40..=47 => self.pen.bg = (self.params[index] - 40) as u8,
+                40..=47 => self.pen.bg = (*value - 40) as u8,
                 49 => self.pen.bg = 0,
-                90..=97 => self.pen.fg = (self.params[index] - 90 + 8) as u8,
-                100..=107 => self.pen.bg = (self.params[index] - 100 + 8) as u8,
+                90..=97 => self.pen.fg = (*value - 90 + 8) as u8,
+                100..=107 => self.pen.bg = (*value - 100 + 8) as u8,
                 _ => {}
             }
         }
@@ -460,6 +373,84 @@ impl Terminal {
             }
         }
         out
+    }
+}
+
+impl vte::Perform for Terminal {
+    fn print(&mut self, c: char) {
+        self.put_char(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.bell += 1,
+            0x08 => {
+                if self.cursor_x > 0 {
+                    self.cursor_x -= 1;
+                }
+                self.wrapped = false;
+            }
+            0x09 => {
+                self.cursor_x = ((self.cursor_x / 8 + 1) * 8).min(self.cols - 1);
+            }
+            0x0A..=0x0C => self.line_feed(),
+            0x0D => {
+                self.cursor_x = 0;
+                self.wrapped = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        let params: Vec<u16> = params.iter().flatten().copied().collect();
+        self.dispatch(action, &params, intermediates == b"?");
+    }
+
+    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+        match byte {
+            b'7' => self.saved_cursor = (self.cursor_x, self.cursor_y),
+            b'8' => {
+                self.cursor_x = self.saved_cursor.0;
+                self.cursor_y = self.saved_cursor.1;
+            }
+            b'D' => self.line_feed(),
+            b'E' => {
+                self.cursor_x = 0;
+                self.line_feed();
+            }
+            b'M' => {
+                if self.cursor_y == self.scroll_top {
+                    self.scroll_down(1);
+                } else if self.cursor_y > 0 {
+                    self.cursor_y -= 1;
+                }
+            }
+            b'c' => {
+                let cols = self.cols;
+                let rows = self.rows;
+                *self = Terminal::new(cols, rows);
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if params.first().is_none_or(|command| *command != b"0" && *command != b"2") {
+            return;
+        }
+        let title = params[1..]
+            .iter()
+            .map(|part| String::from_utf8_lossy(part))
+            .collect::<Vec<_>>()
+            .join(";");
+        self.window_title = Some(title);
     }
 }
 
@@ -620,5 +611,53 @@ mod tests {
         terminal.resize(5, 4);
         assert_eq!(terminal.cell(2, 0).ch, 'c');
         assert_eq!((terminal.cols, terminal.rows), (5, 4));
+    }
+
+    #[test]
+    fn osc_captures_the_window_title() {
+        let mut terminal = Terminal::new(20, 2);
+        terminal.feed(b"\x1b]0;r9 title\x07");
+        assert_eq!(terminal.window_title.as_deref(), Some("r9 title"));
+        terminal.feed(b"\x1b]2;second;title\x1b\\");
+        assert_eq!(terminal.window_title.as_deref(), Some("second;title"));
+        terminal.feed(b"\x1b]1;ignored\x07");
+        assert_eq!(terminal.window_title.as_deref(), Some("second;title"));
+    }
+
+    #[test]
+    fn utf8_multibyte_text_prints_through_the_parser() {
+        let mut terminal = Terminal::new(12, 2);
+        terminal.feed("héllo".as_bytes());
+        assert_eq!(terminal.cell(1, 0).ch, 'é');
+        assert_eq!(terminal.cell(4, 0).ch, 'o');
+        terminal.feed(" ☃".as_bytes());
+        assert_eq!(terminal.cell(6, 0).ch, '☃');
+        terminal.feed(b"\x1b[1;1H");
+        let snowman = "☃".as_bytes();
+        terminal.feed(&snowman[..1]);
+        terminal.feed(&snowman[1..]);
+        assert_eq!(terminal.cell(0, 0).ch, '☃');
+    }
+
+    #[test]
+    fn clone_preserves_the_grid_and_resumes_parsing() {
+        let mut terminal = Terminal::new(6, 2);
+        terminal.feed_str("ab");
+        let mut copy = terminal.clone();
+        copy.feed_str("cd");
+        assert_eq!(copy.cell(3, 0).ch, 'd');
+        assert_eq!(terminal.cell(2, 0).ch, ' ');
+    }
+
+    #[test]
+    fn csi_subparameters_and_private_modes_work() {
+        let mut terminal = Terminal::new(10, 2);
+        terminal.feed(b"\x1b[38:5:196mX");
+        assert_eq!(terminal.cell(0, 0).fg, 7);
+        terminal.feed(b"\x1b[1;31mY");
+        assert_eq!(terminal.cell(1, 0).fg, 1);
+        assert!(terminal.cell(1, 0).bold);
+        terminal.feed(b"\x1b[?25l");
+        assert!(!terminal.cursor_visible);
     }
 }

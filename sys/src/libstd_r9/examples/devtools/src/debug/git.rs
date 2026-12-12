@@ -8,61 +8,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha1::{Digest, Sha1};
+
 // ---------------------------------------------------------------- SHA-1
 
 pub fn sha1(bytes: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let mut message = bytes.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in message.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
-        for (i, word) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -78,280 +31,12 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
 
 // ---------------------------------------------------------------- zlib
 
-fn adler32(bytes: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in bytes {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
-/// zlib with stored deflate blocks: every reader accepts it, and it keeps
-/// the writer small enough to audit.
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x78, 0x01];
-    let mut at = 0;
-    loop {
-        let take = (data.len() - at).min(65535);
-        let final_block = at + take >= data.len();
-        out.push(if final_block { 0x01 } else { 0x00 });
-        out.extend_from_slice(&(take as u16).to_le_bytes());
-        out.extend_from_slice(&(!(take as u16)).to_le_bytes());
-        out.extend_from_slice(&data[at..at + take]);
-        at += take;
-        if final_block {
-            break;
-        }
-    }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
-}
-
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-    bit: u8,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> BitReader<'a> {
-        BitReader { bytes, at: 0, bit: 0 }
-    }
-
-    fn read_bit(&mut self) -> Result<u32, String> {
-        if self.at >= self.bytes.len() {
-            return Err("unexpected end of deflate stream".to_string());
-        }
-        let bit = (self.bytes[self.at] >> self.bit) & 1;
-        self.bit += 1;
-        if self.bit == 8 {
-            self.bit = 0;
-            self.at += 1;
-        }
-        Ok(bit as u32)
-    }
-
-    fn bits(&mut self, count: u8) -> Result<u32, String> {
-        let mut value = 0u32;
-        for i in 0..count {
-            value |= self.read_bit()? << i;
-        }
-        Ok(value)
-    }
-
-    fn align(&mut self) {
-        if self.bit != 0 {
-            self.bit = 0;
-            self.at += 1;
-        }
-    }
-}
-
-struct Huffman {
-    count: [u16; 16],
-    first: [u16; 16],
-    offset: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl Huffman {
-    fn new(lengths: &[u8]) -> Result<Huffman, String> {
-        let mut count = [0u16; 16];
-        for &len in lengths {
-            if len > 15 {
-                return Err("bad Huffman code length".to_string());
-            }
-            if len != 0 {
-                count[len as usize] += 1;
-            }
-        }
-        let mut first = [0u16; 16];
-        let mut offset = [0u16; 16];
-        let mut code = 0u16;
-        let mut total = 0u16;
-        for len in 1..=15 {
-            first[len] = code;
-            offset[len] = total;
-            total += count[len];
-            code = (code + count[len]) << 1;
-        }
-        let mut symbols = Vec::with_capacity(total as usize);
-        for len in 1..=15u8 {
-            for (symbol, &symbol_len) in lengths.iter().enumerate() {
-                if symbol_len == len {
-                    symbols.push(symbol as u16);
-                }
-            }
-        }
-        Ok(Huffman { count, first, offset, symbols })
-    }
-
-    fn decode(&self, bits: &mut BitReader) -> Result<u16, String> {
-        let mut code = 0u16;
-        for len in 1..=15 {
-            code = (code << 1) | bits.read_bit()? as u16;
-            let count = self.count[len];
-            if count != 0 && code >= self.first[len] && code - self.first[len] < count {
-                let index = self.offset[len] as usize + (code - self.first[len]) as usize;
-                return self
-                    .symbols
-                    .get(index)
-                    .copied()
-                    .ok_or_else(|| "bad Huffman symbol".to_string());
-            }
-            // canonical codes never reach here with a complete tree
-        }
-        Err("invalid Huffman code".to_string())
-    }
-}
-
-const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LENGTH_EXTRA: [u8; 29] =
-    [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-
-fn fixed_trees() -> (Huffman, Huffman) {
-    let mut lit = vec![0u8; 288];
-    for (i, len) in lit.iter_mut().enumerate() {
-        *len = match i {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    (Huffman::new(&lit).unwrap(), Huffman::new(&[5u8; 32]).unwrap())
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
 }
 
 pub fn zlib_decompress(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if bytes.len() < 6 {
-        return Err("short zlib stream".to_string());
-    }
-    if bytes[0] & 0x0f != 8 {
-        return Err("not a deflate zlib stream".to_string());
-    }
-    let bits = &bytes[2..bytes.len() - 4];
-    let mut reader = BitReader::new(bits);
-    let mut out = Vec::new();
-    loop {
-        let final_block = reader.read_bit()? == 1;
-        let kind = reader.bits(2)?;
-        match kind {
-            0 => {
-                reader.align();
-                if reader.at + 4 > bits.len() {
-                    return Err("short stored block".to_string());
-                }
-                let len = u16::from_le_bytes([bits[reader.at], bits[reader.at + 1]]) as usize;
-                let nlen = u16::from_le_bytes([bits[reader.at + 2], bits[reader.at + 3]]);
-                reader.at += 4;
-                if (len as u16) != !nlen {
-                    return Err("stored block length mismatch".to_string());
-                }
-                if reader.at + len > bits.len() {
-                    return Err("stored block past the stream".to_string());
-                }
-                out.extend_from_slice(&bits[reader.at..reader.at + len]);
-                reader.at += len;
-            }
-            1 | 2 => {
-                let (lit, dist) = if kind == 1 {
-                    fixed_trees()
-                } else {
-                    let hlit = reader.bits(5)? as usize + 257;
-                    let hdist = reader.bits(5)? as usize + 1;
-                    let hclen = reader.bits(4)? as usize + 4;
-                    let order =
-                        [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-                    let mut code_lengths = vec![0u8; 19];
-                    for i in 0..hclen {
-                        code_lengths[order[i]] = reader.bits(3)? as u8;
-                    }
-                    let code_tree = Huffman::new(&code_lengths)?;
-                    let mut lengths = Vec::with_capacity(hlit + hdist);
-                    while lengths.len() < hlit + hdist {
-                        let symbol = code_tree.decode(&mut reader)?;
-                        match symbol {
-                            0..=15 => lengths.push(symbol as u8),
-                            16 => {
-                                let repeat = reader.bits(2)? as usize + 3;
-                                let last =
-                                    *lengths.last().ok_or("repeat with no previous length")?;
-                                for _ in 0..repeat {
-                                    lengths.push(last);
-                                }
-                            }
-                            17 => {
-                                let repeat = reader.bits(3)? as usize + 3;
-                                lengths.resize(lengths.len() + repeat, 0);
-                            }
-                            18 => {
-                                let repeat = reader.bits(7)? as usize + 11;
-                                lengths.resize(lengths.len() + repeat, 0);
-                            }
-                            _ => return Err("bad code-length symbol".to_string()),
-                        }
-                    }
-                    lengths.truncate(hlit + hdist);
-                    let lit = Huffman::new(&lengths[..hlit])?;
-                    let dist = Huffman::new(&lengths[hlit..])?;
-                    (lit, dist)
-                };
-                loop {
-                    let symbol = lit.decode(&mut reader)?;
-                    match symbol {
-                        0..=255 => out.push(symbol as u8),
-                        256 => break,
-                        257..=285 => {
-                            let index = symbol as usize - 257;
-                            let length = LENGTH_BASE[index] as usize
-                                + reader.bits(LENGTH_EXTRA[index])? as usize;
-                            let dist_symbol = dist.decode(&mut reader)? as usize;
-                            if dist_symbol >= 30 {
-                                return Err("bad distance symbol".to_string());
-                            }
-                            let distance = DIST_BASE[dist_symbol] as usize
-                                + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
-                            if distance == 0 || distance > out.len() {
-                                return Err("distance before the start of output".to_string());
-                            }
-                            let start = out.len() - distance;
-                            for i in 0..length {
-                                let byte = out[start + i];
-                                out.push(byte);
-                            }
-                        }
-                        _ => return Err("bad literal/length symbol".to_string()),
-                    }
-                }
-            }
-            _ => return Err("reserved deflate block type".to_string()),
-        }
-        if final_block {
-            break;
-        }
-    }
-    let expected = u32::from_be_bytes([
-        bytes[bytes.len() - 4],
-        bytes[bytes.len() - 3],
-        bytes[bytes.len() - 2],
-        bytes[bytes.len() - 1],
-    ]);
-    if adler32(&out) != expected {
-        return Err("zlib Adler-32 mismatch".to_string());
-    }
-    Ok(out)
+    miniz_oxide::inflate::decompress_to_vec_zlib(bytes).map_err(|error| format!("zlib: {error:?}"))
 }
 
 // ---------------------------------------------------------------- objects
@@ -1388,5 +1073,27 @@ mod tests {
         // zlib.compress(b"hello") from a known-good implementation.
         let stream = [120, 156, 203, 72, 205, 201, 201, 7, 0, 6, 44, 2, 21];
         assert_eq!(zlib_decompress(&stream).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn reads_a_real_zlib_compressed_loose_object() {
+        // `git hash-object --stdin <<< hello` is
+        // ce013625030ba8dba906f756967f9e9ca394464a; the stream is
+        // zlib.compress(b"blob 6\0hello\n", 9) from Python.
+        let sha = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let stream = [
+            120u8, 218, 75, 202, 201, 79, 82, 48, 99, 200, 72, 205, 201, 201, 231, 2, 0, 29, 197,
+            4, 20,
+        ];
+        let root = std::env::temp_dir().join(format!("devtools-git-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let object = root.join(".git/objects").join(&sha[..2]).join(&sha[2..]);
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(&object, stream).unwrap();
+        let repo = Repo { root: root.clone() };
+        let (kind, data) = repo.read_object(sha).unwrap();
+        assert_eq!(kind, "blob");
+        assert_eq!(data, b"hello\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

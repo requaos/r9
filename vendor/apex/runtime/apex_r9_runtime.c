@@ -107,7 +107,14 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 		return -1;
 	}
 	for (i = 0; i < iovcnt; i++) {
-		long n = pwrite(fd, iov[i].iov_base, (long)iov[i].iov_len, -1);
+		long n;
+
+		// r9's UserSlice rejects a zero-length null buffer (the C
+		// stdio flush calls writev(fd, {null,0}, ...)), so an empty
+		// iovec contributes nothing here instead of reaching the kernel.
+		if (iov[i].iov_len == 0)
+			continue;
+		n = pwrite(fd, iov[i].iov_base, (long)iov[i].iov_len, -1);
 		if (n < 0) {
 			_syserrno();
 			return total == 0 ? (ssize_t)n : total;
@@ -129,7 +136,11 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
 		return -1;
 	}
 	for (i = 0; i < iovcnt; i++) {
-		long n = pread(fd, iov[i].iov_base, (long)iov[i].iov_len, -1);
+		long n;
+
+		if (iov[i].iov_len == 0)
+			continue;
+		n = pread(fd, iov[i].iov_base, (long)iov[i].iov_len, -1);
 		if (n < 0) {
 			_syserrno();
 			return total == 0 ? (ssize_t)n : total;

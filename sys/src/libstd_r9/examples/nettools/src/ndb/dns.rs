@@ -3,10 +3,19 @@
 //! checked, compression pointers are bounded, and a name is never followed
 //! twice in one decode.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::time::Duration;
+
+use simple_dns::rdata::{
+    A as WireA, AAAA as WireAaaa, CNAME as WireCname, MX as WireMx, NS as WireNs,
+    NULL as WireNull, PTR as WirePtr, RData as WireRData, SOA as WireSoa, SRV as WireSrv,
+    TXT as WireTxt,
+};
+use simple_dns::{
+    CLASS, CharacterString, Name, OPCODE, Packet, PacketFlag, QCLASS, QTYPE, Question as WireQuestion,
+    RCODE, ResourceRecord as WireRecord, TYPE as WireType,
+};
 
 use crate::addr::Ip;
 use crate::ndb::parse::Database;
@@ -212,276 +221,192 @@ impl Message {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut e = Encoder::default();
-        e.u16(self.id);
-        e.u16(self.flags);
-        e.u16(count(self.questions.len())?);
-        e.u16(count(self.answers.len())?);
-        e.u16(count(self.authority.len())?);
-        e.u16(count(self.additional.len())?);
+        let mut packet = if self.is_response() { Packet::new_reply(self.id) } else { Packet::new_query(self.id) };
+        packet.set_id(self.id);
+        *packet.opcode_mut() = OPCODE::from((self.flags >> 11) & 0xf);
+        *packet.rcode_mut() = RCODE::from(self.flags & 0xf);
+        let mut flags = PacketFlag::empty();
+        if self.flags & FLAG_QR != 0 {
+            flags |= PacketFlag::RESPONSE;
+        }
+        if self.flags & FLAG_AA != 0 {
+            flags |= PacketFlag::AUTHORITATIVE_ANSWER;
+        }
+        if self.flags & FLAG_TC != 0 {
+            flags |= PacketFlag::TRUNCATION;
+        }
+        if self.flags & FLAG_RD != 0 {
+            flags |= PacketFlag::RECURSION_DESIRED;
+        }
+        if self.flags & FLAG_RA != 0 {
+            flags |= PacketFlag::RECURSION_AVAILABLE;
+        }
+        packet.set_flags(flags);
         for q in &self.questions {
-            e.name(&q.name)?;
-            e.u16(q.qtype);
-            e.u16(q.qclass);
+            packet.questions.push(WireQuestion::new(
+                wire_name(&q.name)?,
+                wire_qtype(q.qtype),
+                wire_qclass(q.qclass),
+                false,
+            ));
         }
-        for r in self.answers.iter().chain(&self.authority).chain(&self.additional) {
-            e.name(&r.name)?;
-            e.u16(r.rtype);
-            e.u16(r.rclass);
-            e.u32(r.ttl);
-            let at = e.out.len();
-            e.u16(0);
-            e.rdata(r)?;
-            let len = count(e.out.len() - at - 2)?;
-            e.out[at..at + 2].copy_from_slice(&len.to_be_bytes());
+        for r in &self.answers {
+            packet.answers.push(wire_record(r)?);
         }
-        Ok(e.out)
+        for r in &self.authority {
+            packet.name_servers.push(wire_record(r)?);
+        }
+        for r in &self.additional {
+            packet.additional_records.push(wire_record(r)?);
+        }
+        packet.build_bytes_vec_compressed().map_err(|e| format!("DNS encode: {e}"))
     }
 
     pub fn decode(buf: &[u8]) -> Result<Message, String> {
-        let mut d = Decoder { buf, pos: 0 };
-        let id = d.u16()?;
-        let flags = d.u16()?;
-        let qd = d.u16()? as usize;
-        let an = d.u16()? as usize;
-        let ns = d.u16()? as usize;
-        let ar = d.u16()? as usize;
-        let mut questions = Vec::with_capacity(qd.min(64));
-        for _ in 0..qd {
-            questions.push(Question {
-                name: d.name()?,
-                qtype: d.u16()?,
-                qclass: d.u16()?,
-            });
+        let packet = Packet::parse(buf).map_err(|e| format!("DNS decode: {e}"))?;
+        let mut flags = 0u16;
+        if packet.has_flags(PacketFlag::RESPONSE) {
+            flags |= FLAG_QR;
         }
-        let mut answers = Vec::with_capacity(an.min(256));
-        for _ in 0..an {
-            answers.push(d.record()?);
+        if packet.has_flags(PacketFlag::AUTHORITATIVE_ANSWER) {
+            flags |= FLAG_AA;
         }
-        let mut authority = Vec::with_capacity(ns.min(256));
-        for _ in 0..ns {
-            authority.push(d.record()?);
+        if packet.has_flags(PacketFlag::TRUNCATION) {
+            flags |= FLAG_TC;
         }
-        let mut additional = Vec::with_capacity(ar.min(256));
-        for _ in 0..ar {
-            additional.push(d.record()?);
+        if packet.has_flags(PacketFlag::RECURSION_DESIRED) {
+            flags |= FLAG_RD;
         }
-        Ok(Message { id, flags, questions, answers, authority, additional })
+        if packet.has_flags(PacketFlag::RECURSION_AVAILABLE) {
+            flags |= FLAG_RA;
+        }
+        flags |= (packet.opcode() as u16) << 11;
+        flags |= packet.rcode() as u16 & 0xf;
+        Ok(Message {
+            id: packet.id(),
+            flags,
+            questions: packet.questions.iter().map(decode_question).collect(),
+            answers: packet.answers.iter().map(decode_record).collect(),
+            authority: packet.name_servers.iter().map(decode_record).collect(),
+            additional: packet.additional_records.iter().map(decode_record).collect(),
+        })
     }
 }
 
-fn count(n: usize) -> Result<u16, String> {
-    u16::try_from(n).map_err(|_| "too many DNS entries".to_string())
+fn wire_name(name: &str) -> Result<Name<'_>, String> {
+    Name::new(name.trim_end_matches('.')).map_err(|e| format!("bad DNS name {name}: {e}"))
 }
 
-#[derive(Default)]
-struct Encoder {
-    out: Vec<u8>,
-    names: BTreeMap<String, u16>,
+fn wire_qtype(qtype: u16) -> QTYPE {
+    QTYPE::try_from(qtype).unwrap_or(QTYPE::TYPE(WireType::Unknown(qtype)))
 }
 
-impl Encoder {
-    fn u16(&mut self, v: u16) {
-        self.out.extend_from_slice(&v.to_be_bytes());
-    }
+fn wire_qclass(qclass: u16) -> QCLASS {
+    QCLASS::try_from(qclass).unwrap_or(QCLASS::CLASS(CLASS::IN))
+}
 
-    fn u32(&mut self, v: u32) {
-        self.out.extend_from_slice(&v.to_be_bytes());
-    }
+fn wire_record(r: &Record) -> Result<WireRecord<'_>, String> {
+    let class = CLASS::try_from(r.rclass).unwrap_or(CLASS::IN);
+    let rdata = match &r.rdata {
+        RData::A(Ip::V4(a)) => WireRData::A(WireA { address: u32::from_be_bytes(*a) }),
+        RData::A(Ip::V6(_)) => return Err("A record with an IPv6 address".into()),
+        RData::Aaaa(Ip::V6(a)) => WireRData::AAAA(WireAaaa { address: u128::from_be_bytes(*a) }),
+        RData::Aaaa(Ip::V4(_)) => return Err("AAAA record with an IPv4 address".into()),
+        RData::Name(n) => match r.rtype {
+            TYPE_NS => WireRData::NS(WireNs(wire_name(n)?)),
+            TYPE_PTR => WireRData::PTR(WirePtr(wire_name(n)?)),
+            _ => WireRData::CNAME(WireCname(wire_name(n)?)),
+        },
+        RData::Mx { preference, exchange } => {
+            WireRData::MX(WireMx { preference: *preference, exchange: wire_name(exchange)? })
+        }
+        RData::Txt(parts) => {
+            let mut txt = WireTxt::new();
+            for part in parts {
+                let cs = CharacterString::new(part).map_err(|e| format!("bad TXT string: {e}"))?;
+                txt.add_char_string(cs);
+            }
+            WireRData::TXT(txt)
+        }
+        RData::Soa(s) => WireRData::SOA(WireSoa {
+            mname: wire_name(&s.mname)?,
+            rname: wire_name(&s.rname)?,
+            serial: s.serial,
+            refresh: s.refresh as i32,
+            retry: s.retry as i32,
+            expire: s.expire as i32,
+            minimum: s.minimum,
+        }),
+        RData::Srv { priority, weight, port, target } => WireRData::SRV(WireSrv {
+            priority: *priority,
+            weight: *weight,
+            port: *port,
+            target: wire_name(target)?,
+        }),
+        RData::Unknown(bytes) => WireRData::NULL(
+            r.rtype,
+            WireNull::new(bytes).map_err(|e| format!("bad DNS rdata: {e}"))?,
+        ),
+    };
+    Ok(WireRecord::new(wire_name(&r.name)?, class, r.ttl, rdata))
+}
 
-    fn name(&mut self, name: &str) -> Result<(), String> {
-        let name = name.trim_end_matches('.');
-        if name.is_empty() {
-            self.out.push(0);
-            return Ok(());
-        }
-        let labels: Vec<&str> = name.split('.').collect();
-        for (i, label) in labels.iter().enumerate() {
-            let suffix = labels[i..].join(".").to_ascii_lowercase();
-            if let Some(ptr) = self.names.get(&suffix)
-                && *ptr < 0x4000 {
-                    self.out.extend_from_slice(&(0xc000 | *ptr).to_be_bytes());
-                    return Ok(());
-                }
-            if self.out.len() < 0x4000 {
-                self.names.insert(suffix, self.out.len() as u16);
-            }
-            let bytes = label.as_bytes();
-            if bytes.is_empty() || bytes.len() > 63 {
-                return Err(format!("bad DNS label in {name}"));
-            }
-            self.out.push(bytes.len() as u8);
-            self.out.extend_from_slice(bytes);
-        }
-        if self.out.len() > 255 + 12 {
-            // A name beyond 255 bytes is refused by the encoder's own walk:
-            // the check below is the final guard for the whole expansion.
-        }
-        self.out.push(0);
-        Ok(())
-    }
-
-    fn rdata(&mut self, r: &Record) -> Result<(), String> {
-        match &r.rdata {
-            RData::A(ip) => self.out.extend_from_slice(&ip.to_bytes()),
-            RData::Aaaa(ip) => self.out.extend_from_slice(&ip.to_bytes()),
-            RData::Name(n) => self.name(n)?,
-            RData::Mx { preference, exchange } => {
-                self.u16(*preference);
-                self.name(exchange)?;
-            }
-            RData::Txt(parts) => {
-                for part in parts {
-                    let n = part.len().min(255);
-                    self.out.push(n as u8);
-                    self.out.extend_from_slice(&part[..n]);
-                }
-            }
-            RData::Soa(s) => {
-                self.name(&s.mname)?;
-                self.name(&s.rname)?;
-                self.u32(s.serial);
-                self.u32(s.refresh);
-                self.u32(s.retry);
-                self.u32(s.expire);
-                self.u32(s.minimum);
-            }
-            RData::Srv { priority, weight, port, target } => {
-                self.u16(*priority);
-                self.u16(*weight);
-                self.u16(*port);
-                self.name(target)?;
-            }
-            RData::Unknown(b) => self.out.extend_from_slice(b),
-        }
-        Ok(())
+fn decode_question(q: &WireQuestion<'_>) -> Question {
+    Question {
+        name: wire_name_text(&q.qname),
+        qtype: u16::from(q.qtype),
+        qclass: u16::from(q.qclass),
     }
 }
 
-struct Decoder<'a> {
-    buf: &'a [u8],
-    pos: usize,
+fn decode_record(rr: &WireRecord<'_>) -> Record {
+    let rtype = u16::from(rr.rdata.type_code());
+    let rdata = match &rr.rdata {
+        WireRData::A(a) => RData::A(Ip::V4(a.address.to_be_bytes())),
+        WireRData::AAAA(a) => RData::Aaaa(Ip::V6(a.address.to_be_bytes())),
+        WireRData::CNAME(n) => RData::Name(wire_name_text(&n.0)),
+        WireRData::NS(n) => RData::Name(wire_name_text(&n.0)),
+        WireRData::PTR(n) => RData::Name(wire_name_text(&n.0)),
+        WireRData::MX(mx) => {
+            RData::Mx { preference: mx.preference, exchange: wire_name_text(&mx.exchange) }
+        }
+        // simple-dns exposes TXT as one concatenated string; character-string
+        // boundaries are not preserved.
+        WireRData::TXT(txt) => match String::try_from(txt.clone()) {
+            Ok(text) => RData::Txt(vec![text.into_bytes()]),
+            Err(_) => RData::Txt(Vec::new()),
+        },
+        WireRData::SOA(soa) => RData::Soa(Soa {
+            mname: wire_name_text(&soa.mname),
+            rname: wire_name_text(&soa.rname),
+            serial: soa.serial,
+            refresh: soa.refresh as u32,
+            retry: soa.retry as u32,
+            expire: soa.expire as u32,
+            minimum: soa.minimum,
+        }),
+        WireRData::SRV(srv) => RData::Srv {
+            priority: srv.priority,
+            weight: srv.weight,
+            port: srv.port,
+            target: wire_name_text(&srv.target),
+        },
+        WireRData::NULL(_, null) => RData::Unknown(null.get_data().to_vec()),
+        WireRData::Empty(_) => RData::Unknown(Vec::new()),
+        _ => RData::Unknown(Vec::new()),
+    };
+    Record {
+        name: wire_name_text(&rr.name),
+        rtype,
+        rclass: u16::from(rr.class),
+        ttl: rr.ttl,
+        rdata,
+    }
 }
 
-impl<'a> Decoder<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self.pos.checked_add(n).ok_or("DNS length overflow")?;
-        let out = self.buf.get(self.pos..end).ok_or("DNS message truncated")?;
-        self.pos = end;
-        Ok(out)
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn name(&mut self) -> Result<String, String> {
-        let mut labels: Vec<String> = Vec::new();
-        let mut p = self.pos;
-        let mut jumped = false;
-        let mut hops = 0usize;
-        loop {
-            let b = *self.buf.get(p).ok_or("DNS name truncated")?;
-            if b == 0 {
-                if !jumped {
-                    self.pos = p + 1;
-                }
-                break;
-            }
-            if b & 0xc0 == 0xc0 {
-                let b2 = *self.buf.get(p + 1).ok_or("DNS pointer truncated")?;
-                let ptr = (((b & 0x3f) as usize) << 8) | b2 as usize;
-                if !jumped {
-                    self.pos = p + 2;
-                    jumped = true;
-                }
-                if ptr >= p {
-                    return Err("DNS compression pointer loops forward".into());
-                }
-                hops += 1;
-                if hops > 64 {
-                    return Err("DNS compression pointer chain too long".into());
-                }
-                p = ptr;
-                continue;
-            }
-            if b & 0xc0 != 0 {
-                return Err("bad DNS label length".into());
-            }
-            let n = b as usize;
-            let start = p + 1;
-            let end = start + n;
-            let label = self.buf.get(start..end).ok_or("DNS label truncated")?;
-            if label.is_empty() || n > 63 {
-                return Err("bad DNS label".into());
-            }
-            labels.push(String::from_utf8_lossy(label).into_owned());
-            p = end;
-            if labels.iter().map(|l| l.len() + 1).sum::<usize>() > 255 {
-                return Err("DNS name too long".into());
-            }
-        }
-        Ok(labels.join("."))
-    }
-
-    fn record(&mut self) -> Result<Record, String> {
-        let name = self.name()?;
-        let rtype = self.u16()?;
-        let rclass = self.u16()?;
-        let ttl = self.u32()?;
-        let rdlen = self.u16()? as usize;
-        let start = self.pos;
-        let end = start.checked_add(rdlen).ok_or("DNS rdata overflow")?;
-        if end > self.buf.len() {
-            return Err("DNS rdata truncated".into());
-        }
-        let rdata = match rtype {
-            TYPE_A if rdlen == 4 => RData::A(Ip::V4(self.take(4)?.try_into().unwrap())),
-            TYPE_AAAA if rdlen == 16 => RData::Aaaa(Ip::V6(self.take(16)?.try_into().unwrap())),
-            TYPE_NS | TYPE_CNAME | TYPE_PTR => RData::Name(self.name()?),
-            TYPE_MX if rdlen >= 3 => {
-                let preference = self.u16()?;
-                RData::Mx { preference, exchange: self.name()? }
-            }
-            TYPE_TXT => {
-                let mut parts = Vec::new();
-                while self.pos < end {
-                    let n = self.take(1)?[0] as usize;
-                    parts.push(self.take(n)?.to_vec());
-                }
-                RData::Txt(parts)
-            }
-            TYPE_SOA => {
-                let mname = self.name()?;
-                let rname = self.name()?;
-                RData::Soa(Soa {
-                    mname,
-                    rname,
-                    serial: self.u32()?,
-                    refresh: self.u32()?,
-                    retry: self.u32()?,
-                    expire: self.u32()?,
-                    minimum: self.u32()?,
-                })
-            }
-            TYPE_SRV if rdlen >= 7 => {
-                let priority = self.u16()?;
-                let weight = self.u16()?;
-                let port = self.u16()?;
-                RData::Srv { priority, weight, port, target: self.name()? }
-            }
-            _ => RData::Unknown(self.take(rdlen)?.to_vec()),
-        };
-        if self.pos > end {
-            return Err("DNS rdata overran its length".into());
-        }
-        self.pos = end;
-        Ok(Record { name, rtype, rclass, ttl, rdata })
-    }
+fn wire_name_text(name: &Name<'_>) -> String {
+    let text = name.to_string();
+    text.trim_end_matches('.').to_string()
 }
 
 /// Answer a question from the network database.
@@ -774,6 +699,37 @@ mod tests {
                 expire: 4,
                 minimum: 5,
             }),
+        });
+        let back = Message::decode(&msg.encode().unwrap()).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn authority_and_additional_sections_round_trip() {
+        let mut msg = Message::query(11, "example.com", TYPE_A);
+        msg.flags |= FLAG_QR;
+        msg.authority.push(Record {
+            name: "example.com".into(),
+            rtype: TYPE_NS,
+            rclass: CLASS_IN,
+            ttl: 60,
+            rdata: RData::Name("ns.example.com".into()),
+        });
+        msg.additional.push(Record::a("ns.example.com", 60, "192.0.2.53".parse().unwrap()));
+        let back = Message::decode(&msg.encode().unwrap()).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn txt_records_round_trip() {
+        let mut msg = Message::query(12, "example.com", TYPE_TXT);
+        msg.flags |= FLAG_QR;
+        msg.answers.push(Record {
+            name: "example.com".into(),
+            rtype: TYPE_TXT,
+            rclass: CLASS_IN,
+            ttl: 60,
+            rdata: RData::Txt(vec![b"v=spf1 -all".to_vec()]),
         });
         let back = Message::decode(&msg.encode().unwrap()).unwrap();
         assert_eq!(back, msg);
