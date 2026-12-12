@@ -178,6 +178,8 @@ pub mod swapindex;
 #[forbid(unsafe_code)]
 pub mod swap;
 #[forbid(unsafe_code)]
+pub mod swap_blk;
+#[forbid(unsafe_code)]
 pub mod pageout;
 // pagecache (Phase 5, 05-16, MEM-16, D-18/D-29): the growing-TPHT
 // `palloc.hash` image page cache — exact (image_id, page_idx) keys on a
