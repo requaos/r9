@@ -5,9 +5,6 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
-
       # The flake lives in a subdirectory, so pure flake inputs cannot reach
       # ../../nix.  Callers set this and pass --impure; no network is used.
       repoRootEnv = builtins.getEnv "R9_NIXCFG_REPO_ROOT";
@@ -43,11 +40,11 @@
       inherit (parityOutput) matrix fleet fleetNegative;
       parity = parityOutput;
 
-      checks = forAllSystems (system: {
+      checks.${builtins.currentSystem} = {
         nixcfg-module-schema = import ./check.nix {
-          pkgs = nixpkgs.legacyPackages.${system};
+          pkgs = nixpkgs.legacyPackages.${builtins.currentSystem};
           inherit fleetLib;
         };
-      });
+      };
     };
 }
