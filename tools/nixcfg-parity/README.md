@@ -18,4 +18,5 @@ nix develop --command cargo clippy --manifest-path tools/nixcfg-parity/Cargo.tom
 ```
 
 The runner sets `R9_NIXCFG_REPO_ROOT` and uses `nix --offline --impure`; no
-network access is performed by the parity gate.
+network access is performed by the parity gate. `cargo test` also runs
+`nix flake check --no-build` as a separate parallel test.

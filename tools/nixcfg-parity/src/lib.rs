@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use r9_nixcfg::{StdFsLoader, evaluate_node_config};
@@ -55,6 +56,12 @@ pub const FLEET_NEGATIVE_CASES: &[(&str, &str)] = &[
 
 const ARCHES: &[&str] = &["x86_64", "aarch64"];
 
+static NIX_GATE: Mutex<()> = Mutex::new(());
+
+fn lock_nix_gate() -> MutexGuard<'static, ()> {
+    NIX_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Debug)]
 pub struct ParityReport {
     pub positive: usize,
@@ -62,7 +69,6 @@ pub struct ParityReport {
     pub fleet_nodes: usize,
     pub fleet_negative: usize,
     pub matrix_elapsed_ms: u128,
-    pub flake_check_elapsed_ms: u128,
 }
 
 pub fn repo_root() -> PathBuf {
@@ -74,6 +80,7 @@ pub fn repo_root() -> PathBuf {
 }
 
 pub fn run_parity_gate() -> Result<ParityReport, String> {
+    let _guard = lock_nix_gate();
     let root = repo_root();
     let flake_dir = root.join("gates/nixcfg");
     let fixtures_dir = flake_dir.join("fixtures");
@@ -95,7 +102,6 @@ pub fn run_parity_gate() -> Result<ParityReport, String> {
         fleet_nodes: 0,
         fleet_negative: 0,
         matrix_elapsed_ms,
-        flake_check_elapsed_ms: 0,
     };
 
     for arch in ARCHES {
@@ -253,11 +259,13 @@ pub fn run_parity_gate() -> Result<ParityReport, String> {
         }
     }
 
-    let check_start = Instant::now();
-    nix_flake_check(&flake_dir, &root)?;
-    report.flake_check_elapsed_ms = check_start.elapsed().as_millis();
-
     Ok(report)
+}
+
+pub fn run_flake_check() -> Result<(), String> {
+    let _guard = lock_nix_gate();
+    let root = repo_root();
+    nix_flake_check(&root.join("gates/nixcfg"), &root)
 }
 
 pub fn check_fixture_corpus() -> Result<(), String> {
