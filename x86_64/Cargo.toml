@@ -23,7 +23,8 @@ static_assertions = "1.1.0"
 # devip profile; dev_exec/dev_bootchain at 14-04/14-05 (the exec
 # profiles' keys); dev_churn at 17-02 (q35churn/q35churnshell);
 # dev_cap at 18-02 (the q35auth substrate's cap key — main.rs gates
-# the devcap tick-hook registration on it)).  CORR-05 / D-02 / D-03
+# the devcap tick-hook registration on it); dev_gpu at Phase 14 (the
+# q35gpu graphics-smoke profile).  CORR-05 / D-02 / D-03
 # (Phase 5): the opt-in landed once every unsafe block carried a
 # concrete // SAFETY: comment (05-03's 24 + this plan's 8).
 [lints]

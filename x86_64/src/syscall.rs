@@ -3126,6 +3126,9 @@ mod tests {
             frame.ax
         }
         let (memory, shared) = (mock.base() + 96, mock.base() + 112);
+        mock.buf[128..132].copy_from_slice(b"gpu\0");
+        mock.buf[144..157].copy_from_slice(b"gpu-blob-1-1\0");
+        let (gpu, gpu_blob) = (mock.base() + 128, mock.base() + 144);
         let no_fd = -1i64 as u64;
         // The anonymous classes take fd == -1 and nothing else.
         assert_eq!(
@@ -3136,6 +3139,15 @@ mod tests {
             call(&mut mock, SEGATTACH, &[0, shared, 0x4000_0000, 0x5001, no_fd]),
             0x4000_0000
         );
+        // The gpu classes take a file-backed fd and nothing else: the
+        // anonymous slot is refused, and a fd that names no segment
+        // (stdio here) is refused by name.
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, gpu, 0x2000_0000, 0x1000, no_fd]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, gpu_blob, 0x2000_0000, 0x1000, no_fd]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, gpu, 0x2000_0000, 0x1000, 0]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "segattach: descriptor names no file-backed segment");
         for fd in [0u64, 0x5a5a_5a5a_0000_0000] {
             for class in [memory, shared] {
                 assert_eq!(
