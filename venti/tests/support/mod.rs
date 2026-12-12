@@ -219,3 +219,6 @@ impl Compressor for LyingCompressor {
         Err(CompressError::Corrupt)
     }
 }
+
+#[cfg(unix)]
+pub mod file_device;

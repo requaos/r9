@@ -135,3 +135,60 @@ test the_open_records_the_plan_and_refuses_a_plan_for_another_store ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
+
+## Task 2 — the 300 TiB sparse-file proof on the host (STOR-09 host half)
+
+**Red (2026-12-12, tree `81a49571` + `venti/tests/scale.rs`, no
+`support/file_device.rs`):**
+
+```
+$ nix develop -c cargo test -p venti --test scale -- --nocapture
+error[E0583]: file not found for module `file_device`
+   --> venti/tests/support/mod.rs:224:1
+    |
+224 | pub mod file_device;
+    | ^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: to create the module `file_device`, create file "venti/tests/support/file_device.rs" or "venti/tests/support/file_device/mod.rs"
+
+error[E0282]: type annotations needed
+  --> venti/tests/scale.rs:79:23
+   |
+79 |         let outcome = store.put(BlockType::Data, payload).expect("the block stores");
+   |                       ^^^^^ cannot infer type
+```
+
+**Mutation red D (the block count computed in `u32`: `(device_size -
+HEADER_REGION) / per_block` truncated through `as u32 as u64` in
+`Geometry::new`):**
+
+```
+$ nix develop -c cargo test -p venti --test scale -- --nocapture
+running 1 test
+
+thread 'a_300_tib_sparse_file_formats_round_trips_and_reopens' panicked at venti/tests/scale.rs:40:5:
+assertion `left == right` failed: 300 TiB at 64 KiB + 1 KiB a block
+  left: 660764160
+ right: 4955731456
+test result: FAILED. 0 passed; 1 failed
+```
+
+The truncated count is 4,955,731,494 mod 2^32 = 660,764,198, rounded down to
+64 = 660,764,160; the exact-count assertion and the `> u32::MAX` assertion
+both catch it, and the exact one fires first.
+
+**Green, with the host's measurements (this worktree's APFS):**
+
+```
+$ nix develop -c cargo test -p venti --test scale -- --nocapture
+running 1 test
+scale: block_count = 4955731456 (> u32::MAX); arena_start = 5074669076480; last tag = 5074669076416; allocated after format = 65536
+scale: allocated = 409600 bytes after 5 blocks and a reopen; elapsed = 97 ms
+test a_300_tib_sparse_file_formats_round_trips_and_reopens ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+```
+
+The file was 300 TiB (`329,853,488,332,800` bytes) and allocated 65,536
+bytes after the format and 409,600 bytes after five blocks and a reopen; the
+test removed it on drop and asserted its absence.
