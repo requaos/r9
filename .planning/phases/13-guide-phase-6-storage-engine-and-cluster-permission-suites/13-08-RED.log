@@ -13,9 +13,9 @@ same engine.
 
 The plan's decision numbers were D-29 to D-31; D-27 to D-29 were already
 taken by 13-07, so the series continues at D-30 (the program and its budget),
-D-31 (the STOR-09 reading) and D-32 (the names and dirs legs).  13-09's plan
-names its gate decision D-32; that number is taken now, so 13-09's shifts to
-D-33.
+D-31 (the STOR-09 reading), D-32 (the names and dirs legs) and D-33 (the
+workspace image source and the licence staging).  13-09's plan names its gate
+decision D-32; that number is taken now, so 13-09's shifts to D-34.
 
 ## Task 1 — the program, the `#S` device and the mount leg
 
@@ -102,25 +102,7 @@ ventitest: elapsed mount 3
 ventitest: PASS mount
 ```
 
-**Staging evidence (`chain.toml` with the ventitest entry, before the licence
-entry was attempted):**
-
-```
-$ nix develop -c cargo xtask image --arch x86-64 --image chain
-image: x86_64/chain .../target/images/x86_64/chain.paq sha256 01621bce033cdaa374a74875e31f67f8bcc4185f5548479e83372dc92b2aa45b members 74
-```
-
-The ELF is staged at `/amd64/bin/ventitest` by the `source = "rust"` entry.
-The entry is **not committed**: the owner's licence condition requires
-`THIRD_PARTY_LICENSES.md` in the same commit, and the image engine rejects
-the named entry — see "The licence staging, open" below.
-
-## The licence staging, open
-
-The owner's condition (13-05's D-23) requires `THIRD_PARTY_LICENSES.md` in
-the same commit that stages `ventitest`.  The named entry is a
-`[[file]] source = "tree"` for `/lib/THIRD_PARTY_LICENSES.md`.  The image
-engine rejects it before staging:
+**Staging red (the licence entry as first written — `source = "tree"`):**
 
 ```
 $ nix develop -c cargo xtask image --arch x86-64 --image chain
@@ -130,12 +112,47 @@ image manifest for "chain": entry /lib/THIRD_PARTY_LICENSES.md names source = "t
 `Source::Tree` is a `[[tree]]` directory expansion whose `from` must resolve
 inside the resolved Harvey tree (`xtask/src/image.rs`, `validate_file_entry`
 and `stage_full_with`); there is no single-file tree source, and the
-repository root is not the Harvey tree.  Per the owner's instruction the
-condition is not dropped: the `ventitest` manifest entry is withheld from the
-commit (the working-tree entry built and staged the 74-member image above)
-until the owner chooses between extending the image engine with a
-workspace-relative single-file `source = "tree"` or naming another staging
-route.  13-09's gate cannot run `ventitest` until then.
+repository root is not the Harvey tree.  At the owner's word the engine gained
+`Source::Workspace` (D-33): one workspace-relative file, absolute/`..`/
+escaping paths and `replaces`/`test`/generator fields rejected, a regular file
+required and mode `0644` the default.
+
+**Green, the staging (both members, 75 in all):**
+
+```
+$ nix develop -c cargo xtask image --arch x86-64 --image chain
+image: x86_64/chain .../target/images/x86_64/chain.paq sha256 af84e1e0cebb2c1ca841931fa7692eef0add9331ed09a3fc54dc40183480c5b8 members 75
+
+$ grep -E 'ventitest|THIRD_PARTY' target/images/x86_64/chain.members
+amd64/bin/ventitest file 755 676528 a8c5cf7d6832573bbb7c69883c3f63a801b00906a3e3e5d2a445a9a7cb9ef6c8
+lib/THIRD_PARTY_LICENSES.md file 644 13358 bbc489607e762cb968aa1a59633ebe60d1feae742f867ea76bc61c72da5ba289
+
+$ cmp THIRD_PARTY_LICENSES.md target/images/x86_64/chain.stage/lib/THIRD_PARTY_LICENSES.md
+(no output: the staged licence is byte-for-byte the root file)
+```
+
+The ELF is staged at `/amd64/bin/ventitest` by the `source = "rust"` entry;
+the licence at `/lib/THIRD_PARTY_LICENSES.md` by `source = "workspace"`, mode
+`0644`.  `cargo xtask std-upstream-manifest` regenerated
+`xtask/manifests/amd64/suite.toml` from the changed chain manifest.
+
+**Green, the reference comparison:**
+
+```
+$ nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+  r9-built: amd64/bin/ventitest file 755 676528 a8c5cf7d...
+  r9-built: lib/THIRD_PARTY_LICENSES.md file 644 13358 bbc48960...
+image amd64/chain differs from the reference member list (D-29):
+  added: amd64/bin/hipconfig ...
+  added: amd64/bin/ramfs ...
+(exit 1)
+```
+
+Both new members are reported as r9-owned, never differences.  The exit is the
+pre-existing baseline: `hipconfig` and `ramfs` are deliberate `harvey` venue
+additions the reference bake does not have (the manifest says so at `ramfs`),
+and they are the only differences listed.  No gate or CI job runs this check
+for the chain image.
 
 ## The in-guest run
 
