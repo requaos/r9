@@ -290,6 +290,56 @@ Read in `main` at `d5ebd72`:
   `Result<Vec<Score>>` rather than the plan's bare `Vec` because a corrupt
   table must refuse — a silently short set would let GC free blocks a
   snapshot still names (T-13-11).
+- **D-20 (2026-12-12, taken in plan 13-05, the owner's word): the codec.**
+  The Venti store's Zstd codec is `structured-zstd 0.4.4`, pinned exact and
+  trimmed to `default-features = false, features = ["kernel-scalar"]` — the
+  crate refuses its SIMD tiers on the soft-float none-elf targets.  It is
+  Apache-2.0, pure Rust, `no_std`, zero mandatory dependencies and no build
+  script, and it built with exactly this feature set for
+  `lib/x86_64-unknown-none-elf.json` and `lib/aarch64-unknown-none-elf.json`
+  on the pinned `nightly-2026-01-30` (probe and package-legitimacy record in
+  `13-COMPRESSION-DECISION.md`).  It stays behind `compress::Compressor`; no
+  crate type reaches `store.rs` or the format.  Recorded deviation: the codec
+  allocates its frame internally once per put — the zero-heap ideal is not
+  literally met by any real Zstd crate — while the store's own compression
+  scratch is one `BLOCK_SIZE` buffer and decompression writes into a buffer
+  sized exactly from the tag's validated `original_size`.
+- **D-21 (2026-12-12, taken in plan 13-05): level 3 ingest, 9-15 only in
+  consolidation.**  Every `put` requests `CompressLevel::Three`; `put_with`
+  passes the caller's level through.  `ConsolidationPolicy::default()` is
+  `below_occupancy_pct: 40, target: CompressLevel::Nine` (the 9-15 band's
+  floor), and `plan(arena, occupancy_pct, live_blocks)` returns `Some` only
+  when `occupancy_pct < 40` and at least one live block exists; at or above
+  40%, or empty, it is `None`.  The plan is pure and deterministic, lists the
+  arena-local indices in the caller's order, and `reencodes_under(None)` is
+  false: with `NoCompressor` the plan exists but the rewrite re-encodes zero
+  bytes.  The rewrite itself is 13-06's.
+- **D-22 (2026-12-12, taken in plan 13-05): the incompressibility fallback is
+  exact.**  If the codec's output is not smaller than the plaintext
+  (`compressed_size >= original_size`), the block is stored raw and tagged
+  `COMPRESS_NONE`; a reader never sees a compressed tag over a non-smaller
+  block.  The score is BLAKE3 over the plaintext, computed before
+  compression, so dedup and the score are identical across compression
+  states.  `PutOutcome::stored_raw` names why a put stored raw: `NoCodec`,
+  `NotSmaller`, or `Codec(error)` (a codec failure is not fatal).  `get`
+  takes `original_size` from the tag — `TagEntry::decode` already bounds it
+  to 64 KiB and `offset + compressed_size` to the super-block — allocates
+  exactly it, dispatches on `compression_algo`, refuses an algorithm this
+  build does not carry, and refuses a malformed frame never handing back a
+  partial plaintext (T-13-13).
+- **D-23 (2026-12-12, taken in plan 13-05, the owner's word): the licence
+  file ships with every release.**  The owner's condition, verbatim:
+  "whenever you ship binaries/images (or vendor the crate), you must include:
+  A copy of the Apache-2.0 license text, and the contents of structured-zstd's
+  NOTICE file (e.g., in a NOTICE or THIRD_PARTY_LICENSES file shipped with
+  releases)."  The repository root now carries `THIRD_PARTY_LICENSES.md`: the
+  full Apache-2.0 text from the packaged `LICENSE`, and the record that the
+  published `structured-zstd 0.4.4` package contains **no NOTICE file** (its
+  README refers to an upstream `NOTICE`, absent from the crate), with the
+  crate's licence metadata quoted verbatim instead.  Any release binary or
+  image that carries the crate must stage the file; 13-08/13-09 carry the
+  image half.  Reproducing the upstream NOTICE is a separate owner's word,
+  never a silent reconstruction.
 
 
 ## The donor

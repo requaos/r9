@@ -1,8 +1,8 @@
 # Phase 13: the compression decision (plan 13-05, task 1)
 
-**Status:** survey complete; **awaiting the owner's word** — D-20 is a
-`gate="blocking-human"` checkpoint, and no dependency is added until it is
-answered (T-13-SC, T-13-15).
+**Status:** **decided** — the owner chose `pure-rust-zstd`, pinned as
+`structured-zstd 0.4.4` (2026-12-12).  The dependency is added, probed and
+recorded below; the licensing obligation is D-23.
 **Date:** 2026-12-12. **Toolchain:** the repo's pin, `nightly-2026-01-30`
 (rustc 1.95.0-nightly (842bd5be2 2026-01-29), cargo 1.95.0-nightly
 (efcd9f586 2026-01-23), from nix `rust-default-1.95.0-nightly-2026-01-30`).
@@ -17,6 +17,45 @@ all probes ran in a scratch workspace outside the repo.
 > minimal codec) or put the dependency choice to the owner. Until then the
 > store supports `COMPRESS_NONE` and the `compression_algo` field; dedup and
 > score tests must not depend on a compressor.
+
+## The owner's decision, quoted
+
+Answered at the checkpoint on 2026-12-12:
+
+> The owner has decided: **option `pure-rust-zstd`**, pinning
+> **`structured-zstd = "=0.4.4"`** with `default-features = false,
+> features = ["kernel-scalar"]`.
+
+The same word adds a licensing condition, verbatim:
+
+> whenever you ship binaries/images (or vendor the crate), you must include:
+> A copy of the Apache-2.0 license text, and the contents of structured-zstd's
+> NOTICE file (e.g., in a NOTICE or THIRD_PARTY_LICENSES file shipped with
+> releases).
+
+The published `structured-zstd 0.4.4` package has **no NOTICE file**; the
+package was searched and the fact (and the crate's licence metadata,
+`license = "Apache-2.0"`) is recorded verbatim in the root
+`THIRD_PARTY_LICENSES.md`, per the owner's fallback.  The obligation itself
+is **D-23** in `13-CONTEXT.md`.
+
+### Package-legitimacy record (T-13-15)
+
+| Field | Value |
+|---|---|
+| Name | `structured-zstd` |
+| Version | `0.4.4`, pinned exact (`=0.4.4`) |
+| Licence | Apache-2.0 (package `LICENSE`, 202 lines; metadata `license = "Apache-2.0"`) |
+| NOTICE | none in the published package (recorded in `THIRD_PARTY_LICENSES.md`) |
+| `no_std` status | `#![no_std]`; built with `default-features = false, features = ["kernel-scalar"]` (the crate refuses its SIMD tiers on soft-float x86) |
+| Mandatory dependencies | **none** (zero) |
+| Build script | **none** (`build = false`; no `build.rs`, no C toolchain, no FFI) |
+| Repository | https://github.com/structured-world/structured-zstd — created 2026-03-25, pushed 2026-12-11, 18★/3 forks, 3 releases, active |
+| Downloads | 138,857 total / 114,567 recent at the survey (crates.io, 2026-12-12) |
+| Package checksum | `5541de742174ab5d5309a27acc720e231c4194ebb4a83e3671aaeb8736caad06` |
+| Probe (pinned nightly-2026-01-30) | `cargo build … -Z build-std=core,alloc` **ok** for `lib/x86_64-unknown-none-elf.json` and `lib/aarch64-unknown-none-elf.json`; 8.49 MB release rlib |
+| Owner's word | `pure-rust-zstd`, 2026-12-12 (quoted above) |
+| Verdict | **OK — installed**, behind `compress::Compressor`, with D-23's licence file |
 
 ## What the requirement asks
 
@@ -119,10 +158,11 @@ Notes that fall out of the measurement:
   finalists' encoders write into a `Vec`, and their decoders accept a cap and
   an output buffer. The plan's "no heap allocation in the codec path" is
   literally true only of the in-tree LZ4, whose caller supplies the 8 KiB
-  hash table and the destination. Task 2 must either wrap the Zstd encoder in
-  a type that owns its scratch (the trait's `decompress -> Vec` already
-  permits allocation) or record a Rule 2/4 deviation. This is a property of
-  Zstd, not of one crate.
+  hash table and the destination. **Recorded deviation (as built):** the
+  chosen codec allocates its frame once per `put`; the store's own scratch
+  stays one `BLOCK_SIZE` buffer, and decompression writes into a buffer sized
+  exactly from `original_size`. No codec allocation is hidden from the
+  caller, and none is sized from an untrusted field.
 
 ## 3. The in-tree 4 KiB LZ4 codec (`ds::lz4`)
 
@@ -247,8 +287,11 @@ by the probe and is satisfied by `kernel-scalar` alone.
 
 ## 7. Recommendation, and its risk
 
-**The evidence favours Option 1 with `structured-zstd 0.4.4`**, pinned exact
-and trimmed to `default-features = false, features = ["kernel-scalar"]`.
+**The evidence favours Option 1 with `structured-zstd 0.4.4`**, and the
+owner took it on 2026-12-12. It is pinned exact and trimmed to
+`default-features = false, features = ["kernel-scalar"]`; the installed line
+is in `venti/Cargo.toml` with its provenance comment, and the lock carries
+the checksum above.
 
 Why: it is the only candidate that combines (a) a real level-3 encoder and a
 numeric ladder covering 9-15, (b) a proven `no_std` build on both none-elf
