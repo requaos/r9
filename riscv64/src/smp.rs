@@ -316,6 +316,13 @@ fn arch_ticks() -> u64 {
     }
 }
 
+/// The arch cycle counter (SMP-14's accounting): `rdtime` is the one
+/// free-running counter this platform has, so the watchdog's clock
+/// doubles as the accounting clock (only differences are used).
+fn arch_cycles() -> u64 {
+    arch_ticks()
+}
+
 /// SMP-03 lost-wakeup seam: clear this cpu's wake flag before a block.
 fn prepare_block() {
     this_cpu().wake_pending.store(false, Ordering::Release);
@@ -384,6 +391,7 @@ pub fn register_port_smp() {
         send_shootdown_ipi,
         local_tlb_flush,
         ticks: arch_ticks,
+        cycles: arch_cycles,
         prepare_block,
     };
     smp::register_arch(&ARCH);

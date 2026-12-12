@@ -433,17 +433,30 @@ fn plan_noted(
     saved_sp: u64,
     saved_pc: u64,
     pc_in_text: bool,
+    stack: proc::notes::StackRange,
 ) -> Result<NotedPlan, &'static str> {
     // Outside a handler only NRSTR is legal (it returns from an NSAVE
     // trampoline, which runs with notes enabled again).
     if (!notified && action != trap::NRSTR) || nureg < 8 {
         return Err("noted: not notified");
     }
+    // The saved Ureg is read only from the stack the delivery chose: a
+    // tampered note_ureg names no other memory (PROC-04).
+    if !proc::notes::saved_frame_in(stack, nureg, proc::notes::FRAME_SIZE) {
+        return Err("noted: bad note stack");
+    }
     let nsave = action == trap::NSAVE;
     // NSAVE restarts on the handler's stack: the donor's
     // sp = oureg - 4*BY2WD - ERRMAX (deliver_notes' handler sp).
     let resume_sp = if nsave { nureg.wrapping_sub(4 * 8 + ERRMAX as u64) } else { saved_sp };
-    if saved_pc & 3 != 0 || resume_sp & 7 != 0 || !pc_in_text {
+    // The resume target is user memory on the same stack: a pointer for
+    // NCONT/NRSTR, the trampoline's 32-byte homes for NSAVE.
+    let resume = if nsave {
+        proc::notes::resume_in(stack, resume_sp, 4 * 8)
+    } else {
+        proc::notes::resume_in(stack, resume_sp, 0)
+    };
+    if saved_pc & 3 != 0 || resume_sp & 7 != 0 || !pc_in_text || !resume {
         return Err("noted: bad resume frame");
     }
     Ok(NotedPlan {
@@ -488,6 +501,16 @@ fn sys_noted(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             if nureg < 8 {
                 return err(proc, "noted: not notified");
             }
+            // The saved Ureg exists only on the stack the delivery chose:
+            // validate its whole window there BEFORE reading it, so a
+            // tampered note_ureg cannot make the kernel touch another
+            // segment (PROC-04).
+            let Some(stack) = proc.note_stack else {
+                return err(proc, "noted: bad note stack");
+            };
+            if !proc::notes::saved_frame_in(stack, nureg, proc::notes::FRAME_SIZE) {
+                return err(proc, "noted: bad note stack");
+            }
             // [nureg-8, nureg+280): force resident + pin (plan 17-02, D-01:
             // stack pages may page out while the note handler runs).
             let saved = match UserSlice::new(proc, nureg - 8, 8 + trap::UREG_SIZE as u64)
@@ -506,16 +529,20 @@ fn sys_noted(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
             // truthful).
             let in_text =
                 proc.segments.as_ref().is_some_and(|s| s.image.is_exec(saved_pc as usize));
-            let plan =
-                match plan_noted(action, proc.notified, nureg, prev, saved_sp, saved_pc, in_text) {
-                    Ok(p) => p,
-                    Err(e) => return err(proc, e),
-                };
+            let plan = match plan_noted(
+                action,
+                proc.notified,
+                nureg,
+                prev,
+                saved_sp,
+                saved_pc,
+                in_text,
+                stack,
+            ) {
+                Ok(p) => p,
+                Err(e) => return err(proc, e),
+            };
             let resume_sp = plan.resume_sp;
-            let stack_len = if plan.nsave_arg.is_some() { 4 * 8 } else { 8 };
-            if proc.validate_user_range(resume_sp, stack_len, true).is_err() {
-                return err(proc, "noted: bad resume stack");
-            }
             if plan.nsave_arg.is_some() {
                 // The trampoline's arg homes: [sp] = 0 (no return pc),
                 // [sp+8] = the saved Ureg (arg0).
@@ -2805,16 +2832,18 @@ pub(crate) fn exit_tail(proc: &mut Proc, msg: &[u8]) -> ! {
 mod noted_plan_tests {
     use super::{NotedPlan, plan_noted};
     use crate::proc::ERRMAX;
+    use crate::proc::notes::StackRange;
     use crate::trap::{NCONT, NRSTR, NSAVE};
 
     const NUREG: u64 = 0x3_f000;
     const CHAIN: u64 = 0x3_f800;
     const SP: u64 = 0x3_fff0;
     const PC: u64 = 0x1_2340;
+    const STACK: StackRange = StackRange::new(0x3_0000, 0x4_0000);
 
     #[test]
     fn nsave_restarts_on_the_handler_stack_and_keeps_the_saved_ureg() {
-        let plan = plan_noted(NSAVE, true, NUREG, CHAIN, SP, PC, true).unwrap();
+        let plan = plan_noted(NSAVE, true, NUREG, CHAIN, SP, PC, true, STACK).unwrap();
         assert_eq!(
             plan,
             NotedPlan {
@@ -2830,43 +2859,73 @@ mod noted_plan_tests {
     #[test]
     fn ncont_and_nrstr_resume_at_the_saved_sp_and_pop_the_chain() {
         for action in [NCONT, NRSTR] {
-            let plan = plan_noted(action, true, NUREG, CHAIN, SP, PC, true).unwrap();
+            let plan = plan_noted(action, true, NUREG, CHAIN, SP, PC, true, STACK).unwrap();
             assert_eq!(plan, NotedPlan { resume_sp: SP, nsave_arg: None, note_ureg: CHAIN });
         }
     }
 
     #[test]
     fn outside_a_handler_only_nrstr_is_legal() {
-        assert!(plan_noted(NRSTR, false, NUREG, CHAIN, SP, PC, true).is_ok(), "NRSTR after NSAVE");
+        assert!(
+            plan_noted(NRSTR, false, NUREG, CHAIN, SP, PC, true, STACK).is_ok(),
+            "NRSTR after NSAVE"
+        );
         assert_eq!(
-            plan_noted(NCONT, false, NUREG, CHAIN, SP, PC, true),
+            plan_noted(NCONT, false, NUREG, CHAIN, SP, PC, true, STACK),
             Err("noted: not notified")
         );
         assert_eq!(
-            plan_noted(NSAVE, false, NUREG, CHAIN, SP, PC, true),
+            plan_noted(NSAVE, false, NUREG, CHAIN, SP, PC, true, STACK),
             Err("noted: not notified")
         );
-        assert_eq!(plan_noted(NRSTR, false, 0, CHAIN, SP, PC, true), Err("noted: not notified"));
+        assert_eq!(
+            plan_noted(NRSTR, false, 0, CHAIN, SP, PC, true, STACK),
+            Err("noted: not notified")
+        );
     }
 
     #[test]
     fn a_bad_resume_target_is_refused() {
         assert_eq!(
-            plan_noted(NCONT, true, NUREG, CHAIN, SP, PC + 2, true),
+            plan_noted(NCONT, true, NUREG, CHAIN, SP, PC + 2, true, STACK),
             Err("noted: bad resume frame")
         );
         assert_eq!(
-            plan_noted(NCONT, true, NUREG, CHAIN, SP + 4, PC, true),
+            plan_noted(NCONT, true, NUREG, CHAIN, SP + 4, PC, true, STACK),
             Err("noted: bad resume frame")
         );
         assert_eq!(
-            plan_noted(NSAVE, true, NUREG, CHAIN, SP, PC, false),
+            plan_noted(NSAVE, true, NUREG, CHAIN, SP, PC, false, STACK),
             Err("noted: bad resume frame")
         );
         assert_eq!(
-            plan_noted(NSAVE, true, NUREG + 4, CHAIN, SP, PC, true),
+            plan_noted(NSAVE, true, NUREG + 4, CHAIN, SP, PC, true, STACK),
             Err("noted: bad resume frame")
         );
+    }
+
+    #[test]
+    fn a_saved_ureg_or_resume_off_the_delivery_stack_is_refused() {
+        // note_ureg tampered into the heap: never read, refused before it
+        // could be.
+        assert_eq!(
+            plan_noted(NCONT, true, 0x2000_1000, CHAIN, SP, PC, true, STACK),
+            Err("noted: bad note stack")
+        );
+        // note_ureg outside the stack and the chain word with it.
+        assert_eq!(
+            plan_noted(NRSTR, false, 0x2000_1000, CHAIN, SP, PC, true, STACK),
+            Err("noted: bad note stack")
+        );
+        // The saved Ureg is on the stack, but the sp a handler wrote into
+        // it is not: NCONT would jump off it.
+        assert_eq!(
+            plan_noted(NCONT, true, NUREG, CHAIN, 0x2000_1000, PC, true, STACK),
+            Err("noted: bad resume frame")
+        );
+        // The sp one past the stack is still a pointer NCONT may return
+        // to; 8 bytes of homes there would not be.
+        assert!(plan_noted(NCONT, true, NUREG, CHAIN, STACK.end, PC, true, STACK).is_ok());
     }
 }
 

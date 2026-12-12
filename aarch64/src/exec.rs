@@ -725,6 +725,7 @@ pub fn exec_replace(
     proc.note_queue.clear();
     proc.note_ureg = 0;
     proc.notified = false;
+    proc.note_stack = None;
     proc.last_note_len = 0;
 
     close_on_exec_fds(proc);

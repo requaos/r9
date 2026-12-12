@@ -542,9 +542,10 @@ fn readnum(out: &mut alloc::vec::Vec<u8>, val: u64) {
 /// and page faults, TLB faults, TLB purges, the load average, the idle
 /// time and the interrupt time.  The counts are the processor's own
 /// (`smp::count`), from boot or from the last write (`write`, which
-/// resets them).  Four stand at 0: TLB faults (both architectures' TLBs
-/// are hardware's), and the load and the two times, which are not
-/// accounted until Phase 8 (SMP-14, the owner's word of 2026-12-04).
+/// resets them); the load is the decayed milli-CPU average and the two
+/// times are percentages (SMP-14).  TLB faults stand at 0: both
+/// architectures' TLBs are hardware's, so a mapping that is present
+/// never faults.
 fn sysstat_cpus(out: &mut alloc::vec::Vec<u8>) {
     for id in 0..crate::smp::num_online_cpus() {
         let Some(counts) = crate::smp::cpu_counts(id) else { break };
@@ -556,9 +557,9 @@ fn sysstat_cpus(out: &mut alloc::vec::Vec<u8>) {
             counts.page_faults,
             0,
             counts.tlb_purges,
-            0,
-            0,
-            0,
+            counts.load_milli,
+            counts.idle_pct,
+            counts.irq_pct,
         ] {
             readnum(out, value);
         }
@@ -1904,8 +1905,13 @@ pub(crate) mod tests {
 
     /// The tests that touch the kernel's one table of per-cpu counts, one
     /// at a time: a test's deltas are its own only while no other test
-    /// raises a count or resets the table.
-    static COUNT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// raises a count or resets the table.  The lock lives in `smp` so the
+    /// SMP-14 accounting tests there take the same one.
+    fn lock_counts() -> std::sync::MutexGuard<'static, ()> {
+        crate::smp::CPU_COUNTS_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// Parse the three counters out of `#c/swap`'s `evictor:` line.
     fn sysstat_counters(text: &str) -> (u64, u64, u64) {
@@ -1928,7 +1934,7 @@ pub(crate) mod tests {
     /// index, the rest that processor's own counts.
     #[test]
     fn sysstat_holds_one_line_per_processor_and_nothing_else() {
-        let _alone = COUNT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _alone = lock_counts();
         use crate::smp::{CpuEvent, count, cpu_counts, test_hooks};
         // Three processors, and counts of their own (deltas: the counts
         // are the kernel's one table).
@@ -1985,11 +1991,87 @@ pub(crate) mod tests {
         );
     }
 
+    /// SMP-14: one line per online processor, ten 12-wide fields each —
+    /// 120 bytes plus the newline, 121 a line, for 1, 2, 4 and 8 cpus.
+    #[test]
+    fn sysstat_lines_are_121_bytes_for_one_two_four_and_eight_cpus() {
+        let _alone = lock_counts();
+        use crate::smp::test_hooks;
+        for n in [1usize, 2, 4, 8] {
+            test_hooks::set_online_mask((1u64 << n) - 1);
+            let content = super::sysstat_content();
+            assert_eq!(content.len(), n * 121, "{n} cpus: {} lines of 121", content.len() / 121);
+            assert_eq!(content.iter().filter(|&&b| b == b'\n').count(), n);
+            assert!(content.ends_with(b"\n"));
+            let text = core::str::from_utf8(&content).expect("ASCII sysstat");
+            for (id, line) in text.lines().enumerate() {
+                assert_eq!(line.len(), 120, "ten fields of {}: {line:?}", super::NUMSIZE);
+                let numbers: alloc::vec::Vec<u64> =
+                    line.split(' ').filter(|f| !f.is_empty()).map(|f| f.parse().expect("a number")).collect();
+                assert_eq!(numbers.len(), 10, "ten numbers: {line:?}");
+                assert_eq!(numbers[0], id as u64, "the first is the processor's index");
+            }
+        }
+    }
+
+    /// SMP-14: a write zeroes every counted column (1..9) on every
+    /// processor; the first field stays the processor's index.
+    #[test]
+    fn a_write_zeroes_all_ten_columns_of_every_processor() {
+        let _alone = lock_counts();
+        use crate::smp::{CpuEvent, count, test_hooks};
+        test_hooks::set_online_mask(0b1111);
+        for cpu in 0..4usize {
+            test_hooks::set_cpu_id(cpu);
+            test_hooks::set_cycles(1_000 + cpu as u64 * 10_000);
+            crate::smp::account_tick(2);
+            for event in [
+                CpuEvent::ContextSwitch,
+                CpuEvent::Interrupt,
+                CpuEvent::Syscall,
+                CpuEvent::PageFault,
+                CpuEvent::TlbPurge,
+            ] {
+                count(event);
+            }
+            crate::smp::enter_irq();
+            test_hooks::advance_cycles(100);
+            crate::smp::exit_irq();
+            test_hooks::advance_cycles(1_000);
+            crate::smp::account_tick(2);
+        }
+        test_hooks::set_cpu_id(0);
+        let before = super::sysstat_content();
+        assert!(
+            before.len() == 4 * 121
+                && core::str::from_utf8(&before).expect("ASCII").lines().any(|l| {
+                    l.split(' ').filter(|f| !f.is_empty()).skip(1).any(|f| f != "0")
+                }),
+            "every counted column was raised before the reset"
+        );
+
+        let root = root_chan();
+        let chan = super::walk(&root, b"sysstat").expect("#c/sysstat exists");
+        let mut writer = super::open(&chan, crate::dat::OWRITE).expect("OWRITE on #c/sysstat");
+        super::write(&mut writer, b"x").expect("the reset write");
+
+        let after = super::sysstat_content();
+        assert_eq!(after.len(), 4 * 121);
+        let text = core::str::from_utf8(&after).expect("ASCII sysstat");
+        for (id, line) in text.lines().enumerate() {
+            let numbers: alloc::vec::Vec<u64> =
+                line.split(' ').filter(|f| !f.is_empty()).map(|f| f.parse().expect("a number")).collect();
+            assert_eq!(numbers.len(), 10, "ten columns: {line:?}");
+            assert_eq!(numbers[0], id as u64, "the index column is not a count");
+            assert!(numbers[1..].iter().all(|&v| v == 0), "processor {id} reset to zero: {line:?}");
+        }
+    }
+
     /// cons(3): the file is 0666, and writing anything to it resets the
     /// counts on all processors (the donor's write arm).
     #[test]
     fn sysstat_opens_for_writing_and_a_write_resets_the_counts() {
-        let _alone = COUNT_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _alone = lock_counts();
         use crate::smp::{CpuEvent, count, cpu_counts, test_hooks};
         assert_eq!(
             super::FILES

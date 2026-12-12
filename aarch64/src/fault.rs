@@ -484,30 +484,20 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
 }
 
 /// Page-in any unmapped pages of
-/// [start, end) as zeroed Stack pages.  The note-delivery path's stack
-/// window must be RESIDENT before the kernel writes it — membership was
-/// already proven by validate_user_range, but an in-segment page that was
-/// never demand-faulted would take an EL1h abort mid-delivery (a kernel
-/// panic, never acceptable on a user-triggerable path).  Same machinery
-/// and context as a user stack fault (IRQ-masked, the proc's TTBR0 live).
-pub(crate) fn ensure_stack_resident(proc: &mut Proc, start: usize, end: usize) {
-    let mut page = start & !(PAGE_SIZE_4K - 1);
-    while page < end {
-        if proc.mapping_log.get(page).is_some() {
-            if !leaf_present(page) {
-                let _ = crate::swap_arch::try_cancel_evicting(proc, page);
-            } else {
-                let _ = vm::ensure_user_leaf_accessed(page);
-            }
-        }
-        if proc.mapping_log.get(page).is_none()
-            && page_in_zeroed(proc, page, SegKind::Stack).is_err()
-        {
-            println!("fault: stack page-in failed during note delivery");
-            kill_current_process();
-        }
-        page += PAGE_SIZE_4K;
-    }
+/// [start, end) by their SEGMENT kind (an attached thread stack's page is
+/// mapped and recorded as the attached segment it is, never as the
+/// primary stack).  The note-delivery path's stack window must be
+/// RESIDENT before the kernel writes it — the plan proved membership, but
+/// an in-segment page that was never demand-faulted would take an EL1h
+/// abort mid-delivery (a kernel panic, never acceptable on a
+/// user-triggerable path).  Same machinery and context as a user stack
+/// fault (IRQ-masked, the proc's TTBR0 live).
+pub(crate) fn ensure_stack_resident(
+    proc: &mut Proc,
+    start: usize,
+    end: usize,
+) -> Result<(), &'static str> {
+    ensure_user_resident(proc, start, end, true)
 }
 
 /// The cold-syscall-buffer class (a

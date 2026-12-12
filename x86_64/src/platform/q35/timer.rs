@@ -302,6 +302,9 @@ pub fn tick() {
     // shootdown) on every CPU's tick so quarantined frames are bounded by
     // at most one tick (1 ms on q35).
     port::smp::poll_shootdown_if_pending();
+    // SMP-14: the tick's per-CPU accounting — the load decay and the
+    // window's cycle total; one cycle read and two relaxed stores, no lock.
+    port::smp::account_tick(crate::proc::runnable_count());
     let cpu0 = crate::dat::this_mach().cpu_id == 0;
     // The global 1 kHz timebase: CPU 0 only (SMP-01).
     let prev = if cpu0 {

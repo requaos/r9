@@ -38,6 +38,8 @@ mod exec;
 mod fpu;
 #[allow(dead_code)]
 mod proc;
+#[allow(dead_code)]
+mod proc_mig;
 // SMP bring-up (SMP-01/02/07, 05-11/05-12): the MADT-driven
 // INIT-SIPI-SIPI AP startup, per-CPU Mach allocation, LAPIC IPI senders
 // and the SmpArch registration.  main() registers the hooks at the top
@@ -847,6 +849,8 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         waitstop: proc::proc_wait_stop,
     });
     port::devcons::set_pid_hook(proc::current_pid);
+    // Phase M.3: the arch half of `#p`'s dirty/freeze/thaw and snap files.
+    proc_mig::register();
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
     port::devcons::set_block_stats_hook(pagealloc::block_stats);
     // devcons's clock hook (plan 09-04): #c/bintime reports the RTC's

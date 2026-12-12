@@ -91,10 +91,14 @@ pub fn park_forever() -> ! {
 /// re-arms), re-mask.  The sequence is atomic in intent: nothing else runs
 /// between the unmask and the wfi on this CPU.
 pub fn idle_wait() {
+    // SMP-14: the idle window's edges, around the halt — its cycles are
+    // this CPU's idle time.
+    port::smp::enter_idle();
     // SAFETY: the DAIFClr/wfi/DAIFSet sequence is the sched idle arm's
     // sleep shape — a pure PSTATE + halt-until-interrupt sequence, no
     // memory operands.
     unsafe { core::arch::asm!("msr DAIFClr, #2", "wfi", "msr DAIFSet, #2") };
+    port::smp::exit_idle();
 }
 
 /// Read the calling CPU's current stack pointer (SMP-04).  main.rs's
@@ -431,6 +435,9 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
     // is a panic, and the path here is `iprint!`.  A depth, not a flag:
     // an EL1h entry leaves the interrupt mask as it found it, so one
     // handler can be taken inside another.
+    // SMP-14: the interrupt window's outer edge (a nested handler only
+    // raises the depth).  Closed before preempt() may switch away.
+    port::smp::enter_irq();
     port::console::enter_interrupt();
     let raw = platform::gic::ack();
     // GICv2's GICC_IAR carries an SGI's SOURCE CPUID at [12:10] — an SGI 0
@@ -495,6 +502,9 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
     // switch away, and the scheduler's continuation is thread context —
     // its prints take the print lock like any other.
     port::console::leave_interrupt();
+    // SMP-14: close the interrupt window before preempt() (it may not
+    // return here; a window left open would count all later time as irq).
+    port::smp::exit_irq();
     if resched {
         crate::proc::preempt(user_interrupted);
     }
@@ -563,26 +573,45 @@ pub(crate) fn deliver_notes(frame: &mut TrapFrame) {
         println!("note: pid {} has no notify handler", proc.pid);
         syscall::exit_tail(&mut proc, msg);
     };
-    if handler & 3 != 0 {
-        println!("note: pid {} misaligned notify handler", proc.pid);
-        syscall::exit_tail(&mut proc, msg);
+    // The handler must be an aligned byte of executable text NOW, not
+    // just when notify(2) stored it: a stale or forged PC never becomes
+    // an EL0 return address (PROC-04).
+    let in_text = handler & 3 == 0
+        && proc.segments.as_ref().is_some_and(|s| s.image.is_exec(handler as usize));
+    let stacks = proc
+        .segments
+        .as_ref()
+        .map(proc::notes::StackSet::of)
+        .unwrap_or_else(proc::notes::StackSet::empty);
+    // The donor stack construction, in checked arithmetic and validated
+    // WHOLE before any write: sp = ureg->sp - 256 (debug preserve) -
+    // sizeof(Ureg), aligned ~7; then the note text and the three
+    // arg-home slots below it.  [final_sp, sp) must lie in ONE writable
+    // stack — never a guard, the Tos page, the heap, text, or an
+    // unmapped or kernel address.
+    let plan = match proc::notes::plan_delivery(
+        frame.sp,
+        proc::notes::FRAME_SIZE,
+        proc::ERRMAX as u64,
+        in_text,
+        &stacks,
+    ) {
+        Ok(plan) => plan,
+        Err(why) => {
+            println!("note: pid {} refused: {}", proc.pid, why.message());
+            syscall::exit_tail(&mut proc, why.message().as_bytes());
+        }
+    };
+    // Only now force the plan's stack pages resident; a failure is the
+    // same refusal (never an EL1h abort mid-delivery).
+    if let Err(fault) =
+        fault::ensure_stack_resident(&mut proc, plan.final_sp as usize, plan.window_end as usize)
+    {
+        println!("note: pid {} refused: {} ({fault})", proc.pid, proc::notes::BAD_STACK);
+        syscall::exit_tail(&mut proc, proc::notes::BAD_STACK.as_bytes());
     }
 
-    // The donor stack construction (verbatim arithmetic; wrapping_sub so a
-    // pathological frame.sp can't panic before the validation).
-    let nureg = frame.sp.wrapping_sub(256 + UREG_SIZE as u64) & !7u64;
-    let msg_va = nureg.wrapping_sub(8 + proc::ERRMAX as u64);
-    let final_sp = msg_va.wrapping_sub(3 * 8);
-    let window_end = nureg + UREG_SIZE as u64;
-
-    // Validate the whole write window user-WRITABLE before any
-    // write (never a partial write), then force its stack pages resident
-    // (membership is a segment check — the pages may be unmapped).
-    if proc.validate_user_range(final_sp, window_end - final_sp, true).is_err() {
-        println!("note: pid {} undeliverable (bad user stack window)", proc.pid);
-        syscall::exit_tail(&mut proc, msg);
-    }
-    fault::ensure_stack_resident(&mut proc, final_sp as usize, window_end as usize);
+    let proc::notes::NoteFrame { final_sp, nureg, msg_va, window_end, stack } = plan;
 
     // The three user-memory writes ride a single usermem
     // window over [final_sp, window_end) — the constructor re-runs the
@@ -609,8 +638,10 @@ pub(crate) fn deliver_notes(frame: &mut TrapFrame) {
     frame.sp = final_sp;
     frame.pc = handler;
     frame.link_register = 0;
-    // The donor's up->noteureg: NOTED's restore source.
+    // The donor's up->noteureg: NOTED's restore source, with its exact
+    // writable stack band for NOTED's membership check.
     proc.note_ureg = nureg;
+    proc.note_stack = Some(stack);
     proc.notified = true;
     // ... and the donor's fpunotify: record the interrupted code's
     // FP/SIMD state; the handler runs on a copy of it (the live

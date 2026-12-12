@@ -280,6 +280,7 @@ pub mod ring;
 // trait impls live in the arch crates; nothing here is `unsafe`.
 #[forbid(unsafe_code)]
 pub mod proclog;
+#[forbid(unsafe_code)] pub mod devvirtioport;
 #[forbid(unsafe_code)]
 pub mod virtio;
 

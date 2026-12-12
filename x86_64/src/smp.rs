@@ -439,6 +439,12 @@ fn arch_ticks() -> u64 {
     crate::platform::q35::timer::ticks()
 }
 
+/// The arch cycle counter (SMP-14's load, idle and interrupt
+/// accounting): the TSC.  Only differences are used, so no rate.
+fn arch_cycles() -> u64 {
+    cpu::rdtsc()
+}
+
 /// The SMP-03 lost-wakeup seam (05-12): clear the calling CPU's current
 /// proc's `wake_pending` BEFORE its pid becomes wake-targetable (the
 /// port-side register-under-subsystem-lock contract); the waker's
@@ -641,6 +647,7 @@ pub fn register_port_smp() {
         send_shootdown_ipi,
         local_tlb_flush,
         ticks: arch_ticks,
+        cycles: arch_cycles,
         prepare_block,
     };
     smp::register_arch(&ARCH);

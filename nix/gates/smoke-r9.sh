@@ -143,9 +143,14 @@ else
 	esac
 fi
 
-R9_DTB_SRC="$R9_KERNEL_PKG/aarch64/lib/$R9_DTB_NAME"
-if [ ! -f "$R9_DTB_SRC" ]; then
-	R9_DTB_SRC=$(find "$R9_KERNEL_PKG" -name "$R9_DTB_NAME" -type f 2>/dev/null | head -1 || true)
+# R9_DTB_SRC lets an SMP-10 scale-out run boot a machine DTB with more
+# CPU nodes than the committed two-CPU one (e.g. qemu's `-machine
+# dumpdtb` at `-smp 4`), while the default stays the package's file.
+if [ -z "${R9_DTB_SRC:-}" ]; then
+	R9_DTB_SRC="$R9_KERNEL_PKG/aarch64/lib/$R9_DTB_NAME"
+	if [ ! -f "$R9_DTB_SRC" ]; then
+		R9_DTB_SRC=$(find "$R9_KERNEL_PKG" -name "$R9_DTB_NAME" -type f 2>/dev/null | head -1 || true)
+	fi
 fi
 [ -n "$R9_DTB_SRC" ] && [ -f "$R9_DTB_SRC" ] || err "$R9_DTB_NAME not found under $R9_KERNEL_PKG"
 

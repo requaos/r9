@@ -1,0 +1,31 @@
+[package]
+name = "r9-cc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+authors = ["Plan r9 Architecture Group"]
+description = "Pure-Rust out-of-band minimega & xtask cluster command responder over /dev/virtio-ports/cc"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run via `cargo test --manifest-path`; the r9 ELF64 binary
+# builds via `cargo xtask std --arch <arch> --program r9-cc`.
+[workspace]
+
+[lib]
+name = "r9_cc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "r9-cc"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external crate dependencies: builds cleanly via `cargo -Zbuild-std`
+# against `sys/src/libstd_r9/`.
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

@@ -351,6 +351,23 @@ pub fn post_service(name: &str, fd: BorrowedFd<'_>) -> io::Result<File> {
     Ok(posting)
 }
 
+/// `notify(2)`: hand this process's notes to the standard library's
+/// handler.  The futex wake note is answered `NCONT` (the interrupted
+/// code goes on); every other note takes its default action, which ends
+/// the process with the note's text.
+///
+/// The kernel accepts a handler only from the program's executable text,
+/// and it refuses to deliver a note unless the frame it would write rests
+/// wholly in a writable stack.
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub fn notify() -> io::Result<()> {
+    if raw::notify() {
+        Ok(())
+    } else {
+        cvt(-1).map(|_| ())
+    }
+}
+
 /// `fork(2)`: the donor's — `rfork(RFPROC | RFFDG | RFREND)`
 /// (libc/9sys/fork.c).  The child is a copy of this process, with a copy
 /// of the descriptor table, in a rendezvous group of its own; its name

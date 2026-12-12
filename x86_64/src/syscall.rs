@@ -476,18 +476,31 @@ fn plan_noted(
     chain: u64,
     saved_sp: u64,
     pc_in_text: bool,
+    stack: proc::notes::StackRange,
 ) -> Result<NotedPlan, &'static str> {
     // Outside a handler only NRSTR is legal (it returns from an NSAVE
     // trampoline, which runs with notes enabled again).
     if (!notified && action != NRSTR) || nureg < 8 {
         return Err("noted: not notified");
     }
+    // The saved Ureg is read only from the stack the delivery chose: a
+    // tampered note_ureg names no other memory (PROC-04).
+    if !proc::notes::saved_frame_in(stack, nureg, proc::notes::FRAME_SIZE) {
+        return Err("noted: bad note stack");
+    }
     let nsave = action == NSAVE;
     // NSAVE restarts on the handler's stack: the donor's
     // sp = oureg - 4*BY2WD - ERRMAX (the delivery's handler sp).  x86 code
     // has no alignment rule, so only the sp's word alignment is checked.
     let resume_sp = if nsave { nureg.wrapping_sub(4 * 8 + ERRMAX as u64) } else { saved_sp };
-    if resume_sp & 7 != 0 || !pc_in_text {
+    // The resume target is user memory on the same stack: a pointer for
+    // NCONT/NRSTR, the trampoline's 32-byte homes for NSAVE.
+    let resume = if nsave {
+        proc::notes::resume_in(stack, resume_sp, 4 * 8)
+    } else {
+        proc::notes::resume_in(stack, resume_sp, 0)
+    };
+    if resume_sp & 7 != 0 || !pc_in_text || !resume {
         return Err("noted: bad resume frame");
     }
     Ok(NotedPlan {
@@ -531,6 +544,16 @@ fn sys_noted(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             if nureg < 8 {
                 return err(proc, "noted: not notified");
             }
+            // The saved Ureg exists only on the stack the delivery chose:
+            // validate its whole window there BEFORE reading it, so a
+            // tampered note_ureg cannot make the kernel touch another
+            // segment (PROC-04).
+            let Some(stack) = proc.note_stack else {
+                return err(proc, "noted: bad note stack");
+            };
+            if !proc::notes::saved_frame_in(stack, nureg, proc::notes::FRAME_SIZE) {
+                return err(proc, "noted: bad note stack");
+            }
             // [nureg-8, nureg+184): force resident + pin (plan 17-02, D-01:
             // stack pages may page out while the note handler runs).
             let saved = match UserSlice::new(proc, nureg - 8, 8 + UREG_SIZE as u64) {
@@ -547,15 +570,12 @@ fn sys_noted(frame: &mut Ureg, proc: &mut Proc) -> u64 {
             // live frame untouched and the -1 writeback is truthful).
             let in_text =
                 proc.segments.as_ref().is_some_and(|s| s.image.is_exec(saved_pc as usize));
-            let plan = match plan_noted(action, proc.notified, nureg, prev, saved_sp, in_text) {
-                Ok(p) => p,
-                Err(e) => return err(proc, e),
-            };
+            let plan =
+                match plan_noted(action, proc.notified, nureg, prev, saved_sp, in_text, stack) {
+                    Ok(p) => p,
+                    Err(e) => return err(proc, e),
+                };
             let resume_sp = plan.resume_sp;
-            let stack_len = if plan.nsave_arg.is_some() { 4 * 8 } else { 8 };
-            if proc.validate_user_range(resume_sp, stack_len, true).is_err() {
-                return err(proc, "noted: bad resume stack");
-            }
             if plan.nsave_arg.is_some() {
                 // The trampoline's arg homes: [sp] = 0 (no return pc),
                 // [sp+8] = the saved Ureg (arg0's home).
@@ -2581,23 +2601,43 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
         exit_tail(&mut proc, msg);
     };
 
-    // The donor stack construction (verbatim arithmetic; wrapping_sub
-    // so a pathological frame.sp can't panic before the validation):
-    // sp = ureg->sp - 256 (debug preserve) - sizeof(Ureg), aligned ~7;
-    // then the message and the three arg-home slots below it.
-    let nureg = frame.sp.wrapping_sub(256 + UREG_SIZE as u64) & !7u64;
-    let msg_va = nureg.wrapping_sub(8 + proc::ERRMAX as u64);
-    let final_sp = msg_va.wrapping_sub(3 * 8);
-    let window_end = nureg + UREG_SIZE as u64;
-
-    // Validate the whole write window user-WRITABLE before any write,
-    // then force its stack pages resident.
-    if proc.validate_user_range(final_sp, window_end - final_sp, true).is_err() {
-        println!("note: pid {} undeliverable (bad user stack window)", proc.pid);
-        exit_tail(&mut proc, msg);
+    // The handler must be a byte of executable text NOW, not just when
+    // notify(2) stored it: a stale or forged PC never becomes a user
+    // return address (PROC-04).
+    let in_text = proc.segments.as_ref().is_some_and(|s| s.image.is_exec(handler as usize));
+    let stacks = proc
+        .segments
+        .as_ref()
+        .map(proc::notes::StackSet::of)
+        .unwrap_or_else(proc::notes::StackSet::empty);
+    // The donor stack construction, in checked arithmetic and validated
+    // WHOLE before any write: sp = ureg->sp - 256 (debug preserve) -
+    // sizeof(Ureg), aligned ~7; then the note text and the three arg-home
+    // slots below it.  [final_sp, sp) must lie in ONE writable stack —
+    // never a guard, the Tos page, the heap, text, or an unmapped or
+    // kernel address.
+    let plan = match proc::notes::plan_delivery(
+        frame.sp,
+        proc::notes::FRAME_SIZE,
+        proc::ERRMAX as u64,
+        in_text,
+        &stacks,
+    ) {
+        Ok(plan) => plan,
+        Err(why) => {
+            println!("note: pid {} refused: {}", proc.pid, why.message());
+            exit_tail(&mut proc, why.message().as_bytes());
+        }
+    };
+    // Only now force the plan's stack pages resident; a failure is the
+    // same refusal (never a kernel write into an unmapped page).
+    if let Err(fault) = proc.ensure_stack_resident(plan.final_sp as usize, plan.window_end as usize)
+    {
+        println!("note: pid {} refused: {} ({fault})", proc.pid, proc::notes::BAD_STACK);
+        exit_tail(&mut proc, proc::notes::BAD_STACK.as_bytes());
     }
-    proc.ensure_stack_resident(final_sp as usize, window_end as usize);
 
+    let proc::notes::NoteFrame { final_sp, nureg, msg_va, window_end, stack } = plan;
     // The user-memory writes ride a single usermem window over
     // [final_sp, window_end).
     let prev_ureg = proc.note_ureg;
@@ -2620,8 +2660,10 @@ pub(crate) fn deliver_notes(frame: &mut Ureg) {
     frame.bp = nureg;
     frame.sp = final_sp;
     frame.pc = handler;
-    // The donor's up->noteureg: NOTED's restore source.
+    // The donor's up->noteureg: NOTED's restore source, with its exact
+    // writable stack band for NOTED's membership check.
     proc.note_ureg = nureg;
+    proc.note_stack = Some(stack);
     proc.notified = true;
     // ... and the donor's fpunotify: record the interrupted code's
     // FPU/SSE/AVX state (all 832 bytes — MEM-18); the handler runs on a
@@ -2644,14 +2686,17 @@ mod tests {
     /// NOTED's decision table (plan_noted): NSAVE restarts on the
     /// handler's stack and keeps the saved Ureg; NCONT/NRSTR resume at the
     /// saved sp and pop the chain; outside a handler only NRSTR is legal;
-    /// a misaligned sp or a pc outside text is refused.
+    /// a misaligned sp or a pc outside text is refused; and the saved
+    /// Ureg and the resume target must rest in the delivery's stack.
     #[test]
     fn noted_plan_follows_the_donor_rules() {
         const NUREG: u64 = 0x3_f000;
         const CHAIN: u64 = 0x3_f800;
         const SAVED_SP: u64 = 0x3_fff0;
+        const STACK: crate::proc::notes::StackRange =
+            crate::proc::notes::StackRange::new(0x3_0000, 0x4_0000);
         assert_eq!(
-            plan_noted(NSAVE, true, NUREG, CHAIN, SAVED_SP, true),
+            plan_noted(NSAVE, true, NUREG, CHAIN, SAVED_SP, true, STACK),
             Ok(NotedPlan {
                 resume_sp: NUREG - 4 * 8 - ERRMAX as u64,
                 nsave_arg: Some(NUREG),
@@ -2660,29 +2705,47 @@ mod tests {
         );
         for action in [NCONT, NRSTR] {
             assert_eq!(
-                plan_noted(action, true, NUREG, CHAIN, SAVED_SP, true),
+                plan_noted(action, true, NUREG, CHAIN, SAVED_SP, true, STACK),
                 Ok(NotedPlan { resume_sp: SAVED_SP, nsave_arg: None, note_ureg: CHAIN })
             );
         }
         assert!(
-            plan_noted(NRSTR, false, NUREG, CHAIN, SAVED_SP, true).is_ok(),
+            plan_noted(NRSTR, false, NUREG, CHAIN, SAVED_SP, true, STACK).is_ok(),
             "NRSTR after NSAVE"
         );
         assert_eq!(
-            plan_noted(NCONT, false, NUREG, CHAIN, SAVED_SP, true),
+            plan_noted(NCONT, false, NUREG, CHAIN, SAVED_SP, true, STACK),
             Err("noted: not notified")
         );
         assert_eq!(
-            plan_noted(NSAVE, false, NUREG, CHAIN, SAVED_SP, true),
+            plan_noted(NSAVE, false, NUREG, CHAIN, SAVED_SP, true, STACK),
             Err("noted: not notified")
         );
-        assert_eq!(plan_noted(NRSTR, false, 0, CHAIN, SAVED_SP, true), Err("noted: not notified"));
         assert_eq!(
-            plan_noted(NCONT, true, NUREG, CHAIN, SAVED_SP + 4, true),
+            plan_noted(NRSTR, false, 0, CHAIN, SAVED_SP, true, STACK),
+            Err("noted: not notified")
+        );
+        assert_eq!(
+            plan_noted(NCONT, true, NUREG, CHAIN, SAVED_SP + 4, true, STACK),
             Err("noted: bad resume frame")
         );
         assert_eq!(
-            plan_noted(NSAVE, true, NUREG, CHAIN, SAVED_SP, false),
+            plan_noted(NSAVE, true, NUREG, CHAIN, SAVED_SP, false, STACK),
+            Err("noted: bad resume frame")
+        );
+        // A tampered note_ureg off the delivery stack is refused before
+        // the kernel reads it.
+        assert_eq!(
+            plan_noted(NCONT, true, 0x2000_1000, CHAIN, SAVED_SP, true, STACK),
+            Err("noted: bad note stack")
+        );
+        assert_eq!(
+            plan_noted(NRSTR, false, 0x2000_1000, CHAIN, SAVED_SP, true, STACK),
+            Err("noted: bad note stack")
+        );
+        // A handler-written sp off the stack is refused too.
+        assert_eq!(
+            plan_noted(NCONT, true, NUREG, CHAIN, 0x2000_1000, true, STACK),
             Err("noted: bad resume frame")
         );
     }
@@ -2732,6 +2795,10 @@ mod tests {
         let mut interrupted = crate::fpu::FpState::DEFAULT;
         interrupted.set_mxcsr(0x1f80 | (2 << 13));
         guard.note_ureg = nureg;
+        guard.note_stack = Some(crate::proc::notes::StackRange::new(
+            base as u64,
+            (base + len) as u64,
+        ));
         guard.notified = true;
         guard.note_fpsave = interrupted;
 
@@ -2852,6 +2919,32 @@ mod tests {
         mock.put(8, 0x40_0001);
         dispatch_proc(frame.bp, &mut frame, mock.proc());
         assert_eq!(frame.ax, u64::MAX, "a handler in a page that does not execute is refused");
+    }
+
+    /// NOTED refuses a saved-Ureg VA the delivery did not put on the
+    /// stack: the kernel never reads the tampered address and the process
+    /// gets -1 back (PROC-04).
+    #[test]
+    fn noted_refuses_a_tampered_saved_ureg_off_the_stack() {
+        let mut mock = MockStack::new("tnotedbad");
+        let base = mock.base();
+        let len = mock.buf.len() as u64;
+        mock.proc().note_stack =
+            Some(crate::proc::notes::StackRange::new(base, base + len));
+        mock.proc().notified = true;
+        // A leaked heap buffer, a valid VA of the process's memory but not
+        // its stack: the saved Ureg must not be read from there.
+        let heap: &'static mut [u8; 256] =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new([0x5a; 256]));
+        mock.proc().note_ureg = heap.as_ptr() as u64 + 128;
+        let mut frame = Ureg::zeroed();
+        frame.bp = NOTED;
+        frame.sp = mock.base();
+        mock.put(8, NCONT);
+        let restored = dispatch_proc(NOTED, &mut frame, mock.proc());
+        assert!(!restored, "a refused NOTED writes -1 back through frame.ax");
+        assert_eq!(frame.ax, u64::MAX);
+        assert!(heap.iter().all(|&byte| byte == 0x5a), "the tampered memory is untouched");
     }
 
     /// ERRSTR(41) routed from frame.bp: args materialize from SP+8

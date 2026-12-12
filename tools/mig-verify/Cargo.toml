@@ -1,0 +1,31 @@
+[package]
+name = "mig-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Phase M.8 end-to-end host integration and verification suite for ADR-008 Rev 2 live migration"
+
+# Standalone host workspace: never a member of the kernel workspace.
+[workspace]
+
+[lib]
+name = "mig_verify"
+path = "src/lib.rs"
+
+[dependencies]
+crypto = { path = "../../crypto" }
+ds = { path = "../../ds" }
+fossil = { path = "../../fossil" }
+venti = { path = "../../venti" }
+port = { path = "../../port" }
+
+r9-venus = { path = "../../sys/src/lib/r9-venus" }
+migd = { path = "../../sys/src/libstd_r9/examples/migd" }
+migctl = { path = "../../sys/src/libstd_r9/examples/migctl" }
+r9sl = { path = "../../sys/src/libstd_r9/examples/r9sl" }
+r9-infer = { path = "../../sys/src/libstd_r9/examples/r9-infer" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0

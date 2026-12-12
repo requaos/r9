@@ -46,14 +46,16 @@
 #     descending past its guard page: the kernel names its death by the
 #     pid, and the family goes on to pass;
 #   * `/bin/synctest` — the image's sixth r9-built member, its fourth with
-#     std — carries the sync leg (plan 09-09, STD-04): 12 checks of
+#     std — carries the sync leg (plan 09-09, STD-04): 13 checks of
 #     `std::sync` over upstream's futex-shaped locks, parked in the kernel's
 #     rendezvous — Mutex, RwLock, Once and Condvar uncontended and under
 #     eight or ten threads, a timed wait answered by a notify and one that
 #     times out, a channel of eight senders and a timed receive's three
-#     answers, park and unpark; the queue a waker picks from is checked on
-#     the host (xtask's `futex_waiters`), so here a lost waiter is a
-#     stage's TIMEOUT and nothing else;
+#     answers, park and unpark, and a note with SP forged into the heap or
+#     rodata refused by the kernel's stack check while a note on a real
+#     stack is answered `NCONT` (PROC-04); the queue a waker picks from is
+#     checked on the host (xtask's `futex_waiters`), so here a lost waiter
+#     is a stage's TIMEOUT and nothing else;
 #   * `/bin/timetest` — the image's seventh r9-built member, its fifth with
 #     std — carries the time leg (plan 09-10, STD-06): 11 checks of
 #     `std::time` on the kernel's two clocks — `Instant` is the time-stamp

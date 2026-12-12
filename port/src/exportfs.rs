@@ -9,8 +9,11 @@
 //! `"9P2000"` offer is delegated to the legacy gateway (`06-07`).
 //!
 //! [`ExportSession`] opens sealed packets, dispatches the base 9P operations
-//! to an [`ExportVfs`], and seals the replies.  [`verify_active_cap_entry`]
-//! is the O(1) mid-session revocation check against a Roaring CRL.
+//! to an [`ExportVfs`], and seals the replies.  An attached `R9RBAC01` policy
+//! gates walk/open/create/read/write/remove, including hot-reload demotion of
+//! already-open fids; `Treclaim(LIVE_SWAP)` batches dispatch to the revoke-free
+//! two-phase swap on the Control lane.  [`verify_active_cap_entry`] is the
+//! O(1) mid-session revocation check against a Roaring CRL.
 
 #![forbid(unsafe_code)]
 
@@ -18,9 +21,14 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crypto::cert::{CertError, CrlChecker, MeshCert, RoaringCrl};
+use crypto::cert::{CertError, CrlChecker, MeshCert, NoRevocations, RoaringCrl};
 use crypto::key::Key;
 use crypto::lane::MeshLane;
+use ds::clientset::ClientSet;
+use r9_rbac::{
+    ANON_UID, DecodedPolicy, PermMask, PolicyScopeIndex, ResolvedPrincipalCtx,
+    resolve_child_scope_on_walk,
+};
 
 use crate::chan::msg::{self, Msg};
 use crate::chan::tlv::{self, Exts, QidVolatility};
@@ -32,7 +40,12 @@ use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
 use crate::mcslock::{Lock, LockNode};
 use crate::chan::wire::{self, Unverified};
 use crate::dat::Qid;
-use crate::fid::VolatilityClass;
+use crate::fid::{StatefulHandle, VolatilityClass};
+use crate::migration_wire::{R9_TRECLAIM_MAGIC, RECLAIM_FLAG_LIVE_SWAP};
+use crate::reclaim_batch::{
+    FidSnapshot, LeaseMode as ReclaimLeaseMode, ReclaimCallerCtx, ReclaimStore,
+    process_live_swap_batch,
+};
 
 /// A non-console boot-stage marker (plan 06-08's live Twrite hunt): the
 /// live kernel cannot print once the console path is suspect, so each
@@ -42,6 +55,115 @@ pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
 
 fn zero_now() -> u64 {
     0
+}
+
+/// A shared, hot-swappable `R9RBAC01` policy.  The session re-reads the
+/// policy sequence on every protected transaction, so an in-place swap
+/// demotes an already-open fid on its next operation without a reconnect.
+pub type RbacPolicyHandle = Arc<Lock<DecodedPolicy>>;
+
+/// The CRL view a live-swap batch validates against.
+pub type ReclaimCrl = Arc<dyn CrlChecker + Send + Sync>;
+
+#[derive(Clone, Debug)]
+struct FidMeta {
+    path: Vec<u8>,
+    scope_id: u16,
+    open_req_perms: PermMask,
+    validated_policy_seq: u32,
+    validated_perms: PermMask,
+    opened: bool,
+    principal_uid: u32,
+    owner_client_id: u32,
+    qid: Qid,
+    volatility: VolatilityClass,
+    lease_mode: u8,
+    lease_generation: u64,
+    handle: StatefulHandle,
+}
+
+struct SessionLease {
+    generation: u64,
+    exclusive: Option<u32>,
+    sharers: ClientSet,
+    pins: BTreeMap<u32, u32>,
+}
+
+enum FidAction {
+    None,
+    Attach { fid: u32, path: Vec<u8>, scope_id: u16 },
+    Walk {
+        fid: u32,
+        newfid: u32,
+        path: Vec<u8>,
+        scope_id: u16,
+        open_req_perms: PermMask,
+        seq: u32,
+        perms: PermMask,
+        principal_uid: u32,
+    },
+    Open { fid: u32, perms: PermMask, seq: u32, validated: PermMask },
+    Create {
+        fid: u32,
+        path: Vec<u8>,
+        scope_id: u16,
+        open_req_perms: PermMask,
+        seq: u32,
+        validated: PermMask,
+        principal_uid: u32,
+    },
+    Touch { fid: u32, seq: u32, validated: PermMask },
+    Remove { fid: u32 },
+}
+
+fn attach_path(aname: &[u8]) -> Vec<u8> {
+    if aname.is_empty() {
+        return alloc::vec![b'/'];
+    }
+    let mut path = Vec::with_capacity(aname.len() + 1);
+    if aname[0] != b'/' {
+        path.push(b'/');
+    }
+    path.extend_from_slice(aname);
+    path
+}
+
+fn push_path(path: &mut Vec<u8>, name: &[u8]) {
+    if name.is_empty() {
+        return;
+    }
+    if path.last() != Some(&b'/') {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+}
+
+fn open_perms(mode: u8) -> PermMask {
+    let mut perms = match mode & 0x03 {
+        0 => PermMask::READ,
+        1 => PermMask::WRITE,
+        2 => PermMask::READ.union(PermMask::WRITE),
+        _ => PermMask::EXEC,
+    };
+    if mode & crate::dat::OTRUNC as u8 != 0 {
+        perms = perms.union(PermMask::WRITE);
+    }
+    perms
+}
+
+fn resolve_principal_ctx(policy: &DecodedPolicy, uid: u32) -> Option<ResolvedPrincipalCtx> {
+    if uid == ANON_UID {
+        return Some(policy.resolve_anonymous());
+    }
+    for principal in &policy.principals {
+        if principal.principal_uid == uid || principal.mapped_local_uid == uid {
+            return policy.resolve_principal(principal.provider_slot, principal.principal_uid, 0);
+        }
+    }
+    policy
+        .providers
+        .first()
+        .and_then(|provider| policy.resolve_principal(provider.provider_slot, uid, 0))
 }
 
 /// The compound interpreter's bounded op count (plan 06-09: iterative, never
@@ -238,6 +360,14 @@ pub trait ExportVfs {
     fn read(&mut self, qid: &Qid, offset: u64, count: u32) -> core::result::Result<Vec<u8>, &'static str>;
     /// Write `data` at `offset`, returning the byte count.
     fn write(&mut self, qid: &Qid, offset: u64, data: &[u8]) -> core::result::Result<u32, &'static str>;
+    /// Create `name` under `from`.  The default refuses.
+    fn create(&mut self, _from: &Qid, _name: &[u8], _mode: u8) -> core::result::Result<Qid, &'static str> {
+        Err("exportfs: create unsupported")
+    }
+    /// Remove `qid`.  The default refuses.
+    fn remove(&mut self, _qid: &Qid) -> core::result::Result<(), &'static str> {
+        Err("exportfs: remove unsupported")
+    }
     /// Release a fid's server state.
     fn clunk(&mut self, _qid: &Qid) {}
     /// The qid's volatility class (RFC §7).  The boot tree is read-only, so
@@ -300,6 +430,23 @@ impl ExportVfs for SimpleVfs {
         }
         bytes[start..start + data.len()].copy_from_slice(data);
         Ok(data.len() as u32)
+    }
+    fn create(&mut self, from: &Qid, name: &[u8], _mode: u8) -> core::result::Result<Qid, &'static str> {
+        if from.path != self.root.path {
+            return Err("exportfs: not a directory");
+        }
+        if self.entries.contains_key(name) {
+            return Err("exportfs: file exists");
+        }
+        Ok(self.add_file(name, b""))
+    }
+    fn remove(&mut self, qid: &Qid) -> core::result::Result<(), &'static str> {
+        let before = self.entries.len();
+        self.entries.retain(|_, (q, _)| q.path != qid.path);
+        if self.entries.len() == before {
+            return Err("exportfs: no such file");
+        }
+        Ok(())
     }
     fn clunk(&mut self, _qid: &Qid) {}
 }
@@ -413,11 +560,20 @@ impl ServerBootstrapDriver {
                     session,
                     msize: self.msize,
                     fids: BTreeMap::new(),
+                    fid_meta: BTreeMap::new(),
+                    fid_generations: BTreeMap::new(),
                     streams: StreamEngine::new(self.msize),
                     generation: 0,
                     lease: None,
                     client_id: 0,
                     lease_now: zero_now,
+                    rbac: None,
+                    principal_uid: ANON_UID,
+                    leases: BTreeMap::new(),
+                    reclaim_caller: None,
+                    reclaim_crl: Arc::new(NoRevocations),
+                    reclaim_epoch: self.epoch,
+                    reclaim_handoff_key: [0u8; 32],
                 });
                 Ok((reply, session, None))
             }
@@ -431,11 +587,20 @@ pub struct ExportSession {
     session: Session,
     msize: u32,
     fids: BTreeMap<u32, Qid>,
+    fid_meta: BTreeMap<u32, FidMeta>,
+    fid_generations: BTreeMap<(u8, u16), u16>,
     streams: StreamEngine,
     generation: u32,
     lease: Option<Arc<dyn LeaseBroker>>,
     client_id: u32,
     lease_now: fn() -> u64,
+    rbac: Option<RbacPolicyHandle>,
+    principal_uid: u32,
+    leases: BTreeMap<u64, SessionLease>,
+    reclaim_caller: Option<ReclaimCallerCtx>,
+    reclaim_crl: ReclaimCrl,
+    reclaim_epoch: u16,
+    reclaim_handoff_key: [u8; 32],
 }
 
 impl ExportSession {
@@ -450,6 +615,486 @@ impl ExportSession {
         self.lease = Some(lease);
         self.client_id = client_id;
         self.lease_now = now;
+    }
+
+    /// Attach the hot-swappable `R9RBAC01` policy.
+    #[doc(hidden)]
+    pub fn set_rbac_policy(&mut self, policy: RbacPolicyHandle) {
+        self.rbac = Some(policy);
+    }
+
+    /// Bind the authenticated principal this session acts for.  Unknown or
+    /// unauthenticated peers stay [`ANON_UID`].
+    #[doc(hidden)]
+    pub fn set_principal_uid(&mut self, principal_uid: u32) {
+        self.principal_uid = principal_uid;
+    }
+
+    /// Bind the principal carried by the Noise `CapGrant`.
+    #[doc(hidden)]
+    pub fn set_cap_grant(&mut self, grant: &crypto::noise_ik::CapGrant) {
+        self.principal_uid = u32::from_le_bytes(grant.principal_uid_le);
+    }
+
+    /// Attach the authenticated caller context for `Treclaim(LIVE_SWAP)`.
+    #[doc(hidden)]
+    pub fn set_reclaim_caller(&mut self, caller: ReclaimCallerCtx) {
+        self.reclaim_caller = Some(caller);
+    }
+
+    /// Install the `revoked.roar` view live-swap validation checks.
+    #[doc(hidden)]
+    pub fn set_reclaim_crl(&mut self, crl: ReclaimCrl) {
+        self.reclaim_crl = crl;
+    }
+
+    /// Name the server epoch a stateful handle carries.
+    #[doc(hidden)]
+    pub fn set_reclaim_epoch(&mut self, epoch: u16) {
+        self.reclaim_epoch = epoch;
+    }
+
+    /// Install the fallback capability key a live-swap proof is keyed by when
+    /// the request carries no `EXT_CAP_TOKEN`.
+    #[doc(hidden)]
+    pub fn set_reclaim_handoff_key(&mut self, key: [u8; 32]) {
+        self.reclaim_handoff_key = key;
+    }
+
+    /// The server-assigned handle a client fid resolves to.
+    #[doc(hidden)]
+    pub fn fid_handle(&self, fid: u32) -> Option<StatefulHandle> {
+        self.fid_meta.get(&fid).map(|meta| meta.handle)
+    }
+
+    /// The pooled connection that currently owns `fid`.
+    #[doc(hidden)]
+    pub fn fid_owner(&self, fid: u32) -> Option<u32> {
+        self.fid_meta.get(&fid).map(|meta| meta.owner_client_id)
+    }
+
+    /// The live lease generation for `qid_path`, or `None` when unleased.
+    #[doc(hidden)]
+    pub fn lease_generation(&self, qid_path: u64) -> Option<u64> {
+        self.leases.get(&qid_path).map(|lease| lease.generation)
+    }
+
+    fn active_root_scope(&self) -> u16 {
+        let Some(handle) = &self.rbac else { return 0 };
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        policy.scope_by_path("/").map_or(0, |scope| scope.scope_id)
+    }
+
+    fn scope_for_path(&self, path: &[u8]) -> u16 {
+        let Some(handle) = &self.rbac else { return 0 };
+        let Ok(path) = core::str::from_utf8(path) else { return 0 };
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        policy.scope_by_path(path).map_or(0, |scope| scope.scope_id)
+    }
+
+    fn peek_handle(&self, fid: u32) -> StatefulHandle {
+        let key = ((fid >> 16) as u8, fid as u16);
+        let generation = self.fid_generations.get(&key).copied().unwrap_or(1);
+        StatefulHandle {
+            slot_idx: fid as u16,
+            r#gen: generation,
+            shard_id: (fid >> 16) as u8,
+            flags: 0,
+            epoch: self.reclaim_epoch,
+        }
+    }
+
+    fn base_fid(&self, fid: u32) -> FidMeta {
+        if let Some(meta) = self.fid_meta.get(&fid) {
+            return meta.clone();
+        }
+        let qid = self.fids.get(&fid).copied().unwrap_or(Qid { path: 0, vers: 0, typ: 0 });
+        FidMeta {
+            path: alloc::vec![b'/'],
+            scope_id: self.active_root_scope(),
+            open_req_perms: PermMask::EMPTY,
+            validated_policy_seq: 0,
+            validated_perms: PermMask::EMPTY,
+            opened: false,
+            principal_uid: self.principal_uid,
+            owner_client_id: self.client_id,
+            qid,
+            volatility: VolatilityClass::Immutable,
+            lease_mode: 0,
+            lease_generation: 0,
+            handle: self.peek_handle(fid),
+        }
+    }
+
+    fn check_fid_perm(
+        &self,
+        base: &FidMeta,
+        required: PermMask,
+    ) -> core::result::Result<(u32, PermMask), &'static str> {
+        let Some(handle) = &self.rbac else {
+            return Ok((base.validated_policy_seq, base.validated_perms));
+        };
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        let seq = policy.header.policy_seq as u32;
+        if base.opened && base.validated_policy_seq == seq && !base.validated_perms.is_empty() {
+            return if base.validated_perms.contains(required) {
+                Ok((seq, base.validated_perms))
+            } else {
+                Err("permission denied")
+            };
+        }
+        let ctx = resolve_principal_ctx(&policy, base.principal_uid).ok_or("permission denied")?;
+        let index = PolicyScopeIndex::new(&policy);
+        let perms = ctx.evaluate_scope(&index, base.scope_id);
+        if !perms.contains(required) {
+            return Err("permission denied");
+        }
+        Ok((seq, perms))
+    }
+
+    fn child_scope(&self, parent: u16, name: &[u8]) -> u16 {
+        let Some(handle) = &self.rbac else { return parent };
+        let node = LockNode::new();
+        let policy = handle.lock(&node);
+        let index = PolicyScopeIndex::new(&policy);
+        resolve_child_scope_on_walk(&index, parent, name)
+    }
+
+    fn rbac_action(&self, message: &Msg) -> core::result::Result<FidAction, &'static str> {
+        match message {
+            Msg::Tattach { fid, aname, .. } => {
+                let path = attach_path(aname);
+                Ok(FidAction::Attach { fid: *fid, scope_id: self.scope_for_path(&path), path })
+            }
+            Msg::Twalk { fid, newfid, wname } => {
+                let base = self.base_fid(*fid);
+                let mut path = base.path.clone();
+                let mut scope_id = base.scope_id;
+                let mut seq = base.validated_policy_seq;
+                let mut perms = base.validated_perms;
+                if let Some(handle) = &self.rbac {
+                    let node = LockNode::new();
+                    let policy = handle.lock(&node);
+                    seq = policy.header.policy_seq as u32;
+                    let ctx = resolve_principal_ctx(&policy, base.principal_uid)
+                        .ok_or("permission denied")?;
+                    let index = PolicyScopeIndex::new(&policy);
+                    for name in wname {
+                        let next = resolve_child_scope_on_walk(&index, scope_id, name);
+                        perms = ctx.evaluate_scope(&index, next);
+                        if !perms.contains(PermMask::WALK) {
+                            return Err("permission denied");
+                        }
+                        scope_id = next;
+                        push_path(&mut path, name);
+                    }
+                } else {
+                    for name in wname {
+                        push_path(&mut path, name);
+                    }
+                }
+                let open_req_perms =
+                    if *newfid == *fid { base.open_req_perms } else { PermMask::EMPTY };
+                Ok(FidAction::Walk {
+                    fid: *fid,
+                    newfid: *newfid,
+                    path,
+                    scope_id,
+                    open_req_perms,
+                    seq,
+                    perms,
+                    principal_uid: base.principal_uid,
+                })
+            }
+            Msg::Topen { fid, mode } => {
+                let base = self.base_fid(*fid);
+                let perms = open_perms(*mode);
+                let (seq, validated) = self.check_fid_perm(&base, perms)?;
+                Ok(FidAction::Open { fid: *fid, perms, seq, validated })
+            }
+            Msg::Tcreate { fid, name, mode, .. } => {
+                let base = self.base_fid(*fid);
+                let open_req_perms = open_perms(*mode);
+                let (seq, validated) = self.check_fid_perm(&base, PermMask::CREATE)?;
+                let mut path = base.path.clone();
+                push_path(&mut path, name);
+                Ok(FidAction::Create {
+                    fid: *fid,
+                    path,
+                    scope_id: self.child_scope(base.scope_id, name),
+                    open_req_perms,
+                    seq,
+                    validated,
+                    principal_uid: base.principal_uid,
+                })
+            }
+            Msg::Tread { fid, .. } => {
+                let base = self.base_fid(*fid);
+                if self.rbac.is_some()
+                    && base.opened
+                    && !base.open_req_perms.contains(PermMask::READ)
+                {
+                    return Err("permission denied");
+                }
+                let required = base.open_req_perms.union(PermMask::READ);
+                let (seq, validated) = self.check_fid_perm(&base, required)?;
+                Ok(FidAction::Touch { fid: *fid, seq, validated })
+            }
+            Msg::Twrite { fid, .. } => {
+                let base = self.base_fid(*fid);
+                if self.rbac.is_some()
+                    && base.opened
+                    && !base.open_req_perms.contains(PermMask::WRITE)
+                {
+                    return Err("permission denied");
+                }
+                let required = base.open_req_perms.union(PermMask::WRITE);
+                let (seq, validated) = self.check_fid_perm(&base, required)?;
+                Ok(FidAction::Touch { fid: *fid, seq, validated })
+            }
+            Msg::Tremove { fid } => {
+                let base = self.base_fid(*fid);
+                let _ = self.check_fid_perm(&base, PermMask::REMOVE)?;
+                Ok(FidAction::Remove { fid: *fid })
+            }
+            _ => Ok(FidAction::None),
+        }
+    }
+
+    fn apply_fid_action(&mut self, action: FidAction) {
+        match action {
+            FidAction::None => {}
+            FidAction::Attach { fid, path, scope_id } => {
+                let Some(qid) = self.fids.get(&fid).copied() else { return };
+                let meta = FidMeta {
+                    path,
+                    scope_id,
+                    open_req_perms: PermMask::EMPTY,
+                    validated_policy_seq: 0,
+                    validated_perms: PermMask::EMPTY,
+                    opened: false,
+                    principal_uid: self.principal_uid,
+                    owner_client_id: self.client_id,
+                    qid,
+                    volatility: VolatilityClass::Immutable,
+                    lease_mode: 0,
+                    lease_generation: 0,
+                    handle: self.peek_handle(fid),
+                };
+                self.fid_meta.insert(fid, meta);
+            }
+            FidAction::Walk {
+                fid,
+                newfid,
+                path,
+                scope_id,
+                open_req_perms,
+                seq,
+                perms,
+                principal_uid,
+            } => {
+                let Some(qid) = self.fids.get(&newfid).copied() else { return };
+                let previous = if newfid == fid { self.fid_meta.get(&fid).cloned() } else { None };
+                let mut opened = false;
+                let (handle, owner_client_id, lease_mode, lease_generation, principal) =
+                    match &previous {
+                        Some(meta) => {
+                            opened = meta.opened;
+                            (
+                                meta.handle,
+                                meta.owner_client_id,
+                                meta.lease_mode,
+                                meta.lease_generation,
+                                meta.principal_uid,
+                            )
+                        }
+                        None => (
+                            self.peek_handle(newfid),
+                            self.client_id,
+                            0,
+                            0,
+                            principal_uid,
+                        ),
+                    };
+                self.fid_meta.insert(
+                    newfid,
+                    FidMeta {
+                        path,
+                        scope_id,
+                        open_req_perms,
+                        validated_policy_seq: seq,
+                        validated_perms: perms,
+                        opened,
+                        principal_uid: principal,
+                        owner_client_id,
+                        qid,
+                        volatility: VolatilityClass::Immutable,
+                        lease_mode,
+                        lease_generation,
+                        handle,
+                    },
+                );
+            }
+            FidAction::Open { fid, perms, seq, validated } => {
+                let Some(qid) = self.fids.get(&fid).copied() else { return };
+                if let Some(meta) = self.fid_meta.get_mut(&fid) {
+                    meta.qid = qid;
+                    meta.opened = true;
+                    meta.open_req_perms = perms;
+                    meta.validated_policy_seq = seq;
+                    meta.validated_perms = validated;
+                }
+            }
+            FidAction::Create {
+                fid,
+                path,
+                scope_id,
+                open_req_perms,
+                seq,
+                validated,
+                principal_uid,
+            } => {
+                let Some(qid) = self.fids.get(&fid).copied() else { return };
+                let handle = self.peek_handle(fid);
+                self.fid_meta.insert(
+                    fid,
+                    FidMeta {
+                        path,
+                        scope_id,
+                        open_req_perms,
+                        validated_policy_seq: seq,
+                        validated_perms: validated,
+                        opened: true,
+                        principal_uid,
+                        owner_client_id: self.client_id,
+                        qid,
+                        volatility: VolatilityClass::Immutable,
+                        lease_mode: 0,
+                        lease_generation: 0,
+                        handle,
+                    },
+                );
+            }
+            FidAction::Touch { fid, seq, validated } => {
+                if let Some(meta) = self.fid_meta.get_mut(&fid) {
+                    meta.validated_policy_seq = seq;
+                    meta.validated_perms = validated;
+                }
+            }
+            FidAction::Remove { fid } => self.retire_fid(fid),
+        }
+    }
+
+    fn retire_fid(&mut self, fid: u32) {
+        let Some(meta) = self.fid_meta.remove(&fid) else { return };
+        let key = (meta.handle.shard_id, meta.handle.slot_idx);
+        let next = if meta.handle.r#gen == u16::MAX { 1 } else { meta.handle.r#gen + 1 };
+        self.fid_generations.insert(key, next);
+        self.release_lease_meta(&meta);
+    }
+
+    fn sync_fid(&mut self, fid: u32, vfs: &dyn ExportVfs) {
+        let Some(qid) = self.fids.get(&fid).copied() else { return };
+        if let Some(meta) = self.fid_meta.get_mut(&fid) {
+            meta.qid = qid;
+            meta.volatility = vfs.volatility(&qid);
+        }
+    }
+
+    fn record_lease(
+        &mut self,
+        fid: u32,
+        qid_path: u64,
+        mode: ReclaimLeaseMode,
+        generation: u64,
+        client_id: u32,
+    ) {
+        if let Some(meta) = self.fid_meta.get_mut(&fid) {
+            meta.lease_mode = mode as u8;
+            meta.lease_generation = generation;
+        }
+        let lease = self.leases.entry(qid_path).or_insert_with(|| SessionLease {
+            generation,
+            exclusive: None,
+            sharers: ClientSet::new(),
+            pins: BTreeMap::new(),
+        });
+        lease.generation = generation;
+        match mode {
+            ReclaimLeaseMode::None => {}
+            ReclaimLeaseMode::SharedRead => {
+                lease.sharers.insert(client_id);
+                let pins = lease.pins.entry(client_id).or_insert(0);
+                *pins = pins.saturating_add(1);
+            }
+            ReclaimLeaseMode::ExclusiveWrite => {
+                lease.exclusive = Some(client_id);
+                lease.sharers = ClientSet::new();
+            }
+        }
+    }
+
+    fn release_lease_meta(&mut self, meta: &FidMeta) {
+        if meta.lease_mode == 0 {
+            return;
+        }
+        let Some(lease) = self.leases.get_mut(&meta.qid.path) else { return };
+        match meta.lease_mode {
+            1 => {
+                let remaining = lease
+                    .pins
+                    .get(&meta.owner_client_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                if remaining == 0 {
+                    lease.pins.remove(&meta.owner_client_id);
+                    lease.sharers.remove(meta.owner_client_id);
+                } else {
+                    lease.pins.insert(meta.owner_client_id, remaining);
+                }
+            }
+            2 => {
+                if lease.exclusive == Some(meta.owner_client_id) {
+                    lease.exclusive = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reclaim_caller_ctx(&self) -> ReclaimCallerCtx {
+        self.reclaim_caller.unwrap_or(ReclaimCallerCtx {
+            src_client_id: self.client_id,
+            dst_client_id: self.client_id,
+            dst_node_id: [0u8; 16],
+            principal_uid: self.principal_uid,
+            src_cert_serial: 0,
+            dst_cert_serial: 0,
+        })
+    }
+
+    fn handle_live_swap(
+        &mut self,
+        body: &[u8],
+        tag: u16,
+        handle: [u8; 8],
+        now: u64,
+        handoff_key: &[u8; 32],
+    ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
+        let caller = self.reclaim_caller_ctx();
+        let reply_body = {
+            let mut store = SessionReclaimStore { session: self, caller };
+            process_live_swap_batch(body, handoff_key, &mut store)
+        };
+        let frame = self
+            .session
+            .seal(wire::RRECLAIM, tag, handle, &Exts::default(), &reply_body, now)
+            .map_err(|_| MntAuthError::Protocol)?;
+        Ok(alloc::vec![frame])
     }
 
     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
@@ -606,11 +1251,39 @@ impl ExportSession {
             }
         }
         self.fids.remove(&crate::chan::FID_CURRENT);
+        self.fid_meta.remove(&crate::chan::FID_CURRENT);
         let mut results = Vec::new();
         let mut completed = 0u16;
         for (tag, message) in ops.into_iter() {
+            let action = match self.rbac_action(&message) {
+                Ok(action) => action,
+                Err(_) => {
+                    self.clunk_current(vfs);
+                    return (completed, COMPOUND_EIO, results);
+                }
+            };
+            let clunk_fid = match &message {
+                Msg::Tclunk { fid } => Some(*fid),
+                _ => None,
+            };
+            let sync_target = match &message {
+                Msg::Tattach { fid, .. }
+                | Msg::Topen { fid, .. }
+                | Msg::Tcreate { fid, .. }
+                | Msg::Tread { fid, .. }
+                | Msg::Twrite { fid, .. } => Some(*fid),
+                Msg::Twalk { newfid, .. } => Some(*newfid),
+                _ => None,
+            };
             match dispatch_base(message, &mut self.fids, vfs, self.msize) {
                 Ok((rtype, reply)) => {
+                    self.apply_fid_action(action);
+                    if let Some(fid) = sync_target {
+                        self.sync_fid(fid, vfs);
+                    }
+                    if let Some(fid) = clunk_fid {
+                        self.retire_fid(fid);
+                    }
                     let body = match msg_body(&reply) {
                         Ok(body) => body,
                         Err(_) => {
@@ -638,6 +1311,7 @@ impl ExportSession {
         if let Some(qid) = self.fids.remove(&crate::chan::FID_CURRENT) {
             vfs.clunk(&qid);
         }
+        self.retire_fid(crate::chan::FID_CURRENT);
     }
 
     /// Open one sealed request, dispatch it to `vfs`, and seal the reply.
@@ -680,7 +1354,16 @@ impl ExportSession {
         let handle = verified.header().fid_handle;
         let ext_mask = verified.header().ext_mask;
         let tlvs = verified.tlvs().to_vec();
-        let message = match msg::decode_body(typ, verified.body()) {
+        let body = verified.body();
+        if typ == wire::TRECLAIM && body.len() >= 12 && body[..8] == R9_TRECLAIM_MAGIC {
+            let flags = u16::from_le_bytes([body[10], body[11]]);
+            if flags & RECLAIM_FLAG_LIVE_SWAP != 0 {
+                let exts = tlv::parse(ext_mask, &tlvs).map_err(|_| MntAuthError::Protocol)?;
+                let handoff_key = exts.cap_token.copied().unwrap_or(self.reclaim_handoff_key);
+                return self.handle_live_swap(body, tag, handle, now, &handoff_key);
+            }
+        }
+        let message = match msg::decode_body(typ, body) {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
         };
@@ -700,7 +1383,23 @@ impl ExportSession {
             _ => None,
         };
         let lease_clunk = match &message {
-            Msg::Tclunk { fid } => self.fids.get(fid).copied(),
+            Msg::Tclunk { fid } | Msg::Tremove { fid } => self.fids.get(fid).copied().map(|qid| {
+                let owner = self.fid_meta.get(fid).map_or(self.client_id, |meta| meta.owner_client_id);
+                (qid, owner)
+            }),
+            _ => None,
+        };
+        let clunk_fid = match &message {
+            Msg::Tclunk { fid } => Some(*fid),
+            _ => None,
+        };
+        let sync_target = match &message {
+            Msg::Tattach { fid, .. }
+            | Msg::Topen { fid, .. }
+            | Msg::Tcreate { fid, .. }
+            | Msg::Tread { fid, .. }
+            | Msg::Twrite { fid, .. } => Some(*fid),
+            Msg::Twalk { newfid, .. } => Some(*newfid),
             _ => None,
         };
         let read_volatile = match &message {
@@ -746,28 +1445,64 @@ impl ExportSession {
             }
             return Ok(replies);
         }
+        let action = match self.rbac_action(&message) {
+            Ok(action) => action,
+            Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
+        };
         let (reply_type, reply) = match dispatch_base(message, &mut self.fids, vfs, self.msize) {
             Ok(pair) => pair,
             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
-        if let (Some(lease), Some((fid, mode))) = (&self.lease, lease_open) {
-            if let Some(qid) = self.fids.get(&fid).copied() {
-                let outcome = if mode & crate::dat::OWRITE as u8 != 0 {
-                    match lease.request_write(qid.path, self.client_id, now) {
-                        Ok(Some(wait)) => lease.wait(&wait, &self.lease_now).map(|_| ()),
-                        Ok(None) => Ok(()),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    lease.acquire_read(qid.path, self.client_id, now).map(|_| ())
-                };
-                if outcome.is_err() {
-                    return Ok(alloc::vec![self.seal_error(tag, handle, "lease conflict", now)?]);
-                }
-            }
+        self.apply_fid_action(action);
+        if let Some(fid) = sync_target {
+            self.sync_fid(fid, vfs);
         }
-        if let (Some(lease), Some(qid)) = (&self.lease, lease_clunk) {
-            let _ = lease.release(qid.path, self.client_id);
+        if let Some(lease) = self.lease.clone()
+            && let Some((fid, mode)) = lease_open
+            && let Some(qid) = self.fids.get(&fid).copied()
+        {
+            let write = mode & crate::dat::OWRITE as u8 != 0;
+            let generation = if write {
+                match lease.request_write(qid.path, self.client_id, now) {
+                    Ok(Some(wait)) => match lease.wait(&wait, &self.lease_now) {
+                        Ok(generation) => generation,
+                        Err(_) => {
+                            return Ok(alloc::vec![
+                                self.seal_error(tag, handle, "lease conflict", now)?
+                            ]);
+                        }
+                    },
+                    Ok(None) => lease
+                        .acquire_read(qid.path, self.client_id, now)
+                        .unwrap_or_else(|_| self.lease_generation(qid.path).unwrap_or(0)),
+                    Err(_) => {
+                        return Ok(alloc::vec![
+                            self.seal_error(tag, handle, "lease conflict", now)?
+                        ]);
+                    }
+                }
+            } else {
+                match lease.acquire_read(qid.path, self.client_id, now) {
+                    Ok(generation) => generation,
+                    Err(_) => {
+                        return Ok(alloc::vec![
+                            self.seal_error(tag, handle, "lease conflict", now)?
+                        ]);
+                    }
+                }
+            };
+            let lease_mode = if write {
+                ReclaimLeaseMode::ExclusiveWrite
+            } else {
+                ReclaimLeaseMode::SharedRead
+            };
+            self.record_lease(fid, qid.path, lease_mode, generation, self.client_id);
+        }
+        if let (Some(lease), Some((qid, owner))) = (&self.lease, lease_clunk) {
+            let _ = lease.release(qid.path, owner);
+        }
+        if let Some(fid) = clunk_fid {
+            self.retire_fid(fid);
         }
         let body = if read_volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
         let exts = reply_volatility(&reply, vfs);
@@ -848,6 +1583,14 @@ pub(crate) fn dispatch_base(
                 let qid = fids.get(&fid).copied().unwrap_or(vfs.root_qid());
                 (wire::ROPEN, Msg::Ropen { qid, iounit: msize })
             }
+            Msg::Tcreate { fid, name, mode, .. } => {
+                let Some(from) = fids.get(&fid).copied() else {
+                    return Err("bad fid");
+                };
+                let qid = vfs.create(&from, &name, mode)?;
+                fids.insert(fid, qid);
+                (wire::RCREATE, Msg::Rcreate { qid, iounit: msize })
+            }
             Msg::Tread { fid, offset, count } => {
                 let Some(qid) = fids.get(&fid).copied() else {
                     return Err("bad fid");
@@ -867,6 +1610,13 @@ pub(crate) fn dispatch_base(
                     vfs.clunk(&qid);
                 }
                 (wire::RCLUNK, Msg::Rclunk)
+            }
+            Msg::Tremove { fid } => {
+                let Some(qid) = fids.remove(&fid) else {
+                    return Err("bad fid");
+                };
+                vfs.remove(&qid)?;
+                (wire::RREMOVE, Msg::Rremove)
             }
             _ => return Err("unsupported"),
         };
@@ -925,6 +1675,151 @@ pub fn verify_active_cap_entry(crl: &RoaringCrl, cert: &MeshCert) -> core::resul
         return Err(CertError::RevokedPrincipal(uid));
     }
     Ok(())
+}
+
+/// The `ReclaimStore` adapter over an [`ExportSession`]: its FID metadata,
+/// session lease view and CRL.  Phase 2 rotates each slot's handle in place
+/// and swaps the reader cohort with [`ClientSet::swap_client`]; it never
+/// emits a revoke and never bumps a lease generation.
+struct SessionReclaimStore<'a> {
+    session: &'a mut ExportSession,
+    caller: ReclaimCallerCtx,
+}
+
+impl SessionReclaimStore<'_> {
+    fn fid_for_handle(&self, handle: StatefulHandle) -> Option<(&u32, &FidMeta)> {
+        self.session
+            .fid_meta
+            .iter()
+            .find(|(_, meta)| meta.handle == handle)
+    }
+}
+
+impl ReclaimStore for SessionReclaimStore<'_> {
+    fn server_epoch(&self) -> u16 {
+        self.session.reclaim_epoch
+    }
+
+    fn caller(&self) -> ReclaimCallerCtx {
+        self.caller
+    }
+
+    fn crl(&self) -> &dyn CrlChecker {
+        self.session.reclaim_crl.as_ref()
+    }
+
+    fn inspect_fid(&self, handle: StatefulHandle) -> Option<FidSnapshot> {
+        let (_, meta) = self.fid_for_handle(handle)?;
+        Some(FidSnapshot {
+            client_id: meta.owner_client_id,
+            principal_uid: meta.principal_uid,
+            qid_path: meta.qid.path,
+            volatility: meta.volatility,
+            lease_mode: meta.lease_mode,
+            lease_generation: meta.lease_generation,
+        })
+    }
+
+    fn is_write_fenced(&self, _handle: StatefulHandle) -> bool {
+        false
+    }
+
+    fn lease_generation(&self, qid_path: u64) -> Option<u64> {
+        self.session.leases.get(&qid_path).map(|lease| lease.generation)
+    }
+
+    fn lease_conflicts(
+        &self,
+        qid_path: u64,
+        mode: ReclaimLeaseMode,
+        client_id: u32,
+        expected_generation: u64,
+        migrating_readers: u32,
+    ) -> bool {
+        let Some(lease) = self.session.leases.get(&qid_path) else { return true };
+        if lease.generation != expected_generation {
+            return true;
+        }
+        match mode {
+            ReclaimLeaseMode::None => false,
+            ReclaimLeaseMode::SharedRead => {
+                lease.exclusive.is_some()
+                    || !lease.sharers.contains(client_id)
+                    || lease.pins.get(&client_id).copied().unwrap_or(0) < migrating_readers
+            }
+            ReclaimLeaseMode::ExclusiveWrite => {
+                lease.exclusive != Some(client_id) || !lease.sharers.is_empty()
+            }
+        }
+    }
+
+    fn reader_pins(&self, qid_path: u64, client_id: u32) -> u32 {
+        self.session
+            .leases
+            .get(&qid_path)
+            .and_then(|lease| lease.pins.get(&client_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn transfer_fid(&mut self, old_handle: StatefulHandle, dst_client_id: u32) -> StatefulHandle {
+        let Some(fid) = meta_fid(&self.session.fid_meta, old_handle) else {
+            return old_handle;
+        };
+        let next = if old_handle.r#gen == u16::MAX { 1 } else { old_handle.r#gen + 1 };
+        let key = (old_handle.shard_id, old_handle.slot_idx);
+        self.session.fid_generations.insert(key, next);
+        let new_handle = StatefulHandle { r#gen: next, ..old_handle };
+        if let Some(meta) = self.session.fid_meta.get_mut(&fid) {
+            meta.owner_client_id = dst_client_id;
+            meta.handle = new_handle;
+        }
+        new_handle
+    }
+
+    fn commit_reader_swap(
+        &mut self,
+        qid_path: u64,
+        src_client_id: u32,
+        dst_client_id: u32,
+        keep_src: bool,
+    ) {
+        let Some(lease) = self.session.leases.get_mut(&qid_path) else { return };
+        let remaining = lease
+            .pins
+            .get(&src_client_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        if remaining == 0 {
+            lease.pins.remove(&src_client_id);
+        } else {
+            lease.pins.insert(src_client_id, remaining);
+        }
+        let pins = lease.pins.entry(dst_client_id).or_insert(0);
+        *pins = pins.saturating_add(1);
+        let _ = lease.sharers.swap_client(src_client_id, dst_client_id, keep_src);
+        if let Some(broker) = self.session.lease.clone() {
+            let _ = broker.acquire_read(qid_path, dst_client_id, 0);
+            if !keep_src {
+                let _ = broker.release(qid_path, src_client_id);
+            }
+        }
+    }
+
+    fn commit_writer_swap(&mut self, qid_path: u64, src_client_id: u32, dst_client_id: u32) {
+        if let Some(lease) = self.session.leases.get_mut(&qid_path)
+            && lease.exclusive == Some(src_client_id)
+        {
+            lease.exclusive = Some(dst_client_id);
+        }
+    }
+}
+
+fn meta_fid(fids: &BTreeMap<u32, FidMeta>, handle: StatefulHandle) -> Option<u32> {
+    fids.iter()
+        .find(|(_, meta)| meta.handle == handle)
+        .map(|(fid, _)| *fid)
 }
 
 /// Encode one message body.

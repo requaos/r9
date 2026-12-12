@@ -1,0 +1,1114 @@
+//! The sealed `9P2000.aead` multi-lane mux shared by `r9term` and `cpusrv`.
+//!
+//! One packet is a 28-byte header, an optional extension TLV area, a 16-byte
+//! Keyed BLAKE3 Header MAC, a ChaCha20 ciphertext body and, when the body is
+//! non-empty, a 32-byte Payload MAC.  The header and TLV area are authenticated
+//! by the Header MAC; the Payload MAC covers every byte before it.  The body's
+//! parameter block uses ChaCha20 counter 0 and data page `i` counter
+//! `1 + 64 * i`, so a 4 KiB page decrypts on its own.
+//!
+//! The lane is not part of the sealed packet.  On a stream transport the mux
+//! writes one lane byte before the packet and reads it before the four-byte
+//! `Size`, which is the only framing addition this module makes; a mesh route
+//! header carries the same byte on a datagram transport.
+//!
+//! Generation zero is the forward bootstrap.  [`SealedAeadMux::cutover_reverse_term`]
+//! binds `H_0`, the CPU session id, the server epoch and the session's
+//! `term_cap_nonce` into a fresh forward-secret sub-secret, derives every lane
+//! again at generation one and zeroizes the generation-zero keys.  The
+//! physical send/receive directions never swap: a nonce is therefore never
+//! reused, because its key and its generation changed while its sequence
+//! counter restarted at zero.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+
+use crypto::key::Key;
+use crypto::lane::{self, Direction, LaneKeys, MeshLane, ReplayWindow, TransportSemantics};
+use crypto::mac::{Blake3, blake3_keyed};
+use zeroize::Zeroizing;
+
+/// The fixed envelope header length.
+pub const HEADER_LEN: usize = 28;
+/// The truncated Header MAC length.
+pub const HEADER_MAC_LEN: usize = 16;
+/// The Payload MAC length.
+pub const PAYLOAD_MAC_LEN: usize = 32;
+/// The smallest complete packet: the header and its Header MAC.
+pub const MIN_PACKET_LEN: usize = HEADER_LEN + HEADER_MAC_LEN;
+/// The RFC's structural ceiling on a negotiated msize.
+pub const MAX_MSIZE_CEILING: u32 = 16 * 1024 * 1024;
+/// The reserved tag for version, re-key and exchange traffic.
+pub const NOTAG: u16 = 0xFFFF;
+/// `EXT_CAP_TOKEN`: the per-session reverse-attach capability.
+pub const EXT_CAP_TOKEN: u16 = 1 << 1;
+/// `EXT_OBINARY`: the zero-length binary-open marker.
+pub const EXT_OBINARY: u16 = 1 << 4;
+/// Every extension bit this mux knows.
+pub const EXT_KNOWN: u16 = EXT_CAP_TOKEN | EXT_OBINARY;
+/// The mandatory zone: an unknown bit here fails closed.
+pub const EXT_MANDATORY_MASK: u16 = 0x00FF;
+/// One data page.
+const PAGE_LEN: usize = 4096;
+/// One data page is this many ChaCha20 64-byte blocks.
+const PAGE_BLOCKS: usize = PAGE_LEN / 64;
+/// The size of the `EXT_CAP_TOKEN` value.
+const CAP_TOKEN_LEN: usize = 32;
+
+/// The authenticated frame flags at header byte 7.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FrameFlags(pub u8);
+
+impl FrameFlags {
+    /// The ciphertext body is a parameter block plus whole pages.
+    pub const PAGE_ALIGNED: u8 = 1 << 0;
+    /// The frame carries a ciphertext body and a Payload MAC.
+    pub const HAS_PAYLOAD: u8 = 1 << 1;
+    /// The caller mounted with soft semantics.
+    pub const SOFT_MOUNT: u8 = 1 << 2;
+    /// The frame is in-band re-key traffic.
+    pub const REKEY_EXCHANGE: u8 = 1 << 3;
+
+    /// Whether the flag byte is one this dialect knows.
+    pub fn validate(flags: u8) -> Result<(), MuxError> {
+        let known =
+            Self::PAGE_ALIGNED | Self::HAS_PAYLOAD | Self::SOFT_MOUNT | Self::REKEY_EXCHANGE;
+        if flags & !known != 0 {
+            return Err(MuxError::BadFlags);
+        }
+        if flags & Self::PAGE_ALIGNED != 0 && flags & Self::HAS_PAYLOAD == 0 {
+            return Err(MuxError::BadFlags);
+        }
+        Ok(())
+    }
+
+    /// Whether the flags carry a payload.
+    pub const fn has_payload(flags: u8) -> bool {
+        flags & Self::HAS_PAYLOAD != 0
+    }
+
+    /// Whether the payload uses the 4 KiB page layout.
+    pub const fn is_page_aligned(flags: u8) -> bool {
+        flags & Self::PAGE_ALIGNED != 0
+    }
+}
+
+/// The 28-byte sealed header.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FrameHeader {
+    /// The whole packet length, including the Payload MAC.
+    pub size: u32,
+    /// The 9P message type.
+    pub typ: u8,
+    /// The 9P tag.
+    pub tag: u16,
+    /// The authenticated flags.
+    pub flags: u8,
+    /// The message's primary stateful handle, or zero.
+    pub fid_handle: [u8; 8],
+    /// The per-direction, per-lane sequence number.
+    pub seq: u64,
+    /// The extension bitmask.
+    pub ext_mask: u16,
+    /// The TLV area length.
+    pub ext_len: u16,
+}
+
+impl FrameHeader {
+    fn encode(&self, out: &mut [u8; HEADER_LEN]) {
+        out[0..4].copy_from_slice(&self.size.to_le_bytes());
+        out[4] = self.typ;
+        out[5..7].copy_from_slice(&self.tag.to_le_bytes());
+        out[7] = self.flags;
+        out[8..16].copy_from_slice(&self.fid_handle);
+        out[16..24].copy_from_slice(&self.seq.to_le_bytes());
+        out[24..26].copy_from_slice(&self.ext_mask.to_le_bytes());
+        out[26..28].copy_from_slice(&self.ext_len.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8; HEADER_LEN]) -> FrameHeader {
+        FrameHeader {
+            size: u32::from_le_bytes(bytes[0..4].try_into().expect("4")),
+            typ: bytes[4],
+            tag: u16::from_le_bytes(bytes[5..7].try_into().expect("2")),
+            flags: bytes[7],
+            fid_handle: bytes[8..16].try_into().expect("8"),
+            seq: u64::from_le_bytes(bytes[16..24].try_into().expect("8")),
+            ext_mask: u16::from_le_bytes(bytes[24..26].try_into().expect("2")),
+            ext_len: u16::from_le_bytes(bytes[26..28].try_into().expect("2")),
+        }
+    }
+}
+
+/// The extension values a packet carries.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Extensions<'a> {
+    /// The reverse-attach capability token.
+    pub cap_token: Option<&'a [u8; CAP_TOKEN_LEN]>,
+    /// The binary-open marker.
+    pub obinary: bool,
+}
+
+impl Extensions<'_> {
+    /// The `ExtMask` bits these values set.
+    pub fn mask(&self) -> u16 {
+        let mut mask = 0;
+        if self.cap_token.is_some() {
+            mask |= EXT_CAP_TOKEN;
+        }
+        if self.obinary {
+            mask |= EXT_OBINARY;
+        }
+        mask
+    }
+
+    /// The fixed 40-byte `EXT_CAP_TOKEN` record.
+    pub fn encode_cap_token(token: &[u8; CAP_TOKEN_LEN]) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[0] = 1;
+        out[2..4].copy_from_slice(&(CAP_TOKEN_LEN as u16).to_le_bytes());
+        out[4..36].copy_from_slice(token);
+        out
+    }
+}
+
+/// A refused mux operation.  Every error closes the mux.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MuxError {
+    /// A previous failure closed the session.
+    Closed,
+    /// The transport failed.
+    Io(io::ErrorKind),
+    /// The caller's output buffer is too small.
+    BufferTooSmall,
+    /// A packet is shorter than a header and its Header MAC.
+    PacketTooSmall,
+    /// A packet exceeds the negotiated msize or the structural ceiling.
+    PacketTooLarge,
+    /// `Size` and the slice length disagree.
+    SizeMismatch,
+    /// The one-byte lane tag is outside 0..=2.
+    UnknownLane(u8),
+    /// The opcode is not in the registry.
+    UnknownOpcode(u8),
+    /// The tag is zero or `NOTAG` is not legal for the opcode.
+    InvalidTag,
+    /// A flag bit is unknown, or `PAGE_ALIGNED` has no payload.
+    BadFlags,
+    /// The TLV area is malformed.
+    BadExtension,
+    /// A known extension bit this mux does not carry.
+    UnsupportedExtension(u8),
+    /// A duplicate, ancient or gapped sequence number.
+    ReplayOrOutOfOrder(u64),
+    /// `u64::MAX` is never a transmitted sequence number.
+    SequenceExhausted,
+    /// The Header MAC did not verify.
+    HeaderMacMismatch,
+    /// The Payload MAC did not verify.
+    PayloadMacMismatch,
+    /// A ChaCha20 counter or a packet length overflowed.
+    CounterOverflow,
+    /// Only generation zero may cut over.
+    AlreadyCutOver,
+}
+
+impl From<io::Error> for MuxError {
+    fn from(error: io::Error) -> Self {
+        MuxError::Io(error.kind())
+    }
+}
+
+impl From<crypto::lane::ReplayError> for MuxError {
+    fn from(error: crypto::lane::ReplayError) -> Self {
+        match error {
+            crypto::lane::ReplayError::SequenceExhausted => MuxError::SequenceExhausted,
+            crypto::lane::ReplayError::ReplayOrOutOfOrder(seq) => MuxError::ReplayOrOutOfOrder(seq),
+        }
+    }
+}
+
+/// A packet whose Header and Payload MACs have verified.
+pub struct VerifiedFrame<'a> {
+    /// The authenticated header.
+    pub header: FrameHeader,
+    /// The authenticated extension values.
+    pub extensions: Extensions<'a>,
+    /// The decrypted body.
+    pub body: &'a [u8],
+}
+
+/// Bound a claimed `Size` before reading a body byte.
+pub fn frame_size(prefix: &[u8; 4], msize: u32) -> Result<usize, MuxError> {
+    if msize < MIN_PACKET_LEN as u32 {
+        return Err(MuxError::PacketTooSmall);
+    }
+    let size = u32::from_le_bytes(*prefix) as usize;
+    if size < MIN_PACKET_LEN {
+        return Err(MuxError::PacketTooSmall);
+    }
+    if size > msize.min(MAX_MSIZE_CEILING) as usize {
+        return Err(MuxError::PacketTooLarge);
+    }
+    Ok(size)
+}
+
+/// The checked whole-packet length.
+pub fn packet_len(tlv_len: usize, body_len: usize, msize: u32) -> Result<u32, MuxError> {
+    let total = HEADER_LEN
+        .checked_add(tlv_len)
+        .and_then(|n| n.checked_add(HEADER_MAC_LEN))
+        .and_then(|n| n.checked_add(body_len))
+        .and_then(|n| n.checked_add(if body_len > 0 { PAYLOAD_MAC_LEN } else { 0 }))
+        .ok_or(MuxError::CounterOverflow)?;
+    let size = u32::try_from(total).map_err(|_| MuxError::CounterOverflow)?;
+    if size > msize.min(MAX_MSIZE_CEILING) {
+        return Err(MuxError::PacketTooLarge);
+    }
+    Ok(size)
+}
+
+fn is_known_opcode(typ: u8) -> bool {
+    matches!(typ, 100..=105 | 107..=127 | 130..=139)
+}
+
+fn notag_is_legal(typ: u8) -> bool {
+    matches!(typ, 100 | 101 | 102 | 103 | 116 | 117 | 118 | 119 | 130 | 131 | 132 | 133 | 138 | 139)
+}
+
+fn semantics(lane: MeshLane, datagram: bool) -> TransportSemantics {
+    if datagram && lane != MeshLane::Control {
+        TransportSemantics::DatagramSlidingWindow
+    } else {
+        TransportSemantics::ReliableOrdered
+    }
+}
+
+fn check_header(header: &FrameHeader, packet_len: usize) -> Result<(), MuxError> {
+    FrameFlags::validate(header.flags)?;
+    if !is_known_opcode(header.typ) {
+        return Err(MuxError::UnknownOpcode(header.typ));
+    }
+    if header.tag == 0 {
+        return Err(MuxError::InvalidTag);
+    }
+    if header.tag == NOTAG && !notag_is_legal(header.typ) {
+        return Err(MuxError::InvalidTag);
+    }
+    let ext_len = header.ext_len as usize;
+    if !ext_len.is_multiple_of(8) {
+        return Err(MuxError::BadExtension);
+    }
+    if (header.ext_mask == 0) != (ext_len == 0) {
+        return Err(MuxError::BadExtension);
+    }
+    if header.ext_mask & EXT_MANDATORY_MASK & !EXT_KNOWN != 0 {
+        return Err(MuxError::UnsupportedExtension((header.ext_mask & 0xFF) as u8));
+    }
+    let has_payload = FrameFlags::has_payload(header.flags);
+    let min_len =
+        HEADER_LEN + ext_len + HEADER_MAC_LEN + if has_payload { PAYLOAD_MAC_LEN } else { 0 };
+    if packet_len < min_len {
+        return Err(MuxError::PacketTooSmall);
+    }
+    if header.ext_mask & EXT_CAP_TOKEN != 0 && header.fid_handle != [0u8; 8] {
+        return Err(MuxError::BadExtension);
+    }
+    Ok(())
+}
+
+/// Parse the TLV area strictly: records ascend, are padded to 8 bytes and
+/// carry the fixed value length of their type.
+fn parse_extensions(mask: u16, area: &[u8]) -> Result<Extensions<'_>, MuxError> {
+    if (mask == 0) != area.is_empty() {
+        return Err(MuxError::BadExtension);
+    }
+    let mut extensions = Extensions::default();
+    let mut seen = 0u16;
+    let mut pos = 0usize;
+    while pos < area.len() {
+        if pos + 4 > area.len() {
+            return Err(MuxError::BadExtension);
+        }
+        let kind = area[pos];
+        let reserved = area[pos + 1];
+        let len = u16::from_le_bytes([area[pos + 2], area[pos + 3]]) as usize;
+        if kind >= 8 {
+            return Err(MuxError::BadExtension);
+        }
+        let bit = 1u16 << kind;
+        if reserved != 0 || bit <= seen || mask & bit == 0 {
+            return Err(MuxError::BadExtension);
+        }
+        let value_start = pos + 4;
+        let value_end = value_start.checked_add(len).ok_or(MuxError::BadExtension)?;
+        let record_len = (4 + len).next_multiple_of(8);
+        let record_end = pos.checked_add(record_len).ok_or(MuxError::BadExtension)?;
+        if record_end > area.len() {
+            return Err(MuxError::BadExtension);
+        }
+        if area[value_end..record_end].iter().any(|byte| *byte != 0) {
+            return Err(MuxError::BadExtension);
+        }
+        match bit {
+            EXT_CAP_TOKEN => {
+                if len != CAP_TOKEN_LEN {
+                    return Err(MuxError::BadExtension);
+                }
+                let token: &[u8; CAP_TOKEN_LEN] =
+                    area[value_start..value_end].try_into().map_err(|_| MuxError::BadExtension)?;
+                extensions.cap_token = Some(token);
+            }
+            EXT_OBINARY => {
+                if len != 0 {
+                    return Err(MuxError::BadExtension);
+                }
+                extensions.obinary = true;
+            }
+            _ => return Err(MuxError::UnsupportedExtension(kind)),
+        }
+        seen |= bit;
+        pos = record_end;
+    }
+    if seen != mask {
+        return Err(MuxError::BadExtension);
+    }
+    Ok(extensions)
+}
+
+/// The data parameter block of a D-09 body, or `None` for a non-data opcode.
+fn data_params_len(typ: u8, body: &[u8]) -> Option<usize> {
+    let params = match typ {
+        118 | 132 => 16,
+        117 => 4,
+        _ => return None,
+    };
+    Some(params.min(body.len()))
+}
+
+/// Encrypt or decrypt one body at `seq`: parameters from counter 0 and data
+/// page `i` from `1 + 64 * i`.
+fn crypt_body(keys: &LaneKeys, seq: u64, typ: u8, body: &mut [u8]) -> Result<(), MuxError> {
+    let Some(params_len) = data_params_len(typ, body) else {
+        return keys.keystream(seq, 0, body).map_err(|_| MuxError::CounterOverflow);
+    };
+    if params_len > 0 {
+        keys.keystream(seq, 0, &mut body[..params_len]).map_err(|_| MuxError::CounterOverflow)?;
+    }
+    let mut offset = params_len;
+    let mut page = 0usize;
+    while offset < body.len() {
+        let end = offset.saturating_add(PAGE_LEN).min(body.len());
+        let counter = 1 + (PAGE_BLOCKS * page) as u32;
+        keys.keystream(seq, counter, &mut body[offset..end])
+            .map_err(|_| MuxError::CounterOverflow)?;
+        offset = end;
+        page += 1;
+    }
+    Ok(())
+}
+
+/// The O(1) three-lane egress scheduler: `Control > Metadata > BulkPage`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaneScheduler {
+    pending: u8,
+}
+
+impl LaneScheduler {
+    /// An empty scheduler.
+    pub const fn new() -> LaneScheduler {
+        LaneScheduler { pending: 0 }
+    }
+
+    /// Record one ready packet on `lane`.
+    pub fn mark(&mut self, lane: MeshLane) {
+        self.pending |= 1 << lane as u8;
+    }
+
+    /// The current three-bit occupancy mask.
+    pub const fn pending_mask(&self) -> u8 {
+        self.pending
+    }
+
+    /// Pop the highest-priority ready lane in O(1).
+    pub fn next_lane(&mut self) -> Option<MeshLane> {
+        if self.pending == 0 {
+            return None;
+        }
+        let bit = self.pending.trailing_zeros() as u8;
+        self.pending &= !(1 << bit);
+        MeshLane::from_u8(bit)
+    }
+}
+
+/// Per-lane queues drained by strict priority, each operation O(1).
+pub struct LaneQueues<T> {
+    lanes: [VecDeque<T>; MeshLane::COUNT],
+    pending: LaneScheduler,
+}
+
+impl<T> Default for LaneQueues<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> LaneQueues<T> {
+    /// Empty queues.
+    pub fn new() -> Self {
+        Self {
+            lanes: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            pending: LaneScheduler::new(),
+        }
+    }
+
+    /// Queue `item` on `lane`.
+    pub fn push(&mut self, lane: MeshLane, item: T) {
+        self.lanes[lane as usize].push_back(item);
+        self.pending.mark(lane);
+    }
+
+    /// Pop the next item: Control before Metadata before BulkPage.
+    pub fn pop(&mut self) -> Option<(MeshLane, T)> {
+        while let Some(lane) = self.pending.next_lane() {
+            if let Some(item) = self.lanes[lane as usize].pop_front() {
+                if !self.lanes[lane as usize].is_empty() {
+                    self.pending.mark(lane);
+                }
+                return Some((lane, item));
+            }
+        }
+        None
+    }
+
+    /// Whether every lane is empty.
+    pub fn is_empty(&self) -> bool {
+        self.lanes.iter().all(VecDeque::is_empty)
+    }
+}
+
+/// One end of a sealed multi-lane connection.
+pub struct SealedAeadMux {
+    generation: u32,
+    tx_direction: Direction,
+    rx_direction: Direction,
+    tx_lanes: [LaneKeys; MeshLane::COUNT],
+    rx_lanes: [LaneKeys; MeshLane::COUNT],
+    rx_windows: [ReplayWindow; MeshLane::COUNT],
+    tx_seq: [u64; MeshLane::COUNT],
+    msize: u32,
+    datagram: bool,
+    transcript: [u8; 32],
+    closed: bool,
+}
+
+impl SealedAeadMux {
+    /// Start generation zero from the Noise `S_session` and its `H_0`.
+    pub fn bootstrap(
+        session_secret: &[u8; 32],
+        transcript: &[u8; 32],
+        tx_direction: Direction,
+        rx_direction: Direction,
+        msize: u32,
+        datagram: bool,
+    ) -> SealedAeadMux {
+        Self::derive(
+            session_secret,
+            transcript,
+            tx_direction,
+            rx_direction,
+            0,
+            msize.max(MIN_PACKET_LEN as u32),
+            datagram,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn derive(
+        session_secret: &[u8; 32],
+        transcript: &[u8; 32],
+        tx_direction: Direction,
+        rx_direction: Direction,
+        generation: u32,
+        msize: u32,
+        datagram: bool,
+    ) -> SealedAeadMux {
+        let key = Key::from_bytes(*session_secret);
+        let lanes = lane::derive_lanes(&key, transcript, generation);
+        let (tx_lanes, rx_lanes) = match tx_direction {
+            Direction::ClientToServer => (lanes.c2s, lanes.s2c),
+            Direction::ServerToClient => (lanes.s2c, lanes.c2s),
+        };
+        SealedAeadMux {
+            generation,
+            tx_direction,
+            rx_direction,
+            tx_lanes,
+            rx_lanes,
+            rx_windows: [ReplayWindow::new(); MeshLane::COUNT],
+            tx_seq: [0; MeshLane::COUNT],
+            msize,
+            datagram,
+            transcript: *transcript,
+            closed: false,
+        }
+    }
+
+    /// The current generation.
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// The direction this end seals in.
+    pub const fn tx_direction(&self) -> Direction {
+        self.tx_direction
+    }
+
+    /// The direction this end opens in.
+    pub const fn rx_direction(&self) -> Direction {
+        self.rx_direction
+    }
+
+    /// The negotiated plain-frame size.
+    pub const fn negotiated_msize(&self) -> u32 {
+        self.msize
+    }
+
+    /// The current generation's transcript hash.
+    pub const fn transcript(&self) -> &[u8; 32] {
+        &self.transcript
+    }
+
+    /// Whether a failure closed this session.
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Whether either direction has reached the `1 << 48` re-key threshold.
+    pub fn needs_rekey(&self) -> bool {
+        self.tx_seq.iter().any(|seq| *seq >= 1 << 48)
+    }
+
+    /// The next sequence number on `lane`, or `SequenceExhausted`.
+    fn take_seq(&mut self, lane: MeshLane) -> Result<u64, MuxError> {
+        let seq = self.tx_seq[lane as usize];
+        if seq == u64::MAX {
+            self.fail();
+            return Err(MuxError::SequenceExhausted);
+        }
+        self.tx_seq[lane as usize] = seq + 1;
+        Ok(seq)
+    }
+
+    /// Seal one message into `out`; `body` is copied and encrypted in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal(
+        &mut self,
+        lane: MeshLane,
+        typ: u8,
+        tag: u16,
+        fid_handle: [u8; 8],
+        ext_mask: u16,
+        tlv: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, MuxError> {
+        if self.closed {
+            return Err(MuxError::Closed);
+        }
+        if !is_known_opcode(typ) {
+            self.fail();
+            return Err(MuxError::UnknownOpcode(typ));
+        }
+        if (ext_mask == 0) != tlv.is_empty()
+            || !tlv.len().is_multiple_of(8)
+            || ext_mask & !EXT_KNOWN != 0
+        {
+            self.fail();
+            return Err(MuxError::BadExtension);
+        }
+        let ext_len = u16::try_from(tlv.len()).map_err(|_| {
+            self.fail();
+            MuxError::BadExtension
+        })?;
+        let size = match packet_len(tlv.len(), body.len(), self.msize) {
+            Ok(size) => size as usize,
+            Err(error) => {
+                self.fail();
+                return Err(error);
+            }
+        };
+        if out.len() < size {
+            return Err(MuxError::BufferTooSmall);
+        }
+        let seq = self.take_seq(lane)?;
+        let has_payload = !body.is_empty();
+        let page_aligned =
+            has_payload && data_params_len(typ, body).is_some_and(|params| params < body.len());
+        let mut flags = 0u8;
+        if has_payload {
+            flags |= FrameFlags::HAS_PAYLOAD;
+        }
+        if page_aligned {
+            flags |= FrameFlags::PAGE_ALIGNED;
+        }
+        let header =
+            FrameHeader { size: size as u32, typ, tag, flags, fid_handle, seq, ext_mask, ext_len };
+        let mut encoded = [0u8; HEADER_LEN];
+        header.encode(&mut encoded);
+        out[..HEADER_LEN].copy_from_slice(&encoded);
+        let hdr_end = HEADER_LEN + tlv.len();
+        out[HEADER_LEN..hdr_end].copy_from_slice(tlv);
+        let ct_start = hdr_end + HEADER_MAC_LEN;
+        let ct_end = ct_start + body.len();
+        let header_mac = self.tx_lanes[lane as usize].header_mac(&out[..hdr_end]);
+        out[hdr_end..ct_start].copy_from_slice(&header_mac);
+        out[ct_start..ct_end].copy_from_slice(body);
+        if crypt_body(&self.tx_lanes[lane as usize], seq, typ, &mut out[ct_start..ct_end]).is_err()
+        {
+            self.fail();
+            return Err(MuxError::CounterOverflow);
+        }
+        if has_payload {
+            let payload_mac = self.tx_lanes[lane as usize].payload_mac(&out[..ct_end]);
+            out[ct_end..size].copy_from_slice(&payload_mac);
+        }
+        Ok(size)
+    }
+
+    /// Open one packet on `lane`: Header MAC, replay check, TLVs, Payload MAC
+    /// and then decryption.  Any failure closes the mux.
+    pub fn open<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: &'a mut [u8],
+    ) -> Result<VerifiedFrame<'a>, MuxError> {
+        if self.closed {
+            return Err(MuxError::Closed);
+        }
+        match self.open_inner(lane, packet) {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                self.fail();
+                Err(error)
+            }
+        }
+    }
+
+    fn open_inner<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: &'a mut [u8],
+    ) -> Result<VerifiedFrame<'a>, MuxError> {
+        let size = packet.len();
+        if size < MIN_PACKET_LEN {
+            return Err(MuxError::PacketTooSmall);
+        }
+        if size > self.msize.min(MAX_MSIZE_CEILING) as usize {
+            return Err(MuxError::PacketTooLarge);
+        }
+        let prefix: [u8; 4] = packet[..4].try_into().expect("4");
+        if frame_size(&prefix, self.msize)? != size {
+            return Err(MuxError::SizeMismatch);
+        }
+        let header = FrameHeader::decode((&packet[..HEADER_LEN]).try_into().expect("28"));
+        check_header(&header, size)?;
+        let hdr_end = HEADER_LEN + header.ext_len as usize;
+        let ct_start = hdr_end + HEADER_MAC_LEN;
+        if size < ct_start {
+            return Err(MuxError::PacketTooSmall);
+        }
+        self.rx_windows[lane as usize].check(header.seq, semantics(lane, self.datagram))?;
+        let header_mac: &[u8; HEADER_MAC_LEN] = packet[hdr_end..ct_start].try_into().expect("16");
+        self.rx_lanes[lane as usize]
+            .verify_header_mac(&packet[..hdr_end], header_mac)
+            .map_err(|_| MuxError::HeaderMacMismatch)?;
+        let has_payload = FrameFlags::has_payload(header.flags);
+        let ct_end = if has_payload {
+            size.checked_sub(PAYLOAD_MAC_LEN).ok_or(MuxError::PacketTooSmall)?
+        } else {
+            ct_start
+        };
+        if ct_end < ct_start {
+            return Err(MuxError::PacketTooSmall);
+        }
+        if has_payload {
+            let payload_mac: &[u8; PAYLOAD_MAC_LEN] = packet[ct_end..size].try_into().expect("32");
+            self.rx_lanes[lane as usize]
+                .verify_payload_mac(&packet[..ct_end], payload_mac)
+                .map_err(|_| MuxError::PayloadMacMismatch)?;
+            crypt_body(
+                &self.rx_lanes[lane as usize],
+                header.seq,
+                header.typ,
+                &mut packet[ct_start..ct_end],
+            )?;
+        }
+        self.rx_windows[lane as usize].commit(header.seq);
+        let extensions = parse_extensions(header.ext_mask, &packet[HEADER_LEN..hdr_end])?;
+        Ok(VerifiedFrame { header, extensions, body: &packet[ct_start..ct_end] })
+    }
+
+    /// Cut over to generation one for the reverse `/mnt/term` mount.
+    ///
+    /// `H_rev` and `S_role_flip` bind the forward transcript, the allocated
+    /// CPU session and its nonce to a fresh PRK.  The physical directions stay
+    /// pinned; every lane's key and generation change and its sequence counter
+    /// restarts, so no `(key, nonce)` pair can repeat.  The generation-zero
+    /// keys are zeroized before this returns.
+    pub fn cutover_reverse_term(
+        &mut self,
+        h0: &[u8; 32],
+        session_secret: &[u8; 32],
+        cpu_session_id: u32,
+        server_epoch: u16,
+        term_cap_nonce: &[u8; 16],
+    ) -> Result<[u8; 32], MuxError> {
+        if self.closed {
+            return Err(MuxError::Closed);
+        }
+        if self.generation != 0 {
+            return Err(MuxError::AlreadyCutOver);
+        }
+        let mut bind = [0u8; 32 + 4 + 2 + 16];
+        bind[..32].copy_from_slice(h0);
+        bind[32..36].copy_from_slice(&cpu_session_id.to_le_bytes());
+        bind[36..38].copy_from_slice(&server_epoch.to_le_bytes());
+        bind[38..54].copy_from_slice(term_cap_nonce);
+
+        let mut rev = Blake3::new();
+        rev.update(b"r9cpu reverse cutover");
+        rev.update(&bind);
+        let h_rev = rev.finalize();
+
+        let mut flip = Zeroizing::new([0u8; 15 + 54]);
+        flip[..15].copy_from_slice(b"r9cpu role flip");
+        flip[15..].copy_from_slice(&bind);
+        let s_role_flip = Zeroizing::new(blake3_keyed(session_secret, &flip[..]));
+
+        let mut cap = [0u8; 14 + 32];
+        cap[..14].copy_from_slice(b"r9cpu term cap");
+        cap[14..].copy_from_slice(&h_rev);
+        let expected_term_cap = blake3_keyed(&s_role_flip, &cap);
+
+        let key = Key::from_bytes(*s_role_flip);
+        let lanes = lane::derive_lanes(&key, &h_rev, 1);
+        let (tx_lanes, rx_lanes) = match self.tx_direction {
+            Direction::ClientToServer => (lanes.c2s, lanes.s2c),
+            Direction::ServerToClient => (lanes.s2c, lanes.c2s),
+        };
+
+        for keys in &mut self.tx_lanes {
+            keys.zeroize();
+        }
+        for keys in &mut self.rx_lanes {
+            keys.zeroize();
+        }
+        self.tx_lanes = tx_lanes;
+        self.rx_lanes = rx_lanes;
+        self.rx_windows = [ReplayWindow::new(); MeshLane::COUNT];
+        self.tx_seq = [0; MeshLane::COUNT];
+        self.generation = 1;
+        self.transcript = h_rev;
+        Ok(expected_term_cap)
+    }
+
+    /// The single failure path: zeroize every lane and close.
+    pub fn fail(&mut self) {
+        for keys in &mut self.tx_lanes {
+            keys.zeroize();
+        }
+        for keys in &mut self.rx_lanes {
+            keys.zeroize();
+        }
+        self.rx_windows = [ReplayWindow::new(); MeshLane::COUNT];
+        self.tx_seq = [0; MeshLane::COUNT];
+        self.closed = true;
+    }
+
+    /// The orderly teardown: the same zeroize-and-close path as a failure.
+    pub fn zeroize_all(&mut self) {
+        self.fail();
+    }
+}
+
+/// Write one lane tag followed by its sealed packet.
+pub fn write_lane_frame<W: Write>(
+    writer: &mut W,
+    lane: MeshLane,
+    packet: &[u8],
+) -> Result<(), MuxError> {
+    writer.write_all(&[lane as u8])?;
+    writer.write_all(packet)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Read one lane tag and its sealed packet, bounded by `msize`.
+pub fn read_lane_frame<R: Read>(
+    reader: &mut R,
+    buffer: &mut [u8],
+    msize: u32,
+) -> Result<Option<(MeshLane, usize)>, MuxError> {
+    let mut lane = [0u8; 1];
+    loop {
+        match reader.read(&mut lane) {
+            Ok(0) => return Ok(None),
+            Ok(1) => break,
+            Ok(_) => unreachable!("a one-byte read returns at most one byte"),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(MuxError::Io(error.kind())),
+        }
+    }
+    let lane = MeshLane::from_u8(lane[0]).ok_or(MuxError::UnknownLane(lane[0]))?;
+    read_exact(reader, &mut buffer[..4])?;
+    let prefix: [u8; 4] = buffer[..4].try_into().expect("4");
+    let size = frame_size(&prefix, msize)?;
+    if buffer.len() < size {
+        return Err(MuxError::BufferTooSmall);
+    }
+    read_exact(reader, &mut buffer[4..size])?;
+    Ok(Some((lane, size)))
+}
+
+fn read_exact<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<(), MuxError> {
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => return Err(MuxError::Io(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(MuxError::Io(error.kind())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: [u8; 32] = [0x44; 32];
+    const TRANSCRIPT: [u8; 32] = [0x55; 32];
+
+    fn pair() -> (SealedAeadMux, SealedAeadMux) {
+        let client = SealedAeadMux::bootstrap(
+            &SECRET,
+            &TRANSCRIPT,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            65_536,
+            false,
+        );
+        let server = SealedAeadMux::bootstrap(
+            &SECRET,
+            &TRANSCRIPT,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            65_536,
+            false,
+        );
+        (client, server)
+    }
+
+    fn sealed(client: &mut SealedAeadMux, lane: MeshLane, typ: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 65_536];
+        let size = client.seal(lane, typ, 7, [0; 8], 0, &[], body, &mut out).unwrap();
+        out.truncate(size);
+        out
+    }
+
+    #[test]
+    fn sealed_frames_round_trip_across_every_lane() {
+        let (mut client, mut server) = pair();
+        for lane in MeshLane::ALL {
+            let mut packet = sealed(&mut client, lane, 116, &[1, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0]);
+            let frame = server.open(lane, &mut packet).unwrap();
+            assert_eq!(frame.header.seq, 0, "each lane starts at zero");
+            assert_eq!(frame.header.typ, 116);
+            assert_eq!(frame.body[..4], [1, 0, 0, 0]);
+            assert!(!server.is_closed());
+        }
+    }
+
+    fn expect_err(result: Result<VerifiedFrame<'_>, MuxError>, want: MuxError) {
+        match result {
+            Ok(_) => panic!("expected {want:?}, got a verified frame"),
+            Err(error) => assert_eq!(error, want),
+        }
+    }
+
+    #[test]
+    fn header_mac_tampering_fails_closed() {
+        let (mut client, mut server) = pair();
+        let mut packet =
+            sealed(&mut client, MeshLane::Metadata, 110, &[2, 0, 0, 0, 3, 0, 0, 0, 0, 0]);
+        packet[6] ^= 0x01;
+        expect_err(server.open(MeshLane::Metadata, &mut packet), MuxError::HeaderMacMismatch);
+        assert!(server.is_closed());
+        expect_err(server.open(MeshLane::Metadata, &mut packet), MuxError::Closed);
+    }
+
+    #[test]
+    fn payload_mac_tampering_fails_closed() {
+        let (mut client, mut server) = pair();
+        let mut packet = sealed(
+            &mut client,
+            MeshLane::BulkPage,
+            118,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 9, 9],
+        );
+        *packet.last_mut().unwrap() ^= 0x80;
+        expect_err(server.open(MeshLane::BulkPage, &mut packet), MuxError::PayloadMacMismatch);
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn replaying_a_sequence_number_fails_closed() {
+        let (mut client, mut server) = pair();
+        let original = sealed(&mut client, MeshLane::Control, 108, &[7, 0]);
+        let mut first = original.clone();
+        server.open(MeshLane::Control, &mut first).unwrap();
+        let mut replay = original;
+        expect_err(server.open(MeshLane::Control, &mut replay), MuxError::ReplayOrOutOfOrder(0));
+        assert!(server.is_closed());
+    }
+
+    #[test]
+    fn cutover_epoch_bumps_every_key_and_rejects_replayed_generation_zero_frames() {
+        let (mut client, mut server) = pair();
+        let old = sealed(&mut client, MeshLane::Metadata, 116, &[1, 0, 0, 0]);
+        let nonce = [0xAB; 16];
+        let client_cap = client.cutover_reverse_term(&TRANSCRIPT, &SECRET, 7, 4, &nonce).unwrap();
+        let server_cap = server.cutover_reverse_term(&TRANSCRIPT, &SECRET, 7, 4, &nonce).unwrap();
+        assert_eq!(client_cap, server_cap);
+        assert_eq!(client.generation(), 1);
+        assert_eq!(server.generation(), 1);
+        assert_eq!(client.tx_direction(), Direction::ClientToServer);
+        assert_eq!(server.tx_direction(), Direction::ServerToClient);
+
+        let mut future = sealed(&mut client, MeshLane::Metadata, 116, &[9, 0, 0, 0]);
+        assert_eq!(u64::from_le_bytes(future[16..24].try_into().expect("8")), 0);
+        let frame = server.open(MeshLane::Metadata, &mut future).expect("generation one");
+        assert_eq!(frame.header.seq, 0);
+        assert_eq!(frame.body[..4], [9, 0, 0, 0]);
+
+        let mut replay = old;
+        expect_err(server.open(MeshLane::Control, &mut replay), MuxError::HeaderMacMismatch);
+
+        let (mut fresh_client, mut fresh_server) = pair();
+        let mut packet = sealed(&mut fresh_client, MeshLane::Metadata, 116, &[1, 0, 0, 0]);
+        fresh_server.cutover_reverse_term(&TRANSCRIPT, &SECRET, 7, 4, &nonce).unwrap();
+        expect_err(fresh_server.open(MeshLane::Metadata, &mut packet), MuxError::HeaderMacMismatch);
+    }
+
+    #[test]
+    fn cutover_is_single_use_and_advances_the_transcript() {
+        let (mut client, _server) = pair();
+        let before = *client.transcript();
+        let nonce = [0x01; 16];
+        client.cutover_reverse_term(&TRANSCRIPT, &SECRET, 1, 2, &nonce).unwrap();
+        assert_ne!(*client.transcript(), before);
+        assert_eq!(
+            client.cutover_reverse_term(&TRANSCRIPT, &SECRET, 1, 2, &nonce),
+            Err(MuxError::AlreadyCutOver)
+        );
+    }
+
+    #[test]
+    fn priority_drain_is_strict_and_constant_time() {
+        let mut scheduler = LaneScheduler::new();
+        scheduler.mark(MeshLane::BulkPage);
+        scheduler.mark(MeshLane::Metadata);
+        scheduler.mark(MeshLane::Control);
+        assert_eq!(scheduler.pending_mask(), 0b111);
+        assert_eq!(scheduler.next_lane(), Some(MeshLane::Control));
+        assert_eq!(scheduler.next_lane(), Some(MeshLane::Metadata));
+        assert_eq!(scheduler.next_lane(), Some(MeshLane::BulkPage));
+        assert_eq!(scheduler.next_lane(), None);
+
+        let mut queues = LaneQueues::new();
+        queues.push(MeshLane::BulkPage, 3);
+        queues.push(MeshLane::Metadata, 2);
+        queues.push(MeshLane::Control, 1);
+        queues.push(MeshLane::BulkPage, 4);
+        assert_eq!(queues.pop(), Some((MeshLane::Control, 1)));
+        assert_eq!(queues.pop(), Some((MeshLane::Metadata, 2)));
+        assert_eq!(queues.pop(), Some((MeshLane::BulkPage, 3)));
+        assert_eq!(queues.pop(), Some((MeshLane::BulkPage, 4)));
+        assert!(queues.is_empty());
+    }
+
+    #[test]
+    fn lane_framing_round_trips_and_bounds_the_size() {
+        let (mut client, mut server) = pair();
+        let packet = sealed(&mut client, MeshLane::BulkPage, 118, &[0; 32]);
+        let mut wire = Vec::new();
+        write_lane_frame(&mut wire, MeshLane::BulkPage, &packet).unwrap();
+        let mut buffer = vec![0u8; 65_536];
+        let mut cursor = io::Cursor::new(wire);
+        let (lane, size) = read_lane_frame(&mut cursor, &mut buffer, 65_536).unwrap().unwrap();
+        assert_eq!(lane, MeshLane::BulkPage);
+        server.open(lane, &mut buffer[..size]).unwrap();
+
+        let mut short = [0u8; MIN_PACKET_LEN - 1];
+        short[..4].copy_from_slice(&((MIN_PACKET_LEN as u32) - 1).to_le_bytes());
+        let prefix: [u8; 4] = short[..4].try_into().unwrap();
+        assert!(frame_size(&prefix, 65_536).is_err());
+    }
+
+    #[test]
+    fn capability_extension_is_authenticated_and_parsed() {
+        let (mut client, mut server) = pair();
+        let cap = [0x5A; 32];
+        let tlv = Extensions::encode_cap_token(&cap);
+        let mut packet = vec![0u8; 65_536];
+        let size = client
+            .seal(
+                MeshLane::Metadata,
+                104,
+                1,
+                [0; 8],
+                EXT_CAP_TOKEN,
+                &tlv,
+                &[
+                    2, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 6, 0, b'a', b'l', b'i', b'c', b'e',
+                    0, 0,
+                ],
+                &mut packet,
+            )
+            .unwrap();
+        let frame = server.open(MeshLane::Metadata, &mut packet[..size]).unwrap();
+        assert_eq!(frame.extensions.cap_token, Some(&cap));
+        assert_eq!(frame.header.ext_mask, EXT_CAP_TOKEN);
+    }
+
+    #[test]
+    fn a_second_short_read_is_not_treated_as_eof() {
+        struct Chunked {
+            bytes: Vec<u8>,
+            at: usize,
+        }
+        impl Read for Chunked {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.at == self.bytes.len() {
+                    return Ok(0);
+                }
+                let n = (self.bytes.len() - self.at).min(buf.len()).min(1);
+                buf[..n].copy_from_slice(&self.bytes[self.at..self.at + n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let (mut client, _server) = pair();
+        let packet = sealed(&mut client, MeshLane::Control, 108, &[9, 0]);
+        let mut wire = vec![MeshLane::Control as u8];
+        wire.extend_from_slice(&packet);
+        let mut cursor = Chunked { bytes: wire, at: 0 };
+        let mut buffer = vec![0u8; 65_536];
+        let (lane, size) = read_lane_frame(&mut cursor, &mut buffer, 65_536).unwrap().unwrap();
+        assert_eq!((lane, size), (MeshLane::Control, packet.len()));
+    }
+}

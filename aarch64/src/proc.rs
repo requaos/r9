@@ -65,7 +65,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use port::Result;
 use port::attach::AttachedSeg;
@@ -256,6 +256,11 @@ pub struct Segments {
 
 /// The most attached segments one process holds.
 pub const MAX_ATTACHED: usize = port::attach::MAX_ATTACHED;
+
+/// PROC-04's pure note-stack validation (safe code, no user memory
+/// touched until a plan passes).
+#[path = "notes.rs"]
+pub(crate) mod notes;
 
 impl Segments {
     /// Classify a user VA: what backs its page.  The image answers from
@@ -1463,6 +1468,11 @@ pub struct Proc {
     /// notes stay queued.  Set at delivery; NOTED's NCONT/NRSTR/NSAVE
     /// clear it (NSAVE re-enables notes inside its trampoline).
     pub notified: bool,
+    /// The writable stack extent the last delivered note frame rests in
+    /// (PROC-04): NOTED reads the saved Ureg only from this band, so a
+    /// tampered `note_ureg` cannot name memory off the stack.  `None`
+    /// until a delivery, and reset by exec.
+    pub note_stack: Option<notes::StackRange>,
     /// The last delivered note's bytes (donor `up->lastnote`) —
     /// NOTED's NDFLT arm exits with this message.
     pub last_note: [u8; ERRMAX],
@@ -1563,6 +1573,17 @@ pub struct Proc {
     /// construction, after exec/exit (free_user_mappings dissolves the
     /// membership), and for every non-RFMEM fork child.
     pub rfmem_family: Option<u64>,
+    /// `#p` `dirtylog on` armed software dirty tracking.
+    pub dirty_tracking: AtomicBool,
+    /// Dirty-harvest generation (`DirtyMapHeader.generation`).
+    pub dirty_generation: AtomicU32,
+    /// Address-space layout epoch (`DirtyMapHeader.mm_epoch`), bumped by
+    /// `dirtylog on`.
+    pub mm_epoch: AtomicU64,
+    /// `#p` `freeze` state (`proc_mig::FROZEN_*`): 0 none, 1 parked by
+    /// freeze (thaw wakes), 2 already blocked, 3 running (the preemption
+    /// release parks it).
+    pub frozen: AtomicU8,
     /// An `rfork(RFSTACK)` (plan 09-16) made this proc's stack-segment
     /// pages one frame in two tables — its child's, or its parent's: the
     /// pager never swaps a `Stack` page of this proc while the flag
@@ -1629,6 +1650,7 @@ impl Proc {
             notify_handler: None,
             note_ureg: 0,
             notified: false,
+            note_stack: None,
             last_note: [0; ERRMAX],
             last_note_len: 0,
             blocked_in_kernel: false,
@@ -1662,6 +1684,10 @@ impl Proc {
             rgrp: Arc::new(Lock::new("rendez", RendezGroup::new())),
             rendval: 0,
             rfmem_family: None,
+            dirty_tracking: AtomicBool::new(false),
+            dirty_generation: AtomicU32::new(0),
+            mm_epoch: AtomicU64::new(1),
+            frozen: AtomicU8::new(0),
             stack_shared: false,
             private_space: None,
             shared_data_space: None,
@@ -2407,6 +2433,14 @@ pub(crate) fn enqueue_ready(pid: u64) {
     }
 }
 
+/// The calling CPU's runnable count for the tick's load sample (SMP-14):
+/// the pids queued for it (lock-free — the tick path takes no lock) plus
+/// one when a proc is running (the CPU is not in its idle window).
+pub(crate) fn runnable_count() -> u64 {
+    let cpu = port::smp::current_cpu_id();
+    RUN_QUEUES.runnable_for_cpu(cpu) + u64::from(!port::smp::is_idle())
+}
+
 /// The wake critical section under PROC_TABLE (SMP-03, D-22, Pitfall 4) —
 /// the plan's `wake(pid)` half, shared by every pid-keyed wake path
 /// (sem_wake, pipe_wake, rendez_wake, cons_input_wake, tick_timeouts,
@@ -2421,6 +2455,11 @@ pub(crate) fn enqueue_ready(pid: u64) {
 /// consumed-flag/queued-record race this pairing closes).
 fn wake_locked(p: &mut Proc) {
     p.wake_pending.store(true, Ordering::Release);
+    // A frozen member stays parked: thaw makes it runnable.  The pending
+    // flag keeps the wake from being lost across the freeze window.
+    if p.frozen.load(Ordering::Acquire) != 0 {
+        return;
+    }
     if p.state == ProcState::Blocked {
         p.state = ProcState::Ready;
         enqueue_ready(p.pid);
@@ -2892,8 +2931,12 @@ pub fn reschedule() {
     // round trip (the pre-fix no-target arm, minus its pop/requeue
     // churn).  A stale queue entry can make this probe say yes
     // needlessly; the sched loop then discards it (pick_next's Ready
-    // check) and re-picks this proc.
-    if !RUN_QUEUES.any_enqueued(port::smp::num_online_cpus()) {
+    // check) and re-picks this proc.  A frozen proc always parks:
+    // `trackdirty freeze` needs its CPU off the proc even when no other
+    // work is queued.
+    if cur.frozen.load(Ordering::Acquire) == 0
+        && !RUN_QUEUES.any_enqueued(port::smp::num_online_cpus())
+    {
         return;
     }
     // Stash the live frame (this trap's frame on the proc's kstack) —
@@ -2966,13 +3009,19 @@ fn release_left_proc() {
     write_curkstack(0);
     write_curframe(ptr::null_mut());
     if p.state == ProcState::Running {
-        // Preempted (reschedule parks a Running proc).  Publish it now —
-        // the CPU is off its stack — and remember the switch's source for
-        // pick_next's `sched: switch` marker (the gate's preemption
-        // evidence).
-        p.state = ProcState::Ready;
-        crate::smp::this_cpu().sched_from.store(p.pid, Ordering::Relaxed);
-        enqueue_ready(p.pid);
+        if p.frozen.load(Ordering::Acquire) != 0 {
+            // `trackdirty freeze` marked this proc while it ran: park it
+            // instead of re-publishing it (thaw wakes it).
+            p.state = ProcState::Blocked;
+        } else {
+            // Preempted (reschedule parks a Running proc).  Publish it now —
+            // the CPU is off its stack — and remember the switch's source for
+            // pick_next's `sched: switch` marker (the gate's preemption
+            // evidence).
+            p.state = ProcState::Ready;
+            crate::smp::this_cpu().sched_from.store(p.pid, Ordering::Relaxed);
+            enqueue_ready(p.pid);
+        }
     }
 }
 

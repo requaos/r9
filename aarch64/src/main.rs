@@ -41,6 +41,8 @@ mod fault;
 mod fpu;
 #[allow(dead_code)]
 mod proc;
+#[allow(dead_code)]
+mod proc_mig;
 mod regblock;
 mod registers;
 #[allow(dead_code)]
@@ -946,6 +948,8 @@ pub(crate) fn exec_prologue_with_bootargs(
         waitstop: proc::proc_wait_stop,
     });
     port::devcons::set_pid_hook(proc::current_pid);
+    // Phase M.3: the arch half of `#p`'s dirty/freeze/thaw and snap files.
+    proc_mig::register();
     port::devcons::set_pool_stats_hook(pagealloc::pool_snapshot);
     port::devcons::set_block_stats_hook(pagealloc::block_stats);
     // devcons's clock hook (plan 09-04): #c/bintime reports the PL031's
