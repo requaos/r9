@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 use domctl::{
-    arg, arg_u16, arg_u32, gen_node, hex32, hex_encode, init_ca, inspect_cert, inspect_crl,
+    arg, arg_u16, arg_u32, gen_node, hex_encode, hex32, init_ca, inspect_cert, inspect_crl,
     issue_cert, next_crl_seq, node_ctl_line, pack_crl, parse_list, parse_number, role_mask,
     write_atomic,
 };
@@ -25,7 +25,8 @@ fn usage() {
                     [role=node,user,authority] [out_dir=<peers_dir>] [priv_file=<path>]
   domctl pack-crl   dom=<name> ca_key=<path> kid=<u16> [seq=<u64>] [min_epoch=<u16>]
                     [serials=1,2,...] [uids=10,20,...] out=<revoked.roar>
-  domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>"
+  domctl inspect    file=<.cert|revoked.roar> dom=<name> ca_pub=<64hex>
+  domctl rbac       <compile|explain|member-add|role-grant|user-deny|...> [flags]"
     );
 }
 
@@ -61,6 +62,7 @@ fn main() {
         "issue-cert" => cmd_issue_cert(rest),
         "pack-crl" => cmd_pack_crl(rest),
         "inspect" => cmd_inspect(rest),
+        "rbac" => domctl::rbac_cmd::run_rbac_cli(rest),
         _ => Err(format!("unknown subcommand {sub}")),
     };
     if let Err(e) = result {
@@ -113,9 +115,7 @@ fn cmd_issue_cert(args: &[String]) -> Result<(), String> {
     let expires = arg_u16(args, "expires", 0xFFFF)?;
     let role = role_mask(arg(args, "role"));
     let ca_seed = read_seed(ca_key)?;
-    let cert = issue_cert(
-        &ca_seed, dom, kid, &public, serial, uid, groups, from, expires, role,
-    );
+    let cert = issue_cert(&ca_seed, dom, kid, &public, serial, uid, groups, from, expires, role);
     let out_dir = arg(args, "out_dir").unwrap_or(".");
     let path = Path::new(out_dir).join(format!("{}.cert", hex_encode(&cert.node_id)));
     fs::create_dir_all(out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
