@@ -13,6 +13,7 @@
 //! allocation (T-13-03).  `remove` clears the tag and drops the index entry;
 //! the payload bytes stay until GC (T-13-02, 13-06).
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -50,6 +51,22 @@ pub struct OpenReport {
     pub next_block: u64,
 }
 
+/// What a put is asked for: the block's type and the compression level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutOptions {
+    /// The block's type, written into its tag.
+    pub block_type: BlockType,
+    /// The level the compressor is asked for.
+    pub level: CompressLevel,
+}
+
+impl PutOptions {
+    /// The options for a `block_type` block at `level`.
+    pub const fn new(block_type: BlockType, level: CompressLevel) -> PutOptions {
+        PutOptions { block_type, level }
+    }
+}
+
 /// What a put did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PutOutcome {
@@ -78,7 +95,7 @@ pub struct VentiStore<D: BlockDevice, S: TphtStore<WORDS>> {
     header: Header,
     index: VentiTphtIndex<S>,
     open_super: Option<OpenSuper>,
-    compressor: NoCompressor,
+    compressor: Box<dyn Compressor>,
     scratch: Vec<u8>,
     plan: IndexPlan,
     replay_blocks: u64,
@@ -101,7 +118,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             header,
             index,
             open_super: None,
-            compressor: NoCompressor,
+            compressor: Box::new(NoCompressor),
             scratch: vec![0u8; BLOCK_SIZE],
             plan: plan.clone(),
             replay_blocks,
@@ -159,10 +176,21 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok(())
     }
 
-    /// Store `plaintext` as a `block_type` block, deduplicating by score.
+    /// Store `plaintext` as a `block_type` block at the default level,
+    /// deduplicating by score.
     pub fn put(
         &mut self,
         block_type: BlockType,
+        plaintext: &[u8],
+    ) -> Result<PutOutcome, VentiError> {
+        self.put_with(PutOptions::new(block_type, CompressLevel::Three), plaintext)
+    }
+
+    /// Store `plaintext` as `options.block_type` at `options.level`,
+    /// deduplicating by score.
+    pub fn put_with(
+        &mut self,
+        options: PutOptions,
         plaintext: &[u8],
     ) -> Result<PutOutcome, VentiError> {
         if plaintext.len() > BLOCK_SIZE {
@@ -174,7 +202,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         }
 
         let (mut algo, mut len) =
-            self.compressor.compress(plaintext, CompressLevel::Three, &mut self.scratch);
+            self.compressor.compress(plaintext, options.level, &mut self.scratch);
         if len >= plaintext.len() {
             algo = COMPRESS_NONE;
             len = plaintext.len();
@@ -197,7 +225,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             offset: offset as u64,
             compressed_size: len as u64,
             original_size: plaintext.len() as u64,
-            block_type: block_type as u8,
+            block_type: options.block_type as u8,
             compression_algo: algo,
             _reserved: [0; 6],
         };
@@ -224,6 +252,11 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             // replay finds it (stated: this put reports the error).
             Err(error) => Err(VentiError::Index(error)),
         }
+    }
+
+    /// Replace the store's compressor: the tests' recorder, and 13-05's codec.
+    pub fn set_compressor(&mut self, compressor: Box<dyn Compressor>) {
+        self.compressor = compressor;
     }
 
     /// Reserve `len` bytes in the open super-block, or open a new one.

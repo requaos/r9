@@ -16,7 +16,7 @@ use venti::blockdev::BlockDevice;
 use venti::format as venti_format;
 use venti::index::WORDS;
 use venti::score::Score;
-use venti::store::{OpenOptions, VentiStore};
+use venti::store::{OpenOptions, PutOptions, VentiStore};
 
 use venti::compress::CompressLevel;
 use venti::tag::BlockType;
@@ -126,9 +126,32 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         })?;
         table.retain(&snapshot::plan_retention(&table.rows, Retention::default()));
         let bytes = table.encode()?;
-        let outcome = self.store.put(BlockType::Meta, &bytes)?;
+        let outcome = self.store.put_with(PutOptions::new(BlockType::Meta, level), &bytes)?;
         self.store.set_aux_root(&outcome.score)?;
         Ok(live)
+    }
+
+    /// The roots GC must mark: the live root, the snapshot table's own block
+    /// and every retained snapshot's root, deduplicated, live first.
+    ///
+    /// A corrupt table is refused: a set that silently lost a snapshot's
+    /// root would let GC free blocks a snapshot still names (T-13-11).
+    pub fn surviving_roots(&self) -> Result<Vec<Score>> {
+        let mut roots = Vec::new();
+        roots.push(self.root.score);
+        if let Some(table) = self.store.aux_root() {
+            roots.push(table);
+        }
+        for row in self.snapshot_table()?.rows.iter().rev() {
+            roots.push(row.root);
+        }
+        let mut unique: Vec<Score> = Vec::with_capacity(roots.len());
+        for score in roots {
+            if !unique.contains(&score) {
+                unique.push(score);
+            }
+        }
+        Ok(unique)
     }
 
     /// The committed snapshots, oldest first.
@@ -421,14 +444,39 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> SnapshotView<'_, D, S> {
         self.root
     }
 
+    /// A snapshot view refuses every mutation.
+    pub fn write(&self, _path: &[u8], _offset: u64, _data: &[u8]) -> Result<()> {
+        Err(FossilError::ReadOnly)
+    }
+
+    /// A snapshot view refuses every mutation.
+    pub fn create(&self, _path: &[u8]) -> Result<DirEntry> {
+        Err(FossilError::ReadOnly)
+    }
+
+    /// A snapshot view refuses every mutation.
+    pub fn mkdir(&self, _path: &[u8]) -> Result<DirEntry> {
+        Err(FossilError::ReadOnly)
+    }
+
+    /// A snapshot view refuses every mutation.
+    pub fn rename(&self, _from: &[u8], _to: &[u8]) -> Result<()> {
+        Err(FossilError::ReadOnly)
+    }
+
+    /// A snapshot view refuses every mutation.
+    pub fn remove(&self, _path: &[u8]) -> Result<()> {
+        Err(FossilError::ReadOnly)
+    }
+
     /// Read at `offset` from a file in the snapshot; returns the bytes read.
     pub fn read(&self, path: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize> {
         let parts = components(path)?;
         if parts.is_empty() {
             return Err(FossilError::IsDir);
         }
-        let entry = walk_at(&self.fs.store, self.root, self.size, &parts)?
-            .ok_or(FossilError::NotFound)?;
+        let entry =
+            walk_at(&self.fs.store, self.root, self.size, &parts)?.ok_or(FossilError::NotFound)?;
         if entry.kind != KIND_FILE {
             return Err(FossilError::IsDir);
         }
@@ -445,8 +493,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> SnapshotView<'_, D, S> {
     /// Call `f` for every live entry of the snapshot's directory at `path`.
     pub fn list<F: FnMut(&DirEntry)>(&self, path: &[u8], mut f: F) -> Result<usize> {
         let parts = components(path)?;
-        let entry = walk_at(&self.fs.store, self.root, self.size, &parts)?
-            .ok_or(FossilError::NotFound)?;
+        let entry =
+            walk_at(&self.fs.store, self.root, self.size, &parts)?.ok_or(FossilError::NotFound)?;
         if entry.kind != KIND_DIR {
             return Err(FossilError::NotDir);
         }

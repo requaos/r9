@@ -3,17 +3,22 @@
 //! moves on, the table survives reopen through `aux_root`, and a corrupt
 //! row is refused by index.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use ds::tpht::store::BoxedStore;
 use fossil::FossilError;
 use fossil::dir::KIND_DIR;
 use fossil::fs::{Fs, FsOptions};
 use fossil::snapshot::{
-    DAY, Retention, SNAP_MAGIC, SNAP_VERSION, Snapshot, WEEK, plan_retention,
+    DAY, Retention, SNAP_MAGIC, SNAP_VERSION, Snapshot, SnapshotTable, WEEK, plan_retention,
 };
-use venti::blockdev::SparseDevice;
-use venti::compress::CompressLevel;
+use venti::VentiError;
+use venti::blockdev::{BlockDevice, DevError, SparseDevice};
+use venti::compress::{CompressLevel, Compressor};
 use venti::index::WORDS;
-use venti::tag::{BLOCK_SIZE, BlockType};
+use venti::score::{Score, score_of};
+use venti::tag::{BLOCK_SIZE, BlockType, COMPRESS_NONE, TAG_ENTRY_SIZE, TagEntry};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -53,7 +58,8 @@ fn corrupt_table_error(count: u64, rows: &[u8]) -> FossilError {
     let mut fs = new_fs(64 * MIB);
     fs.commit(b"s1", 100, CompressLevel::Three).expect("the live root commits");
     let mut store = fs.into_store();
-    let outcome = store.put(BlockType::Meta, &table_bytes(count, rows)).expect("the corrupt table stores");
+    let outcome =
+        store.put(BlockType::Meta, &table_bytes(count, rows)).expect("the corrupt table stores");
     store.set_aux_root(&outcome.score).expect("the table is named");
     let fs = Fs::from_store(store, options()).expect("the filesystem reopens");
     match fs.snapshots() {
@@ -193,11 +199,8 @@ fn retention_keeps_the_latest_row_in_each_of_the_last_four_weekly_buckets() {
 #[test]
 fn retention_keeps_the_latest_row_when_two_share_a_bucket() {
     let base = DAY * 2_000;
-    let rows = vec![
-        snapshot(b"a", base),
-        snapshot(b"b", base + DAY),
-        snapshot(b"c", base + DAY + 3_600),
-    ];
+    let rows =
+        vec![snapshot(b"a", base), snapshot(b"b", base + DAY), snapshot(b"c", base + DAY + 3_600)];
     let plan = plan_retention(&rows, Retention::default());
     assert_eq!(plan.keep, vec![0, 2], "the later row of the shared day wins");
     assert_eq!(plan.drop, vec![1]);
@@ -235,10 +238,7 @@ fn retention_keeps_the_last_commit_when_the_series_is_idle_for_a_year() {
 #[test]
 fn retention_keeps_the_last_committed_row_whatever_its_epoch() {
     let base = DAY * 4_000;
-    let rows = vec![
-        snapshot(b"max", base + 100 * DAY),
-        snapshot(b"last", base),
-    ];
+    let rows = vec![snapshot(b"max", base + 100 * DAY), snapshot(b"last", base)];
     let plan = plan_retention(&rows, Retention::default());
     assert!(plan.keep.contains(&1), "the row just committed is never dropped");
     assert!(!plan.drop.contains(&1));
@@ -264,7 +264,8 @@ fn retention_drops_a_snapshot_from_the_table_in_the_same_commit() {
         let path = format!("/f{day}");
         fs.create(path.as_bytes()).expect("the day's file creates");
         let name = format!("s{day}");
-        fs.commit(name.as_bytes(), base + day * DAY, CompressLevel::Three).expect("the day commits");
+        fs.commit(name.as_bytes(), base + day * DAY, CompressLevel::Three)
+            .expect("the day commits");
     }
     let rows = fs.snapshots().expect("the table reads");
     assert_eq!(rows.len(), 7, "three daily rows left the table in the tenth commit");
@@ -274,5 +275,200 @@ fn retention_drops_a_snapshot_from_the_table_in_the_same_commit() {
     );
     let table = fs.snapshot_table().expect("the table reads");
     assert!(table.lookup(b"s0").is_none(), "a dropped row leaves in the same commit");
-    assert_eq!(table.lookup(b"s9").expect("the newest row stays").root, fs.root(), "the newest row is the live root");
+    assert_eq!(
+        table.lookup(b"s9").expect("the newest row stays").root,
+        fs.root(),
+        "the newest row is the live root"
+    );
+}
+
+/// Every write a device saw, for finding the table's tag.
+#[derive(Clone, Default)]
+struct Writes(Rc<RefCell<Vec<(u64, Vec<u8>)>>>);
+
+impl Writes {
+    fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    /// The tag whose score is `score`, if one was written.
+    fn tag_for(&self, score: &Score) -> Option<TagEntry> {
+        for (_, bytes) in self.0.borrow().iter() {
+            if bytes.len() != TAG_ENTRY_SIZE {
+                continue;
+            }
+            let Ok(record) = <&[u8; TAG_ENTRY_SIZE]>::try_from(bytes.as_slice()) else {
+                continue;
+            };
+            let Ok(tag) = TagEntry::decode(record) else {
+                continue;
+            };
+            if tag.blake3_tag == *score {
+                return Some(tag);
+            }
+        }
+        None
+    }
+}
+
+struct LogDevice<D> {
+    inner: D,
+    writes: Writes,
+}
+
+impl<D: BlockDevice> BlockDevice for LogDevice<D> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DevError> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), DevError> {
+        self.writes.0.borrow_mut().push((offset, buf.to_vec()));
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), DevError> {
+        self.inner.flush()
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+fn new_logged_fs(size: u64) -> (TestFs<LogDevice<SparseDevice>>, Writes) {
+    let writes = Writes::default();
+    let dev = LogDevice { inner: SparseDevice::new(size), writes: writes.clone() };
+    (Fs::format(dev, options()).expect("the filesystem formats"), writes)
+}
+
+/// A compressor that records the level it was asked for and stores raw bytes.
+struct RecordingCompressor {
+    levels: Rc<RefCell<Vec<CompressLevel>>>,
+}
+
+impl Compressor for RecordingCompressor {
+    fn compress(&self, input: &[u8], level: CompressLevel, out: &mut [u8]) -> (u8, usize) {
+        self.levels.borrow_mut().push(level);
+        out[..input.len()].copy_from_slice(input);
+        (COMPRESS_NONE, input.len())
+    }
+
+    fn decompress(
+        &self,
+        algo: u8,
+        input: &[u8],
+        original_size: usize,
+    ) -> Result<Vec<u8>, VentiError> {
+        if algo != COMPRESS_NONE {
+            return Err(VentiError::Corrupt("compression algorithm not built"));
+        }
+        if input.len() != original_size {
+            return Err(VentiError::Corrupt("stored size disagrees with the tag"));
+        }
+        Ok(input.to_vec())
+    }
+}
+
+#[test]
+fn a_snapshot_view_refuses_every_mutation_and_the_live_tree_is_unchanged() {
+    let mut fs = new_fs(64 * MIB);
+    fs.create(b"/f").expect("f creates");
+    fs.write(b"/f", 0, b"live").expect("f stores its bytes");
+    let committed = fs.commit(b"s1", DAY * 10, CompressLevel::Three).expect("the tree commits");
+    fs.write(b"/f", 0, b"after").expect("the live tree moves on");
+
+    let view = fs.at(committed).expect("the snapshot root loads");
+    assert_eq!(view.write(b"/f", 0, b"nope"), Err(FossilError::ReadOnly));
+    assert_eq!(view.create(b"/new"), Err(FossilError::ReadOnly));
+    assert_eq!(view.mkdir(b"/new"), Err(FossilError::ReadOnly));
+    assert_eq!(view.rename(b"/f", b"/g"), Err(FossilError::ReadOnly));
+    assert_eq!(view.remove(b"/f"), Err(FossilError::ReadOnly));
+
+    let mut at_commit = [0u8; 4];
+    view.read(b"/f", 0, &mut at_commit).expect("the snapshot still reads");
+    assert_eq!(&at_commit, b"live");
+    drop(view);
+
+    let mut live = [0u8; 5];
+    fs.read(b"/f", 0, &mut live).expect("the live tree still reads");
+    assert_eq!(&live, b"after", "no mutator wrote through to the live tree");
+    assert!(fs.lookup(b"/g").is_err(), "the refused rename did nothing");
+    assert!(fs.lookup(b"/new").is_err(), "the refused creates did nothing");
+}
+
+#[test]
+fn surviving_roots_are_the_live_root_the_table_and_every_retained_snapshot() {
+    let mut fs = new_fs(64 * MIB);
+    fs.create(b"/a").expect("a creates");
+    let first = fs.commit(b"s1", DAY * 10, CompressLevel::Three).expect("the first commit");
+    fs.create(b"/b").expect("b creates");
+    let second = fs.commit(b"s2", DAY * 11, CompressLevel::Three).expect("the second commit");
+    let live = fs.root();
+
+    let roots = fs.surviving_roots().expect("the roots read");
+    let store = fs.into_store();
+    let table = store.aux_root().expect("the commit named the table");
+    assert_eq!(roots[0], live, "the live root comes first");
+    assert_eq!(roots[1], table, "then the snapshot table's own block");
+    assert_eq!(roots[2], first, "then the snapshots, newest first");
+    assert_eq!(roots.len(), 3, "the live root, the table and one older snapshot");
+    assert_eq!(second, live, "the newest snapshot shares the live root");
+    assert_eq!(roots.iter().filter(|&&score| score == live).count(), 1, "deduplicated");
+}
+
+#[test]
+fn surviving_roots_change_with_retention_and_never_include_a_dropped_root() {
+    let mut fs = new_fs(64 * MIB);
+    let base = WEEK * 1_000;
+    let mut committed = Vec::new();
+    for day in 0..10u64 {
+        let path = format!("/f{day}");
+        fs.create(path.as_bytes()).expect("the day's file creates");
+        let name = format!("s{day}");
+        committed.push(
+            fs.commit(name.as_bytes(), base + day * DAY, CompressLevel::Three)
+                .expect("the day commits"),
+        );
+    }
+    let roots = fs.surviving_roots().expect("the roots read");
+    assert_eq!(roots.len(), 8, "the live root, the table and six older snapshots");
+    for dropped in &committed[0..3] {
+        assert!(!roots.contains(dropped), "a dropped snapshot's root leaves the set");
+    }
+    for kept in &committed[3..] {
+        assert!(roots.contains(kept), "a retained snapshot's root stays");
+    }
+    assert_eq!(roots[0], fs.root(), "the live root is always in the set");
+}
+
+#[test]
+fn a_commit_requests_level_three_and_the_tag_says_no_compression() {
+    let (mut fs, writes) = new_logged_fs(64 * MIB);
+    fs.create(b"/f").expect("f creates");
+    fs.write(b"/f", 0, b"hello").expect("f stores its bytes");
+    let live = fs.root();
+    let epoch = DAY * 10;
+    let levels = Rc::new(RefCell::new(Vec::new()));
+
+    let mut store = fs.into_store();
+    store.set_compressor(Box::new(RecordingCompressor { levels: levels.clone() }));
+    let mut fs = Fs::from_store(store, options()).expect("the filesystem reopens");
+    writes.clear();
+    let committed = fs.commit(b"s1", epoch, CompressLevel::Three).expect("the tree commits");
+    assert_eq!(committed, live);
+    assert_eq!(
+        *levels.borrow(),
+        vec![CompressLevel::Three],
+        "the commit asks the store for level 3, for every block it puts"
+    );
+
+    let expected = SnapshotTable {
+        rows: vec![Snapshot { name: b"s1".to_vec(), epoch, level: 3, root: live }],
+    }
+    .encode()
+    .expect("the table encodes");
+    let tag = writes.tag_for(&score_of(&expected)).expect("the table's tag was written");
+    assert_eq!(tag.block_type, BlockType::Meta as u8, "the table is metadata");
+    assert_eq!(tag.compression_algo, COMPRESS_NONE, "the codec stored the bytes raw");
+    assert_eq!(tag.original_size, expected.len() as u64);
 }

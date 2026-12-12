@@ -180,3 +180,88 @@ The idle-year test alone does not catch (c): the newest row is the largest
 epoch there, so it sits inside the window either way.  The out-of-order case
 — a last row whose epoch is older than the table's maximum — is what makes
 the rule observable, and it fails exactly there.
+
+## Task 3 — the read-only snapshot view and the surviving roots GC marks
+
+**Red (2026-12-12, tree `6095bd53` + the four view, roots and level tests
+only):**
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot
+   Compiling fossil v0.1.0 (.../fossil)
+error[E0599]: no method named `write` found for struct `SnapshotView<'a, D, S>` in the current scope
+error[E0599]: no variant or associated item named `ReadOnly` found for enum `FossilError` in the current scope
+error[E0599]: no method named `create` found for struct `SnapshotView<'a, D, S>` in the current scope
+error[E0599]: no method named `mkdir` found for struct `SnapshotView<'a, D, S>` in the current scope
+error[E0599]: no method named `rename` found for struct `SnapshotView<'a, D, S>` in the current scope
+error[E0599]: no method named `remove` found for struct `SnapshotView<'a, D, S>` in the current scope
+error[E0599]: no method named `surviving_roots` found for struct `Fs<D, S>` in the current scope
+error[E0599]: no method named `set_compressor` found for struct `VentiStore<D, S>` in the current scope
+error: could not compile `fossil` (test "snapshot") due to 13 previous errors
+```
+
+**Green:** `nix develop -c cargo test -p fossil --test snapshot` — 16 passed,
+0 failed.  `cargo test -p fossil` — 35 passed (tree 9, fs 9, dir_large 1,
+snapshot 16); `cargo test -p venti` — 33 passed (lib 2, index 8, store 14,
+tag_codec 9).  `cargo xtask test` — exit 0, every leg green, the lint
+contract and the rfork header included; `cargo fmt --check -p fossil -p
+venti` is clean.
+
+### Mutation reds, each applied, run and caught
+
+**(a) A view that writes through to the live tree.**  Applied in the only
+form the type system permits — the view holds the live `Fs` mutably and its
+`write` delegates:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot a_snapshot_view_refuses_every_mutation
+error[E0596]: cannot borrow `view` as mutable, as it is not declared as mutable
+   --> fossil/tests/snapshot.rs:381:16
+    |
+381 |     assert_eq!(view.write(b"/f", 0, b"nope"), Err(FossilError::ReadOnly));
+    |                ^^^^ cannot borrow as mutable
+error: could not compile `fossil` (test "snapshot") due to 2 previous errors
+```
+
+The write-through shape is refused before it runs: a `SnapshotView` holds
+only `&Fs`, so no mutator can reach the store.  The permissive variant — the
+mutator returns `Ok(())` and does nothing — is caught by the assertion:
+
+```
+thread 'a_snapshot_view_refuses_every_mutation_and_the_live_tree_is_unchanged' panicked at fossil/tests/snapshot.rs:381:5:
+assertion `left == right` failed
+  left: Ok(())
+ right: Err(ReadOnly)
+```
+
+**(b) The surviving set omits the live root** — `surviving_roots` stops
+starting with `self.root.score`:
+
+```
+thread 'surviving_roots_are_the_live_root_the_table_and_every_retained_snapshot' panicked at fossil/tests/snapshot.rs:411:5:
+assertion `left == right` failed: the live root comes first
+...
+thread 'surviving_roots_change_with_retention_and_never_include_a_dropped_root' panicked at fossil/tests/snapshot.rs:441:5:
+assertion `left == right` failed: the live root is always in the set
+```
+
+**(b') The surviving set omits the snapshot table** — the `aux_root` push is
+dropped:
+
+```
+thread 'surviving_roots_are_the_live_root_the_table_and_every_retained_snapshot' panicked at fossil/tests/snapshot.rs:412:5:
+assertion `left == right` failed: then the snapshot table's own block
+```
+
+**(c) A commit that passes level 1** — `PutOptions::new(BlockType::Meta,
+CompressLevel::One)`:
+
+```
+thread 'a_commit_requests_level_three_and_the_tag_says_no_compression' panicked at fossil/tests/snapshot.rs:459:5:
+assertion `left == right` failed: the commit asks the store for level 3, for every block it puts
+  left: [One]
+ right: [Three]
+```
+
+Every mutation was reverted, `cargo fmt --check` stayed clean, and the 16
+tests were green again before Task 3's commit.

@@ -257,6 +257,39 @@ Read in `main` at `d5ebd72`:
   whatever epoch its caller passed, so a commit can never vanish; a dropped
   row leaves the table in the same write that drops it. The live root is not
   a table row and is never droppable.
+- **D-18 (2026-12-12, taken in plan 13-04): the snapshot table.**  One Venti
+  `BlockType::Meta` block named by the header's `aux_root`, so GC marks it
+  as a leaf and never mistakes it for a directory.  The header is 16 bytes:
+  magic `R9SNAP1` (7), version 1, and the row count as a `u64`.  A row is
+  unpadded — `rec_len: u16` (the whole row, `45 + name_len`), `epoch: u64`,
+  `level: u8`, `name_len: u16`, the name, `root: [u8;32]` — with names to
+  `dir::MAX_NAME` and `MAX_ROWS = (BLOCK_SIZE - 16) / 45 = 1,456`;
+  `TableFull` past it, `NameTooLong` past 16,384.  A commit appends its row,
+  applies the retention plan, and writes the survivors as one new block, so
+  a dropped snapshot leaves the table and `surviving_roots()` in the same
+  commit.  Newest wins by name on lookup (scan from the end).  `decode`
+  bounds-checks every `rec_len` and `name_len` before a slice and refuses a
+  malformed row as `CorruptSnapshot(index)`; a bad header is
+  `Corrupt("the snapshot table's ...")`.  Because a real compression codec
+  arrives in 13-05, `commit` passes its level to the store through
+  `put_with(PutOptions { block_type, level })` and the store's compressor is
+  replaceable (`set_compressor`), both additions to `venti/src/store.rs`:
+  `put` keeps its meaning (level `Three`), and the recorder in the host
+  tests installs itself to prove the level and read the tag's
+  `COMPRESS_NONE` byte.
+- **D-19 (2026-12-12, taken in plan 13-04): the snapshot view.**  `Fs::at(root)`
+  returns a `SnapshotView` holding a shared `&Fs` and the root's score and
+  size, discovered from the root directory's own header; `read`, `lookup`
+  and `list` resolve paths at that root through a zero-capacity local cache,
+  and `write`, `create`, `mkdir`, `rename` and `remove` each return
+  `ReadOnly` — the live `Fs` is untouched by a view, and there is no
+  ownership shape in which it could write through.  Beside the view,
+  `Fs::surviving_roots()` is the exact mark set 13-06's GC walks: the live
+  root first, the snapshot table's own block second, then every retained
+  snapshot's root newest first, deduplicated by score; it returns
+  `Result<Vec<Score>>` rather than the plan's bare `Vec` because a corrupt
+  table must refuse — a silently short set would let GC free blocks a
+  snapshot still names (T-13-11).
 
 
 ## The donor

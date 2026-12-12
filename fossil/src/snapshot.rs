@@ -154,7 +154,8 @@ impl SnapshotTable {
             if fixed_end > bytes.len() {
                 return Err(FossilError::CorruptSnapshot(index));
             }
-            let rec_len = u16::from_le_bytes(bytes[at..at + 2].try_into().expect("two bytes")) as usize;
+            let rec_len =
+                u16::from_le_bytes(bytes[at..at + 2].try_into().expect("two bytes")) as usize;
             if rec_len < SNAP_FIXED_SIZE {
                 return Err(FossilError::CorruptSnapshot(index));
             }

@@ -55,6 +55,8 @@ pub enum FossilError {
     CorruptSnapshot(usize),
     /// The snapshot table is at its row bound: one block holds no more.
     TableFull,
+    /// A snapshot view refuses every mutation.
+    ReadOnly,
 }
 
 impl From<VentiError> for FossilError {
@@ -87,6 +89,7 @@ impl fmt::Display for FossilError {
                 write!(f, "corrupt snapshot table row {index}")
             }
             FossilError::TableFull => f.write_str("snapshot table is full"),
+            FossilError::ReadOnly => f.write_str("snapshot view is read-only"),
         }
     }
 }
