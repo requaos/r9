@@ -1484,6 +1484,26 @@ mod tests {
     }
 
     #[test]
+    fn fd_rebind_refuses_a_non_ip_or_unopened_fd() {
+        fn pipe_fd(_fd: u64) -> Option<Chan> {
+            Some(Chan::new(crate::dat::DEV_PIPE, Qid { path: 1, vers: 0, typ: 0 }, OREAD))
+        }
+        set_fd_hooks(MeshFdHooks { resolve: pipe_fd });
+        assert_eq!(
+            rebind_connection_fd(1, 3).err().as_deref(),
+            Some("mesh: rebind fd is not a #I connection")
+        );
+        fn ip_fd(_fd: u64) -> Option<Chan> {
+            Some(Chan::new(crate::dat::DEV_IP, Qid { path: 1, vers: 0, typ: 0 }, OREAD))
+        }
+        set_fd_hooks(MeshFdHooks { resolve: ip_fd });
+        assert_eq!(
+            rebind_connection_fd(1, 3).err().as_deref(),
+            Some("mesh: rebind fd must be open ORDWR")
+        );
+    }
+
+    #[test]
     fn chan_guard_closes_on_drop_and_disarms_without_closing() {
         let qid = Qid { path: 1, vers: 0, typ: 0 };
         let guard = ChanGuard::new(Chan::new(DEV_MNT, qid, 0));
