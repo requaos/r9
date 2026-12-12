@@ -24,7 +24,7 @@ pub use gpu::{Gpu, NullForwarder, VenusForwarder, VenusTransportForwarder};
 pub use input::{Input, InputEvent};
 pub use net::{Net, NetBackend, VecNet};
 pub use p9::{P9, P9Backend, ServeP9Backend};
-pub use queue::{Chain, Descriptor, VirtQueue};
+pub use queue::{Chain, Descriptor, QueueIndices, VirtQueue};
 
 /// A host input event handed to a device model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

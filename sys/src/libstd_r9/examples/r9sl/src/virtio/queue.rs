@@ -130,6 +130,17 @@ pub fn write_descriptor(
     Ok(room)
 }
 
+/// The queue state migration preserves: the ring geometry and both
+/// indices.  The rings themselves live in guest RAM and move with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueIndices {
+    pub index: u16,
+    pub size: u16,
+    pub ready: bool,
+    pub last_avail_idx: u16,
+    pub used_idx: u16,
+}
+
 /// A modern split virtqueue.
 #[derive(Clone, Debug)]
 pub struct VirtQueue {
@@ -172,6 +183,36 @@ impl VirtQueue {
 
     pub fn used_index(&self) -> u16 {
         self.used_idx
+    }
+
+    pub fn last_avail_index(&self) -> u16 {
+        self.last_avail_idx
+    }
+
+    /// The indices a migration transfers for this queue.
+    pub fn indices(&self, index: u16) -> QueueIndices {
+        QueueIndices {
+            index,
+            size: self.size,
+            ready: self.ready,
+            last_avail_idx: self.last_avail_idx,
+            used_idx: self.used_idx,
+        }
+    }
+
+    /// Restore both ring indices onto a queue configured with the same
+    /// geometry.  The rings already hold the migrated bytes.
+    pub fn restore_indices(
+        &mut self,
+        last_avail_idx: u16,
+        used_idx: u16,
+    ) -> Result<(), VirtioError> {
+        if !self.ready || self.size == 0 {
+            return Err(VirtioError::MalformedQueue);
+        }
+        self.last_avail_idx = last_avail_idx;
+        self.used_idx = used_idx;
+        Ok(())
     }
 
     pub fn desc_addr(&self) -> u64 {

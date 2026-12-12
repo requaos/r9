@@ -9,7 +9,7 @@ use std::fmt;
 
 use crate::mem::GuestMemory;
 use crate::virtio::queue::{QUEUE_MAX_SIZE, VirtQueue};
-use crate::virtio::{HostInput, VirtioDevice, VirtioError};
+use crate::virtio::{HostInput, QueueIndices, VirtioDevice, VirtioError};
 
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 pub const VIRTIO_MMIO_VERSION: u32 = 2;
@@ -115,6 +115,26 @@ impl<D: VirtioDevice> VirtioMmio<D> {
 
     pub fn queue(&self, index: usize) -> Option<&VirtQueue> {
         self.queues.get(index)
+    }
+
+    /// Every queue's migration-preserved indices.
+    pub fn queue_indices(&self) -> Vec<QueueIndices> {
+        self.queues.iter().enumerate().map(|(index, queue)| queue.indices(index as u16)).collect()
+    }
+
+    /// Restore indices onto queues whose geometry matches the snapshot.
+    pub fn restore_queue_indices(&mut self, states: &[QueueIndices]) -> Result<(), VirtioError> {
+        for state in states {
+            let queue =
+                self.queues.get_mut(usize::from(state.index)).ok_or(VirtioError::MalformedQueue)?;
+            if queue.size() != state.size || queue.ready() != state.ready {
+                return Err(VirtioError::MalformedQueue);
+            }
+            if state.ready {
+                queue.restore_indices(state.last_avail_idx, state.used_idx)?;
+            }
+        }
+        Ok(())
     }
 
     fn selected_queue(&self) -> Result<usize, VirtioError> {
@@ -415,6 +435,8 @@ pub trait MmioDevice {
     ) -> Result<(), VirtioError>;
     fn status(&self) -> u8;
     fn queue_ready(&self, queue: u16) -> bool;
+    fn queue_indices(&self) -> Vec<QueueIndices>;
+    fn restore_queue_indices(&mut self, states: &[QueueIndices]) -> Result<(), VirtioError>;
 }
 
 impl<D: VirtioDevice> MmioDevice for VirtioMmio<D> {
@@ -486,6 +508,21 @@ impl<D: VirtioDevice> MmioDevice for VirtioMmio<D> {
     fn queue_ready(&self, queue: u16) -> bool {
         self.queues.get(usize::from(queue)).is_some_and(VirtQueue::ready)
     }
+
+    fn queue_indices(&self) -> Vec<QueueIndices> {
+        VirtioMmio::queue_indices(self)
+    }
+
+    fn restore_queue_indices(&mut self, states: &[QueueIndices]) -> Result<(), VirtioError> {
+        VirtioMmio::restore_queue_indices(self, states)
+    }
+}
+
+/// One queue's state inside a whole-bus migration snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmioQueueState {
+    pub base: u64,
+    pub queue: QueueIndices,
 }
 
 /// One mapped transport, as the CLI and device tree describe it.
@@ -624,6 +661,31 @@ impl MmioBus {
 
     pub fn queue_ready(&self, index: usize, queue: u16) -> Option<bool> {
         self.entries.get(index).map(|e| e.device.queue_ready(queue))
+    }
+
+    /// Snapshot every transport's queue indices for migration.
+    pub fn queue_snapshot(&self) -> Vec<MmioQueueState> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            for queue in entry.device.queue_indices() {
+                out.push(MmioQueueState { base: entry.base, queue });
+            }
+        }
+        out
+    }
+
+    /// Restore a [`queue_snapshot`](Self::queue_snapshot) onto transports
+    /// with the same bases and queue geometry.
+    pub fn restore_queue_snapshot(&mut self, states: &[MmioQueueState]) -> Result<(), VirtioError> {
+        for state in states {
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.base == state.base)
+                .ok_or(VirtioError::Unmapped { gpa: state.base, size: 0 })?;
+            entry.device.restore_queue_indices(std::slice::from_ref(&state.queue))?;
+        }
+        Ok(())
     }
 
     pub fn regions(&self) -> Vec<MmioRegion> {
