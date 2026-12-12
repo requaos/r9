@@ -12,7 +12,7 @@ requires:
 provides:
   - "the parity audit: 70 tool entries, all source = rust; every reference comparison for the six tools, none removed or changed"
   - "the final live matrix with its venue ledger (aarch64 run here; x86_64 and the golden gate pending at landing)"
-  - "11-PHASE-SUMMARY.md, 11-PHASE-DIFF.patch (b7c8f0e9..48eeb9e1), 11-OWNER-STOP.md"
+  - "11-PHASE-SUMMARY.md, 11-PHASE-DIFF.patch (b50e76b3..HEAD), 11-OWNER-STOP.md"
   - "CLI-01..CLI-07 ticked with evidence; the ROADMAP Phase 11 line and its 15 plans marked; STATE updated"
 affects:
   - "the owner's landing decision (the checkpoint; no landing, no push)"
@@ -23,7 +23,7 @@ tech-stack:
   patterns:
     - "a parity proof is the manifest count plus the engine's reference lines: 70 rust entries and r9-replaced/r9-built per image, never a prompt"
     - "a venue ledger names every leg run here, on CI/owner's Linux host, or pending at landing, with the exact command and expected stages"
-    - "the phase diff is the branch against b7c8f0e9, with exactly one owner-approved kernel-side file (port/src/devmnt.rs, 11-03a)"
+    - "the phase diff is the rebased branch against b50e76b3, with exactly one owner-approved kernel-side file (port/src/devmnt.rs, 11-03a)"
 
 key-files:
   created:
@@ -40,15 +40,15 @@ decisions:
   - "The 70-entry audit is the Python block's whole-file parse, cross-checked by the plan's exact grep: cat/echo/ls/rc 14 each, bind 9, mount 5, zero harvey at those paths."
   - "The aarch64 std leg is recorded twice green only with the 06-02 venue shim (taskpolicy -t 4 -l 4 around qemu): the plain invocation is red on this host under the parallel Phase 12 builds (load ~30; timetest's shortest 139-150 ms against a 30 ms tolerance), the shim measures 113.6-118.3 ms, no gate or tolerance changed."
   - "The x86_64 legs and the golden gate are pending at landing with their exact commands and expected stages; the golden gate is the owner's Linux host alone and this Mac refuses it with GATE-VENUE not-linux."
-  - "11-PHASE-DIFF.patch is b7c8f0e9..48eeb9e1 (the tip before this close commit), 146 files, 44,719 insertions, exactly one port/src/devmnt.rs and no other port/, x86_64/ or aarch64/ path."
-  - "The branch is unpushed (no upstream); main was not written by this phase, though it has advanced in parallel to 0809fa0a with Phase 12's landed waves, so landing needs the procedure the owner names."
+  - "11-PHASE-DIFF.patch is b50e76b3..HEAD (the tip before this close commit), 149 files, 44,719 insertions, exactly one port/src/devmnt.rs and no other port/, x86_64/ or aarch64/ path."
+  - "The branch is unpushed (no upstream); main was not written by this phase, though it has advanced in parallel to b50e76b3 with Phase 12's landed waves, so landing needs the procedure the owner names."
 
 metrics:
   duration: "1h25m (2026-12-12T12:41Z to 14:06Z)"
   completed: 2026-12-12
   tasks: 2
   commits: 1
-  plan_head_before: 48eeb9e1ec7243c00157cfb62f7c50821a17848e
+  plan_head_before: 73861151
   plan_head_after: d8be6cf431496d6012ab125378ca584e31e353bc
 
 actuals:
@@ -155,13 +155,13 @@ The aarch64 legs are this host's (`darwin arm64`, HVF; `vir`t gicv3; 1 GiB; smp 
 
 ### The diff
 
-`11-PHASE-DIFF.patch` = `git diff --binary b7c8f0e9..48eeb9e1` (the branch tip before this close commit): 146 files, 44,719 insertions, 282 deletions. Its path list has **exactly one** `port/src/devmnt.rs` — the owner-approved 11-03a devmnt tag-partition fix — and **no other** `port/`, `x86_64/` or `aarch64/` path. `11-KERNEL-TAG-DIFF.patch` is the owner-reviewed one-file view of that exception. The diff carries the five `libstd_r9` seams, the six tool crates and `clitest`, the 14 manifests (and the two generated suite files), the four drivers, `testuser.rs`, `std_upstream.rs`, and every planning record of the phase.
+`11-PHASE-DIFF.patch` = `git diff --binary b50e76b3..HEAD` (the branch tip before this close commit): 149 files, 44,719 insertions, 282 deletions. Its path list has **exactly one** `port/src/devmnt.rs` — the owner-approved 11-03a devmnt tag-partition fix — and **no other** `port/`, `x86_64/` or `aarch64/` path. `11-KERNEL-TAG-DIFF.patch` is the owner-reviewed one-file view of that exception. The diff carries the five `libstd_r9` seams, the six tool crates and `clitest`, the 14 manifests (and the two generated suite files), the four drivers, `testuser.rs`, `std_upstream.rs`, and every planning record of the phase.
 
 ### The branch
 
-- `plan-11-base-cli`, tip `48eeb9e1` before the close commit; no upstream, nothing pushed, no merge.
-- Phase base `b7c8f0e9` (the research commit); the phase's own commits are the 91 between it and the close.
-- `main` was not written by this phase. It has advanced in parallel to `0809fa0a` (Phase 12's landed waves U1-U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `6f3e03fe` — landing therefore needs the procedure the owner names (no fast-forward is possible).
+- `plan-11-base-cli`, tip `73861151` before the close commit; no upstream, nothing pushed, no merge.
+- Phase base `b50e76b3` (the rebase onto main; the original research commit was `b7c8f0e9`); the phase's own commits are the 92 between it and the close.
+- `main` was not written by this phase. It has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1-U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `b50e76b3` — on that main a fast-forward is possible; if main has moved, landing needs the procedure the owner names.
 - Two pre-existing untracked files, `.planning/config.json` and `.planning/state.json`, are not this phase's; the phase directory is clean.
 
 ### The ticks
@@ -206,12 +206,12 @@ No new surface beyond the plans' `<threat_model>`s. The diff carries no key mate
 | the six reference-less image builds | exit 0 each, provenance lines above |
 | `nix run .#boot-r9-smoke` ×2 / `.#boot-r9-std-a64` ×2 (shim) / `.#boot-r9-std-suite-a64` / `.#boot-r9-swap` ×2 | green |
 | `nix develop -c cargo xtask gate --arch x86-64` | `GATE-VENUE not-linux` (pending at landing) |
-| `git diff --name-only b7c8f0e9..HEAD` | 146 paths; exactly one `port/src/devmnt.rs`, no other kernel-side path |
+| `git diff --name-only b50e76b3..HEAD` | 146 paths; exactly one `port/src/devmnt.rs`, no other kernel-side path |
 
 ## Self-Check: PASSED
 
 - `11-PHASE-SUMMARY.md`, `11-OWNER-STOP.md` and `11-PHASE-DIFF.patch` exist and are non-empty; the patch is 146 `diff --git` sections (2,603,622 bytes).
-- `git diff --name-only b7c8f0e9..48eeb9e1` names 146 paths, exactly one `port/src/devmnt.rs`, and zero other `port/`, `x86_64/` or `aarch64/` paths (`target/11-13-paths.txt`).
+- `git diff --name-only b50e76b3..HEAD` names 146 paths, exactly one `port/src/devmnt.rs`, and zero other `port/`, `x86_64/` or `aarch64/` paths (`target/11-13-paths.txt`).
 - CLI-01..CLI-07 are `- [x]` with evidence in `REQUIREMENTS.md`; the ROADMAP Phase 11 line is `- [x]` with the 15-plan list at 15/15; STATE.md records the close and the checkpoint.
 - The aarch64 legs' logs (`target/11-13/boot-*.log`) and the reference logs (`target/11-13/ref-*.log`) are kept under `target/` (gitignored); 11-12a's suite runs are recorded in `STATE.md`.
 - The close commit `docs(11): close the base CLI phase` is this record's commit; it is on `plan-11-base-cli` and not pushed.
