@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 15
-waived_count: 0
+open_count: 14
+waived_count: 1
 fixed_count: 8
 total_count: 23
-last_updated: 2026-12-12T03:11:44.325Z
+last_updated: 2026-12-12T03:26:04.310Z
 ---
 
 # Broken Windows Ledger
@@ -37,7 +37,7 @@ last_updated: 2026-12-12T03:11:44.325Z
 | 20 | 05 | unrun-verify | .planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-21-PLAN.md |  | 05-21 clippy legs + Miri not run and x86_64 stress/pressure gates deferred to CI TCG/owner KVM (aarch64 macOS host cannot run x86_64 grub-mkrescue/authdomain venue) | fixed |  | 2026-11-27T01:42:46.198Z | 2026-11-27T04:54:17.218Z |
 | 21 | 05 | unrun-verify | .github/workflows/gates.yml |  | 05-21: the x86_64 live stress/pressure legs (boot-r9-smp-stress-x64, boot-r9-mem-pressure-x64) are wired into CI TCG and the full xtask tier but cannot run on this aarch64 macOS host (Linux-only grub-mkrescue/authdomain venue); first live run lands on CI and the owner's 2-core KVM host at Owner Stop 4 (D-33) | open |  | 2026-11-27T04:54:17.547Z |  |
 | 22 | 13 | deviation | xtask/manifests/amd64/chain.toml |  | ventitest chain staging withheld: the image engine rejects the owner's single-file source="tree" licence entry; the owner chooses the staging mechanism | fixed |  | 2026-12-12T02:52:31.974Z | 2026-12-12T02:59:38.243Z |
-| 23 | 13 | unrun-verify | nix/gates/venti-scale-x64.sh |  | boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue | open |  | 2026-12-12T03:11:44.325Z |  |
+| 23 | 13 | unrun-verify | nix/gates/venti-scale-x64.sh |  | boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue | waived | Owner D-35 (2026-12-12): no hardware backs a 300 TiB image, and CI must stay fast and cheap — the 300 TiB/1 TiB gate is manual-only, its CI job is removed, and STOR-09/11/12 stay unticked until a capable venue runs it. | 2026-12-12T03:11:44.325Z | 2026-12-12T03:26:04.310Z |
 
 ````json
 [
@@ -334,10 +334,10 @@ last_updated: 2026-12-12T03:11:44.325Z
     "file": "nix/gates/venti-scale-x64.sh",
     "line": null,
     "description": "boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue",
-    "status": "open",
-    "reason": "",
+    "status": "waived",
+    "reason": "Owner D-35 (2026-12-12): no hardware backs a 300 TiB image, and CI must stay fast and cheap — the 300 TiB/1 TiB gate is manual-only, its CI job is removed, and STOR-09/11/12 stay unticked until a capable venue runs it.",
     "recorded_at": "2026-12-12T03:11:44.325Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-12T03:26:04.310Z",
     "milestone": "v3.2"
   }
 ]

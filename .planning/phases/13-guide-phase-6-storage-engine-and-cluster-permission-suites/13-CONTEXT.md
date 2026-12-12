@@ -588,6 +588,17 @@ therefore shifts to D-34.
 - **D-34** — the gate above: one boot, four legs, the 300 TiB image, the
   exact 1 TiB read-back, measurement-derived timeouts, and the live leg
   pending an x86_64-linux venue.
+- **D-35 (2026-12-12, the owner): the live scale gate is manual only and
+  never runs in CI.**  The owner has no hardware that can back a 300 TiB
+  image, and CI must stay fast and cheap: "please don't run even a 1 TiB
+  test in CI because I need those tests to run quickly and not consume
+  many resources."  So the 180-minute `boot-r9-venti-scale-x64` CI job is
+  removed; `nix/gates/venti-scale-x64.sh` and the flake app remain as the
+  manual harness for a venue that can back the image (`R9_VENTI_IMG`).
+  STOR-09, STOR-11 and STOR-12's live legs are not run and stay unticked;
+  the cheap host-side proofs remain in `cargo xtask test` (the 13-07
+  sparse-file leg allocates <1 MiB and runs in ~100 ms and does not read
+  1 TiB).
 
 - **STOR-10's kernel-heap half is deferred (2026-12-12, plan 13-07).**  The
   engine is a userland library here and there is no kernel mount in these

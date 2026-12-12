@@ -10,6 +10,11 @@
 # kills QEMU, and removes the image on pass.  A failure keeps the image,
 # the ISO and the capture under target/gates/venti-scale-x64/.
 #
+# MANUAL ONLY (the owner's D-35, 2026-12-12): the owner has no hardware
+# that backs a 300 TiB image, and CI must stay fast and cheap — no CI job
+# runs this gate and not even the 1 TiB read-back runs there.  It remains
+# for a capable venue, named by the owner.
+#
 # The image is created with `truncate -s 300T` (coreutils from the app's
 # runtime inputs).  It is NOT shrunk for a filesystem that cannot back it:
 # ext4 caps a file at 16 TiB, and STOR-09's 300 TiB store is the point of

@@ -487,35 +487,12 @@ jobs:
         run: env R9_ACCEL=tcg nix run .#boot-r9-sd-high-frames-x64
 
   # Phase 13, plan 13-09 (STOR-09, STOR-11, STOR-12): the live Venti/
-  # Fossil scale gate.  One boot over a RAW 300 TiB sparse image at
-  # virtio-blk slot 3, /bin/ventitest's four legs typed at rc (mount 64,
-  # scale 64, names 64, dirs 64), every PASS and elapsed line pinned,
-  # QEMU killed and the image removed on pass.
-  #
-  # The timeout is sized from 13-08's measurement, not guessed: the
-  # scale leg's full 1 TiB + 4 GiB + 1 MiB read-back is 320.835 s on the
-  # owner's Mac (CPU-bound), TCG's allowance is 10x (13-08's own note:
-  # its 2,400 s starting point is below a 10x factor) plus 50% =>
-  # 4,812 s, rounded up to the driver's 5,000 s stage.  The four stages'
-  # worst case is 120 + 5,000 + 300 + 600 = 6,020 s (100.3 min); the
-  # kernel/image/ISO builds add ~30 min, so 180 min leaves ~50 min.
-  #
-  # The image is a raw 300 TiB sparse file.  If the runner's workspace is
-  # ext4 (a 16 TiB per-file cap), the gate stops with a named venue error
-  # rather than shrinking the image: STOR-09's 300 TiB store is not
-  # weakened.  R9_VENTI_IMG can name a pre-made image on a filesystem
-  # that backs it.  The test suite and the full read are never shrunk.
-  boot-r9-venti-scale-x64:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install nix (flakes enabled)
-        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
-        with:
-          extra-conf: experimental-features = nix-command flakes
-      - name: x64 Venti/Fossil scale gate — 300 TiB store, four legs, the full 1 TiB read-back (explicit TCG)
-        run: env R9_ACCEL=tcg nix run .#boot-r9-venti-scale-x64
+  # Fossil scale gate has NO CI job by the owner's word of 2026-12-12.
+  # The owner has no hardware that can back a 300 TiB image, and CI must
+  # stay fast and cheap: the full 1 TiB read-back is not run there.  The
+  # app `boot-r9-venti-scale-x64` and nix/gates/venti-scale-x64.sh remain
+  # as the manual harness for a venue that can back the image; running it
+  # is an owner decision (R9_VENTI_IMG names a pre-made image).
 
   # The same gate on aarch64 (qemu's virt machine, TCG — the x86_64 two
   # have their storage half above).  No sdtest there before plan 09-14

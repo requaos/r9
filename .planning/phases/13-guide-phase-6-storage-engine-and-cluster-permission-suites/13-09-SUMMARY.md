@@ -264,3 +264,7 @@ None for the host-side work.  Before CI can close STOR-09/11/12, the runner need
 - All five created files exist.
 - All three task commits are ancestors of HEAD (`c881b78e`, `078e9bdb`, `46c5c352`).
 - The SUMMARY's YAML parses (`plan 09`, `status complete`, `actuals.commits 3`).
+
+## Addendum (2026-12-12): the owner removes the gate from CI
+
+**D-35.**  The owner has no hardware that can back a 300 TiB image, and CI must stay fast and cheap: "please don't run even a 1 TiB test in CI because I need those tests to run quickly and not consume many resources."  The 180-minute `boot-r9-venti-scale-x64` job is therefore **removed from `.github/workflows/gates.yml`**; the flake app and `nix/gates/venti-scale-x64.sh` remain as a manual harness for a venue that can back the image (`R9_VENTI_IMG`).  The live red/green is not claimed, and STOR-09, STOR-11 and STOR-12 stay unticked; `WINDOWS.md` carries the item as waived with this reason.  The cheap 13-07 sparse-file host leg remains in `cargo xtask test` (it allocates under 1 MiB, runs in about 100 ms, and does not read 1 TiB).  The records in `REQUIREMENTS.md`, `ROADMAP.md`, `STATE.md`, `README.md` and `13-CONTEXT.md` were updated in the same commit.

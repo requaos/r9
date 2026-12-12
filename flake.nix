@@ -1449,6 +1449,10 @@ EARLY
           # QEMU killed and the image removed on pass.  The chain image
           # stages /amd64/bin/ventitest and /lib/THIRD_PARTY_LICENSES.md
           # (13-08); the app supplies coreutils' truncate and expect.
+          # MANUAL ONLY by the owner's word of 2026-12-12: the owner has
+          # no hardware that backs a 300 TiB image and CI must stay fast
+          # and cheap, so no CI job runs it and the 1 TiB read-back is
+          # not run there.  R9_VENTI_IMG names a pre-made image.
           boot-r9-venti-scale-x64 = {
             type = "app";
             program = "${mkScriptApp pkgs "boot-r9-venti-scale-x64" ./nix/gates/venti-scale-x64.sh ''
