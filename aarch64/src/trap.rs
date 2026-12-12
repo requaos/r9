@@ -22,6 +22,15 @@ unsafe extern "C" {
     /// seeded frame's psr=0 (EL0t) selects the SP_EL0 write.
     #[link_name = "trap_return_exec"]
     pub fn trap_return(frame: *mut TrapFrame) -> !;
+
+    /// The note-pending resume trampoline (WINDOWS #70): x0 names the
+    /// picked proc's live trap frame.  Defined in trap.S: moves SP onto
+    /// that proc's own kernel stack below the frame, then branches to
+    /// [`resume_el0_with_notes`].  The caller must own the proc's kstack
+    /// (pick_next's on_cpu token) and run IRQ-masked; the scheduler stack
+    /// is abandoned.
+    #[link_name = "resume_el0_notes_exec"]
+    pub fn resume_el0_notes_exec(frame: *mut TrapFrame) -> !;
 }
 
 pub fn init() {
@@ -647,6 +656,45 @@ pub(crate) fn deliver_notes(frame: &mut TrapFrame) {
     // FP/SIMD state; the handler runs on a copy of it (the live
     // registers stay as they are) and NOTED gives this one back.
     proc.note_fpsave = crate::fpu::snapshot(&proc.fpsave);
+}
+
+/// The note-pending resume trampoline's Rust half (WINDOWS #70), entered
+/// by trap.S's `resume_el0_notes_exec`: that shim has already moved SP
+/// from the scheduler stack onto the picked proc's own kernel stack, just
+/// below `frame`, so everything here runs where a trap's unwind would —
+/// `PROC_TABLE` is released, the proc is current and Running, and IRQs
+/// are masked (sched_loop's entry discipline; every other
+/// `deliver_notes` call site is likewise IRQ-masked trap context).
+///
+/// Why the kstack matters: `deliver_notes` can take `PROC_TABLE`, page in
+/// the user stack, or kill the process (`exit_tail` swtches back to
+/// `sched_context()` from this stack).  None of that may run on the
+/// scheduler stack, whose frames belong to `sched_loop`.
+///
+/// # Safety
+///
+/// `frame` names the live `TrapFrame` on the calling proc's own kernel
+/// stack (at `kstack_top - 288`), which this CPU exclusively owns
+/// (`Proc::on_cpu` was taken under `PROC_TABLE` before the lock was
+/// released), and the caller abandoned the scheduler stack.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn resume_el0_with_notes(frame: *mut TrapFrame) -> ! {
+    // SAFETY: the caller's contract above — frame is a live, uniquely
+    // owned TrapFrame on this CPU's current kstack; no other reference to
+    // it exists (the proc is Running here and its kstack token is held).
+    let frame = unsafe { &mut *frame };
+    // Defensive parity with trap()'s boundaries: only an EL0t-bound frame
+    // takes a note (a kernel-context resume never reaches this path —
+    // pick_next routes blocked procs through Resume::Switch).
+    if frame.psr & 0xF == 0 {
+        deliver_notes(frame);
+    }
+    // SAFETY: frame is the same live kstack frame, still uniquely owned;
+    // trap_return reloads the base from this CPU's cur_frame, restores
+    // it, and erets into EL0 without returning.  deliver_notes left the
+    // frame EL0t-bound (a handler frame, the unchanged frame, or a
+    // diverging kill).
+    unsafe { trap_return(frame) }
 }
 
 /// Where trap() sends a synchronous exception, from ESR_EL1.EC and the
