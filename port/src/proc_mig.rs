@@ -31,7 +31,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use ds::roaring::{ARRAY_MAX, RoaringBitmap};
+use ds::roaring::ARRAY_MAX;
 
 use crate::Result;
 use crate::mcslock::{Lock, LockNode};
@@ -302,8 +302,8 @@ pub fn is_supported() -> bool {
 /// The segment table is validated as the canonical sorted, non-overlapping
 /// set; every dirty page must fall inside a mutable segment (a page in a
 /// `SEG_FLAG_VENTI_BACKED` immutable segment is a hard error — those
-/// transfer by score, never by page).  Dirty VPNs are deduplicated through
-/// [`RoaringBitmap`] and packed as Array containers up to 4096 entries and
+/// transfer by score, never by page).  Dirty VPNs are deduplicated in a
+/// sorted set and packed as Array containers up to 4096 entries and
 /// 8192-byte Bitmap containers above, each 8-byte padded.
 pub fn encode_proc_dirty(data: &ProcDirtyData) -> Result<Vec<u8>> {
     if (data.proc_sec_flags & (PROC_SEC_PRIVATE | PROC_SEC_NOSWAP)) != 0 {
@@ -312,23 +312,27 @@ pub fn encode_proc_dirty(data: &ProcDirtyData) -> Result<Vec<u8>> {
     validate_dirty_segment_set(&data.segments)
         .map_err(|_| "proc_mig: invalid dirty segment table")?;
 
-    let mut pages = RoaringBitmap::new();
+    // r9's user address space uses 47-bit VAs, so a page index is wider
+    // than the u32 a Roaring bitmap holds.  The wire container key is
+    // `vpage >> 16` in a u32, which carries every page inside the 48-bit
+    // page range (60-bit VA); the set keeps the full page index.
+    let mut pages = BTreeSet::new();
     for &vpage in &data.dirty_vpages {
-        let v = u32::try_from(vpage)
-            .map_err(|_| "proc_mig: dirty page outside the 44-bit virtual range")?;
+        let _ = u32::try_from(vpage >> 16)
+            .map_err(|_| "proc_mig: dirty page outside the 48-bit page range")?;
         let seg = segment_at(&data.segments, vpage)
             .ok_or("proc_mig: dirty page outside the segment table")?;
         if (seg.seg_flags & SEG_FLAG_VENTI_BACKED) != 0 {
             return Err("proc_mig: dirty page in an immutable Venti segment");
         }
-        pages.insert(v);
+        pages.insert(vpage);
     }
 
     let mut roaring = Vec::new();
     let mut container_count: u16 = 0;
     let mut chunk: Option<(u32, Vec<u16>)> = None;
-    for v in pages.iter() {
-        let high_key = v >> 16;
+    for &v in pages.iter() {
+        let high_key = (v >> 16) as u32;
         let low = (v & 0xFFFF) as u16;
         match &mut chunk {
             Some((hk, lows)) if *hk == high_key => lows.push(low),
@@ -370,7 +374,7 @@ pub fn encode_proc_dirty(data: &ProcDirtyData) -> Result<Vec<u8>> {
         domain: DirtyDomain::ProcessMm,
         flags,
         generation: data.generation,
-        dirty_page_count: pages.len(),
+        dirty_page_count: pages.len() as u64,
         roaring_byte_len,
         proc_sec_flags: data.proc_sec_flags,
         mm_epoch: data.mm_epoch,
