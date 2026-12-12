@@ -13,9 +13,31 @@ publish = false
 [dependencies]
 r9-9p = { path = "../r9-9p" }
 venti = { path = "../../../../../venti" }
-# Raw RFC 1951 deflate/inflate: pure Rust, no C and no build script.
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 ds = { path = "../../../../../ds" }
+
+# Codecs, pure Rust and no C.  bzip2's default backend is libbz2-rs-sys
+# (Rust, bzip2-1.0.6 licence, no NOTICE file); the `bzip2-sys` feature,
+# which builds the C library, must stay off.
+bzip2 = "0.6"
+crc32fast = "1"
+# DEFLATE by miniz_oxide through flate2's Rust backend; no zlib/libz-sys.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Apache-2.0 only (no NOTICE file).  no_std + alloc; the unsafe-SIMD
+# `optimization` feature stays off.
+lzma-rust2 = { version = "0.26", default-features = false, features = ["encoder", "lzip"] }
+# Apache-2.0 only (no NOTICE file).  0.4.2's `z` module is the ncompress
+# `.Z` codec; weezl was evaluated and rejected because its LZW is GIF/TIFF
+# only (12-bit ceiling, mandatory leading CLEAR) and cannot read or write
+# `compress(1)` streams.
+oxiarc-lzw = { version = "0.4.2", default-features = false }
+# Pure-Rust ZIP64 reader/writer; `deflate` rides flate2's Rust backend and
+# pulls zopfli 0.8 (Apache-2.0 only, no NOTICE file) for writing.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# `tar` is deliberately not used: tar 0.4 depends unconditionally on
+# filetime, whose non-Windows implementation needs `libc` and
+# `std::os::unix`; target_os = "r9" has neither.  `default-features = false`
+# only drops `xattr`, so the hand-written ustar/PAX reader stays.
 
 [dev-dependencies]
 crypto = { path = "../../../../../crypto" }
