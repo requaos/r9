@@ -1,0 +1,178 @@
+#!/usr/bin/expect -f
+# sysstat-smp.expect — the SMP-10 / SMP-14 scale-out evidence driver.
+#
+# Boots the composed aarch64 image at $R9_SMP CPUs, asserts every CPU's
+# online marker and the boot-time TLB-shootdown self-check, then reads
+# `#c/sysstat`: one line per online CPU, ten 12-wide fields each; a write
+# resets every counted column.  NOT a gate's stage: a measurement, taken
+# by hand through the smoke gate:
+#
+#   R9_SMP=4 R9_DTB_SRC=/tmp/virt-smp4.dtb R9_ACCEL=hvf \
+#   R9_SMOKE_DRIVER=$PWD/.planning/phases/08-.../sysstat-smp.expect \
+#   nix run .#boot-r9-smoke
+#
+# Env (exported by nix/gates/smoke-r9.sh): R9_KERNEL, R9_INITRD, R9_DTB,
+# R9_SMOKE_LOG, R9_QEMU, R9_MACHINE, R9_CPU, R9_ACCEL, R9_SMP, R9_RUN_TAG.
+
+set timeout 900
+
+foreach v {R9_KERNEL R9_INITRD R9_DTB R9_SMOKE_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "sysstat-smp: \$$v unset — run via nix run .#boot-r9-smoke"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-aarch64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9sysstat-[pid]-[clock seconds]"}]
+set r9_smp [expr {[info exists env(R9_SMP)] ? $env(R9_SMP) : 2}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "virt,gic-version=3"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "cortex-a72"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "tcg"}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp $r9_smp -m 1024M \
+    -accel $R9_ACCEL \
+    -kernel $env(R9_KERNEL) \
+    -dtb $env(R9_DTB) \
+    -device loader,file=$env(R9_INITRD),addr=0x48000000 \
+    -nographic \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+proc stage {name re} {
+    global expect_out
+    expect {
+        -re $re { puts stderr "sysstat-smp: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|sync exception from EL1} {
+            puts stderr "sysstat-smp: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "sysstat-smp: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "sysstat-smp: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+
+# Parse `#c/sysstat`'s text: one line per CPU, ten fields each.
+proc parse_sysstat {text} {
+    set lines {}
+    foreach line [split $text "\n"] {
+        set line [string trim $line "\r"]
+        if {[string trim $line] eq ""} continue
+        if {![regexp {^[ 0-9]+$} $line]} continue
+        set fields [regexp -all -inline {[0-9]+} $line]
+        lappend lines $fields
+    }
+    return $lines
+}
+
+proc print_sysstat {label lines} {
+    global r9_smp
+    set cpu 0
+    foreach fields $lines {
+        if {[llength $fields] != 10} {
+            puts stderr "sysstat-smp: FAIL ($label) — [llength $fields] fields, want 10: $fields"
+            cleanup; exit 1
+        }
+        set idx [lindex $fields 0]
+        if {$idx != $cpu} {
+            puts stderr "sysstat-smp: FAIL ($label) — line $cpu names cpu $idx"
+            cleanup; exit 1
+        }
+        puts "SYSSTAT-EVIDENCE $label cpu=$idx load=[lindex $fields 7] idle=[lindex $fields 8] irq=[lindex $fields 9] cs=[lindex $fields 1] intr=[lindex $fields 2] syscall=[lindex $fields 3] pf=[lindex $fields 4] tlbpurge=[lindex $fields 6]"
+        incr cpu
+    }
+    if {[llength $lines] != $r9_smp} {
+        puts stderr "sysstat-smp: FAIL ($label) — [llength $lines] lines, want $r9_smp"
+        cleanup; exit 1
+    }
+    puts "SYSSTAT-EVIDENCE $label lines=[llength $lines] cpus=$r9_smp"
+}
+
+stage banner    {r9 from the Internet}
+# Every CPU's own online line (1..smp-1), then the shootdown self-check.
+# They precede the paqfs server: the bring-up is done before userland.
+for {set cpu 1} {$cpu < $r9_smp} {incr cpu} {
+    stage "smp-cpu-$cpu-online" "smp: cpu $cpu online"
+}
+stage smp-shootdown {smp: tlb shootdown ok}
+stage paqfs     {paqfs\.\.\.}
+stage stacksmoke {stacksmoke: depth 64 ok}
+stage prompt    {% }
+
+# The live file, since boot: load/idle/irq accumulated over the bring-up.
+send "cat '#c/sysstat'\r"
+stage sysstat-prompt {% }
+set before_raw $expect_out(buffer)
+set nl [string first "\n" $before_raw]
+if {$nl >= 0} { set before_raw [string range $before_raw [expr {$nl + 1}] end] }
+set before [parse_sysstat $before_raw]
+print_sysstat since-boot $before
+if {[llength $before] != $r9_smp} {
+    puts stderr "sysstat-smp: FAIL — cat '#c/sysstat' did not hold $r9_smp lines"
+    cleanup; exit 1
+}
+
+# Line count through the file's own path: `wc -l` == the CPU count.
+send -- {wc -l <'#c/sysstat'}
+send "\r"
+stage wc-prompt {% }
+set wc_raw $expect_out(buffer)
+set nl [string first "\n" $wc_raw]
+if {$nl >= 0} { set wc_raw [string range $wc_raw [expr {$nl + 1}] end] }
+set wc_lines ""
+foreach line [split $wc_raw "\n"] {
+    set line [string trim $line "\r "]
+    if {[regexp {^[0-9]+$} $line]} { set wc_lines $line; break }
+}
+if {$wc_lines eq ""} {
+    puts stderr "sysstat-smp: FAIL — wc -l printed no number: $wc_raw"
+    cleanup; exit 1
+}
+puts "SYSSTAT-EVIDENCE wc-lines=$wc_lines cpus=$r9_smp"
+if {$wc_lines != $r9_smp} {
+    puts stderr "sysstat-smp: FAIL — wc -l is $wc_lines, want $r9_smp"
+    cleanup; exit 1
+}
+
+# A write resets every counted column on every processor.  A live guest
+# keeps counting the instant the write lands (this check's own syscalls,
+# the tick), so the proof is a fresh window: the syscall total collapses
+# by an order of magnitude and every line is the CPU's own index.
+send -- {echo reset >'#c/sysstat'}
+send "\r"
+stage reset-prompt {% }
+send "cat '#c/sysstat'\r"
+stage reset-read-prompt {% }
+set reset_raw $expect_out(buffer)
+set nl [string first "\n" $reset_raw]
+if {$nl >= 0} { set reset_raw [string range $reset_raw [expr {$nl + 1}] end] }
+set after [parse_sysstat $reset_raw]
+print_sysstat after-reset $after
+proc syscall_total {lines} {
+    set total 0
+    foreach fields $lines { incr total [lindex $fields 3] }
+    return $total
+}
+set before_syscalls [syscall_total $before]
+set after_syscalls [syscall_total $after]
+puts "SYSSTAT-EVIDENCE reset syscalls before=$before_syscalls after=$after_syscalls"
+if {$after_syscalls * 10 >= $before_syscalls} {
+    puts stderr "sysstat-smp: FAIL — the write did not reset the counts ($before_syscalls -> $after_syscalls)"
+    cleanup; exit 1
+}
+if {[llength $after] != $r9_smp} {
+    puts stderr "sysstat-smp: FAIL — after the write [llength $after] lines, want $r9_smp"
+    cleanup; exit 1
+}
+
+cleanup
+exit 0
