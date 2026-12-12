@@ -2137,3 +2137,21 @@ no tracked file's block or unsafe-fn count moves.
   two, both arches in `perfbench`) and switch `segattach` to it; they
   are programs outside the overlay and the kernel counts, and each new
   block is under a `# Safety` section.
+
+## Phase M.3 delta — arch `ProcMigHooks`: PTE harvest, `RFMEM` freeze, snapshot
+
+The two new arch backends carry exactly two unsafe blocks each; the
+portable `port/src/pgrp.rs` accessor (`mount_snapshot`) is safe code and
+the `{x86_64,aarch64}/src/proc.rs` delta adds only four plain per-proc
+atomic fields plus two scheduler branches (no unsafe token).
+
+| File & Function | Target Arch | Invariant & Safety Justification |
+|---|---|---|
+| `x86_64/src/proc_mig.rs::leaf_at` | `x86_64` | Views the 8-byte leaf entry returned by `pml4_leaf_slot_with_size` as an `AtomicU64`; the entry is 8-byte-aligned inside a live page table, `PROC_TABLE` keeps it allocated, and every writer (the hardware walker included) updates the same word atomically, so the alias is the same location with atomic access. |
+| `x86_64/src/proc_mig.rs::capture_threads` | `x86_64` | Copies the frozen thread's 184-byte saved `Ureg` from `Proc::frame`; the caller holds `PROC_TABLE` and the `RFMEM` group is parked (`on_cpu == false`), so the kernel-stack frame is stable for the copy. |
+| `aarch64/src/proc_mig.rs::with_leaf` | `aarch64` | Dereferences `Proc::root_table` for the leaf walk; the caller holds `PROC_TABLE` (no exit/exec can free the root) and `with_user_leaf_with_size_mut` restores the active table's recursive slot before returning. |
+| `aarch64/src/proc_mig.rs::capture_threads` | `aarch64` | Calls `TrapFrame::copy_to_saved` on the frozen thread's `Proc::frame`; the caller holds `PROC_TABLE` and the group is off-CPU, so the 280-byte frame is stable. |
+
+Counts: x86_64 lint-visible blocks 156 → 158; aarch64 191 → 193
+(+4 `// SAFETY:` annotations).  No new unsafe fn, unsafe impl or extern
+block, and the new mock-table tests carry no `unsafe` token.
