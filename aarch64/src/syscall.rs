@@ -2418,7 +2418,7 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     // The anonymous classes take no descriptor: a caller built for the
     // four-argument ABI leaves stack garbage in the fifth slot and is
     // refused here rather than read as one.
-    let ring_id = if matches!(class, Class::Ring | Class::Gpu) {
+    let ring_id = if matches!(class, Class::Ring | Class::Gpu | Class::Vm) {
         if fd < 0 {
             return err(proc, AttachError::BadArg.message());
         }
@@ -2431,6 +2431,9 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         let blob_fd_ctx = (chan.dev == port::dat::DEV_GPU
             && port::devgpu::qid_node(chan.qid.path) == port::devgpu::NODE_BLOB)
             .then(|| port::devgpu::qid_ctx(chan.qid.path));
+        // The `vm` class's fd must be that VM's `<id>/mem` node.
+        let vm_fd_mem = chan.dev == port::dat::DEV_VM
+            && port::devvm::qid_node(chan.qid.path) == port::devvm::NODE_MEM;
         let chan_id = chan.ring_segment();
         proc.fd_op_done(fd as u64, chan);
         // `gpu-blob-<ctx>-<slot>` names the context's blob by identity; a
@@ -2443,6 +2446,8 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
                 Some(_) => None,
                 None => chan_id,
             }
+        } else if class == Class::Vm {
+            vm_fd_mem.then_some(chan_id).flatten()
         } else {
             chan_id
         };
