@@ -156,7 +156,7 @@ impl VmHypervisor for ArchVmHypervisor {
         if self.vms.contains_key(&vm_id) {
             return Err("vmm: VM already exists");
         }
-        let segment = crate::sharedseg::attach()
+        let segment = crate::sharedseg::vm_attach()
             .map_err(|_| "vmm: cannot allocate the guest memory segment")?;
         self.vms.insert(vm_id, ArchVm::new(segment));
         Ok(())
