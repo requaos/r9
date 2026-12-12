@@ -135,6 +135,13 @@ const RRECLAIM: u8 = 137;
 /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
 pub const NOTAG: u16 = 0xFFFF;
 pub const NOFID: u32 = 0xFFFF_FFFF;
+/// The top of the client tag space.  The December-2026 wire partitions
+/// the tags — client `0x0001..=CLIENT_TAG_MAX`, server callbacks
+/// `0x8000..=0xFFFE`, `NOTAG = 0xFFFF`
+/// (.planning/phases/06-…/06-03-SUMMARY.md; 06-06's callback demux).
+/// A client tag at `0x8000` would be queued by `Mnt::route` as a
+/// callback and its RPC would wait forever, so the allocator wraps here.
+pub const CLIENT_TAG_MAX: u16 = 0x7FFF;
 /// fcall.h IOHDRSZ — the Twrite/Rread header room margin.
 pub const IOHDRSZ: u32 = 24;
 /// fcall.h MAXWELEM.
@@ -436,9 +443,11 @@ impl MntSlot {
 }
 
 /// The fid/tag allocator state (donor mntchan/alloctag): fids from 1
-/// up (never NOFID, never reused this era); tags from 1 up (never 0,
-/// never NOTAG — devmnt.c's mntreset exclusions).  Leaf-locked — far
-/// briefer than the old whole-rpc busy flag.
+/// up (never NOFID, never reused this era); tags from 1 through
+/// CLIENT_TAG_MAX and back to 1 (never 0, never NOTAG — devmnt.c's
+/// mntreset exclusions; never the server-callback space
+/// `0x8000..=0xFFFE` — the December-2026 tag partition, 06-03/06-06).
+/// Leaf-locked — far briefer than the old whole-rpc busy flag.
 struct MntAlloc {
     next_fid: u32,
     next_tag: u16,
@@ -773,8 +782,9 @@ impl Mnt {
         let node = LockNode::new();
         let mut a = self.alloc.lock(&node);
         let tag = a.next_tag;
-        // NOTAG stays reserved; 0 is never issued (devmnt.c's mntreset).
-        a.next_tag = if tag == NOTAG - 1 { 1 } else { tag + 1 };
+        // NOTAG stays reserved; 0 is never issued (devmnt.c's mntreset);
+        // the callback space 0x8000..=0xFFFE is never a client tag.
+        a.next_tag = if tag == CLIENT_TAG_MAX { 1 } else { tag + 1 };
         tag
     }
 
