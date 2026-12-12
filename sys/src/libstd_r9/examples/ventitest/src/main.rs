@@ -440,8 +440,240 @@ fn compare_chunk(offset: u64, bytes: &[u8]) -> Result<(u64, u64), (u64, u8, u8)>
     Ok((written, zeroed))
 }
 
+/// `names <MiB>`: the long element names and the long path.
+fn run_names(rep: &mut Report, budget: u64) {
+    let started = Instant::now();
+    let Some(device) = open_device(rep) else { return };
+    let size = device.size();
+    let Some(plan) = plan_for(rep, size, budget) else { return };
+    let mut fs = fresh_fs!(rep, device, plan);
+
+    let name = vec![b'a'; 2_100];
+    let renamed = vec![b'r'; 2_100];
+    match fs.create(&name) {
+        Ok(_) => rep.ok("create a 2,100-byte element name"),
+        Err(error) => rep.fail("create a 2,100-byte element name", error),
+    }
+    rep.check("find the 2,100-byte element name", fs.lookup(&name).is_ok(), "the lookup missed it");
+    match fs.rename(&name, &renamed) {
+        Ok(()) => rep.ok("rename the 2,100-byte element name"),
+        Err(error) => rep.fail("rename the 2,100-byte element name", error),
+    }
+    rep.check(
+        "the old 2,100-byte name is gone",
+        matches!(fs.lookup(&name), Err(FossilError::NotFound)),
+        "the old name still resolves",
+    );
+    rep.check(
+        "find the renamed 2,100-byte element name",
+        fs.lookup(&renamed).is_ok(),
+        "the renamed lookup missed it",
+    );
+    match fs.remove(&renamed) {
+        Ok(()) => rep.ok("remove the 2,100-byte element name"),
+        Err(error) => rep.fail("remove the 2,100-byte element name", error),
+    }
+
+    let p = vec![b'p'; 700];
+    let q = vec![b'q'; 700];
+    let s = vec![b's'; 700];
+    let t = vec![b't'; 700];
+    let mut pq = p.clone();
+    pq.push(b'/');
+    pq.extend_from_slice(&q);
+    let mut pqs = pq.clone();
+    pqs.push(b'/');
+    pqs.extend_from_slice(&s);
+    let mut pqt = pq.clone();
+    pqt.push(b'/');
+    pqt.extend_from_slice(&t);
+    rep.check("the three-component path is 2,102 bytes", pqs.len() == 2_102, pqs.len());
+    match fs.mkdir(&p) {
+        Ok(_) => rep.ok("mkdir the first 700-byte component"),
+        Err(error) => rep.fail("mkdir the first 700-byte component", error),
+    }
+    match fs.mkdir(&pq) {
+        Ok(_) => rep.ok("mkdir the second 700-byte component"),
+        Err(error) => rep.fail("mkdir the second 700-byte component", error),
+    }
+    match fs.create(&pqs) {
+        Ok(_) => rep.ok("create the three-component path"),
+        Err(error) => rep.fail("create the three-component path", error),
+    }
+    rep.check("find the three-component path", fs.lookup(&pqs).is_ok(), "the lookup missed it");
+    match fs.rename(&pqs, &pqt) {
+        Ok(()) => rep.ok("rename the three-component path"),
+        Err(error) => rep.fail("rename the three-component path", error),
+    }
+    rep.check(
+        "the old three-component path is gone",
+        matches!(fs.lookup(&pqs), Err(FossilError::NotFound)),
+        "the old path still resolves",
+    );
+    match fs.remove(&pqt) {
+        Ok(()) => rep.ok("remove the three-component path"),
+        Err(error) => rep.fail("remove the three-component path", error),
+    }
+    for (path, what) in
+        [(&pq, "the second 700-byte component"), (&p, "the first 700-byte component")]
+    {
+        match fs.remove(path) {
+            Ok(()) => rep.ok(&format!("rmdir {what}")),
+            Err(error) => rep.fail(&format!("rmdir {what}"), error),
+        }
+    }
+
+    rep.check("the codec's maximum name is 16,384 bytes", MAX_NAME == PATHMAX, MAX_NAME);
+    let max = vec![b'b'; MAX_NAME];
+    match fs.create(&max) {
+        Ok(_) => rep.ok("create a 16,384-byte element name"),
+        Err(error) => rep.fail("create a 16,384-byte element name", error),
+    }
+    rep.check("find the 16,384-byte element name", fs.lookup(&max).is_ok(), "the lookup missed it");
+    match fs.remove(&max) {
+        Ok(()) => rep.ok("remove the 16,384-byte element name"),
+        Err(error) => rep.fail("remove the 16,384-byte element name", error),
+    }
+    let over = vec![b'c'; MAX_NAME + 1];
+    let refused = fs.create(&over);
+    rep.check(
+        "a 16,385-byte name is refused",
+        matches!(refused, Err(FossilError::NameTooLong)),
+        format!("create answered {refused:?}"),
+    );
+    rep.say(&format!("elapsed names {}", elapsed_ms(started)));
+}
+
+/// `dirs <MiB>`: 10,000 entries, listed, renamed and pruned to empty.
+fn run_dirs(rep: &mut Report, budget: u64) {
+    let started = Instant::now();
+    let Some(device) = open_device(rep) else { return };
+    let size = device.size();
+    let Some(plan) = plan_for(rep, size, budget) else { return };
+    let mut fs = fresh_fs!(rep, device, plan);
+
+    const COUNT: usize = 10_000;
+    const RENAMED: usize = 100;
+    let name = |index: usize| format!("f{index:05}").into_bytes();
+    let renamed = |index: usize| format!("g{index:05}").into_bytes();
+
+    let create_start = Instant::now();
+    for index in 0..COUNT {
+        let path = name(index);
+        if let Err(error) = fs.create(&path) {
+            rep.fail(&format!("create {}", String::from_utf8_lossy(&path)), error);
+            return;
+        }
+        if (index + 1) % 1_000 == 0 {
+            rep.say(&format!(
+                "dirs: created {}/{} (elapsed {} ms)",
+                index + 1,
+                COUNT,
+                elapsed_ms(create_start)
+            ));
+        }
+    }
+
+    let mut expected: Vec<Vec<u8>> = (0..COUNT).map(name).collect();
+    let mut listed = Vec::new();
+    match fs.list(b"/", |entry| listed.push(entry.name.clone())) {
+        Ok(count) => rep.check(
+            &format!("list {COUNT} entries"),
+            count == COUNT && listed.len() == COUNT,
+            format!("the count is {count} and {} names came back", listed.len()),
+        ),
+        Err(error) => {
+            rep.fail(&format!("list {COUNT} entries"), error);
+            return;
+        }
+    }
+    listed.sort();
+    match same_names(&listed, &expected) {
+        Ok(()) => rep.ok("the listing is the exact name set"),
+        Err(why) => rep.fail("the listing is the exact name set", why),
+    }
+    let lookup_start = Instant::now();
+    for index in 0..COUNT {
+        if fs.lookup(&name(index)).is_err() {
+            rep.fail(&format!("look up f{index:05}"), "the lookup missed it");
+            return;
+        }
+    }
+    rep.ok(&format!("look up each of {COUNT} entries (elapsed {} ms)", elapsed_ms(lookup_start)));
+
+    let rename_start = Instant::now();
+    for index in 0..RENAMED {
+        if let Err(error) = fs.rename(&name(index), &renamed(index)) {
+            rep.fail(&format!("rename f{index:05}"), error);
+            return;
+        }
+    }
+    rep.ok(&format!("rename {RENAMED} entries (elapsed {} ms)", elapsed_ms(rename_start)));
+    expected.drain(..RENAMED);
+    expected.extend((0..RENAMED).map(renamed));
+    expected.sort();
+    listed.clear();
+    match fs.list(b"/", |entry| listed.push(entry.name.clone())) {
+        Ok(count) => rep.check(
+            &format!("list {COUNT} entries after the renames"),
+            count == COUNT && listed.len() == COUNT,
+            format!("the count is {count} and {} names came back", listed.len()),
+        ),
+        Err(error) => {
+            rep.fail(&format!("list {COUNT} entries after the renames"), error);
+            return;
+        }
+    }
+    listed.sort();
+    match same_names(&listed, &expected) {
+        Ok(()) => rep.ok("the renamed listing is the exact name set"),
+        Err(why) => rep.fail("the renamed listing is the exact name set", why),
+    }
+
+    let remove_start = Instant::now();
+    for path in &expected {
+        if let Err(error) = fs.remove(path) {
+            rep.fail(&format!("remove {}", String::from_utf8_lossy(path)), error);
+            return;
+        }
+    }
+    rep.ok(&format!("remove all {COUNT} entries (elapsed {} ms)", elapsed_ms(remove_start)));
+    match fs.list(b"/", |_| {}) {
+        Ok(0) => rep.ok("the directory lists empty"),
+        Ok(count) => rep.fail("the directory lists empty", format!("{count} entries remain")),
+        Err(error) => rep.fail("the directory lists empty", error),
+    }
+    match fs.lookup(b"/") {
+        Ok(root) => rep.check(
+            "the directory compacted to its header",
+            root.size == DIR_HEADER_SIZE as u64,
+            format!("the root file is {} bytes", root.size),
+        ),
+        Err(error) => rep.fail("look up /", error),
+    }
+    rep.say(&format!("elapsed dirs {}", elapsed_ms(started)));
+}
+
+/// Compare two name lists (both sorted) for exact equality, naming the
+/// first difference.
+fn same_names(got: &[Vec<u8>], want: &[Vec<u8>]) -> Result<(), String> {
+    if got.len() != want.len() {
+        return Err(format!("got {} names, want {}", got.len(), want.len()));
+    }
+    for (index, (got, want)) in got.iter().zip(want).enumerate() {
+        if got != want {
+            return Err(format!(
+                "name {index} is {:?}, want {:?}",
+                String::from_utf8_lossy(got),
+                String::from_utf8_lossy(want)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn usage() -> ! {
-    eprintln!("usage: ventitest mount|scale <budget MiB>");
+    eprintln!("usage: ventitest mount|scale|names|dirs <budget MiB>");
     std::process::exit(2);
 }
 
@@ -451,7 +683,7 @@ fn main() {
         usage();
     }
     let leg = args[1].as_str();
-    if !matches!(leg, "mount" | "scale") {
+    if !matches!(leg, "mount" | "scale" | "names" | "dirs") {
         usage();
     }
     let budget = match args[2].parse::<u64>().ok().and_then(|mib| mib.checked_mul(MIB)) {
@@ -462,6 +694,8 @@ fn main() {
     match leg {
         "mount" => run_mount(&mut rep, budget),
         "scale" => run_scale(&mut rep, budget),
+        "names" => run_names(&mut rep, budget),
+        "dirs" => run_dirs(&mut rep, budget),
         _ => unreachable!(),
     }
     if rep.good {

@@ -219,3 +219,89 @@ from; its plan's 2,400 s starting point is below a 10× TCG factor, and its
 plan already says the owner decides before any weakening.  The file size and
 the read are not shrunk here.
 
+## Task 3 — the names and 10,000-entry legs
+
+**Red, a name byte dropped (the lookup uses 2,099 of the 2,100 bytes):**
+
+```
+ventitest: FAIL find the 2,100-byte element name: the lookup missed it
+...
+ventitest: FAIL names
+```
+
+**Red, the list stops at the first record (the engine's `Dir::list` returns
+one entry):**
+
+```
+ventitest: FAIL list 10000 entries: the count is 1 and 1 names came back
+ventitest: FAIL the listing is the exact name set: got 1 names, want 10000
+ventitest: look up each of 10000 entries (elapsed 1 ms) ok
+ventitest: rename 100 entries (elapsed 358 ms) ok
+ventitest: FAIL list 10000 entries after the renames: the count is 1 and 1 names came back
+ventitest: FAIL the renamed listing is the exact name set: got 1 names, want 10000
+ventitest: remove all 10000 entries (elapsed 16479 ms) ok
+ventitest: the directory lists empty ok
+ventitest: the directory compacted to its header ok
+ventitest: FAIL dirs
+```
+
+**Red, a remove tombstones but never compacts (the engine's `maybe_compact`
+does nothing):**
+
+```
+ventitest: list 10000 entries after the renames ok
+ventitest: the renamed listing is the exact name set ok
+ventitest: remove all 10000 entries (elapsed 16391 ms) ok
+ventitest: the directory lists empty ok
+ventitest: FAIL the directory compacted to its header: the root file is 646416 bytes
+ventitest: elapsed dirs 23149
+ventitest: FAIL dirs
+```
+
+**Green, `names 64` (host run):**
+
+```
+ventitest: create a 2,100-byte element name ok
+ventitest: find the 2,100-byte element name ok
+ventitest: rename the 2,100-byte element name ok
+ventitest: the old 2,100-byte name is gone ok
+ventitest: find the renamed 2,100-byte element name ok
+ventitest: remove the 2,100-byte element name ok
+ventitest: the three-component path is 2,102 bytes ok
+ventitest: mkdir the first 700-byte component ok
+ventitest: mkdir the second 700-byte component ok
+ventitest: create the three-component path ok
+ventitest: find the three-component path ok
+ventitest: rename the three-component path ok
+ventitest: the old three-component path is gone ok
+ventitest: remove the three-component path ok
+ventitest: rmdir the second 700-byte component ok
+ventitest: rmdir the first 700-byte component ok
+ventitest: the codec's maximum name is 16,384 bytes ok
+ventitest: create a 16,384-byte element name ok
+ventitest: find the 16,384-byte element name ok
+ventitest: remove the 16,384-byte element name ok
+ventitest: a 16,385-byte name is refused ok
+ventitest: elapsed names 7
+ventitest: PASS names
+```
+
+**Green, `dirs 64` (host run):**
+
+```
+ventitest: dirs: created 1000/10000 (elapsed 277 ms)
+...
+ventitest: dirs: created 10000/10000 (elapsed 6133 ms)
+ventitest: list 10000 entries ok
+ventitest: the listing is the exact name set ok
+ventitest: look up each of 10000 entries (elapsed 1 ms) ok
+ventitest: rename 100 entries (elapsed 350 ms) ok
+ventitest: list 10000 entries after the renames ok
+ventitest: the renamed listing is the exact name set ok
+ventitest: remove all 10000 entries (elapsed 15979 ms) ok
+ventitest: the directory lists empty ok
+ventitest: the directory compacted to its header ok
+ventitest: elapsed dirs 22469
+ventitest: PASS dirs
+```
+

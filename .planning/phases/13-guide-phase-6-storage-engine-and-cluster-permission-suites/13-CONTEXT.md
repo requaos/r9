@@ -469,6 +469,18 @@ and plan 13-08's three (the plan's D-29 to D-31) as D-30 to D-32.  Plan
   (CPU-bound: 312.5 s user), the number 13-09 sizes its TCG timeout from; no
   size or read is shrunk without the owner's word, and 13-09's 2,400 s
   starting point is expected to be too small under TCG.
+- **D-32 (2026-12-12, taken in plan 13-08): the names and dirs legs.**  The
+  2,100-byte element name is created, found, renamed to a second 2,100-byte
+  name and removed; the path of three 700-byte components (2,102 bytes) is
+  three directories/files deep, found, renamed and removed; the 16,384-byte
+  maximum name is created, found and removed, and a 16,385-byte name is
+  `NameTooLong`.  The maximum name is addressed as a bare name (no leading
+  slash): `/` + 16,384 bytes is 16,385 and `PATHMAX` is 16,384, a finding of
+  the leg.  `dirs` creates `f00000`..`f09999`, checks the listing count and
+  exact name set, looks each up, renames 100 (`g00000`..`g00099`), removes
+  all, lists empty, and asserts the root directory compacted to its 16-byte
+  header (`646,416` bytes without compaction is the red).  Host timings:
+  names 7 ms, dirs 22.5 s.
 - **The licence staging is open (2026-12-12, plan 13-08).**  The owner's D-23
   condition needs `THIRD_PARTY_LICENSES.md` in the same commit that stages
   `ventitest`.  The named `[[file]] source = "tree"` entry is rejected by the
