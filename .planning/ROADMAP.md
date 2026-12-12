@@ -455,6 +455,7 @@ These tracks build on already-landed Phase 6 Wave 1 primitives (`crypto/src/{lan
 - [ ] `docs/cpusrv-r9cpu-daemon-design.md` — Server-side `cpusrv` reverse-mount session daemon over `#|` + `RFNOLEGACY` (`examples/cpusrv/`)
 - [ ] `docs/r9term-devdraw-wgpu-design.md` — `/dev/draw` binary opcode rasterizer + `wgpu` Android dirty-rect presenter
 - [ ] `docs/r9term-chord-design.md` — Multi-touch/stylus/chord-bar to Plan 9 49-byte `/dev/mouse` state machine
+**Plans**: `track-m/mesh-enrollment` (branch) carries the Rust-side first slice: `crypto/src/cert.rs` `MeshCert::verify_chain` + `InlineAuthorityDir` + the 184-byte delegated authority record + chained CRL verification (host pins for attenuation, sub-delegation, cycles, ancestral revocation and key substitution); `domctl invite` with `R9QR1` ticket/offline builders, the zero-dependency ISO/IEC 18004 ECC-M encoder (versions 1–20, validated by an independent decoder), the UTF-8 half-block renderer and `--sign-ed25519` authority issuance; and `enrollsrv`'s claim/POP core (80-byte claim, 500/532-byte `R9EB1` bundle, atomic ticket redemption, persistent serial partition, `PENDING_POP` → `ACTIVE`) with its synthetic `claim`/`pop` 9P namespace. The Android client (`tools/r9term/`) and `cpusrv` remain.
 
 #### Track R: Sovereign RBAC / Stacked ACLs & `roads` Federated Identity Fabric *(PARALLEL — Ready Now)*
 **Goal**: Decouple dynamic role/subtree authorization (`R9RBAC01` compiled losslessly from `/cfg/r9/rbac.nix` via `domctl rbac` + `QTLEASED` fleet push) from static `MeshCert`s, and enable polycentric internet/consortium federation (`roads` TLDs + `roadssrv` RFC 9591 FROST $k$-of-$n$ co-signed arbitrator with flat leaf issuance and pairwise unlinkable sub-certs).
@@ -491,5 +492,5 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 14. Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit) | v3.4 | 0/TBD | Not started | - |
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
 | 16. Final - Harvey Retirement | v4.0 | 0/TBD | Not started | - |
-| Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; Android client, `cert::verify_chain` & `domctl invite` unblocked now by Phase 6 Wave 1) | - |
+| Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 3/TBD | In progress on `track-m/mesh-enrollment` (2026-12-11: `cert::verify_chain`, `domctl invite` QR + authority records, `enrollsrv` claim/POP core + 9P namespace; Android client and `cpusrv` remain) | - |
 | Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; `r9-rbac` & `domctl rbac` unblocked now; Fossil enforcement wires into Phase 13) | - |
