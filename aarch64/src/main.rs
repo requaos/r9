@@ -437,6 +437,17 @@ pub extern "C" fn main9(dtb_va: usize) {
         #[cfg(dev_sd)]
         platform::pci::bind_virtio_blk(&dt);
 
+        // The GPU bind (Phase 14, GFX-01/GFX-02, cfg(dev_gpu)): the same
+        // pre-unmask window; the controlq asks for no interrupt, so no
+        // GIC line is armed.
+        #[cfg(dev_gpu)]
+        platform::pci::bind_virtio_gpu(&dt);
+        #[cfg(dev_gpu)]
+        match port::devgpu::boot_check() {
+            Ok(()) => port::println!("gpu: boot check PASS"),
+            Err(msg) => port::println!("gpu: boot check FAIL: {msg}"),
+        }
+
         // Deliberate panic (dev_panic configs, e.g. --config virtpanic;
         // the hook itself is platform-agnostic): raise a sync exception
         // through the REAL trap path BEFORE IRQs unmask, so the panic log is

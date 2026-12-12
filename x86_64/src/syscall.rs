@@ -378,44 +378,21 @@ fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(mut chan) = proc.fd_op_ref(fd) else {
         return err(proc, "pwrite: bad fd");
     };
-    let result = match chan.dev {
-        DEV_CONS => port::devcons::write(&mut chan, src.as_slice()),
-        DEV_ROOT => Err("devroot: read-only filesystem"),
-        DEV_PROC => port::devproc::write(&mut chan, src.as_slice()),
-        DEV_ENV => port::devenv::write(&mut chan, src.as_slice(), off),
-        DEV_PIPE => port::devpipe::write(&mut chan, src.as_slice(), off),
-        DEV_DUP => Err("devdup: not writable (open #d/N to reach the fd)"),
-        DEV_SRV => port::devsrv::write(&mut chan, src.as_slice(), off),
-        DEV_ETHER => port::devether::write(&mut chan, src.as_slice(), off),
-        DEV_IP => {
-            port::devip::stack::drain_debt_if_set();
-            port::devip::write(&mut chan, src.as_slice(), off)
-        }
-        DEV_MNT => port::devmnt::write(&mut chan, src.as_slice(), off),
+    let result = if chan.dev == DEV_CAP {
         // devcap's write carries a FORMATTED error variant (the donor's
-        // "invalid capability %s@%s") — translate inline and complete
-        // the syscall here: the common arm's `&'static str` funnel
-        // cannot land the dynamic message (the DEV_ROOT early-return
-        // precedent, sys_pread's shape).
-        DEV_CAP => {
-            // Streaming device — the offset is meaningless (the donor's
-            // capwrite ignores its vlong offset), like cons/devpipe.
-            let r = port::devcap::write(&mut chan, src.as_slice());
-            proc.fd_op_done(fd, chan);
-            return match r {
-                Ok(wrote) => wrote,
-                Err(port::devcap::CapErr::Static(msg)) => err(proc, msg),
-                Err(port::devcap::CapErr::InvalidCapability(msg)) => {
-                    err_dyn(proc, &String::from_utf8_lossy(&msg))
-                }
-            };
-        }
-        DEV_SSL => port::devssl::write(&mut chan, src.as_slice()),
-        // devsd (plan 13-01): the #S unit ctl takes `part`/`delpart`;
-        // `data` and the partitions take bytes at the offset.
-        DEV_SD => port::devsd::write(&mut chan, src.as_slice(), off),
-        DEV_MESH => port::mesh::write(&mut chan, src.as_slice()),
-        _ => Err("pwrite: unknown device"),
+        // "invalid capability %s@%s"), so its arm completes the syscall
+        // here; every other device rides port::namec::pwrite.
+        let r = port::devcap::write(&mut chan, src.as_slice());
+        proc.fd_op_done(fd, chan);
+        return match r {
+            Ok(wrote) => wrote,
+            Err(port::devcap::CapErr::Static(msg)) => err(proc, msg),
+            Err(port::devcap::CapErr::InvalidCapability(msg)) => {
+                err_dyn(proc, &String::from_utf8_lossy(&msg))
+            }
+        };
+    } else {
+        port::namec::pwrite(&mut chan, src.as_slice(), off)
     };
     proc.fd_op_done(fd, chan);
     match result {
@@ -2209,20 +2186,39 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     // The anonymous classes take no descriptor: a caller built for the
     // four-argument ABI leaves stack garbage in the fifth slot and is
     // refused here rather than read as one.
-    let ring_id = if class == Class::Ring {
+    let ring_id = if matches!(class, Class::Ring | Class::Gpu) {
         if fd < 0 {
             return err(proc, AttachError::BadArg.message());
         }
         let Some(chan) = proc.fd_op_ref(fd as u64) else {
-            return err(proc, "segattach: bad ring descriptor");
+            return err(proc, "segattach: bad file-backed descriptor");
         };
-        let id = chan.ring_segment();
+        // The blob fd must name the same context the class names: a
+        // `<ctx>/blob` chan's qid packs its context, so another context's
+        // blob is not mappable through this fd.
+        let blob_fd_ctx = (chan.dev == port::dat::DEV_GPU
+            && port::devgpu::qid_node(chan.qid.path) == port::devgpu::NODE_BLOB)
+            .then(|| port::devgpu::qid_ctx(chan.qid.path));
+        let chan_id = chan.ring_segment();
         proc.fd_op_done(fd as u64, chan);
+        // `gpu-blob-<ctx>-<slot>` names the context's blob by identity; a
+        // bare `gpu` falls back to the fd's last allocation.
+        let id = if class == Class::Gpu {
+            match port::attach::gpu_blob_class(&class_name) {
+                Some((ctx, slot)) if blob_fd_ctx == Some(ctx) => {
+                    port::devgpu::blob_segment(ctx, slot)
+                }
+                Some(_) => None,
+                None => chan_id,
+            }
+        } else {
+            chan_id
+        };
         let Some(id) = id else {
-            return err(proc, "segattach: descriptor is not a ring");
+            return err(proc, "segattach: descriptor names no file-backed segment");
         };
         if !port::attach::ring_alive(id) {
-            return err(proc, "segattach: ring segment is gone");
+            return err(proc, "segattach: segment is gone");
         }
         Some(id)
     } else {
@@ -3242,6 +3238,9 @@ mod tests {
             frame.ax
         }
         let (memory, shared) = (mock.base() + 96, mock.base() + 112);
+        mock.buf[128..132].copy_from_slice(b"gpu\0");
+        mock.buf[144..157].copy_from_slice(b"gpu-blob-1-1\0");
+        let (gpu, gpu_blob) = (mock.base() + 128, mock.base() + 144);
         let no_fd = -1i64 as u64;
         // The anonymous classes take fd == -1 and nothing else.
         assert_eq!(
@@ -3252,6 +3251,15 @@ mod tests {
             call(&mut mock, SEGATTACH, &[0, shared, 0x4000_0000, 0x5001, no_fd]),
             0x4000_0000
         );
+        // The gpu classes take a file-backed fd and nothing else: the
+        // anonymous slot is refused, and a fd that names no segment
+        // (stdio here) is refused by name.
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, gpu, 0x2000_0000, 0x1000, no_fd]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, gpu_blob, 0x2000_0000, 0x1000, no_fd]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(call(&mut mock, SEGATTACH, &[0, gpu, 0x2000_0000, 0x1000, 0]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "segattach: descriptor names no file-backed segment");
         for fd in [0u64, 0x5a5a_5a5a_0000_0000] {
             for class in [memory, shared] {
                 assert_eq!(

@@ -20,7 +20,9 @@
 
 use std::sync::{Arc, Mutex, Once};
 
-use crate::dat::{Chan, DEV_ENV, DEV_PROC, DEV_ROOT, OREAD, OWRITE};
+use crate::dat::{Chan, DEV_DRAW, DEV_ENV, DEV_PROC, DEV_ROOT, OREAD, ORDWR, OWRITE};
+#[cfg(dev_gpu)]
+use crate::dat::DEV_GPU;
 use crate::devenv::{self, EnvGroup};
 use crate::devroot;
 use crate::mcslock::{Lock, LockNode};
@@ -674,4 +676,69 @@ fn orclose_env_key_goes_at_the_last_close() {
     let g = group.lock(&n);
     assert!(g.get(b"rckey").is_none(), "the key is removed at the last close");
     assert!(g.vers() > vers, "the remove bumps the group vers");
+}
+
+// ---------------------------------------------------------------------------
+// The Phase 14 namec arms: `#i` (unconditional) and `#G` (dev_gpu) attach,
+// walk, open, read and close through the ONE dispatch the syscalls use.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn draw_attaches_walks_opens_reads_and_closes_through_namec() {
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let slash = slash();
+    let root = resolve(&pg, &slash, "#i").expect("#i attach");
+    assert_eq!(root.dev, DEV_DRAW);
+    let new = namec::walk_one(&root, b"new").expect("walk new");
+    let mut opened = namec::open_chan(&new, ORDWR).expect("open new");
+    let mut buf = [0u8; 32];
+    let n = namec::pread(&mut opened, &mut buf, 0).expect("read new");
+    let text = core::str::from_utf8(&buf[..n as usize]).expect("new text");
+    assert!(text.contains(" 4444"), "{text}");
+    namec::close_chan(&opened);
+}
+
+/// A 2D-only backend for the `#G` dispatch test: no Venus features, and
+/// a display-info reply so the ctl read answers.
+#[cfg(dev_gpu)]
+struct MockGpu;
+
+#[cfg(dev_gpu)]
+impl crate::devgpu::GpuBackend for MockGpu {
+    fn features(&self) -> u64 {
+        0
+    }
+    fn capset_info(
+        &mut self,
+        _index: u32,
+    ) -> crate::Result<Option<crate::devgpu::CapsetInfo>> {
+        Ok(None)
+    }
+    fn submit_control(&mut self, _packet: &[u8]) -> crate::Result<alloc::vec::Vec<u8>> {
+        let mut reply = alloc::vec![0u8; 24 + 16 * 24];
+        reply[0..4].copy_from_slice(&crate::devgpu::VIRTIO_GPU_RESP_OK_DISPLAY_INFO.to_le_bytes());
+        reply[24 + 8..24 + 12].copy_from_slice(&256u32.to_le_bytes());
+        reply[24 + 12..24 + 16].copy_from_slice(&256u32.to_le_bytes());
+        reply[24 + 16..24 + 20].copy_from_slice(&1u32.to_le_bytes());
+        Ok(reply)
+    }
+    fn fence_completed(&mut self, _ctx_id: u32, _fence_id: u64) -> crate::Result<bool> {
+        Ok(true)
+    }
+}
+
+#[cfg(dev_gpu)]
+#[test]
+fn gpu_attaches_walks_opens_reads_and_closes_through_namec() {
+    crate::devgpu::publish_live(alloc::boxed::Box::new(MockGpu)).expect("publish the mock");
+    let pg = Lock::new("pgrp-test", Pgrp::new());
+    let slash = slash();
+    let root = resolve(&pg, &slash, "#G").expect("#G attach");
+    assert_eq!(root.dev, DEV_GPU);
+    let clone = namec::walk_one(&root, b"clone").expect("walk clone");
+    let mut opened = namec::open_chan(&clone, OREAD).expect("open clone");
+    let mut buf = [0u8; 16];
+    let n = namec::pread(&mut opened, &mut buf, 0).expect("read clone");
+    assert_eq!(n, 2, "the first clone's context id and its newline");
+    namec::close_chan(&opened);
 }

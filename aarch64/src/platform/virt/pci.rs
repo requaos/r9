@@ -20,30 +20,30 @@ use crate::deviceutil::map_device_register;
 use crate::io::read_reg;
 use crate::vm;
 
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use core::cell::SyncUnsafeCell;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::mem::{VirtRange, PAGE_SIZE_4K};
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::mcslock::{IrqSpinLock, LockNode};
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::smp::LockRank;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::virtio::{self, CommonCfg, PciCfg, RingMem};
 #[cfg(dev_sd)]
 use port::virtio::BlkQueue;
 #[cfg(dev_ether)]
 use port::virtio::Ring;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use crate::io;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use crate::pagealloc;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use crate::param::KZERO;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use crate::vm::{Entry, RootPageTableType, VaMapping};
 
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
@@ -61,6 +61,10 @@ const VIRTIO_NET_TRANSITIONAL: u32 = 0x1000;
 /// refusal is the NIC's.
 const VIRTIO_BLK_TRANSITIONAL: u32 = 0x1001;
 const VIRTIO_BLK_MODERN: u32 = 0x1042;
+/// The transitional virtio-gpu device ID (refused: legacy port I/O) and
+/// the modern one this kernel binds (Phase 14, GFX-01/GFX-02).
+const VIRTIO_GPU_TRANSITIONAL: u32 = 0x1010;
+const VIRTIO_GPU_MODERN: u32 = 0x1050;
 /// INTA, the pin the standard boot's NIC raises.
 const INTA: u8 = 1;
 
@@ -69,6 +73,26 @@ const INTA: u8 = 1;
 /// the walk.
 fn is_blk_device(device: u32) -> bool {
     device == VIRTIO_BLK_TRANSITIONAL || device == VIRTIO_BLK_MODERN
+}
+
+/// Whether a virtio function at `device` is the GPU this kernel binds.
+fn is_gpu_device(device: u32) -> bool {
+    device == VIRTIO_GPU_MODERN
+}
+
+/// What the walk learned of the virtio-gpu device — the facts the GPU bind
+/// consumes (Phase 14, GFX-01/GFX-02).
+#[cfg(dev_gpu)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioGpuDiscovery {
+    /// The slot the device occupies on bus 0.
+    pub dev: u32,
+    pub device: u32,
+    pub rev: u8,
+    /// The decoded interrupt route (recorded even though the controlq
+    /// polls; the DTB line proves the device's INTx mapping).
+    pub spi: u32,
+    pub flags: u32,
 }
 
 /// The words for an interrupt route's flags cell, as the route lines
@@ -101,7 +125,7 @@ pub struct VirtioBlkDiscovery {
 }
 
 /// The disks this kernel binds — `#S`'s unit slots, in the walk's order.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 pub const MAX_BLK_DEVICES: usize = port::devsd::MAX_UNITS;
 
 /// One bus's ECAM span: (bus<<20) | (dev<<15) | (fn<<12) | reg.
@@ -191,6 +215,8 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
     let mut found: Option<(u32, u8)> = None;
     #[cfg(dev_sd)]
     let mut blk: [Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES] = [None; MAX_BLK_DEVICES];
+    #[cfg(dev_gpu)]
+    let mut gpu: Option<VirtioGpuDiscovery> = None;
     for dev in 0..max_dev {
         let cfg_off = (dev as usize) << 15;
         let id = read_reg(&ecam, cfg_off);
@@ -215,6 +241,33 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
             // The walk goes on: the disks may sit past the NIC, and the
             // first NIC is the one bound.
             found = found.or(Some((dev, rev)));
+            continue;
+        }
+        // A virtio-gpu device (Phase 14): the modern 1af4:1050 only.
+        if device == VIRTIO_GPU_TRANSITIONAL {
+            println!("pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rejected (transitional, modern-only)", vendor);
+            continue;
+        }
+        if device == VIRTIO_GPU_MODERN && rev == 0 {
+            println!("pci: virtio-gpu {:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)", vendor);
+            continue;
+        }
+        if is_gpu_device(device) {
+            println!("pci: virtio-gpu {vendor:04x}:{device:04x} at 00:{dev:02x}.0 rev {rev:02x}");
+            #[cfg(dev_gpu)]
+            {
+                let Some((spi, flags)) = decode_inta(dt, node, dev) else {
+                    println!(
+                        "pci: virtio-gpu at 00:{dev:02x}.0 is not bound without its interrupt route"
+                    );
+                    continue;
+                };
+                gpu = Some(VirtioGpuDiscovery { dev, device, rev, spi, flags });
+            }
+            #[cfg(not(dev_gpu))]
+            println!(
+                "pci: virtio-gpu at 00:{dev:02x}.0 is not bound: this kernel's profile declares no `gpu` device"
+            );
             continue;
         }
         // A virtio-blk disk (plan 13-01, STOR-14): found, routed and
@@ -259,6 +312,17 @@ pub fn discover_and_print(dt: &DeviceTree) -> Option<VirtioNetDiscovery> {
     #[cfg(dev_sd)]
     unsafe {
         *PCI_BLK_DISCOVERY.get() = Some((blk, ecam.clone()))
+    }
+    #[cfg(dev_gpu)]
+    if gpu.is_none() {
+        println!("pci: no virtio-gpu device found");
+    }
+    // SAFETY: publish-once — as the NIC's cell below.
+    #[cfg(dev_gpu)]
+    unsafe {
+        if gpu.is_some() {
+            *PCI_GPU_DISCOVERY.get() = Some((gpu.unwrap(), ecam.clone()));
+        }
     }
 
     let Some((dev, rev)) = found else {
@@ -305,6 +369,11 @@ static PCI_BLK_DISCOVERY: SyncUnsafeCell<
     Option<([Option<VirtioBlkDiscovery>; MAX_BLK_DEVICES], VirtRange)>,
 > = SyncUnsafeCell::new(None);
 
+/// The virtio-gpu device the walk found, + the ECAM mapping (Phase 14).
+#[cfg(dev_gpu)]
+static PCI_GPU_DISCOVERY: SyncUnsafeCell<Option<(VirtioGpuDiscovery, VirtRange)>> =
+    SyncUnsafeCell::new(None);
+
 /// The bound device's GIC INTID (0 = unbound).  trap.rs's dispatch guard
 /// keys on this — zero hardcoded interrupt numbers (NETDRV-01).
 #[cfg(dev_ether)]
@@ -319,17 +388,17 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
     IrqSpinLock::new("virtio_net", LockRank::NetIrq, None);
 
 // PCI config-space offsets beyond the discovery set.
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 const PCI_OFF_COMMAND: usize = 0x04;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 const PCI_OFF_BAR4: usize = 0x20;
 /// PCI_COMMAND bits: Memory Space (1) and Bus Master (2) — both explicit:
 /// qemu's modern virtio path never auto-enables bus-master (the legacy
 /// I/O-port status-write hack does not exist on this path), and without
 /// it DMA silently does nothing (Pitfall N3's silent dead zone).
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 const PCI_COMMAND_MASTER: u16 = 1 << 2;
 
 /// One 4 KiB page per RX buffer (12-byte header + 1514 max frame fits
@@ -357,13 +426,13 @@ const RX_INGRESS_CAP: usize = 2048;
 
 /// The PciCfg seam over the mapped bus-0 ECAM window: the device's 4 KiB
 /// config space sits at base = dev<<15.
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 struct EcamCfg {
     range: VirtRange,
     base: usize,
 }
 
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 impl PciCfg for EcamCfg {
     fn len(&self) -> usize {
         4096
@@ -379,12 +448,12 @@ impl PciCfg for EcamCfg {
 /// The CommonCfg seam over a mapped BAR region — the RegBlock idiom
 /// (typed-offset volatile access through the io.rs widths) kept local so
 /// regblock.rs stays untouched this plan.
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 struct Regs {
     range: VirtRange,
 }
 
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 impl CommonCfg for Regs {
     fn read8(&self, off: usize) -> u8 {
         io::read_reg8(&self.range, off)
@@ -410,12 +479,12 @@ impl CommonCfg for Regs {
 /// (KZERO+PA) or the BAR's notify window.  fence() keeps the trait's
 /// default (core's fence: dmb ish / dmb ishld on aarch64, the
 /// RESEARCH-verified codegen).
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 struct VolatileMem {
     range: VirtRange,
 }
 
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 impl RingMem for VolatileMem {
     fn read_u16(&self, off: usize) -> u16 {
         io::read_reg16(&self.range, off)
@@ -497,7 +566,7 @@ pub fn virtio_irq_intid() -> u32 {
 /// The low nibble of the mask is flags (bit 3 prefetchable, bits 2:1
 /// type); size = !(mask & !0xF) + 1 (T-07-09: the sizing write is always
 /// restored).
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 fn size_bar64(ecam: &VirtRange, cfg: usize, bar_off: usize) -> (u64, u64) {
     let orig_lo = read_reg(ecam, cfg + bar_off);
     let orig_hi = read_reg(ecam, cfg + bar_off + 4);
@@ -519,7 +588,7 @@ fn size_bar64(ecam: &VirtRange, cfg: usize, bar_off: usize) -> (u64, u64) {
 /// PCI tuple (3 child + 2 parent + 2 size cells on the committed DTBs)
 /// is walked directly from the property bytes.  The 64-bit space is
 /// selected by the child phys.hi space bits (bits 25:24 == 0b11).
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 fn mmio64_window(dt: &DeviceTree, node: port::fdt::Node) -> Option<(u64, u64)> {
     let cells_of = |n: &port::fdt::Node, name: &str, default: usize| {
         dt.property(n, name)
@@ -562,7 +631,7 @@ fn mmio64_window(dt: &DeviceTree, node: port::fdt::Node) -> Option<(u64, u64)> {
 /// Returns (physical address, mapped range).  The mapping is permanent
 /// this era (no unmap path), so dropping the returned range handle is
 /// safe — the page stays mapped and driver-owned.
-#[cfg(any(dev_ether, dev_sd))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu))]
 fn alloc_ring_page(id: &str) -> port::Result<(u64, VirtRange)> {
     let pa = pagealloc::allocate_physpage().map_err(|_| "virtio: pagealloc exhausted")?;
     let physrange = PhysRange::with_pa_len(pa, PAGE_SIZE_4K);
@@ -671,7 +740,7 @@ pub fn bind_virtio_net(dt: &DeviceTree) {
 /// bind path enforces `bar == 4` for all four caps itself (x86_64 takes
 /// the BAR from the caps, so that check has no counterpart there).
 /// Pure: host-testable beside the bind path.
-#[cfg(any(test, dev_ether))]
+#[cfg(any(test, dev_ether, dev_gpu))]
 fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < 8 {
@@ -691,7 +760,7 @@ fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<(
 /// configuration's extent comes back for the caller's own minimum.  The
 /// NIC's bind and the disks' (plan 13-01) both call it, so each of these
 /// bounds is written once.  Pure: host-testable beside the bind path.
-#[cfg(any(test, dev_ether, dev_sd))]
+#[cfg(any(test, dev_ether, dev_sd, dev_gpu))]
 fn cap_extents_hold(
     caps: &port::virtio::Caps,
     bar_size: u64,
@@ -1258,7 +1327,7 @@ pub fn virtio_net_irq() {
 /// refused: nothing could promise that its writes persist, and `#S` is
 /// where this kernel keeps what must survive a kill.  Pure: pinned beside
 /// the bind.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool> {
     if negotiated.has(port::virtio::VIRTIO_BLK_F_CONFIG_WCE) {
         Ok(false)
@@ -1275,7 +1344,7 @@ fn blk_cache_policy(negotiated: &port::virtio::FeatureMask) -> port::Result<bool
 /// the device configuration held to `need` bytes: virtio_blk.h's capacity
 /// is a le64 (8), and the write-back byte the bind clears sits at offset
 /// 32 (33 with CONFIG_WCE).  Pure: pinned beside the NIC's.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < need {
@@ -1290,7 +1359,7 @@ fn check_blk_cap_extents(caps: &port::virtio::Caps, bar_size: u64, need: u32) ->
 /// notify_off within the notify cap) must land inside the cap's declared
 /// length — a device advertising a short notify region faults at the
 /// first notify.  Pure: pinned beside the bind.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
     notify_off + 2 <= notify_len as usize
 }
@@ -1298,7 +1367,7 @@ fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
 /// How far apart the disks' BAR4s sit in the DTB's 64-bit MMIO window,
 /// and how far the first sits past the NIC's own (the window's base): one
 /// 64 KiB step a disk, the first free one.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 const BLK_BAR_STRIDE: u64 = 64 << 10;
 
 /// The BAR4 the bind gives disk `n` of the walk: the window's base plus
@@ -1307,7 +1376,7 @@ const BLK_BAR_STRIDE: u64 = 64 << 10;
 /// aligned to, a BAR that runs past the window's end, or a step past a
 /// u64.  The disk is then not bound, loudly.  Pure: pinned beside the
 /// bind.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64> {
     if bar_size == 0 || bar_size > BLK_BAR_STRIDE {
         return None;
@@ -1320,7 +1389,7 @@ fn blk_bar_at(win_base: u64, win_size: u64, n: u64, bar_size: u64) -> Option<u64
 /// Which unit's disk raises `intid`: the bind published each bound
 /// disk's INTID (0 = no disk at that unit).  Pure: pinned beside the
 /// handler.
-#[cfg(any(test, dev_sd))]
+#[cfg(any(test, dev_sd, dev_gpu))]
 fn blk_unit_for_intid(intids: &[u32; MAX_BLK_DEVICES], intid: u32) -> Option<usize> {
     intids.iter().position(|&mine| mine != 0 && mine == intid)
 }
@@ -1862,6 +1931,263 @@ pub fn virtio_blk_irq(intid: u32) {
     if let Some(ok) = verdict {
         port::devsd::completed(unit, ok);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The virtio-gpu bind (Phase 14, GFX-01/GFX-02) — the blk bind's arc
+// without an interrupt: one synchronous controlq (NO_INTERRUPT; the issue
+// path polls), the modern 1af4:1050 device, the Venus bits when the host
+// offers them, and the 2D scanout resource devdraw's `#i` flushes.
+// ---------------------------------------------------------------------------
+
+#[cfg(dev_gpu)]
+const GPU_SCANOUT_WIDTH: u32 = 256;
+#[cfg(dev_gpu)]
+const GPU_SCANOUT_HEIGHT: u32 = 256;
+#[cfg(dev_gpu)]
+const GPU_REQUEST_PAGES: usize = (port::devgpu::MAX_SUBMIT_BYTES + 32).div_ceil(4096);
+/// The GPU's BAR4 slot past the 64-bit window's base: clear of the NIC
+/// and of the four disks' 64 KiB steps.
+#[cfg(dev_gpu)]
+const GPU_BAR_OFFSET: u64 = 16 << 20;
+
+/// The GPU's BAR4 address in the DTB's 64-bit window.
+#[cfg(dev_gpu)]
+fn gpu_bar_at(win_base: u64, win_size: u64, bar_size: u64) -> Option<u64> {
+    if bar_size == 0 {
+        return None;
+    }
+    let at = win_base.checked_add(GPU_BAR_OFFSET)?;
+    let inside = at.checked_add(bar_size)? <= win_base.checked_add(win_size)?;
+    (inside && at % bar_size == 0).then_some(at)
+}
+
+#[cfg(dev_gpu)]
+struct GpuDmaPages {
+    pages: alloc::vec::Vec<(u64, VirtRange)>,
+    entries: alloc::vec::Vec<(u64, u32)>,
+    len: usize,
+}
+
+#[cfg(dev_gpu)]
+impl GpuDmaPages {
+    fn new(pages: alloc::vec::Vec<(u64, VirtRange)>) -> GpuDmaPages {
+        let entries = pages.iter().map(|&(pa, _)| (pa, PAGE_SIZE_4K as u32)).collect();
+        GpuDmaPages { len: pages.len() * PAGE_SIZE_4K, pages, entries }
+    }
+}
+
+#[cfg(dev_gpu)]
+impl port::virtio::GpuDma for GpuDmaPages {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn write_bytes(&self, offset: usize, bytes: &[u8]) {
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let o = offset + at;
+            let page = o / PAGE_SIZE_4K;
+            let within = o % PAGE_SIZE_4K;
+            let n = core::cmp::min(PAGE_SIZE_4K - within, bytes.len() - at);
+            let va = self.pages[page].1.start() + within;
+            // SAFETY: the page is one of the bind's mapped pagealloc
+            // frames; `within + n` stays inside its 4 KiB span.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes[at..at + n].as_ptr(), va as *mut u8, n)
+            };
+            at += n;
+        }
+    }
+
+    fn read_bytes(&self, offset: usize, out: &mut [u8]) {
+        let mut at = 0usize;
+        while at < out.len() {
+            let o = offset + at;
+            let page = o / PAGE_SIZE_4K;
+            let within = o % PAGE_SIZE_4K;
+            let n = core::cmp::min(PAGE_SIZE_4K - within, out.len() - at);
+            let va = self.pages[page].1.start() + within;
+            // SAFETY: as write_bytes; the copy reads the bind's frame.
+            unsafe {
+                core::ptr::copy_nonoverlapping(va as *const u8, out[at..at + n].as_mut_ptr(), n)
+            };
+            at += n;
+        }
+    }
+
+    fn entries(&self) -> &[(u64, u32)] {
+        &self.entries
+    }
+}
+
+#[cfg(dev_gpu)]
+fn alloc_gpu_pages(n: usize, id: &str) -> port::Result<alloc::vec::Vec<(u64, VirtRange)>> {
+    let mut pages = alloc::vec::Vec::with_capacity(n);
+    for _ in 0..n {
+        pages.push(alloc_ring_page(id)?);
+    }
+    Ok(pages)
+}
+
+/// Bind the walk's virtio-gpu device (main9's pre-unmask window).
+#[cfg(dev_gpu)]
+pub fn bind_virtio_gpu(dt: &DeviceTree) {
+    if let Err(msg) = bind_gpu_inner(dt) {
+        println!("virtio-gpu: bind failed: {msg}");
+    }
+}
+
+#[cfg(dev_gpu)]
+fn bind_gpu_inner(dt: &DeviceTree) -> port::Result<()> {
+    // SAFETY: the discovery cell's publish-once discipline (written once
+    // by discover_and_print, earlier in this same boot context).
+    let found = unsafe { &*PCI_GPU_DISCOVERY.get() };
+    let Some((g, ecam)) = found.as_ref() else {
+        println!("virtio-gpu: no device in discovery — not bound");
+        return Ok(());
+    };
+    let node = dt
+        .find_device_type("pci")
+        .next()
+        .or_else(|| dt.find_compatible("pci-host-ecam-generic").next())
+        .ok_or("no pci node in dtb")?;
+    let (win_base, win_size) =
+        mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
+
+    let cfg = (g.dev as usize) << 15;
+    let (bar_size, _bar_orig) = size_bar64(ecam, cfg, PCI_OFF_BAR4);
+    if bar_size == 0 || bar_size > (16 << 20) {
+        return Err("bar4 size implausible (device fault)");
+    }
+    let bar_pa = gpu_bar_at(win_base, win_size, bar_size)
+        .ok_or("no address for the gpu's bar4 in the 64-bit mmio window")?;
+    let cmd = io::read_reg16(ecam, cfg + PCI_OFF_COMMAND);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+    io::write_reg(ecam, cfg + PCI_OFF_BAR4, bar_pa as u32);
+    io::write_reg(ecam, cfg + PCI_OFF_BAR4 + 4, (bar_pa >> 32) as u32);
+    io::write_reg16(ecam, cfg + PCI_OFF_COMMAND, cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    let rb = (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4 + 4)) << 32)
+        | (u64::from(read_reg(ecam, cfg + PCI_OFF_BAR4)) & !0xF);
+    println!("pci: gpu bar4 pa {bar_pa:#x} size {bar_size:#x} readback {rb:#x}");
+    if rb != bar_pa {
+        return Err("bar4 readback mismatch");
+    }
+    let bar_phys = PhysRange::with_pa_len(PhysAddr::new(bar_pa), bar_size as usize);
+    let bar4 = match map_device_register("virtgpubar4", bar_phys, vm::PageSize::Page4K) {
+        Ok(vr) => vr,
+        Err(msg) => {
+            println!("virtio-gpu: can't map bar4 {msg:?}");
+            return Err("bar4 map failed");
+        }
+    };
+    let ecam_cfg = EcamCfg { range: ecam.clone(), base: cfg };
+    let caps = virtio::Caps::parse(&ecam_cfg)?;
+    let _device = cap_extents_hold(&caps, bar_size)?;
+    for t in [caps.common, caps.notify, caps.isr] {
+        if t.bar != 4 {
+            return Err("virtio: capability outside bar4 (unsupported)");
+        }
+    }
+    println!(
+        "pci: gpu caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} mult {}",
+        caps.common.offset,
+        caps.common.length,
+        caps.notify.offset,
+        caps.isr.offset,
+        caps.notify_off_multiplier
+    );
+
+    let at = |off: u32, len: u32| VirtRange::with_len(bar4.start() + off as usize, len as usize);
+    let common = Regs { range: at(caps.common.offset, caps.common.length) };
+    let notify = VolatileMem { range: at(caps.notify.offset, caps.notify.length) };
+
+    let negotiated = virtio::negotiate_gpu(&common)?;
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 0);
+    let offered_lo = common.read32(virtio::CFG_DEVICE_FEATURE);
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 1);
+    let offered_hi = common.read32(virtio::CFG_DEVICE_FEATURE);
+    let offered = (u64::from(offered_hi) << 32) | u64::from(offered_lo);
+    let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
+    println!(
+        "virtio-gpu: 1af4:{:04x} features offered {offered:#x} negotiated {neg:#x} venus {}",
+        g.device,
+        if negotiated.venus() { "on" } else { "off (2D scanout)" }
+    );
+
+    let qsize = virtio::queue_size(&common, virtio::VIRTIO_GPU_QUEUE_CONTROL);
+    if qsize == 0 {
+        return Err("virtio: controlq absent (queue_size 0)");
+    }
+    if GPU_REQUEST_PAGES as u16 + 1 > qsize {
+        return Err("virtio: controlq too small for the request buffer");
+    }
+    let (desc_pa, desc_vr) = alloc_ring_page("virtgpudesc")?;
+    let (avail_pa, avail_vr) = alloc_ring_page("virtgpuavail")?;
+    let (used_pa, used_vr) = alloc_ring_page("virtgpuused")?;
+    let (rsp_pa, rsp_vr) = alloc_ring_page("virtgpursp")?;
+    let mut request = alloc::vec::Vec::with_capacity(GPU_REQUEST_PAGES);
+    for _ in 0..GPU_REQUEST_PAGES {
+        let (pa, vr) = alloc_ring_page("virtgpureq")?;
+        request.push((VolatileMem { range: vr }, pa));
+    }
+    let queue = port::virtio::GpuQueue::new(
+        VolatileMem { range: desc_vr },
+        VolatileMem { range: avail_vr },
+        VolatileMem { range: used_vr },
+        request,
+        VolatileMem { range: rsp_vr },
+        rsp_pa,
+        port::virtio::GPU_RESPONSE_CAP,
+        qsize,
+    )?;
+    virtio::set_queue_addresses(
+        &common,
+        virtio::VIRTIO_GPU_QUEUE_CONTROL,
+        desc_pa,
+        avail_pa,
+        used_pa,
+    );
+    let notify_off = usize::from(virtio::queue_notify_off(&common, virtio::VIRTIO_GPU_QUEUE_CONTROL))
+        * caps.notify_off_multiplier as usize;
+    if !notify_reachable(notify_off, caps.notify.length) {
+        return Err("virtio: notify offset beyond the notify capability (device fault)");
+    }
+    virtio::enable_queue(&common, virtio::VIRTIO_GPU_QUEUE_CONTROL);
+    virtio::set_driver_ok(&common);
+    println!(
+        "virtio-gpu: controlq 0 of {} entries up, ring at {desc_pa:#x} {avail_pa:#x} {used_pa:#x}",
+        queue.qsize()
+    );
+
+    let fb_pages = alloc_gpu_pages(
+        (GPU_SCANOUT_WIDTH as usize * GPU_SCANOUT_HEIGHT as usize * 4).div_ceil(PAGE_SIZE_4K),
+        "virtgpufb",
+    )?;
+    let mut backend = port::virtio::VirtioGpuBackend::new(
+        queue,
+        notify,
+        notify_off,
+        neg,
+        GpuDmaPages::new(fb_pages),
+        GPU_SCANOUT_WIDTH,
+        GPU_SCANOUT_HEIGHT,
+    );
+    match backend.bind_scanout() {
+        Ok(()) => println!(
+            "virtio-gpu: 2D scanout {}x{} bound (resource {})",
+            GPU_SCANOUT_WIDTH,
+            GPU_SCANOUT_HEIGHT,
+            port::devgpu::GpuBackend::scanout_resource(&backend).unwrap_or(0)
+        ),
+        Err(msg) => println!("virtio-gpu: 2D scanout not bound: {msg}"),
+    }
+    port::devgpu::publish_live(alloc::boxed::Box::new(backend))?;
+    println!(
+        "virtio-gpu: live backend published (#G {}, #i scanout)",
+        if negotiated.venus() { "venus" } else { "2d" }
+    );
+    Ok(())
 }
 
 #[cfg(test)]

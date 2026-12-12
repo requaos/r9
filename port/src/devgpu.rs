@@ -8,9 +8,11 @@
 //! verbs to `<ctx>/fence`.
 //!
 //! The hardware side is a [`GpuBackend`] seam.  The host tests drive the
-//! whole state machine through an in-memory mock, so this module carries
-//! no dependency on `port/src/virtio.rs` and no arch PCI plumbing.  The
-//! real backend arrives with the phase-14 PCI/BAR follow-up.
+//! whole state machine through an in-memory mock; the live path is
+//! `virtio::VirtioGpuBackend` (the synchronous controlq over split
+//! virtqueue 0) published by the arch PCI bind, with `devdraw`'s 2D
+//! scanout when the host offers no Venus feature bits.  [`publish_live`]
+//! installs it as `#G` and hooks `#i`'s flush.
 //!
 //! The qid path is the roadmap's formula,
 //! `((ctx_id & 0x00FF_FFFF) << 8) | (node_type & 0xFF)`, and the kernel
@@ -30,16 +32,15 @@ use alloc::vec::Vec;
 use crate::Result;
 use crate::chan::EXT_OBINARY;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
 use crate::migration_wire::{
     GRES_FLAG_3D_PIPE, GRES_FLAG_BLOB, GRES_FLAG_HOST_VISIBLE, GRES_FLAG_MUTABLE_VRAM,
     GRES_FLAG_RIO_SURFACE, GRES_FLAG_VENTI_SCORE, GpuResourceDesc, GpuStateHeader,
     MAX_GPU_RESOURCES,
 };
 
-/// The device-table index this core will take when namec's `#G` arm is
-/// wired by the phase-14 follow-up.  Defined here because the only
-/// existing file this plan edits in `port/src` is `lib.rs`.
-pub const DEV_GPU: usize = 14;
+/// The device-table index this core takes in namec's `#G` arm.
+pub use crate::dat::DEV_GPU;
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -99,9 +100,19 @@ impl GpuFeatures {
         self.0
     }
 
+    /// A word as the device offered it (the 2D fallback path).
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// Whether one feature bit is present.
     pub const fn has(self, bit: u32) -> bool {
         self.0 & (1 << bit) != 0
+    }
+
+    /// Whether every Venus bit this core needs is present.
+    pub const fn venus(self) -> bool {
+        self.0 & REQUIRED_FEATURES == REQUIRED_FEATURES
     }
 }
 
@@ -174,6 +185,10 @@ pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 pub const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
+
+/// `VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM`: the byte order of a Plan 9
+/// `0xRRGGBBAA` word in memory on the little-endian targets (A, B, G, R).
+pub const VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM: u32 = 121;
 
 pub const VIRTIO_GPU_BLOB_MEM_GUEST: u32 = 1;
 pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 2;
@@ -449,10 +464,13 @@ pub fn encode_transfer_to_host_2d(
     rect: GpuRect,
 ) -> Vec<u8> {
     let mut buf = packet(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, ctx_id, 0);
+    // The 2D form is hdr, the rect, the resource offset, then the id
+    // (virtio_gpu.h's struct virtio_gpu_transfer_to_host_2d — no box; the
+    // box is virglrenderer's internal shape).
+    put_rect(&mut buf, rect);
     put_u64(&mut buf, offset);
     put_u32(&mut buf, resource_id);
     put_u32(&mut buf, 0);
-    put_rect(&mut buf, rect);
     buf
 }
 
@@ -467,13 +485,13 @@ pub fn decode_transfer_to_host_2d(buf: &[u8]) -> Result<(CtrlHdr, u64, u32, GpuR
     }
     Ok((
         hdr,
-        u64::from_le_bytes(buf[24..32].try_into().expect("8")),
-        u32::from_le_bytes(buf[32..36].try_into().expect("4")),
+        u64::from_le_bytes(buf[40..48].try_into().expect("8")),
+        u32::from_le_bytes(buf[48..52].try_into().expect("4")),
         GpuRect::new(
-            u32::from_le_bytes(buf[40..44].try_into().expect("4")),
-            u32::from_le_bytes(buf[44..48].try_into().expect("4")),
-            u32::from_le_bytes(buf[48..52].try_into().expect("4")),
-            u32::from_le_bytes(buf[52..56].try_into().expect("4")),
+            u32::from_le_bytes(buf[24..28].try_into().expect("4")),
+            u32::from_le_bytes(buf[28..32].try_into().expect("4")),
+            u32::from_le_bytes(buf[32..36].try_into().expect("4")),
+            u32::from_le_bytes(buf[36..40].try_into().expect("4")),
         ),
     ))
 }
@@ -506,6 +524,163 @@ pub fn decode_resource_flush(buf: &[u8]) -> Result<(CtrlHdr, u32, GpuRect)> {
             u32::from_le_bytes(buf[36..40].try_into().expect("4")),
         ),
     ))
+}
+
+/// `RESOURCE_CREATE_2D`: a scanout or staging surface of `format`,
+/// `width × height`.
+pub fn encode_resource_create_2d(
+    ctx_id: u32,
+    resource_id: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, ctx_id, 0);
+    put_u32(&mut buf, resource_id);
+    put_u32(&mut buf, format);
+    put_u32(&mut buf, width);
+    put_u32(&mut buf, height);
+    buf
+}
+
+/// One `RESOURCE_CREATE_2D` request (also the mock backend's decoder).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Create2d {
+    pub ctx_id: u32,
+    pub resource_id: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decode `RESOURCE_CREATE_2D`.
+pub fn decode_resource_create_2d(buf: &[u8]) -> Result<Create2d> {
+    let hdr = decode_ctrl_hdr(buf)?;
+    if hdr.typ != VIRTIO_GPU_CMD_RESOURCE_CREATE_2D {
+        return Err("devgpu: not a RESOURCE_CREATE_2D");
+    }
+    if buf.len() < CTRL_HDR_LEN + 16 {
+        return Err("devgpu: short RESOURCE_CREATE_2D");
+    }
+    Ok(Create2d {
+        ctx_id: hdr.ctx_id,
+        resource_id: u32::from_le_bytes(buf[24..28].try_into().expect("4")),
+        format: u32::from_le_bytes(buf[28..32].try_into().expect("4")),
+        width: u32::from_le_bytes(buf[32..36].try_into().expect("4")),
+        height: u32::from_le_bytes(buf[36..40].try_into().expect("4")),
+    })
+}
+
+/// `RESOURCE_ATTACH_BACKING`: the guest pages a 2D resource DMA-reads.
+pub fn encode_resource_attach_backing(
+    ctx_id: u32,
+    resource_id: u32,
+    entries: &[(u64, u32)],
+) -> Result<Vec<u8>> {
+    if entries.is_empty() || entries.len() > u32::MAX as usize {
+        return Err("devgpu: attach backing needs 1..=u32::MAX entries");
+    }
+    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, ctx_id, 0);
+    put_u32(&mut buf, resource_id);
+    put_u32(&mut buf, entries.len() as u32);
+    for &(addr, length) in entries {
+        put_u64(&mut buf, addr);
+        put_u32(&mut buf, length);
+        put_u32(&mut buf, 0);
+    }
+    Ok(buf)
+}
+
+/// One `RESOURCE_ATTACH_BACKING` request: the resource and its guest
+/// pages.
+pub struct AttachBacking {
+    pub ctx_id: u32,
+    pub resource_id: u32,
+    pub entries: Vec<(u64, u32)>,
+}
+
+/// Decode `RESOURCE_ATTACH_BACKING` (the resource id, the entries).
+pub fn decode_resource_attach_backing(buf: &[u8]) -> Result<AttachBacking> {
+    let hdr = decode_ctrl_hdr(buf)?;
+    if hdr.typ != VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING {
+        return Err("devgpu: not a RESOURCE_ATTACH_BACKING");
+    }
+    if buf.len() < CTRL_HDR_LEN + 8 {
+        return Err("devgpu: short RESOURCE_ATTACH_BACKING");
+    }
+    let resource = u32::from_le_bytes(buf[24..28].try_into().expect("4"));
+    let count = u32::from_le_bytes(buf[28..32].try_into().expect("4")) as usize;
+    let need = CTRL_HDR_LEN + 8 + count * 16;
+    if count == 0 || buf.len() < need {
+        return Err("devgpu: bad RESOURCE_ATTACH_BACKING entry count");
+    }
+    let mut entries = Vec::with_capacity(count);
+    for n in 0..count {
+        let at = CTRL_HDR_LEN + 8 + n * 16;
+        entries.push((
+            u64::from_le_bytes(buf[at..at + 8].try_into().expect("8")),
+            u32::from_le_bytes(buf[at + 8..at + 12].try_into().expect("4")),
+        ));
+    }
+    Ok(AttachBacking { ctx_id: hdr.ctx_id, resource_id: resource, entries })
+}
+
+/// `RESOURCE_DETACH_BACKING`.
+pub fn encode_resource_detach_backing(ctx_id: u32, resource_id: u32) -> Vec<u8> {
+    let mut buf = packet(VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, ctx_id, 0);
+    put_u32(&mut buf, resource_id);
+    put_u32(&mut buf, 0);
+    buf
+}
+
+/// `SET_SCANOUT`: bind `resource_id` to scanout `scanout_id`.
+pub fn encode_set_scanout(
+    ctx_id: u32,
+    rect: GpuRect,
+    scanout_id: u32,
+    resource_id: u32,
+) -> Vec<u8> {
+    let mut buf = packet(VIRTIO_GPU_CMD_SET_SCANOUT, ctx_id, 0);
+    put_rect(&mut buf, rect);
+    put_u32(&mut buf, scanout_id);
+    put_u32(&mut buf, resource_id);
+    buf
+}
+
+/// Decode `SET_SCANOUT`.
+pub fn decode_set_scanout(buf: &[u8]) -> Result<(CtrlHdr, GpuRect, u32, u32)> {
+    let hdr = decode_ctrl_hdr(buf)?;
+    if hdr.typ != VIRTIO_GPU_CMD_SET_SCANOUT {
+        return Err("devgpu: not a SET_SCANOUT");
+    }
+    if buf.len() < CTRL_HDR_LEN + 24 {
+        return Err("devgpu: short SET_SCANOUT");
+    }
+    Ok((
+        hdr,
+        GpuRect::new(
+            u32::from_le_bytes(buf[24..28].try_into().expect("4")),
+            u32::from_le_bytes(buf[28..32].try_into().expect("4")),
+            u32::from_le_bytes(buf[32..36].try_into().expect("4")),
+            u32::from_le_bytes(buf[36..40].try_into().expect("4")),
+        ),
+        u32::from_le_bytes(buf[40..44].try_into().expect("4")),
+        u32::from_le_bytes(buf[44..48].try_into().expect("4")),
+    ))
+}
+
+/// The named words a control response's error type maps to.
+pub fn response_error(typ: u32) -> Result<()> {
+    match typ {
+        VIRTIO_GPU_RESP_OK_NODATA
+        | VIRTIO_GPU_RESP_OK_DISPLAY_INFO
+        | VIRTIO_GPU_RESP_OK_CAPSET_INFO => Ok(()),
+        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY => Err("devgpu: device out of memory"),
+        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID => Err("devgpu: invalid resource id"),
+        VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID => Err("devgpu: invalid context id"),
+        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER => Err("devgpu: invalid parameter"),
+        _ => Err("devgpu: device reported an unspecified error"),
+    }
 }
 
 /// `GET_DISPLAY_INFO` (header only).
@@ -589,6 +764,11 @@ pub trait GpuBackend {
     fn submit_control(&mut self, packet: &[u8]) -> Result<Vec<u8>>;
     /// Whether a submitted fence has retired.
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool>;
+    /// Whether [`host_blit`](Self::host_blit) keeps the copy in host
+    /// VRAM (the GFX-04 device half).
+    fn supports_host_blit(&self) -> bool {
+        false
+    }
     /// A host-to-host VRAM copy (the GFX-04 bridge's device half).
     fn host_blit(
         &mut self,
@@ -599,6 +779,31 @@ pub trait GpuBackend {
         _dst_rect: GpuRect,
     ) -> Result<()> {
         Err("devgpu: host blit unsupported")
+    }
+    /// `GET_DISPLAY_INFO`: the device's 16 scanout modes.  The default
+    /// posts the kernel-built packet and decodes the reply, so every
+    /// backend answers it.
+    fn display_info(&mut self) -> Result<Vec<DisplayMode>> {
+        let reply = self.submit_control(&encode_get_display_info(0))?;
+        decode_display_info_resp(&reply)
+    }
+    /// Copy a `Framebuffer2D` to the bound 2D scanout and flush it.  The
+    /// 2D fallback backend implements this; a Venus-only backend leaves
+    /// the refusal.
+    fn scanout_flush(&mut self, _fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
+        Err("devgpu: no 2D scanout")
+    }
+    /// Whether this device's host blit runs in host VRAM (Venus offered).
+    fn venus(&self) -> bool {
+        self.features() & REQUIRED_FEATURES == REQUIRED_FEATURES
+    }
+    /// The 2D scanout's size, when the backend flushed one.
+    fn scanout_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// The 2D scanout resource id, when the backend bound one.
+    fn scanout_resource(&self) -> Option<u32> {
+        None
     }
 }
 
@@ -615,6 +820,9 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
         (**self).fence_completed(ctx_id, fence_id)
     }
+    fn supports_host_blit(&self) -> bool {
+        (**self).supports_host_blit()
+    }
     fn host_blit(
         &mut self,
         ctx_id: u32,
@@ -624,6 +832,21 @@ impl<T: GpuBackend + ?Sized> GpuBackend for alloc::boxed::Box<T> {
         dst_rect: GpuRect,
     ) -> Result<()> {
         (**self).host_blit(ctx_id, src, dst, src_rect, dst_rect)
+    }
+    fn display_info(&mut self) -> Result<Vec<DisplayMode>> {
+        (**self).display_info()
+    }
+    fn scanout_flush(&mut self, fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
+        (**self).scanout_flush(fb)
+    }
+    fn venus(&self) -> bool {
+        (**self).venus()
+    }
+    fn scanout_size(&self) -> Option<(u32, u32)> {
+        (**self).scanout_size()
+    }
+    fn scanout_resource(&self) -> Option<u32> {
+        (**self).scanout_resource()
     }
 }
 
@@ -659,6 +882,10 @@ pub struct BlobInfo {
     pub slot_id: u32,
     pub size: u64,
     pub usage: BlobUsage,
+    /// The shared segment the blob's guest pages live in: the fd names
+    /// it, and `segattach "gpu-blob-…"` maps it.  None when the arch has
+    /// no ring hooks (host tests) or the blob is device-local.
+    pub segment: Option<crate::attach::SharedId>,
 }
 
 impl BlobInfo {
@@ -980,6 +1207,11 @@ pub struct GpuDevice<B: GpuBackend> {
     backend: B,
     features: GpuFeatures,
     capset: CapsetInfo,
+    /// Whether the device offers Venus (VIRGL + BLOB + CONTEXT_INIT and
+    /// capset 4).  A software `virtio-gpu-pci` offers none: the tree then
+    /// serves clone/ctl/fence and refuses Venus-only nodes, and `#i`'s 2D
+    /// scanout carries the drawing.
+    venus: bool,
     contexts: BTreeMap<u32, Context>,
     next_ctx_id: u32,
     next_resource_id: u32,
@@ -995,6 +1227,7 @@ impl<B: GpuBackend> GpuDevice<B> {
             backend,
             features,
             capset,
+            venus: true,
             contexts: BTreeMap::new(),
             next_ctx_id: 1,
             next_resource_id: 1,
@@ -1002,8 +1235,30 @@ impl<B: GpuBackend> GpuDevice<B> {
         })
     }
 
+    /// The 2D fallback: accept the device's feature word as offered and
+    /// serve the control tree without Venus.  `clone` makes a local
+    /// context (no `CTX_CREATE`), `cmd` and `blob` refuse, `ctl` reports
+    /// the scanout, and `fence` still answers.
+    pub fn new_2d(backend: B) -> Self {
+        let features = GpuFeatures::from_raw(backend.features());
+        Self {
+            backend,
+            features,
+            capset: CapsetInfo { index: 0, capset_id: 0, max_version: 0, max_size: 0 },
+            venus: false,
+            contexts: BTreeMap::new(),
+            next_ctx_id: 1,
+            next_resource_id: 1,
+            next_slot_id: 1,
+        }
+    }
+
     pub fn features(&self) -> GpuFeatures {
         self.features
+    }
+
+    pub fn venus(&self) -> bool {
+        self.venus
     }
 
     pub fn capset(&self) -> CapsetInfo {
@@ -1114,10 +1369,12 @@ impl<B: GpuBackend> GpuDevice<B> {
                 return Err("devgpu: clone opens OREAD or ORDWR");
             }
             let ctx_id = self.alloc_context()?;
-            let packet = encode_ctx_create(ctx_id, "r9-venus", VIRTIO_GPU_CAPSET_VENUS)?;
-            if let Err(e) = self.backend.submit_control(&packet) {
-                self.contexts.remove(&ctx_id);
-                return Err(e);
+            if self.venus {
+                let packet = encode_ctx_create(ctx_id, "r9-venus", VIRTIO_GPU_CAPSET_VENUS)?;
+                if let Err(e) = self.backend.submit_control(&packet) {
+                    self.contexts.remove(&ctx_id);
+                    return Err(e);
+                }
             }
             let mut nc = c.dup();
             nc.qid = Qid { path: qid_path(ctx_id, NODE_CLONE), vers: 0, typ: QTFILE };
@@ -1180,20 +1437,39 @@ impl<B: GpuBackend> GpuDevice<B> {
                 format_text(ctx_id)
             }
             NODE_CTL => {
-                let Some(ctx) = self.contexts.get(&ctx_id) else {
-                    return Err("devgpu: no such context");
+                let (id, resources, last, completed, state) = {
+                    let Some(ctx) = self.contexts.get(&ctx_id) else {
+                        return Err("devgpu: no such context");
+                    };
+                    (
+                        ctx.id,
+                        ctx.resources.len(),
+                        ctx.last_fence,
+                        ctx.completed_fence,
+                        ctx.mig.state.label(),
+                    )
                 };
                 let mut s = String::new();
                 s.push_str("ctx ");
-                push_dec(&mut s, ctx.id as u64);
+                push_dec(&mut s, id as u64);
                 s.push_str(" resources ");
-                push_dec(&mut s, ctx.resources.len() as u64);
+                push_dec(&mut s, resources as u64);
                 s.push_str(" last ");
-                push_dec(&mut s, ctx.last_fence);
+                push_dec(&mut s, last);
                 s.push_str(" completed ");
-                push_dec(&mut s, ctx.completed_fence);
+                push_dec(&mut s, completed);
                 s.push_str(" state ");
-                s.push_str(ctx.mig.state.label());
+                s.push_str(state);
+                s.push_str(" mode ");
+                s.push_str(if self.venus { "venus" } else { "2d" });
+                if let Ok(modes) = self.backend.display_info()
+                    && let Some(mode) = modes.iter().find(|mode| mode.enabled != 0)
+                {
+                    s.push_str(" display ");
+                    push_dec(&mut s, mode.rect.width as u64);
+                    s.push('x');
+                    push_dec(&mut s, mode.rect.height as u64);
+                }
                 s.push('\n');
                 s.into_bytes()
             }
@@ -1254,6 +1530,9 @@ impl<B: GpuBackend> GpuDevice<B> {
         let ctx_id = qid_ctx(c.qid.path);
         match node {
             NODE_CMD => {
+                if !self.venus {
+                    return Err("devgpu: cmd requires Venus");
+                }
                 let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
                     return Err("devgpu: no such context");
                 };
@@ -1272,7 +1551,10 @@ impl<B: GpuBackend> GpuDevice<B> {
                 Ok(buf.len() as u64)
             }
             NODE_BLOB => {
-                self.blob_write(ctx_id, buf)?;
+                if !self.venus {
+                    return Err("devgpu: blob requires Venus");
+                }
+                self.blob_write(c, ctx_id, buf)?;
                 Ok(buf.len() as u64)
             }
             NODE_FENCE => {
@@ -1483,7 +1765,7 @@ impl<B: GpuBackend> GpuDevice<B> {
         self.backend.host_blit(ctx_id, src, dst, src_rect, dst_rect)
     }
 
-    fn blob_write(&mut self, ctx_id: u32, buf: &[u8]) -> Result<()> {
+    fn blob_write(&mut self, c: &mut Chan, ctx_id: u32, buf: &[u8]) -> Result<()> {
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
         };
@@ -1514,6 +1796,9 @@ impl<B: GpuBackend> GpuDevice<B> {
                         return Err("devgpu: trailing blob alloc argument");
                     }
                     let info = self.alloc_blob(ctx_id, size, usage, Some(slot))?;
+                    // The opened blob fd names the staging segment, so the
+                    // five-argument `segattach "gpu-blob-…"` maps it.
+                    c.ring = info.segment;
                     let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
                         return Err("devgpu: no such context");
                     };
@@ -1582,6 +1867,9 @@ impl<B: GpuBackend> GpuDevice<B> {
         usage: BlobUsage,
         slot: Option<u32>,
     ) -> Result<BlobInfo> {
+        if !self.venus {
+            return Err("devgpu: blobs require Venus");
+        }
         let size = align_up(size)?;
         let Some(ctx) = self.contexts.get(&ctx_id) else {
             return Err("devgpu: no such context");
@@ -1618,12 +1906,20 @@ impl<B: GpuBackend> GpuDevice<B> {
         );
         self.backend.submit_control(&create)?;
         self.backend.submit_control(&encode_ctx_attach_resource(ctx_id, resource_id))?;
+        // A host-mappable staging blob is backed by a shared segment the
+        // fd names: the user mapping is the same DMA-visible frames.
+        let segment = match usage {
+            BlobUsage::HostMappableStaging if crate::attach::ring_hooks_registered() => {
+                Some(crate::attach::create_ring()?)
+            }
+            _ => None,
+        };
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
             return Err("devgpu: no such context");
         };
         ctx.resources.insert(
             resource_id,
-            BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage },
+            BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment },
         );
         ctx.mig.resources.insert(
             resource_id,
@@ -1638,7 +1934,7 @@ impl<B: GpuBackend> GpuDevice<B> {
                 immutable_venti_score: None,
             },
         );
-        Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage })
+        Ok(BlobInfo { ctx_id, gpu_res_id: resource_id, slot_id, size, usage, segment })
     }
 
     /// Release a resource; the context must own it.
@@ -1655,8 +1951,17 @@ impl<B: GpuBackend> GpuDevice<B> {
         }
         self.backend.submit_control(&encode_ctx_detach_resource(ctx_id, resource_id))?;
         self.backend.submit_control(&encode_resource_unref(ctx_id, resource_id))?;
+        let segment = if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+            ctx.resources.remove(&resource_id).and_then(|blob| blob.segment)
+        } else {
+            None
+        };
+        if let Some(segment) = segment {
+            // A live mapping keeps the segment; the release is a no-op
+            // until the last holder's segdetach.
+            crate::attach::release_ring(segment);
+        }
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
-            ctx.resources.remove(&resource_id);
             ctx.mig.resources.remove(&resource_id);
         }
         Ok(())
@@ -1686,6 +1991,9 @@ impl<B: GpuBackend> GpuDevice<B> {
 
     /// Wrap one Venus stream in a kernel-stamped `SUBMIT_3D`.
     pub fn submit_3d(&mut self, ctx_id: u32, cmds: &[u8]) -> Result<u64> {
+        if !self.venus {
+            return Err("devgpu: Venus submission requires the Venus feature set");
+        }
         validate_submit_payload(cmds)?;
         let Some(ctx) = self.contexts.get_mut(&ctx_id) else {
             return Err("devgpu: no such context");
@@ -1779,6 +2087,67 @@ impl<B: GpuBackend> GpuDevice<B> {
         let _ = self.backend.submit_control(&encode_ctx_destroy(ctx_id));
         self.contexts.remove(&ctx_id);
     }
+
+    /// Bump the context's open count for a dup'd chan (the arch-side
+    /// `ref_open` hook; `open` already took one).
+    pub fn ref_open(&mut self, path: u64) {
+        let node = qid_node(path);
+        if matches!(
+            node,
+            NODE_CLONE | NODE_CTL | NODE_CMD | NODE_BLOB | NODE_FENCE | NODE_STATE_BIN
+        ) && let Some(ctx) = self.contexts.get_mut(&qid_ctx(path))
+        {
+            ctx.refs += 1;
+        }
+    }
+
+    /// The shared segment backing the blob with this slot id in `ctx_id`
+    /// (the `gpu-blob-<ctx>-<slot>` segattach class's lookup).
+    pub fn blob_segment(&self, ctx_id: u32, slot_id: u32) -> Option<crate::attach::SharedId> {
+        self.contexts
+            .get(&ctx_id)?
+            .resources
+            .values()
+            .find(|blob| blob.slot_id == slot_id)
+            .and_then(|blob| blob.segment)
+    }
+
+    /// The stat(5) record for one node.
+    pub fn stat(&self, c: &Chan, sb: &mut [u8]) -> Result<u64> {
+        let node = qid_node(c.qid.path);
+        let dir = c.qid.typ == QTDIR;
+        let name: &[u8] = match node {
+            NODE_ROOT => b"#G",
+            NODE_CLONE => b"clone",
+            NODE_CTXDIR => b".",
+            NODE_CTL => b"ctl",
+            NODE_CMD => b"cmd",
+            NODE_BLOB => b"blob",
+            NODE_FENCE => b"fence",
+            NODE_STATE_BIN => b"state.bin",
+            _ => return Err("devgpu: stat of unknown file"),
+        };
+        let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+        if sb.len() < need {
+            return Err("devgpu: stat buffer too small");
+        }
+        let mode = if dir { 0x8000_0000 | 0o555 } else { 0o666 };
+        let mut w = crate::dat::StatWriter::new(sb);
+        w.u16(0);
+        w.u32(DEV_GPU as u32);
+        w.u8(if dir { QTDIR } else { QTFILE });
+        w.u32(c.qid.vers);
+        w.u64(c.qid.path);
+        w.u32(mode);
+        w.u32(0);
+        w.u32(0);
+        w.u64(0);
+        w.string(name);
+        w.string(b"glenda");
+        w.string(b"glenda");
+        w.string(b"glenda");
+        Ok(w.finish())
+    }
 }
 
 /// Reject a userland command payload that cannot be a bounded Venus
@@ -1871,4 +2240,174 @@ fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
         value = value.checked_mul(10)?.checked_add((b - b'0') as u64)?;
     }
     Some(value)
+}
+
+// ---------------------------------------------------------------------------
+// The live device: namec's `#G` arms and the devdraw scanout bridge.
+// ---------------------------------------------------------------------------
+
+/// The live backend object, type-erased so the portable device core owns
+/// it while the arch's VirtIO seams stay on the other side of
+/// [`GpuBackend`].
+type LiveBackend = alloc::boxed::Box<dyn GpuBackend>;
+
+static LIVE_GPU: Lock<Option<GpuDevice<LiveBackend>>> = Lock::new("devgpu", None);
+
+/// Publish the arch's bound backend as the live `#G` (and `#i` scanout)
+/// device.  Boot context, once; a second publication is a boot bug.
+pub fn publish_live(backend: LiveBackend) -> Result<()> {
+    let venus = GpuFeatures::from_raw(backend.features()).venus();
+    let device = if venus { GpuDevice::new(backend)? } else { GpuDevice::new_2d(backend) };
+    let size = device.backend().scanout_size();
+    let resource = device.backend().scanout_resource();
+    let venus = device.venus();
+    let node = LockNode::new();
+    {
+        let mut guard = LIVE_GPU.lock(&node);
+        if guard.is_some() {
+            return Err("devgpu: live backend published twice");
+        }
+        *guard = Some(device);
+    }
+    if let Some((width, height)) = size {
+        crate::devdraw::publish_screen(width, height, resource);
+    }
+    if resource.is_some() {
+        crate::devdraw::set_scanout_hook(scanout_hook);
+    }
+    let host_blit = venus && live_bound_host_blit();
+    if host_blit {
+        crate::devdraw::install_host_blit(alloc::boxed::Box::new(LiveHostBlit));
+    }
+    Ok(())
+}
+
+/// Whether the live backend's host blit is supported.
+fn live_bound_host_blit() -> bool {
+    let node = LockNode::new();
+    let guard = LIVE_GPU.lock(&node);
+    guard.as_ref().is_some_and(|device| device.backend().supports_host_blit())
+}
+
+/// Whether a live backend is published.
+pub fn live_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_GPU.lock(&node).is_some()
+}
+
+fn live_device<R>(f: impl FnOnce(&mut GpuDevice<LiveBackend>) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = LIVE_GPU.lock(&node);
+    let Some(device) = guard.as_mut() else {
+        return Err("devgpu: no GPU bound (#G)");
+    };
+    f(device)
+}
+
+/// `#G`'s attach (namec's registry arm).
+pub fn attach() -> Result<Chan> {
+    live_device(|device| Ok(device.attach()))
+}
+
+/// One walk component.
+pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    live_device(|device| device.walk(c, name))
+}
+
+/// Open a walked node.
+pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    live_device(|device| device.open(c, mode))
+}
+
+/// Read a node at an offset.
+pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.read(c, buf, offset))
+}
+
+/// Write a node at an offset.
+pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.write(c, buf, offset))
+}
+
+/// Close one open reference.
+pub fn close(c: &Chan) {
+    let _ = live_device(|device| {
+        device.close(c);
+        Ok(())
+    });
+}
+
+/// Bump a context's open count for a dup'd chan.
+pub fn ref_open(path: u64) {
+    let _ = live_device(|device| {
+        device.ref_open(path);
+        Ok(())
+    });
+}
+
+/// Stat a node.
+pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    live_device(|device| device.stat(c, sb))
+}
+
+/// The staging segment behind one `gpu-blob-<ctx>-<slot>` class name.
+pub fn blob_segment(ctx_id: u32, slot_id: u32) -> Option<crate::attach::SharedId> {
+    let node = LockNode::new();
+    let guard = LIVE_GPU.lock(&node);
+    guard.as_ref()?.blob_segment(ctx_id, slot_id)
+}
+
+/// `#i`'s flush hook: copy the client's framebuffer to the 2D scanout.
+fn scanout_hook(fb: &crate::devdraw::Framebuffer2D) -> Result<()> {
+    live_device(|device| device.backend_mut().scanout_flush(fb))
+}
+
+/// devdraw's GFX-04 hook: a host blit through the live backend.
+struct LiveHostBlit;
+
+impl crate::devdraw::HostBlit for LiveHostBlit {
+    fn blit(&mut self, cmd: &crate::devdraw::BlitCmd) -> Result<()> {
+        let src = GpuRect::new(
+            cmd.src_rect.min.x.max(0) as u32,
+            cmd.src_rect.min.y.max(0) as u32,
+            cmd.src_rect.dx().max(0) as u32,
+            cmd.src_rect.dy().max(0) as u32,
+        );
+        let dst = GpuRect::new(
+            cmd.dst_point.x.max(0) as u32,
+            cmd.dst_point.y.max(0) as u32,
+            src.width,
+            src.height,
+        );
+        live_device(|device| device.backend_mut().host_blit(0, cmd.src_res, cmd.dst_res, src, dst))
+    }
+}
+
+/// The boot gate's `#G` proof: attach, `clone`, and the context's `ctl`
+/// (which issues `GET_DISPLAY_INFO` through the live backend), then the
+/// `#i` draw+flush check.  Boot context, once.
+pub fn boot_check() -> Result<()> {
+    let ctl = live_device(|device| {
+        let root = device.attach();
+        let clone = device.walk(&root, b"clone")?;
+        let mut clone = device.open(&clone, OREAD)?;
+        let mut buf = [0u8; 64];
+        let n = device.read(&mut clone, &mut buf, 0)? as usize;
+        let text = core::str::from_utf8(&buf[..n])
+            .map_err(|_| "devgpu: clone text is not UTF-8")?
+            .trim();
+        let ctx: u32 = text.parse().map_err(|_| "devgpu: clone text is not a context id")?;
+        let ctxdir = device.walk(&root, text.as_bytes())?;
+        let ctl = device.walk(&ctxdir, b"ctl")?;
+        let mut ctl = device.open(&ctl, OREAD)?;
+        let mut cbuf = [0u8; 512];
+        let n = device.read(&mut ctl, &mut cbuf, 0)? as usize;
+        let text = core::str::from_utf8(&cbuf[..n])
+            .map_err(|_| "devgpu: ctl text is not UTF-8")?
+            .trim();
+        crate::println!("devgpu: #G clone ctx {ctx} ctl \"{text}\"");
+        Ok(alloc::string::String::from(text))
+    })?;
+    let _ = ctl;
+    crate::devdraw::boot_check()
 }

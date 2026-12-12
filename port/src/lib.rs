@@ -299,6 +299,11 @@ mod allocator_tests;
 // while port::virtio itself keeps its unsafe-free forbid attribute.
 #[cfg(test)]
 mod virtio_tests;
+// The VirtIO-GPU controlq pins (Phase 14, GFX-02/GFX-03) live here for
+// the same reason: the queue simulator and the scanout DMA mock need
+// alloc/std while port::virtio keeps its unsafe-free forbid attribute.
+#[cfg(test)]
+mod virtio_gpu_tests;
 // The devether/netif pins live at the crate root for the same reason:
 // the frame-store drive and the stub wake log need alloc/std while
 // port::devether/port::netif keep their unsafe-free forbid attributes.

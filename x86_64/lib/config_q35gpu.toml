@@ -1,0 +1,29 @@
+# The q35 graphics smoke profile (Phase 14, GFX-01/GFX-02) — the
+# kernel-only venue the `gates/gpu` live check boots: no exec chain and
+# no module, so the kernel reaches its pre-sti graphics self-check and
+# the idle loop.  `dev = ["gpu"]` compiles and serves `#G`; `#i` is
+# unconditional.  The qemu `extra` tokens carry the software
+# `virtio-gpu-pci` (1af4:1050) with no host display — the same device a
+# `virtio-gpu-gl-pci` host offers with Venus, minus the 3D feature bits.
+[build]
+target = "lib/x86_64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'x86_64/lib/kernel.ld'
+load-address = '0xffffffff80200000'
+
+[config]
+platform = "q35"
+dev = ["gpu"]
+
+[qemu]
+machine = "q35"
+accel = "kvm"
+cpu = "host"
+smp = 2
+memory = "1024M"
+extra = ["-display", "none", "-device", "virtio-gpu-pci"]
+
+[dist]
+format = "elf"
