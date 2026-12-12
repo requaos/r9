@@ -12,6 +12,7 @@ description = "Pure-Rust RFC 5322/MIME mail parser and /mail/fs 9P2000 server"
 
 [dependencies]
 r9-9p = { path = "../r9-9p" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
 
 [profile.dev]
 panic = "abort"

@@ -8,7 +8,9 @@ pub mod rfc5322;
 
 use std::io::{self, Read, Write};
 
-pub use mailfs::{MailFile, MailFs, MailMessage, MailNode, Mailbox, UpasAux};
+pub use mailfs::{
+    MailFile, MailFs, MailMessage, MailNode, Mailbox, PrincipalResolver, UpasAux, default_principal,
+};
 pub use rfc5322::{
     Address, ContentType, DateTime, Header, Mbox, MboxMessage, Message, MimeError, decode_base64,
     decode_quoted_printable, encode_base64, parse_addresses, parse_date, split_multipart,

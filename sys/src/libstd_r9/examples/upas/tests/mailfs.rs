@@ -2,8 +2,12 @@
 
 use std::io::{self, Read, Write};
 
-use r9_9p::{Msg, NOFID, Stat, serve};
-use upas::mailfs::MailFs;
+use r9_9p::{Msg, NOFID, Server, Stat, serve};
+use r9_rbac::{
+    ANON_ROLE_ID, DecodedPolicy, DecodedRbacHeader, PRIN_FLAG_HAS_EXPLICIT_ROLES, PermMask,
+    PrincipalRecord, ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry,
+};
+use upas::mailfs::{MailFs, default_principal};
 
 #[derive(Default)]
 struct Duplex {
@@ -55,6 +59,10 @@ fn talk(fs: &mut MailFs, requests: &[Msg]) -> Vec<Msg> {
 
 fn version(tag: u16) -> Msg {
     Msg::Tversion { tag, msize: 8216, version: b"9P2000".to_vec() }
+}
+
+fn attach_as(tag: u16, fid: u32, uname: &str) -> Msg {
+    Msg::Tattach { tag, fid, afid: NOFID, uname: uname.as_bytes().to_vec(), aname: Vec::new() }
 }
 
 fn attach(tag: u16, fid: u32) -> Msg {
@@ -357,4 +365,229 @@ fn reading_a_directory_of_a_missing_message_is_an_error() {
     );
     assert!(matches!(&replies[3], Msg::Rerror { .. }));
     assert!(matches!(replies[4], Msg::Rstat { .. }));
+}
+
+fn scope(id: u16, parent: u16, path: &str) -> ScopeRecord {
+    ScopeRecord {
+        scope_id: id,
+        parent_scope_id: parent,
+        canon_path: String::from(path),
+        path_hash64: u64::from(id) + 1,
+        scope_mode: ScopeMode::ExplicitAcl,
+        stateless_epoch: 1,
+        flags: 0,
+    }
+}
+
+fn rule(scope_id: u16, role_id: u16, allow: PermMask) -> ScopeRuleEntry {
+    ScopeRuleEntry { scope_id, role_id, allow, guard_deny: PermMask::EMPTY }
+}
+
+fn mail_policy(seq: u64, curly_read: bool, curly_write: bool) -> DecodedPolicy {
+    let mut rules =
+        vec![rule(0, 1, PermMask::WALK), rule(1, 1, PermMask::WALK), rule(2, 1, PermMask::WALK)];
+    let mut curly = PermMask::WALK;
+    if curly_read {
+        curly = curly.union(PermMask::READ).union(PermMask::STAT);
+    }
+    if curly_write {
+        curly = curly.union(PermMask::WRITE);
+    }
+    rules.push(rule(3, 1, curly));
+    for scope_id in 0..=2 {
+        let guest = PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
+        rules.push(rule(scope_id, 2, guest));
+        rules.push(rule(scope_id, ANON_ROLE_ID, guest));
+    }
+    rules.sort_by_key(|entry| ((entry.scope_id as u32) << 16) | u32::from(entry.role_id));
+
+    let mut principals = vec![
+        PrincipalRecord {
+            provider_slot: 0,
+            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
+            principal_uid: 1002,
+            mapped_local_uid: 1002,
+            projected_groups64: 0,
+            active_roles: vec![1],
+            overrides: Vec::new(),
+        },
+        PrincipalRecord {
+            provider_slot: 0,
+            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
+            principal_uid: 1003,
+            mapped_local_uid: 1003,
+            projected_groups64: 0,
+            active_roles: vec![2],
+            overrides: Vec::new(),
+        },
+        PrincipalRecord {
+            provider_slot: 0,
+            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
+            principal_uid: 1005,
+            mapped_local_uid: 1005,
+            projected_groups64: 0,
+            active_roles: vec![2],
+            overrides: Vec::new(),
+        },
+        PrincipalRecord {
+            provider_slot: 1,
+            flags: PRIN_FLAG_HAS_EXPLICIT_ROLES,
+            principal_uid: 7001,
+            mapped_local_uid: 0x8000_1234,
+            projected_groups64: 0,
+            active_roles: vec![2],
+            overrides: Vec::new(),
+        },
+    ];
+    principals.sort_by_key(|principal| {
+        ((principal.provider_slot as u64) << 32) | u64::from(principal.principal_uid)
+    });
+
+    let providers = vec![
+        ProviderRecord {
+            provider_slot: 0,
+            enabled: true,
+            crl_fail_closed: true,
+            provider_domain_hash: [0u8; 16],
+            allowed_groups64_ceiling: u64::MAX,
+            allowed_perm_ceiling: PermMask::ALL_V1,
+            default_roles: Vec::new(),
+            max_crl_staleness_sec: 0,
+        },
+        ProviderRecord {
+            provider_slot: 1,
+            enabled: true,
+            crl_fail_closed: true,
+            provider_domain_hash: [7u8; 16],
+            allowed_groups64_ceiling: u64::MAX,
+            allowed_perm_ceiling: PermMask::ALL_V1,
+            default_roles: vec![2],
+            max_crl_staleness_sec: 0,
+        },
+    ];
+
+    DecodedPolicy {
+        header: DecodedRbacHeader {
+            version: 1,
+            issuer_kid: 1,
+            flags: 0,
+            policy_seq: seq,
+            issued_epoch: 1,
+            min_valid_epoch: 1,
+            anon_perm_ceiling: PermMask::WALK.union(PermMask::READ).union(PermMask::STAT),
+            domain_hash: [0u8; 16],
+            provider_count: providers.len() as u16,
+            claim_count: 0,
+            scope_count: 4,
+            rule_count: rules.len() as u32,
+            principal_count: principals.len() as u16,
+            arena_byte_len: 0,
+            body_blake3: [0u8; 32],
+            ed25519_sig: [0u8; 64],
+        },
+        providers,
+        claim_maps: Vec::new(),
+        scopes: vec![
+            scope(0, 0, "/"),
+            scope(1, 0, "/mail"),
+            scope(2, 1, "/mail/fs"),
+            scope(3, 2, "/mail/fs/mbox"),
+        ],
+        scope_role_rules: rules,
+        principals,
+    }
+}
+
+fn rpc(server: &mut Server<MailFs>, fs: &mut MailFs, message: Msg) -> Msg {
+    server.handle(message, fs)
+}
+
+#[test]
+fn rbac_authorizes_mailbox_read_and_delete() {
+    let mut fs =
+        MailFs::with_mbox_rbac(&simple_mbox(), mail_policy(1, true, true), default_principal);
+    let replies = talk(
+        &mut fs,
+        &[
+            version(0),
+            attach_as(1, 0, "curly"),
+            walk(2, 0, 1, &["mbox", "1", "body"]),
+            open(3, 1, r9_9p::OREAD),
+            read(4, 1, 0, 8192),
+        ],
+    );
+    assert_eq!(rread(&replies[4]), b"first body\r\n");
+    assert_eq!(fs.policy_generation(), Some(1));
+
+    let replies = talk(
+        &mut fs,
+        &[
+            version(0),
+            attach_as(1, 0, "curly"),
+            walk(2, 0, 1, &["mbox", "1"]),
+            Msg::Tremove { tag: 3, fid: 1 },
+        ],
+    );
+    assert!(matches!(replies[3], Msg::Rremove { .. }));
+    assert_eq!(fs.mailbox.messages.len(), 1);
+
+    let replies = talk(
+        &mut fs,
+        &[
+            version(0),
+            attach_as(1, 0, "curly"),
+            walk(2, 0, 1, &["mbox", "ctl"]),
+            open(3, 1, r9_9p::ORDWR),
+            write(4, 1, "delete 1\n"),
+        ],
+    );
+    assert!(matches!(replies[4], Msg::Rwrite { .. }));
+    assert!(fs.mailbox.messages.is_empty());
+}
+
+#[test]
+fn rbac_denies_unauthorized_native_federated_and_anonymous() {
+    let mut fs =
+        MailFs::with_mbox_rbac(&simple_mbox(), mail_policy(1, true, true), default_principal);
+    for (tag, uname) in [(2u16, "moe"), (2, "eve"), (2, "anonymous"), (2, "federated:2147488308:0")]
+    {
+        let replies =
+            talk(&mut fs, &[version(0), attach_as(1, 0, uname), walk(tag, 0, 1, &["mbox"])]);
+        assert!(
+            matches!(&replies[2], Msg::Rerror { ename, .. } if ename == b"permission denied"),
+            "{uname}: {replies:?}"
+        );
+    }
+
+    for uname in ["moe", "eve", "anonymous"] {
+        let replies = talk(
+            &mut fs,
+            &[version(0), attach_as(1, 0, uname), open(2, 0, r9_9p::OREAD), read(3, 0, 0, 8192)],
+        );
+        assert!(rread(&replies[3]).is_empty(), "{uname} sees a hidden mailbox");
+    }
+}
+
+#[test]
+fn rbac_reload_demotes_an_open_body_fid() {
+    let mut fs =
+        MailFs::with_mbox_rbac(&simple_mbox(), mail_policy(1, true, true), default_principal);
+    let mut server = Server::new();
+    assert!(matches!(rpc(&mut server, &mut fs, version(0)), Msg::Rversion { .. }));
+    assert!(matches!(rpc(&mut server, &mut fs, attach_as(1, 0, "curly")), Msg::Rattach { .. }));
+    assert!(matches!(
+        rpc(&mut server, &mut fs, walk(2, 0, 1, &["mbox", "1", "body"])),
+        Msg::Rwalk { .. }
+    ));
+    assert!(matches!(rpc(&mut server, &mut fs, open(3, 1, r9_9p::OREAD)), Msg::Ropen { .. }));
+    assert_eq!(rread(&rpc(&mut server, &mut fs, read(4, 1, 0, 8192))), b"first body\r\n");
+
+    assert_eq!(fs.reload_policy(mail_policy(2, false, false)).expect("policy reload"), 2);
+    assert!(matches!(
+        &rpc(&mut server, &mut fs, read(5, 1, 0, 8192)),
+        Msg::Rerror { ename, .. } if ename == b"permission denied"
+    ));
+
+    assert_eq!(fs.reload_policy(mail_policy(3, true, false)).expect("policy reload"), 3);
+    assert_eq!(rread(&rpc(&mut server, &mut fs, read(6, 1, 0, 8192))), b"first body\r\n");
 }
