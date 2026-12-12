@@ -4,8 +4,10 @@
 revoke, blocking writer, ack grant and per-client timeout fence are
 green over real sealed Control frames, and the mesh exporter shares the
 frame-backed lease hub across workers.  `DIST-04` remains open for the
-volatile unpadded transmission and 2 MiB promotion; the live devip timed
-read is also still to pin.  Part 1 (spine, table, cache, exporter,
+volatile unpadded transmission and 2 MiB promotion.  Silent-drop is now
+live: `devip::read_deadline` parks with a timed arch hook and returns
+`connection timed out` for a silent peer, and the mesh sets a 30 s read
+deadline beside the 5 s keepalive.  Part 1 (spine, table, cache, exporter,
 `NCONV=64`, keepalive) is unchanged.
 
 ## Landed
@@ -103,15 +105,18 @@ immutable and `data7` as volatile, which drives the live pin.
   the exact send list, the multi-thread block and the timeout fence with
   a sibling qid still usable.
 
-### Client read deadline (silent-peer seam)
+### Client read deadline (silent-drop, live)
 
 `Mnt` has `set_read_timeout`/`read_timeout` and `MntIo` has
 `read_deadline` (default: the blocking read).  `frame_one` passes the
-timeout to the transport, so a transport that can time out wakes a
-blocked reader with an error; the host pin returns
-`devmnt: read deadline expired` instead of hanging.  `ChanIo` keeps the
-blocking read for the live devip path (the kernel keepalive closes a
-silent peer); a timed devip block is the remaining live hook.
+timeout to the transport.  `ChanRead` routes it to
+`devip::read_deadline`, which reaches the TCP read's new timed block:
+`DevipHooks.block_timeout` parks until the arch's `proc::kproc_sleep_ms`
+or a socket wake, and the loop returns `connection timed out` at the
+deadline.  Both arches register the hook.  The mesh mount sets 30 s
+beside the 5 s TCP keepalive.  Pins: the host `Mnt` deadline error and a
+`devip` silent-listener read that advances the scripted clock and
+returns the donor's Etimedout text (no wedged reader).
 
 ## Verification
 
@@ -119,8 +124,8 @@ silent peer); a timed devip block is the remaining live hook.
 |---|---|
 | `cargo test -p port --test aead_lease` | **8/8** |
 | `cargo test -p port --test aead_semantics` | **10/10** (including the live two-session revoke) |
-| `port` lib tests (framestore + live loopback cache + callbacks + deadline) | **433/433, 1 ignored** |
-| `cargo xtask test` | 2,033 passed, 0 failed, 4 ignored |
+| `port` lib tests (framestore + live loopback cache + callbacks + deadline) | **435/435, 1 ignored** |
+| `cargo xtask test` | 2,034 passed, 0 failed, 4 ignored |
 | `cargo xtask test-9p` | 28 legs / 386 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
@@ -131,11 +136,6 @@ silent peer); a timed devip block is the remaining live hook.
 
 ## Open before `DIST-04` ticks
 
-- **Live devip timed block:** `Mnt` and `MntIo` now carry a read
-  deadline and the mesh arms TCP keepalive, but `ChanIo`/`ChanRead`
-  still call the blocking `devip` read.  The arch needs a timed
-  `block`/wake hook so the deadline wakes a silent-peer read with
-  `Etimedout`/`Eio`; the seam and host pin are ready for it.
 - **Concurrent star gate:** the exporter queue and 64-conv pool are
   pinned, and the existing gates pass with the worker pool and the live
   two-session revoke; a dedicated two-clients-one-exporter QEMU star

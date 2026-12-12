@@ -115,3 +115,27 @@ Host 2,033/0/4, `test-9p` 28 legs / 386 tests, check/clippy and both
 kernel builds rc=0; fixed, stream and three-vm-vde gates pass.
 `DIST-03` is ticked; `DIST-04` remains open for the volatile unpadded
 codec branch, 2 MiB promotion and the live devip timed block.
+
+## RED iteration 5 — the silent-peer read
+
+- `MntIo::read_deadline` passed the timeout into `frame_one`, but the
+  live `ChanRead` still called the blocking `devip::read`; the deadline
+  had no effect on the wire.
+- `devip::tcp_read_data` parked on `DevipHooks.block` (`fn()`), which
+  has no timeout.  A timed park needed a second hook, not a busy poll:
+  the 1 kHz tick already wakes `proc::kproc_sleep_ms`.
+
+## GREEN (Part 3)
+
+- `DevipHooks.block_timeout(ms)` is registered by both arches to
+  `proc::kproc_sleep_ms` (a tick-deadline park that a socket waker may
+  return early).
+- `proto::tcp_read_data_deadline` checks the deadline at the top of
+  every probe and at the block arm, returning `connection timed out`
+  (the donor's Etimedout text); `devip::read_deadline` routes a TCP
+  `QDATA` read to it.
+- `ChanRead::read_deadline` uses it, and the mesh mount sets a 30 s read
+  deadline beside the 5 s keepalive.
+- The devip pin announces a listener with no peer, advances the
+  scripted clock through `block_timeout`, and asserts the timed read
+  returns `connection timed out` rather than parking forever.
