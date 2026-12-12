@@ -1,0 +1,44 @@
+//! `fstools` multi-call entry point.
+
+#![forbid(unsafe_code)]
+#![allow(unexpected_cfgs)]
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let invoked = args.first().map(|name| basename(name)).unwrap_or("fstools").to_string();
+    let (tool, operands): (String, &[String]) = if fstools::TOOLS.contains(&invoked.as_str()) {
+        (invoked, &args[1..])
+    } else {
+        match args.get(1).map(String::as_str) {
+            Some("-l") | Some("--list") => {
+                for tool in fstools::TOOLS {
+                    println!("{tool}");
+                }
+                return ExitCode::SUCCESS;
+            }
+            Some(tool) if fstools::TOOLS.contains(&tool) => (tool.to_string(), &args[2..]),
+            Some(other) => {
+                eprintln!("fstools: unknown tool {other}");
+                return ExitCode::from(2);
+            }
+            None => {
+                eprintln!("usage: fstools <tool> [argument ...]");
+                eprintln!("tools: {}", fstools::TOOLS.join(" "));
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let code = fstools::run(&tool, operands, &mut stdin, &mut stdout, &mut stderr);
+    let _ = stdout.flush();
+    ExitCode::from(code.clamp(0, 255))
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path)
+}
