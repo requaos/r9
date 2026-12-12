@@ -186,23 +186,12 @@ impl Handler for CpuHandler {
             return Err("is a directory".into());
         }
         if let CpuNode::Clone = node {
-            let uid = u32::from_str_radix(
-                std::str::from_utf8(&fid.uid)
-                    .unwrap_or("0")
-                    .trim_start_matches(|c: char| !c.is_ascii_digit()),
-                10,
-            )
-            .unwrap_or(0);
+            let uname = std::str::from_utf8(&fid.uid).unwrap_or("unknown");
+            let uid = uname.parse::<u32>().unwrap_or(0);
             let mut nonce = [0u8; 16];
             nonce[..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
             self.nonce_counter += 1;
-            let sid = self.vfs.open_clone(
-                uid,
-                std::str::from_utf8(&fid.uid).unwrap_or("unknown"),
-                [0u8; 16],
-                now_unix(),
-                nonce,
-            );
+            let sid = self.vfs.open_clone(uid, uname, [0u8; 16], now_unix(), nonce);
             fid.aux = Some(CpuNode::SessionCtl(sid));
             let qid = self.qid(&CpuNode::SessionCtl(sid));
             return Ok((qid, 0));
