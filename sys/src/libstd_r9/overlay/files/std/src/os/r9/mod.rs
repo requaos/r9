@@ -34,7 +34,15 @@
 //!     is left.
 //!   * [`fs`]: [`OpenOptionsExt`](fs::OpenOptionsExt) — a new file's
 //!     permission bits, `open(2)`'s close-on-exec and remove-on-close —
-//!     and [`PermissionsExt`](fs::PermissionsExt), the mode word read back.
+//!     [`PermissionsExt`](fs::PermissionsExt), the mode word read back,
+//!     and [`MetadataExt`](fs::MetadataExt), the stat(5) record's fields
+//!     with its owners.
+//!   * [`exit`] is `exits(2)`: the message is the process's status, where
+//!     `std::process::exit` spells a code into one — the donor's `exits`,
+//!     which a tool whose status is its words calls.
+//!   * [`process`]: [`CommandExt::exec`](process::CommandExt) replaces
+//!     this process with the command's program — no descriptor sweep, no
+//!     note group of its own, the kernel's reason when it fails.
 //!
 //! The same policy as the rest of the overlay (Phase 9's D-08, D-22): no
 //! body here holds an unsafe operation.  This file declares `fork`'s
@@ -59,6 +67,7 @@ use crate::sys::{cvt, named, r9err, raw, rt};
 use crate::vec::Vec;
 
 pub mod fs;
+pub mod process;
 
 use fs::OpenOptionsExt;
 
@@ -285,15 +294,19 @@ pub fn unmount(name: Option<&Path>, old: &Path) -> io::Result<()> {
 /// answer — a version negotiated if the conversation has none, then an
 /// attach — so it blocks until the server replies, and it fails in the
 /// server's words.  What is mounted leaves by [`unmount`] with no name.
+///
+/// `aname` travels as bytes: a file server's attach name is the server's
+/// own word, and an rc or a mount argument that is not UTF-8 reaches the
+/// kernel unchanged (a string literal still does).
 #[stable(feature = "r9_ext", since = "1.95.0")]
 pub fn mount(
     fd: BorrowedFd<'_>,
     afd: Option<BorrowedFd<'_>>,
     old: &Path,
     flags: MountFlags,
-    aname: &str,
+    aname: impl AsRef<[u8]>,
 ) -> io::Result<()> {
-    let aname = terminated(aname.as_bytes())?;
+    let aname = terminated(aname.as_ref())?;
     named(old, &|old| {
         cvt(raw::mount(
             fd.as_raw_fd() as usize,
@@ -462,6 +475,19 @@ pub fn wait() -> io::Result<Option<WaitMsg>> {
         }
         return Err(error);
     }
+}
+
+/// `exits(2)`: the calling process ends with `message` as its status — the
+/// donor's `exits`, which a Plan 9 tool speaks its failures with.
+///
+/// The status is the message itself: `await(2)` hands the parent the same
+/// bytes (cut by the kernel at `ERRMAX − 1`), where [`std::process::exit`]
+/// spells a code into one.  A message that is no code is exactly what
+/// [`ExitCode`](crate::process::ExitCode) cannot say.  No buffer of the
+/// std's is flushed — the caller flushes what it wrote first.
+#[stable(feature = "r9_ext", since = "1.95.0")]
+pub fn exit(message: &[u8]) -> ! {
+    crate::sys::os::exit_with_message(message)
 }
 
 /// A name that is not a path as the kernel takes it: its bytes and a NUL,

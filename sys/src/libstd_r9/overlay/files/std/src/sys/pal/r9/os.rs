@@ -112,6 +112,19 @@ pub fn exit(code: i32) -> ! {
     raw::exits(&buf[i..])
 }
 
+/// `exits(2)` with the caller's message as the process's status (plan
+/// 11-01): `exit`'s first half — the family's threads end, the program's
+/// descriptors close — and then the message, with no code spelled into it.
+/// What a tool whose status is its own words (the donor's `exits`) calls;
+/// it flushes no std buffer, and cannot: `cleanup()` is empty and the
+/// streams are line-buffered, so the caller flushes first.
+pub fn exit_with_message(message: &[u8]) -> ! {
+    if end() {
+        release();
+    }
+    raw::exits(message)
+}
+
 // The exit's first half (plan 09-13, STD-07): the family's threads.  The
 // pids are `family`'s; what is asked of the kernel about one is here.
 

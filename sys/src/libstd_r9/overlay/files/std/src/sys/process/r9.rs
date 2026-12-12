@@ -308,6 +308,75 @@ impl Command {
         ))
     }
 
+    /// `exec(2)` in this process (plan 11-01, D-03): the program and its
+    /// arguments replace this image, and the call returns only on failure,
+    /// with the kernel's reason.
+    ///
+    /// Only what the caller set is applied: the streams it named are dup'd
+    /// onto 0, 1 and 2, and its directory and environment changes are made
+    /// — `child_side` first, so a bad name or argument is refused before
+    /// any of them.  Nothing else: no descriptor at 3 or above is closed (a
+    /// shell's redirections and its `/fd/N` names are the caller's), the
+    /// note group is untouched, and there is no status pipe — `spawn`'s
+    /// `in_child` is not this call's, its sweep and its report being the
+    /// two behaviours a shell cannot have.
+    pub fn exec(&mut self) -> io::Error {
+        let _env = env::env_read_lock();
+        let mut side = match self.child_side() {
+            Ok(side) => side,
+            Err(err) => return err,
+        };
+        // The streams the caller set; a source below 3 is copied up first,
+        // and the copies and pipe ends live until the dups are made.
+        let mut kept = Kept::default();
+        let streams = [self.stdin.as_ref(), self.stdout.as_ref(), self.stderr.as_ref()];
+        for (target, stream) in streams.into_iter().enumerate() {
+            let Some(stream) = stream else { continue };
+            match to_child_stdio(stream, target == 0, &mut kept) {
+                Ok((source, _ours)) => side.stdio[target] = source,
+                Err(err) => return err,
+            }
+        }
+        for (target, source) in side.stdio.iter().enumerate() {
+            if let Some(source) = source {
+                if raw::dup(*source, target as i32) == -1 {
+                    return last_error_io();
+                }
+            }
+        }
+        drop(kept);
+        if let Some(cwd) = &side.cwd {
+            if raw::chdir(cwd) == -1 {
+                return last_error_io();
+            }
+        }
+        for path in &side.removes {
+            // A variable that is not there is gone already, as in the child.
+            if raw::remove(path) == -1 && !last_error(b"exist") {
+                return last_error_io();
+            }
+        }
+        for (path, value) in &side.sets {
+            let fd = raw::create(path, raw::OWRITE, 0o664);
+            if fd == -1 {
+                return last_error_io();
+            }
+            let fd = fd as usize;
+            let error = match write_all(fd, value) {
+                Ok(()) => None,
+                Err(()) => Some(last_error_io()),
+            };
+            let _ = raw::close(fd);
+            if let Some(err) = error {
+                return err;
+            }
+        }
+        if !side.image.exec() {
+            return last_error_io();
+        }
+        unreachable!("an exec that took the image returned to its caller")
+    }
+
     /// Everything the child will do before its exec, as the kernel takes
     /// it: the fork copies it with the address space, and the child reads
     /// it at the addresses it has now.  Whatever is wrong with the request
@@ -497,6 +566,12 @@ impl ChildSide {
         let _ = raw::close(self.status);
         raw::exits(b"rust: a spawn's child could not exec")
     }
+}
+
+/// The kernel's last error as an `io::Error`, interned where the failing
+/// call left it: `cvt` of the -1 the call answered, made after the fact.
+fn last_error_io() -> io::Error {
+    cvt(-1).unwrap_err()
 }
 
 /// Whether the last error holds `part`: the child's one question of an
