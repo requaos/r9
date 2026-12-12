@@ -43,10 +43,13 @@ source = "harvey"
 from = "amd64/bin/bind"
 mode = "0755"
 
+# Plan 11-02 (CLI-04): Harvey's cat replaced by the Rust one — the status
+# is the donor's message (os::r9::exit); the core's pins run on the host.
 [[file]]
 path = "/amd64/bin/cat"
-source = "harvey"
-from = "amd64/bin/cat"
+source = "rust"
+from = "target/std/x86_64/cat.elf"
+replaces = "amd64/bin/cat"
 mode = "0755"
 
 [[file]]
