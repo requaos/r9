@@ -1,0 +1,352 @@
+//! The synthetic `/mnt/enroll` 9P namespace: `claim` and `pop`.
+
+#![forbid(unsafe_code)]
+
+use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat};
+
+use crate::service::EnrollmentService;
+use crate::wire_bundle::{CLAIM_REQ_LEN, POP_RECORD_LEN};
+
+const ROOT_PATH: u64 = 1;
+const CLAIM_PATH: u64 = 2;
+const POP_PATH: u64 = 3;
+
+/// What a fid points at.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Node {
+    /// `/mnt/enroll`.
+    Root,
+    /// `/mnt/enroll/claim`.
+    Claim,
+    /// `/mnt/enroll/pop`.
+    Pop,
+}
+
+fn root_qid() -> Qid {
+    Qid::new(Qid::QTDIR, 1, ROOT_PATH)
+}
+
+fn claim_qid(service: &EnrollmentService) -> Qid {
+    Qid::new(Qid::QTFILE, service.last_bundle().len() as u32 + 1, CLAIM_PATH)
+}
+
+fn pop_qid() -> Qid {
+    Qid::new(Qid::QTFILE, 1, POP_PATH)
+}
+
+/// The 9P handler over an [`EnrollmentService`].
+pub struct EnrollHandler {
+    service: EnrollmentService,
+}
+
+impl EnrollHandler {
+    /// Wrap the service.
+    pub fn new(service: EnrollmentService) -> Self {
+        Self { service }
+    }
+
+    /// The service behind the handler.
+    pub fn service(&self) -> &EnrollmentService {
+        &self.service
+    }
+
+    fn qid(&self, node: Node) -> Qid {
+        match node {
+            Node::Root => root_qid(),
+            Node::Claim => claim_qid(&self.service),
+            Node::Pop => pop_qid(),
+        }
+    }
+
+    fn stat_for(&self, node: Node) -> Stat {
+        let (name, mode, length): (&[u8], u32, i64) = match node {
+            Node::Root => (b"enroll", DMDIR | 0o555, 0),
+            Node::Claim => (b"claim", 0o666, self.service.last_bundle().len() as i64),
+            Node::Pop => (b"pop", 0o222, 0),
+        };
+        Stat {
+            r#type: 0,
+            dev: 0,
+            qid: self.qid(node),
+            mode,
+            atime: 0,
+            mtime: 0,
+            length,
+            name: name.to_vec(),
+            uid: b"enroll".to_vec(),
+            gid: b"enroll".to_vec(),
+            muid: b"enroll".to_vec(),
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Handler for EnrollHandler {
+    type Aux = Node;
+
+    fn name(&self) -> &str {
+        "enrollsrv"
+    }
+
+    fn attach(&mut self, fid: &mut Fid<Node>, _uname: &[u8], _aname: &[u8]) -> Result<Qid> {
+        fid.aux = Some(Node::Root);
+        Ok(root_qid())
+    }
+
+    fn clone(&mut self, from: &Fid<Node>, to: &mut Fid<Node>) -> Result<()> {
+        to.aux = from.aux;
+        Ok(())
+    }
+
+    fn walk1(&mut self, fid: &mut Fid<Node>, name: &[u8]) -> Result<Qid> {
+        let from = fid.aux.ok_or("unknown fid")?;
+        let to = match (from, name) {
+            (Node::Root, b"claim") => Node::Claim,
+            (Node::Root, b"pop") => Node::Pop,
+            (Node::Root, b"..") | (Node::Claim, b"..") | (Node::Pop, b"..") => Node::Root,
+            _ => return Err("file does not exist".into()),
+        };
+        fid.aux = Some(to);
+        Ok(self.qid(to))
+    }
+
+    fn open(&mut self, fid: &mut Fid<Node>, mode: u8) -> Result<(Qid, u32)> {
+        let node = fid.aux.ok_or("unknown fid")?;
+        let wants_read = mode & 3 != OWRITE;
+        let wants_write = mode & 3 == OWRITE || mode & 3 == ORDWR;
+        match node {
+            Node::Root => {
+                if wants_write {
+                    return Err("permission denied".into());
+                }
+            }
+            Node::Claim => {
+                if !wants_read && !wants_write {
+                    return Err("permission denied".into());
+                }
+            }
+            Node::Pop => {
+                if wants_read {
+                    return Err("permission denied".into());
+                }
+            }
+        }
+        Ok((self.qid(node), 0))
+    }
+
+    fn read(&mut self, fid: &mut Fid<Node>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        let node = fid.aux.ok_or("unknown fid")?;
+        let data: Vec<u8> = match node {
+            Node::Root => {
+                let mut out = Vec::new();
+                for child in [Node::Claim, Node::Pop] {
+                    let stat = self.stat_for(child);
+                    let size = stat.encoded_size().ok_or("stat too large")?;
+                    if size > buf.len() - out.len() {
+                        break;
+                    }
+                    let start = out.len();
+                    out.resize(start + size, 0);
+                    stat.encode_into(&mut out[start..]).ok_or("stat too large")?;
+                }
+                out
+            }
+            Node::Claim => self.service.last_bundle().to_vec(),
+            Node::Pop => return Ok(0),
+        };
+        let offset = usize::try_from(offset).map_err(|_| "bad offset".to_string())?;
+        if offset > data.len() {
+            return Err("bad offset".into());
+        }
+        let n = (data.len() - offset).min(buf.len());
+        buf[..n].copy_from_slice(&data[offset..offset + n]);
+        Ok(n)
+    }
+
+    fn write(&mut self, fid: &mut Fid<Node>, offset: i64, data: &[u8]) -> Result<u32> {
+        if offset != 0 {
+            return Err("bad offset".into());
+        }
+        match fid.aux.ok_or("unknown fid")? {
+            Node::Claim => {
+                if data.len() != CLAIM_REQ_LEN {
+                    return Err(format!("claim request must be exactly {CLAIM_REQ_LEN} bytes"));
+                }
+                self.service.claim(data, now_unix())?;
+                Ok(data.len() as u32)
+            }
+            Node::Pop => {
+                if data.len() != POP_RECORD_LEN {
+                    return Err(format!("pop record must be exactly {POP_RECORD_LEN} bytes"));
+                }
+                self.service.pop(data, now_unix())?;
+                Ok(data.len() as u32)
+            }
+            Node::Root => Err("is a directory".into()),
+        }
+    }
+
+    fn stat(&mut self, fid: &Fid<Node>) -> Result<Stat> {
+        Ok(self.stat_for(fid.aux.ok_or("unknown fid")?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crypto::cert::{
+        CertFlags, DalekEd25519, Ed25519Signer as _, MESH_CERT_VERSION, hash_auth_domain,
+    };
+    use crypto::mac::{Blake3, blake3_keyed};
+    use crypto::noise_ik::{Dh25519, X25519, node_id_from_pubkey};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const TOKEN: [u8; 32] = [0xA5; 32];
+    const PEER_SECRET: [u8; 32] = [0x42; 32];
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("r9-enrollsrv-ns-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("invites")).unwrap();
+        dir
+    }
+
+    fn ticket_id(token: &[u8; 32]) -> [u8; 16] {
+        let mut hasher = Blake3::new();
+        hasher.update(b"r9 invite id");
+        hasher.update(token);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+
+    fn stage(dir: &Path, now: u64) {
+        let id = crate::ticket_store::hex_encode(&ticket_id(&TOKEN));
+        let record = format!(
+            "domain=lab.r9\nuser=alice\nuid=1001\ngroups=0x0000000000000005\nexpires_unix={}\ntoken_blake3_key={}\nstate=PENDING_POP\n",
+            now + 1_000,
+            crate::ticket_store::hex_encode(&TOKEN),
+        );
+        fs::write(dir.join("invites").join(format!("{id}.ticket")), record).unwrap();
+    }
+
+    fn edge_cert() -> crypto::cert::MeshCert {
+        let public = X25519.pubkey_from_secret(&[0x31; 32]);
+        let mut cert = crypto::cert::MeshCert::empty();
+        cert.version = MESH_CERT_VERSION;
+        cert.cert_flags = CertFlags::NODE;
+        cert.valid_from_epoch_le = 1u16.to_le_bytes();
+        cert.expires_epoch_le = 100u16.to_le_bytes();
+        cert.issuer_key_id_le = 1u16.to_le_bytes();
+        cert.serial_id_le = 7u32.to_le_bytes();
+        cert.domain_hash = hash_auth_domain("lab.r9");
+        cert.node_id = node_id_from_pubkey(&public);
+        cert.static_x25519_pub = public;
+        cert.sign_in_place(&DalekEd25519, &[0x11; 32]);
+        cert
+    }
+
+    const NOTIFY_KEY: [u8; 32] = [0x55; 32];
+
+    fn handler(dir: &Path) -> EnrollHandler {
+        let seed = [0x11; 32];
+        let root_pub = DalekEd25519.pubkey_from_seed(&seed);
+        let signer = crate::cert_signer::EnrollmentSigner::new(
+            "lab.r9",
+            1,
+            root_pub,
+            1,
+            seed,
+            None,
+            edge_cert(),
+            1,
+            100,
+            1,
+            10,
+            dir.join("serial"),
+        )
+        .expect("signer");
+        let service = crate::service::EnrollmentService::new(
+            crate::ticket_store::TicketStore::new(dir.join("invites")),
+            signer,
+            NOTIFY_KEY,
+            120,
+        );
+        EnrollHandler::new(service)
+    }
+
+    #[test]
+    fn claim_is_written_and_read_over_the_namespace() {
+        let dir = scratch("claim");
+        let now = now_unix();
+        stage(&dir, now);
+        let mut handler = handler(&dir);
+        let peer = X25519.pubkey_from_secret(&PEER_SECRET);
+        let mac = blake3_keyed(&TOKEN, &peer);
+        let request = crate::wire_bundle::ClaimRequest {
+            ticket_id: ticket_id(&TOKEN),
+            static_x25519_pub: peer,
+            claim_mac: mac,
+        }
+        .to_bytes();
+
+        let mut fid = Fid::new(1);
+        handler.attach(&mut fid, b"glenda", b"").expect("attach");
+        handler.walk1(&mut fid, b"claim").expect("walk claim");
+        handler.open(&mut fid, OWRITE).expect("open claim");
+        handler.write(&mut fid, 0, &request).expect("write claim");
+
+        let mut read = Fid::new(2);
+        handler.attach(&mut read, b"glenda", b"").expect("attach");
+        handler.walk1(&mut read, b"claim").expect("walk claim");
+        handler.open(&mut read, 0).expect("open read");
+        let mut buf = vec![0u8; 600];
+        let n = handler.read(&mut read, 0, &mut buf).expect("read bundle");
+        let bundle = crate::wire_bundle::EnrollBundle::from_bytes(&buf[..n]).expect("bundle");
+        assert_eq!(bundle.user_cert.principal_uid(), 1001);
+
+        let mut record = crate::wire_bundle::PopProofRecord {
+            serial_id: bundle.user_cert.serial_id(),
+            principal_uid: bundle.user_cert.principal_uid(),
+            verified_at_epoch: 2,
+            reserved: 0,
+            node_id: bundle.user_cert.node_id,
+            gateway_pop_mac: [0u8; 20],
+        };
+        let encoded = record.to_bytes();
+        let mut first = [0u8; 32];
+        first.copy_from_slice(&encoded[..32]);
+        record.gateway_pop_mac =
+            crate::wire_bundle::PopProofRecord::compute_mac(&NOTIFY_KEY, &first);
+
+        let mut pop = Fid::new(3);
+        handler.attach(&mut pop, b"glenda", b"").expect("attach");
+        handler.walk1(&mut pop, b"pop").expect("walk pop");
+        handler.open(&mut pop, OWRITE).expect("open pop");
+        handler.write(&mut pop, 0, &record.to_bytes()).expect("write pop");
+        assert!(handler.service().is_active(bundle.user_cert.serial_id()));
+    }
+
+    #[test]
+    fn root_lists_claim_and_pop() {
+        let dir = scratch("root");
+        let mut handler = handler(&dir);
+        let mut fid = Fid::new(1);
+        handler.attach(&mut fid, b"glenda", b"").expect("attach");
+        handler.open(&mut fid, 0).expect("open root");
+        let mut buf = vec![0u8; 1024];
+        let n = handler.read(&mut fid, 0, &mut buf).expect("read dir");
+        let listing = &buf[..n];
+        assert!(listing.windows(5).any(|w| w == b"claim"));
+        assert!(listing.windows(3).any(|w| w == b"pop"));
+    }
+}
