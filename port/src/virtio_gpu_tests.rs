@@ -391,6 +391,12 @@ fn the_backend_round_trips_capset_display_context_and_scanout() {
     assert!(text.contains("mode venus"), "{text}");
     assert!(text.contains("display 256x256"), "{text}");
 
+    // A Venus submission retires its fence at the synchronous response.
+    let fence = device.submit_3d(ctx, &[0u8; 4]).expect("SUBMIT_3D");
+    assert_eq!(fence, 1);
+    assert_eq!(device.completed_fence(ctx), Some(1));
+    assert!(device.backend_mut().fence_completed(ctx, fence).expect("fence"));
+
     // The 2D scanout path binds the resource, copies the framebuffer and
     // flushes it through the controlq.
     let mut fb = Framebuffer2D::new(256, 256, 0);
