@@ -12,7 +12,7 @@ use crate::ast::{Ast, WordExpr, deglob};
 use crate::here::{Here, HereFiles};
 use crate::lex::Bytes;
 use crate::parse::Parser;
-use crate::sys::{Child, Exit, Fd, OpenMode, Redir, Stat, Sys};
+use crate::sys::{Child, Exit, Fd, NoteAction, OpenMode, Redir, Stat, Sys};
 
 /// The pins' variable store (`var.c`).
 #[derive(Clone, Default)]
@@ -646,8 +646,8 @@ fn twiddle_sets_the_status_and_has_no_dot_rule() {
 #[test]
 fn the_cpurc_twiddle_shape_holds() {
     let out = run_with("~ $\"loc *!^$2; echo $status", Flags::default(), |_, store| {
-        store.set(b"loc", vec![b"tcp".to_vec(), b"53".to_vec()]);
-        store.set(b"2", vec![b"53".to_vec()]);
+        store.set(b"loc", vec![b"127.0.0.1!564".to_vec()]);
+        store.set(b"*", vec![b"unused".to_vec(), b"564".to_vec()]);
     });
     assert_eq!(out.argv(), vec![vec![b"echo".to_vec(), Vec::new()]]);
 }
@@ -777,16 +777,18 @@ fn a_pipe_left_forks_and_the_right_runs_here() {
     assert_eq!(log.forks.len(), 2);
     assert_eq!(
         log.forks[0],
-        Child::Exec {
-            argv: vec![b"echo".to_vec(), b"a".to_vec()],
+        Child::Run {
+            body: body("echo a"),
             redirs: vec![Redir::Dup { from: pipe.1, to: STDOUT }],
-        }
+            noteg: false,
+        },
+        "the left side is a body the child runs; its own last command execs there"
     );
     assert_eq!(
         log.forks[1],
         Child::Exec {
             argv: vec![b"cat".to_vec()],
-            redirs: vec![Redir::Dup { from: pipe.0, to: STDIN }],
+            redirs: vec![Redir::Open { from: pipe.0, to: STDIN }],
         },
         "the right side runs in the shell, its commands inheriting the pipe"
     );
@@ -802,7 +804,7 @@ fn an_async_child_gets_dev_null_and_its_own_note_group() {
     match &log.forks[0] {
         Child::Run { body, redirs, noteg } => {
             assert!(*noteg, "RFNOTEG in the child");
-            assert_eq!(redirs, &vec![Redir::Dup { from: Fd(3), to: STDIN }]);
+            assert_eq!(redirs, &vec![Redir::Open { from: Fd(3), to: STDIN }]);
             assert!(matches!(body, Ast::Simple { .. }));
         }
         other => panic!("expected an async Run child, got {other:?}"),

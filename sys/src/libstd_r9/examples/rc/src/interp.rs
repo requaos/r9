@@ -38,11 +38,14 @@ use std::io;
 
 use crate::ast::{Ast, PipeDir, Redir as AstRedir, RedirKind, WordExpr, deglob};
 use crate::glob::{self, Dirs};
-use crate::sys::{Child, Fd, NoteAction, OpenMode, Redir, STDERR, STDIN, STDOUT, Sys};
+use crate::sys::{Child, Fd, OpenMode, Redir, RFNOTEG, STDERR, STDIN, STDOUT, Sys};
 use crate::word::{self, Env, Vars};
 
 /// `NSTATUS` (`exec.h:34`): a status is cut at this many bytes.
 pub const NSTATUS: usize = 128;
+
+/// `Creat`'s mode (`plan9.c:587-590`): `0666`, as Plan 9 has no umask.
+pub const CREAT_MODE: u32 = 0o666;
 
 /// The option letters the interpreter reads (the donor's `flag[]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,9 +63,8 @@ pub struct Flags {
 }
 
 /// A function pointer a builtin table installs (11-11): it answers
-/// whether it handled the command.
-pub type BuiltinHook<S, V> =
-    for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> bool;
+/// whether it handled the command, whose words include the name.
+pub type BuiltinHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> bool;
 
 /// A function pointer the trap module installs (11-11): the donor's
 /// `dotrap`, run after each statement while a trap is pending.
@@ -124,7 +126,7 @@ pub struct State<V: Vars> {
     locals: Vec<Local>,
     /// `ifnot` (`exec.c:396-404`): the last `if (...)` was false.
     if_not: bool,
-    /// `waitpids` (`plan9.c:660-698`): the pids this process await.
+    /// `waitpids` (`plan9.c:660-698`): the pids this process awaits.
     waitpids: Vec<u32>,
     /// The statuses other pids left while a wait for one was in progress.
     recorded: Vec<(u32, Vec<u8>)>,
@@ -134,9 +136,6 @@ pub struct State<V: Vars> {
     traps_pending: bool,
     /// `sigexit` has run (`Xexit`'s `beenhere`).
     exited: bool,
-    /// A frame was pushed for a pipe-fd word and must go at the command's
-    /// end.
-    scratch_frames: usize,
 }
 
 impl<V: Vars> State<V> {
@@ -156,7 +155,6 @@ impl<V: Vars> State<V> {
             heres: Vec::new(),
             traps_pending: false,
             exited: false,
-            scratch_frames: 0,
         }
     }
 
@@ -173,8 +171,11 @@ impl<V: Vars> State<V> {
 
 /// Whether a statement's error ended the run (`Stop`) or it went on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Flow {
+pub enum Flow {
+    /// The statement ran; the sequence goes on.
     Ok,
+    /// An error unwound the run (`Xerror`'s `Xreturn` to the loop, or the
+    /// shell's own exit).
     Stop,
 }
 
@@ -230,7 +231,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// Run every line, returning when the input is done or a statement
-    /// stopped the run (an error, or `-e`).
+    /// stopped the run (an error, `-e` or `exit`'s usual unwind).
     pub fn run_lines(&mut self, lines: &[Vec<Ast>]) {
         for line in lines {
             let flow = self.execute_sequence(line, false);
@@ -247,6 +248,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         let saved_zero = self.state.vars.get(b"0");
         self.state.vars.set_n(0, star);
         self.state.vars.set(b"0", vec![zero]);
+        self.state.eflag_ok = true;
         let flow = self.execute_sequence(body, false);
         self.state.vars.set_n(0, saved_star);
         self.state.vars.set(b"0", saved_zero);
@@ -269,47 +271,825 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// `wait` with no argument (`execwait`, `simple.c:531-545`): drain
-    /// every child that has gone; `$status` is not changed by the pids it
-    /// was not waiting for (`Waitfor(-1, 0)`).
+    /// every child that has gone; the status of a child no one waited
+    /// for does not become `$status` (`Waitfor(-1, 0)`).
     pub fn wait_any(&mut self) {
-        while self.wait_for(None).is_some() {}
+        let _ = self.wait_for(None);
     }
 
-    /// `wait PID` (`execwait`): wait for `pid` if this process forked it;
-    /// other pids' statuses are recorded for their own wait.
+    /// `wait PID` (`execwait`): wait for `pid` when this process forked
+    /// it; other pids' statuses are recorded for their own wait.
     pub fn wait_pid(&mut self, pid: u32) {
-        let _ = pid;
-        unimplemented!("wait")
+        let _ = self.wait_for(Some(pid));
     }
+
+    // ----- words -----
+
+    /// Expand and glob every word (`Xs` then `globlist`).
+    fn expand_list(&mut self, words: &[WordExpr], globbed: bool) -> io::Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for word in words {
+            let list = self.expand_word(word)?;
+            if globbed { out.extend(self.glob(list)); } else { out.extend(list) }
+        }
+        Ok(out)
+    }
+
+    /// One word's list (`Xs`): the backquotes and pipe-fd braces run
+    /// first, then the donor's list algebra over the result.
+    fn expand_word(&mut self, word: &WordExpr) -> io::Result<Vec<Vec<u8>>> {
+        let prepared = self.prepare_word(word)?;
+        word::expand(&prepared, &self.state.vars, &mut NoBackquote)
+    }
+
+    /// `Xpipefd`'s and `Xbackq`'s words, run before the expansion and
+    /// replaced by their literal results.
+    fn prepare_word(&mut self, word: &WordExpr) -> io::Result<WordExpr> {
+        Ok(match word {
+            WordExpr::Backquote { split, body } => {
+                let words = self.backquote(body, split.as_deref())?;
+                WordExpr::List(words.into_iter().map(WordExpr::Quoted).collect())
+            }
+            WordExpr::PipeFd { dir, body } => WordExpr::Quoted(self.pipefd(*dir, body)?),
+            WordExpr::List(words) => {
+                let mut prepared = Vec::with_capacity(words.len());
+                for word in words {
+                    prepared.push(self.prepare_word(word)?);
+                }
+                WordExpr::List(prepared)
+            }
+            WordExpr::Concat(parts) => {
+                let mut prepared = Vec::with_capacity(parts.len());
+                for part in parts {
+                    prepared.push(self.prepare_word(part)?);
+                }
+                WordExpr::Concat(prepared)
+            }
+            WordExpr::VarOf(inner) => WordExpr::VarOf(Box::new(self.prepare_word(inner)?)),
+            WordExpr::CountOf(inner) => WordExpr::CountOf(Box::new(self.prepare_word(inner)?)),
+            WordExpr::QJoinOf(inner) => WordExpr::QJoinOf(Box::new(self.prepare_word(inner)?)),
+            WordExpr::Subscript { name, ranges } => WordExpr::Subscript {
+                name: Box::new(self.prepare_word(name)?),
+                ranges: ranges.clone(),
+            },
+            WordExpr::SubscriptWords { name, words } => {
+                let mut prepared = Vec::with_capacity(words.len());
+                for word in words {
+                    prepared.push(self.prepare_word(word)?);
+                }
+                WordExpr::SubscriptWords { name: Box::new(self.prepare_word(name)?), words: prepared }
+            }
+            other => other.clone(),
+        })
+    }
+
+    /// `glob` over each word that has marks (`glob.c:92-113`).
+    fn glob(&mut self, words: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for word in words {
+            let mut dirs = DirView { sys: &mut *self.sys };
+            out.extend(glob::glob(&word, &mut dirs));
+        }
+        out
+    }
+
+    /// A redirection's target: exactly one word (`> requires singleton`).
+    fn target_word(&mut self, target: &Option<WordExpr>, missing: &[u8]) -> Result<Vec<u8>, ()> {
+        let Some(word) = target else {
+            self.error1(missing);
+            return Err(());
+        };
+        let mut words = match self.expand_list(std::slice::from_ref(word), true) {
+            Ok(words) => words,
+            Err(error) => {
+                self.expand_error(&error);
+                return Err(());
+            }
+        };
+        if words.len() != 1 {
+            self.error1(b"redirection requires singleton");
+            return Err(());
+        }
+        Ok(words.remove(0))
+    }
+
+    // ----- statements -----
 
     fn execute_sequence(&mut self, cmds: &[Ast], exit_next: bool) -> Flow {
-        let _ = (cmds, exit_next);
-        unimplemented!("the statement engine")
-    }
-
-    fn wait_for(&mut self, pid: Option<u32>) -> Option<Vec<u8>> {
-        let _ = pid;
-        unimplemented!("wait")
+        for (index, cmd) in cmds.iter().enumerate() {
+            let last = index + 1 == cmds.len();
+            let flow = self.execute(cmd, exit_next && last);
+            if flow == Flow::Stop {
+                return Flow::Stop;
+            }
+            if self.state.traps_pending {
+                if let Some(hook) = self.hooks.dotrap {
+                    hook(self);
+                }
+            }
+        }
+        Flow::Ok
     }
 
     fn execute(&mut self, cmd: &Ast, exit_next: bool) -> Flow {
-        let _ = (cmd, exit_next);
-        unimplemented!("the statement engine")
+        match cmd {
+            Ast::Empty => Flow::Ok,
+            Ast::Simple { words, redirs } => self.simple(words, redirs, exit_next),
+            Ast::Assign { name, value } => self.assign(name, value),
+            Ast::Brace(cmds) | Ast::Paren(cmds) => self.execute_sequence(cmds, exit_next),
+            Ast::Subshell(body) => self.subshell(body),
+            Ast::If { negated, cond, body } => self.if_cmd(*negated, cond.as_deref(), body),
+            Ast::For { name, in_words, body } => self.for_cmd(name, in_words.as_deref(), body),
+            Ast::While { cond, body } => self.while_cmd(cond, body),
+            Ast::Switch { subject, cases } => self.switch(subject, cases),
+            Ast::Fn { name, body } => self.fn_cmd(name, body.as_deref()),
+            Ast::Match { subject, patterns } => self.twiddle(subject, patterns),
+            Ast::And { left, right } => {
+                if self.execute(left, false) == Flow::Stop {
+                    return Flow::Stop;
+                }
+                if self.true_status() { self.execute(right, exit_next) } else { Flow::Ok }
+            }
+            Ast::Or { left, right } => {
+                if self.execute(left, false) == Flow::Stop {
+                    return Flow::Stop;
+                }
+                if !self.true_status() { self.execute(right, exit_next) } else { Flow::Ok }
+            }
+            Ast::Not(inner) => {
+                if self.execute(inner, false) == Flow::Stop {
+                    return Flow::Stop;
+                }
+                let status = if self.true_status() { &b"false"[..] } else { &b""[..] };
+                self.set_status(status);
+                Flow::Ok
+            }
+            Ast::Pipe { left, right, fd0, fd1 } => self.pipe(left, right, *fd0, *fd1),
+            Ast::Async(body) => self.async_cmd(body),
+            Ast::Redir { redir, body } => self.redir_cmd(redir, body, exit_next),
+        }
     }
 
+    /// `Xsimple` (`simple.c:20-70`).
+    fn simple(&mut self, words: &[WordExpr], redirs: &[AstRedir], exit_next: bool) -> Flow {
+        let depth = self.state.frames.len();
+        if self.push_redirs(redirs).is_err() {
+            self.pop_frames(depth);
+            return Flow::Stop;
+        }
+        let mut argv = match self.expand_list(words, true) {
+            Ok(argv) => argv,
+            Err(error) => {
+                self.expand_error(&error);
+                self.pop_frames(depth);
+                return Flow::Stop;
+            }
+        };
+        if argv.is_empty() {
+            self.error1(b"empty argument list");
+            self.pop_frames(depth);
+            return Flow::Stop;
+        }
+        if self.state.flags.x {
+            let mut line = join_words(&argv);
+            line.push(b'\n');
+            write_all(self.sys, STDERR, &line);
+        }
+        let flow = self.dispatch(&mut argv, exit_next);
+        self.pop_frames(depth);
+        if flow == Flow::Stop {
+            return Flow::Stop;
+        }
+        if self.state.flags.e && self.state.eflag_ok && !self.true_status() {
+            self.exit();
+        }
+        Flow::Ok
+    }
+
+    /// The donor's order: a function, then `builtin`, then the table,
+    /// then the exit-next shortcut, then fork and wait.
+    fn dispatch(&mut self, argv: &mut Vec<Vec<u8>>, exit_next: bool) -> Flow {
+        if let Some(body) = self.state.vars.function(&argv[0]).cloned() {
+            let star = argv[1..].to_vec();
+            return self.call_function(body, star);
+        }
+        let mut start = 0;
+        if argv[0] == b"builtin" {
+            if argv.len() == 1 {
+                write_all(self.sys, STDERR, b"builtin: empty argument list\n");
+                self.set_status(b"empty arg list");
+                return Flow::Ok;
+            }
+            start = 1;
+        }
+        match argv[start].as_slice() {
+            b"exec" => return self.exec_builtin(&argv[start + 1..]),
+            b"wait" => return self.wait_builtin(&argv[start + 1..]),
+            _ => {}
+        }
+        if let Some(hook) = self.hooks.builtin {
+            if hook(self, &argv[start..]) {
+                return Flow::Ok;
+            }
+        }
+        if exit_next {
+            apply_frames(&mut *self.sys, &self.state.frames);
+            exec_search(&mut *self.sys, self.state, argv);
+            self.exit();
+        }
+        let child = Child::Exec { argv: argv.clone(), redirs: self.state.frames.clone() };
+        match self.fork(child) {
+            Ok(pid) => {
+                self.state.waitpids.push(pid);
+                let _ = self.wait_for(Some(pid));
+            }
+            Err(_) => {
+                self.error(b"try again");
+                return Flow::Stop;
+            }
+        }
+        Flow::Ok
+    }
+
+    /// `exec` (`execexec`, `simple.c:96-106`): doredir the whole stack in
+    /// this process, then replace it.  A failed exec only prints — the
+    /// donor's `exec` returns to the next command; `Xsimple`'s exit-next
+    /// path is the one that ends the shell.
+    fn exec_builtin(&mut self, words: &[Vec<u8>]) -> Flow {
+        if words.is_empty() {
+            self.error1(b"empty argument list");
+            return Flow::Stop;
+        }
+        let argv = words.to_vec();
+        apply_frames(&mut *self.sys, &self.state.frames);
+        exec_search(&mut *self.sys, self.state, &argv);
+        Flow::Ok
+    }
+
+    /// `wait` (`execwait`, `simple.c:531-545`).
+    fn wait_builtin(&mut self, words: &[Vec<u8>]) -> Flow {
+        match words.len() {
+            0 => self.wait_any(),
+            1 => match parse_pid(&words[0]) {
+                Some(pid) => self.wait_pid(pid),
+                None => {
+                    self.error1(b"Usage: wait [pid]");
+                    return Flow::Stop;
+                }
+            },
+            _ => {
+                self.error1(b"Usage: wait [pid]");
+                return Flow::Stop;
+            }
+        }
+        Flow::Ok
+    }
+
+    /// `Xassign` (`exec.c:642-672`).
+    fn assign(&mut self, name: &WordExpr, value: &WordExpr) -> Flow {
+        let names = match self.expand_list(std::slice::from_ref(name), false) {
+            Ok(names) => names,
+            Err(error) => {
+                self.expand_error(&error);
+                return Flow::Stop;
+            }
+        };
+        if names.len() != 1 {
+            self.error1(b"variable name not singleton!");
+            return Flow::Stop;
+        }
+        let name = deglob(&names[0]);
+        let words = match self.expand_list(std::slice::from_ref(value), true) {
+            Ok(words) => words,
+            Err(error) => {
+                self.expand_error(&error);
+                return Flow::Stop;
+            }
+        };
+        if name == b"*" {
+            self.state.vars.set_n(0, words);
+        } else {
+            self.state.vars.set(&name, words);
+        }
+        Flow::Ok
+    }
+
+    /// `Xfn`/`Xdelfn` (`exec.c:898-940`).
+    fn fn_cmd(&mut self, name: &WordExpr, body: Option<&Ast>) -> Flow {
+        let names = match self.expand_list(std::slice::from_ref(name), true) {
+            Ok(names) => names,
+            Err(error) => {
+                self.expand_error(&error);
+                return Flow::Stop;
+            }
+        };
+        for name in names {
+            let name = deglob(&name);
+            self.state.vars.define_function(&name, body.cloned());
+        }
+        Flow::Ok
+    }
+
+    /// `execfunc` (`simple.c:108-120`): the current process, `$*` saved
+    /// and restored.
     fn call_function(&mut self, body: Ast, star: Vec<Vec<u8>>) -> Flow {
-        let _ = (body, star);
-        unimplemented!("a function call")
+        let saved = self.state.vars.get_n(0);
+        self.state.vars.set_n(0, star);
+        let flow = self.execute(&body, false);
+        self.state.vars.set_n(0, saved);
+        flow
     }
 
-    fn set_local(&mut self, name: &[u8], words: Vec<Vec<u8>>) {
-        let _ = (name, words);
-        unimplemented!("a local")
+    /// `Xif`/`Xifnot` (`exec.c:512-535`): `if not` runs when the last
+    /// `if (...)` was false.
+    fn if_cmd(&mut self, negated: bool, cond: Option<&Ast>, body: &Ast) -> Flow {
+        if negated {
+            if self.state.if_not { self.execute(body, false) } else { Flow::Ok }
+        } else {
+            let Some(cond) = cond else { return Flow::Ok };
+            if self.execute(cond, false) == Flow::Stop {
+                return Flow::Stop;
+            }
+            let truth = self.true_status();
+            self.state.if_not = !truth;
+            if truth { self.execute(body, false) } else { Flow::Ok }
+        }
     }
 
-    fn map_fd(&self, fd: Fd) -> Fd {
-        let _ = fd;
-        unimplemented!("mapfd")
+    /// `Xlocal`/`Xfor`/`Xunlocal` (`exec.c:861-880`, `982-1000`).
+    fn for_cmd(&mut self, name: &WordExpr, in_words: Option<&[WordExpr]>, body: &Ast) -> Flow {
+        let names = match self.expand_list(std::slice::from_ref(name), false) {
+            Ok(names) => names,
+            Err(error) => {
+                self.expand_error(&error);
+                return Flow::Stop;
+            }
+        };
+        if names.len() != 1 {
+            self.error1(b"variable name must be singleton");
+            return Flow::Stop;
+        }
+        let name = deglob(&names[0]);
+        let list = match in_words {
+            Some(words) => match self.expand_list(words, true) {
+                Ok(list) => list,
+                Err(error) => {
+                    self.expand_error(&error);
+                    return Flow::Stop;
+                }
+            },
+            None => self.state.vars.get_n(0),
+        };
+        if list.is_empty() {
+            return Flow::Ok;
+        }
+        self.state.locals.push(Local { name: name.clone(), outer: self.state.vars.get(&name) });
+        let mut flow = Flow::Ok;
+        for word in list {
+            self.state.vars.set(&name, vec![word]);
+            flow = self.execute(body, false);
+            if flow == Flow::Stop {
+                break;
+            }
+        }
+        let local = self.state.locals.pop().expect("a local was pushed");
+        self.state.vars.set(&local.name, local.outer);
+        flow
+    }
+
+    /// `WHILE` (`code.c:262-272`): test, body, test again.
+    fn while_cmd(&mut self, cond: &Ast, body: &Ast) -> Flow {
+        loop {
+            if self.execute(cond, false) == Flow::Stop {
+                return Flow::Stop;
+            }
+            if !self.true_status() {
+                return Flow::Ok;
+            }
+            if self.execute(body, false) == Flow::Stop {
+                return Flow::Stop;
+            }
+        }
+    }
+
+    /// `codeswitch` (`code.c:417-466`): the first case whose patterns
+    /// match runs and leaves; the case bodies do not fall through.
+    fn switch(&mut self, subject: &WordExpr, cases: &[(Vec<WordExpr>, Vec<Ast>)]) -> Flow {
+        let subject_words = match self.expand_list(std::slice::from_ref(subject), false) {
+            Ok(words) => words,
+            Err(error) => {
+                self.expand_error(&error);
+                return Flow::Stop;
+            }
+        };
+        let subject = join_words(&subject_words);
+        for (patterns, body) in cases {
+            let mut matched = false;
+            for pattern in patterns {
+                let words = match self.expand_list(std::slice::from_ref(pattern), false) {
+                    Ok(words) => words,
+                    Err(error) => {
+                        self.expand_error(&error);
+                        return Flow::Stop;
+                    }
+                };
+                if words.iter().any(|word| glob::match_pattern(&subject, word, 0)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                return self.execute_sequence(body, false);
+            }
+        }
+        Flow::Ok
+    }
+
+    /// `Xmatch` (`exec.c:573-590`): `$status` is empty or `no match`;
+    /// the matcher has no file-name dot rule (`match(..., '\0')`).
+    fn twiddle(&mut self, subject: &WordExpr, patterns: &[WordExpr]) -> Flow {
+        let subject_words = match self.expand_list(std::slice::from_ref(subject), false) {
+            Ok(words) => words,
+            Err(error) => {
+                self.expand_error(&error);
+                return Flow::Stop;
+            }
+        };
+        let subject = join_words(&subject_words);
+        self.set_status(b"no match");
+        for pattern in patterns {
+            let words = match self.expand_list(std::slice::from_ref(pattern), false) {
+                Ok(words) => words,
+                Err(error) => {
+                    self.expand_error(&error);
+                    return Flow::Stop;
+                }
+            };
+            if words.iter().any(|word| glob::match_pattern(&subject, word, 0)) {
+                self.set_status(b"");
+                break;
+            }
+        }
+        Flow::Ok
+    }
+
+    // ----- redirections -----
+
+    /// Push one frame per redirection, applying the opens here (`Xread`,
+    /// `Xwrite`, `Xappend`, `Xrdwr`, `Xdup`, `Xclose`).
+    fn push_redirs(&mut self, redirs: &[AstRedir]) -> Result<(), ()> {
+        for redir in redirs {
+            self.push_redir(redir)?;
+        }
+        Ok(())
+    }
+
+    fn push_redir(&mut self, redir: &AstRedir) -> Result<(), ()> {
+        let to = Fd(redir.fd0);
+        match redir.kind {
+            RedirKind::Read => {
+                let name = self.target_word(&redir.target, b"< requires file")?;
+                let fd = self.open_named(&name, OpenMode::Read)?;
+                self.state.frames.push(Redir::Open { from: fd, to });
+            }
+            RedirKind::Write => {
+                let name = self.target_word(&redir.target, b"> requires file")?;
+                let fd = self.create_named(&name)?;
+                self.state.frames.push(Redir::Open { from: fd, to });
+            }
+            RedirKind::Append => {
+                let name = self.target_word(&redir.target, b">> requires file")?;
+                let fd = match self.sys.open(&name, OpenMode::Write) {
+                    Ok(fd) => fd,
+                    Err(_) => self.create_named(&name)?,
+                };
+                if self.sys.seek(fd, 0, 2).is_err() {
+                    self.error_named(&name, b"can't seek");
+                    let _ = self.sys.close(fd);
+                    return Err(());
+                }
+                self.state.frames.push(Redir::Open { from: fd, to });
+            }
+            RedirKind::ReadWrite => {
+                let name = self.target_word(&redir.target, b"<> requires file")?;
+                let fd = self.open_named(&name, OpenMode::ReadWrite)?;
+                self.state.frames.push(Redir::Open { from: fd, to });
+            }
+            RedirKind::Here { handle, .. } => {
+                let Some(name) = self.state.heres.get(handle).cloned() else {
+                    self.error1(b"<< requires file");
+                    return Err(());
+                };
+                let fd = self.open_named(&name, OpenMode::Read)?;
+                self.state.frames.push(Redir::Open { from: fd, to });
+                // Xdelhere, emitted with the redirection: the file goes
+                // as soon as its descriptor is open.
+                let _ = self.sys.remove(&name);
+            }
+            RedirKind::Dup { close, .. } => {
+                if close {
+                    self.state.frames.push(Redir::Close(to));
+                } else {
+                    self.state.frames.push(Redir::Dup { from: Fd(redir.fd1), to });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_named(&mut self, name: &[u8], mode: OpenMode) -> Result<Fd, ()> {
+        match self.sys.open(name, mode) {
+            Ok(fd) => Ok(fd),
+            Err(_) => {
+                self.error_named(name, b"can't open");
+                Err(())
+            }
+        }
+    }
+
+    fn create_named(&mut self, name: &[u8]) -> Result<Fd, ()> {
+        match self.sys.create(name, OpenMode::Write, CREAT_MODE) {
+            Ok(fd) => Ok(fd),
+            Err(_) => {
+                self.error_named(name, b"can't open");
+                Err(())
+            }
+        }
+    }
+
+    /// Pop the frames above `depth` (`Xpopredir`, `exec.c:461-474`): an
+    /// open's descriptor is closed here; a dup and a close are done.
+    fn pop_frames(&mut self, depth: usize) {
+        while self.state.frames.len() > depth {
+            if let Some(frame) = self.state.frames.pop() {
+                if let Redir::Open { from, .. } = frame {
+                    let _ = self.sys.close(from);
+                }
+            }
+        }
+    }
+
+    /// `REDIR`/`DUP` (`code.c:322-360`): the frame scopes the body and
+    /// is popped after it, before the next command.
+    fn redir_cmd(&mut self, redir: &AstRedir, body: &Ast, exit_next: bool) -> Flow {
+        let depth = self.state.frames.len();
+        if self.push_redir(redir).is_err() {
+            self.pop_frames(depth);
+            return Flow::Stop;
+        }
+        let flow = self.execute(body, exit_next);
+        self.pop_frames(depth);
+        flow
+    }
+
+    // ----- process shapes -----
+
+    /// Fork a child through the boundary, with the child's runner.
+    fn fork(&mut self, child: Child) -> io::Result<u32> {
+        let sys: &mut S = &mut *self.sys;
+        let state: &mut State<V> = &mut *self.state;
+        let hooks: &Hooks<S, V> = self.hooks;
+        sys.fork(child, move |sys, child| run_child(sys, state, hooks, child))
+    }
+
+    /// `Xpipe` (`havefork.c:47-76`) with the right side here.
+    fn pipe(&mut self, left: &Ast, right: &Ast, fd0: u32, fd1: u32) -> Flow {
+        let (read, write) = match self.sys.pipe() {
+            Ok(ends) => ends,
+            Err(_) => {
+                self.error(b"can't get pipe");
+                return Flow::Stop;
+            }
+        };
+        let mut redirs = self.state.frames.clone();
+        redirs.push(Redir::Dup { from: write, to: Fd(fd0) });
+        let child = Child::Run { body: left.clone(), redirs, noteg: false };
+        let pid = match self.fork(child) {
+            Ok(pid) => pid,
+            Err(_) => {
+                let _ = self.sys.close(read);
+                let _ = self.sys.close(write);
+                self.error(b"try again");
+                return Flow::Stop;
+            }
+        };
+        self.state.waitpids.push(pid);
+        let _ = self.sys.close(write);
+        let depth = self.state.frames.len();
+        self.state.frames.push(Redir::Open { from: read, to: Fd(fd1) });
+        let flow = self.execute(right, false);
+        let right_status = self.status();
+        self.pop_frames(depth);
+        let left_status = self.wait_for(Some(pid)).unwrap_or_default();
+        if flow == Flow::Stop {
+            return Flow::Stop;
+        }
+        self.set_status(&conc_status(&left_status, &right_status));
+        Flow::Ok
+    }
+
+    /// `Xasync` (`havefork.c:9-45`): `/dev/null` on stdin, a note group
+    /// of the child's own, `$apid`.
+    fn async_cmd(&mut self, body: &Ast) -> Flow {
+        let null = match self.sys.open(b"/dev/null", OpenMode::Read) {
+            Ok(fd) => fd,
+            Err(_) => {
+                self.error(b"Can't open /dev/null");
+                return Flow::Stop;
+            }
+        };
+        let mut redirs = self.state.frames.clone();
+        redirs.push(Redir::Open { from: null, to: STDIN });
+        let child = Child::Run { body: body.clone(), redirs, noteg: true };
+        match self.fork(child) {
+            Ok(pid) => {
+                self.state.waitpids.push(pid);
+                let _ = self.sys.close(null);
+                self.state.vars.set(b"apid", vec![pid.to_string().into_bytes()]);
+                Flow::Ok
+            }
+            Err(_) => {
+                let _ = self.sys.close(null);
+                self.error(b"try again");
+                Flow::Stop
+            }
+        }
+    }
+
+    /// `Xsubshell` (`havefork.c:196-214`): fork, run the body in the
+    /// child, wait here.
+    fn subshell(&mut self, body: &Ast) -> Flow {
+        let child = Child::Run { body: body.clone(), redirs: self.state.frames.clone(), noteg: false };
+        let pid = match self.fork(child) {
+            Ok(pid) => pid,
+            Err(_) => {
+                self.error(b"try again");
+                return Flow::Stop;
+            }
+        };
+        self.state.waitpids.push(pid);
+        let _ = self.wait_for(Some(pid));
+        if self.state.flags.e && self.state.eflag_ok && !self.true_status() {
+            self.exit();
+        }
+        Flow::Ok
+    }
+
+    /// `Xbackq` (`havefork.c:78-152`): fork, read the output, split it
+    /// on `$ifs` (or the literal separator).
+    fn backquote(&mut self, body: &Ast, split: Option<&[u8]>) -> io::Result<Vec<Vec<u8>>> {
+        let (read, write) = self.sys.pipe()?;
+        let mut redirs = self.state.frames.clone();
+        redirs.push(Redir::Dup { from: write, to: STDOUT });
+        let child = Child::Run { body: body.clone(), redirs, noteg: false };
+        let pid = self.fork(child)?;
+        self.state.waitpids.push(pid);
+        let _ = self.sys.close(write);
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 512];
+        loop {
+            match self.sys.read(read, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) => output.extend_from_slice(&buffer[..count]),
+                Err(error) if interrupted(&error) => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = self.sys.close(read);
+        let _ = self.wait_for(Some(pid));
+        let separators = match split {
+            Some(split) => split.to_vec(),
+            None => self.state.vars.get(b"ifs").into_iter().next().unwrap_or_default(),
+        };
+        Ok(word::split(&output, &separators))
+    }
+
+    /// `Xpipefd` (`havefork.c:154-239`): the brace runs in a child with
+    /// one pipe end; `/fd/N` is the word.
+    fn pipefd(&mut self, dir: PipeDir, body: &Ast) -> io::Result<Vec<u8>> {
+        let (read, write) = self.sys.pipe()?;
+        let (side, main) = match dir {
+            PipeDir::Read => (write, read),
+            PipeDir::Write => (read, write),
+        };
+        let target = match dir {
+            PipeDir::Read => STDOUT,
+            PipeDir::Write => STDIN,
+        };
+        let mut redirs = self.state.frames.clone();
+        redirs.push(Redir::Dup { from: side, to: target });
+        let child = Child::Run { body: body.clone(), redirs, noteg: false };
+        let pid = self.fork(child)?;
+        self.state.waitpids.push(pid);
+        let _ = self.sys.close(side);
+        // The donor's no-op ROPEN frame keeps the descriptor open until
+        // the command's frames are popped.
+        self.state.frames.push(Redir::Open { from: main, to: main });
+        Ok(format!("/fd/{}", main.0).into_bytes())
+    }
+
+    // ----- waiting -----
+
+    /// `Waitfor` (`plan9.c:237-268`): wait for `pid`, or for any child
+    /// when `None`; other pids' statuses are recorded and retried on
+    /// `"interrupted"`.
+    fn wait_for(&mut self, pid: Option<u32>) -> Option<Vec<u8>> {
+        if let Some(pid) = pid {
+            if !self.state.waitpids.contains(&pid) {
+                return None;
+            }
+            if let Some(index) = self.state.recorded.iter().position(|(other, _)| *other == pid) {
+                let (_, status) = self.state.recorded.remove(index);
+                self.state.waitpids.retain(|other| *other != pid);
+                self.set_status(&status);
+                return Some(status);
+            }
+        }
+        loop {
+            match self.sys.wait() {
+                Ok(Some((gone, message))) => {
+                    self.state.waitpids.retain(|other| *other != gone);
+                    match pid {
+                        Some(pid) if gone == pid => {
+                            self.set_status(&message);
+                            return Some(message);
+                        }
+                        Some(_) => self.state.recorded.push((gone, message)),
+                        None => {}
+                    }
+                }
+                Ok(None) => return None,
+                Err(error) if interrupted(&error) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    // ----- diagnostics -----
+
+    /// `Xerror1` (`exec.c:1020-1033`) without the `errstr`.
+    fn error1(&mut self, message: &[u8]) {
+        let mut line = b"rc: ".to_vec();
+        line.extend_from_slice(message);
+        line.push(b'\n');
+        write_all(self.sys, STDERR, &line);
+        self.set_status(b"error");
+    }
+
+    /// `Xerror`: the message and the kernel's reason.
+    fn error(&mut self, message: &[u8]) {
+        let reason = self.sys.errstr();
+        let mut line = b"rc: ".to_vec();
+        line.extend_from_slice(message);
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(&reason);
+        line.push(b'\n');
+        write_all(self.sys, STDERR, &line);
+        self.set_status(b"error");
+    }
+
+    /// `pfmt(err, "%s: ", name); Xerror("can't open")`.
+    fn error_named(&mut self, name: &[u8], message: &[u8]) {
+        let reason = self.sys.errstr();
+        let mut line = name.to_vec();
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(message);
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(&reason);
+        line.push(b'\n');
+        write_all(self.sys, STDERR, &line);
+        self.set_status(b"error");
+    }
+
+    fn expand_error(&mut self, error: &io::Error) {
+        self.error1(error.to_string().as_bytes());
+    }
+}
+
+/// The word expander's backquote hook, unused: the interpreter runs
+/// [`WordExpr::Backquote`] itself before expanding, so expansion never
+/// sees one (`Xbackq` is `havefork.c`, not `exec.c`).
+struct NoBackquote;
+
+impl word::Backquote for NoBackquote {
+    fn run(&mut self, _body: &Ast, _split: Option<&[u8]>) -> io::Result<Vec<Vec<u8>>> {
+        Err(io::Error::other("a backquote reached the expander"))
+    }
+}
+
+/// The globber's directory view over the process boundary (`Opendir`,
+/// `Readdir`, `access`; `plan9.c:439-506`).
+struct DirView<'a, S: Sys> {
+    sys: &'a mut S,
+}
+
+impl<S: Sys> Dirs for DirView<'_, S> {
+    fn read_dir(&mut self, name: &[u8]) -> Vec<Vec<u8>> {
+        self.sys.read_dir(name).unwrap_or_default()
+    }
+
+    fn stat(&mut self, name: &[u8]) -> Option<bool> {
+        self.sys.stat(name).ok().map(|stat| stat.is_dir())
     }
 }
 
@@ -329,6 +1109,122 @@ pub fn conc_status(left: &[u8], right: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The words with single spaces between (`list2str`, `exec.c:544-565`).
+pub fn join_words(words: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(word);
+    }
+    out
+}
+
+fn parse_pid(bytes: &[u8]) -> Option<u32> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn interrupted(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+        || error.to_string().to_ascii_lowercase().contains("interrupt")
+}
+
+fn write_all<S: Sys>(sys: &mut S, fd: Fd, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match sys.write(fd, bytes) {
+            Ok(0) => break,
+            Ok(count) => bytes = &bytes[count..],
+            Err(_) => break,
+        }
+    }
+}
+
+/// Apply a redirection stack in source order (`doredir`, `simple.c:75-94`).
+fn apply_frames<S: Sys>(sys: &mut S, frames: &[Redir]) {
+    for frame in frames {
+        match frame {
+            Redir::Open { from, to } => {
+                if from != to {
+                    if sys.dup(*from, to.0 as i32).is_err() {
+                        dup_failed(sys, *from, *to);
+                    }
+                    let _ = sys.close(*from);
+                }
+            }
+            Redir::Dup { from, to } => {
+                if sys.dup(*from, to.0 as i32).is_err() {
+                    dup_failed(sys, *from, *to);
+                }
+            }
+            Redir::Close(fd) => {
+                let _ = sys.close(*fd);
+            }
+        }
+    }
+}
+
+/// `dupfailed` (`simple.c:75-94`): `rc: can't dup F to T: REASON`, then
+/// `Exit("error")`.
+fn dup_failed<S: Sys>(sys: &mut S, from: Fd, to: Fd) -> ! {
+    let reason = sys.errstr();
+    let mut line = format!("rc: can't dup {} to {}: ", from.0, to.0).into_bytes();
+    line.extend_from_slice(&reason);
+    line.push(b'\n');
+    write_all(sys, STDERR, &line);
+    sys.exits(b"error")
+}
+
+/// `searchpath` (`simple.c:110-126`): a name with `/`, `#`, `./` or
+/// `../` in front, or an unset `$path`, is used as written.
+fn search_path<V: Vars>(vars: &V, program: &[u8]) -> Vec<Vec<u8>> {
+    if program.starts_with(b"/")
+        || program.starts_with(b"#")
+        || program.starts_with(b"./")
+        || program.starts_with(b"../")
+    {
+        return vec![Vec::new()];
+    }
+    let path = vars.get(b"path");
+    if path.is_empty() { vec![Vec::new()] } else { path }
+}
+
+/// `Execute` (`plan9.c:358-407`): try each `$path` element, keep the
+/// first failure as the diagnostic and answer the last as the status's
+/// reason.
+fn exec_search<S: Sys, V: Vars>(sys: &mut S, state: &State<V>, argv: &[Vec<u8>]) -> Vec<u8> {
+    let program = &argv[0];
+    let mut first: Option<Vec<u8>> = None;
+    let mut last = Vec::new();
+    for component in search_path(&state.vars, program) {
+        let mut file = component.clone();
+        if !file.is_empty() {
+            file.push(b'/');
+        }
+        file.extend_from_slice(program);
+        let error = sys.exec(&file, argv);
+        let reason = error.to_string().into_bytes();
+        if reason.windows(7).any(|window| window == b" allocat")
+            || reason.windows(5).any(|window| window == b" full")
+            || reason.windows(9).any(|window| window == b"i/o error")
+        {
+            first = Some(reason);
+            break;
+        }
+        if first.is_none() {
+            first = Some(reason.clone());
+        }
+        last = reason;
+    }
+    let reason = first.unwrap_or_default();
+    let mut line = program.clone();
+    line.extend_from_slice(b": ");
+    line.extend_from_slice(&reason);
+    line.push(b'\n');
+    write_all(sys, STDERR, &line);
+    last
+}
+
 /// The child side of a fork: `Child::Exec` applies its redirections,
 /// searches `$path` and execs; `Child::Run` pushes its frames and
 /// interprets the body.  Never returns — it exits or execs.
@@ -338,8 +1234,30 @@ pub fn run_child<S: Sys, V: Vars>(
     hooks: &Hooks<S, V>,
     child: Child,
 ) -> ! {
-    let _ = (sys, state, hooks, child);
-    unimplemented!("the fork child")
+    // `clearwaitpids`: a child awaits none of its parent's children.
+    state.waitpids.clear();
+    match child {
+        Child::Exec { argv, redirs } => {
+            apply_frames(sys, &redirs);
+            let reason = exec_search(sys, &*state, &argv);
+            let mut status = b"can't exec: ".to_vec();
+            status.extend_from_slice(&reason);
+            sys.exits(&status)
+        }
+        Child::Run { body, redirs, noteg } => {
+            state.frames = redirs;
+            if noteg {
+                let _ = sys.rfork_self(RFNOTEG);
+            }
+            let status = {
+                let mut interp =
+                    Interp { sys: &mut *sys, state: &mut *state, hooks };
+                let _ = interp.execute(&body, true);
+                interp.status()
+            };
+            sys.exits(&status)
+        }
+    }
 }
 
 #[cfg(test)]

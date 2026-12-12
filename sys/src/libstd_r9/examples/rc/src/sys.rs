@@ -256,8 +256,8 @@ pub struct Exit {
 
 impl Exit {
     /// The marker a mock raises.
-    pub fn raised(status: &[u8]) -> Box<Self> {
-        Box::new(Self { status: status.to_vec() })
+    pub fn raised(status: &[u8]) -> Self {
+        Self { status: status.to_vec() }
     }
 }
 
