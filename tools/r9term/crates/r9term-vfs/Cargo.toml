@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 r9-9p = { path = "../../../../sys/src/libstd_r9/examples/r9-9p" }
 r9term-draw = { path = "../r9term-draw" }
+r9term-proto = { path = "../r9term-proto" }

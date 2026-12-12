@@ -8,6 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat};
+use r9term_draw::devdraw_srv::DevDrawServer;
 
 use crate::devs::PlatformHost;
 use crate::devs::input::InputHub;
@@ -134,6 +135,7 @@ pub struct Term9pServer<H: PlatformHost> {
     pub input: InputHub,
     latched: HashMap<u32, Vec<u8>>,
     files: HashMap<u32, File>,
+    draw: DevDrawServer,
 }
 
 impl<H: PlatformHost> Term9pServer<H> {
@@ -144,12 +146,28 @@ impl<H: PlatformHost> Term9pServer<H> {
 
     /// Build the handler over a host shared with the session runtime.
     pub fn new_shared(host: Arc<H>) -> Self {
-        Self { host, input: InputHub::new(), latched: HashMap::new(), files: HashMap::new() }
+        Self {
+            host,
+            input: InputHub::new(),
+            latched: HashMap::new(),
+            files: HashMap::new(),
+            draw: DevDrawServer::new(),
+        }
     }
 
     /// The platform host.
     pub fn host(&self) -> &H {
         &self.host
+    }
+
+    /// The `/dev/draw` raster state.
+    pub fn draw(&self) -> &DevDrawServer {
+        &self.draw
+    }
+
+    /// The `/dev/draw` raster state, mutably.
+    pub fn draw_mut(&mut self) -> &mut DevDrawServer {
+        &mut self.draw
     }
 
     fn qid(&self, node: &Node) -> Qid {
@@ -422,6 +440,10 @@ impl<H: PlatformHost> Handler for Term9pServer<H> {
                 let file = self.files.get(&fid.number).ok_or("fid not open")?;
                 let offset = usize::try_from(offset).map_err(|_| "bad offset".to_string())?;
                 file.write_at(data, offset as u64).map_err(|e| e.to_string())?;
+                Ok(data.len() as u32)
+            }
+            Node::DrawNew => {
+                self.draw.apply(data).map_err(|error| format!("draw: {error:?}"))?;
                 Ok(data.len() as u32)
             }
             _ => Err("permission denied".into()),

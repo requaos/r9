@@ -1,9 +1,9 @@
 //! `cpusrv` — the CPU session daemon's Phase 1 bootstrap listener.
 //!
 //! This binary authenticates an `r9term` peer through the local factotum and
-//! prints the granted identity.  The sealed `/mnt/cpu` clone and generation-1
-//! bridge live in `lib.rs`; wiring them to the kernel's `#|` pump is the
-//! remaining daemon step.
+//! prints the granted identity.  The sealed `/mnt/cpu` clone (`sealed_session`)
+//! and the generation-1 `#|` pump (`gen1_bridge`) are library entry points: the
+//! session runner hands them the connection and the child's pipe end.
 
 #![forbid(unsafe_code)]
 
@@ -138,6 +138,10 @@ fn serve(args: &[String]) -> Result<(), String> {
         None => 0,
     };
     let factotum_rpc = arg(args, "factotum_rpc").unwrap_or("/mnt/factotum/rpc");
+    let server_epoch = match arg(args, "epoch") {
+        Some(value) => value.parse::<u16>().map_err(|_| "bad epoch".to_string())?,
+        None => 1,
+    };
     println!("cpusrv: factotum rpc {factotum_rpc}");
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
@@ -152,6 +156,7 @@ fn serve(args: &[String]) -> Result<(), String> {
                     domain,
                     max_msize,
                     required_groups,
+                    server_epoch,
                 ) {
                     Ok(outcome) => println!(
                         "cpusrv: authenticated uid={} serial={} groups=0x{:016x} msize={}",

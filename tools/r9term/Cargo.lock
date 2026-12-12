@@ -1028,6 +1028,7 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-9p",
+ "zeroize",
 ]
 
 [[package]]
@@ -1036,6 +1037,7 @@ version = "0.1.0"
 dependencies = [
  "r9-9p",
  "r9term-draw",
+ "r9term-proto",
 ]
 
 [[package]]

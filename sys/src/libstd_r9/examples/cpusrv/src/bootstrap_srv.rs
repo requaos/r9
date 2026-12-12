@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use crypto::mac::Blake3;
 use crypto::noise_ik::{MSG1_LEN, MSG2_LEN};
 use r9_9p::{Msg, NOTAG, Qid, read_message, write_message};
+use r9term_proto::handshake::decode_plain_frame;
 
 /// The required dialect.
 pub const DIALECT_AEAD: &[u8] = b"9P2000.aead";
@@ -62,6 +63,7 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
     auth_domain: &str,
     max_msize: u32,
     required_cpu_group_mask: u64,
+    server_epoch: u16,
 ) -> Result<Phase1Outcome, String> {
     let mut transcript = Blake3::new();
 
@@ -73,10 +75,11 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
         return Err("cpusrv requires the 9P2000.aead dialect".into());
     }
     let negotiated_msize = cli_msize.clamp(16_384, max_msize.max(16_384));
-    send(
+    send_version(
         conn,
         &mut transcript,
         Msg::Rversion { tag: NOTAG, msize: negotiated_msize, version: DIALECT_AEAD.to_vec() },
+        server_epoch,
     )?;
 
     let reply = exchange(conn, &mut transcript)?;
@@ -138,7 +141,7 @@ pub fn run_responder_phase1<RW: Read + Write, F: FactotumRpc>(
 fn exchange<RW: Read + Write>(conn: &mut RW, transcript: &mut Blake3) -> Result<Msg, String> {
     let bytes = read_message(conn, 65536).map_err(|e| e.to_string())?.ok_or("eof")?;
     transcript.update(&bytes);
-    Msg::decode(&bytes).map(|(msg, _)| msg).ok_or_else(|| "malformed plain frame".into())
+    decode_plain_frame(&bytes).ok_or_else(|| "malformed plain frame".into())
 }
 
 fn send<RW: Write>(conn: &mut RW, transcript: &mut Blake3, msg: Msg) -> Result<(), String> {
@@ -146,6 +149,21 @@ fn send<RW: Write>(conn: &mut RW, transcript: &mut Blake3, msg: Msg) -> Result<(
     let n = msg.encode_into(&mut buf).ok_or("reply does not fit")?;
     transcript.update(&buf[..n]);
     write_message(conn, &buf[..n]).map_err(|e| e.to_string())
+}
+
+fn send_version<RW: Write>(
+    conn: &mut RW,
+    transcript: &mut Blake3,
+    msg: Msg,
+    epoch: u16,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; 4096];
+    let n = msg.encode_into(&mut buf).ok_or("version reply does not fit")?;
+    buf[n..n + 2].copy_from_slice(&epoch.to_le_bytes());
+    let total = u32::try_from(n + 2).map_err(|_| "version reply too long".to_string())?;
+    buf[0..4].copy_from_slice(&total.to_le_bytes());
+    transcript.update(&buf[..n + 2]);
+    write_message(conn, &buf[..n + 2]).map_err(|e| e.to_string())
 }
 
 fn auth_qid() -> Qid {
@@ -304,7 +322,8 @@ mod tests {
         let join = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut factotum = MockFactotum::new();
-            run_responder_phase1(&mut conn, &mut factotum, DOMAIN, 65_536, 0x01).expect("responder")
+            run_responder_phase1(&mut conn, &mut factotum, DOMAIN, 65_536, 0x01, 1)
+                .expect("responder")
         });
         let mut conn = TcpStream::connect(addr).unwrap();
         let c = creds();
@@ -349,7 +368,7 @@ mod tests {
         let join = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut factotum = MockFactotum::new();
-            run_responder_phase1(&mut conn, &mut factotum, DOMAIN, 65_536, 0x02)
+            run_responder_phase1(&mut conn, &mut factotum, DOMAIN, 65_536, 0x02, 1)
         });
         let mut conn = TcpStream::connect(addr).unwrap();
         let c = creds();
