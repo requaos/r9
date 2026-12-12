@@ -1,0 +1,36 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "r9-mkpaqfs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure-Rust, deterministic mkpaqfs for Harvey's paqfs v1 format"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "r9_mkpaqfs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "r9-mkpaqfs"
+path = "src/main.rs"
+
+[dependencies]
+adler2 = { version = "2", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+sha1 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+port = { path = "../../port" }
+paqfs = { path = "../../sys/src/libstd_r9/examples/paqfs" }
+r9-9p = { path = "../../sys/src/libstd_r9/examples/r9-9p" }
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
