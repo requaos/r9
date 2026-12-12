@@ -38,6 +38,8 @@ use std::io;
 
 use crate::ast::{Ast, PipeDir, Redir as AstRedir, RedirKind, WordExpr, deglob};
 use crate::glob::{self, Dirs};
+use crate::here::{Here, SysHeres};
+use crate::parse::{ParseError, Parser};
 use crate::sys::{Child, Fd, OpenMode, RFNOTEG, Redir, STDERR, STDIN, STDOUT, Sys};
 use crate::word::{self, Vars};
 
@@ -233,6 +235,9 @@ pub struct State<V: Vars> {
     recorded: Vec<(u32, Vec<u8>)>,
     /// The here files, by the parser's handle (`here.c`).
     heres: Vec<Vec<u8>>,
+    /// Here files pushed with a redirection, and the frame depth that
+    /// owns them: the unlink happens when that frame is popped.
+    pending_heres: Vec<(usize, Vec<u8>)>,
     /// `sigexit` has run (`Xexit`'s `beenhere`).
     exited: bool,
 }
@@ -252,6 +257,7 @@ impl<V: Vars> State<V> {
             waitpids: Vec::new(),
             recorded: Vec::new(),
             heres: Vec::new(),
+            pending_heres: Vec::new(),
             exited: false,
         }
     }
@@ -412,6 +418,27 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 }
             }
         }
+    }
+
+    /// Parse a script's text with the here sink over this shell's file
+    /// system (`readhere`, `here.c:50-93`): each `<<` body is written to
+    /// its `/tmp/hereXXXX` now, and the handles' names are recorded for
+    /// the redirections to open and unlink (`Xdelhere`).  The parser is
+    /// whole-text, as a dot script's is: `$` in a here body is
+    /// substituted from the environment as it stands when the script is
+    /// parsed.
+    pub fn parse_with_heres(&mut self, text: &[u8]) -> Result<Vec<Vec<Ast>>, ParseError> {
+        let pid = self.state.mypid;
+        let verbose = self.state.flags.v;
+        let verbose_all = self.state.flags.big_v;
+        let sink = Here::new(pid, &self.state.vars, SysHeres::new(&mut *self.sys));
+        let mut parser = Parser::with_all(crate::lex::Bytes::new(text), (), sink);
+        parser.lexer_mut().set_verbose(verbose);
+        parser.lexer_mut().set_verbose_all(verbose_all);
+        let parsed = parser.parse_all();
+        let names = parser.into_heres().names();
+        self.state.set_heres(names);
+        parsed
     }
 
     /// A dot script's body (`execdot`, `simple.c:363-444`): `$0` is
@@ -989,9 +1016,14 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 };
                 let fd = self.open_named(&name, OpenMode::Read)?;
                 self.state.frames.push(Redir::Open { from: fd, to });
-                // Xdelhere, emitted with the redirection: the file goes
-                // as soon as its descriptor is open.
-                let _ = self.sys.remove(&name);
+                // Xdelhere, emitted with the redirection: the donor unlinks
+                // as soon as the descriptor is open, and a Plan 9 server
+                // keeps the open chan alive.  ramfs does not (its rremove
+                // frees the file under every open fid: a later read is
+                // `file does not exist`), so the unlink waits for the
+                // frame's pop — after the body read it — the one order
+                // both servers honour.
+                self.state.pending_heres.push((self.state.frames.len(), name));
             }
             RedirKind::Dup { close, .. } => {
                 if close {
@@ -1025,13 +1057,24 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// Pop the frames above `depth` (`Xpopredir`, `exec.c:461-474`): an
-    /// open's descriptor is closed here; a dup and a close are done.
+    /// open's descriptor is closed here; a dup and a close are done — and
+    /// a here file whose redirection this pop ends is unlinked
+    /// (`Xdelhere`, deferred; see the Here arm above).
     fn pop_frames(&mut self, depth: usize) {
         while self.state.frames.len() > depth {
             if let Some(frame) = self.state.frames.pop() {
                 if let Redir::Open { from, .. } = frame {
                     let _ = self.sys.close(from);
                 }
+            }
+        }
+        let mut at = 0;
+        while at < self.state.pending_heres.len() {
+            if self.state.pending_heres[at].0 > depth {
+                let (_, name) = self.state.pending_heres.remove(at);
+                let _ = self.sys.remove(&name);
+            } else {
+                at += 1;
             }
         }
     }

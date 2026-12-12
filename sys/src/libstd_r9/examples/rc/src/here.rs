@@ -27,6 +27,7 @@ use std::io;
 
 use crate::ast::{WordExpr, deglob};
 use crate::parse::{HereSink, HereSource};
+use crate::sys::{OpenMode, Sys};
 use crate::word::Env;
 
 /// The donor's line buffer (`NLINE`, `here.c:47`): a longer line is
@@ -49,6 +50,47 @@ pub trait HereFiles {
 
     /// Unlink `name` (`cleanhere`; the donor ignores the result).
     fn remove(&mut self, name: &[u8]) -> io::Result<()>;
+}
+
+/// [`HereFiles`] over the shell's own process boundary: `Creat`, the
+/// body's one write, and `cleanhere` — the donor's three calls
+/// (`here.c:61,76,98`), through the same [`Sys`] as the rest of the shell.
+pub struct SysHeres<'a, S: Sys> {
+    sys: &'a mut S,
+}
+
+impl<'a, S: Sys> SysHeres<'a, S> {
+    /// A file system over `sys`.
+    pub fn new(sys: &'a mut S) -> Self {
+        Self { sys }
+    }
+}
+
+impl<S: Sys> HereFiles for SysHeres<'_, S> {
+    fn create(&mut self, name: &[u8], mode: u32) -> io::Result<()> {
+        let fd = self.sys.create(name, OpenMode::Write, mode)?;
+        self.sys.close(fd)
+    }
+
+    fn write(&mut self, name: &[u8], bytes: &[u8]) -> io::Result<()> {
+        let fd = self.sys.open(name, OpenMode::Write)?;
+        let mut at = 0;
+        while at < bytes.len() {
+            match self.sys.write(fd, &bytes[at..]) {
+                Ok(0) => break,
+                Ok(count) => at += count,
+                Err(error) => {
+                    let _ = self.sys.close(fd);
+                    return Err(error);
+                }
+            }
+        }
+        self.sys.close(fd)
+    }
+
+    fn remove(&mut self, name: &[u8]) -> io::Result<()> {
+        self.sys.remove(name)
+    }
 }
 
 /// One reserved body: its tag, whether the tag was quoted, and its file.
@@ -87,6 +129,12 @@ impl<'a, F: HereFiles> Here<'a, F> {
     /// The file a handle names, once reserved.
     pub fn name(&self, handle: usize) -> Option<&[u8]> {
         self.documents.get(handle).map(|document| document.name.as_slice())
+    }
+
+    /// The files reserved so far, by handle: what the interpreter opens
+    /// and unlinks when a `<<` redirection runs.
+    pub fn names(&self) -> Vec<Vec<u8>> {
+        self.documents.iter().map(|document| document.name.clone()).collect()
     }
 
     /// Unlink the handle's file when its redirection runs (`Xdelhere`);

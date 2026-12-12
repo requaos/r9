@@ -34,6 +34,9 @@ pub struct Log {
     pub read_interrupts: usize,
     pub chdirs: Vec<Vec<u8>>,
     pub removes: Vec<Vec<u8>>,
+    /// For each remove, how many forks the log had seen: a here file's
+    /// unlink is after its command's fork (the frame's pop).
+    pub forks_at_remove: Vec<usize>,
     pub forks: Vec<Child>,
     pub execs: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     pub waits: VecDeque<(u32, Vec<u8>)>,
@@ -162,7 +165,10 @@ impl Sys for Mock {
     }
 
     fn remove(&mut self, name: &[u8]) -> io::Result<()> {
-        self.log.borrow_mut().removes.push(name.to_vec());
+        let mut log = self.log.borrow_mut();
+        let forks = log.forks.len();
+        log.forks_at_remove.push(forks);
+        log.removes.push(name.to_vec());
         Ok(())
     }
 

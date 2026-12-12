@@ -274,6 +274,11 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
         self.lexer
     }
 
+    /// The here sink, for a shell that records the bodies' names.
+    pub fn into_heres(self) -> D {
+        self.heres
+    }
+
     fn parse_line(&mut self) -> Result<Vec<Ast>, ParseError> {
         let cmds = self.cmds(false)?;
         match self.tok()? {

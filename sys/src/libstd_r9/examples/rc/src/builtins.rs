@@ -369,7 +369,7 @@ fn dot<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Flo
     if body.last() != Some(&b'\n') {
         body.push(b'\n');
     }
-    let lines = match crate::parse::parse_bytes(&body) {
+    let lines = match interp.parse_with_heres(&body) {
         Ok(lines) => lines,
         Err(error) => {
             let text = error.text(Some(&file), false);

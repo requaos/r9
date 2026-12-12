@@ -100,6 +100,9 @@ struct Log {
     writes: Vec<(Fd, Vec<u8>)>,
     reads: BTreeMap<u32, Vec<u8>>,
     removes: Vec<Vec<u8>>,
+    /// For each remove, how many forks the log had seen: a here file's
+    /// unlink is after its command's fork (the frame's pop).
+    forks_at_remove: Vec<usize>,
     seeks: Vec<(Fd, i64, u32)>,
     waits: VecDeque<(u32, Vec<u8>)>,
     stat: BTreeMap<Vec<u8>, Stat>,
@@ -200,7 +203,10 @@ impl Sys for Mock {
     }
 
     fn remove(&mut self, name: &[u8]) -> io::Result<()> {
-        self.log.borrow_mut().removes.push(name.to_vec());
+        let mut log = self.log.borrow_mut();
+        let forks = log.forks.len();
+        log.forks_at_remove.push(forks);
+        log.removes.push(name.to_vec());
         Ok(())
     }
 
@@ -356,6 +362,34 @@ fn run_with(script: &str, flags: Flags, setup: impl FnOnce(&mut Log, &mut Store)
         .err()
         .and_then(|payload| payload.downcast::<Exit>().ok().map(|exit| exit.status.clone()));
     Outcome { log, store: state.vars, exit }
+}
+
+#[test]
+fn a_scripts_here_body_is_written_through_the_process() {
+    let log = Rc::new(RefCell::new(Log::new()));
+    let mut sys = Mock { log: log.clone() };
+    let mut state = State::new(Store::with(&[(b"x", &[b"ok"])]));
+    state.mypid = 0x1234;
+    let hooks = Hooks::default();
+    let lines = {
+        let mut interp = Interp::new(&mut sys, &mut state, &hooks);
+        interp
+            .parse_with_heres(b"cat <<TAG\necho r9-here-ok-$x\nTAG\necho done\n")
+            .expect("the script parses")
+    };
+    assert_eq!(lines.len(), 2, "the here body is not a command of its own");
+    let log = log.borrow();
+    assert_eq!(
+        log.creates,
+        vec![(b"/tmp/here1234.0000".to_vec(), 0o666)],
+        "readhere creates the donor's name at Creat's 0666"
+    );
+    assert!(
+        log.writes.iter().any(|(_, bytes)| bytes == b"echo r9-here-ok-ok\n"),
+        "the body is written with $x substituted: {:?}",
+        log.writes
+    );
+    assert_eq!(state.heres, vec![b"/tmp/here1234.0000".to_vec()], "the handle names the file");
 }
 
 fn run(script: &str) -> Outcome {
@@ -947,7 +981,7 @@ fn a_wait_retries_on_interrupted() {
 }
 
 #[test]
-fn a_here_file_is_removed_when_its_redirection_runs() {
+fn a_here_file_is_unlinked_when_its_redirection_ends() {
     #[derive(Clone, Default)]
     struct Files {
         creates: Rc<RefCell<Vec<(Vec<u8>, u32)>>>,
@@ -984,5 +1018,11 @@ fn a_here_file_is_removed_when_its_redirection_runs() {
     }
     let log = log.borrow();
     assert_eq!(log.opens[0], (name.clone(), OpenMode::Read));
-    assert_eq!(log.removes, vec![name], "Xdelhere runs with the redirection");
+    assert_eq!(log.removes, vec![name], "Xdelhere unlinks the file");
+    assert_eq!(
+        log.forks_at_remove,
+        vec![1],
+        "the unlink is deferred to the frame's pop — after the command forked (ramfs \'
+         s remove frees the file under an open fid)"
+    );
 }
