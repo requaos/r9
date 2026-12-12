@@ -2427,22 +2427,27 @@ fn sys_await(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     }
 }
 
-/// SEGATTACH(30): attr, class, va, len (segattach(2); plan 09-05,
-/// STD-K03).  A new segment of the `memory` or `shared` class joins the
-/// process: `va` rounded down, `va + len` up, no overlap with any other
-/// segment, `va` 0 choosing the first hole below USTOP from the top
-/// down; the two attributes are `SG_RONLY` and `SG_CEXEC`, any other bit
-/// comes to nothing; sixteen segments at most.  Its pages are demand-zero
-/// at the first touch (`fault.rs`).  Returns the segment's base.
+/// SEGATTACH(30): attr, class, va, len, fd (segattach(2); plan 09-05,
+/// STD-K03; the five-argument ABI since 2026-12-11).  A new segment of
+/// the `memory` or `shared` class joins the process: `va` rounded down,
+/// `va + len` up, no overlap with any other segment, `va` 0 choosing the
+/// first hole below USTOP from the top down; the two attributes are
+/// `SG_RONLY` and `SG_CEXEC`, any other bit comes to nothing; sixteen
+/// segments at most.  `len` is the whole 64-bit slot, so `#G`'s blobs
+/// and `r9sl`'s guest RAM pass 4 GiB; `fd` is -1 for the anonymous
+/// classes (06-11's ring is the first file-backed class, not wired yet).
+/// Its pages are demand-zero at the first touch (`fault.rs`).  Returns
+/// the segment's base.
 fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
-    let Some(args) = sargs(frame, proc, 4) else {
+    let Some(args) = sargs(frame, proc, 5) else {
         return err(proc, "segattach: bad argument block");
     };
-    // attr is an int and len a ulong — both 32-bit in Plan 9 C, so each
-    // slot's upper half is 7c garbage and is masked (the width
-    // discipline); class and va are pointers, full slots.
+    // attr is an int — 32-bit in Plan 9 C, so its slot's upper half is
+    // 7c garbage and is masked; class and va are pointers, and len and
+    // fd are usize and isize — full slots (the five-argument ABI).
     let (attr, class_va, va, len) =
-        (args[0] & 0xffff_ffff, args[1], args[2] as usize, (args[3] & 0xffff_ffff) as usize);
+        (args[0] & 0xffff_ffff, args[1], args[2] as usize, args[3] as usize);
+    let fd = args[4] as i64;
     let class_name = match copy_user_str(proc, class_va, 32) {
         Ok(name) => name,
         Err(msg) => return err(proc, msg),
@@ -2450,6 +2455,12 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(class) = Class::from_name(&class_name) else {
         return err(proc, AttachError::BadArg.message());
     };
+    // The anonymous classes take no descriptor: a caller built for the
+    // four-argument ABI leaves stack garbage in the fifth slot and is
+    // refused here rather than read as one.
+    if matches!(class, Class::Memory | Class::Shared) && fd != -1 {
+        return err(proc, AttachError::BadArg.message());
+    }
     // A member's attach is a join (`proc::FAMILY_JOINS`): the gate is held
     // over the test and the push — no arm moves the family's breaks
     // between them, so the test's break is the one the arm left.  A
@@ -2525,9 +2536,9 @@ fn sys_segfree(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "segfree: bad argument block");
     };
-    // va is a pointer; len is a ulong — 32-bit in Plan 9 C, its slot's
-    // upper half masked (the width discipline).
-    let (va, len) = (args[0] as usize, (args[1] & 0xffff_ffff) as usize);
+    // va is a pointer and len a usize: both full slots (the
+    // five-argument ABI's 64-bit length, symmetric with segattach's).
+    let (va, len) = (args[0] as usize, args[1] as usize);
     let Some(segments) = proc.segments.as_ref() else {
         return err(proc, "segfree: no segments (pre-exec)");
     };
@@ -3178,7 +3189,11 @@ mod rfork_mask_tests {
 /// The segattach family (plan 09-05, STD-K03): 30, 31 and 32 carry
 /// named handlers by the owner's recorded decision of 2026-11-29 (D-04:
 /// "segattach, segdetach and segfree armed now", PROJECT.md's dated row)
-/// — the three calls the closed table gains and no other.
+/// — the three calls the closed table gains and no other.  The
+/// five-argument `segattach` and 64-bit `len` contract's host pin lives
+/// in x86_64's `segattach_takes_five_arguments_and_a_64_bit_len`: this
+/// arch's MockStack is not host-runnable (`stat_wire_tests` says why),
+/// so a guest covers the handler here.
 #[cfg(test)]
 mod segattach_slot_tests {
     use super::{DISPATCH, SEGATTACH, SEGDETACH, SEGFREE};

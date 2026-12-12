@@ -2115,3 +2115,25 @@ new unsafe-bearing files, every site SAFETY-commented:
 No other file in the delta adds an unsafe site (`port/src/dat.rs`,
 `namec.rs`, `pgrp.rs`, `fdgrp.rs` are safe code; the arch `proc.rs` and
 `syscall.rs` edits add only plain fields and branches).
+
+## Syscall ABI delta — `segattach`'s five arguments (2026-12-11)
+
+The `SEGATTACH`(30)/`SEGFREE`(32) ABI bump adds no unsafe site anywhere:
+no tracked file's block or unsafe-fn count moves.
+
+- **The kernels**: `x86_64/src/syscall.rs` and `aarch64/src/syscall.rs`
+  change argument decoding and one branch (`fd != -1` refused for the
+  anonymous classes); x86_64's `proc.rs` family-gate test places the
+  fifth argument slot in its mock block.  No `unsafe` token is added or
+  removed in either arch.
+- **The overlay's floor** (`pal/r9/raw.rs`): `segattach`'s one block
+  moves into the private `segattach_at` that both `segattach` (fd -1) and
+  the new safe `segattach_fd` call, and the two `len <= u32::MAX`
+  debug asserts are gone.  `raw.rs` 35 → 35 blocks, 13 → 13 unsafe
+  fns; overlay totals 82 blocks, 37 unsafe fns, 6 impls, 1 extern
+  block, 1 `global_asm!` — unchanged.
+- **The standalone raw examples** (`swapstress`, `bigblock`,
+  `perfbench`) gain a private naked `sys5` each (aarch64 in the first
+  two, both arches in `perfbench`) and switch `segattach` to it; they
+  are programs outside the overlay and the kernel counts, and each new
+  block is under a `# Safety` section.

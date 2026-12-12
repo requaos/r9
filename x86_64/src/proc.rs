@@ -8057,13 +8057,15 @@ mod attach_tests {
                 ready_tx
                     .send(proc.rfmem_family.expect("a family"))
                     .expect("the test thread is waiting");
-                // The argument block (attr, class, va, len) at SP+8 upward,
-                // and the class's name behind it.
+                // The argument block (attr, class, va, len, fd) at SP+8
+                // upward, and the class's name behind it.
                 let block: &'static mut [u8; 256] =
                     alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 256]));
                 let sp = block.as_ptr() as usize;
                 block[64..71].copy_from_slice(b"memory\0");
-                for (i, slot) in [0u64, (sp + 64) as u64, 0, P as u64].into_iter().enumerate() {
+                for (i, slot) in
+                    [0u64, (sp + 64) as u64, 0, P as u64, -1i64 as u64].into_iter().enumerate()
+                {
                     block[8 + 8 * i..16 + 8 * i].copy_from_slice(&slot.to_le_bytes());
                 }
                 let page = sp & !(P - 1);

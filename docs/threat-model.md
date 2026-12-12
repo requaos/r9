@@ -109,7 +109,7 @@ a trust-boundary list; the list as a list is **[new]**.
 | User process and kernel | System calls from a closed list; the user stack pointer at note delivery; bytes written to device files; user buffers the kernel reads and writes | [AC 1] [IG 2] |
 | Process and process | Nothing is meant to cross: each process has its own page tables, and read-only user text is shared only as read-only mappings | [AC 1] |
 | Node and network | Authenticated ciphertext with cleartext headers; incoming frames are verified and decrypted on receipt into standard kernel frames, with no fault-time decryption | [RFC 4.3] [AC 5] |
-| Application and network adapter through the user-space ring | Ring nodes under `#M` mapped into user space with `segattach`, bypassing the kernel file layer | [AC 5] |
+| Application and network adapter through the user-space ring | Ring nodes under `#M` mapped into user space with `segattach`'s five-argument form (`attr, class, va, len, fd`; an anonymous class refuses any descriptor but -1), bypassing the kernel file layer | [AC 5] |
 | Authentication domain and authentication domain | Tickets from one domain presented to a server in another; an unregistered user is attenuated to `none` | [PT Test 3.1] [PT Test 3.2] |
 | Native transport and the legacy gateway | Plaintext exists in kernel bounce frames while it is translated to or from an unencrypted peer | [AC 5] [RFC 10.2] |
 | The cluster and the discovery multicast groups | Unauthenticated beacons arrive from the local subnet, link or site scope and lead to dialling and to `/srv` entries | [new] (was [AC 5.9] [IG 6.4] of the superseded v2.1/v4 documents) |

@@ -88,6 +88,34 @@ mod raw {
         )
     }
 
+    /// The trap with five arguments (the kernel's widest): the reserved
+    /// LR slot and five arguments are 48 bytes exactly.
+    ///
+    /// # Safety
+    ///
+    /// `nr` must be a syscall the kernel answers with five arguments.
+    #[unsafe(naked)]
+    unsafe extern "C" fn sys5(
+        nr: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+    ) -> isize {
+        core::arch::naked_asm!(
+            "sub sp, sp, #48",
+            "str x1, [sp, #8]",
+            "str x2, [sp, #16]",
+            "str x3, [sp, #24]",
+            "str x4, [sp, #32]",
+            "str x5, [sp, #40]",
+            "svc #0",
+            "add sp, sp, #48",
+            "ret",
+        )
+    }
+
     pub fn exits(msg: &[u8]) -> ! {
         let mut buf = [0u8; ERRMAX];
         let n = msg.len().min(ERRMAX - 1);
@@ -126,7 +154,12 @@ mod raw {
     }
 
     pub fn segattach(attr: usize, class: &[u8], va: usize, len: usize) -> isize {
-        unsafe { sys4(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len) }
+        // SAFETY: SEGATTACH takes five arguments; the class is in this
+        // process's memory, NUL-terminated as checked, and the anonymous
+        // classes take fd == -1.
+        unsafe {
+            sys5(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len, -1isize as usize)
+        }
     }
 
     pub unsafe fn segdetach(addr: usize) -> isize {

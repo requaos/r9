@@ -113,6 +113,36 @@ mod wire {
             "ret",
         )
     }
+
+    /// The trap with five arguments (the kernel's widest).
+    ///
+    /// # Safety
+    ///
+    /// `n` must be a syscall the kernel answers with five arguments.
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn sys5(
+        n: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+    ) -> isize {
+        core::arch::naked_asm!(
+            "push rbp",
+            "push r9",
+            "push r8",
+            "push rcx",
+            "push rdx",
+            "push rsi",
+            "push qword ptr [rsp + 48]",
+            "mov rbp, rdi",
+            "syscall",
+            "add rsp, 48",
+            "pop rbp",
+            "ret",
+        )
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -153,6 +183,34 @@ mod wire {
             "str x2, [sp, #16]",
             "str x3, [sp, #24]",
             "str x4, [sp, #32]",
+            "svc #0",
+            "add sp, sp, #48",
+            "ret",
+        )
+    }
+
+    /// The trap with five arguments (the kernel's widest): the reserved
+    /// LR slot and five arguments are 48 bytes exactly.
+    ///
+    /// # Safety
+    ///
+    /// `n` must be a syscall the kernel answers with five arguments.
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn sys5(
+        n: usize,
+        a0: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+    ) -> isize {
+        core::arch::naked_asm!(
+            "sub sp, sp, #48",
+            "str x1, [sp, #8]",
+            "str x2, [sp, #16]",
+            "str x3, [sp, #24]",
+            "str x4, [sp, #32]",
+            "str x5, [sp, #40]",
             "svc #0",
             "add sp, sp, #48",
             "ret",
@@ -222,9 +280,12 @@ mod raw {
     }
 
     pub fn segattach(attr: usize, class: &[u8], va: usize, len: usize) -> isize {
-        // SAFETY: SEGATTACH takes the class's address (NUL-terminated by the
-        // caller) and three words.
-        unsafe { wire::sys4(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len) }
+        // SAFETY: SEGATTACH takes five arguments; the class's address
+        // (NUL-terminated by the caller) and the anonymous classes' -1
+        // for the descriptor.
+        unsafe {
+            wire::sys5(nr::SEGATTACH, attr, class.as_ptr() as usize, va, len, -1isize as usize)
+        }
     }
 
     /// # Safety

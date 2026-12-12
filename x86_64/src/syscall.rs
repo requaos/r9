@@ -2158,22 +2158,27 @@ fn sys_await(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     }
 }
 
-/// SEGATTACH(30): attr, class, va, len (segattach(2); plan 09-05,
-/// STD-K03).  A new segment of the `memory` or `shared` class joins the
-/// process: `va` rounded down, `va + len` up, no overlap with any other
-/// segment, `va` 0 choosing the first hole below USTOP from the top
-/// down; the two attributes are `SG_RONLY` and `SG_CEXEC`, any other bit
-/// comes to nothing; sixteen segments at most.  Its pages are demand-zero
-/// at the first touch (`fault.rs`).  Returns the segment's base.
+/// SEGATTACH(30): attr, class, va, len, fd (segattach(2); plan 09-05,
+/// STD-K03; the five-argument ABI since 2026-12-11).  A new segment of
+/// the `memory` or `shared` class joins the process: `va` rounded down,
+/// `va + len` up, no overlap with any other segment, `va` 0 choosing the
+/// first hole below USTOP from the top down; the two attributes are
+/// `SG_RONLY` and `SG_CEXEC`, any other bit comes to nothing; sixteen
+/// segments at most.  `len` is the whole 64-bit slot, so `#G`'s blobs
+/// and `r9sl`'s guest RAM pass 4 GiB; `fd` is -1 for the anonymous
+/// classes (06-11's ring is the first file-backed class, not wired yet).
+/// Its pages are demand-zero at the first touch (`fault.rs`).  Returns
+/// the segment's base.
 fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
-    let Some(args) = sargs(frame, proc, 4) else {
+    let Some(args) = sargs(frame, proc, 5) else {
         return err(proc, "segattach: bad argument block");
     };
-    // attr is an int and len a ulong — both 32-bit in Plan 9 C, so each
-    // slot's upper half is 6c garbage and is masked (the width
-    // discipline); class and va are pointers, full slots.
+    // attr is an int — 32-bit in Plan 9 C, so its slot's upper half is
+    // 6c garbage and is masked; class and va are pointers, and len and
+    // fd are usize and isize — full slots (the five-argument ABI).
     let (attr, class_va, va, len) =
-        (args[0] & 0xffff_ffff, args[1], args[2] as usize, (args[3] & 0xffff_ffff) as usize);
+        (args[0] & 0xffff_ffff, args[1], args[2] as usize, args[3] as usize);
+    let fd = args[4] as i64;
     let class_name = match copy_user_str(proc, class_va, 32) {
         Ok(name) => name,
         Err(msg) => return err(proc, msg),
@@ -2181,6 +2186,12 @@ fn sys_segattach(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(class) = Class::from_name(&class_name) else {
         return err(proc, AttachError::BadArg.message());
     };
+    // The anonymous classes take no descriptor: a caller built for the
+    // four-argument ABI leaves stack garbage in the fifth slot and is
+    // refused here rather than read as one.
+    if matches!(class, Class::Memory | Class::Shared) && fd != -1 {
+        return err(proc, AttachError::BadArg.message());
+    }
     // A member's attach is a join (`proc::FAMILY_JOINS`): the gate is held
     // over the test and the push — no arm moves the family's breaks
     // between them, so the test's break is the one the arm left.  A
@@ -2256,9 +2267,9 @@ fn sys_segfree(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 2) else {
         return err(proc, "segfree: bad argument block");
     };
-    // va is a pointer; len is a ulong — 32-bit in Plan 9 C, its slot's
-    // upper half masked (the width discipline).
-    let (va, len) = (args[0] as usize, (args[1] & 0xffff_ffff) as usize);
+    // va is a pointer and len a usize: both full slots (the
+    // five-argument ABI's 64-bit length, symmetric with segattach's).
+    let (va, len) = (args[0] as usize, args[1] as usize);
     let Some(segments) = proc.segments.as_ref() else {
         return err(proc, "segfree: no segments (pre-exec)");
     };
@@ -3094,16 +3105,16 @@ mod tests {
         }
     }
 
-    /// The width discipline on the family, on the real handlers: `len` is
-    /// a `ulong` and `attr` an `int` — 32-bit in Plan 9 C on every
-    /// architecture — so the upper half of each slot is the C compiler's
-    /// stack garbage.  Read unmasked, a garbage `len` overflows `va + len`
-    /// and the call is refused; masked, the segment attaches (and frees)
-    /// at its page-rounded size exactly as a clean one does.
+    /// The five-argument ABI (2026-12-11): `segattach` takes `fd` — -1
+    /// for the anonymous classes and refused otherwise, so an un-rebuilt
+    /// four-argument caller's stack garbage fails loudly — and both
+    /// `segattach` and `segfree` take `len` as the whole 64-bit slot, so
+    /// a segment at or past 4 GiB attaches and frees symmetrically.
     #[test]
-    fn segattach_and_segfree_mask_the_ulong_len_to_its_32_bits() {
+    fn segattach_takes_five_arguments_and_a_64_bit_len() {
         let mut mock = MockStack::new("tsw");
         mock.buf[96..96 + 7].copy_from_slice(b"memory\0");
+        mock.buf[112..112 + 7].copy_from_slice(b"shared\0");
         fn call(mock: &mut MockStack, n: u64, args: &[u64]) -> u64 {
             let mut frame = Ureg::zeroed();
             frame.bp = n;
@@ -3115,29 +3126,52 @@ mod tests {
             dispatch_proc(frame.bp, &mut frame, mock.proc());
             frame.ax
         }
-        let class = mock.base() + 96;
-        // An unaligned length: va + len rounds up to 0x6000.
-        assert_eq!(call(&mut mock, SEGATTACH, &[0, class, 0x3000_0000, 0x5001]), 0x3000_0000);
+        let (memory, shared) = (mock.base() + 96, mock.base() + 112);
+        let no_fd = -1i64 as u64;
+        // The anonymous classes take fd == -1 and nothing else.
         assert_eq!(
-            call(
-                &mut mock,
-                SEGATTACH,
-                &[0x5a5a_5a5a_0000_0000, class, 0x4000_0000, 0x5a5a_5a5a_0000_5001]
-            ),
-            0x4000_0000,
-            "attr and len with garbage above their 32 bits"
-        );
-        let attached = &mock.proc().segments.as_ref().unwrap().attached;
-        assert_eq!(
-            (attached[0].top - attached[0].base, attached[1].top - attached[1].base),
-            (0x6000, 0x6000),
-            "va + len rounded up to the page, the garbage one as the clean one"
+            call(&mut mock, SEGATTACH, &[0, memory, 0x3000_0000, 0x5001, no_fd]),
+            0x3000_0000
         );
         assert_eq!(
-            call(&mut mock, SEGFREE, &[0x4000_1000, 0x5a5a_5a5a_0000_2000]),
-            0,
-            "and segfree reads its len the same way"
+            call(&mut mock, SEGATTACH, &[0, shared, 0x4000_0000, 0x5001, no_fd]),
+            0x4000_0000
         );
+        for fd in [0u64, 0x5a5a_5a5a_0000_0000] {
+            for class in [memory, shared] {
+                assert_eq!(
+                    call(&mut mock, SEGATTACH, &[0, class, 0x5000_0000, 0x1000, fd]),
+                    no_fd,
+                    "fd {fd:#x} is refused"
+                );
+                assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+            }
+        }
+        {
+            let attached = &mock.proc().segments.as_ref().unwrap().attached;
+            assert_eq!(attached.len(), 2, "the refused calls attached nothing");
+            assert_eq!(
+                (attached[0].top - attached[0].base, attached[1].top - attached[1].base),
+                (0x6000, 0x6000),
+                "va + len rounded up to the page"
+            );
+        }
+        // A length of 4 GiB is not truncated to 0: the kernel places the
+        // whole span in the hole below USTOP.
+        let big = call(&mut mock, SEGATTACH, &[0, memory, 0, 0x1_0000_0000, no_fd]) as usize;
+        assert!(big != 0 && big < crate::exec::USTOP, "a 4 GiB segment at {big:#x}");
+        {
+            let attached = &mock.proc().segments.as_ref().unwrap().attached;
+            assert_eq!(attached[2].top - attached[2].base, 0x1_0000_0000, "the whole span");
+        }
+        // segfree reads its len the same way: 4 GiB and a page from the
+        // base leaves the segment (a masked 0x1000 would have stayed in
+        // it), and a length that overflows va + len is refused cleanly.
+        assert_eq!(call(&mut mock, SEGFREE, &[big as u64, 0x1_0000_1000]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(call(&mut mock, SEGFREE, &[big as u64, u64::MAX]), no_fd);
+        assert_eq!(errstr_of(mock.proc()), "bad arg in system call");
+        assert_eq!(call(&mut mock, SEGFREE, &[(big + 0x10_0000) as u64, 0x2000]), 0);
     }
 
     /// segfree on a writable load's zero pages (plan 09-18): where a

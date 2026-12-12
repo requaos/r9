@@ -180,10 +180,10 @@ const LARGE: usize = 2 * 1024 * 1024;
 const PAGE: usize = 0x1000;
 
 /// The arena's length, as asked of the kernel and as it comes: a whole
-/// gibibyte less one page.  `segattach(2)`'s length is a `ulong` to the
-/// kernel — 32 bits, the upper half of its slot ignored — and the kernel
-/// rounds a length up to a page, so this asks for exactly what it gets.
-/// Nothing is mapped for it until a page is touched.
+/// gibibyte less one page.  `segattach(2)`'s length is a full 64-bit
+/// `usize` since the five-argument ABI, and the kernel rounds a length
+/// up to a page, so this asks for exactly what it gets.  Nothing is
+/// mapped for it until a page is touched.
 const ARENA_LEN: usize = 0xffff_f000;
 
 /// The spans the arena is cut into, at most: a buffer that finds the table
