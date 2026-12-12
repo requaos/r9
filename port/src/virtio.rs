@@ -1749,3 +1749,518 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// virtio-console — the transport's fourth consumer (Phase M.1): the §5.3
+// multiport feature bits, the control queues (`vq 2`/`vq 3`) and the
+// per-port data queues (`vq 0`/`vq 1`, `vq 4`/`vq 5`, ...), and the backend
+// that adapts them to `port::devvirtioport::VirtioPortBackend`.  Pure index
+// logic over the RingMem seam, as the net Ring, BlkQueue and GpuQueue are.
+// ---------------------------------------------------------------------------
+
+/// `VIRTIO_CONSOLE_F_SIZE` (bit 0): the config carries `cols`/`rows`.
+pub const VIRTIO_CONSOLE_F_SIZE: u32 = 0;
+/// `VIRTIO_CONSOLE_F_MULTIPORT` (bit 1): the control queues and the
+/// port-id-indexed data queues exist.
+pub const VIRTIO_CONSOLE_F_MULTIPORT: u32 = 1;
+
+/// The console accept mask, low window: SIZE | MULTIPORT.  The negotiation
+/// falls back to single-port when the host offers no MULTIPORT.
+pub const CONSOLE_ACCEPT_LO: u32 = (1 << VIRTIO_CONSOLE_F_SIZE) | (1 << VIRTIO_CONSOLE_F_MULTIPORT);
+
+/// Control queue indices: `vq 2` receiveq, `vq 3` transmitq (§5.3.2).
+pub const VIRTIO_CONSOLE_CONTROL_RX: u16 = 2;
+pub const VIRTIO_CONSOLE_CONTROL_TX: u16 = 3;
+
+/// The bounded control-message buffer: the 8-byte header plus a 48-byte
+/// sanitized port name.
+pub const CONSOLE_CONTROL_BUF: u32 = 64;
+/// The per-port DMA chunk (matches `devvirtioport::DMA_CHUNK_BYTES`).
+pub const CONSOLE_PORT_BUF: u32 = 4096;
+/// Posted buffers per control queue.
+pub const CONSOLE_CONTROL_BUFFERS: usize = 8;
+/// Posted buffers per port RX queue.
+pub const CONSOLE_PORT_RX_BUFFERS: usize = 4;
+/// Posted buffers per port TX queue.
+pub const CONSOLE_PORT_TX_BUFFERS: usize = 4;
+
+impl FeatureMask {
+    /// Was `VIRTIO_CONSOLE_F_MULTIPORT` negotiated?
+    pub fn multiport(&self) -> bool {
+        self.lo & (1 << VIRTIO_CONSOLE_F_MULTIPORT) != 0
+    }
+}
+
+/// The console's negotiation through the one §3.1.1 machine: SIZE |
+/// MULTIPORT when the host offers MULTIPORT, SIZE alone otherwise (the
+/// single-port device has no control queues and only `vq 0`/`vq 1`).
+pub fn negotiate_console(cfg: &impl CommonCfg) -> Result<FeatureMask> {
+    cfg.write32(CFG_DEVICE_FEATURE_SELECT, 0);
+    let offered_lo = cfg.read32(CFG_DEVICE_FEATURE);
+    let multiport = offered_lo & (1 << VIRTIO_CONSOLE_F_MULTIPORT) != 0;
+    let want_lo = (1 << VIRTIO_CONSOLE_F_SIZE)
+        | if multiport { 1 << VIRTIO_CONSOLE_F_MULTIPORT } else { 0 };
+    negotiate_with(cfg, FeatureMask { lo: want_lo, hi: 1 })
+}
+
+/// Read the 12-byte `virtio_console_config` (`cols`, `rows`, `max_nr_ports`,
+/// `emerg_wr`) through byte reads — no access here is wider than a byte.
+pub fn console_read_config(cfg: &impl CommonCfg) -> (u16, u16, u32) {
+    let r16 = |at: usize| u16::from(cfg.read8(at)) | (u16::from(cfg.read8(at + 1)) << 8);
+    let r32 = |at: usize| {
+        u32::from(cfg.read8(at))
+            | (u32::from(cfg.read8(at + 1)) << 8)
+            | (u32::from(cfg.read8(at + 2)) << 16)
+            | (u32::from(cfg.read8(at + 3)) << 24)
+    };
+    (r16(0), r16(2), r32(4))
+}
+
+/// One retire from a console queue: the descriptor slot and the
+/// device-written byte count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleUsed {
+    pub slot: u16,
+    pub len: u32,
+}
+
+/// One split-virtqueue of single-buffer descriptors.  Every slot owns one
+/// pre-carved buffer for the queue's life; posting publishes the slot's
+/// fixed descriptor with the Release/Acquire sequence `GpuQueue` uses.
+pub struct ConsoleQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    queue_index: u16,
+    notify_off: usize,
+    dir: Dir,
+    qsize: u16,
+    buffers: Vec<(M, u64)>,
+    buffer_cap: u32,
+    posted: Vec<bool>,
+    avail_idx: u16,
+    last_used: u16,
+}
+
+impl<M: RingMem> ConsoleQueue<M> {
+    /// Build one queue over its three zeroed ring regions and the slot
+    /// buffers (each a `(memory, physical address)` pair of `buffer_cap`
+    /// bytes).  Descriptors are assembled once; posting only re-publishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        desc: M,
+        avail: M,
+        used: M,
+        queue_index: u16,
+        notify_off: usize,
+        dir: Dir,
+        qsize: u16,
+        buffers: Vec<(M, u64)>,
+        buffer_cap: u32,
+    ) -> Result<ConsoleQueue<M>> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio-console: bad queue size (want a power of two in 2..=256)");
+        }
+        if buffers.is_empty() || buffers.len() > qsize as usize {
+            return Err("virtio-console: buffers do not fit the descriptor table");
+        }
+        if buffer_cap == 0 {
+            return Err("virtio-console: zero-length queue buffers");
+        }
+        let queue = ConsoleQueue {
+            desc,
+            avail,
+            used,
+            queue_index,
+            notify_off,
+            dir,
+            qsize,
+            buffers,
+            buffer_cap,
+            posted: alloc::vec![false; qsize as usize],
+            avail_idx: 0,
+            last_used: 0,
+        };
+        let flags = match dir {
+            Dir::Rx => DESC_F_WRITE,
+            Dir::Tx => 0,
+        };
+        for (slot, &(_, pa)) in queue.buffers.iter().enumerate() {
+            let d = slot * DESC_STRIDE;
+            queue.desc.write_u64(d + DESC_OFF_ADDR, pa);
+            queue.desc.write_u32(d + DESC_OFF_LEN, buffer_cap);
+            queue.desc.write_u16(d + DESC_OFF_FLAGS, flags);
+            queue.desc.write_u16(d + DESC_OFF_NEXT, 0);
+        }
+        // The driver wants interrupts: leave Rnointerrupt clear.
+        queue.avail.write_u16(AVAIL_OFF_FLAGS, 0);
+        Ok(queue)
+    }
+
+    fn qmask(&self) -> u16 {
+        self.qsize - 1
+    }
+
+    /// The queue size accepted from the device at setup.
+    pub fn qsize(&self) -> u16 {
+        self.qsize
+    }
+
+    /// The number of posted buffers this queue can carry.
+    pub fn slots(&self) -> usize {
+        self.buffers.len()
+    }
+
+    /// The buffer capacity per slot.
+    pub fn buffer_cap(&self) -> u32 {
+        self.buffer_cap
+    }
+
+    /// The first slot not currently posted.
+    pub fn free_slot(&self) -> Option<usize> {
+        (0..self.buffers.len()).find(|&slot| !self.posted[slot])
+    }
+
+    /// Is any slot posted?
+    pub fn posted(&self) -> usize {
+        self.posted.iter().filter(|&&p| p).count()
+    }
+
+    /// Publish one slot's descriptor: descriptor writes → avail-entry →
+    /// fence(Release) → avail-idx store → fence(Release) → used-flags read
+    /// → notify (§2.7.13).  `len` is the buffer's byte length (the fixed
+    /// capacity for RX, the chunk for TX).  Returns whether the notify
+    /// write happened.
+    pub fn post(&mut self, slot: usize, len: u32, notify: &M) -> Result<bool> {
+        if slot >= self.buffers.len() || self.posted[slot] {
+            return Err("virtio-console: posting an unposted slot");
+        }
+        if len == 0 || len > self.buffer_cap {
+            return Err("virtio-console: post length outside the buffer");
+        }
+        if self.dir == Dir::Rx && len != self.buffer_cap {
+            return Err("virtio-console: an RX post carries the whole buffer");
+        }
+        let d = slot * DESC_STRIDE;
+        self.desc.write_u32(d + DESC_OFF_LEN, len);
+        let p = (self.avail_idx & self.qmask()) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, slot as u16);
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        self.used.fence(Ordering::Release);
+        // Read the suppression flags, then kick unconditionally: the
+        // console's receivers poll, and relying on the device's NO_NOTIFY
+        // bit has no accounting payoff here.
+        let _flags = self.used.read_u16(USED_OFF_FLAGS);
+        notify.write_u16(self.notify_off, self.queue_index);
+        self.posted[slot] = true;
+        Ok(true)
+    }
+
+    /// Post every free slot (the initial RX publication).
+    pub fn post_all(&mut self, notify: &M) -> Result<u32> {
+        let mut posted = 0u32;
+        for slot in 0..self.buffers.len() {
+            if !self.posted[slot] {
+                self.post(slot, self.buffer_cap, notify)?;
+                posted += 1;
+            }
+        }
+        Ok(posted)
+    }
+
+    /// Retire one used entry: fence(Acquire) BEFORE the used-idx read, then
+    /// the entry's id/len validated against the posted slots and the buffer
+    /// capacity (§2.7.14 + V5's device-is-untrusted posture).
+    pub fn reap(&mut self) -> Option<Result<ConsoleUsed>> {
+        self.used.fence(Ordering::Acquire);
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(eoff);
+        let len = self.used.read_u32(eoff + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        if id >= u32::from(self.qsize) {
+            return Some(Err("virtio-console: used-ring id out of range (device fault)"));
+        }
+        let slot = id as usize;
+        if slot >= self.buffers.len() || !self.posted[slot] {
+            return Some(Err(
+                "virtio-console: used-ring id for an unposted slot (device fault)",
+            ));
+        }
+        if len > self.buffer_cap {
+            return Some(Err("virtio-console: used-ring len beyond the buffer (device fault)"));
+        }
+        self.posted[slot] = false;
+        Some(Ok(ConsoleUsed { slot: slot as u16, len }))
+    }
+
+    /// Copy `len` device-written bytes out of one slot.
+    pub fn read_buffer(&self, slot: usize, out: &mut [u8], len: u32) {
+        let n = core::cmp::min(out.len(), len as usize);
+        if let Some((mem, _)) = self.buffers.get(slot) {
+            read_region_bytes(mem, 0, &mut out[..n]);
+        }
+    }
+
+    /// Copy guest bytes into one TX slot.
+    pub fn write_buffer(&self, slot: usize, data: &[u8]) {
+        if let Some((mem, _)) = self.buffers.get(slot) {
+            write_region_bytes(mem, 0, data);
+        }
+    }
+}
+
+/// The console device's queues: two control queues (multiport only), plus
+/// one RX/TX pair per port.
+pub struct ConsoleQueues<M: RingMem> {
+    control_rx: Option<ConsoleQueue<M>>,
+    control_tx: Option<ConsoleQueue<M>>,
+    port_rx: Vec<ConsoleQueue<M>>,
+    port_tx: Vec<ConsoleQueue<M>>,
+    multiport: bool,
+    max_ports: u32,
+    cols: u16,
+    rows: u16,
+}
+
+impl<M: RingMem> ConsoleQueues<M> {
+    /// Assemble the queue set.  Multiport requires both control queues;
+    /// single-port has neither and exactly one port.
+    pub fn new(
+        control_rx: Option<ConsoleQueue<M>>,
+        control_tx: Option<ConsoleQueue<M>>,
+        port_rx: Vec<ConsoleQueue<M>>,
+        port_tx: Vec<ConsoleQueue<M>>,
+        multiport: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<ConsoleQueues<M>> {
+        if port_rx.is_empty() || port_rx.len() != port_tx.len() {
+            return Err("virtio-console: port queue pairs do not match");
+        }
+        if port_rx.len() > crate::devvirtioport::MAX_VIRTIO_PORTS {
+            return Err("virtio-console: more ports than the bounded table");
+        }
+        if multiport != (control_rx.is_some() && control_tx.is_some()) {
+            return Err("virtio-console: control queues disagree with multiport");
+        }
+        if !multiport && port_rx.len() != 1 {
+            return Err("virtio-console: single-port mode carries exactly one port");
+        }
+        let max_ports = port_rx.len() as u32;
+        Ok(ConsoleQueues {
+            control_rx,
+            control_tx,
+            port_rx,
+            port_tx,
+            multiport,
+            max_ports,
+            cols,
+            rows,
+        })
+    }
+
+    /// Is the multiport feature live (control queues present)?
+    pub fn multiport(&self) -> bool {
+        self.multiport
+    }
+
+    /// The port table's size (`max_nr_ports`, capped at 8).
+    pub fn max_ports(&self) -> u32 {
+        self.max_ports
+    }
+
+    /// The device config's `cols`/`rows`.
+    pub fn dimensions(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// Post every RX buffer on the control queue and every port RX queue.
+    /// Call AFTER DRIVER_OK (the first notify must not precede it).
+    pub fn post_initial(&mut self, notify: &M) -> Result<()> {
+        if let Some(queue) = self.control_rx.as_mut() {
+            queue.post_all(notify)?;
+        }
+        for queue in &mut self.port_rx {
+            queue.post_all(notify)?;
+        }
+        Ok(())
+    }
+
+    /// Post every free RX slot again (a later queue restart).
+    pub fn replenish(&mut self, notify: &M) -> Result<()> {
+        self.post_initial(notify)
+    }
+
+    /// Send one complete control message on `vq 3`.
+    pub fn send_control(&mut self, message: &[u8], notify: &M) -> Result<()> {
+        let Some(queue) = self.control_tx.as_mut() else {
+            return Err("virtio-console: no control TX queue (single-port)");
+        };
+        if queue.free_slot().is_none() {
+            match queue.reap() {
+                Some(Ok(_)) => {}
+                Some(Err(err)) => return Err(err),
+                None => {}
+            }
+        }
+        let slot = queue
+            .free_slot()
+            .ok_or("virtio-console: control TX ring full")?;
+        if message.len() > queue.buffer_cap() as usize {
+            return Err("virtio-console: control message exceeds the buffer");
+        }
+        queue.write_buffer(slot, message);
+        queue.post(slot, message.len() as u32, notify)?;
+        Ok(())
+    }
+
+    /// Take one complete control message from `vq 2`; None when the queue
+    /// is empty.  The slot is re-posted after its bytes are copied.
+    pub fn recv_control(&mut self, out: &mut [u8], notify: &M) -> Result<Option<usize>> {
+        let Some(queue) = self.control_rx.as_mut() else {
+            return Ok(None);
+        };
+        let Some(used) = queue.reap() else {
+            return Ok(None);
+        };
+        let used = used?;
+        if used.len as usize > out.len() {
+            return Err("virtio-console: control message exceeds the receive buffer");
+        }
+        queue.read_buffer(used.slot as usize, out, used.len);
+        queue.post(used.slot as usize, queue.buffer_cap(), notify)?;
+        Ok(Some(used.len as usize))
+    }
+
+    /// Take host bytes from one port's RX queue; 0 when none are ready.
+    pub fn read_port(&mut self, port_id: u32, out: &mut [u8], notify: &M) -> Result<usize> {
+        let Some(queue) = self.port_rx.get_mut(port_id as usize) else {
+            return Err("virtio-console: no such port queue");
+        };
+        let Some(used) = queue.reap() else {
+            return Ok(0);
+        };
+        let used = used?;
+        let n = core::cmp::min(out.len(), used.len as usize);
+        queue.read_buffer(used.slot as usize, out, used.len);
+        queue.post(used.slot as usize, queue.buffer_cap(), notify)?;
+        Ok(n)
+    }
+
+    /// Move guest bytes to one port's TX queue; the count taken is 0 when
+    /// every TX slot is still in flight.
+    pub fn write_port(&mut self, port_id: u32, data: &[u8], notify: &M) -> Result<usize> {
+        let Some(queue) = self.port_tx.get_mut(port_id as usize) else {
+            return Err("virtio-console: no such port queue");
+        };
+        match queue.reap() {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => return Err(err),
+            None => {}
+        }
+        let Some(slot) = queue.free_slot() else {
+            return Ok(0);
+        };
+        let n = core::cmp::min(data.len(), queue.buffer_cap() as usize);
+        queue.write_buffer(slot, &data[..n]);
+        queue.post(slot, n as u32, notify)?;
+        Ok(n)
+    }
+
+    /// The number of posted buffers on one port RX queue (telemetry).
+    pub fn port_rx_posted(&self, port_id: u32) -> Option<usize> {
+        self.port_rx.get(port_id as usize).map(|q| q.posted())
+    }
+}
+
+/// The VirtIO-Console backend: the queue set plus the notify window, over
+/// the `devvirtioport` state machine's safe seam.
+pub struct VirtioConsoleBackend<M: RingMem> {
+    queues: ConsoleQueues<M>,
+    notify: M,
+    features: u64,
+    synthetic: alloc::collections::VecDeque<Vec<u8>>,
+}
+
+impl<M: RingMem> VirtioConsoleBackend<M> {
+    /// Build the backend over live queues and the notify window.  In
+    /// single-port mode the state machine is told about port 0 and its
+    /// `cc` name with two synthetic control messages (the host has no
+    /// control queue to announce them on).
+    pub fn new(queues: ConsoleQueues<M>, notify: M, features: u64) -> Self {
+        let mut synthetic = alloc::collections::VecDeque::new();
+        if !queues.multiport() {
+            synthetic.push_back(crate::devvirtioport::encode_control(
+                crate::devvirtioport::ConsoleControlHdr {
+                    id: 0,
+                    event: crate::devvirtioport::VIRTIO_CONSOLE_DEVICE_ADD,
+                    value: 0,
+                },
+                &[],
+            ));
+            synthetic.push_back(crate::devvirtioport::encode_control(
+                crate::devvirtioport::ConsoleControlHdr {
+                    id: 0,
+                    event: crate::devvirtioport::VIRTIO_CONSOLE_PORT_NAME,
+                    value: 0,
+                },
+                crate::devvirtioport::CC_ALIAS_NAME.as_bytes(),
+            ));
+        }
+        VirtioConsoleBackend { queues, notify, features, synthetic }
+    }
+
+    /// The negotiated feature bits.
+    pub fn features(&self) -> u64 {
+        self.features
+    }
+
+    /// The queues (telemetry).
+    pub fn queues(&self) -> &ConsoleQueues<M> {
+        &self.queues
+    }
+
+    /// Is multiport live?
+    pub fn multiport(&self) -> bool {
+        self.queues.multiport()
+    }
+}
+
+impl<M: RingMem> crate::devvirtioport::VirtioPortBackend for VirtioConsoleBackend<M> {
+    fn send_control(
+        &mut self,
+        hdr: crate::devvirtioport::ConsoleControlHdr,
+        payload: &[u8],
+    ) -> Result<()> {
+        if !self.queues.multiport() {
+            return Ok(());
+        }
+        let message = crate::devvirtioport::encode_control(hdr, payload);
+        self.queues.send_control(&message, &self.notify)
+    }
+
+    fn write_port(&mut self, port_id: u32, data: &[u8]) -> Result<usize> {
+        self.queues.write_port(port_id, data, &self.notify)
+    }
+
+    fn read_port(&mut self, port_id: u32, buf: &mut [u8]) -> Result<usize> {
+        self.queues.read_port(port_id, buf, &self.notify)
+    }
+
+    fn recv_control(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        if let Some(message) = self.synthetic.pop_front() {
+            if message.len() > buf.len() {
+                return Err("virtio-console: synthetic control message too large");
+            }
+            buf[..message.len()].copy_from_slice(&message);
+            return Ok(Some(message.len()));
+        }
+        self.queues.recv_control(buf, &self.notify)
+    }
+}

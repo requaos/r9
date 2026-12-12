@@ -42,7 +42,8 @@ use alloc::vec::Vec;
 use crate::Result;
 use crate::dat::{
     Chan, DEV_CAP, DEV_CONS, DEV_DRAW, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_GPU, DEV_IP, DEV_MESH,
-    DEV_MNT, DEV_PIPE, DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, MNT_MESH_SOFT, MountEntry,
+    DEV_MNT, DEV_PIPE, DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, DEV_VIRTIO_PORT,
+    MNT_MESH_SOFT, MountEntry,
 };
 use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
@@ -182,6 +183,12 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // the key '#G' errors "unknown # device".
         #[cfg(dev_gpu)]
         'G' => crate::devgpu::attach(),
+        // '#P' — devvirtioport (Phase M.1): the VirtIO multiport console
+        // tree over the backend the arch bind published.  cfg-gated on the
+        // dev key like '#G': a profile declares `vport` to serve it;
+        // without the key '#P' errors "unknown # device".
+        #[cfg(dev_vport)]
+        'P' => crate::devvirtioport::attach(),
         // '#i' — devdraw (Phase 14, GFX-01/GFX-04): the native draw device.
         // Software memdraw everywhere; the `'v'` flush reaches the live 2D
         // scanout when the GPU bind published one.
@@ -243,6 +250,7 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_SD => crate::devsd::walk(c, comp).map_err(Words::from),
         DEV_MESH => crate::mesh::walk(c, comp).map_err(Words::from),
         DEV_GPU => crate::devgpu::walk(c, comp).map_err(Words::from),
+        DEV_VIRTIO_PORT => crate::devvirtioport::walk(c, comp).map_err(Words::from),
         DEV_DRAW => crate::devdraw::walk(c, comp).map_err(Words::from),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
@@ -313,6 +321,7 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         DEV_SD => crate::devsd::read(c, buf, offset),
         DEV_MESH => crate::mesh::read(c, buf, offset),
         DEV_GPU => crate::devgpu::read(c, buf, offset),
+        DEV_VIRTIO_PORT => crate::devvirtioport::read(c, buf, offset),
         DEV_DRAW => crate::devdraw::read(c, buf, offset),
         _ => Err("pread: unknown device"),
     }
@@ -353,6 +362,7 @@ pub fn dev_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         DEV_SD => crate::devsd::write(c, buf, offset),
         DEV_MESH => crate::mesh::write(c, buf),
         DEV_GPU => crate::devgpu::write(c, buf, offset),
+        DEV_VIRTIO_PORT => crate::devvirtioport::write(c, buf, offset),
         DEV_DRAW => crate::devdraw::write(c, buf, offset),
         _ => Err("pwrite: unknown device"),
     }
@@ -1052,6 +1062,7 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
         DEV_SD => crate::devsd::open(c, access)?,
         DEV_MESH => crate::mesh::open(c, mode)?,
         DEV_GPU => crate::devgpu::open(c, access)?,
+        DEV_VIRTIO_PORT => crate::devvirtioport::open(c, access)?,
         DEV_DRAW => crate::devdraw::open(c, access)?,
         // Topen over the session (devmnt gets the FULL mode — it
         // masks the wire byte itself, OTRUNC included for the server to
@@ -1150,6 +1161,7 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_SD => crate::devsd::stat(c, sb),
         DEV_MESH => crate::mesh::stat(c, sb),
         DEV_GPU => crate::devgpu::stat(c, sb),
+        DEV_VIRTIO_PORT => crate::devvirtioport::stat(c, sb),
         DEV_DRAW => crate::devdraw::stat(c, sb),
         // Tstat over the session (settime's stat of the /tmp mount).
         DEV_MNT => crate::devmnt::stat(c, sb),
@@ -1280,6 +1292,13 @@ pub fn close_chan(c: &Chan) {
         DEV_GPU => {
             if c.copen {
                 crate::devgpu::close(c);
+            }
+        }
+        // devvirtioport: an open port chan drops a guest-open reference
+        // (the last close sends PORT_OPEN(0)).
+        DEV_VIRTIO_PORT => {
+            if c.copen {
+                crate::devvirtioport::close(c);
             }
         }
         // devdraw: an open client/file chan drops a client reference (the

@@ -66,6 +66,10 @@ pub const DEV_GPU: usize = 14;
 /// registry rune 'i').  Software drawing everywhere; a live 2D scanout
 /// when the GPU bind published one.
 pub const DEV_DRAW: usize = 15;
+/// devvirtioport — the VirtIO multiport console `#P` (Phase M.1; the
+/// registry rune 'P').  `/dev/virtio-ports/{ctl, cc, <name>}` over the
+/// `virtio-serial-pci` device the arch bind published.
+pub const DEV_VIRTIO_PORT: usize = 17;
 
 /// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
 /// two bits are an access-MODE field (not a bit set); the upper bits are
