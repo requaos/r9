@@ -1,0 +1,21 @@
+/386/*
+
+/amd64/bin
+/amd64/lib
+
+# r9 cross-build outputs and the generator's own target tree
+/build/
+/tools/gen_syscalls/target/
+
+
+*.orig
+*_orig
+*.rej
+*~
+*.o
+o.*
+*.a
+*.ao
+*.out
+tests/*.err
+
