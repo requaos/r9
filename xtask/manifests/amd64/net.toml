@@ -64,10 +64,13 @@ source = "harvey"
 from = "amd64/bin/dd"
 mode = "0755"
 
+# Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
+# flushes the line buffer, so `echo -n` survives the exit (Pitfall 1).
 [[file]]
 path = "/amd64/bin/echo"
-source = "harvey"
-from = "amd64/bin/echo"
+source = "rust"
+from = "target/std/x86_64/echo.elf"
+replaces = "amd64/bin/echo"
 mode = "0755"
 
 [[file]]
