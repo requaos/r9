@@ -60,7 +60,7 @@ Milestone numbering continues from the closed Harvey-rooted milestone v2.1.
 
 - [ ] **Phase 5: Guide Phase 3 - Early SMP, Course Correction and Memory Pools** *(27 of 27 plans executed; owner stop 4 held 2026-11-29 — awaiting the owner's review and approval, `.planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-OWNER-STOP-4.md`)* - five course-correction tasks and the audit follow-ups first, then two-CPU bring-up on virt and q35 with fine-grained locking, per-CPU run queues and TLB shootdown, then demand loading, the Roaring page pools with a page-dropping evictor, the TPHT page cache, SIMD set kernels, and the 2-CPU stress gate
 - [ ] **Phase 6: Guide Phase 4 - Distributed 9P Extensions and Service Discovery** - multi-lane `9P2000.aead` wire (Header MAC, `FrameFlags`, `MeshRouteHeader`, 36B `StatelessCap`), `Noise_IKpsk2` + `MeshCert` + Roaring CRLs + `domctl`, `exportfs` / TCP `devmnt` / two-VM `virtio-net` harness, prefix-atomic compound, bidirectional streams, per-client fenced leases, soft union mounts, legacy gateway, signed `MeshBeaconV1` discovery (`30s`/`330s` multi-path lifecycle), and `BulkPage` sealed-frame demand pager (last)
-- [ ] **Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync** - checked stack-bound note delivery, riscv64 at parity with `port::rfork` and the SMP traits
+- [ ] **Phase 7: Guide Phase 5 - Process Lifecycle, Stack-Safe Notes and riscv64 Sync** - checked stack-bound note delivery, riscv64 at parity with `port::rfork` and the SMP traits *(PROC-04 landed 2026-12-12 on `phase-07/stack-safe-notes` at `9503682a` + `a78a23dc`, `07-PROC-04-SUMMARY.md`; RV-01/RV-02 are on `main` at `bf19de21` and `3a6c99ac`)*
 
 #### Phase 5: Guide Phase 3 - Early SMP, Course Correction and Memory Pools
 **Goal**: `main` is green and matches the v3.0 documents, and r9 schedules on two CPUs on x86_64 q35 and aarch64 virt with per-CPU state, interrupt-safe locking and TLB shootdown, so that every concurrent structure is exercised under real multi-core interrupts before the distributed and storage work is built on it.
@@ -213,7 +213,7 @@ Plans:
   1. A note aimed at a frame that is not on a stack is refused, and stack-spoofing probes trap while frames stay within stack bounds.
   2. The riscv64 kernel uses `port::rfork` and implements the SMP traits the other two architectures implement, with no architecture-specific assumption leaking into `port/`.
   3. The riscv64 kernel builds and passes a boot smoke on QEMU.
-**Plans**: TBD
+**Plans**: Part A (`PROC-04`) executed 2026-12-12 on `phase-07/stack-safe-notes`: `9503682a` (kernel validation on both architectures, host pins) and `a78a23dc` (in-guest `synctest` spoof probe, 13 checks); `07-PROC-04-SUMMARY.md`. RV-01 (`bf19de21`) and RV-02 (`3a6c99ac`) are already on `main`.
 **Open questions**: `RFNOLEGACY` enforcement is DIST-07 in Phase 6; the v3.0 guide lists it under both phases, and it is not repeated here. The `rfork` crypto flags and sibling key isolation (old PROC-01, PROC-02, PROC-03, PROC-05 and PT Suite 4) are retired with software cryptographic memory. Which riscv64 machine and gate the smoke uses, and whether riscv64 joins the deny lint and `UNSAFE-AUDIT.md` here, are planning decisions. Landing site `kern/src/notes.rs` does not exist at HEAD. Edits under `port/src` need owner approval.
 
 ### v3.2 SMP Scale-Out and Native std (Planned)
