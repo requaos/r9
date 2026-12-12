@@ -1333,6 +1333,7 @@ pub struct BlkFacts {
     pub sectors: u64,
     pub flush_after_write: bool,
     pub read_only: bool,
+    pub discard: bool,
 }
 
 /// The data page's size: the device's one request is eight sectors.
@@ -1370,7 +1371,7 @@ static VIRTIO_BLK: IrqSpinLock<[Option<BlkDisk>; MAX_BLK_DEVICES]> =
 /// read by its two ops.
 #[cfg(dev_sd)]
 static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::new(
-    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES],
+    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false }; MAX_BLK_DEVICES],
 );
 
 /// Each bound disk's GIC INTID (0 = no disk at that unit), one cell a
@@ -1426,7 +1427,7 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
         mmio64_window(dt, node).ok_or("no 64-bit mmio window in dtb ranges")?;
 
     let mut facts =
-        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES];
+        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false }; MAX_BLK_DEVICES];
     let mut intids = [0u32; MAX_BLK_DEVICES];
     let mut units = 0usize;
     for (n, d) in disc.iter().flatten().enumerate() {
@@ -1471,6 +1472,8 @@ fn bind_blk_inner(dt: &DeviceTree) -> port::Result<()> {
         post: blk_post,
         take: blk_take,
         flush_after_write: blk_flush_after_write,
+        queue_state: blk_queue_state,
+        poll: blk_poll,
     });
     // SAFETY: publish-once — IRQs are masked, before the first
     // gic::enable and before the unmask paths, so no IRQ reader can
@@ -1671,6 +1674,7 @@ fn bind_one(
             sectors: config.capacity,
             flush_after_write,
             read_only: negotiated.has(virtio::VIRTIO_BLK_F_RO),
+            discard: negotiated.has(virtio::VIRTIO_BLK_F_DISCARD),
         },
         32 + d.spi,
     ))
@@ -1695,6 +1699,27 @@ fn blk_flush_after_write(unit: usize) -> bool {
     // SAFETY: as blk_capacity.
     let facts = unsafe { &*BLK_FACTS.get() };
     facts[unit].flush_after_write
+}
+
+/// The queue's state: whether a request is outstanding, and the used-ring
+/// drain position `#S` uses to prove a completion belongs to its request.
+#[cfg(dev_sd)]
+fn blk_queue_state(unit: usize) -> (bool, u16) {
+    let node = LockNode::new();
+    let guard = VIRTIO_BLK.lock(&node);
+    guard
+        .get(unit)
+        .and_then(Option::as_ref)
+        .map_or((false, 0), |disk| (disk.queue.is_outstanding(), disk.queue.last_used()))
+}
+
+/// Retire a used entry the IRQ did not deliver.
+#[cfg(dev_sd)]
+fn blk_poll(unit: usize) -> Option<bool> {
+    let node = LockNode::new();
+    let mut guard = VIRTIO_BLK.lock(&node);
+    let disk = guard.get_mut(unit).and_then(Option::as_mut)?;
+    disk.queue.reap().map(|status| matches!(status, Ok(virtio::VIRTIO_BLK_S_OK)))
 }
 
 /// The post op (syscall context; #S guarantees one request at a time a
@@ -1727,6 +1752,26 @@ fn blk_post(unit: usize, req: virtio::BlkReq, data: port::devsd::SdData<'_>) -> 
                 )
             };
             bytes.len() as u32
+        }
+        port::devsd::SdData::Discard { sectors } => {
+            // SAFETY: publish-once, read-only after the bind.
+            let facts = unsafe { &*BLK_FACTS.get() };
+            if !facts[unit].discard {
+                return Err("virtio-blk: discard not negotiated");
+            }
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&req.sector.to_le_bytes());
+            raw[8..12].copy_from_slice(&sectors.to_le_bytes());
+            // SAFETY: as the Write arm: the data page is free and 16 bytes
+            // fit inside BLK_DATA_PAGE.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    (KZERO as usize + disk.data_pa as usize) as *mut u8,
+                    raw.len(),
+                )
+            };
+            raw.len() as u32
         }
     };
     disk.queue.post(req, len, &disk.notify, disk.notify_off)?;
