@@ -5,4 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
+r9-9p = { path = "../../../../sys/src/libstd_r9/examples/r9-9p" }
 r9term-draw = { path = "../r9term-draw" }
