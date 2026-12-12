@@ -113,7 +113,10 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-9p",
+ "r9term-draw",
  "r9term-proto",
+ "r9term-vfs",
+ "zeroize",
 ]
 
 [[package]]
@@ -323,11 +326,25 @@ name = "r9-9p"
 version = "0.1.0"
 
 [[package]]
+name = "r9term-draw"
+version = "0.1.0"
+
+[[package]]
 name = "r9term-proto"
 version = "0.1.0"
 dependencies = [
  "crypto",
  "r9-9p",
+ "zeroize",
+]
+
+[[package]]
+name = "r9term-vfs"
+version = "0.1.0"
+dependencies = [
+ "r9-9p",
+ "r9term-draw",
+ "r9term-proto",
 ]
 
 [[package]]

@@ -362,6 +362,11 @@ pub struct Segments {
 /// The most attached segments one process holds.
 pub const MAX_ATTACHED: usize = port::attach::MAX_ATTACHED;
 
+/// PROC-04's pure note-stack validation (safe code, no user memory
+/// touched until a plan passes).
+#[path = "notes.rs"]
+pub(crate) mod notes;
+
 impl Segments {
     /// Classify a user VA: what backs its page.  The image answers from
     /// its table (plan 09-18) — a file page the process may execute, a
@@ -2418,6 +2423,11 @@ pub struct Proc {
     /// notes stay queued.  Set at delivery; NOTED's NCONT/NRSTR/NSAVE
     /// clear it (NSAVE re-enables notes inside its trampoline).
     pub notified: bool,
+    /// The writable stack extent the last delivered note frame rests in
+    /// (PROC-04): NOTED reads the saved Ureg only from this band, so a
+    /// tampered `note_ureg` cannot name memory off the stack.  `None`
+    /// until a delivery, and reset by exec.
+    pub note_stack: Option<notes::StackRange>,
     /// The last delivered note's bytes (donor `up->lastnote`) — NOTED's
     /// NDFLT arm exits with this message.
     pub last_note: [u8; ERRMAX],
@@ -2551,6 +2561,7 @@ impl Proc {
             notify_handler: None,
             note_ureg: 0,
             notified: false,
+            note_stack: None,
             last_note: [0; ERRMAX],
             last_note_len: 0,
             blocked_in_kernel: false,
@@ -2821,8 +2832,8 @@ impl Proc {
 
     /// The note-delivery path's stack window must be RESIDENT before the
     /// kernel writes it (the aarch64 `fault::ensure_stack_resident` shape).
-    pub(crate) fn ensure_stack_resident(&mut self, start: usize, end: usize) {
-        fault::ensure_stack_resident(self, start, end);
+    pub(crate) fn ensure_stack_resident(&mut self, start: usize, end: usize) -> Result<()> {
+        fault::ensure_stack_resident(self, start, end)
     }
 
     /// Map one 4 KiB user page (fresh, pre-zeroed) at `va` in this

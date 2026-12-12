@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 crypto = { path = "../../../../crypto" }
 r9-9p = { path = "../../../../sys/src/libstd_r9/examples/r9-9p" }
+zeroize = { version = "1", features = ["alloc"] }

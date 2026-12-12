@@ -105,7 +105,8 @@ Memory pools (moved here by the owner on 2026-11-25, without their cryptographic
 
 ### Process Lifecycle, Stack-Safe Notes and riscv64 Sync (v3.0 guide Phase 5)
 
-- [ ] **PROC-04**: Note delivery requires `SegKind::Stack` and uses checked arithmetic that keeps the frame strictly within stack bounds; forged non-stack frames are refused (IG-A01 item 16)
+- [x] **PROC-04**: Note delivery requires `SegKind::Stack` and uses checked arithmetic that keeps the frame strictly within stack bounds; forged non-stack frames are refused (IG-A01 item 16)
+  *Done 2026-12-12 on `phase-07/stack-safe-notes` (`9503682a`, `a78a23dc`; `07-PROC-04-SUMMARY.md`): both architectures plan the whole note window in checked arithmetic and accept it only in one writable stack extent — the primary stack without its Tos page, or a `std::thread`-shaped attached segment above an `SG_RONLY` guard — with the handler PC re-checked in executable text at delivery; NOTED reads the saved Ureg only from the delivery's exact stack band; host pins cover every spoofed SP class, handler PCs and off-stack saved frames; the aarch64 std gate's `synctest` spoofs SP into heap and rodata in-guest and both children are refused by the kernel.*
 - [ ] **RV-01**: The riscv64 kernel takes its `rfork` flags from `port::rfork` and implements the SMP traits the other architectures implement, with no architecture-specific assumption added to `port/` (v3.0 guide Phase 5, v3.0 compendium section 1)
 - [ ] **RV-02**: The riscv64 kernel builds and passes a boot smoke on QEMU (v3.0 guide Phase 5 exit gate)
 
@@ -352,7 +353,7 @@ Which phases cover which requirements. Each requirement maps to exactly one phas
 | DIST-14 | Phase 6 | Done (plans 06-04 and 06-05, 2026-12-10: `Noise_IKpsk2` 296B/112B, 152B `MeshCert`, 144B `SignedCrlHeader` + Roaring CRL, `domctl`; factotum `proto=noise_ik`, 22-leg `test-9p` twice, host 1,947/0/4 twice, aarch64 std gate HVF ×2 + TCG ×1) |
 | DIST-15 | Phase 6 | Pending (added 2026-12-10: `exportfs`, TCP/mesh `devmnt`, unprivileged two-VM `virtio-net` gate) |
 | DIST-16 | Phase 6 | Pending (added 2026-12-10: `BulkPage` sealed-frame demand pager; owner 2026-12-06 — last, after live sessions exist) |
-| PROC-04 | Phase 7 | Pending |
+| PROC-04 | Phase 7 | Done 2026-12-12 (`9503682a`, `a78a23dc`; `07-PROC-04-SUMMARY.md`: pure checked stack-window validation on both arches, delivery-time handler text check, exact NOTED stack band, host spoof pins, in-guest heap/rodata spoof refusals in `synctest` 13/13) |
 | RV-01 | Phase 7 | Pending |
 | RV-02 | Phase 7 | Pending |
 | SMP-05 | Phase 8 | Pending |

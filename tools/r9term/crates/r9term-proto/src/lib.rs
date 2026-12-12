@@ -4,4 +4,5 @@
 
 pub mod compound;
 pub mod handshake;
+pub mod mux;
 pub mod qr_enroll;

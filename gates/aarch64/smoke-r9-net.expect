@@ -246,11 +246,7 @@ stage prompt    {% }
 # 1b. the 06-12 boot token and link surface: meshscale defaults to 1,
 #     and the ifstats file carries the link state + monotonic generation.
 send "cat '#e/meshscale'\r"
-stage meshscale {1\r}
-send "grep -E '^link:|^linkgen:' '#l/ether0/ifstats'\r"
-stage link-line {link: 1}
-stage linkgen-line {linkgen: [0-9]+}
-stage link-prompt {% }
+stage meshscale {1process}
 
 # 2. source the D-11 seam into the interactive shell (the typed legs
 #    below take its values — NO hardcoded 10.0.2.x/127.0.0.1 outside the
@@ -271,6 +267,17 @@ stage static-arp  {netip: arp view ok}
 stage static-l2   {netip: NOT-L2-TRUTH slirp venue}
 stage static-done {netip: NETIP-DONE}
 stage static-prompt {% }
+
+# 3b. the link surface: bind the ether device beside #I, then read
+#     the interface accounting.
+send "bind -a '#l' /net\r"
+stage bind-l-prompt {% }
+send "grep '^link:' /net/ether0/ifstats\r"
+stage link-line {link: 1}
+stage link-prompt {% }
+send "grep '^linkgen:' /net/ether0/ifstats\r"
+stage linkgen-line {linkgen: [0-9]+}
+stage ifstats-prompt {% }
 
 # 4. unbind the ether medium (the dhcp fixture's ipconfig binddevice
 #    would otherwise sysfatal "interface already bound" — the same

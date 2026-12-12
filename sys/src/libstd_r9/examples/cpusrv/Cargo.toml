@@ -12,6 +12,9 @@ publish = false
 [dependencies]
 r9-9p = { path = "../r9-9p" }
 crypto = { path = "../../../../../crypto" }
+r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
+zeroize = { version = "1", features = ["alloc"] }
 
 [dev-dependencies]
-r9term-proto = { path = "../../../../../tools/r9term/crates/r9term-proto" }
+r9term-draw = { path = "../../../../../tools/r9term/crates/r9term-draw" }
+r9term-vfs = { path = "../../../../../tools/r9term/crates/r9term-vfs" }

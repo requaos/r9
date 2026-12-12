@@ -24,27 +24,13 @@ flowchart LR
     HV["Harvey OS<br/>64-bit port &amp; bootstrap userland"]
     subgraph R9["r9 — Safe-Rust Kernel &amp; Mesh OS"]
         direction TB
-        K["SMP Kernel (x86_64 &amp; aarch64)<br/>#c #d #e #s #| #p #¤ #S #l #I #M #m"]
+        K["SMP Kernel (x86_64, aarch64 &amp; riscv64)<br/>#c #d #e #s #| #p #¤ #S #l #I #M #m · #G #i #V #A cores"]
         DS["ds/ &amp; crypto/ Foundations<br/>TPHT, Roaring SIMD, Seqlock Slab, Noise_IKpsk2"]
-        STD["libstd_r9 + Native ELF64 Userland<br/>factotum, domctl, enrollsrv, cpusrv, roadssrv, r9term"]
+        STD["libstd_r9 + Native ELF64 Userland (45 crates) &amp; vendor/apex<br/>rio, acme, sam, upas, chat-rs, fossilsrv, r9sl, r9-infer, r9term"]
         K --> DS --> STD
     end
     P9 --> HV --> R9
 ```
-
----
-
-## Capabilities at a Glance
-
-| Layer | What Is Built Today |
-|---|---|
-| **Kernel & SMP** | Dual-arch `-smp 2` on `x86_64` (`q35`, APIC/TSC-deadline, AVX/XSAVE) and `aarch64` (`virt`, PSCI, GICv2/v3 DTB, HVF & TCG). Ranked `IrqSpinLock`s, work-stealing per-CPU `RunQueues`, zero-IPI epoch TLB shootdowns, `kproc` workers, and full exit reaping. |
-| **Memory & Reclaim** | Demand paging, Roaring page pools (`clean`/`dirty`/`pinned`) with AVX2/NEON SIMD, Flattened-TPHT clock-sweep page cache, lazily shared `segattach` segments, `RFSTACK` for scoped threads, LZ4+CRC32C compressed-RAM swap (`#c/swap`), and 2 MiB block promotion. |
-| **Devices & Storage** | `#c` (console, `#c/bintime`, `#c/sysstat`, `#c/swap`, `#c/urandom`), `#d`, `#e`, `#s`, `#|`, `#p`, `#¤` (`devcap`), `#S` (modern `virtio-blk` with >4 GiB BAR/DMA persistence), `#l` (`virtio-net`), `#I` (dual-stack IPv4/IPv6 TCP & UDP, `NCONV=64`), `#M` (`devmnt`), `#m` (concurrent mesh exporter/dialer). |
-| **`9P2000.aead` Mesh** | Multi-lane authenticated 9P (`Control`/`Metadata`/`BulkPage`), 2-stage Header+Payload MAC, `Noise_IKpsk2` + 152B Ed25519 `MeshCert` + Roaring CRLs, in-band re-key, legacy bounce gateway (`RFNOLEGACY`), `Tcompound`, `Tstream`, `Treclaim`, per-client fenced `LeaseRecord`s, `EXT_QID_VOLATILITY`, and parallel union coordinator (`port/src/union.rs`). |
-| **Native `libstd_r9`** | Phase 9 complete on both `x86_64` & `aarch64`: 29-file `std` overlay (fs, net v4/v6, threads/scope, sync, process, env, time, `>=2 MiB` segattach alloc, `std::os::fd`, `std::os::r9`). Native static **ELF64** loader (`STD-K06`). **29/29** std/upstream suite binaries green on KVM, HVF, and TCG. |
-| **Rust Daemons & Tracks** | `factotum` (`p9sk1` + `noise_ik`), `domctl` (CA/certs/CRLs + QR invite + `rbac`), `r9-9p`, `r9-rbac`, `r9-roads`, plus host cores for `enrollsrv`, `cpusrv`, `roadssrv`, and `tools/r9term/` (Android terminal). |
-| **Safety Boundary** | Crate-level `#![forbid(unsafe_code)]` on `crypto/`; per-module `#[forbid(unsafe_code)]` across `ds/` (2 unsafe modules) and `port/` (4 named floors); `undocumented_unsafe_blocks = deny` workspace-wide; mechanically tracked in `UNSAFE-AUDIT.md`. |
 
 > Right now, r9 is not self-hosting. For deep internals, see [`HowItWorks.md`](HowItWorks.md) and [`sys/src/libstd_r9/README.md`](sys/src/libstd_r9/README.md).
 
@@ -76,7 +62,7 @@ flowchart TB
         CRL["revoked.roar<br/>O(1) serial CRL"]
         LEASE["64B LeaseRecord<br/>8-word TPHT spine"]
         UNION["32B UnionRouteEntry<br/>4-word TPHT spine + Roaring skip filter"]
-        VENTI["Phase 13 Venti Index<br/>Chained-TPHT BLAKE3 scores"]
+        VENTI["Venti CAS Index (landed)<br/>Chained-TPHT BLAKE3 scores"]
     end
 
     TPHT -. "shared table engine" .-> LEASE
@@ -112,7 +98,7 @@ flowchart LR
 
 ### 3. Adaptive `ClientSet`, Per-Client Fenced Leases & Parallel Union Mounts
 
-- **Inline-to-Roaring `ClientSet` (`ds/src/clientset.rs`, `port/src/lease.rs`):** Every 64-byte `LeaseRecord` in the TPHT embeds up to 4 reader IDs directly inline (`Empty` → `Single` → `Inline[4]`, **zero heap allocations**) and spills transparently into a Roaring bitmap for large reader cohorts. On a conflicting write, the server sends `Tlease_revoke` over `Lane 0` to `sharers \ {writer}`. If one reader vanishes, a 5 s timeout fences **only that `client_id`** without dropping the pooled node connection.
+- **Inline-to-Roaring `ClientSet` (`ds/src/clientset.rs`, `port/src/lease.rs`):** Every 64-byte `LeaseRecord` in the TPHT embeds up to 4 reader IDs directly inline (`Empty` → `Single` → `Inline[4]`, **zero heap allocations**) and spills transparently into a Roaring bitmap for large reader cohorts, supporting atomic pooled-cohort `swap_client` for revoke-free live migration (`Treclaim(LIVE_SWAP)`). On a conflicting write, the server sends `Tlease_revoke` over `Lane 0` to `sharers \ {writer}`. If one reader vanishes, a 5 s timeout fences **only that `client_id`** without dropping the pooled node connection.
 - **Speculative Parallel Union Coordinator (`port/src/union.rs`):** Each union layer maintains a Roaring `entry_hashes` skip filter and a 32-byte aged `UnionRouteEntry` cache. Lookups skip layers whose filter misses, probe surviving layers in parallel, commit highest-priority (or earliest-answer on ties), and mark slow `MNT_MESH_SOFT` replicas degraded until keepalive recovery.
 
 ```mermaid
@@ -133,6 +119,120 @@ flowchart TB
         CACHE["32B UnionRouteEntry<br/>TPHT cache w/ 4-bit age"]
         WALK --> SKIP --> PROBE --> CACHE
     end
+```
+
+---
+
+## Cluster Topologies, Sovereign RBAC & `roads` Federation
+
+### 1. Cluster Testing Topologies
+
+r9 validates distributed 9P semantics across two tiers: lightweight **unprivileged 2-VM and 3-VM L2 gates** (`socket_vmnet`, QEMU `stream`, and `vde_switch` star/chain topologies) for fast CI/developer loops, and a **12-node multi-tier mesh testbed** (`minimega` + out-of-band `/dev/virtio-ports/cc` via `r9-cc`) for storage, permission, and live-migration suites.
+
+```mermaid
+flowchart TB
+    subgraph L2["Live 2-VM &amp; 3-VM L2 Gates (vde_switch / stream / socket_vmnet)"]
+        direction LR
+        A["Node A (169.254.9.1:564)<br/>Concurrent #m exporter + factotum"]
+        B["Node B (169.254.9.2)<br/>Mount A · exec remote ELF64<br/>Live re-key · Tlease_revoke"]
+        C["Node C (169.254.9.3)<br/>Star: mounts A concurrently<br/>Chain: mounts B:565"]
+        B -- "Noise_IKpsk2 + 9P2000.aead" --> A
+        C -- "star leg" --> A
+        C -. "chain leg" .-> B
+    end
+
+    subgraph MM["12-Node Multi-Tier Mesh Testbed (minimega + r9-cc)"]
+        direction TB
+        DA["Authority Tier: da01<br/>domctl · MeshCert · revoked.roar · R9RBAC01"]
+        subgraph STOR["Storage Tier"]
+            direction LR
+            FOS["fossil01<br/>Mutable FS · Leases · RBAC"]
+            VEN["venti01..03<br/>BLAKE3 CAS · StatelessCap"]
+            FOS --> VEN
+        end
+        subgraph COMP["Compute Tier"]
+            CPU["cpu01..06<br/>factotum · migd · r9sl · r9-infer"]
+        end
+        subgraph TERM["Terminal Tier"]
+            TRM["term01..02<br/>rio · r9-gpui · #G Venus · #A audio"]
+        end
+        CC["Out-of-Band Control<br/>/dev/virtio-ports/cc (r9-cc)"]
+
+        DA -. "signed CRL &amp; QTLEASED rbac.policy" .-> FOS & CPU
+        TRM -- "9P2000.aead" --> CPU -- "9P2000.aead / Tstream" --> FOS
+        CC -. "orchestration (zero in-band perturbation)" .-> DA & STOR & COMP & TERM
+    end
+```
+
+---
+
+### 2. Sovereign RBAC Configuration & Stacked Inheritance (`R9-RBAC-01`)
+
+Cryptographic identity (`MeshCert`) is decoupled from day-to-day authorization (`/cfg/r9/rbac.nix`). Roles form an acyclic inheritance graph with additive `grant`, subtractive `narrow`, non-overridable `guardrailDeny`, and cryptographic provider ceilings (`allowedPermCeiling`). `domctl rbac` compiles the DAG into a signed `R9RBAC01` binary artifact pushed over `QTLEASED` so demotions take effect immediately across open handles with zero certificate churn.
+
+```nix
+{
+  networking.domain = "lab.r9";
+  mesh.rbac = {
+    roles = {
+      viewer.acls."/proj"   = { grant = [ "walk" "read" "stat" "lease_read" ]; };
+      engineer = {
+        includes = [ "viewer" ];
+        acls."/proj"        = { grant = [ "write" "create" "lease_write" ]; };
+        acls."/proj/audit"  = { guardrailDeny = [ "write" "remove" "wstat" ]; };
+      };
+    };
+    providers."litho-jv.roads" = {
+      allowedPermCeiling = [ "walk" "read" "write" "create" "stat" "lease_read" ];
+      defaultRoles = [ "viewer" ];
+    };
+    memberships.engineer = [ "local:1001" "local:1002" ];
+  };
+}
+```
+
+```mermaid
+flowchart LR
+    NIX["/cfg/r9/rbac.nix<br/>Roles · Guardrails · Ceilings"]
+    DOM["domctl rbac (da01)<br/>rnix/rowan CST mutator<br/>Kahn DAG fold → signed R9RBAC01"]
+    PUSH["QTLEASED Fleet Push<br/>/n/dom/lab.r9/rbac.policy<br/>Tlease_revoke on policy_seq bump"]
+    subgraph ENF["O(1) Bitmask Enforcement (Zero Reconnect)"]
+        direction TB
+        E1["port/src/exportfs.rs (9P2000.aead)"]
+        E2["fossil/ &amp; fossilsrv (storage subtrees)"]
+        E3["upas (/mail/fs) &amp; chat-rs (/mnt/chat)"]
+    end
+    NIX --> DOM --> PUSH --> ENF
+```
+
+---
+
+### 3. `roads` Federation Arbitrating Two Mesh Domains (`R9-ROADS-01`)
+
+Instead of $O(N^2)$ bilateral CA peering, independent mesh domains trust a polycentric **`roads` arbitrator** (`arb01` running `roadssrv`, either single-operator or RFC 9591 FROST $k$-of-$n$ co-signed). `roads` issues **flat 152-byte leaf `MeshCert`s** (`PENDING_POP` anti-squatting → `ACTIVE`) and signed Roaring CRLs (`revoked.roar`). Each receiving domain stays fully sovereign: federated principals map into the upper UID partition (`>= 0x8000_0000`) bounded by `allowedPermCeiling`, while unregistered peers fall back to Tier-0 `ANON_UID` (`0xFFFF_FFFF`).
+
+```mermaid
+flowchart TB
+    subgraph ARB["roads Arbitrator — litho-jv.roads (arb01 / roadssrv)"]
+        FROST["RFC 9591 FROST k-of-n Co-Signer<br/>PENDING_POP → ACTIVE · Flat Leaf Invariant"]
+        RCRL["Signed revoked.roar CRL<br/>O(1) serial revocation"]
+    end
+
+    subgraph DOMB["Domain B — partner.r9 (da02)"]
+        ALICE["alice@partner.r9<br/>Holds 152B roads leaf MeshCert<br/>(500B EnrollBundle)"]
+    end
+
+    subgraph DOMA["Domain A — lab.r9 (da01)"]
+        FACT["factotum (lab.r9)<br/>Verifies arb01 Ed25519 sig<br/>+ O(1) revoked.roar CRL"]
+        RBAC["r9-rbac Sovereign Policy<br/>UID → 0x8000_0000+ (no collision)<br/>Clamped by allowedPermCeiling<br/>Unregistered → Tier-0 ANON_UID"]
+        FOS2["fossil01.lab.r9<br/>/n/shared/jv: scoped allow<br/>/usr/larry: Eperm isolated"]
+        FACT --> RBAC --> FOS2
+    end
+
+    ALICE -- "1. Enroll + PoP claim" --> FROST
+    FROST -- "2. Co-signed flat MeshCert" --> ALICE
+    RCRL -. "3. CRL sync (zero Domain A↔B CA peering)" .-> FACT
+    ALICE -- "4. 1-RTT Noise_IKpsk2 + MeshCert" --> FACT
 ```
 
 ---
@@ -175,40 +275,41 @@ nix run .#boot-r9-mesh-two-vm-stream-a64
 | Milestone | Scope | Status |
 |---|---|---|
 | **v3.0** | Cross-build harness, design lock, `crypto/`, `ds/`, `9P2000.aead` baseline | **Complete** (Phases 1–4) |
-| **v3.1** | `-smp 2` SMP, Roaring/TPHT memory pools, `9P2000.aead` mesh, notes & `riscv64` | **In progress** (Phase 5 done; Phase 6 Wave 2 / Owner Stop 2; Phase 7 next) |
-| **v3.2** | Compressed-RAM swap & 2 MiB blocks (Phase 17), `libstd_r9` + ELF64 (Phase 9), >2-CPU SMP (Phase 8) | **2 of 3 complete** (Phases 9 & 17 done; Phase 8 open) |
-| **v3.3** | Track P Harvey userland port (devices → base CLI → `sam`/`rio`/`upas`) | **Planned** (Phases 10–12) |
-| **v3.4** | BLAKE3 Venti + Fossil storage (`#S` `virtio-blk` landed; `venti/` + `fossil/` engine core host-tested) & `#G` VirtIO-GPU Venus | **Started** (`13-01`–`13-08` done; `13-09` manual gate; Phase 14) |
-| **v4.0** | Native `rustc`/`rust-lld`/Clang self-hosting & Harvey retirement | **Planned** (Phases 15–16) |
-| **Parallel** | **Track M** (`r9term` Android + QR enrollment) & **Track R** (RBAC + `roads` federation) | **Active** (core Rust crates landed on `main`) |
+| **v3.1** | `-smp 2` SMP, Roaring/TPHT pools, `9P2000.aead` mesh, stack-safe notes & `riscv64` | **Nearly complete** (Phases 5 & 7 done; Phase 6 through `06-12`, `06-13`/`06-14` left) |
+| **v3.2** | Compressed-RAM swap & 2 MiB blocks (Phase 17), `libstd_r9` + ELF64 (Phase 9), >2-CPU SMP (Phase 8) | **2 of 3 complete** (Phases 9 & 17 done; Phase 8 `WINDOWS.md` re-homed & `#49` closed) |
+| **v3.3** | Track P Harvey userland port (devices → base CLI → `rio`/`acme`/`sam`/`upas`/`ramfs`/`paqfs`) | **In progress** (Phase 10 `#c..#p` done; Phase 11 active; Phase 12 cores landed) |
+| **v3.4** | BLAKE3 Venti + Fossil + permission suites & `#G` VirtIO-GPU Venus / `r9-gpui` | **Core landed** (`venti`/`fossil`/`fossilsrv`/`ventisrv`/PT Suites 1–3 & 5; `devgpu`/`devdraw`/`r9-venus`/`r9-gpui`) |
+| **v4.0** | Native `rustc`/`rust-lld`/APEX+Clang self-hosting & Harvey retirement | **Started** (`vendor/apex/` + `r9-elfcheck` landed; Phases 15–16) |
+| **Parallel** | **Track M** (`r9term` Android + QR), **Track R** (RBAC + `roads` FROST), **Track A** (ADR-008 migration, `r9sl`, `audiomux`, `r9-infer`) | **Track R complete; Track M & Track A cores landed on `main`** |
 
 ### Phase Breakdown
 
 - [x] **Phases 1–5:** Cross-build harness, golden `drawterm`→`rio` gate, `crypto/` & `ds/` foundations, `9P2000.aead` wire baseline, `-smp 2` on `x86_64` & `aarch64`, seqlock-slab `FidTable`, Roaring SIMD page pools, TPHT page cache
 - [x] **Phase 17:** Clock-sweep page cache, `kproc` pager, zero-IPI epoch LZ4/CRC32C swap (`#c/swap`), 2 MiB block class
 - [x] **Phase 9 (`libstd_r9`):** Native Rust `std` overlay, static ELF64 loader (`STD-K06`), `std::os::{fd,r9}`, `r9-9p`, **29/29** std/upstream suite binaries on `x86_64` & `aarch64`
+- [x] **Phase 7:** Stack-safe note delivery (`PROC-04` on `x86_64` & `aarch64`), `riscv64` `port::rfork` + SMP sync, and QEMU `riscv64` `virt` boot smoke (`RV-01`, `RV-02`)
 - [ ] **Phase 6 — Distributed `9P2000.aead` Mesh & Service Discovery:**
-  - [x] `06-01`–`06-02`: Rust `factotum` on `x86_64` and `aarch64` (`USER-05`)
-  - [x] `06-03`–`06-05`: Multi-lane wire, 2-stage MAC, `Noise_IKpsk2`, 152B `MeshCert`, Roaring CRLs, `domctl` CLI (`DIST-13`, `DIST-14`)
-  - [x] `06-06`–`06-07`: `exportfs`, TCP/mesh `devmnt`, legacy bounce gateway + `RFNOLEGACY` (`DIST-07`)
+  - [x] `06-01`–`06-07`: Rust `factotum` (`x86_64`/`aarch64`), multi-lane wire, `Noise_IKpsk2`, 152B `MeshCert`, Roaring CRLs, `domctl`, `exportfs`, TCP/mesh `devmnt`, legacy bounce gateway + `RFNOLEGACY` (`USER-05`, `DIST-07`, `DIST-13`, `DIST-14`)
   - [ ] `06-08`: Two-VM & three-VM mesh gates (`socket_vmnet`, QEMU `stream`, CRL, live re-key, `vde` chain & star green on aarch64 HVF/TCG; x86_64 CI leg pending)
-  - [x] `06-09`–`06-10`: `Tcompound`, bidirectional `Tstream` + O(1) `LaneScheduler`, `Treclaim`, geometric TPHT spine, 64B `LeaseRecord`, `EXT_QID_VOLATILITY`, concurrent `#m` exporter, `NCONV=64` (`DIST-01`–`DIST-05`)
-  - [ ] `06-11`: Parallel union mounts (`port/src/union.rs`), `#m` `healthy_replicas`, `#M` ring bypass & transport rebind *(core host-pinned; Owner Stop 2 open)*
-  - [ ] `06-12`–`06-13`: Multicast RX, `devip` background poll `kproc`, link-change IRQ, IPv6 SLAAC, signed 208B `MeshBeaconV1` (`examples/{beacon,discover}`)
+  - [x] `06-09`–`06-11`: `Tcompound`, bidirectional `Tstream` + O(1) `LaneScheduler`, `Treclaim`, geometric TPHT spine, 64B `LeaseRecord`, `EXT_QID_VOLATILITY`, concurrent `#m` exporter, `NCONV=64`, per-RPC soft-mount union coordinator, `#M` ring bypass over 5-arg `segattach`, live transport rebind (**Owner Stop 2 cleared**, `DIST-01`–`DIST-06`, `DIST-08`, `DIST-12`)
+  - [x] `06-12`: Multicast RX (`netif`/`devether`/`devip` v4+v6), `devip` background poll `kproc`, link-change IRQ, IPv6 SLAAC, `meshscale=`, `factotum` `MeshBeaconV1` sign/verify RPC
+  - [ ] `06-13`: Signed 208B `MeshBeaconV1` discovery daemons (`examples/{beacon,discover}`, 30s/330s lifecycle)
   - [ ] `06-14`: `BulkPage` zero-copy sealed-frame demand pager (`ds/src/aead_pager.rs`, `{x86_64,aarch64}/src/aead_fault.rs`)
-- [ ] **Phases 7 & 8:** Stack-safe note delivery, `riscv64` SMP sync, 8-way SMP soak, `#c/sysstat` accounting, WINDOWS ledger closures
-- [ ] **Phases 10–12 (Track P):** Safe-Rust kernel device parity (`#c #d #e #s #| #I #p`), base CLI (`rc`, `bind`, `mount`, `cat`, `echo`, `ls`), complex userland (`sam`, `rio`, `upas`; `6c`/`6a`/`6l` + APE kept as bootstrap binaries)
+- [ ] **Phase 8 — SMP Scale-Out & Deferred Verification:** Live `.planning/WINDOWS.md` re-homed (`#49` closed; `#66`/`#70` triaged in `08-WINDOWS-TRIAGE.md`); `#c/sysstat` accounting (`SMP-14`), `#70`, `#66`, 8-way soak (`SMP-10`), and full HVF series (`SMP-05`) remaining
+- [ ] **Phase 10 (Stage P1 — Kernel Devices):** `#c`, `#d`, `#e`, `#s`, `#|`, `#p` Harvey parity + `10-PARITY-INVENTORY.md` landed; `#I` (`devip*`) parity closing
+- [ ] **Phase 11 (Stage P2 — Base CLI):** In progress (`echo`, `ls`, `bind`, `rc` lexer/expansion landed on `plan-11-base-cli`; `cat`, `mount`, final `rc` swap remaining)
+- [ ] **Phase 12 (Stage P3 — Complex Userland):** Pure-Rust cores landed on `main` (`rio`, `acme`, `sam`, `upas`, `chat-rs`, `ramfs`, `paqfs`, `coreutils`, `r9-rebuild`, `inst` + `12-HARVEY-INVENTORY.md`); manifest swaps after Phase 11 (`6c`/`6a`/`6l` + APE kept as bootstrap binaries)
 - [ ] **Phase 13 — Storage Engine & Cluster Permission Suites:**
-  - [x] `13-01`: Modern `virtio-blk` + `#S` (`devsd`) with persistence gates and >4 GiB BAR/DMA support
-  - [x] `13-02`–`13-08`: Host-tested `venti/` (BLAKE3 scores, Chained-TPHT index, 64-byte tags, `structured-zstd`, GC/TRIM) and `fossil/` (file tree, directories, Son/Father snapshots) crates; `ventitest`'s four `#S` legs staged in the chain image with `THIRD_PARTY_LICENSES.md`
-  - [ ] `13-09`: The live 300 TiB gate (`boot-r9-venti-scale-x64`) and the records — driver and flake app built as a manual harness; by the owner's D-35 there is no CI job and no 300 TiB or 1 TiB run in CI (the owner has no hardware that backs a 300 TiB image; CI stays fast and cheap). STOR-09/11/12's live legs remain unrun, and the permission suites remain; STOR-13's engine/UEFI half and STOR-10's kernel-heap half are deferred
-- [ ] **Phase 14 — Graphics:** native `devdraw`, `#G` VirtIO-GPU Venus, host VRAM blit, and a hardware-rendered triangle in `rio`
-- [ ] **Phases 15–16:** Native `rustc`/`rust-lld`/APEX+Clang self-hosting and read-only Harvey retirement
+  - [x] `13-01`–`13-08`: Modern `virtio-blk` + `#S`, BLAKE3 `venti/` + `fossil/` (with `r9-rbac`), `ventisrv`/`fossilsrv` daemons, and `tools/perm-suites/` (PT Suites 1, 2, 3, and 5 with native `upas`/`fossil`/`chat-rs` RBAC)
+  - [ ] `13-09`: Manual 300 TiB scale harness (`boot-r9-venti-scale-x64`, D-35 manual-only) & live 12-node minimega cluster run
+- [ ] **Phase 14 — Graphics:** Safe `devgpu` (`#G`), `devdraw` (`#i` host-blit), `r9-draw`, `r9-venus`, `notify-r9`, and `r9-gpui` (with `rio`/`acme`/`inst`/`chat-rs` frontends) landed; live PCI/VirtIO-GPU wiring & QEMU triangle gate (`GFX-05`) remaining
+- [ ] **Phases 15–16 — Self-Hosting & Harvey Retirement:** `vendor/apex/` (Clang+`ld.lld` `libapex.a`, x86_64/aarch64 syscall stubs, C & C++ static ELF64 smoke) and `tools/r9-toolchain/` (`r9-elfcheck`) landed; native `rustc`/`rust-lld` self-hosting and read-only Harvey archival remaining
 
 ### Parallel Tracks (Decoupled from Core Kernel Waves)
 
-- [ ] **Track M — Mobile Terminal (`r9term`) & Mesh Enrollment:** `crypto::cert::verify_chain`, `domctl invite` QR, `enrollsrv`, `cpusrv`, and `tools/r9term/` (`r9term-{proto,draw,vfs,android-ffi}`) Rust cores merged to `main`; Kotlin/Compose Android app, `wgpu` presenter, and sealed `#|` mux remaining (`docs/r9term-*.md`, `docs/cert-verify-chain-design.md`, `docs/domctl-qr-invite-design.md`, `docs/enrollsrv-claim-responder-design.md`, `docs/cpusrv-r9cpu-daemon-design.md`)
-- [ ] **Track R — Sovereign RBAC & `roads` Federation:** `r9-rbac`, `domctl rbac` lossless CST mutator, `r9-roads` verifier, and `roadssrv` wire/PoP/CRL/single-operator core landed on `main`; FROST $k$-of-$n$ co-signing, 9P VFS, `exportfs`, and Phase 13 Fossil hooks remaining (`docs/r9-rbac-stacked-acl-spec.md`, `docs/r9-domctl-rbac-design.md`, `docs/r9-roads-federated-identity-spec.md`, `docs/r9-roadssrv-daemon-design.md`)
+- [x] **Track R — Sovereign RBAC / Stacked ACLs & `roads` Federation:** Complete on `main` — `r9-rbac`, `domctl rbac` lossless CST mutator, `r9-roads`, `roadssrv` RFC 9591 FROST $k$-of-$n$ co-signer + `/mnt/roads` 9P VFS, plus live `R9RBAC01` enforcement wired across `fossil/`, `fossilsrv`, `upas`, `chat-rs`, and `port/src/exportfs.rs` (`docs/r9-rbac-*.md`, `docs/r9-roads-*.md`, `docs/r9-roadssrv-*.md`)
+- [ ] **Track M — Mobile Terminal (`r9term`) & Mesh Enrollment:** `crypto::cert::verify_chain`, `domctl invite` (`--qr-utf8` & `r9-draw` `--qr-draw`), `enrollsrv`, `cpusrv`, and `tools/r9term/` (`r9term-{proto,draw,vfs,android-ffi}`, `android-app/` Kotlin/Compose + `wgpu` presenter + `tools/r9term/flake.nix` Android NDK env) landed on `main`; sealed `cpusrv`↔`r9term` `#|` mux remaining (`docs/r9term-*.md`, `docs/cert-verify-chain-design.md`, `docs/domctl-qr-invite-design.md`, `docs/enrollsrv-claim-responder-design.md`, `docs/cpusrv-r9cpu-daemon-design.md`)
+- [ ] **Track A — ADR-008 Live Migration, `r9SL` Virtualization, Network Audio, `r9-infer` & Nix Parity:** `port/src/{migration_wire,proc_mig,reclaim_batch,devvm,devaudio}.rs`, `devgpu` freeze/`R9VENUS1` replay, `devvm` dirty/quiesce, `examples/{migd,migctl,r9sl,audiomux,r9-infer}/`, `tools/r9-waybridge/`, and `tools/nixcfg-parity/` (`nix/modules/r9-node-options.nix` bit-exact host/Rust JSON parity) landed on `main`; Phase M.1 (`devvirtioport`/`r9-cc`), M.3 arch MMU hooks, and M.8 end-to-end cluster harness remaining
 
 ---
 

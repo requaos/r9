@@ -513,21 +513,15 @@ fn promote_data_page(proc: &mut Proc, page_va: usize) -> Result<(), &'static str
 }
 
 /// The note-delivery path's stack residency (the aarch64
-/// `ensure_stack_resident` shape).
-pub(crate) fn ensure_stack_resident(proc: &mut Proc, start: usize, end: usize) {
-    let mut page = start & !(PAGE_SIZE_4K - 1);
-    while page < end {
-        if proc.mapping_log.get(page).is_some() {
-            let _ = crate::swap_arch::try_cancel_evicting(proc, page);
-        }
-        if proc.mapping_log.get(page).is_none()
-            && page_in_zeroed(proc, page, SegKind::Stack).is_err()
-        {
-            println!("fault: stack page-in failed during note delivery");
-            kill_current_process();
-        }
-        page += PAGE_SIZE_4K;
-    }
+/// `ensure_stack_resident` shape): page in the plan's pages by their
+/// SEGMENT kind, so an attached thread stack's page is recorded and
+/// mapped as the attached segment it is, never as the primary stack.
+pub(crate) fn ensure_stack_resident(
+    proc: &mut Proc,
+    start: usize,
+    end: usize,
+) -> Result<(), &'static str> {
+    ensure_user_resident(proc, start, end, true)
 }
 
 /// Whether `page`'s leaf is present in `proc`'s table (4 KiB or 2 MiB).
