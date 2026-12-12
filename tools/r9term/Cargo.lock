@@ -410,6 +410,7 @@ dependencies = [
 name = "r9term-vfs"
 version = "0.1.0"
 dependencies = [
+ "r9-9p",
  "r9term-draw",
 ]
 
