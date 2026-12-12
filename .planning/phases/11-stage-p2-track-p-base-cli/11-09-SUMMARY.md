@@ -22,9 +22,9 @@ affects: [11-10, 11-11, 11-12]
 actuals:
   tokens: 19264
   tasks: 3
-  commits: 6
+  commits: 8
   plan_head_before: 0737809ca6e9cfb41bf1afdb27a0338ea6f52fca
-  plan_head_after: fc9ebb15694780d61acf7b85172219ff9b410d88
+  plan_head_after: a1e3a7a52d09af78132dd56db8f6c453a1ed7105
 
 tech-stack:
   added: []
@@ -126,6 +126,8 @@ The `HereFiles` trait is the only file access: the pins are a mock, and 11-10's 
 
 Limits, named: plan9port's `$status` is a Unix code (so a rejecting row records only failure), its here-document files are Unix `/tmp` (so `<<` is pinned through the mock instead), and `#d/0` and the `herePID` path are not observable there.
 
+The two glob rows clear their private `/tmp/rc-{expand,class}-$pid` before creating it, so a stale directory from an interrupted run cannot widen `echo *` (one transient failure in nine runs prompted it; nine runs since are green).
+
 ## The ifs default's home
 
 The code has **no default `$ifs`**: `Xbackq` reads the variable and `code.c:139-146` pushes `$ifs` as the split.  `rcmain:3` sets it — `if(~ $#ifs 0) ifs=' \t\n'` — so 11-11's startup carries the default, not `word.rs`.
@@ -176,4 +178,4 @@ None beyond the plan's register: the matcher's mark handling is the module's sub
 ## Self-Check: PASSED
 
 - `word.rs`, `glob.rs`, `here.rs`, `expand.tsv` and `11-09-RED.log` exist.
-- Commits `0906e764` (RED), `3848af29` (style), `9b52f069`, `36ac0251`, `bde8e599` (the three feats) and `fc9ebb15` (the oracle) exist.
+- Commits `0906e764` (RED), `3848af29` (style), `9b52f069`, `36ac0251`, `bde8e599` (the three feats), `fc9ebb15` (the oracle) and `a1e3a7a5` (the glob rows' cleanup) exist.
