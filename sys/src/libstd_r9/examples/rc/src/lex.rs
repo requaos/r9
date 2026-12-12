@@ -81,13 +81,16 @@ impl<S: Source> Reader<S> {
 
     /// The next byte, from the pushback or the source.
     pub fn read_byte(&mut self) -> io::Result<Option<u8>> {
-        todo!()
+        match self.pushed.take() {
+            Some(byte) => Ok(Some(byte)),
+            None => self.source.read(),
+        }
     }
 
     /// Put `byte` back: the next [`Reader::read_byte`] answers it.  One
     /// byte is all the donor's `rutf` ever pushes back.
     pub fn unread_byte(&mut self, byte: u8) {
-        todo!()
+        self.pushed = Some(byte);
     }
 
     /// The next rune, or `None` at the end of the input.  A malformed
@@ -96,13 +99,123 @@ impl<S: Source> Reader<S> {
     /// [`RUNEERROR`], as `chartorune` reads it (`rune.c:27-75`); the
     /// ASCII byte that ended it is left for the next rune.
     pub fn read_rune(&mut self) -> io::Result<Option<char>> {
-        todo!()
+        let Some(first) = self.read_byte()? else {
+            return Ok(None);
+        };
+        if first < 0x80 {
+            return Ok(Some(first as char));
+        }
+        // `rutf`'s loop: read while the sequence is not yet complete,
+        // stopping at the end or at an ASCII byte — which is pushed back
+        // for the next rune (`io.c:106-116`).
+        let mut buf = [first, 0, 0, 0];
+        let mut len = 1;
+        while !fullrune(&buf[..len]) {
+            let Some(byte) = self.read_byte()? else {
+                return Ok(Some(RUNEERROR));
+            };
+            if byte < 0x80 {
+                self.unread_byte(byte);
+                return Ok(Some(RUNEERROR));
+            }
+            buf[len] = byte;
+            len += 1;
+        }
+        Ok(Some(decode(&buf[..len])))
     }
 
     /// The source, for a shell that owns it.
     pub fn source(&self) -> &S {
         &self.source
     }
+}
+
+/// The donor's `fullrune` (`rune.c:152-170`): the bytes a lead byte's
+/// sequence needs before `chartorune` can read it.  An invalid lead's
+/// range still asks for one to four bytes, as the donor's does.
+fn fullrune(bytes: &[u8]) -> bool {
+    let need = match bytes[0] {
+        0x00..=0x7f => 1,
+        0x80..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    bytes.len() >= need
+}
+
+/// The donor's `chartorune` (`rune.c:27-75`): the rune `bytes` encode, or
+/// [`RUNEERROR`] for an overlong, surrogate or out-of-range encoding.
+fn decode(bytes: &[u8]) -> char {
+    let first = bytes[0];
+    if first < 0x80 {
+        return first as char;
+    }
+    let (need, least) = match first {
+        0xc0..=0xdf => (2, 0x80u32),
+        0xe0..=0xef => (3, 0x800),
+        0xf0..=0xf7 => (4, 0x1_0000),
+        _ => return RUNEERROR,
+    };
+    if bytes.len() < need {
+        return RUNEERROR;
+    }
+    let mut value = u32::from(first) & (0x7f >> need);
+    for &byte in &bytes[1..need] {
+        if byte & 0xc0 != 0x80 {
+            return RUNEERROR;
+        }
+        value = (value << 6) | u32::from(byte & 0x3f);
+    }
+    if value < least || value > 0x10_ffff || (0xd800..=0xdfff).contains(&value) {
+        return RUNEERROR;
+    }
+    char::from_u32(value).unwrap_or(RUNEERROR)
+}
+
+/// `wordchr` (`lex.c:8-13`): a rune in the alphabet of words.
+fn wordchr(c: char) -> bool {
+    (c as u32) >= RUNESELF
+        || !matches!(
+            c,
+            '\n' | ' '
+                | '\t'
+                | '#'
+                | ';'
+                | '&'
+                | '|'
+                | '^'
+                | '$'
+                | '='
+                | '`'
+                | '\''
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+        )
+}
+
+/// `idchr` (`lex.c:19-30`): a rune in the alphabet of `$` names — the
+/// C compiler's identifier rule, with `*` and non-ASCII included.
+fn idchr(c: char) -> bool {
+    (c as u32) >= RUNESELF || (c > ' ' && !"!\"#$%&'()+,-./:;<=>?@[\\]^`{|}~".contains(c))
+}
+
+/// `addutf` (`lex.c:168-180`): append the rune unless the token buffer
+/// has reached [`TOKEN_MAX`], which is the donor's `"token buffer too
+/// short"`.
+fn push_rune(out: &mut Vec<u8>, too_long: &mut bool, c: char) {
+    if *too_long {
+        return;
+    }
+    if out.len() >= TOKEN_MAX {
+        *too_long = true;
+        return;
+    }
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
 }
 
 /// What the shell shows while the lexer runs: the prompt before a line
@@ -231,38 +344,367 @@ impl<S: Source, H: Hooks> Lexer<S, H> {
 
     /// The next token (`yylex`, `lex.c:185-380`).
     pub fn next(&mut self) -> Result<Token, LexError> {
-        todo!()
+        let d = self.nextc()?;
+        // The donor's free carets (`lex.c:193-211`): after a word, `(`
+        // is `SUB`, and a word-start character is preceded by `^`.  The
+        // lookahead is not consumed for the caret.
+        if self.lastword {
+            self.lastword = false;
+            if d == Some('(') {
+                self.advance()?;
+                return Ok(Token::Sub);
+            }
+            if d.is_some_and(wordchr)
+                || d == Some('\'')
+                || d == Some('`')
+                || d == Some('$')
+                || d == Some('"')
+            {
+                return Ok(Token::Caret);
+            }
+        }
+        self.skipwhite()?;
+        let Some(c) = self.advance()? else {
+            self.lastdol = false;
+            return Ok(Token::End);
+        };
+        match c {
+            '$' => {
+                self.lastdol = true;
+                if self.nextis('#')? {
+                    return Ok(Token::Count);
+                }
+                if self.nextis('"')? {
+                    return Ok(Token::DQuote);
+                }
+                Ok(Token::Dollar)
+            }
+            '&' => {
+                self.lastdol = false;
+                if self.nextis('&')? {
+                    self.skip_newlines()?;
+                    Ok(Token::AndAnd)
+                } else {
+                    Ok(Token::Amp)
+                }
+            }
+            '|' => {
+                self.lastdol = false;
+                if self.nextis('|')? {
+                    self.skip_newlines()?;
+                    Ok(Token::OrOr)
+                } else {
+                    self.redirection('|')
+                }
+            }
+            '<' | '>' => {
+                self.lastdol = false;
+                self.redirection(c)
+            }
+            '\'' => self.quoted_word(),
+            _ if !wordchr(c) => {
+                self.lastdol = false;
+                Ok(match c {
+                    '\n' => Token::Newline,
+                    ';' => Token::Semi,
+                    '^' => Token::Caret,
+                    '=' => Token::Equals,
+                    '`' => Token::Backquote,
+                    '{' => Token::LBrace,
+                    '}' => Token::RBrace,
+                    '(' => Token::LParen,
+                    ')' => Token::RParen,
+                    // The delimiter set above is exhaustive; keep an
+                    // impossible one as data rather than a panic.
+                    other => Token::Word(vec![other as u8]),
+                })
+            }
+            _ => self.word(c),
+        }
     }
 
     /// `skipnl` (`lex.c:141-156`): whitespace, comments and newlines,
     /// as after `&&`, `||`, `|` and the grammar's own `{skipnl();}`.
     pub fn skip_newlines(&mut self) -> Result<(), LexError> {
-        todo!()
+        let mut was = self.nextc()?;
+        loop {
+            self.skipwhite()?;
+            let c = self.nextc()?;
+            if c != was {
+                self.lastword = false;
+            }
+            if c != Some('\n') {
+                return Ok(());
+            }
+            self.lastword = false;
+            self.advance()?;
+            was = c;
+        }
+    }
+
+    /// `nextc` (`lex.c:40-46`): the one-rune lookahead.
+    fn nextc(&mut self) -> Result<Option<char>, LexError> {
+        if self.future.is_none() {
+            self.future = self.getnext()?;
+        }
+        Ok(self.future)
+    }
+
+    /// `advance` (`lex.c:51-59`): consume the lookahead.
+    fn advance(&mut self) -> Result<Option<char>, LexError> {
+        let c = self.nextc()?;
+        self.lastc = c;
+        self.future = None;
+        Ok(c)
+    }
+
+    /// `getnext` (`lex.c:64-97`): one rune of the command stream, with
+    /// the prompt before it, the backslash rules and the echo.
+    fn getnext(&mut self) -> Result<Option<char>, LexError> {
+        if let Some(peeked) = self.peekc.take() {
+            return Ok(Some(peeked));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+        if self.doprompt {
+            self.pprompt();
+        }
+        let mut c = self.reader.read_rune()?;
+        if !self.inquote && c == Some('\\') {
+            let next = self.reader.read_rune()?;
+            if next == Some('\n') && !self.incomm {
+                self.doprompt = true;
+                c = Some(' ');
+            } else {
+                self.peekc = next;
+                c = Some('\\');
+            }
+        }
+        if c.is_none() {
+            self.eof = true;
+        }
+        self.doprompt = self.doprompt || c == Some('\n') || c.is_none();
+        if let Some(rune) = c {
+            if self.verbose_all || (self.ndot >= 2 && self.verbose) {
+                self.hooks.echo(rune);
+            }
+        }
+        Ok(c)
+    }
+
+    /// `pprompt` (`lex.c:99-114`): the prompt before a line, the line
+    /// count, and the switch from `$prompt(1)` to `$prompt(2)`.
+    fn pprompt(&mut self) {
+        if self.interactive {
+            self.hooks.prompt(if self.first_prompt { 1 } else { 2 });
+            self.first_prompt = false;
+        }
+        self.lineno += 1;
+        self.doprompt = false;
+    }
+
+    /// `skipwhite` (`lex.c:116-139`): blanks and `#` comments.
+    fn skipwhite(&mut self) -> Result<(), LexError> {
+        loop {
+            let c = self.nextc()?;
+            if c == Some('#') {
+                self.incomm = true;
+                loop {
+                    let c = self.nextc()?;
+                    if c == Some('\n') || c.is_none() {
+                        self.incomm = false;
+                        break;
+                    }
+                    self.advance()?;
+                }
+            }
+            if c == Some(' ') || c == Some('\t') {
+                self.advance()?;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `nextis` (`lex.c:158-166`): consume the lookahead when it is
+    /// `wanted`.
+    fn nextis(&mut self, wanted: char) -> Result<bool, LexError> {
+        if self.nextc()? == Some(wanted) {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// The word reader (`lex.c:357-380`): glob marks in place, the
+    /// `idchr` alphabet after a `$`, `klook` only for an unquoted word.
+    fn word(&mut self, mut c: char) -> Result<Token, LexError> {
+        let mut bytes = Vec::new();
+        let mut too_long = false;
+        loop {
+            if matches!(c, '*' | '[' | '?' | '\u{1}') {
+                push_rune(&mut bytes, &mut too_long, GLOB as char);
+            }
+            push_rune(&mut bytes, &mut too_long, c);
+            let next = self.nextc()?;
+            let continues =
+                if self.lastdol { next.is_some_and(idchr) } else { next.is_some_and(wordchr) };
+            if !continues {
+                break;
+            }
+            self.advance()?;
+            c = next.expect("the continuation is there");
+        }
+        self.lastword = true;
+        self.lastdol = false;
+        if too_long {
+            return Err(LexError::TokenTooLong);
+        }
+        match Keyword::from_name(&bytes) {
+            Some(keyword) => {
+                self.lastword = false;
+                Ok(Token::Keyword(keyword))
+            }
+            None => Ok(Token::Word(bytes)),
+        }
+    }
+
+    /// The quoted word (`lex.c:334-355`): single quotes only, a doubled
+    /// quote one quote, no escape, and the end of the input closes it.
+    fn quoted_word(&mut self) -> Result<Token, LexError> {
+        self.lastdol = false;
+        self.lastword = true;
+        self.inquote = true;
+        let mut bytes = Vec::new();
+        let mut too_long = false;
+        let result: Result<(), LexError> = loop {
+            let Some(c) = self.advance()? else {
+                break Ok(());
+            };
+            if c == '\'' {
+                if self.nextc()? != Some('\'') {
+                    break Ok(());
+                }
+                self.advance()?;
+            }
+            push_rune(&mut bytes, &mut too_long, c);
+        };
+        self.inquote = false;
+        result?;
+        if too_long {
+            return Err(LexError::TokenTooLong);
+        }
+        Ok(Token::Word(bytes))
+    }
+
+    /// The redirection scanner (`lex.c:246-333`): the arrow, then the
+    /// `[fd]`, `[fd=fd]` and `[fd=]` decorations, with `skipnl` after a
+    /// `|`.
+    fn redirection(&mut self, c: char) -> Result<Token, LexError> {
+        let pipe = c == '|';
+        let mut rtype = Rtype::Write;
+        let mut fd0 = 0u32;
+        let mut fd1 = 0u32;
+        let mut dup = false;
+        match c {
+            '|' => {
+                fd0 = 1;
+            }
+            '>' => {
+                rtype = if self.nextis('>')? { Rtype::Append } else { Rtype::Write };
+                fd0 = 1;
+            }
+            '<' => {
+                if self.nextis('<')? {
+                    rtype = Rtype::Here;
+                } else if self.nextis('>')? {
+                    rtype = Rtype::Rdwr;
+                } else {
+                    rtype = Rtype::Read;
+                }
+            }
+            _ => unreachable!("the caller passes |, < or >"),
+        }
+        if self.nextis('[')? {
+            let mut c = self.advance()?;
+            if !c.is_some_and(|c| c.is_ascii_digit()) {
+                return Err(LexError::Redirection { pipe });
+            }
+            fd0 = 0;
+            loop {
+                fd0 = fd0.wrapping_mul(10).wrapping_add(c.unwrap() as u32 - u32::from('0'));
+                c = self.advance()?;
+                if !c.is_some_and(|c| c.is_ascii_digit()) {
+                    break;
+                }
+            }
+            if c == Some('=') {
+                if !pipe {
+                    dup = true;
+                }
+                c = self.advance()?;
+                if c.is_some_and(|c| c.is_ascii_digit()) {
+                    rtype = Rtype::DupFd;
+                    fd1 = fd0;
+                    fd0 = 0;
+                    loop {
+                        fd0 = fd0.wrapping_mul(10).wrapping_add(c.unwrap() as u32 - u32::from('0'));
+                        c = self.advance()?;
+                        if !c.is_some_and(|c| c.is_ascii_digit()) {
+                            break;
+                        }
+                    }
+                } else {
+                    if pipe {
+                        return Err(LexError::Redirection { pipe: true });
+                    }
+                    rtype = Rtype::Close;
+                }
+            }
+            if c != Some(']') || (dup && matches!(rtype, Rtype::Here | Rtype::Append)) {
+                return Err(LexError::Redirection { pipe });
+            }
+        }
+        if pipe {
+            self.skip_newlines()?;
+            Ok(Token::Pipe { fd0, fd1 })
+        } else if dup {
+            Ok(Token::Dup { rtype, fd0, fd1 })
+        } else {
+            Ok(Token::Redir { rtype, fd0, fd1 })
+        }
     }
 
     /// Whether the shell prints prompts (`runq->iflag`).
     pub fn set_interactive(&mut self, interactive: bool) {
-        todo!()
+        self.interactive = interactive;
     }
 
     /// `-v`: echo the input after two dot commands (`lex.c:95`).
     pub fn set_verbose(&mut self, verbose: bool) {
-        todo!()
+        self.verbose = verbose;
     }
 
     /// `-V`: echo the input always (`lex.c:95`).
     pub fn set_verbose_all(&mut self, verbose_all: bool) {
-        todo!()
+        self.verbose_all = verbose_all;
     }
 
     /// How many dot commands have run (`ndot`).
     pub fn set_ndot(&mut self, ndot: usize) {
-        todo!()
+        self.ndot = ndot;
     }
 
     /// `runq->lineno`: the lines begun so far.
     pub fn line(&self) -> u32 {
-        todo!()
+        self.lineno
+    }
+
+    /// The rune last consumed (`lastc`), for a diagnostic.
+    pub fn last(&self) -> Option<char> {
+        self.lastc
     }
 
     /// The hooks, for a shell that owns them.
@@ -420,7 +862,7 @@ mod tests {
     #[test]
     fn echo_x_y_has_no_free_caret() {
         assert_eq!(
-            tokens(b"echo x y"),
+            tokens(b"echo x y\n"),
             [word(b"echo"), word(b"x"), word(b"y"), Token::Newline, Token::End]
         );
     }
@@ -431,7 +873,7 @@ mod tests {
     #[test]
     fn a_word_before_a_dollar_gets_a_free_caret() {
         assert_eq!(
-            tokens(b"echo a$b"),
+            tokens(b"echo a$b\n"),
             [
                 word(b"echo"),
                 word(b"a"),
@@ -447,26 +889,12 @@ mod tests {
     #[test]
     fn dollar_names_stop_at_idchr_and_the_caret_is_free() {
         assert_eq!(
-            tokens(b"$x^y"),
-            [
-                Token::Dollar,
-                word(b"x"),
-                Token::Caret,
-                word(b"y"),
-                Token::Newline,
-                Token::End,
-            ]
+            tokens(b"$x^y\n"),
+            [Token::Dollar, word(b"x"), Token::Caret, word(b"y"), Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b"$stem.c"),
-            [
-                Token::Dollar,
-                word(b"stem"),
-                Token::Caret,
-                word(b".c"),
-                Token::Newline,
-                Token::End,
-            ],
+            tokens(b"$stem.c\n"),
+            [Token::Dollar, word(b"stem"), Token::Caret, word(b".c"), Token::Newline, Token::End,],
             "`.` is not an idchr; the caret that joins is free",
         );
     }
@@ -476,17 +904,11 @@ mod tests {
     #[test]
     fn a_quoted_keyword_is_a_word() {
         assert_eq!(
-            tokens(b"echo 'if'"),
+            tokens(b"echo 'if'\n"),
             [word(b"echo"), word(b"if"), Token::Newline, Token::End]
         );
-        assert_eq!(
-            tokens(b"if"),
-            [Token::Keyword(Keyword::If), Token::End]
-        );
-        assert_eq!(
-            tokens(b"'if'"),
-            [word(b"if"), Token::End]
-        );
+        assert_eq!(tokens(b"if"), [Token::Keyword(Keyword::If), Token::End]);
+        assert_eq!(tokens(b"'if'"), [word(b"if"), Token::End]);
     }
 
     /// `''` inside a quote is one quote and there is no escape
@@ -494,7 +916,7 @@ mod tests {
     #[test]
     fn a_doubled_quote_is_one_quote() {
         assert_eq!(
-            tokens(b"echo 'a''b'"),
+            tokens(b"echo 'a''b'\n"),
             [word(b"echo"), word(b"a'b"), Token::Newline, Token::End]
         );
         assert_eq!(tokens(b"''"), [word(b""), Token::End]);
@@ -513,13 +935,7 @@ mod tests {
         );
         assert_eq!(
             tokens(b"echo ? [ x"),
-            [
-                word(b"echo"),
-                word(b"\x01?"),
-                word(b"\x01["),
-                word(b"x"),
-                Token::End,
-            ]
+            [word(b"echo"), word(b"\x01?"), word(b"\x01["), word(b"x"), Token::End,]
         );
         assert_eq!(
             tokens(b"echo '*'"),
@@ -532,10 +948,7 @@ mod tests {
     /// `lex.c:117-138`), and a quoted `#` is data.
     #[test]
     fn a_comment_runs_to_the_newline() {
-        assert_eq!(
-            tokens(b"echo a#b"),
-            [word(b"echo"), word(b"a"), Token::Newline, Token::End]
-        );
+        assert_eq!(tokens(b"echo a#b\n"), [word(b"echo"), word(b"a"), Token::Newline, Token::End]);
         assert_eq!(
             tokens(b"echo a # b\n"),
             [word(b"echo"), word(b"a"), Token::Newline, Token::End]
@@ -548,15 +961,15 @@ mod tests {
     #[test]
     fn backslash_newline_is_a_space_and_any_other_backslash_is_literal() {
         assert_eq!(
-            tokens(b"echo a\\\nb"),
+            tokens(b"echo a\\\nb\n"),
             [word(b"echo"), word(b"a"), word(b"b"), Token::Newline, Token::End]
         );
         assert_eq!(
-            tokens(b"echo a\\ b"),
+            tokens(b"echo a\\ b\n"),
             [word(b"echo"), word(b"a\\"), word(b"b"), Token::Newline, Token::End]
         );
         assert_eq!(
-            tokens(b"echo a\\bc"),
+            tokens(b"echo a\\bc\n"),
             [word(b"echo"), word(b"a\\bc"), Token::Newline, Token::End]
         );
     }
@@ -565,76 +978,38 @@ mod tests {
     #[test]
     fn redirection_decorations_are_read_by_the_lexer() {
         assert_eq!(
-            tokens(b">[3=1]"),
-            [
-                Token::Dup { rtype: Rtype::DupFd, fd0: 1, fd1: 3 },
-                Token::Newline,
-                Token::End,
-            ]
+            tokens(b">[3=1]\n"),
+            [Token::Dup { rtype: Rtype::DupFd, fd0: 1, fd1: 3 }, Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b">[3=]"),
-            [
-                Token::Dup { rtype: Rtype::Close, fd0: 3, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
+            tokens(b">[3=]\n"),
+            [Token::Dup { rtype: Rtype::Close, fd0: 3, fd1: 0 }, Token::Newline, Token::End,]
+        );
+        assert_eq!(tokens(b"|[2]\n"), [Token::Pipe { fd0: 2, fd1: 0 }, Token::End]);
+        assert_eq!(tokens(b"|[2=1]\n"), [Token::Pipe { fd0: 1, fd1: 2 }, Token::End]);
+        assert_eq!(
+            tokens(b"<>\n"),
+            [Token::Redir { rtype: Rtype::Rdwr, fd0: 0, fd1: 0 }, Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b"|[2]"),
-            [Token::Pipe { fd0: 2, fd1: 0 }, Token::Newline, Token::End]
+            tokens(b">>\n"),
+            [Token::Redir { rtype: Rtype::Append, fd0: 1, fd1: 0 }, Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b"|[2=1]"),
-            [Token::Pipe { fd0: 1, fd1: 2 }, Token::Newline, Token::End]
+            tokens(b"<<\n"),
+            [Token::Redir { rtype: Rtype::Here, fd0: 0, fd1: 0 }, Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b"<>"),
-            [
-                Token::Redir { rtype: Rtype::Rdwr, fd0: 0, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
+            tokens(b"<\n"),
+            [Token::Redir { rtype: Rtype::Read, fd0: 0, fd1: 0 }, Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b">>"),
-            [
-                Token::Redir { rtype: Rtype::Append, fd0: 1, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
+            tokens(b">\n"),
+            [Token::Redir { rtype: Rtype::Write, fd0: 1, fd1: 0 }, Token::Newline, Token::End,]
         );
         assert_eq!(
-            tokens(b"<<"),
-            [
-                Token::Redir { rtype: Rtype::Here, fd0: 0, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
-        );
-        assert_eq!(
-            tokens(b"<"),
-            [
-                Token::Redir { rtype: Rtype::Read, fd0: 0, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
-        );
-        assert_eq!(
-            tokens(b">"),
-            [
-                Token::Redir { rtype: Rtype::Write, fd0: 1, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
-        );
-        assert_eq!(
-            tokens(b"<[3]"),
-            [
-                Token::Redir { rtype: Rtype::Read, fd0: 3, fd1: 0 },
-                Token::Newline,
-                Token::End,
-            ]
+            tokens(b"<[3]\n"),
+            [Token::Redir { rtype: Rtype::Read, fd0: 3, fd1: 0 }, Token::Newline, Token::End,]
         );
     }
 
@@ -642,23 +1017,11 @@ mod tests {
     /// (`lex.c:290-296`, `319-326`).
     #[test]
     fn a_bad_redirection_is_an_error() {
-        assert!(matches!(
-            lex(b">[x]"),
-            Err(LexError::Redirection { pipe: false })
-        ));
-        assert!(matches!(
-            lex(b">[1=2"),
-            Err(LexError::Redirection { pipe: false })
-        ));
+        assert!(matches!(lex(b">[x]"), Err(LexError::Redirection { pipe: false })));
+        assert!(matches!(lex(b">[1=2"), Err(LexError::Redirection { pipe: false })));
         assert!(matches!(lex(b"|[x]"), Err(LexError::Redirection { pipe: true })));
-        assert_eq!(
-            LexError::Redirection { pipe: true }.to_string(),
-            "pipe syntax"
-        );
-        assert_eq!(
-            LexError::Redirection { pipe: false }.to_string(),
-            "redirection syntax"
-        );
+        assert_eq!(LexError::Redirection { pipe: true }.to_string(), "pipe syntax");
+        assert_eq!(LexError::Redirection { pipe: false }.to_string(), "redirection syntax");
     }
 
     /// `|`, `&&` and `||` skip the newlines after them (`skipnl`,
@@ -666,15 +1029,15 @@ mod tests {
     #[test]
     fn a_pipe_and_a_conditional_skip_newlines() {
         assert_eq!(
-            tokens(b"a &&\n\nb"),
+            tokens(b"a &&\n\nb\n"),
             [word(b"a"), Token::AndAnd, word(b"b"), Token::Newline, Token::End]
         );
         assert_eq!(
-            tokens(b"a ||\nb"),
+            tokens(b"a ||\nb\n"),
             [word(b"a"), Token::OrOr, word(b"b"), Token::Newline, Token::End]
         );
         assert_eq!(
-            tokens(b"a |\nb"),
+            tokens(b"a |\nb\n"),
             [word(b"a"), Token::Pipe { fd0: 1, fd1: 0 }, word(b"b"), Token::Newline, Token::End]
         );
     }
@@ -685,10 +1048,7 @@ mod tests {
     /// said "an error"; the donor wins, and the summary records it.)
     #[test]
     fn an_unterminated_quote_ends_the_word_at_the_end() {
-        assert_eq!(
-            tokens(b"echo 'abc"),
-            [word(b"echo"), word(b"abc"), Token::End]
-        );
+        assert_eq!(tokens(b"echo 'abc"), [word(b"echo"), word(b"abc"), Token::End]);
     }
 
     /// `addutf`'s bound is an error, never a growth (`lex.c:168-180`).
@@ -699,10 +1059,7 @@ mod tests {
         assert!(matches!(lex(&script), Err(LexError::TokenTooLong)));
         let mut script = b"echo ".to_vec();
         script.extend(std::iter::repeat_n(b'a', TOKEN_MAX));
-        assert_eq!(
-            lex(&script).expect("at the bound is allowed")[1],
-            word(&vec![b'a'; TOKEN_MAX])
-        );
+        assert_eq!(lex(&script).expect("at the bound is allowed")[1], word(&vec![b'a'; TOKEN_MAX]));
         assert_eq!(LexError::TokenTooLong.to_string(), "token buffer too short");
     }
 
@@ -711,7 +1068,7 @@ mod tests {
     #[test]
     fn malformed_utf8_in_a_word_is_runeerror() {
         assert_eq!(
-            tokens(b"echo a\xffb"),
+            tokens(b"echo a\xffb\n"),
             [word(b"echo"), word("a\u{FFFD}b".as_bytes()), Token::Newline, Token::End]
         );
     }
@@ -721,7 +1078,7 @@ mod tests {
     #[test]
     fn equal_is_not_a_word_character() {
         assert_eq!(
-            tokens(b"echo x=$y"),
+            tokens(b"echo x=$y\n"),
             [
                 word(b"echo"),
                 word(b"x"),
@@ -738,11 +1095,11 @@ mod tests {
     #[test]
     fn dollar_count_and_dollar_quote_are_tokens() {
         assert_eq!(
-            tokens(b"echo $#x"),
+            tokens(b"echo $#x\n"),
             [word(b"echo"), Token::Count, word(b"x"), Token::Newline, Token::End]
         );
         assert_eq!(
-            tokens(b"echo $\"x"),
+            tokens(b"echo $\"x\n"),
             [word(b"echo"), Token::DQuote, word(b"x"), Token::Newline, Token::End]
         );
     }
@@ -751,10 +1108,7 @@ mod tests {
     /// lexer answers `$` and then the character (`lex.c:218-229`).
     #[test]
     fn a_dollar_before_a_non_name_is_left_to_the_parser() {
-        assert_eq!(
-            tokens(b"echo $)"),
-            [word(b"echo"), Token::Dollar, Token::RParen, Token::End]
-        );
+        assert_eq!(tokens(b"echo $)"), [word(b"echo"), Token::Dollar, Token::RParen, Token::End]);
     }
 
     /// The free caret before `(` makes `SUB` (`lex.c:200-206`), and
@@ -762,7 +1116,7 @@ mod tests {
     #[test]
     fn a_word_before_a_paren_quote_or_backquote_gets_a_free_caret() {
         assert_eq!(
-            tokens(b"echo a(b)"),
+            tokens(b"echo a(b)\n"),
             [
                 word(b"echo"),
                 word(b"a"),
@@ -774,11 +1128,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            tokens(b"echo a'b'"),
+            tokens(b"echo a'b'\n"),
             [word(b"echo"), word(b"a"), Token::Caret, word(b"b"), Token::Newline, Token::End]
         );
         assert_eq!(
-            tokens(b"echo a`{echo b}`"),
+            tokens(b"echo a`{echo b}`\n"),
             [
                 word(b"echo"),
                 word(b"a"),
@@ -789,6 +1143,7 @@ mod tests {
                 word(b"b"),
                 Token::RBrace,
                 Token::Backquote,
+                Token::Newline,
                 Token::End,
             ]
         );
@@ -798,7 +1153,7 @@ mod tests {
     #[test]
     fn keywords_are_whole_words() {
         assert_eq!(
-            tokens(b"for in while if not ~ ! @ switch fn"),
+            tokens(b"for in while if not ~ ! @ switch fn\n"),
             [
                 Token::Keyword(Keyword::For),
                 Token::Keyword(Keyword::In),
@@ -810,13 +1165,11 @@ mod tests {
                 Token::Keyword(Keyword::At),
                 Token::Keyword(Keyword::Switch),
                 Token::Keyword(Keyword::Fn),
+                Token::Newline,
                 Token::End,
             ]
         );
-        assert_eq!(
-            tokens(b"echo !x"),
-            [word(b"echo"), word(b"!x"), Token::Newline, Token::End]
-        );
+        assert_eq!(tokens(b"echo !x\n"), [word(b"echo"), word(b"!x"), Token::Newline, Token::End]);
     }
 
     /// The prompts are `$prompt(1)` then `$prompt(2)`, and only when the
@@ -910,13 +1263,9 @@ mod tests {
                     out.push(b'\t');
                     at += 1;
                 }
-                Some(b'0') => {
-                    at += 1;
+                Some(b'0'..=b'7') => {
                     let start = at;
-                    while at < bytes.len()
-                        && at - start < 3
-                        && (b'0'..=b'7').contains(&bytes[at])
-                    {
+                    while at < bytes.len() && at - start < 3 && (b'0'..=b'7').contains(&bytes[at]) {
                         at += 1;
                     }
                     let digits = std::str::from_utf8(&bytes[start..at]).expect("ascii");
@@ -1003,16 +1352,8 @@ mod tests {
             assert_eq!(fields.len(), 4, "row {}: four tab-separated fields", index + 1);
             let script = unescape(fields[0]);
             let want: Vec<Token> = fields[1].split(' ').map(expected_token).collect();
-            let got = lex(&script).unwrap_or_else(|error| {
-                panic!("row {}: {error}", index + 1)
-            });
-            assert_eq!(
-                got,
-                want,
-                "row {}: {:?}",
-                index + 1,
-                String::from_utf8_lossy(&script)
-            );
+            let got = lex(&script).unwrap_or_else(|error| panic!("row {}: {error}", index + 1));
+            assert_eq!(got, want, "row {}: {:?}", index + 1, String::from_utf8_lossy(&script));
             rows += 1;
         }
         assert!(rows >= 30, "the table is not empty ({rows} rows)");
