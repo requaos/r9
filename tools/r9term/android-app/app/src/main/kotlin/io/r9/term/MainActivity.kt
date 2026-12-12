@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -221,7 +222,7 @@ private fun R9TermApp(
             b3Mode = 0,
             onToggleB1Latch = {
                 if (sessionId > 0) {
-                    NativeBridge.nativeToggleB1Latch(sessionId, System.currentTimeMillis())
+                    NativeBridge.nativeToggleB1Latch(sessionId, SystemClock.uptimeMillis())
                 }
             },
             onTapB2 = {
@@ -229,7 +230,7 @@ private fun R9TermApp(
                     NativeBridge.nativeSendChordModifier(
                         sessionId,
                         NativeBridge.P9_BTN_2,
-                        System.currentTimeMillis(),
+                        SystemClock.uptimeMillis(),
                     )
                 }
             },
@@ -238,7 +239,7 @@ private fun R9TermApp(
                     NativeBridge.nativeSendChordModifier(
                         sessionId,
                         NativeBridge.P9_BTN_3,
-                        System.currentTimeMillis(),
+                        SystemClock.uptimeMillis(),
                     )
                 }
             },
@@ -256,7 +257,7 @@ private fun R9TermApp(
                         x,
                         y,
                         ticks,
-                        System.currentTimeMillis(),
+                        SystemClock.uptimeMillis(),
                     )
                 }
             },
