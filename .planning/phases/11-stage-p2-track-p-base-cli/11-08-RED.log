@@ -37,7 +37,7 @@ The parser's interface changed in one place before its pins: 11-07's
 `Token::Word` carried both quoted and unquoted words, so the AST's
 `Quoted` could not be recovered and the printer's "a quoted word keeps its
 quote" round trip was unprovable.  `Token::Quoted` is the additive fix;
-the lexer's own 52 pins stay green.
+the crate's 52 existing pins stay green.
 
 $ nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/rc/Cargo.toml
 
