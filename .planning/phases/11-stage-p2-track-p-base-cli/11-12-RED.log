@@ -1,0 +1,76 @@
+== 11-12 RED — the pre-swap state: Harvey's rc still owns /bin/rc, the Rust rc is the rcr drop-in only
+== Phase 11, plan 11-12 (CLI-01, CLI-07).  Captured 2026-12-12T10:15Z on the owner's darwin arm64
+== host, from plan-11-base-cli at 5d54f73b (11-11's tip), every cargo command under `nix develop`.
+==
+== WHAT THIS CAPTURES.  The red the swap must turn green: (1) the reference comparisons report the
+== Rust rc only as the `r9-built` rcr member and report NO `r9-replaced:` line for /bin/rc; (2) the
+== aarch64 image's member list stages Harvey's 147,535-byte rc at /arm64/bin/rc and the Rust rc.elf
+== (954,448 bytes) only at /arm64/bin/rcr; (3) a live pre-swap smoke boot shows `ls -l /bin/rc`
+== printing 147535 — the prompt on the wire is Harvey's rc, and the rcr stages below it are the
+== Rust shell running under a second name.
+==
+== THE MANIFESTS AT HEAD (grep over the working tree, before any edit):
+==   /amd64/bin/rc in auth, chain, churn, cpu, largemem, mempressure, net, services, smpstress,
+==     suite and tier: ELEVEN entries, every one
+==       source = "harvey"
+==       from = "amd64/bin/rc"
+==       mode = "0755"
+==   /arm64/bin/rc in bootfs, swap and suite: THREE entries, every one
+==       source = "harvey"
+==       from = "arm64/bin/rc"
+==       mode = "0755"
+==   /rc/lib/rcmain in chain and bootfs: source = "harvey", from = "rc/lib/rcmain" — the data file
+==     the swap must leave untouched.
+==   grep -c 'path = "/amd64/bin/rcr"' xtask/manifests/amd64/chain.toml  = 1
+==   grep -c 'path = "/amd64/bin/rcr"' xtask/manifests/amd64/suite.toml  = 1  (generated)
+==   grep -c 'path = "/arm64/bin/rcr"' xtask/manifests/arm64/bootfs.toml = 1
+==   grep -c 'path = "/arm64/bin/rcr"' xtask/manifests/arm64/suite.toml = 1  (generated)
+==   grep -c '"rc"' xtask/src/testuser.rs                               = 0  (rc is not in USER_CORES)
+==
+== 1. THE REFERENCE COMPARISONS AT HEAD (D-09 order: x86_64 first), 2026-12-12T10:06Z
+==
+==   nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+==     exit 1 — and only the two standing venue additions differ from the D-29 bake:
+    r9-built: amd64/bin/rcr file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image amd64/chain differs from the reference member list (D-29):
+    added: amd64/bin/hipconfig file 755 178274 0226dbd795fcea1d2c3fd349961f4c384c6c9b273239eda4d92e04fe3dfd466e
+    added: amd64/bin/ramfs file 755 94313 d1a92cd9e6c500ad1bbaf53590bfb11b92d24c097779f76db3a34040189af61f
+==     `grep -c 'r9-replaced: amd64/bin/rc'` = 0: /bin/rc is still a reference (Harvey) member, and
+==     the Rust rc is rcr alone.  No `removed:` and no `changed:` line.
+==
+==   nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference
+==     exit 0 — "image: aarch64/bootfs matches the reference member list (151 members)":
+    r9-built: arm64/bin/rcr file 755 954448 4103be09beb6dcfa406d829cceae99dde4f132d9b9758b9b380063444e4c3a6e
+==     `grep -c 'r9-replaced: arm64/bin/rc'` = 0.
+==   (The full outputs are target/11-12/chain-pre.txt and target/11-12/bootfs-pre.txt.)
+==
+== 2. THE STAGED IMAGE AT HEAD (target/images/aarch64/bootfs.members, 11-11's bake, unchanged):
+    arm64/bin/rc  file 755 147535 0f7ef1a183a7df6919adf3ed861fabf9ee7844b3cac21ede9ec779a2fc8b7269
+    arm64/bin/rcr file 755 954448 4103be09beb6dcfa406d829cceae99dde4f132d9b9758b9b380063444e4c3a6e
+==   147,535 bytes is Harvey's C rc; 954,448 is target/std/aarch64/rc.elf.  The image carries both:
+==   the swap's path holds Harvey's binary, r9's own artifact a second name.
+==
+== 3. THE LIVE PRE-SWAP SMOKE (aarch64, HVF/TCG auto), 2026-12-12T10:05Z–10:14Z
+==   nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), capture target/gates/smoke-r9/smoke-r9.log
+==   The wire's `ls -l /bin/rc` line:
+    % ls -l /bin/rc
+    -rwxr-xr-x   0 neilskinner staff 147535 Jan  1  1970 /bin/rc
+==   147535 again: the interactive prompt on this boot is Harvey's rc.  The rcr drop-in stages
+==   below it (11-11's) pass under the same image:
+    % /bin/rcr -c 'echo rcr-cflag-$x'
+    rcr-cflag-ok
+    process 43 exited: ""
+    % /bin/rcr
+    % echo rcr-prompt-$x
+    rcr-prompt-ok
+==   `whatis sigexit` -> `sigexit: not found` and `whatis prompt` -> `prompt=('% ' '\t')` (the
+==   rcmain proof 11-11 recorded; the same asserts move to /bin/rc in this plan's Task 2).
+==
+== 4. THE RED THE SWAP MUST TURN GREEN, as the plan's own greps at HEAD:
+==   grep -c 'r9-replaced: amd64/bin/rc' 11-12-GATE.log        = 0   (expect > 0 after)
+==   grep -c 'path = "/amd64/bin/rcr"' xtask/manifests/amd64/chain.toml  = 1  (expect 0 after)
+==   grep -c 'path = "/arm64/bin/rcr"' xtask/manifests/arm64/bootfs.toml = 1  (expect 0 after)
+==   grep -c '"rc"' xtask/src/testuser.rs                       = 0   (expect 1 after)
+==   the post-swap boot's `ls -l /bin/rc` is 954448, not 147535.
+==
+== END 11-12 RED
