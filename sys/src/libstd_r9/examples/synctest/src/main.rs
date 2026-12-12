@@ -576,7 +576,7 @@ mod first_run {
 
     /// How many fork-then-post attempts each shape gets before the test
     /// calls the race lost.  Each attempt is a few milliseconds.
-    const ATTEMPTS: usize = 24;
+    const ATTEMPTS: usize = 16;
 
     const NOTE: &[u8] = b"r9: note on first run";
     const LETHAL: &[u8] = b"r9: lethal note on first run";
@@ -743,10 +743,25 @@ mod first_run {
         // the pipe reaches EOF when the child dies or exits.
         close(write_fd);
         let posted = post_note(pid, &note_copy).is_ok();
+        if posted {
+            yield_to_a_tick();
+        }
         let bytes = read_all(read_fd);
         close(read_fd);
         let (msg, code) = wait_for(pid)?;
         Ok(Attempt { posted, bytes, msg, code })
+    }
+
+    /// Spin at EL0 until the tick preempts this CPU: the parent's
+    /// preemption then picks the target with the note already pending, so
+    /// the child's first run follows a fresh tick (the pre-fix kernel can
+    /// only deliver from a later tick, never the resume).  A static
+    /// counter keeps the loop from being folded away.
+    fn yield_to_a_tick() {
+        static SPINS: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..500_000 {
+            SPINS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// The waited-for child's message and code; another child's record
@@ -775,7 +790,7 @@ mod first_run {
         // returns.
         unsafe {
             r9::fork(move || {
-                let stop = Instant::now() + Duration::from_millis(2000);
+                let stop = Instant::now() + Duration::from_millis(3000);
                 while Instant::now() < stop {
                     for _ in 0..200_000 {
                         core::hint::spin_loop();
