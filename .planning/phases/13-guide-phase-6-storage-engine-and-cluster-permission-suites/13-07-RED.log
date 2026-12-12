@@ -1,0 +1,137 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line repeats error-for-error).  The
+devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.  HEAD was `f6599367` (plan 13-06's
+last commit) when the reds ran; the green trees are that HEAD plus this plan's
+changes.  Branch: `phase-13-venti-fossil`.
+
+The plan's decision numbers were D-26 to D-28; D-26 was already taken by
+13-06's re-encode decision, so the series continues at D-27 (one budget,
+three shares), D-28 (fail closed) and D-29 (the host sparse-file proof).
+
+## Task 1 — the `SizingPlan` and the mount report at two sizes (STOR-10)
+
+**Red (2026-12-12, tree `f6599367` + `venti/tests/plan.rs`, no `plan`
+module and no `OpenOptions.sizing`):**
+
+```
+$ nix develop -c cargo test -p venti --test plan
+error[E0432]: unresolved import `venti::plan`
+  --> venti/tests/plan.rs:12:12
+   |
+12 | use venti::plan::{CACHE_FLOOR, PlanError, SizingPlan, store_blocks};
+   |            ^^^^ could not find `plan` in `venti`
+
+error[E0560]: struct `venti::store::OpenOptions` has no field named `sizing`
+   --> venti/tests/plan.rs:124:47
+    |
+124 |         OpenOptions { budget_bytes: 32 * MIB, sizing: Some(sizing.clone()) },
+    |                                               ^^^^^^ `venti::store::OpenOptions` does not have this field
+
+error[E0609]: no field `sizing` on type `OpenReport`
+   --> venti/tests/plan.rs:127:23
+    |
+127 |     assert_eq!(report.sizing, sizing, "the report carries the plan");
+    |                       ^^^^^^^ unknown field
+    = note: available fields are: `store_blocks`, `index`, `replay_blocks`, `next_block`
+
+error[E0599]: no variant or associated item named `Plan` found for enum `VentiError` in the current scope
+   --> venti/tests/plan.rs:141:37
+    |
+141 |         matches!(error, VentiError::Plan(PlanError::PlanMismatch { .. })),
+    |                                     ^^^^ variant or associated item not found in `VentiError`
+
+error: could not compile `venti` (test "plan") due to 12 previous errors
+```
+
+**Mutation red A (a fixed 16M-slot constant, applied to `plan_index` as
+`let slots = 16_777_216u64;`):**
+
+```
+$ nix develop -c cargo test -p venti --test plan
+running 5 tests
+test a_budget_below_the_head_floor_fails_closed ... ok
+test the_mount_report_names_each_size_and_what_set_it ... ok
+test a_forty_mib_budget_holds_the_sixteen_mib_head_floor ... FAILED
+test two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget ... FAILED
+test the_open_records_the_plan_and_refuses_a_plan_for_another_store ... FAILED
+
+---- a_forty_mib_budget_holds_the_sixteen_mib_head_floor stdout ----
+thread 'a_forty_mib_budget_holds_the_sixteen_mib_head_floor' panicked at venti/tests/plan.rs:107:57:
+40 MiB holds the floor: Plan(NoMemory { needed: 37748736, budget: 41943040, structure: "index" })
+
+---- two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget stdout ----
+thread 'two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget' panicked at venti/tests/plan.rs:20:60:
+the 1 TiB plan: Plan(NoMemory { needed: 37748736, budget: 67108864, structure: "index" })
+
+---- the_open_records_the_plan_and_refuses_a_plan_for_another_store stdout ----
+thread 'the_open_records_the_plan_and_refuses_a_plan_for_another_store' panicked at venti/tests/plan.rs:121:66:
+the plan: Plan(NoMemory { needed: 37748736, budget: 67108864, structure: "index" })
+
+test result: FAILED. 2 passed; 3 failed
+```
+
+**Mutation red B (the cache ignores the budget: `let cache_bytes = 8 *
+CACHE_FLOOR;`):**
+
+```
+$ nix develop -c cargo test -p venti --test plan
+running 5 tests
+test a_budget_below_the_head_floor_fails_closed ... ok
+test the_mount_report_names_each_size_and_what_set_it ... ok
+test a_forty_mib_budget_holds_the_sixteen_mib_head_floor ... FAILED
+test two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget ... FAILED
+test the_open_records_the_plan_and_refuses_a_plan_for_another_store ... ok
+
+---- a_forty_mib_budget_holds_the_sixteen_mib_head_floor stdout ----
+thread 'a_forty_mib_budget_holds_the_sixteen_mib_head_floor' panicked at venti/tests/plan.rs:114:5:
+assertion failed: plan.fits()
+
+---- two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget stdout ----
+thread 'two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget' panicked at venti/tests/plan.rs:38:5:
+assertion `left != right` failed: the cache sizes differ
+  left: 8388608
+ right: 8388608
+
+test result: FAILED. 3 passed; 2 failed
+```
+
+**Mutation red C (the index line loses its floor and store-want):**
+
+```
+$ nix develop -c cargo test -p venti --test plan
+running 5 tests
+test a_budget_below_the_head_floor_fails_closed ... ok
+test a_forty_mib_budget_holds_the_sixteen_mib_head_floor ... ok
+test two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget ... ok
+test the_mount_report_names_each_size_and_what_set_it ... FAILED
+test the_open_records_the_plan_and_refuses_a_plan_for_another_store ... ok
+
+---- the_mount_report_names_each_size_and_what_set_it stdout ----
+thread 'the_mount_report_names_each_size_and_what_set_it' panicked at venti/tests/plan.rs:71:5:
+the index line names the floor and the store's want
+
+test result: FAILED. 4 passed; 1 failed
+```
+
+**Green, with the two-size report lines (`300 TiB / 256 MiB`; the `1 TiB /
+64 MiB` plan's line differs in heads, pool and cache):**
+
+```
+$ nix develop -c cargo test -p venti --test plan -- --nocapture
+running 5 tests
+venti: store 329853488332800 = 4955731456 blocks of 64 KiB; budget 268435456
+venti: index 134217728: heads 67108864 (33554432 two-byte heads; floor 16777216), pool 67108864 (4694 banks, 1196970 entries; store wants 4955731456)
+fossil: cache 33554432 (budget/8)
+gc: presence 2097152 per arena (16777216 blocks; one arena at a time)
+venti: index rule floor 16 MiB = 8388608 two-byte heads; store 4955731456 blocks wants 4294967296 heads; budget 134217728 B caps at 33554432 heads (67108864 B) and 67108864 B of pool = 4694 banks * 255 nodes = 1196970 entries
+test a_forty_mib_budget_holds_the_sixteen_mib_head_floor ... ok
+test a_budget_below_the_head_floor_fails_closed ... ok
+test two_store_sizes_get_different_slots_capacities_and_caches_and_fit_the_budget ... ok
+test the_mount_report_names_each_size_and_what_set_it ... ok
+test the_open_records_the_plan_and_refuses_a_plan_for_another_store ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```

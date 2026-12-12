@@ -22,7 +22,7 @@ type Inner = ds::tpht::store::BoxedStore<5>;
 const MIB: usize = 1024 * 1024;
 
 fn options() -> OpenOptions {
-    OpenOptions { budget_bytes: 32 * MIB as u64 }
+    OpenOptions { budget_bytes: 64 * MIB as u64, sizing: None }
 }
 
 fn fresh() -> MemDevice {

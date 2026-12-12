@@ -22,7 +22,7 @@ const LARGE: usize = if cfg!(miri) { 64 } else { 10_000 };
 type TestFs = Fs<SparseDevice, BoxedStore<WORDS>>;
 
 fn options() -> FsOptions {
-    FsOptions { budget_bytes: 32 * MIB, cache_bytes: 256 * 1024 }
+    FsOptions { budget_bytes: 64 * MIB, cache_bytes: 256 * 1024 }
 }
 
 fn names(suffix: u32) -> Vec<Vec<u8>> {

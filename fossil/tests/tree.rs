@@ -62,7 +62,9 @@ impl<D: BlockDevice> BlockDevice for CountingDevice<D> {
 fn open<D: BlockDevice>(dev: D) -> Store<D> {
     let mut dev = dev;
     format::format(&mut dev).expect("the device formats");
-    VentiStore::open_heap(dev, OpenOptions { budget_bytes: 32 * MIB }).expect("the store opens").0
+    VentiStore::open_heap(dev, OpenOptions { budget_bytes: 64 * MIB, sizing: None })
+        .expect("the store opens")
+        .0
 }
 
 fn block_of(value: u64) -> [u8; 8] {

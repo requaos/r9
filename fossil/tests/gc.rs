@@ -20,7 +20,7 @@ use venti::store::{OpenOptions, VentiStore};
 use venti::tag::{BLOCK_SIZE, BlockType};
 
 const MIB: usize = 1024 * 1024;
-const BUDGET: u64 = 32 * MIB as u64;
+const BUDGET: u64 = 64 * MIB as u64;
 const CACHE_BYTES: usize = 1 << 20;
 const DAY: u64 = 86_400;
 const DEVICE: usize = 16 * MIB;
@@ -80,7 +80,8 @@ fn format_fs() -> TestFs<MemDevice> {
     let mut dev = MemDevice::new(DEVICE);
     format::format_with_arena_shift(&mut dev, 8).expect("the device formats");
     let (mut store, _) =
-        VentiStore::open_heap(dev, OpenOptions { budget_bytes: BUDGET }).expect("the store opens");
+        VentiStore::open_heap(dev, OpenOptions { budget_bytes: BUDGET, sizing: None })
+            .expect("the store opens");
     let dir = Dir::new();
     let (root, _) = tree::build(&mut store, dir.bytes()).expect("the root builds");
     store.set_user_root(&root).expect("the root is stored");

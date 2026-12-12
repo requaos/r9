@@ -31,19 +31,24 @@ use crate::gc::{
     ArenaId, GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of, plan_purge,
     presence, runs_of,
 };
-use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS, plan_index};
+use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS};
+use crate::plan::SizingPlan;
 use crate::score::{Score, score_of};
 use crate::tag::{
     BLOCK_SIZE, BlockType, COMPRESS_NONE, CompressionAlgo, TAG_ENTRY_SIZE, TAG_SLAB_SIZE,
     TAGS_PER_SLAB, TagEntry, TagError, TagTable, tag_addr,
 };
 
-/// What a store is opened with.  `budget_bytes` is required — no default —
-/// so the mount line can set and print what sized the index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a store is opened with.  `budget_bytes` and the optional plan are
+/// required to size the index, the cache and GC's presence (D-27): a plan
+/// that was built for another store is refused rather than re-planned.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenOptions {
-    /// The index's memory budget in bytes.
+    /// The memory budget in bytes; the plan's budget when `sizing` is set.
     pub budget_bytes: u64,
+    /// The plan to open with; built from the store and `budget_bytes` when
+    /// absent.
+    pub sizing: Option<SizingPlan>,
 }
 
 /// What an open found and what it built.
@@ -53,6 +58,8 @@ pub struct OpenReport {
     pub store_blocks: u64,
     /// The index plan, including the rule that set each size.
     pub index: IndexPlan,
+    /// Every structure's size and the rule that set it (STOR-10).
+    pub sizing: SizingPlan,
     /// Super-blocks whose tag slabs were replayed.
     pub replay_blocks: u64,
     /// The first super-block that has not been opened.
@@ -130,7 +137,7 @@ pub struct VentiStore<D: BlockDevice, S: TphtStore<WORDS>> {
     open_super: Option<OpenSuper>,
     compressor: Box<dyn Compressor>,
     scratch: Vec<u8>,
-    plan: IndexPlan,
+    sizing: SizingPlan,
     replay_blocks: u64,
 }
 
@@ -142,8 +149,22 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         options: OpenOptions,
     ) -> Result<(VentiStore<D, S>, OpenReport), VentiError> {
         let (geometry, header) = format::open(&dev)?;
-        let plan = plan_index(geometry.block_count, options.budget_bytes)?;
-        let index = VentiTphtIndex::new(plan.slots, plan.banks)?;
+        let sizing = match options.sizing {
+            Some(plan) => {
+                if plan.store_bytes != dev.size()
+                    || plan.store_blocks != geometry.block_count
+                    || plan.arena_shift != geometry.arena_shift
+                {
+                    return Err(VentiError::Plan(crate::plan::PlanError::PlanMismatch {
+                        planned: plan.store_bytes,
+                        store: dev.size(),
+                    }));
+                }
+                plan
+            }
+            None => SizingPlan::for_store(dev.size(), geometry.arena_shift, options.budget_bytes)?,
+        };
+        let index = VentiTphtIndex::new(sizing.index.slots, sizing.index.banks)?;
         let replay_blocks = header.next_block;
         let mut store = VentiStore {
             dev,
@@ -153,13 +174,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
             open_super: None,
             compressor: Box::new(NoCompressor),
             scratch: vec![0u8; BLOCK_SIZE],
-            plan: plan.clone(),
+            sizing: sizing.clone(),
             replay_blocks,
         };
         store.replay()?;
         let report = OpenReport {
             store_blocks: geometry.block_count,
-            index: plan,
+            index: sizing.index.clone(),
+            sizing,
             replay_blocks,
             next_block: store.header.next_block,
         };
@@ -774,7 +796,8 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
     pub fn report(&self) -> OpenReport {
         OpenReport {
             store_blocks: self.geometry.block_count,
-            index: self.plan.clone(),
+            index: self.sizing.index.clone(),
+            sizing: self.sizing.clone(),
             replay_blocks: self.replay_blocks,
             next_block: self.header.next_block,
         }

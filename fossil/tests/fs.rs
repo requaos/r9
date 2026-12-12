@@ -66,7 +66,7 @@ impl<D: BlockDevice> BlockDevice for RecordingDevice<D> {
 }
 
 fn options() -> FsOptions {
-    FsOptions { budget_bytes: 32 * MIB, cache_bytes: 4 * BLOCK_SIZE }
+    FsOptions { budget_bytes: 64 * MIB, cache_bytes: 4 * BLOCK_SIZE }
 }
 
 fn new_fs(size: u64) -> (TestFs<RecordingDevice<SparseDevice>>, Log) {

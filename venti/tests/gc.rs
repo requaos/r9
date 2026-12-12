@@ -27,7 +27,7 @@ type Trims = Rc<RefCell<Vec<(u64, u64)>>>;
 type Ops = Rc<RefCell<Vec<Op>>>;
 
 fn options() -> OpenOptions {
-    OpenOptions { budget_bytes: 32 * MIB as u64 }
+    OpenOptions { budget_bytes: 64 * MIB as u64, sizing: None }
 }
 
 fn open_small() -> VentiStore<MemDevice, BoxedStore<WORDS>> {

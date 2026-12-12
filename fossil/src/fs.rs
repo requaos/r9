@@ -15,6 +15,7 @@ use ds::tpht::store::{BoxedStore, TphtStore};
 use venti::blockdev::BlockDevice;
 use venti::format as venti_format;
 use venti::index::WORDS;
+use venti::plan::SizingPlan;
 use venti::score::Score;
 use venti::store::{OpenOptions, PutOptions, VentiStore};
 
@@ -74,8 +75,10 @@ impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
     pub fn format(dev: D, options: FsOptions) -> Result<Fs<D, BoxedStore<WORDS>>> {
         let mut dev = dev;
         venti_format::format(&mut dev)?;
-        let (mut store, _) =
-            VentiStore::open_heap(dev, OpenOptions { budget_bytes: options.budget_bytes })?;
+        let (mut store, _) = VentiStore::open_heap(
+            dev,
+            OpenOptions { budget_bytes: options.budget_bytes, sizing: None },
+        )?;
         let mut dir = Dir::new();
         let (score, size) = tree::write(&mut store, &ZERO_SCORE, 0, 0, dir.bytes())?;
         store.set_user_root(&score)?;
@@ -91,8 +94,22 @@ impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
     /// Open a formatted filesystem; a store with no `user_root` is
     /// [`FossilError::Unformatted`].
     pub fn open(dev: D, options: FsOptions) -> Result<Fs<D, BoxedStore<WORDS>>> {
-        let (store, _) =
-            VentiStore::open_heap(dev, OpenOptions { budget_bytes: options.budget_bytes })?;
+        let (store, _) = VentiStore::open_heap(
+            dev,
+            OpenOptions { budget_bytes: options.budget_bytes, sizing: None },
+        )?;
+        Fs::from_store(store, options)
+    }
+
+    /// Open a formatted filesystem with the store, the index and the block
+    /// cache sized by one `plan` (STOR-10); the plan's store size must match.
+    pub fn open_with(dev: D, plan: SizingPlan) -> Result<Fs<D, BoxedStore<WORDS>>> {
+        let cache_bytes = usize::try_from(plan.cache_bytes).map_err(|_| FossilError::TooLarge)?;
+        let options = FsOptions::new(plan.budget_bytes, cache_bytes);
+        let (store, _) = VentiStore::open_heap(
+            dev,
+            OpenOptions { budget_bytes: plan.budget_bytes, sizing: Some(plan) },
+        )?;
         Fs::from_store(store, options)
     }
 }

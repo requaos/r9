@@ -17,6 +17,7 @@ extern crate alloc;
 
 use crate::blockdev::DevError;
 use crate::index::IndexError;
+use crate::plan::PlanError;
 use crate::tag::TagError;
 
 /// What a store operation can refuse.
@@ -47,6 +48,8 @@ pub enum VentiError {
     Index(IndexError),
     /// A tag slab or record refused the read.
     Tag(TagError),
+    /// The sizing plan refused the store size or the budget.
+    Plan(PlanError),
 }
 
 impl From<DevError> for VentiError {
@@ -67,11 +70,18 @@ impl From<TagError> for VentiError {
     }
 }
 
+impl From<PlanError> for VentiError {
+    fn from(error: PlanError) -> VentiError {
+        VentiError::Plan(error)
+    }
+}
+
 pub mod blockdev;
 pub mod compress;
 pub mod format;
 pub mod gc;
 pub mod index;
+pub mod plan;
 pub mod score;
 pub mod store;
 pub mod tag;
