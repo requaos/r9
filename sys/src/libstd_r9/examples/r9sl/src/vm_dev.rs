@@ -8,15 +8,21 @@
 //! so a loader can run before any vCPU exists.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::mem::{GuestMemory, MemError, VecMemory};
+use crate::mig::{
+    self, DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, MigArch,
+    WireDirtySegment,
+};
 
 pub const VM_BASE: &[u8] = b"/dev/vm";
 pub const WAIT_RECORD_LEN: usize = 64;
+/// The migration page size (`#V`'s EPT/Stage-2 leaf size).
+pub const PAGE_SIZE: u64 = 4096;
 
 pub const OREAD: u32 = 0;
 pub const OWRITE: u32 = 1;
@@ -40,6 +46,7 @@ pub enum VmError {
     MalformedRegs,
     PathTooLong,
     Guest(MemError),
+    Unsupported(&'static str),
 }
 
 impl fmt::Display for VmError {
@@ -64,6 +71,7 @@ impl fmt::Display for VmError {
             VmError::MalformedRegs => f.write_str("#V: malformed register record"),
             VmError::PathTooLong => f.write_str("#V: node path is too long"),
             VmError::Guest(e) => write!(f, "#V: guest memory: {e}"),
+            VmError::Unsupported(what) => write!(f, "#V: backend does not support {what}"),
         }
     }
 }
@@ -113,6 +121,14 @@ pub enum CtlCommand {
     PioRead {
         value: u32,
     },
+    /// `dirtylog on|off`: arm or disarm guest-physical dirty tracking.
+    DirtyLog {
+        on: bool,
+    },
+    /// `quiesce`: stop every vCPU and latch the guest clock.
+    Quiesce,
+    /// `resume`: continue from the latched guest clock.
+    Resume,
 }
 
 impl CtlCommand {
@@ -131,6 +147,11 @@ impl CtlCommand {
             CtlCommand::IrqLine { vector, level } => format!("irqline {vector} {level}"),
             CtlCommand::MmioRead { value } => format!("mmio-read {value:#x}"),
             CtlCommand::PioRead { value } => format!("pio-read {value:#x}"),
+            CtlCommand::DirtyLog { on } => {
+                format!("dirtylog {}", if *on { "on" } else { "off" })
+            }
+            CtlCommand::Quiesce => "quiesce".to_string(),
+            CtlCommand::Resume => "resume".to_string(),
         }
     }
 
@@ -169,6 +190,10 @@ impl CtlCommand {
             ["pio-read", value] => {
                 Ok(CtlCommand::PioRead { value: parse_u32(value).ok_or_else(bad)? })
             }
+            ["dirtylog", "on"] => Ok(CtlCommand::DirtyLog { on: true }),
+            ["dirtylog", "off"] => Ok(CtlCommand::DirtyLog { on: false }),
+            ["quiesce"] => Ok(CtlCommand::Quiesce),
+            ["resume"] => Ok(CtlCommand::Resume),
             _ => Err(bad()),
         }
     }
@@ -419,8 +444,8 @@ pub enum VcpuRegs {
 const REGS_X86: u32 = 1;
 const REGS_ARM64: u32 = 2;
 const X86_WORDS: usize = 23;
-const X86_RECORD_LEN: usize = 4 + X86_WORDS * 8 + 8;
-const ARM64_RECORD_LEN: usize = 4 + 34 * 8;
+pub const X86_RECORD_LEN: usize = 4 + X86_WORDS * 8 + 8;
+pub const ARM64_RECORD_LEN: usize = 4 + 34 * 8;
 
 impl VcpuRegs {
     pub fn encode(&self) -> Vec<u8> {
@@ -519,6 +544,36 @@ pub trait VmBackend {
     /// `pio-read <value>` ctl line.
     fn complete_pio_read(&mut self, id: VmId, value: u32) -> Result<(), VmError> {
         self.ctl(id, &CtlCommand::PioRead { value })
+    }
+
+    /// Arm or disarm `#V` guest-physical dirty tracking.
+    fn set_dirty_log(&mut self, id: VmId, on: bool) -> Result<(), VmError> {
+        self.ctl(id, &CtlCommand::DirtyLog { on })
+    }
+
+    /// Stop every vCPU for the final cutover.
+    fn quiesce(&mut self, id: VmId) -> Result<(), VmError> {
+        self.ctl(id, &CtlCommand::Quiesce)
+    }
+
+    /// Resume the vCPUs when a migration is rolled back or committed.
+    fn resume(&mut self, id: VmId) -> Result<(), VmError> {
+        self.ctl(id, &CtlCommand::Resume)
+    }
+
+    /// Read one whole `R9DIRTY1` stream from `<id>/dirty`.
+    fn read_dirty(&mut self, _id: VmId) -> Result<Vec<u8>, VmError> {
+        Err(VmError::Unsupported("dirty tracking"))
+    }
+
+    /// Read one whole `R9VMSNP1` image from `<id>/snap`.
+    fn read_snap(&mut self, _id: VmId) -> Result<Vec<u8>, VmError> {
+        Err(VmError::Unsupported("snapshots"))
+    }
+
+    /// Write one `R9VMSNP1` image to `<id>/snap`.
+    fn write_snap(&mut self, _id: VmId, _bytes: &[u8]) -> Result<(), VmError> {
+        Err(VmError::Unsupported("snapshots"))
     }
 }
 
@@ -650,6 +705,8 @@ struct Session {
     regs: i32,
     wait: i32,
     irq: i32,
+    dirty: Option<i32>,
+    snap: Option<i32>,
 }
 
 /// The file-backed `#V` backend.
@@ -739,6 +796,37 @@ impl<O: VmFsOps> FsVmBackend<O> {
         }
         Ok(done)
     }
+
+    fn read_whole(&mut self, fd: i32) -> Result<Vec<u8>, VmError> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = self.ops.read(fd, &mut chunk).map_err(VmError::Fs)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out)
+    }
+
+    fn dirty_fd(&mut self, id: VmId) -> Result<i32, VmError> {
+        if let Some(fd) = self.session(id)?.dirty {
+            return Ok(fd);
+        }
+        let fd = self.open_node(id, "dirty", OREAD)?;
+        self.session.as_mut().ok_or(VmError::NoVm)?.dirty = Some(fd);
+        Ok(fd)
+    }
+
+    fn snap_fd(&mut self, id: VmId) -> Result<i32, VmError> {
+        if let Some(fd) = self.session(id)?.snap {
+            return Ok(fd);
+        }
+        let fd = self.open_node(id, "snap", ORDWR)?;
+        self.session.as_mut().ok_or(VmError::NoVm)?.snap = Some(fd);
+        Ok(fd)
+    }
 }
 
 impl<O: VmFsOps> VmBackend for FsVmBackend<O> {
@@ -768,7 +856,7 @@ impl<O: VmFsOps> VmBackend for FsVmBackend<O> {
         let regs = self.open_node(id, "regs", ORDWR)?;
         let wait = self.open_node(id, "wait", OREAD)?;
         let irq = self.open_node(id, "irq", OWRITE)?;
-        self.session = Some(Session { id, ctl, mem, regs, wait, irq });
+        self.session = Some(Session { id, ctl, mem, regs, wait, irq, dirty: None, snap: None });
         Ok(id)
     }
 
@@ -816,12 +904,33 @@ impl<O: VmFsOps> VmBackend for FsVmBackend<O> {
         let irq = self.session(id)?.irq;
         self.write_all(irq, format!("{gsi}\n").as_bytes())
     }
+
+    fn read_dirty(&mut self, id: VmId) -> Result<Vec<u8>, VmError> {
+        let fd = self.dirty_fd(id)?;
+        self.ops.seek(fd, 0).map_err(VmError::Fs)?;
+        self.read_whole(fd)
+    }
+
+    fn read_snap(&mut self, id: VmId) -> Result<Vec<u8>, VmError> {
+        let fd = self.snap_fd(id)?;
+        self.ops.seek(fd, 0).map_err(VmError::Fs)?;
+        self.read_whole(fd)
+    }
+
+    fn write_snap(&mut self, id: VmId, bytes: &[u8]) -> Result<(), VmError> {
+        let fd = self.snap_fd(id)?;
+        self.ops.seek(fd, 0).map_err(VmError::Fs)?;
+        self.write_all(fd, bytes)
+    }
 }
 
 impl<O: VmFsOps> Drop for FsVmBackend<O> {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
             for fd in [session.ctl, session.mem, session.regs, session.wait, session.irq] {
+                self.ops.close(fd);
+            }
+            for fd in [session.dirty, session.snap].into_iter().flatten() {
                 self.ops.close(fd);
             }
         }
@@ -834,34 +943,48 @@ pub struct MockVmBackend {
     mem: VecMemory,
     exits: VecDeque<VmExit>,
     irqs: Vec<u32>,
-    regs: Option<VcpuRegs>,
+    regs: BTreeMap<u32, VcpuRegs>,
+    vcpu_count: u16,
+    slots: Vec<WireDirtySegment>,
+    arch: MigArch,
+    dirty_log: bool,
+    dirty_pages: BTreeSet<u64>,
+    dirty_generation: u32,
+    quiesced: bool,
+    guest_clock: u64,
+    paused_clock: u64,
     ctl_log: Vec<String>,
     clone_count: usize,
 }
 
 impl MockVmBackend {
-    pub fn new(size: u64) -> Result<Self, VmError> {
-        Ok(Self {
-            id: 0,
-            mem: VecMemory::new(size)?,
-            exits: VecDeque::new(),
-            irqs: Vec::new(),
-            regs: None,
-            ctl_log: Vec::new(),
-            clone_count: 0,
-        })
-    }
-
-    pub fn with_memory(mem: VecMemory) -> Self {
+    fn empty(id: VmId, mem: VecMemory) -> Self {
         Self {
-            id: 0,
+            id,
             mem,
             exits: VecDeque::new(),
             irqs: Vec::new(),
-            regs: None,
+            regs: BTreeMap::new(),
+            vcpu_count: 1,
+            slots: Vec::new(),
+            arch: MigArch::X86_64,
+            dirty_log: false,
+            dirty_pages: BTreeSet::new(),
+            dirty_generation: 0,
+            quiesced: false,
+            guest_clock: 0,
+            paused_clock: 0,
             ctl_log: Vec::new(),
             clone_count: 0,
         }
+    }
+
+    pub fn new(size: u64) -> Result<Self, VmError> {
+        Ok(Self::empty(0, VecMemory::new(size)?))
+    }
+
+    pub fn with_memory(mem: VecMemory) -> Self {
+        Self::empty(0, mem)
     }
 
     pub fn push_exit(&mut self, exit: VmExit) {
@@ -899,6 +1022,60 @@ impl MockVmBackend {
     pub fn clone_count(&self) -> usize {
         self.clone_count
     }
+
+    pub fn arch(&self) -> MigArch {
+        self.arch
+    }
+
+    pub fn vcpu_count(&self) -> u16 {
+        self.vcpu_count
+    }
+
+    /// Declare how many vCPUs the simulated VM owns.
+    pub fn set_vcpu_count(&mut self, count: u16) -> Result<(), VmError> {
+        if count == 0 || count > 64 {
+            return Err(VmError::MalformedControl("vcpu count"));
+        }
+        self.vcpu_count = count;
+        Ok(())
+    }
+
+    /// One vCPU's register record.
+    pub fn vcpu_regs(&self, vcpu: u32) -> Option<VcpuRegs> {
+        self.regs.get(&vcpu).copied()
+    }
+
+    /// Set one vCPU's register record.
+    pub fn set_vcpu_regs(&mut self, vcpu: u32, regs: &VcpuRegs) -> Result<(), VmError> {
+        if vcpu >= u32::from(self.vcpu_count) {
+            return Err(VmError::MalformedControl("vcpu id"));
+        }
+        self.arch = mig::regs_arch(regs);
+        self.regs.insert(vcpu, *regs);
+        Ok(())
+    }
+
+    pub fn is_quiesced(&self) -> bool {
+        self.quiesced
+    }
+
+    pub fn guest_clock(&self) -> u64 {
+        self.guest_clock
+    }
+
+    pub fn dirty_pages(&self) -> &BTreeSet<u64> {
+        &self.dirty_pages
+    }
+
+    fn record_dirty(&mut self, gpa: u64, len: usize) {
+        if !self.dirty_log || len == 0 {
+            return;
+        }
+        let end = gpa.saturating_add(len as u64 - 1);
+        for page in gpa / PAGE_SIZE..=end / PAGE_SIZE {
+            self.dirty_pages.insert(page);
+        }
+    }
 }
 
 impl VmBackend for MockVmBackend {
@@ -912,6 +1089,46 @@ impl VmBackend for MockVmBackend {
             return Err(VmError::WrongVm { expected: self.id, got: id });
         }
         self.ctl_log.push(command.to_line());
+        match command {
+            CtlCommand::Run => self.guest_clock = self.guest_clock.wrapping_add(1),
+            CtlCommand::VcpuCreate { id } => {
+                if *id >= 64 {
+                    return Err(VmError::MalformedControl("vcpu id"));
+                }
+                self.vcpu_count = self.vcpu_count.max(*id as u16 + 1);
+            }
+            CtlCommand::Memmap { gpa, flags, .. } => {
+                let size = self.mem.size().saturating_sub(*gpa) / PAGE_SIZE * PAGE_SIZE;
+                if size > 0 {
+                    self.slots.push(WireDirtySegment {
+                        base_page: *gpa / PAGE_SIZE,
+                        page_count: size / PAGE_SIZE,
+                        flags: (*flags & 0xFFFF) as u16,
+                    });
+                }
+            }
+            CtlCommand::DirtyLog { on } => {
+                if !*on || !self.dirty_log {
+                    self.dirty_pages.clear();
+                }
+                self.dirty_log = *on;
+            }
+            CtlCommand::Quiesce => {
+                if self.quiesced {
+                    return Err(VmError::MalformedControl("already quiesced"));
+                }
+                self.paused_clock = self.guest_clock;
+                self.quiesced = true;
+            }
+            CtlCommand::Resume => {
+                if !self.quiesced {
+                    return Err(VmError::MalformedControl("not quiesced"));
+                }
+                self.guest_clock = self.paused_clock;
+                self.quiesced = false;
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -926,22 +1143,23 @@ impl VmBackend for MockVmBackend {
         if id != self.id {
             return Err(VmError::WrongVm { expected: self.id, got: id });
         }
-        self.mem.write_bytes(gpa, data).map_err(VmError::Guest)
+        self.mem.write_bytes(gpa, data).map_err(VmError::Guest)?;
+        self.record_dirty(gpa, data.len());
+        Ok(())
     }
 
     fn get_regs(&mut self, id: VmId) -> Result<VcpuRegs, VmError> {
         if id != self.id {
             return Err(VmError::WrongVm { expected: self.id, got: id });
         }
-        self.regs.ok_or(VmError::MalformedRegs)
+        self.regs.get(&0).copied().ok_or(VmError::MalformedRegs)
     }
 
     fn set_regs(&mut self, id: VmId, regs: &VcpuRegs) -> Result<(), VmError> {
         if id != self.id {
             return Err(VmError::WrongVm { expected: self.id, got: id });
         }
-        self.regs = Some(*regs);
-        Ok(())
+        self.set_vcpu_regs(0, regs)
     }
 
     fn wait_exit(&mut self, id: VmId) -> Result<VmExit, VmError> {
@@ -956,6 +1174,72 @@ impl VmBackend for MockVmBackend {
             return Err(VmError::WrongVm { expected: self.id, got: id });
         }
         self.irqs.push(gsi);
+        Ok(())
+    }
+
+    fn read_dirty(&mut self, id: VmId) -> Result<Vec<u8>, VmError> {
+        if id != self.id {
+            return Err(VmError::WrongVm { expected: self.id, got: id });
+        }
+        if !self.dirty_log {
+            return Err(VmError::Unsupported("dirty logging is not enabled"));
+        }
+        let pages = std::mem::take(&mut self.dirty_pages);
+        self.dirty_generation = self.dirty_generation.wrapping_add(1);
+        let mut flags = DIRTY_FLAG_CLEARED_ON_READ | DIRTY_FLAG_HAS_SHARED_SEG;
+        if self.quiesced {
+            flags |= DIRTY_FLAG_FROZEN_FINAL;
+        }
+        let segments = if self.slots.is_empty() {
+            vec![WireDirtySegment {
+                base_page: 0,
+                page_count: self.mem.size() / PAGE_SIZE,
+                flags: 7,
+            }]
+        } else {
+            self.slots.clone()
+        };
+        mig::encode_dirty_map(self.arch, flags, self.dirty_generation, &segments, &pages)
+            .map_err(|_| VmError::MalformedControl("dirty map"))
+    }
+
+    fn read_snap(&mut self, id: VmId) -> Result<Vec<u8>, VmError> {
+        if id != self.id {
+            return Err(VmError::WrongVm { expected: self.id, got: id });
+        }
+        if !self.quiesced {
+            return Err(VmError::MalformedControl("snapshot requires quiescence"));
+        }
+        if self.vcpu_count == 0 {
+            return Err(VmError::MalformedControl("vcpu count"));
+        }
+        let mut regs = Vec::new();
+        for vcpu in 0..u32::from(self.vcpu_count) {
+            regs.push(self.regs.get(&vcpu).copied().ok_or(VmError::MalformedRegs)?);
+        }
+        mig::encode_vm_snapshot(self.arch, self.paused_clock, self.mem.size() / PAGE_SIZE, &regs)
+            .map_err(|_| VmError::MalformedControl("snapshot"))
+    }
+
+    fn write_snap(&mut self, id: VmId, bytes: &[u8]) -> Result<(), VmError> {
+        if id != self.id {
+            return Err(VmError::WrongVm { expected: self.id, got: id });
+        }
+        if !self.quiesced && !self.regs.is_empty() {
+            return Err(VmError::MalformedControl("restore over running vCPUs"));
+        }
+        let snap =
+            mig::decode_vm_snapshot(bytes).map_err(|_| VmError::MalformedControl("snapshot"))?;
+        let mut regs = BTreeMap::new();
+        for (vcpu, record) in snap.regs.iter().enumerate() {
+            regs.insert(vcpu as u32, *record);
+        }
+        self.regs = regs;
+        self.vcpu_count = snap.vcpu_count;
+        self.arch = snap.arch;
+        self.guest_clock = snap.tsc_or_cntvoff;
+        self.paused_clock = snap.tsc_or_cntvoff;
+        self.quiesced = true;
         Ok(())
     }
 }

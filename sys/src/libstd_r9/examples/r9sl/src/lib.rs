@@ -13,6 +13,7 @@ pub mod cli;
 pub mod fdt;
 pub mod loader;
 pub mod mem;
+pub mod mig;
 pub mod mmio;
 pub mod p9fs;
 pub mod virtio;
