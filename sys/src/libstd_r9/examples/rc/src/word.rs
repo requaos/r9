@@ -99,16 +99,247 @@ pub fn expand(
     env: &dyn Env,
     backquote: &mut dyn Backquote,
 ) -> io::Result<Vec<Vec<u8>>> {
-    let _ = (expr, env, backquote);
-    todo!("11-09 task 1: the donor's list algebra")
+    match expr {
+        WordExpr::Literal(bytes) => Ok(vec![bytes.clone()]),
+        WordExpr::Quoted(bytes) => Ok(vec![deglob(bytes)]),
+        WordExpr::List(words) => {
+            let mut out = Vec::new();
+            for word in words {
+                out.extend(expand(word, env, backquote)?);
+            }
+            Ok(out)
+        }
+        WordExpr::Var(name) => Ok(lookup(env, name)),
+        WordExpr::Count(name) => Ok(vec![count_word(env, name)]),
+        WordExpr::QJoin(name) => Ok(vec![join(env.get(name))]),
+        WordExpr::VarOf(word) => Ok(lookup(env, &singleton_name(expand(word, env, backquote)?)?)),
+        WordExpr::CountOf(word) => {
+            Ok(vec![count_word(env, &singleton_name(expand(word, env, backquote)?)?)])
+        }
+        WordExpr::QJoinOf(word) => {
+            let name = singleton_name(expand(word, env, backquote)?)?;
+            Ok(vec![join(env.get(&name))])
+        }
+        WordExpr::Subscript { name, ranges } => {
+            let name = singleton_name(expand(name, env, backquote)?)?;
+            Ok(subscript(&lookup(env, &name), ranges))
+        }
+        WordExpr::SubscriptWords { name, words } => {
+            let name = singleton_name(expand(name, env, backquote)?)?;
+            let mut ranges = Vec::new();
+            for word in words {
+                ranges.extend(expand(word, env, backquote)?);
+            }
+            Ok(subscript_words(&lookup(env, &name), &ranges))
+        }
+        WordExpr::Concat(parts) => {
+            let mut parts = parts.iter();
+            let Some(first) = parts.next() else {
+                return Ok(Vec::new());
+            };
+            let mut list = expand(first, env, backquote)?;
+            for part in parts {
+                list = concatenate(list, expand(part, env, backquote)?)?;
+            }
+            Ok(list)
+        }
+        WordExpr::Backquote { split, body } => backquote.run(body, split.as_deref()),
+        WordExpr::PipeFd { .. } => Err(error("pipe-fd word needs the interpreter")),
+    }
+}
+
+fn error(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// The donor's `Xdol` lookup: digits with a non-zero value and nothing
+/// after them are `$*(n)`; every other name is a variable (`exec.c:688-698`).
+fn lookup(env: &dyn Env, name: &[u8]) -> Vec<Vec<u8>> {
+    match numeric_name(name) {
+        Some(n) => env.get_n(n),
+        None => env.get(name),
+    }
+}
+
+/// `Xcount` (`exec.c:810-840`): a one-word count; a numeric name is 1/0
+/// for whether `$*(n)` exists.
+fn count_word(env: &dyn Env, name: &[u8]) -> Vec<u8> {
+    let n = match numeric_name(name) {
+        Some(n) => usize::from(env.count() >= n),
+        None => env.get(name).len(),
+    };
+    n.to_string().into_bytes()
+}
+
+fn numeric_name(name: &[u8]) -> Option<usize> {
+    let mut value = 0usize;
+    let mut at = 0;
+    while at < name.len() && name[at].is_ascii_digit() {
+        value = value.saturating_mul(10).saturating_add(usize::from(name[at] - b'0'));
+        at += 1;
+    }
+    if value != 0 && at == name.len() { Some(value) } else { None }
+}
+
+/// `Xdol`'s `count(words) != 1` check and `deglob` (`exec.c:680-687`).
+fn singleton_name(words: Vec<Vec<u8>>) -> io::Result<Vec<u8>> {
+    if words.len() != 1 {
+        return Err(error("variable name not singleton!"));
+    }
+    Ok(deglob(&words[0]))
+}
+
+/// `Xqdol`'s join (`exec.c:702-740`): single spaces, zero components one
+/// empty word.
+fn join(words: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(word);
+    }
+    out
+}
+
+/// `subwords` for a parsed range (`exec.c:759-789`).
+fn subscript(value: &[Vec<u8>], ranges: &[SubscriptRange]) -> Vec<Vec<u8>> {
+    let len = value.len();
+    let mut out = Vec::new();
+    for range in ranges {
+        let n = range.from;
+        if n < 1 || n > len {
+            continue;
+        }
+        let end = match range.to {
+            None => len,
+            Some(to) => {
+                if to < n {
+                    continue;
+                }
+                to.min(len)
+            }
+        };
+        out.extend_from_slice(&value[n - 1..end]);
+    }
+    out
+}
+
+/// `subwords` for a range word (`exec.c:759-789`): digits, `digits-` or
+/// `digits-digits`, the donor's digit prefix and out-of-range drops.
+fn subscript_words(value: &[Vec<u8>], ranges: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let len = value.len();
+    let mut out = Vec::new();
+    for range in ranges {
+        let mut at = 0;
+        let mut n = 0usize;
+        while at < range.len() && range[at].is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add(usize::from(range[at] - b'0'));
+            at += 1;
+        }
+        let mut m: isize = 0;
+        if at < range.len() && range[at] == b'-' {
+            at += 1;
+            if at == range.len() {
+                m = len as isize - n as isize;
+            } else {
+                let mut to = 0usize;
+                while at < range.len() && range[at].is_ascii_digit() {
+                    to = to.saturating_mul(10).saturating_add(usize::from(range[at] - b'0'));
+                    at += 1;
+                }
+                m = to as isize - n as isize;
+            }
+        }
+        if n < 1 || n > len || m < 0 {
+            continue;
+        }
+        let mut m = m as usize;
+        if n + m > len {
+            m = len - n;
+        }
+        out.extend_from_slice(&value[n - 1..n + m]);
+    }
+    out
+}
+
+/// `conclist`/`Xconc` (`exec.c:603-640`).
+fn concatenate(left: Vec<Vec<u8>>, right: Vec<Vec<u8>>) -> io::Result<Vec<Vec<u8>>> {
+    let (lc, rc) = (left.len(), right.len());
+    if lc == 0 && rc == 0 {
+        return Ok(Vec::new());
+    }
+    if lc == 0 || rc == 0 {
+        return Err(error("null list in concatenation"));
+    }
+    if lc != 1 && rc != 1 && lc != rc {
+        return Err(error("mismatched list lengths in concatenation"));
+    }
+    let count = lc.max(rc);
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let l = if lc == 1 { &left[0] } else { &left[index] };
+        let r = if rc == 1 { &right[0] } else { &right[index] };
+        let mut word = l.clone();
+        word.extend_from_slice(r);
+        out.push(word);
+    }
+    Ok(out)
 }
 
 /// Split backquote output on each rune of `ifs` (`Xbackq`,
 /// `havefork.c:78-152`): one word per run between separators, no empty
 /// words for adjacent separators, and an empty set gives one word.
 pub fn split(output: &[u8], ifs: &[u8]) -> Vec<Vec<u8>> {
-    let _ = (output, ifs);
-    todo!("11-09 task 1: the donor's ifs splitter")
+    let separators = runes(ifs);
+    let mut words = Vec::new();
+    let mut current = Vec::new();
+    let mut at = 0;
+    while at < output.len() {
+        let len = rune_len(output, at);
+        let rune = &output[at..at + len];
+        if separators.iter().any(|separator| separator.as_slice() == rune) {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.extend_from_slice(rune);
+        }
+        at += len;
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn runes(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = rune_len(bytes, at);
+        out.push(bytes[at..at + len].to_vec());
+        at += len;
+    }
+    out
+}
+
+/// The UTF-8 rune's length at `at`, one byte when `chartorune` would
+/// answer `Runeerror`.
+fn rune_len(bytes: &[u8], at: usize) -> usize {
+    let byte = bytes[at];
+    let len = match byte {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => 1,
+    };
+    if at + len <= bytes.len() && std::str::from_utf8(&bytes[at..at + len]).is_ok() {
+        len
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
@@ -265,7 +496,10 @@ mod tests {
 
     #[test]
     fn a_literal_is_one_marked_word() {
-        assert_eq!(expand_ok(&WordExpr::Literal(b"a\x01*".to_vec()), &Store::default()), bytes(&[b"a\x01*"]));
+        assert_eq!(
+            expand_ok(&WordExpr::Literal(b"a\x01*".to_vec()), &Store::default()),
+            bytes(&[b"a\x01*"])
+        );
     }
 
     #[test]
@@ -286,14 +520,18 @@ mod tests {
     #[test]
     fn a_list_concatenates_its_elements_lists() {
         let env = Store::with(&[(b"n", &[])]);
-        let list = WordExpr::List(vec![WordExpr::Var(b"n".to_vec()), WordExpr::Literal(b"x".to_vec())]);
+        let list =
+            WordExpr::List(vec![WordExpr::Var(b"n".to_vec()), WordExpr::Literal(b"x".to_vec())]);
         assert_eq!(expand_ok(&list, &env), bytes(&[b"x"]), "n=() then x, the checker's case");
         assert_eq!(expand_ok(&WordExpr::List(Vec::new()), &env), Vec::<Vec<u8>>::new());
         assert_eq!(
             expand_ok(
                 &WordExpr::List(vec![
                     WordExpr::Literal(b"a".to_vec()),
-                    WordExpr::List(vec![WordExpr::Literal(b"b".to_vec()), WordExpr::Literal(b"c".to_vec())]),
+                    WordExpr::List(vec![
+                        WordExpr::Literal(b"b".to_vec()),
+                        WordExpr::Literal(b"c".to_vec())
+                    ]),
                 ]),
                 &env
             ),
@@ -306,11 +544,7 @@ mod tests {
         let env = Store::with(&[(b"x", &[b"a", b"b"]), (b"*", &[b"p", b"q"])]);
         assert_eq!(expand_ok(&WordExpr::Var(b"x".to_vec()), &env), bytes(&[b"a", b"b"]));
         assert_eq!(expand_ok(&WordExpr::Var(b"missing".to_vec()), &env), Vec::<Vec<u8>>::new());
-        assert_eq!(
-            expand_ok(&WordExpr::Var(b"1".to_vec()), &env),
-            bytes(&[b"p"]),
-            "$1 is $*(1)"
-        );
+        assert_eq!(expand_ok(&WordExpr::Var(b"1".to_vec()), &env), bytes(&[b"p"]), "$1 is $*(1)");
         assert_eq!(
             expand_ok(&WordExpr::Var(b"3".to_vec()), &env),
             Vec::<Vec<u8>>::new(),
@@ -340,11 +574,8 @@ mod tests {
 
     #[test]
     fn a_join_is_one_word_with_single_spaces() {
-        let env = Store::with(&[
-            (b"x", &[b"a", b"b"]),
-            (b"empty", &[]),
-            (b"holes", &[b"a", b"", b"b"]),
-        ]);
+        let env =
+            Store::with(&[(b"x", &[b"a", b"b"]), (b"empty", &[]), (b"holes", &[b"a", b"", b"b"])]);
         assert_eq!(expand_ok(&WordExpr::QJoin(b"x".to_vec()), &env), bytes(&[b"a b"]));
         assert_eq!(
             expand_ok(&WordExpr::QJoin(b"empty".to_vec()), &env),
@@ -374,8 +605,9 @@ mod tests {
             bytes(&[b"v w"])
         );
         let mut mock = Mock::default();
-        let error = expand(&WordExpr::VarOf(Box::new(WordExpr::Var(b"*".to_vec()))), &env, &mut mock)
-            .expect_err("a two-word name is not a name");
+        let error =
+            expand(&WordExpr::VarOf(Box::new(WordExpr::Var(b"*".to_vec()))), &env, &mut mock)
+                .expect_err("a two-word name is not a name");
         assert_eq!(error.to_string(), "variable name not singleton!");
     }
 
@@ -462,12 +694,18 @@ mod tests {
         let env = Store::with(&[(b"x", &[b"a", b"b"])]);
         let concat = |left: WordExpr, right: WordExpr| WordExpr::Concat(vec![left, right]);
         assert_eq!(
-            expand_ok(&concat(WordExpr::Literal(b"c".to_vec()), WordExpr::Var(b"x".to_vec())), &env),
+            expand_ok(
+                &concat(WordExpr::Literal(b"c".to_vec()), WordExpr::Var(b"x".to_vec())),
+                &env
+            ),
             bytes(&[b"ca", b"cb"]),
             "one left element distributes over two right ones"
         );
         assert_eq!(
-            expand_ok(&concat(WordExpr::Var(b"x".to_vec()), WordExpr::Literal(b"!".to_vec())), &env),
+            expand_ok(
+                &concat(WordExpr::Var(b"x".to_vec()), WordExpr::Literal(b"!".to_vec())),
+                &env
+            ),
             bytes(&[b"a!", b"b!"])
         );
         let other = Store::with(&[(b"x", &[b"a", b"b"]), (b"y", &[b"1", b"2"])]);
