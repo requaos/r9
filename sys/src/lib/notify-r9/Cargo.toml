@@ -1,0 +1,11 @@
+[package]
+name = "notify-r9"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan 9 native Qid.vers and Tlease_revoke filesystem watcher for r9-gpui"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.  The
+# watcher is pure std Rust: it polls stat(5) qids instead of inotify/kqueue.
+[workspace]
