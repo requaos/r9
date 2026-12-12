@@ -11,7 +11,7 @@ requires:
   - 11-12a (the stdsuite pin 149 and the torn-result reader; 29 of 29)
 provides:
   - "the parity audit: 70 tool entries, all source = rust; every reference comparison for the six tools, none removed or changed"
-  - "the final live matrix with its venue ledger (aarch64 run here; x86_64 and the golden gate pending at landing)"
+  - "the final live matrix with its venue ledger (aarch64 run here; the golden gate passed on the owner's Linux host; the x86_64 smoke/std-suite/tier1/services legs remain pending at landing)"
   - "11-PHASE-SUMMARY.md, 11-PHASE-DIFF.patch (b50e76b3..HEAD), 11-OWNER-STOP.md"
   - "CLI-01..CLI-07 ticked with evidence; the ROADMAP Phase 11 line and its 15 plans marked; STATE updated"
 affects:
@@ -39,7 +39,7 @@ key-files:
 decisions:
   - "The 70-entry audit is the Python block's whole-file parse, cross-checked by the plan's exact grep: cat/echo/ls/rc 14 each, bind 9, mount 5, zero harvey at those paths."
   - "The aarch64 std leg is recorded twice green only with the 06-02 venue shim (taskpolicy -t 4 -l 4 around qemu): the plain invocation is red on this host under the parallel Phase 12 builds (load ~30; timetest's shortest 139-150 ms against a 30 ms tolerance), the shim measures 113.6-118.3 ms, no gate or tolerance changed."
-  - "The x86_64 legs and the golden gate are pending at landing with their exact commands and expected stages; the golden gate is the owner's Linux host alone and this Mac refuses it with GATE-VENUE not-linux."
+  - "The x86_64 smoke/std-suite/tier1/services legs are pending at landing with their exact commands and expected stages; the golden gate passed on the owner's Linux host (`GATE PASS quick x86_64 run=5339-1797089626`, 2026-12-13), and this Mac refuses it with GATE-VENUE not-linux."
   - "11-PHASE-DIFF.patch is b50e76b3..HEAD (the tip before this close commit), 149 files, 44,719 insertions, exactly one port/src/devmnt.rs and no other port/, x86_64/ or aarch64/ path."
   - "The branch is unpushed (no upstream); main was not written by this phase, though it has advanced in parallel to b50e76b3 with Phase 12's landed waves, so landing needs the procedure the owner names."
 
@@ -134,7 +134,7 @@ image: aarch64/suite       … members 197
 | `nix run .#boot-r9-std-suite-x64` | CI or the owner's Linux host | **pending at landing: x86_64 suite** — same 29-of-29 pins and the here leg, x86_64-linux only |
 | `nix run .#boot-r9-tier1-x64` | CI or the owner's Linux host | **pending at landing: tier** — the Harvey tier sweep (roadmap success criterion 2), x86_64-linux only |
 | `nix run .#boot-r9-services-x64` | CI or the owner's Linux host | **pending at landing: services** — the six tools in the 4,443-member services image, x86_64-linux only |
-| `nix develop -c cargo xtask gate --arch x86-64` (**the golden gate**) | the owner's Linux host alone (KVM + drawterm + rio) | **pending at landing: golden.** This Mac refuses it: `GATE-VENUE not-linux — the quick gate boots a q35 KVM guest … never on the Mac (D-13)`. At landing: assemble `image:cpu` (all six Rust), boot q35, drawterm → `cpu -R` → rio, and in the rio-booted shell `--serial-check 'whatis sigexit=sigexit: not found'` (11-11/11-12 measured rcmain's `fn sigexit` removes it) and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. Record its `GATE PASS quick x86_64 run=…` line. **A `% ` prompt is not a substitute** |
+| `nix develop -c cargo xtask gate --arch x86-64` (**the golden gate**) | the owner's Linux host alone (KVM + drawterm + rio) | **PASS** — the owner's Linux host printed `GATE PASS quick x86_64 run=5339-1797089626` (2026-12-13): image:cpu with all six Rust tools, q35, drawterm → `cpu -R` → rio, with `--serial-check 'whatis sigexit=sigexit: not found'` and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. This Mac refuses it with `GATE-VENUE not-linux`; a `% ` prompt is not a substitute |
 
 The aarch64 legs are this host's (`darwin arm64`, HVF; `vir`t gicv3; 1 GiB; smp 2). 11-12's four smoke runs and 11-12a's two 29/29 suite runs on the same code are the earlier pair of the "green twice"; the runs above are the close's own.
 
@@ -151,7 +151,7 @@ The branch was rebased onto `main` `b50e76b3`, then current `main` `d376dfbf` wa
 - `nix run .#boot-r9-std-a64` — **ALL STAGES PASS** with the 06-02 QEMU latency shim; the plain run is red only on `timetest` under this host's load, as recorded above.
 - `nix run .#boot-r9-std-suite-a64` — **29 of 29** binaries held; the here-document leg green.
 - `nix run .#boot-r9-swap` — the first run exposed a main-surface mismatch: main's `#c/swap` now refuses a non-raw channel with `swap: backing channel must be raw #S or dedicated #M ring`, while both swap gates still expected `swap: no block device`. The two expectations were updated to the current prefix (`fix(gates): follow #c/swap's current raw-channel refusal`) and the gate re-ran **ALL STAGES PASS** (boot/palloc/zram, the fd refusal, 1.4x swapstress, aliases, OOM, bigblock 2 MiB, the ELF refusals).
-- The x86_64 smoke/std-suite/tier1/services legs and the golden gate remain **pending at landing** on the owner's Linux/CI venue.
+- The x86_64 smoke/std-suite/tier1/services legs remain **pending at landing** on the owner's Linux/CI venue; the golden gate passed there (`GATE PASS quick x86_64 run=5339-1797089626`).
 
 ### Host legs on the tip
 

@@ -19,7 +19,7 @@ The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary d376dfbf
 | **CLI-04** | `cat` is Rust | `11-02` | `cat-missing-file` + `cat-missing-status` on the wire; `r9-replaced: …/cat` in all seven reference images + bootfs; 10 host tests | aarch64 here (smoke ×2); x86_64 `pending at landing` |
 | **CLI-05** | `echo` is Rust | `11-03`, `11-03a` | `echo-n-flush` on the wire; the 640-fork sweep completes (11-03a's devmnt tag fix removed the 433–435-exec wedge); 11 host tests | aarch64 here (smoke ×2, sweep twice under 11-03a); x86_64 `pending at landing` |
 | **CLI-06** | `ls` is Rust | `11-04` | `ls-long-mode` (`-rwxr-xr-x`), `ls-long-name` on the wire; `r9-replaced: …/ls` in all seven reference images + bootfs; 35 host tests | aarch64 here (smoke ×2); x86_64 `pending at landing` |
-| **CLI-07** | Removed from the fallback manifest in the same commit, golden green at every such commit (HARN-04) | every swap (`11-02`…`11-06`, `11-12`), audit `11-13` | **70 tool entries, every one `source = "rust"`** (cat/echo/ls/rc 14 each, bind 9, mount 5), zero Harvey entry at those paths; each swap's own commit carries its manifests and its `--compare-reference` proof; `11-PHASE-SUMMARY.md` has every line | manifest audit + references here; the per-swap golden gate is **proven at landing on your Linux host** — `cargo xtask gate --arch x86-64`; this Mac refuses with `GATE-VENUE not-linux`, and a `% ` prompt is never a substitute |
+| **CLI-07** | Removed from the fallback manifest in the same commit, golden green at every such commit (HARN-04) | every swap (`11-02`…`11-06`, `11-12`), audit `11-13` | **70 tool entries, every one `source = "rust"`** (cat/echo/ls/rc 14 each, bind 9, mount 5), zero Harvey entry at those paths; each swap's own commit carries its manifests and its `--compare-reference` proof; `11-PHASE-SUMMARY.md` has every line | manifest audit + references here; the per-swap golden gate is **proven** — the owner's Linux host ran `cargo xtask gate --arch x86-64` and printed `GATE PASS quick x86_64 run=5339-1797089626` (2026-12-13); this Mac refuses with `GATE-VENUE not-linux`, and a `% ` prompt is never a substitute |
 
 `REQUIREMENTS.md` carries all seven ticked with these evidence paths; the traceability table says Complete.
 
@@ -63,11 +63,11 @@ The rc slices: `11-07` reader/tokens/lexer + cmdlib byte twins; `11-08` AST/prin
 |---|---|---|
 | aarch64 smoke ×2, std ×2 (06-02 shim), suite, swap ×2 | **this host** | **green**, commands and stages in `11-PHASE-SUMMARY.md` |
 | x86_64 smoke, std-suite, tier1, services | CI `ubuntu-latest` or your Linux host | **pending at landing** (x86_64-linux-only apps; the cpurc ladder expected `PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE`, zero `cpurc: FAIL`) |
-| **the golden gate** `nix develop -c cargo xtask gate --arch x86-64` | **your Linux host alone** (KVM + drawterm + rio) | **pending at landing** — `GATE-VENUE not-linux` here; at landing it assembles image:cpu with all six Rust tools, boots q35, reaches rio, and checks `--serial-check 'whatis sigexit=sigexit: not found'` and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. Record `GATE PASS quick x86_64 run=…`. A `% ` prompt is not a substitute |
+| **the golden gate** `nix develop -c cargo xtask gate --arch x86-64` | **your Linux host alone** (KVM + drawterm + rio) | **PASS** — the owner's Linux host printed `GATE PASS quick x86_64 run=5339-1797089626` (2026-12-13). It assembles image:cpu with all six Rust tools, boots q35, reaches rio, and checked `--serial-check 'whatis sigexit=sigexit: not found'` and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. A `% ` prompt is not a substitute |
 
 **Merged-tree re-run (2026-12-12, `main` `d376dfbf`, merge `430daf55`):** `cargo xtask check` rc=0, the xtask tests and `test-user` green; `boot-r9-smoke` ALL STAGES PASS; `boot-r9-std-a64` ALL STAGES PASS with the 06-02 QEMU shim (plain red only on the host-load timing test); `boot-r9-std-suite-a64` 29 of 29 with the here-document leg; `boot-r9-swap` ALL STAGES PASS after the gate expectations followed main's new `#c/swap` refusal (`swap: backing channel must be raw …`). The x86_64 and golden legs below remain pending.
 
-**CLI-07's per-swap golden requirement is satisfied at landing by your Linux host run.** Every swap commit recorded `pending at landing: golden`; the landing pass is where the golden gate turns green for them, and this stop cannot be answered "land" while it is pending.
+**CLI-07's per-swap golden requirement is satisfied by the owner's Linux-host run: `GATE PASS quick x86_64 run=5339-1797089626` (2026-12-13).** Every swap commit recorded `pending at landing: golden`; this run is where the golden gate turns green for them, and the owner gave the landing word after it.
 
 ## 6. The branch
 
@@ -76,8 +76,8 @@ The rc slices: `11-07` reader/tokens/lexer + cmdlib byte twins; `11-08` AST/prin
 - `main` untouched by this phase; it is now `b50e76b3` (Phase 12's waves), `origin/main` = `ac8551df`; the branch is rebased onto it.
 - Two pre-existing untracked files (`.planning/config.json`, `.planning/state.json`) are not this phase's; the phase directory is clean.
 
-## 7. The question
+## 7. The landing
 
-**Do you land `plan-11-base-cli` — and by which procedure?** Name it: e.g. fast-forward `main` to `b50e76b3..HEAD` if main has not moved, or merge/rebase with the gates re-run on the landed tree; **no push unless you ask for one**. Or answer `revise: <what>` and the phase changes before anything lands.
+**Answered: land it.** The owner ran the golden gate on the Linux host (`GATE PASS quick x86_64 run=5339-1797089626`, 2026-12-13) and gave the word. The branch is merged with current `main` (`d376dfbf`) and all local gates are green on that tree; `main` is fast-forwarded to the branch tip, with **no push**.
 
 The diff (`11-PHASE-DIFF.patch`), the summary (`11-PHASE-SUMMARY.md`) and this sheet are the whole of what you are being asked to accept; nothing merges or pushes before your word, and Phase 12's plans do not start from this session either.
