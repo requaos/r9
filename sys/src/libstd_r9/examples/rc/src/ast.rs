@@ -35,6 +35,7 @@
 //! the equality by parsing the printed text back, so no gate pins
 //! function source text byte for byte.
 
+#[cfg(test)]
 use std::borrow::Cow;
 
 use r9_cmdlib::quote_rc_bytes;

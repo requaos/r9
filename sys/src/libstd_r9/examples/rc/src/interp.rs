@@ -38,8 +38,8 @@ use std::io;
 
 use crate::ast::{Ast, PipeDir, Redir as AstRedir, RedirKind, WordExpr, deglob};
 use crate::glob::{self, Dirs};
-use crate::sys::{Child, Fd, OpenMode, Redir, RFNOTEG, STDERR, STDIN, STDOUT, Sys};
-use crate::word::{self, Env, Vars};
+use crate::sys::{Child, Fd, OpenMode, RFNOTEG, Redir, STDERR, STDIN, STDOUT, Sys};
+use crate::word::{self, Vars};
 
 /// `NSTATUS` (`exec.h:34`): a status is cut at this many bytes.
 pub const NSTATUS: usize = 128;
@@ -290,7 +290,11 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         let mut out = Vec::new();
         for word in words {
             let list = self.expand_word(word)?;
-            if globbed { out.extend(self.glob(list)); } else { out.extend(list) }
+            if globbed {
+                out.extend(self.glob(list));
+            } else {
+                out.extend(list)
+            }
         }
         Ok(out)
     }
@@ -337,7 +341,10 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 for word in words {
                     prepared.push(self.prepare_word(word)?);
                 }
-                WordExpr::SubscriptWords { name: Box::new(self.prepare_word(name)?), words: prepared }
+                WordExpr::SubscriptWords {
+                    name: Box::new(self.prepare_word(name)?),
+                    words: prepared,
+                }
             }
             other => other.clone(),
         })
@@ -919,7 +926,8 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// `Xsubshell` (`havefork.c:196-214`): fork, run the body in the
     /// child, wait here.
     fn subshell(&mut self, body: &Ast) -> Flow {
-        let child = Child::Run { body: body.clone(), redirs: self.state.frames.clone(), noteg: false };
+        let child =
+            Child::Run { body: body.clone(), redirs: self.state.frames.clone(), noteg: false };
         let pid = match self.fork(child) {
             Ok(pid) => pid,
             Err(_) => {
@@ -1250,8 +1258,7 @@ pub fn run_child<S: Sys, V: Vars>(
                 let _ = sys.rfork_self(RFNOTEG);
             }
             let status = {
-                let mut interp =
-                    Interp { sys: &mut *sys, state: &mut *state, hooks };
+                let mut interp = Interp { sys: &mut *sys, state: &mut *state, hooks };
                 let _ = interp.execute(&body, true);
                 interp.status()
             };

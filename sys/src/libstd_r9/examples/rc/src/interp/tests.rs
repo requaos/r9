@@ -13,6 +13,7 @@ use crate::here::{Here, HereFiles};
 use crate::lex::Bytes;
 use crate::parse::Parser;
 use crate::sys::{Child, Exit, Fd, NoteAction, OpenMode, Redir, Stat, Sys};
+use crate::word::Env;
 
 /// The pins' variable store (`var.c`).
 #[derive(Clone, Default)]
@@ -351,9 +352,9 @@ fn run_with(script: &str, flags: Flags, setup: impl FnOnce(&mut Log, &mut Store)
         let mut interp = Interp::new(&mut sys, &mut state, &hooks);
         interp.run_lines(&lines);
     }));
-    let exit = caught.err().and_then(|payload| {
-        payload.downcast::<Exit>().ok().map(|exit| exit.status.clone())
-    });
+    let exit = caught
+        .err()
+        .and_then(|payload| payload.downcast::<Exit>().ok().map(|exit| exit.status.clone()));
     Outcome { log, store: state.vars, exit }
 }
 
@@ -382,9 +383,9 @@ fn run_child_with(child: Child, setup: impl FnOnce(&mut Log, &mut Store)) -> Out
     let caught = catch_unwind(AssertUnwindSafe(|| {
         run_child(&mut sys, &mut state, &hooks, child);
     }));
-    let exit = caught.err().and_then(|payload| {
-        payload.downcast::<Exit>().ok().map(|exit| exit.status.clone())
-    });
+    let exit = caught
+        .err()
+        .and_then(|payload| payload.downcast::<Exit>().ok().map(|exit| exit.status.clone()));
     Outcome { log, store: state.vars, exit }
 }
 
@@ -414,10 +415,7 @@ fn a_sequence_runs_in_order() {
     let out = run("echo a; echo b");
     assert_eq!(
         out.argv(),
-        vec![
-            vec![b"echo".to_vec(), b"a".to_vec()],
-            vec![b"echo".to_vec(), b"b".to_vec()],
-        ]
+        vec![vec![b"echo".to_vec(), b"a".to_vec()], vec![b"echo".to_vec(), b"b".to_vec()],]
     );
 }
 

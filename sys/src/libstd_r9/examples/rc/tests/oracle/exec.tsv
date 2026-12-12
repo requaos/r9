@@ -1,0 +1,39 @@
+# The rc execution/process oracle table — 11-10.
+#
+# Four tab-separated fields, the same shape as lex.tsv/parse.tsv/expand.tsv
+# so run.sh reads it:
+#   script   the input, with \n \t \\ and \0ddd escapes (run.sh's printf %b)
+#   witness  a short note for a reader; run.sh does not read it
+#   stdout   the bytes plan9port's rc -c prints, pasted from a run, or -
+#            (EMPTY is the empty output; a tab-separated empty field does
+#            not survive sh's IFS splitting)
+#   exit     its Unix exit status, or nonzero (a rejection), or -
+#
+# These rows exercise the execution and process shapes 11-10 implements:
+# a pipeline and its status, `&&`/`||`/`!`, `if not`, a subshell's
+# isolation, a background command's `$apid`, a fd dup redirection, a
+# backquote's split, `exec`, a function call, a for loop and a switch.
+# `$status` on plan9port is a Unix code, but a pipeline's is "|"-joined
+# and the shapes below read it only where plan9port prints the same
+# bytes the donor's `concstatus` builds (an empty left and right side).
+#
+# `<>` is not a row here: plan9port's rc rejects it (`token ';': syntax
+# error`), so it is host-pinned (interp's `push_redir`) only.  So are the
+# wait-pid table, `/fd/N`'s descriptor lifetime and the `RFNOTEG` flag,
+# which plan9port has no observable for; the summary says so.
+#
+# script	witness	stdout	exit
+echo hi | cat\n	a pipeline's output	hi\n	0
+echo a | cat; echo $status\n	concstatus of two empty statuses	a\n|\n	0
+true && echo yes\n	&& on a true status	yes\n	0
+false || echo yes\n	|| on a false status	yes\n	0
+! ~ a a; echo $status\n	! negates a true status	false\n	0
+if(! ~ a a) echo no; if not echo yes\n	if not runs after a false if	yes\n	0
+x=1; @ { x=2 }; echo $x\n	a subshell's assignment is its own	1\n	0
+sleep 0 & echo $#apid; wait\n	& sets $apid	1\n	0
+echo err >[1=2]; echo done\n	a dup redirection sends stdout to stderr	done\n	0
+x=`{echo a b}; echo $#x $x(1)\n	a backquote splits into words	2 a\n	0
+exec echo done\n	exec replaces the shell	done\n	0
+fn f { echo hi }; f\n	a function runs in this process	hi\n	0
+for(i in a b) echo $i\n	the loop list is expanded and run	a\nb\n	0
+switch(b){case a; echo no; case *; echo def}\n	a switch takes its first matching case	def\n	0
