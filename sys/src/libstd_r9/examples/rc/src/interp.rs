@@ -47,42 +47,138 @@ pub const NSTATUS: usize = 128;
 /// `Creat`'s mode (`plan9.c:587-590`): `0666`, as Plan 9 has no umask.
 pub const CREAT_MODE: u32 = 0o666;
 
-/// The option letters the interpreter reads (the donor's `flag[]`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The option letters the interpreter reads (the donor's `flag[]`,
+/// `rc.h:150`): every letter `ARGBEGIN` accepts, plus the letters a script
+/// may set with the `flag` builtin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Flags {
+    /// `-d`: debug (the donor accepts it; no behaviour).
+    pub d: bool,
     /// `-e`: exit on a false status after a simple command or subshell.
     pub e: bool,
-    /// `-x`: print each command's words to fd 2 before running it.
-    pub x: bool,
     /// `-i`: interactive; an error returns to the loop instead of exiting.
     pub i: bool,
+    /// `-l`: a login shell; `rcmain` dots `$home/lib/profile`.
+    pub l: bool,
+    /// `-p`: privileged; `rcmain` sets `path=/bin`.
+    pub p: bool,
+    /// `-r`: print a step line per executed statement.
+    pub r: bool,
     /// `-s`: print the status after each line.
     pub s: bool,
-    /// `-v`: echo input lines.
+    /// `-v`: echo input lines after two dot commands.
     pub v: bool,
+    /// `-x`: print each command's words to fd 2 before running it.
+    pub x: bool,
+    /// `-I`: clear `-i`, even on a terminal.
+    pub big_i: bool,
+    /// `-V`: echo every input line.
+    pub big_v: bool,
+    /// `-c`: a command string was given (its value is `$cflag`).
+    pub c: bool,
+    /// `-m`: a startup script was named.
+    pub m: bool,
+    /// Any other letter a script sets through `flag` (the donor's
+    /// `flag[NFLAG]` is indexed by the byte).
+    pub others: [bool; 128],
 }
 
-/// A function pointer a builtin table installs (11-11): it answers
-/// whether it handled the command, whose words include the name.
-pub type BuiltinHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> bool;
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            d: false,
+            e: false,
+            i: false,
+            l: false,
+            p: false,
+            r: false,
+            s: false,
+            v: false,
+            x: false,
+            big_i: false,
+            big_v: false,
+            c: false,
+            m: false,
+            others: [false; 128],
+        }
+    }
+}
+
+impl Flags {
+    /// The donor's `flag[letter]` truth test.
+    pub fn letter(&self, letter: u8) -> bool {
+        match letter {
+            b'd' => self.d,
+            b'e' => self.e,
+            b'i' => self.i,
+            b'l' => self.l,
+            b'p' => self.p,
+            b'r' => self.r,
+            b's' => self.s,
+            b'v' => self.v,
+            b'x' => self.x,
+            b'I' => self.big_i,
+            b'V' => self.big_v,
+            b'c' => self.c,
+            b'm' => self.m,
+            other => self.others.get(other as usize).copied().unwrap_or(false),
+        }
+    }
+
+    /// The donor's `flag[letter] = flagset` / `= 0`.
+    pub fn set_letter(&mut self, letter: u8, on: bool) {
+        match letter {
+            b'd' => self.d = on,
+            b'e' => self.e = on,
+            b'i' => self.i = on,
+            b'l' => self.l = on,
+            b'p' => self.p = on,
+            b'r' => self.r = on,
+            b's' => self.s = on,
+            b'v' => self.v = on,
+            b'x' => self.x = on,
+            b'I' => self.big_i = on,
+            b'V' => self.big_v = on,
+            b'c' => self.c = on,
+            b'm' => self.m = on,
+            other => {
+                if let Some(slot) = self.others.get_mut(other as usize) {
+                    *slot = on;
+                }
+            }
+        }
+    }
+}
+
+/// A function pointer a builtin table installs (11-11): `None` when the
+/// command is not a builtin; otherwise the flow it produced (the eleven
+/// builtins are one table, `exec` and `wait` included).
+pub type BuiltinHook<S, V> =
+    for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> Option<Flow>;
 
 /// A function pointer the trap module installs (11-11): the donor's
-/// `dotrap`, run after each statement while a trap is pending.
-pub type DotrapHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>);
+/// `dotrap`, run after each statement; `Stop` unwinds to the interactive
+/// loop (`Xreturn`).
+pub type DotrapHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>) -> Flow;
+
+/// A function pointer `env.rs` installs (11-11): the donor's `Updenv`,
+/// run before every exec and at exit.
+pub type UpdenvHook<S, V> = for<'a, 'b> fn(&'a mut S, &'a mut V);
 
 /// What the shell hands the interpreter beyond the process and the store:
 /// the modules 11-11 installs.
 pub struct Hooks<S: Sys, V: Vars> {
-    /// The builtin table (11-11); `exec` and `wait` are the
-    /// interpreter's own.
+    /// The builtin table (11-11).
     pub builtin: Option<BuiltinHook<S, V>>,
     /// `dotrap` (11-11).
     pub dotrap: Option<DotrapHook<S, V>>,
+    /// `Updenv` (11-11).
+    pub updenv: Option<UpdenvHook<S, V>>,
 }
 
 impl<S: Sys, V: Vars> Default for Hooks<S, V> {
     fn default() -> Self {
-        Self { builtin: None, dotrap: None }
+        Self { builtin: None, dotrap: None, updenv: None }
     }
 }
 
@@ -96,6 +192,12 @@ impl<S: Sys, V: Vars> Hooks<S, V> {
     /// The trap module's hook.
     pub fn with_dotrap(mut self, hook: DotrapHook<S, V>) -> Self {
         self.dotrap = Some(hook);
+        self
+    }
+
+    /// The environment's `Updenv`.
+    pub fn with_updenv(mut self, hook: UpdenvHook<S, V>) -> Self {
+        self.updenv = Some(hook);
         self
     }
 }
@@ -132,8 +234,6 @@ pub struct State<V: Vars> {
     recorded: Vec<(u32, Vec<u8>)>,
     /// The here files, by the parser's handle (`here.c`).
     heres: Vec<Vec<u8>>,
-    /// `ntrap != 0`: `dotrap` runs after each statement.
-    traps_pending: bool,
     /// `sigexit` has run (`Xexit`'s `beenhere`).
     exited: bool,
 }
@@ -153,7 +253,6 @@ impl<V: Vars> State<V> {
             waitpids: Vec::new(),
             recorded: Vec::new(),
             heres: Vec::new(),
-            traps_pending: false,
             exited: false,
         }
     }
@@ -161,11 +260,6 @@ impl<V: Vars> State<V> {
     /// The here files the parser collected, by handle (`here.rs`).
     pub fn set_heres(&mut self, names: Vec<Vec<u8>>) {
         self.heres = names;
-    }
-
-    /// Whether a trap is pending (`ntrap != 0`).
-    pub fn set_traps_pending(&mut self, pending: bool) {
-        self.traps_pending = pending;
     }
 }
 
@@ -207,6 +301,43 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         &mut self.state.vars
     }
 
+    /// The option letters (`flag[]`).
+    pub fn flags(&self) -> &Flags {
+        &self.state.flags
+    }
+
+    /// The option letters, mutably (the `flag` builtin).
+    pub fn flags_mut(&mut self) -> &mut Flags {
+        &mut self.state.flags
+    }
+
+    /// `runq->iflag`: this run is interactive.
+    pub fn iflag(&self) -> bool {
+        self.state.iflag
+    }
+
+    /// Set `runq->iflag` for a dot script's duration.
+    pub fn set_iflag(&mut self, iflag: bool) {
+        self.state.iflag = iflag;
+    }
+
+    /// `getpid()` at startup (`mypid`).
+    pub fn mypid(&self) -> u32 {
+        self.state.mypid
+    }
+
+    /// `eflagok`: the next simple command's `-e` is live.
+    pub fn set_eflag_ok(&mut self, ok: bool) {
+        self.state.eflag_ok = ok;
+    }
+
+    /// The donor's `Updenv` hook, run before every exec and at exit.
+    pub fn updenv(&mut self) {
+        if let Some(hook) = self.hooks.updenv {
+            hook(self.sys, &mut self.state.vars);
+        }
+    }
+
     /// `$status` as bytes (a one-word list; empty is true).
     pub fn status(&self) -> Vec<u8> {
         self.state.vars.get(b"status").into_iter().next().unwrap_or_default()
@@ -234,9 +365,42 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// stopped the run (an error, `-e` or `exit`'s usual unwind).
     pub fn run_lines(&mut self, lines: &[Vec<Ast>]) {
         for line in lines {
+            if self.state.flags.s && !self.true_status() {
+                let mut out = b"status=".to_vec();
+                out.extend_from_slice(&join_words(&self.state.vars.get(b"status")));
+                out.push(b'\n');
+                write_all(self.sys, STDERR, &out);
+            }
             let flow = self.execute_sequence(line, false);
             if flow == Flow::Stop && !self.state.iflag {
                 return;
+            }
+        }
+    }
+
+    /// Run a text as rc input (`execcmds`, `simple.c:305-318`): parse a
+    /// line, run it, and go on to the next; a syntax error is the line's
+    /// diagnostic and `$status`, never the whole run's.
+    pub fn eval_text(&mut self, text: &[u8]) -> Flow {
+        let mut bytes = text.to_vec();
+        if bytes.last() != Some(&b'\n') {
+            bytes.push(b'\n');
+        }
+        let mut parser = crate::parse::Parser::new(crate::lex::Bytes::new(&bytes));
+        loop {
+            match parser.line() {
+                Ok(Some(line)) => {
+                    let flow = self.execute_sequence(&line, false);
+                    if flow == Flow::Stop && !self.state.iflag {
+                        return Flow::Stop;
+                    }
+                }
+                Ok(None) => return Flow::Ok,
+                Err(error) => {
+                    let text = error.text(None, self.state.iflag);
+                    write_all(self.sys, STDERR, &text);
+                    self.set_status(error.message().as_bytes());
+                }
             }
         }
     }
@@ -256,7 +420,8 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// `Xexit` (`exec.c:348-369`): run `sigexit` once when defined, then
-    /// `exits(2)` with `$status`.
+    /// `exits(2)` with `$status`.  The environment is written first, as
+    /// the donor's `Exit` calls `Updenv` (`plan9.c:604-610`).
     pub fn exit(&mut self) -> ! {
         if self.state.mypid == self.sys.getpid() && !self.state.exited {
             if let Some(body) = self.state.vars.function(b"sigexit").cloned() {
@@ -266,6 +431,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
                 let _ = self.call_function(body, star);
             }
         }
+        self.updenv();
         let status = self.status();
         self.sys.exits(&status)
     }
@@ -389,9 +555,9 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             if flow == Flow::Stop {
                 return Flow::Stop;
             }
-            if self.state.traps_pending {
-                if let Some(hook) = self.hooks.dotrap {
-                    hook(self);
+            if let Some(hook) = self.hooks.dotrap {
+                if hook(self) == Flow::Stop {
+                    return Flow::Stop;
                 }
             }
         }
@@ -399,6 +565,11 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     fn execute(&mut self, cmd: &Ast, exit_next: bool) -> Flow {
+        if self.state.flags.r && !matches!(cmd, Ast::Empty) {
+            let mut line = crate::ast::print(cmd);
+            line.push(b'\n');
+            write_all(self.sys, STDERR, &line);
+        }
         match cmd {
             Ast::Empty => Flow::Ok,
             Ast::Simple { words, redirs } => self.simple(words, redirs, exit_next),
@@ -473,8 +644,9 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         Flow::Ok
     }
 
-    /// The donor's order: a function, then `builtin`, then the table,
-    /// then the exit-next shortcut, then fork and wait.
+    /// The donor's order: a function, then `builtin`, then the table
+    /// (11-11's `exec` and `wait` included), then the exit-next
+    /// shortcut, then fork and wait.
     fn dispatch(&mut self, argv: &mut Vec<Vec<u8>>, exit_next: bool) -> Flow {
         if let Some(body) = self.state.vars.function(&argv[0]).cloned() {
             let star = argv[1..].to_vec();
@@ -489,21 +661,18 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             }
             start = 1;
         }
-        match argv[start].as_slice() {
-            b"exec" => return self.exec_builtin(&argv[start + 1..]),
-            b"wait" => return self.wait_builtin(&argv[start + 1..]),
-            _ => {}
-        }
         if let Some(hook) = self.hooks.builtin {
-            if hook(self, &argv[start..]) {
-                return Flow::Ok;
+            if let Some(flow) = hook(self, &argv[start..]) {
+                return flow;
             }
         }
         if exit_next {
             apply_frames(&mut *self.sys, &self.state.frames);
+            self.updenv();
             exec_search(&mut *self.sys, self.state, argv);
             self.exit();
         }
+        self.updenv(); // necessary so changes don't go out again
         let child = Child::Exec { argv: argv.clone(), redirs: self.state.frames.clone() };
         match self.fork(child) {
             Ok(pid) => {
@@ -522,19 +691,20 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// this process, then replace it.  A failed exec only prints — the
     /// donor's `exec` returns to the next command; `Xsimple`'s exit-next
     /// path is the one that ends the shell.
-    fn exec_builtin(&mut self, words: &[Vec<u8>]) -> Flow {
+    pub fn exec_builtin(&mut self, words: &[Vec<u8>]) -> Flow {
         if words.is_empty() {
             self.error1(b"empty argument list");
             return Flow::Stop;
         }
         let argv = words.to_vec();
         apply_frames(&mut *self.sys, &self.state.frames);
+        self.updenv();
         exec_search(&mut *self.sys, self.state, &argv);
         Flow::Ok
     }
 
     /// `wait` (`execwait`, `simple.c:531-545`).
-    fn wait_builtin(&mut self, words: &[Vec<u8>]) -> Flow {
+    pub fn wait_builtin(&mut self, words: &[Vec<u8>]) -> Flow {
         match words.len() {
             0 => self.wait_any(),
             1 => match parse_pid(&words[0]) {
@@ -1035,8 +1205,8 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
 
     // ----- diagnostics -----
 
-    /// `Xerror1` (`exec.c:1020-1033`) without the `errstr`.
-    fn error1(&mut self, message: &[u8]) {
+    /// `Xerror1` (`exec.c:1024-1032`) without the `errstr`.
+    pub fn error1(&mut self, message: &[u8]) {
         let mut line = b"rc: ".to_vec();
         line.extend_from_slice(message);
         line.push(b'\n');
@@ -1045,7 +1215,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// `Xerror`: the message and the kernel's reason.
-    fn error(&mut self, message: &[u8]) {
+    pub fn error(&mut self, message: &[u8]) {
         let reason = self.sys.errstr();
         let mut line = b"rc: ".to_vec();
         line.extend_from_slice(message);
@@ -1057,7 +1227,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 
     /// `pfmt(err, "%s: ", name); Xerror("can't open")`.
-    fn error_named(&mut self, name: &[u8], message: &[u8]) {
+    pub fn error_named(&mut self, name: &[u8], message: &[u8]) {
         let reason = self.sys.errstr();
         let mut line = name.to_vec();
         line.extend_from_slice(b": ");
@@ -1067,6 +1237,14 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         line.push(b'\n');
         write_all(self.sys, STDERR, &line);
         self.set_status(b"error");
+    }
+
+    /// A trap body's run (`dotrap`, `trap.c:18-25`): the caller's
+    /// redirection stack is dropped and `$*` is a copy, as the donor's
+    /// new thread does.
+    pub fn run_trap_body(&mut self, body: Ast, star: Vec<Vec<u8>>) -> Flow {
+        self.state.frames.clear();
+        self.call_function(body, star)
     }
 
     fn expand_error(&mut self, error: &io::Error) {
@@ -1250,6 +1428,9 @@ pub fn run_child<S: Sys, V: Vars>(
             let reason = exec_search(sys, &*state, &argv);
             let mut status = b"can't exec: ".to_vec();
             status.extend_from_slice(&reason);
+            if let Some(hook) = hooks.updenv {
+                hook(sys, &mut state.vars);
+            }
             sys.exits(&status)
         }
         Child::Run { body, redirs, noteg } => {
@@ -1262,6 +1443,9 @@ pub fn run_child<S: Sys, V: Vars>(
                 let _ = interp.execute(&body, true);
                 interp.status()
             };
+            if let Some(hook) = hooks.updenv {
+                hook(sys, &mut state.vars);
+            }
             sys.exits(&status)
         }
     }

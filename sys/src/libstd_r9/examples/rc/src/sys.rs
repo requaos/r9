@@ -44,10 +44,26 @@ pub const STDOUT: Fd = Fd(1);
 /// The standard error; the donor's `err` (`openfd(2)`).
 pub const STDERR: Fd = Fd(2);
 
+/// `RFNAMEG` (`rfork(2)`): the child gets a new name space.
+pub const RFNAMEG: u32 = 0x0001;
+/// `RFENVG` (`rfork(2)`): the child gets a new environment group.
+pub const RFENVG: u32 = 0x0002;
+/// `RFFDG` (`rfork(2)`): the child gets a copy of the descriptor table.
+pub const RFFDG: u32 = 0x0004;
 /// `RFNOTEG` (`rfork(2)`): the calling process leaves its note group.
-/// The number is the kernel's (`port/src/rfork.rs`); the core carries it
-/// so a [`Child`] says "own note group" without naming the shell's API.
-pub const RFNOTEG: u32 = 0x0004;
+/// The numbers are the kernel's (`port/src/rfork.rs`); the core carries
+/// them so a [`Child`] says "own note group" without naming the shell's
+/// API, and the `rfork` builtin maps its letters to the same bits.
+pub const RFNOTEG: u32 = 0x0008;
+/// `RFCNAMEG` (`rfork(2)`): a new, empty name space.
+pub const RFCNAMEG: u32 = 0x0400;
+/// `RFCENVG` (`rfork(2)`): a new, empty environment group.
+pub const RFCENVG: u32 = 0x0800;
+/// `RFCFDG` (`rfork(2)`): a new, empty descriptor table.
+pub const RFCFDG: u32 = 0x1000;
+/// `RFNOMNT` (`rfork(2)`): defined by Harvey, not implemented by r9; the
+/// `rfork` builtin refuses `m` by name rather than call it.
+pub const RFNOMNT: u32 = 0x4000;
 
 /// `DMDIR` (`stat(5)`): the mode's directory bit.
 pub const DMDIR: u32 = 0x8000_0000;
@@ -214,6 +230,13 @@ pub trait Sys {
 
     /// `fd2path(fd)` (`Isatty`, `plan9.c:624-638`; and `9P`'s own).
     fn fd2path(&mut self, fd: Fd) -> io::Result<Vec<u8>>;
+
+    /// Whether `fd` is a terminal, for `Isatty` when `fd2path` answers
+    /// `Unsupported` (r9 has no public `fd2path` seam; the shell answers
+    /// with `std::io::IsTerminal`).
+    fn is_terminal(&mut self, _fd: Fd) -> bool {
+        false
+    }
 
     /// The variables of `/env`: names and their raw (NUL-separated)
     /// values, `fn#` entries included (`Vinit`, `plan9.c:128-180`).

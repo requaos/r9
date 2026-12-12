@@ -17,7 +17,7 @@
 //! | `word` and `glob` (11-09) | `exec.c`'s expansion (`Xs`, `Xdol`, `Xcount`, `Xsub`, `Xconc`) and `glob.c` |
 //! | `here` (11-09) | `here.c` — `<<` bodies read at compile time |
 //! | `interp` (11-10) | `exec.c`, `havefork.c` and `simple.c` — the control flow and the process shapes |
-//! | `builtins`, `env`, `trap` (11-11) | `plan9.c`, `simple.c`, `trap.c` and `var.c` |
+//! | `builtins`, `env`, `trap`, `startup` (11-11) | `plan9.c`, `simple.c`, `trap.c` and `var.c` |
 //! | `sys` (11-10) | the trait that replaces the donor's `unix.c`/`plan9.c` halves |
 //!
 //! The token model in [`token`](crate::token) is `syn.y`'s terminal set;
@@ -28,11 +28,18 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod builtins;
+pub mod env;
 pub mod glob;
 pub mod here;
 pub mod interp;
 pub mod lex;
 pub mod parse;
+pub mod startup;
 pub mod sys;
 pub mod token;
+pub mod trap;
 pub mod word;
+
+#[cfg(test)]
+pub(crate) mod harness;

@@ -449,12 +449,12 @@ fn fn_with_no_body_removes_the_function() {
 
 #[test]
 fn builtin_bypasses_a_function() {
-    fn hook<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> bool {
+    fn hook<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Option<Flow> {
         if words[0] == b"f" {
             interp.set_status(b"the builtin");
-            return true;
+            return Some(Flow::Ok);
         }
-        false
+        None
     }
     let log = Rc::new(RefCell::new(Log::new()));
     let mut sys = Mock { log: log.clone() };
@@ -541,17 +541,17 @@ fn x_flag_prints_the_words_to_fd_two() {
 }
 
 #[test]
-fn dotrap_runs_after_each_statement_when_a_trap_is_pending() {
+fn dotrap_runs_after_each_statement() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    fn hook<S: Sys, V: Vars>(_interp: &mut Interp<'_, S, V>) {
+    fn hook<S: Sys, V: Vars>(_interp: &mut Interp<'_, S, V>) -> Flow {
         CALLS.fetch_add(1, Ordering::SeqCst);
+        Flow::Ok
     }
     let log = Rc::new(RefCell::new(Log::new()));
     let mut sys = Mock { log: log.clone() };
     let mut state = State::new(store_default());
     state.mypid = 1000;
-    state.set_traps_pending(true);
     let hooks = Hooks::default().with_dotrap(hook);
     let lines = parse("echo a; echo b");
     let mut interp = Interp::new(&mut sys, &mut state, &hooks);
@@ -861,9 +861,9 @@ fn a_pipefd_pushes_the_fd_word_and_keeps_the_descriptor() {
 
 #[test]
 fn wait_drains_any_child_and_wait_pid_records_the_others() {
-    fn hook<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> bool {
+    fn hook<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Option<Flow> {
         if words[0] != b"wait" {
-            return false;
+            return None;
         }
         match words.len() {
             1 => interp.wait_any(),
@@ -873,7 +873,7 @@ fn wait_drains_any_child_and_wait_pid_records_the_others() {
             }
             _ => panic!("usage"),
         }
-        true
+        Some(Flow::Ok)
     }
     let log = Rc::new(RefCell::new(Log::new()));
     let mut sys = Mock { log: log.clone() };
