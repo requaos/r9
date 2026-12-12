@@ -65,6 +65,8 @@ The rc slices: `11-07` reader/tokens/lexer + cmdlib byte twins; `11-08` AST/prin
 | x86_64 smoke, std-suite, tier1, services | CI `ubuntu-latest` or your Linux host | **pending at landing** (x86_64-linux-only apps; the cpurc ladder expected `PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE`, zero `cpurc: FAIL`) |
 | **the golden gate** `nix develop -c cargo xtask gate --arch x86-64` | **your Linux host alone** (KVM + drawterm + rio) | **pending at landing** — `GATE-VENUE not-linux` here; at landing it assembles image:cpu with all six Rust tools, boots q35, reaches rio, and checks `--serial-check 'whatis sigexit=sigexit: not found'` and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. Record `GATE PASS quick x86_64 run=…`. A `% ` prompt is not a substitute |
 
+**Rebased-tree re-run (2026-12-12, `main` `b50e76b3`):** `cargo xtask check` rc=0, the xtask tests and `test-user` green; `boot-r9-smoke` ALL STAGES PASS; `boot-r9-std-a64` ALL STAGES PASS with the 06-02 QEMU shim (plain red only on the host-load timing test); `boot-r9-std-suite-a64` 29 of 29 with the here-document leg; `boot-r9-swap` ALL STAGES PASS after the gate expectations followed main's new `#c/swap` refusal (`swap: backing channel must be raw …`). The x86_64 and golden legs below remain pending.
+
 **CLI-07's per-swap golden requirement is satisfied at landing by your Linux host run.** Every swap commit recorded `pending at landing: golden`; the landing pass is where the golden gate turns green for them, and this stop cannot be answered "land" while it is pending.
 
 ## 6. The branch

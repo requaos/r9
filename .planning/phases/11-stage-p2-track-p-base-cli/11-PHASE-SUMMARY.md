@@ -142,6 +142,17 @@ The aarch64 legs are this host's (`darwin arm64`, HVF; `vir`t gicv3; 1 GiB; smp 
 
 `boot-r9-std-a64`'s plain invocation failed three times at `timetest: FAIL instant-advances`: the shortest of five 100 ms sleeps measured 139.4, 150.1 and 149.4 ms against the test's 30 ms tolerance, while three parallel Phase 12 worktrees were compiling on this host (load average ~30; QEMU's vCPU threads not scheduled promptly). The 06-02 record already names this host's behaviour and its remedy — a QEMU latency tier, `( sleep 1; taskpolicy -t 4 -l 4 -p $$ ) & exec qemu-system-aarch64 "$@"` via `R9_QEMU` — with no gate, test or tolerance changed. With it the shortest readings are 115.8 and 113.6 ms and the gate passes twice. The plain `nix run` remains the invocation on a quiet host or CI; the shim is a venue workaround, kept in `target/11-13/qemu-boost.sh` (not committed), and is recorded here rather than hidden.
 
+### The rebased-tree re-run (2026-12-12)
+
+The branch was rebased onto `main` `b50e76b3` at the owner's word. On that tree, here:
+
+- `cargo xtask check` rc=0; `cargo test -p xtask` 206+1+93+8+7+7+10+3 passed; `cargo xtask test-user` rc=0 (25 cores).
+- `nix run .#boot-r9-smoke` — **ALL STAGES PASS** with the Rust `rc` and `clitest` 16 checks, DEL and the 640-fork sweep.
+- `nix run .#boot-r9-std-a64` — **ALL STAGES PASS** with the 06-02 QEMU latency shim; the plain run is red only on `timetest` under this host's load, as recorded above.
+- `nix run .#boot-r9-std-suite-a64` — **29 of 29** binaries held; the here-document leg green.
+- `nix run .#boot-r9-swap` — the first run exposed a main-surface mismatch: main's `#c/swap` now refuses a non-raw channel with `swap: backing channel must be raw #S or dedicated #M ring`, while both swap gates still expected `swap: no block device`. The two expectations were updated to the current prefix (`fix(gates): follow #c/swap's current raw-channel refusal`) and the gate re-ran **ALL STAGES PASS** (boot/palloc/zram, the fd refusal, 1.4x swapstress, aliases, OOM, bigblock 2 MiB, the ELF refusals).
+- The x86_64 smoke/std-suite/tier1/services legs and the golden gate remain **pending at landing** on the owner's Linux/CI venue.
+
 ### Host legs on the tip
 
 | command | result |
