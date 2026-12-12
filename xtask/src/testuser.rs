@@ -33,12 +33,13 @@ use crate::Result;
 pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 
 /// The crates whose pure core the leg tests, one command each.
-pub const USER_CORES: &[&str] = &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl"];
+pub const USER_CORES: &[&str] =
+    &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl", "roadssrv"];
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
 /// libraries (`cmdlib`, `r9-9p`) have none, and r9-only shells (`factotum`,
 /// which uses `std::os::r9`) build for r9 via `cargo xtask std`.
-pub const USER_SHELLS: &[&str] = &["rhello", "wc", "domctl"];
+pub const USER_SHELLS: &[&str] = &["rhello", "wc", "domctl", "roadssrv"];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
@@ -333,8 +334,11 @@ mod tests {
     /// factotum's core, where the tree keeps them.
     #[test]
     fn testuser_lists_the_pilots() {
-        assert_eq!(USER_CORES, &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl"][..]);
-        assert_eq!(USER_SHELLS, &["rhello", "wc", "domctl"][..]);
+        assert_eq!(
+            USER_CORES,
+            &["cmdlib", "rhello", "wc", "r9-9p", "factotum", "domctl", "roadssrv"][..]
+        );
+        assert_eq!(USER_SHELLS, &["rhello", "wc", "domctl", "roadssrv"][..]);
         assert_eq!(EXAMPLES, "sys/src/libstd_r9/examples");
         assert_eq!(target_dir(Path::new("/w")), PathBuf::from("/w/target/test-user"));
     }
