@@ -1,14 +1,13 @@
 # Plan 06-11 — union mounts, healthy replicas, the ring and Owner Stop 2
 
-**Status (2026-12-12).**  The Wave 2 live items are landed and verified:
-the union coordinator is wired into `namec`, the sealed transport rebind
-swaps a fresh Noise session and resumes `Treclaim`/`Tstream`, the
-per-connection ring node has a live kernel consumer, and the `-smp 2`
-gate exercises the healthy-replica bitmap and ring mapping.  `DIST-06`,
-`DIST-08` and `DIST-12` stay **unticked only for the Owner Stop 2
-approval**, not for a missing host/live item; the two residuals are named
-at the end.  This is the pause required by the plan
-(`autonomous: false`).
+**Status (2026-12-12).**  Complete.  The union coordinator is wired into
+`namec`, the sealed transport rebind swaps a fresh Noise session and
+resumes `Treclaim`/`Tstream`, the per-connection ring node has a live
+kernel consumer, and the `-smp 2` gate exercises the healthy-replica
+bitmap and ring mapping.  The owner approved the Wave 2 diff and the
+push and cleared Owner Stop 2; `DIST-06`, `DIST-08` and `DIST-12` are
+ticked.  The authenticated UDP endpoint update is scheduled as the
+pre-start gate for 06-13.
 
 ## Landed
 
@@ -130,14 +129,9 @@ replays the rest of the buffer from the committed cursor.
 | `boot-r9-smp-stress` (`-smp 2`, health + ring, twice) | **PASS** |
 | `06-WAVE-2-PORT-DIFF.patch` | 32 files under `port/src/` |
 
-## Residuals (not blocking the stop)
+## Residual
 
-- **Authenticated UDP endpoint roaming:** the `#m/ctl rebind` path swaps
-  a TCP transport; the `MeshRouteHeader` Stage-1 + Stage-2 MAC update
-  for a new source `(ip, port)` is not exercised because the mesh
-  transport in this era is TCP.  The TCP rebind + `Treclaim` + `Tstream`
-  resume are live.
-- **Live soft-mount deadline:** `UnionProbe` reports `TimedOut` and the
-  coordinator degrades/bypasses a soft layer (host-pinned), but the
-  kernel `ChainProbe` walks synchronously; a wedged remote walk is
-  bounded by the mount's read deadline rather than a per-probe timer.
+- **Authenticated UDP endpoint roaming:** the TCP rebind + `Treclaim` +
+  `Tstream` resume are live; the `MeshRouteHeader` Stage-1 + Stage-2 MAC
+  source-endpoint update is the **pre-start gate for 06-13**.
+- The per-probe soft-mount deadline landed in `ae9fe390`; closed.

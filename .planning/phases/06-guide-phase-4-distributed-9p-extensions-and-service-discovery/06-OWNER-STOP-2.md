@@ -1,6 +1,7 @@
 # Phase 6 — Owner Stop 2 (Wave 2)
 
-**Date:** 2026-12-12.  **Scope:** plans 06-09, 06-10, 06-11.
+**Date:** 2026-12-12.  **Status: CLEARED by the owner (decision 1).**
+**Scope:** plans 06-09, 06-10, 06-11.
 
 **Read this with:** `06-WAVE-2-PORT-DIFF.patch` (`git diff
 12bc766d..HEAD -- port/src/`, 32 files) and `06-11-SUMMARY.md`.
@@ -31,25 +32,22 @@
   and both kernel builds rc=0; fixed and stream L2 gates pass; the
   `-smp 2` `boot-r9-smp-stress` gate (with health + ring) passes twice.
 
-## Residuals (named, not hidden)
+## Residuals
 
 - Authenticated UDP `MeshRouteHeader` endpoint roaming: the TCP rebind
-  path is live, but this era's mesh transport is TCP, so the Stage-1 +
-  Stage-2 MAC source-endpoint update is not exercised.
-- A per-probe soft-mount deadline: the coordinator degrades and bypasses
-  on `TimedOut` (host-pinned); the kernel `ChainProbe` is synchronous and
-  bounded by the mount read deadline.
+  path is live; the Stage-1 + Stage-2 MAC source-endpoint update is a
+  **pre-start gate for 06-13**.
+- The per-probe soft-mount deadline landed in `ae9fe390`
+  (`SOFT_PROBE_DEADLINE_MS`, bounded `devmnt` walks, cached-route
+  failover); this residual is closed.
 
 `DIST-06`, `DIST-08` and `DIST-12` are deliberately **not ticked** until
 the owner clears this stop.
 
-## Decision requested
+## Owner decision
 
-1. **Clear Owner Stop 2 and start Wave 3** (`06-12` discovery) — the
-   live 06-11 items are green; the two residuals are recorded above.
-2. **Keep the stop open** and direct changes to the Wave 2 diff or to
-   either residual first.
-3. **Review the Wave 2 diff** (`06-WAVE-2-PORT-DIFF.patch`) before
-   deciding.
-
-No push or Wave 3 work starts until the owner answers.
+The owner approved the Wave 2 diff and the push, cleared Owner Stop 2,
+and directed Wave 3 to start with `06-12`.  The fd-based rebind surface
+(`/dev/mnt/ctl rebind <node_id> <new_fd>`) is scheduled at the start of
+`06-13`, and authenticated UDP endpoint roaming must complete before
+`06-13` starts.  `DIST-06`, `DIST-08` and `DIST-12` are ticked.
