@@ -105,23 +105,22 @@ coverage:
     requirement: CLI-05
     verification:
       - kind: e2e
-        ref: "nix run .#boot-r9-smoke (darwin arm64, HVF/TCG) — the echo -n stage PASSES (r9echo1r9echo2 contiguous, no newline after r9echo1, fresh prompt); the PRE-EXISTING 640-fork sweep then wedges at 433-435 Rust echo execs — BLOCKED, owner decision needed"
-        status: fail
+        ref: "nix run .#boot-r9-smoke (darwin arm64, HVF) — the echo -n stage PASSES (r9echo1r9echo2 contiguous, no newline after r9echo1, fresh prompt); the 640-fork sweep that wedged at 433-435 Rust echo execs is green twice after 11-03a's devmnt tag-partition fix (640 spawn lines each run; `11-03a-SUMMARY.md`)"
+        status: pass
       - kind: e2e
         ref: "env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64 — x86_64 venue pending: CI/owner Linux (the flake defines the app only for x86_64-linux)"
         status: unknown
       - kind: e2e
         ref: "nix develop -c cargo xtask gate --arch x86-64 — pending at landing: golden (owner's Linux host only; no CI golden job)"
         status: unknown
-    human_judgment: true
-    rationale: "The new stage is proven; the gate as a whole is red on the pre-existing sweep, a kernel limiter this plan may not edit (D-11). The owner must rule a kernel fix or the sweep's venue/limitation before 11-13 can answer land."
+    human_judgment: false
 
 duration: 1h 20m
 completed: 2026-12-12
-status: blocked
+status: complete
 ---
 
-# Phase 11 Plan 03: echo — the second leaf swap, blocked at the sweep Summary
+# Phase 11 Plan 03: echo — the second leaf swap Summary
 
 **Plan 9's `echo` as a Rust pure core and thin r9 shell, its single-flag/join/newline/write-error rules pinned on the host, Harvey's echo removed from all 14 images in one commit, and `echo -n`'s partial line proven flushed at the console — with the swap's aarch64 gate blocked by a pre-existing kernel/mount limiter in the 640-fork sweep.**
 
@@ -200,7 +199,7 @@ The sweep (plan 09-03's exit sweep: `fn f` forks twice a level, 640 `echo spawn`
 - The page cache is not accumulating: a chunked diagnostic read `#c/swap` at 431 Rust echo execs and found `palloc.hash: entries=2858 droppable=2858 inserts=3769 insert_failures=0`, `palloc.pool clean=3 dirty=213754 active=3713` — the cache shares the echo image's pages across execs by `image_id`.
 - The relevant delta from 11-02's green sweep is the mounted binary's size: r9's root is the paqfs server, and exec of a devmnt binary stages the **whole file** eagerly through the 9P client (`syscall context`); the Rust echo is ~286 KB against Harvey echo's few KB, so 433 execs issue roughly 15,000 mount RPCs against roughly 2,000 before.
 
-`port/src`/kernel edits are forbidden by this plan's prohibition and the phase's standing rule 5 (D-11): the limiter is **recorded, not fixed**. The swap commit stands on the branch with this blocker named; 11-13 may not answer land while it is red. **Owner decision needed:** a kernel/paqfs fix as its own red-first plan, or an owner ruling on the sweep's venue/limitation.
+`port/src`/kernel edits are forbidden by this plan's prohibition and the phase's standing rule 5 (D-11): the limiter was **recorded, not fixed by this plan**. **RESOLVED 2026-12-12 by `11-03a` at the owner's word ("Fix the kernel limiter now"):** the wedge was a tag-space collision, not a paqfs or page-cache limit — `devmnt`'s client tag allocator wrapped at `NOTAG - 1` and issued `0x8000`, which `Mnt::route` queues as a server callback, so the 32,768th mount RPC waited forever. The allocator now wraps at `CLIENT_TAG_MAX = 0x7FFF` per the 06-03 partition; the 640-fork smoke sweep passed twice (640 `spawn` lines each) with the Rust echo. `11-03a-SUMMARY.md` and `11-KERNEL-TAG-DIFF.patch` carry the fix and the owner's approval.
 
 ## Files Created/Modified
 
@@ -222,7 +221,7 @@ The sweep (plan 09-03's exit sweep: `fn f` forks twice a level, 640 `echo spawn`
 
 1. **[Rule 1 — plan/donor contradiction] `echo -n -n`'s newline.** The plan's Task 1 and the research say it "yields the bytes `-n` and a newline"; Harvey's `echo.c` suppresses the newline whenever `argv[1]` is `-n`, and the must_haves' own rule is "a newline follows unless `-n`". The pin asserts `-n` with no newline (donor parity).
 2. **[Rule 1 — unobservable live assertion] the two-process echo -n line.** `echo -n r9echo1; echo r9echo2` can never produce `r9echo1r9echo2` contiguously on this kernel: the second process's page-in fault lines land between the two outputs (the retained capture shows `r9echo1fault: …`). The stage joins the tokens with rc's `^` in one `echo` instead; the flush proof is identical and stronger (the typed line cannot match the marker).
-3. **[Rule 4 / D-11 — blocker] the 640-fork sweep wedges under the Rust echo.** Recorded above; no kernel edit was made.
+3. **[Rule 4 / D-11 — blocker, resolved] the 640-fork sweep wedged under the Rust echo.** Recorded above; the owner approved `11-03a`'s one-file `devmnt` tag-partition fix on 2026-12-12, and the sweep is green twice.
 
 **Verification-scope note (not a code deviation): the auth and cpu reference runs used the session-only macOS `authdomain-gen` shim** 11-02 recorded (`R9_AUTHDOMAIN_GEN` is unset on the Mac devshell by design; the shim builds the store's donor sources with `encrypt` renamed `p9encrypt` — same algorithm, same bytes). Both images then matched their reference lists. The Linux venue remains authoritative.
 
