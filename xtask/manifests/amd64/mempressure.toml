@@ -97,10 +97,12 @@ from = "target/std/x86_64/rc.elf"
 replaces = "amd64/bin/rc"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
 [[file]]
 path = "/amd64/init"
-source = "harvey"
-from = "amd64/init"
+source = "rust"
+from = "target/std/x86_64/init.elf"
+replaces = "amd64/init"
 mode = "0755"
 
 [[dir]]
@@ -118,10 +120,12 @@ mode = "0755"
 [[dir]]
 path = "/boot"
 
+# Phase 12 (RETIRE-02): Harvey's boot replaced by the Rust one.
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/x86_64/out/boot"
+source = "rust"
+from = "target/std/x86_64/boot.elf"
+replaces = "build/x86_64/out/boot"
 mode = "0755"
 
 # Phase 12 (RETIRE-02): Harvey's paqfs replaced by the Rust server boot

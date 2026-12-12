@@ -636,10 +636,12 @@ from = "target/std/aarch64/wc.elf"
 replaces = "arm64/bin/wc"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
 [[file]]
 path = "/arm64/init"
-source = "harvey"
-from = "arm64/init"
+source = "rust"
+from = "target/std/aarch64/init.elf"
+replaces = "arm64/init"
 mode = "0755"
 
 [[dir]]
@@ -648,10 +650,12 @@ path = "/bin"
 [[dir]]
 path = "/boot"
 
+# Phase 12 (RETIRE-02): Harvey's boot/paqfs replaced by the Rust pair.
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/aarch64/out/boot"
+source = "rust"
+from = "target/std/aarch64/boot.elf"
+replaces = "build/aarch64/out/boot"
 mode = "0755"
 
 [[file]]
