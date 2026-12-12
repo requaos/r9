@@ -22,10 +22,10 @@
 //!   `mount: mount DIR: ERRSTR` with the status `mount`, or `-q`'s
 //!   silence;
 //! * without `-n` the donor calls `fauth(2)`, and r9 has no such syscall:
-//!   the tool reports the kernel's own auth-descriptor refusal —
-//!   `mount: auth fd unsupported this era (D-02)` — with the status
-//!   `mount`, or `-q`'s silence.  `-k`'s value is held for that call and
-//!   never printed, logged or otherwise used (CONTEXT D-08's dated note).
+//!   the tool reports the kernel's own auth-descriptor refusal, the one
+//!   recorded in [`AUTH_REFUSAL`] — with the status `mount`, or `-q`'s
+//!   silence.  `-k`'s value is held for that call and never printed,
+//!   logged or otherwise used (CONTEXT D-08's dated note).
 //!
 //! The names and the spec are bytes (`OsStr`): a command line that is
 //! not UTF-8 reaches the kernel unchanged and is said back as it came.
@@ -132,8 +132,71 @@ fn names<E: Write>(err: &mut E, prefix: &[u8], name: &OsStr, why: &str) {
 /// `mount` over a command line (its program's name left off): the options
 /// from `ARGBEGIN`, the two or three operands through `sys`, and the
 /// donor's status — which the shell exits with.
-pub fn run<S: Sys, E: Write>(_args: &[OsString], _sys: &mut S, _err: &mut E) -> Status {
-    unimplemented!("the core is written after its pins fail (11-06 RED)")
+pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Status {
+    let mut flags = Flags::default();
+    let mut quiet = false;
+    let mut noauth = false;
+    // The donor's `keyspec`: held for the authentication call and never
+    // printed (D-08's dated note).
+    let mut keyspec: Option<&[u8]> = None;
+    let mut parser = OsArgParser::new(args);
+    while let Some(letter) = parser.next_flag() {
+        match letter {
+            b'a' => flags.after = true,
+            b'b' => flags.before = true,
+            b'c' => flags.create = true,
+            b'C' => flags.cache = true,
+            b'k' => match parser.earg() {
+                Ok(value) => keyspec = Some(value),
+                Err(_) => return usage(err),
+            },
+            b'n' => noauth = true,
+            b'q' => quiet = true,
+            _ => return usage(err),
+        }
+    }
+    let operands = parser.operands();
+    let (service, dir, spec) = match operands {
+        [service, dir] => (service, dir, OsStr::new("")),
+        [service, dir, spec] => (service, dir, spec.as_os_str()),
+        _ => return usage(err),
+    };
+    if flags.after && flags.before {
+        return usage(err);
+    }
+    let opened = match sys.open_service(service) {
+        Ok(opened) => opened,
+        Err(why) => {
+            if quiet {
+                return Status::Ok;
+            }
+            names(err, b"mount: can't open ", service, &why);
+            return Status::Open;
+        }
+    };
+    if !noauth {
+        // The donor's `fauth(2)` has no r9 syscall this era: the kernel's
+        // own refusal is the recorded answer, and the key stays unused.
+        let _ = keyspec;
+        sys.close(opened);
+        if quiet {
+            return Status::Ok;
+        }
+        let _ = err.write_all(AUTH_REFUSAL.as_bytes());
+        return Status::Mount;
+    }
+    let mounted = sys.mount(&opened, dir, flags, spec);
+    sys.close(opened);
+    match mounted {
+        Ok(()) => Status::Ok,
+        Err(why) => {
+            if quiet {
+                return Status::Ok;
+            }
+            names(err, b"mount: mount ", dir, &why);
+            Status::Mount
+        }
+    }
 }
 
 #[cfg(test)]
@@ -276,17 +339,15 @@ mod tests {
 
         let mut sys = succeeding();
         assert_eq!(run(&["-n", "/srv/service", "/mnt", "proto=p9any"], &mut sys).0, Status::Ok);
-        assert_eq!(
-            sys.mounted,
-            [(b"/mnt".to_vec(), Flags::default(), b"proto=p9any".to_vec())]
-        );
+        assert_eq!(sys.mounted, [(b"/mnt".to_vec(), Flags::default(), b"proto=p9any".to_vec())]);
     }
 
     /// Anything but two or three operands is the usage, and the service
     /// is never opened.
     #[test]
     fn other_arities_are_the_usage() {
-        for args in [&[][..], &["/srv/service"][..], &["/srv/service", "/mnt", "spec", "fourth"][..]]
+        for args in
+            [&[][..], &["/srv/service"][..], &["/srv/service", "/mnt", "spec", "fourth"][..]]
         {
             let mut sys = succeeding();
             let (status, said) = run(args, &mut sys);

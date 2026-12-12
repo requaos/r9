@@ -78,19 +78,14 @@ pub const USER_CORES: &[&str] = &[
 ];
 
 /// Track M's Rust crates, each in the `tools/r9term/` workspace.
-pub const TRACK_M_CORES: &[&str] = &[
-    "r9term-proto",
-    "r9term-draw",
-    "r9term-vfs",
-    "r9term-android-ffi",
-];
+pub const TRACK_M_CORES: &[&str] =
+    &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"];
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
 /// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
 /// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
 /// r9 via `cargo xtask std`.
-pub const USER_SHELLS: &[&str] =
-    &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"];
+pub const USER_SHELLS: &[&str] = &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"];
 
 /// What one core's unit tests may take by the test harness's own clock,
 /// in seconds (compilation is not in it).
@@ -145,8 +140,7 @@ pub fn target_dir(workspace: &Path) -> PathBuf {
 /// The commands the leg runs (a pure function: no environment, no spawn):
 /// a core's tests, then its shell if it has one, a core at a time.
 pub fn command_specs(cargo: &Path, workspace: &Path) -> Vec<CommandSpec> {
-    let mut specs =
-        Vec::with_capacity(USER_CORES.len() + TRACK_M_CORES.len() + USER_SHELLS.len());
+    let mut specs = Vec::with_capacity(USER_CORES.len() + TRACK_M_CORES.len() + USER_SHELLS.len());
     let mut leg = |manifest: PathBuf, core: &'static str, args: &[&str], kind| {
         let mut args = args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
         args.extend([
@@ -404,7 +398,8 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO, LS, BIND, MOUNT].contains(core),
+                    ["cmdlib", "r9-9p", "factotum"].contains(core)
+                        || [CAT, ECHO, LS, BIND, MOUNT].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
@@ -434,10 +429,7 @@ mod tests {
                 "roadssrv"
             ][..]
         );
-        assert_eq!(
-            USER_SHELLS,
-            &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"][..]
-        );
+        assert_eq!(USER_SHELLS, &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"][..]);
         assert_eq!(
             TRACK_M_CORES,
             &["r9term-proto", "r9term-draw", "r9term-vfs", "r9term-android-ffi"][..]
