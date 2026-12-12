@@ -245,17 +245,37 @@ pub trait UnionResolver: Send + Sync {
         parent_qid: u64,
         name: &[u8],
         probe: &mut dyn UnionProbe,
-    ) -> Result<UnionRouteEntry, UnionError>;
-}
+    ) -> Result<UnionRouteEntry, UnionError> {
+        self.resolve_route_with_deadline(parent_qid, name, probe, 0)
+    }
 
-impl<S: TphtStore<4>> UnionResolver for UnionTable<S> {
-    fn resolve_route(
+    /// Resolve `(parent, name)` under a per-probe `deadline_ms`.
+    fn resolve_route_with_deadline(
         &self,
         parent_qid: u64,
         name: &[u8],
         probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<UnionRouteEntry, UnionError>;
+
+    /// Mark `layer` degraded and invalidate its cached routes, so a stale
+    /// route pointing at a silent soft peer misses on the next walk.
+    fn mark_degraded_and_invalidate(&self, layer: usize);
+}
+
+impl<S: TphtStore<4>> UnionResolver for UnionTable<S> {
+    fn resolve_route_with_deadline(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
     ) -> Result<UnionRouteEntry, UnionError> {
-        self.resolve_route(parent_qid, name, probe, 0)
+        UnionTable::resolve_route_with_deadline(self, parent_qid, name, probe, deadline_ms)
+    }
+
+    fn mark_degraded_and_invalidate(&self, layer: usize) {
+        UnionTable::mark_degraded_and_invalidate(self, layer);
     }
 }
 
@@ -315,6 +335,15 @@ impl<S: TphtStore<4>> UnionTable<S> {
         }
     }
 
+    /// Degrade a silent soft layer and invalidate its routes in one step
+    /// (the cached-route failover's recovery).
+    pub fn mark_degraded_and_invalidate(&self, index: usize) {
+        if let Some(layer) = self.layers.get(index) {
+            layer.mark_degraded();
+            layer.invalidate();
+        }
+    }
+
     /// Whether `(parent, name)` currently has a valid cached route.
     pub fn cached(&self, parent_qid: u64, name: &[u8]) -> bool {
         let key = route_key(parent_qid, name);
@@ -354,13 +383,25 @@ impl<S: TphtStore<4>> UnionTable<S> {
         probe: &mut dyn UnionProbe,
         deadline_ms: u64,
     ) -> Result<Qid, UnionError> {
-        self.resolve_route(parent_qid, name, probe, deadline_ms).map(|entry| entry.qid())
+        self.resolve_route_with_deadline(parent_qid, name, probe, deadline_ms)
+            .map(|entry| entry.qid())
     }
 
     /// Resolve `(parent, name)` to the winning layer's route entry, so a
     /// caller that holds the per-layer chans can return the exact member the
     /// coordinator chose.
     pub fn resolve_route(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<UnionRouteEntry, UnionError> {
+        self.resolve_route_with_deadline(parent_qid, name, probe, deadline_ms)
+    }
+
+    /// As [`Self::resolve_route`], named for the per-probe deadline it carries.
+    pub fn resolve_route_with_deadline(
         &self,
         parent_qid: u64,
         name: &[u8],

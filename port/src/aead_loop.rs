@@ -266,6 +266,18 @@ fn read_exact(link_or_io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_exact_deadline(link_or_io: &mut dyn MntIo, buf: &mut [u8], timeout_ms: u64) -> Result<()> {
+    let mut got = 0usize;
+    while got < buf.len() {
+        let n = link_or_io.read_deadline(&mut buf[got..], timeout_ms)? as usize;
+        if n == 0 {
+            return Err("aeadloop: loopback eof before a message completed");
+        }
+        got += n;
+    }
+    Ok(())
+}
+
 fn reply_data_len(message: &Msg) -> usize {
     match message {
         Msg::Rstream { data, .. } => data.len(),
@@ -1464,22 +1476,25 @@ impl SealedReadIo {
     /// Pull exactly one sealed reply off the wire, open it, and enqueue the
     /// reconstructed plaintext 9P frame (recording a new-fid reply's handle).
     fn pull_one(&mut self) -> Result<()> {
+        self.pull_one_deadline(0)
+    }
+
+    /// `pull_one` under a per-RPC deadline (`0` = the transport's own).
+    fn pull_one_deadline(&mut self, timeout_ms: u64) -> Result<()> {
         let mut prefix = [0u8; 4];
         let len = {
             let node = LockNode::new();
             let mut inner = self.inner.lock(&node);
-            read_exact(&mut **inner, &mut prefix)?;
+            read_exact_deadline(&mut **inner, &mut prefix, timeout_ms)?;
             let mut session = self.sealed.session.lock(&node);
-            session
-                .frame_len(&prefix)
-                .map_err(|_| "aeadloop: bad sealed reply length")?
+            session.frame_len(&prefix).map_err(|_| "aeadloop: bad sealed reply length")?
         };
         let mut packet = alloc::vec![0u8; len];
         packet[..4].copy_from_slice(&prefix);
         {
             let node = LockNode::new();
             let mut inner = self.inner.lock(&node);
-            read_exact(&mut **inner, &mut packet[4..])?;
+            read_exact_deadline(&mut **inner, &mut packet[4..], timeout_ms)?;
         }
         let (typ, tag, handle, body, ext_mask, tlvs) = {
             let node = LockNode::new();
@@ -1513,6 +1528,25 @@ impl SealedReadIo {
     }
 }
 
+impl SealedReadIo {
+    fn drain_plain(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+        loop {
+            let node = LockNode::new();
+            let mut plain = self.sealed.plain.lock(&node);
+            if plain.is_empty() {
+                drop(plain);
+                self.pull_one_deadline(timeout_ms)?;
+                continue;
+            }
+            let n = plain.len().min(buf.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = plain.pop_front().unwrap_or(0);
+            }
+            return Ok(n as u64);
+        }
+    }
+}
+
 impl MntIo for SealedReadIo {
     fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
         Err("aeadloop: the sealed read half never writes")
@@ -1525,20 +1559,11 @@ impl MntIo for SealedReadIo {
     }
 
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
-        loop {
-            let node = LockNode::new();
-            let mut plain = self.sealed.plain.lock(&node);
-            if plain.is_empty() {
-                drop(plain);
-                self.pull_one()?;
-                continue;
-            }
-            let n = plain.len().min(buf.len());
-            for slot in buf.iter_mut().take(n) {
-                *slot = plain.pop_front().unwrap_or(0);
-            }
-            return Ok(n as u64);
-        }
+        self.drain_plain(buf, 0)
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+        self.drain_plain(buf, timeout_ms)
     }
 }
 
@@ -2345,5 +2370,61 @@ mod tests {
         );
         assert!(table.resolve(1, &handle).is_ok());
         table.clunk(1, &handle).expect("clunk the probe handle");
+    }
+
+    #[test]
+    fn sealed_read_deadline_reaches_the_raw_transport() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TimeoutIo {
+            seen: Arc<Mutex<Vec<u64>>>,
+            blocking_reads: Arc<AtomicUsize>,
+        }
+
+        impl MntIo for TimeoutIo {
+            fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+                Ok(buf.len() as u64)
+            }
+            fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+                self.blocking_reads.fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            }
+            fn read_deadline(&mut self, _buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+                self.seen.lock().unwrap().push(timeout_ms);
+                Err("devmnt: read deadline expired")
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let blocking_reads = Arc::new(AtomicUsize::new(0));
+        let raw_r = Arc::new(Lock::new(
+            "aeadloop-test-raw-r",
+            Box::new(TimeoutIo {
+                seen: Arc::clone(&seen),
+                blocking_reads: Arc::clone(&blocking_reads),
+            }) as Box<dyn MntIo>,
+        ));
+        let raw_w = Arc::new(Lock::new(
+            "aeadloop-test-raw-w",
+            Box::new(TimeoutIo {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                blocking_reads: Arc::new(AtomicUsize::new(0)),
+            }) as Box<dyn MntIo>,
+        ));
+        let mut handshake = Handshake::new(Role::Client, TransportConfig::default());
+        let session = handshake.finish(Key::from_bytes([0x11; 32]));
+        let sealed = Arc::new(ClientSealed::new(session, None, raw_w, Arc::clone(&raw_r), None));
+        let mut io = SealedReadIo { inner: raw_r, sealed };
+
+        let mut buf = [0u8; 4];
+        let err = io.read_deadline(&mut buf, 37).expect_err("the deadline propagates");
+        assert_eq!(err, "devmnt: read deadline expired");
+        assert_eq!(*seen.lock().unwrap(), vec![37], "the raw transport sees the budget");
+        assert_eq!(
+            blocking_reads.load(Ordering::Relaxed),
+            0,
+            "the unbounded read_some path is never taken"
+        );
     }
 }

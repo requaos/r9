@@ -41,8 +41,8 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_MESH, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, MountEntry,
+    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MESH, DEV_MNT, DEV_PIPE,
+    DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, MNT_MESH_SOFT, MountEntry,
 };
 use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
@@ -237,6 +237,30 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_MNT => crate::devmnt::walk(c, comp),
         _ => Err(Words::from("namec: chan with unknown device index")),
     }
+}
+
+/// The bounded DEV_MNT walk (the union's soft-probe budget); every other
+/// device keeps its own read semantics.
+fn dev_walk_with_deadline(
+    c: &Chan,
+    comp: &[u8],
+    deadline_ms: u64,
+) -> core::result::Result<Chan, Words> {
+    if c.dev == DEV_MNT && deadline_ms > 0 {
+        crate::devmnt::walk_with_deadline(c, comp, deadline_ms)
+    } else {
+        dev_walk(c, comp)
+    }
+}
+
+/// r9's canonical timeout words: a transport deadline, a devip expiry, or any
+/// string carrying the marker phrases.
+fn is_timeout_err(err: &Words) -> bool {
+    let bytes = err.as_bytes();
+    bytes == b"connection timed out"
+        || bytes == b"devmnt: read deadline expired"
+        || bytes.windows(9).any(|w| w == b"timed out")
+        || bytes.windows(16).any(|w| w == b"deadline expired")
 }
 
 /// The per-device read dispatch — PREAD(50) over an op-referenced fd, in
@@ -722,6 +746,10 @@ pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
     dev_walk(c, name)
 }
 
+/// The per-probe soft-mount budget: short enough to fail over cleanly, long
+/// enough for a healthy LAN/L2 hop.
+pub const SOFT_PROBE_DEADLINE_MS: u64 = 1_000;
+
 /// The live kernel union probe: walk each member the coordinator selected,
 /// in chain order.  The walked chan is kept beside the qid answer so the
 /// caller can return the exact member (the qid alone cannot rebuild a
@@ -743,8 +771,19 @@ impl<'a> ChainProbe<'a> {
     }
 }
 
+impl Drop for ChainProbe<'_> {
+    fn drop(&mut self) {
+        // Speculative non-winners hold real DEV_MNT fids: clunk the last refs.
+        for slot in &mut self.walked {
+            if let Some(ch) = slot.take() {
+                crate::devmnt::clunk_if_last(&ch);
+            }
+        }
+    }
+}
+
 impl UnionProbe for ChainProbe<'_> {
-    fn probe(&mut self, name: &[u8], layers: &[usize], _deadline_ms: u64) -> Vec<ProbeAnswer> {
+    fn probe(&mut self, name: &[u8], layers: &[usize], deadline_ms: u64) -> Vec<ProbeAnswer> {
         let mut answers = Vec::with_capacity(layers.len());
         for &layer in layers {
             let Some(entry) = self.chain.get(layer) else { continue };
@@ -755,15 +794,27 @@ impl UnionProbe for ChainProbe<'_> {
             }
             let mut base = entry.to.dup();
             base.path = self.path.to_vec();
-            match dev_walk(&base, name) {
+            let soft = entry.mflag & MNT_MESH_SOFT != 0;
+            let walked = if soft && deadline_ms > 0 {
+                dev_walk_with_deadline(&base, name, deadline_ms)
+            } else {
+                dev_walk(&base, name)
+            };
+            match walked {
                 Ok(nc) => {
                     let qid = nc.qid;
                     self.walked[layer] = Some(nc);
                     answers.push(ProbeAnswer { layer, result: Ok(qid) });
                 }
                 Err(err) => {
+                    let timed_out = soft && is_timeout_err(&err);
                     self.last_err = Some(err);
-                    answers.push(ProbeAnswer { layer, result: Err(UnionError::NoMatch) });
+                    let result = if timed_out {
+                        Err(UnionError::TimedOut)
+                    } else {
+                        Err(UnionError::NoMatch)
+                    };
+                    answers.push(ProbeAnswer { layer, result });
                 }
             }
         }
@@ -771,10 +822,33 @@ impl UnionProbe for ChainProbe<'_> {
     }
 }
 
+/// Walk one resolved union layer, re-rooted at the mount point.  Soft layers
+/// get the bounded per-probe budget; everything else keeps its own semantics.
+fn walk_union_layer(
+    c: &Chan,
+    chain: &[MountEntry],
+    layer: usize,
+    name: &[u8],
+    deadline_ms: u64,
+) -> core::result::Result<Chan, Words> {
+    let Some(member) = chain.get(layer) else {
+        return Err(Words::from("namec: cached union layer is gone"));
+    };
+    legacy_gate(&member.to).map_err(|_| Words::from("permission denied: RFNOLEGACY"))?;
+    let mut base = member.to.dup();
+    base.path = c.path.clone();
+    if member.mflag & MNT_MESH_SOFT != 0 && deadline_ms > 0 {
+        dev_walk_with_deadline(&base, name, deadline_ms)
+    } else {
+        dev_walk(&base, name)
+    }
+}
+
 /// Resolve one component through the union coordinator: skip nothing (the
-/// live tree publishes no Roaring filters yet), probe the matching members,
-/// and return the highest-priority member's chan; a cached route walks only
-/// the winner.
+/// live tree publishes no Roaring filters yet), probe the matching members
+/// under the soft-probe budget, and return the highest-priority member's
+/// chan; a cached route walks only the winner, failing over if it has gone
+/// silent.
 fn union_walk(
     c: &Chan,
     name: &[u8],
@@ -782,24 +856,53 @@ fn union_walk(
     cache: &crate::pgrp::UnionCache,
 ) -> core::result::Result<Chan, Words> {
     let mut probe = ChainProbe::new(chain, &c.path);
-    match cache.resolve_route(c.qid.path, name, &mut probe) {
+    match cache.resolve_route_with_deadline(c.qid.path, name, &mut probe, SOFT_PROBE_DEADLINE_MS) {
         Ok(entry) => {
             if let Some(nc) = probe.take(entry.layer as usize) {
                 return Ok(nc);
             }
             // A cached route: walk only the layer it names.
             let layer = entry.layer as usize;
-            let Some(member) = chain.get(layer) else {
-                return Err(Words::from("namec: cached union layer is gone"));
-            };
-            legacy_gate(&member.to).map_err(|_| Words::from("permission denied: RFNOLEGACY"))?;
-            let mut base = member.to.dup();
-            base.path = c.path.clone();
-            dev_walk(&base, name)
+            let soft = chain.get(layer).is_some_and(|m| m.mflag & MNT_MESH_SOFT != 0);
+            match walk_union_layer(c, chain, layer, name, SOFT_PROBE_DEADLINE_MS) {
+                Ok(nc) => Ok(nc),
+                Err(err) if soft && is_timeout_err(&err) => {
+                    // The cached soft layer went silent: degrade + invalidate,
+                    // then resolve once more so the walk fails over cleanly.
+                    cache.mark_degraded_and_invalidate(layer);
+                    let mut retry = ChainProbe::new(chain, &c.path);
+                    match cache.resolve_route_with_deadline(
+                        c.qid.path,
+                        name,
+                        &mut retry,
+                        SOFT_PROBE_DEADLINE_MS,
+                    ) {
+                        Ok(entry) => {
+                            if let Some(nc) = retry.take(entry.layer as usize) {
+                                return Ok(nc);
+                            }
+                            walk_union_layer(
+                                c,
+                                chain,
+                                entry.layer as usize,
+                                name,
+                                SOFT_PROBE_DEADLINE_MS,
+                            )
+                        }
+                        Err(UnionError::NoMatch) => Err(retry
+                            .last_err
+                            .clone()
+                            .unwrap_or_else(|| Words::from("namec: no union member matched"))),
+                        Err(_) => Err(Words::from("namec: union soft mount timed out")),
+                    }
+                }
+                Err(err) => Err(err),
+            }
         }
-        Err(UnionError::NoMatch) => {
-            Err(probe.last_err.unwrap_or_else(|| Words::from("namec: no union member matched")))
-        }
+        Err(UnionError::NoMatch) => Err(probe
+            .last_err
+            .clone()
+            .unwrap_or_else(|| Words::from("namec: no union member matched"))),
         Err(_) => Err(Words::from("namec: union soft mount timed out")),
     }
 }
