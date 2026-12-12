@@ -87,7 +87,7 @@ pub fn run_parity_gate() -> Result<ParityReport, String> {
     let loader = StdFsLoader;
 
     let matrix_start = Instant::now();
-    let parity = nix_eval(&flake_dir, &root, "parity")?;
+    let parity = nix_eval(&root)?;
     let matrix_elapsed_ms = matrix_start.elapsed().as_millis();
 
     let matrix = parity.get("matrix").ok_or_else(|| "parity.matrix: missing output".to_owned())?;
@@ -321,8 +321,9 @@ fn scan_fixtures(dir: &Path, prefix: &str) -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
-fn nix_eval(flake_dir: &Path, root: &Path, attr: &str) -> Result<Value, String> {
-    let flake_ref = format!("path:{}#{attr}", flake_dir.display());
+fn nix_eval(root: &Path) -> Result<Value, String> {
+    let eval_file = root.join("gates/nixcfg/eval-parity.nix");
+    let expr = format!("import {} {{ repoRoot = {}; }}", eval_file.display(), root.display());
     let output = Command::new("nix")
         .args([
             "eval",
@@ -331,23 +332,23 @@ fn nix_eval(flake_dir: &Path, root: &Path, attr: &str) -> Result<Value, String> 
             "--impure",
             "--extra-experimental-features",
             "nix-command flakes",
-            &flake_ref,
+            "--expr",
+            &expr,
         ])
-        .env("R9_NIXCFG_REPO_ROOT", root)
-        .current_dir(flake_dir)
+        .current_dir(root)
         .output()
         .map_err(|error| format!("failed to spawn `nix eval`: {error}"))?;
 
     if !output.status.success() {
         return Err(format!(
-            "`nix eval {attr}` failed:\n{}",
+            "`nix eval --expr` failed:\n{}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
 
     serde_json::from_slice(&output.stdout).map_err(|error| {
         format!(
-            "`nix eval {attr}` returned invalid JSON: {error}\n{}",
+            "`nix eval --expr` returned invalid JSON: {error}\n{}",
             String::from_utf8_lossy(&output.stdout)
         )
     })

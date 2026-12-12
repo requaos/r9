@@ -15,30 +15,9 @@
           /. + repoRootEnv;
 
       fleetLib = import (repoRoot + "/nix/lib/eval-r9-fleet.nix") { inherit (nixpkgs) lib; };
-      fixtures = import ./parity-fixtures.nix { inherit fleetLib; };
-
-      parityOutput = {
-        matrix = {
-          x86_64 = fixtures.matrixFor "x86_64";
-          aarch64 = fixtures.matrixFor "aarch64";
-        };
-
-        fleet = {
-          x86_64 = builtins.mapAttrs (_: spec: builtins.toJSON spec) (fixtures.fleetFor "x86_64").specs;
-          aarch64 = builtins.mapAttrs (_: spec: builtins.toJSON spec) (fixtures.fleetFor "aarch64").specs;
-        };
-
-        fleetNegative = {
-          x86_64 = fixtures.fleetNegativeFor "x86_64";
-          aarch64 = fixtures.fleetNegativeFor "aarch64";
-        };
-      };
     in
     {
       lib = fleetLib;
-
-      inherit (parityOutput) matrix fleet fleetNegative;
-      parity = parityOutput;
 
       checks.${builtins.currentSystem} = {
         nixcfg-module-schema = import ./check.nix {

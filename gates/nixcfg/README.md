@@ -59,6 +59,11 @@ surface as `evalModules` type errors rather than `[E_*]` throws.
 # Rust <-> Nix bit-exact gate (also runs the Nix flake check)
 nix develop --command cargo test --manifest-path tools/nixcfg-parity/Cargo.toml
 
+# JSON matrix + fleet diagnostics used by the Rust runner
+REPO=$(git rev-parse --show-toplevel)
+nix --offline eval --impure --json --expr \
+  "import $REPO/gates/nixcfg/eval-parity.nix { repoRoot = $REPO; }"
+
 # Standalone Nix schema + negative traps + fleet diagnostics
 cd gates/nixcfg
 R9_NIXCFG_REPO_ROOT=$(git rev-parse --show-toplevel) \
