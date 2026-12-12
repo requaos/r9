@@ -355,6 +355,17 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
     #[cfg(dev_sd)]
     platform::pci::bind_virtio_blk();
 
+    // The GPU bind (Phase 14, GFX-01/GFX-02, cfg(dev_gpu)): the same
+    // pre-sti window; the controlq asks for no interrupt, so there is no
+    // vector to arm.
+    #[cfg(dev_gpu)]
+    platform::pci::bind_virtio_gpu();
+    #[cfg(dev_gpu)]
+    match port::devgpu::boot_check() {
+        Ok(()) => println!("gpu: boot check PASS"),
+        Err(msg) => println!("gpu: boot check FAIL: {msg}"),
+    }
+
     // Unmask LAST (the Phase-3 hazard, x86 edition): sti happens here,
     // once, after every handler the armed sources can fire exists in
     // the dispatch.  Any earlier unmask would hit an empty dispatch
