@@ -260,6 +260,7 @@ pub enum FederationError {
     RevokedPrincipal(u32),
     LocallyBannedSerial(u32),
     LocallyBannedPrincipal(u32),
+    BelowCrlEpochFloor { cert_epoch: u16, floor: u16 },
     CrlStale { age_sec: u64, limit_sec: u32 },
     CrlMalformed,
     UnsupportedTier,
@@ -300,6 +301,9 @@ impl fmt::Display for FederationError {
             }
             Self::LocallyBannedPrincipal(uid) => {
                 write!(f, "locally denied roads principal {uid}")
+            }
+            Self::BelowCrlEpochFloor { cert_epoch, floor } => {
+                write!(f, "certificate epoch {cert_epoch} is below CRL floor {floor}")
             }
             Self::CrlStale { age_sec, limit_sec } => {
                 write!(f, "roads CRL stale ({age_sec}s > {limit_sec}s)")
@@ -457,6 +461,18 @@ impl CrlMirror {
     pub fn is_stale(&self, now_sec: u64, max_staleness_sec: u32) -> bool {
         max_staleness_sec != 0
             && now_sec.saturating_sub(self.fetched_at_sec) > max_staleness_sec as u64
+    }
+
+    /// Enforces the CRL's emergency epoch floor against a certificate's
+    /// `valid_from` epoch.
+    pub fn check_cert_epoch(&self, cert: &MeshCert) -> Result<(), FederationError> {
+        if cert.valid_from_epoch() < self.min_valid_epoch {
+            return Err(FederationError::BelowCrlEpochFloor {
+                cert_epoch: cert.valid_from_epoch(),
+                floor: self.min_valid_epoch,
+            });
+        }
+        Ok(())
     }
 
     pub fn check_active(&self, serial: u32, uid: u32) -> Result<(), FederationError> {
@@ -633,7 +649,7 @@ mod tests {
             &[0x42u8; 32],
             1,
             5,
-            1,
+            2,
             &provider.roads_hash,
             &serials,
             &uids,
@@ -645,6 +661,10 @@ mod tests {
         let mirror = verify_crl_mirror(&DalekEd25519, &provider, &raw, 1, 100, 100).unwrap();
         assert!(mirror.contains_serial(77));
         assert_eq!(mirror.crl_seq, 5);
+        assert_eq!(
+            mirror.check_cert_epoch(&user_cert(&[0x11u8; 32], 1001, 0)),
+            Err(FederationError::BelowCrlEpochFloor { cert_epoch: 1, floor: 2 })
+        );
         assert!(matches!(
             verify_crl_mirror(&DalekEd25519, &provider, &raw, 1, 500, 100),
             Err(FederationError::CrlStale { age_sec: 400, limit_sec: 300 })
