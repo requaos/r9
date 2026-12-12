@@ -170,3 +170,91 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
 
 A 16,385-byte name encodes; the record's `u16` name length and the format's
 `MAX_NAME` bound are what stop it.
+
+## Task 3 — 10,000 entries and prune to empty
+
+**Red (2026-12-12, tree `9fbfdfe4`, before `fossil/tests/dir_large.rs`
+existed):**
+
+```
+$ nix develop -c cargo test -p fossil --test dir_large -- --nocapture
+error: no test target named `dir_large` in `fossil` package
+help: available test targets:
+    fs
+    tree
+```
+
+The named test target did not exist; the compile-level red is the plan's
+"symbol does not exist" case.  No source change was needed to make it
+pass: Task 2's directory format and path layer already carry STOR-12's
+10,000-entry path, so this task is the proof and the three mutation reds
+below are what shows the proof has teeth.
+
+**Green:** `nix develop -c cargo test -p fossil --test dir_large --
+--nocapture` — 1 passed, 0 failed, 25.1 s:
+
+```
+dir_large: 10000 creates in 5.777094458s; root 720016 bytes, 11 blocks, depth 1
+dir_large: 10000 lookups by 5.7794685s
+dir_large: 10000 removes done; total 24.805755208s; final root 16 bytes (header 16)
+test ten_thousand_entries_are_created_listed_looked_up_renamed_removed_and_pruned ... ok
+```
+
+The root directory spans 720,016 bytes — eleven 64 KiB blocks and one
+pointer block with eleven entries — and after every entry is removed it
+compacts to the 16-byte header.  The first listing, the name-set equality
+(10,000 distinct), every per-name lookup, the 100-entry rename and the
+10,000 removals all report exactly 10,000 live entries until the removals
+begin; a second listing after the 100 rewrites still reports 10,000.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Return the first match instead of the newest** — `Dir::lookup` keeps
+the first live record in file order instead of the newest:
+
+```
+$ nix develop -c cargo test -p fossil --test dir_large -- --nocapture
+thread '...' panicked at fossil/tests/dir_large.rs:105:9:
+assertion `left == right` failed: entry 0's size survives the rewrite
+  left: 0
+ right: 65536
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The superseded record's zero size wins over the rewrite's 65,536; a rename
+would likewise still find the old name.
+
+**(b) Drop compaction** — `Dir::maybe_compact` never fires:
+
+```
+$ nix develop -c cargo test -p fossil --test dir_large -- --nocapture
+thread '...' panicked at fossil/tests/dir_large.rs:159:5:
+assertion `left == right` failed: the directory compacted to its header: 734416 bytes
+  left: 734416
+ right: 16
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Every tombstone and superseded record stays in the file; the pruned
+directory is 734,416 bytes instead of its header.
+
+**(c) Drop the duplicate (live-name) check** — `Dir::list` calls `f` for
+every decoded record, superseded ones included:
+
+```
+$ nix develop -c cargo test -p fossil --test dir_large -- --nocapture
+thread '...' panicked at fossil/tests/dir_large.rs:112:5:
+assertion `left == right` failed: a same-name rewrite leaves one live entry per name
+  left: 10100
+ right: 10000
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The 100 rewritten files appear twice; the name-set equality is the check
+that catches a listing which loses or duplicates an entry.
+
+## The full run at the end
+
+`nix develop -c cargo test -p fossil` — 19 tests: `dir_large` 1, `fs` 9,
+`tree` 9, lib 0.  `nix develop -c cargo xtask test` — green end to end,
+exit 0.
