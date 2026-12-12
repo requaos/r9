@@ -1,0 +1,102 @@
+== 11-03 RED — Task 1: the echo host pins before the core ==
+== 2026-12-12T03:36:10Z — nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/echo/Cargo.toml
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+   Compiling echo v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/echo)
+    Finished `test` profile [optimized] target(s) in 0.66s
+     Running unittests src/lib.rs (sys/src/libstd_r9/examples/echo/target/debug/deps/echo-e609bdd2370fdcc3)
+
+running 11 tests
+test tests::only_the_first_argument_is_the_flag ... FAILED
+test tests::operands_are_bytes_not_utf8 ... FAILED
+test tests::a_write_failure_is_returned ... FAILED
+test tests::a_double_dash_is_an_operand ... FAILED
+test tests::no_operands_print_a_newline ... FAILED
+test tests::operands_with_blanks_are_kept_whole ... FAILED
+test tests::a_flush_failure_is_returned ... FAILED
+test tests::echo_n_prints_nothing ... FAILED
+test tests::the_whole_line_is_one_write ... FAILED
+test tests::operands_are_joined_by_one_blank ... FAILED
+test tests::the_flag_suppresses_the_newline ... FAILED
+
+failures:
+
+---- tests::only_the_first_argument_is_the_flag stdout ----
+
+thread 'tests::only_the_first_argument_is_the_flag' (95194498) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::operands_are_bytes_not_utf8 stdout ----
+
+thread 'tests::operands_are_bytes_not_utf8' (95194499) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::a_write_failure_is_returned stdout ----
+
+thread 'tests::a_write_failure_is_returned' (95194495) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::a_double_dash_is_an_operand stdout ----
+
+thread 'tests::a_double_dash_is_an_operand' (95194493) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::no_operands_print_a_newline stdout ----
+
+thread 'tests::no_operands_print_a_newline' (95194497) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::operands_with_blanks_are_kept_whole stdout ----
+
+thread 'tests::operands_with_blanks_are_kept_whole' (95194501) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::a_flush_failure_is_returned stdout ----
+
+thread 'tests::a_flush_failure_is_returned' (95194494) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::echo_n_prints_nothing stdout ----
+
+thread 'tests::echo_n_prints_nothing' (95194496) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::the_whole_line_is_one_write stdout ----
+
+thread 'tests::the_whole_line_is_one_write' (95194503) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::operands_are_joined_by_one_blank stdout ----
+
+thread 'tests::operands_are_joined_by_one_blank' (95194500) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+---- tests::the_flag_suppresses_the_newline stdout ----
+
+thread 'tests::the_flag_suppresses_the_newline' (95194502) panicked at src/lib.rs:35:5:
+not implemented: the core is written after its pins fail (11-03 RED)
+
+
+failures:
+    tests::a_double_dash_is_an_operand
+    tests::a_flush_failure_is_returned
+    tests::a_write_failure_is_returned
+    tests::echo_n_prints_nothing
+    tests::no_operands_print_a_newline
+    tests::only_the_first_argument_is_the_flag
+    tests::operands_are_bytes_not_utf8
+    tests::operands_are_joined_by_one_blank
+    tests::operands_with_blanks_are_kept_whole
+    tests::the_flag_suppresses_the_newline
+    tests::the_whole_line_is_one_write
+
+test result: FAILED. 0 passed; 11 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+== exit status: 101
