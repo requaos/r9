@@ -397,8 +397,9 @@ Read in `main` at `d5ebd72`:
   their bytes are trimmed in the same pass.
 
 **Plan 13-07's numbering:** the plan names its three decisions D-26 to
-D-28; 13-06 had already taken D-26, so they are recorded as D-27 to D-29
-(13-08's D-29 to D-31 therefore shift by one).
+D-28; 13-06 had already taken D-26, so they are recorded as D-27 to D-29,
+and plan 13-08's three (the plan's D-29 to D-31) as D-30 to D-32.  Plan
+13-09's gate decision, written as D-32, therefore shifts to D-33.
 
 - **D-27 (2026-12-12, taken in plan 13-07): one budget, three shares.**
   `SizingPlan::for_store(store_bytes, arena_shift, budget_bytes)` divides
@@ -440,6 +441,35 @@ D-28; 13-06 had already taken D-26, so they are recorded as D-27 to D-29
   94–97 ms in the plan's runs).  The `FileDevice`'s `Drop` removes the path
   and the test asserts its absence.  The in-guest leg (13-08/13-09) repeats
   the proof over `#S`.
+- **D-30 (2026-12-12, taken in plan 13-08): `ventitest`, the device and the
+  budget.**  The program takes the leg name and a budget in MiB (`mount 64`,
+  `scale 64`, `names 64`, `dirs 64`; 64 MiB leaves room in the gate's 256 MiB
+  guest).  `SdDevice` is the whole device seam — `BlockDevice` over
+  `#S/sdF0/data`, seek/read/write through `std::fs`, its size from the file's
+  end, `flush()` `Ok` because `#S` is write-through (D-03) and `trim`
+  `Unsupported` (no DISCARD).  The mount leg formats, prints every
+  `SizingPlan` mount-report line after the program's own `ventitest: ` prefix
+  (so the gate can grep `venti: index` and `gc: presence`), puts and gets
+  three 64 KiB blocks and sets and reads the user root.  `VENTITEST_DEVICE`,
+  when set, names the device file instead of `#S/sdF0/data`: it is the host's
+  seam for the reds and green runs in `13-08-RED.log`, and the gate never sets
+  it.  The program builds by `cargo xtask std` into
+  `target/std/x86_64/ventitest.elf`; the chain manifest's
+  `/amd64/bin/ventitest` `source = "rust"` entry is prepared and staged a
+  74-member image, but is withheld from the commit with the licence decision
+  below (the open item that blocks 13-09's gate).
+- **The licence staging is open (2026-12-12, plan 13-08).**  The owner's D-23
+  condition needs `THIRD_PARTY_LICENSES.md` in the same commit that stages
+  `ventitest`.  The named `[[file]] source = "tree"` entry is rejected by the
+  image engine ("a [[tree]] table expands a directory, use that instead";
+  `Source::Tree` is a Harvey-tree directory expansion), so the `ventitest`
+  manifest entry is withheld, not the condition: the owner chooses between
+  extending the engine with a workspace-relative single-file `source =
+  "tree"` and another staging route before 13-09's gate can run the program.
+  Staging it also requires `cargo xtask std-upstream-manifest` to regenerate
+  `xtask/manifests/amd64/suite.toml`, which `cargo xtask test` holds to
+  chain.toml (`std_upstream::tests::the_suite_image_is_the_chain_s_and_the_targets`).
+
 - **STOR-10's kernel-heap half is deferred (2026-12-12, plan 13-07).**  The
   engine is a userland library here and there is no kernel mount in these
   plans, so "the kernel heap's use does not grow with the store's block

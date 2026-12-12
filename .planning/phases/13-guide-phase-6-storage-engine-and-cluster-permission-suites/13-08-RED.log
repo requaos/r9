@@ -1,0 +1,148 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line repeats error-for-error).  The
+devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.  HEAD was `3cc47aa1` (plan 13-07's
+last commit) when the reds ran; the green trees are that HEAD plus this plan's
+changes.  Branch: `phase-13-venti-fossil`.  Host: `aarch64-darwin` (macOS 27),
+QEMU 11.1.2 from the devshell — no x86_64 kernel package or x64 gate app is
+exposed on this system, so the in-guest run is plan 13-09's gate (its plan's
+Task 1 owns that red); the host runs below exercise the same legs against the
+same engine.
+
+The plan's decision numbers were D-29 to D-31; D-27 to D-29 were already
+taken by 13-07, so the series continues at D-30 (the program and its budget),
+D-31 (the STOR-09 reading) and D-32 (the names and dirs legs).  13-09's plan
+names its gate decision D-32; that number is taken now, so 13-09's shifts to
+D-33.
+
+## Task 1 — the program, the `#S` device and the mount leg
+
+**Red (tree `3cc47aa1`, no `ventitest` example):**
+
+```
+$ nix develop -c cargo xtask std --arch x86-64 --program ventitest
+no example program at .../sys/src/libstd_r9/examples/ventitest (each is a directory with a Cargo.toml)
+```
+
+**Red, the device not there (the named failure, not a panic; host form):**
+
+```
+$ nix develop -c cargo run --manifest-path sys/src/libstd_r9/examples/ventitest/Cargo.toml -- mount 64
+ventitest: FAIL open #S/sdF0/data: No such file or directory (os error 2)
+ventitest: FAIL mount
+```
+
+In the guest the same line carries the kernel's words (`ventitest: FAIL open
+#S/sdF0/data: namec: ...`); the gate that shows it is 13-09's.
+
+**Mutation red A (`SdDevice::size` returns a fixed 64 MiB; `scale 64` on the
+300 TiB image):**
+
+```
+ventitest: device /tmp/vt/scale.img: 67108864 bytes
+ventitest: block_count = 960 (store 67108864 bytes)
+ventitest: FAIL the block count is past u32::MAX: 960 is not past 4294967295
+ventitest: FAIL scale
+```
+
+**Mutation red B (`write_at` skips the seek, so every write lands at the
+file's current position; `mount 64` on a fresh 64 MiB image):**
+
+```
+ventitest: device /tmp/vt/m1b.img: 67108864 bytes
+ventitest: a device read past its end is refused ok
+ventitest: trim is unsupported (no DISCARD was negotiated) ok
+ventitest: format: 960 blocks of 64 KiB, arena shift 24 ok
+ventitest: FAIL open the store: BadHeader("magic")
+ventitest: FAIL mount
+```
+
+**Mutation red C (`flush` errors):**
+
+```
+ventitest: device /tmp/vt/m1c.img: 67108864 bytes
+ventitest: a device read past its end is refused ok
+ventitest: trim is unsupported (no DISCARD was negotiated) ok
+ventitest: FAIL format the store: Device(Io)
+ventitest: FAIL mount
+```
+
+**Green, the build and the ELF (`cargo xtask std`):**
+
+```
+== std: .../target/std/x86_64/ventitest.elf (676528 bytes)
+== std: ventitest built — .../target/std/x86_64/ventitest.elf
+target/std/x86_64/ventitest.elf: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped
+```
+
+**Green, the mount leg on the 300 TiB image (host run; the same `SdDevice`
+over a file):**
+
+```
+ventitest: device /tmp/vt/scale.img: 329853488332800 bytes
+ventitest: a device read past its end is refused ok
+ventitest: trim is unsupported (no DISCARD was negotiated) ok
+ventitest: format: 4955731456 blocks of 64 KiB, arena shift 24 ok
+ventitest: venti: store 329853488332800 = 4955731456 blocks of 64 KiB; budget 67108864
+ventitest: venti: index 33554432: heads 16777216 (8388608 two-byte heads; floor 16777216), pool 16777216 (1173 banks, 299115 entries; store wants 4955731456)
+ventitest: fossil: cache 8388608 (budget/8)
+ventitest: gc: presence 2097152 per arena (16777216 blocks; one arena at a time)
+ventitest: venti: index rule floor 16 MiB = 8388608 two-byte heads; store 4955731456 blocks wants 4294967296 heads; budget 33554432 B caps at 8388608 heads (16777216 B) and 16777216 B of pool = 1173 banks * 255 nodes = 299115 entries
+ventitest: the report names the store's blocks ok
+ventitest: put block 0 ok
+ventitest: put block 1 ok
+ventitest: put block 2 ok
+ventitest: get block 0 ok
+ventitest: get block 1 ok
+ventitest: get block 2 ok
+ventitest: the user root is set and read back ok
+ventitest: elapsed mount 3
+ventitest: PASS mount
+```
+
+**Staging evidence (`chain.toml` with the ventitest entry, before the licence
+entry was attempted):**
+
+```
+$ nix develop -c cargo xtask image --arch x86-64 --image chain
+image: x86_64/chain .../target/images/x86_64/chain.paq sha256 01621bce033cdaa374a74875e31f67f8bcc4185f5548479e83372dc92b2aa45b members 74
+```
+
+The ELF is staged at `/amd64/bin/ventitest` by the `source = "rust"` entry.
+The entry is **not committed**: the owner's licence condition requires
+`THIRD_PARTY_LICENSES.md` in the same commit, and the image engine rejects
+the named entry — see "The licence staging, open" below.
+
+## The licence staging, open
+
+The owner's condition (13-05's D-23) requires `THIRD_PARTY_LICENSES.md` in
+the same commit that stages `ventitest`.  The named entry is a
+`[[file]] source = "tree"` for `/lib/THIRD_PARTY_LICENSES.md`.  The image
+engine rejects it before staging:
+
+```
+$ nix develop -c cargo xtask image --arch x86-64 --image chain
+image manifest for "chain": entry /lib/THIRD_PARTY_LICENSES.md names source = "tree"; a [[tree]] table expands a directory, use that instead
+```
+
+`Source::Tree` is a `[[tree]]` directory expansion whose `from` must resolve
+inside the resolved Harvey tree (`xtask/src/image.rs`, `validate_file_entry`
+and `stage_full_with`); there is no single-file tree source, and the
+repository root is not the Harvey tree.  Per the owner's instruction the
+condition is not dropped: the `ventitest` manifest entry is withheld from the
+commit (the working-tree entry built and staged the 74-member image above)
+until the owner chooses between extending the image engine with a
+workspace-relative single-file `source = "tree"` or naming another staging
+route.  13-09's gate cannot run `ventitest` until then.
+
+## The in-guest run
+
+Not taken here: this host is `aarch64-darwin`, and the flake exposes no x64
+kernel package, ISO builder or `boot-r9-sd-x64` app for it (the app list has
+`boot-r9-sd` for the arm64 smoke image and `boot-r9-std-a64`; there is no
+aarch64 chain image).  Plan 13-09 owns the x86_64 gate and its red/green
+capture; this plan's evidence is the host runs above, the ELF build and the
+image staging.
+
