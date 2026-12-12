@@ -2,8 +2,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use inst::{InstOptions, parse_args, run_with};
 use inst::wizard::{GIB, HardwareInventory, ProbedDisk, TopologyChoice};
+use inst::{InstOptions, parse_args, run_with};
 
 fn inventory() -> HardwareInventory {
     HardwareInventory {
@@ -22,10 +22,7 @@ fn temp_dir(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "r9-inst-cli-{label}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     fs::create_dir_all(&path).unwrap();
     path
@@ -65,11 +62,8 @@ fn install_invokes_r9_rebuild_with_the_staged_configuration() {
     let stage = dir.join("stage");
     let capture = dir.join("argv.txt");
     let script = dir.join("r9-rebuild-fake");
-    fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", capture.display()),
-    )
-    .unwrap();
+    fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", capture.display()))
+        .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let options = InstOptions {
@@ -164,10 +158,36 @@ fn overlong_stage_paths_fail_the_argv_ceiling() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-#[cfg(feature = "gui")]
 #[test]
-fn gui_stub_reports_the_missing_frontend() {
+fn gui_view_renders_steps_topology_sas_and_nix_preview() {
     let mut core = inst::build_core(&InstOptions::default(), inventory()).unwrap();
-    let error = inst::gui::run_gui(&mut core).unwrap_err();
-    assert!(error.contains("r9-gpui"), "{error}");
+    let mut view = inst::gui::InstGui::new(&mut core, 1180, 760);
+    assert_eq!(view.sas_badge_text().len(), 9);
+    assert!(view.sas_badge_text().contains('-'));
+    assert_eq_four_words(view.sas_word_text());
+    assert!(!view.nix_preview().is_empty());
+    let scene = view.build_scene();
+    assert!(scene.len() > 20);
+
+    let key = |name: &str| r9_gpui::KeyDownEvent {
+        keystroke: r9_gpui::Keystroke::new(name),
+        text: None,
+        is_held: false,
+    };
+    assert_eq!(view.handle_key(&key("space")), inst::gui::GuiAction::Changed);
+    assert_eq!(view.handle_key(&key("tab")), inst::gui::GuiAction::Changed);
+    assert_eq!(view.handle_key(&key("tab")), inst::gui::GuiAction::Changed);
+}
+
+fn assert_eq_four_words(words: &str) {
+    assert_eq!(words.split('-').count(), 4, "{words}");
+}
+
+#[test]
+fn graphical_frontend_falls_back_when_the_display_is_absent() {
+    let mut core = inst::build_core(&InstOptions::default(), inventory()).unwrap();
+    if !inst::gui::display_available() {
+        let error = inst::gui::run_gui(&mut core).unwrap_err();
+        assert!(error.contains("falling back"), "{error}");
+    }
 }

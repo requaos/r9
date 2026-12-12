@@ -12,14 +12,18 @@ description = "Plan r9 dual-mode declarative Nix configuration synthesizer and i
 
 [features]
 default = []
-# The r9-gpui graphical frontend is not in this tree yet; the stub behind
-# this feature keeps the TUI build free of graphical dependencies.
+# Kept for callers that used the old stub: the graphical frontend is always
+# compiled now, and `--gui` selects it at runtime.
 gui = []
 
 [dependencies]
 r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
+r9-gpui = { path = "../../../lib/r9-gpui" }
+r9-draw = { path = "../../../lib/r9-draw" }
 crypto = { path = "../../../../../crypto" }
 
 [profile.dev]
 panic = "abort"
 opt-level = 1
+debug = 0
+strip = "none"

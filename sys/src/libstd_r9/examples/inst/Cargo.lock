@@ -302,6 +302,8 @@ name = "inst"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "r9-draw",
+ "r9-gpui",
  "r9-nixcfg",
 ]
 
@@ -319,6 +321,10 @@ checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "notify-r9"
+version = "0.1.0"
 
 [[package]]
 name = "platforms"
@@ -345,6 +351,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-draw"
+version = "0.1.0"
+
+[[package]]
+name = "r9-gpui"
+version = "0.1.0"
+dependencies = [
+ "notify-r9",
+ "r9-draw",
+ "r9-venus",
+]
+
+[[package]]
 name = "r9-nixcfg"
 version = "0.1.0"
 dependencies = [
@@ -352,6 +371,10 @@ dependencies = [
  "rnix",
  "rowan",
 ]
+
+[[package]]
+name = "r9-venus"
+version = "0.1.0"
 
 [[package]]
 name = "rand_core"

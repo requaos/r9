@@ -13,6 +13,7 @@ description = "Pure-Rust acme programmer's editor and /mnt/acme 9P2000 filesyste
 [dependencies]
 r9-9p = { path = "../r9-9p" }
 r9-draw = { path = "../../../lib/r9-draw" }
+r9-gpui = { path = "../../../lib/r9-gpui" }
 
 [profile.dev]
 panic = "abort"

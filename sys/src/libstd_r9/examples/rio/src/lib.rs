@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gpui_compositor;
 pub mod vdesk;
 pub mod wctl;
 pub mod window;
@@ -13,6 +14,10 @@ pub mod wsys;
 
 use std::io::{self, Read, Write};
 
+pub use gpui_compositor::{
+    GPU_SURFACE_BG, GpuSurface, GpuiCompositor, GpuiFrame, VDBAR_ACTIVE, VDBAR_BG, VDBAR_H,
+    VDBAR_TAB, VdbarSlot,
+};
 pub use vdesk::{VdeskEffect, VdeskId, VdeskManager};
 pub use wctl::{WctlOutcome, WctlVerb, parse_rect_flags, parse_wctl};
 pub use window::{
