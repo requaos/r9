@@ -123,15 +123,7 @@ impl Request {
 
     /// Parse a request head and its body at `buf`'s start.
     pub fn parse(buf: &[u8]) -> Result<(Request, usize), String> {
-        let (head, mut used) = head_of(buf)?;
-        let text = String::from_utf8_lossy(head);
-        let mut lines = text.lines();
-        let first = lines.next().ok_or("empty HTTP request")?;
-        let mut parts = first.split_whitespace();
-        let method = parts.next().ok_or("bad request line")?.to_string();
-        let target = parts.next().ok_or("bad request line")?.to_string();
-        let version = parts.next().unwrap_or("HTTP/1.0").to_string();
-        let mut req = Request { method, target, version, headers: parse_headers(lines)?, body: Vec::new() };
+        let (mut req, mut used) = parse_request_head(buf)?;
         let len = content_length(&req.headers);
         if len > 0 {
             if buf.len() < used + len {
@@ -187,16 +179,7 @@ impl Response {
     }
 
     pub fn parse(buf: &[u8]) -> Result<(Response, usize), String> {
-        let (head, mut used) = head_of(buf)?;
-        let text = String::from_utf8_lossy(head);
-        let mut lines = text.lines();
-        let first = lines.next().ok_or("empty HTTP response")?;
-        let mut parts = first.splitn(3, ' ');
-        let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-        let status: u16 = parts.next().ok_or("bad status line")?.parse().map_err(|_| "bad status code")?;
-        let reason = parts.next().unwrap_or("").to_string();
-        let headers = parse_headers(lines)?;
-        let mut resp = Response { version, status, reason, headers, body: Vec::new() };
+        let (mut resp, mut used) = parse_response_head(buf)?;
         if resp.header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
             let (body, n) = decode_chunked(&buf[used..])?;
             resp.body = body;
@@ -214,21 +197,51 @@ impl Response {
     }
 }
 
-fn head_of(buf: &[u8]) -> Result<(&[u8], usize), String> {
-    let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("HTTP head not complete")?;
-    Ok((&buf[..pos], pos + 4))
+const MAX_HEADERS: usize = 128;
+
+fn parse_request_head(buf: &[u8]) -> Result<(Request, usize), String> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Request::new(&mut headers);
+    let used = match parsed.parse(buf).map_err(|e| format!("bad HTTP request: {e}"))? {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err("HTTP request head not complete".into()),
+    };
+    let method = parsed.method.ok_or("bad request line")?.to_string();
+    let target = parsed.path.ok_or("bad request line")?.to_string();
+    let version = http_version(parsed.version);
+    let headers = parsed.headers.iter().map(wire_header).collect::<Result<Vec<_>, _>>()?;
+    Ok((Request { method, target, version, headers, body: Vec::new() }, used))
 }
 
-fn parse_headers<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (k, v) = line.split_once(':').ok_or("bad HTTP header")?;
-        out.push((k.trim().to_string(), v.trim().to_string()));
+fn parse_response_head(buf: &[u8]) -> Result<(Response, usize), String> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut parsed = httparse::Response::new(&mut headers);
+    let used = match parsed.parse(buf).map_err(|e| format!("bad HTTP response: {e}"))? {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err("HTTP response head not complete".into()),
+    };
+    let version = http_version(parsed.version);
+    let status = parsed.code.ok_or("bad status line")?;
+    let reason = parsed.reason.unwrap_or("").to_string();
+    let headers = parsed.headers.iter().map(wire_header).collect::<Result<Vec<_>, _>>()?;
+    Ok((Response { version, status, reason, headers, body: Vec::new() }, used))
+}
+
+fn http_version(version: Option<u8>) -> String {
+    match version {
+        Some(0) => "HTTP/1.0".into(),
+        _ => "HTTP/1.1".into(),
     }
-    Ok(out)
+}
+
+fn wire_header(header: &httparse::Header<'_>) -> Result<(String, String), String> {
+    if header.name.is_empty() {
+        return Err("bad HTTP header".into());
+    }
+    Ok((
+        header.name.to_string(),
+        String::from_utf8_lossy(header.value).trim().to_string(),
+    ))
 }
 
 fn content_length(headers: &[(String, String)]) -> usize {
@@ -280,15 +293,7 @@ pub fn read_response(reader: &mut dyn BufRead) -> Result<Response, String> {
             return Err("HTTP head too large".into());
         }
     }
-    let text = String::from_utf8_lossy(&head);
-    let mut lines = text.lines();
-    let first = lines.next().ok_or("empty response")?;
-    let mut parts = first.splitn(3, ' ');
-    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-    let status: u16 = parts.next().ok_or("bad status line")?.parse().map_err(|_| "bad status")?;
-    let reason = parts.next().unwrap_or("").to_string();
-    let headers = parse_headers(lines)?;
-    let mut resp = Response { version, status, reason, headers, body: Vec::new() };
+    let (mut resp, _) = parse_response_head(&head)?;
     if resp.header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
         loop {
             let mut_line = read_line_bytes(reader)?;
@@ -588,18 +593,10 @@ pub fn serve_connection(stream: &mut TcpStream, root: &Path) {
             return;
         }
     }
-    let text = String::from_utf8_lossy(&head);
-    let mut lines = text.lines();
-    let Some(first) = lines.next() else { return };
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-    let version = parts.next().unwrap_or("HTTP/1.0").to_string();
-    let headers = match parse_headers(lines) {
-        Ok(h) => h,
+    let req = match parse_request_head(&head) {
+        Ok((req, _)) => req,
         Err(_) => return,
     };
-    let req = Request { method, target, version, headers, body: Vec::new() };
     let resp = handle_request(root, &req);
     let _ = stream.write_all(&resp.encode());
 }

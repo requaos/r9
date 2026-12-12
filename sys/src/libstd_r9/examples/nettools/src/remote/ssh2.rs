@@ -1,26 +1,36 @@
-//! `ssh2` — an SSH-2-shaped transport, key exchange and channel state
-//! machine over r9's crypto substrate.
+//! `ssh2` — an SSH-2 transport, key exchange and channel state machine.
 //!
-//! The algorithm names are r9's own (`r9-chacha20-blake3`, `r9-blake3`),
-//! advertised honestly in KEXINIT: the framing and state transitions are
-//! SSH-2's, the primitives are this repository's.  A peer that offers only
-//! OpenSSH's algorithms is refused at negotiation, not misread.
+//! KEXINIT advertises OpenSSH's `curve25519-sha256`, `ssh-ed25519` and
+//! `chacha20-poly1305@openssh.com` first, with r9's own
+//! `r9-curve25519-blake3` / `r9-blake3` / `r9-chacha20-blake3` second for
+//! old peers.  Curve25519, Ed25519 and the OpenSSH AEAD construction come
+//! from RustCrypto crates; the r9 variants stay on the repository's keyed
+//! BLAKE3 substrate.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use crypto::cert::{DalekEd25519, Ed25519Signer, Ed25519Verifier};
 use crypto::kdf::{hkdf_expand, hkdf_extract};
 use crypto::mac::{blake3_hash, blake3_keyed, verify_keyed};
 use crypto::noise_ik::{Dh25519, X25519};
 use crypto::page::chacha20_xor;
+use sha2::{Digest, Sha256};
+use ssh_cipher::aead::{AeadInOut as _, KeyInit as _};
+use ssh_cipher::cipher::{KeyIvInit as _, StreamCipher as _};
+use ssh_cipher::{ChaCha20, ChaCha20Poly1305, ChaChaKey, ChaChaNonce, Tag};
 
 use crate::cli::Args;
 
 pub const IDENT: &[u8] = b"SSH-2.0-r9_1.0";
 pub const MAX_PACKET: usize = 35000;
 
+pub const MSG_EXT_INFO: u8 = 7;
 pub const MSG_KEXINIT: u8 = 20;
 pub const MSG_NEWKEYS: u8 = 21;
+pub const MSG_USERAUTH_REQUEST: u8 = 50;
+pub const MSG_USERAUTH_SUCCESS: u8 = 52;
+pub const MSG_GLOBAL_REQUEST: u8 = 80;
 pub const MSG_KEX_ECDH_INIT: u8 = 30;
 pub const MSG_KEX_ECDH_REPLY: u8 = 31;
 pub const MSG_CHANNEL_OPEN: u8 = 90;
@@ -35,9 +45,13 @@ pub const MSG_CHANNEL_SUCCESS: u8 = 99;
 pub const MSG_CHANNEL_FAILURE: u8 = 100;
 
 pub const KEX_ALG: &str = "curve25519-sha256";
-pub const HOSTKEY_ALG: &str = "r9-blake3";
-pub const CIPHER_ALG: &str = "r9-chacha20-blake3";
-pub const MAC_ALG: &str = "r9-blake3";
+pub const HOSTKEY_ALG: &str = "ssh-ed25519";
+pub const CIPHER_ALG: &str = "chacha20-poly1305@openssh.com";
+pub const MAC_ALG: &str = "hmac-sha2-256";
+pub const KEX_ALG_R9: &str = "r9-curve25519-blake3";
+pub const HOSTKEY_ALG_R9: &str = "r9-blake3";
+pub const CIPHER_ALG_R9: &str = "r9-chacha20-blake3";
+pub const MAC_ALG_R9: &str = "r9-blake3";
 pub const COMPRESSION_ALG: &str = "none";
 
 fn host_secret() -> [u8; 32] {
@@ -68,6 +82,35 @@ fn take_bool(b: &[u8], p: &mut usize) -> Result<bool, String> {
     Ok(v != 0)
 }
 
+/// Which algorithm family the two KEXINITs agreed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Standard,
+    R9,
+}
+
+/// The chosen algorithms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Negotiated {
+    pub kex: String,
+    pub host_key: String,
+    pub cipher_c2s: String,
+    pub cipher_s2c: String,
+    pub mac_c2s: String,
+    pub mac_s2c: String,
+    pub mode: Mode,
+}
+
+fn pick(client: &str, server: &str) -> Option<String> {
+    client
+        .split(',')
+        .map(str::trim)
+        .find(|candidate| {
+            !candidate.is_empty() && server.split(',').any(|other| other.trim() == *candidate)
+        })
+        .map(str::to_string)
+}
+
 /// KEXINIT's ten name-lists and its trailing flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KexInit {
@@ -92,12 +135,12 @@ impl KexInit {
         cookie.copy_from_slice(&seed[..16]);
         KexInit {
             cookie,
-            kex: KEX_ALG.into(),
-            host_key: HOSTKEY_ALG.into(),
-            enc_c2s: CIPHER_ALG.into(),
-            enc_s2c: CIPHER_ALG.into(),
-            mac_c2s: MAC_ALG.into(),
-            mac_s2c: MAC_ALG.into(),
+            kex: format!("{KEX_ALG},{KEX_ALG_R9}"),
+            host_key: format!("{HOSTKEY_ALG},{HOSTKEY_ALG_R9}"),
+            enc_c2s: format!("{CIPHER_ALG},{CIPHER_ALG_R9}"),
+            enc_s2c: format!("{CIPHER_ALG},{CIPHER_ALG_R9}"),
+            mac_c2s: format!("{MAC_ALG},{MAC_ALG_R9}"),
+            mac_s2c: format!("{MAC_ALG},{MAC_ALG_R9}"),
             comp_c2s: COMPRESSION_ALG.into(),
             comp_s2c: COMPRESSION_ALG.into(),
             lang_c2s: String::new(),
@@ -148,13 +191,35 @@ impl KexInit {
         })
     }
 
+    /// Negotiate with `self` as the client and `other` as the server: the
+    /// first client algorithm the server also offers wins (RFC 4253 §7.1).
+    pub fn negotiate(&self, other: &KexInit) -> Option<Negotiated> {
+        let kex = pick(&self.kex, &other.kex)?;
+        let host_key = pick(&self.host_key, &other.host_key)?;
+        let cipher_c2s = pick(&self.enc_c2s, &other.enc_c2s)?;
+        let cipher_s2c = pick(&self.enc_s2c, &other.enc_s2c)?;
+        let mac_c2s = pick(&self.mac_c2s, &other.mac_c2s)?;
+        let mac_s2c = pick(&self.mac_s2c, &other.mac_s2c)?;
+        let standard = kex == KEX_ALG
+            && host_key == HOSTKEY_ALG
+            && cipher_c2s == CIPHER_ALG
+            && cipher_s2c == CIPHER_ALG;
+        let r9 = kex == KEX_ALG_R9
+            && host_key == HOSTKEY_ALG_R9
+            && cipher_c2s == CIPHER_ALG_R9
+            && cipher_s2c == CIPHER_ALG_R9;
+        let mode = if standard {
+            Mode::Standard
+        } else if r9 {
+            Mode::R9
+        } else {
+            return None;
+        };
+        Some(Negotiated { kex, host_key, cipher_c2s, cipher_s2c, mac_c2s, mac_s2c, mode })
+    }
+
     pub fn accepts(&self, other: &KexInit) -> bool {
-        self.kex == other.kex
-            && self.host_key == other.host_key
-            && self.enc_c2s == other.enc_c2s
-            && self.enc_s2c == other.enc_s2c
-            && self.mac_c2s == other.mac_c2s
-            && self.mac_s2c == other.mac_s2c
+        self.negotiate(other).is_some()
     }
 }
 
@@ -192,6 +257,12 @@ pub fn read_packet(io: &mut dyn Read) -> Result<Vec<u8>, String> {
     Ok(body[1..len - pad].to_vec())
 }
 
+#[derive(Debug, Clone)]
+struct OpenSshKeys {
+    send: [u8; 64],
+    recv: [u8; 64],
+}
+
 /// The algorithms after a successful exchange.
 #[derive(Debug, Clone)]
 pub struct Sealed {
@@ -201,9 +272,11 @@ pub struct Sealed {
     recv_mac: [u8; 32],
     send_nonce: [u8; 4],
     recv_nonce: [u8; 4],
+    openssh: Option<OpenSshKeys>,
     pub send_seq: u64,
     pub recv_seq: u64,
     pub session_id: [u8; 32],
+    pub negotiated: Negotiated,
 }
 
 fn expand(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
@@ -212,7 +285,7 @@ fn expand(prk: &[u8; 32], info: &[u8]) -> [u8; 32] {
     out
 }
 
-fn derive(shared: &[u8], transcript: &[u8; 32], client: bool) -> Sealed {
+fn derive(shared: &[u8], transcript: &[u8; 32], client: bool, negotiated: Negotiated) -> Sealed {
     let prk = hkdf_extract(transcript, shared);
     let c2s = expand(&prk, b"ssh c2s key");
     let s2c = expand(&prk, b"s2c key");
@@ -235,16 +308,158 @@ fn derive(shared: &[u8], transcript: &[u8; 32], client: bool) -> Sealed {
         recv_mac: if client { s2c_mac } else { c2s_mac },
         send_nonce: if client { c2s_nonce } else { s2c_nonce },
         recv_nonce: if client { s2c_nonce } else { c2s_nonce },
+        openssh: None,
         send_seq: 0,
         recv_seq: 0,
         session_id: *transcript,
+        negotiated,
     }
+}
+
+fn mpint_bytes(n: &[u8]) -> Vec<u8> {
+    let mut bytes = n.to_vec();
+    if bytes.first().is_some_and(|b| b & 0x80 != 0) {
+        bytes.insert(0, 0);
+    }
+    let mut out = Vec::with_capacity(4 + bytes.len());
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(&bytes);
+    out
+}
+
+/// RFC 4253 §7.2: HASH(K || H || X || session_id), then HASH(K || H || K1...).
+fn kdf_sha256(k: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut all = Vec::new();
+    while out.len() < len {
+        let mut hasher = Sha256::new();
+        hasher.update(k);
+        hasher.update(h);
+        if all.is_empty() {
+            hasher.update([letter]);
+            hasher.update(session_id);
+        } else {
+            hasher.update(&all);
+        }
+        let block = hasher.finalize();
+        all.extend_from_slice(&block);
+        out.extend_from_slice(&block);
+    }
+    out.truncate(len);
+    out
+}
+
+fn derive_openssh(
+    shared: &[u8],
+    h: &[u8; 32],
+    client: bool,
+    negotiated: Negotiated,
+) -> Sealed {
+    let k = mpint_bytes(shared);
+    let c2s = kdf_sha256(&k, h, b'A', h, 64);
+    let s2c = kdf_sha256(&k, h, b'B', h, 64);
+    let c2s_mac: [u8; 32] = kdf_sha256(&k, h, b'E', h, 32).try_into().expect("32-byte KDF output");
+    let s2c_mac: [u8; 32] = kdf_sha256(&k, h, b'F', h, 32).try_into().expect("32-byte KDF output");
+    let c2s: [u8; 64] = c2s.try_into().expect("64-byte KDF output");
+    let s2c: [u8; 64] = s2c.try_into().expect("64-byte KDF output");
+    Sealed {
+        send_key: [0; 32],
+        recv_key: [0; 32],
+        send_mac: if client { c2s_mac } else { s2c_mac },
+        recv_mac: if client { s2c_mac } else { c2s_mac },
+        send_nonce: [0; 4],
+        recv_nonce: [0; 4],
+        openssh: Some(OpenSshKeys {
+            send: if client { c2s } else { s2c },
+            recv: if client { s2c } else { c2s },
+        }),
+        // KEXINIT, KEX_ECDH_INIT/REPLY and NEWKEYS each take one sequence.
+        send_seq: 3,
+        recv_seq: 3,
+        session_id: *h,
+        negotiated,
+    }
+}
+
+fn split_key(key: &[u8; 64]) -> (&ChaChaKey, &ChaChaKey) {
+    let (main, header) = key.split_at(32);
+    (main.try_into().expect("32-byte main key"), header.try_into().expect("32-byte header key"))
+}
+
+fn openssh_seal(key: &[u8; 64], seq: u64, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() > MAX_PACKET {
+        return Err("sealed packet too large".into());
+    }
+    let mut pad = 8 - ((5 + payload.len()) % 8);
+    if pad < 4 {
+        pad += 8;
+    }
+    let packet_len = 1 + payload.len() + pad;
+    if packet_len > MAX_PACKET {
+        return Err("sealed packet too large".into());
+    }
+    let mut body = Vec::with_capacity(packet_len);
+    body.push(pad as u8);
+    body.extend_from_slice(payload);
+    let seed = blake3_padding(payload, pad as u8);
+    for i in 0..pad {
+        body.push(seed[i % seed.len()]);
+    }
+
+    let (main, header) = split_key(key);
+    let nonce = ChaChaNonce::from(seq.to_be_bytes());
+    let mut encrypted_len = (packet_len as u32).to_be_bytes();
+    ChaCha20::new(header, &nonce).apply_keystream(&mut encrypted_len);
+    let tag = ChaCha20Poly1305::new(main)
+        .encrypt_inout_detached(&nonce, &encrypted_len, body.as_mut_slice().into())
+        .map_err(|_| "ssh cipher: encryption failed".to_string())?;
+
+    let mut out = Vec::with_capacity(4 + packet_len + 16);
+    out.extend_from_slice(&encrypted_len);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+fn openssh_open(key: &[u8; 64], seq: u64, io: &mut dyn Read) -> Result<Vec<u8>, String> {
+    let mut encrypted_len = [0u8; 4];
+    io.read_exact(&mut encrypted_len).map_err(|e| format!("ssh sealed read: {e}"))?;
+    let (main, header) = split_key(key);
+    let nonce = ChaChaNonce::from(seq.to_be_bytes());
+    let mut length = encrypted_len;
+    ChaCha20::new(header, &nonce).apply_keystream(&mut length);
+    let packet_len = u32::from_be_bytes(length) as usize;
+    if !(5..=MAX_PACKET).contains(&packet_len) {
+        return Err("bad sealed packet length".into());
+    }
+    let mut body_and_tag = vec![0u8; packet_len + 16];
+    io.read_exact(&mut body_and_tag).map_err(|e| format!("ssh sealed read: {e}"))?;
+    let (body, tag) = body_and_tag.split_at_mut(packet_len);
+    let tag = Tag::from(<[u8; 16]>::try_from(&*tag).expect("16-byte tag"));
+    ChaCha20Poly1305::new(main)
+        .decrypt_inout_detached(&nonce, &encrypted_len, body.into(), &tag)
+        .map_err(|_| "sealed packet tag mismatch".to_string())?;
+    let pad = body[0] as usize;
+    if pad < 4 || pad > packet_len - 1 {
+        return Err("bad SSH padding".into());
+    }
+    Ok(body[1..packet_len - pad].to_vec())
+}
+
+fn blake3_padding(payload: &[u8], pad: u8) -> [u8; 32] {
+    blake3_hash(&[payload, &[pad]].concat())
 }
 
 impl Sealed {
     pub fn write(&mut self, io: &mut dyn Write, payload: &[u8]) -> Result<(), String> {
         let seq = self.send_seq;
         self.send_seq += 1;
+        if let Some(keys) = &self.openssh {
+            let packet = openssh_seal(&keys.send, seq, payload)?;
+            io.write_all(&packet).map_err(|e| e.to_string())?;
+            io.flush().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         let mut ct = payload.to_vec();
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.send_nonce);
@@ -265,6 +480,12 @@ impl Sealed {
     }
 
     pub fn read(&mut self, io: &mut dyn Read) -> Result<Vec<u8>, String> {
+        let seq = self.recv_seq;
+        if let Some(keys) = &self.openssh {
+            let payload = openssh_open(&keys.recv, seq, io)?;
+            self.recv_seq += 1;
+            return Ok(payload);
+        }
         let mut head = [0u8; 16];
         io.read_exact(&mut head).map_err(|e| format!("ssh sealed read: {e}"))?;
         if head[..4] != *b"R9SS" {
@@ -329,7 +550,7 @@ fn kex_ecdh_init(pubkey: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-fn kex_ecdh_reply(host: &[u8; 32], pubkey: &[u8; 32], sig: &[u8; 32]) -> Vec<u8> {
+fn kex_ecdh_reply(host: &[u8], pubkey: &[u8; 32], sig: &[u8]) -> Vec<u8> {
     let mut out = vec![MSG_KEX_ECDH_REPLY];
     string(&mut out, host);
     string(&mut out, pubkey);
@@ -379,6 +600,81 @@ fn transcript(
     blake3_hash(&all)
 }
 
+fn ssh_string_into(hasher: &mut Sha256, s: &[u8]) {
+    hasher.update((s.len() as u32).to_be_bytes());
+    hasher.update(s);
+}
+
+/// RFC 5656's exchange hash for curve25519-sha256: SHA-256 over the
+/// length-prefixed versions, KEXINITs, host key, ephemerals and mpint K.
+#[allow(clippy::too_many_arguments)]
+fn exchange_hash_sha256(
+    client_version: &[u8],
+    server_version: &[u8],
+    i_c: &[u8],
+    i_s: &[u8],
+    host: &[u8],
+    q_c: &[u8],
+    q_s: &[u8],
+    shared: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    ssh_string_into(&mut hasher, client_version);
+    ssh_string_into(&mut hasher, server_version);
+    ssh_string_into(&mut hasher, i_c);
+    ssh_string_into(&mut hasher, i_s);
+    ssh_string_into(&mut hasher, host);
+    ssh_string_into(&mut hasher, q_c);
+    ssh_string_into(&mut hasher, q_s);
+    hasher.update(mpint_bytes(shared));
+    hasher.finalize().into()
+}
+
+fn host_ed25519_seed() -> [u8; 32] {
+    blake3_hash(b"r9 ssh2 ed25519 host key seed")
+}
+
+fn host_ed25519_public() -> [u8; 32] {
+    DalekEd25519.pubkey_from_seed(&host_ed25519_seed())
+}
+
+fn ssh_ed25519_host_key() -> Vec<u8> {
+    let mut out = Vec::new();
+    string(&mut out, b"ssh-ed25519");
+    string(&mut out, &host_ed25519_public());
+    out
+}
+
+fn ssh_ed25519_signature(transcript: &[u8; 32]) -> Vec<u8> {
+    let signature = DalekEd25519.sign(&host_ed25519_seed(), b"", transcript);
+    let mut out = Vec::new();
+    string(&mut out, b"ssh-ed25519");
+    string(&mut out, &signature);
+    out
+}
+
+fn verify_ssh_ed25519(host: &[u8], transcript: &[u8; 32], signature: &[u8]) -> Result<(), String> {
+    let mut p = 0;
+    let host_alg = take_string(host, &mut p)?;
+    let key = take_string(host, &mut p)?;
+    if host_alg != b"ssh-ed25519" {
+        return Err("SSH host key is not ssh-ed25519".into());
+    }
+    let key: [u8; 32] = key.try_into().map_err(|_| "bad ssh-ed25519 key".to_string())?;
+    let mut p = 0;
+    let sig_alg = take_string(signature, &mut p)?;
+    let sig = take_string(signature, &mut p)?;
+    if sig_alg != b"ssh-ed25519" {
+        return Err("SSH signature is not ssh-ed25519".into());
+    }
+    let sig: [u8; 64] = sig.try_into().map_err(|_| "bad ssh-ed25519 signature".to_string())?;
+    if DalekEd25519.verify_strict(&key, b"", transcript, &sig) {
+        Ok(())
+    } else {
+        Err("SSH host signature mismatch".into())
+    }
+}
+
 fn client_secret() -> [u8; 32] {
     blake3_hash(b"r9 ssh2 client ephemeral")
 }
@@ -396,9 +692,22 @@ pub fn client_handshake<S: Read + Write>(io: &mut S) -> Result<Sealed, String> {
     io.write_all(&packet(&i_c)).map_err(|e| e.to_string())?;
     let i_s = read_packet(io)?;
     let theirs = KexInit::decode(&i_s)?;
-    if !ours.accepts(&theirs) {
-        return Err("no common SSH algorithms".into());
+    let negotiated = ours.negotiate(&theirs).ok_or("no common SSH algorithms")?;
+    match negotiated.mode {
+        Mode::Standard => {
+            client_handshake_standard(io, &server_version, &i_c, &i_s, negotiated)
+        }
+        Mode::R9 => client_handshake_r9(io, &server_version, &i_c, &i_s, negotiated),
     }
+}
+
+fn client_handshake_r9<S: Read + Write>(
+    io: &mut S,
+    server_version: &[u8],
+    i_c: &[u8],
+    i_s: &[u8],
+    negotiated: Negotiated,
+) -> Result<Sealed, String> {
     let x = X25519;
     let secret = client_secret();
     let q_c = x.pubkey_from_secret(&secret);
@@ -409,12 +718,38 @@ pub fn client_handshake<S: Read + Write>(io: &mut S) -> Result<Sealed, String> {
     let mut sh = [0u8; 32];
     sh.copy_from_slice(&q_s);
     let shared = x.dh(&secret, &sh).ok_or("SSH low-order point")?;
-    let h = transcript(IDENT, &server_version, &i_c, &i_s, &host, &q_c, &q_s, &*shared);
+    let h = transcript(IDENT, server_version, i_c, i_s, &host, &q_c, &q_s, &*shared);
     let want = blake3_keyed(&host_secret(), &h);
     if sig != want {
         return Err("SSH host signature mismatch".into());
     }
-    Ok(derive(&*shared, &h, true))
+    Ok(derive(&*shared, &h, true, negotiated))
+}
+
+fn client_handshake_standard<S: Read + Write>(
+    io: &mut S,
+    server_version: &[u8],
+    i_c: &[u8],
+    i_s: &[u8],
+    negotiated: Negotiated,
+) -> Result<Sealed, String> {
+    let x = X25519;
+    let secret = client_secret();
+    let q_c = x.pubkey_from_secret(&secret);
+    io.write_all(&packet(&kex_ecdh_init(&q_c))).map_err(|e| e.to_string())?;
+    let reply = read_packet(io)?;
+    let (host, q_s, sig) = parse_ecdh_reply(&reply)?;
+    let mut sh = [0u8; 32];
+    sh.copy_from_slice(&q_s);
+    let shared = x.dh(&secret, &sh).ok_or("SSH low-order point")?;
+    let h = exchange_hash_sha256(IDENT, server_version, i_c, i_s, &host, &q_c, &q_s, &*shared);
+    verify_ssh_ed25519(&host, &h, &sig)?;
+    io.write_all(&packet(&[MSG_NEWKEYS])).map_err(|e| e.to_string())?;
+    let newkeys = read_packet(io)?;
+    if newkeys.first() != Some(&MSG_NEWKEYS) {
+        return Err("expected SSH_MSG_NEWKEYS".into());
+    }
+    Ok(derive_openssh(&*shared, &h, true, negotiated))
 }
 
 /// The server side of the same exchange.
@@ -424,11 +759,24 @@ pub fn server_handshake<S: Read + Write>(io: &mut S) -> Result<Sealed, String> {
     let i_c = read_packet(io)?;
     let theirs = KexInit::decode(&i_c)?;
     let ours = KexInit::ours();
-    if !ours.accepts(&theirs) {
-        return Err("no common SSH algorithms".into());
-    }
+    let negotiated = theirs.negotiate(&ours).ok_or("no common SSH algorithms")?;
     let i_s = ours.encode();
     io.write_all(&packet(&i_s)).map_err(|e| e.to_string())?;
+    match negotiated.mode {
+        Mode::Standard => {
+            server_handshake_standard(io, &client_version, &i_c, &i_s, negotiated)
+        }
+        Mode::R9 => server_handshake_r9(io, &client_version, &i_c, &i_s, negotiated),
+    }
+}
+
+fn server_handshake_r9<S: Read + Write>(
+    io: &mut S,
+    client_version: &[u8],
+    i_c: &[u8],
+    i_s: &[u8],
+    negotiated: Negotiated,
+) -> Result<Sealed, String> {
     let init = read_packet(io)?;
     let q_c = parse_ecdh_init(&init)?;
     let x = X25519;
@@ -438,11 +786,38 @@ pub fn server_handshake<S: Read + Write>(io: &mut S) -> Result<Sealed, String> {
     qc.copy_from_slice(&q_c);
     let shared = x.dh(&secret, &qc).ok_or("SSH low-order point")?;
     let host = blake3_hash(&host_secret());
-    let h = transcript(&client_version, IDENT, &i_c, &i_s, &host, &q_c, &q_s, &*shared);
+    let h = transcript(client_version, IDENT, i_c, i_s, &host, &q_c, &q_s, &*shared);
     let sig = blake3_keyed(&host_secret(), &h);
     let reply = kex_ecdh_reply(&host, &q_s, &sig);
     io.write_all(&packet(&reply)).map_err(|e| e.to_string())?;
-    Ok(derive(&*shared, &h, false))
+    Ok(derive(&*shared, &h, false, negotiated))
+}
+
+fn server_handshake_standard<S: Read + Write>(
+    io: &mut S,
+    client_version: &[u8],
+    i_c: &[u8],
+    i_s: &[u8],
+    negotiated: Negotiated,
+) -> Result<Sealed, String> {
+    let init = read_packet(io)?;
+    let q_c = parse_ecdh_init(&init)?;
+    let x = X25519;
+    let secret = server_secret();
+    let q_s = x.pubkey_from_secret(&secret);
+    let mut qc = [0u8; 32];
+    qc.copy_from_slice(&q_c);
+    let shared = x.dh(&secret, &qc).ok_or("SSH low-order point")?;
+    let host = ssh_ed25519_host_key();
+    let h = exchange_hash_sha256(client_version, IDENT, i_c, i_s, &host, &q_c, &q_s, &*shared);
+    let sig = ssh_ed25519_signature(&h);
+    io.write_all(&packet(&kex_ecdh_reply(&host, &q_s, &sig))).map_err(|e| e.to_string())?;
+    io.write_all(&packet(&[MSG_NEWKEYS])).map_err(|e| e.to_string())?;
+    let newkeys = read_packet(io)?;
+    if newkeys.first() != Some(&MSG_NEWKEYS) {
+        return Err("expected SSH_MSG_NEWKEYS".into());
+    }
+    Ok(derive_openssh(&*shared, &h, false, negotiated))
 }
 
 /// A channel's flow-control window.
@@ -519,6 +894,14 @@ pub fn parse_message(b: &[u8]) -> Result<Message, String> {
         MSG_CHANNEL_FAILURE => Message::ChannelFailure { recipient: take_u32(b, &mut p)? },
         _ => Message::Other { kind, payload: b[1..].to_vec() },
     })
+}
+
+pub fn userauth_none(user: &str) -> Vec<u8> {
+    let mut out = vec![MSG_USERAUTH_REQUEST];
+    string(&mut out, user.as_bytes());
+    string(&mut out, b"ssh-connection");
+    string(&mut out, b"none");
+    out
 }
 
 pub fn channel_open(kind: &str, sender: u32, window: u32, max_packet: u32) -> Vec<u8> {
@@ -640,6 +1023,39 @@ pub fn cmd_ssh2(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write)
             return 1;
         }
     };
+    let _ = writeln!(
+        stdout,
+        "ssh2: {user}@{host}:{port} kex {} hostkey {} cipher {}",
+        sealed.negotiated.kex, sealed.negotiated.host_key, sealed.negotiated.cipher_c2s
+    );
+    if sealed.negotiated.mode == Mode::Standard {
+        if let Err(e) = sealed.write(&mut stream, &userauth_none(&user)) {
+            let _ = writeln!(stderr, "ssh2: {e}");
+            return 1;
+        }
+        let mut authed = false;
+        for _ in 0..4 {
+            let reply = match sealed.read(&mut stream) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(stderr, "ssh2: {e}");
+                    return 1;
+                }
+            };
+            match reply.first() {
+                Some(&MSG_USERAUTH_SUCCESS) => {
+                    authed = true;
+                    break;
+                }
+                Some(&MSG_EXT_INFO) | Some(&MSG_GLOBAL_REQUEST) => continue,
+                _ => break,
+            }
+        }
+        if !authed {
+            let _ = writeln!(stdout, "ssh2: transport negotiated; server requires authentication");
+            return 1;
+        }
+    }
     let mut session = Session::new();
     session.state = State::Encrypted;
     let (local, open) = session.open(0, 1 << 20);
@@ -647,20 +1063,28 @@ pub fn cmd_ssh2(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write)
         let _ = writeln!(stderr, "ssh2: {e}");
         return 1;
     }
-    let _ = writeln!(stdout, "ssh2: {user}@{host}:{port} kex {KEX_ALG} cipher {CIPHER_ALG}");
     if let Some(cmd) = a.operand(1) {
         let request = channel_request_exec(local, cmd);
         if let Err(e) = sealed.write(&mut stream, &request) {
             let _ = writeln!(stderr, "ssh2: {e}");
             return 1;
         }
-        let reply = match sealed.read(&mut stream) {
+        let mut reply = match sealed.read(&mut stream) {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(stderr, "ssh2: {e}");
                 return 1;
             }
         };
+        while reply.first() == Some(&MSG_EXT_INFO) {
+            reply = match sealed.read(&mut stream) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(stderr, "ssh2: {e}");
+                    return 1;
+                }
+            };
+        }
         match parse_message(&reply) {
             Ok(Message::ChannelOpenConfirmation { .. }) => {
                 let _ = writeln!(stdout, "ssh2: channel open");
@@ -733,5 +1157,66 @@ mod tests {
         assert_eq!(parse_message(&data).unwrap(), Message::ChannelData { recipient: 3, data: b"x".to_vec() });
         let exec = channel_request_exec(3, "id");
         assert!(matches!(parse_message(&exec).unwrap(), Message::ChannelRequest { want_reply: true, .. }));
+    }
+
+    fn negotiated(mode: Mode) -> Negotiated {
+        let (kex, host_key, cipher) = match mode {
+            Mode::Standard => (KEX_ALG, HOSTKEY_ALG, CIPHER_ALG),
+            Mode::R9 => (KEX_ALG_R9, HOSTKEY_ALG_R9, CIPHER_ALG_R9),
+        };
+        Negotiated {
+            kex: kex.into(),
+            host_key: host_key.into(),
+            cipher_c2s: cipher.into(),
+            cipher_s2c: cipher.into(),
+            mac_c2s: MAC_ALG.into(),
+            mac_s2c: MAC_ALG.into(),
+            mode,
+        }
+    }
+
+    #[test]
+    fn kexinit_prefers_openssh_algorithms() {
+        let k = KexInit::ours();
+        let n = k.negotiate(&k).unwrap();
+        assert_eq!(n.mode, Mode::Standard);
+        assert_eq!(n.kex, KEX_ALG);
+        assert_eq!(n.host_key, HOSTKEY_ALG);
+        assert_eq!(n.cipher_c2s, CIPHER_ALG);
+    }
+
+    #[test]
+    fn openssh_host_key_signs_and_verifies() {
+        let h = [42u8; 32];
+        let host = ssh_ed25519_host_key();
+        let sig = ssh_ed25519_signature(&h);
+        verify_ssh_ed25519(&host, &h, &sig).unwrap();
+        let mut other = h;
+        other[0] ^= 1;
+        assert!(verify_ssh_ed25519(&host, &other, &sig).is_err());
+    }
+
+    #[test]
+    fn openssh_chacha20_packets_round_trip() {
+        let key: [u8; 64] = core::array::from_fn(|i| i as u8);
+        for seq in [0u64, 1, 0x0102_0304] {
+            let packet = openssh_seal(&key, seq, b"hello ssh").unwrap();
+            let mut cursor = std::io::Cursor::new(packet);
+            assert_eq!(openssh_open(&key, seq, &mut cursor).unwrap(), b"hello ssh");
+        }
+        let mut packet = openssh_seal(&key, 7, b"data").unwrap();
+        let last = packet.len() - 1;
+        packet[last] ^= 0xff;
+        assert!(openssh_open(&key, 7, &mut std::io::Cursor::new(packet)).is_err());
+    }
+
+    #[test]
+    fn r9_sealed_packets_round_trip() {
+        let mut client = derive(&[3u8; 32], &[4u8; 32], true, negotiated(Mode::R9));
+        let mut server = derive(&[3u8; 32], &[4u8; 32], false, negotiated(Mode::R9));
+        let mut wire = Vec::new();
+        client.write(&mut wire, b"r9 ping").unwrap();
+        let mut input = std::io::Cursor::new(wire);
+        assert_eq!(server.read(&mut input).unwrap(), b"r9 ping");
     }
 }
