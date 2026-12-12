@@ -52,16 +52,19 @@ impl Rgba {
         if out_a == 0 {
             return Rgba::TRANSPARENT;
         }
-        let mix = |s: u8, d: u8| -> u8 {
-            ((s as u32 * sa + d as u32 * da) / out_a).min(255) as u8
-        };
+        let mix = |s: u8, d: u8| -> u8 { ((s as u32 * sa + d as u32 * da) / out_a).min(255) as u8 };
         Rgba { r: mix(src.r, self.r), g: mix(src.g, self.g), b: mix(src.b, self.b), a: out_a as u8 }
     }
 
     pub fn lerp(self, other: Rgba, t: f32) -> Rgba {
         let t = t.clamp(0.0, 1.0);
         let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-        Rgba { r: mix(self.r, other.r), g: mix(self.g, other.g), b: mix(self.b, other.b), a: mix(self.a, other.a) }
+        Rgba {
+            r: mix(self.r, other.r),
+            g: mix(self.g, other.g),
+            b: mix(self.b, other.b),
+            a: mix(self.a, other.a),
+        }
     }
 }
 
@@ -83,7 +86,11 @@ pub struct Image {
 
 impl Image {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width: width.max(1), height: height.max(1), pixels: vec![Rgba::BLACK; (width.max(1) * height.max(1)) as usize] }
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            pixels: vec![Rgba::BLACK; (width.max(1) * height.max(1)) as usize],
+        }
     }
 
     pub fn filled(width: u32, height: u32, color: Rgba) -> Self {
@@ -213,6 +220,31 @@ impl Image {
 
     pub fn grey_bytes(&self) -> Vec<u8> {
         self.pixels.iter().map(|pixel| pixel.luminance()).collect()
+    }
+
+    /// The image as the upstream `image` crate's RGBA buffer.
+    pub fn to_rgba_image(&self) -> image::RgbaImage {
+        let mut raw = Vec::with_capacity(self.pixels.len() * 4);
+        for pixel in &self.pixels {
+            raw.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
+        }
+        image::RgbaImage::from_raw(self.width, self.height, raw)
+            .expect("pixel buffer matches the image dimensions")
+    }
+
+    /// Take an upstream RGBA buffer as this crate's raster.
+    pub fn from_rgba_image(buffer: image::RgbaImage) -> Self {
+        let (width, height) = buffer.dimensions();
+        let mut pixels = Vec::with_capacity(buffer.len() / 4);
+        for rgba in buffer.pixels() {
+            let [r, g, b, a] = rgba.0;
+            pixels.push(Rgba::rgba(r, g, b, a));
+        }
+        Self { width, height, pixels }
+    }
+
+    pub fn to_dynamic(&self) -> image::DynamicImage {
+        image::DynamicImage::ImageRgba8(self.to_rgba_image())
     }
 }
 

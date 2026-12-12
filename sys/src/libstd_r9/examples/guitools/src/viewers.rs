@@ -26,10 +26,7 @@ pub fn clock_image(hour: u32, minute: u32, second: u32, size: u32) -> Image {
     }
     let hand = |degrees: f32, length: f32| -> (i32, i32) {
         let angle = degrees.to_radians();
-        (
-            center + (angle.sin() * length) as i32,
-            center - (angle.cos() * length) as i32,
-        )
+        (center + (angle.sin() * length) as i32, center - (angle.cos() * length) as i32)
     };
     let hour_angle = (hour % 12) as f32 * 30.0 + minute as f32 * 0.5;
     let (hx, hy) = hand(hour_angle, radius as f32 * 0.5);
@@ -65,7 +62,10 @@ impl Mclock {
     }
 
     pub fn local_time(&self, offset_hours: i32) -> (u32, u32, u32) {
-        let total = self.hour as i32 * 3600 + self.minute as i32 * 60 + self.second as i32 + offset_hours * 3600;
+        let total = self.hour as i32 * 3600
+            + self.minute as i32 * 60
+            + self.second as i32
+            + offset_hours * 3600;
         let total = total.rem_euclid(86_400);
         ((total / 3600) as u32, ((total / 60) % 60) as u32, (total % 60) as u32)
     }
@@ -201,12 +201,7 @@ impl PageViewer {
         let mut image = Image::filled(width, height, Rgba::new(60, 64, 72));
         let page = self.current_page();
         let margin = 24;
-        let page_rect = (
-            margin,
-            margin,
-            width as i32 - margin * 2,
-            height as i32 - margin * 2,
-        );
+        let page_rect = (margin, margin, width as i32 - margin * 2, height as i32 - margin * 2);
         image.fill_rect(page_rect.0, page_rect.1, page_rect.2, page_rect.3, Rgba::WHITE);
         if let Some(page) = page {
             image.text(page_rect.0 + 8, page_rect.1 + 8, &page.title, 2, Rgba::BLACK);
@@ -215,12 +210,24 @@ impl PageViewer {
                 if y + 10 > page_rect.1 + page_rect.3 {
                     break;
                 }
-                image.text(page_rect.0 + 8 + self.pan.0, y + self.pan.1, line, 1, Rgba::new(40, 40, 44));
+                image.text(
+                    page_rect.0 + 8 + self.pan.0,
+                    y + self.pan.1,
+                    line,
+                    1,
+                    Rgba::new(40, 40, 44),
+                );
                 y += 10;
             }
         }
         image.fill_rect(0, height as i32 - 16, width as i32, 16, Rgba::new(20, 22, 28));
-        image.text(8, height as i32 - 13, &format!("{}/{}  {}%  {:?}", self.current + 1, self.pages.len(), self.zoom, self.mode), 1, Rgba::WHITE);
+        image.text(
+            8,
+            height as i32 - 13,
+            &format!("{}/{}  {}%  {:?}", self.current + 1, self.pages.len(), self.zoom, self.mode),
+            1,
+            Rgba::WHITE,
+        );
         image
     }
 }
@@ -281,9 +288,17 @@ impl SwapStat {
         for line in text.lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("used") {
-                swap.used = rest.trim_start_matches([' ', '=']).trim().parse().map_err(|_| "bad swap used")?;
+                swap.used = rest
+                    .trim_start_matches([' ', '='])
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad swap used")?;
             } else if let Some(rest) = line.strip_prefix("total") {
-                swap.total = rest.trim_start_matches([' ', '=']).trim().parse().map_err(|_| "bad swap total")?;
+                swap.total = rest
+                    .trim_start_matches([' ', '='])
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad swap total")?;
             } else if let Ok(value) = line.parse::<u64>() {
                 if swap.total == 0 {
                     swap.total = value;
@@ -312,14 +327,32 @@ pub fn stats_image(sys: &SysStat, swap: &SwapStat, width: u32, height: u32) -> I
         let busy = sys.busy(index).unwrap_or(0.0);
         let y = graph_top + index as i32 * (graph_height / sys.cpus.len().max(1) as i32);
         image.fill_rect(8, y, width as i32 - 16, 8, Rgba::new(40, 44, 50));
-        image.fill_rect(8, y, ((width as i32 - 16) as f32 * busy) as i32, 8, Rgba::new(80, 200, 120));
-        image.text(12, y + 10, &format!("cpu{index} {:.0}%", busy * 100.0), 1, Rgba::new(180, 200, 220));
+        image.fill_rect(
+            8,
+            y,
+            ((width as i32 - 16) as f32 * busy) as i32,
+            8,
+            Rgba::new(80, 200, 120),
+        );
+        image.text(
+            12,
+            y + 10,
+            &format!("cpu{index} {:.0}%", busy * 100.0),
+            1,
+            Rgba::new(180, 200, 220),
+        );
         let _ = cpu;
     }
     let swap_y = height as i32 - 22;
     image.text(8, swap_y - 10, &format!("swap {:.0}%", swap.fraction() * 100.0), 1, Rgba::WHITE);
     image.fill_rect(8, swap_y, width as i32 - 16, 6, Rgba::new(60, 40, 40));
-    image.fill_rect(8, swap_y, ((width as i32 - 16) as f32 * swap.fraction()) as i32, 6, Rgba::new(220, 120, 80));
+    image.fill_rect(
+        8,
+        swap_y,
+        ((width as i32 - 16) as f32 * swap.fraction()) as i32,
+        6,
+        Rgba::new(220, 120, 80),
+    );
     image
 }
 
@@ -336,7 +369,8 @@ impl WinWatch {
             if line.is_empty() {
                 continue;
             }
-            let (id, label) = line.split_once('\t').or_else(|| line.split_once(' ')).unwrap_or(("0", line));
+            let (id, label) =
+                line.split_once('\t').or_else(|| line.split_once(' ')).unwrap_or(("0", line));
             labels.push((id.parse().unwrap_or(0), label.to_string()));
         }
         Self { labels }
@@ -600,11 +634,18 @@ impl GView {
             let scale = self.zoom as f32 / 100.0;
             let target_w = (source.width as f32 * scale).max(1.0) as u32;
             let target_h = (source.height as f32 * scale).max(1.0) as u32;
-            let scaled = crate::ops::resample(source, target_w, target_h, crate::ops::Filter::Bilinear);
+            let scaled =
+                crate::ops::resample(source, target_w, target_h, crate::ops::Filter::Bilinear);
             canvas.blit(&scaled, self.offset.0, self.offset.1);
         }
         canvas.fill_rect(0, height as i32 - 14, width as i32, 14, Rgba::new(12, 14, 18));
-        canvas.text(4, height as i32 - 11, &format!("{}%  {},{}", self.zoom, self.offset.0, self.offset.1), 1, Rgba::WHITE);
+        canvas.text(
+            4,
+            height as i32 - 11,
+            &format!("{}%  {},{}", self.zoom, self.offset.0, self.offset.1),
+            1,
+            Rgba::WHITE,
+        );
         canvas
     }
 }
@@ -685,7 +726,14 @@ impl Plot {
             w: width as i32 - margin - 12,
             h: height as i32 - 20 - margin,
         };
-        image.frame_rect(plot_rect.x, plot_rect.y, plot_rect.w, plot_rect.h, 1, Rgba::new(60, 60, 60));
+        image.frame_rect(
+            plot_rect.x,
+            plot_rect.y,
+            plot_rect.w,
+            plot_rect.h,
+            1,
+            Rgba::new(60, 60, 60),
+        );
         if !self.title.is_empty() {
             image.text(8, 4, &self.title, 1, Rgba::BLACK);
         }
@@ -708,7 +756,13 @@ impl Plot {
                 image.line(ax, ay, bx, by, series.color);
             }
         }
-        image.text(plot_rect.x, height as i32 - 12, &format!("{} {x0:.2}..{x1:.2}", self.x_label), 1, Rgba::BLACK);
+        image.text(
+            plot_rect.x,
+            height as i32 - 12,
+            &format!("{} {x0:.2}..{x1:.2}", self.x_label),
+            1,
+            Rgba::BLACK,
+        );
         image.text(4, 24, &self.y_label, 1, Rgba::BLACK);
         image
     }
@@ -722,7 +776,8 @@ pub struct Graph {
 impl Graph {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut plot = Plot::default();
-        let mut current = Series { name: "data".into(), points: Vec::new(), color: Rgba::new(40, 90, 190) };
+        let mut current =
+            Series { name: "data".into(), points: Vec::new(), color: Rgba::new(40, 90, 190) };
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -734,12 +789,18 @@ impl Graph {
             }
             if let Some(rest) = line.strip_prefix("xrange ") {
                 let (a, b) = rest.split_once("..").ok_or("bad xrange")?;
-                plot.x_range = Some((a.trim().parse().map_err(|_| "bad xrange")?, b.trim().parse().map_err(|_| "bad xrange")?));
+                plot.x_range = Some((
+                    a.trim().parse().map_err(|_| "bad xrange")?,
+                    b.trim().parse().map_err(|_| "bad xrange")?,
+                ));
                 continue;
             }
             if let Some(rest) = line.strip_prefix("yrange ") {
                 let (a, b) = rest.split_once("..").ok_or("bad yrange")?;
-                plot.y_range = Some((a.trim().parse().map_err(|_| "bad yrange")?, b.trim().parse().map_err(|_| "bad yrange")?));
+                plot.y_range = Some((
+                    a.trim().parse().map_err(|_| "bad yrange")?,
+                    b.trim().parse().map_err(|_| "bad yrange")?,
+                ));
                 continue;
             }
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -886,14 +947,22 @@ pub fn map_image(projection: Projection, width: u32, height: u32) -> Image {
     for latitude in (-60..=60).step_by(30) {
         for longitude in (0..360).step_by(2) {
             if let Some((x, y)) = project(projection, longitude as f64, latitude as f64) {
-                image.set((x * width as f64) as u32, (y * height as f64) as u32, Rgba::new(60, 90, 120));
+                image.set(
+                    (x * width as f64) as u32,
+                    (y * height as f64) as u32,
+                    Rgba::new(60, 90, 120),
+                );
             }
         }
     }
     for longitude in (0..360).step_by(30) {
         for latitude in (-80..=80).step_by(2) {
             if let Some((x, y)) = project(projection, longitude as f64, latitude as f64) {
-                image.set((x * width as f64) as u32, (y * height as f64) as u32, Rgba::new(60, 90, 120));
+                image.set(
+                    (x * width as f64) as u32,
+                    (y * height as f64) as u32,
+                    Rgba::new(60, 90, 120),
+                );
             }
         }
     }
@@ -956,7 +1025,13 @@ impl Document {
             };
             image.text(text_box.x, text_box.y, &text_box.text, scale, color);
             if text_box.style == Style::Link {
-                image.fill_rect(text_box.x, text_box.y + 8, text_width(&text_box.text, 1), 1, color);
+                image.fill_rect(
+                    text_box.x,
+                    text_box.y + 8,
+                    text_width(&text_box.text, 1),
+                    1,
+                    color,
+                );
             }
         }
         image
@@ -977,11 +1052,16 @@ pub fn layout_html(html: &str, width: u32) -> Document {
     let mut href: Option<String> = None;
     let mut in_title = false;
     let mut in_style_tag = false;
+    let mut in_script = false;
     let mut in_pre = false;
     let mut list_item = false;
     let mut tokens = tokenize_html(html);
     let mut paragraph = String::new();
-    let flush = |document: &mut Document, paragraph: &mut String, x: &mut i32, y: &mut i32, style: Style| {
+    let flush = |document: &mut Document,
+                 paragraph: &mut String,
+                 x: &mut i32,
+                 y: &mut i32,
+                 style: Style| {
         if paragraph.trim().is_empty() {
             paragraph.clear();
             return;
@@ -1009,7 +1089,7 @@ pub fn layout_html(html: &str, width: u32) -> Document {
     for token in tokens.drain(..) {
         match token {
             HtmlToken::Text(text) => {
-                if in_style_tag {
+                if in_style_tag || in_script {
                     continue;
                 }
                 if in_title {
@@ -1028,6 +1108,7 @@ pub fn layout_html(html: &str, width: u32) -> Document {
                 match name.as_str() {
                     "title" => in_title = true,
                     "style" => in_style_tag = true,
+                    "script" => in_script = true,
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         flush(&mut document, &mut paragraph, &mut x, &mut y, style);
                         let level = name[1..].parse().unwrap_or(1);
@@ -1062,7 +1143,9 @@ pub fn layout_html(html: &str, width: u32) -> Document {
                         flush(&mut document, &mut paragraph, &mut x, &mut y, style);
                     }
                     "body" => {
-                        if let Some(color) = attributes.get("bgcolor").and_then(|value| parse_color(value)) {
+                        if let Some(color) =
+                            attributes.get("bgcolor").and_then(|value| parse_color(value))
+                        {
                             document.background = color;
                         }
                     }
@@ -1079,6 +1162,7 @@ pub fn layout_html(html: &str, width: u32) -> Document {
                     document.title = document.title.trim().to_string();
                 }
                 "style" => in_style_tag = false,
+                "script" => in_script = false,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" => {
                     flush(&mut document, &mut paragraph, &mut x, &mut y, style);
                     style = Style::Normal;
@@ -1111,13 +1195,14 @@ pub fn layout_html(html: &str, width: u32) -> Document {
 fn parse_color(value: &str) -> Option<Rgba> {
     let value = value.trim();
     if let Some(hex) = value.strip_prefix('#')
-        && hex.len() == 6 {
-            return Some(Rgba::new(
-                u8::from_str_radix(&hex[0..2], 16).ok()?,
-                u8::from_str_radix(&hex[2..4], 16).ok()?,
-                u8::from_str_radix(&hex[4..6], 16).ok()?,
-            ));
-        }
+        && hex.len() == 6
+    {
+        return Some(Rgba::new(
+            u8::from_str_radix(&hex[0..2], 16).ok()?,
+            u8::from_str_radix(&hex[2..4], 16).ok()?,
+            u8::from_str_radix(&hex[4..6], 16).ok()?,
+        ));
+    }
     Some(match value.to_ascii_lowercase().as_str() {
         "white" => Rgba::WHITE,
         "black" => Rgba::BLACK,
@@ -1137,38 +1222,41 @@ pub enum HtmlToken {
 }
 
 pub fn tokenize_html(html: &str) -> Vec<HtmlToken> {
+    let mut emitter = html5gum::DefaultEmitter::<()>::default();
+    emitter.naively_switch_states(true);
+    let tokenizer = html5gum::Tokenizer::new_with_emitter(html, emitter);
     let mut tokens = Vec::new();
-    let mut rest = html;
-    while let Some(start) = rest.find('<') {
-        if start > 0 {
-            tokens.push(HtmlToken::Text(rest[..start].to_string()));
-        }
-        let Some(end) = rest[start..].find('>') else { break };
-        let tag = &rest[start + 1..start + end];
-        rest = &rest[start + end + 1..];
-        if let Some(comment) = tag.strip_prefix("!--") {
-            let _ = comment;
-            continue;
-        }
-        if let Some(close) = tag.strip_prefix('/') {
-            tokens.push(HtmlToken::Close(close.trim().to_ascii_lowercase()));
-        } else {
-            let mut parts = tag.split_whitespace();
-            let name = parts.next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase();
-            let mut attributes = BTreeMap::new();
-            for part in parts {
-                if let Some((key, value)) = part.split_once('=') {
-                    attributes.insert(
-                        key.to_ascii_lowercase(),
-                        value.trim_matches(['"', '\'']).to_string(),
-                    );
-                }
+    for token in tokenizer.flatten() {
+        match token {
+            html5gum::Token::StartTag(tag) => {
+                let name = String::from_utf8_lossy(tag.name.as_ref()).to_ascii_lowercase();
+                let attributes = tag
+                    .attributes
+                    .into_iter()
+                    .map(|(key, value)| {
+                        (
+                            String::from_utf8_lossy(key.as_ref()).to_ascii_lowercase(),
+                            String::from_utf8_lossy(value.value.as_ref()).into_owned(),
+                        )
+                    })
+                    .collect();
+                tokens.push(HtmlToken::Open(name, attributes));
             }
-            tokens.push(HtmlToken::Open(name, attributes));
+            html5gum::Token::EndTag(tag) => {
+                tokens.push(HtmlToken::Close(
+                    String::from_utf8_lossy(tag.name.as_ref()).to_ascii_lowercase(),
+                ));
+            }
+            html5gum::Token::String(text) => {
+                tokens.push(HtmlToken::Text(
+                    String::from_utf8_lossy(text.value.as_ref()).into_owned(),
+                ));
+            }
+            html5gum::Token::Comment(_)
+            | html5gum::Token::Doctype(_)
+            | html5gum::Token::ProcessingInstruction(_)
+            | html5gum::Token::Error(_) => {}
         }
-    }
-    if !rest.is_empty() {
-        tokens.push(HtmlToken::Text(rest.to_string()));
     }
     tokens
 }
@@ -1192,9 +1280,9 @@ pub fn awd_image(screen: Rect, count: usize, width: u32, height: u32) -> Image {
 #[cfg(test)]
 mod tests {
     use super::{
-        Faces, GView, Graph, Keymap, Lens, Mclock, Page, PageViewer, Plot, Projection, Rect,
-        ScreenLock, Series, Style, SwapStat, SysStat, WinWatch, clock_image, layout_html,
-        map_image, place_windows, project, sky_image, stats_image,
+        Faces, GView, Graph, HtmlToken, Keymap, Lens, Mclock, Page, PageViewer, Plot, Projection,
+        Rect, ScreenLock, Series, Style, SwapStat, SysStat, WinWatch, clock_image, layout_html,
+        map_image, place_windows, project, sky_image, stats_image, tokenize_html,
     };
     use crate::pixel::{Image, Rgba};
 
@@ -1323,6 +1411,47 @@ mod tests {
     }
 
     #[test]
+    fn html_quoted_attributes_comments_and_entities_parse() {
+        let tokens =
+            tokenize_html("<!-- <p>hidden</p> --><a href=\"/x?a=1&b=2\" title=\"a > b\">link</a>");
+        assert!(matches!(&tokens[0], HtmlToken::Open(name, _) if name == "a"));
+        let HtmlToken::Open(_, attributes) = &tokens[0] else { panic!("no tag") };
+        assert_eq!(attributes.get("href").map(String::as_str), Some("/x?a=1&b=2"));
+        assert_eq!(attributes.get("title").map(String::as_str), Some("a > b"));
+        assert_eq!(tokens[1], HtmlToken::Text("link".into()));
+        assert!(
+            !tokens
+                .iter()
+                .any(|token| matches!(token, HtmlToken::Text(text) if text.contains("hidden")))
+        );
+        let document = layout_html("<p>&mdash; &copy; &#x2603; &amp;</p>", 400);
+        let text: String = document.boxes.iter().map(|text_box| text_box.text.as_str()).collect();
+        assert!(
+            text.contains('—') && text.contains('©') && text.contains('☃') && text.contains('&')
+        );
+    }
+
+    #[test]
+    fn html_script_and_style_text_is_skipped() {
+        let html = "<script>document.write('<p>no</p>')</script>\
+            <style>p { color: red }</style><p>yes</p>";
+        let document = layout_html(html, 300);
+        let text: String = document.boxes.iter().map(|text_box| text_box.text.as_str()).collect();
+        assert!(text.contains("yes"));
+        assert!(!text.contains("document.write") && !text.contains("color"));
+        let tokens = tokenize_html("<script>if (a < b) {}</script><p>x</p>");
+        assert!(matches!(&tokens[0], HtmlToken::Open(name, _) if name == "script"));
+        assert!(
+            tokens.iter().any(|token| matches!(token, HtmlToken::Close(name) if name == "script"))
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|token| matches!(token, HtmlToken::Text(text) if text.contains("a < b")))
+        );
+    }
+
+    #[test]
     fn html_layout_produces_headings_links_and_wrapped_text() {
         let html = "<html><head><title>R9</title></head><body bgcolor=\"#ffffff\">\
             <h1>Heading</h1><p>Some long paragraph that should wrap across the available width \
@@ -1332,7 +1461,12 @@ mod tests {
         assert!(document.boxes.iter().any(|text_box| text_box.style == Style::Heading(1)));
         assert!(document.links.iter().any(|(href, _)| href == "/docs"));
         assert!(document.boxes.iter().any(|text_box| text_box.text.contains("paragraph")));
-        assert!(document.boxes.iter().all(|text_box| text_box.x + crate::canvas::text_width(&text_box.text, 1) <= 240));
+        assert!(
+            document
+                .boxes
+                .iter()
+                .all(|text_box| text_box.x + crate::canvas::text_width(&text_box.text, 1) <= 240)
+        );
         assert_eq!(document.render(200, document.height().max(40) as u32).width, 200);
     }
 }

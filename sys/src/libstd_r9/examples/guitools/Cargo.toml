@@ -11,8 +11,11 @@ description = "Pure-Rust Plan 9 image codecs, viewers, a VT terminal and RFB 3.8
 [workspace]
 
 [dependencies]
+html5gum = { version = "0.9", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tga", "ico", "pnm"] }
 r9-9p = { path = "../r9-9p" }
 r9-draw = { path = "../../../lib/r9-draw" }
+vte = { version = "0.15", default-features = false }
 
 [profile.dev]
 panic = "abort"
