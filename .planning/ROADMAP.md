@@ -462,8 +462,8 @@ These tracks build on already-landed Phase 6 Wave 1 primitives (`crypto/src/{lan
 - **`r9-rbac` + `domctl rbac` (`sys/src/lib/r9-rbac/`, `sys/src/libstd_r9/examples/domctl/`):** **Can execute in parallel immediately** (`r9-nixcfg` at `sys/src/lib/r9-nixcfg/` and `domctl` at `examples/domctl/` are already landed); Fossil/VFS storage enforcement hooks wire into Phase 13 (`PERM-*`), and live `QTLEASED` policy push rides Phase 6 Wave 2 (`06-10`).
 - **`roads` & `roadssrv` (`sys/src/libstd_r9/examples/roadssrv/`):** **Can execute in parallel** with Phases 7–12 and 14 once `r9-rbac` and `enrollsrv`'s `R9EB1` / `PopProofRecord` contract are defined.
 **Specifications (`docs/`):**
-- [ ] `docs/r9-rbac-stacked-acl-spec.md` — `R9-RBAC-01` sovereign RBAC, stacked DAG inheritance, 16-bit subtree ACLs, zero-reconnect demotion
-- [ ] `docs/r9-domctl-rbac-design.md` — `R9-DOMCTL-RBAC-01` lossless `rnix`/`rowan` CST mutator, Kahn DAG compiler, `R9RBAC01` serializer (`examples/domctl/`)
+- [x] `docs/r9-rbac-stacked-acl-spec.md` — `R9-RBAC-01` sovereign RBAC, stacked DAG inheritance, 16-bit subtree ACLs, zero-reconnect demotion (landed in `sys/src/lib/r9-rbac/`)
+- [x] `docs/r9-domctl-rbac-design.md` — `R9-DOMCTL-RBAC-01` lossless `rnix`/`rowan` CST mutator, Kahn DAG compiler, `R9RBAC01` serializer (`examples/domctl/`) (landed with seven host gates)
 - [ ] `docs/r9-roads-federated-identity-spec.md` — `R9-ROADS-01` polycentric `roads` federation, Tier 0/1/2 capability amplification, flat leaf invariant
 - [ ] `docs/r9-roadssrv-daemon-design.md` — `R9-ROADSSRV-01` `roadssrv` RFC 9591 FROST $k$-of-$n$ co-signed arbitrator, anti-squatting `PENDING_POP`, pairwise vault (`examples/roadssrv/`)
 
@@ -492,4 +492,4 @@ Phases execute in numeric order: 1 → 2 → 3 → … → 16 (decimal insertion
 | 15. Guide Phase 8 - Self-Hosting Toolchain | v4.0 | 0/TBD | Not started | - |
 | 16. Final - Harvey Retirement | v4.0 | 0/TBD | Not started | - |
 | Track M. Mobile Terminal (`r9term` Android) & Mesh Enrollment | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; Android client, `cert::verify_chain` & `domctl invite` unblocked now by Phase 6 Wave 1) | - |
-| Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | Ready to run in parallel (specs aligned 2026-12-11; `r9-rbac` & `domctl rbac` unblocked now; Fossil enforcement wires into Phase 13) | - |
+| Track R. Sovereign RBAC / Stacked ACLs & `roads` Federation | Parallel | 0/TBD | In progress (`r9-rbac` evaluator/`R9RBAC01` wire + `domctl rbac` CST/compiler/CLI landed 2026-12-11 with seven host gates; `roads`/`roadssrv` next; Fossil enforcement wires into Phase 13) | - |
