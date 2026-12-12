@@ -1,0 +1,127 @@
+== 11-11 GATE — the builtins, /env, startup, traps and the rcr drop-in (phase 11, plan 11-11; CLI-01)
+== Host: darwin arm64 (the owner's macOS host), every command under `nix develop` unless a flake
+== app is named.  Evidence order (D-09): x86_64 first in the record, then aarch64.  The x86_64
+== smoke and the golden gate have venues this host cannot reach; their entries name the venue.
+== The aarch64 smoke is green twice with the rcr stages; the unmodified /rc/lib/rcmain runs
+== under the Rust rc as /bin/rcr, and the -c leg exits (it took a donor-semantics fix, below).
+==
+== INDEX — the plan's greps, as run:
+==   grep -c 'RFNOMNT is not implemented' sys/src/libstd_r9/examples/rc/src/builtins.rs = 1
+==   grep -c 'fn dispatch' sys/src/libstd_r9/examples/rc/src/builtins.rs                  = 1
+==   grep -c 'fn#'  sys/src/libstd_r9/examples/rc/src/env.rs                             = 4
+==   grep -c 'loadboot' sys/src/libstd_r9/examples/rc/src/startup.rs                     = 3
+==   grep -c 'path = "/amd64/bin/rcr"' xtask/manifests/amd64/chain.toml                  = 1
+==   grep -c 'path = "/arm64/bin/rcr"' xtask/manifests/arm64/bootfs.toml                 = 1
+==   grep -c 'rcr-cflag-$x' gates/aarch64/smoke-r9.expect                                = 1
+==   grep -c 'rcr-cflag-ok' gates/aarch64/smoke-r9.expect                                = 1
+==   grep -c 'fn sigexit'   gates/aarch64/smoke-r9.expect                                = 1
+==   (both generated suite files carry the rcr entry too: amd64/bin/rcr 1, arm64/bin/rcr 1)
+==
+== THE rcr MEMBER.  One `from` artifact, one program: `image::std_programs` derives `rc`
+== from `target/std/<arch>/rc.elf` and dedupes, so there is no examples/rcr and no
+== `--program rcr`.  Neither tree has the name, so neither entry carries `replaces` (the
+== engine refuses one that names nothing).  In the reference comparisons the member is
+== `r9-built:`; chain's bake exit is 1 only on the pre-existing venue additions
+== (amd64/bin/hipconfig, amd64/bin/ramfs) that every phase since 11-04 records, and there
+== is no removed or changed line.
+==
+== x86_64 REFERENCE RUN (D-09 order first), 2026-12-12T09:45Z
+==   nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+    r9-built: amd64/bin/rcr file 755 927704 2766748d5cabfd0211be5c58f7ff946eba76eec9be04b9f7ecfdc94e8c22e16b
+  image amd64/chain differs from the reference member list (D-29):
+    added: amd64/bin/hipconfig file 755 178274 0226dbd795fcea1d2c3fd349961f4c384c6c9b273239eda4d92e04fe3dfd466e
+    added: amd64/bin/ramfs file 755 94313 d1a92cd9e6c500ad1bbaf53590bfb11b92d24c097779f76db3a34040189af61f
+==   (no `removed:` and no `changed:` line; the two additions are the standing venue gap)
+==
+== aarch64 REFERENCE RUN, 2026-12-12T09:50Z
+==   nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference
+    r9-built: arm64/bin/rcr file 755 954448 465e5e5abbd12c85124d2b037c2bef88ec513e2eb0a6fb99ea43d071cf090517
+==   exit 0: the member list is the reference's plus rcr, and nothing removed or changed.
+==
+== THE rcr LEGS (aarch64 smoke), run 1 2026-12-12T09:56Z, run 2 2026-12-12T10:02Z
+==   run 1: nix run .#boot-r9-smoke  -> smoke PASS (exit 0)   [capture copy retained]
+==   run 2: nix run .#boot-r9-smoke  -> smoke PASS (exit 0)   [capture copy retained]
+== The stages, in order, as run 2 printed them (run 1 is line-identical at every stage):
+    smoke-r9: stage ok — del-reprompt
+    smoke-r9: stage ok — del-echoed
+    smoke-r9: stage ok — del-answer
+    smoke-r9: stage ok — del-prompt
+    smoke-r9: stage ok — rcr-export
+    smoke-r9: stage ok — rcr-cflag
+    smoke-r9: stage ok — rcr-cflag-prompt
+    smoke-r9: stage ok — rcr-prompt
+    smoke-r9: stage ok — rcr-prompt-output
+    smoke-r9: stage ok — rcr-whatis-sigexit
+    smoke-r9: stage ok — rcr-whatis-prompt
+    smoke-r9: stage ok — rcr-exit-prompt
+    smoke-r9: stage ok — rcr (-c runs rcmain's cflag branch; the interactive rcmain prompt, $x and its own $prompt)
+  smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls (bare and -l),
+    clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status,
+    #c/sysname unset, written and read back, DEL safety, rcr's -c and interactive rcmain legs,
+    the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind,
+    user-hooks-registered, no-unknown-device, no-unsupported-era
+==
+== THE WIRE (run 2's capture, the rcr section; kernel page-in/sched lines elided):
+    % /bin/rcr -c 'echo rcr-cflag-$x'
+    rcr-cflag-ok
+    process 43 exited: ""
+    process 42 exited: ""            <- the -c rcr exits; the outer prompt is the outer rc's
+    % /bin/rcr
+    % echo rcr-prompt-$x
+    rcr-prompt-ok
+    process 45 exited: ""
+    	whatis sigexit
+    sigexit: not found
+    	whatis prompt
+    prompt=('% ' '	')
+==
+== PLAN CORRECTION — `whatis sigexit` is `sigexit: not found`, and that is the donor's
+== rcmain.  Harvey's `fn name` with no body removes the function (`syn.y:72` `FN words`
+== -> `tree1(FN, $2)`, `code.c:181-195` -> `Xdelfn`, `exec.c:906-918`), and the manual says
+== so ("The second form removes name's function definition", rc(1)).  rcmain's line
+== `fn sigexit` therefore REMOVES any inherited sigexit; plan9port's rc agrees
+== (`fn sigexit; whatis sigexit` -> `sigexit: not found`).  The stage keeps the plan's
+== command and asserts the donor's true output; the POSITIVE rcmain proof is added beside
+== it — `whatis prompt` prints `prompt=('% ' '\t')`, which only rcmain's
+== `switch($#prompt)` sets, and the typed line carries neither marker.  The plan's
+== `grep -c 'fn sigexit'` still reads 1 (the driver's comment names the removal).
+==
+== RULE 1 FIX FOUND BY THE FIRST SMOKE — `Xwastrue`.  The first smoke run wedged the exit
+== sweep: the `-c` rcr ran its command and then entered `. -i '#d/0'`, holding the console
+== (`wedgedbg: pid=42 ... name=rcr ... argv=/bin/rcr -c echo rcr-cflag-$x`,
+== `cons input waiters=[42]`).  Cause: 11-10's `if_cmd` kept the if-not flag from a nested
+== false `if` inside a true `if`'s body.  The donor emits `Xwastrue` after a true `if`'s
+== body (`code.c:204-210`, `exec.c:507-510`) to reset `ifnot`, so rcmain's
+== `if(! ~ $#cflag 0){…}; if not if(flag i)` chain skips the interactive branch.  Fixed in
+== `interp.rs` with the pin `a_true_ifs_body_leaves_if_not_false_again`; the second and
+== third smoke boots are green, and the -c rcr now exits (wire above).
+==
+== HOST LEGS
+==   nix develop -c cargo test --lib (rc crate)                 261 passed, 0 failed
+==     (the RED capture is 11-11-RED.log: 93 pins failed against the skeletons)
+==   nix develop -c cargo xtask test-user                      rc=0 (24 cores)
+==   nix develop -c cargo test -p xtask                        rc=0 (199 + 93 + 8 + 7 + 7 + 10 + 3 + 1 passed)
+==   nix develop -c cargo xtask check                          rc=0
+==   nix develop -c cargo fmt -- --check (rc crate)            rc=0
+==   nix develop -c cargo fmt -- --check (root)                rc=1: the pre-existing kernel drift;
+==                                                             `grep examples/rc` = 0
+==   nix develop -c cargo xtask std --arch aarch64 --program rc
+==     target/std/aarch64/rc.elf, 954,448 bytes
+==   nix develop -c cargo xtask std-upstream-manifest          both suite.toml regenerated; only
+==                                                             the two rcr entries differ
+==
+== VENUES THIS HOST CANNOT REACH
+==   pending at landing: x86_64 smoke — `env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64` is an
+==     x86_64-linux app; here (darwin arm64) nix answers: "does not provide attribute
+==     'apps.aarch64-darwin.boot-r9-smoke-x64' ...".  The rcr stages are present in
+==     gates/x86_64/smoke-r9.expect for that venue; CI ubuntu-latest or the owner's Linux host
+==     runs it.
+==   pending at landing: golden — GATE-VENUE not-linux; the owner's Linux host (KVM + drawterm +
+==     rio) alone, with `--serial-check 'whatis sigexit=sigexit: not found'` if the gate's
+==     vocabulary is extended there (the corrected donor truth; 11-12's golden entry carries the
+==     same correction).
+==
+== THE SUITE FILES.  `cargo xtask std-upstream-manifest` wrote both; the diff is the two rcr
+== entries and nothing else (`git diff --stat` before the commit: 4 files, 40 insertions).
+==
+== END 11-11 GATE
