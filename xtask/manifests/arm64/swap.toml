@@ -552,8 +552,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/rc"
-source = "harvey"
-from = "arm64/bin/rc"
+source = "rust"
+from = "target/std/aarch64/rc.elf"
+replaces = "arm64/bin/rc"
 mode = "0755"
 
 [[file]]

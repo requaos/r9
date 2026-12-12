@@ -1,0 +1,138 @@
+== 11-12 GATE — the rc swap and its live matrix (phase 11, plan 11-12; CLI-01, CLI-07)
+== Host: darwin arm64 (the owner's macOS host), every cargo command under `nix develop` unless a
+== flake app is named.  Evidence order (D-09): x86_64 first in each section, then aarch64.  The
+== x86_64 smoke and golden venues are not reachable from this host; their entries name the venue.
+== The aarch64 smoke is the live acceptance.  The pre-swap red is 11-12-RED.log.
+==
+== =====================================================================================
+== TASK 1 — THE 14-MANIFEST SWAP, THE rcr REMOVAL AND THE SUITE REGENERATION
+== =====================================================================================
+==
+== THE SWAP (one commit).  /amd64/bin/rc in auth, chain, churn, cpu, largemem, mempressure,
+== net, services, smpstress, suite and tier (ELEVEN) and /arm64/bin/rc in bootfs, swap and
+== suite (THREE): path and mode kept (0755),
+==   source = "rust"
+==   from = "target/std/x86_64/rc.elf"     (aarch64: target/std/aarch64/rc.elf)
+==   replaces = "amd64/bin/rc"             (aarch64: arm64/bin/rc)
+== The temporary /amd64/bin/rcr and /arm64/bin/rcr members are removed from chain and bootfs
+== (the two source manifests; the generated suite files lose them with the regeneration there
+== is no [[bin]] named rcr — 11-11 staged the same rc.elf artifact at the drop-in path).
+== Every /rc/lib/rcmain entry is untouched in the same commit:
+==   chain.toml:  path = "/rc/lib/rcmain" source = "harvey" from = "rc/lib/rcmain" mode = "0644"
+==   bootfs.toml: path = "/rc/lib/rcmain" source = "harvey" from = "rc/lib/rcmain" mode = "0644"
+== suite.toml (both, generated from chain/bootfs) carry the same entry, unchanged.
+==
+== USER_CORES.  xtask/src/testuser.rs gains RC = "rc" and lists it after MOUNT; USER_SHELLS is
+== not touched (the shell is r9-only: std::os::r9 fork/exec/notes//env).  The two list pins
+== (testuser_lists_the_pilots, testuser_specs_name_every_listed_core) were updated with it.
+==
+== SUITE REGENERATION.
+==   nix develop -c cargo xtask std-upstream-manifest
+==     == std-upstream-manifest: xtask/manifests/amd64/suite.toml written — chain.toml and 28 targets under /t
+==     == std-upstream-manifest: xtask/manifests/arm64/suite.toml written — bootfs.toml and 28 targets under /t
+== The diff is the rc swap and the rcr removal carried from the two source manifests (suite.toml
+== has no independent entries).
+==
+== THE REFERENCE PROOF (D-09 order: x86_64 first), 2026-12-12T10:2xZ.  Every image that stages
+== rc reports it replaced; no image reports a removed or changed line.
+==
+== WHICH rc LINES: chain, tier, net, services, churn, auth and cpu each reported
+==   r9-replaced: /amd64/bin/rc ... (the engine's verbatim line below prints the path without a
+==   leading slash: `r9-replaced: amd64/bin/rc ...`), and bootfs reported `r9-replaced:
+==   arm64/bin/rc ...` — 8 images, eight r9-replaced lines, zero removed, zero changed.
+==
+== 1. chain (exit 1: the two standing venue additions only)
+==   nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+    image: x86_64/chain target/images/x86_64/chain.paq sha256 1e01d40a6d61f7ddf7276cde5c403b13984c30bfb8d37bed3c5b5b2152d8cbcb members 76
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image amd64/chain differs from the reference member list (D-29):
+    added: amd64/bin/hipconfig file 755 178274 0226dbd795fcea1d2c3fd349961f4c384c6c9b273239eda4d92e04fe3dfd466e
+    added: amd64/bin/ramfs file 755 94313 d1a92cd9e6c500ad1bbaf53590bfb11b92d24c097779f76db3a34040189af61f
+==    (the pre-existing venue additions 11-02..11-11 record; no removed, no changed)
+==
+== 2. tier (exit 0)
+==   nix develop -c cargo xtask image --arch x86-64 --image tier --compare-reference
+    image: x86_64/tier target/images/x86_64/tier.paq sha256 c3abaadbe3b1171664b2650f746b4bafa1dcd971f4b720ed424941c2d38ad47f members 91
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image: x86_64/tier matches the reference member list (91 members)
+==
+== 3. net (exit 0)
+==   nix develop -c cargo xtask image --arch x86-64 --image net --compare-reference
+    image: x86_64/net target/images/x86_64/net.paq sha256 4273169e5aa2bf3c72687a955bb81c9f6dd37a2c13448c7e3f7e5b3bc86c1eb5 members 64
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image: x86_64/net matches the reference member list (64 members)
+==
+== 4. services (exit 0)
+==   nix develop -c cargo xtask image --arch x86-64 --image services --compare-reference
+    image: x86_64/services target/images/x86_64/services.paq sha256 45d1af0d6bed581cc1bddce679c425191fe1392c60c589423a0ed572cf235ebd members 4518
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image: x86_64/services matches the reference member list (4517 members)
+==
+== 5. churn (exit 0)
+==   nix develop -c cargo xtask image --arch x86-64 --image churn --compare-reference
+    image: x86_64/churn target/images/x86_64/churn.paq sha256 a52c87797f7d789ac0310a5b90dc639910999e0125aac5dcad8f62faecad838f members 52
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image: x86_64/churn matches the reference member list (52 members)
+==
+== 6. auth (exit 0; R9_AUTHDOMAIN_GEN shim, below)
+==   R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen \
+==     nix develop -c cargo xtask image --arch x86-64 --image auth --compare-reference
+    image: x86_64/auth target/images/x86_64/auth.paq sha256 c5c716df19246d0e87245ddc2b229ce3e5fe74ec602c96344ea1bc9d2fec37ab members 95
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image: x86_64/auth matches the reference member list (95 members)
+==
+== 7. cpu (exit 0; the §15 image, 4442 reference members)
+==   R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen \
+==     nix develop -c cargo xtask image --arch x86-64 --image cpu --compare-reference
+    image: x86_64/cpu target/images/x86_64/cpu.paq sha256 df6d2e1c60af3e6d5d3d94c2d0f4b251c69db74f159151900628fff7a81c6373 members 4443
+  r9-replaced: amd64/bin/rc file 755 927704 adf691f5ac1968e600796a36c6a851fde65dfe7145441413f8e097a904ad463a
+  image: x86_64/cpu matches the reference member list (4442 members)
+==
+==    THE AUTHDOMAIN SHIM.  auth and cpu carry a generator = "authdomain" entry and the Mac
+==    devshell leaves R9_AUTHDOMAIN_GEN unset (the Linux-only authdomain-gen).  The session-only
+==    macOS shim 11-02 recorded — built from the store's donor sources with the donor's encrypt
+==    renamed p9encrypt, algorithm unchanged — is still at /tmp/11-02-authdomain/authdomain-gen
+==    and is what these two runs used; the Linux venue stays the authority for the real generator.
+==    Without it: "R9_AUTHDOMAIN_GEN is not set — ..."; exit 1, before the comparison.
+==
+== 8. bootfs (arm64, exit 0)
+==   nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference
+    image: aarch64/bootfs target/images/aarch64/bootfs.paq sha256 aeb1b7854571a4b959eac4e225f6b51aecfd6d85af61ee70867700864a5e4ccf members 168
+  r9-replaced: arm64/bin/rc file 755 954448 4103be09beb6dcfa406d829cceae99dde4f132d9b9758b9b380063444e4c3a6e
+  image: aarch64/bootfs matches the reference member list (151 members)
+==    (168 = 151 reference members + 17 r9-built; the swap's binary is 954448 bytes, the sha the
+==    pre-swap rcr staged — one artifact, now at the path that matters)
+==
+== 9. THE REFERENCE-LESS IMAGES (no <image>.members: the image command without the comparison,
+==    the engine's provenance line).  exit 0 each:
+==   nix develop -c cargo xtask image --arch x86-64 --image largemem
+    image: x86_64/largemem target/images/x86_64/largemem.paq sha256 dc38adabf33b42c03a17740b17bbfecb7ca3dabdbd73a0b0080bfe635a0d6408 members 52
+==   nix develop -c cargo xtask image --arch x86-64 --image mempressure
+    image: x86_64/mempressure target/images/x86_64/mempressure.paq sha256 5c83d98526b3fe51531c081da7d08bb5e21d24b9ddfdd28a33ed6d37945487c4 members 51
+==   nix develop -c cargo xtask image --arch x86-64 --image smpstress
+    image: x86_64/smpstress target/images/x86_64/smpstress.paq sha256 f29270b5dfa03af8af38843b80beb27c82f29f94033dc1c2dd5da480f1023575 members 50
+==   nix develop -c cargo xtask image --arch x86-64 --image suite
+    image: x86_64/suite target/images/x86_64/suite.paq sha256 c891a133366a66597d10a2c194f3720cf25f47af3504a784297a41dddf640116 members 105
+==   nix develop -c cargo xtask image --arch aarch64 --image swap   (arm64: no reference list)
+    image: aarch64/swap target/images/aarch64/swap.paq sha256 6c2444e5efd293523a47ea90bda93325b618a63283bd001a0f7f8d54e829ba66 members 155
+==   nix develop -c cargo xtask image --arch aarch64 --image suite  (arm64: no reference list)
+    image: aarch64/suite target/images/aarch64/suite.paq sha256 0aa42916f6c316a488766df9ba6a03a45f7649ecfc9c1f6aa7f43d5b5245b867 members 197
+==
+== THE PLAN'S GREPS, as run after the swap (the plan's rc grep key spells the path with a
+== leading slash; the engine prints `amd64/bin/rc`, so this record carries both forms):
+==   grep -c 'r9-replaced: /amd64/bin/rc' 11-12-GATE.log                    > 0 (the plan's key —
+==     it matches this section's statement line; the seven verbatim engine lines below it are
+==     the proof, chain..cpu)
+==   the verbatim engine lines: 7 for amd64 (chain, tier, net, services, churn, auth, cpu)
+==     and 1 for arm64 (bootfs)
+==   grep -c 'path = "/amd64/bin/rcr"' xtask/manifests/amd64/chain.toml     = 0
+==   grep -c 'path = "/arm64/bin/rcr"' xtask/manifests/arm64/bootfs.toml    = 0
+==   grep -c '"rc"' xtask/src/testuser.rs                                   = 1
+==   the 14 rc entries' source line: 14 rust, 0 harvey
+==   /rc/lib/rcmain entries in chain.toml and bootfs.toml                   = 1 each, unchanged
+==
+== HOST LEGS (Task 1's commit)
+==   nix develop -c cargo test -p xtask     rc=0  (199 + 1 + 93 + 8 + 7 + 7 + 10 + 3 passed)
+==   nix develop -c cargo fmt -- --check    clean for xtask/src/testuser.rs
+==
+== END TASK 1

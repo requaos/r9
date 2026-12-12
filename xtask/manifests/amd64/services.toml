@@ -895,8 +895,9 @@ mode = "0755"
 
 [[file]]
 path = "/amd64/bin/rc"
-source = "harvey"
-from = "amd64/bin/rc"
+source = "rust"
+from = "target/std/x86_64/rc.elf"
+replaces = "amd64/bin/rc"
 mode = "0755"
 
 [[file]]
