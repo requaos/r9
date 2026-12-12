@@ -771,11 +771,15 @@ pub unsafe extern "C" fn trap_return(frame: *mut Ureg) -> ! {
 /// one-instruction shadow makes the sti/hlt pair atomic — no interrupt
 /// window opens before the halt parks (the canonical x86 idle idiom).
 pub fn idle_wait() {
+    // SMP-14: the idle window's edges, around the halt — its cycles are
+    // this CPU's idle time.
+    port::smp::enter_idle();
     // SAFETY: sti/hlt/cli carry no memory operands (sti/cli DO touch
     // EFLAGS.IF, so no preserves_flags claim); the caller contract
     // (the sched idle arm — a handler for every armed source exists)
     // is the ordering discipline.
     unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack)) };
+    port::smp::exit_idle();
 }
 
 /// Mask IRQs (`cli`) — the scheduler loop's entry discipline (05-24,
@@ -987,6 +991,9 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
         return;
     }
     port::smp::count(port::smp::CpuEvent::Interrupt);
+    // SMP-14: the interrupt window's outer edge (a nested handler only
+    // raises the depth).  Closed before preempt() may switch away.
+    port::smp::enter_irq();
     // Inside the handler (port::console): from here to the EOI a `print!`
     // would wait on the print lock against a CPU wedged inside one — it
     // is a panic, and the path here is `iprint!`.
@@ -1036,6 +1043,9 @@ fn dispatch_irq(vector: u8, user_interrupted: bool) {
     // switch away, and the scheduler's continuation is thread context —
     // its prints take the print lock like any other.
     port::console::leave_interrupt();
+    // SMP-14: close the interrupt window before preempt() (it may not
+    // return here; a window left open would count all later time as irq).
+    port::smp::exit_irq();
     if resched {
         // preempt() gates internally on the flag (SMP-03): only a
         // ring-3 interruption on THIS CPU reschedules.

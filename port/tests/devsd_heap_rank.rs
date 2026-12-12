@@ -161,6 +161,7 @@ static ARCH: SmpArch = SmpArch {
     send_shootdown_ipi: |_| {},
     local_tlb_flush: |_| {},
     ticks: || 0,
+    cycles: || 0,
     prepare_block: || {},
 };
 
