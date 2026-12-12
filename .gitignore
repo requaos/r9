@@ -4,3 +4,6 @@
 
 # Standalone userland example builds (testuser uses the root target).
 sys/src/libstd_r9/examples/*/target/
+
+# The tools/r9term workspace build directory.
+tools/r9term/target/
