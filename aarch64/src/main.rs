@@ -448,6 +448,17 @@ pub extern "C" fn main9(dtb_va: usize) {
             Err(msg) => port::println!("gpu: boot check FAIL: {msg}"),
         }
 
+        // The VirtIO-console bind (Phase M.1, cfg(dev_vport)): the
+        // multiport control queues and per-port data queues; the gate's
+        // #P/cc probe follows, still pre-unmask (the queues poll).
+        #[cfg(dev_vport)]
+        platform::pci::bind_virtio_console(&dt);
+        #[cfg(dev_vport)]
+        match port::devvirtioport::cc_boot_check("aarch64", 2) {
+            Ok(()) => port::println!("cc: boot check PASS"),
+            Err(msg) => port::println!("cc: boot check FAIL: {msg}"),
+        }
+
         // Deliberate panic (dev_panic configs, e.g. --config virtpanic;
         // the hook itself is platform-agnostic): raise a sync exception
         // through the REAL trap path BEFORE IRQs unmask, so the panic log is

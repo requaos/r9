@@ -1,0 +1,28 @@
+# The q35 VirtIO-console smoke profile (Phase M.1) — the kernel-only
+# venue the `gates/cc` live check boots on an x86_64-linux host: no exec
+# chain and no module, so the kernel reaches its pre-sti `#P`/`cc` NDJSON
+# probe and the idle loop.  `dev = ["vport"]` compiles and serves `#P`;
+# the gate adds the `virtio-serial-pci,disable-legacy=on` +
+# `virtserialport,name=...` pair on its own qemu command line.
+[build]
+target = "lib/x86_64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'x86_64/lib/kernel.ld'
+load-address = '0xffffffff80200000'
+
+[config]
+platform = "q35"
+dev = ["vport"]
+
+[qemu]
+machine = "q35"
+accel = "kvm"
+cpu = "host"
+smp = 2
+memory = "1024M"
+extra = ["-display", "none"]
+
+[dist]
+format = "elf"

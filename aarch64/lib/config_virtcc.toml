@@ -1,0 +1,29 @@
+# The aarch64 VirtIO-console smoke profile (Phase M.1) — the kernel-only
+# venue `gates/cc/cc-smoke-a64.sh` boots: no exec chain and no image, so
+# the kernel reaches its pre-unmask `#P`/`cc` NDJSON probe and the idle
+# loop.  `dev = ["vport"]` compiles and serves `#P`; the gate adds the
+# `virtio-serial-pci,disable-legacy=on` + `virtserialport,name=...` pair
+# on its own qemu command line (the socket path is per-run).
+[build]
+target = "lib/aarch64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'aarch64/lib/kernel.ld'
+load-address = '0xffff800040080000'
+
+[config]
+platform = "virt"
+dev = ["vport"]
+
+[qemu]
+machine = "virt,gic-version=2"
+accel = "tcg"
+cpu = "cortex-a72"
+smp = 2
+memory = "1024M"
+dtb = "aarch64/lib/virt-gicv2.dtb"
+extra = ["-display", "none"]
+
+[dist]
+format = "elf"

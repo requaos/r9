@@ -78,6 +78,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(dev_churn)',
     'cfg(dev_sd)',
     'cfg(dev_gpu)',
+    'cfg(dev_vport)',
 ] }
 
 [profile.dev]

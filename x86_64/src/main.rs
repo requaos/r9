@@ -368,6 +368,17 @@ pub extern "C" fn main(mach: &mut dat::Mach, mbdata: u64) {
         Err(msg) => println!("gpu: boot check FAIL: {msg}"),
     }
 
+    // The VirtIO-console bind (Phase M.1, cfg(dev_vport)): the multiport
+    // control queues and per-port data queues; the gate's #P/cc probe
+    // follows, still in the pre-sti window (the queues poll).
+    #[cfg(dev_vport)]
+    platform::pci::bind_virtio_console();
+    #[cfg(dev_vport)]
+    match port::devvirtioport::cc_boot_check("x86_64", 2) {
+        Ok(()) => println!("cc: boot check PASS"),
+        Err(msg) => println!("cc: boot check FAIL: {msg}"),
+    }
+
     // Unmask LAST (the Phase-3 hazard, x86 edition): sti happens here,
     // once, after every handler the armed sources can fire exists in
     // the dispatch.  Any earlier unmask would hit an empty dispatch

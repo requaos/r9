@@ -33,23 +33,23 @@ use crate::proc::kaddr;
 use port::mcslock::{IrqSpinLock, LockNode};
 use port::smp::LockRank;
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 use core::ptr::write_volatile;
 #[cfg(dev_ether)]
 use port::virtio::Ring;
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 use port::virtio::{self, CommonCfg, PciCfg, RingMem};
 #[cfg(dev_sd)]
 use port::virtio::{BlkQueue, BlkReq, FeatureMask};
 
 use super::acpi::{Acpi, McfgEntry};
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
 
-#[cfg(any(test, dev_ether, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
 use crate::directmap::check_device_window;
 use crate::pio;
 
@@ -74,6 +74,17 @@ const VIRTIO_BLK_MODERN: u32 = 0x1042;
 /// helper) and the modern one (1af4:1050, the 0x1040 + 0x10 member).
 const VIRTIO_GPU_TRANSITIONAL: u32 = 0x1010;
 const VIRTIO_GPU_MODERN: u32 = 0x1050;
+/// The transitional virtio-console device ID (1af4:1003 — rejected: its
+/// interface is legacy port I/O) and the modern one (1af4:1043, the
+/// 0x1040 + 3 member).
+const VIRTIO_CONSOLE_TRANSITIONAL: u32 = 0x1003;
+const VIRTIO_CONSOLE_MODERN: u32 = 0x1043;
+
+/// Whether a virtio function at `device` is the multiport console this
+/// kernel binds.
+fn is_console_device(device: u32) -> bool {
+    device == VIRTIO_CONSOLE_MODERN
+}
 
 /// Whether a virtio function at `device` is the GPU this kernel binds.
 fn is_gpu_device(device: u32) -> bool {
@@ -193,6 +204,21 @@ pub struct VirtioGpuDiscovery {
     pub gsi: u32,
 }
 
+/// What the walk learned of the virtio-console device — the facts the
+/// console bind consumes (Phase M.1).
+#[cfg(dev_vport)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioConsoleDiscovery {
+    pub ecam_base: u64,
+    pub bus: u8,
+    pub dev: u8,
+    pub fun: u8,
+    pub device: u32,
+    pub rev: u8,
+    pub pin: u8,
+    pub gsi: u32,
+}
+
 /// The published discovery: MCFG facts, the walked bridge topology, and
 /// the device facts — written once for 13-05's bind (no second walk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +240,9 @@ pub struct Discovery {
     /// The modern virtio-gpu device (Phase 14).
     #[cfg(dev_gpu)]
     pub gpu: Option<VirtioGpuDiscovery>,
+    /// The modern virtio-console device (Phase M.1).
+    #[cfg(dev_vport)]
+    pub port: Option<VirtioConsoleDiscovery>,
 }
 
 /// What an `<key><address>` boot token said.
@@ -661,6 +690,60 @@ fn scan_bus(d: &mut Discovery, bus: u8, chain: &[u8], depth: usize) {
                 );
                 continue;
             }
+            // A virtio-console device (Phase M.1): the modern 1af4:1043
+            // only (the gate boots it with disable-legacy=on).
+            if device == VIRTIO_CONSOLE_TRANSITIONAL {
+                println!(
+                    "pci: virtio-console {:04x}:{device:04x} at {bus:02x}:{dev:02x}.0 rejected (transitional, modern-only)",
+                    vendor
+                );
+                continue;
+            }
+            if device == VIRTIO_CONSOLE_MODERN && rev == 0 {
+                println!(
+                    "pci: virtio-console {:04x}:{device:04x} at {bus:02x}:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)",
+                    vendor
+                );
+                continue;
+            }
+            if is_console_device(device) {
+                let pin = ecam_read8(base, bus, dev, 0, CFG_INTERRUPT_PIN);
+                let mut nbars = 0;
+                for bar in 0..6u8 {
+                    if ecam_read32(base, bus, dev, 0, CFG_BAR0 + bar * 4) != 0 {
+                        nbars += 1;
+                    }
+                }
+                let (root_slot, pirq) = root_route(dev, pin, chain);
+                let gsi = PIRQ_GSI_BASE + pirq as u32;
+                println!(
+                    "pci: virtio-console {vendor:04x}:{device:04x} at {bus:02x}:{dev:02x}.0 rev {rev:02x} pin {pin} ({}) bars {nbars}",
+                    intx_name(pin)
+                );
+                println!(
+                    "pci: {} -> gsi {gsi} (q35 root slot {root_slot}, pirq {}: 16+{pirq})",
+                    intx_name(pin),
+                    PIRQ_LETTERS[pirq as usize % 8]
+                );
+                #[cfg(dev_vport)]
+                {
+                    d.port = Some(VirtioConsoleDiscovery {
+                        ecam_base: base,
+                        bus,
+                        dev,
+                        fun: 0,
+                        device,
+                        rev,
+                        pin,
+                        gsi,
+                    });
+                }
+                #[cfg(not(dev_vport))]
+                println!(
+                    "pci: virtio-console at {bus:02x}:{dev:02x}.0 is not bound: this kernel's profile declares no `vport` device"
+                );
+                continue;
+            }
             // A virtio-blk disk (plan 13-01, STOR-14): found, routed and
             // printed whatever the profile declares, and recorded for the
             // storage bind under cfg(dev_sd) — in the walk's order, each
@@ -776,6 +859,8 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64
         blk: [None; MAX_BLK_DEVICES],
         #[cfg(dev_gpu)]
         gpu: None,
+        #[cfg(dev_vport)]
+        port: None,
     };
     scan_bus(&mut d, mcfg.start_bus, &[], 0);
     if d.nic.is_none() {
@@ -784,6 +869,10 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64
     #[cfg(dev_gpu)]
     if d.gpu.is_none() {
         println!("pci: no virtio-gpu device found");
+    }
+    #[cfg(dev_vport)]
+    if d.port.is_none() {
+        println!("pci: no virtio-console device found");
     }
     // A disk-less machine is a legal boot: `#S` then binds no unit and
     // says so (the storage bind's own line).
@@ -836,18 +925,18 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64
 const VIRTIO_NET_VECTOR: u8 = 0x21;
 
 /// PCI config-space offsets the bind touches beyond the discovery set.
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 const PCI_OFF_COMMAND: u8 = 0x04;
 /// PCI_COMMAND bits: Memory Space (1) and Bus Master (2) — both
 /// explicit: qemu's modern virtio path never auto-enables bus-master,
 /// and without it DMA silently does nothing.
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 const PCI_COMMAND_MASTER: u16 = 1 << 2;
 /// The first BAR register's config offset (BAR i at 0x10 + 4i — the
 /// caps' own bar field picks WHICH one; no hardcoded BAR index).
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 const PCI_OFF_BAR0: u8 = 0x10;
 
 /// One 4 KiB page per RX buffer (12-byte header + 1514 max frame fits
@@ -948,7 +1037,7 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
 // ---------------------------------------------------------------------------
 
 /// Width-matched MMIO reads/writes (the lapic.rs family, pci.rs edition).
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn mmio_read8(addr: u64) -> u8 {
     // SAFETY: callers pass BAR-derived addresses bounds-checked against
     // the BAR extent, which is mapped wherever firmware placed it (the
@@ -957,25 +1046,25 @@ fn mmio_read8(addr: u64) -> u8 {
     unsafe { read_volatile(kaddr(addr) as *const u8) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn mmio_read32(addr: u64) -> u32 {
     // SAFETY: as mmio_read8; width-matched.
     unsafe { read_volatile(kaddr(addr) as *const u32) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn mmio_write8(addr: u64, v: u8) {
     // SAFETY: as mmio_read8; the volatile write is the MMIO floor.
     unsafe { write_volatile(kaddr(addr) as *mut u8, v) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn mmio_write16(addr: u64, v: u16) {
     // SAFETY: as mmio_read8; width-matched.
     unsafe { write_volatile(kaddr(addr) as *mut u16, v) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn mmio_write32(addr: u64, v: u32) {
     // SAFETY: as mmio_read8; width-matched.
     unsafe { write_volatile(kaddr(addr) as *mut u32, v) }
@@ -983,7 +1072,7 @@ fn mmio_write32(addr: u64, v: u32) {
 
 /// ECAM config-space writes (BAR sizing/assignment, PCI_COMMAND) — the
 /// write complements of the ecam_read* family.
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn ecam_write32(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u32) {
     let addr = ecam_addr(base, bus, dev, fun, off);
     // SAFETY: as ecam_read32 — bus inside the MCFG range, the window
@@ -991,7 +1080,7 @@ fn ecam_write32(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u32) {
     unsafe { write_volatile(kaddr(addr) as *mut u32, v) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn ecam_write16(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u16) {
     let addr = ecam_addr(base, bus, dev, fun, off);
     // SAFETY: as ecam_write32; width-matched to the COMMAND field.
@@ -1001,7 +1090,7 @@ fn ecam_write16(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u16) {
 /// The PciCfg seam over the device's ECAM config page (the aarch64
 /// EcamCfg re-keyed: the function's 4 KiB config space at the ecam
 /// address arithmetic, byte-granular).
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 struct EcamDev {
     base: u64,
     bus: u8,
@@ -1009,7 +1098,7 @@ struct EcamDev {
     fun: u8,
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 impl PciCfg for EcamDev {
     fn len(&self) -> usize {
         4096
@@ -1025,12 +1114,12 @@ impl PciCfg for EcamDev {
 /// The CommonCfg seam over the assigned BAR — the
 /// §4.1.3.1 width-matched access discipline (64-bit fields as two
 /// 32-bit halves live inside port::virtio).
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 struct Regs {
     base: u64,
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 impl CommonCfg for Regs {
     fn read8(&self, off: usize) -> u8 {
         mmio_read8(self.base + off as u64)
@@ -1060,12 +1149,12 @@ impl CommonCfg for Regs {
 /// negotiated and the notify-skip decision never rides the sandwich's
 /// store→load adjacency (see the module header; the objdump check at
 /// Task 2's verify records the lowering — no mfence at the notify site).
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 struct VolatileMem {
     base: usize,
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 impl RingMem for VolatileMem {
     fn read_u16(&self, off: usize) -> u16 {
         let addr = self.base + off;
@@ -1104,7 +1193,7 @@ impl RingMem for VolatileMem {
 /// One zeroed 4 KiB pagealloc page for a queue — the boot tables or the
 /// direct map already reach every frame (no vm mapping of its own; the
 /// aarch64 alloc_ring_page's shape).  Returns the physical address.
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn alloc_ring_page() -> port::Result<u64> {
     let pa = crate::pagealloc::allocate_physpage().map_err(|_| "virtio: pagealloc exhausted")?;
     let va = pa.addr() as usize;
@@ -1120,7 +1209,7 @@ fn alloc_ring_page() -> port::Result<u64> {
 /// (never a constant): [ECAM-window end, IOAPIC base) — both endpoints
 /// from parsed firmware tables (MCFG's base+bus span, the MADT IOAPIC
 /// entry).  This is the aarch64 DTB `ranges` window's x86 analog.
-#[cfg(any(test, dev_ether, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
 fn mmio_window(mcfg: &McfgEntry, ioapic_base: u64) -> Option<(u64, u64)> {
     let span = ((mcfg.end_bus - mcfg.start_bus) as u64 + 1) << 20;
     let start = mcfg.base.checked_add(span)?;
@@ -1145,7 +1234,7 @@ fn mmio_window(mcfg: &McfgEntry, ioapic_base: u64) -> Option<(u64, u64)> {
 /// the BAR size — a base the device's decoded mask cannot address is a
 /// dead assignment.  checked_rem: a zero size is a loud None, never a
 /// divide-by-zero.
-#[cfg(any(test, dev_ether, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
 fn bar_assignment(orig: u64, size: u64, win: Option<(u64, u64)>, placed: Option<u64>) -> Option<(u64, bool)> {
     if let Some(at) = placed {
         let takes = at != 0 && at.checked_rem(size) == Some(0) && check_device_window(at, size).is_ok();
@@ -1171,7 +1260,7 @@ fn bar_assignment(orig: u64, size: u64, win: Option<(u64, u64)>, placed: Option<
 /// relocatable anywhere) — otherwise the high-dword all-ones write lands
 /// in the NEXT BAR's register (or meaningless I/O space) and the
 /// computed size is garbage.  Pure: pinned beside the probe.
-#[cfg(any(test, dev_ether, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
 fn is_64bit_mem_bar_nibble(lo: u32) -> bool {
     lo & 0x1 == 0 && (lo >> 1) & 0b11 == 0b10
 }
@@ -1181,7 +1270,7 @@ fn is_64bit_mem_bar_nibble(lo: u32) -> bool {
 /// restored).  Returns (size_bytes, original_value); None when the BAR's
 /// type nibble is not a 64-bit memory BAR — the probe is never trusted
 /// on a BAR it cannot size (WR-03, 17-04).
-#[cfg(any(dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn size_bar64(base: u64, bus: u8, dev: u8, fun: u8, bar_off: u8) -> Option<(u64, u64)> {
     let orig_lo = ecam_read32(base, bus, dev, fun, bar_off);
     if !is_64bit_mem_bar_nibble(orig_lo) {
@@ -1204,7 +1293,7 @@ fn size_bar64(base: u64, bus: u8, dev: u8, fun: u8, bar_off: u8) -> Option<(u64,
 /// the notify cap) must land inside the cap's declared length — a device
 /// advertising a short notify region faults at the first notify.  Pure:
 /// pinned beside the bring-up.
-#[cfg(any(test, dev_ether, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
 fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
     notify_off + 2 <= notify_len as usize
 }
@@ -1297,7 +1386,7 @@ pub fn bind_virtio_net() {
 /// zero-length reject is what closes the offset == bar_size hole.  The
 /// sum is u64-widened: no 32-bit wrap can admit an out-of-bounds cap.
 /// Pure: host-testable beside the bind path (17-04).
-#[cfg(any(test, dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < 8 {
@@ -1317,7 +1406,7 @@ fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<(
 /// each inside the bar, the common register block whole.  The device
 /// configuration's extent comes back for the caller's own minimum.  Both
 /// binds call it, so each of these bounds is written once.
-#[cfg(any(test, dev_ether, dev_sd, dev_gpu))]
+#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport))]
 fn cap_extents_hold(
     caps: &port::virtio::Caps,
     bar_size: u64,
@@ -2844,6 +2933,243 @@ fn bind_gpu_inner() -> port::Result<()> {
         "virtio-gpu: live backend published (#G {}, #i scanout)",
         if negotiated.venus() { "venus" } else { "2d" }
     );
+    Ok(())
+}
+
+// The virtio-console bind (Phase M.1) — the GPU bind's arc with the
+// multiport control queues and the per-port data queues (the gate boots
+// `virtio-serial-pci,disable-legacy=on`, so 1af4:1043).
+// ---------------------------------------------------------------------------
+
+/// One console queue's bring-up: size as offered, three ring pages, one
+/// page per slot buffer, addresses, notify reach, queue_enable LAST.
+#[cfg(dev_vport)]
+fn bring_up_console_queue(
+    common: &Regs,
+    queue: u16,
+    dir: virtio::Dir,
+    notify_mult: u32,
+    notify_len: u32,
+    nbuf: usize,
+    cap: u32,
+) -> port::Result<(port::virtio::ConsoleQueue<VolatileMem>, usize)> {
+    let qsize = virtio::queue_size(common, queue);
+    if qsize == 0 {
+        return Err("virtio-console: queue absent (queue_size 0)");
+    }
+    let nbuf = nbuf.min(qsize as usize);
+    let desc_pa = alloc_ring_page()?;
+    let avail_pa = alloc_ring_page()?;
+    let used_pa = alloc_ring_page()?;
+    let mut buffers = alloc::vec::Vec::with_capacity(nbuf);
+    for _ in 0..nbuf {
+        let pa = alloc_ring_page()?;
+        buffers.push((VolatileMem { base: pa as usize }, pa));
+    }
+    let notify_off = usize::from(virtio::queue_notify_off(common, queue)) * notify_mult as usize;
+    if !notify_reachable(notify_off, notify_len) {
+        return Err("virtio: notify offset beyond the notify capability (device fault)");
+    }
+    let queue_obj = port::virtio::ConsoleQueue::new(
+        VolatileMem { base: desc_pa as usize },
+        VolatileMem { base: avail_pa as usize },
+        VolatileMem { base: used_pa as usize },
+        queue,
+        notify_off,
+        dir,
+        qsize,
+        buffers,
+        cap,
+    )?;
+    virtio::set_queue_addresses(common, queue, desc_pa, avail_pa, used_pa);
+    virtio::enable_queue(common, queue);
+    Ok((queue_obj, notify_off))
+}
+
+/// Bind the walk's virtio-console device.  Called from main9's pre-sti
+/// window under cfg(dev_vport); the queues poll (no vector is armed).
+#[cfg(dev_vport)]
+pub fn bind_virtio_console() {
+    if let Err(msg) = bind_console_inner() {
+        println!("virtio-console: bind failed: {msg}");
+    }
+}
+
+#[cfg(dev_vport)]
+fn bind_console_inner() -> port::Result<()> {
+    // SAFETY: the discovery cell's publish-once discipline (written once
+    // by discover_and_print, earlier in this same boot context).
+    let discovery = unsafe { &*DISCOVERY.get() };
+    let Some(disc) = discovery.as_ref() else {
+        println!("virtio-console: no discovery — bind skipped");
+        return Ok(());
+    };
+    let Some(g) = disc.port else {
+        println!("virtio-console: no device in discovery — not bound");
+        return Ok(());
+    };
+    let Some(acpi) = super::acpi_facts() else {
+        return Err("no acpi facts for the bind");
+    };
+    let ioapic_base = acpi
+        .madt
+        .as_ref()
+        .and_then(|m| m.ioapic)
+        .map(|io| io.addr)
+        .ok_or("no ioapic base for the mmio window")?;
+
+    let ecam_cfg = EcamDev { base: g.ecam_base, bus: g.bus, dev: g.dev, fun: g.fun };
+    let caps = virtio::Caps::parse(&ecam_cfg)?;
+    let bar = caps.common.bar;
+    for t in [caps.common, caps.notify, caps.isr] {
+        if t.bar != bar {
+            return Err("virtio: capabilities split across bars (unsupported)");
+        }
+    }
+    let bar_off = PCI_OFF_BAR0 + 4 * bar;
+    let Some((bar_size, orig)) = size_bar64(g.ecam_base, g.bus, g.dev, g.fun, bar_off) else {
+        return Err("bar not a 64-bit memory BAR (device fault)");
+    };
+    if bar_size == 0 || bar_size > (16 << 20) {
+        return Err("bar size implausible (device fault)");
+    }
+    let win = mmio_window(&disc.mcfg, ioapic_base);
+    let Some((bar_pa, fw_assigned)) = bar_assignment(orig, bar_size, win, None) else {
+        return Err("bar assignment outside the mmio window");
+    };
+    let cmd = ecam_read16(g.ecam_base, g.bus, g.dev, g.fun, PCI_OFF_COMMAND);
+    if !fw_assigned {
+        ecam_write16(g.ecam_base, g.bus, g.dev, g.fun, PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+        ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, bar_off, bar_pa as u32);
+        ecam_write32(g.ecam_base, g.bus, g.dev, g.fun, bar_off + 4, (bar_pa >> 32) as u32);
+    }
+    ecam_write16(
+        g.ecam_base,
+        g.bus,
+        g.dev,
+        g.fun,
+        PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
+    );
+    let rb = (u64::from(ecam_read32(g.ecam_base, g.bus, g.dev, g.fun, bar_off + 4)) << 32)
+        | (u64::from(ecam_read32(g.ecam_base, g.bus, g.dev, g.fun, bar_off)) & !0xF);
+    println!(
+        "pci: vport bar{bar} pa {bar_pa:#x} size {bar_size:#x}{} readback {rb:#x}",
+        if fw_assigned { " (firmware)" } else { " (kernel-assigned)" }
+    );
+    if rb != bar_pa {
+        return Err("bar readback mismatch");
+    }
+    match above_alias(bar_pa, bar_size) {
+        Ok(Some((pa, len))) => {
+            let pages = crate::directmap::map_device(pa, len)
+                .map_err(|_| "bar above the 4 GiB alias cannot be mapped")?;
+            println!(
+                "pci: vport bar{bar} {pa:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)"
+            );
+        }
+        Ok(None) => {}
+        Err(why) => {
+            println!("virtio-console: bar{bar} at {bar_pa:#x}: {why}");
+            return Err("bar above the 4 GiB alias is not whole pages");
+        }
+    }
+    cap_extents_hold(&caps, bar_size)?;
+    let device = caps.device.ok_or("virtio: no device config capability")?;
+    println!(
+        "pci: vport caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} device@{:#x}+{:#x} mult {}",
+        caps.common.offset,
+        caps.common.length,
+        caps.notify.offset,
+        caps.isr.offset,
+        device.offset,
+        device.length,
+        caps.notify_off_multiplier
+    );
+
+    let common = Regs { base: bar_pa + u64::from(caps.common.offset) };
+    let negotiated = virtio::negotiate_console(&common)?;
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 0);
+    let offered_lo = common.read32(virtio::CFG_DEVICE_FEATURE);
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 1);
+    let offered_hi = common.read32(virtio::CFG_DEVICE_FEATURE);
+    let offered = (u64::from(offered_hi) << 32) | u64::from(offered_lo);
+    let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
+    let multiport = negotiated.multiport();
+    println!(
+        "virtio-console: 1af4:{:04x} features offered {offered:#x} negotiated {neg:#x} multiport {}",
+        g.device,
+        if multiport { "on" } else { "off (single port)" }
+    );
+    let devcfg = Regs { base: bar_pa + u64::from(device.offset) };
+    let (cols, rows, raw_max) = virtio::console_read_config(&devcfg);
+    let max_ports = if multiport {
+        raw_max.clamp(1, port::devvirtioport::MAX_VIRTIO_PORTS as u32)
+    } else {
+        1
+    };
+
+    let (control_rx, control_tx) = if multiport {
+        let (rx, _) = bring_up_console_queue(
+            &common,
+            virtio::VIRTIO_CONSOLE_CONTROL_RX,
+            virtio::Dir::Rx,
+            caps.notify_off_multiplier,
+            caps.notify.length,
+            port::virtio::CONSOLE_CONTROL_BUFFERS,
+            port::virtio::CONSOLE_CONTROL_BUF,
+        )?;
+        let (tx, _) = bring_up_console_queue(
+            &common,
+            virtio::VIRTIO_CONSOLE_CONTROL_TX,
+            virtio::Dir::Tx,
+            caps.notify_off_multiplier,
+            caps.notify.length,
+            port::virtio::CONSOLE_CONTROL_BUFFERS,
+            port::virtio::CONSOLE_CONTROL_BUF,
+        )?;
+        (Some(rx), Some(tx))
+    } else {
+        (None, None)
+    };
+    let mut port_rx = alloc::vec::Vec::with_capacity(max_ports as usize);
+    let mut port_tx = alloc::vec::Vec::with_capacity(max_ports as usize);
+    for port_id in 0..max_ports {
+        let (rx_idx, tx_idx) = port::devvirtioport::queue_pair_for_port(port_id);
+        let (rx, _) = bring_up_console_queue(
+            &common,
+            rx_idx,
+            virtio::Dir::Rx,
+            caps.notify_off_multiplier,
+            caps.notify.length,
+            port::virtio::CONSOLE_PORT_RX_BUFFERS,
+            port::virtio::CONSOLE_PORT_BUF,
+        )?;
+        let (tx, _) = bring_up_console_queue(
+            &common,
+            tx_idx,
+            virtio::Dir::Tx,
+            caps.notify_off_multiplier,
+            caps.notify.length,
+            port::virtio::CONSOLE_PORT_TX_BUFFERS,
+            port::virtio::CONSOLE_PORT_BUF,
+        )?;
+        port_rx.push(rx);
+        port_tx.push(tx);
+    }
+    virtio::set_driver_ok(&common);
+
+    let mut queues =
+        port::virtio::ConsoleQueues::new(control_rx, control_tx, port_rx, port_tx, multiport, cols, rows)?;
+    let notify = VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize };
+    queues.post_initial(&notify)?;
+    let backend = port::virtio::VirtioConsoleBackend::new(queues, notify, neg);
+    port::devvirtioport::publish_live(alloc::boxed::Box::new(backend), max_ports)?;
+    println!(
+        "virtio-console: live backend published (#P, {max_ports} ports, multiport {})",
+        if multiport { "on" } else { "off" }
+    );
+    let _ = port::devvirtioport::poll();
     Ok(())
 }
 

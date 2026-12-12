@@ -28,6 +28,7 @@ use core::cmp::min;
 
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, QTDIR, QTFILE, Qid};
+use crate::mcslock::{Lock, LockNode};
 
 /// The device-table index this core will take when namec's `#P` arm is
 /// wired by the follow-up.
@@ -1041,6 +1042,290 @@ fn write_stat_record(sb: &mut [u8], name: &[u8], qid_path: u64, typ: u8, mode: u
     w.string(b"glenda");
     w.string(b"glenda");
     Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// The live device: namec's `#P` arms and the arch bind's publication.
+// ---------------------------------------------------------------------------
+
+/// The live backend object, type-erased so the portable state machine owns
+/// it while the arch's VirtIO seams stay behind [`VirtioPortBackend`].
+type LiveBackend = alloc::boxed::Box<dyn VirtioPortBackend>;
+
+static LIVE_PORTS: Lock<Option<VirtioPortDevice<LiveBackend>>> =
+    Lock::new("devvirtioport", None);
+
+/// Publish the arch's bound console backend as the live `#P` device.  Boot
+/// context, once; a second publication is a boot bug.
+pub fn publish_live(backend: LiveBackend, max_ports: u32) -> Result<()> {
+    let device = VirtioPortDevice::with_max_ports(backend, max_ports)?;
+    let node = LockNode::new();
+    let mut guard = LIVE_PORTS.lock(&node);
+    if guard.is_some() {
+        return Err("devvirtioport: live backend published twice");
+    }
+    *guard = Some(device);
+    Ok(())
+}
+
+/// Whether a live backend is published.
+pub fn live_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_PORTS.lock(&node).is_some()
+}
+
+fn live_device<R>(f: impl FnOnce(&mut VirtioPortDevice<LiveBackend>) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = LIVE_PORTS.lock(&node);
+    let Some(device) = guard.as_mut() else {
+        return Err("devvirtioport: no VirtIO console bound (#P)");
+    };
+    f(device)
+}
+
+/// `#P`'s attach (namec's registry arm).
+pub fn attach() -> Result<Chan> {
+    live_device(|device| Ok(device.attach()))
+}
+
+/// One walk component.
+pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    live_device(|device| device.walk(c, name))
+}
+
+/// Open a walked node.
+pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    live_device(|device| device.open(c, mode))
+}
+
+/// Read a node at an offset.
+pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.read(c, buf, offset))
+}
+
+/// Write a node at an offset.
+pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.write(c, buf, offset))
+}
+
+/// Close one open reference.
+pub fn close(c: &Chan) {
+    let _ = live_device(|device| {
+        device.close(c);
+        Ok(())
+    });
+}
+
+/// Stat a node.
+pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    live_device(|device| device.stat(c, sb))
+}
+
+/// Drain the control and data queues (the IRQ/poll hook).
+pub fn poll() -> Result<usize> {
+    live_device(|device| Ok(device.poll()))
+}
+
+/// The control queues' poll plus one port's RX drain, for the bind probe.
+pub fn poll_port(port_id: u32) -> Result<usize> {
+    live_device(|device| {
+        let n = device.poll();
+        let mut scratch = [0u8; DMA_CHUNK_BYTES];
+        let mut total = n;
+        loop {
+            let got = device.read_port(port_id, &mut scratch)?;
+            if got == 0 {
+                break;
+            }
+            total += got;
+        }
+        Ok(total)
+    })
+}
+
+/// The port id named `cc` (direct name or the minimega alias), if live.
+pub fn cc_port() -> Option<u32> {
+    let node = LockNode::new();
+    let guard = LIVE_PORTS.lock(&node);
+    let device = guard.as_ref()?;
+    device
+        .ports()
+        .iter()
+        .find(|p| p.active && (p.name == CC_ALIAS_NAME || p.alias_cc))
+        .map(|p| p.id)
+}
+
+/// The boot gate's `#P/cc` proof: wait for the host to announce the port,
+/// open it, then answer `wanted` newline-delimited NDJSON requests with a
+/// `PONG` response that echoes the request line (the payload-integrity
+/// evidence).  Used only by the dedicated `dev_vport` gate profiles; the
+/// loops are bounded so a host-less boot still reaches the idle loop.
+pub fn cc_boot_check(arch: &str, wanted: usize) -> Result<()> {
+    const WAIT_PORT_SPINS: usize = 50_000_000;
+    const WAIT_DATA_SPINS: usize = 50_000_000;
+    const AFTER_WANTED_SPINS: usize = 4_000_000;
+    const MAX_REQUESTS: usize = 8;
+
+    let port_id = live_device(|device| {
+        for _ in 0..WAIT_PORT_SPINS {
+            device.poll();
+            if let Some(port) = device
+                .ports()
+                .iter()
+                .find(|p| p.active && (p.name == CC_ALIAS_NAME || p.alias_cc))
+            {
+                return Ok(port.id);
+            }
+            core::hint::spin_loop();
+        }
+        Err("devvirtioport: host never announced the cc port")
+    })?;
+    crate::println!("virtio-port: #P/cc up (port {port_id})");
+
+    live_device(|device| {
+        let root = device.attach();
+        let name = CC_ALIAS_NAME.as_bytes();
+        let walked = device.walk(&root, name)?;
+        let mut chan = device.open(&walked, ORDWR)?;
+        let host_open = device.port(port_id).is_some_and(|p| p.host_open);
+        crate::println!("cc: port {port_id} open (host_open={})", u8::from(host_open));
+        let mut served = 0usize;
+        let mut line: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut scratch = [0u8; 512];
+        let mut idle = 0usize;
+        loop {
+            let mut got = false;
+            loop {
+                match device.read(&mut chan, &mut scratch, 0) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got = true;
+                        line.extend_from_slice(&scratch[..n as usize]);
+                        if line.len() > 4096 {
+                            return Err("devvirtioport: NDJSON request exceeds 4 KiB");
+                        }
+                    }
+                    Err("devvirtioport: would block") => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let mut quitting = false;
+            while let Some(at) = line.iter().position(|&b| b == b'\n') {
+                let request: alloc::vec::Vec<u8> = line.drain(..=at).collect();
+                let request = &request[..request.len() - 1];
+                if is_quit(request) || served >= MAX_REQUESTS {
+                    quitting = true;
+                    break;
+                }
+                let id = ndjson_id(request);
+                let reply = ndjson_pong(id, arch, request);
+                let mut written = 0usize;
+                while written < reply.len() {
+                    let n = device.write(&mut chan, &reply[written..], 0)? as usize;
+                    if n == 0 {
+                        return Err("devvirtioport: port TX made no progress");
+                    }
+                    written += n;
+                }
+                crate::println!(
+                    "cc: ping id={id} bytes={} reply={}",
+                    request.len(),
+                    reply.len()
+                );
+                served += 1;
+            }
+            if quitting {
+                break;
+            }
+            if got {
+                idle = 0;
+                continue;
+            }
+            device.poll();
+            idle += 1;
+            let limit = if served >= wanted { AFTER_WANTED_SPINS } else { WAIT_DATA_SPINS };
+            if idle >= limit {
+                if served >= wanted {
+                    break;
+                }
+                return Err("devvirtioport: cc host sent fewer requests than the gate wants");
+            }
+            core::hint::spin_loop();
+        }
+        crate::println!("cc: probe served {served} request(s)");
+        device.close(&chan);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Is this NDJSON request the probe's quit marker?
+fn is_quit(request: &[u8]) -> bool {
+    request.windows(6).any(|w| w == b"\"quit\"")
+}
+
+/// Extract the `"id"` integer from an NDJSON request (0 when absent).
+fn ndjson_id(request: &[u8]) -> u64 {
+    let needle = b"\"id\"";
+    let Some(pos) = request.windows(needle.len()).position(|w| w == needle) else {
+        return 0;
+    };
+    let mut at = pos + needle.len();
+    while at < request.len() && request[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    if at >= request.len() || request[at] != b':' {
+        return 0;
+    }
+    at += 1;
+    while at < request.len() && request[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    let mut value = 0u64;
+    while at < request.len() && request[at].is_ascii_digit() {
+        value = value.saturating_mul(10).saturating_add(u64::from(request[at] - b'0'));
+        at += 1;
+    }
+    value
+}
+
+/// The NDJSON reply: `{"id":N,"code":0,"stdout":"PONG <arch> <request>\n",
+/// "stderr":""}` — the request line is echoed so the host verifies payload
+/// integrity byte for byte.
+fn ndjson_pong(id: u64, arch: &str, request: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(96 + request.len() * 2);
+    out.extend_from_slice(b"{\"id\":");
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut value = id;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+    out.extend_from_slice(b",\"code\":0,\"stdout\":\"PONG ");
+    out.extend_from_slice(arch.as_bytes());
+    out.push(b' ');
+    for &b in request {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x00..=0x1f => {
+                let escaped = alloc::format!("\\u{:04x}", b);
+                out.extend_from_slice(escaped.as_bytes());
+            }
+            _ => out.push(b),
+        }
+    }
+    out.extend_from_slice(b"\\n\",\"stderr\":\"\"}\n");
+    out
 }
 
 #[cfg(test)]
