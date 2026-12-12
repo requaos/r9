@@ -77,7 +77,7 @@ the arena.
 |---|---|
 | `cargo test -p port --test union_test` | **8/8** |
 | `cargo test -p port --test mnt_ring_test` | **5/5** |
-| `cargo xtask test` | 2,311 passed, 0 failed, 4 ignored |
+| `cargo xtask test` | 2,313 passed, 0 failed, 4 ignored |
 | `cargo xtask test-9p` | 32 legs / 416 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
