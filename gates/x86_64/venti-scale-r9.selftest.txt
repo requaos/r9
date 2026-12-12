@@ -1,0 +1,47 @@
+% /bin/ventitest mount 64
+ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: a device read past its end is refused ok
+ventitest: trim is unsupported (no DISCARD was negotiated) ok
+ventitest: format: 4955731456 blocks of 64 KiB, arena shift 24 ok
+ventitest: venti: store 329853488332800 = 4955731456 blocks of 64 KiB; budget 67108864
+ventitest: venti: index 33554432: heads 16777216 (8388608 two-byte heads; floor 16777216), pool 16777216 (1173 banks, 299115 entries; store wants 4955731456)
+ventitest: fossil: cache 8388608 (budget/8)
+ventitest: gc: presence 2097152 per arena (16777216 blocks; one arena at a time)
+ventitest: venti: index rule floor 16 MiB = 8388608 two-byte heads; store 4955731456 blocks wants 4294967296 heads; budget 33554432 B caps at 8388608 heads (16777216 B) and 16777216 B of pool = 1173 banks * 255 nodes = 299115 entries
+ventitest: the report names the store's blocks ok
+ventitest: put block 0 ok
+ventitest: put block 1 ok
+ventitest: put block 2 ok
+ventitest: get block 0 ok
+ventitest: get block 1 ok
+ventitest: get block 2 ok
+ventitest: the user root is set and read back ok
+ventitest: elapsed mount 3
+ventitest: PASS mount
+% /bin/ventitest scale 64
+ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: block_count = 4955731456 (store 329853488332800 bytes)
+ventitest: the block count is past u32::MAX ok
+ventitest: the file is 1103807643648 bytes (1103807643648 = 1 TiB + 4 GiB + 1 MiB)
+ventitest: the file is past 4 GiB ok
+ventitest: the last extent is in the last terabyte ok
+ventitest: create /big ok
+ventitest: write 3 blocks at 0 (elapsed 1 ms) ok
+ventitest: write 3 blocks at 4295032832 (elapsed 1 ms) ok
+ventitest: write 2 blocks at 1103807512576 (elapsed 1 ms) ok
+ventitest: writes done (elapsed 7 ms)
+ventitest: read 16842768 chunks back (524288 written bytes and 1103807119360 zero bytes compared) ok
+ventitest: read back done (elapsed 320827 ms)
+ventitest: remove /big ok
+ventitest: /big is gone ok
+ventitest: elapsed scale 320835
+ventitest: PASS scale
+% /bin/ventitest names 64
+ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: elapsed names 7
+ventitest: PASS names
+% /bin/ventitest dirs 64
+ventitest: device #S/sdF0/data: 329853488332800 bytes
+ventitest: elapsed dirs 22469
+ventitest: PASS dirs
+GATE-PASS venti-scale

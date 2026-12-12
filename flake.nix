@@ -1442,6 +1442,22 @@ EARLY
               export R9_SD_REQUIRE="palloc: first frame above 4 GiB handed out|virtio-blk: 2 disks bound; pages above the 4 GiB alias: 2 of 2; BARs above it, mapped: 2 of 2|pci: bar4 0x300000000\+0x4000 above the 4 GiB alias: mapped|pci: bar4 0x300004000\+0x4000 above the 4 GiB alias: mapped"
             '' bootR9X64RuntimeInputs}/bin/boot-r9-sd-high-frames-x64";
           };
+          # Plan 13-09 (STOR-09/11/12): the live 300 TiB Venti/Fossil
+          # gate — one boot over a 300 TiB raw sparse image at
+          # virtio-blk slot 3, /bin/ventitest's four legs typed at rc
+          # (mount 64, scale 64, names 64, dirs 64), every PASS pinned,
+          # QEMU killed and the image removed on pass.  The chain image
+          # stages /amd64/bin/ventitest and /lib/THIRD_PARTY_LICENSES.md
+          # (13-08); the app supplies coreutils' truncate and expect.
+          boot-r9-venti-scale-x64 = {
+            type = "app";
+            program = "${mkScriptApp pkgs "boot-r9-venti-scale-x64" ./nix/gates/venti-scale-x64.sh ''
+              export R9_KERNEL_X64_PKG="${self.packages.${system}.kernel-x64}"
+              export R9_ISO_BUILDER="${self.packages.${system}.iso-builder}/bin/r9-iso-builder"
+              export R9_HARVEY_DIR_AMD64="${self.packages.${system}.harvey-tree-amd64}"
+              export R9_MKPAQFS="${self.packages.${system}.harvey-mkpaqfs}/bin/mkpaqfs"
+            '' bootR9X64RuntimeInputs}/bin/boot-r9-venti-scale-x64";
+          };
           # Phase 9 (STD-01, STD-K05): the std gate — a program written with
           # ordinary std runs on r9.  The chain image carries it as an
           # r9-built member (the owner's D-07 of 2026-11-29); assembling

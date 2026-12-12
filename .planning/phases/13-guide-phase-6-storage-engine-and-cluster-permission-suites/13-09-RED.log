@@ -1,0 +1,293 @@
+# 13-09 RED log — the live Venti/Fossil 300 TiB gate
+
+Plan 13-09 (STOR-09, STOR-11, STOR-12; the records for the engine plan set).
+Host: `aarch64-darwin` (Darwin arm64), the owner's Mac.  Branch
+`phase-13-venti-fossil`, starting at `9e8d6d0b` (13-02..13-08 complete:
+`venti` 74 tests, `fossil` 40, `cargo xtask test` green; the chain image
+stages `/amd64/bin/ventitest` and `/lib/THIRD_PARTY_LICENSES.md`).
+
+**GATE-VENUE not-linux.**  The flake exposes `kernel-x64`/`harvey-tree-amd64`
+on Linux and `iso-builder`/`boot-iso` only on `x86_64-linux`; the new app is
+`x86_64-linux` only.  The live leg was not run here and no live green is
+claimed.  The exact commands and errors:
+
+```
+$ nix run .#boot-r9-venti-scale-x64
+warning: Git tree '.../phase-13-venti-fossil' has uncommitted changes
+error: flake 'git+file:///.../phase-13-venti-fossil' does not provide attribute
+  'apps.aarch64-darwin.boot-r9-venti-scale-x64',
+  'defaultApp.aarch64-darwin.boot-r9-venti-scale-x64',
+  'packages.aarch64-darwin.boot-r9-venti-scale-x64',
+  'defaultPackage.aarch64-darwin.boot-r9-venti-scale-x64',
+  'legacyPackages.aarch64-darwin.boot-r9-venti-scale-x64' or
+  'boot-r9-venti-scale-x64'
+(exit 1)
+```
+
+The live red — the gate at an image without `/bin/ventitest` — is therefore
+**not taken here**, and neither is the live green.  Both are the CI job's or
+an `x86_64-linux` host's.  The pre-13-08 red would be the chain image's own
+`namec:`/`rc:` words for a missing program; the driver names that shape in
+its `stage` proc, and the capture is kept on failure.  What is taken here is
+the host-side pinning: the same stage regexes and the same capture checks,
+over fixtures, below.  A fixture is a pinning selftest, never a guest run.
+
+## Task 1 — the gate runner, the driver and the flake app
+
+Files: `nix/gates/venti-scale-x64.sh` (new), `gates/x86_64/venti-scale-r9.expect`
+(new), `gates/x86_64/venti-scale-r9.selftest.txt` (new fixture),
+`flake.nix` (the `boot-r9-venti-scale-x64` app).
+
+**The driver's transcript selftest.**  `R9_VENTI_TRANSCRIPT` spawns `cat` on a
+fixture and runs the same 19 stage regexes in the same order as the live
+boot.  The fixture is derived from the 13-08 host runs' exact lines (the
+device line changed to the guest's `#S/sdF0/data`); it is not a guest
+capture.
+
+```
+$ R9_VENTI_TRANSCRIPT=$PWD/gates/x86_64/venti-scale-r9.selftest.txt \
+    expect gates/x86_64/venti-scale-r9.expect
+venti-scale-x64: stage ok — prompt
+venti-scale-x64: stage ok — mount-device
+venti-scale-x64: stage ok — mount-format
+venti-scale-x64: stage ok — mount-index
+venti-scale-x64: stage ok — mount-presence
+venti-scale-x64: stage ok — mount-elapsed
+venti-scale-x64: stage ok — mount-pass
+venti-scale-x64: stage ok — prompt-after-mount
+venti-scale-x64: stage ok — scale-blocks
+venti-scale-x64: stage ok — scale-file
+venti-scale-x64: stage ok — scale-read
+venti-scale-x64: stage ok — scale-elapsed
+venti-scale-x64: stage ok — scale-pass
+venti-scale-x64: stage ok — prompt-after-scale
+venti-scale-x64: stage ok — names-elapsed
+venti-scale-x64: stage ok — names-pass
+venti-scale-x64: stage ok — prompt-after-names
+venti-scale-x64: stage ok — dirs-elapsed
+venti-scale-x64: stage ok — dirs-pass
+venti-scale-x64: ALL STAGES PASS — one boot, four legs (mount, scale, names, dirs), the 300 TiB image, the exact 1 TiB read-back
+GATE-PASS venti-scale
+venti-scale-x64: transcript selftest — the pinning ran over .../venti-scale-r9.selftest.txt, not a guest
+(exit 0)
+```
+
+**Red, the program fails (the FAIL line is named at once).**  The read line
+is replaced by the engine's own hole red from 13-08:
+
+```
+$ R9_VENTI_TRANSCRIPT=/tmp/venti-bad.txt expect gates/x86_64/venti-scale-r9.expect
+...
+venti-scale-x64: FAIL (scale-read) — the program failed (its FAIL lines are in the capture)
+(exit 1)
+```
+
+**Red, the read-back is weakened (the anti-weakening guard).**  The read line
+is replaced by `read 1 chunks back (524288 written bytes and 0 zero bytes
+compared) ok`:
+
+```
+$ R9_VENTI_TRANSCRIPT=/tmp/venti-weakened2.txt expect gates/x86_64/venti-scale-r9.expect
+venti-scale-x64: FAIL (scale-read) — the read-back is not the full 1 TiB (the capture has the line)
+(exit 1)
+```
+
+**Red, the block count is not the 300 TiB store's:**
+
+```
+$ R9_VENTI_TRANSCRIPT=/tmp/venti-badcount.txt expect gates/x86_64/venti-scale-r9.expect
+venti-scale-x64: FAIL (scale-blocks) — the block count is not 4,955,731,456 over the 300 TiB store (the capture has the line)
+(exit 1)
+```
+
+**The shell's capture pinning.**  `R9_VENTI_CHECK_CAPTURE` runs the same
+checks the live gate runs after the driver, over a file:
+
+```
+$ R9_VENTI_CHECK_CAPTURE=$PWD/gates/x86_64/venti-scale-r9.selftest.txt \
+    bash nix/gates/venti-scale-x64.sh
+== capture ok: four legs, the 300 TiB device, the mount report and the full 1 TiB read-back
+GATE-PASS venti-scale (capture check)
+(exit 0)
+
+$ R9_VENTI_CHECK_CAPTURE=/tmp/venti-weakened.txt bash nix/gates/venti-scale-x64.sh
+error: /tmp/venti-weakened.txt does not carry the full 1 TiB read-back (16,842,768 chunks, 524,288 written and 1,103,807,119,360 zero bytes)
+(exit 1)
+
+$ R9_VENTI_CHECK_CAPTURE=/tmp/venti-nonames.txt bash nix/gates/venti-scale-x64.sh
+error: /tmp/venti-nonames.txt has 3 of the four ventitest: PASS lines
+(exit 1)
+```
+
+The exact read line the shell requires is
+`ventitest: read 16842768 chunks back (524288 written bytes and 1103807119360
+zero bytes compared) ok`; the exact device line is
+`ventitest: device #S/sdF0/data: 329853488332800 bytes`.
+
+**The image command on this host (APFS) is real and free:**
+
+```
+$ truncate -s 300T /tmp/venti-13-09-truncate.img
+(exit 0)
+$ /usr/bin/stat -f %z /tmp/venti-13-09-truncate.img
+329853488332800
+$ du -k /tmp/venti-13-09-truncate.img
+0       /tmp/venti-13-09-truncate.img
+```
+
+The gate checks the size exactly and does not shrink the image.  On a
+filesystem that cannot back it (ext4 caps a file at 16 TiB), `truncate`
+fails and the gate stops with a named venue error; `R9_VENTI_IMG` can name a
+pre-made 300 TiB raw image instead.  That is the CI runner's open question,
+recorded in Task 2 and the summary.
+
+**The script parses and shellchecks:**
+
+```
+$ bash -n nix/gates/venti-scale-x64.sh
+(exit 0)
+$ /nix/store/5lr3z3mqgj186p8drycnnkxh7zs13kf0-shellcheck-0.11.0-bin/bin/shellcheck nix/gates/venti-scale-x64.sh
+(exit 0)
+```
+
+**The live path refuses cleanly without its supply:**
+
+```
+$ env -u R9_HARVEY_DIR_AMD64 bash nix/gates/venti-scale-x64.sh
+error: R9_HARVEY_DIR_AMD64 unset — run via nix run .#boot-r9-venti-scale-x64
+(exit 1)
+```
+
+**The flake evaluates and names the app.**  `nix flake show --json` alone
+lists the host's `aarch64-darwin` apps and cannot name an `x86_64-linux` app
+(the plan's command is the default-system form); `--all-systems` does:
+
+```
+$ nix flake show --json 2>/dev/null | grep -q 'boot-r9-venti-scale-x64'
+(exit 1)
+$ nix flake show --all-systems --json 2>/dev/null | grep -q 'boot-r9-venti-scale-x64'
+(exit 0)
+$ nix eval --raw '.#apps."x86_64-linux".boot-r9-venti-scale-x64.program'
+/nix/store/h265cx7kkl6qb9scag8brny334ffjjfq-boot-r9-venti-scale-x64/bin/boot-r9-venti-scale-x64
+(exit 0)
+$ nix flake check --no-build
+✅ apps.aarch64-darwin.* (each) ...
+warning: The check omitted these incompatible systems: aarch64-linux, x86_64-linux
+(exit 0)
+```
+
+**The app's `x86_64-linux` build was attempted on the configured remote
+builder, and the builder's Harvey tree failed before the app was reached.**
+This is a venue failure in a pre-existing dependency (`harvey-tree-amd64`'s
+proot run), not in the new app or its shellcheck:
+
+```
+$ nix run '.#apps."x86_64-linux".boot-r9-venti-scale-x64'
+...
+error: Cannot build '/nix/store/dfiqi4g071n2v9sw80l7n9n9my6fkxrg-harvey-tree-amd64-0.drv'.
+       Reason: builder failed with exit code 2.
+       > HARVEY-VENUE-ENTER-PROOT
+       > /bin/sh: can't open '/guest.sh': No such file or directory
+       > HARVEY-VENUE-RC=2
+       > HARVEY-VENUE-FAIL the guest run exited 2
+❌ /nix/store/lb28hanfghzmbsbqi4ba6cpqhfw1xry3-boot-r9-venti-scale-x64.drv^out
+error: Cannot build '...boot-r9-venti-scale-x64.drv'. Reason: 1 dependency failed.
+(exit 1)
+```
+
+The app's own derivation was not reached; the new shell script's shellcheck
+is green locally (`shellcheck` 0.11.0, above), and the flake evaluates the
+app (above).  CI's native `ubuntu-latest` runner builds the same tree for
+`boot-r9-sd-x64` and the other x86_64 jobs; this remote-builder failure is
+not the app's and is recorded rather than papered over.
+
+**The chain image stages the program and the licence.**  Rebuilt here from
+the committed manifest (13-08's `Source::Workspace`):
+
+```
+$ nix develop -c cargo xtask image --arch x86-64 --image chain
+image: x86_64/chain .../target/images/x86_64/chain.paq sha256 256ca83b73cdff524fe4ccbf61aa2379a7810040c34ef775fa187eaf5848bd67 members 75
+(exit 0)
+$ grep -E 'ventitest|THIRD_PARTY' target/images/x86_64/chain.members
+amd64/bin/ventitest file 755 676528 a8c5cf7d6832573bbb7c69883c3f63a801b00906a3e3e5d2a445a9a7cb9ef6c8
+lib/THIRD_PARTY_LICENSES.md file 644 13358 bbc489607e762cb968aa1a59633ebe60d1feae742f867ea76bc61c72da5ba289
+$ cmp THIRD_PARTY_LICENSES.md target/images/x86_64/chain.stage/lib/THIRD_PARTY_LICENSES.md
+(no output: the staged licence is byte-for-byte the root file)
+```
+
+The image sha differs from 13-08's `af84e1e0…` only because mkpaqfs embeds
+a time; the `ventitest` ELF's sha256 is the same `a8c5cf7d…`, and the
+licence is the same `bbc48960…`.
+
+## The timeout arithmetic (13-08's measurement, D-31)
+
+13-08's host run of the same program over the same 300 TiB image:
+
+| leg | measured host | driver timeout | why |
+|-----|---------------|----------------|-----|
+| `mount 64` | 3 ms (`elapsed mount 3`) | 120 s | the plan's floor for the first command, the format and the report |
+| `scale 64` | 320,835 ms (`elapsed scale 320835`; read-back 320,827 ms) | 5,000 s | 320.835 s x 10 TCG x 1.5 = 4,812 s, rounded up. 13-08's own note: the plan's 2,400 s starting point is below a 10x TCG factor.  The full 1 TiB read is not shrunk. |
+| `names 64` | 7 ms (`elapsed names 7`) | 300 s | the plan's floor for the 16 KiB names and the 2,102-byte path |
+| `dirs 64` | 22,469 ms (`elapsed dirs 22469`) | 600 s | 22.469 s x 10 x 1.5 = 337 s, rounded up; 26.7x the host leg |
+
+Worst case: 120 + 5,000 + 300 + 600 = 6,020 s (100.3 min) of stages.  The CI
+job's `timeout-minutes: 180` adds ~30 min for the kernel/image/ISO builds and
+leaves ~50 min.  The numbers are in the driver's header and the CI comment.
+
+## Task 2 — the CI job
+
+Job `boot-r9-venti-scale-x64`, `runs-on: ubuntu-latest`,
+`timeout-minutes: 180`, step `env R9_ACCEL=tcg nix run
+.#boot-r9-venti-scale-x64`.  The YAML parses:
+
+```
+$ ruby -ryaml -e 'YAML.load_file(ARGV[0]); puts "yaml ok"' .github/workflows/gates.yml
+yaml ok
+$ grep -n 'boot-r9-venti-scale-x64' .github/workflows/gates.yml
+508:  boot-r9-venti-scale-x64:
+518:        run: env R9_ACCEL=tcg nix run .#boot-r9-venti-scale-x64
+```
+
+The job keeps the capture and the image on failure because the gate's own
+trap keeps `target/gates/venti-scale-x64/run.*`; nothing is uploaded, as with
+`boot-r9-sd-x64`.
+
+## Task 3 — the records
+
+Files: `.planning/REQUIREMENTS.md`, `.planning/ROADMAP.md`,
+`.planning/STATE.md`, `13-CONTEXT.md`, `README.md`.
+
+Ticks, each with the evidence the requirement names:
+
+- `STOR-01` (13-02 `venti/src/score.rs`), `STOR-02` (13-02
+  `venti/src/index.rs`), `STOR-03` (13-02 `venti/src/tag.rs`), `STOR-07`
+  (13-02 store dedup), `STOR-08` (13-02 64-bit fields and past-32-bit
+  tests), `STOR-04` (13-05, the owner's codec choice D-20), `STOR-05`
+  (13-04), `STOR-06` (13-06).  The summary table carries each date and
+  summary.
+- `STOR-09`, `STOR-11`, `STOR-12` stay **pending**: the host halves and the
+  live gate exist, but the live leg has not run here; the progress notes
+  name the venue and the gate.
+- `STOR-10` stays **partial** (rule/budget/report half 13-07; kernel-heap
+  half deferred), `STOR-13` stays **pending** (storage half 13-01;
+  engine/UEFI half deferred), `SCALE-03` stays **pending** until
+  STOR-09..13 are.
+- `PERM-01`..`PERM-05` untouched.
+
+ROADMAP's Phase 13 `**Plans:**` line lists 13-01..13-09 and the open
+questions record the decided 64-byte `TagEntry` (no nonce, reversible to 80),
+the landed `venti/`/`fossil/` crates, the in-memory index's capacity limit,
+STOR-09's D-31 reading, and what remains (PERM suites, minimega, STOR-13's
+engine half, STOR-10's kernel leg, the disk-backed index).  STATE carries the
+same truth and the branch; README keeps the phase checkbox unticked and names
+the live leg's venue.
+
+## The final state
+
+Host-side evidence, all green: the driver's 19-stage transcript selftest and
+three reds (FAIL, weakened read, wrong block count); the shell's capture
+pinning (good, weakened-read red, missing-PASS red); `bash -n`; shellcheck;
+the flake's evaluation and `flake check --no-build`; the `x86_64-linux` app's
+evaluation.  The live gate's red and green are **not** taken here
+(`GATE-VENUE not-linux`) and are CI's or an `x86_64-linux` host's.  No tick
+depends on a green that did not happen.

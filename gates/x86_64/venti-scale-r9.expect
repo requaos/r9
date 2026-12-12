@@ -1,0 +1,247 @@
+#!/usr/bin/expect -f
+# gates/x86_64/venti-scale-r9.expect — the x86_64 Venti/Fossil scale gate
+# driver (Phase 13, plan 13-09; STOR-09, STOR-11, STOR-12).
+#
+# One boot, four legs, QEMU killed outright.  The chain ISO is booted with
+# the gate's 300 TiB raw image at virtio-blk slot 3; /bin/ventitest is
+# typed at rc's prompt four times — mount 64, scale 64, names 64,
+# dirs 64 — each leg formats a fresh store on the same image.  The driver
+# pins, in order:
+#
+#   * the guest's own device line: `#S/sdF0/data: 329853488332800 bytes`
+#     (the 300 TiB image the host created),
+#   * the mount report's `venti: index` and `gc: presence` lines
+#     (STOR-10's in-guest reading),
+#   * each leg's `elapsed LEG MS` and `ventitest: PASS LEG`,
+#   * the scale leg's exact block count and its exact read-back line:
+#     16,842,768 chunks, 524,288 written bytes and 1,103,807,119,360 zero
+#     bytes compared — the full 1 TiB + 4 GiB + 1 MiB read.  A weakened
+#     read (fewer chunks, fewer zeros) matches the general "read ... back"
+#     pattern that follows the exact one and fails at once; it is never
+#     allowed to sit out the stage's timeout and pass.
+#
+# Timeouts, from 13-08's measured host leg (D-31) and a stated TCG factor:
+#
+#   mount: 3 ms measured; the 120 s stage is the plan's floor for the
+#          first command and the store's format/report.
+#   scale: 320.835 s measured, CPU-bound.  TCG's allowance is 10x
+#          (13-08's own note: its 2,400 s starting point is below a 10x
+#          factor) plus 50% => 4,812 s, rounded up to 5,000 s.  This is
+#          the gate's long pole; the full read is never shrunk.
+#   names: 7 ms measured; the 300 s stage is the plan's floor for a leg
+#          that creates 16 KiB names and a 2,102-byte path.
+#   dirs: 22.469 s measured.  10x + 50% => 337 s, rounded up to 600 s.
+#          (The plan's 1,800 s starting point is not needed once the
+#          measurement is applied; 600 s is 26.7x the host leg.)
+#
+# The worst case is 120 + 5,000 + 300 + 600 = 6,020 s of stages; the CI
+# job's 180 minutes carries the builds and that bound (Task 2, 13-09).
+#
+# Env contract (live):
+#   R9_ISO        REQUIRED — the ISO to boot.
+#   R9_SMOKE_LOG  REQUIRED — the capture.
+#   R9_VENTI_IMG  REQUIRED — the 300 TiB raw image at slot 3.
+#   R9_QEMU       default qemu-system-x86_64.
+#   R9_MACHINE/R9_CPU/R9_ACCEL/R9_MEM   the machine, as the other gates
+#                 take them (q35, host, kvm, 256M).
+#   R9_RUN_TAG    the per-run unique tag in qemu's argv (-name).
+#
+# Env contract (host-side selftest, never set by the gate or CI):
+#   R9_VENTI_TRANSCRIPT — replay this capture through the same stage
+#                 regexes and the same pinning, spawning `cat` instead of
+#                 QEMU.  It proves the pinning on a fixture without a
+#                 guest; it is not the live leg and is never named as one.
+#
+# usage: nix run .#boot-r9-venti-scale-x64   (from the r9 repo root)
+# exit 0 on all-pass; exit 1 names the failed stage on stderr; exit 2 on
+# a contract violation (missing env).
+
+set timeout 600
+set T_MOUNT 120
+set T_SCALE 5000
+set T_NAMES 300
+set T_DIRS 600
+
+set transcript [expr {[info exists env(R9_VENTI_TRANSCRIPT)] ? 1 : 0}]
+
+if {$transcript} {
+    set fixture $env(R9_VENTI_TRANSCRIPT)
+    if {![file isfile $fixture]} {
+        puts stderr "venti-scale-x64: \$R9_VENTI_TRANSCRIPT=$fixture is not a file"
+        exit 2
+    }
+} else {
+    foreach v {R9_ISO R9_SMOKE_LOG R9_VENTI_IMG} {
+        if {![info exists env($v)]} {
+            puts stderr "venti-scale-x64: \$$v unset — run via nix run .#boot-r9-venti-scale-x64"
+            exit 2
+        }
+    }
+}
+
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64venti-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "256M"}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+
+# ---------------------------------------------------------------------------
+# The boot.
+# ---------------------------------------------------------------------------
+
+if {$transcript} {
+    spawn cat $fixture
+} else {
+    exec rm -f $env(R9_SMOKE_LOG)
+    spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+        -accel $R9_ACCEL \
+        -cdrom $env(R9_ISO) \
+        -netdev user,id=n0 \
+        -device virtio-net-pci-non-transitional,netdev=n0 \
+        -drive file=$env(R9_VENTI_IMG),format=raw,if=none,id=venti,cache=writeback \
+        -device virtio-blk-pci,drive=venti,addr=0x3 \
+        -nographic \
+        -name $run_tag
+}
+set spawn_pid [exp_pid]
+match_max 1048576
+if {!$transcript} {
+    log_file $env(R9_SMOKE_LOG)
+}
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+    set timeout 10
+    expect {
+        eof {}
+        timeout {}
+    }
+    catch { wait }
+}
+
+proc fail {name why} {
+    puts stderr "venti-scale-x64: FAIL ($name) — $why"
+    cleanup
+    exit 1
+}
+
+# One stage: its line, the kernel's panic, the program's FAIL, a leg line
+# this stage did not expect, the end of the guest, or the stage's timeout.
+proc stage {name re} {
+    expect {
+        -re $re { puts stderr "venti-scale-x64: stage ok — $name" }
+        # A scale line that is not the 300 TiB store's is named now, with
+        # its line, instead of sitting out the stage's timeout.  The exact
+        # patterns above win when the line is the expected one.
+        -re {ventitest: block_count = [0-9]+ \(store [0-9]+ bytes\)} {
+            fail $name "the block count is not 4,955,731,456 over the 300 TiB store (the capture has the line)"
+        }
+        -re {ventitest: read [0-9]+ chunks back[^\r\n]*} {
+            fail $name "the read-back is not the full 1 TiB (the capture has the line)"
+        }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION|user fault} {
+            set timeout 3
+            expect -re {[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*\r?\n} {}
+            fail $name "kernel panic/fault"
+        }
+        -re {ventitest: FAIL[^\r\n]*} {
+            set timeout 5
+            expect -re {ventitest: (PASS|FAIL)\r?} {}
+            fail $name "the program failed (its FAIL lines are in the capture)"
+        }
+        -re {ventitest panicked|ventitest failed} { fail $name "the program died" }
+        -re {namec: [^\r\n]*|rc: [^\r\n]*} {
+            fail $name "the shell refused the program (its words are in the capture)"
+        }
+        -re {ventitest: PASS [a-z]+} { fail $name "a PASS line this stage did not expect (the capture has it)" }
+        eof     { fail $name "qemu exited early" }
+        timeout { fail $name "timed out" }
+    }
+}
+
+proc leg {cmd} {
+    global transcript
+    if {$transcript} { return }
+    foreach ch [split $cmd ""] {
+        send -- $ch
+        after 15
+    }
+    send -- "\r"
+}
+
+# ---------------------------------------------------------------------------
+# The four legs.
+# ---------------------------------------------------------------------------
+
+set timeout 600
+stage prompt {% }
+
+set timeout $T_MOUNT
+leg "/bin/ventitest mount 64"
+# The guest's own view of the image: 300 TiB exactly.  A gate that attached
+# anything smaller never reaches this line with these bytes.
+stage mount-device {ventitest: device #S/sdF0/data: 329853488332800 bytes}
+stage mount-format {ventitest: format: 4955731456 blocks of 64 KiB, arena shift 24 ok}
+stage mount-index {ventitest: venti: index [0-9]+: heads [0-9]+ \([0-9]+ two-byte heads; floor [0-9]+\), pool [0-9]+ \([0-9]+ banks, [0-9]+ entries; store wants 4955731456\)}
+stage mount-presence {ventitest: gc: presence [0-9]+ per arena \(16777216 blocks; one arena at a time\)}
+stage mount-elapsed {ventitest: elapsed mount [0-9]+}
+stage mount-pass {ventitest: PASS mount}
+stage prompt-after-mount {% }
+
+set timeout $T_SCALE
+leg "/bin/ventitest scale 64"
+stage scale-blocks {ventitest: block_count = 4955731456 \(store 329853488332800 bytes\)}
+stage scale-file {ventitest: the file is 1103807643648 bytes \(1103807643648 = 1 TiB \+ 4 GiB \+ 1 MiB\)}
+stage scale-read {ventitest: read 16842768 chunks back \(524288 written bytes and 1103807119360 zero bytes compared\) ok}
+stage scale-elapsed {ventitest: elapsed scale [0-9]+}
+stage scale-pass {ventitest: PASS scale}
+stage prompt-after-scale {% }
+
+set timeout $T_NAMES
+leg "/bin/ventitest names 64"
+stage names-elapsed {ventitest: elapsed names [0-9]+}
+stage names-pass {ventitest: PASS names}
+stage prompt-after-names {% }
+
+set timeout $T_DIRS
+leg "/bin/ventitest dirs 64"
+stage dirs-elapsed {ventitest: elapsed dirs [0-9]+}
+stage dirs-pass {ventitest: PASS dirs}
+
+cleanup
+
+# Close the transcript first, so every leg's line is out of its buffer, and
+# print the program's own lines: the CI log then carries the evidence the
+# shell greps, not only the stage names.
+if {!$transcript} {
+    log_file
+    set f [open $env(R9_SMOKE_LOG) r]
+    fconfigure $f -translation binary
+    set whole [read $f]
+    close $f
+    foreach line [split $whole "\n"] {
+        set line [string trim $line]
+        if {[string match "ventitest: *" $line]} {
+            puts stderr "venti-scale-x64: reading — $line"
+        }
+    }
+}
+
+# The marker the shell greps for.  In the live run it is appended to the
+# capture, after every leg's PASS; in the transcript selftest it is only
+# printed, so the fixture is never modified.
+set marker "GATE-PASS venti-scale"
+if {!$transcript} {
+    set f [open $env(R9_SMOKE_LOG) a]
+    puts $f $marker
+    close $f
+}
+puts stderr "venti-scale-x64: ALL STAGES PASS — one boot, four legs (mount, scale, names, dirs), the 300 TiB image, the exact 1 TiB read-back"
+puts $marker
+if {$transcript} {
+    puts stderr "venti-scale-x64: transcript selftest — the pinning ran over $fixture, not a guest"
+}
+exit 0
