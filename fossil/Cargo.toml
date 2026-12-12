@@ -1,0 +1,15 @@
+[package]
+name = "fossil"
+version = "0.1.0"
+edition = "2024"
+
+# The filesystem over Venti: the store is `venti`, whose score is crypto's
+# BLAKE3 and whose index is ds's chained TPHT (D-08).  The generic bounds on
+# `TphtStore` name ds directly, and no other dependency is added.
+[dependencies]
+venti = { path = "../venti" }
+crypto = { path = "../crypto" }
+ds = { path = "../ds" }
+
+[lints]
+workspace = true

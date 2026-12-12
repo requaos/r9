@@ -1,0 +1,90 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line is repeated error-for-error).
+The devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.  HEAD was `8d4c4bbf` (plan 13-02's
+last commit) throughout.
+
+## Task 1 — the crate, the file tree and the byte-bounded cache
+
+**Red (2026-12-12, tree `8d4c4bbf` + the crate's manifest, `lib.rs` and
+`tests/tree.rs` only, no module files):**
+
+```
+$ nix develop -c cargo test -p fossil --test tree
+   Compiling fossil v0.1.0 (.../fossil)
+error[E0583]: file not found for module `cache`
+  --> fossil/src/lib.rs:84:1
+84 | pub mod cache;
+   | ^^^^^^^^^^^^^^
+error[E0583]: file not found for module `dir`
+error[E0583]: file not found for module `fs`
+error[E0583]: file not found for module `tree`
+   = help: to create the module `tree`, create file "fossil/src/tree.rs"
+error: could not compile `fossil` (lib) due to 4 previous errors; 1 warning emitted
+```
+
+The crate, its manifest, its workspace membership, the test leg's
+`--package fossil` and the whole `tests/tree.rs` existed; not one module
+did.  A compile error because the symbols do not exist yet is the RED the
+plan names.  (The `dir` and `fs` modules were declared with the crate and
+landed, empty, so the tree and cache tests could compile; Task 2 fills
+them.)
+
+**Green:** `nix develop -c cargo test -p fossil --test tree` — 9 passed, 0
+failed: `depth_follows_the_block_count`, `path_of_addresses_each_level`,
+`holes_read_zeros_and_a_short_read_stops_at_eof`,
+`a_write_past_4_gib_touches_only_its_path`,
+`a_file_crossing_2048_blocks_gains_one_root_level`,
+`a_partial_overwrite_preserves_the_untouched_bytes`,
+`a_bad_offset_is_refused`,
+`the_cache_is_bounded_and_evicts_in_fifo_order`,
+`the_second_read_is_served_from_the_cache`.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Walk every block between the old end and the new offset** — the write
+loop's first block is `old_blocks` instead of `offset / BLOCK_SIZE`, so a
+sparse write materialises every intervening block:
+
+```
+$ nix develop -c cargo test -p fossil --test tree a_write_past_4_gib_touches_only_its_path
+test a_write_past_4_gib_touches_only_its_path ... FAILED
+thread '...' panicked at fossil/tests/tree.rs:149:44:
+a write past 4 GiB stores: Venti(StoreFull)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
+```
+
+A 4 GiB sparse write becomes 65,537 block writes and the 16 MiB test store
+fills; the handful-of-puts assertion is exactly what fails.
+
+**(b) Treat a zero score as a block to fetch instead of a hole** — both
+`score == ZERO_SCORE` returns in `read_block` are dropped:
+
+```
+$ nix develop -c cargo test -p fossil --test tree holes_read_zeros_and_a_short_read_stops_at_eof
+test holes_read_zeros_and_a_short_read_stops_at_eof ... FAILED
+thread '...' panicked at fossil/tests/tree.rs:140:80:
+the hole reads: Venti(NotFound)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
+```
+
+A hole is asked of the store, which has no block at the zero score; the
+read must return zeros without a store lookup.
+
+**(c) Skip the read-modify-write merge** — every affected block starts
+zeroed instead of reading the bytes already there:
+
+```
+$ nix develop -c cargo test -p fossil --test tree a_partial_overwrite_preserves_the_untouched_bytes
+test a_partial_overwrite_preserves_the_untouched_bytes ... FAILED
+thread '...' panicked at fossil/tests/tree.rs:225:5:
+assertion `left == right` failed: the bytes before the write are untouched
+  left: [0, 0, 0, ...]        (100 bytes)
+ right: [170, 170, 170, ...]  (100 bytes)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out
+```
+
+A 1,024-byte overwrite inside a 64 KiB block loses the untouched 64,512
+bytes on both sides; the partial-overwrite test catches it.
