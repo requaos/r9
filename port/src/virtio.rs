@@ -1634,6 +1634,15 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
         Ok(hdr)
     }
 
+    /// One command whose device error types are failures (the 2D path and
+    /// the `GpuBackend::submit_control` surface).
+    fn command(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        let reply = self.transact(packet)?;
+        let hdr = self.reply_hdr(packet, &reply)?;
+        crate::devgpu::response_error(hdr.typ)?;
+        Ok(reply)
+    }
+
     /// Create the 2D scanout resource, attach its backing and bind it to
     /// scanout 0.  Called once by the bind; `scanout_flush` calls it
     /// lazily too.
@@ -1652,11 +1661,11 @@ impl<M: RingMem, D: GpuDma> VirtioGpuBackend<M, D> {
             self.width,
             self.height,
         );
-        self.transact(&create)?;
+        self.command(&create)?;
         let attach = crate::devgpu::encode_resource_attach_backing(0, res, self.dma.entries())?;
-        self.transact(&attach)?;
+        self.command(&attach)?;
         let rect = crate::devgpu::GpuRect::new(0, 0, self.width, self.height);
-        self.transact(&crate::devgpu::encode_set_scanout(0, rect, 0, res))?;
+        self.command(&crate::devgpu::encode_set_scanout(0, rect, 0, res))?;
         self.scanout_res = Some(res);
         Ok(())
     }
@@ -1683,10 +1692,7 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
     }
 
     fn submit_control(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
-        let reply = self.transact(packet)?;
-        let hdr = self.reply_hdr(packet, &reply)?;
-        crate::devgpu::response_error(hdr.typ)?;
-        Ok(reply)
+        self.command(packet)
     }
 
     fn fence_completed(&mut self, ctx_id: u32, fence_id: u64) -> Result<bool> {
@@ -1723,9 +1729,9 @@ impl<M: RingMem, D: GpuDma> crate::devgpu::GpuBackend for VirtioGpuBackend<M, D>
         }
         let rect = crate::devgpu::GpuRect::new(0, 0, w, h);
         let transfer = crate::devgpu::encode_transfer_to_host_2d(0, res, 0, rect);
-        self.transact(&transfer)?;
+        self.command(&transfer)?;
         let flush = crate::devgpu::encode_resource_flush(0, res, rect);
-        self.transact(&flush)?;
+        self.command(&flush)?;
         Ok(())
     }
 }

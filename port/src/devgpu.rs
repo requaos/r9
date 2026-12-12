@@ -464,10 +464,13 @@ pub fn encode_transfer_to_host_2d(
     rect: GpuRect,
 ) -> Vec<u8> {
     let mut buf = packet(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, ctx_id, 0);
+    // The 2D form is hdr, the rect, the resource offset, then the id
+    // (virtio_gpu.h's struct virtio_gpu_transfer_to_host_2d — no box; the
+    // box is virglrenderer's internal shape).
+    put_rect(&mut buf, rect);
     put_u64(&mut buf, offset);
     put_u32(&mut buf, resource_id);
     put_u32(&mut buf, 0);
-    put_rect(&mut buf, rect);
     buf
 }
 
@@ -482,13 +485,13 @@ pub fn decode_transfer_to_host_2d(buf: &[u8]) -> Result<(CtrlHdr, u64, u32, GpuR
     }
     Ok((
         hdr,
-        u64::from_le_bytes(buf[24..32].try_into().expect("8")),
-        u32::from_le_bytes(buf[32..36].try_into().expect("4")),
+        u64::from_le_bytes(buf[40..48].try_into().expect("8")),
+        u32::from_le_bytes(buf[48..52].try_into().expect("4")),
         GpuRect::new(
-            u32::from_le_bytes(buf[40..44].try_into().expect("4")),
-            u32::from_le_bytes(buf[44..48].try_into().expect("4")),
-            u32::from_le_bytes(buf[48..52].try_into().expect("4")),
-            u32::from_le_bytes(buf[52..56].try_into().expect("4")),
+            u32::from_le_bytes(buf[24..28].try_into().expect("4")),
+            u32::from_le_bytes(buf[28..32].try_into().expect("4")),
+            u32::from_le_bytes(buf[32..36].try_into().expect("4")),
+            u32::from_le_bytes(buf[36..40].try_into().expect("4")),
         ),
     ))
 }

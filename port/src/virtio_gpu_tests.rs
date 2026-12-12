@@ -281,6 +281,23 @@ fn ordering_queue(log: &Rc<RefCell<Vec<Op>>>) -> GpuQueue<Mem> {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn the_2d_transfer_is_the_rect_offset_resource_shape() {
+    let packet = devgpu::encode_transfer_to_host_2d(
+        0,
+        7,
+        0x100,
+        GpuRect::new(1, 2, 3, 4),
+    );
+    assert_eq!(packet.len(), 24 + 16 + 8 + 4 + 4, "hdr + rect + offset + resource");
+    let (_, offset, resource, rect) =
+        devgpu::decode_transfer_to_host_2d(&packet).expect("decode");
+    assert_eq!((offset, resource, rect), (0x100, 7, GpuRect::new(1, 2, 3, 4)));
+    assert_eq!(u32::from_le_bytes(packet[24..28].try_into().expect("4")), 1, "rect x");
+    assert_eq!(u64::from_le_bytes(packet[40..48].try_into().expect("8")), 0x100, "offset");
+    assert_eq!(u32::from_le_bytes(packet[48..52].try_into().expect("4")), 7, "resource");
+}
+
+#[test]
 fn the_controlq_publishes_in_order_and_chains_request_pages() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut queue = ordering_queue(&log);
