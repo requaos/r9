@@ -1446,6 +1446,12 @@ impl MntIo for SealedWriteIo {
     fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
         Err("aeadloop: the sealed write half never reads")
     }
+
+    fn close_chan(&mut self) {
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        inner.close_chan();
+    }
 }
 
 /// The sealed-to-plaintext read half the client `Mnt` receives through.
@@ -1510,6 +1516,12 @@ impl SealedReadIo {
 impl MntIo for SealedReadIo {
     fn write_msg(&mut self, _buf: &[u8]) -> Result<u64> {
         Err("aeadloop: the sealed read half never writes")
+    }
+
+    fn close_chan(&mut self) {
+        let node = LockNode::new();
+        let mut inner = self.inner.lock(&node);
+        inner.close_chan();
     }
 
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
