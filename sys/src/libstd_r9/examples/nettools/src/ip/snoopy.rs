@@ -4,6 +4,10 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
+use etherparse::{
+    Icmpv4Type, Icmpv6Type, LinkSlice, NetSlice, SlicedPacket, TransportSlice,
+};
+
 use crate::addr::{Ip, Mac};
 
 pub const ETH_IP4: u16 = 0x0800;
@@ -112,168 +116,165 @@ fn be16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
 
-fn be32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+fn mac6(b: &[u8]) -> Option<Mac> {
+    Some(Mac(b.get(..6)?.try_into().ok()?))
+}
+
+fn ip4(b: &[u8]) -> Option<Ip> {
+    Some(Ip::V4(b.get(..4)?.try_into().ok()?))
 }
 
 pub fn dissect(frame: &[u8]) -> Dissection {
     let mut d = Dissection { layers: Vec::new(), payload: frame.to_vec(), malformed: None };
-    if frame.len() >= 14 {
-        let dst = Mac(frame[0..6].try_into().unwrap());
-        let src = Mac(frame[6..12].try_into().unwrap());
-        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let raw_ip = frame.first().is_some_and(|b| matches!(b >> 4, 4 | 6));
+    let ethernet = SlicedPacket::from_ethernet(frame);
+    let use_ethernet = matches!(&ethernet, Ok(packet) if packet.net.is_some() || !raw_ip);
+    let sliced = if use_ethernet {
+        match ethernet {
+            Ok(packet) => packet,
+            Err(_) => return d,
+        }
+    } else {
+        match SlicedPacket::from_ip(frame) {
+            Ok(packet) => packet,
+            Err(_) => match ethernet {
+                Ok(packet) => packet,
+                Err(ethernet_error) => {
+                    if frame.len() >= 14 || raw_ip {
+                        d.malformed = Some(ethernet_error.to_string());
+                    }
+                    return d;
+                }
+            },
+        }
+    };
+    if let Some(LinkSlice::Ethernet2(link)) = &sliced.link {
+        let ethertype = link.ether_type().0;
         if matches!(ethertype, ETH_IP4 | ETH_ARP | ETH_IP6 | ETH_RARP) {
-            d.layers.push(Layer::Ethernet { src, dst, ethertype });
-            let body = &frame[14..];
-            match ethertype {
-                ETH_IP4 => dissect_ip4(body, &mut d),
-                ETH_IP6 => dissect_ip6(body, &mut d),
-                ETH_ARP | ETH_RARP => dissect_arp(body, &mut d),
-                _ => {}
-            }
-            return d;
+            d.layers.push(Layer::Ethernet {
+                src: Mac(link.source()),
+                dst: Mac(link.destination()),
+                ethertype,
+            });
         }
     }
-    if !frame.is_empty() && frame[0] >> 4 == 4 {
-        dissect_ip4(frame, &mut d);
-    } else if !frame.is_empty() && frame[0] >> 4 == 6 {
-        dissect_ip6(frame, &mut d);
+    if let Some(net) = &sliced.net {
+        match net {
+            NetSlice::Ipv4(ip) => {
+                let header = ip.header();
+                d.layers.push(Layer::Ipv4 {
+                    src: Ip::V4(header.source()),
+                    dst: Ip::V4(header.destination()),
+                    proto: header.protocol().0,
+                    ttl: header.ttl(),
+                    len: header.total_len(),
+                    id: header.identification(),
+                });
+                d.payload = ip.payload().payload.to_vec();
+            }
+            NetSlice::Ipv6(ip) => {
+                let header = ip.header();
+                d.layers.push(Layer::Ipv6 {
+                    src: Ip::V6(header.source()),
+                    dst: Ip::V6(header.destination()),
+                    next: header.next_header().0,
+                    hop: header.hop_limit(),
+                    len: header.payload_length(),
+                });
+                d.payload = ip.payload().payload.to_vec();
+            }
+            NetSlice::Arp(arp) => {
+                let (Some(sender_mac), Some(sender_ip), Some(target_mac), Some(target_ip)) = (
+                    mac6(arp.sender_hw_addr()),
+                    ip4(arp.sender_protocol_addr()),
+                    mac6(arp.target_hw_addr()),
+                    ip4(arp.target_protocol_addr()),
+                ) else {
+                    d.malformed = Some("bad arp address length".into());
+                    return d;
+                };
+                d.layers.push(Layer::Arp {
+                    op: arp.operation().0,
+                    sender_mac,
+                    sender_ip,
+                    target_mac,
+                    target_ip,
+                });
+                d.payload.clear();
+            }
+        }
+    }
+    if let Some(transport) = &sliced.transport {
+        match transport {
+            TransportSlice::Tcp(tcp) => {
+                let flags = (tcp.fin() as u8)
+                    | ((tcp.syn() as u8) << 1)
+                    | ((tcp.rst() as u8) << 2)
+                    | ((tcp.psh() as u8) << 3)
+                    | ((tcp.ack() as u8) << 4)
+                    | ((tcp.urg() as u8) << 5)
+                    | ((tcp.ece() as u8) << 6)
+                    | ((tcp.cwr() as u8) << 7);
+                d.layers.push(Layer::Tcp {
+                    src: tcp.source_port(),
+                    dst: tcp.destination_port(),
+                    flags,
+                    seq: tcp.sequence_number(),
+                    ack: tcp.acknowledgment_number(),
+                    payload: tcp.payload().len(),
+                });
+                d.payload = tcp.payload().to_vec();
+                if let Some((kind, tag, size)) = ninep_header(&d.payload) {
+                    d.layers.push(Layer::NineP { kind, tag, size });
+                }
+            }
+            TransportSlice::Udp(udp) => {
+                d.layers.push(Layer::Udp {
+                    src: udp.source_port(),
+                    dst: udp.destination_port(),
+                    len: udp.length(),
+                });
+                d.payload = udp.payload().to_vec();
+                if let Some((kind, tag, size)) = ninep_header(&d.payload) {
+                    d.layers.push(Layer::NineP { kind, tag, size });
+                }
+            }
+            TransportSlice::Icmpv4(icmp) => {
+                let bytes = icmp.slice();
+                let (id, seq) = match icmp.icmp_type() {
+                    Icmpv4Type::EchoRequest(echo) | Icmpv4Type::EchoReply(echo) => {
+                        (echo.id, echo.seq)
+                    }
+                    _ => (be16(bytes, 4).unwrap_or(0), be16(bytes, 6).unwrap_or(0)),
+                };
+                d.layers.push(Layer::Icmp {
+                    typ: *bytes.first().unwrap_or(&0),
+                    code: icmp.code_u8(),
+                    id,
+                    seq,
+                });
+                d.payload = icmp.payload().to_vec();
+            }
+            TransportSlice::Icmpv6(icmp) => {
+                let bytes = icmp.slice();
+                let (id, seq) = match icmp.icmp_type() {
+                    Icmpv6Type::EchoRequest(echo) | Icmpv6Type::EchoReply(echo) => {
+                        (echo.id, echo.seq)
+                    }
+                    _ => (be16(bytes, 4).unwrap_or(0), be16(bytes, 6).unwrap_or(0)),
+                };
+                d.layers.push(Layer::Icmp6 {
+                    typ: *bytes.first().unwrap_or(&0),
+                    code: icmp.code_u8(),
+                    id,
+                    seq,
+                });
+                d.payload = icmp.payload().to_vec();
+            }
+            _ => {}
+        }
     }
     d
-}
-
-fn dissect_arp(b: &[u8], d: &mut Dissection) {
-    if b.len() < 28 {
-        d.malformed = Some("short arp".into());
-        return;
-    }
-    let op = u16::from_be_bytes([b[6], b[7]]);
-    let sender_mac = Mac(b[8..14].try_into().unwrap());
-    let sender_ip = Ip::V4(b[14..18].try_into().unwrap());
-    let target_mac = Mac(b[18..24].try_into().unwrap());
-    let target_ip = Ip::V4(b[24..28].try_into().unwrap());
-    d.payload = b[28..].to_vec();
-    d.layers.push(Layer::Arp { op, sender_mac, sender_ip, target_mac, target_ip });
-}
-
-fn dissect_ip4(b: &[u8], d: &mut Dissection) {
-    if b.len() < 20 || b[0] >> 4 != 4 {
-        d.malformed = Some("short ipv4".into());
-        return;
-    }
-    let ihl = ((b[0] & 0xf) as usize) * 4;
-    if ihl < 20 || b.len() < ihl {
-        d.malformed = Some("bad ipv4 header length".into());
-        return;
-    }
-    let total = u16::from_be_bytes([b[2], b[3]]) as usize;
-    let proto = b[9];
-    let src = Ip::V4(b[12..16].try_into().unwrap());
-    let dst = Ip::V4(b[16..20].try_into().unwrap());
-    let end = total.min(b.len()).max(ihl);
-    d.layers.push(Layer::Ipv4 {
-        src,
-        dst,
-        proto,
-        ttl: b[8],
-        len: total as u16,
-        id: u16::from_be_bytes([b[4], b[5]]),
-    });
-    let body = &b[ihl..end];
-    d.payload = body.to_vec();
-    match proto {
-        1 => dissect_icmp(body, d),
-        6 => dissect_tcp(body, d),
-        17 => dissect_udp(body, d),
-        _ => {}
-    }
-}
-
-fn dissect_ip6(b: &[u8], d: &mut Dissection) {
-    if b.len() < 40 || b[0] >> 4 != 6 {
-        d.malformed = Some("short ipv6".into());
-        return;
-    }
-    let plen = u16::from_be_bytes([b[4], b[5]]) as usize;
-    let next = b[6];
-    let src = Ip::V6(b[8..24].try_into().unwrap());
-    let dst = Ip::V6(b[24..40].try_into().unwrap());
-    let end = (40 + plen).min(b.len());
-    d.layers.push(Layer::Ipv6 { src, dst, next, hop: b[7], len: plen as u16 });
-    let body = &b[40..end];
-    d.payload = body.to_vec();
-    match next {
-        58 => dissect_icmp6(body, d),
-        6 => dissect_tcp(body, d),
-        17 => dissect_udp(body, d),
-        _ => {}
-    }
-}
-
-fn dissect_icmp(b: &[u8], d: &mut Dissection) {
-    if b.len() < 8 {
-        d.malformed = Some("short icmp".into());
-        return;
-    }
-    d.layers.push(Layer::Icmp {
-        typ: b[0],
-        code: b[1],
-        id: be16(b, 4).unwrap_or(0),
-        seq: be16(b, 6).unwrap_or(0),
-    });
-    d.payload = b[8..].to_vec();
-}
-
-fn dissect_icmp6(b: &[u8], d: &mut Dissection) {
-    if b.len() < 8 {
-        d.malformed = Some("short icmp6".into());
-        return;
-    }
-    d.layers.push(Layer::Icmp6 {
-        typ: b[0],
-        code: b[1],
-        id: be16(b, 4).unwrap_or(0),
-        seq: be16(b, 6).unwrap_or(0),
-    });
-    d.payload = b[8..].to_vec();
-}
-
-fn dissect_tcp(b: &[u8], d: &mut Dissection) {
-    if b.len() < 20 {
-        d.malformed = Some("short tcp".into());
-        return;
-    }
-    let off = ((b[12] >> 4) as usize) * 4;
-    if off < 20 || b.len() < off {
-        d.malformed = Some("bad tcp header length".into());
-        return;
-    }
-    let payload = &b[off..];
-    d.layers.push(Layer::Tcp {
-        src: be16(b, 0).unwrap(),
-        dst: be16(b, 2).unwrap(),
-        flags: b[13],
-        seq: be32(b, 4).unwrap(),
-        ack: be32(b, 8).unwrap(),
-        payload: payload.len(),
-    });
-    d.payload = payload.to_vec();
-    if let Some((kind, tag, size)) = ninep_header(payload) {
-        d.layers.push(Layer::NineP { kind, tag, size });
-    }
-}
-
-fn dissect_udp(b: &[u8], d: &mut Dissection) {
-    if b.len() < 8 {
-        d.malformed = Some("short udp".into());
-        return;
-    }
-    let len = be16(b, 4).unwrap() as usize;
-    d.layers.push(Layer::Udp { src: be16(b, 0).unwrap(), dst: be16(b, 2).unwrap(), len: len as u16 });
-    d.payload = b[8..len.min(b.len()).max(8)].to_vec();
-    if let Some((kind, tag, size)) = ninep_header(&d.payload) {
-        d.layers.push(Layer::NineP { kind, tag, size });
-    }
 }
 
 /// A 9P header at the start of a stream: the little-endian size, the
@@ -415,6 +416,10 @@ mod tests {
     #[test]
     fn arp_and_icmp_decode() {
         let mut arp = vec![0u8; 28];
+        arp[0..2].copy_from_slice(&1u16.to_be_bytes());
+        arp[2..4].copy_from_slice(&ETH_IP4.to_be_bytes());
+        arp[4] = 6;
+        arp[5] = 4;
         arp[6..8].copy_from_slice(&1u16.to_be_bytes());
         arp[8..14].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
         arp[14..18].copy_from_slice(&[10, 0, 0, 1]);
