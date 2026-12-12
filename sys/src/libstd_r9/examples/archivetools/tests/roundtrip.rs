@@ -20,6 +20,31 @@ fn text() -> Vec<u8> {
     b"the quick brown fox jumps over the lazy dog\n".repeat(200)
 }
 
+/// Exactly 64 KiB of repetitive text: the codecs must find the repeats.
+fn repetitive_64k() -> Vec<u8> {
+    let mut data = b"the quick brown fox jumps over the lazy dog\n".repeat(1500);
+    data.truncate(64 * 1024);
+    data
+}
+
+#[test]
+fn bzip2_compresses_repetitive_input() {
+    let data = repetitive_64k();
+    let encoded = bzip2::encode(&data);
+    assert_eq!(bzip2::decode(&encoded).unwrap(), data);
+    eprintln!("bzip2: {} -> {} bytes", data.len(), encoded.len());
+    assert!(encoded.len() * 10 < data.len(), "bzip2: {} -> {} bytes", data.len(), encoded.len());
+}
+
+#[test]
+fn lzip_compresses_repetitive_input() {
+    let data = repetitive_64k();
+    let encoded = lzip::encode(&data);
+    assert_eq!(lzip::decode(&encoded).unwrap(), data);
+    eprintln!("lzip: {} -> {} bytes", data.len(), encoded.len());
+    assert!(encoded.len() * 20 < data.len(), "lzip: {} -> {} bytes", data.len(), encoded.len());
+}
+
 #[test]
 fn gzip_round_trips_and_refuses_a_bad_crc() {
     for data in [Vec::new(), b"a".to_vec(), text(), sample(70_000)] {
