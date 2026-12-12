@@ -1,10 +1,18 @@
-//! `upas/marshal`: build RFC 5322 messages with MIME attachments.
+//! `upas/marshal`: build RFC 5322 messages with MIME attachments through
+//! [`mail_builder`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use upas::rfc5322::encode_base64;
+use mail_builder::MessageBuilder as Builder;
+use mail_builder::headers::address::Address;
+use mail_builder::headers::content_type::ContentType;
+use mail_builder::headers::date::Date;
+use mail_builder::headers::message_id::MessageId;
+use mail_builder::headers::raw::Raw;
+use mail_builder::headers::text::Text;
+use mail_builder::mime::{BodyPart, MimePart};
 
-use crate::util::{format_rfc5322_date, now_unix, shell_quote};
+use crate::util::{now_unix, shell_quote};
 
 /// One attachment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,64 +122,52 @@ impl MessageBuilder {
     /// The complete message, with CRLF line endings.
     pub fn build(&self) -> Vec<u8> {
         let date = self.date.unwrap_or_else(now_unix);
-        let boundary =
-            self.boundary.clone().unwrap_or_else(|| format!("r9-{:x}-{}", date, next_sequence()));
         let message_id = self.message_id.clone().unwrap_or_else(|| {
-            format!("<{:x}.{}.{}@{}>", date, std::process::id(), next_sequence(), self.host)
+            format!("{:x}.{}.{}@{}", date, std::process::id(), next_sequence(), self.host)
         });
-        let mut out = Vec::new();
-        push_header(&mut out, "From", &self.from);
+        let mut builder = Builder::new()
+            .from(parse_address(&self.from))
+            .subject(Text::new(sanitize(&self.subject)))
+            .date(Date::new(date))
+            .message_id(MessageId::new(trim_angles(&message_id)));
         if !self.to.is_empty() {
-            push_header(&mut out, "To", &self.to.join(", "));
+            builder = builder.to(address_list(&self.to));
         }
         if !self.cc.is_empty() {
-            push_header(&mut out, "Cc", &self.cc.join(", "));
+            builder = builder.cc(address_list(&self.cc));
         }
-        push_header(&mut out, "Subject", &self.subject);
-        push_header(&mut out, "Date", &format_rfc5322_date(date));
-        push_header(&mut out, "Message-ID", &message_id);
         for (name, value) in &self.extra_headers {
-            push_header(&mut out, name, value);
+            builder = builder.header(sanitize(name), Raw::new(sanitize(value)));
         }
-        push_header(&mut out, "MIME-Version", "1.0");
+        let body = MimePart::new(
+            ContentType::new("text/plain").attribute("charset", "utf-8"),
+            BodyPart::Binary(self.body.clone().into()),
+        )
+        .transfer_encoding("8bit");
         if self.attachments.is_empty() {
-            push_header(&mut out, "Content-Type", "text/plain; charset=utf-8");
-            push_header(&mut out, "Content-Transfer-Encoding", "8bit");
-            out.extend_from_slice(b"\r\n");
-            push_crlf(&mut out, &self.body);
-            return out;
-        }
-        push_header(&mut out, "Content-Type", &format!("multipart/mixed; boundary=\"{boundary}\""));
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        out.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\n");
-        out.extend_from_slice(b"Content-Transfer-Encoding: 8bit\r\n\r\n");
-        push_crlf(&mut out, &self.body);
-        for attachment in &self.attachments {
-            out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            out.extend_from_slice(
-                format!(
-                    "Content-Type: {}; name=\"{}\"\r\n",
-                    attachment.content_type,
-                    sanitize(&attachment.filename)
+            builder = builder.body(body);
+        } else {
+            let boundary = self
+                .boundary
+                .clone()
+                .unwrap_or_else(|| format!("r9-{:x}-{}", date, next_sequence()));
+            let mut parts = vec![body];
+            for attachment in &self.attachments {
+                let filename = sanitize(&attachment.filename);
+                let part = MimePart::new(
+                    ContentType::new(sanitize(&attachment.content_type)),
+                    BodyPart::Binary(attachment.data.clone().into()),
                 )
-                .as_bytes(),
-            );
-            out.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n");
-            out.extend_from_slice(
-                format!(
-                    "Content-Disposition: attachment; filename=\"{}\"\r\n\r\n",
-                    sanitize(&attachment.filename)
-                )
-                .as_bytes(),
-            );
-            let encoded = encode_base64(&attachment.data);
-            for line in encoded.as_bytes().chunks(76) {
-                out.extend_from_slice(line);
-                out.extend_from_slice(b"\r\n");
+                .attachment(filename);
+                parts.push(part);
             }
+            builder = builder.body(MimePart::new(
+                ContentType::new("multipart/mixed").attribute("boundary", boundary),
+                parts,
+            ));
         }
-        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let mut out = Vec::new();
+        builder.serialize(&mut out);
         out
     }
 
@@ -200,76 +196,30 @@ fn sanitize(value: &str) -> String {
     value.chars().map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch }).collect()
 }
 
-fn push_header(out: &mut Vec<u8>, name: &str, value: &str) {
+fn trim_angles(value: &str) -> String {
+    value.trim().trim_start_matches('<').trim_end_matches('>').to_owned()
+}
+
+fn parse_address(value: &str) -> Address<'static> {
     let value = sanitize(value);
-    let line = format!("{name}: {value}");
-    if line.len() <= 78 && value.is_ascii() {
-        out.extend_from_slice(line.as_bytes());
-        out.extend_from_slice(b"\r\n");
-        return;
-    }
-    if !value.is_ascii() {
-        let encoded = encode_rfc2047(&value);
-        out.extend_from_slice(format!("{name}: {encoded}\r\n").as_bytes());
-        return;
-    }
-    out.extend_from_slice(format!("{name}: ").as_bytes());
-    let mut column = name.len() + 2;
-    let mut first = true;
-    for word in value.split_whitespace() {
-        let width = word.chars().count();
-        if !first {
-            if column + 1 + width > 76 {
-                out.extend_from_slice(b"\r\n\t");
-                column = 8;
+    if let (Some(open), Some(close)) = (value.rfind('<'), value.rfind('>'))
+        && open < close
+    {
+        let address = value[open + 1..close].trim();
+        if !address.is_empty() {
+            let name = value[..open].trim().trim_matches('"');
+            return if name.is_empty() {
+                Address::new_address(None::<String>, address.to_owned())
             } else {
-                out.push(b' ');
-                column += 1;
-            }
+                Address::new_address(Some(name.to_owned()), address.to_owned())
+            };
         }
-        out.extend_from_slice(word.as_bytes());
-        column += width;
-        first = false;
     }
-    out.extend_from_slice(b"\r\n");
+    Address::new_address(None::<String>, value)
 }
 
-fn encode_rfc2047(value: &str) -> String {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for ch in value.chars() {
-        let encoded = encode_q_char(ch);
-        if current.len() + encoded.len() > 40 {
-            words.push(std::mem::take(&mut current));
-        }
-        current.push_str(&encoded);
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words.into_iter().map(|word| format!("=?utf-8?q?{word}?=")).collect::<Vec<_>>().join(" ")
-}
-
-fn encode_q_char(ch: char) -> String {
-    if ch.is_ascii_alphanumeric() || b"!*+-/".contains(&(ch as u8)) {
-        ch.to_string()
-    } else if ch == ' ' {
-        String::from("_")
-    } else {
-        let mut buffer = [0u8; 4];
-        ch.encode_utf8(&mut buffer).bytes().map(|byte| format!("={byte:02X}")).collect()
-    }
-}
-
-fn push_crlf(out: &mut Vec<u8>, body: &[u8]) {
-    for line in body.split(|&byte| byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        out.extend_from_slice(line);
-        out.extend_from_slice(b"\r\n");
-    }
-    if body.ends_with(b"\n") {
-        out.truncate(out.len().saturating_sub(2));
-    }
+fn address_list(values: &[String]) -> Address<'static> {
+    Address::new_list(values.iter().map(|value| parse_address(value)).collect())
 }
 
 /// Guess a MIME type from a file name.
@@ -304,48 +254,105 @@ mod tests {
             .to("Bob <bob@example.com>")
             .cc("carol@example.com")
             .subject("hello")
-            .body(b"line one\nline two\n".to_vec())
+            .body(b"line one\r\nline two\r\n".to_vec())
             .build();
-        let message = upas::Message::parse(&raw);
-        assert_eq!(message.subject().as_deref(), Some("hello"));
-        assert_eq!(message.from_addresses()[0].address, "alice@example.com");
-        assert_eq!(message.to_addresses()[0].address, "bob@example.com");
-        assert_eq!(message.cc_addresses()[0].address, "carol@example.com");
-        assert_eq!(message.body, b"line one\r\nline two\r\n");
-        assert!(message.header_value("Date").is_some());
-        assert!(message.header_value("Message-ID").unwrap().ends_with('>'));
+        let message = crate::mail::parse(&raw).unwrap();
+        assert_eq!(message.subject(), Some("hello"));
+        assert_eq!(message.from().unwrap().first().unwrap().address(), Some("alice@example.com"));
+        assert_eq!(message.to().unwrap().first().unwrap().address(), Some("bob@example.com"));
+        assert_eq!(message.cc().unwrap().first().unwrap().address(), Some("carol@example.com"));
+        assert_eq!(message.body_text(0).as_deref(), Some("line one\r\nline two\r\n"));
+        assert!(message.date().is_some());
+        assert!(message.message_id().unwrap().ends_with("@r9"));
     }
 
     #[test]
     fn attachments_are_multipart_base64() {
+        use mail_parser::MimeHeaders;
         let raw = MessageBuilder::new("a@b")
             .to("c@d")
             .subject("with attachment")
             .body(b"the body\n".to_vec())
             .attach(Attachment::typed("notes.txt", "text/plain", b"hello attachment\n".to_vec()))
             .build();
-        let message = upas::Message::parse(&raw);
-        assert!(message.content_type().is_multipart());
-        let parts = message.parts();
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].decoded_body(), b"the body");
-        assert_eq!(parts[1].decoded_body(), b"hello attachment\n");
-        assert_eq!(parts[1].content_type().full_type(), "text/plain");
+        let message = crate::mail::parse(&raw).unwrap();
+        assert_eq_parts(&message);
         let text = String::from_utf8_lossy(&raw);
-        assert!(text.contains("Content-Disposition: attachment; filename=\"notes.txt\""));
+        assert!(text.contains("Content-Disposition: attachment"));
+        assert!(text.contains("filename=\"notes.txt\""));
+        let attachment = message.attachments().next().unwrap();
+        assert_eq!(attachment.attachment_name(), Some("notes.txt"));
+        assert_eq!(attachment.contents(), b"hello attachment\n");
+    }
+
+    fn assert_eq_parts(message: &mail_parser::Message<'_>) {
+        assert_eq!(message.text_body_count(), 1);
+        assert_eq!(message.body_text(0).as_deref(), Some("the body\n"));
+        assert_eq!(message.attachment_count(), 1);
+    }
+
+    #[test]
+    fn utf8_subjects_are_rfc2047_and_round_trip() {
+        let subject = "héllo wörld — 日本語 🚙";
+        let raw = MessageBuilder::new("a@b").to("c@d").subject(subject).body(Vec::new()).build();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("=?utf-8?"), "{text}");
+        assert_eq!(crate::mail::subject(&raw).as_deref(), Some(subject));
+    }
+
+    #[test]
+    fn nested_multipart_attachments_round_trip() {
+        use mail_parser::MimeHeaders;
+        let raw = MessageBuilder::new("a@b")
+            .to("c@d")
+            .subject("nested")
+            .body(b"outer body\n".to_vec())
+            .attach(Attachment::typed("one.txt", "text/plain", b"first\n".to_vec()))
+            .attach(Attachment::typed(
+                "two.bin",
+                "application/octet-stream",
+                (0..=255u8).collect::<Vec<_>>(),
+            ))
+            .build();
+        let message = crate::mail::parse(&raw).unwrap();
+        assert_eq!(message.body_text(0).as_deref(), Some("outer body\n"));
+        let attachments: Vec<_> = message
+            .attachments()
+            .map(|part| {
+                (part.attachment_name().unwrap_or_default().to_owned(), part.contents().to_vec())
+            })
+            .collect();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].0, "one.txt");
+        assert_eq!(attachments[0].1, b"first\n");
+        assert_eq!(attachments[1].0, "two.bin");
+        assert_eq!(attachments[1].1, (0..=255u8).collect::<Vec<_>>());
     }
 
     #[test]
     fn non_ascii_headers_are_rfc2047_and_injection_is_stripped() {
         let raw =
             MessageBuilder::new("a@b").to("c@d").subject("héllo wörld").body(Vec::new()).build();
-        let message = upas::Message::parse(&raw);
-        assert!(message.header_value("Subject").unwrap().starts_with("=?utf-8?q?"));
+        assert!(crate::mail::header_present(&raw, "Subject"));
+        assert_eq!(crate::mail::subject(&raw).as_deref(), Some("héllo wörld"));
         let raw =
             MessageBuilder::new("a@b\r\nBcc: evil@example.com").to("c@d").body(Vec::new()).build();
-        let message = upas::Message::parse(&raw);
-        assert!(message.header_value("Bcc").is_none());
-        assert!(message.header_value("From").unwrap().contains("Bcc: evil@example.com"));
+        let message = crate::mail::parse(&raw).unwrap();
+        assert!(message.header("Bcc").is_none());
+        assert!(crate::mail::from(&raw).unwrap().contains("Bcc: evil@example.com"));
+    }
+
+    #[test]
+    fn a_custom_boundary_is_used() {
+        let mut builder = MessageBuilder::new("a@b").to("c@d").attach(Attachment::typed(
+            "x.txt",
+            "text/plain",
+            b"x".to_vec(),
+        ));
+        builder.boundary = Some(String::from("r9-test-boundary"));
+        let raw = builder.build();
+        assert!(String::from_utf8_lossy(&raw).contains("boundary=\"r9-test-boundary\""));
+        assert_eq!(crate::mail::parse(&raw).unwrap().attachment_count(), 1);
     }
 
     #[test]

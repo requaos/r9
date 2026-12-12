@@ -10,6 +10,7 @@ pub mod bayes;
 pub mod cli;
 pub mod filter;
 pub mod imap;
+pub mod mail;
 pub mod marshal;
 pub mod mbox;
 pub mod misc;

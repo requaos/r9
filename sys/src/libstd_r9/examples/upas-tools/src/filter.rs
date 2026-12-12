@@ -250,13 +250,12 @@ pub fn filter_and_deliver(
     search_header: bool,
     search_body: bool,
 ) -> std::io::Result<String> {
-    let message = upas::Message::parse(raw);
     let mailbox = choose_mailbox(
         config.mailbox.as_deref().unwrap_or(&config.recipient),
         rules,
         &config.sender,
-        &String::from_utf8_lossy(&message.header_bytes),
-        &String::from_utf8_lossy(&message.text_body()),
+        &crate::mail::headers_text(raw),
+        &crate::mail::body_text(raw),
         search_header,
         search_body,
     );

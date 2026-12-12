@@ -1,90 +1,72 @@
-//! A small, total regular-expression engine for Plan 9 rewrite and filter
-//! rules: literals, `.`, classes, `* + ?`, groups and alternation.
-//!
-//! Matching is case-insensitive and anchored at both ends, as `rewrite(6)`
-//! requires.  Captures are available to replacement strings as `\1`…`\9`.
+//! A thin adapter over [`regex::Regex`] for Plan 9 `rewrite(6)` and
+//! `filterkit` rules: case-insensitive and anchored at both ends, with
+//! `\1`…`\9` captures available to replacement strings.
 
 /// A compiled expression.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Regex {
-    expr: Expr,
+    inner: regex::Regex,
+    source: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Expr {
-    Empty,
-    Literal(char),
-    Any,
-    Class { negated: bool, items: Vec<ClassItem> },
-    Group(Box<Expr>),
-    Seq(Vec<Expr>),
-    Alt(Vec<Expr>),
-    Star(Box<Expr>),
-    Plus(Box<Expr>),
-    Opt(Box<Expr>),
+impl PartialEq for Regex {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ClassItem {
-    Char(char),
-    Range(char, char),
-}
-
-#[derive(Clone, Debug, Default)]
-struct State {
-    pos: usize,
-    caps: Vec<Option<(usize, usize)>>,
-}
+impl Eq for Regex {}
 
 impl Regex {
-    /// Compile a pattern.  A malformed pattern is a literal.
+    /// Compile a pattern.  A malformed pattern is matched literally.
     pub fn new(pattern: &str) -> Self {
-        let mut parser = Parser { chars: pattern.chars().collect(), at: 0, groups: 0 };
-        let mut expr = parser.alternation();
-        if parser.at != parser.chars.len() {
-            expr = Expr::Seq(vec![expr, Expr::Seq(parser.rest_literals())]);
-        }
-        Self { expr }
+        let anchored = format!("^(?:{pattern})$");
+        let inner = regex::RegexBuilder::new(&anchored)
+            .case_insensitive(true)
+            .build()
+            .or_else(|_| {
+                regex::RegexBuilder::new(&format!("^{}$", regex::escape(pattern)))
+                    .case_insensitive(true)
+                    .build()
+            })
+            .expect("escaped literal always compiles");
+        Self { inner, source: pattern.to_owned() }
     }
 
     /// Whether the whole of `text` matches, and what the groups captured.
+    /// Group zero (the whole match) is not included.
     pub fn captures(&self, text: &str) -> Option<Vec<Option<String>>> {
-        let chars: Vec<char> = text.chars().flat_map(|ch| ch.to_lowercase()).collect();
-        let mut states = eval(&self.expr, &chars, State::default());
-        states.retain(|state| state.pos == chars.len());
-        states.into_iter().next().map(|state| {
-            state
-                .caps
-                .into_iter()
-                .map(|cap| cap.map(|(start, end)| chars[start..end].iter().collect()))
-                .collect()
-        })
+        let lowered = text.to_lowercase();
+        let captures = self.inner.captures(&lowered)?;
+        Some(
+            (1..captures.len())
+                .map(|index| captures.get(index).map(|group| group.as_str().to_owned()))
+                .collect(),
+        )
     }
 
     /// Whether the whole of `text` matches.
     pub fn is_match(&self, text: &str) -> bool {
-        self.captures(text).is_some()
+        self.inner.is_match(&text.to_lowercase())
     }
 
     /// Expand an `ed`-style replacement: `&` is the whole match, `\1`…`\9`
     /// are groups, and `\s` and `\l` are replaced by the caller first.
     pub fn expand(&self, replacement: &str, text: &str) -> String {
-        let Some(caps) = self.captures(text) else {
+        let lowered = text.to_lowercase();
+        let Some(captures) = self.inner.captures(&lowered) else {
             return replacement.to_owned();
         };
-        let lowered: Vec<char> = text.chars().flat_map(|ch| ch.to_lowercase()).collect();
         let mut out = String::new();
         let mut chars = replacement.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
-                '&' => out.extend(lowered.iter()),
+                '&' => out.push_str(captures.get(0).map_or("", |group| group.as_str())),
                 '\\' => match chars.next() {
                     Some(digit @ '0'..='9') => {
                         let index = digit as usize - '0' as usize;
-                        if index == 0 {
-                            out.extend(lowered.iter());
-                        } else if let Some(Some(group)) = caps.get(index - 1) {
-                            out.push_str(group);
+                        if let Some(group) = captures.get(index) {
+                            out.push_str(group.as_str());
                         }
                     }
                     Some(other) => out.push(other),
@@ -92,208 +74,6 @@ impl Regex {
                 },
                 _ => out.push(ch),
             }
-        }
-        out
-    }
-}
-
-fn eval(expr: &Expr, input: &[char], state: State) -> Vec<State> {
-    match expr {
-        Expr::Empty => vec![state],
-        Expr::Literal(want) => match input.get(state.pos) {
-            Some(&ch) if ch == *want => vec![State { pos: state.pos + 1, caps: state.caps }],
-            _ => Vec::new(),
-        },
-        Expr::Any => match input.get(state.pos) {
-            Some(_) => vec![State { pos: state.pos + 1, caps: state.caps }],
-            None => Vec::new(),
-        },
-        Expr::Class { negated, items } => match input.get(state.pos) {
-            Some(&ch) => {
-                let found = items.iter().any(|item| match item {
-                    ClassItem::Char(want) => *want == ch,
-                    ClassItem::Range(low, high) => *low <= ch && ch <= *high,
-                });
-                if found != *negated {
-                    vec![State { pos: state.pos + 1, caps: state.caps }]
-                } else {
-                    Vec::new()
-                }
-            }
-            None => Vec::new(),
-        },
-        Expr::Group(inner) => {
-            let start = state.pos;
-            let open = state.caps.len();
-            let mut caps = state.caps;
-            caps.push(None);
-            let mut out = Vec::new();
-            for mut state in eval(inner, input, State { pos: start, caps }) {
-                state.caps[open] = Some((start, state.pos));
-                out.push(state);
-            }
-            out
-        }
-        Expr::Seq(parts) => {
-            let mut states = vec![state];
-            for part in parts {
-                let mut next = Vec::new();
-                for state in states {
-                    next.extend(eval(part, input, state));
-                }
-                states = next;
-                if states.is_empty() {
-                    break;
-                }
-            }
-            states
-        }
-        Expr::Alt(parts) => {
-            let mut out = Vec::new();
-            for part in parts {
-                out.extend(eval(part, input, state.clone()));
-            }
-            out
-        }
-        Expr::Star(inner) => closure(inner, input, state, true),
-        Expr::Plus(inner) => closure(inner, input, state, false),
-        Expr::Opt(inner) => {
-            let mut out = vec![state.clone()];
-            out.extend(eval(inner, input, state));
-            out
-        }
-    }
-}
-
-fn closure(inner: &Expr, input: &[char], state: State, zero: bool) -> Vec<State> {
-    let mut out = Vec::new();
-    let mut frontier = if zero { vec![state] } else { eval(inner, input, state) };
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(current) = frontier.pop() {
-        if !seen.insert((current.pos, format!("{:?}", current.caps))) {
-            continue;
-        }
-        out.push(current.clone());
-        for next in eval(inner, input, current) {
-            if next.pos > 0 || zero {
-                frontier.push(next);
-            }
-        }
-    }
-    out
-}
-
-struct Parser {
-    chars: Vec<char>,
-    at: usize,
-    groups: usize,
-}
-
-impl Parser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
-    }
-
-    fn take(&mut self) -> Option<char> {
-        let ch = self.peek()?;
-        self.at += 1;
-        Some(ch)
-    }
-
-    fn alternation(&mut self) -> Expr {
-        let mut parts = vec![self.sequence()];
-        while self.peek() == Some('|') {
-            self.at += 1;
-            parts.push(self.sequence());
-        }
-        if parts.len() == 1 { parts.pop().unwrap_or(Expr::Empty) } else { Expr::Alt(parts) }
-    }
-
-    fn sequence(&mut self) -> Expr {
-        let mut parts = Vec::new();
-        while let Some(ch) = self.peek() {
-            if matches!(ch, ')' | '|') {
-                break;
-            }
-            let atom = self.atom();
-            let atom = match self.peek() {
-                Some('*') => {
-                    self.at += 1;
-                    Expr::Star(Box::new(atom))
-                }
-                Some('+') => {
-                    self.at += 1;
-                    Expr::Plus(Box::new(atom))
-                }
-                Some('?') => {
-                    self.at += 1;
-                    Expr::Opt(Box::new(atom))
-                }
-                _ => atom,
-            };
-            parts.push(atom);
-        }
-        match parts.len() {
-            0 => Expr::Empty,
-            1 => parts.pop().unwrap_or(Expr::Empty),
-            _ => Expr::Seq(parts),
-        }
-    }
-
-    fn atom(&mut self) -> Expr {
-        match self.take() {
-            Some('(') => {
-                self.groups += 1;
-                let inner = self.alternation();
-                if self.peek() == Some(')') {
-                    self.at += 1;
-                }
-                Expr::Group(Box::new(inner))
-            }
-            Some('[') => self.class(),
-            Some('.') => Expr::Any,
-            Some('\\') => match self.take() {
-                Some(ch) => Expr::Literal(ch.to_ascii_lowercase()),
-                None => Expr::Literal('\\'),
-            },
-            Some(ch) => Expr::Literal(ch.to_ascii_lowercase()),
-            None => Expr::Empty,
-        }
-    }
-
-    fn class(&mut self) -> Expr {
-        let negated = if self.peek() == Some('^') {
-            self.at += 1;
-            true
-        } else {
-            false
-        };
-        let mut items = Vec::new();
-        let mut first = true;
-        while let Some(ch) = self.take() {
-            if ch == ']' && !first {
-                break;
-            }
-            first = false;
-            let ch = if ch == '\\' { self.take().unwrap_or('\\') } else { ch };
-            let ch = ch.to_ascii_lowercase();
-            if self.peek() == Some('-')
-                && self.chars.get(self.at + 1).is_some_and(|&next| next != ']')
-            {
-                self.at += 1;
-                let high = self.take().unwrap_or(ch).to_ascii_lowercase();
-                items.push(ClassItem::Range(ch, high));
-            } else {
-                items.push(ClassItem::Char(ch));
-            }
-        }
-        Expr::Class { negated, items }
-    }
-
-    fn rest_literals(&mut self) -> Vec<Expr> {
-        let mut out = Vec::new();
-        while let Some(ch) = self.take() {
-            out.push(Expr::Literal(ch.to_ascii_lowercase()));
         }
         out
     }
@@ -316,6 +96,7 @@ mod tests {
         assert!(Regex::new("(a|bb)c").is_match("bbc"));
         assert!(Regex::new(r"a\.b").is_match("a.b"));
         assert!(!Regex::new(r"a\.b").is_match("axb"));
+        assert!(Regex::new(r"(.*\.)?example\.com").is_match("mail.example.com"));
     }
 
     #[test]
@@ -326,6 +107,13 @@ mod tests {
         assert_eq!(caps[1].as_deref(), Some("bob"));
         assert_eq!(regex.expand(r"\2@\1", "example.com!bob"), "bob@example.com");
         assert_eq!(regex.expand("&", "example.com!bob"), "example.com!bob");
+        assert_eq!(regex.expand(r"\0", "example.com!bob"), "example.com!bob");
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        assert!(Regex::new("LOCAL!(.*)").is_match("local!Glenda"));
+        assert_eq!(Regex::new("(.*)!(.*)").expand(r"\2@\1", "Example.COM!Bob"), "bob@example.com");
     }
 
     #[test]

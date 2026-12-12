@@ -341,17 +341,19 @@ fn append_file(path: &str, separator: &str, raw: &[u8]) -> io::Result<()> {
 
 /// Add the headers a raw submission may lack.
 pub fn ensure_headers(raw: &[u8], sender: &str, now: i64) -> Vec<u8> {
-    let message = upas::Message::parse(raw);
+    let message = crate::mail::parse(raw);
+    let present =
+        |name: &str| message.as_ref().is_some_and(|message| message.header(name).is_some());
     let mut prefix = Vec::new();
-    if message.header_value("From").is_none() {
+    if !present("From") {
         prefix.extend_from_slice(format!("From: {sender}\n").as_bytes());
     }
-    if message.header_value("Date").is_none() {
+    if !present("Date") {
         prefix.extend_from_slice(
             format!("Date: {}\n", crate::util::format_rfc5322_date(now)).as_bytes(),
         );
     }
-    if message.header_value("Message-ID").is_none() {
+    if !present("Message-ID") {
         prefix.extend_from_slice(
             format!("Message-ID: <{:x}.{}@r9>\n", now, std::process::id()).as_bytes(),
         );
@@ -503,7 +505,7 @@ mod tests {
         let messages = store.messages("glenda").unwrap();
         assert_eq!(messages.len(), 1);
         assert!(messages[0].from_line.contains("alice@r9.example"));
-        assert_eq!(upas::Message::parse(&messages[0].raw).subject().as_deref(), Some("hi"));
+        assert_eq!(crate::mail::subject(&messages[0].raw).as_deref(), Some("hi"));
     }
 
     #[test]
@@ -610,7 +612,7 @@ mod tests {
     }
 
     fn assert_eq_subject(message: &crate::mbox::StoredMessage, want: &str) {
-        assert_eq!(upas::Message::parse(&message.raw).subject().as_deref(), Some(want));
+        assert_eq!(crate::mail::subject(&message.raw).as_deref(), Some(want));
     }
 
     #[test]
