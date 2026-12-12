@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 14
+open_count: 15
 waived_count: 0
 fixed_count: 8
-total_count: 22
-last_updated: 2026-12-12T02:59:38.243Z
+total_count: 23
+last_updated: 2026-12-12T03:11:44.325Z
 ---
 
 # Broken Windows Ledger
@@ -37,6 +37,7 @@ last_updated: 2026-12-12T02:59:38.243Z
 | 20 | 05 | unrun-verify | .planning/phases/05-guide-phase-3-early-smp-course-correction-and-memory-pools/05-21-PLAN.md |  | 05-21 clippy legs + Miri not run and x86_64 stress/pressure gates deferred to CI TCG/owner KVM (aarch64 macOS host cannot run x86_64 grub-mkrescue/authdomain venue) | fixed |  | 2026-11-27T01:42:46.198Z | 2026-11-27T04:54:17.218Z |
 | 21 | 05 | unrun-verify | .github/workflows/gates.yml |  | 05-21: the x86_64 live stress/pressure legs (boot-r9-smp-stress-x64, boot-r9-mem-pressure-x64) are wired into CI TCG and the full xtask tier but cannot run on this aarch64 macOS host (Linux-only grub-mkrescue/authdomain venue); first live run lands on CI and the owner's 2-core KVM host at Owner Stop 4 (D-33) | open |  | 2026-11-27T04:54:17.547Z |  |
 | 22 | 13 | deviation | xtask/manifests/amd64/chain.toml |  | ventitest chain staging withheld: the image engine rejects the owner's single-file source="tree" licence entry; the owner chooses the staging mechanism | fixed |  | 2026-12-12T02:52:31.974Z | 2026-12-12T02:59:38.243Z |
+| 23 | 13 | unrun-verify | nix/gates/venti-scale-x64.sh |  | boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue | open |  | 2026-12-12T03:11:44.325Z |  |
 
 ````json
 [
@@ -324,6 +325,19 @@ last_updated: 2026-12-12T02:59:38.243Z
     "reason": "",
     "recorded_at": "2026-12-12T02:52:31.974Z",
     "resolved_at": "2026-12-12T02:59:38.243Z",
+    "milestone": "v3.2"
+  },
+  {
+    "id": 23,
+    "kind": "unrun-verify",
+    "phase": "13",
+    "file": "nix/gates/venti-scale-x64.sh",
+    "line": null,
+    "description": "boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-12-12T03:11:44.325Z",
+    "resolved_at": null,
     "milestone": "v3.2"
   }
 ]

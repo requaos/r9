@@ -500,6 +500,95 @@ therefore shifts to D-34.
   differences are the two pre-existing deliberate Harvey additions
   (`hipconfig` and `ramfs`), as before.
 
+- **D-34 (2026-12-12, taken in plan 13-09): the live gate is one boot, four
+  legs, killed.**  `boot-r9-venti-scale-x64` creates one 300 TiB raw sparse
+  image with `truncate -s 300T`, attaches it at virtio-blk slot 3, boots the
+  chain ISO once at 256M and types `/bin/ventitest mount|scale|names|dirs 64`
+  at rc; each leg formats a fresh store on the same image.  The driver pins
+  the guest's own `#S/sdF0/data: 329853488332800 bytes` line, the mount
+  report's `venti: index` and `gc: presence` lines, each leg's `elapsed LEG
+  MS` and `ventitest: PASS LEG`, and the scale leg's exact read-back:
+  `read 16842768 chunks back (524288 written bytes and 1103807119360 zero
+  bytes compared) ok`.  A different read line fails at once — the full
+  1 TiB + 4 GiB + 1 MiB read is never weakened.  Timeouts are from 13-08's
+  measured host leg (D-31): mount 120 s (the plan's floor; measured 3 ms),
+  scale 5,000 s (320.835 s x 10 TCG x 1.5 = 4,812 s, rounded; 13-08's own
+  note says its 2,400 s starting point is below a 10x factor), names 300 s
+  (measured 7 ms), dirs 600 s (22.469 s x 10 x 1.5 = 337 s, rounded).  QEMU
+  is killed after the last PASS; the image, ISO and capture are kept on
+  failure and the image is removed on pass.  The CI job is 180 minutes:
+  the four stages' worst case is 6,020 s (100.3 min), the builds add
+  ~30 min, and ~50 min remain.  The gate's transcript mode
+  (`R9_VENTI_TRANSCRIPT`) replays the same pinning over a fixture; it is a
+  host selftest, never the live leg and never named as one.  On this host
+  (`aarch64-darwin`) the app is not exposed (it is `x86_64-linux`), so the
+  live leg is pending CI or an x86_64-linux venue; STOR-09, STOR-11 and
+  STOR-12 stay unticked until it runs.  A runner workspace on ext4 caps a
+  file at 16 TiB: the gate stops with a named venue error rather than
+  shrinking the image, and `R9_VENTI_IMG` can name a pre-made 300 TiB raw
+  image on a filesystem that backs it (an image-format change, e.g. qcow2,
+  is the owner's word).
+
+### What the engine plan set decided (D-08..D-34)
+
+- **D-08** — `venti/` and `fossil/` are workspace members, `no_std + alloc`,
+  `#![forbid(unsafe_code)]`, with `crypto` and `ds` by path.
+- **D-09** — `Score = BLAKE3(plaintext)`, computed before compression; the
+  pinned pure backend scores host and guest the same.
+- **D-10** — the 64-byte `TagEntry`; the guide's 12-byte nonce is dropped,
+  and the reversible 80-byte shape is recorded.
+- **D-11** — two folds: the head is score bytes 0..8, the chain key 8..16;
+  a full 32-byte compare on every candidate; 16 MiB is 8,388,608 two-byte
+  heads; the in-memory index's capacity limit is stated (`IndexFull`).
+- **D-12** — the on-disk geometry: 4 KiB header, 64 KiB-aligned tag region,
+  1 KiB tag slab per data super-block, implicit 1 TiB arenas, two root slots.
+- **D-13** — `BlockDevice` is the only device edge; payload/flush, tag/flush,
+  header only when `next_block` moves; no broader crash-consistency claim.
+- **D-14** — the file tree: 64 KiB Data leaves, 2,048-score Pointer nodes,
+  u64 offsets, zero score as a hole, depth 0..5.
+- **D-15** — the directory: `R9DIR1` header, append-only records, byte names
+  to 16,384, in-place tombstones, compaction past half garbage.
+- **D-16** — the cache: a byte-bounded FIFO of block bytes, capacity an open
+  option, reads only (13-03).
+- **D-17** — GFS retention: the last 7 daily and 4 weekly buckets, latest
+  row per bucket, tiers unioned, the last commit always kept, pure from epoch.
+- **D-18** — the snapshot table: `R9SNAP1` header and unpadded 45+name rows
+  in one Meta block at `aux_root`, 1,456 rows, corrupt rows refused.
+- **D-19** — the snapshot view: `Fs::at(root)` is read-only; `surviving_roots`
+  is the live root, the table block and every retained root, deduplicated.
+- **D-20** — the codec is `structured-zstd 0.4.4`, exact-pinned,
+  `kernel-scalar`, behind `compress::Compressor` (the owner's word).
+- **D-21** — every put asks level 3; consolidation plans only below 40%
+  occupancy at level 9; the plan is pure and a no-op under `NoCompressor`.
+- **D-22** — `compressed_size >= original_size` stores raw and tags
+  `COMPRESS_NONE`; `get` allocates exactly `original_size`.
+- **D-23** — `THIRD_PARTY_LICENSES.md` carries Apache-2.0 and the no-NOTICE
+  record; every release image that carries the crate stages it.
+- **D-24** — per-arena Roaring presence/referenced; the purge is per arena
+  and a run never crosses an arena boundary.
+- **D-25** — mark or nothing: `MarkIncomplete` returns before the first tag
+  clear or trim; `fossil::gc::mark` is the caller's callback.
+- **D-26** — re-encode in place by score; the old tag's block joins the
+  arena's purge plan so the one TRIM path reclaims it.
+- **D-27** — one budget, three shares: index `budget/2` with a 32 MiB floor,
+  cache `max(1 MiB, budget/8)`, one arena's presence, 1 MiB reserve.
+- **D-28** — fail closed: `OpenOptions` carries the plan, a different store
+  is `PlanMismatch`, a budget below the floors is `NoMemory`, never a clamp.
+- **D-29** — the host proof: a 300 TiB `create_new` file formats at
+  `block_count 4,955,731,456`, writes and reads past 4 GiB, reopens five
+  slabs, allocates ~400 KiB and removes itself.
+- **D-30** — `ventitest` takes a leg and a MiB budget; `SdDevice` is the
+  whole `#S` seam; `VENTITEST_DEVICE` is the host-only red/green seam.
+- **D-31** — STOR-09's reading: 1 TiB + 4 GiB + 1 MiB, 8 x 64 KiB extents,
+  the whole file in 64 KiB chunks — 16,842,768 chunks, 320.8 s host.
+- **D-32** — the names and dirs legs: 2,100-byte names and path, the 16,384
+  maximum, 10,000 entries listed/renamed/removed and compacted to header.
+- **D-33** — `Source::Workspace` stages one repository file so the chain
+  image ships the licence beside `ventitest`; both members are r9-owned.
+- **D-34** — the gate above: one boot, four legs, the 300 TiB image, the
+  exact 1 TiB read-back, measurement-derived timeouts, and the live leg
+  pending an x86_64-linux venue.
+
 - **STOR-10's kernel-heap half is deferred (2026-12-12, plan 13-07).**  The
   engine is a userland library here and there is no kernel mount in these
   plans, so "the kernel heap's use does not grow with the store's block

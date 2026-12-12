@@ -153,7 +153,8 @@ Run `cargo xtask help` or `cargo xtask <cmd> --help` for full option details.
 ### v3.4 — Storage & Graphics
 - [ ] **Phase 13 (Guide Phase 6):** Storage engine & 12-node cluster permission suites
   - [x] `13-01`: Modern `virtio-blk` + `#S` (`devsd`) with persistence gates and >4 GiB BAR/DMA support
-  - [ ] BLAKE3 Venti (Chained-TPHT index, Zstd two-tier compression), Fossil snapshots, GC with TRIM, >256 TiB / 2100-char scale, and cluster permission suites
+  - [x] `13-02`–`13-08`: Host-tested `venti/` (BLAKE3 scores, Chained-TPHT index, 64-byte tags, structured-zstd, GC/TRIM) and `fossil/` (file tree, directories, Son/Father snapshots) crates; `ventitest`'s four `#S` legs staged in the chain image with `THIRD_PARTY_LICENSES.md`
+  - [ ] `13-09`: The live 300 TiB gate (`boot-r9-venti-scale-x64`) and the records — driver, flake app and TCG CI job built; the live leg awaits an `x86_64-linux` venue (this host is `aarch64-darwin`). STOR-09/11/12's live legs and the permission suites remain; STOR-13's engine/UEFI half and STOR-10's kernel-heap half are deferred
 - [ ] **Phase 14 (Guide Phase 7):** Native `devdraw`, VirtIO-GPU Venus (`#G`), host VRAM blit, and hardware-rendered triangle in `rio`
 
 ### v4.0 — Self-Hosting & Harvey Retirement

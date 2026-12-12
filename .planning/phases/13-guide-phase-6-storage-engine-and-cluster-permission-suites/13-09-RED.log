@@ -255,14 +255,28 @@ trap keeps `target/gates/venti-scale-x64/run.*`; nothing is uploaded, as with
 ## Task 3 — the records
 
 Files: `.planning/REQUIREMENTS.md`, `.planning/ROADMAP.md`,
-`.planning/STATE.md`, `13-CONTEXT.md`, `README.md`.
+`.planning/STATE.md`, `13-CONTEXT.md`, `README.md`, and the unrun-verify entry
+in `.planning/WINDOWS.md`.
+
+```
+$ git diff --stat .planning/REQUIREMENTS.md .planning/ROADMAP.md \
+    .planning/STATE.md .planning/WINDOWS.md 13-CONTEXT.md README.md
+ .planning/REQUIREMENTS.md         | 59 ++++++++++++++++-------
+ .planning/ROADMAP.md              |  6 +-
+ .planning/STATE.md                | 18 ++++++-
+ .planning/WINDOWS.md              | 20 ++++++-
+ .../13-CONTEXT.md                 | 89 +++++++++++++++++++++++++++++++
+ README.md                         |  3 +-
+ 6 files changed, 162 insertions(+), 33 deletions(-)
+```
 
 Ticks, each with the evidence the requirement names:
 
 - `STOR-01` (13-02 `venti/src/score.rs`), `STOR-02` (13-02
   `venti/src/index.rs`), `STOR-03` (13-02 `venti/src/tag.rs`), `STOR-07`
   (13-02 store dedup), `STOR-08` (13-02 64-bit fields and past-32-bit
-  tests), `STOR-04` (13-05, the owner's codec choice D-20), `STOR-05`
+  tests), `STOR-04` (13-05/13-06, the owner's codec choice D-20 and the
+  in-place re-encode D-26), `STOR-05`
   (13-04), `STOR-06` (13-06).  The summary table carries each date and
   summary.
 - `STOR-09`, `STOR-11`, `STOR-12` stay **pending**: the host halves and the
