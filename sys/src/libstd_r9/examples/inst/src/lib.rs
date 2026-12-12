@@ -1,14 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Plan r9 installer: one pure `WizardCore`, a `/dev/cons` TUI, and a
-//! graphical stub.  The binary only synthesizes validated `.nix` files and
-//! delegates every system mutation to `r9-rebuild`.
+//! Plan r9 installer: one pure `WizardCore`, a `/dev/cons` TUI, and the
+//! `r9-gpui` graphical wizard with automatic TUI fallback.  The binary only
+//! synthesizes validated `.nix` files and delegates every system mutation to
+//! `r9-rebuild`.
 
+pub mod gui;
 pub mod tui;
 pub mod wizard;
-
-#[cfg(feature = "gui")]
-pub mod gui;
 
 use std::process::Command;
 
@@ -17,7 +16,7 @@ use wizard::{
 };
 
 pub const USAGE: &str = "\
-usage: inst [--tui] [--dry-run] [--stage-dir <dir>] [--sysname <name>]
+usage: inst [--tui|--gui] [--dry-run] [--stage-dir <dir>] [--sysname <name>]
             [--domain <domain>] [--topology 1a|1b|2] [--disk <index>|--diskless]
             [--arch <x86_64|aarch64>] [--r9-rebuild <path>] [--yes]
 ";
@@ -25,6 +24,7 @@ usage: inst [--tui] [--dry-run] [--stage-dir <dir>] [--sysname <name>]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstOptions {
     pub tui: bool,
+    pub gui: bool,
     pub dry_run: bool,
     pub stage_dir: String,
     pub sysname: Option<String>,
@@ -41,6 +41,7 @@ impl Default for InstOptions {
     fn default() -> Self {
         Self {
             tui: false,
+            gui: false,
             dry_run: false,
             stage_dir: DEFAULT_STAGE_DIR.to_owned(),
             sysname: None,
@@ -69,6 +70,7 @@ pub fn parse_args(raw: &[String]) -> Result<InstOptions, String> {
         };
         match flag.as_str() {
             "--tui" => options.tui = true,
+            "--gui" => options.gui = true,
             "--dry-run" => options.dry_run = true,
             "--yes" => options.yes = true,
             "--diskless" => options.diskless = true,
@@ -140,7 +142,10 @@ pub fn build_core(
 }
 
 /// Runs the installer with an explicit inventory (host tests use this).
-pub fn run_with(options: &InstOptions, inventory: HardwareInventory) -> Result<Vec<String>, String> {
+pub fn run_with(
+    options: &InstOptions,
+    inventory: HardwareInventory,
+) -> Result<Vec<String>, String> {
     let mut core = build_core(options, inventory)?;
     let mut lines = Vec::new();
 
@@ -150,6 +155,21 @@ pub fn run_with(options: &InstOptions, inventory: HardwareInventory) -> Result<V
         match tui::run_tui(&mut core, &mut console)? {
             tui::TuiOutcome::Quit => return Ok(vec!["aborted: installer quit".to_owned()]),
             tui::TuiOutcome::Committed => {}
+        }
+    } else if options.gui {
+        if gui::display_available() {
+            match gui::run_gui(&mut core)? {
+                gui::GuiOutcome::Quit => return Ok(vec!["aborted: installer quit".to_owned()]),
+                gui::GuiOutcome::Committed => {}
+            }
+        } else {
+            lines.push(gui::GUI_UNAVAILABLE.to_owned());
+            let _raw = tui::enter_raw_console();
+            let mut console = tui::FileConsole::open()?;
+            match tui::run_tui(&mut core, &mut console)? {
+                tui::TuiOutcome::Quit => return Ok(vec!["aborted: installer quit".to_owned()]),
+                tui::TuiOutcome::Committed => {}
+            }
         }
     }
 
