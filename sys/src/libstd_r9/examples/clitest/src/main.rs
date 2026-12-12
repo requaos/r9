@@ -81,9 +81,12 @@ fn run_bind(args: &[&str]) -> Result<Ran, String> {
     let (mut out, out_end) = said(io::pipe())?;
     let (mut err, err_end) = said(io::pipe())?;
     let mut command = Command::new("/bin/bind");
+    // The child's stdin is this process's — never /dev/null: by the second
+    // check the private /dev is the environment device, and the std's null
+    // stream would try to open a name that is not there.
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::inherit())
         .stdout(Stdio::from(out_end))
         .stderr(Stdio::from(err_end));
     // SAFETY: this program has one thread — nothing has made one — and the
