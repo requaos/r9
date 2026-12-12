@@ -169,10 +169,13 @@ source = "harvey"
 from = "arm64/bin/7l"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's awk replaced by the coreutils binary
+# under the image's h-prefixed name (its alias).
 [[file]]
 path = "/arm64/bin/hawk"
-source = "harvey"
-from = "arm64/bin/awk"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/awk"
 mode = "0755"
 
 [[file]]
@@ -291,10 +294,13 @@ source = "harvey"
 from = "arm64/bin/grep"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ipconfig replaced by nettools;
+# `hipconfig` is its image alias.
 [[file]]
 path = "/arm64/bin/hipconfig"
-source = "harvey"
-from = "arm64/bin/ip/ipconfig"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/ipconfig"
 mode = "0755"
 
 [[file]]
@@ -387,10 +393,13 @@ source = "harvey"
 from = "arm64/bin/sed"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's seq/sort replaced by coreutils under
+# the image's h-prefixed names (their aliases).
 [[file]]
 path = "/arm64/bin/hseq"
-source = "harvey"
-from = "arm64/bin/seq"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/seq"
 mode = "0755"
 
 [[file]]
@@ -407,8 +416,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsort"
-source = "harvey"
-from = "arm64/bin/sort"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sort"
 mode = "0755"
 
 [[file]]
@@ -510,10 +520,12 @@ mode = "0755"
 [[dir]]
 path = "/arm64/bin/ip"
 
+# Phase 12 (RETIRE-02): Harvey's ipconfig replaced by nettools.
 [[file]]
 path = "/arm64/bin/ip/ipconfig"
-source = "harvey"
-from = "arm64/bin/ip/ipconfig"
+source = "rust"
+from = "target/std/aarch64/nettools.elf"
+replaces = "arm64/bin/ip/ipconfig"
 mode = "0755"
 
 [[file]]
@@ -564,16 +576,21 @@ source = "harvey"
 from = "build/aarch64/out/netblast"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by coreutils.
 [[file]]
 path = "/arm64/bin/ps"
-source = "harvey"
-from = "arm64/bin/ps"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/ps"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ramfs replaced by the Rust server, which
+# mounts, leaves a serving process behind, and returns to the shell.
 [[file]]
 path = "/arm64/bin/ramfs"
-source = "harvey"
-from = "arm64/bin/ramfs"
+source = "rust"
+from = "target/std/aarch64/ramfs.elf"
+replaces = "arm64/bin/ramfs"
 mode = "0755"
 
 # Plan 11-12 (CLI-01): Harvey's rc replaced by the Rust shell — the last
@@ -640,10 +657,12 @@ source = "harvey"
 from = "arm64/bin/test"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
 [[file]]
 path = "/arm64/init"
-source = "harvey"
-from = "arm64/init"
+source = "rust"
+from = "target/std/aarch64/init.elf"
+replaces = "arm64/init"
 mode = "0755"
 
 [[dir]]
@@ -652,16 +671,20 @@ path = "/bin"
 [[dir]]
 path = "/boot"
 
+# Phase 12 (RETIRE-02): Harvey's boot/paqfs replaced by the Rust pair —
+# the embed method's pipe to /boot/paqfs over /rootfs.img.
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/aarch64/out/boot"
+source = "rust"
+from = "target/std/aarch64/boot.elf"
+replaces = "build/aarch64/out/boot"
 mode = "0755"
 
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "arm64/bin/paqfs"
+source = "rust"
+from = "target/std/aarch64/paqfs.elf"
+replaces = "arm64/bin/paqfs"
 mode = "0755"
 
 [[dir]]
@@ -892,6 +915,11 @@ mode = "0644"
 # The std gate's hello leg: the standard streams, the heap, a HashMap,
 # env::args and process::id.
 [[file]]
+path = "/arm64/bin/ringtest"
+source = "rust"
+from = "target/std/aarch64/ringtest.elf"
+
+[[file]]
 path = "/arm64/bin/rhello"
 source = "rust"
 from = "target/std/aarch64/rhello.elf"
@@ -945,12 +973,14 @@ source = "rust"
 from = "target/std/aarch64/srvtest.elf"
 
 # Plan 9's word count, the first real tool port (the backport plan's
-# Initiative 3): it stands in for Harvey's.
+# Initiative 3): it stands in for Harvey's.  Phase 12 (RETIRE-02) keeps
+# it as the arm64 images' wc.
 [[file]]
 path = "/arm64/bin/wc"
 source = "rust"
 from = "target/std/aarch64/wc.elf"
 replaces = "arm64/bin/wc"
+mode = "0755"
 
 # semacquire(2) and semrelease(2) under contention (a raw program, both
 # architectures).

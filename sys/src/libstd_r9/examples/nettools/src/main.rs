@@ -11,8 +11,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let invoked = args.first().map(|name| basename(name)).unwrap_or("nettools").to_string();
-    let (tool, operands): (String, &[String]) = if nettools::TOOLS.contains(&invoked.as_str()) {
-        (invoked, &args[1..])
+    let (tool, operands): (String, &[String]) = if let Some(tool) = nettools::canonical(&invoked)
+    {
+        (tool.to_string(), &args[1..])
     } else {
         match args.get(1).map(String::as_str) {
             Some("-l") | Some("--list") => {
@@ -30,11 +31,13 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::from(2);
             }
-            Some(tool) if nettools::TOOLS.contains(&tool) => (tool.to_string(), &args[2..]),
-            Some(other) => {
-                eprintln!("nettools: unknown tool {other}");
-                return ExitCode::from(2);
-            }
+            Some(tool) => match nettools::canonical(tool) {
+                Some(tool) => (tool.to_string(), &args[2..]),
+                None => {
+                    eprintln!("nettools: unknown tool {tool}");
+                    return ExitCode::from(2);
+                }
+            },
             None => {
                 eprintln!("usage: nettools <tool> [argument ...]");
                 eprintln!("tools: {}", nettools::TOOLS.join(" "));

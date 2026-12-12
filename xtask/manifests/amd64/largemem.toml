@@ -57,22 +57,28 @@ from = "target/std/x86_64/echo.elf"
 replaces = "amd64/bin/echo"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's awk replaced by the coreutils one.
 [[file]]
 path = "/amd64/bin/awk"
-source = "harvey"
-from = "amd64/bin/awk"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/awk"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's seq/sort replaced by the coreutils
+# multi-call binary under the images' h-prefixed names (its aliases).
 [[file]]
 path = "/amd64/bin/hseq"
-source = "harvey"
-from = "amd64/bin/seq"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/seq"
 mode = "0755"
 
 [[file]]
 path = "/amd64/bin/hsort"
-source = "harvey"
-from = "amd64/bin/sort"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/sort"
 mode = "0755"
 
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one — the first
@@ -84,10 +90,12 @@ from = "target/std/x86_64/ls.elf"
 replaces = "amd64/bin/ls"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by the coreutils one.
 [[file]]
 path = "/amd64/bin/ps"
-source = "harvey"
-from = "amd64/bin/ps"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/ps"
 mode = "0755"
 
 [[file]]
@@ -97,10 +105,12 @@ from = "target/std/x86_64/rc.elf"
 replaces = "amd64/bin/rc"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one.
 [[file]]
 path = "/amd64/init"
-source = "harvey"
-from = "amd64/init"
+source = "rust"
+from = "target/std/x86_64/init.elf"
+replaces = "amd64/init"
 mode = "0755"
 
 [[dir]]
@@ -118,16 +128,21 @@ mode = "0755"
 [[dir]]
 path = "/boot"
 
+# Phase 12 (RETIRE-02): Harvey's boot replaced by the Rust one.
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/x86_64/out/boot"
+source = "rust"
+from = "target/std/x86_64/boot.elf"
+replaces = "build/x86_64/out/boot"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's paqfs replaced by the Rust server boot
+# spawns with -iv.
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "amd64/bin/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+replaces = "amd64/bin/paqfs"
 mode = "0755"
 
 [[dir]]

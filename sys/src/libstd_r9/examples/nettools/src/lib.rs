@@ -39,6 +39,20 @@ pub const TOOLS: &[&str] = &[
     "tftpd", "iscsisrv",
 ];
 
+/// The names the boot images gave Harvey's tools, kept as aliases: the
+/// chain-family images stage `ip/ipconfig` as `hipconfig`, and the mesh
+/// gates typed that name.
+pub const IMAGE_ALIASES: &[(&str, &str)] = &[("hipconfig", "ipconfig")];
+
+/// The tool `name` runs: itself when it is one, or the tool an image
+/// alias names.
+pub fn canonical(name: &str) -> Option<&str> {
+    if TOOLS.contains(&name) {
+        return Some(name);
+    }
+    IMAGE_ALIASES.iter().find(|(alias, _)| *alias == name).map(|(_, tool)| *tool)
+}
+
 /// Dispatch `tool`; the exit status is Plan 9's (0 success, 1 failure,
 /// 2 usage).
 pub fn run(
@@ -89,6 +103,18 @@ mod tests {
         assert!(String::from_utf8_lossy(&err).contains("unknown tool"));
         for tool in TOOLS {
             assert!(family_for(tool).is_some(), "{tool} is in no family");
+        }
+    }
+
+    #[test]
+    fn the_images_h_prefixed_name_is_an_alias() {
+        assert_eq!(canonical("ipconfig"), Some("ipconfig"));
+        assert_eq!(canonical("hipconfig"), Some("ipconfig"));
+        assert_eq!(canonical("hget"), Some("hget"));
+        assert_eq!(canonical("hnotatool"), None);
+        for (alias, tool) in IMAGE_ALIASES {
+            assert!(!TOOLS.contains(alias), "{alias} is a tool of its own");
+            assert!(TOOLS.contains(tool), "{tool} is not a tool");
         }
     }
 

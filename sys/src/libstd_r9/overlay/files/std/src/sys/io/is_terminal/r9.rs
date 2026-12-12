@@ -13,6 +13,7 @@ use crate::fs;
 use crate::io;
 use crate::os::fd::AsRawFd;
 use crate::sys::AsInner;
+use crate::sys::fs as sys_fs;
 use crate::sys::pal::fd2path;
 
 /// The console's names, as the kernel gives them: `/dev/cons` after the
@@ -24,8 +25,13 @@ use crate::sys::pal::fd2path;
 const CONSOLE: [&[u8]; 3] = [b"/dev/cons", b"#c/cons", b"/cons"];
 
 pub fn is_terminal<T: Console + ?Sized>(handle: &T) -> bool {
-    fd2path(handle.descriptor())
-        .is_ok_and(|path| CONSOLE.contains(&path.as_os_str().as_encoded_bytes()))
+    let descriptor = handle.descriptor();
+    if fd2path(descriptor).is_ok_and(|path| CONSOLE.contains(&path.as_os_str().as_encoded_bytes()))
+    {
+        return true;
+    }
+    // The kernel's preopen: fd 0/1/2 are devcons chans with no path.
+    sys_fs::console_descriptor(descriptor)
 }
 
 /// The descriptor a type std gives `IsTerminal` stands on.

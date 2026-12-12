@@ -366,11 +366,22 @@ pub(crate) fn copy_exec_args(
 /// The fd is held by a transient OP-REFERENCE (fd_op_ref/fd_op_done):
 /// the slot keeps its chan across a blocking write, so a shared-group
 /// sibling's concurrent op on the same fd never sees an emptied slot.
+/// The most bytes one pread/pwrite pins across a call: 64 pages.  The
+/// pin set is bounded even when a caller (std's `fs::read`) offers a
+/// multi-megabyte buffer; Plan 9's short read/write is the caller's
+/// loop.  Message-sized I/O (9P's msize, pipes' queues) is far below it.
+const MAX_IO_PIN: u64 = 256 * 1024;
+
 fn sys_pwrite(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pwrite: bad argument block");
     };
-    let (fd, buf, n, off) = (args[0] & 0xffff_ffff, args[1], args[2] & 0xffff_ffff, args[3]); // fd/n are ints
+    let (fd, buf, n, off) = (
+        args[0] & 0xffff_ffff,
+        args[1],
+        (args[2] & 0xffff_ffff).min(MAX_IO_PIN),
+        args[3],
+    ); // fd/n are ints
     let src = match UserSlice::new(proc, buf, n) {
         Ok(s) => s,
         Err(_) => return err(proc, "pwrite: bad user buffer"),
@@ -408,7 +419,12 @@ fn sys_pread(frame: &mut Ureg, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pread: bad argument block");
     };
-    let (fd, buf, n, off) = (args[0] & 0xffff_ffff, args[1], args[2] & 0xffff_ffff, args[3]); // fd/n are ints
+    let (fd, buf, n, off) = (
+        args[0] & 0xffff_ffff,
+        args[1],
+        (args[2] & 0xffff_ffff).min(MAX_IO_PIN),
+        args[3],
+    ); // fd/n are ints
     let mut dst = match UserSliceMut::new(proc, buf, n) {
         Ok(s) => s,
         Err(_) => return err(proc, "pread: bad user buffer"),

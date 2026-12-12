@@ -4628,6 +4628,9 @@ fn pin_source(parent: &Proc, rec: &MappingRecord) -> Result<Option<FramePin>> {
             let node = LockNode::new();
             drop(PROC_TABLE.lock(&node));
             crate::swap_arch::try_cancel_evicting(parent, rec.va);
+            // The second-chance sweep may have cleared AF=0: the parent is
+            // the current proc, so its table is the active one.
+            let _ = crate::vm::ensure_user_leaf_accessed(rec.va);
             continue;
         }
         let pin = FramePin::pin(rec.phys as u64);
@@ -4641,6 +4644,7 @@ fn pin_source(parent: &Proc, rec: &MappingRecord) -> Result<Option<FramePin>> {
         let node = LockNode::new();
         drop(PROC_TABLE.lock(&node));
         crate::swap_arch::try_cancel_evicting(parent, rec.va);
+        let _ = crate::vm::ensure_user_leaf_accessed(rec.va);
     }
     Err("rfork: the pager kept the page")
 }

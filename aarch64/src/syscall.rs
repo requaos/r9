@@ -309,11 +309,22 @@ fn err_dyn(proc: &mut Proc, msg: &str) -> u64 {
 /// libthread interleave (aan: a blocked reader proc + the writer main
 /// on one netfd) is exactly that shape; the pre-08-08 take/store
 /// pattern's "pwrite: bad fd" wedge was its failure.
+/// The most bytes one pread/pwrite pins across a call: 64 pages.  The
+/// pin set is bounded even when a caller (std's `fs::read`) offers a
+/// multi-megabyte buffer; Plan 9's short read/write is the caller's
+/// loop.  Message-sized I/O (9P's msize, pipes' queues) is far below it.
+const MAX_IO_PIN: u64 = 256 * 1024;
+
 fn sys_pwrite(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pwrite: bad argument block");
     };
-    let (fd, buf, n, off) = (args[0] & 0xffff_ffff, args[1], args[2] & 0xffff_ffff, args[3]); // fd is an int
+    let (fd, buf, n, off) = (
+        args[0] & 0xffff_ffff,
+        args[1],
+        (args[2] & 0xffff_ffff).min(MAX_IO_PIN),
+        args[3],
+    ); // fd is an int
     // Validation + cold-buffer residency are FUSED
     // in the usermem constructor — the discipline can no longer be
     // forgotten at a call site.
@@ -363,7 +374,12 @@ fn sys_pread(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     let Some(args) = sargs(frame, proc, 4) else {
         return err(proc, "pread: bad argument block");
     };
-    let (fd, buf, n, off) = (args[0] & 0xffff_ffff, args[1], args[2] & 0xffff_ffff, args[3]); // fd is an int
+    let (fd, buf, n, off) = (
+        args[0] & 0xffff_ffff,
+        args[1],
+        (args[2] & 0xffff_ffff).min(MAX_IO_PIN),
+        args[3],
+    ); // fd is an int
     // The writable target's validation + cold-buffer
     // residency are fused in the usermem constructor.
     let mut dst = match UserSliceMut::new(proc, buf, n) {

@@ -1695,7 +1695,18 @@ fn check_and_clear_af_on_proc(proc: &Proc, va: usize, pa: u64, data_must_be_rw: 
                 // A waiter keeps the flag (`Proc::frame_wait`): the page is
                 // left alone, and must look accessed to the next sweep too.
                 if !proc.waiting_for_frame() {
-                    ptr::write_volatile(slot, cur.with_accessed(false));
+                    // The clear-then-look protocol: the pinner counts up
+                    // (SeqCst), then reads the leaf; a pin whose leaf reads
+                    // AF=0 retries.  A pin that lands between the clear and
+                    // this look is restored here, so a pinned page is never
+                    // left AF=0 for the kernel's own access (an EL1 AF
+                    // fault).
+                    let atomic = &*(slot as *const Entry as *const AtomicU64);
+                    atomic.store(cur.with_accessed(false).0, Ordering::SeqCst);
+                    if pinned_after_mark(pa, false) {
+                        atomic.store(cur.0, Ordering::SeqCst);
+                        core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+                    }
                 }
                 result = Some(true);
             } else {
@@ -1915,8 +1926,15 @@ fn check_and_clear_af_on_proc_2m(proc: &Proc, va_win: usize, block_pa: u64) -> O
                 // A waiter keeps the flag of a page (`Proc::frame_wait`,
                 // `check_and_clear_af_on_proc`); not of a block: any
                 // holder's block is aged the same way, waiting or not
-                // (x86_64's `second_chance_keeps_block` says why).
-                ptr::write_volatile(slot, cur.with_accessed(false));
+                // (x86_64's `second_chance_keeps_block` says why).  A pin
+                // on any of the block's frames leaves AF=1 (the same
+                // clear-then-look protocol as the 4 KiB leaf).
+                let atomic = &*(slot as *const Entry as *const AtomicU64);
+                atomic.store(cur.with_accessed(false).0, Ordering::SeqCst);
+                if pinned_after_mark(block_pa, true) {
+                    atomic.store(cur.0, Ordering::SeqCst);
+                    core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+                }
                 result = Some(true);
             } else {
                 result = Some(false);

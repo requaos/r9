@@ -115,10 +115,13 @@ source = "rust"
 from = "target/std/x86_64/mount.elf"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by the coreutils multi-call
+# binary; argv[0] is `ps`, so the tool it runs is ps.
 [[file]]
 path = "/amd64/bin/ps"
-source = "harvey"
-from = "amd64/bin/ps"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/ps"
 mode = "0755"
 
 # An r9-built program: the first written with ordinary std for r9 (Phase 9,
@@ -127,11 +130,14 @@ mode = "0755"
 # there is no `replaces`; the artifact is the std build's, which the
 # assembler builds first (cargo xtask std).
 # Plan 06-08 (DIST-15): the guest-side ipconfig the two-VM mesh gate
-# uses (the chain image had no /net tooling).
+# uses (the chain image had no /net tooling).  Phase 12 (RETIRE-02): the
+# nettools multi-call binary stands in; `hipconfig` is its image alias
+# for ipconfig.
 [[file]]
 path = "/amd64/bin/hipconfig"
-source = "harvey"
-from = "amd64/bin/ip/ipconfig"
+source = "rust"
+from = "target/std/x86_64/nettools.elf"
+replaces = "amd64/bin/ip/ipconfig"
 mode = "0755"
 
 [[file]]
@@ -259,14 +265,15 @@ from = "target/std/x86_64/bigblock.elf"
 # test-user`), and the shell that gives it the process's own.  Built by
 # the same step as rhello.  It stands in for Harvey's wc — the Harvey tree
 # has a file at the path, so the entry names it in `replaces` (HARN-05) —
-# which this image never staged: the image gains a wc, and no gate's wc
-# changes (the images that use one stage Harvey's: net, smpstress,
-# services).
+# which this image never staged: the image gains a wc.  Phase 12
+# (RETIRE-02): smpstress now stages this one too (the last Harvey wc in
+# the core five); net and services still stage the tree's.
 [[file]]
 path = "/amd64/bin/wc"
 source = "rust"
 from = "target/std/x86_64/wc.elf"
 replaces = "amd64/bin/wc"
+mode = "0755"
 
 # Plan 09-18's leg (STD-K06): a raw program that looks at the image the
 # kernel made of it, an ELF64 — what its loads hold and permit — and, as
@@ -353,10 +360,13 @@ from = "target/std/x86_64/rc.elf"
 replaces = "amd64/bin/rc"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's init replaced by the Rust one —
+# priority, #e, the /lib/namespace grammar and the rc loop.
 [[file]]
 path = "/amd64/init"
-source = "harvey"
-from = "amd64/init"
+source = "rust"
+from = "target/std/x86_64/init.elf"
+replaces = "amd64/init"
 mode = "0755"
 
 [[dir]]
@@ -374,16 +384,23 @@ mode = "0755"
 [[dir]]
 path = "/boot"
 
+# Phase 12 (RETIRE-02): Harvey's boot replaced by the Rust one — the
+# embed method's pipe to /boot/paqfs over /rootfs.img, the device binds,
+# settime, swap and the exec of /<objtype>/init.
 [[file]]
 path = "/boot/boot"
-source = "harvey"
-from = "build/x86_64/out/boot"
+source = "rust"
+from = "target/std/x86_64/boot.elf"
+replaces = "build/x86_64/out/boot"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's paqfs replaced by the Rust 9P2000 server
+# boot spawns with -iv.
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "amd64/bin/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+replaces = "amd64/bin/paqfs"
 mode = "0755"
 
 # The std gate's writable venue (Phase 9, plan 09-07, STD-02): run bare,
@@ -391,14 +408,17 @@ mode = "0755"
 # is a directory of paqfs, which has no create (`rc: can't open: namec:
 # device has no create`, measured 2026-11-28), and std::fs's leg needs a
 # 9P-served directory it can create in, write to and remove from.  A
-# Harvey binary at a Harvey path, as the services and auth images stage
-# it (there as /amd64/bin/hramfs: a name of their own to keep).  It is
-# no member of Harvey's chain bake, so `cargo xtask image --image chain
+# Harvey path, as the services and auth images stage it (there as
+# /amd64/bin/hramfs: a name of their own to keep).  It is no member of
+# Harvey's chain bake, so `cargo xtask image --image chain
 # --compare-reference` names it `added`: an r9 venue member, deliberately.
+# Phase 12 (RETIRE-02): the Rust ramfs stands in; like the donor it
+# mounts, leaves a serving process behind, and returns to the shell.
 [[file]]
 path = "/amd64/bin/ramfs"
-source = "harvey"
-from = "amd64/bin/ramfs"
+source = "rust"
+from = "target/std/x86_64/ramfs.elf"
+replaces = "amd64/bin/ramfs"
 mode = "0755"
 
 [[dir]]

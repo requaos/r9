@@ -109,7 +109,7 @@ pub const EDITS: &[Edit] = &[
     Edit {
         file: "src/sys/fs/mod.rs",
         anchor: "    target_os = \"vexos\" => {\n        mod vexos;\n        use vexos as imp;\n    }\n    _ => {\n        mod unsupported;\n        use unsupported as imp;\n    }\n}",
-        replacement: "    target_os = \"vexos\" => {\n        mod vexos;\n        use vexos as imp;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        use r9 as imp;\n        pub(crate) use r9::resolved;\n    }\n    _ => {\n        mod unsupported;\n        use unsupported as imp;\n    }\n}",
+        replacement: "    target_os = \"vexos\" => {\n        mod vexos;\n        use vexos as imp;\n    }\n    target_os = \"r9\" => {\n        mod r9;\n        use r9 as imp;\n        pub(crate) use r9::resolved;\n        pub(crate) use r9::console_descriptor;\n    }\n    _ => {\n        mod unsupported;\n        use unsupported as imp;\n    }\n}",
     },
     // `IoSlice`: r9's reads and writes take one buffer a call, so the
     // slice-backed form upstream keeps for such targets is r9's arm too —

@@ -785,6 +785,21 @@ impl File {
     }
 }
 
+/// Whether descriptor `fd` is the console file, by its stat: the devcons
+/// device's cons qid.  The kernel preopens fd 0/1/2 as devcons chans with
+/// no path, so `fd2path(2)` cannot name them — their stat can.
+pub(crate) fn console_descriptor(fd: usize) -> bool {
+    let mut buf = [0u8; STAT_MAX];
+    let Ok(n) = cvt(raw::fstat(fd, &mut buf)) else { return false };
+    let Ok(attr) = FileAttr::of(&buf[..n]) else { return false };
+    attr.dev() == DEV_CONS && attr.qid().2 == QID_CONS
+}
+
+/// `#c`'s device index (`port/src/dat.rs`).
+const DEV_CONS: u32 = 1;
+/// The console file's qid path (`port/src/devcons.rs`).
+const QID_CONS: u64 = 1;
+
 impl fmt::Debug for File {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("File").field("fd", &self.fd).finish()

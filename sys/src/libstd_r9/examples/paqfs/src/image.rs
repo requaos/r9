@@ -5,9 +5,12 @@
 //! Every offset is checked before it is sliced, and every failure is a
 //! typed message: a hostile image is refused, never a panic.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 
-use crate::sha1::sha1;
+use crate::sha1::Sha1;
 
 pub const HEADER_MAGIC: u32 = 0x529a_b12b;
 pub const BLOCK_MAGIC: u32 = 0x198a_1cbf;
@@ -95,9 +98,44 @@ pub fn paq_adler32(bytes: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// A validated paqfs image in memory.
+/// Where the archive's bytes come from: the whole image in memory (the
+/// tests, and a stdio caller that already has it), or the raw file read
+/// at block offsets — a 300 TiB store's image, or the boot image, must
+/// never be resident whole.
+enum Image {
+    Memory(Vec<u8>),
+    File { file: RefCell<File>, len: usize },
+}
+
+impl Image {
+    fn len(&self) -> usize {
+        match self {
+            Image::Memory(image) => image.len(),
+            Image::File { len, .. } => *len,
+        }
+    }
+
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<(), String> {
+        let end = offset.checked_add(buf.len()).ok_or("paqfs: image offset overflow")?;
+        if end > self.len() {
+            return Err("paqfs: read outside the image".into());
+        }
+        match self {
+            Image::Memory(image) => buf.copy_from_slice(&image[offset..end]),
+            Image::File { file, .. } => {
+                let mut file = file.borrow_mut();
+                file.seek(SeekFrom::Start(offset as u64))
+                    .map_err(|e| format!("paqfs: seek: {e}"))?;
+                file.read_exact(buf).map_err(|e| format!("paqfs: read: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A validated paqfs image.
 pub struct Archive {
-    image: Vec<u8>,
+    image: Image,
     blocksize: usize,
     root: u32,
     time: u32,
@@ -106,16 +144,31 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// Parse and validate the header and trailer.  Blocks are decoded on
-    /// demand, each with its own magic, size, type, encoding and adler32.
+    /// Parse and validate the header and trailer of an in-memory image.
+    /// Blocks are decoded on demand, each with its own magic, size, type,
+    /// encoding and adler32.
     pub fn open(image: Vec<u8>) -> Result<Archive, String> {
-        if image.len() < HEADER_SIZE + TRAILER_SIZE {
+        Archive::from_image(Image::Memory(image))
+    }
+
+    /// Parse and validate a file-backed image: blocks are read at their
+    /// offsets, so the archive is never resident whole.
+    pub fn open_file(file: File) -> Result<Archive, String> {
+        let len = file.metadata().map_err(|e| format!("paqfs: stat: {e}"))?.len() as usize;
+        Archive::from_image(Image::File { file: RefCell::new(file), len })
+    }
+
+    fn from_image(image: Image) -> Result<Archive, String> {
+        let len = image.len();
+        if len < HEADER_SIZE + TRAILER_SIZE {
             return Err("paqfs: image smaller than header and trailer".into());
         }
-        let (version, blocksize, big_header) = if be32(&image, 0) == Some(HEADER_MAGIC) {
-            (be16(&image, 4), be16(&image, 6).map(usize::from), false)
-        } else if be16(&image, 0) == Some(BIG_HEADER_MAGIC) {
-            (be16(&image, 2), be32(&image, 4).map(|n| n as usize), true)
+        let mut header = [0u8; HEADER_SIZE];
+        image.read_at(0, &mut header)?;
+        let (version, blocksize, big_header) = if be32(&header, 0) == Some(HEADER_MAGIC) {
+            (be16(&header, 4), be16(&header, 6).map(usize::from), false)
+        } else if be16(&header, 0) == Some(BIG_HEADER_MAGIC) {
+            (be16(&header, 2), be32(&header, 4).map(|n| n as usize), true)
         } else {
             return Err("paqfs: bad header magic".into());
         };
@@ -126,13 +179,14 @@ impl Archive {
         if !(512..=MAX_BLOCK_SIZE).contains(&blocksize) {
             return Err("paqfs: bad block size".into());
         }
-        let time = be32(&image, 8).ok_or("paqfs: header truncated")?;
-        let label = image[12..44].to_vec();
-        let trailer = image.len() - TRAILER_SIZE;
-        if be32(&image, trailer) != Some(TRAILER_MAGIC) {
+        let time = be32(&header, 8).ok_or("paqfs: header truncated")?;
+        let label = header[12..44].to_vec();
+        let mut trailer = [0u8; TRAILER_SIZE];
+        image.read_at(len - TRAILER_SIZE, &mut trailer)?;
+        if be32(&trailer, 0) != Some(TRAILER_MAGIC) {
             return Err("paqfs: bad trailer magic".into());
         }
-        let root = be32(&image, trailer + 4).ok_or("paqfs: trailer truncated")?;
+        let root = be32(&trailer, 4).ok_or("paqfs: trailer truncated")?;
         Ok(Archive { image, blocksize, root, time, label, big_header })
     }
 
@@ -153,10 +207,30 @@ impl Archive {
         self.big_header
     }
 
-    /// The trailer's digest against a SHA-1 of every preceding byte.
+    /// The trailer's digest against a SHA-1 of every preceding byte, read
+    /// in chunks so a file-backed image stays non-resident.
     pub fn verify_sha1(&self) -> bool {
-        let covered = &self.image[..self.image.len() - 20];
-        sha1(covered) == self.image[self.image.len() - 20..]
+        let len = self.image.len();
+        if len < 20 {
+            return false;
+        }
+        let covered = len - 20;
+        let mut state = Sha1::new();
+        let mut chunk = [0u8; 64 * 1024];
+        let mut offset = 0usize;
+        while offset < covered {
+            let n = (covered - offset).min(chunk.len());
+            if self.image.read_at(offset, &mut chunk[..n]).is_err() {
+                return false;
+            }
+            state.update(&chunk[..n]);
+            offset += n;
+        }
+        let mut trailer = [0u8; 20];
+        if self.image.read_at(covered, &mut trailer).is_err() {
+            return false;
+        }
+        state.finish() == trailer
     }
 
     /// Decode the block at `offset`, which must be of `expected`'s kind.
@@ -164,23 +238,23 @@ impl Archive {
     /// inflate to exactly `blocksize`, a hard cap on a decompression bomb.
     pub fn read_block(&self, offset: u32, expected: BlockType) -> Result<Vec<u8>, String> {
         let offset = offset as usize;
-        let end = offset.checked_add(BLOCK_HEADER_SIZE).ok_or("paqfs: block offset overflow")?;
-        if end > self.image.len() {
-            return Err("paqfs: block offset outside the image".into());
-        }
-        let (size, kind, encoding, adler) = if be32(&self.image, offset) == Some(BLOCK_MAGIC) {
+        let mut header = [0u8; BLOCK_HEADER_SIZE];
+        self.image
+            .read_at(offset, &mut header)
+            .map_err(|_| "paqfs: block offset outside the image".to_string())?;
+        let (size, kind, encoding, adler) = if be32(&header, 0) == Some(BLOCK_MAGIC) {
             (
-                be16(&self.image, offset + 4).map(usize::from),
-                self.image[offset + 6],
-                self.image[offset + 7],
-                be32(&self.image, offset + 8),
+                be16(&header, 4).map(usize::from),
+                header[6],
+                header[7],
+                be32(&header, 8),
             )
-        } else if be16(&self.image, offset) == Some(BIG_BLOCK_MAGIC) {
+        } else if be16(&header, 0) == Some(BIG_BLOCK_MAGIC) {
             (
-                be32(&self.image, offset + 2).map(|n| n as usize),
-                self.image[offset + 6],
-                self.image[offset + 7],
-                be32(&self.image, offset + 8),
+                be32(&header, 2).map(|n| n as usize),
+                header[6],
+                header[7],
+                be32(&header, 8),
             )
         } else {
             return Err("paqfs: bad block magic".into());
@@ -194,21 +268,18 @@ impl Archive {
             return Err("paqfs: block size exceeds blocksize".into());
         }
         let adler = adler.ok_or("paqfs: block header truncated")?;
+        let payload = offset.checked_add(BLOCK_HEADER_SIZE).ok_or("paqfs: block size overflow")?;
         let decoded = match encoding {
             0 => {
-                let end = end.checked_add(self.blocksize).ok_or("paqfs: block size overflow")?;
-                if end > self.image.len() {
-                    return Err("paqfs: block payload outside the image".into());
-                }
-                self.image[end - self.blocksize..end].to_vec()
+                let mut data = vec![0u8; self.blocksize];
+                self.image.read_at(payload, &mut data)?;
+                data
             }
             1 => {
-                let end = end.checked_add(size).ok_or("paqfs: block size overflow")?;
-                if end > self.image.len() {
-                    return Err("paqfs: block payload outside the image".into());
-                }
+                let mut compressed = vec![0u8; size];
+                self.image.read_at(payload, &mut compressed)?;
                 let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    &self.image[end - size..end],
+                    &compressed,
                     self.blocksize,
                 )
                 .map_err(|_| "paqfs: inflate failed".to_string())?;

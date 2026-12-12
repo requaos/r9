@@ -559,8 +559,12 @@ pub(crate) fn ensure_user_resident(
             if crate::swap_arch::try_cancel_evicting(proc, page) {
                 mapped = true;
             } else {
-                // Pass B may have taken the record meanwhile.
-                mapped = crate::maplog::lookup_mapping(&proc.mapping_log, page).is_some();
+                // Pass B may have taken the record meanwhile: wait it out
+                // and believe the leaf, never the log alone (a record still
+                // there is no proof that the PTE is valid).
+                let node = port::mcslock::LockNode::new();
+                drop(super::PROC_TABLE.lock(&node));
+                mapped = leaf_present(proc, page);
             }
         }
         let kind = proc.segments.as_ref().and_then(|segments| segments.classify(page));

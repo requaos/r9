@@ -116,7 +116,10 @@ fn pin_user_span(
 /// (x86_64's `usermem::pin_page` is the pair.)
 fn pin_page(proc: &mut Proc, page: usize, writable: bool) -> Result<u64, &'static str> {
     for _ in 0..PIN_TRIES {
-        // A 2 MiB record names the block: the page's frame is inside it.
+        // Fault and pin one page at a time: the whole-range page-in before
+        // the pin walk left earlier pages open to the second-chance clock
+        // while later pages were still faulting in (the two-walk window).
+        fault::ensure_user_resident(proc, page, page + PAGE_SIZE_4K, writable)?;
         // A 2 MiB record names the block: the page's frame is inside it.
         // `lookup_mapping` resolves that cover (the exact page first, then
         // its 2 MiB window); `.get(page)` alone missed a page in a promoted
@@ -132,12 +135,19 @@ fn pin_page(proc: &mut Proc, page: usize, writable: bool) -> Result<u64, &'stati
         if fault::leaf_holds(proc, page, phys) {
             return Ok(phys);
         }
+        // The second-chance sweep may have cleared AF=0 before this pin:
+        // with the pin held, set it again (the sweep's post-clear look
+        // sees the pin and restores it).  A marked or cleared leaf still
+        // fails the confirmation and goes around.
+        let _ = crate::vm::ensure_user_leaf_accessed(page);
+        if fault::leaf_holds(proc, page, phys) {
+            return Ok(phys);
+        }
         let _ = crate::pagealloc::unpin_frame(phys);
         // Wait out a taker's mark: every taker holds `PROC_TABLE` from its
         // mark to its clear or its let-go.
         let node = LockNode::new();
         drop(PROC_TABLE.lock(&node));
-        fault::ensure_user_resident(proc, page, page + PAGE_SIZE_4K, writable)?;
     }
     Err("usermem: the pager kept the page")
 }
@@ -163,7 +173,6 @@ impl UserSlice {
     /// across the syscall (including any sleep it takes).
     pub fn new(proc: &mut Proc, va: u64, len: u64) -> Result<UserSlice, &'static str> {
         proc.validate_user_range(va, len, false)?;
-        fault::ensure_user_resident(proc, va as usize, va.wrapping_add(len) as usize, false)?;
         let pin = pin_user_span(proc, va, len, false)?;
         Ok(UserSlice { ptr: va as *const u8, len: len as usize, _pin: pin })
     }
@@ -219,7 +228,6 @@ impl UserSliceMut {
     /// every frame across the syscall.
     pub fn new(proc: &mut Proc, va: u64, len: u64) -> Result<UserSliceMut, &'static str> {
         proc.validate_user_range(va, len, true)?;
-        fault::ensure_user_resident(proc, va as usize, va.wrapping_add(len) as usize, true)?;
         let pin = pin_user_span(proc, va, len, true)?;
         Ok(UserSliceMut { ptr: va as *mut u8, len: len as usize, _pin: pin })
     }

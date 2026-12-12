@@ -48,7 +48,13 @@ ssh-cipher = { version = "=0.4.0", default-features = false, features = ["chacha
 
 [profile.dev]
 panic = "abort"
-opt-level = 1
+# The paq format's 4 KiB blocks cap a file at 4 MiB (mkpaqfs's pointer
+# block is blocksize/4 entries), and the kernel reads only the small
+# header form.  The multi-call binary is the one member near the line:
+# size-optimized LTO keeps its symbols and stages it under the cap.
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 debug = 0
 strip = "none"
 

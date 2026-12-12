@@ -102,6 +102,20 @@ pub const TOOLS: &[&str] = &[
     "random",
 ];
 
+/// The names the boot images gave Harvey's tools, kept as aliases: the
+/// chain-family images stage `seq`, `sort` and `awk` as `hseq`, `hsort`
+/// and `hawk`, and the gates typed those names.
+pub const IMAGE_ALIASES: &[(&str, &str)] = &[("hawk", "awk"), ("hseq", "seq"), ("hsort", "sort")];
+
+/// The tool `name` runs: itself when it is one, or the tool an image
+/// alias names.
+pub fn canonical(name: &str) -> Option<&str> {
+    if TOOLS.contains(&name) {
+        return Some(name);
+    }
+    IMAGE_ALIASES.iter().find(|(alias, _)| *alias == name).map(|(_, tool)| *tool)
+}
+
 /// Run `tool` with `args` (the program name left off).  The exit status is
 /// Plan 9's: 0 for success, 1 for "some difference"/failure, 2 for usage.
 pub fn run(
@@ -202,6 +216,19 @@ mod tests {
     #[test]
     fn the_merged_wave_has_seventy_six_tools() {
         assert_eq!(TOOLS.len(), 76);
+    }
+
+    #[test]
+    fn the_images_h_prefixed_names_are_aliases() {
+        assert_eq!(canonical("seq"), Some("seq"));
+        assert_eq!(canonical("hseq"), Some("seq"));
+        assert_eq!(canonical("hsort"), Some("sort"));
+        assert_eq!(canonical("hawk"), Some("awk"));
+        assert_eq!(canonical("hcat"), None);
+        for (alias, tool) in IMAGE_ALIASES {
+            assert!(!TOOLS.contains(alias), "{alias} is a tool of its own");
+            assert!(TOOLS.contains(tool), "{tool} is not a tool");
+        }
     }
 
     #[test]

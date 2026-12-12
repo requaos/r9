@@ -1,18 +1,21 @@
 //! `boot(8)` — the first program the kernel runs, in safe Rust.
 //!
-//! The sequence follows `sys/src/9k/boot/boot.c`: mount the boot file
-//! system, put the root on `/` and `/tmp`, give the kernel a time, and
-//! exec `/<objtype>/init` with `-c` or `-t`.  [`boot`] is the sequence
-//! and [`BootOps`] the calls it makes, so the order is pinned on the
-//! host; `SystemBoot` is the live implementation.
+//! The sequence follows `sys/src/9k/boot/boot.c`: bind the device trees,
+//! mount the boot file system, put the root on `/` and `/tmp`, give the
+//! kernel a time, start swap, and exec `/<objtype>/init` with `-c` or
+//! `-t`.  [`boot`] is the sequence and [`BootOps`] the calls it makes, so
+//! the order is pinned on the host; `SystemBoot` is the live
+//! implementation.
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
 
 use std::fmt;
 
-/// The bootfs archive, when it is a file rather than a posted service.
-pub const BOOTFS_ARCHIVE: &str = "/boot/bootfs.paq";
+/// The bootfs archive: the raw-image node the kernel's devroot serves the
+/// mounted initrd through (`port/src/devroot.rs`), the donor `bootr9.c`'s
+/// embed arg.
+pub const BOOTFS_ARCHIVE: &str = "/rootfs.img";
 
 /// The service the booted system is to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +97,8 @@ pub struct BootFlags {
 
 impl BootFlags {
     pub const AFTER_CREATE: BootFlags = BootFlags { after: true, before: false, create: true };
+    pub const BEFORE_CREATE: BootFlags = BootFlags { after: false, before: true, create: true };
+    pub const REPLACE: BootFlags = BootFlags { after: false, before: false, create: false };
     pub const REPLACE_CREATE: BootFlags =
         BootFlags { after: false, before: false, create: true };
 }
@@ -103,7 +108,7 @@ pub trait BootOps {
     /// A file of `#e` or `#c`: `cputype`, `service`, `bootargs`, `init`.
     fn read_env(&mut self, path: &str) -> Result<Vec<u8>, String>;
     fn write_env(&mut self, path: &str, value: &str) -> Result<(), String>;
-    /// Mount the bootfs, from `#s/boot` or the archive.
+    /// Mount the bootfs at `/root` over a pipe and post it as `#s/boot`.
     fn mount_bootfs(&mut self, archive: &str) -> Result<(), String>;
     fn bind(&mut self, source: &str, target: &str, flags: BootFlags) -> Result<(), String>;
     /// `#c/time`, as the kernel gives it: seconds, or an error.
@@ -111,8 +116,13 @@ pub trait BootOps {
     /// The mtime of the mounted root, in seconds.
     fn root_mtime(&mut self, path: &str) -> Result<i64, String>;
     fn set_time(&mut self, seconds: i64) -> Result<(), String>;
-    /// Exec the first user program; its status is the boot's.
-    fn exec(&mut self, program: &str, args: &[String]) -> Result<i32, String>;
+    /// `#c/swap`: `start`.
+    fn start_swap(&mut self) -> Result<(), String>;
+    /// The donor's `print`, on the console.
+    fn print(&mut self, message: &str);
+    fn warn(&mut self, message: &str);
+    /// Exec the first user program, replacing this image.
+    fn exec(&mut self, program: &str, args: &[String]) -> Result<(), String>;
 }
 
 /// What `boot` decided, for the caller and the tests.
@@ -136,16 +146,26 @@ fn read_env<O: BootOps>(ops: &mut O, path: &str) -> String {
     ops.read_env(path).map(|bytes| env_value(&bytes)).unwrap_or_default()
 }
 
-/// The donor's `boot`: mount bootfs, bind the root, set the time, exec
-/// init.  A failure to set the time is a warning; everything else stops
-/// the boot.
+/// The donor's `boot`: bind the devices, mount bootfs, bind the root,
+/// set the time, start swap, exec init.  A failure to set the time or to
+/// start swap is a warning; everything else stops the boot.
 pub fn boot<O: BootOps>(ops: &mut O, options: &Options) -> Result<Plan, String> {
     let mut objtype = read_env(ops, "#e/cputype");
     if objtype.is_empty() {
         objtype = std::env::consts::ARCH.to_string();
     }
 
+    // opencons/bindenvsrv: the console, the environment and the service
+    // registry, before anything walks /dev, /env or /srv.
+    ops.bind("#c", "/dev", BootFlags { after: false, before: true, create: false })?;
+    ops.bind("#e", "/env", BootFlags::BEFORE_CREATE)?;
+    ops.bind("#s", "/srv", BootFlags::REPLACE_CREATE)?;
+    ops.bind("/", "/", BootFlags::REPLACE)?;
+
+    ops.print("paqfs...");
     ops.mount_bootfs(BOOTFS_ARCHIVE)?;
+    ops.print("version...");
+
     ops.bind("/root", "/", BootFlags::AFTER_CREATE)?;
     ops.bind("/root", "/tmp", BootFlags::REPLACE_CREATE)?;
 
@@ -159,38 +179,36 @@ pub fn boot<O: BootOps>(ops: &mut O, options: &Options) -> Result<Plan, String> 
     {
         match ops.set_time(seconds) {
             Ok(()) => time_set = true,
-            Err(error) => eprintln!("boot: can't set #c/time: {error}"),
+            Err(error) => ops.warn(&format!("boot: can't set #c/time: {error}")),
         }
+    }
+
+    if let Err(error) = ops.start_swap() {
+        ops.warn(&format!("boot: {error}"));
     }
 
     let service = service(ops, options);
     let (program, args) = init_command(ops, &objtype, service, options.manual);
 
-    let status = ops.exec(&program, &args)?;
-    let _ = status;
+    ops.exec(&program, &args)?;
     Ok(Plan { objtype, service, manual: options.manual, program, args, time_set })
 }
 
-/// `#e/service` first, then a `-c` or `-t` in bootargs or the command
-/// line; cpu is what neither says.
+/// The donor `bootr9.c` compiled `cpuflag = 0`: terminal unless the
+/// command line or bootargs names cpu.  `#e/init`, when set, replaces the
+/// derived command entirely.
 fn service<O: BootOps>(ops: &mut O, options: &Options) -> Service {
-    let named = read_env(ops, "#e/service").to_ascii_lowercase();
     let bootargs = read_env(ops, "#e/bootargs").to_ascii_lowercase();
     let method = options.method.as_deref().unwrap_or("").to_ascii_lowercase();
     let words = format!("{bootargs} {method}");
-    let terminal = words
+    let cpu = words
         .split_whitespace()
-        .any(|word| word == "-t" || word == "t" || word == "terminal");
-    let cpu = words.split_whitespace().any(|word| word == "-c" || word == "c" || word == "cpu");
-    if terminal || (!cpu && named.contains("terminal")) {
-        Service::Terminal
-    } else {
-        Service::Cpu
-    }
+        .any(|word| word == "-c" || word == "c" || word == "cpu");
+    if cpu { Service::Cpu } else { Service::Terminal }
 }
 
-/// `/<objtype>/init -c|-t [-m]`, or `#e/init`'s own words, with
-/// `argv[0]` made the program's basename as the donor's does.
+/// `/<objtype>/init -t|-c [-m]`, or `#e/init`'s own words.  The
+/// program's name is `argv[0]`, as the exec takes it.
 fn init_command<O: BootOps>(
     ops: &mut O,
     objtype: &str,
@@ -212,12 +230,7 @@ fn init_command<O: BootOps>(
         override_command.split_whitespace().map(str::to_string).collect()
     };
     let program = words.remove(0);
-    words.insert(0, basename(&program).to_string());
     (program, words)
-}
-
-fn basename(path: &str) -> &str {
-    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path)
 }
 
 /// The live boot: `std::os::r9` and `std::process`.
@@ -235,33 +248,41 @@ impl BootOps for SystemBoot {
     fn mount_bootfs(&mut self, archive: &str) -> Result<(), String> {
         #[cfg(target_os = "r9")]
         {
-            use std::os::fd::AsFd;
-            use std::os::r9::{MountFlags, mount};
+            use std::fs::File;
+            use std::os::fd::{AsFd, OwnedFd};
+            use std::os::r9::{MountFlags, mount, post_service};
             use std::path::Path;
+            use std::process::{Command, Stdio};
 
-            for source in ["#s/boot", "/srv/boot"] {
-                if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(source) {
-                    return mount(
-                        file.as_fd(),
-                        None,
-                        Path::new("/boot"),
-                        MountFlags::MREPL | MountFlags::MCREATE,
-                        "",
-                    )
-                    .map_err(|error| error.to_string());
-                }
+            if !Path::new("/boot/paqfs").is_file() {
+                return Err("no /boot/paqfs to serve the bootfs".into());
             }
-            // The archive's own server: it mounts into the shared
-            // namespace, as boot's children do.
-            if std::path::Path::new(archive).exists() {
-                std::process::Command::new("/boot/paqfs")
-                    .args(["-m", "/boot", archive])
-                    .spawn()
-                    .map_err(|error| error.to_string())?;
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                return Ok(());
+            if !Path::new(archive).is_file() {
+                return Err(format!("no bootfs at {archive}"));
             }
-            Err(format!("no bootfs: #s/boot, /srv/boot or {archive}"))
+            // The embed method's pipe (9k boot/embed.c): the server reads
+            // and writes one end, the mount takes the other.
+            let (server, client) = std::io::pipe().map_err(|error| error.to_string())?;
+            let input: OwnedFd =
+                server.as_fd().try_clone_to_owned().map_err(|error| error.to_string())?;
+            let output: OwnedFd = server.into();
+            let _child = Command::new("/boot/paqfs")
+                .args(["-iv", archive])
+                .stdin(Stdio::from(std::fs::File::from(input)))
+                .stdout(Stdio::from(std::fs::File::from(output)))
+                .spawn()
+                .map_err(|error| format!("exec /boot/paqfs: {error}"))?;
+            let _posting = post_service("boot", client.as_fd())
+                .map_err(|error| format!("post /srv/boot: {error}"))?;
+            mount(
+                client.as_fd(),
+                None,
+                Path::new("/root"),
+                MountFlags::MREPL | MountFlags::MCREATE,
+                "",
+            )
+            .map_err(|error| format!("mount /root: {error}"))?;
+            Ok(())
         }
         #[cfg(not(target_os = "r9"))]
         {
@@ -314,12 +335,34 @@ impl BootOps for SystemBoot {
         std::fs::write("#c/time", seconds.to_string()).map_err(|error| error.to_string())
     }
 
-    fn exec(&mut self, program: &str, args: &[String]) -> Result<i32, String> {
-        let status = std::process::Command::new(program)
-            .args(args)
-            .status()
-            .map_err(|error| error.to_string())?;
-        Ok(status.code().unwrap_or(1))
+    fn start_swap(&mut self) -> Result<(), String> {
+        std::fs::write("#c/swap", "start")
+            .map_err(|error| format!("starting swap: {error}"))
+    }
+
+    fn print(&mut self, message: &str) {
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(message.as_bytes());
+        let _ = std::io::stdout().flush();
+    }
+
+    fn warn(&mut self, message: &str) {
+        eprintln!("{message}");
+    }
+
+    fn exec(&mut self, program: &str, args: &[String]) -> Result<(), String> {
+        #[cfg(target_os = "r9")]
+        {
+            use std::os::r9::process::CommandExt;
+            let mut command = std::process::Command::new(program);
+            command.args(args);
+            Err(command.exec().to_string())
+        }
+        #[cfg(not(target_os = "r9"))]
+        {
+            let _ = (program, args);
+            Err("exec is an r9 target's".into())
+        }
     }
 }
 
@@ -337,13 +380,15 @@ mod tests {
         env: std::collections::HashMap<String, String>,
         time: Option<i64>,
         mtime: i64,
+        swap_error: bool,
+        printed: Vec<String>,
+        warnings: Vec<String>,
     }
 
     impl Mock {
         fn new() -> Mock {
             let mut mock = Mock { mtime: 1_700_000_000, ..Mock::default() };
             mock.env.insert("#e/cputype".into(), "amd64".into());
-            mock.env.insert("#e/service".into(), "cpu".into());
             mock
         }
     }
@@ -385,9 +430,23 @@ mod tests {
             Ok(())
         }
 
-        fn exec(&mut self, program: &str, args: &[String]) -> Result<i32, String> {
+        fn start_swap(&mut self) -> Result<(), String> {
+            self.log.push("swap".into());
+            if self.swap_error { Err("starting swap: no #c/swap".into()) } else { Ok(()) }
+        }
+
+        fn print(&mut self, message: &str) {
+            self.printed.push(message.into());
+            self.log.push(format!("print {message}"));
+        }
+
+        fn warn(&mut self, message: &str) {
+            self.warnings.push(message.into());
+        }
+
+        fn exec(&mut self, program: &str, args: &[String]) -> Result<(), String> {
             self.log.push(format!("exec {program} {args:?}"));
-            Ok(0)
+            Ok(())
         }
     }
 
@@ -398,20 +457,33 @@ mod tests {
         assert_eq!(
             mock.log,
             vec![
+                "bind #c /dev BootFlags { after: false, before: true, create: false }".to_string(),
+                "bind #e /env BootFlags { after: false, before: true, create: true }".to_string(),
+                "bind #s /srv BootFlags { after: false, before: false, create: true }".to_string(),
+                "bind / / BootFlags { after: false, before: false, create: false }".to_string(),
+                "print paqfs...".to_string(),
                 format!("bootfs {BOOTFS_ARCHIVE}"),
+                "print version...".to_string(),
                 "bind /root / BootFlags { after: true, before: false, create: true }".to_string(),
                 "bind /root /tmp BootFlags { after: false, before: false, create: true }"
                     .to_string(),
                 "mtime /tmp".to_string(),
                 "settime 1700000000".to_string(),
-                "exec /amd64/init [\"init\", \"-c\"]".to_string(),
+                "swap".to_string(),
+                "exec /amd64/init [\"-t\"]".to_string(),
             ]
         );
         assert_eq!(plan.objtype, "amd64");
-        assert_eq!(plan.service, Service::Cpu);
+        assert_eq!(plan.service, Service::Terminal);
         assert!(plan.time_set);
         assert_eq!(plan.program, "/amd64/init");
-        assert_eq!(plan.args, vec!["init", "-c"]);
+        assert_eq!(plan.args, vec!["-t"]);
+        assert_eq!(mock.printed, vec!["paqfs...", "version..."]);
+    }
+
+    #[test]
+    fn the_bootfs_is_the_devroots_raw_image() {
+        assert_eq!(BOOTFS_ARCHIVE, "/rootfs.img");
     }
 
     #[test]
@@ -423,34 +495,50 @@ mod tests {
     }
 
     #[test]
-    fn the_service_is_terminal_from_e_or_bootargs() {
+    fn the_service_is_terminal_unless_the_command_line_says_cpu() {
+        // bootr9.c's compiled cpuflag is 0: terminal is the default, and
+        // #e/service is not what the donor's boot consults.
         let mut mock = Mock::new();
-        mock.env.insert("#e/service".into(), "terminal".into());
-        assert_eq!(boot(&mut mock, &Options::default()).unwrap().service, Service::Terminal);
-
-        let mut mock = Mock::new();
-        mock.env.insert("#e/bootargs".into(), "-t".into());
+        mock.env.insert("#e/service".into(), "cpu".into());
         let plan = boot(&mut mock, &Options::default()).unwrap();
         assert_eq!(plan.service, Service::Terminal);
-        assert_eq!(plan.args, vec!["init", "-t"]);
+        assert_eq!(plan.args, vec!["-t"]);
 
         let mut mock = Mock::new();
-        mock.env.insert("#e/service".into(), "terminal".into());
+        mock.env.insert("#e/bootargs".into(), "-c".into());
+        let plan = boot(&mut mock, &Options::default()).unwrap();
+        assert_eq!(plan.service, Service::Cpu);
+        assert_eq!(plan.args, vec!["-c"]);
+
+        let mut mock = Mock::new();
         let options = Options { method: Some("-c".into()), ..Options::default() };
         assert_eq!(boot(&mut mock, &options).unwrap().service, Service::Cpu);
+
+        let mut mock = Mock::new();
+        let options = Options { method: Some("-t".into()), ..Options::default() };
+        assert_eq!(boot(&mut mock, &options).unwrap().service, Service::Terminal);
     }
 
     #[test]
     fn manual_passes_m_and_an_init_override_wins() {
         let mut mock = Mock::new();
         let plan = boot(&mut mock, &Options { manual: true, ..Options::default() }).unwrap();
-        assert_eq!(plan.args, vec!["init", "-c", "-m"]);
+        assert_eq!(plan.args, vec!["-t", "-m"]);
 
         let mut mock = Mock::new();
         mock.env.insert("#e/init".into(), "/n/init -x y".into());
-        let plan = boot(&mut mock, &Options::default()).unwrap();
+        let plan = boot(&mut mock, &Options { manual: true, ..Options::default() }).unwrap();
         assert_eq!(plan.program, "/n/init");
-        assert_eq!(plan.args, vec!["init", "-x", "y"]);
+        assert_eq!(plan.args, vec!["-x", "y"]);
+    }
+
+    #[test]
+    fn a_swap_start_failure_warns_and_the_boot_goes_on() {
+        let mut mock = Mock { swap_error: true, ..Mock::new() };
+        let plan = boot(&mut mock, &Options::default()).unwrap();
+        assert_eq!(plan.service, Service::Terminal);
+        assert!(mock.warnings.iter().any(|w| w.contains("starting swap")));
+        assert!(mock.log.last().is_some_and(|line| line.starts_with("exec ")));
     }
 
     #[test]
