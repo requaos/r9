@@ -171,8 +171,8 @@ fn fat_formats_and_round_trips_through_dossrv() {
         assert_eq!(fs.read_file(&entry).unwrap(), b"hello fat\n");
         fs.create(fat::ROOT, "SUB", true).unwrap();
         let sub = fs.read_dir(fat::ROOT).unwrap().into_iter().find(|e| e.name == "SUB").unwrap();
-        fs.write_file(sub.cluster, "INNER.TXT", b"inside\n").unwrap();
-        let inner = fs.read_dir(sub.cluster).unwrap().into_iter().find(|e| e.name == "INNER.TXT").unwrap();
+        fs.write_file(&sub.path, "INNER.TXT", b"inside\n").unwrap();
+        let inner = fs.read_dir(&sub.path).unwrap().into_iter().find(|e| e.name == "INNER.TXT").unwrap();
         assert_eq!(fs.read_file(&inner).unwrap(), b"inside\n");
         if kind == fat::FatKind::Fat16 {
             // Also exercise the 9P server.
