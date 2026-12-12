@@ -1,32 +1,87 @@
-//! Suite 5 (`PERM-05`): private `upas` mailbox isolation and `chat-rs`
-//! room visibility, including live member demotion.
+//! Suite 5 (`PERM-05`): production `fossilsrv`/`upas` mailbox ACLs and
+//! `chat-rs` room visibility, including live member demotion.
 
 #![forbid(unsafe_code)]
 
 use chat_rs::{ChatServer, RoomMode};
 use perm_suites::fixture::*;
 use r9_9p::{OREAD, OWRITE};
+use upas::{MailFs, default_principal};
+
+fn expect_denied<T: std::fmt::Debug>(result: WireResult<T>) {
+    let error = result.expect_err("the authorization layer must fail closed");
+    assert_eq!(error, "permission denied");
+}
 
 #[test]
-fn private_mailboxes_and_chat_rooms_exclude_non_members() {
-    let mut larry_mail = P9Session::new(MailboxGate::new(LARRY_UID, PRIVATE_MBOX));
-    let root = larry_mail.attach("larry", "/").expect("larry mailbox attach");
-    let mbox = larry_mail.walk(root, &["mbox"]).expect("mailbox");
-    let message = larry_mail.walk(mbox, &["1"]).expect("message 1");
-    let subject = larry_mail.walk(message, &["subject"]).expect("subject file");
-    larry_mail.open(subject, OREAD).expect("subject open");
-    assert_eq!(larry_mail.read_all(subject).expect("subject read"), b"Suite 5 private mail");
+fn fossilsrv_mailbox_acl_isolates_curly() {
+    let authority = DomainAuthority::lab();
+    let policy = compile_mail_policy(&authority, 1, true);
+    let image = FossilImage::seeded();
 
-    let mut curly_mail = P9Session::new(MailboxGate::new(LARRY_UID, PRIVATE_MBOX));
-    assert!(
-        curly_mail.attach("curly", "/").is_err(),
-        "curly cannot attach to larry's private mailbox"
+    let mut curly = image.open(&policy);
+    let root = curly.attach("native:1002", "/").expect("curly attach");
+    let mbox =
+        curly.walk_path(root, &["mail", "box", "curly", "mbox"]).expect("curly mailbox walk");
+    curly.open(mbox, OREAD).expect("curly mailbox open");
+    assert_eq!(curly.read_all(mbox).expect("curly mailbox read"), PRIVATE_MBOX);
+
+    let mut moe = image.open(&policy);
+    let root = moe.attach("native:1003", "/").expect("moe attach");
+    expect_denied(moe.walk_path(root, &["mail", "box", "curly", "mbox"]));
+
+    let mut anonymous = image.open(&policy);
+    let root = anonymous.attach("", "/").expect("anonymous attach");
+    expect_denied(anonymous.walk_path(root, &["mail", "box", "curly", "mbox"]));
+}
+
+#[test]
+fn native_upas_rbac_enforces_mailbox_permissions() {
+    let authority = DomainAuthority::lab();
+    let policy = compile_mail_policy(&authority, 1, true);
+    let mail = MailFs::with_mbox_rbac(PRIVATE_MBOX, policy, default_principal);
+    let mut session = P9Session::new(mail);
+
+    let root = session.attach("curly", "/").expect("curly mail attach");
+    let body = session.walk_path(root, &["mbox", "1", "body"]).expect("curly body walk");
+    session.open(body, OREAD).expect("curly body open");
+    let body_bytes = session.read_all(body).expect("curly body read");
+    assert_eq!(body_bytes, b"Larry private mailbox body.\n");
+
+    for (name, uname) in [("moe", "moe"), ("eve", "eve"), ("anonymous", "")] {
+        let root = session.attach(uname, "/").unwrap_or_else(|error| {
+            panic!("{name} attach: {error}");
+        });
+        expect_denied(session.walk(root, &["mbox"]));
+    }
+}
+
+#[test]
+fn native_upas_reload_demotes_an_open_body_fid() {
+    let authority = DomainAuthority::lab();
+    let policy_v1 = compile_mail_policy(&authority, 1, true);
+    let policy_v2 = compile_mail_policy(&authority, 2, false);
+    let policy_v3 = compile_mail_policy(&authority, 3, true);
+    let mail = MailFs::with_mbox_rbac(PRIVATE_MBOX, policy_v1, default_principal);
+    let mut session = P9Session::new(mail);
+
+    let root = session.attach("curly", "/").expect("curly mail attach");
+    let body = session.walk_path(root, &["mbox", "1", "body"]).expect("curly body walk");
+    session.open(body, OREAD).expect("curly body open");
+    assert_eq!(session.read_all(body).expect("curly body read"), b"Larry private mailbox body.\n");
+
+    session.handler_mut().reload_policy(policy_v2).expect("live upas policy demotion");
+    expect_denied(session.read(body, 0, 8192));
+
+    session.handler_mut().reload_policy(policy_v3).expect("live upas policy promotion");
+    assert_eq!(
+        session.read_all(body).expect("promoted body read"),
+        b"Larry private mailbox body.\n"
     );
-    let mut eve_mail = P9Session::new(MailboxGate::new(LARRY_UID, PRIVATE_MBOX));
-    assert!(eve_mail.attach("eve", "/").is_err(), "eve cannot attach to larry's mailbox");
-    let mut anon_mail = P9Session::new(MailboxGate::new(LARRY_UID, PRIVATE_MBOX));
-    assert!(anon_mail.attach("", "/").is_err(), "ANON_UID cannot attach to a private mailbox");
+}
 
+#[test]
+fn private_chat_rooms_exclude_non_members() {
     let server = ChatServer::seeded();
     let mut larry = P9Session::new(server.clone());
     let larry_root = larry.attach("larry", "/").expect("larry chat attach");

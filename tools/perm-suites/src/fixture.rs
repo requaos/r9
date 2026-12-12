@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chat_rs::ChatServer;
 use crypto::cert::{
     CertFlags, DalekEd25519, Ed25519Signer, MeshCert, RoaringSet, hash_auth_domain,
 };
@@ -27,7 +26,7 @@ use port::fid::VolatilityClass;
 use port::lease::{
     LeaseCache, LeaseControl, LeaseError, LeaseHub, LeaseState, LeaseTable, LeaseWait,
 };
-use r9_9p::{Fid, Handler, Msg, Qid, Server, Stat};
+use r9_9p::{Handler, Msg, Server, Stat};
 use r9_rbac::{ANON_UID, DecodedPolicy, PermMask, derive_federated_local_uid};
 use r9_roads::{
     CrlMirror, FederatedIdentity, FederationError, ProviderRegistry, Tier, TrustedProvider,
@@ -39,7 +38,6 @@ use roadssrv::frost::{
 use roadssrv::signing::{OperatorBinding, ThresholdSigner};
 use roadssrv::types::UnsignedRoadsCert;
 use roadssrv::{CrlPublisher, PublishedCrl};
-use upas::{MailFs, UpasAux};
 use venti::blockdev::MemDevice;
 use venti::index::WORDS;
 
@@ -381,6 +379,74 @@ pub fn compile_federated_policy(authority: &DomainAuthority, seq: u64) -> Compil
     sign_and_verify(authority, FEDERATED_POLICY, seq)
 }
 
+const MAIL_POLICY: &str = r#"
+{ mesh.rbac = {
+    roles = {
+      mail_curly = {
+        acls = {
+          "/" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/box" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/box/curly" = { grant = [ "walk" "read" "stat" "lease_read" "lease_write" ]; };
+          "/mail/box/curly/mbox" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/fs" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/fs/mbox" = { __CURLY_MAILBOX__ };
+        };
+      };
+      mail_guest = {
+        acls = {
+          "/" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/box" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/box/curly" = { guardrailDeny = [ "walk" "read" "stat" ]; };
+          "/mail/fs" = { grant = [ "walk" "read" "stat" ]; };
+          "/mail/fs/mbox" = { guardrailDeny = [ "walk" "read" "stat" ]; };
+        };
+      };
+    };
+    anonymous = {
+      enable = true;
+      permCeiling = [ "walk" "read" "stat" ];
+      acls = {
+        "/" = { grant = [ "walk" "read" "stat" ]; };
+        "/mail" = { grant = [ "walk" "read" "stat" ]; };
+        "/mail/box" = { grant = [ "walk" "read" "stat" ]; };
+        "/mail/box/curly" = { guardrailDeny = [ "walk" "read" "stat" ]; };
+        "/mail/fs" = { grant = [ "walk" "read" "stat" ]; };
+        "/mail/fs/mbox" = { guardrailDeny = [ "walk" "read" "stat" ]; };
+      };
+    };
+    memberships = {
+      mail_curly = [ "local:1002" ];
+      mail_guest = [ "local:1003" "local:1005" ];
+    };
+}; }
+"#;
+
+/// Compile the Suite 5 policy used by both the Fossil storage tree and the
+/// native `upas` server.  `curly_mailbox_read` is the live-demotion switch.
+pub fn compile_mail_policy(
+    authority: &DomainAuthority,
+    seq: u64,
+    curly_mailbox_read: bool,
+) -> CompiledPolicy {
+    verify_policy(authority, &mail_policy_bytes(authority, seq, curly_mailbox_read), seq)
+}
+
+/// The signed Suite 5 policy image.
+pub fn mail_policy_bytes(
+    authority: &DomainAuthority,
+    seq: u64,
+    curly_mailbox_read: bool,
+) -> Vec<u8> {
+    let mailbox = if curly_mailbox_read {
+        r#"grant = [ "walk" "read" "stat" "lease_read" ];"#
+    } else {
+        r#"grant = [ "walk" ]; narrow = [ "read" "stat" "lease_read" ];"#
+    };
+    sign_policy(authority, &MAIL_POLICY.replace("__CURLY_MAILBOX__", mailbox), seq)
+}
+
 /// The in-process `partner.r9` threshold authority.  Its group key signs
 /// leaf certificates and CRLs with a real 2-of-3 FROST ceremony.
 pub struct PartnerAuthority {
@@ -686,6 +752,11 @@ fn seed_tree(fs: &mut MemFs) {
         b"federated".as_slice(),
         b"federated/public".as_slice(),
         b"federated/alice".as_slice(),
+        b"mail".as_slice(),
+        b"mail/box".as_slice(),
+        b"mail/box/curly".as_slice(),
+        b"mail/box/larry".as_slice(),
+        b"mail/box/moe".as_slice(),
     ] {
         fs.mkdir(dir).expect("fixture directory");
     }
@@ -695,6 +766,7 @@ fn seed_tree(fs: &mut MemFs) {
     write_file(fs, b"pub/readme.txt", b"lab public readme");
     write_file(fs, b"federated/public/notice.txt", b"federated public notice");
     write_file(fs, b"federated/alice/secret.txt", b"alice federated payload");
+    write_file(fs, b"mail/box/curly/mbox", PRIVATE_MBOX);
 }
 
 fn write_file(fs: &mut MemFs, path: &[u8], data: &[u8]) {
@@ -1010,98 +1082,6 @@ impl LeaseCapability {
         }
         Ok(())
     }
-}
-
-/// A private `upas/fs` mailbox that only its owner may attach to.
-pub struct MailboxGate {
-    inner: MailFs,
-    owner: u32,
-    session: Option<u32>,
-}
-
-impl MailboxGate {
-    pub fn new(owner: u32, mbox: &[u8]) -> Self {
-        Self { inner: MailFs::with_mbox(mbox), owner, session: None }
-    }
-
-    fn permit(&self) -> r9_9p::Result<()> {
-        if self.session == Some(self.owner) { Ok(()) } else { Err("permission denied".to_string()) }
-    }
-}
-
-impl Handler for MailboxGate {
-    type Aux = UpasAux;
-
-    fn name(&self) -> &str {
-        "upas"
-    }
-
-    fn attach(
-        &mut self,
-        fid: &mut Fid<Self::Aux>,
-        uname: &[u8],
-        aname: &[u8],
-    ) -> r9_9p::Result<Qid> {
-        let uid = persona_uid(uname).ok_or_else(|| "permission denied".to_string())?;
-        if uid != self.owner {
-            return Err("permission denied".to_string());
-        }
-        if let Some(existing) = self.session
-            && existing != uid
-        {
-            return Err("permission denied".to_string());
-        }
-        self.session = Some(uid);
-        self.inner.attach(fid, uname, aname)
-    }
-
-    fn clone(&mut self, from: &Fid<Self::Aux>, to: &mut Fid<Self::Aux>) -> r9_9p::Result<()> {
-        self.permit()?;
-        self.inner.clone(from, to)
-    }
-
-    fn walk1(&mut self, fid: &mut Fid<Self::Aux>, name: &[u8]) -> r9_9p::Result<Qid> {
-        self.permit()?;
-        self.inner.walk1(fid, name)
-    }
-
-    fn open(&mut self, fid: &mut Fid<Self::Aux>, mode: u8) -> r9_9p::Result<(Qid, u32)> {
-        self.permit()?;
-        self.inner.open(fid, mode)
-    }
-
-    fn read(
-        &mut self,
-        fid: &mut Fid<Self::Aux>,
-        offset: i64,
-        buf: &mut [u8],
-    ) -> r9_9p::Result<usize> {
-        self.permit()?;
-        self.inner.read(fid, offset, buf)
-    }
-
-    fn write(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, data: &[u8]) -> r9_9p::Result<u32> {
-        self.permit()?;
-        self.inner.write(fid, offset, data)
-    }
-
-    fn remove(&mut self, fid: &mut Fid<Self::Aux>) -> r9_9p::Result<()> {
-        self.permit()?;
-        self.inner.remove(fid)
-    }
-
-    fn stat(&mut self, fid: &Fid<Self::Aux>) -> r9_9p::Result<Stat> {
-        self.permit()?;
-        self.inner.stat(fid)
-    }
-}
-
-/// A chat server with the Suite 5 rooms and a fresh session for `uname`.
-pub fn chat_session(server: &ChatServer, uname: &str) -> P9Session<ChatServer> {
-    let mut session = P9Session::new(server.clone());
-    let _ =
-        session.attach(uname, "/").unwrap_or_else(|error| panic!("chat attach {uname}: {error}"));
-    session
 }
 
 /// The Suite 5 `mbox` bytes: one private message from Larry to Curly.

@@ -17,13 +17,13 @@ them. No kernel image, vde switch, or external service is required.
 | `PERM-01` | `tests/suite1_sharing.rs` | Pairwise enclave, `stooges` team read/write, outsider refusal, explicit principal deny, real `/adm/ctl` `rbac-reload` promotion/demotion on an attached fid. |
 | `PERM-02` | `tests/suite2_leases.rs` | Three-reader `QTLEASED` cohort, `Tlease_revoke` to `sharers \ {writer}`, dirty flush + `Rlease_ack`, coherent reread, 5 s `LEASE_ACK_TIMEOUT` fencing of one tenant only (`TEST_POOLED_FENCE`), stale/forged capability refusal. |
 | `PERM-03` | `tests/suite3_federation.rs` | `partner.r9` flat leaf into `lab.r9`, high-partition mapped UID, unregistered guest attenuation, FROST-signed `revoked.roar` denial on ingress and on an active capability. |
-| `PERM-05` | `tests/suite5_mail_chat.rs` | Private `upas` mailbox isolation, private `chat-rs` room ACLs, `ANON_UID` denial, public room visibility, live member demotion on an already-open post fid. |
+| `PERM-05` | `tests/suite5_mail_chat.rs` | `fossilsrv` storage ACL on `/mail/box/curly/mbox`, native `upas::MailFs` RBAC on `/mail/fs/mbox`, live `upas` policy demotion on an open body fid, private `chat-rs` room ACLs, `ANON_UID` denial, public room visibility, and live chat member demotion. |
 
 Suite 4 is intentionally absent: Phase 6 covers `RFNOLEGACY` / `DIST-16` and
 the retired `RFCKEY` path is not tested here. Suite 6 (delegated authority
 lifecycle) is also outside phase 13.
 
-There are 11 host tests: 3 + 3 + 3 + 2.
+There are 14 host tests: 3 + 3 + 3 + 5.
 
 ## Run
 
@@ -57,9 +57,12 @@ added to the root workspace and no file outside this directory is changed.
   calls `r9_9p::Server::handle`, and decodes the reply.
 - `LeaseLab`, `ClientCache`, `LeaseCapability`: the `port::lease` table, hub,
   per-client cache, and the generation/client splice check.
-- `MailboxGate` and `PRIVATE_MBOX`: an owner-bound `upas/fs` view.
-- `chat_session` / `ChatServer`: the real `chat-rs` server with the `lobby`
-  and `pair_ab` rooms.
+- `PRIVATE_MBOX` and `compile_mail_policy`: the shared storage/mail policy.
+  Suite 5 drives the real `fossilsrv` handler and the real `upas::MailFs`
+  directly; `upas` owns its `r9-rbac` attach, per-fid principal, listing
+  filter, and live `reload_policy`.
+- `ChatServer`: the real `chat-rs` server with the `lobby` and `pair_ab`
+  rooms.
 
 ### Note on federated UID derivation
 
