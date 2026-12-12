@@ -2478,13 +2478,22 @@ pub fn current() -> Option<ProcGuard> {
     if p.is_null() { None } else { Some(ProcGuard(p)) }
 }
 
-/// True while any non-Moribund proc exists (the EXITS path: when none
-/// remain, the `all user processes exited` marker and the clean halt
-/// follow — the end-of-userspace).
+/// Whether `p` keeps the boot alive: a user process that has not exited.
+/// Kernel workers (the pager) never do — they park once their work is moot
+/// — so the all-exited halt is EL0's last process, not the last table
+/// entry (the churn probe's `!is_kproc` rule below).
+fn user_proc_active(p: &Proc) -> bool {
+    !p.is_kproc && p.state != ProcState::Moribund
+}
+
+/// True while any non-Moribund USER process exists (the EXITS path: when
+/// none remain, the `all user processes exited` marker and the clean halt
+/// follow — the end-of-userspace).  A parked kernel worker (the pager)
+/// does not keep a userspace boot alive.
 pub fn any_active_procs() -> bool {
     let node = LockNode::new();
     let table = PROC_TABLE.lock(&node);
-    table.procs.iter().flatten().any(|p| p.state != ProcState::Moribund)
+    table.procs.iter().flatten().any(user_proc_active)
 }
 
 /// 20-09 (dev_churn, the x86_64 17-02 twin): the drain probe — true
@@ -6881,8 +6890,7 @@ mod proc_info_tests {
 /// real `pick_next_from` body over a private run queue (the global
 /// `RUN_QUEUES` is shared by parallel tests) and a table-resident mock.
 #[cfg(test)]
-mod sched_note_tests {
-    use super::{
+mod sched_note_tests {    use super::{
         LockNode, PROC_TABLE, ProcState, Resume, pick_next_from, post_note,
         test_support::mock_in_table,
     };
@@ -6949,5 +6957,42 @@ mod sched_note_tests {
             Some(_) => panic!("a note posted while Ready must take the note trampoline"),
             None => panic!("the queued mock was not picked"),
         }
+    }
+}
+
+/// The end-of-userspace probe: only an EL0 process that has not exited
+/// keeps the boot alive, so a parked kernel worker (the pager) can never
+/// suppress the all-exited halt.
+#[cfg(test)]
+mod exit_probe_tests {
+    use super::{
+        LockNode, PROC_TABLE, ProcState, test_support::mock_in_table, user_proc_active,
+    };
+
+    #[test]
+    fn the_all_exited_probe_ignores_kernel_workers() {
+        let (user_slot, _user_pid) = mock_in_table("exit-probe-user");
+        let (kproc_slot, _kproc_pid) = mock_in_table("exit-probe-pager");
+        {
+            let node = LockNode::new();
+            let mut table = PROC_TABLE.lock(&node);
+            let user = table.procs[usize::from(user_slot)].as_mut().expect("the mock is in its slot");
+            user.state = ProcState::Blocked;
+            assert!(user_proc_active(user), "a live user process keeps the boot alive");
+            user.state = ProcState::Moribund;
+            assert!(!user_proc_active(user), "an exited one does not");
+
+            let kproc = table.procs[usize::from(kproc_slot)].as_mut().expect("the mock is in its slot");
+            kproc.is_kproc = true;
+            kproc.state = ProcState::Blocked;
+            assert!(
+                !user_proc_active(kproc),
+                "a parked kernel worker (the pager) never keeps a userspace boot alive"
+            );
+        }
+        let node = LockNode::new();
+        let mut table = PROC_TABLE.lock(&node);
+        table.procs[usize::from(user_slot)] = None;
+        table.procs[usize::from(kproc_slot)] = None;
     }
 }
