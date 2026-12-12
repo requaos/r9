@@ -3719,6 +3719,12 @@ impl TestStep {
                 "crypto".to_string(),
                 "--package".to_string(),
                 "ds".to_string(),
+                // The store engine (STOR-01 to STOR-08) lives in `venti/`
+                // and is host-tested like crypto and ds; a new crate is not
+                // tested until its leg names it, so it rides here.  `fossil`
+                // joins when plan 13-03 creates it.
+                "--package".to_string(),
+                "venti".to_string(),
                 "--lib".to_string(),
                 "--tests".to_string(),
             ],

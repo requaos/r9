@@ -1,0 +1,22 @@
+[package]
+name = "venti"
+version = "0.1.0"
+edition = "2024"
+
+# The store engine's own dependencies: the score is crypto's BLAKE3 (D-09) and
+# the index is ds's chained TPHT overflow (D-11).  No other dependency, no
+# external crate (D-08); the engines are not kernel crates, so the edge is
+# direct here and runs through `port` only when the engine is later mounted.
+[dependencies]
+crypto = { path = "../crypto" }
+ds = { path = "../ds" }
+
+# `heap` (on by default) mounts the host/userland index constructor over
+# `ds::tpht::store::BoxedStore` (D-11); the core name stays out of the crate's
+# production path.
+[features]
+default = ["heap"]
+heap = []
+
+[lints]
+workspace = true

@@ -135,6 +135,59 @@ Read in `main` at `d5ebd72`:
   which the word was to ask about again, and a union's trying every member
   on any refusal, as the donor does.  One sentence of the fourth item's
   text was wrong and is corrected in place, dated.
+- **D-08 (2026-12-11, taken in plan 13-02): the engine crates.**  `venti/`
+  and `fossil/` are workspace members, `no_std + alloc`,
+  `#![forbid(unsafe_code)]`, with `crypto` and `ds` by path and no other
+  dependency.  R4's static edge — "only `port` may depend on crypto/ or
+  ds/" — checks only `port`, `aarch64`, `x86_64` and `riscv64`
+  (`xtask/src/lintcontract.rs:351`); the engines are not kernel crates, so
+  the direct edge is theirs, and when the engine is mounted in the kernel
+  that edge runs through `port`, which R4 already permits.  A future engine
+  dependency (13-05's codec) still passes the package-legitimacy gate and a
+  `gate="blocking-human"` checkpoint before `cargo add`.
+- **D-09 (2026-12-11, taken in plan 13-02): the score.**
+  `Score = [u8; 32] = crypto::mac::blake3_hash(plaintext)`, computed before
+  compression, over the uncompressed block; no second hash and no new hash
+  dependency.  "Parallel BLAKE3 Merkle" is the tree mode the pinned crate
+  already implements, and the pinned feature set (`pure`, every `no_*`
+  SIMD feature off, `crypto/Cargo.toml`) runs the portable backend, so host
+  and guest score the same bytes the same way.
+- **D-10 (2026-12-11, taken in plan 13-02): the 64-byte tag, the nonce
+  dropped.**  `TagEntry` is exactly 64 bytes: `blake3_tag: [u8;32]`,
+  `offset: u64` (byte offset within the 64 KiB super-block),
+  `compressed_size: u64`, `original_size: u64`, `block_type: u8`,
+  `compression_algo: u8`, `_reserved: [u8;6]`, compile-time asserted.  The
+  guide's AC superset `nonce: [u8;12]` is dropped: encryption at rest is not
+  this layer, and 32+12+8+8+8+1+1 does not fit 64.  The reversible
+  alternative is an 80-byte record (32+12+8+8+8+1+1+10) if the owner later
+  wants a per-block nonce; it is recorded here so the decision can be
+  reversed before any store image exists.
+- **D-11 (2026-12-11, taken in plan 13-02): two folds, two levels.**  The
+  head is `feistel::split(head_fold(score), index_bits).0`, where `head_fold`
+  is score bytes 0..8 LE; the chain key is `chain_fold(score)`, bytes 8..16
+  LE.  The first fold chooses the head because a 64-bit collision is
+  ordinary at the target size — 300 TiB at 64 KiB is 4,955,731,456 blocks,
+  where the birthday expectation of a 64-bit collision is already ~0.7 — and
+  `ChainedTphtOverflow` refuses a duplicate full `u64` key, so the second
+  fold is the chain key and the four score words in the value are the
+  full-score check.  A collision on both folds (a 128-bit hint, expected
+  only past ~2^64 blocks) is refused as `HintCollision` rather than
+  conflating two blocks; every candidate match compares all four words.
+  The guide's "16M heads" counts one-byte heads; the ds chain head is
+  `u16`, so the same **16 MiB** floor is **8,388,608 heads**, and the rule
+  is reversible to 32 MiB / 16M heads at the owner's word (the arithmetic
+  is in `IndexPlan`, and the capacity limit — an in-memory index cannot
+  cover 300 TiB, so `put` returns `IndexFull` at the named capacity — is
+  stated there and put to the owner).
+- **D-13 (2026-12-11, taken in plan 13-02): the seam and the ordering.**
+  `BlockDevice` is the only device edge: `read_at`/`write_at`/`flush` over
+  `u64` byte offsets and lengths and `size() -> u64`; no `std::fs` in the
+  core.  A put writes payload, flushes, writes the tag, flushes, and
+  rewrites the header only when `next_block` moves, so a tag never names
+  bytes the device was not told about.  Crash consistency beyond that
+  ordering is not claimed.  A new super-block's 1 KiB slab is zeroed before
+  its first tag, so a replay can never read a stale tag out of a region the
+  format pass did not touch.
 
 ## The donor
 

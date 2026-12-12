@@ -1,0 +1,31 @@
+# The reds, each shown before its green
+
+Every entry names the task, the command as run, the tree it ran at, and the
+failure verbatim (trimmed only where a line is repeated error-for-error).
+The devshell is the build environment: every command below ran under
+`nix develop -c` from the worktree root.
+
+## Task 1 — the crate, the seam, the score and the 64-byte record
+
+**Red (2026-12-12, tree `d5282520` + the crate's tests only, no modules):**
+
+```
+$ nix develop -c cargo test -p venti --test tag_codec
+   Compiling venti v0.1.0 (.../venti)
+error[E0583]: file not found for module `blockdev`
+  --> venti/src/lib.rs:17:1
+   |
+17 | pub mod blockdev;
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = help: to create the module `blockdev`, create file "venti/src/blockdev.rs" or "venti/src/blockdev/mod.rs"
+   = note: if there is a `mod blockdev` elsewhere in the crate already, import it with `use crate::...` instead
+
+error[E0583]: file not found for module `compress` ... (the same error for
+`format`, `index`, `score`, `store`, `tag`)
+error: could not compile `venti` (lib) due to 7 previous errors
+```
+
+The crate, its manifest, its workspace membership and the whole
+`tag_codec.rs` test file existed; not one module did.  A compile error
+because the symbols do not exist yet is the RED the plan names.
