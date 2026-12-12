@@ -1,5 +1,5 @@
 diff --git a/port/src/aead_loop.rs b/port/src/aead_loop.rs
-index 8fe798a8..09db9722 100644
+index 8fe798a8..2ad9566e 100644
 --- a/port/src/aead_loop.rs
 +++ b/port/src/aead_loop.rs
 @@ -31,22 +31,26 @@
@@ -24,8 +24,8 @@ index 8fe798a8..09db9722 100644
  use crate::dat::{Chan, Qid, QTDIR, QTFILE};
  use crate::devmnt::{
 -    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump,
-+    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, StreamCredit,
-+    Volatility,
++    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, SealedHandles,
++    StreamCredit, Volatility,
  };
 -use crate::fid::{FidEntry, FidTable, StatefulHandle};
 +use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
@@ -172,7 +172,7 @@ index 8fe798a8..09db9722 100644
                  .map_err(|_| "aeadloop: server receive failed")?;
              let header = *verified.header();
              (header.typ, header.tag, header.fid_handle, verified.body().to_vec())
-@@ -495,17 +595,69 @@ impl LoopServer {
+@@ -495,17 +595,72 @@ impl LoopServer {
          self.table.resolve(self.client_id, &parsed)
      }
  
@@ -235,15 +235,18 @@ index 8fe798a8..09db9722 100644
                      .alloc(self.client_id, entry(fid, ROOT_PATH, QTDIR))
                      .map_err(|_| "aeadloop: fid table full on attach")?;
 -                self.reply(
++                let token = self.table.reclaim_token(&fresh);
++                let mut exts = Self::vol_exts(ROOT_PATH, 0);
++                exts.cap_token = Some(&token);
 +                self.reply_ext(
                      opened.tag,
                      fresh.to_wire(),
                      &Msg::Rattach { qid: qid_for(ROOT_PATH) },
-+                    Self::vol_exts(ROOT_PATH, 0),
++                    exts,
                  )
              }
              Msg::Twalk { newfid, wname, .. } => {
-@@ -533,24 +685,39 @@ impl LoopServer {
+@@ -533,24 +688,42 @@ impl LoopServer {
                      Err(_) => return self.rerror(opened.tag),
                  };
                  let wqid = if wname.is_empty() { Vec::new() } else { alloc::vec![qid_for(next_path)] };
@@ -251,6 +254,9 @@ index 8fe798a8..09db9722 100644
 -            }
 -            Msg::Topen { .. } => match self.resolve(&opened.handle) {
 -                Ok(source) => self.reply(
++                let token = self.table.reclaim_token(&fresh);
++                let mut exts = Self::vol_exts(next_path, 1);
++                exts.cap_token = Some(&token);
 +                self.reply_ext(
                      opened.tag,
 -                    opened.handle,
@@ -258,7 +264,7 @@ index 8fe798a8..09db9722 100644
 -                ),
 +                    fresh.to_wire(),
 +                    &Msg::Rwalk { wqid },
-+                    Self::vol_exts(next_path, 1),
++                    exts,
 +                )
 +            }
 +            Msg::Topen { mode, .. } => match self.resolve(&opened.handle) {
@@ -296,7 +302,7 @@ index 8fe798a8..09db9722 100644
                  }
                  Err(_) => self.rerror(opened.tag),
              },
-@@ -573,6 +740,24 @@ impl LoopServer {
+@@ -573,6 +746,24 @@ impl LoopServer {
                  }
                  Err(_) => self.rerror(opened.tag),
              },
@@ -321,7 +327,7 @@ index 8fe798a8..09db9722 100644
              Msg::Tclunk { .. } => {
                  let parsed = match StatefulHandle::from_wire(&opened.handle) {
                      Ok(parsed) => parsed,
-@@ -587,6 +772,79 @@ impl LoopServer {
+@@ -587,6 +778,79 @@ impl LoopServer {
          }
      }
  
@@ -401,7 +407,7 @@ index 8fe798a8..09db9722 100644
      fn rerror(&mut self, tag: u16) -> Result<()> {
          self.reply(
              tag,
-@@ -596,12 +854,22 @@ impl LoopServer {
+@@ -596,12 +860,22 @@ impl LoopServer {
      }
  
      fn reply(&mut self, tag: u16, handle: [u8; 8], message: &Msg) -> Result<()> {
@@ -425,17 +431,18 @@ index 8fe798a8..09db9722 100644
                  .map_err(|_| "aeadloop: server seal failed")?
          };
          self.link.push(false, &packet);
-@@ -659,6 +927,9 @@ pub(crate) struct ClientSealed {
+@@ -659,6 +933,10 @@ pub(crate) struct ClientSealed {
      raw_r: Arc<Lock<Box<dyn MntIo>>>,
      exchange: Lock<Option<Box<dyn FactotumRpcChan>>>,
      plain: Lock<VecDeque<u8>>,
 +    stream_credit: Lock<BTreeMap<u32, u32>>,
 +    volatility: Option<Arc<Volatility>>,
 +    pending_fid: Lock<Vec<(u16, u32)>>,
++    tokens: Lock<Vec<(u32, [u8; 32])>>,
  }
  
  impl ClientSealed {
-@@ -667,6 +938,7 @@ impl ClientSealed {
+@@ -667,6 +945,7 @@ impl ClientSealed {
          exchange: Option<Box<dyn FactotumRpcChan>>,
          raw_w: Arc<Lock<Box<dyn MntIo>>>,
          raw_r: Arc<Lock<Box<dyn MntIo>>>,
@@ -443,13 +450,14 @@ index 8fe798a8..09db9722 100644
      ) -> ClientSealed {
          ClientSealed {
              session: Lock::new("aeadloop-client-session", session),
-@@ -676,9 +948,16 @@ impl ClientSealed {
+@@ -676,9 +955,17 @@ impl ClientSealed {
              raw_r,
              exchange: Lock::new("aeadloop-client-exchange", exchange),
              plain: Lock::new("aeadloop-client-plain", VecDeque::new()),
 +            stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
 +            volatility,
 +            pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
++            tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
          }
      }
  
@@ -460,7 +468,7 @@ index 8fe798a8..09db9722 100644
      fn handle_for(&self, fid: u32) -> [u8; 8] {
          let node = LockNode::new();
          let guard = self.handles.lock(&node);
-@@ -701,6 +980,58 @@ impl ClientSealed {
+@@ -701,6 +988,80 @@ impl ClientSealed {
          Some(guard.remove(pos).1)
      }
  
@@ -514,12 +522,34 @@ index 8fe798a8..09db9722 100644
 +        if let Some(value) = exts.qid_volatility {
 +            volatility.set_fid_class(fid, value.class, value.lease_gen);
 +        }
++        if let Some(token) = exts.cap_token {
++            self.set_token(fid, *token);
++        }
++    }
++
++    fn set_token(&self, fid: u32, token: [u8; 32]) {
++        let node = LockNode::new();
++        let mut guard = self.tokens.lock(&node);
++        if let Some(slot) = guard.iter_mut().find(|(key, _)| *key == fid) {
++            slot.1 = token;
++        } else {
++            guard.push((fid, token));
++        }
++    }
++
++    fn token_for(&self, fid: u32) -> Option<[u8; 32]> {
++        let node = LockNode::new();
++        self.tokens
++            .lock(&node)
++            .iter()
++            .find(|(key, _)| *key == fid)
++            .map(|(_, token)| *token)
 +    }
 +
      fn set_handle(&self, fid: u32, handle: [u8; 8]) {
          let node = LockNode::new();
          let mut guard = self.handles.lock(&node);
-@@ -711,6 +1042,18 @@ impl ClientSealed {
+@@ -711,6 +1072,18 @@ impl ClientSealed {
          }
      }
  
@@ -538,7 +568,7 @@ index 8fe798a8..09db9722 100644
      /// Reconstruct the plaintext frame a base `Mnt` expects and record a
      /// new-fid reply's server handle.  Shared by the ordinary reader and the
      /// re-key pump (which must route ordinary replies, not drop them).
-@@ -718,6 +1061,7 @@ impl ClientSealed {
+@@ -718,6 +1091,7 @@ impl ClientSealed {
          if let Some(fid) = self.take_pending(tag) {
              self.set_handle(fid, handle);
          }
@@ -546,7 +576,7 @@ index 8fe798a8..09db9722 100644
          let message = msg::decode_body(typ, body)?;
          let plain_body = plain_reply_body(&message)?;
          let mut frame = Vec::with_capacity(7 + plain_body.len());
-@@ -746,8 +1090,13 @@ impl ClientSealed {
+@@ -746,8 +1120,13 @@ impl ClientSealed {
              let mut packet = alloc::vec![0u8; len];
              packet[..4].copy_from_slice(&prefix);
              read_exact(io, &mut packet[4..])?;
@@ -562,7 +592,7 @@ index 8fe798a8..09db9722 100644
                      Ok(verified) => verified,
                      Err(_) => {
                          crate::println!("mesh: rekey client receive failed len={len}");
-@@ -755,8 +1104,17 @@ impl ClientSealed {
+@@ -755,8 +1134,17 @@ impl ClientSealed {
                      }
                  };
                  let header = *verified.header();
@@ -581,10 +611,33 @@ index 8fe798a8..09db9722 100644
              let message = msg::decode_body(typ, &body)?;
              if is_rekey_traffic(tag, &message) {
                  return Ok((tag, message));
-@@ -767,6 +1125,13 @@ impl ClientSealed {
+@@ -767,6 +1155,36 @@ impl ClientSealed {
      }
  }
  
++impl SealedHandles for ClientSealed {
++    fn handle(&self, fid: u32) -> Option<[u8; 8]> {
++        let node = LockNode::new();
++        self.handles
++            .lock(&node)
++            .iter()
++            .find(|(key, _)| *key == fid)
++            .map(|(_, handle)| *handle)
++    }
++
++    fn token(&self, fid: u32) -> Option<[u8; 32]> {
++        self.token_for(fid)
++    }
++
++    fn set_handle(&self, fid: u32, handle: [u8; 8]) {
++        ClientSealed::set_handle(self, fid, handle);
++    }
++
++    fn set_token(&self, fid: u32, token: [u8; 32]) {
++        ClientSealed::set_token(self, fid, token);
++    }
++}
++
 +impl StreamCredit for ClientSealed {
 +    fn credit(&self, stream_id: u32) -> Option<u32> {
 +        let node = LockNode::new();
@@ -595,7 +648,7 @@ index 8fe798a8..09db9722 100644
  impl RekeyPump for ClientSealed {
      fn due(&self) -> bool {
          let node = LockNode::new();
-@@ -837,7 +1202,8 @@ fn plain_reply_body(message: &Msg) -> Result<Vec<u8>> {
+@@ -837,7 +1255,8 @@ fn plain_reply_body(message: &Msg) -> Result<Vec<u8>> {
  fn pad_client_body(typ: u8, body: &[u8]) -> Vec<u8> {
      let params_len = match typ {
          wire::TWRITE => 16,
@@ -605,7 +658,16 @@ index 8fe798a8..09db9722 100644
          _ => return body.to_vec(),
      };
      if body.len() < params_len {
-@@ -879,12 +1245,29 @@ impl MntIo for SealedWriteIo {
+@@ -868,7 +1287,7 @@ impl MntIo for SealedWriteIo {
+         let typ = buf[4];
+         let tag = u16::from_le_bytes([buf[5], buf[6]]);
+         let body = &buf[7..];
+-        let fid = if body.len() >= 4 {
++        let fid = if typ != wire::TRECLAIM && body.len() >= 4 {
+             Some(u32::from_le_bytes([body[0], body[1], body[2], body[3]]))
+         } else {
+             None
+@@ -879,12 +1298,29 @@ impl MntIo for SealedWriteIo {
              None
          };
          let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
@@ -637,7 +699,7 @@ index 8fe798a8..09db9722 100644
                  .map_err(|_| "aeadloop: client seal failed")?
          };
          if typ == wire::TATTACH {
-@@ -895,6 +1278,11 @@ impl MntIo for SealedWriteIo {
+@@ -895,6 +1331,11 @@ impl MntIo for SealedWriteIo {
          if let Some(newfid) = newfid {
              self.sealed.record_pending(tag, newfid);
          }
@@ -649,7 +711,7 @@ index 8fe798a8..09db9722 100644
          let written = {
              let node = LockNode::new();
              let mut inner = self.inner.lock(&node);
-@@ -938,15 +1326,31 @@ impl SealedReadIo {
+@@ -938,15 +1379,31 @@ impl SealedReadIo {
              let mut inner = self.inner.lock(&node);
              read_exact(&mut **inner, &mut packet[4..])?;
          }
@@ -686,7 +748,7 @@ index 8fe798a8..09db9722 100644
          let frame = self.sealed.absorb_frame(typ, tag, handle, &body)?;
          let node = LockNode::new();
          self.sealed.plain.lock(&node).extend(frame);
-@@ -985,6 +1389,7 @@ impl MntIo for SealedReadIo {
+@@ -985,6 +1442,7 @@ impl MntIo for SealedReadIo {
  pub struct Loopback {
      root: Chan,
      table: Arc<FidTable>,
@@ -694,7 +756,7 @@ index 8fe798a8..09db9722 100644
  }
  
  impl Loopback {
-@@ -1001,6 +1406,18 @@ impl Loopback {
+@@ -1001,6 +1459,18 @@ impl Loopback {
      pub(crate) fn table(&self) -> &Arc<FidTable> {
          &self.table
      }
@@ -713,7 +775,7 @@ index 8fe798a8..09db9722 100644
  }
  
  /// Finish a live `9P2000.aead` client mount over any two `MntIo` halves:
-@@ -1017,11 +1434,13 @@ fn wrap_sealed(
+@@ -1017,11 +1487,13 @@ fn wrap_sealed(
  ) -> Arc<Mnt> {
      let raw_w = Arc::new(Lock::new("aeadloop-raw-w", raw_w));
      let raw_r = Arc::new(Lock::new("aeadloop-raw-r", raw_r));
@@ -727,7 +789,7 @@ index 8fe798a8..09db9722 100644
      ));
      let sealed_r: Box<dyn MntIo> = Box::new(SealedReadIo {
          inner: Arc::clone(&raw_r),
-@@ -1031,7 +1450,14 @@ fn wrap_sealed(
+@@ -1031,7 +1503,15 @@ fn wrap_sealed(
          inner: Arc::clone(&raw_w),
          sealed: Arc::clone(&sealed),
      });
@@ -737,13 +799,14 @@ index 8fe798a8..09db9722 100644
 +        sealed_w,
 +        msize,
 +        Some(sealed.clone()),
-+        Some(sealed),
++        Some(sealed.clone()),
 +        Some(volatility),
++        Some(sealed),
 +    ))
  }
  
  /// gate-only loopback and the two-VM mesh dialer (`port/src/mesh.rs`).
-@@ -1106,10 +1532,17 @@ fn rread_data(frame: &[u8]) -> Result<Vec<u8>> {
+@@ -1106,10 +1586,17 @@ fn rread_data(frame: &[u8]) -> Result<Vec<u8>> {
  /// handshake, the sealed adapters, and the mounted `DEV_MNT` root chan.
  fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopback> {
      let link = Arc::new(LoopLink::new());
@@ -762,7 +825,7 @@ index 8fe798a8..09db9722 100644
      ));
  
      let io_r: alloc::boxed::Box<dyn MntIo> = alloc::boxed::Box::new(LoopMntIo {
-@@ -1123,7 +1556,7 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
+@@ -1123,7 +1610,7 @@ fn build_with(secret: Key, table: Arc<FidTable>, client_id: u32) -> Result<Loopb
  
      let mnt = finish_mount(io_r, io_w, 0, secret)?;
      let root = crate::devmnt::attach(&mnt, b"")?;
@@ -771,7 +834,7 @@ index 8fe798a8..09db9722 100644
  }
  
  /// Build the loopback when (and only when) the boot switch is active.
-@@ -1300,6 +1733,199 @@ mod tests {
+@@ -1300,6 +1787,229 @@ mod tests {
          reset_global();
      }
  
@@ -884,6 +947,36 @@ index 8fe798a8..09db9722 100644
 +        }
 +        assert_eq!(got, full, "no page was duplicated or lost across the resume");
 +        drop(root);
++        reset_global();
++    }
++
++    #[test]
++    fn aead_loop_client_replays_treclaim_and_keeps_the_open_fid() {
++        let _g = global_guard();
++        reset_global();
++        let mut table = FidTable::synthetic(domain_key(), 1);
++        let old = table
++            .alloc(CLIENT_ID, entry(99, ROOT_PATH + 1, 0))
++            .expect("an old-epoch handle for data0");
++        table.set_epoch(2);
++        let table = Arc::new(table);
++        let loopback = build_with(test_secret(), Arc::clone(&table), CLIENT_ID)
++            .expect("the restarted loopback mounts");
++        let mnt = loopback.root.mnt.clone().expect("the root is a mounted chan");
++        let root_fid = **loopback.root.mnt_fid.as_ref().expect("the root carries a fid");
++        let (file_fid, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
++        let token = table.reclaim_token(&old);
++        mnt.set_sealed_handle_for_test(file_fid, old.to_wire(), token);
++
++        let fresh = mnt.reclaim(file_fid, 2).expect("the client replays Treclaim");
++        assert_eq!(
++            mnt.sealed_handle_for_test(file_fid),
++            Some(fresh),
++            "the client adopts the new-epoch handle"
++        );
++        let got = mnt.read(file_fid, 0, 5).expect("the reclaimed fid reads");
++        assert_eq!(got, expected_file(0)[..5], "the open fid still names data0");
++        drop(loopback);
 +        reset_global();
 +    }
 +
@@ -1579,7 +1672,7 @@ index 08468e7d..b6ed4e0d 100644
 +    assert_eq!(e, "connection timed out", "pin (deadline): the donor's Etimedout text");
 +}
 diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
-index 3d51735d..7c7769dd 100644
+index 3d51735d..7cf93c15 100644
 --- a/port/src/devmnt.rs
 +++ b/port/src/devmnt.rs
 @@ -76,12 +76,21 @@
@@ -1614,7 +1707,7 @@ index 3d51735d..7c7769dd 100644
  const TATTACH: u8 = 104;
  const RATTACH: u8 = 105;
  const RERROR: u8 = 107;
-@@ -114,6 +124,12 @@ const TREMOVE: u8 = 122;
+@@ -114,6 +124,13 @@ const TREMOVE: u8 = 122;
  const RREMOVE: u8 = 123;
  const TSTAT: u8 = 124;
  const RSTAT: u8 = 125;
@@ -1624,10 +1717,11 @@ index 3d51735d..7c7769dd 100644
 +const TLEASE_REVOKE: u8 = 134;
 +const TRECLAIM: u8 = 136;
 +const RLEASE_ACK: u8 = 135;
++const RRECLAIM: u8 = 137;
  
  /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
  pub const NOTAG: u16 = 0xFFFF;
-@@ -166,6 +182,73 @@ fn tmsg(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+@@ -166,6 +183,73 @@ fn tmsg(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
      v
  }
  
@@ -1701,7 +1795,7 @@ index 3d51735d..7c7769dd 100644
  /// A checked little-endian cursor for parsing R-messages (the mini
  /// convM2S): every field read is bounds-checked, and `done` requires the
  /// message to be consumed EXACTLY (the donor's `l != n` check) — trailing
-@@ -256,6 +339,13 @@ pub trait MntIo {
+@@ -256,6 +340,13 @@ pub trait MntIo {
      fn write_msg(&mut self, buf: &[u8]) -> Result<u64>;
      /// Read available bytes (blocks on empty); 0 = EOF (the peer hung up).
      fn read_some(&mut self, buf: &mut [u8]) -> Result<u64>;
@@ -1715,7 +1809,7 @@ index 3d51735d..7c7769dd 100644
      /// Release the transport's kernel reference (the session-teardown
      /// half, the donor mntdec's cclose of m->c): the SESSION's Drop
      /// calls this so a dying session's connection chans dispatch their
-@@ -291,6 +381,13 @@ impl MntIo for ChanIo {
+@@ -291,6 +382,13 @@ impl MntIo for ChanIo {
              _ => Err("devmnt: fd is not a 9P-capable connection"),
          }
      }
@@ -1729,7 +1823,7 @@ index 3d51735d..7c7769dd 100644
      fn close_chan(&mut self) {
          crate::namec::close_chan(&self.chan);
      }
-@@ -342,6 +439,120 @@ struct MntAlloc {
+@@ -342,6 +440,133 @@ struct MntAlloc {
      next_tag: u16,
  }
  
@@ -1847,10 +1941,23 @@ index 3d51735d..7c7769dd 100644
 +    fn credit(&self, stream_id: u32) -> Option<u32>;
 +}
 +
++/// The sealed adapter's handle/token view: the 8-byte server handle a fid
++/// names and the 32-byte reclaim token the server issued for it.
++pub trait SealedHandles: Send + Sync {
++    /// The server handle for `fid`.
++    fn handle(&self, fid: u32) -> Option<[u8; 8]>;
++    /// The reclaim token for `fid`.
++    fn token(&self, fid: u32) -> Option<[u8; 32]>;
++    /// Adopt the new-epoch handle after a reclaim.
++    fn set_handle(&self, fid: u32, handle: [u8; 8]);
++    /// Record the reclaim token the server issued for the fid.
++    fn set_token(&self, fid: u32, token: [u8; 32]);
++}
++
  /// A 9P client session (the donor's `Mnt`): one connection's
  /// negotiated state plus the fid/tag allocators and the tag-mux
  /// registry.  Shared by every chan in the mounted tree (and by the
-@@ -376,6 +587,30 @@ pub struct Mnt {
+@@ -376,6 +601,32 @@ pub struct Mnt {
      /// eqchanddq) unique per mounted tree even when two servers hand out
      /// colliding qids (19-10 Leg-1's identity keying).
      id: u32,
@@ -1862,6 +1969,8 @@ index 3d51735d..7c7769dd 100644
 +    tx: Lock<TxQueues>,
 +    /// The sealed adapter's volatility view (None for a plain mount).
 +    volatility: Option<Arc<Volatility>>,
++    /// The sealed adapter's handle/token view (None for a plain mount).
++    sealed_handles: Option<Arc<dyn SealedHandles>>,
 +    /// The read deadline in milliseconds (`0` = block forever).
 +    read_timeout: AtomicU64,
 +}
@@ -1881,7 +1990,7 @@ index 3d51735d..7c7769dd 100644
  }
  
  /// The mount-session id sequence — 9k's mntalloc.id.
-@@ -505,16 +740,48 @@ impl Mnt {
+@@ -505,16 +756,48 @@ impl Mnt {
      /// anyway; this keeps ssl/TCP writes from interleaving record
      /// bodies).
      fn send(&self, msg: &[u8]) -> Result<()> {
@@ -1932,7 +2041,7 @@ index 3d51735d..7c7769dd 100644
          }
      }
  
-@@ -526,11 +793,11 @@ impl Mnt {
+@@ -526,11 +809,11 @@ impl Mnt {
      /// header and the body would let a second reader mis-frame the
      /// stream: the first rework attempt's boot race, eliminated
      /// structurally).
@@ -1946,7 +2055,7 @@ index 3d51735d..7c7769dd 100644
              if n == 0 {
                  return Err("devmnt: eof waiting for a reply");
              }
-@@ -553,7 +820,7 @@ impl Mnt {
+@@ -553,7 +836,7 @@ impl Mnt {
          let mut body = alloc::vec![0u8; size - 4];
          let mut gotb = 0usize;
          while gotb < body.len() {
@@ -1955,7 +2064,7 @@ index 3d51735d..7c7769dd 100644
              if n == 0 {
                  return Err("devmnt: eof mid-message");
              }
-@@ -616,7 +883,7 @@ impl Mnt {
+@@ -616,7 +899,7 @@ impl Mnt {
              if let Some(r) = mine.take() {
                  return Ok(r);
              }
@@ -1964,7 +2073,7 @@ index 3d51735d..7c7769dd 100644
              let rtag = u16::from_le_bytes(msg[5..7].try_into().unwrap());
              if !self.route(msg, rtag) {
                  // The donor mountmux's drop arm (route's doc): a reply
-@@ -708,10 +975,60 @@ impl Mnt {
+@@ -708,10 +991,60 @@ impl Mnt {
          }
      }
  
@@ -2025,7 +2134,7 @@ index 3d51735d..7c7769dd 100644
          let slot = Arc::new(MntSlot::new(expect_tag));
          {
              let node = LockNode::new();
-@@ -789,6 +1106,11 @@ impl Mnt {
+@@ -789,6 +1122,12 @@ impl Mnt {
                  *g += 1;
                  id
              },
@@ -2033,11 +2142,12 @@ index 3d51735d..7c7769dd 100644
 +            stream_credit: None,
 +            tx: Lock::new("mnt-tx", TxQueues::new()),
 +            volatility: None,
++            sealed_handles: None,
 +            read_timeout: AtomicU64::new(0),
          }
      }
  
-@@ -797,6 +1119,35 @@ impl Mnt {
+@@ -797,6 +1136,76 @@ impl Mnt {
          self.msize
      }
  
@@ -2070,28 +2180,71 @@ index 3d51735d..7c7769dd 100644
 +        self.read_timeout.load(Ordering::Relaxed)
 +    }
 +
++    /// Replay one `Treclaim` for `fid` and adopt the server's new-epoch
++    /// handle.  The token is the one the server issued on the fid's
++    /// `Rattach`/`Rwalk` (`EXT_CAP_TOKEN`).
++    pub fn reclaim(&self, fid: u32, target_epoch: u16) -> Result<[u8; 8]> {
++        let handles = self.sealed_handles.as_ref().ok_or("devmnt: reclaim on a plain mount")?;
++        let old_handle = handles.handle(fid).ok_or("devmnt: reclaim of an unknown fid")?;
++        let token = handles.token(fid).ok_or("devmnt: no reclaim token for the fid")?;
++        let tag = self.alloc_tag();
++        let mut body = Vec::with_capacity(42);
++        body.extend_from_slice(&old_handle);
++        pw16(&mut body, target_epoch);
++        body.extend_from_slice(&token);
++        let msg = tmsg(TRECLAIM, tag, &body);
++        let reply = self.rpc(&msg, RRECLAIM, tag)?;
++        let mut cur = RepCur::new(&reply[7..]);
++        let new_handle = cur.bytes(8)?.try_into().expect("8 bytes");
++        let status = cur.u16()?;
++        cur.done()?;
++        if status != 0 {
++            return Err("devmnt: the server refused the reclaim");
++        }
++        handles.set_handle(fid, new_handle);
++        Ok(new_handle)
++    }
++
++    /// Test seam: install the handle/token the sealed adapter holds for
++    /// `fid` (the live reclaim pin starts from an old-epoch handle).
++    #[doc(hidden)]
++    pub fn set_sealed_handle_for_test(&self, fid: u32, handle: [u8; 8], token: [u8; 32]) {
++        if let Some(handles) = &self.sealed_handles {
++            handles.set_handle(fid, handle);
++            handles.set_token(fid, token);
++        }
++    }
++
++    /// Test seam: the handle the sealed adapter currently holds for `fid`.
++    #[doc(hidden)]
++    pub fn sealed_handle_for_test(&self, fid: u32) -> Option<[u8; 8]> {
++        self.sealed_handles.as_ref()?.handle(fid)
++    }
++
      /// Pop the oldest server-pushed callback, if any.
      pub fn take_callback(&self) -> Option<Vec<u8>> {
          let node = LockNode::new();
-@@ -824,6 +1175,8 @@ impl Mnt {
+@@ -824,6 +1233,9 @@ impl Mnt {
          io_w: alloc::boxed::Box<dyn MntIo>,
          msize: u32,
          rekey: Option<Arc<dyn RekeyPump>>,
 +        stream_credit: Option<Arc<dyn StreamCredit>>,
 +        volatility: Option<Arc<Volatility>>,
++        sealed_handles: Option<Arc<dyn SealedHandles>>,
      ) -> Mnt {
          let mut mnt = Self::plain_session(
              MntIoBox(io_r),
-@@ -832,6 +1185,8 @@ impl Mnt {
+@@ -832,6 +1244,9 @@ impl Mnt {
              crate::chan::VERSION_AEAD.to_vec(),
          );
          mnt.rekey = rekey;
 +        mnt.stream_credit = stream_credit;
 +        mnt.volatility = volatility;
++        mnt.sealed_handles = sealed_handles;
          mnt
      }
  
-@@ -878,7 +1233,7 @@ impl Mnt {
+@@ -878,7 +1293,7 @@ impl Mnt {
          if w != tversion.len() {
              return Err("devmnt: short write on the 9P connection");
          }
@@ -2100,7 +2253,7 @@ index 3d51735d..7c7769dd 100644
          Self::check_reply(&rversion, RVERSION, NOTAG)?;
          let (msize, version) = {
              let mut cur = RepCur::new(&rversion[7..]);
-@@ -1035,6 +1390,9 @@ impl Mnt {
+@@ -1035,6 +1450,9 @@ impl Mnt {
          // writes mid-message).
          let cap = rpc_data_cap(self.msize) as u32;
          let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
@@ -2110,7 +2263,7 @@ index 3d51735d..7c7769dd 100644
          Ok((qid, iounit))
      }
  
-@@ -1043,6 +1401,11 @@ impl Mnt {
+@@ -1043,6 +1461,11 @@ impl Mnt {
      /// exactly cover the message body (convM2S's exact-size check) and is
      /// clamped to the request (the donor's silent clamp).
      pub fn read(&self, fid: u32, off: u64, count: u32) -> Result<Vec<u8>> {
@@ -2122,7 +2275,7 @@ index 3d51735d..7c7769dd 100644
          let tag = self.alloc_tag();
          let mut body = Vec::new();
          pw32(&mut body, fid);
-@@ -1059,7 +1422,11 @@ impl Mnt {
+@@ -1059,7 +1482,11 @@ impl Mnt {
          let keep = rcount.min(count as usize);
          let data = cur.bytes(rcount)?.to_vec();
          cur.done()?;
@@ -2135,7 +2288,7 @@ index 3d51735d..7c7769dd 100644
      }
  
      /// One Twrite RPC (donor mntrdwr's write inner loop): count is clamped
-@@ -1077,9 +1444,199 @@ impl Mnt {
+@@ -1077,9 +1504,199 @@ impl Mnt {
          let mut cur = RepCur::new(&reply[7..]);
          let count = cur.u32()?;
          cur.done()?;
@@ -2335,7 +2488,7 @@ index 3d51735d..7c7769dd 100644
      /// One Tcreate RPC (donor mntcreate): the perm is the FULL 32-bit
      /// word (DMDIR and friends ride the high bits — keyfs's DMDIR
      /// creates are the measured caller, 15-03); the mode byte is the
-@@ -1411,14 +1968,16 @@ pub fn register_session_poller(poll: fn(u64)) -> bool {
+@@ -1411,14 +2028,16 @@ pub fn register_session_poller(poll: fn(u64)) -> bool {
      true
  }
  
@@ -2354,7 +2507,7 @@ index 3d51735d..7c7769dd 100644
  }
  
  /// sys_mount's attach (donor mntattach via bindmount): attach the session's
-@@ -1753,6 +2312,157 @@ mod push_tests {
+@@ -1753,6 +2372,157 @@ mod push_tests {
          )
      }
  
