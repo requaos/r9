@@ -44,9 +44,7 @@ use std::io;
 
 use r9_cmdlib::quote_rc_bytes;
 
-use crate::ast::{
-    Ast, PipeDir, Redir, RedirKind, SubscriptRange, WordExpr, deglob,
-};
+use crate::ast::{Ast, PipeDir, Redir, RedirKind, SubscriptRange, WordExpr, deglob};
 use crate::lex::{Bytes, Hooks, LexError, Lexer, Source};
 use crate::token::{Keyword, Rtype, Token};
 
@@ -244,12 +242,25 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
     /// An error leaves the parser at the next line, as the donor's
     /// `yyerror` skips to the newline.
     pub fn line(&mut self) -> Result<Option<Vec<Ast>>, ParseError> {
-        todo!()
+        if matches!(self.tok()?, Token::End) {
+            return Ok(None);
+        }
+        match self.parse_line() {
+            Ok(cmds) => Ok(Some(cmds)),
+            Err(error) => {
+                self.recover();
+                Err(error)
+            }
+        }
     }
 
     /// Every line the source holds; stops at the first error.
     pub fn parse_all(&mut self) -> Result<Vec<Vec<Ast>>, ParseError> {
-        todo!()
+        let mut lines = Vec::new();
+        while let Some(cmds) = self.line()? {
+            lines.push(cmds);
+        }
+        Ok(lines)
     }
 
     /// The lexer, for a shell that sets the prompt, the echo or the
@@ -262,11 +273,659 @@ impl<S: Source, H: Hooks, D: HereSink> Parser<S, H, D> {
     pub fn into_lexer(self) -> Lexer<S, H> {
         self.lexer
     }
-}
 
-impl<S: Source, H: Hooks, D: HereSink> fmt::Debug for Parser<S, H, D> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Parser").field("look", &self.look).field("depth", &self.depth).finish()
+    fn parse_line(&mut self) -> Result<Vec<Ast>, ParseError> {
+        let cmds = self.cmds(false)?;
+        match self.tok()? {
+            Token::Newline => {
+                self.bump()?;
+            }
+            Token::End => return Err(self.positional("missing newline at end of line")),
+            _ => return Err(self.error("syntax error")),
+        }
+        let line = self.lexer.line();
+        let Self { heres, lexer, .. } = self;
+        heres.fill(lexer).map_err(|error| ParseError::Io { line, error })?;
+        if let Some(last) = after_line(self.last_if, &cmds) {
+            self.last_if = last;
+        }
+        Ok(cmds)
+    }
+
+    fn fetch(&mut self) -> Result<(), ParseError> {
+        if self.look.is_some() {
+            return Ok(());
+        }
+        match self.lexer.next() {
+            Ok(token) => {
+                self.look = Some(token);
+                Ok(())
+            }
+            Err(LexError::Io(error)) => Err(ParseError::Io { line: self.lexer.line(), error }),
+            Err(error) => Err(ParseError::Syntax {
+                line: self.lexer.line(),
+                token: None,
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    fn tok(&mut self) -> Result<Token, ParseError> {
+        self.fetch()?;
+        Ok(self.look.clone().expect("fetch fills the lookahead"))
+    }
+
+    fn bump(&mut self) -> Result<Token, ParseError> {
+        let token = self.tok()?;
+        self.look = None;
+        Ok(token)
+    }
+
+    /// A syntax error at the lookahead token (`subr.c:37-38` prints the
+    /// token unless it is a newline or there is none).
+    fn error(&mut self, message: &str) -> ParseError {
+        let line = self.lexer.line();
+        let token = match self.tok() {
+            Ok(Token::Newline) | Ok(Token::End) => None,
+            Ok(token) => spelling(&token),
+            Err(error) => return error,
+        };
+        ParseError::Syntax { line, token, message: message.to_string() }
+    }
+
+    /// A positional error: the donor's `yyerror` calls made after the line
+    /// is read print no token (`subr.c:37`, `tok` holds the newline).
+    fn positional(&self, message: &str) -> ParseError {
+        ParseError::Syntax { line: self.lexer.line(), token: None, message: message.to_string() }
+    }
+
+    /// The donor's `yyerror` tail: read to the end of the line and carry on
+    /// (`subr.c:43`).
+    fn recover(&mut self) {
+        self.depth = 0;
+        loop {
+            match self.tok() {
+                Ok(Token::Newline) => {
+                    self.look = None;
+                    break;
+                }
+                Ok(Token::End) | Err(_) => break,
+                Ok(_) => self.look = None,
+            }
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > YYMAXDEPTH {
+            return Err(self.positional("yacc stack overflow"));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        self.enter()?;
+        let result = parse(self);
+        self.leave();
+        result
+    }
+
+    /// `line: cmd | cmdsa line` and `body: cmd | cmdsan body`
+    /// (`syn.y:26-33`): `;` and `&` separate commands, `&` marks the
+    /// preceding one async, and inside a brace or paren a newline does too.
+    fn cmds(&mut self, newlines: bool) -> Result<Vec<Ast>, ParseError> {
+        let mut cmds = Vec::new();
+        loop {
+            let command = self.cmd()?;
+            if matches!(self.tok()?, Token::Amp) {
+                self.bump()?;
+                let command = if matches!(command, Ast::Empty) {
+                    command
+                } else {
+                    Ast::Async(Box::new(command))
+                };
+                if !matches!(command, Ast::Empty) {
+                    self.last_if = after_cmd(self.last_if, &command);
+                    cmds.push(command);
+                }
+                // `cmdsa: cmd '&'` then a fresh `line`: the next command
+                // follows the `&` with no further separator.
+                continue;
+            }
+            if !matches!(command, Ast::Empty) {
+                self.last_if = after_cmd(self.last_if, &command);
+                cmds.push(command);
+            }
+            match self.tok()? {
+                Token::Semi => {
+                    self.bump()?;
+                }
+                Token::Newline if newlines => {
+                    self.bump()?;
+                }
+                _ => break,
+            }
+        }
+        Ok(cmds)
+    }
+
+    /// `cmd: cmd ANDAND cmd | cmd OROR cmd` (`syn.y:64-65`), left-associative.
+    fn cmd(&mut self) -> Result<Ast, ParseError> {
+        let mut left = self.cmd2()?;
+        loop {
+            match self.tok()? {
+                Token::AndAnd => {
+                    self.bump()?;
+                    let right = self.cmd2()?;
+                    left = Ast::And { left: Box::new(left), right: Box::new(right) };
+                }
+                Token::OrOr => {
+                    self.bump()?;
+                    let right = self.cmd2()?;
+                    left = Ast::Or { left: Box::new(left), right: Box::new(right) };
+                }
+                _ => break,
+            }
+        }
+        if !matches!(left, Ast::Empty) {
+            self.last_if = after_cmd(self.last_if, &left);
+        }
+        Ok(left)
+    }
+
+    /// `cmd: cmd PIPE cmd` (`syn.y:66`), left-associative and the highest
+    /// binary level.
+    fn cmd2(&mut self) -> Result<Ast, ParseError> {
+        let mut left = self.cmd3()?;
+        loop {
+            match self.tok()? {
+                Token::Pipe { fd0, fd1 } => {
+                    self.bump()?;
+                    let right = self.cmd3()?;
+                    left = Ast::Pipe { left: Box::new(left), right: Box::new(right), fd0, fd1 };
+                }
+                _ => break,
+            }
+        }
+        if !matches!(left, Ast::Empty) {
+            self.last_if = after_cmd(self.last_if, &left);
+        }
+        Ok(left)
+    }
+
+    /// One command form (`syn.y:41-75`).  A token that starts no command is
+    /// the empty command (`cmd: /* empty */`), left for the caller.
+    fn cmd3(&mut self) -> Result<Ast, ParseError> {
+        let token = self.tok()?;
+        let command = match token {
+            Token::Semi | Token::Amp | Token::Newline => Ast::Empty,
+            Token::Keyword(Keyword::If) => self.if_cmd()?,
+            Token::Keyword(Keyword::While) => self.while_cmd()?,
+            Token::Keyword(Keyword::For) => self.for_cmd()?,
+            Token::Keyword(Keyword::Switch) => self.switch_cmd()?,
+            Token::Keyword(Keyword::Twiddle) => self.twiddle_cmd()?,
+            Token::Keyword(Keyword::Bang) => {
+                self.bump()?;
+                let body = self.nested(|parser| parser.cmd2())?;
+                Ast::Not(Box::new(body))
+            }
+            Token::Keyword(Keyword::At) => {
+                self.bump()?;
+                let body = self.nested(|parser| parser.cmd2())?;
+                Ast::Subshell(Box::new(body))
+            }
+            Token::Keyword(Keyword::Fn) => self.fn_cmd()?,
+            Token::LBrace => {
+                let brace = self.brace()?;
+                let epilog = self.epilog()?;
+                wrap_epilog(brace, epilog)
+            }
+            Token::Redir { .. } | Token::Dup { .. } => self.redir_cmd()?,
+            _ if starts_first(&token) => self.first_cmd()?,
+            _ => Ast::Empty,
+        };
+        if !matches!(command, Ast::Empty) {
+            self.last_if = after_cmd(self.last_if, &command);
+        }
+        Ok(command)
+    }
+
+    /// `IF paren {skipnl();} cmd` and `IF NOT {skipnl();} cmd`
+    /// (`syn.y:43-45`).  `if not` is legal only after an `if (...)` was
+    /// compiled (`code.c:204-210`).
+    fn if_cmd(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        if matches!(self.tok()?, Token::Keyword(Keyword::Not)) {
+            self.bump()?;
+            if !self.last_if {
+                return Err(self.positional("`if not' does not follow `if(...)'"));
+            }
+            self.skip_newlines()?;
+            let body = self.nested(|parser| parser.cmd())?;
+            return Ok(Ast::If { negated: true, cond: None, body: Box::new(body) });
+        }
+        if !matches!(self.tok()?, Token::LParen) {
+            return Err(self.error("syntax error"));
+        }
+        let cond = self.paren()?;
+        self.last_if = false;
+        self.skip_newlines()?;
+        let body = self.nested(|parser| parser.cmd())?;
+        Ok(Ast::If { negated: false, cond: Some(Box::new(cond)), body: Box::new(body) })
+    }
+
+    /// `WHILE paren {skipnl();} cmd` (`syn.y:58-59`).
+    fn while_cmd(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        if !matches!(self.tok()?, Token::LParen) {
+            return Err(self.error("syntax error"));
+        }
+        let cond = self.paren()?;
+        self.last_if = false;
+        self.skip_newlines()?;
+        let body = self.nested(|parser| parser.cmd())?;
+        Ok(Ast::While { cond: Box::new(cond), body: Box::new(body) })
+    }
+
+    /// `FOR '(' word [IN words] ')' {skipnl();} cmd` (`syn.y:46-57`).
+    /// `in` with no words is `Some(vec![])`; no `in` is the implicit `$*`.
+    fn for_cmd(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        if !matches!(self.tok()?, Token::LParen) {
+            return Err(self.error("syntax error"));
+        }
+        self.bump()?;
+        let name = self.word()?;
+        let in_words = match self.tok()? {
+            Token::Keyword(Keyword::In) => {
+                self.bump()?;
+                let words = self.words()?;
+                if !matches!(self.tok()?, Token::RParen) {
+                    return Err(self.error("syntax error"));
+                }
+                self.bump()?;
+                Some(words)
+            }
+            Token::RParen => {
+                self.bump()?;
+                None
+            }
+            _ => return Err(self.error("syntax error")),
+        };
+        self.last_if = false;
+        self.skip_newlines()?;
+        let body = self.nested(|parser| parser.cmd())?;
+        Ok(Ast::For { name, in_words, body: Box::new(body) })
+    }
+
+    /// `SWITCH word {skipnl();} brace` (`syn.y:60-61`); the body's
+    /// commands are grouped by their `case` lines (`code.c:417-466`).
+    fn switch_cmd(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        let subject = self.word()?;
+        self.skip_newlines()?;
+        if !matches!(self.tok()?, Token::LBrace) {
+            return Err(self.error("syntax error"));
+        }
+        let Ast::Brace(body) = self.brace()? else { unreachable!("brace answers a Brace") };
+        let cases = self.switch_cases(body)?;
+        Ok(Ast::Switch { subject, cases })
+    }
+
+    fn switch_cases(
+        &mut self,
+        body: Vec<Ast>,
+    ) -> Result<Vec<(Vec<WordExpr>, Vec<Ast>)>, ParseError> {
+        let mut cases: Vec<(Vec<WordExpr>, Vec<Ast>)> = Vec::new();
+        for command in body {
+            if let Ast::Simple { words, .. } = &command
+                && matches!(words.first(), Some(WordExpr::Literal(bytes)) if bytes.as_slice() == b"case")
+            {
+                cases.push((words[1..].to_vec(), Vec::new()));
+            } else if let Some((_, statements)) = cases.last_mut() {
+                statements.push(command);
+            } else {
+                return Err(self.positional("case missing in switch"));
+            }
+        }
+        if cases.is_empty() {
+            return Err(self.positional("case missing in switch"));
+        }
+        Ok(cases)
+    }
+
+    /// `FN words [brace]` (`syn.y:71-72`); no brace is `Xdelfn`
+    /// (`code.c:181-195`), and several words define every name (`Xfn`).
+    fn fn_cmd(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        let mut words = self.words()?;
+        let name =
+            if words.len() == 1 { words.pop().expect("one word") } else { WordExpr::List(words) };
+        let body =
+            if matches!(self.tok()?, Token::LBrace) { Some(Box::new(self.brace()?)) } else { None };
+        Ok(Ast::Fn { name, body })
+    }
+
+    /// `TWIDDLE word words` (`syn.y:63`).
+    fn twiddle_cmd(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        let subject = self.word()?;
+        let patterns = self.words()?;
+        Ok(Ast::Match { subject, patterns })
+    }
+
+    /// `redir: REDIR word | DUP` (`syn.y:39-40`), as a prefix command:
+    /// `redir cmd %prec BANG` (`syn.y:67`) takes the pipe level as its
+    /// operand.  A `REDIR` followed by `{` is a pipe-fd word instead
+    /// (`comword: REDIR brace`, `syn.y:89`).
+    fn redir_cmd(&mut self) -> Result<Ast, ParseError> {
+        let token = self.bump()?;
+        if matches!(token, Token::Redir { .. }) && matches!(self.tok()?, Token::LBrace) {
+            let word = self.pipefd_word(token)?;
+            let simple = Ast::Simple { words: vec![word], redirs: Vec::new() };
+            return self.simple_tail(simple);
+        }
+        let redir = self.redir(token)?;
+        let body = self.cmd2()?;
+        Ok(Ast::Redir { redir, body: Box::new(body) })
+    }
+
+    fn redir(&mut self, token: Token) -> Result<Redir, ParseError> {
+        match token {
+            Token::Dup { rtype, fd0, fd1 } => Ok(Redir {
+                kind: RedirKind::Dup { from: fd1 as i32, close: rtype == Rtype::Close },
+                fd0,
+                fd1,
+                target: None,
+            }),
+            Token::Redir { rtype, fd0, fd1 } => {
+                let target = self.word()?;
+                let kind = match rtype {
+                    Rtype::Write => RedirKind::Write,
+                    Rtype::Append => RedirKind::Append,
+                    Rtype::Read => RedirKind::Read,
+                    Rtype::Rdwr => RedirKind::ReadWrite,
+                    Rtype::Here => {
+                        let quoted = match &target {
+                            WordExpr::Literal(_) => false,
+                            WordExpr::Quoted(_) => true,
+                            _ => return Err(self.positional("Bad here tag")),
+                        };
+                        let handle = self.heres.reserve(&target, quoted);
+                        RedirKind::Here { quoted, handle }
+                    }
+                    Rtype::DupFd | Rtype::Close => unreachable!("a Dup token"),
+                };
+                Ok(Redir { kind, fd0, fd1, target: Some(target) })
+            }
+            _ => unreachable!("a REDIR or DUP token"),
+        }
+    }
+
+    /// `<{cmd}` / `>{cmd}`: the lexer's redirection token retyped as a word
+    /// (`syn.y:89`, `code.c:310-321`).  The donor reads only `READ` as the
+    /// reading side (`havefork.c:167`), so any other arrow writes.
+    fn pipefd_word(&mut self, token: Token) -> Result<WordExpr, ParseError> {
+        let dir = match token {
+            Token::Redir { rtype: Rtype::Read, .. } => PipeDir::Read,
+            Token::Redir { .. } => PipeDir::Write,
+            _ => unreachable!("a REDIR token"),
+        };
+        let body = self.brace()?;
+        Ok(WordExpr::PipeFd { dir, body: Box::new(body) })
+    }
+
+    /// `brace: '{' body '}'` (`syn.y:34`).
+    fn brace(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        let body = self.nested(|parser| parser.cmds(true))?;
+        if !matches!(self.tok()?, Token::RBrace) {
+            return Err(self.error("syntax error"));
+        }
+        self.bump()?;
+        Ok(Ast::Brace(body))
+    }
+
+    /// `paren: '(' body ')'` (`syn.y:35`).
+    fn paren(&mut self) -> Result<Ast, ParseError> {
+        self.bump()?;
+        let body = self.nested(|parser| parser.cmds(true))?;
+        if !matches!(self.tok()?, Token::RParen) {
+            return Err(self.error("syntax error"));
+        }
+        self.bump()?;
+        Ok(Ast::Paren(body))
+    }
+
+    /// `'(' words ')'` (`syn.y:88`).
+    fn word_list(&mut self) -> Result<Vec<WordExpr>, ParseError> {
+        self.bump()?;
+        let words = self.nested(|parser| parser.words())?;
+        if !matches!(self.tok()?, Token::RParen) {
+            return Err(self.error("syntax error"));
+        }
+        self.bump()?;
+        Ok(words)
+    }
+
+    /// `words: [words word]` (`syn.y:91`).
+    fn words(&mut self) -> Result<Vec<WordExpr>, ParseError> {
+        let mut words = Vec::new();
+        loop {
+            if let Token::Redir { .. } = self.tok()? {
+                let token = self.bump()?;
+                if matches!(self.tok()?, Token::LBrace) {
+                    words.push(self.pipefd_word(token)?);
+                    continue;
+                }
+                return Err(self.error("syntax error"));
+            }
+            if !starts_word(&self.tok()?) {
+                break;
+            }
+            words.push(self.word()?);
+        }
+        Ok(words)
+    }
+
+    /// `word: word1 | word '^' word1` (`syn.y:76-80`); the lexer inserts
+    /// the free caret, so every `^` token joins.
+    fn word(&mut self) -> Result<WordExpr, ParseError> {
+        let mut parts = vec![self.word1()?];
+        while matches!(self.tok()?, Token::Caret) {
+            self.bump()?;
+            parts.push(self.word1()?);
+        }
+        Ok(if parts.len() == 1 { parts.pop().expect("one part") } else { WordExpr::Concat(parts) })
+    }
+
+    /// `comword` (`syn.y:81-89`): one word form.
+    fn word1(&mut self) -> Result<WordExpr, ParseError> {
+        let token = self.tok()?;
+        match token {
+            Token::Word(bytes) => {
+                self.bump()?;
+                Ok(WordExpr::Literal(bytes))
+            }
+            Token::Quoted(bytes) => {
+                self.bump()?;
+                Ok(WordExpr::Quoted(bytes))
+            }
+            Token::Keyword(keyword) => {
+                self.bump()?;
+                Ok(WordExpr::Literal(keyword.name().as_bytes().to_vec()))
+            }
+            Token::Dollar => {
+                self.bump()?;
+                let name = self.nested(|parser| parser.word1())?;
+                if matches!(self.tok()?, Token::Sub) {
+                    self.bump()?;
+                    self.subscript(name)
+                } else {
+                    Ok(fold_name(name, NameKind::Var))
+                }
+            }
+            Token::Count => {
+                self.bump()?;
+                let name = self.nested(|parser| parser.word1())?;
+                Ok(fold_name(name, NameKind::Count))
+            }
+            Token::DQuote => {
+                self.bump()?;
+                let name = self.nested(|parser| parser.word1())?;
+                Ok(fold_name(name, NameKind::QJoin))
+            }
+            Token::Backquote => {
+                self.bump()?;
+                self.backquote()
+            }
+            Token::LParen => self.word_list().map(WordExpr::List),
+            Token::Redir { .. } => {
+                self.bump()?;
+                if !matches!(self.tok()?, Token::LBrace) {
+                    return Err(self.error("syntax error"));
+                }
+                self.pipefd_word(token)
+            }
+            _ => Err(self.error("syntax error")),
+        }
+    }
+
+    /// `` '`' brace `` and `` '`' word brace `` (`syn.y:86-87`).
+    fn backquote(&mut self) -> Result<WordExpr, ParseError> {
+        let split = if matches!(self.tok()?, Token::LBrace) {
+            None
+        } else {
+            let word = self.word()?;
+            Some(match word {
+                WordExpr::Literal(bytes) => deglob(&bytes),
+                WordExpr::Quoted(bytes) => bytes,
+                _ => return Err(self.error("syntax error")),
+            })
+        };
+        if !matches!(self.tok()?, Token::LBrace) {
+            return Err(self.error("syntax error"));
+        }
+        let body = self.brace()?;
+        Ok(WordExpr::Backquote { split, body: Box::new(body) })
+    }
+
+    /// `'$' word SUB words ')'` (`syn.y:82`): a static `$name(m-n)`
+    /// (`SubscriptRange`) when every range word is a literal the donor
+    /// would read as a number, and the words themselves when one is an
+    /// expression the donor expands at run time (`$x($1)`).
+    fn subscript(&mut self, name: WordExpr) -> Result<WordExpr, ParseError> {
+        let words = self.subscript_words()?;
+        let mut ranges = Vec::new();
+        for word in &words {
+            match static_range(word) {
+                Some(range) => ranges.push(range),
+                None => {
+                    return Ok(WordExpr::SubscriptWords { name: Box::new(name), words });
+                }
+            }
+        }
+        Ok(WordExpr::Subscript { name: Box::new(name), ranges })
+    }
+
+    fn subscript_words(&mut self) -> Result<Vec<WordExpr>, ParseError> {
+        let mut words = Vec::new();
+        loop {
+            if matches!(self.tok()?, Token::RParen) {
+                self.bump()?;
+                return Ok(words);
+            }
+            if !starts_word(&self.tok()?) {
+                return Err(self.error("syntax error"));
+            }
+            words.push(self.word()?);
+        }
+    }
+
+    /// `epilog: [redir epilog]` (`syn.y:37-38`): redirections after a
+    /// brace attach to it (`epimung`, `tree.c:90-99`).  A redirection needs
+    /// a word, so a following `{` is not one.
+    fn epilog(&mut self) -> Result<Vec<Redir>, ParseError> {
+        let mut redirs = Vec::new();
+        while matches!(self.tok()?, Token::Redir { .. } | Token::Dup { .. }) {
+            let token = self.bump()?;
+            if matches!(token, Token::Redir { .. }) && matches!(self.tok()?, Token::LBrace) {
+                return Err(self.error("syntax error"));
+            }
+            redirs.push(self.redir(token)?);
+        }
+        Ok(redirs)
+    }
+
+    /// `simple: first [word | redir]` (`syn.y:73-75`); a redirection's
+    /// `}`-opened pipe-fd form (`<{cmd}`) is a word, not a redirection.
+    fn simple_tail(&mut self, mut simple: Ast) -> Result<Ast, ParseError> {
+        loop {
+            match self.tok()? {
+                Token::Redir { .. } => {
+                    let token = self.bump()?;
+                    if matches!(self.tok()?, Token::LBrace) {
+                        let word = self.pipefd_word(token)?;
+                        if let Ast::Simple { words, .. } = &mut simple {
+                            words.push(word);
+                        }
+                    } else {
+                        let redir = self.redir(token)?;
+                        if let Ast::Simple { redirs, .. } = &mut simple {
+                            redirs.push(redir);
+                        }
+                    }
+                }
+                Token::Dup { .. } => {
+                    let token = self.bump()?;
+                    let redir = self.redir(token)?;
+                    if let Ast::Simple { redirs, .. } = &mut simple {
+                        redirs.push(redir);
+                    }
+                }
+                _ if starts_plain_word(&self.tok()?) => {
+                    let word = self.word()?;
+                    if let Ast::Simple { words, .. } = &mut simple {
+                        words.push(word);
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(simple)
+    }
+
+    /// `first [= word] [cmd]` and `simple` (`syn.y:67-68`, `73-77`):
+    /// a prefix assignment's command is the next element of a brace group,
+    /// because the AST has no sequence node between them.
+    fn first_cmd(&mut self) -> Result<Ast, ParseError> {
+        let first = self.word()?;
+        if matches!(self.tok()?, Token::Equals) {
+            self.bump()?;
+            let value = self.word()?;
+            let assign = Ast::Assign { name: first, value };
+            let body = self.cmd2()?;
+            if matches!(body, Ast::Empty) {
+                return Ok(assign);
+            }
+            return Ok(Ast::Brace(vec![assign, body]));
+        }
+        let simple = Ast::Simple { words: vec![first], redirs: Vec::new() };
+        self.simple_tail(simple)
+    }
+
+    fn skip_newlines(&mut self) -> Result<(), ParseError> {
+        while matches!(self.tok()?, Token::Newline) {
+            self.bump()?;
+        }
+        Ok(())
     }
 }
 
@@ -274,6 +933,199 @@ impl<S: Source, H: Hooks, D: HereSink> fmt::Debug for Parser<S, H, D> {
 /// evaluates.
 pub fn parse_bytes(script: &[u8]) -> Result<Vec<Vec<Ast>>, ParseError> {
     Parser::new(Bytes::new(script)).parse_all()
+}
+
+/// `code.c:391-394`'s `iflast` after one node: an `if (...)` leaves it
+/// set; a `NOT` leaves it set when its body is an `if (...)`; everything
+/// else clears it.
+fn after_cmd(current: bool, node: &Ast) -> bool {
+    match node {
+        Ast::If { negated: false, .. } => true,
+        Ast::If { negated: true, body, .. } => match &**body {
+            Ast::If { negated: false, .. } => true,
+            // `else if(c0)` with a null c0 leaves iflast as it was.
+            Ast::Empty => current,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `code.c:391-394`'s `iflast` after a whole line: the donor's tree is a
+/// right-nested `;`, so a line of several commands takes its leftmost
+/// command's type, and an empty line leaves the flag as it was.
+fn after_line(current: bool, cmds: &[Ast]) -> Option<bool> {
+    match cmds {
+        [] => None,
+        [one] => Some(after_cmd(current, one)),
+        [first, ..] => Some(matches!(first, Ast::If { negated: false, .. })),
+    }
+}
+
+fn starts_word(token: &Token) -> bool {
+    starts_plain_word(token) || matches!(token, Token::Redir { .. })
+}
+
+/// A token that can begin a `first` or a later `word` (`syn.y:76-89`),
+/// without the redirection form that only a pipe-fd word continues.
+fn starts_plain_word(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Word(_)
+            | Token::Quoted(_)
+            | Token::Keyword(_)
+            | Token::Dollar
+            | Token::Count
+            | Token::DQuote
+            | Token::Backquote
+            | Token::LParen
+    )
+}
+
+/// A token that can begin a `first` (`syn.y:76-77`): a keyword is a
+/// command, not a word, in that position.
+fn starts_first(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::Word(_)
+            | Token::Quoted(_)
+            | Token::Dollar
+            | Token::Count
+            | Token::DQuote
+            | Token::Backquote
+            | Token::LParen
+    )
+}
+
+/// The donor's `'$'`, `COUNT` and `'"'` productions take a word
+/// (`syn.y:81-84`); a literal or quoted operand folds to the donor's name
+/// bytes (`Xdol` deglobs it), anything else stays a word for `expand`.
+#[derive(Clone, Copy)]
+enum NameKind {
+    Var,
+    Count,
+    QJoin,
+}
+
+fn fold_name(word: WordExpr, kind: NameKind) -> WordExpr {
+    match word {
+        WordExpr::Literal(bytes) => fold_bytes(deglob(&bytes), kind),
+        WordExpr::Quoted(bytes) => fold_bytes(bytes, kind),
+        other => match kind {
+            NameKind::Var => WordExpr::VarOf(Box::new(other)),
+            NameKind::Count => WordExpr::CountOf(Box::new(other)),
+            NameKind::QJoin => WordExpr::QJoinOf(Box::new(other)),
+        },
+    }
+}
+
+fn fold_bytes(bytes: Vec<u8>, kind: NameKind) -> WordExpr {
+    match kind {
+        NameKind::Var => WordExpr::Var(bytes),
+        NameKind::Count => WordExpr::Count(bytes),
+        NameKind::QJoin => WordExpr::QJoin(bytes),
+    }
+}
+
+/// The donor's `subwords` reading of one range word (`exec.c:758-807`):
+/// digits, `digits-`, or `digits-digits`.  `None` when the word is not a
+/// literal the parser can read, or is not of that shape.
+fn static_range(word: &WordExpr) -> Option<SubscriptRange> {
+    let bytes = match word {
+        WordExpr::Literal(bytes) => deglob(bytes),
+        WordExpr::Quoted(bytes) => bytes.clone(),
+        _ => return None,
+    };
+    let text = std::str::from_utf8(&bytes).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let (from, to) = match text.split_once('-') {
+        Some((from, "")) if !from.is_empty() => (from, None),
+        Some((from, to)) if !from.is_empty() && !to.is_empty() => (from, Some(to)),
+        Some(_) => return None,
+        None => (text, Some(text)),
+    };
+    let from = from.parse::<usize>().ok()?;
+    let to = match to {
+        None => None,
+        Some(to) => Some(to.parse::<usize>().ok()?),
+    };
+    Some(SubscriptRange { from, to })
+}
+
+fn wrap_epilog(brace: Ast, epilog: Vec<Redir>) -> Ast {
+    let mut node = brace;
+    for redir in epilog.into_iter().rev() {
+        node = Ast::Redir { redir, body: Box::new(node) };
+    }
+    node
+}
+
+/// The text the donor's `%q`-quoted `tok` holds for a token, as far as a
+/// diagnostic needs it.
+fn spelling(token: &Token) -> Option<Vec<u8>> {
+    Some(match token {
+        Token::Word(bytes) | Token::Quoted(bytes) => bytes.clone(),
+        Token::Keyword(keyword) => keyword.name().as_bytes().to_vec(),
+        Token::Semi => b";".to_vec(),
+        Token::Amp => b"&".to_vec(),
+        Token::AndAnd => b"&&".to_vec(),
+        Token::OrOr => b"||".to_vec(),
+        Token::Caret => b"^".to_vec(),
+        Token::Equals => b"=".to_vec(),
+        Token::LParen | Token::Sub => b"(".to_vec(),
+        Token::RParen => b")".to_vec(),
+        Token::LBrace => b"{".to_vec(),
+        Token::RBrace => b"}".to_vec(),
+        Token::Dollar => b"$".to_vec(),
+        Token::Count => b"$#".to_vec(),
+        Token::DQuote => b"$\"".to_vec(),
+        Token::Backquote => b"`".to_vec(),
+        Token::Newline | Token::End => return None,
+        Token::Pipe { fd0, fd1 } => {
+            let mut out = b"|".to_vec();
+            decoration(&mut out, *fd0, *fd1, 1);
+            out
+        }
+        Token::Redir { rtype, fd0, .. } => {
+            let mut out = match rtype {
+                Rtype::Write => b">".to_vec(),
+                Rtype::Append => b">>".to_vec(),
+                Rtype::Read => b"<".to_vec(),
+                Rtype::Here => b"<<".to_vec(),
+                Rtype::Rdwr => b"<>".to_vec(),
+                Rtype::DupFd | Rtype::Close => b">".to_vec(),
+            };
+            let default = if matches!(rtype, Rtype::Write | Rtype::Append) { 1 } else { 0 };
+            decoration(&mut out, *fd0, 0, default);
+            out
+        }
+        Token::Dup { rtype, fd0, fd1 } => {
+            let mut out = b">[".to_vec();
+            if *rtype == Rtype::DupFd {
+                out.extend_from_slice(fd1.to_string().as_bytes());
+                out.push(b'=');
+            }
+            out.extend_from_slice(fd0.to_string().as_bytes());
+            out.push(b']');
+            out
+        }
+    })
+}
+
+fn decoration(out: &mut Vec<u8>, fd0: u32, fd1: u32, default: u32) {
+    if fd1 != 0 {
+        out.push(b'[');
+        out.extend_from_slice(fd0.to_string().as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(fd1.to_string().as_bytes());
+        out.push(b']');
+    } else if fd0 != default {
+        out.push(b'[');
+        out.extend_from_slice(fd0.to_string().as_bytes());
+        out.push(b']');
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +1171,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Record {
         reserved: Rc<RefCell<Vec<(Vec<u8>, bool)>>>,
+        filled: Rc<RefCell<usize>>,
         bodies: Rc<RefCell<Vec<Vec<u8>>>>,
     }
 
@@ -335,7 +1188,9 @@ mod tests {
         }
 
         fn fill(&mut self, source: &mut dyn HereSource) -> io::Result<()> {
-            let tags = self.reserved.borrow().clone();
+            let start = *self.filled.borrow();
+            let tags = self.reserved.borrow()[start..].to_vec();
+            *self.filled.borrow_mut() = self.reserved.borrow().len();
             for (tag, _) in tags {
                 let mut body = Vec::new();
                 loop {
@@ -350,7 +1205,6 @@ mod tests {
                 }
                 self.bodies.borrow_mut().push(body);
             }
-            self.reserved.borrow_mut().clear();
             Ok(())
         }
     }
@@ -464,6 +1318,14 @@ mod tests {
             }
         );
         assert_eq!(
+            one(b"$x($1)\n"),
+            WordExpr::SubscriptWords {
+                name: Box::new(lit(b"x")),
+                words: vec![WordExpr::Var(b"1".to_vec())],
+            },
+            "the donor's dosmnt writes $x($1); the range word is expanded at run time"
+        );
+        assert_eq!(
             one(b"a^b\n"),
             WordExpr::Concat(vec![lit(b"a"), lit(b"b")]),
             "a written caret is a concat"
@@ -475,10 +1337,10 @@ mod tests {
         );
         assert_eq!(
             one(b"`{echo p}\n"),
-            WordExpr::Backquote { split: None, body: Box::new(Ast::Brace(vec![simple(vec![
-                lit(b"echo"),
-                lit(b"p"),
-            ])])) }
+            WordExpr::Backquote {
+                split: None,
+                body: Box::new(Ast::Brace(vec![simple(vec![lit(b"echo"), lit(b"p"),])]))
+            }
         );
         assert_eq!(
             one(b"`:{echo p}\n"),
@@ -508,10 +1370,11 @@ mod tests {
         );
         assert_eq!(one(b"$$i\n"), WordExpr::VarOf(Box::new(WordExpr::Var(b"i".to_vec()))));
         assert_eq!(one(b"$'a.b'\n"), WordExpr::Var(b"a.b".to_vec()));
-        assert_eq!(one(b"$#$(x)\n"), WordExpr::CountOf(Box::new(WordExpr::Var(b"x".to_vec()))));
+        assert_eq!(one(b"$#$x\n"), WordExpr::CountOf(Box::new(WordExpr::Var(b"x".to_vec()))));
+        assert_eq!(one(b"$\"$x\n"), WordExpr::QJoinOf(Box::new(WordExpr::Var(b"x".to_vec()))));
         assert_eq!(
-            one(b"$\"$(x)\n"),
-            WordExpr::QJoinOf(Box::new(WordExpr::Var(b"x".to_vec())))
+            one(b"$#$(x)\n"),
+            WordExpr::CountOf(Box::new(WordExpr::VarOf(Box::new(WordExpr::List(vec![lit(b"x")])))))
         );
     }
 
@@ -524,10 +1387,7 @@ mod tests {
         );
         assert_eq!(
             line(b"~ a if\n"),
-            Ast::Match {
-                subject: lit(b"a"),
-                patterns: vec![lit(b"if")],
-            }
+            Ast::Match { subject: lit(b"a"), patterns: vec![lit(b"if")] }
         );
     }
 
@@ -577,7 +1437,7 @@ mod tests {
             (b">>x\n", RedirKind::Append, 1, 0, Some(b"x")),
             (b"<x\n", RedirKind::Read, 0, 0, Some(b"x")),
             (b"<>x\n", RedirKind::ReadWrite, 0, 0, Some(b"x")),
-            (b">[2=1]\n", RedirKind::Dup { from: 1, close: false }, 2, 1, None),
+            (b">[2=1]\n", RedirKind::Dup { from: 2, close: false }, 1, 2, None),
             (b">[3=]\n", RedirKind::Dup { from: 0, close: true }, 3, 0, None),
         ];
         for (script, kind, fd0, fd1, target) in cases {
@@ -599,12 +1459,7 @@ mod tests {
         assert_eq!(
             line(b">x echo a | tr\n"),
             Ast::Redir {
-                redir: Redir {
-                    kind: RedirKind::Write,
-                    fd0: 1,
-                    fd1: 0,
-                    target: Some(lit(b"x")),
-                },
+                redir: Redir { kind: RedirKind::Write, fd0: 1, fd1: 0, target: Some(lit(b"x")) },
                 body: Box::new(Ast::Pipe {
                     left: Box::new(simple(vec![lit(b"echo"), lit(b"a")])),
                     right: Box::new(cmd(b"tr")),
@@ -637,12 +1492,7 @@ mod tests {
         assert_eq!(
             line(b"{ echo a } >[2]file\n"),
             Ast::Redir {
-                redir: Redir {
-                    kind: RedirKind::Write,
-                    fd0: 2,
-                    fd1: 0,
-                    target: Some(lit(b"file")),
-                },
+                redir: Redir { kind: RedirKind::Write, fd0: 2, fd1: 0, target: Some(lit(b"file")) },
                 body: Box::new(Ast::Brace(vec![simple(vec![lit(b"echo"), lit(b"a")])])),
             }
         );
@@ -708,7 +1558,11 @@ mod tests {
         assert_eq!(ast.len(), 2);
         assert_eq!(
             ast[1][0],
-            Ast::If { negated: true, cond: None, body: Box::new(simple(vec![lit(b"echo"), lit(b"b")])) }
+            Ast::If {
+                negated: true,
+                cond: None,
+                body: Box::new(simple(vec![lit(b"echo"), lit(b"b")]))
+            }
         );
         assert_eq!(
             ast[0][0],
@@ -721,6 +1575,25 @@ mod tests {
     }
 
     #[test]
+    fn if_not_survives_a_blank_line_and_an_empty_one_preserves_it() {
+        let ast = lines(b"if(1) echo a\n\nif not echo c\n");
+        assert_eq!(ast.len(), 3, "the blank line is an empty line");
+        assert!(matches!(ast[2][0], Ast::If { negated: true, .. }));
+        let ast = lines(b"if(1) echo a\nif not\n;\nif not echo c\n");
+        assert!(matches!(ast[2][0], Ast::If { negated: true, .. }), "{ast:?}");
+    }
+
+    #[test]
+    fn if_not_after_a_brace_body_is_the_donors_error() {
+        // `code.c:391-394`: a NOT leaves iflast false unless its body is an
+        // if; plan9port reports the same on this script.
+        assert_eq!(
+            error(b"if(1) echo a\nif not {\n\techo b\n}\nif not echo c\n").message(),
+            "`if not' does not follow `if(...)'"
+        );
+    }
+
+    #[test]
     fn if_not_without_an_if_is_the_donors_error() {
         assert_eq!(text(b"if not echo x\n"), "rc: line 1: `if not' does not follow `if(...)'\n");
         assert_eq!(error(b"if not echo x\n").message(), "`if not' does not follow `if(...)'");
@@ -728,7 +1601,7 @@ mod tests {
 
     #[test]
     fn a_switch_splits_its_cases() {
-        let ast = line(b"switch(a){case a; echo yes; case *; echo def}\n");
+        let ast = line(b"switch a {case a; echo yes; case *; echo def}\n");
         assert_eq!(
             ast,
             Ast::Switch {
@@ -742,7 +1615,7 @@ mod tests {
         assert_eq!(
             line(b"switch(a){case; echo none}\n"),
             Ast::Switch {
-                subject: lit(b"a"),
+                subject: WordExpr::List(vec![lit(b"a")]),
                 cases: vec![(Vec::new(), vec![simple(vec![lit(b"echo"), lit(b"none")])])],
             },
             "a case with no pattern matches nothing"
@@ -791,7 +1664,7 @@ mod tests {
     fn async_marks_the_command_before_it() {
         let ast = lines(b"a & b\n");
         assert_eq!(ast[0][0], Ast::Async(Box::new(cmd(b"a"))), "a & b is two commands");
-        assert_eq!(ast[1][0], cmd(b"b"));
+        assert_eq!(ast[0][1], cmd(b"b"));
         let wait = lines(b"a &\n");
         assert_eq!(wait.len(), 1);
         assert!(matches!(wait[0][0], Ast::Async(_)));
@@ -825,34 +1698,37 @@ mod tests {
         let first = parser.line().expect("parses").expect("a line");
         assert_eq!(
             first,
-            vec![Ast::Redir {
-                redir: Redir {
+            vec![Ast::Simple {
+                words: vec![lit(b"cat")],
+                redirs: vec![Redir {
                     kind: RedirKind::Here { quoted: false, handle: 0 },
                     fd0: 0,
                     fd1: 0,
                     target: Some(lit(b"EOF")),
-                },
-                body: Box::new(cmd(b"cat")),
+                }],
             }]
         );
         assert_eq!(record.reserved.borrow().as_slice(), &[(b"EOF".to_vec(), false)]);
         assert_eq!(record.bodies.borrow().as_slice(), &[b"body\n".to_vec()]);
-        assert_eq!(parser.line().expect("parses"), Some(vec![simple(vec![lit(b"echo"), lit(b"done")])]));
+        assert_eq!(
+            parser.line().expect("parses"),
+            Some(vec![simple(vec![lit(b"echo"), lit(b"done")])])
+        );
         assert!(parser.line().expect("parses").is_none());
     }
 
     #[test]
     fn a_quoted_here_tag_makes_the_body_literal() {
         let record = Record::default();
-        let mut parser =
-            Parser::with_here(Bytes::new(b"cat <<'EOF'\n$x\nEOF\n"), record.clone());
+        let mut parser = Parser::with_here(Bytes::new(b"cat <<'EOF'\n$x\nEOF\n"), record.clone());
         let first = parser.line().expect("parses").expect("a line");
         match &first[0] {
-            Ast::Redir { redir, .. } => {
-                assert_eq!(redir.kind, RedirKind::Here { quoted: true, handle: 0 });
-                assert_eq!(redir.target, Some(WordExpr::Quoted(b"EOF".to_vec())));
+            Ast::Simple { redirs, .. } => {
+                assert_eq!(redirs.len(), 1);
+                assert_eq!(redirs[0].kind, RedirKind::Here { quoted: true, handle: 0 });
+                assert_eq!(redirs[0].target, Some(WordExpr::Quoted(b"EOF".to_vec())));
             }
-            other => panic!("expected a redirection, got {other:?}"),
+            other => panic!("expected a simple command, got {other:?}"),
         }
         assert_eq!(record.reserved.borrow().as_slice(), &[(b"EOF".to_vec(), true)]);
         assert_eq!(record.bodies.borrow().as_slice(), &[b"$x\n".to_vec()]);
@@ -918,7 +1794,10 @@ mod tests {
     fn the_rest_of_a_bad_line_is_skipped() {
         let mut parser = Parser::new(Bytes::new(b"echo ) ; echo a\necho ok\n"));
         assert!(parser.line().is_err());
-        assert_eq!(parser.line().expect("the next line parses"), Some(vec![simple(vec![lit(b"echo"), lit(b"ok")])]));
+        assert_eq!(
+            parser.line().expect("the next line parses"),
+            Some(vec![simple(vec![lit(b"echo"), lit(b"ok")])])
+        );
         assert!(parser.line().expect("the end").is_none());
     }
 
@@ -937,19 +1816,15 @@ mod tests {
         let mut script = text.clone();
         script.push(b'\n');
         let mut parser = Parser::with_here(Bytes::new(&script), Record::default());
-        let back = parser
-            .line()
-            .unwrap_or_else(|error| panic!("{error} from {text:?}"))
-            .expect("a line");
+        let back =
+            parser.line().unwrap_or_else(|error| panic!("{error} from {text:?}")).expect("a line");
         assert_eq!(back, vec![ast], "printed {:?}", String::from_utf8_lossy(&text));
         assert!(parser.line().expect("the end").is_none());
     }
 
     #[test]
     fn every_word_form_round_trips() {
-        let body = || {
-            Box::new(Ast::Brace(vec![simple(vec![lit(b"echo"), lit(b"p"), lit(b"q")])]))
-        };
+        let body = || Box::new(Ast::Brace(vec![simple(vec![lit(b"echo"), lit(b"p"), lit(b"q")])]));
         for word in [
             lit(b"abc"),
             lit(b"a\x01*"),
@@ -969,6 +1844,10 @@ mod tests {
                     SubscriptRange { from: 2, to: Some(2) },
                     SubscriptRange { from: 4, to: None },
                 ],
+            },
+            WordExpr::SubscriptWords {
+                name: Box::new(lit(b"x")),
+                words: vec![WordExpr::Var(b"1".to_vec())],
             },
             WordExpr::Concat(vec![lit(b"a"), lit(b"b")]),
             WordExpr::Backquote { split: None, body: body() },
@@ -998,16 +1877,22 @@ mod tests {
                 words: vec![lit(b"echo"), lit(b"hi")],
                 redirs: vec![redir(RedirKind::Write, 2, 0, Some(lit(b"file")))],
             },
-            Ast::Assign { name: lit(b"prompt"), value: WordExpr::List(vec![
-                WordExpr::Quoted(b"% ".to_vec()),
-                WordExpr::Quoted(b"\t".to_vec()),
-            ]) },
+            Ast::Assign {
+                name: lit(b"prompt"),
+                value: WordExpr::List(vec![
+                    WordExpr::Quoted(b"% ".to_vec()),
+                    WordExpr::Quoted(b"\t".to_vec()),
+                ]),
+            },
             Ast::Assign { name: lit(b"n"), value: WordExpr::List(Vec::new()) },
             Ast::Brace(vec![echo(b"a"), echo(b"b")]),
             Ast::Subshell(Box::new(echo(b"a"))),
             Ast::If { negated: false, cond: cond(echo(b"a")), body: Box::new(echo(b"b")) },
-            Ast::If { negated: true, cond: None, body: Box::new(echo(b"b")) },
-            Ast::If { negated: false, cond: cond(echo(b"a")), body: Box::new(Ast::Empty) },
+            Ast::Brace(vec![Ast::If {
+                negated: false,
+                cond: cond(echo(b"a")),
+                body: Box::new(Ast::Empty),
+            }]),
             Ast::For {
                 name: lit(b"i"),
                 in_words: Some(vec![lit(b"a"), lit(b"b")]),
@@ -1015,10 +1900,7 @@ mod tests {
             },
             Ast::For { name: lit(b"i"), in_words: None, body: Box::new(echo(b"x")) },
             Ast::For { name: lit(b"i"), in_words: Some(Vec::new()), body: Box::new(echo(b"x")) },
-            Ast::While {
-                cond: Box::new(Ast::Paren(vec![echo(b"a")])),
-                body: Box::new(echo(b"b")),
-            },
+            Ast::While { cond: Box::new(Ast::Paren(vec![echo(b"a")])), body: Box::new(echo(b"b")) },
             Ast::Switch {
                 subject: lit(b"x"),
                 cases: vec![
@@ -1045,7 +1927,12 @@ mod tests {
                 body: Box::new(echo(b"cmd")),
             },
             Ast::Redir {
-                redir: redir(RedirKind::Here { quoted: true, handle: 0 }, 0, 0, Some(WordExpr::Quoted(b"EOF".to_vec()))),
+                redir: redir(
+                    RedirKind::Here { quoted: true, handle: 0 },
+                    0,
+                    0,
+                    Some(WordExpr::Quoted(b"EOF".to_vec())),
+                ),
                 body: Box::new(Ast::Empty),
             },
             Ast::Redir {
@@ -1059,7 +1946,12 @@ mod tests {
             // Empty operands need a terminator the parser can see; a brace
             // provides one (syn.y's body allows `}` after an empty cmd).
             Ast::Brace(vec![Ast::And { left: Box::new(echo(b"a")), right: Box::new(Ast::Empty) }]),
-            Ast::Brace(vec![Ast::Pipe { left: Box::new(echo(b"a")), right: Box::new(Ast::Empty), fd0: 1, fd1: 0 }]),
+            Ast::Brace(vec![Ast::Pipe {
+                left: Box::new(echo(b"a")),
+                right: Box::new(Ast::Empty),
+                fd0: 1,
+                fd1: 0,
+            }]),
             Ast::Brace(vec![Ast::Redir {
                 redir: redir(RedirKind::Read, 0, 0, Some(lit(b"x"))),
                 body: Box::new(Ast::Empty),
@@ -1068,6 +1960,22 @@ mod tests {
         for node in nodes {
             round_trip(node);
         }
+        // `if not` is legal only after an `if (...)` (code.c:204-210), so
+        // its printed line needs the donor's preceding line.
+        let mut script = b"if(echo a) echo a\n".to_vec();
+        script.extend(crate::ast::print(&Ast::If {
+            negated: true,
+            cond: None,
+            body: Box::new(echo(b"b")),
+        }));
+        script.push(b'\n');
+        let mut parser = Parser::with_here(Bytes::new(&script), Record::default());
+        assert!(parser.line().expect("the if parses").is_some());
+        assert_eq!(
+            parser.line().expect("the if not parses"),
+            Some(vec![Ast::If { negated: true, cond: None, body: Box::new(echo(b"b")) }]),
+            "if not follows the previous line's if"
+        );
     }
 
     #[test]
@@ -1127,6 +2035,48 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The table's accepted scripts print to text that parses back to the
+    /// same lines: the printer and the parser are inverses on the donor's
+    /// own grammar rows, not only on the hand-built nodes above.  A here
+    /// row is skipped: the body is read from the source after the line, so
+    /// a printed line alone would not carry it.
+    #[test]
+    fn the_grammar_tables_lines_print_and_parse_again() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/parse.tsv");
+        let table = std::fs::read_to_string(path).expect("the grammar table is there");
+        let mut checked = 0;
+        for (index, row) in table.lines().enumerate() {
+            if row.is_empty() || row.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = row.split('\t').collect();
+            assert_eq!(fields.len(), 4, "row {}: four tab-separated fields", index + 1);
+            if fields[1] != "ok" || fields[0].contains("<<") {
+                continue;
+            }
+            let script = unescape(fields[0]);
+            let lines = lines(&script);
+            let mut printed = Vec::new();
+            for line in &lines {
+                printed.extend(crate::ast::print_sequence(line));
+                printed.push(b'\n');
+            }
+            let mut parser = Parser::with_here(Bytes::new(&printed), Record::default());
+            let back = parser.parse_all().unwrap_or_else(|error| {
+                panic!("row {} printed {:?}: {error}", index + 1, String::from_utf8_lossy(&printed))
+            });
+            assert_eq!(
+                back,
+                lines,
+                "row {} printed {:?}",
+                index + 1,
+                String::from_utf8_lossy(&printed)
+            );
+            checked += 1;
+        }
+        assert!(checked >= 20, "{checked} accepted rows round-tripped");
     }
 
     #[test]

@@ -1068,7 +1068,10 @@ mod tests {
     /// said "an error"; the donor wins, and the summary records it.)
     #[test]
     fn an_unterminated_quote_ends_the_word_at_the_end() {
-        assert_eq!(tokens(b"echo 'abc"), [word(b"echo"), Token::Quoted(b"abc".to_vec()), Token::End]);
+        assert_eq!(
+            tokens(b"echo 'abc"),
+            [word(b"echo"), Token::Quoted(b"abc".to_vec()), Token::End]
+        );
     }
 
     /// `addutf`'s bound is an error, never a growth (`lex.c:168-180`).
@@ -1149,7 +1152,14 @@ mod tests {
         );
         assert_eq!(
             tokens(b"echo a'b'\n"),
-            [word(b"echo"), word(b"a"), Token::Caret, Token::Quoted(b"b".to_vec()), Token::Newline, Token::End]
+            [
+                word(b"echo"),
+                word(b"a"),
+                Token::Caret,
+                Token::Quoted(b"b".to_vec()),
+                Token::Newline,
+                Token::End
+            ]
         );
         assert_eq!(
             tokens(b"echo a`{echo b}`\n"),

@@ -96,6 +96,17 @@ pub enum WordExpr {
         /// The ranges, in source order.
         ranges: Vec<SubscriptRange>,
     },
+    /// `$name(words)` where at least one range word is not a literal digit:
+    /// the donor expands each word and parses its digits at run time
+    /// (`subwords`, `exec.c:758-807`).  `$x($1)` in the donor's `dosmnt` is
+    /// this form; a literal non-number (`$x(foo)`) is this form too, and its
+    /// out-of-range result is dropped where the donor drops it.
+    SubscriptWords {
+        /// The name, a word because `$` takes a word (`syn.y:82`).
+        name: Box<WordExpr>,
+        /// The range words, in source order.
+        words: Vec<WordExpr>,
+    },
     /// `^` (`Xconc`, `exec.c:602-639`), left-flattened.
     Concat(Vec<WordExpr>),
     /// `` `word {cmd} `` (`Xbackq`, `havefork.c:77-152`): a brace
@@ -492,7 +503,7 @@ fn print_words(words: &[WordExpr], out: &mut Vec<u8>) {
 }
 
 fn print_redir(redir: &Redir, out: &mut Vec<u8>) {
-    let mut fd = |out: &mut Vec<u8>, fd0: u32, skip: u32| {
+    let fd = |out: &mut Vec<u8>, fd0: u32, skip: u32| {
         if fd0 != skip {
             out.push(b'[');
             out.extend_from_slice(fd0.to_string().as_bytes());
@@ -522,11 +533,14 @@ fn print_redir(redir: &Redir, out: &mut Vec<u8>) {
         }
         RedirKind::Dup { from, close } => {
             out.extend_from_slice(b">[");
-            if !close {
+            if close {
+                out.extend_from_slice(redir.fd0.to_string().as_bytes());
+                out.push(b'=');
+            } else {
                 out.extend_from_slice(from.to_string().as_bytes());
                 out.push(b'=');
+                out.extend_from_slice(redir.fd0.to_string().as_bytes());
             }
-            out.extend_from_slice(redir.fd0.to_string().as_bytes());
             out.push(b']');
         }
     }
@@ -581,6 +595,13 @@ fn print_word_into(word: &WordExpr, out: &mut Vec<u8>) {
                     None => out.push(b'-'),
                 }
             }
+            out.push(b')');
+        }
+        WordExpr::SubscriptWords { name, words } => {
+            out.push(b'$');
+            print_word_into(name, out);
+            out.push(b'(');
+            print_words(words, out);
             out.push(b')');
         }
         WordExpr::Concat(parts) => {
@@ -810,13 +831,18 @@ mod tests {
         );
         assert_eq!(
             word_text(WordExpr::Subscript {
-                name,
+                name: name.clone(),
                 ranges: vec![
                     SubscriptRange { from: 1, to: Some(3) },
                     SubscriptRange { from: 5, to: Some(9) },
                 ],
             }),
             "$x(1-3 5-9)"
+        );
+        assert_eq!(
+            word_text(WordExpr::SubscriptWords { name, words: vec![WordExpr::Var(b"1".to_vec())] }),
+            "$x($1)",
+            "a range the donor expands at run time keeps its word"
         );
     }
 
