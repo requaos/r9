@@ -1,10 +1,12 @@
-# Plan 06-10 — geometric spine, leases and volatility: summary (Part 1)
+# Plan 06-10 — geometric spine, leases and volatility: summary (Part 2)
 
-**Status (2026-12-11).**  In progress.  The core data structures, the
-client cache and the concurrent-exporter/conv-pool work are landed and
-green; the live multi-session `Tlease_revoke` transport/blocking path and
-a live silent-drop pin remain open, so `DIST-03` and `DIST-04` are **not
-ticked** yet.
+**Status (2026-12-11).**  `DIST-03` is **ticked**: the live two-session
+revoke, blocking writer, ack grant and per-client timeout fence are
+green over real sealed Control frames, and the mesh exporter shares the
+frame-backed lease hub across workers.  `DIST-04` remains open for the
+volatile unpadded transmission and 2 MiB promotion; the live devip timed
+read is also still to pin.  Part 1 (spine, table, cache, exporter,
+`NCONV=64`, keepalive) is unchanged.
 
 ## Landed
 
@@ -74,14 +76,52 @@ immutable and `data7` as volatile, which drives the live pin.
 - Mesh TCP sessions arm `keepalive 5000` immediately after Established
   on both the accept and connect paths.
 
+### Live lease transport and fencing (`DIST-03`)
+
+- **`LeaseHub<S>`** wraps one `LeaseTable` and a per-client
+  `LeaseControl` sink registry.  `request_write` sends the encoded
+  `Tlease_revoke` to exactly `sharers \ {writer}` (the sinks are cloned
+  out before sending, so two writers cannot deadlock on the registry),
+  and `wait` blocks until the last ack or the 5 s deadline.  On the
+  deadline `poll_timeouts` fences only the silent ids and grants the
+  writer.
+- **`SessionControl`** seals the callback on `MeshLane::Control` through
+  the target connection's shared `ExportSession` and writer half.
+- **`ExportSession`** now drives the broker: a read `Topen` joins the
+  lease, a write `Topen` sends the revokes and blocks in `wait`, a
+  `Tclunk` releases, an `RleaseAck` routes to `on_revoke_ack`, and a
+  fenced client's every request is refused with `Rerror`.
+- The mesh exporter installs one shared hub per boot; each worker
+  registers its `SessionControl` under a fresh `client_id` and
+  deregisters on every exit path.  The hub's table is built over
+  `FrameStore<ArchFrames>`, so the kernel table never uses the heap
+  store; both arches register the factory at boot.
+- **Live pin:** two real sealed sessions share a hub.  Client 2 holds a
+  read lease; client 1's write `Topen` blocks.  The hub's callback is
+  read off Control by client 2, acked, and only then does client 1's
+  `Ropen` complete and the table become `Exclusive`.  The hub pins add
+  the exact send list, the multi-thread block and the timeout fence with
+  a sibling qid still usable.
+
+### Client read deadline (silent-peer seam)
+
+`Mnt` has `set_read_timeout`/`read_timeout` and `MntIo` has
+`read_deadline` (default: the blocking read).  `frame_one` passes the
+timeout to the transport, so a transport that can time out wakes a
+blocked reader with an error; the host pin returns
+`devmnt: read deadline expired` instead of hanging.  `ChanIo` keeps the
+blocking read for the live devip path (the kernel keepalive closes a
+silent peer); a timed devip block is the remaining live hook.
+
 ## Verification
 
 | Check | Result |
 |---|---|
-| `cargo test -p port --test aead_lease` | **6/6** |
-| `port` lib tests (framestore + live loopback cache + callbacks) | **429/429, 1 ignored** |
-| `cargo xtask test` | 2,020 passed, 0 failed, 4 ignored (twice) |
-| `cargo xtask test-9p` | 28 legs / 378 tests (twice) |
+| `cargo test -p port --test aead_lease` | **8/8** |
+| `cargo test -p port --test aead_semantics` | **10/10** (including the live two-session revoke) |
+| `port` lib tests (framestore + live loopback cache + callbacks + deadline) | **433/433, 1 ignored** |
+| `cargo xtask test` | 2,033 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` | 28 legs / 386 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | fixed two-VM aarch64 gate (TCG) | **PASS** |
@@ -89,21 +129,18 @@ immutable and `data7` as volatile, which drives the live pin.
 | three-host `vde` chain (HVF) | **PASS** |
 | `UNSAFE-AUDIT.md` | 0 new unsafe sites (lease is `#[forbid]`, framestore keeps one) |
 
-## Open before `DIST-03`/`DIST-04` tick
+## Open before `DIST-04` ticks
 
-- **Live lease transport/blocking:** the table, the encoded
-  `Tlease_revoke`, the callback flush and the ack are pinned, but no
-  server loop yet owns a registry of per-connection Control senders and
-  blocks a writer's `Topen` until acks/timeout.  The mesh exporter's
-  workers each own one `ExportSession`; cross-session revoke delivery
-  needs a shared `LeaseTable` plus a per-connection outbound queue.
-- **Silent-drop pin:** both mesh paths arm keepalive, but a live
-  killed-peer test that asserts a blocked reader wakes with
-  `Etimedout`/`Eio` is not yet in `aead_lease`.
+- **Live devip timed block:** `Mnt` and `MntIo` now carry a read
+  deadline and the mesh arms TCP keepalive, but `ChanIo`/`ChanRead`
+  still call the blocking `devip` read.  The arch needs a timed
+  `block`/wake hook so the deadline wakes a silent-peer read with
+  `Etimedout`/`Eio`; the seam and host pin are ready for it.
 - **Concurrent star gate:** the exporter queue and 64-conv pool are
-  pinned, and the existing gates pass with the worker pool; a dedicated
-  two-clients-one-exporter star gate (the `06-08-RED.log` failure shape)
-  is still to be added.
+  pinned, and the existing gates pass with the worker pool and the live
+  two-session revoke; a dedicated two-clients-one-exporter QEMU star
+  gate (the `06-08-RED.log` failure shape) is still to be added.
 - **2 MiB promotion** of immutable pages and **`PAGE_ALIGNED == 0`
   transmission** for volatile writes are cache-policy helpers only; the
-  sealed frame flags are not yet branched on volatility.
+  sealed data-body codec still pads every write body and sets
+  `PAGE_ALIGNED`, so volatile writes need a codec/flag branch next.

@@ -75,5 +75,43 @@ Pinned and passing:
   the `ChanGuard` drop/disarm path, and the fixed/stream/three-vm-vde
   gates.
 
-The remaining live lease-transport and silent-drop pins are recorded in
-`06-10-SUMMARY.md`.
+## RED iteration 4 — the live lease transport
+
+Wiring the hub into `ExportSession` exposed three more failures:
+
+- The mesh worker owned its `Session` and writer half; a revoke from
+  another worker could not reach them.  `ExportSession` now seals the
+  callback itself (`seal_callback`) and the worker shares it behind a
+  rank-safe `Lock`, so `SessionControl` can write the target
+  connection's Control lane.
+- The first hub draft held the controls registry across `send_revoke`;
+  two writers could deadlock (A holding its session and waiting for the
+  registry, B holding the registry and waiting for A's session).  The
+  sinks are cloned out before sending.
+- The kernel lint contract forbids `BoxedStore` outside test code.  The
+  mesh hub is now the arch's `FrameStore<ArchFrames>` behind a
+  `MeshLeaseHooks` factory registered at boot on both arches.
+- `smp::ticks()` panics in a host integration test, so the export
+  session's wait clock became an injectable `fn() -> u64`; the live pin
+  passes a fixed clock.
+
+## GREEN (Part 2)
+
+- `LeaseHub` sends the sealed `Tlease_revoke` to exactly the other
+  sharers, blocks the writer in a real thread until the last ack, and
+  the 5 s path fences only the silent id while a sibling qid on the same
+  pooled connection still opens.
+- Two real sealed sessions share a hub: client 2 holds the read lease,
+  client 1's write `Topen` blocks, client 2 opens the callback on
+  Control and acks, and only then does client 1's `Ropen` complete.
+- The mesh exporter registers a `SessionControl` per worker under a
+  fresh `client_id`, deregisters on every exit, and `ExportSession`
+  refuses every packet from a fenced client.
+- `Mnt::set_read_timeout` + `MntIo::read_deadline` wake a blocked reader
+  with an error in the host pin; the live devip timed block is the
+  remaining hook.
+
+Host 2,033/0/4, `test-9p` 28 legs / 386 tests, check/clippy and both
+kernel builds rc=0; fixed, stream and three-vm-vde gates pass.
+`DIST-03` is ticked; `DIST-04` remains open for the volatile unpadded
+codec branch, 2 MiB promotion and the live devip timed block.
