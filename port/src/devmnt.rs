@@ -514,6 +514,16 @@ impl Volatility {
         cache.mark_dirty(qid, offset);
     }
 
+    /// Whether `fid`'s data may use page-aligned frames: volatile qids
+    /// travel unpadded (RFC §6.2/§7).
+    pub fn page_aligned(&self, fid: u32) -> bool {
+        let node = LockNode::new();
+        self.classes
+            .lock(&node)
+            .get(&fid)
+            .is_none_or(|(class, _)| *class != VolatilityClass::Volatile)
+    }
+
     /// A `Tlease_revoke` range: flush the leased pages and return how many
     /// left the cache.
     pub fn revoke(&self, qid_path: u64, start_block: u32, end_block: u32) -> usize {

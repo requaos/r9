@@ -742,9 +742,7 @@ fn seal_into(
     };
     let size = size as usize;
     let has_payload = !body.is_empty();
-    let page_aligned = has_payload
-        && msg::data_layout(typ, body)
-            .is_some_and(|layout| layout.params_len < body.len());
+    let page_aligned = has_payload && msg::page_aligned(typ, body, exts);
     let mut flags = 0u8;
     if has_payload {
         flags |= wire::FrameFlags::HAS_PAYLOAD;

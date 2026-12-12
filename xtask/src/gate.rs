@@ -284,6 +284,7 @@ pub struct GateStep {
     stream_crl: bool,
     stream_rekey: bool,
     three_vm_vde: bool,
+    three_vm_vde_star: bool,
     force_no_rio: bool,
     serial_checks: Vec<String>,
     accel: Option<String>,
@@ -299,6 +300,7 @@ impl GateStep {
         let stream_crl = matches.get_flag("stream-crl");
         let stream_rekey = matches.get_flag("stream-rekey");
         let three_vm_vde = matches.get_flag("three-vm-vde");
+        let three_vm_vde_star = matches.get_flag("three-vm-vde-star");
         let force_no_rio = matches.get_flag("force-no-rio");
         let serial_checks = matches
             .get_many::<String>("serial-check")
@@ -320,6 +322,7 @@ impl GateStep {
             stream_crl,
             stream_rekey,
             three_vm_vde,
+            three_vm_vde_star,
             force_no_rio,
             serial_checks,
             accel,
@@ -369,6 +372,14 @@ impl GateStep {
                 "boot-r9-mesh-three-vm-vde-a64",
                 false,
                 "mesh-three-vm-vde-a64",
+            );
+        }
+        if self.three_vm_vde_star {
+            return self.run_mesh(
+                "three-vm-vde-star",
+                "boot-r9-mesh-three-vm-vde-star-a64",
+                false,
+                "mesh-three-vm-vde-star-a64",
             );
         }
         if self.full {
