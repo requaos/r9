@@ -4,8 +4,29 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
-rqrr = { version = "0.8", default-features = false }
+crypto = { workspace = true }
+r9term-proto = { workspace = true }
+r9term-draw = { workspace = true }
+r9term-vfs = { workspace = true }
+rqrr = { workspace = true }
+getrandom = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+wgpu = { workspace = true }
+raw-window-handle = { workspace = true }
+pollster = { workspace = true }
 
 [dev-dependencies]
 domctl = { path = "../../../../sys/src/libstd_r9/examples/domctl" }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

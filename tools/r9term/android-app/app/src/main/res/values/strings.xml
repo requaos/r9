@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">r9term</string>
+    <string name="session_notification_channel">r9term session</string>
+</resources>

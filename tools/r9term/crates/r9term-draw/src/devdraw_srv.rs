@@ -211,6 +211,18 @@ impl DrawImage {
     }
 }
 
+/// The sink a flush commits dirty screen rectangles to.
+pub trait FramePresenter {
+    /// Upload and present `dirty_rects` from a `screen_rgba` raster.
+    fn present_dirty_rects(
+        &mut self,
+        screen_rgba: &[u8],
+        screen_width: u32,
+        screen_height: u32,
+        dirty_rects: &[Rect],
+    );
+}
+
 /// The interpreter.
 pub struct DevDrawServer {
     images: HashMap<u32, DrawImage>,
@@ -270,6 +282,32 @@ impl DevDrawServer {
     /// Take the accumulated dirty rectangles.
     pub fn take_dirty(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.dirty)
+    }
+
+    /// Commit the accumulated dirty rectangles of one RGBA image to `presenter`.
+    ///
+    /// A `'v'` flush calls this once; dirty state is consumed even when there
+    /// is nothing to present.
+    pub fn present_to<P: FramePresenter>(
+        &mut self,
+        presenter: &mut P,
+        screen_id: u32,
+    ) -> Result<(), DrawError> {
+        let dirty = self.take_dirty();
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let image = self.images.get(&screen_id).ok_or(DrawError::BadImage(screen_id))?;
+        if image.format != PixelFormat::Rgba8 {
+            return Err(DrawError::BadFormat);
+        }
+        presenter.present_dirty_rects(
+            &image.pixels,
+            image.rect.dx().max(0) as u32,
+            image.rect.dy().max(0) as u32,
+            &dirty,
+        );
+        Ok(())
     }
 
     /// The image slot, if any.
@@ -596,5 +634,49 @@ mod tests {
         assert_eq!(server.apply(b"q"), Err(DrawError::Unsupported(b'q')));
         assert_eq!(server.apply(&[b'f', 1, 0, 0, 0]), Err(DrawError::BadImage(1)));
         assert_eq!(server.apply(b"b"), Err(DrawError::Truncated));
+    }
+
+    struct Recorder {
+        frames: usize,
+        last: Vec<Rect>,
+        width: u32,
+    }
+
+    impl FramePresenter for Recorder {
+        fn present_dirty_rects(
+            &mut self,
+            screen_rgba: &[u8],
+            screen_width: u32,
+            screen_height: u32,
+            dirty_rects: &[Rect],
+        ) {
+            assert_eq!(screen_rgba.len(), (screen_width * screen_height * 4) as usize);
+            self.frames += 1;
+            self.width = screen_width;
+            self.last = dirty_rects.to_vec();
+        }
+    }
+
+    #[test]
+    fn flush_hands_only_dirty_rects_to_the_presenter() {
+        let mut server = DevDrawServer::new();
+        alloc(&mut server, 1, 4, 3, 0x4444, 0x11223344);
+        let mut rec = Recorder { frames: 0, last: Vec::new(), width: 0 };
+        server.present_to(&mut rec, 1).unwrap();
+        assert_eq!(rec.frames, 0, "allocation dirties no pixels");
+
+        let mut p = vec![0u8; 21 + 4];
+        p[0] = b'y';
+        p[1..5].copy_from_slice(&1u32.to_le_bytes());
+        p[5..9].copy_from_slice(&1i32.to_le_bytes());
+        p[9..13].copy_from_slice(&1i32.to_le_bytes());
+        p[13..17].copy_from_slice(&2i32.to_le_bytes());
+        p[17..21].copy_from_slice(&2i32.to_le_bytes());
+        server.apply(&p).unwrap();
+        server.present_to(&mut rec, 1).unwrap();
+        assert_eq!(rec.frames, 1);
+        assert_eq!(rec.width, 4);
+        assert_eq!(rec.last, vec![Rect::from_coords(1, 1, 2, 2)]);
+        assert!(server.take_dirty().is_empty());
     }
 }

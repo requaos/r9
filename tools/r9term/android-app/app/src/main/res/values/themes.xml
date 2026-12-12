@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.R9Term" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:colorAccent">#55AAAA</item>
+        <item name="android:navigationBarColor">#EAF6F6</item>
+        <item name="android:statusBarColor">#EAF6F6</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
