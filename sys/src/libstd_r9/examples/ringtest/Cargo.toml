@@ -1,0 +1,14 @@
+[package]
+name = "ringtest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own, as every r9-built program's.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

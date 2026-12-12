@@ -80,6 +80,12 @@ stage $client_id mounted {\n% }
 send "cd $target; $env(R9_BIN)\r"
 stage $client_id hello {hello from std on r9: 1 argument\(s\), pid [0-9]+}
 
+if {[info exists env(R9_RINGTEST)] && $env(R9_RINGTEST) ne ""} {
+    send "$env(R9_RINGTEST)\r"
+    stage $client_id ringtest {ringtest: mapped 0x[0-9a-f]+ and 0x[0-9a-f]+; the second mapping reads 0x52534e494f523931}
+    stage $client_id ringdone {ringtest ok}
+}
+
 if {[info exists env(R9_MESH_REKEY_AFTER)] && $env(R9_MESH_REKEY_AFTER) ne ""} {
     set fh [open $client_log r]
     set data [read $fh]

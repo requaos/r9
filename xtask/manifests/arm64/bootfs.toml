@@ -849,6 +849,11 @@ mode = "0644"
 # The std gate's hello leg: the standard streams, the heap, a HashMap,
 # env::args and process::id.
 [[file]]
+path = "/arm64/bin/ringtest"
+source = "rust"
+from = "target/std/aarch64/ringtest.elf"
+
+[[file]]
 path = "/arm64/bin/rhello"
 source = "rust"
 from = "target/std/aarch64/rhello.elf"

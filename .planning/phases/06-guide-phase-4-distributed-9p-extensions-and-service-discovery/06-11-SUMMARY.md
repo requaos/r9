@@ -51,6 +51,18 @@ pins: `Class::Ring` is shared, `#m/ring` opens with a live segment handle,
 and the anonymous classes still require `fd == -1`.  The live
 `segattach_fd` mapping/transfer and the ring consumer remain.
 
+### Live `segattach_fd` mapping
+
+`#m/ring` is in the aarch64 bootfs, and the L2 stream gate runs
+`/arm64/bin/ringtest` on B after the mount/exec: it opens `#m/ring`,
+maps the same descriptor twice with `segattach_fd`, writes the ring
+magic through one mapping, reads it through the other
+(`0x52534e494f523931`), checks the descriptor page is shared, detaches
+both and closes the fd.  The gate's B leg prints
+`ringtest: mapped 0x… and 0x…; the second mapping reads 0x52534e494f523931`
+and `ringtest ok`.  The kernel/NIC consumer of the ring pages and the
+per-connection `/dev/mnt/<conn>/ring` name remain.
+
 ### Transport rebind seam
 
 `Mnt::rebind(io_r, io_w)` swaps both transport halves under a live
@@ -82,7 +94,7 @@ the arena.
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | fixed two-VM aarch64 gate (TCG) | **PASS** |
-| QEMU L2 `stream` gate (HVF) | **PASS** |
+| QEMU L2 `stream` gate, including live `ringtest` (HVF) | **PASS** |
 | `06-WAVE-2-PORT-DIFF.patch` | 19 files under `port/src/` |
 
 ## Open before `DIST-06`/`DIST-08`/`DIST-12` tick

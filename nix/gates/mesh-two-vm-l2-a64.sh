@@ -239,6 +239,7 @@ export R9_IPCONFIG="/arm64/bin/hipconfig"
 export R9_RAMFS="/arm64/bin/ramfs"
 export R9_FACTOTUM="/arm64/bin/factotum"
 export R9_BIN="/mnt/arm64/bin/rhello"
+export R9_RINGTEST="${R9_RINGTEST:-/arm64/bin/ringtest}"
 if [ "$R9_MESH_GUESTS" = 3 ]; then
     export R9_MOUNT="/tmp"
     export R9_BIN="/tmp/arm64/bin/rhello"

@@ -69,6 +69,14 @@ the arch `RingHooks`, and close releases the fd's reference.  `Class::Ring`
 is a shared mapping; the anonymous classes still require `fd == -1`.
 Pins: the pure class/attach rule and the `#m/ring` fd handle.
 
+## GREEN (live fd mapping)
+
+`ringtest` runs in the L2 stream gate's client: it opens `#m/ring`,
+attaches the same fd twice with `segattach_fd`, writes the ring magic
+through the first mapping and reads it through the second, verifies the
+descriptor page is shared, detaches both and closes the fd.  The gate's
+B leg prints the mapping pair and `ringtest ok`.
+
 ## Still to reach the Wave 2 stop
 
 - The live `/dev/mnt/<conn>/ring` node over `segattach(SG_SHARED, …)`
