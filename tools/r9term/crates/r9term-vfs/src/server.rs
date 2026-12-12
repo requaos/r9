@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use r9_9p::{DMDIR, Fid, Handler, ORDWR, OWRITE, Qid, Result, Stat};
 
@@ -129,7 +130,7 @@ fn fnv(s: &str) -> u64 {
 
 /// The `/mnt/term` handler.
 pub struct Term9pServer<H: PlatformHost> {
-    host: H,
+    host: Arc<H>,
     pub input: InputHub,
     latched: HashMap<u32, Vec<u8>>,
     files: HashMap<u32, File>,
@@ -138,6 +139,11 @@ pub struct Term9pServer<H: PlatformHost> {
 impl<H: PlatformHost> Term9pServer<H> {
     /// Build the handler over an Android host.
     pub fn new(host: H) -> Self {
+        Self::new_shared(Arc::new(host))
+    }
+
+    /// Build the handler over a host shared with the session runtime.
+    pub fn new_shared(host: Arc<H>) -> Self {
         Self { host, input: InputHub::new(), latched: HashMap::new(), files: HashMap::new() }
     }
 
@@ -385,6 +391,10 @@ impl<H: PlatformHost> Handler for Term9pServer<H> {
         match node {
             Node::Cons => {
                 self.input.push_cons_bytes(data);
+                Ok(data.len() as u32)
+            }
+            Node::Audio => {
+                self.host.write_audio(data)?;
                 Ok(data.len() as u32)
             }
             Node::ConsCtl => {

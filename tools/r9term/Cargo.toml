@@ -15,3 +15,13 @@ publish = false
 [workspace.dependencies]
 crypto = { path = "../../crypto" }
 r9-9p = { path = "../../sys/src/libstd_r9/examples/r9-9p" }
+r9term-proto = { path = "crates/r9term-proto" }
+r9term-draw = { path = "crates/r9term-draw" }
+r9term-vfs = { path = "crates/r9term-vfs" }
+rqrr = { version = "0.8", default-features = false }
+getrandom = { version = "0.3" }
+zeroize = { version = "1", features = ["alloc"] }
+jni = { version = "0.21", default-features = false }
+wgpu = { version = "24", default-features = false, features = ["wgsl"] }
+raw-window-handle = "0.6"
+pollster = "0.4"

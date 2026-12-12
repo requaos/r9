@@ -45,6 +45,11 @@ pub trait PlatformHost: Send + Sync + 'static {
 
     fn post_notification(&self, title: &str, body: &str) -> Result<(), &'static str>;
     fn launch_intent_uri(&self, uri_or_mime: &str) -> Result<(), &'static str>;
+
+    /// Drain one block of S16LE PCM into the platform sink.
+    fn write_audio(&self, _pcm: &[u8]) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 /// A synthetic node in `/mnt/term`.

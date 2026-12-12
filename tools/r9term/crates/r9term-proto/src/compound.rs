@@ -137,17 +137,11 @@ pub fn substitute_current_fid(op: &mut [u8], fid: u32) {
     }
     let body = 7;
     match op[4] {
-        // Twalk, Tread, Twrite, Tclunk, Tremove, Tstat.
-        110 | 116 | 118 | 120 | 122 | 124 => {
-            if op.len() >= body + 4 && op[body..body + 4] == FID_CURRENT.to_le_bytes() {
-                op[body..body + 4].copy_from_slice(&fid.to_le_bytes());
-            }
-        }
-        // Topen, Tcreate.
-        112 | 114 => {
-            if op.len() >= body + 4 && op[body..body + 4] == FID_CURRENT.to_le_bytes() {
-                op[body..body + 4].copy_from_slice(&fid.to_le_bytes());
-            }
+        // Twalk, Tread, Twrite, Tclunk, Tremove, Tstat, Topen, Tcreate.
+        110 | 112 | 114 | 116 | 118 | 120 | 122 | 124
+            if op.len() >= body + 4 && op[body..body + 4] == FID_CURRENT.to_le_bytes() =>
+        {
+            op[body..body + 4].copy_from_slice(&fid.to_le_bytes());
         }
         _ => {}
     }
