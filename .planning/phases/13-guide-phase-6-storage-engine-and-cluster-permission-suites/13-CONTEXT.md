@@ -242,15 +242,22 @@ Read in `main` at `d5ebd72`:
   lives in its own header and every directory save rewrites those eight
   bytes; child directories also carry it (the parent record's size is
   checked against it on load).
-- **D-16 (2026-12-12, taken in plan 13-03): the cache.**  `BlockCache` is a
-  byte-bounded FIFO map from `Score` to block bytes; its capacity is an open
-  option (13-07 sets the rule and prints it).  `put` evicts the oldest
-  blocks until the block fits, capacity 0 disables it, and a block larger
-  than the whole cache is not stored.  It caches reads only, never changes
-  what is on disk, and a miss always falls through to the store.  The
-  directory cache is not carried beyond the root: child directories are
-  loaded from the store per path walk, so two byte-identical directories
-  are never conflated by their content score.
+- **D-17 (2026-12-12, taken in plan 13-04): GFS two-tier retention.**
+  `Retention { sons: 7, fathers: 4 }` — the Plan 9 `fossil` defaults, an
+  open option the owner can change without a format change (13-07 sets it
+  from the machine rule). `plan_retention(rows, retention)` is a pure
+  function of the rows and the policy: no clock is read. The windows end at
+  the newest epoch in the table — the last `sons` daily buckets
+  (`epoch / 86_400`) and the last `fathers` weekly buckets
+  (`epoch / 604_800`) — and in each bucket the latest row is kept (largest
+  epoch, ties by the lexicographically greater name). The two tiers are
+  independent and their winners are unioned, so a week's representative can
+  be older than the seven-day window: that is the Father saving the week.
+  The row just committed — the last row in table order — is always kept,
+  whatever epoch its caller passed, so a commit can never vanish; a dropped
+  row leaves the table in the same write that drops it. The live root is not
+  a table row and is never droppable.
+
 
 ## The donor
 

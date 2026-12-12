@@ -105,3 +105,78 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 
 Every mutation was reverted, and the four tests were green again before
 Task 1's commit.
+
+## Task 2 — Son/Father retention, deterministic, and the live root never dropped
+
+**Red (2026-12-12, tree `796ed2c6` + the eight retention tests only):**
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot
+   Compiling fossil v0.1.0 (.../fossil)
+error[E0432]: unresolved imports `fossil::snapshot::DAY`, `fossil::snapshot::Retention`,
+`fossil::snapshot::WEEK`, `fossil::snapshot::plan_retention`
+  --> fossil/tests/snapshot.rs:11:5
+   |
+11 |     DAY, Retention, SNAP_MAGIC, SNAP_VERSION, Snapshot, WEEK, plan_retention,
+   |     ^^^  ^^^^^^^^^  ...  ^^^^  ^^^^^^^^^^^^^^
+error: could not compile `fossil` (test "snapshot") due to 1 previous error
+```
+
+**Green:** `nix develop -c cargo test -p fossil --test snapshot` — 12 passed,
+0 failed.  The retention filter,
+`nix develop -c cargo test -p fossil --test snapshot retention`, is 8 passed,
+0 failed: the daily and weekly series, the shared bucket, the overlap, the
+idle year, the out-of-order last row, purity, and the end-to-end commit
+series.  `cargo test -p fossil` — 31 passed (tree 9, fs 9, dir_large 1,
+snapshot 12).
+
+Two test choices the green records.  The daily series starts on a week
+boundary (`WEEK * 1_000`): the Father tier independently keeps each week's
+latest row, so a series that starts mid-week legitimately keeps the first
+partial week's representative — that is the policy, and the plan's "drops
+the older three" holds with the series aligned.  The task-1 second-commit
+test's epochs moved a day apart (`DAY * 100` and `DAY * 101`) when retention
+landed: two commits in one day correctly leave one row, the later, and the
+test is about the second row surviving.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Bucket by exact epoch instead of the day** — the daily key becomes
+`row.epoch` while the window stays in days, so no daily row qualifies:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot retention_keeps_the_latest_row_in_each_of_the_last_seven_daily_buckets
+thread '...' panicked at fossil/tests/snapshot.rs:175:5:
+assertion `left == right` failed: the last seven daily buckets
+  left: [6, 9]
+ right: [3, 4, 5, 6, 7, 8, 9]
+```
+
+Four of the eight retention tests failed under this mutation (the series,
+the shared bucket, purity and the end-to-end table).
+
+**(b) Keep the oldest instead of the newest in a bucket** — `newer` is
+inverted:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot retention_keeps_the_latest_row_when_two_share_a_bucket
+thread '...' panicked at fossil/tests/snapshot.rs:202:5:
+assertion `left == right` failed: the later row of the shared day wins
+  left: [0, 1, 2]
+ right: [0, 2]
+```
+
+**(c) Drop the "always keep the newest" rule** — `keep[rows.len() - 1] =
+true` is removed:
+
+```
+$ nix develop -c cargo test -p fossil --test snapshot retention
+thread 'retention_keeps_the_last_committed_row_whatever_its_epoch' panicked at fossil/tests/snapshot.rs:243:5:
+the row just committed is never dropped
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out
+```
+
+The idle-year test alone does not catch (c): the newest row is the largest
+epoch there, so it sits inside the window either way.  The out-of-order case
+— a last row whose epoch is older than the table's maximum — is what makes
+the rule observable, and it fails exactly there.

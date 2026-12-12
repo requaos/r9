@@ -10,6 +10,8 @@
 //! Every row is bounds-checked before a slice: a malformed `rec_len` or
 //! `name_len` is `CorruptSnapshot(index)`, never a misread (T-13-10).
 
+use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use venti::compress::CompressLevel;
@@ -29,6 +31,11 @@ pub const SNAP_HEADER_SIZE: usize = 16;
 pub const SNAP_FIXED_SIZE: usize = 2 + 8 + 1 + 2 + 32;
 /// The most rows one block holds: `(BLOCK_SIZE - 16) / 45` = 1,456.
 pub const MAX_ROWS: usize = (BLOCK_SIZE - SNAP_HEADER_SIZE) / SNAP_FIXED_SIZE;
+
+/// One day of seconds: the Son bucket.
+pub const DAY: u64 = 86_400;
+/// One week of seconds: the Father bucket.
+pub const WEEK: u64 = 604_800;
 
 /// One snapshot: the live root as of one commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,4 +181,113 @@ impl SnapshotTable {
         }
         Ok(SnapshotTable { rows })
     }
+}
+
+impl SnapshotTable {
+    /// Keep only the rows `plan` keeps, in table order.
+    pub fn retain(&mut self, plan: &RetentionPlan) {
+        let mut rows = Vec::with_capacity(plan.keep.len());
+        for &index in &plan.keep {
+            if let Some(row) = self.rows.get(index) {
+                rows.push(row.clone());
+            }
+        }
+        self.rows = rows;
+    }
+}
+
+/// The Grandfather-Father-Son policy: the last `sons` daily buckets and the
+/// last `fathers` weekly buckets, plus the row just committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// Daily buckets kept (Son).
+    pub sons: usize,
+    /// Weekly buckets kept (Father).
+    pub fathers: usize,
+}
+
+impl Retention {
+    /// The policy with `sons` daily and `fathers` weekly buckets.
+    pub const fn new(sons: usize, fathers: usize) -> Retention {
+        Retention { sons, fathers }
+    }
+}
+
+impl Default for Retention {
+    /// The Plan 9 `fossil` defaults: seven days and four weeks (D-17).
+    fn default() -> Retention {
+        Retention { sons: 7, fathers: 4 }
+    }
+}
+
+/// What a retention plan keeps and drops, by row index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPlan {
+    /// The indices of the rows to keep, ascending.
+    pub keep: Vec<usize>,
+    /// The indices of the rows to drop, ascending.
+    pub drop: Vec<usize>,
+}
+
+/// Plan retention over `rows` (oldest first) under `retention`.
+///
+/// The windows end at the newest epoch in the table; a row is kept when it is
+/// the newest in its bucket for either tier.  The last row — the commit that
+/// just happened — is always kept, whatever its epoch.  A pure function: no
+/// clock is read and two calls with the same inputs are equal (D-17).
+pub fn plan_retention(rows: &[Snapshot], retention: Retention) -> RetentionPlan {
+    let mut plan = RetentionPlan::default();
+    let Some(newest_epoch) = rows.iter().map(|row| row.epoch).max() else {
+        return plan;
+    };
+    let daily_last = newest_epoch / DAY;
+    let weekly_last = newest_epoch / WEEK;
+    let daily_first = daily_last.saturating_sub(retention.sons.saturating_sub(1) as u64);
+    let weekly_first = weekly_last.saturating_sub(retention.fathers.saturating_sub(1) as u64);
+
+    let mut daily: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut weekly: BTreeMap<u64, usize> = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let bucket = row.epoch / DAY;
+        if retention.sons > 0 && (daily_first..=daily_last).contains(&bucket) {
+            daily
+                .entry(bucket)
+                .and_modify(|slot| {
+                    if newer(row, &rows[*slot]) {
+                        *slot = index;
+                    }
+                })
+                .or_insert(index);
+        }
+        let bucket = row.epoch / WEEK;
+        if retention.fathers > 0 && (weekly_first..=weekly_last).contains(&bucket) {
+            weekly
+                .entry(bucket)
+                .and_modify(|slot| {
+                    if newer(row, &rows[*slot]) {
+                        *slot = index;
+                    }
+                })
+                .or_insert(index);
+        }
+    }
+
+    let mut keep = vec![false; rows.len()];
+    for &index in daily.values().chain(weekly.values()) {
+        keep[index] = true;
+    }
+    keep[rows.len() - 1] = true;
+    for (index, kept) in keep.iter().enumerate() {
+        if *kept {
+            plan.keep.push(index);
+        } else {
+            plan.drop.push(index);
+        }
+    }
+    plan
+}
+
+/// Whether `a` supersedes `b` in one bucket: the larger epoch, then the name.
+fn newer(a: &Snapshot, b: &Snapshot) -> bool {
+    (a.epoch, &a.name) > (b.epoch, &b.name)
 }

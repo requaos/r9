@@ -7,7 +7,9 @@ use ds::tpht::store::BoxedStore;
 use fossil::FossilError;
 use fossil::dir::KIND_DIR;
 use fossil::fs::{Fs, FsOptions};
-use fossil::snapshot::{SNAP_MAGIC, SNAP_VERSION, Snapshot};
+use fossil::snapshot::{
+    DAY, Retention, SNAP_MAGIC, SNAP_VERSION, Snapshot, WEEK, plan_retention,
+};
 use venti::blockdev::SparseDevice;
 use venti::compress::CompressLevel;
 use venti::index::WORDS;
@@ -106,9 +108,10 @@ fn a_second_commit_appends_a_row_and_the_table_survives_reopen() {
     let mut fs = new_fs(64 * MIB);
     fs.create(b"/f").expect("f creates");
     fs.write(b"/f", 0, b"one").expect("bytes one store");
-    let first = fs.commit(b"s1", 100, CompressLevel::Three).expect("the first commit");
+    let base = DAY * 100;
+    let first = fs.commit(b"s1", base, CompressLevel::Three).expect("the first commit");
     fs.write(b"/f", 0, b"two").expect("bytes two store");
-    let second = fs.commit(b"s2", 200, CompressLevel::Three).expect("the second commit");
+    let second = fs.commit(b"s2", base + DAY, CompressLevel::Three).expect("the second commit");
     assert_ne!(first, second, "the second commit names a new root");
 
     let rows = fs.snapshots().expect("the table reads");
@@ -148,4 +151,128 @@ fn a_corrupt_table_row_is_refused_by_index() {
     name_past_record.push(3);
     name_past_record.extend_from_slice(&10u16.to_le_bytes());
     assert_eq!(corrupt_table_error(1, &name_past_record), FossilError::CorruptSnapshot(0));
+}
+
+/// One row with a distinct name and epoch and an all-zero root.
+fn snapshot(name: &[u8], epoch: u64) -> Snapshot {
+    Snapshot { name: name.to_vec(), epoch, level: 3, root: [0u8; 32] }
+}
+
+fn daily_series(days: u64, base: u64) -> Vec<Snapshot> {
+    (0..days)
+        .map(|day| {
+            let name = format!("s{day}");
+            snapshot(name.as_bytes(), base + day * DAY)
+        })
+        .collect()
+}
+
+#[test]
+fn retention_keeps_the_latest_row_in_each_of_the_last_seven_daily_buckets() {
+    let base = WEEK * 1_000;
+    let rows = daily_series(10, base);
+    let plan = plan_retention(&rows, Retention::default());
+    assert_eq!(plan.keep, vec![3, 4, 5, 6, 7, 8, 9], "the last seven daily buckets");
+    assert_eq!(plan.drop, vec![0, 1, 2], "the three older days are dropped");
+}
+
+#[test]
+fn retention_keeps_the_latest_row_in_each_of_the_last_four_weekly_buckets() {
+    let base = WEEK * 100;
+    let rows: Vec<Snapshot> = (0..6u64)
+        .map(|week| {
+            let name = format!("w{week}");
+            snapshot(name.as_bytes(), base + week * WEEK)
+        })
+        .collect();
+    let plan = plan_retention(&rows, Retention::default());
+    assert_eq!(plan.keep, vec![2, 3, 4, 5], "the last four weekly buckets");
+    assert_eq!(plan.drop, vec![0, 1], "the two older weeks are dropped");
+}
+
+#[test]
+fn retention_keeps_the_latest_row_when_two_share_a_bucket() {
+    let base = DAY * 2_000;
+    let rows = vec![
+        snapshot(b"a", base),
+        snapshot(b"b", base + DAY),
+        snapshot(b"c", base + DAY + 3_600),
+    ];
+    let plan = plan_retention(&rows, Retention::default());
+    assert_eq!(plan.keep, vec![0, 2], "the later row of the shared day wins");
+    assert_eq!(plan.drop, vec![1]);
+}
+
+#[test]
+fn retention_keeps_a_row_that_is_both_daily_and_weekly_once() {
+    let base = WEEK * 200;
+    let rows: Vec<Snapshot> = (0..6u64)
+        .map(|week| {
+            let name = format!("w{week}");
+            snapshot(name.as_bytes(), base + week * WEEK)
+        })
+        .chain(core::iter::once(snapshot(b"late", base + 5 * WEEK + 3_600)))
+        .collect();
+    let plan = plan_retention(&rows, Retention::default());
+    assert_eq!(plan.keep.last(), Some(&6), "the newest row is the last keep");
+    assert_eq!(plan.keep.iter().filter(|&&index| index == 6).count(), 1, "kept once");
+    assert_eq!(plan.keep.len() + plan.drop.len(), rows.len(), "every row is decided");
+    let mut union: Vec<usize> = plan.keep.iter().chain(plan.drop.iter()).copied().collect();
+    union.sort_unstable();
+    assert_eq!(union, (0..rows.len()).collect::<Vec<usize>>(), "keep and drop partition the rows");
+}
+
+#[test]
+fn retention_keeps_the_last_commit_when_the_series_is_idle_for_a_year() {
+    let base = DAY * 3_000;
+    let mut rows = daily_series(10, base);
+    rows.push(snapshot(b"idle", base + 365 * DAY));
+    let plan = plan_retention(&rows, Retention::default());
+    assert_eq!(plan.keep, vec![10], "only the last snapshot survives a year idle");
+    assert_eq!(plan.drop, (0..10).collect::<Vec<usize>>());
+}
+
+#[test]
+fn retention_keeps_the_last_committed_row_whatever_its_epoch() {
+    let base = DAY * 4_000;
+    let rows = vec![
+        snapshot(b"max", base + 100 * DAY),
+        snapshot(b"last", base),
+    ];
+    let plan = plan_retention(&rows, Retention::default());
+    assert!(plan.keep.contains(&1), "the row just committed is never dropped");
+    assert!(!plan.drop.contains(&1));
+    assert_eq!(plan.keep, vec![0, 1], "the max-epoch row is inside the window too");
+}
+
+#[test]
+fn retention_is_a_pure_function_of_the_rows_and_the_policy() {
+    let rows = daily_series(12, DAY * 5_000);
+    let first = plan_retention(&rows, Retention::default());
+    let second = plan_retention(&rows, Retention::default());
+    assert_eq!(first, second, "two calls with the same inputs are equal");
+    let narrow = plan_retention(&rows, Retention::new(2, 1));
+    assert_ne!(first, narrow, "a narrower policy keeps fewer rows");
+    assert_eq!(narrow.keep, vec![10, 11], "the last two daily buckets");
+}
+
+#[test]
+fn retention_drops_a_snapshot_from_the_table_in_the_same_commit() {
+    let mut fs = new_fs(64 * MIB);
+    let base = DAY * 6_000;
+    for day in 0..10u64 {
+        let path = format!("/f{day}");
+        fs.create(path.as_bytes()).expect("the day's file creates");
+        let name = format!("s{day}");
+        fs.commit(name.as_bytes(), base + day * DAY, CompressLevel::Three).expect("the day commits");
+    }
+    let rows = fs.snapshots().expect("the table reads");
+    assert_eq!(rows.len(), 7, "three daily rows left the table in the tenth commit");
+    assert_eq!(
+        rows.iter().map(|row| row.epoch).collect::<Vec<u64>>(),
+        (3..10).map(|day| base + day * DAY).collect::<Vec<u64>>()
+    );
+    let table = fs.snapshot_table().expect("the table reads");
+    assert!(table.lookup(b"s0").is_none(), "a dropped row leaves in the same commit");
+    assert_eq!(table.lookup(b"s9").expect("the newest row stays").root, fs.root(), "the newest row is the live root");
 }

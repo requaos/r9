@@ -23,7 +23,7 @@ use venti::tag::BlockType;
 
 use crate::cache::BlockCache;
 use crate::dir::{DIR_HEADER_SIZE, DIR_MAGIC, DIR_VERSION, Dir, DirEntry, KIND_DIR, KIND_FILE};
-use crate::snapshot::{self, Snapshot, SnapshotTable};
+use crate::snapshot::{self, Retention, Snapshot, SnapshotTable};
 use crate::tree::{self, ZERO_SCORE};
 use crate::{FossilError, Result};
 
@@ -118,12 +118,13 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     /// already in Venti, so a commit costs one table block and the header.
     pub fn commit(&mut self, name: &[u8], epoch: u64, level: CompressLevel) -> Result<Score> {
         let live = self.root.score;
-        let table = self.snapshot_table()?.append(Snapshot {
+        let mut table = self.snapshot_table()?.append(Snapshot {
             name: name.to_vec(),
             epoch,
             level: snapshot::level_byte(level),
             root: live,
         })?;
+        table.retain(&snapshot::plan_retention(&table.rows, Retention::default()));
         let bytes = table.encode()?;
         let outcome = self.store.put(BlockType::Meta, &bytes)?;
         self.store.set_aux_root(&outcome.score)?;
