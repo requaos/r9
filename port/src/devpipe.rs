@@ -54,10 +54,10 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_PIPE, OREAD};
+use crate::Result;
+use crate::dat::{Chan, DEV_PIPE, OREAD, Qid};
 use crate::mcslock::{Lock, LockNode};
 use crate::println;
-use crate::Result;
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -71,6 +71,11 @@ const QDATA1: u64 = 2;
 /// The per-direction queue bound (bounded — e.g. 4 KiB;
 /// the 9P exchanges here are small).
 pub const PIPE_Q_CAP: usize = 4096;
+
+/// pipeopen's iounit: the donor's `c->iounit = qiomaxatomic`, whose value
+/// is qio.c's `Maxatomic` (64 KiB).  libdup's `#d/Nctl` reads it back for
+/// iounit(2).
+const PIPE_IOUNIT: u32 = 64 * 1024;
 
 /// One direction's byte queue: the buffered bytes, the hangup/close
 /// flags (donor qhangup/qclose), and the pids blocked reading it.
@@ -293,7 +298,8 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         b"data1" => QDATA1,
         _ => return Err("devpipe: name not found"),
     };
-    let mut nc = Chan::new(DEV_PIPE, Qid { path: (c.qid.path & !0x1f) | tag, vers: 0, typ: QTFILE }, 0);
+    let mut nc =
+        Chan::new(DEV_PIPE, Qid { path: (c.qid.path & !0x1f) | tag, vers: 0, typ: QTFILE }, 0);
     nc.pipe = c.pipe.clone();
     nc.path = c.path.clone();
     nc.path.push(b'/');
@@ -327,6 +333,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let mut nc = Chan::new(c.dev, c.qid, access);
     nc.pipe = Some(pipe.clone());
     nc.path = c.path.clone();
+    nc.iounit = PIPE_IOUNIT;
     Ok(nc)
 }
 
@@ -352,10 +359,19 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
             }
             None => [0, 0],
         };
-        for (name, tag, len) in [(b"data".as_slice(), QDATA0, qlens[0]), (b"data1", QDATA1, qlens[1])] {
+        for (name, tag, len) in
+            [(b"data".as_slice(), QDATA0, qlens[0]), (b"data1", QDATA1, qlens[1])]
+        {
             let start = listing.len();
             listing.resize(start + 41 + (2 + name.len()) + 3 * (2 + 6), 0);
-            write_stat_record(&mut listing[start..], name, (c.qid.path & !0x1f) | tag, QTFILE, 0o600, len)?;
+            write_stat_record(
+                &mut listing[start..],
+                name,
+                (c.qid.path & !0x1f) | tag,
+                QTFILE,
+                0o600,
+                len,
+            )?;
         }
         let start = (off as usize).min(listing.len());
         let avail = &listing[start..];
@@ -496,11 +512,7 @@ pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
                 // A pending note interrupts the parked write (the
                 // note-interruptible blocking-IO contract).
                 if (h.as_ref().unwrap().note_pending)() {
-                    return if done > 0 {
-                        Ok(done as u64)
-                    } else {
-                        Err("interrupted")
-                    };
+                    return if done > 0 { Ok(done as u64) } else { Err("interrupted") };
                 }
                 let pid = (h.as_ref().unwrap().current)();
                 // SMP-03 (D-22): prepare_block before the pid enters
@@ -571,7 +583,9 @@ pub fn close(c: &Chan) {
         }
         wake
     };
-    if !wake.is_empty() && let Ok(h) = hooks() {
+    if !wake.is_empty()
+        && let Ok(h) = hooks()
+    {
         (h.wake)(&wake);
     }
 }

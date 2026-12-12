@@ -52,9 +52,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_ENV, OREAD, OTRUNC};
-use crate::mcslock::{Lock, LockNode};
 use crate::Result;
+use crate::dat::{Chan, DEV_ENV, OREAD, OTRUNC, Qid};
+use crate::mcslock::{Lock, LockNode};
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -188,8 +188,12 @@ impl EnvGroup {
         self.next_qid += 1;
         let qid = self.next_qid;
         self.vers += 1;
-        self.entries
-            .push(EnvEntry { name: name.to_vec(), value: Vec::new(), qid_path: qid, vers: 0 });
+        self.entries.push(EnvEntry {
+            name: name.to_vec(),
+            value: Vec::new(),
+            qid_path: qid,
+            vers: 0,
+        });
         Ok(qid)
     }
 
@@ -231,27 +235,29 @@ impl EnvGroup {
         Ok(n as u64)
     }
 
-    /// envopen's OTRUNC arm: empty the value (the entry vers bump is the
-    /// donor's; the group vers is untouched — envopen's trunc arm bumps
-    /// only e->qid.vers).
+    /// envopen's OTRUNC arm: empty the value.  The donor bumps the entry
+    /// vers only when a value existed (`if(trunc && e->value)`); an
+    /// already-empty entry keeps its version.
     pub fn trunc(&mut self, qid_path: u64) -> Result<()> {
         let Some(e) = self.entries.iter_mut().find(|e| e.qid_path == qid_path) else {
             return Err("devenv: nonexistent entry");
         };
-        e.value = Vec::new();
-        e.vers += 1;
+        if !e.value.is_empty() {
+            e.value = Vec::new();
+            e.vers += 1;
+        }
         Ok(())
     }
 
     /// envremove's table half: drop the entry with `qid_path` and bump
     /// the group vers (donor `eg->vers++`).  The donor swaps the last
-    /// entry into the hole; r9 keeps insertion order (deep_copy's
-    /// renumbering reads it).
+    /// entry into the hole (envremove), so the listing order after a
+    /// remove is the donor's.
     pub fn remove(&mut self, qid_path: u64) -> Result<()> {
         let Some(i) = self.entries.iter().position(|e| e.qid_path == qid_path) else {
             return Err("devenv: nonexistent entry");
         };
-        self.entries.remove(i);
+        self.entries.swap_remove(i);
         self.vers += 1;
         Ok(())
     }
@@ -441,7 +447,8 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perms: u32) -> Result<Chan> {
         let mut guard = group.lock(&node);
         guard.create(name)?
     };
-    let mut nc = Chan::new(DEV_ENV, Qid { path: qid_path, vers: 0, typ: QTFILE }, mode & crate::dat::OMASK);
+    let mut nc =
+        Chan::new(DEV_ENV, Qid { path: qid_path, vers: 0, typ: QTFILE }, mode & crate::dat::OMASK);
     nc.path = c.path.clone();
     nc.path.push(b'/');
     nc.path.extend_from_slice(name);

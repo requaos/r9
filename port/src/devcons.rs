@@ -43,6 +43,8 @@ const QTFILE: u8 = 0x00;
 pub(crate) const QID_ROOT: u64 = 0;
 pub(crate) const QID_CONS: u64 = 1;
 pub(crate) const QID_NULL: u64 = 2;
+/// The per-proc user file (the donor's Quser): 0666; a read is
+/// `readstr(up->user)`, and a write of exactly "none" is `userwrite`.
 pub(crate) const QID_USER: u64 = 3;
 pub(crate) const QID_HOSTOWNER: u64 = 4;
 /// The time file (settime's OWRITE target).
@@ -67,9 +69,9 @@ pub(crate) const QID_RANDOM: u64 = 8;
 /// (both are non-blocking reads from the same DRBG; Phase 11 hardens
 /// and splits the semantics).  Read-only (0444).
 pub(crate) const QID_URANDOM: u64 = 9;
-/// The sysstat file (Phase 5, 05-16, MEM-07, D-17) — a read-only file
-/// reporting the lock-free evictor counters as
-/// `evictor: dropped_text=<n> dropped_data=<n> pinned_skipped=<n>\n`.
+/// The sysstat file (Plan 9 cons(3)): one line of ten NUMSIZE fields per
+/// online processor; a write resets the counts.  The evictor counters it
+/// once held are `#c/swap`'s since 2026-12-04.
 pub(crate) const QID_SYSSTAT: u64 = 10;
 /// The bintime file (plan 09-04, STD-K02; the donor devcons.c's Qbintime
 /// and cons(3)): a read returns 24 bytes, three 8-byte numbers in the
@@ -113,25 +115,19 @@ pub fn attach() -> crate::dat::Chan {
 }
 
 /// The hostowner string (the sane-default contract): the glenda no-op's
-/// guarded `#c/hostowner` write stores here; reads return the stored bytes
-/// (empty until the first write — EOF).  The mcslock static-publish idiom;
-/// syscall context only.
+/// guarded `#c/hostowner` write stores here; reads return the stored
+/// bytes, or the eve default ("glenda") until the first write (the
+/// donor's `readstr(eve)`).  The mcslock static-publish idiom; syscall
+/// context only.
 static HOSTOWNER: Lock<alloc::vec::Vec<u8>> = Lock::new("hostowner", alloc::vec::Vec::new());
 
-/// The `#c/time` file (the donor
-/// devcons.c Qtime).  settime's boot flow opens it OWRITE and writes the
-/// root's atime as decimal seconds — r9 has NO RTC, so the
-/// semantics are accept-and-record-the-attempt: the write STORES the
-/// bytes (comment-documented, never a failure — a failure would only warn
-/// in settime, but silence here keeps the boot log clean for marker
-/// assertions) and a later read returns the recorded value (or a
-/// plausible fixed epoch before any write — the donor's time file always
-/// has an answer).
-static TIME: Lock<alloc::vec::Vec<u8>> = Lock::new("time", alloc::vec::Vec::new());
-
-/// The pre-write answer for a `#c/time` read (a plausible fixed epoch —
-/// 2023-11-14; the value is informational only until settime's write).
-const TIME_DEFAULT: &[u8] = b"1700000000\n";
+/// The `#c/time` file's record length (the donor's dirtab:
+/// NUMSIZE + 3*VLNUMSIZE — seconds in a NUMSIZE field, the rest in
+/// 22-byte fields).
+const TIME_LEN: u64 = NUMSIZE as u64 + 3 * VLNUMSIZE as u64;
+/// The binary time's big-number field width (the donor's VLNUMSIZE).
+const VLNUMSIZE: usize = 22;
+const NSEC_PER_SEC: u64 = 1_000_000_000;
 
 /// The `#c/sysname` store: the system's name, empty until the first
 /// write (the donor's `sysname == nil`) and replaced by each one.
@@ -143,7 +139,7 @@ static SYSNAME: Lock<alloc::vec::Vec<u8>> = Lock::new("sysname", alloc::vec::Vec
 const FILES: [(&[u8], u64, u32); 13] = [
     (b"cons", QID_CONS, 0o666),
     (b"null", QID_NULL, 0o666),
-    (b"user", QID_USER, 0o444),
+    (b"user", QID_USER, 0o666),
     (b"hostowner", QID_HOSTOWNER, 0o664),
     (b"time", QID_TIME, 0o664),
     (b"consctl", QID_CONSCTL, 0o664),
@@ -317,6 +313,10 @@ fn bintime_read(buf: &mut [u8]) -> crate::Result<u64> {
 /// which may come through a descriptor opened to read.
 pub(crate) const EBINTIMEPERM: &str = "devcons: bintime is the hostowner's to write";
 
+/// The old `#c/time` file is 0664 too (the donor's `conswrite Qtime`
+/// gate): the same hostowner-only write rule.
+pub(crate) const ETIMEPERM: &str = "devcons: time is the hostowner's to write";
+
 /// A write to `#c/bintime` (plan 09-10; the donor's `writebintime`): one
 /// of the three commands of cons(3), in the processor's native byte
 /// order — `'n'` and eight bytes set the time, `'d'` and twelve trim it
@@ -334,6 +334,100 @@ fn bintime_write(buf: &[u8]) -> crate::Result<u64> {
     let hook = hook.ok_or(crate::tod::ENOCLOCK)?;
     hook(adjust)?;
     Ok(taken as u64)
+}
+
+// ---------------------------------------------------------------------------
+// `#c/time` — the donor's readtime/writetime (devcons.c:1243-1282).  The
+// file reports what `todget` and `fastticks` answer in four fixed-width
+// fields — seconds, nanoseconds, ticks, the fast clock's frequency — and
+// a write of positive decimal seconds sets the clock.  r9's clock lives
+// behind the same hooks as `#c/bintime`; the record is the donor's
+// native-byte-order text here, so no byte-order question arises.
+// ---------------------------------------------------------------------------
+
+/// One fixed-width decimal field, right-aligned one short of `width`, then
+/// the separating space (devcons.c's `%*lud ` shape).
+fn time_field(out: &mut alloc::vec::Vec<u8>, val: u64, width: usize) {
+    out.extend_from_slice(alloc::format!("{:>width$} ", val, width = width - 1).as_bytes());
+}
+
+/// The `#c/time` record (readtime): seconds since the epoch, nanoseconds,
+/// the fast clock's ticks, its frequency, in the donor's field widths.
+fn time_content() -> crate::Result<alloc::vec::Vec<u8>> {
+    let node = LockNode::new();
+    let hook = *CLOCK_HOOK.lock(&node);
+    let hook = hook.ok_or("devcons: clock hook not registered")?;
+    let clock = hook().ok_or("devcons: no clock")?;
+    let mut out = alloc::vec::Vec::with_capacity(TIME_LEN as usize);
+    time_field(&mut out, clock.nsec / NSEC_PER_SEC, NUMSIZE);
+    time_field(&mut out, clock.nsec, VLNUMSIZE);
+    time_field(&mut out, clock.ticks, VLNUMSIZE);
+    time_field(&mut out, clock.hz, VLNUMSIZE);
+    debug_assert_eq!(out.len() as u64, TIME_LEN);
+    Ok(out)
+}
+
+/// The donor's `strtol(s, 0, 0)` over a bounded write: optional leading
+/// whitespace and sign, base auto-detected (0x/0X hex, leading 0 octal),
+/// leading digits accumulated and trailing bytes ignored.  A negative or
+/// malformed value is None (the caller's Ebadtimectl, the donor's `i <= 0`
+/// and parse failure).
+fn parse_strtol(buf: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    while at < buf.len() && buf[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    let mut negative = false;
+    if at < buf.len() && (buf[at] == b'+' || buf[at] == b'-') {
+        negative = buf[at] == b'-';
+        at += 1;
+    }
+    let mut radix = 10u64;
+    if at + 1 < buf.len() && buf[at] == b'0' && (buf[at + 1] | 0x20) == b'x' {
+        radix = 16;
+        at += 2;
+    } else if at < buf.len() && buf[at] == b'0' {
+        radix = 8;
+    }
+    let start = at;
+    let mut val = 0u64;
+    while at < buf.len() {
+        let digit = match buf[at] {
+            b'0'..=b'9' => u64::from(buf[at] - b'0'),
+            b'a'..=b'f' => u64::from(buf[at] - b'a') + 10,
+            b'A'..=b'F' => u64::from(buf[at] - b'A') + 10,
+            _ => break,
+        };
+        if digit >= radix {
+            break;
+        }
+        val = val.checked_mul(radix)?.checked_add(digit)?;
+        at += 1;
+    }
+    if at == start || negative { None } else { Some(val) }
+}
+
+/// A `#c/time` write (writetime): positive decimal seconds become the
+/// wall clock's epoch, through the same adjust hook `#c/bintime`'s 'n'
+/// command uses.  The write answers its bytes; the clock's later reading
+/// is not the file's.
+fn time_write(buf: &[u8]) -> crate::Result<u64> {
+    if !iseve()? {
+        return Err(ETIMEPERM);
+    }
+    if buf.len() >= 13 {
+        return Err(crate::tod::EBADTIMECTL);
+    }
+    let sec = parse_strtol(buf).ok_or(crate::tod::EBADTIMECTL)?;
+    if sec == 0 {
+        return Err(crate::tod::EBADTIMECTL);
+    }
+    let nsec = sec.checked_mul(NSEC_PER_SEC).ok_or(crate::tod::EBADTIMECTL)?;
+    let node = LockNode::new();
+    let hook = *CLOCK_ADJUST_HOOK.lock(&node);
+    let hook = hook.ok_or(crate::tod::ENOCLOCK)?;
+    hook(crate::tod::Adjust::Nanoseconds(nsec))?;
+    Ok(buf.len() as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -632,19 +726,23 @@ fn swap_len() -> u64 {
     swap_content().len() as u64
 }
 
+/// The donor's swap fd write form (`conswrite Qswap`): its first byte
+/// must be a digit, and `strtoul` takes the leading decimal run, ignoring
+/// whatever follows.  A leading non-digit is Ebadarg; overflow is the
+/// same (the donor's fdtochan would refuse the wrapped value).
 fn parse_decimal_fd(buf: &[u8]) -> Option<u32> {
-    let trimmed =
-        buf.iter().copied().take_while(|&b| b != b'\n' && b != b'\r' && b != b' ' && b != b'\t');
-    let mut saw = false;
-    let mut val: u32 = 0;
-    for b in trimmed {
+    let first = *buf.first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut val: u32 = u32::from(first - b'0');
+    for &b in &buf[1..] {
         if !b.is_ascii_digit() {
-            return None;
+            break;
         }
-        saw = true;
         val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
     }
-    saw.then_some(val)
+    Some(val)
 }
 
 /// Walk a single name component from the devcons root.
@@ -669,27 +767,27 @@ pub fn walk(c: &crate::dat::Chan, name: &[u8]) -> crate::Result<crate::dat::Chan
     Ok(nc)
 }
 
-/// Open a walked devcons chan.  The root dir opens OREAD only; user, pid,
-/// random and urandom are read-only (0444); bintime and sysname (0664)
-/// open to read for anyone and to write for the hostowner alone (the
-/// donor's devpermcheck: a non-owner holds a 0664 file's other bits,
-/// read alone); cons, null,
-/// hostowner and sysstat (0666, the donor's: a write resets its counts)
-/// open for read or write.
+/// Open a walked devcons chan.  The root dir opens OREAD only; pid,
+/// random and urandom are read-only (0444); user (0666, the donor's
+/// userwrite surface), bintime and sysname (0664) open to read for anyone
+/// and to write for the hostowner alone (the donor's devpermcheck: a
+/// non-owner holds a 0664 file's other bits, read alone); time and
+/// hostowner likewise; cons, null and sysstat (0666, the donor's: a write
+/// resets its counts) open for read or write.
 pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> {
     if c.qid.typ == QTDIR && mode != crate::dat::OREAD {
         return Err("devcons: directory opens OREAD only");
     }
-    if (c.qid.path == QID_USER
-        || c.qid.path == QID_PID
-        || c.qid.path == QID_RANDOM
-        || c.qid.path == QID_URANDOM)
+    if (c.qid.path == QID_PID || c.qid.path == QID_RANDOM || c.qid.path == QID_URANDOM)
         && mode != crate::dat::OREAD
     {
-        return Err("devcons: user/pid/random/urandom are read-only");
+        return Err("devcons: pid/random/urandom are read-only");
     }
     if c.qid.path == QID_BINTIME && mode != crate::dat::OREAD && !iseve()? {
         return Err(EBINTIMEPERM);
+    }
+    if c.qid.path == QID_TIME && mode != crate::dat::OREAD && !iseve()? {
+        return Err(ETIMEPERM);
     }
     if c.qid.path == QID_SYSNAME && mode != crate::dat::OREAD && !iseve()? {
         return Err("devcons: sysname is the hostowner's to write");
@@ -699,18 +797,20 @@ pub fn open(c: &crate::dat::Chan, mode: u32) -> crate::Result<crate::dat::Chan> 
     Ok(nc)
 }
 
-/// The hostowner file's current length (for stat/dir listings).
+/// The hostowner file's current length (for stat/dir listings): the
+/// stored bytes, or the eve default ("glenda") while none is stored.
 fn hostowner_len() -> u64 {
     let node = LockNode::new();
-    HOSTOWNER.lock(&node).len() as u64
+    let stored = HOSTOWNER.lock(&node);
+    if stored.is_empty() { b"glenda".len() as u64 } else { stored.len() as u64 }
 }
 
-/// The time file's current length: the recorded write's length,
-/// or the fixed default's before any write.
-fn time_len() -> u64 {
+/// The donor's `eve` string: the written hostowner, or the glenda default
+/// the iseve comparison uses while none is written.
+pub fn hostowner() -> alloc::vec::Vec<u8> {
     let node = LockNode::new();
-    let stored = TIME.lock(&node);
-    if stored.is_empty() { TIME_DEFAULT.len() as u64 } else { stored.len() as u64 }
+    let stored = HOSTOWNER.lock(&node);
+    if stored.is_empty() { b"glenda".to_vec() } else { stored.clone() }
 }
 
 /// The consctl mode word's current length: "raw\n" or "cooked\n".
@@ -788,7 +888,7 @@ pub fn stat(c: &crate::dat::Chan, sb: &mut [u8]) -> crate::Result<u64> {
     let length = if *qid == QID_HOSTOWNER {
         hostowner_len()
     } else if *qid == QID_TIME {
-        time_len()
+        TIME_LEN
     } else if *qid == QID_CONSCTL {
         consctl_len()
     } else if *qid == QID_PID {
@@ -832,7 +932,7 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
                 let length = if qid == QID_HOSTOWNER {
                     hostowner_len()
                 } else if qid == QID_TIME {
-                    time_len()
+                    TIME_LEN
                 } else if qid == QID_CONSCTL {
                     consctl_len()
                 } else if qid == QID_PID {
@@ -876,19 +976,16 @@ pub fn read(c: &mut crate::dat::Chan, buf: &mut [u8], offset: u64) -> crate::Res
         QID_HOSTOWNER => {
             let node = LockNode::new();
             let stored = HOSTOWNER.lock(&node);
-            let start = (off as usize).min(stored.len());
-            let avail = &stored[start..];
+            let content: &[u8] = if stored.is_empty() { b"glenda" } else { &stored };
+            let start = (off as usize).min(content.len());
+            let avail = &content[start..];
             let n = avail.len().min(buf.len());
             buf[..n].copy_from_slice(&avail[..n]);
             n as u64
         }
         QID_TIME => {
-            // The recorded settime write, or the fixed
-            // default before any write (the donor's time file always has
-            // an answer).
-            let node = LockNode::new();
-            let stored = TIME.lock(&node);
-            let content: &[u8] = if stored.is_empty() { TIME_DEFAULT } else { &stored };
+            // The donor's readtime record: secs, nsec, ticks, fasthz.
+            let content = time_content()?;
             let start = (off as usize).min(content.len());
             let avail = &content[start..];
             let n = avail.len().min(buf.len());
@@ -981,7 +1078,16 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
     match c.qid.path {
         QID_CONS => Ok(crate::console::write_bytes(buf) as u64),
         QID_NULL => Ok(buf.len() as u64),
-        QID_USER => Err("devcons: user is read-only"),
+        // userwrite (auth.c:109): exactly "none" makes the caller none;
+        // anything else is Eperm.  The donor also resets basepri; r9 has
+        // no scheduler priority field this era.
+        QID_USER => {
+            if buf != b"none" {
+                return Err("devcons: user write takes only 'none'");
+            }
+            set_current_user(b"none".to_vec())?;
+            Ok(4)
+        }
         // cons(3): "Writing anything to sysstat resets all of the counts on
         // all processors" (devcons.c's Qsysstat arm: the six counts; the
         // load is the donor's to keep).  A count raised on its cpu as the
@@ -1014,16 +1120,7 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             stored.extend_from_slice(buf);
             Ok(buf.len() as u64)
         }
-        QID_TIME => {
-            // Accept-and-record-the-attempt (no RTC — the write SUCCEEDS
-            // and stores the bytes; settime's
-            // contract is only that the write never fails).
-            let node = LockNode::new();
-            let mut stored = TIME.lock(&node);
-            stored.clear();
-            stored.extend_from_slice(buf);
-            Ok(buf.len() as u64)
-        }
+        QID_TIME => time_write(buf),
         QID_CONSCTL => {
             // The donor conswrite Qconsctl scan —
             // space-separated words, each PREFIX-compared (the donor's
@@ -1051,7 +1148,8 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
             Ok(buf.len() as u64)
         }
         QID_SWAP => {
-            if buf.is_empty() || buf.len() >= 128 {
+            // The donor's `char buf[256]`: n >= sizeof buf is Egreg.
+            if buf.is_empty() || buf.len() >= 256 {
                 return Err("devcons: bad arg to swap write");
             }
             if buf.starts_with(b"start") {

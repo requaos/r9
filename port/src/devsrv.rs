@@ -34,9 +34,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_SRV, OREAD, ORDWR, OTRUNC, OWRITE};
-use crate::mcslock::{Lock, LockNode};
 use crate::Result;
+use crate::dat::{Chan, DEV_SRV, ORDWR, OREAD, OTRUNC, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
 
 /// The device-registry rune (namec.rs's '#s' arm — how `#s/boot`
 /// resolves).
@@ -45,12 +45,17 @@ pub const REGISTRY_RUNE: u8 = b's';
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
+/// The authentication-file type bit (libc.h QTAUTH) — srvwrite refuses
+/// posting one.
+const QTAUTH: u8 = 0x08;
 
-/// One registered service: its name, qid path, perm bits (donor
-/// sp->perm), and the posted chan (None until the fd write lands).
+/// One registered service: its name, qid path, owner (donor sp->owner),
+/// perm bits (donor sp->perm), and the posted chan (None until the fd
+/// write lands).
 pub struct SrvEntry {
     pub name: Vec<u8>,
     pub qid_path: u64,
+    pub owner: Vec<u8>,
     pub perm: u32,
     pub chan: Option<Chan>,
 }
@@ -82,6 +87,61 @@ fn resolve_fd(fd: u64) -> Result<Chan> {
         return Err("devsrv: fd resolve hook not registered");
     };
     hook(fd).ok_or("devsrv: bad fd")
+}
+
+/// The operating proc's user, or the single-user host default when the
+/// user hooks are not installed (host tests; the kernel always has them).
+fn current_user() -> alloc::vec::Vec<u8> {
+    crate::devcons::current_user().unwrap_or_else(|_| b"glenda".to_vec())
+}
+
+fn is_eve() -> bool {
+    crate::devcons::iseve().unwrap_or(false)
+}
+
+/// The donor's devpermcheck (dev.c:339): the owner's bits for the owner,
+/// the same bits shifted for eve, and (as the donor's left shifts leave
+/// them) none for everyone else.  A host with no user hooks is the
+/// single-user default and passes.
+fn perm_allows(owner: &[u8], perm: u32, mode: u32) -> bool {
+    let Ok(user) = crate::devcons::current_user() else {
+        return true;
+    };
+    let mut perm = perm;
+    if user == owner {
+        // owner bits
+    } else if is_eve() {
+        perm <<= 3;
+    } else {
+        perm <<= 6;
+    }
+    let t = match mode & crate::dat::OMASK {
+        OREAD => 0o400,
+        OWRITE => 0o200,
+        ORDWR => 0o600,
+        _ => 0o100,
+    };
+    t & perm == t
+}
+
+/// The donor's srvremove rules: #s/boot is immortal; an eve-owned system
+/// service needs eve; a personal service needs its owner or eve.  A host
+/// with no user hooks keeps the single-user default.
+fn removal_allowed(name: &[u8], owner: &[u8], perm: u32) -> bool {
+    if name == b"boot" {
+        return false;
+    }
+    let Ok(user) = crate::devcons::current_user() else {
+        return true;
+    };
+    let eve = is_eve();
+    if owner == crate::devcons::hostowner() && !eve {
+        return false;
+    }
+    if (perm & 7) != 7 && user != owner && !eve {
+        return false;
+    }
+    true
 }
 
 /// attach: the `#s` root dir chan (empty spec this era — the devcons
@@ -128,6 +188,7 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perms: u32) -> Result<Chan> {
     if name.is_empty() || name.contains(&b'/') {
         return Err("devsrv: bad service name");
     }
+    let owner = current_user();
     let node = LockNode::new();
     let mut guard = SRV.lock(&node);
     if guard.0.iter().any(|e| e.name == name) {
@@ -138,6 +199,7 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perms: u32) -> Result<Chan> {
     guard.0.push(SrvEntry {
         name: name.to_vec(),
         qid_path,
+        owner,
         perm: perms & 0o777,
         chan: None,
     });
@@ -173,7 +235,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     if mode & OTRUNC != 0 {
         return Err("devsrv: srv file already exists");
     }
-    let posted = {
+    let (posted, owner, perm) = {
         let node = LockNode::new();
         let guard = SRV.lock(&node);
         let Some(e) = guard.0.iter().find(|e| e.qid_path == c.qid.path) else {
@@ -182,11 +244,14 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
         let Some(chan) = &e.chan else {
             return Err("devsrv: service has no posted fd");
         };
-        chan.dup()
+        (chan.dup(), e.owner.clone(), e.perm)
     };
     let posted_access = posted.mode & crate::dat::OMASK;
     if posted_access != access && posted_access != ORDWR {
         return Err("devsrv: mode mismatch with the posted fd");
+    }
+    if !perm_allows(&owner, perm, mode) {
+        return Err("devsrv: service permission denied");
     }
     Ok(posted)
 }
@@ -214,6 +279,17 @@ pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
         fd = fd * 10 + u64::from(b - b'0');
     }
     let chan = resolve_fd(fd)?;
+    // The donor's srvwrite guards: a posted fd is a live, plain file —
+    // never close-on-exec, remove-on-close, or an auth chan.
+    if chan.cexec {
+        return Err("devsrv: posted fd has close-on-exec");
+    }
+    if chan.rclose.is_some() {
+        return Err("devsrv: posted fd has remove-on-close");
+    }
+    if chan.qid.typ & QTAUTH != 0 {
+        return Err("devsrv: cannot post auth file in srv");
+    }
     let node = LockNode::new();
     let mut guard = SRV.lock(&node);
     let Some(e) = guard.0.iter_mut().find(|e| e.qid_path == c.qid.path) else {
@@ -235,6 +311,17 @@ pub fn write(c: &mut Chan, buf: &[u8], _offset: u64) -> Result<u64> {
 pub fn remove(c: &Chan) -> Result<()> {
     if c.qid.typ == QTDIR {
         return Err("devsrv: remove of the directory");
+    }
+    let (name, owner, perm) = {
+        let node = LockNode::new();
+        let guard = SRV.lock(&node);
+        let Some(e) = guard.0.iter().find(|e| e.qid_path == c.qid.path) else {
+            return Err("devsrv: nonexistent service");
+        };
+        (e.name.clone(), e.owner.clone(), e.perm)
+    };
+    if !removal_allowed(&name, &owner, perm) {
+        return Err("devsrv: service removal refused");
     }
     let posted = {
         let node = LockNode::new();
@@ -266,7 +353,15 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         for e in &guard.0 {
             let start = listing.len();
             listing.resize(start + 41 + (2 + e.name.len()) + 3 * (2 + 6), 0);
-            write_stat_record(&mut listing[start..], &e.name, e.qid_path, QTFILE, e.perm, 0)?;
+            write_stat_record(
+                &mut listing[start..],
+                &e.name,
+                e.qid_path,
+                QTFILE,
+                e.perm,
+                0,
+                &e.owner,
+            )?;
         }
     }
     let start = (off as usize).min(listing.len());
@@ -284,14 +379,14 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 /// (donor srvgen — length 0).
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     if c.qid.typ == QTDIR {
-        return write_stat_record(sb, b"#s", 0, QTDIR, 0x8000_0000 | 0o555, 0);
+        return write_stat_record(sb, b"#s", 0, QTDIR, 0x8000_0000 | 0o555, 0, b"glenda");
     }
     let node = LockNode::new();
     let guard = SRV.lock(&node);
     let Some(e) = guard.0.iter().find(|e| e.qid_path == c.qid.path) else {
         return Err("devsrv: nonexistent service");
     };
-    write_stat_record(sb, &e.name, e.qid_path, QTFILE, e.perm, 0)
+    write_stat_record(sb, &e.name, e.qid_path, QTFILE, e.perm, 0, &e.owner)
 }
 
 /// One stat(5) wire record (the devcons/devproc/devenv shape; uid/gid/muid
@@ -305,8 +400,9 @@ fn write_stat_record(
     typ: u8,
     mode: u32,
     length: u64,
+    owner: &[u8],
 ) -> Result<u64> {
-    let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+    let need = 41 + (2 + name.len()) + 2 * (2 + owner.len()) + (2 + 6);
     if sb.len() < need {
         return Err("devsrv: stat buffer too small");
     }
@@ -321,8 +417,8 @@ fn write_stat_record(
     w.u32(0); // mtime
     w.u64(length);
     w.string(name);
-    w.string(b"glenda");
-    w.string(b"glenda");
-    w.string(b"glenda"); // muid — the fourth string statcheck walks
+    w.string(owner);
+    w.string(b"glenda"); // gid — the donor's eve
+    w.string(owner); // muid — the fourth string statcheck walks
     Ok(w.finish())
 }
