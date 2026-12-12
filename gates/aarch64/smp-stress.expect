@@ -189,6 +189,28 @@ stage workerB-prompt {% }
 send "{ for(r in 1 2 3 4 5 6 7 8 9 10) { /bin/echo churn; /bin/ls /bin; /bin/cat /lib/namespace } } &\r"
 stage churn-prompt {% }
 
+# --- 4b. the healthy-replica bitmap and the ring-bypass node, on the
+#        same two CPUs -------------------------------------------------
+send "cat '#m/healthy_replicas'\r"
+stage health-empty-prompt {% }
+send "echo health 7 up >'#m/ctl'\r"
+stage health-set-prompt {% }
+send "cat '#m/healthy_replicas' | grep 7\r"
+stage health-id-prompt {% }
+set hb [strip_echoed_line $expect_out(buffer)]
+if {![regexp {7} $hb]} {
+    puts stderr "smp-stress-r9: #m/healthy_replicas did not show replica 7 after the transition"
+    cleanup
+    exit 1
+}
+puts stderr "smp-stress-r9: stage ok — #m healthy_replicas transition"
+
+send "/arm64/bin/ringtest\r"
+stage ring-map    {ringtest: mapped 0x[0-9a-f]+ and 0x[0-9a-f]+; the second mapping reads 0x52534e494f523931}
+stage ring-done   {ringtest ok}
+stage ring-prompt {% }
+puts stderr "smp-stress-r9: stage ok — ring-bypass segattach_fd mapping on 2 CPUs"
+
 # --- 5. wait for the load and assert the completion marker ------------
 send "wait; echo SMP_STRESS_OK\r"
 stage stress-echoed   {SMP_STRESS_OK}   ;# occurrence 1: the typed echo
@@ -198,6 +220,6 @@ stage stress-prompt   {% }
 # --- 6. whole-capture post-pass ---------------------------------------
 whole_capture_clean
 
-puts stderr "smp-stress-r9: ALL STAGES PASS — boot (setops/aeadloop/smp), #M enumeration, 8x4096 read pass, concurrent read/clunk + exec-churn stress across 2 CPUs, SMP_STRESS_OK, no deadlock/panic/rank fault"
+puts stderr "smp-stress-r9: ALL STAGES PASS — boot (setops/aeadloop/smp), #M enumeration, 8x4096 read pass, healthy-replica transition, ring-bypass mapping, concurrent read/clunk + exec-churn stress across 2 CPUs, SMP_STRESS_OK, no deadlock/panic/rank fault"
 cleanup
 exit 0

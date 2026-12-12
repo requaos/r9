@@ -1,0 +1,22 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "r9-waybridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure-Rust Linux-guest Wayland-to-rio proxy compositor for r9SL"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "r9_waybridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "r9-waybridge"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

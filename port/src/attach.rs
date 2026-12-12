@@ -102,8 +102,54 @@ pub fn ring_alive(id: SharedId) -> bool {
 
 /// Release one fd's reference to a ring segment.
 pub fn release_ring(id: SharedId) {
+    // A live MappedRing consumer still reads these pages; the segment stays
+    // until the consumer unmaps (a per-connection node's lifetime).
+    if crate::ring::held(id) {
+        return;
+    }
     if let Some(hooks) = ring_hooks() {
         (hooks.release)(id);
+    }
+}
+
+/// The arch's safe kernel view of a ring segment's words: allocate the page
+/// on first use and read/write one little-endian u32.  The live consumer
+/// never aliases user memory in `port`.
+#[derive(Clone, Copy)]
+pub struct RingKernelHooks {
+    /// Read word `index` (4-byte units) of the ring.
+    pub read: fn(SharedId, usize) -> Option<u32>,
+    /// Write word `index` of the ring.
+    pub write: fn(SharedId, usize, u32),
+}
+
+static RING_KERNEL_HOOKS: Lock<Option<RingKernelHooks>> = Lock::new("ring-kernel-hooks", None);
+
+/// Register the arch's ring word accessors once.
+pub fn set_ring_kernel_hooks(hooks: RingKernelHooks) {
+    let node = LockNode::new();
+    let mut guard = RING_KERNEL_HOOKS.lock(&node);
+    assert!(guard.is_none(), "attach: ring kernel hooks registered twice");
+    *guard = Some(hooks);
+}
+
+/// Read one ring word, or `None` while the handle is dead.
+pub fn ring_read_word(id: SharedId, index: usize) -> Option<u32> {
+    let hooks = {
+        let node = LockNode::new();
+        *RING_KERNEL_HOOKS.lock(&node)
+    }?;
+    (hooks.read)(id, index)
+}
+
+/// Write one ring word.
+pub fn ring_write_word(id: SharedId, index: usize, value: u32) {
+    let hooks = {
+        let node = LockNode::new();
+        *RING_KERNEL_HOOKS.lock(&node)
+    };
+    if let Some(hooks) = hooks {
+        (hooks.write)(id, index, value);
     }
 }
 
@@ -361,9 +407,6 @@ mod tests {
         assert_eq!(Class::from_name(b"Memory"), None);
     }
 
-    /// va and len are rounded as the page says — va down, va + len up —
-    /// and the two attributes are the ones kept; the class is by name.
-    #[test]
     #[test]
     fn the_ring_class_is_a_shared_file_backed_segment() {
         assert_eq!(Class::from_name(b"ring"), Some(Class::Ring));
@@ -372,6 +415,9 @@ mod tests {
         assert_eq!(segment.segment, None, "the fd path fills the segment handle");
     }
 
+    /// va and len are rounded as the page says — va down, va + len up —
+    /// and the two attributes are the ones kept; the class is by name.
+    #[test]
     fn attach_rounds_the_range_and_keeps_the_two_attributes() {
         let ro =
             attach(&image(), &[], Class::Memory, SG_RONLY, 0x1000_0123, 2 * K + 1, USTOP).unwrap();

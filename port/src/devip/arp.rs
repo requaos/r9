@@ -352,6 +352,13 @@ fn parse_mac(s: &[u8]) -> Option<[u8; 6]> {
 // process-global static the pins serialize against).
 // ---------------------------------------------------------------------------
 
+/// Flush every neighbor-view entry (link change / address removal).
+pub(crate) fn flush_all() {
+    let node = LockNode::new();
+    let mut g = ARP.lock(&node);
+    g.entries.clear();
+}
+
 /// Flush the view table (pin setup — the static survives across pins).
 #[cfg(test)]
 pub(crate) fn test_flush() {
@@ -366,6 +373,18 @@ pub(crate) fn test_lookup(ip: &[u8; 16]) -> Option<([u8; 6], bool)> {
     let node = LockNode::new();
     let g = ARP.lock(&node);
     g.entries.iter().find(|e| &e.ip == ip).map(|e| (e.mac, e.ok))
+}
+
+/// Seed the view table (pin setup).
+#[cfg(test)]
+pub(crate) fn test_seed(ip: [u8; 4], mac: [u8; 6]) {
+    let mut v6 = [0u8; 16];
+    v6[10] = 0xff;
+    v6[11] = 0xff;
+    v6[12..16].copy_from_slice(&ip);
+    let node = LockNode::new();
+    let mut g = ARP.lock(&node);
+    g.entries.push(ArpEntry { ip: v6, mac, ok: true, medium: b"ether", last: 1 });
 }
 
 /// The entry count (the pin's table assertions).

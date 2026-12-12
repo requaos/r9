@@ -1,13 +1,13 @@
-# Plan 06-11 — union mounts, healthy replicas and the ring: summary (partial)
+# Plan 06-11 — union mounts, healthy replicas, the ring and Owner Stop 2
 
-**Status (2026-12-11).**  Wave 2 host semantics are green; the plan is
-**not complete**.  `union.rs`, the `#m` healthy-replica bitmap and the
-ring core/design are landed and pinned.  The live
-`/dev/mnt/<conn>/ring` `segattach` node, `Mnt` transport rebind with
-`Treclaim`/`Tstream` resume, and the two-CPU `-smp 2` semantics gate are
-still open, so `DIST-06`, `DIST-08` and `DIST-12` are **not ticked**.
-This is the **Owner Stop 2** pause required by the plan
-(`autonomous: false`).
+**Status (2026-12-12).**  Complete.  The union coordinator is wired into
+`namec`, the sealed transport rebind swaps a fresh Noise session and
+resumes `Treclaim`/`Tstream`, the per-connection ring node has a live
+kernel consumer, and the `-smp 2` gate exercises the healthy-replica
+bitmap and ring mapping.  The owner approved the Wave 2 diff and the
+push and cleared Owner Stop 2; `DIST-06`, `DIST-08` and `DIST-12` are
+ticked.  The authenticated UDP endpoint update is scheduled as the
+pre-start gate for 06-13.
 
 ## Landed
 
@@ -30,6 +30,20 @@ This is the **Owner Stop 2** pause required by the plan
   is marked degraded, bypassed on later walks, and restored by
   `mark_healthy`.  A fully degraded union returns `TimedOut` without a
   probe instead of wedging.
+- `UnionResolver` erases the TPHT store, so `pgrp` can hold the arch's
+  frame-backed table without naming it.
+
+### Live union integration
+
+`Pgrp` builds a per-mount-point coordinator from the union chain
+(head-first priorities, `MNT_MESH_SOFT` flags) through the arch
+`set_union_hooks` factory.  The arch registers
+`UnionTable<FrameStore<ArchFrames>>`; a host test installs the boxed
+store factory.  `namec::walk_one_union` and the multi-component
+`namec_walk` ask the coordinator which member wins and return that
+member's walked chan; a cached route walks only the cached layer.  The
+sequential chain walk remains the fallback when no factory is
+registered or a child inherited a namespace without the route cache.
 
 ### `#m` healthy replicas (`DIST-12`)
 
@@ -38,89 +52,86 @@ This is the **Owner Stop 2** pause required by the plan
 opens read-only and reads `# gen=N` plus the healthy ids;
 `#m/ctl health <id> up|down` performs the transition.
 
-### File-backed ring segment (`Class::Ring`, `segattach_fd`)
+### File-backed ring (`DIST-08`, D-12)
 
-The five-argument `segattach(attr, class, va, len, fd)` now has a real
+The five-argument `segattach(attr, class, va, len, fd)` has a real
 file-backed class: `Class::Ring` maps shared pages, `Chan` carries the
 `Option<SharedId>` the ring fd names, and `sys_segattach` resolves the
 fd's `Chan`, verifies the segment is live, and installs that handle in
-the `AttachedSeg`.  `#m/ring` creates the segment through the arch
-`RingHooks` (`sharedseg::create`/`alive`/`release`) and hands the fd to
-`segattach_fd`; `namec::close_chan` releases the fd's reference.  Host
-pins: `Class::Ring` is shared, `#m/ring` opens with a live segment handle,
-and the anonymous classes still require `fd == -1`.  The live
-`segattach_fd` mapping/transfer and the ring consumer remain.
+the `AttachedSeg`.  `#m/ring` and `#m/<conn>/ring` create the segment
+through the arch `RingHooks` (`sharedseg::create`/`alive`/`release`) and
+hand the fd to `segattach_fd`; `namec::close_chan` releases the fd's
+reference, while a live consumer's `ring::hold` defers the free.
 
-### Live `segattach_fd` mapping
+`#m/<conn>/ring` is the per-connection name.  `MESH_CONN_DIR` carries
+the mount id; `open` refuses an unknown connection, creates the segment,
+and registers it in `CONN_RINGS`.  `MappedRing` is the same SQ/CQ
+protocol over the arch `RingKernelHooks` word accessors (a first-use
+page is allocated and kernel-aliased by `sharedseg`), so `port/src/ring.rs`
+stays `#[forbid(unsafe_code)]`.
 
-`#m/ring` is in the aarch64 bootfs, and the L2 stream gate runs
-`/arm64/bin/ringtest` on B after the mount/exec: it opens `#m/ring`,
-maps the same descriptor twice with `segattach_fd`, writes the ring
-magic through one mapping, reads it through the other
-(`0x52534e494f523931`), checks the descriptor page is shared, detaches
-both and closes the fd.  The gate's B leg prints
+The kernel consumer is live: `RingConsumer::service`/`MappedRing::service`
+dispatch `OP_WRITE`/`OP_READ`/`OP_FLUSH` through a `RingIo`; the mesh
+`ring-serve` kproc polls each connection's `MappedRing` and backs the
+`RingIo` with the mount root's 9P reads/writes.  A malformed descriptor
+completes `EINVAL` without touching the arena.
+
+### Live `segattach_fd` mapping and ring consumer
+
+`#m/ring` and `#m/1/ring` are in the aarch64 bootfs.  The L2 stream
+gate runs `/arm64/bin/ringtest` on B after the mount/exec:
+
+- it opens `#m/ring`, maps the same descriptor twice with
+  `segattach_fd`, writes the ring magic through one mapping, reads it
+  through the other (`0x52534e494f523931`), checks the descriptor page
+  is shared, detaches both and closes the fd;
+- it then opens `#m/1/ring` (the first mesh mount), submits an
+  `OP_FLUSH` descriptor through the mapped SQ and reaps the kernel
+  consumer's completion (`tag 0x1234 status 0`).
+
+The gate's B leg prints
 `ringtest: mapped 0x… and 0x…; the second mapping reads 0x52534e494f523931`
-and `ringtest ok`.  The kernel/NIC consumer of the ring pages and the
-per-connection `/dev/mnt/<conn>/ring` name remain.
+and `ringtest: the live ring consumed tag 0x1234 status 0`, then
+`ringtest ok`.
 
-### Live reclaim replay (`Treclaim`)
+### Sealed transport rebind (`Treclaim` + `Tstream` resume)
 
-The loopback server now appends the handle's 32-byte reclaim token as
+The loopback server appends each handle's 32-byte reclaim token as
 `EXT_CAP_TOKEN` on `Rattach`/`Rwalk`; `ClientSealed` records it per fid.
 `Mnt::reclaim(fid, target_epoch)` replays `Treclaim` with the old handle
-and token, parses `Rreclaim`, and adopts the new-epoch handle in the
-sealed adapter.  The live pin allocates a data0 handle at epoch 1,
-restarts the table at epoch 2, overwrites the client's fid handle with
-the old one, reclaims, and reads the same open fid through the new
-handle.  The Noise transport swap and `Tstream` resume remain.
+and token, parses `Rreclaim`, and adopts the new-epoch handle.
 
-### Transport rebind seam
-
-`Mnt::rebind(io_r, io_w)` swaps both transport halves under a live
-session while keeping every fid, tag and negotiated field; it refuses
-while a reader/writer is active and closes the old halves.  The host pin
-negotiates, attaches, walks and reads a file, swaps the transport, and
-reads/clunks the same fid through the new half.  The sealed
-Noise+`Treclaim` replay and `Tstream` resume are the remaining rebind
-steps.
-
-### Ring (`DIST-08`, D-12)
-
-`06-11-RING-DESIGN.md` fixes the 4 KiB header, SQ/CQ 64-byte
-descriptors, data arena, SPSC Acquire/Release ordering, doorbells and the
-hostile-descriptor bounds rules.  `port/src/ring.rs`
-(`#[forbid(unsafe_code)]`) implements that protocol over the safe atomic
-words: submit/complete, wrap/full/empty, hangup, payload/opcode checks,
-and `EINVAL` completion for an out-of-bounds descriptor without touching
-the arena.
+`aead_loop::rebind_mount`/`rebind_mount_noise` negotiate and finish a
+fresh Noise session over new halves (`#m/ctl rebind <mount_id> <ip>
+<port>` dials the new endpoint), swap the live `Mnt`'s transport in
+place (`SealedTransport`), replay `Treclaim` for every active handle,
+and reopen every open stream at its last committed 4 KiB cursor with
+`stream_open_at`.  The loopback `Rversion` now carries the D-05
+`epoch[2]` tail, and a clunked fid is forgotten so it is not replayed.
+The live pin walks a file, starts a write stream and commits 8 KiB,
+clunks a spare fid, restarts the table at epoch 2, rebinds to a fresh
+link, verifies the open fid reads through the reclaimed handle, and
+replays the rest of the buffer from the committed cursor.
 
 ## Verification
 
 | Check | Result |
 |---|---|
 | `cargo test -p port --test union_test` | **8/8** |
-| `cargo test -p port --test mnt_ring_test` | **5/5** |
-| `cargo xtask test` | 2,314 passed, 0 failed, 4 ignored |
-| `cargo xtask test-9p` | 32 legs / 416 tests |
+| `cargo test -p port --test mnt_ring_test` | **9/9** |
+| `cargo test -p port --test semantics_smp2` | **1/1** |
+| `cargo xtask test` (twice) | 2,379 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` (twice) | 32 legs / 422 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | fixed two-VM aarch64 gate (TCG) | **PASS** |
-| QEMU L2 `stream` gate, including live `ringtest` (HVF) | **PASS** |
-| `06-WAVE-2-PORT-DIFF.patch` | 19 files under `port/src/` |
+| QEMU L2 `stream` gate, with live mapping + consumer (HVF) | **PASS** |
+| `boot-r9-smp-stress` (`-smp 2`, health + ring, twice) | **PASS** |
+| `06-WAVE-2-PORT-DIFF.patch` | 32 files under `port/src/` |
 
-## Open before `DIST-06`/`DIST-08`/`DIST-12` tick
+## Residual
 
-- **Live ring node:** `/dev/mnt/<conn>/ring` over
-  `segattach(SG_SHARED, …)` needs the arch `SharedSegment` mapping
-  exposed to the `#M` node; the design and safe ring protocol are ready.
-- **Transport rebind/roaming:** the plain `Mnt::rebind` seam is in (it
-  swaps both halves and preserves every open fid; host pin).  The sealed
-  session swap keyed by `NodeId`, the `Treclaim` token replay (the client
-  still needs the per-handle/`EXT_CAP_TOKEN` handoff), `Tstream` 4 KiB
-  resume, and the authenticated UDP `MeshRouteHeader` endpoint update
-  remain.
-- **Two-CPU semantics gate:** `-smp 2` compound/stream/lease/union/
-  soft-mount/link-drop/rebind/ring gate, then `06-OWNER-STOP-2` sign-off.
-- **Union integration:** the coordinator is host-pinned; wiring it into
-  `namec::walk_one_union` for real mount chains (with a kernel
-  `UnionProbe`) is the live step.
+- **Authenticated UDP endpoint roaming:** the TCP rebind + `Treclaim` +
+  `Tstream` resume are live; the `MeshRouteHeader` Stage-1 + Stage-2 MAC
+  source-endpoint update is the **pre-start gate for 06-13**.
+- The per-probe soft-mount deadline landed in `ae9fe390`; closed.

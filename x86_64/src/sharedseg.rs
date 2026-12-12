@@ -300,6 +300,66 @@ pub(crate) fn alive(id: SharedId) -> bool {
     segment(id).is_some()
 }
 
+/// The kernel's word view of one ring page: allocate and zero it on first
+/// use, place it in the segment's page map, and return a writable alias.
+fn ring_word_ptr(id: SharedId, index: usize) -> Option<*mut u32> {
+    let offset = index.checked_mul(4)?;
+    let page = offset & !(PAGE_SIZE_4K - 1);
+    let within = offset & (PAGE_SIZE_4K - 1);
+    let segment = segment(id)?;
+    let mut frame = segment.pages.get(page).filter(|record| !record.is_block).map(|record| record.frame);
+    if frame.is_none() {
+        let pa = alloc_phys_page().ok()?;
+        let node = LockNode::new();
+        SHARED_PAGES.lock(&node).share_new(pa, 2);
+        match segment.pages.get_or_insert(PageRecord::page(page, pa)) {
+            Ok(found) if !found.is_block && found.frame == pa => frame = Some(pa),
+            Ok(found) => {
+                // A concurrent fault/touch placed the page first: drop ours.
+                let node = LockNode::new();
+                let mut counts = SHARED_PAGES.lock(&node);
+                let one = counts.release(pa);
+                let last = counts.release(pa);
+                drop(counts);
+                if one || last {
+                    free_phys_page(pa);
+                }
+                frame = Some(found.frame);
+            }
+            Err(_) => {
+                let node = LockNode::new();
+                let mut counts = SHARED_PAGES.lock(&node);
+                let one = counts.release(pa);
+                let last = counts.release(pa);
+                drop(counts);
+                if one || last {
+                    free_phys_page(pa);
+                }
+                return None;
+            }
+        }
+    }
+    let ptr = phys_ptr_mut(frame?);
+    // SAFETY: the alias is one page of a frame the segment holds; `within`
+    // is a 4-byte-aligned offset inside it.
+    Some(unsafe { ptr.add(within) as *mut u32 })
+}
+
+/// Read one ring word from the kernel's alias.
+pub(crate) fn ring_read(id: SharedId, index: usize) -> Option<u32> {
+    let ptr = ring_word_ptr(id, index)?;
+    // SAFETY: `ptr` is a live 4-byte word of the ring's segment.
+    Some(unsafe { ptr.read_volatile() })
+}
+
+/// Write one ring word through the kernel's alias.
+pub(crate) fn ring_write(id: SharedId, index: usize, value: u32) {
+    if let Some(ptr) = ring_word_ptr(id, index) {
+        // SAFETY: `ptr` is a live 4-byte word of the ring's segment.
+        unsafe { ptr.write_volatile(value) };
+    }
+}
+
 pub(crate) fn segment(id: SharedId) -> Option<&'static SharedSegment> {
     let node = LockNode::new();
     let slots = SHARED_SEGMENTS.lock(&node);

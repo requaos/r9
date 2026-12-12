@@ -865,6 +865,27 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         alive: crate::sharedseg::alive,
         release: crate::sharedseg::release,
     });
+    port::attach::set_ring_kernel_hooks(port::attach::RingKernelHooks {
+        read: crate::sharedseg::ring_read,
+        write: crate::sharedseg::ring_write,
+    });
+    // The union coordinator's route cache lives on this arch's frames, never
+    // on the heap (06-11).
+    port::pgrp::set_union_hooks(|layers| {
+        let layers = layers
+            .iter()
+            .map(|(priority, soft)| {
+                port::union::UnionLayer::new(b"", *priority, false, *soft)
+            })
+            .collect();
+        port::union::UnionTable::<port::framestore::FrameStore<crate::maplog::ArchFrames>>::new(
+            layers, 32,
+        )
+        .ok()
+        .map(|table| {
+            alloc::sync::Arc::new(table) as alloc::sync::Arc<dyn port::union::UnionResolver>
+        })
+    });
     port::mesh::set_ns_hooks(port::mesh::MeshNsHooks {
         pgrp: proc::current_pgrp,
         slash: proc::current_slash,
@@ -987,12 +1008,20 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     let bootconf = mb2::parse_bootconf_pairs(facts.cmdline())
         .unwrap_or_else(|err| panic!("bootconf: mb2 cmdline parse failed: {err:?}"));
     port::devenv::set_group_hook(proc::current_env_group);
+    // `meshscale=<factor>` (D-13): default 1, clamped to 1..=1000.  The
+    // normalized pair is seeded once; the raw bootconf pair is dropped so
+    // the env group never sees a duplicate name.
+    let meshscale = port::devenv::meshscale(
+        bootconf.pairs().find(|(k, _)| *k == b"meshscale").map(|(_, v)| v),
+    );
+    let meshscale = alloc::format!("{meshscale}");
     let mut seed: alloc::vec::Vec<(&[u8], &[u8])> = alloc::vec![
         (b"cputype", b"amd64"),
         (b"nobootprompt", b"embed"),
         (b"readparts", b"0"),
     ];
-    seed.extend(bootconf.pairs());
+    seed.extend(bootconf.pairs().filter(|(k, _)| *k != b"meshscale"));
+    seed.push((b"meshscale", meshscale.as_bytes()));
     let root_env = port::devenv::seed_root_group(&seed);
     println!("devenv: seeded cputype=amd64 nobootprompt=embed readparts=0");
     // The cmdline-sourced keys on their OWN line (the gate pins the

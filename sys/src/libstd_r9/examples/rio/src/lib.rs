@@ -1,0 +1,58 @@
+//! `rio` — the r9 window manager and `/dev/wsys` 9P2000 multiplexer.
+//!
+//! The window manager, its `wctl` language, the virtual desktop registry
+//! and the synthetic filesystem are safe Rust over [`r9_9p`] and
+//! [`r9_draw`]; nothing here calls into C or uses `unsafe`.
+
+#![forbid(unsafe_code)]
+
+pub mod gpui_compositor;
+pub mod vdesk;
+pub mod wctl;
+pub mod window;
+pub mod wsys;
+
+use std::io::{self, Read, Write};
+
+pub use gpui_compositor::{
+    GPU_SURFACE_BG, GpuSurface, GpuiCompositor, GpuiFrame, VDBAR_ACTIVE, VDBAR_BG, VDBAR_H,
+    VDBAR_TAB, VdbarSlot,
+};
+pub use vdesk::{VdeskEffect, VdeskId, VdeskManager};
+pub use wctl::{WctlOutcome, WctlVerb, parse_rect_flags, parse_wctl};
+pub use window::{
+    BORDER_PX, CONSOLE_CAPACITY, ConsoleRing, MIN_WIN_H, MIN_WIN_W, TITLEBAR_PX, WinId, Window,
+    WindowManager,
+};
+pub use wsys::{
+    CaptureTransport, Compositor, CompositorStats, WsysAux, WsysFile, WsysFs, WsysNode,
+};
+
+/// Serve `/dev/wsys` over the process's standard input and output.
+///
+/// This is the shape a `#|` file descriptor takes in a Plan 9 namespace;
+/// on a host it makes the server drivable by any 9P client over a pipe.
+pub fn serve_stdio() -> io::Result<()> {
+    let mut fs = WsysFs::new(1280, 800);
+    let mut conn = Stdio;
+    r9_9p::serve(&mut conn, &mut fs)
+}
+
+/// The standard streams as one duplex connection.
+pub struct Stdio;
+
+impl Read for Stdio {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io::stdin().lock().read(buf)
+    }
+}
+
+impl Write for Stdio {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        io::stdout().lock().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().lock().flush()
+    }
+}

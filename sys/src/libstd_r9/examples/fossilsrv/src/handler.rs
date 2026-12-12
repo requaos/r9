@@ -1,0 +1,962 @@
+//! The 9P2000 handler bridging onto `fossil::Fs`.
+//!
+//! A fid carries its absolute path and the principal its connection
+//! attached as.  Every request that touches the tree goes through Fossil's
+//! `*_as` methods (or its enforcer directly for WALK), so a loaded
+//! `R9RBAC01` policy is obeyed on every operation.  An open file keeps
+//! Fossil's [`OpenHandle`], which revalidates against the active policy on
+//! the next read or write: `rbac-reload` demotes an already-attached
+//! session without a reconnect.
+//!
+//! `/adm/ctl` (or `--ctl`) is synthetic: it exists beside the store's tree,
+//! its parent directory is synthesized on the walk and in listings, and
+//! writes to it run the daemon's control commands.  A read returns the last
+//! command's output.
+//!
+//! Directory reads are the `stat(5)` records of the directory's live
+//! entries, concatenated; the loop's `diroffset` is the byte cursor.  A
+//! record carrying a 16 KiB name is written whole by [`Stat::to_vec`] as
+//! long as the negotiated msize leaves room for one `Rread` of it.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ds::tpht::store::TphtStore;
+use fossil::FossilError;
+use fossil::dir::{DirEntry, KIND_DIR};
+use fossil::fs::{Fs, FsOptions};
+use fossil::rbac::{OpenHandle, RbacCaller, RbacEnforcer, canonical_path};
+use r9_9p::{DMDIR, Fid, Handler, ORDWR, OREAD, OWRITE, Qid, Result, Stat};
+use r9_rbac::{ANON_UID, PermMask};
+use venti::blockdev::BlockDevice;
+use venti::compress::CompressLevel;
+use venti::gc::SweepMode;
+use venti::index::WORDS;
+
+use crate::policy;
+
+/// The default synthetic control file.
+pub const DEFAULT_CTL: &[u8] = b"/adm/ctl";
+
+/// What a fid carries for this handler.
+#[derive(Clone)]
+pub struct FidState {
+    /// The absolute path the fid stands on, canonical (`/` or `/a/b`).
+    pub path: Vec<u8>,
+    /// The connection's principal, fixed at attach.
+    pub principal: RbacCaller,
+    /// The open handle, for a regular file or directory.
+    pub open: Option<OpenHandle>,
+}
+
+impl FidState {
+    fn new(path: Vec<u8>, principal: RbacCaller) -> FidState {
+        FidState { path, principal, open: None }
+    }
+}
+
+/// The daemon's counters for one connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub attaches: u64,
+    pub walks: u64,
+    pub opens: u64,
+    pub creates: u64,
+    pub reads: u64,
+    pub writes: u64,
+    pub removes: u64,
+    pub stats: u64,
+    pub wstats: u64,
+    pub snaps: u64,
+    pub gcs: u64,
+    pub reloads: u64,
+    pub denied: u64,
+}
+
+/// A 9P server over one Fossil filesystem.
+pub struct FossilHandler<D: BlockDevice, S: TphtStore<WORDS>> {
+    fs: Option<Fs<D, S>>,
+    options: FsOptions,
+    ctl: Vec<u8>,
+    ctl_output: Vec<u8>,
+    connection: Option<RbacCaller>,
+    trust_key: Option<[u8; 32]>,
+    stats: Stats,
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS>> FossilHandler<D, S> {
+    /// Serve `fs`, with `options` kept for the reopen a GC performs.
+    pub fn new(
+        fs: Fs<D, S>,
+        options: FsOptions,
+        ctl: Vec<u8>,
+        trust_key: Option<[u8; 32]>,
+    ) -> FossilHandler<D, S> {
+        let ctl = canonical_path(&ctl);
+        FossilHandler {
+            fs: Some(fs),
+            options,
+            ctl,
+            ctl_output: b"snap [name]\ngc\nrbac-reload <path>\nstats\n".to_vec(),
+            connection: None,
+            trust_key,
+            stats: Stats::default(),
+        }
+    }
+
+    /// The filesystem, for a caller's report or test.
+    pub fn fs(&self) -> Option<&Fs<D, S>> {
+        self.fs.as_ref()
+    }
+
+    /// The filesystem, consumed at the end of a conversation.
+    pub fn into_fs(mut self) -> Option<Fs<D, S>> {
+        self.fs.take()
+    }
+
+    /// The counters as they stand.
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// The last control command's output.
+    pub fn ctl_output(&self) -> &[u8] {
+        &self.ctl_output
+    }
+
+    /// The control file's path.
+    pub fn ctl_path(&self) -> &[u8] {
+        &self.ctl
+    }
+
+    /// Install a verified policy now; an open handle fails closed on its
+    /// next operation because its generation no longer matches.
+    pub fn reload_policy(&mut self, policy: fossil::rbac::CompiledPolicy) -> Result<u64, String> {
+        let fs = self.fs.as_mut().ok_or("filesystem unavailable")?;
+        let generation = match fs.rbac_policy() {
+            Some(_) => fs.install_rbac_policy(policy).map_err(words)?,
+            None => {
+                fs.attach_rbac_enforcer(RbacEnforcer::new(policy));
+                fs.rbac_policy_gen().ok_or("no policy attached")?
+            }
+        };
+        self.stats.reloads += 1;
+        Ok(generation)
+    }
+
+    /// Load a signed policy from `path` and install it.
+    pub fn reload_policy_file(&mut self, path: &str) -> Result<u64, String> {
+        let policy = policy::load_policy(path, self.trust_key)?;
+        self.reload_policy(policy)
+    }
+
+    fn fs_ref(&self) -> Result<&Fs<D, S>> {
+        self.fs.as_ref().ok_or_else(|| "filesystem unavailable".to_string())
+    }
+
+    fn fs_mut(&mut self) -> Result<&mut Fs<D, S>> {
+        self.fs.as_mut().ok_or_else(|| "filesystem unavailable".to_string())
+    }
+
+    fn authorize(&mut self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
+        let outcome = match self.fs_ref()?.rbac() {
+            Some(enforcer) => enforcer.check(caller, path, need),
+            None => Ok(()),
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.stats.denied += 1;
+                Err(words(error))
+            }
+        }
+    }
+
+    /// Stamp the next record Fossil writes with the current second.
+    fn touch(&mut self) {
+        if let Some(fs) = self.fs.as_mut() {
+            fs.set_mtime(now_epoch());
+        }
+    }
+
+    fn is_ctl(&self, path: &[u8]) -> bool {
+        path == self.ctl
+    }
+
+    /// A synthesized directory other than the store's root.
+    fn is_synthetic_dir(&self, path: &[u8]) -> bool {
+        path != b"/" && self.is_ctl_ancestor(path)
+    }
+
+    /// Whether `path` is an ancestor of the control file: the root, the
+    /// control file's parent, and anything between.
+    fn is_ctl_ancestor(&self, path: &[u8]) -> bool {
+        if path == b"/" {
+            return true;
+        }
+        path.len() < self.ctl.len()
+            && self.ctl.starts_with(path)
+            && self.ctl.get(path.len()) == Some(&b'/')
+    }
+
+    /// The next component of the control path below `dir`, and whether it
+    /// is the control file itself.
+    fn ctl_child(&self, dir: &[u8]) -> Option<(Vec<u8>, bool)> {
+        let rest = if dir == b"/" {
+            self.ctl.get(1..)?
+        } else if self.ctl.starts_with(dir) && self.ctl.get(dir.len()) == Some(&b'/') {
+            self.ctl.get(dir.len() + 1..)?
+        } else {
+            return None;
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let mut parts = rest.splitn(2, |byte| *byte == b'/');
+        let name = parts.next()?.to_vec();
+        let last = parts.next().is_none();
+        Some((name, last))
+    }
+
+    fn authorize_walk(&mut self, caller: RbacCaller, path: &[u8]) -> Result<()> {
+        self.authorize(caller, path, PermMask::WALK)
+    }
+
+    fn qid_of(&self, path: &[u8], entry: Option<&DirEntry>) -> Qid {
+        match entry {
+            Some(entry) => qid_for(path, entry.kind == KIND_DIR, entry.size, entry.mtime),
+            None => {
+                let dir = self.is_ctl_ancestor(path);
+                qid_for(path, dir, 0, 0)
+            }
+        }
+    }
+
+    fn stat_of_entry(&self, path: &[u8], entry: &DirEntry, uid: &[u8]) -> Stat {
+        let name = if path == b"/" { b"/".to_vec() } else { last_name(path) };
+        let mode = if entry.kind == KIND_DIR { DMDIR | 0o755 } else { 0o644 };
+        Stat {
+            qid: qid_for(path, entry.kind == KIND_DIR, entry.size, entry.mtime),
+            mode,
+            atime: entry.mtime as u32,
+            mtime: entry.mtime as u32,
+            length: i64::try_from(entry.size).unwrap_or(i64::MAX),
+            name,
+            uid: uid.to_vec(),
+            gid: b"r9".to_vec(),
+            muid: Vec::new(),
+            ..Stat::default()
+        }
+    }
+
+    fn stat_of_ctl(&self, uid: &[u8]) -> Stat {
+        Stat {
+            qid: qid_for(&self.ctl, false, 0, 0),
+            mode: 0o666,
+            atime: 0,
+            mtime: 0,
+            length: self.ctl_output.len() as i64,
+            name: last_name(&self.ctl),
+            uid: uid.to_vec(),
+            gid: b"r9".to_vec(),
+            muid: Vec::new(),
+            ..Stat::default()
+        }
+    }
+
+    fn stat_of_ctl_dir(&self, path: &[u8], uid: &[u8]) -> Stat {
+        Stat {
+            qid: qid_for(path, true, 0, 0),
+            mode: DMDIR | 0o555,
+            length: 0,
+            name: last_name(path),
+            uid: uid.to_vec(),
+            gid: b"r9".to_vec(),
+            muid: Vec::new(),
+            ..Stat::default()
+        }
+    }
+
+    fn stat_of_ctl_child(&self, dir: &[u8], name: &[u8], file: bool, uid: &[u8]) -> Stat {
+        let path = join_path(dir, name);
+        let length = if file { self.ctl_output.len() as u64 } else { 0 };
+        Stat {
+            qid: qid_for(&path, !file, 0, 0),
+            mode: if file { 0o666 } else { DMDIR | 0o555 },
+            length: length as i64,
+            name: name.to_vec(),
+            uid: uid.to_vec(),
+            gid: b"r9".to_vec(),
+            muid: Vec::new(),
+            ..Stat::default()
+        }
+    }
+
+    /// The next walk's target from `base`.
+    fn walk_target(&self, base: &[u8], name: &[u8]) -> Result<Vec<u8>> {
+        match name {
+            b"." => Ok(base.to_vec()),
+            b".." => Ok(parent_of(base)),
+            b"" => Err("empty name".to_string()),
+            _ => {
+                if name.contains(&b'/') {
+                    return Err("name contains a slash".to_string());
+                }
+                Ok(join_path(base, name))
+            }
+        }
+    }
+
+    /// One directory's `stat(5)` records, the control namespace included.
+    fn listing(&mut self, fid: &Fid<FidState>) -> Result<Vec<u8>> {
+        let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+        let path = aux.path.clone();
+        let caller = aux.principal;
+        let uid = fid.uid.clone();
+        let mut entries = Vec::new();
+        if !self.is_synthetic_dir(&path) {
+            let mut found = Vec::new();
+            let listed = {
+                let fs = self.fs_mut()?;
+                fs.list_as(caller, fs_path(&path), |entry| found.push(entry.clone()))
+            };
+            match listed {
+                Ok(_) => {}
+                Err(error) => {
+                    self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                    return Err(words(error));
+                }
+            }
+            for entry in &found {
+                let child = join_path(&path, &entry.name);
+                entries.push(self.stat_of_entry(&child, entry, &uid));
+            }
+        }
+        if self.is_ctl_ancestor(&path) {
+            self.authorize(caller, &path, PermMask::READ)?;
+            if let Some((name, file)) = self.ctl_child(&path) {
+                entries.push(self.stat_of_ctl_child(&path, &name, file, &uid));
+            }
+        }
+        let mut out = Vec::new();
+        for stat in entries {
+            let bytes = stat.to_vec().ok_or("a stat record the wire cannot say")?;
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    fn read_file(&mut self, fid: &mut Fid<FidState>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        self.authorize(principal, &path, PermMask::READ)?;
+        let outcome = {
+            let aux = fid.aux.as_mut().ok_or("unknown fid")?;
+            let handle = aux.open.as_mut().ok_or("file is not open")?;
+            let fs = self.fs_mut()?;
+            fs.read_open_as(handle, offset as u64, buf)
+        };
+        match outcome {
+            Ok(n) => Ok(n),
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                Err(words(error))
+            }
+        }
+    }
+
+    fn run_ctl(&mut self, caller: RbacCaller, data: &[u8]) -> Result<()> {
+        self.authorize(caller, &self.ctl.clone(), PermMask::WRITE)?;
+        self.ctl_output.clear();
+        let text = String::from_utf8_lossy(data);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let command = parts.next().unwrap_or("");
+            match command {
+                "snap" => {
+                    let epoch = now_epoch();
+                    let name = parts
+                        .next()
+                        .map(|name| name.as_bytes().to_vec())
+                        .unwrap_or_else(|| format!("snap-{epoch}").into_bytes());
+                    let score = match self.fs_mut()?.commit(&name, epoch, CompressLevel::Three) {
+                        Ok(score) => score,
+                        Err(error) => {
+                            self.ctl_output.extend_from_slice(
+                                format!("snap failed: {}\n", words(error)).as_bytes(),
+                            );
+                            return Err(words(error));
+                        }
+                    };
+                    self.stats.snaps += 1;
+                    self.ctl_output.extend_from_slice(
+                        format!("snap {} {}\n", String::from_utf8_lossy(&name), hex32(&score))
+                            .as_bytes(),
+                    );
+                }
+                "gc" => {
+                    let roots = self.fs_ref()?.surviving_roots().map_err(words)?;
+                    let fs = self.fs.take().ok_or("filesystem unavailable")?;
+                    let mut store = fs.into_store();
+                    let report = store.sweep(&roots, SweepMode::Apply, None, fossil::gc::mark);
+                    let reopened = Fs::<D, S>::from_store(store, self.options);
+                    self.fs = match reopened {
+                        Ok(fs) => Some(fs),
+                        Err(error) => {
+                            let text = format!("gc reopen failed: {}\n", words(error));
+                            self.ctl_output.extend_from_slice(text.as_bytes());
+                            return Err(text);
+                        }
+                    };
+                    let report = match report {
+                        Ok(report) => report,
+                        Err(error) => {
+                            let text = format!("gc failed: {error:?}\n");
+                            self.ctl_output.extend_from_slice(text.as_bytes());
+                            return Err(text);
+                        }
+                    };
+                    self.stats.gcs += 1;
+                    self.ctl_output.extend_from_slice(
+                        format!(
+                            "gc purged {} blocks in {} runs; trimmed {} calls, {} bytes, {} unsupported\n",
+                            report.purged_blocks,
+                            report.runs,
+                            report.trim_calls,
+                            report.trim_bytes,
+                            report.trim_unsupported
+                        )
+                        .as_bytes(),
+                    );
+                }
+                "rbac-reload" => {
+                    let path = parts.next().ok_or("rbac-reload needs a path")?;
+                    let result = self.reload_policy_file(path);
+                    match result {
+                        Ok(generation) => self.ctl_output.extend_from_slice(
+                            format!("rbac-reload ok generation {generation}\n").as_bytes(),
+                        ),
+                        Err(error) => {
+                            self.ctl_output.extend_from_slice(
+                                format!("rbac-reload failed: {error}\n").as_bytes(),
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                "stats" => {
+                    let text = self.stats_text();
+                    self.ctl_output.extend_from_slice(text.as_bytes());
+                }
+                other => {
+                    let text = format!("ctl: unknown command {other}\n");
+                    self.ctl_output.extend_from_slice(text.as_bytes());
+                    return Err(text.trim_end().to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stats_text(&self) -> String {
+        let stats = self.stats;
+        let (root, snapshots, seq) = match self.fs_ref() {
+            Ok(fs) => (
+                hex32(&fs.root()),
+                fs.snapshots().map(|rows| rows.len()).unwrap_or(0),
+                fs.rbac_policy()
+                    .map(|policy| policy.header.policy_seq.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
+            Err(_) => ("-".to_string(), 0, "none".to_string()),
+        };
+        format!(
+            "root {root}\nsnapshots {snapshots}\nrbac seq {seq}\n\
+             attaches {} walks {} opens {} creates {} reads {} writes {} removes {} stats {} wstats {}\n\
+             snaps {} gcs {} reloads {} denied {}\n",
+            stats.attaches,
+            stats.walks,
+            stats.opens,
+            stats.creates,
+            stats.reads,
+            stats.writes,
+            stats.removes,
+            stats.stats,
+            stats.wstats,
+            stats.snaps,
+            stats.gcs,
+            stats.reloads,
+            stats.denied
+        )
+    }
+
+    /// Truncate a regular file to zero by replacing it with an empty one.
+    fn truncate_to_zero(&mut self, caller: RbacCaller, path: &[u8]) -> Result<()> {
+        self.touch();
+        self.fs_mut()?.remove_as(caller, fs_path(path)).map_err(words)?;
+        self.fs_mut()?.create_as(caller, fs_path(path)).map_err(words)?;
+        Ok(())
+    }
+}
+
+impl<D: BlockDevice, S: TphtStore<WORDS>> Handler for FossilHandler<D, S> {
+    type Aux = FidState;
+
+    fn name(&self) -> &str {
+        "fossilsrv"
+    }
+
+    fn attach(&mut self, fid: &mut Fid<FidState>, uname: &[u8], aname: &[u8]) -> Result<Qid> {
+        let principal = principal_for(uname);
+        match self.connection {
+            Some(existing) if existing != principal => {
+                self.stats.denied += 1;
+                return Err("connection already attached as another principal".to_string());
+            }
+            Some(_) => {}
+            None => self.connection = Some(principal),
+        }
+        let path = if aname.is_empty() { vec![b'/'] } else { canonical_path(aname) };
+        if self.is_ctl(&path) {
+            return Err("not a directory".to_string());
+        }
+        if !self.is_synthetic_dir(&path) {
+            let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+            if entry.kind != KIND_DIR {
+                return Err("not a directory".to_string());
+            }
+        }
+        self.authorize_walk(principal, &path)?;
+        let qid = if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
+            self.qid_of(&path, None)
+        } else {
+            let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+            self.qid_of(&path, Some(&entry))
+        };
+        fid.aux = Some(FidState::new(path, principal));
+        self.stats.attaches += 1;
+        Ok(qid)
+    }
+
+    fn clone(&mut self, from: &Fid<FidState>, to: &mut Fid<FidState>) -> Result<()> {
+        let aux = from.aux.as_ref().ok_or("unknown fid")?;
+        to.aux = Some(FidState::new(aux.path.clone(), aux.principal));
+        Ok(())
+    }
+
+    fn walk1(&mut self, fid: &mut Fid<FidState>, name: &[u8]) -> Result<Qid> {
+        let (base, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        let target = self.walk_target(&base, name)?;
+        self.authorize_walk(principal, &target)?;
+        let qid = if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
+            self.qid_of(&target, None)
+        } else {
+            let entry = self.fs_mut()?.lookup(fs_path(&target)).map_err(words)?;
+            self.qid_of(&target, Some(&entry))
+        };
+        if let Some(aux) = fid.aux.as_mut() {
+            aux.path = target;
+            aux.open = None;
+        }
+        self.stats.walks += 1;
+        Ok(qid)
+    }
+
+    fn open(&mut self, fid: &mut Fid<FidState>, mode: u8) -> Result<(Qid, u32)> {
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        if mode & r9_9p::OTRUNC != 0 {
+            return Err("truncate on open is not supported".to_string());
+        }
+        let requested = requested_perms(mode)?;
+        if self.is_ctl(&path) {
+            self.authorize(principal, &path, requested)?;
+            let qid = self.qid_of(&path, None);
+            if let Some(aux) = fid.aux.as_mut() {
+                aux.open = None;
+            }
+            self.stats.opens += 1;
+            return Ok((qid, 0));
+        }
+        if self.is_synthetic_dir(&path) {
+            self.authorize(principal, &path, PermMask::READ)?;
+            let qid = self.qid_of(&path, None);
+            if let Some(aux) = fid.aux.as_mut() {
+                aux.open = None;
+            }
+            self.stats.opens += 1;
+            return Ok((qid, 0));
+        }
+        let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+        let opened = {
+            let fs = self.fs_mut()?;
+            fs.open_as(principal, fs_path(&path), requested)
+        };
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                return Err(words(error));
+            }
+        };
+        let qid = qid_for(&path, entry.kind == KIND_DIR, entry.size, entry.mtime);
+        if let Some(aux) = fid.aux.as_mut() {
+            aux.open = Some(handle);
+        }
+        self.stats.opens += 1;
+        Ok((qid, 0))
+    }
+
+    fn create(
+        &mut self,
+        fid: &mut Fid<FidState>,
+        name: &[u8],
+        perm: u32,
+        mode: u8,
+    ) -> Result<(Qid, u32)> {
+        let (base, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        if self.is_ctl(&base) || self.is_synthetic_dir(&base) {
+            return Err("create prohibited in the control namespace".to_string());
+        }
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            return Err("bad file name".to_string());
+        }
+        let path = join_path(&base, name);
+        if self.is_ctl(&path) {
+            return Err("create prohibited in the control namespace".to_string());
+        }
+        let directory = perm & DMDIR != 0;
+        self.touch();
+        let created = {
+            let fs = self.fs_mut()?;
+            if directory {
+                fs.mkdir_as(principal, fs_path(&path))
+            } else {
+                fs.create_as(principal, fs_path(&path))
+            }
+        };
+        let entry = match created {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                return Err(words(error));
+            }
+        };
+        let requested = requested_perms(mode)?;
+        let opened = {
+            let fs = self.fs_mut()?;
+            let need = if directory { PermMask::READ } else { requested };
+            fs.open_as(principal, fs_path(&path), need)
+        };
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                return Err(words(error));
+            }
+        };
+        let qid = qid_for(&path, directory, entry.size, entry.mtime);
+        if let Some(aux) = fid.aux.as_mut() {
+            aux.path = path;
+            aux.open = Some(handle);
+        }
+        self.stats.creates += 1;
+        Ok((qid, 0))
+    }
+
+    fn read(&mut self, fid: &mut Fid<FidState>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        let n = if self.is_ctl(&path) {
+            self.authorize(principal, &path, PermMask::READ)?;
+            copy_out(&self.ctl_output, offset as usize, buf)
+        } else if self.is_synthetic_dir(&path) {
+            let listing = self.listing(fid)?;
+            copy_out(&listing, offset as usize, buf)
+        } else {
+            let is_dir = {
+                let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+                entry.kind == KIND_DIR
+            };
+            if is_dir {
+                let listing = self.listing(fid)?;
+                copy_out(&listing, offset as usize, buf)
+            } else {
+                self.read_file(fid, offset, buf)?
+            }
+        };
+        self.stats.reads += 1;
+        Ok(n)
+    }
+
+    fn write(&mut self, fid: &mut Fid<FidState>, offset: i64, data: &[u8]) -> Result<u32> {
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        if self.is_ctl(&path) {
+            if offset != 0 {
+                return Err("bad offset".to_string());
+            }
+            self.run_ctl(principal, data)?;
+            self.stats.writes += 1;
+            return Ok(data.len() as u32);
+        }
+        if self.is_synthetic_dir(&path) {
+            return Err("is a directory".to_string());
+        }
+        self.authorize(principal, &path, PermMask::WRITE)?;
+        self.touch();
+        let outcome = {
+            let aux = fid.aux.as_mut().ok_or("unknown fid")?;
+            let handle = aux.open.as_mut().ok_or("file is not open")?;
+            let fs = self.fs_mut()?;
+            fs.write_open_as(handle, offset as u64, data)
+        };
+        match outcome {
+            Ok(()) => {}
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                return Err(words(error));
+            }
+        }
+        self.stats.writes += 1;
+        Ok(data.len() as u32)
+    }
+
+    fn remove(&mut self, fid: &mut Fid<FidState>) -> Result<()> {
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
+            return Err("remove prohibited".to_string());
+        }
+        self.touch();
+        let removed = {
+            let fs = self.fs_mut()?;
+            fs.remove_as(principal, fs_path(&path))
+        };
+        match removed {
+            Ok(()) => {}
+            Err(error) => {
+                self.stats.denied += u64::from(error == FossilError::PermissionDenied);
+                return Err(words(error));
+            }
+        }
+        self.stats.removes += 1;
+        Ok(())
+    }
+
+    fn stat(&mut self, fid: &Fid<FidState>) -> Result<Stat> {
+        let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+        let path = aux.path.clone();
+        let principal = aux.principal;
+        if self.is_ctl(&path) {
+            self.authorize(principal, &path, PermMask::STAT)?;
+            self.stats.stats += 1;
+            return Ok(self.stat_of_ctl(&fid.uid));
+        }
+        if self.is_synthetic_dir(&path) {
+            self.authorize(principal, &path, PermMask::STAT)?;
+            self.stats.stats += 1;
+            return Ok(self.stat_of_ctl_dir(&path, &fid.uid));
+        }
+        self.authorize(principal, &path, PermMask::STAT)?;
+        let entry = self.fs_mut()?.lookup(fs_path(&path)).map_err(words)?;
+        self.stats.stats += 1;
+        Ok(self.stat_of_entry(&path, &entry, &fid.uid))
+    }
+
+    fn has_wstat(&self) -> bool {
+        true
+    }
+
+    fn wstat(&mut self, fid: &mut Fid<FidState>, stat: &Stat) -> Result<()> {
+        let (path, principal) = {
+            let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+            (aux.path.clone(), aux.principal)
+        };
+        if self.is_ctl(&path) || self.is_synthetic_dir(&path) {
+            return Err("wstat prohibited in the control namespace".to_string());
+        }
+        self.authorize(principal, &path, PermMask::WSTAT)?;
+        if stat.mode != 0xffff_ffff
+            || stat.mtime != 0xffff_ffff
+            || !stat.uid.is_empty()
+            || !stat.gid.is_empty()
+            || !stat.muid.is_empty()
+        {
+            return Err("wstat: only a rename or truncation is supported".to_string());
+        }
+        let mut current = path;
+        if !stat.name.is_empty() {
+            if stat.name == b"." || stat.name == b".." || stat.name.contains(&b'/') {
+                return Err("wstat: bad name".to_string());
+            }
+            let target = join_path(&parent_of(&current), &stat.name);
+            if self.is_ctl(&target) || self.is_synthetic_dir(&target) {
+                return Err("wstat: target is the control namespace".to_string());
+            }
+            self.touch();
+            self.fs_mut()?
+                .rename_as(principal, fs_path(&current), fs_path(&target))
+                .map_err(words)?;
+            current = target;
+        }
+        if stat.length != -1 {
+            if stat.length != 0 {
+                return Err("wstat: length can only be truncated to zero".to_string());
+            }
+            if fid.aux.as_ref().is_some_and(|aux| aux.open.is_some()) {
+                return Err("wstat: truncate a closed fid".to_string());
+            }
+            self.truncate_to_zero(principal, &current)?;
+        }
+        if let Some(aux) = fid.aux.as_mut() {
+            aux.path = current;
+        }
+        self.stats.wstats += 1;
+        Ok(())
+    }
+
+    fn clunked(&mut self, _fid: Fid<FidState>) {}
+}
+
+/// The principal an attach name maps to: a bare decimal or `native:<uid>`
+/// is native, `federated:<mapped>:<claims>` is federated, `anon`, `none`
+/// or an empty name is Tier-0, and every other name is anonymous — an
+/// unverified name is never trusted as a UID.
+pub fn principal_for(uname: &[u8]) -> RbacCaller {
+    let name = uname;
+    if name.is_empty() || name == b"anon" || name == b"none" {
+        return RbacCaller::anonymous();
+    }
+    let text = match std::str::from_utf8(name) {
+        Ok(text) => text,
+        Err(_) => return RbacCaller::anonymous(),
+    };
+    if let Some(rest) = text.strip_prefix("federated:") {
+        let mut parts = rest.split(':');
+        let mapped = parts.next().and_then(parse_u32);
+        let claims = parts.next().and_then(parse_u64).unwrap_or(0);
+        if let Some(uid) = mapped
+            && parts.next().is_none()
+        {
+            return RbacCaller::federated(uid, claims);
+        }
+        return RbacCaller::anonymous();
+    }
+    let rest = text.strip_prefix("native:").unwrap_or(text);
+    match parse_u32(rest) {
+        Some(ANON_UID) | None => RbacCaller::anonymous(),
+        Some(uid) => RbacCaller::native(uid),
+    }
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+/// The permissions a 9P open mode asks for.
+fn requested_perms(mode: u8) -> Result<PermMask> {
+    Ok(match mode & 3 {
+        OREAD => PermMask::READ,
+        OWRITE => PermMask::WRITE,
+        ORDWR => PermMask::READ.union(PermMask::WRITE),
+        _ => PermMask::EXEC,
+    })
+}
+
+/// The canonical child of `base`.
+fn join_path(base: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = base.to_vec();
+    if path != b"/" {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+/// The path as `fossil::Fs` takes it: without the leading slash, so a
+/// 16,384-byte element at the root is exactly `PATHMAX` and not one more.
+fn fs_path(path: &[u8]) -> &[u8] {
+    path.strip_prefix(b"/").unwrap_or(path)
+}
+
+/// The canonical parent; `/` is its own parent.
+fn parent_of(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|byte| *byte == b'/') {
+        Some(0) | None => vec![b'/'],
+        Some(index) => path[..index].to_vec(),
+    }
+}
+
+/// The last element of a canonical path; `/` has none.
+fn last_name(path: &[u8]) -> Vec<u8> {
+    match path.iter().rposition(|byte| *byte == b'/') {
+        Some(index) => path[index + 1..].to_vec(),
+        None => path.to_vec(),
+    }
+}
+
+/// A stable qid: FNV-1a over the path, with the directory bit and the
+/// file's size and mtime as the version.
+fn qid_for(path: &[u8], directory: bool, size: u64, mtime: u64) -> Qid {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 {
+        hash = 1;
+    }
+    let vers = (size as u32) ^ (mtime as u32) ^ u32::from(directory);
+    Qid::new(if directory { Qid::QTDIR } else { Qid::QTFILE }, vers, hash)
+}
+
+fn copy_out(bytes: &[u8], offset: usize, buf: &mut [u8]) -> usize {
+    let Some(rest) = bytes.get(offset..) else { return 0 };
+    let n = rest.len().min(buf.len());
+    buf[..n].copy_from_slice(&rest[..n]);
+    n
+}
+
+fn words(error: FossilError) -> String {
+    error.to_string()
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0)
+}
+
+fn hex32(score: &[u8; 32]) -> String {
+    score.iter().map(|byte| format!("{byte:02x}")).collect()
+}

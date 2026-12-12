@@ -544,6 +544,7 @@ impl Volatility {
 struct StreamSend {
     credit: u32,
     committed: u64,
+    flags: u16,
 }
 
 /// The sealed adapter's last advertised stream credit, keyed by stream id
@@ -565,6 +566,27 @@ pub trait SealedHandles: Send + Sync {
     fn set_handle(&self, fid: u32, handle: [u8; 8]);
     /// Record the reclaim token the server issued for the fid.
     fn set_token(&self, fid: u32, token: [u8; 32]);
+    /// Every fid with a live server handle (the reclaim replay set).
+    fn active_fids(&self) -> Vec<u32>;
+    /// Forget a fid's handle/token after its `Tclunk` succeeded.
+    fn forget(&self, fid: u32);
+}
+
+/// The sealed adapter's transport view: after a fresh Noise session finishes
+/// over new halves, replace the session and its raw link in place, keeping
+/// every handle, token, credit record and stream cursor.
+pub trait SealedTransport: Send + Sync {
+    /// Swap the finished session and raw halves under the adapter's locks.
+    fn swap_transport(
+        &self,
+        session: Session,
+        raw_r: Arc<Lock<Box<dyn MntIo>>>,
+        raw_w: Arc<Lock<Box<dyn MntIo>>>,
+    ) -> Result<()>;
+    /// A sealed read half over `raw_r`.
+    fn sealed_reader(&self, raw_r: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
+    /// A sealed write half over `raw_w`.
+    fn sealed_writer(&self, raw_w: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
 }
 
 /// A 9P client session (the donor's `Mnt`): one connection's
@@ -611,6 +633,8 @@ pub struct Mnt {
     volatility: Option<Arc<Volatility>>,
     /// The sealed adapter's handle/token view (None for a plain mount).
     sealed_handles: Option<Arc<dyn SealedHandles>>,
+    /// The sealed adapter's transport view (None for a plain mount).
+    sealed_transport: Option<Arc<dyn SealedTransport>>,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
 }
@@ -888,18 +912,39 @@ impl Mnt {
         self.queue.lock(&node).retain(|s| !Arc::ptr_eq(s, slot));
     }
 
+    /// The per-RPC read deadline: the session's default and the call's own
+    /// budget, whichever is tighter (`0` = unset).
+    fn effective_deadline(session_ms: u64, call_ms: u64) -> u64 {
+        match (session_ms, call_ms) {
+            (0, c) => c,
+            (s, 0) => s,
+            (s, c) => s.min(c),
+        }
+    }
+
     /// The reader loop (the donor mountio's read half): frame one
     /// whole message at a time and demux, until MY reply is routed
     /// (by a prior reader or this one).  Holds the reader token for
     /// the whole loop — including across the parks inside frame_one;
     /// that IS the design (the parked reader serves everyone else's
     /// replies — the cpunote/console-stdin shape).
+    #[allow(dead_code)]
     fn read_loop(&self, io: &mut MntIoBox, mine: &Arc<MntSlot>) -> Result<Vec<u8>> {
+        self.read_loop_with_deadline(io, mine, 0)
+    }
+
+    fn read_loop_with_deadline(
+        &self,
+        io: &mut MntIoBox,
+        mine: &Arc<MntSlot>,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>> {
+        let deadline = Self::effective_deadline(self.read_timeout(), timeout_ms);
         loop {
             if let Some(r) = mine.take() {
                 return Ok(r);
             }
-            let msg = Self::frame_one(io, self.msize, self.read_timeout())?;
+            let msg = Self::frame_one(io, self.msize, deadline)?;
             let rtag = u16::from_le_bytes(msg[5..7].try_into().unwrap());
             if !self.route(msg, rtag) {
                 // The donor mountmux's drop arm (route's doc): a reply
@@ -1043,6 +1088,18 @@ impl Mnt {
     /// Queue the slot, send the T-message, and wait for the routed reply
     /// frame without validating `rtype` yet (shared by `rpc` and `walk`).
     fn transact_raw(&self, msg: &[u8], expect_tag: u16) -> Result<Vec<u8>> {
+        self.transact_raw_with_deadline(msg, expect_tag, 0)
+    }
+
+    /// `transact_raw` under a per-RPC deadline: the tighter of the session's
+    /// default and the call's budget.  A timeout dequeues the slot, so any
+    /// late reply is dropped by `route` instead of waking a phantom waiter.
+    fn transact_raw_with_deadline(
+        &self,
+        msg: &[u8],
+        expect_tag: u16,
+        deadline_ms: u64,
+    ) -> Result<Vec<u8>> {
         self.maybe_rekey()?;
         self.service_callbacks()?;
         let slot = Arc::new(MntSlot::new(expect_tag));
@@ -1060,7 +1117,7 @@ impl Mnt {
             }
             match self.io_r.enter() {
                 Some(mut reader) => {
-                    let out = self.read_loop(&mut reader, &slot);
+                    let out = self.read_loop_with_deadline(&mut reader, &slot, deadline_ms);
                     drop(reader); // mntgate: the token frees at a message boundary
                     match out {
                         Ok(r) => return Ok(r),
@@ -1127,6 +1184,7 @@ impl Mnt {
             tx: Lock::new("mnt-tx", TxQueues::new()),
             volatility: None,
             sealed_handles: None,
+            sealed_transport: None,
             read_timeout: AtomicU64::new(0),
         }
     }
@@ -1236,6 +1294,7 @@ impl Mnt {
         stream_credit: Option<Arc<dyn StreamCredit>>,
         volatility: Option<Arc<Volatility>>,
         sealed_handles: Option<Arc<dyn SealedHandles>>,
+        sealed_transport: Option<Arc<dyn SealedTransport>>,
     ) -> Mnt {
         let mut mnt = Self::plain_session(
             MntIoBox(io_r),
@@ -1247,7 +1306,46 @@ impl Mnt {
         mnt.stream_credit = stream_credit;
         mnt.volatility = volatility;
         mnt.sealed_handles = sealed_handles;
+        mnt.sealed_transport = sealed_transport;
         mnt
+    }
+
+    /// The sealed adapter's transport view (None for a plain mount).
+    pub fn sealed_transport(&self) -> Option<Arc<dyn SealedTransport>> {
+        self.sealed_transport.clone()
+    }
+
+    /// Replay `Treclaim` for every active handle at `target_epoch`; a plain
+    /// mount has none.
+    pub fn reclaim_all(&self, target_epoch: u16) -> Result<usize> {
+        let Some(handles) = &self.sealed_handles else { return Ok(0) };
+        let fids = handles.active_fids();
+        let mut replayed = 0;
+        for fid in fids {
+            self.reclaim(fid, target_epoch)?;
+            replayed += 1;
+        }
+        Ok(replayed)
+    }
+
+    /// Re-open every live stream at its last committed 4 KiB cursor.  Called
+    /// after a transport rebind so an interrupted `Tstream` resumes exactly
+    /// where the previous link acknowledged.
+    pub fn reopen_streams(&self) -> Result<usize> {
+        let states: Vec<(u32, u32, u16, u64)> = {
+            let node = LockNode::new();
+            let streams = self.streams.lock(&node);
+            streams
+                .iter()
+                .map(|((fid, id), state)| (*fid, *id, state.flags, state.committed))
+                .collect()
+        };
+        let mut reopened = 0;
+        for (fid, id, flags, committed) in states {
+            self.stream_open_at(fid, id, flags, committed)?;
+            reopened += 1;
+        }
+        Ok(reopened)
     }
 
     /// The dialect selection point (WIRE-12, D-23).
@@ -1369,6 +1467,16 @@ impl Mnt {
     /// is the loud not-found (`"file does not exist"`), and an `Rerror`
     /// returns the server's own ename (plan 13-01's deferred item 4).
     pub fn walk(&self, fid: u32, name: &[u8]) -> core::result::Result<(u32, Qid), Words> {
+        self.walk_with_deadline(fid, name, 0)
+    }
+
+    /// `walk` with a per-RPC deadline (the union's bounded soft probe).
+    pub fn walk_with_deadline(
+        &self,
+        fid: u32,
+        name: &[u8],
+        deadline_ms: u64,
+    ) -> core::result::Result<(u32, Qid), Words> {
         if name.is_empty() || name.contains(&b'/') {
             return Err(Words::from("devmnt: walk takes a single name component"));
         }
@@ -1380,7 +1488,7 @@ impl Mnt {
         pw16(&mut body, 1); // nwname
         pwstr(&mut body, name);
         let msg = tmsg(TWALK, tag, &body);
-        let reply = self.transact_raw(&msg, tag).map_err(Words::from)?;
+        let reply = self.transact_raw_with_deadline(&msg, tag, deadline_ms).map_err(Words::from)?;
         Self::check_reply_words(&reply, RWALK, tag)?;
         let mut cur = RepCur::new(&reply[7..]);
         let nwqid = cur.u16().map_err(Words::from)? as usize;
@@ -1532,7 +1640,9 @@ impl Mnt {
         }
         let (_, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
         let node = LockNode::new();
-        self.streams.lock(&node).insert((fid, stream_id), StreamSend { credit, committed: offset });
+        self.streams
+            .lock(&node)
+            .insert((fid, stream_id), StreamSend { credit, committed: offset, flags });
         Ok(credit)
     }
 
@@ -1585,7 +1695,7 @@ impl Mnt {
                 return Err("devmnt: the stream reply did not advance the cursor");
             }
             let credit = self.credit_for(stream_id, state.credit.saturating_sub(chunk as u32));
-            self.set_stream_state(key, StreamSend { credit, committed });
+            self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
             written += chunk as u32;
         }
     }
@@ -1609,7 +1719,7 @@ impl Mnt {
         }
         let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
         let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
-        self.set_stream_state(key, StreamSend { credit, committed });
+        self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
         Ok(data)
     }
 
@@ -1774,6 +1884,9 @@ impl Mnt {
         let msg = tmsg(TCLUNK, tag, &body);
         let reply = self.rpc(&msg, RCLUNK, tag)?;
         RepCur::new(&reply[7..]).done()?;
+        if let Some(handles) = &self.sealed_handles {
+            handles.forget(fid);
+        }
         Ok(())
     }
 }
@@ -2055,6 +2168,16 @@ pub fn attach(mnt: &Arc<Mnt>, aname: &[u8]) -> Result<Chan> {
 
 /// The DEV_MNT walk leg (namec's dev_walk): Twalk to a fresh fid.
 pub fn walk(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
+    walk_with_deadline(c, name, 0)
+}
+
+/// The bounded DEV_MNT walk leg: the union's per-probe soft deadline tightens
+/// the session's own read timeout for this RPC alone.
+pub fn walk_with_deadline(
+    c: &Chan,
+    name: &[u8],
+    deadline_ms: u64,
+) -> core::result::Result<Chan, Words> {
     let Some(mnt) = &c.mnt else {
         return Err(Words::from("devmnt: walk of a non-mount chan"));
     };
@@ -2064,7 +2187,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
     if c.qid.typ & QTDIR == 0 {
         return Err(Words::from("devmnt: walk of a non-directory"));
     }
-    let (newfid, qid) = mnt.walk(**fid, name)?;
+    let (newfid, qid) = mnt.walk_with_deadline(**fid, name, deadline_ms)?;
     let mut nc = Chan::new(DEV_MNT, qid, 0);
     nc.mnt = Some(mnt.clone());
     nc.mnt_fid = Some(Arc::new(newfid));
@@ -2485,6 +2608,48 @@ mod push_tests {
         assert_eq!(mnt.read_timeout(), 50);
         let err = mnt.read(1, 0, 4096).expect_err("the deadline wakes the reader");
         assert_eq!(err, "devmnt: read deadline expired");
+    }
+
+    struct DeadlineRecordIo(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl MntIo for DeadlineRecordIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+        fn read_deadline(&mut self, _buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+            self.0.lock().unwrap().push(timeout_ms);
+            Err("devmnt: read deadline expired")
+        }
+    }
+
+    #[test]
+    fn effective_deadline_keeps_the_tighter_budget() {
+        assert_eq!(Mnt::effective_deadline(0, 1000), 1000);
+        assert_eq!(Mnt::effective_deadline(5000, 0), 5000);
+        assert_eq!(Mnt::effective_deadline(5000, 1000), 1000);
+        assert_eq!(Mnt::effective_deadline(1000, 5000), 1000);
+        assert_eq!(Mnt::effective_deadline(0, 0), 0);
+    }
+
+    #[test]
+    fn a_per_call_walk_deadline_tightens_without_mutating_the_session() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(DeadlineRecordIo(Arc::clone(&seen)))),
+            MntIoBox(Box::new(DeadlineRecordIo(Arc::new(std::sync::Mutex::new(Vec::new()))))),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        );
+        mnt.set_read_timeout(5_000);
+        let err = mnt
+            .walk_with_deadline(1, b"x", 1_000)
+            .expect_err("the per-call deadline wakes the walk");
+        assert_eq!(err, "devmnt: read deadline expired");
+        assert_eq!(*seen.lock().unwrap(), vec![1_000], "the tighter call budget wins");
+        assert_eq!(mnt.read_timeout(), 5_000, "shared session state is untouched");
     }
 
     #[test]

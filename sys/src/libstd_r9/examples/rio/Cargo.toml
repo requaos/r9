@@ -1,0 +1,22 @@
+[package]
+name = "rio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure-Rust rio window manager and /dev/wsys 9P2000 multiplexer"
+
+# Standalone workspace — never a member of the kernel workspace.  Host unit
+# tests run here; the r9 ELF64 binary builds via
+# `cargo xtask std --arch <arch> --program rio`.
+[workspace]
+
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+r9-draw = { path = "../../../lib/r9-draw" }
+r9-gpui = { path = "../../../lib/r9-gpui" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

@@ -236,6 +236,49 @@ pub trait UnionProbe {
     fn probe(&mut self, name: &[u8], layers: &[usize], deadline_ms: u64) -> Vec<ProbeAnswer>;
 }
 
+/// A chain's coordinator, erased over the TPHT store so `pgrp` can hold the
+/// arch's frame-backed table (or a test's boxed one) without naming it.
+pub trait UnionResolver: Send + Sync {
+    /// Resolve `(parent, name)` to the winning layer's route.
+    fn resolve_route(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+    ) -> Result<UnionRouteEntry, UnionError> {
+        self.resolve_route_with_deadline(parent_qid, name, probe, 0)
+    }
+
+    /// Resolve `(parent, name)` under a per-probe `deadline_ms`.
+    fn resolve_route_with_deadline(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<UnionRouteEntry, UnionError>;
+
+    /// Mark `layer` degraded and invalidate its cached routes, so a stale
+    /// route pointing at a silent soft peer misses on the next walk.
+    fn mark_degraded_and_invalidate(&self, layer: usize);
+}
+
+impl<S: TphtStore<4>> UnionResolver for UnionTable<S> {
+    fn resolve_route_with_deadline(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<UnionRouteEntry, UnionError> {
+        UnionTable::resolve_route_with_deadline(self, parent_qid, name, probe, deadline_ms)
+    }
+
+    fn mark_degraded_and_invalidate(&self, layer: usize) {
+        UnionTable::mark_degraded_and_invalidate(self, layer);
+    }
+}
+
 struct Routes<S: TphtStore<4>> {
     shard: FlattenedTphtShard<4, NoProbe, S>,
     keys: BTreeMap<u64, u8>,
@@ -292,6 +335,15 @@ impl<S: TphtStore<4>> UnionTable<S> {
         }
     }
 
+    /// Degrade a silent soft layer and invalidate its routes in one step
+    /// (the cached-route failover's recovery).
+    pub fn mark_degraded_and_invalidate(&self, index: usize) {
+        if let Some(layer) = self.layers.get(index) {
+            layer.mark_degraded();
+            layer.invalidate();
+        }
+    }
+
     /// Whether `(parent, name)` currently has a valid cached route.
     pub fn cached(&self, parent_qid: u64, name: &[u8]) -> bool {
         let key = route_key(parent_qid, name);
@@ -331,6 +383,31 @@ impl<S: TphtStore<4>> UnionTable<S> {
         probe: &mut dyn UnionProbe,
         deadline_ms: u64,
     ) -> Result<Qid, UnionError> {
+        self.resolve_route_with_deadline(parent_qid, name, probe, deadline_ms)
+            .map(|entry| entry.qid())
+    }
+
+    /// Resolve `(parent, name)` to the winning layer's route entry, so a
+    /// caller that holds the per-layer chans can return the exact member the
+    /// coordinator chose.
+    pub fn resolve_route(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<UnionRouteEntry, UnionError> {
+        self.resolve_route_with_deadline(parent_qid, name, probe, deadline_ms)
+    }
+
+    /// As [`Self::resolve_route`], named for the per-probe deadline it carries.
+    pub fn resolve_route_with_deadline(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<UnionRouteEntry, UnionError> {
         let key = route_key(parent_qid, name);
         {
             let node = LockNode::new();
@@ -340,7 +417,7 @@ impl<S: TphtStore<4>> UnionTable<S> {
                 let mut entry = entry;
                 entry.last_used = routes.clock;
                 Self::commit(&mut routes, key, entry);
-                return Ok(entry.qid());
+                return Ok(entry);
             }
         }
 
@@ -411,7 +488,7 @@ impl<S: TphtStore<4>> UnionTable<S> {
             let mut routes = self.routes.lock(&node);
             Self::commit(&mut routes, key, entry);
         }
-        Ok(entry.qid())
+        Ok(entry)
     }
 
     fn valid_route(&self, routes: &Routes<S>, key: u64, hash: u32) -> Option<UnionRouteEntry> {

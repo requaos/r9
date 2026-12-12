@@ -1,0 +1,400 @@
+//! The paqfs image — Harvey `sys/src/cmd/paqfs/{paqfs.h,mkpaqfs.c}` read
+//! exactly: a big-endian header, blocks with a header of their own, a
+//! trailer naming the root, and `PaqDir` records in the directory blocks.
+//!
+//! Every offset is checked before it is sliced, and every failure is a
+//! typed message: a hostile image is refused, never a panic.
+
+use std::fmt;
+
+use crate::sha1::sha1;
+
+pub const HEADER_MAGIC: u32 = 0x529a_b12b;
+pub const BLOCK_MAGIC: u32 = 0x198a_1cbf;
+pub const TRAILER_MAGIC: u32 = 0x6b46_e688;
+pub const VERSION: u16 = 1;
+
+const HEADER_SIZE: usize = 44;
+const TRAILER_SIZE: usize = 28;
+const BLOCK_HEADER_SIZE: usize = 12;
+const MIN_DIR_SIZE: usize = 28;
+
+/// The small form's magics: a `u16` where the `u32` would be.
+const BIG_HEADER_MAGIC: u16 = 0x25a9;
+const BIG_BLOCK_MAGIC: u16 = 0x91a8;
+
+/// The largest block `mkpaqfs` may write (512 KiB).
+pub const MAX_BLOCK_SIZE: usize = 512 * 1024;
+
+/// The block kind at a block header's seventh byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockType {
+    DirBlock = 0,
+    DataBlock = 1,
+    PointerBlock = 2,
+}
+
+impl BlockType {
+    fn from_u8(value: u8) -> Result<BlockType, String> {
+        match value {
+            0 => Ok(BlockType::DirBlock),
+            1 => Ok(BlockType::DataBlock),
+            2 => Ok(BlockType::PointerBlock),
+            _ => Err("paqfs: unknown block type".into()),
+        }
+    }
+}
+
+/// One `PaqDir`: a directory entry's fields and the offset of its content
+/// (a pointer block for a file or a directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub qid: u32,
+    pub mode: u32,
+    pub mtime: u32,
+    pub length: u32,
+    pub offset: u32,
+    pub name: Vec<u8>,
+    pub uid: Vec<u8>,
+    pub gid: Vec<u8>,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.mode & r9_9p::DMDIR != 0
+    }
+
+    pub fn qid(&self) -> r9_9p::Qid {
+        r9_9p::Qid::new((self.mode >> 24) as u8, 0, self.qid as u64)
+    }
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", String::from_utf8_lossy(&self.name))
+    }
+}
+
+fn be16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn be32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Harvey libflate's `adler32(0, buf, n)`: the seed-0 variant `mkpaqfs`
+/// writes and `paqfs` checks.
+pub fn paq_adler32(bytes: &[u8]) -> u32 {
+    let mut a = 0u32;
+    let mut b = 0u32;
+    for &byte in bytes {
+        a = (a + byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// A validated paqfs image in memory.
+pub struct Archive {
+    image: Vec<u8>,
+    blocksize: usize,
+    root: u32,
+    time: u32,
+    label: Vec<u8>,
+    big_header: bool,
+}
+
+impl Archive {
+    /// Parse and validate the header and trailer.  Blocks are decoded on
+    /// demand, each with its own magic, size, type, encoding and adler32.
+    pub fn open(image: Vec<u8>) -> Result<Archive, String> {
+        if image.len() < HEADER_SIZE + TRAILER_SIZE {
+            return Err("paqfs: image smaller than header and trailer".into());
+        }
+        let (version, blocksize, big_header) = if be32(&image, 0) == Some(HEADER_MAGIC) {
+            (be16(&image, 4), be16(&image, 6).map(usize::from), false)
+        } else if be16(&image, 0) == Some(BIG_HEADER_MAGIC) {
+            (be16(&image, 2), be32(&image, 4).map(|n| n as usize), true)
+        } else {
+            return Err("paqfs: bad header magic".into());
+        };
+        if version != Some(VERSION) {
+            return Err("paqfs: unsupported header version".into());
+        }
+        let blocksize = blocksize.ok_or("paqfs: header truncated")?;
+        if !(512..=MAX_BLOCK_SIZE).contains(&blocksize) {
+            return Err("paqfs: bad block size".into());
+        }
+        let time = be32(&image, 8).ok_or("paqfs: header truncated")?;
+        let label = image[12..44].to_vec();
+        let trailer = image.len() - TRAILER_SIZE;
+        if be32(&image, trailer) != Some(TRAILER_MAGIC) {
+            return Err("paqfs: bad trailer magic".into());
+        }
+        let root = be32(&image, trailer + 4).ok_or("paqfs: trailer truncated")?;
+        Ok(Archive { image, blocksize, root, time, label, big_header })
+    }
+
+    pub fn blocksize(&self) -> usize {
+        self.blocksize
+    }
+
+    pub fn time(&self) -> u32 {
+        self.time
+    }
+
+    pub fn label(&self) -> &[u8] {
+        &self.label
+    }
+
+    /// The header's small or big form, as it was read.
+    pub fn big_header(&self) -> bool {
+        self.big_header
+    }
+
+    /// The trailer's digest against a SHA-1 of every preceding byte.
+    pub fn verify_sha1(&self) -> bool {
+        let covered = &self.image[..self.image.len() - 20];
+        sha1(covered) == self.image[self.image.len() - 20..]
+    }
+
+    /// Decode the block at `offset`, which must be of `expected`'s kind.
+    /// NoEnc blocks are `blocksize` bytes on disk; DeflateEnc blocks
+    /// inflate to exactly `blocksize`, a hard cap on a decompression bomb.
+    pub fn read_block(&self, offset: u32, expected: BlockType) -> Result<Vec<u8>, String> {
+        let offset = offset as usize;
+        let end = offset.checked_add(BLOCK_HEADER_SIZE).ok_or("paqfs: block offset overflow")?;
+        if end > self.image.len() {
+            return Err("paqfs: block offset outside the image".into());
+        }
+        let (size, kind, encoding, adler) = if be32(&self.image, offset) == Some(BLOCK_MAGIC) {
+            (
+                be16(&self.image, offset + 4).map(usize::from),
+                self.image[offset + 6],
+                self.image[offset + 7],
+                be32(&self.image, offset + 8),
+            )
+        } else if be16(&self.image, offset) == Some(BIG_BLOCK_MAGIC) {
+            (
+                be32(&self.image, offset + 2).map(|n| n as usize),
+                self.image[offset + 6],
+                self.image[offset + 7],
+                be32(&self.image, offset + 8),
+            )
+        } else {
+            return Err("paqfs: bad block magic".into());
+        };
+        let size = size.ok_or("paqfs: block header truncated")?;
+        let kind = BlockType::from_u8(kind)?;
+        if kind != expected {
+            return Err("paqfs: block type mismatch".into());
+        }
+        if size > self.blocksize {
+            return Err("paqfs: block size exceeds blocksize".into());
+        }
+        let adler = adler.ok_or("paqfs: block header truncated")?;
+        let decoded = match encoding {
+            0 => {
+                let end = end.checked_add(self.blocksize).ok_or("paqfs: block size overflow")?;
+                if end > self.image.len() {
+                    return Err("paqfs: block payload outside the image".into());
+                }
+                self.image[end - self.blocksize..end].to_vec()
+            }
+            1 => {
+                let end = end.checked_add(size).ok_or("paqfs: block size overflow")?;
+                if end > self.image.len() {
+                    return Err("paqfs: block payload outside the image".into());
+                }
+                let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(
+                    &self.image[end - size..end],
+                    self.blocksize,
+                )
+                .map_err(|_| "paqfs: inflate failed".to_string())?;
+                if inflated.len() != self.blocksize {
+                    return Err("paqfs: inflate length mismatch".into());
+                }
+                inflated
+            }
+            _ => return Err("paqfs: unknown block encoding".into()),
+        };
+        if paq_adler32(&decoded) != adler {
+            return Err("paqfs: adler32 mismatch".into());
+        }
+        Ok(decoded)
+    }
+
+    /// The root's entry: the first record of the trailer's DirBlock.
+    pub fn root_entry(&self) -> Result<Entry, String> {
+        let block = self.read_block(self.root, BlockType::DirBlock)?;
+        parse_entry(&block, 0)?.map(|(entry, _)| entry).ok_or("paqfs: empty root block".into())
+    }
+
+    /// All entries of a directory, in the image's order.
+    pub fn read_dir(&self, dir: &Entry) -> Result<Vec<Entry>, String> {
+        if !dir.is_dir() {
+            return Err("paqfs: not a directory".into());
+        }
+        let pointer = self.read_block(dir.offset, BlockType::PointerBlock)?;
+        let mut entries = Vec::new();
+        for slot in 0..self.blocksize / 4 {
+            let offset = be32(&pointer, slot * 4).ok_or("paqfs: pointer block truncated")?;
+            if offset == 0 {
+                break;
+            }
+            let block = self.read_block(offset, BlockType::DirBlock)?;
+            let mut at = 0usize;
+            while let Some((entry, next)) = parse_entry(&block, at)? {
+                entries.push(entry);
+                at = next;
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Up to `buf.len()` bytes of a file at byte offset `offset`, clamped
+    /// to the entry's length.
+    pub fn read_at(&self, entry: &Entry, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        if entry.is_dir() {
+            return Err("paqfs: is a directory".into());
+        }
+        let length = u64::from(entry.length);
+        if offset >= length {
+            return Ok(0);
+        }
+        let want = (length - offset).min(buf.len() as u64) as usize;
+        let blocksize = self.blocksize as u64;
+        let pointer = self.read_block(entry.offset, BlockType::PointerBlock)?;
+        let mut done = 0usize;
+        while done < want {
+            let position = offset + done as u64;
+            let index = (position / blocksize) as usize;
+            let inside = (position % blocksize) as usize;
+            if index >= self.blocksize / 4 {
+                return Err("paqfs: file offset past the pointer block".into());
+            }
+            let block_offset = be32(&pointer, index * 4).ok_or("paqfs: pointer block truncated")?;
+            if block_offset == 0 {
+                return Err("paqfs: pointer block shorter than the file".into());
+            }
+            let data = self.read_block(block_offset, BlockType::DataBlock)?;
+            let n = (want - done).min(self.blocksize - inside);
+            buf[done..done + n].copy_from_slice(&data[inside..inside + n]);
+            done += n;
+        }
+        Ok(done)
+    }
+}
+
+/// One `PaqDir` at `at`: its size counts itself and its three strings.
+/// `Ok(None)` ends a block's scan — a zero size, a size past the block,
+/// or a string prefix that does not fit.
+fn parse_entry(block: &[u8], at: usize) -> Result<Option<(Entry, usize)>, String> {
+    let Some(size) = be16(block, at).map(usize::from) else {
+        return Ok(None);
+    };
+    if size < MIN_DIR_SIZE {
+        return Ok(None);
+    }
+    let end = at.checked_add(size).ok_or("paqfs: directory entry overflow")?;
+    if end > block.len() {
+        return Ok(None);
+    }
+    let qid = be32(block, at + 2).ok_or("paqfs: directory entry truncated")?;
+    let mode = be32(block, at + 6).ok_or("paqfs: directory entry truncated")?;
+    let mtime = be32(block, at + 10).ok_or("paqfs: directory entry truncated")?;
+    let length = be32(block, at + 14).ok_or("paqfs: directory entry truncated")?;
+    let offset = be32(block, at + 18).ok_or("paqfs: directory entry truncated")?;
+    let mut strings = Vec::with_capacity(3);
+    let mut p = at + 22;
+    for _ in 0..3 {
+        let Some(count) = be16(block, p).map(usize::from) else {
+            return Ok(None);
+        };
+        if count < 2 || p + count > end {
+            return Ok(None);
+        }
+        strings.push(block[p + 2..p + count].to_vec());
+        p += count;
+    }
+    let mut strings = strings.into_iter();
+    let (Some(name), Some(uid), Some(gid)) = (strings.next(), strings.next(), strings.next())
+    else {
+        return Ok(None);
+    };
+    Ok(Some((Entry { qid, mode, mtime, length, offset, name, uid, gid }, end)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_adler_variant_is_the_seeded_zero_one() {
+        assert_eq!(paq_adler32(b""), 0);
+        // zlib's adler32 with the RFC seed would be 1 for the empty input.
+        assert_eq!(paq_adler32(b"abc"), 0x024a_0126);
+        assert_eq!(paq_adler32(&[0u8; 512]), 0);
+    }
+
+    #[test]
+    fn header_and_trailer_are_checked_before_any_block() {
+        let mut image = vec![0u8; HEADER_SIZE + TRAILER_SIZE];
+        image[..4].copy_from_slice(&HEADER_MAGIC.to_be_bytes());
+        image[4..6].copy_from_slice(&VERSION.to_be_bytes());
+        image[6..8].copy_from_slice(&512u16.to_be_bytes());
+        let trailer = image.len() - TRAILER_SIZE;
+        image[trailer..trailer + 4].copy_from_slice(&TRAILER_MAGIC.to_be_bytes());
+        assert!(Archive::open(image.clone()).is_ok());
+
+        let mut bad = image.clone();
+        bad[0] = 0;
+        assert_eq!(Archive::open(bad).err().unwrap(), "paqfs: bad header magic");
+        let mut bad = image.clone();
+        bad[4..6].copy_from_slice(&2u16.to_be_bytes());
+        assert_eq!(Archive::open(bad).err().unwrap(), "paqfs: unsupported header version");
+        let mut bad = image.clone();
+        bad[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(Archive::open(bad).err().unwrap(), "paqfs: bad block size");
+        let mut bad = image;
+        bad[trailer] = 0;
+        assert_eq!(Archive::open(bad).err().unwrap(), "paqfs: bad trailer magic");
+        assert_eq!(
+            Archive::open(vec![0; 10]).err().unwrap(),
+            "paqfs: image smaller than header and trailer"
+        );
+    }
+
+    #[test]
+    fn the_big_header_form_is_read_too() {
+        let mut image = vec![0u8; HEADER_SIZE + TRAILER_SIZE];
+        image[..2].copy_from_slice(&BIG_HEADER_MAGIC.to_be_bytes());
+        image[2..4].copy_from_slice(&VERSION.to_be_bytes());
+        image[4..8].copy_from_slice(&65_536u32.to_be_bytes());
+        let trailer = image.len() - TRAILER_SIZE;
+        image[trailer..trailer + 4].copy_from_slice(&TRAILER_MAGIC.to_be_bytes());
+        let archive = Archive::open(image).unwrap();
+        assert!(archive.big_header());
+        assert_eq!(archive.blocksize(), 65_536);
+    }
+
+    #[test]
+    fn a_truncated_or_wrong_kind_block_is_an_error() {
+        let mut image = vec![0u8; HEADER_SIZE + TRAILER_SIZE];
+        image[..4].copy_from_slice(&HEADER_MAGIC.to_be_bytes());
+        image[4..6].copy_from_slice(&VERSION.to_be_bytes());
+        image[6..8].copy_from_slice(&512u16.to_be_bytes());
+        let trailer = image.len() - TRAILER_SIZE;
+        image[trailer..trailer + 4].copy_from_slice(&TRAILER_MAGIC.to_be_bytes());
+        let archive = Archive::open(image).unwrap();
+        assert_eq!(
+            archive.read_block(0, BlockType::DirBlock).unwrap_err(),
+            "paqfs: bad block magic"
+        );
+        assert_eq!(
+            archive.read_block(u32::MAX, BlockType::DirBlock).unwrap_err(),
+            "paqfs: block offset outside the image"
+        );
+    }
+}

@@ -52,9 +52,9 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_ENV, OREAD, OTRUNC};
-use crate::mcslock::{Lock, LockNode};
 use crate::Result;
+use crate::dat::{Chan, DEV_ENV, OREAD, OTRUNC, Qid};
+use crate::mcslock::{Lock, LockNode};
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -97,6 +97,21 @@ type GroupHook = fn() -> Option<Arc<Lock<EnvGroup>>>;
 /// first exec (the devproc.rs `set_post_hook` idiom — single writer,
 /// pre-EL0; read from syscall context thereafter).
 static GROUP_HOOK: Lock<Option<GroupHook>> = Lock::new("devenv", None);
+
+/// D-13's default lifecycle scale.
+pub const MESHSCALE_DEFAULT: u32 = 1;
+/// D-13's upper clamp (gates use 10; a hostile boot token cannot stall the
+/// discovery loop).
+pub const MESHSCALE_MAX: u32 = 1000;
+
+/// Parse the optional `meshscale=` boot value: absent or malformed is the
+/// default, out-of-range clamps to `1..=MESHSCALE_MAX`.
+pub fn meshscale(raw: Option<&[u8]>) -> u32 {
+    raw.and_then(|v| core::str::from_utf8(v).ok())
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(MESHSCALE_DEFAULT)
+        .clamp(1, MESHSCALE_MAX)
+}
 
 /// The seeded root group, published once at boot (the one-time-publish
 /// half of the DI idiom — PATTERNS).  pid 1 runs with this group; every
@@ -188,8 +203,12 @@ impl EnvGroup {
         self.next_qid += 1;
         let qid = self.next_qid;
         self.vers += 1;
-        self.entries
-            .push(EnvEntry { name: name.to_vec(), value: Vec::new(), qid_path: qid, vers: 0 });
+        self.entries.push(EnvEntry {
+            name: name.to_vec(),
+            value: Vec::new(),
+            qid_path: qid,
+            vers: 0,
+        });
         Ok(qid)
     }
 
@@ -231,27 +250,29 @@ impl EnvGroup {
         Ok(n as u64)
     }
 
-    /// envopen's OTRUNC arm: empty the value (the entry vers bump is the
-    /// donor's; the group vers is untouched — envopen's trunc arm bumps
-    /// only e->qid.vers).
+    /// envopen's OTRUNC arm: empty the value.  The donor bumps the entry
+    /// vers only when a value existed (`if(trunc && e->value)`); an
+    /// already-empty entry keeps its version.
     pub fn trunc(&mut self, qid_path: u64) -> Result<()> {
         let Some(e) = self.entries.iter_mut().find(|e| e.qid_path == qid_path) else {
             return Err("devenv: nonexistent entry");
         };
-        e.value = Vec::new();
-        e.vers += 1;
+        if !e.value.is_empty() {
+            e.value = Vec::new();
+            e.vers += 1;
+        }
         Ok(())
     }
 
     /// envremove's table half: drop the entry with `qid_path` and bump
     /// the group vers (donor `eg->vers++`).  The donor swaps the last
-    /// entry into the hole; r9 keeps insertion order (deep_copy's
-    /// renumbering reads it).
+    /// entry into the hole (envremove), so the listing order after a
+    /// remove is the donor's.
     pub fn remove(&mut self, qid_path: u64) -> Result<()> {
         let Some(i) = self.entries.iter().position(|e| e.qid_path == qid_path) else {
             return Err("devenv: nonexistent entry");
         };
-        self.entries.remove(i);
+        self.entries.swap_remove(i);
         self.vers += 1;
         Ok(())
     }
@@ -441,7 +462,8 @@ pub fn create(c: &Chan, name: &[u8], mode: u32, perms: u32) -> Result<Chan> {
         let mut guard = group.lock(&node);
         guard.create(name)?
     };
-    let mut nc = Chan::new(DEV_ENV, Qid { path: qid_path, vers: 0, typ: QTFILE }, mode & crate::dat::OMASK);
+    let mut nc =
+        Chan::new(DEV_ENV, Qid { path: qid_path, vers: 0, typ: QTFILE }, mode & crate::dat::OMASK);
     nc.path = c.path.clone();
     nc.path.push(b'/');
     nc.path.extend_from_slice(name);
@@ -510,4 +532,16 @@ fn write_stat_record(
     w.string(b"glenda");
     w.string(b"glenda"); // muid — the fourth string statcheck walks
     Ok(w.finish())
+}
+
+#[cfg(test)]
+mod meshscale_tests {
+    #[test]
+    fn meshscale_defaults_and_clamps() {
+        assert_eq!(super::meshscale(None), 1);
+        assert_eq!(super::meshscale(Some(b"10")), 10);
+        assert_eq!(super::meshscale(Some(b"0")), 1);
+        assert_eq!(super::meshscale(Some(b"1001")), 1000);
+        assert_eq!(super::meshscale(Some(b"nope")), 1);
+    }
 }

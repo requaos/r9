@@ -120,6 +120,89 @@ impl ClientSet {
         }
     }
 
+    /// Atomically transfers one reader interest from `src_id` to `dst_id`.
+    ///
+    /// Returns `false`, mutating nothing, when `src_id` is absent.  A swap to
+    /// the same id is a successful no-op.  `dst_id` joins the cohort first,
+    /// deduplicating when a pooled co-tenant on the destination node already
+    /// holds the same path; `src_id` leaves only when `keep_src` is false, so
+    /// a process on the source node with another open FID on that path keeps
+    /// its lease.  Four or fewer distinct readers never allocate.
+    pub fn swap_client(&mut self, src_id: u32, dst_id: u32, keep_src: bool) -> bool {
+        if !self.contains(src_id) {
+            return false;
+        }
+        if src_id == dst_id {
+            return true;
+        }
+        match self {
+            Self::Empty => false,
+            Self::Single(existing) => {
+                if keep_src {
+                    let only = *existing;
+                    let (low, high) = if only < dst_id { (only, dst_id) } else { (dst_id, only) };
+                    *self = Self::Inline { count: 2, ids: [low, high, 0, 0] };
+                } else {
+                    *existing = dst_id;
+                }
+                true
+            }
+            Self::Inline { count, ids } => {
+                let used = *count as usize;
+                let mut next = *ids;
+                let src_at = match next[..used].binary_search(&src_id) {
+                    Ok(at) => at,
+                    Err(_) => return false,
+                };
+                let dst_present = next[..used].binary_search(&dst_id).is_ok();
+                if keep_src {
+                    if dst_present {
+                        return true;
+                    }
+                    if used < next.len() {
+                        let at = next[..used].partition_point(|&id| id < dst_id);
+                        next.copy_within(at..used, at + 1);
+                        next[at] = dst_id;
+                        *ids = next;
+                        *count += 1;
+                        return true;
+                    }
+                    let mut bitmap = RoaringBitmap::new();
+                    for id in next {
+                        bitmap.insert_compact(id);
+                    }
+                    bitmap.insert_compact(dst_id);
+                    *self = Self::Roaring(Box::new(bitmap));
+                    return true;
+                }
+                if dst_present {
+                    next.copy_within(src_at + 1..used, src_at);
+                    next[used - 1] = 0;
+                    let remaining = used - 1;
+                    if remaining == 1 {
+                        *self = Self::Single(next[0]);
+                    } else {
+                        *ids = next;
+                        *count = remaining as u8;
+                    }
+                    return true;
+                }
+                // A same-shape replacement keeps a four-reader inline cohort.
+                next[src_at] = dst_id;
+                next[..used].sort_unstable();
+                *ids = next;
+                true
+            }
+            Self::Roaring(bitmap) => {
+                bitmap.insert_compact(dst_id);
+                if !keep_src {
+                    bitmap.remove(src_id);
+                }
+                true
+            }
+        }
+    }
+
     /// Whether `id` is present.
     pub fn contains(&self, id: u32) -> bool {
         match self {
@@ -230,6 +313,10 @@ mod tests {
             ClientSet::Inline { ids, .. } => *ids,
             _ => panic!("expected the Inline variant"),
         }
+    }
+
+    fn ids(set: &ClientSet) -> Vec<u32> {
+        set.iter().collect()
     }
 
     #[test]
@@ -373,6 +460,142 @@ mod tests {
                 assert_eq!(bitmap.run_counts(), vec![1], "the shuffled cohort holds exactly one run");
             }
             _ => panic!("4096 distinct ids must be a Roaring set"),
+        }
+    }
+
+    #[test]
+    fn swap_client_absent_source_mutates_nothing() {
+        let mut empty = ClientSet::new();
+        assert!(!empty.swap_client(1, 2, false), "an empty cohort contains no source");
+        assert!(empty.is_empty());
+
+        let mut set = ClientSet::new();
+        assert!(set.insert(7));
+        assert!(!set.swap_client(8, 9, true), "an absent source fails even with keep_src");
+        assert!(!set.swap_client(1, 2, false), "an absent source fails");
+        assert_eq!(ids(&set), [7], "a failed swap mutates nothing");
+    }
+
+    #[test]
+    fn swap_client_single_keeps_or_replaces() {
+        let mut set = ClientSet::new();
+        assert!(set.insert(10));
+        assert!(set.swap_client(10, 20, false), "a single id moves");
+        assert!(matches!(set, ClientSet::Single(20)));
+        assert_eq!(set.len(), 1);
+
+        assert!(set.swap_client(20, 20, true), "a self swap is a no-op success");
+        assert!(matches!(set, ClientSet::Single(20)));
+
+        assert!(set.swap_client(20, 30, true), "keep_src adds the destination");
+        assert!(matches!(set, ClientSet::Inline { count: 2, .. }));
+        assert_eq!(ids(&set), [20, 30], "keeping the source leaves two sorted readers");
+    }
+
+    #[test]
+    fn swap_client_inline_dedups_and_compacts() {
+        let mut set = ClientSet::new();
+        for id in [10u32, 20, 30] {
+            assert!(set.insert(id));
+        }
+
+        assert!(set.swap_client(10, 20, true), "keep_src deduplicates an existing destination");
+        assert_eq!(ids(&set), [10, 20, 30], "keep_src keeps the source and the destination");
+
+        assert!(set.swap_client(10, 25, true));
+        assert_eq!(ids(&set), [10, 20, 25, 30], "keep_src inserts the destination sorted");
+
+        assert!(set.swap_client(10, 25, false));
+        assert_eq!(ids(&set), [20, 25, 30], "dropping the source compacts to three readers");
+
+        assert!(set.swap_client(20, 30, false));
+        assert_eq!(ids(&set), [25, 30], "removing a source already deduplicated keeps the count");
+
+        assert!(set.swap_client(25, 40, false));
+        assert_eq!(ids(&set), [30, 40], "an inline replacement stays sorted");
+    }
+
+    #[test]
+    fn swap_client_inline_to_roaring_spill_and_no_downgrade() {
+        let mut set = ClientSet::new();
+        for id in [1u32, 2, 3, 4] {
+            assert!(set.insert(id));
+        }
+        assert!(set.swap_client(1, 5, true), "keeping the source needs five readers");
+        match &set {
+            ClientSet::Roaring(bitmap) => assert_eq!(bitmap.len(), 5),
+            _ => panic!("five distinct readers must spill to Roaring"),
+        }
+
+        assert!(set.swap_client(1, 2, false), "the Roaring path removes the source");
+        assert_eq!(ids(&set), [2, 3, 4, 5]);
+        assert!(matches!(set, ClientSet::Roaring(_)), "Roaring does not downgrade");
+    }
+
+    #[test]
+    fn clientset_swap_client_handles_single_inline_compaction_and_roaring_zero_alloc() {
+        let mut set = ClientSet::new();
+        for id in [10u32, 20, 30, 40] {
+            assert!(set.insert(id));
+        }
+        assert!(set.swap_client(10, 50, false));
+        assert!(
+            matches!(set, ClientSet::Inline { count: 4, .. }),
+            "a one-for-one swap at four readers must not spill"
+        );
+        assert_eq!(ids(&set), [20, 30, 40, 50]);
+
+        assert!(set.swap_client(20, 50, true), "a destination already reading is deduplicated");
+        assert!(
+            matches!(set, ClientSet::Inline { count: 4, .. }),
+            "deduplication at four readers stays inline"
+        );
+        assert_eq!(ids(&set), [20, 30, 40, 50]);
+
+        assert!(set.swap_client(20, 60, true));
+        assert!(
+            matches!(set, ClientSet::Roaring(_)),
+            "the fifth distinct id is the first heap form"
+        );
+    }
+
+    #[test]
+    fn swap_client_matches_btreeset_model() {
+        for seed in SEEDS {
+            let mut rng = SplitMix64::new(seed);
+            let mut set = ClientSet::new();
+            let mut model: BTreeSet<u32> = BTreeSet::new();
+            for id in 0..8u32 {
+                if !rng.next_u64().is_multiple_of(3) {
+                    assert!(set.insert(id));
+                    model.insert(id);
+                }
+            }
+            for _ in 0..400 {
+                let src = (rng.next_u64() % 10) as u32;
+                let dst = (rng.next_u64() % 12) as u32;
+                let keep_src = !rng.next_u64().is_multiple_of(2);
+                let expected = if !model.contains(&src) {
+                    false
+                } else {
+                    if src != dst {
+                        model.insert(dst);
+                        if !keep_src {
+                            model.remove(&src);
+                        }
+                    }
+                    true
+                };
+                assert_eq!(
+                    set.swap_client(src, dst, keep_src),
+                    expected,
+                    "swap {src}->{dst} keep_src={keep_src} disagrees with the model (seed {seed:#018x})"
+                );
+                assert_eq!(set.len(), model.len() as u64, "length disagrees with the model");
+                let ours: Vec<u32> = set.iter().collect();
+                let wanted: Vec<u32> = model.iter().copied().collect();
+                assert_eq!(ours, wanted, "iteration order disagrees with the model");
+            }
         }
     }
 

@@ -1,0 +1,72 @@
+# Plan 06-12 — RED/GREEN log (DIST-09 prereq)
+
+Date: 2026-12-12.
+
+## RED (before the implementation)
+
+- `netif::rx_ingress` dropped every non-broadcast multicast frame when no
+  conversation was promiscuous (`ig.prom == 0`): a UDP `headers` listener
+  on `239.9.9.9!9999` / `[ff02::9:9]!9999` received nothing.
+- `devether`'s `addmulti`/`remmulti` were loud-unimplemented ("no
+  CTRL_VQ"), so no software MAC subscription existed.
+- `devip::proto::ctl_addmulti` only recorded `(mcast, ifc)` on the conv;
+  it never called smoltcp `join_multicast_group` or registered the
+  derived `01:00:5e:…` / `33:33:…` MAC.
+- `VIRTIO_ISR_CONFIG` was read once and only printed; `VIRTIO_NET_S_LINK_UP`
+  never reached a `linkgen`, and `#l0/ifstats` had no link lines.
+- An idle guest (no process blocked in `devip`) set `STACK_DEBT` and left
+  ARP/NDP/ICMP/RA unanswered until a userland `/net` op.
+- `ipifc remove` dropped the address but left a TCP conversation bound to
+  it black-holed; neighbor caches were not flushed.
+- `fe80::/64` EUI-64 was absent; `Config.slaac` was false.
+- No `meshscale=` seed: `/env/meshscale` did not exist.
+- Rust `factotum` had no `mesh_beacon_sign` / `mesh_beacon_verify`
+  protocol; `MeshBeaconV1` TBS signing and CRL rejection were unreachable.
+
+## GREEN (landed)
+
+- `netif` has a fixed-capacity multicast MAC subscription table
+  (`add_multicast`/`remove_multicast`) checked by the IRQ ingress; a
+  non-broadcast group frame is delivered only to a subscribed group or a
+  promiscuous conversation.
+- `devether ctl addmulti <12-hex-mac>` / `remmulti` update that table;
+  `devip`'s `addmulti <group> <ifc>` joins the smoltcp group on the ether
+  core and registers the derived MAC; `remmulti` leaves it.
+- The link state is two atomics (`LINK_UP`, `LINK_GEN`); both virtio-net
+  IRQ handlers read `VIRTIO_NET_S_LINK_UP` on every config change and call
+  `port::devether::on_link_change`.  `#l0/ifstats` prints `link:` and
+  `linkgen:` before the vq lines.
+- `devip` spawns one `devip-poll` kproc on ether bind; `note_rx_pending`,
+  `tick_check` and link changes wake it, and it drains the debt/link flush
+  and drives the stack from kernel context.  `ipifc unbind` parks it.
+- Link change and `ipifc remove` flush the ARP/neighbor view; `remove`
+  hangs up TCP conversations bound to the removed local address.
+- `StackCore::new_ether` installs the `fe80::/64` EUI-64 address and sets
+  `Config.slaac = true` (feature `proto-ipv6-slaac`); the scripted-test
+  core keeps the old static-v6 behavior and pins the derivation directly.
+- Both kernels normalize `meshscale=<u32>` (default 1, clamp 1..=1000)
+  through `port::devenv::meshscale` and seed exactly one
+  `/env/meshscale` pair.
+- `proto=mesh_beacon_sign` signs a 144-byte TBS under
+  `"r9 mesh beacon sig"` with the `mesh_id` `!sign` (or `!priv`) seed and
+  returns the 64-byte signature; `proto=mesh_beacon_verify` checks the
+  208-byte frame magic/domain, the loaded `mesh_crl` serial (inline or
+  `revoked.roar`), the optional `mesh_ca` certificate chain, and the
+  Ed25519 signature.
+
+## Host pins
+
+- `devether_tests::multicast_group_mac_subscription_controls_delivery`
+- `devether_tests::link_state_updates_the_generation_and_ifstats`
+- `devip_tests::udp_addmulti_joins_the_ether_group_and_registers_its_mac`
+- `devip_tests::ether_bind_derives_the_eui64_link_local_address`
+- `devip_tests::ipifc_remove_hangs_up_tcp_bound_to_the_removed_address`
+- `devip_tests::link_change_flushes_the_neighbor_view_and_bumps_generation`
+- `devenv::meshscale_tests::meshscale_defaults_and_clamps`
+- `factotum::noise_ik_tests::factotum_mesh_beacon_signs_and_verifies_against_the_crl`
+
+## Still to run
+
+- `cargo xtask check`, clippy, test, test-user, the two std builds, and
+  `boot-r9-net-smoke` twice (GREEN once the concurrent build target is
+  free), then `06-12-SUMMARY.md`.

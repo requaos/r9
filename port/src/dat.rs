@@ -257,6 +257,11 @@ impl Chan {
         self.ring
     }
 
+    /// The devmnt server fid this chan names, if any.
+    pub fn mnt_fid_value(&self) -> Option<u32> {
+        self.mnt_fid.as_ref().map(|fid| **fid)
+    }
+
     /// The devmnt 9P session on this chan (sys_mount's lookup).
     /// Set only by devmnt::fversion (in-crate); read cross-crate here.
     pub fn mnt_session(&self) -> Option<Arc<crate::devmnt::Mnt>> {

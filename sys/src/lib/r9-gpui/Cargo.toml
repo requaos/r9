@@ -1,0 +1,15 @@
+[package]
+name = "r9-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 GPUI platform foundation: windows, input, scene staging and #G fallback"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.
+[workspace]
+
+[dependencies]
+r9-draw = { path = "../r9-draw" }
+r9-venus = { path = "../r9-venus" }
+notify-r9 = { path = "../notify-r9" }

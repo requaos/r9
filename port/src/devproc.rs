@@ -1,6 +1,7 @@
 //! devproc — the per-process device.  The tree:
 //! /proc (the root, a directory) → /proc/<pid>/ (a directory per live
-//! pid) → the per-pid files note, status, args, and ctl.
+//! pid) → the per-pid files note, status, args, ctl, and (when the arch
+//! side registers migration hooks) the read-only binary dirty and snap.
 //!
 //! The note path: /proc/<pid>/note writes append
 //! the message bytes (bounded to ERRMAX with a NUL-terminated copy) to
@@ -53,15 +54,19 @@
 //!
 //! Qid encoding: the
 //! root is path 0; a pid's directory is `pid*8`; its files are
-//! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4.  Pids
+//! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4,
+//! dirty = 5, snap = 6.  Pids
 //! start at 1 and slots are < 8, so the kinds never collide (path/8 is
-//! the pid, path%8 the kind).  Qids are transient kernel internals
-//! (vers pinned 0), so encoding choices alter no observable behavior —
-//! the note path's walk+write semantics are byte-identical.
+//! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
+//! PID(q) does; the path encoding stays an internal choice.
 
-use crate::dat::{Chan, Qid, DEV_PROC, OREAD, OWRITE};
-use crate::mcslock::{Lock, LockNode};
+#![forbid(unsafe_code)]
+#![allow(clippy::duplicated_attributes)]
+
 use crate::Result;
+use crate::dat::{Chan, DEV_PROC, OREAD, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
+use crate::proc_mig;
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -72,17 +77,49 @@ const SLOT_NOTE: u64 = 1;
 const SLOT_STATUS: u64 = 2;
 const SLOT_ARGS: u64 = 3;
 const SLOT_CTL: u64 = 4;
+const SLOT_DIRTY: u64 = 5;
+const SLOT_SNAP: u64 = 6;
+
+/// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
+/// name, "#p").
+const ROOT_NAME: &[u8] = b"#p";
+
+/// The donor's ERRMAX (lib.h): a note message is bounded n < ERRMAX-1 at
+/// the write.
+const ERRMAX: usize = 128;
+
+/// The donor's PriNormal (portdat.h): a priority above it is the
+/// hostowner's to set (procctlreq's CMpri/CMfixedpri gate).
+const PRI_NORMAL: u32 = 10;
+
+/// `iseve()` without the hook-registration error: host tests that never
+/// install the user hooks keep the single-user default (the caller is
+/// not eve); the kernel always has them.
+fn is_eve() -> bool {
+    crate::devcons::iseve().unwrap_or(false)
+}
 
 /// The pid-dir listing's file table (name, slot, mode) — alphabetical,
-/// the donor devproc.c dirtab's ordering style.  note/ctl are
-/// write-only; status/args are
-/// read-only (ps's data).
-const PID_FILES: [(&[u8], u64, u32); 4] = [
+/// the donor devproc.c dirtab's ordering style.  ctl and note take the
+/// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
+/// the donor's 0660 at Harvey, but r9 has no setargs surface, so it stays
+/// read-only 0444 rather than advertising a write it refuses (recorded in
+/// 10-PARITY-INVENTORY.md).  dirty/snap are the Phase M.3 read-only binary
+/// files and are listed only when `ProcMigHooks` is registered.
+const PID_FILES: [(&[u8], u64, u32); 6] = [
     (b"args", SLOT_ARGS, 0o444),
-    (b"ctl", SLOT_CTL, 0o666),
-    (b"note", SLOT_NOTE, 0o666),
+    (b"ctl", SLOT_CTL, 0o640),
+    (b"dirty", SLOT_DIRTY, 0o400),
+    (b"note", SLOT_NOTE, 0o640),
+    (b"snap", SLOT_SNAP, 0o600),
     (b"status", SLOT_STATUS, 0o444),
 ];
+
+/// Whether `slot` is one of the migration files hidden when no arch
+/// backend registered `ProcMigHooks`.
+fn is_mig_slot(slot: u64) -> bool {
+    matches!(slot, SLOT_DIRTY | SLOT_SNAP)
+}
 
 /// The arch-side note-post hook signature: validate the pid,
 /// append to that process's note queue.
@@ -171,12 +208,14 @@ fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
 }
 
 /// The Qid path encoding (the module header's scheme): the root is 0; a
-/// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.
+/// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.  The
+/// donor stamps qid.vers with the pid (`PID(q)`/`procgen`'s coherence
+/// check), so a reused slot's chan is refused at the device.
 fn dir_qid(pid: u64) -> Qid {
-    Qid { path: pid * 8, vers: 0, typ: QTDIR }
+    Qid { path: pid * 8, vers: pid as u32, typ: QTDIR }
 }
 fn file_qid(pid: u64, slot: u64) -> Qid {
-    Qid { path: pid * 8 + slot, vers: 0, typ: QTFILE }
+    Qid { path: pid * 8 + slot, vers: pid as u32, typ: QTFILE }
 }
 
 /// `v` in decimal ASCII, written from the end of `buf` (a u64 is at most
@@ -221,7 +260,9 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         }
         let mut pid: u64 = 0;
         for &b in name {
-            pid = pid.checked_mul(10).and_then(|p| p.checked_add(u64::from(b - b'0')))
+            pid = pid
+                .checked_mul(10)
+                .and_then(|p| p.checked_add(u64::from(b - b'0')))
                 .ok_or("devproc: process name overflows")?;
         }
         if pid == 0 {
@@ -258,7 +299,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     } else {
         let slot = c.qid.path % 8;
         let ok = match slot {
-            SLOT_STATUS | SLOT_ARGS => mode == OREAD,
+            SLOT_STATUS | SLOT_ARGS | SLOT_DIRTY | SLOT_SNAP => mode == OREAD,
             SLOT_NOTE | SLOT_CTL => mode == OWRITE,
             _ => false,
         };
@@ -278,7 +319,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// live data (they vary with the name/argv).
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     if c.qid.path == 0 {
-        return write_stat_record(sb, b"proc", c.qid, 0x8000_0000 | 0o555, 0);
+        return write_stat_record(sb, ROOT_NAME, c.qid, 0x8000_0000 | 0o555, 0);
     }
     if c.qid.typ == QTDIR {
         // The per-pid directory's name is the pid (decimal).
@@ -294,6 +335,12 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     let length = match slot {
         SLOT_STATUS => Served::Status.length(pid)?,
         SLOT_ARGS => Served::Args.length(pid)?,
+        SLOT_DIRTY | SLOT_SNAP => {
+            if !proc_mig::is_supported() {
+                return Err(proc_mig::MIG_NOT_SUPPORTED);
+            }
+            0
+        }
         _ => 0,
     };
     write_stat_record(sb, name, c.qid, *mode, length)
@@ -449,9 +496,11 @@ fn serve_at(content: &[u8], buf: &mut [u8], off: u64) -> u64 {
 /// Read from a devproc chan.  The root dir serves one stat(5)
 /// wire entry per LIVE pid (named by the decimal pid — ps's dirreadall
 /// of `open(".")`); a pid dir serves its PID_FILES listing; status
-/// serves the ≥12-field line; args serves the exec-recorded argv.  note
-/// is write-only and ctl is write-only — reads of either error
-/// loudly.  `offset` u64::MAX uses + advances the chan's streaming
+/// serves the ≥12-field line; args serves the exec-recorded argv; dirty
+/// and snap serve the Phase M.3 binary migration streams (a fresh harvest
+/// per read — the connection-latched snapshot belongs to the EXT_OBINARY
+/// open path).  note is write-only and ctl is write-only — reads of either
+/// error loudly.  `offset` u64::MAX uses + advances the chan's streaming
 /// offset (the pread convention).
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     let off = if offset == u64::MAX { c.offset } else { offset };
@@ -469,10 +518,14 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         }
         serve_at(&listing, buf, off)
     } else if c.qid.typ == QTDIR {
-        // The pid dir's file listing (args/ctl/note/status).
+        // The pid dir's file listing (args/ctl/dirty/note/snap/status;
+        // the migration pair appears only when the arch side backs it).
         let pid = c.qid.path / 8;
         let mut listing = alloc::vec::Vec::new();
         for (name, slot, mode) in PID_FILES {
+            if is_mig_slot(slot) && !proc_mig::is_supported() {
+                continue;
+            }
             let length = match slot {
                 SLOT_STATUS => Served::Status.length(pid)?,
                 SLOT_ARGS => Served::Args.length(pid)?,
@@ -487,6 +540,18 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         match c.qid.path % 8 {
             SLOT_STATUS => Served::Status.read_at(c.qid.path / 8, buf, off)?,
             SLOT_ARGS => Served::Args.read_at(c.qid.path / 8, buf, off)?,
+            SLOT_DIRTY => {
+                let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                let data = hooks.harvest_dirty_mm(c.qid.path / 8, true)?;
+                let blob = proc_mig::encode_proc_dirty(&data)?;
+                serve_at(&blob, buf, off)
+            }
+            SLOT_SNAP => {
+                let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                let data = hooks.capture_proc_snap(c.qid.path / 8)?;
+                let blob = proc_mig::encode_proc_snap(&data)?;
+                serve_at(&blob, buf, off)
+            }
             SLOT_NOTE => return Err("devproc: note files are write-only"),
             SLOT_CTL => return Err("devproc: ctl files are write-only"),
             _ => return Err("devproc: read of unknown file"),
@@ -506,7 +571,9 @@ pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
 ///     hooks (accepting + storing is the honest degradation — no
 ///     scheduler priority exists this era), `private` and `noswap` the
 ///     same way; `waitstop` blocks the writer until the addressed
-///     process has exited (plan 09-13); an unknown verb errors loudly.
+///     process has exited (plan 09-13); `dirtylog on|off`, `freeze` and
+///     `thaw` forward to the migration hooks (Phase M.3); an unknown
+///     verb errors loudly.
 ///
 /// Returns the byte count taken.
 pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
@@ -519,6 +586,10 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let pid = c.qid.path / 8;
     match c.qid.path % 8 {
         SLOT_NOTE => {
+            // The donor's `if(n >= ERRMAX-1) error(Etoobig)`.
+            if buf.len() >= ERRMAX - 1 {
+                return Err("devproc: note too big");
+            }
             let hook = {
                 let node = LockNode::new();
                 *POST_HOOK.lock(&node)
@@ -543,8 +614,10 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 // The "pri N" control (init.c:52's write of "pri 10" to
                 // #p/<getpid>/ctl): parse + RECORD via the arch hooks —
                 // accepting and storing is the honest degradation (no
-                // scheduler priority exists this era).
-                Some("pri") => {
+                // scheduler priority exists this era).  The donor's gate:
+                // a priority above PriNormal is the hostowner's
+                // (procctlreq's CMpri/CMfixedpri arm).
+                Some("pri") | Some("fixedpri") => {
                     if extra.is_some() {
                         return Err("devproc: malformed ctl write");
                     }
@@ -553,6 +626,9 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     };
                     let v: u32 =
                         arg.parse().map_err(|_| "devproc: ctl pri needs a decimal number")?;
+                    if v > PRI_NORMAL && !is_eve() {
+                        return Err("devproc: pri above PriNormal requires the hostowner");
+                    }
                     let hooks = proc_hooks()?;
                     (hooks.set_pri)(pid, v)?;
                     Ok(buf.len() as u64)
@@ -593,6 +669,38 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     }
                     let hooks = proc_hooks()?;
                     (hooks.waitstop)(pid)?;
+                    Ok(buf.len() as u64)
+                }
+                // The Phase M.3 migration verbs: arm/disarm dirty tracking
+                // and park/wake the whole RFMEM thread group.  No arch
+                // backend means the clean "not supported" refusal.
+                Some("dirtylog") => {
+                    if extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let enabled = match arg {
+                        Some("on") => true,
+                        Some("off") => false,
+                        _ => return Err("devproc: ctl dirtylog needs on or off"),
+                    };
+                    let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                    hooks.set_dirty_tracking(pid, enabled)?;
+                    Ok(buf.len() as u64)
+                }
+                Some("freeze") => {
+                    if arg.is_some() || extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                    hooks.freeze_group(pid)?;
+                    Ok(buf.len() as u64)
+                }
+                Some("thaw") => {
+                    if arg.is_some() || extra.is_some() {
+                        return Err("devproc: malformed ctl write");
+                    }
+                    let hooks = proc_mig::hooks().ok_or(proc_mig::MIG_NOT_SUPPORTED)?;
+                    hooks.thaw_group(pid)?;
                     Ok(buf.len() as u64)
                 }
                 _ => Err("devproc: unknown ctl verb"),

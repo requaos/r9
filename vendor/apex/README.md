@@ -47,7 +47,7 @@ forks.
 * `README.md` — this provenance statement.  Upstream's README is kept
   as `README.upstream.md` (the only rename).
 * `Makefile` — standalone Clang/`ld.lld` cross-build for
-  `libapex.a` and `tests/hello.c` on both targets.
+  `libapex.a` and the C/C++ smoke programs on both targets.
 * `flake.nix`, `flake.lock` — standalone devshell pinning
   `pkgs.clang`, `pkgs.llvmPackages.clang-unwrapped`, `pkgs.lld`,
   `pkgs.llvm` and `pkgs.gnumake` at r9's nixpkgs revision.
@@ -64,18 +64,45 @@ forks.
 * `ld/x86_64-r9-user.ld`, `ld/aarch64-r9-user.ld` — the r9 one-load-per-
   permission layout (modeled on `sys/src/libstd_r9/ld/`).
 * `runtime/crt0_x86_64.S`, `runtime/crt0_aarch64.S` — process entry for
-  r9's kernel-provided argc/argv/envp stack.
+  r9's kernel-provided argc/argv stack, with the argv NULL terminator
+  passed as an empty envp.
 * `runtime/apex_r9_runtime.c` — the r9 seam APEX expects from a host
-  libc: fd table, errno, `sbrk` over `brk_`, four-argument `segattach`,
-  three-argument `seek`, `writev`, and the plain memory/string
-  primitives.  No `mmap` path exists here.
+  libc: fd table, errno, `sbrk` over `brk_`, APEX's four-argument
+  `segattach` wrapper over r9's five-argument form, three-argument
+  `seek`, `readv`/`writev`, and the plain memory/string primitives.  No
+  `mmap` path exists here.
+* `runtime/apex_r9.h` — the shared raw-r9 prototypes, including the
+  five-argument `r9_segattach`, 64-bit `segfree`/`segdetach`, and the
+  four-argument `seek`/`pread`/`pwrite`.
+* `runtime/apex_r9_alloc.c` — `malloc`/`calloc`/`realloc`/`free`: a
+  boundary-tagged first-fit heap over `sbrk`, and `r9_segattach(0,
+  "shared", 0, len, -1)` for allocations at or above 256 KiB, released
+  with `segfree` and `segdetach`.
+* `runtime/apex_r9_stat.c` — `convM2D`/`convD2M`/`sizeD2M`, the Plan 9
+  stat(5) conversion APEX's `dirstat`/`dirread` expect from the host.
+* `runtime/apex_cxx.cpp` — `operator new`/`delete` over
+  `malloc`/`free`, `__cxa_pure_virtual` and `__cxa_deleted_virtual`,
+  built with `-fno-exceptions -fno-rtti`.
+* `runtime/compiler_rt/` — the compiler-rt 21.1.8 soft-float
+  `__*tf2`/`__*tf3` subset aarch64 needs for `long double` in
+  `vfprintf`, with LLVM's `LICENSE.TXT` and a provenance note.  Built
+  into the aarch64 archive only.
+* `include/new` — the minimal freestanding `<new>` declaring the
+  replaceable global allocation operators.
 * `tools/gen_syscalls/` — the zero-dependency, `#![forbid(unsafe_code)]`
   Rust generator (`--check` included) and its tests.
-* `tests/hello.c` — the static ELF64 C smoke program.
+* `tests/hello.c` — the first static ELF64 C smoke program.
+* `tests/apex_c_smoke.c` — the expanded C smoke: allocator, strings,
+  `printf`/`snprintf`/`fprintf`, stdio file I/O, descriptors, errno.
+* `tests/apex_cpp_smoke.cpp` — classes, templates, `new`/`delete`, and
+  a virtual call, built with `-fno-exceptions -fno-rtti`.
 * `tests/check_elf.sh` — the `llvm-readelf` contract check (ELF64
   little-endian ET_EXEC, at most sixteen LOADs, one permission per
-  LOAD, page alignment, no interpreter/dynamic section, nothing at or
-  above USTOP).
+  LOAD, page alignment, file bytes inside the image, entry inside an
+  executable LOAD, no interpreter/dynamic section/TLS, nothing at or
+  above USTOP, zero undefined symbols).
+* `tests/check_symbols.sh` — the archive coverage check for the C,
+  C++ and r9 seam symbols `libapex.a` promises.
 * `tests/verify.sh` — one-command verification.
 * `.gitignore` — ignores `/build/` and the generator's `target/`
   (the only edited upstream file, besides the README rename).
@@ -84,23 +111,27 @@ forks.
 
 The Makefile compiles the portable C set under `src/ap/` and excludes
 the Plan 9 compiler's architecture trees (`386`, `amd64`, `arm`, `mips`,
-`power`, `sparc`), `src/ap/crt/*`, and four host-facility files whose
+`power`, `sparc`), `src/ap/crt/*`, and the host-facility files whose
 roles the r9 seam supplies:
 
 * `src/ap/bsd/ioctl.c` — `runtime/apex_r9_runtime.c` returns `ENOTTY`
   for the only probe APEX makes.
 * `src/ap/gen/abort.c` — the local `abort` exits through `_exits`
   instead of dragging in the Plan 9 `kill` path.
+* `src/ap/gen/calloc.c`, `src/ap/plan9/malloc.c` — the local allocator
+  replaces the Plan 9 bucket heap so large allocations can ride
+  `segattach` and `segfree`.
 * `src/ap/plan9/_envsetup.c`, `_fdinfo.c`, `_exit.c` — the local fd
   table, errno and exit seam replace them.  APEX's `_envsetup` reads
   `#e` and `/proc`, which this Phase 15 smoke does not require.
 
 Excluded source files are untouched on disk.  The resulting
 `libapex.a` contains every portable APEX object plus the generated
-stubs, CRT and r9 seam.  Because the smoke uses `puts(3)` rather than
-`printf(3)`, the archive's dtoa/vfprintf members are present but are not
-pulled into the link; on aarch64 their `long double` paths would need a
-`compiler-rt` builtins library that the minimal devshell does not ship.
+stubs, CRT, r9 seam, C++ floor and (on aarch64) the compiler-rt quad
+builtins.  `tests/apex_c_smoke.c` pulls `printf` and the buffered stdio
+path through the link; on aarch64 those calls reach the vendored
+`__addtf3`/`__multf3`/`__eqtf2` helpers rather than an external
+compiler-rt library.
 
 ## Syscall stubs
 
@@ -120,7 +151,8 @@ Harvey's:
 `SEEK` is r9's four-argument form (the new offset is written through
 `rv`), and `SEGATTACH` is r9's five-argument form
 (`attr, class, va, len, fd`, with a full 64-bit `len` and `fd == -1` for
-anonymous classes).  `R9_RFNOLEGACY` (`1 << 18`) and `R9_RFSTACK`
+anonymous classes).  `SEGFREE` takes the same full 64-bit `len`.
+`R9_RFNOLEGACY` (`1 << 18`) and `R9_RFSTACK`
 (`1 << 19`) are r9 additions beyond Harvey's table.  The generated
 wrappers are named `r9_bind`, `r9_seek` and `r9_segattach`: `bind(2)`
 would collide with APEX's BSD socket `bind`, and the other two are r9's
@@ -160,11 +192,16 @@ or directly:
 nix develop ./vendor/apex -c make -C vendor/apex check
 ```
 
-The outputs are `build/x86_64/libapex.a`, `build/x86_64/hello.elf`,
-`build/aarch64/libapex.a` and `build/aarch64/hello.elf`.  `make check`
-runs `tests/check_elf.sh` on both ELFs.  Builds are freestanding,
-static, and use `ld.lld` with the r9 linker scripts; no host libc is
-linked.
+The outputs are `build/x86_64/libapex.a`,
+`build/x86_64/{hello,apex_c_smoke,apex_cpp_smoke}.elf`, and the same
+three ELFs under `build/aarch64/`.  `make check` runs
+`tests/check_elf.sh` on all six, checking the loader contract and a zero
+undefined-symbol set.  Builds are freestanding, static, and use `ld.lld`
+with the r9 linker scripts; no host libc is linked.  The C++ smoke is
+compiled with `clang++ -fno-exceptions -fno-rtti -nostdinc++` and links
+the local `new`/`delete` floor.  Under `-ffreestanding`, Clang mangles a
+C++ `main`, so a C++ program's entry point must be declared
+`extern "C" int main(int, char **)`.
 
 ## Invariants
 

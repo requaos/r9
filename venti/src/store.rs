@@ -334,6 +334,14 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         self.compressor = compressor;
     }
 
+    /// Flush the device: every completed write is durable when this returns.
+    /// The put path already flushes after each payload and tag; this is the
+    /// protocol's `Tsync` edge.
+    pub fn flush(&mut self) -> Result<(), VentiError> {
+        self.dev.flush()?;
+        Ok(())
+    }
+
     /// Reserve `len` bytes in the open super-block, or open a new one.
     ///
     /// A new super-block's 1 KiB slab is zeroed before its first tag, so a

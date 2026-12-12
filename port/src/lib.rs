@@ -43,6 +43,7 @@ pub mod dat;
 pub mod devcons;
 #[forbid(unsafe_code)]
 pub mod devenv;
+#[forbid(unsafe_code)] pub mod devaudio;
 #[forbid(unsafe_code)]
 pub mod devdup;
 #[forbid(unsafe_code)]
@@ -51,6 +52,7 @@ pub mod devether;
 pub mod devdraw;
 #[forbid(unsafe_code)]
 pub mod devgpu;
+#[forbid(unsafe_code)] pub mod devvm;
 #[forbid(unsafe_code)]
 pub mod devip;
 // devip_waker (the file is port/src/devip/waker.rs) — the phase-08 ONE
@@ -69,6 +71,12 @@ pub mod devmnt;
 pub mod devpipe;
 #[forbid(unsafe_code)]
 pub mod devproc;
+// proc_mig (Phase M.3): the portable `#p` migration core — the safe
+// `ProcMigHooks` seam, the `R9DIRTY1` Roaring dirty stream and the
+// `R9PSNAP1` frozen-process snapshot.  Zero unsafe; arch MMU/IPI plumbing
+// stays behind the trait.
+#[forbid(unsafe_code)]
+pub mod proc_mig;
 #[forbid(unsafe_code)]
 pub mod devsrv;
 // devcap (18-02, AUTH-03) — the `#¤` capability device, a semantics
@@ -143,6 +151,8 @@ pub mod maths;
 pub mod mcslock;
 #[forbid(unsafe_code)]
 pub mod mem;
+#[forbid(unsafe_code)] pub mod migration_wire;
+#[forbid(unsafe_code)] pub mod reclaim_batch;
 #[forbid(unsafe_code)]
 pub mod namec;
 #[forbid(unsafe_code)]

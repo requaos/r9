@@ -1781,17 +1781,19 @@ pub fn virtio_net_irq() {
     if isr & virtio::VIRTIO_ISR_CONFIG == 0 {
         return;
     }
-    let mut guard = VIRTIO_NET.lock(&node);
-    let Some(state) = guard.as_mut() else { return };
-    if !state.link_reported {
-        // One-time print (the plan's IRQ-context carve-out): STATUS bit 0
-        // is LINK_UP (§5.1.4).  qemu/slirp's link never actually changes
-        // after DRIVER_OK, so this line exists for the audit trail, not
-        // the hot path.
-        state.link_reported = true;
-        let status = mmio_read16(state.devcfg + 6);
-        iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
-    }
+    let status = {
+        let mut guard = VIRTIO_NET.lock(&node);
+        let Some(state) = guard.as_mut() else { return };
+        if !state.link_reported {
+            // One-time print (the plan's IRQ-context carve-out): STATUS bit
+            // 0 is LINK_UP (§5.1.4).
+            state.link_reported = true;
+            let status = mmio_read16(state.devcfg + 6);
+            iprintln!("virtio-net: link {}", if status & 1 != 0 { "up" } else { "down" });
+        }
+        mmio_read16(state.devcfg + 6)
+    };
+    port::devether::on_link_change(status & virtio::VIRTIO_NET_S_LINK_UP != 0);
 }
 
 // ---------------------------------------------------------------------------

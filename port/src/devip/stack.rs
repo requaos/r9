@@ -77,7 +77,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::HardwareAddress;
+use smoltcp::wire::{HardwareAddress, IpCidr};
 
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::smp::LockRank;
@@ -441,10 +441,94 @@ pub fn net_deadline() -> Option<u64> {
     }
 }
 
+/// A link-state change is pending: the devip poller flushes the address-
+/// dependent caches and drives before the next idle park.
+static LINK_DEBT: AtomicBool = AtomicBool::new(false);
+
+/// The devip poller kproc (0 = not spawned), its enable latch and the
+/// wake flag that closes the check-then-park window.
+static POLLER_PID: AtomicU64 = AtomicU64::new(0);
+static POLLER_ENABLED: AtomicBool = AtomicBool::new(false);
+static POLLER_WAKE: AtomicBool = AtomicBool::new(false);
+
 /// The stack-debt flag: set when the deadline fires with NO registered
 /// waiters (the idle corner — nothing is blocked, so nothing would drive
 /// the retransmit).  The next devip-dispatched op drains it.
 pub static STACK_DEBT: AtomicBool = AtomicBool::new(false);
+
+/// Mark a link-state change.  IRQ-safe: atomics only, then the poller
+/// wake.  The flush/drive runs in the poller's kernel context.
+pub fn link_changed() {
+    LINK_DEBT.store(true, Ordering::Release);
+    wake_poller();
+}
+
+/// Spawn the devip poller on the first ether bind and enable it.
+pub fn ensure_poller() {
+    POLLER_ENABLED.store(true, Ordering::Release);
+    if POLLER_PID.load(Ordering::Acquire) == 0 {
+        if let Ok(pid) = crate::kproc::kproc_create("devip-poll", devip_poller) {
+            POLLER_PID.store(pid, Ordering::Release);
+        }
+    }
+    wake_poller();
+}
+
+/// Park the poller on unbind (a later bind re-enables and wakes it).
+pub fn stop_poller() {
+    POLLER_ENABLED.store(false, Ordering::Release);
+    wake_poller();
+}
+
+fn wake_poller() {
+    let pid = POLLER_PID.load(Ordering::Acquire);
+    if pid == 0 || !POLLER_ENABLED.load(Ordering::Acquire) {
+        STACK_DEBT.store(true, Ordering::Release);
+        return;
+    }
+    POLLER_WAKE.store(true, Ordering::Release);
+    let _ = crate::kproc::wake(&[pid]);
+}
+
+#[cfg(test)]
+pub(crate) fn drain_link_debt_for_test() {
+    drain_link_debt();
+}
+
+fn drain_link_debt() {
+    if !LINK_DEBT.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    {
+        let node = LockNode::new();
+        let mut guard = STACK.lock(&node);
+        if let Some(core) = guard.ether.as_mut() {
+            // update_ip_addrs flushes smoltcp's neighbor cache; the empty
+            // closure leaves the address list unchanged.
+            core.iface.update_ip_addrs(|_| {});
+        }
+    }
+    super::arp::flush_all();
+}
+
+/// The idle-guest poller: on every RX/deadline/link wake it flushes
+/// address-dependent state, drains the debt and drives the stack in a
+/// kernel context.  It parks on the kproc block/wake seam when idle.
+fn devip_poller() -> ! {
+    loop {
+        POLLER_WAKE.store(false, Ordering::Release);
+        if !POLLER_ENABLED.load(Ordering::Acquire) {
+            let _ = crate::kproc::block_here();
+            continue;
+        }
+        drain_link_debt();
+        drain_debt_if_set();
+        drive_stack();
+        if !POLLER_WAKE.load(Ordering::Acquire) {
+            let _ = crate::kproc::block_here();
+        }
+    }
+}
 
 /// The timer leg's tick-sweep entry (08-04 wires it into the 1 ms tick):
 /// when the armed deadline has passed, wake the devip waiters — the WOKEN
@@ -458,6 +542,7 @@ pub fn tick_check(now_ticks: u64) {
     }
     if !drain_and_wake(&NET_WAITERS) {
         STACK_DEBT.store(true, Ordering::Release);
+        wake_poller();
     }
 }
 
@@ -477,6 +562,7 @@ pub fn tick_check(now_ticks: u64) {
 pub fn note_rx_pending() {
     if !drain_and_wake(&NET_WAITERS) {
         STACK_DEBT.store(true, Ordering::Release);
+        wake_poller();
     }
 }
 
@@ -514,6 +600,43 @@ pub struct StackCore {
     pub(crate) linger: Vec<SocketHandle>,
 }
 
+/// The Ethernet EUI-64 link-local address for `mac` (`fe80::/64`).
+fn link_local_addr(mac: [u8; 6]) -> [u8; 16] {
+    let mut addr = [0u8; 16];
+    addr[0] = 0xfe;
+    addr[1] = 0x80;
+    addr[8] = mac[0] ^ 0x02;
+    addr[9] = mac[1];
+    addr[10] = mac[2];
+    addr[11] = 0xff;
+    addr[12] = 0xfe;
+    addr[13] = mac[3];
+    addr[14] = mac[4];
+    addr[15] = mac[5];
+    addr
+}
+
+#[cfg(test)]
+pub(crate) fn link_local_addr_for_test(mac: [u8; 6]) -> [u8; 16] {
+    link_local_addr(mac)
+}
+
+/// Install the link-local address once (idempotent across a re-bind).
+fn add_link_local(iface: &mut Interface, mac: [u8; 6]) {
+    let addr = link_local_addr(mac);
+    iface.update_ip_addrs(|addrs| {
+        let present = addrs.iter().any(|a| {
+            matches!(a, IpCidr::Ipv6(c) if c.address().octets()[..2] == [0xfe, 0x80])
+        });
+        if !present {
+            let _ = addrs.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(
+                smoltcp::wire::Ipv6Address::from(addr),
+                64,
+            )));
+        }
+    });
+}
+
 impl StackCore {
     /// Construct the loopback core (the `bind loopback` medium — 08-04's
     /// ipifc path installs it into the seam).
@@ -533,9 +656,12 @@ impl StackCore {
         // — the D-17 DRBG's draw (a real CSPRNG seed, vs the loopback
         // era's tick mix).
         cfg.random_seed = crate::devcons::random_u64();
-        cfg.slaac = false;
+        // RA6/SLAAC acceptance (06-12): the link-local EUI-64 address is
+        // installed below; a router advertisement may add a global prefix.
+        cfg.slaac = true;
         let mut dev = dev;
-        let iface = Interface::new(cfg, &mut dev, instant_now());
+        let mut iface = Interface::new(cfg, &mut dev, instant_now());
+        add_link_local(&mut iface, mac);
         StackCore { iface, sockets: SocketSet::new(Vec::new()), dev: StackDev::Ether(dev), linger: Vec::new() }
     }
 

@@ -14,12 +14,7 @@
 #include <sys/uio.h>
 
 #include "lib.h"
-
-extern void _exits(char *);
-extern long brk_(void *);
-extern long pwrite(long, const void *, long, long);
-extern void *r9_segattach(long, const char *, void *, unsigned long, long);
-extern long r9_seek(unsigned long *, long, long, long);
+#include "apex_r9.h"
 
 int errno;
 uint32_t _clock;
@@ -67,12 +62,15 @@ void *sbrk(uint64_t increment)
 	uintptr_t old;
 
 	if (heap_break == 0)
-		heap_break = (uintptr_t)_end;
+		heap_break = ((uintptr_t)_end + 0xfff) & ~(uintptr_t)0xfff;
 	old = heap_break;
 	if (increment == 0)
 		return (void *)old;
-	if (brk_((void *)(old + increment)) != 0)
+	if (increment > (uint64_t)(UINTPTR_MAX - old) ||
+	    brk_((void *)(old + increment)) != 0) {
+		errno = ENOMEM;
 		return (void *)-1;
+	}
 	heap_break = old + increment;
 	return (void *)old;
 }
@@ -110,8 +108,32 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
 	}
 	for (i = 0; i < iovcnt; i++) {
 		long n = pwrite(fd, iov[i].iov_base, (long)iov[i].iov_len, -1);
-		if (n < 0)
+		if (n < 0) {
+			_syserrno();
 			return total == 0 ? (ssize_t)n : total;
+		}
+		total += n;
+		if ((size_t)n != iov[i].iov_len)
+			break;
+	}
+	return total;
+}
+
+ssize_t readv(int fd, const struct iovec *iov, int iovcnt)
+{
+	ssize_t total = 0;
+	int i;
+
+	if (iovcnt < 0 || (iovcnt > 0 && iov == 0)) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (i = 0; i < iovcnt; i++) {
+		long n = pread(fd, iov[i].iov_base, (long)iov[i].iov_len, -1);
+		if (n < 0) {
+			_syserrno();
+			return total == 0 ? (ssize_t)n : total;
+		}
 		total += n;
 		if ((size_t)n != iov[i].iov_len)
 			break;
@@ -163,6 +185,16 @@ char *strncpy(char *d, const char *s, size_t n)
 		n--;
 	while (n--)
 		*d++ = 0;
+	return r;
+}
+
+char *strcat(char *d, const char *s)
+{
+	char *r = d;
+	while (*d)
+		d++;
+	while ((*d++ = *s++) != 0)
+		;
 	return r;
 }
 
@@ -317,4 +349,46 @@ long strtol(const char *s, char **end, int base)
 int atoi(const char *s)
 {
 	return (int)strtol(s, 0, 10);
+}
+
+long atol(const char *s)
+{
+	return strtol(s, 0, 10);
+}
+
+long long strtoll(const char *s, char **end, int base)
+{
+	const char *p = s;
+	int negative = 0;
+	unsigned long value;
+
+	while (*p == ' ' || *p == '\t' || *p == '\n')
+		p++;
+	if (*p == '-' || *p == '+') {
+		negative = *p == '-';
+		p++;
+	}
+	value = strtoul(p, end, base);
+	return negative ? -(long long)value : (long long)value;
+}
+
+unsigned long long strtoull(const char *s, char **end, int base)
+{
+	const char *p = s;
+	int negative = 0;
+	unsigned long value;
+
+	while (*p == ' ' || *p == '\t' || *p == '\n')
+		p++;
+	if (*p == '-' || *p == '+') {
+		negative = *p == '-';
+		p++;
+	}
+	value = strtoul(p, end, base);
+	return negative ? -(unsigned long long)value : (unsigned long long)value;
+}
+
+long long atoll(const char *s)
+{
+	return strtoll(s, 0, 10);
 }

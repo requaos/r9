@@ -10,8 +10,8 @@ use port::attach::{RingHooks, SharedId};
 use port::dat::OREAD;
 use port::mesh;
 use port::ring::{
-    RingConsumer, RingDesc, RingError, RingProducer, RingShared, OP_READ, OP_WRITE,
-    STATUS_EINVAL,
+    MappedRing, RingConsumer, RingDesc, RingError, RingIo, RingProducer, RingShared, OP_FLUSH,
+    OP_READ, OP_WRITE, STATUS_EINVAL,
 };
 
 fn mesh_guard() -> MutexGuard<'static, ()> {
@@ -146,4 +146,115 @@ fn the_mesh_ring_file_names_a_file_backed_segment() {
         Some(SharedId { slot: 1, generation: 1 }),
         "the fd carries the file-backed segment for segattach_fd"
     );
+}
+
+
+struct EchoIo {
+    written: Vec<u8>,
+    flushed: usize,
+    payload: Vec<u8>,
+}
+
+impl RingIo for EchoIo {
+    fn read(&mut self, max: u32) -> Result<Vec<u8>, RingError> {
+        let n = (max as usize).min(self.payload.len());
+        Ok(self.payload.drain(..n).collect())
+    }
+    fn write(&mut self, data: &[u8]) -> Result<u32, RingError> {
+        self.written.extend_from_slice(data);
+        Ok(data.len() as u32)
+    }
+    fn flush(&mut self) -> Result<(), RingError> {
+        self.flushed += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn the_kernel_consumer_services_write_read_and_flush() {
+    let shared = RingShared::new(4, 4096).expect("the ring builds");
+    let producer = RingProducer::new(shared.clone());
+    let consumer = RingConsumer::new(shared.clone());
+    let mut io = EchoIo { written: Vec::new(), flushed: 0, payload: b"pong".to_vec() };
+
+    producer.submit(RingDesc::request(OP_WRITE, 0, 4, 1), b"ping").expect("write");
+    producer.submit(RingDesc::request(OP_READ, 16, 4, 2), b"").expect("read");
+    producer.submit(RingDesc::request(OP_FLUSH, 0, 0, 3), b"").expect("flush");
+    assert_eq!(consumer.service(&mut io), 3, "all three descriptors complete");
+    assert_eq!(io.written, b"ping", "the write reaches the connection");
+    assert_eq!(io.flushed, 1);
+
+    let write = producer.poll().expect("write completion");
+    assert_eq!((write.tag, write.status, write.len), (1, 0, 4));
+    let read = producer.poll().expect("read completion");
+    assert_eq!((read.tag, read.status, read.len), (2, 0, 4));
+    assert_eq!(consumer.arena(&RingDesc::request(OP_READ, 16, 4, 2)), b"pong");
+    let flush = producer.poll().expect("flush completion");
+    assert_eq!((flush.tag, flush.status), (3, 0));
+}
+
+#[test]
+fn a_connection_names_its_own_ring_directory() {
+    let _guard = mesh_guard();
+    port::attach::set_ring_hooks_for_test(RingHooks {
+        create: || Ok(SharedId { slot: 7, generation: 9 }),
+        alive: |_| true,
+        release: |_| {},
+    });
+    let root = mesh::attach(b"").expect("the #m dir attaches");
+    let conn = mesh::walk(&root, b"42").expect("the connection id walks");
+    assert_eq!(conn.qid.typ, port::dat::QTDIR, "the connection is a directory");
+    let ring = mesh::walk(&conn, b"ring").expect("the connection ring walks");
+    assert_eq!(ring.qid.path, 4, "the ring file qid");
+    assert!(
+        mesh::open(&ring, OREAD).is_err(),
+        "a connection with no live mount has no ring"
+    );
+}
+
+
+static MAPPED_WORDS: Mutex<Option<Vec<(SharedId, Vec<u32>)>>> = Mutex::new(None);
+
+fn mapped_words_read(id: SharedId, index: usize) -> Option<u32> {
+    let guard = MAPPED_WORDS.lock().unwrap_or_else(|poison| poison.into_inner());
+    let map = guard.as_ref()?;
+    let (_, words) = map.iter().find(|(key, _)| *key == id)?;
+    Some(words.get(index).copied().unwrap_or(0))
+}
+
+fn mapped_words_write(id: SharedId, index: usize, value: u32) {
+    let mut guard = MAPPED_WORDS.lock().unwrap_or_else(|poison| poison.into_inner());
+    let map = guard.get_or_insert_with(Vec::new);
+    let (_, words) = match map.iter_mut().find(|(key, _)| *key == id) {
+        Some(slot) => slot,
+        None => {
+            map.push((id, Vec::new()));
+            map.last_mut().unwrap()
+        }
+    };
+    if words.len() <= index {
+        words.resize(index + 1, 0);
+    }
+    words[index] = value;
+}
+
+#[test]
+fn the_mapped_ring_consumer_services_the_shared_words() {
+    let _guard = mesh_guard();
+    let id = SharedId { slot: 77, generation: 3 };
+    port::attach::set_ring_kernel_hooks(port::attach::RingKernelHooks {
+        read: mapped_words_read,
+        write: mapped_words_write,
+    });
+    let ring = MappedRing::attach(id, 8, 8192).expect("the mapped ring initializes");
+    let mut io = EchoIo { written: Vec::new(), flushed: 0, payload: b"four".to_vec() };
+    ring.submit(RingDesc::request(OP_WRITE, 0, 4, 21), b"data").expect("mapped write");
+    ring.submit(RingDesc::request(OP_READ, 8, 4, 22), b"").expect("mapped read");
+    ring.submit(RingDesc::request(OP_FLUSH, 0, 0, 23), b"").expect("mapped flush");
+    assert_eq!(ring.service(&mut io), 3, "the mapped consumer drains the queue");
+    assert_eq!(io.written, b"data");
+    assert_eq!(ring.poll().expect("write completion").tag, 21);
+    let read = ring.poll().expect("read completion");
+    assert_eq!((read.tag, read.len), (22, 4));
+    assert_eq!(ring.poll().expect("flush completion").tag, 23);
 }

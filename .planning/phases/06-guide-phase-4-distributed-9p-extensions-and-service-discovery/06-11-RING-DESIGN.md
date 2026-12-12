@@ -85,16 +85,31 @@ Single producer (user) / single consumer (kernel) per ring.
 
 ## Kernel node
 
-`#M` walk to `/dev/mnt/<conn>/ring` creates a per-connection synthetic
-chan.  Its `read`/`write` only expose the header's flags/doorbell state;
-the data path is the mapped segment.  `segattach` maps the same pages the
-node owns.  On connection close the segment is unmapped and zeroized
-before the pages return to the page cache.  The node holds no unsafe
-code; the arch's `SharedSegment` supplies the mapping.
+`#m/<conn>/ring` creates a per-connection synthetic chan (the submitted
+`#m` directory carries the mount id; `/dev/mnt/<conn>/ring` is the same
+name once `#m` is bound there).  Its `read`/`write` only expose the
+header's flags/doorbell state; the data path is the mapped segment.
+`segattach(attr, "ring", 0, len, fd)` maps the same pages the node owns.
+
+The live consumer is `port/src/ring.rs`'s `MappedRing` over the arch
+`RingKernelHooks` word accessors: `sharedseg` allocates and kernel-aliases
+a page on first use, so `port` never dereferences user memory.  The mesh
+`ring-serve` kproc polls each connection's ring and services
+`OP_WRITE`/`OP_READ`/`OP_FLUSH` through a `RingIo` backed by the mount
+root's 9P reads/writes.  A malformed descriptor completes `EINVAL`
+without touching the arena.
+
+On connection close the fd's reference is released; a live `MappedRing`
+consumer holds a kernel reference (`ring::hold`), so the pages are not
+freed under it.  The node holds no unsafe code; the arch's
+`SharedSegment` supplies the mapping.
 
 ## Host pins
 
 `port/tests/mnt_ring_test.rs` exercises the same header/descriptor code
-over a heap-backed `Arc<RingShared>`: submission/completion, full/empty
-boundaries, wrap, out-of-bounds rejection, and hostile `len`/`buf_off`
-values.  The live `segattach` transfer is the two-CPU semantics gate.
+over a heap-backed `Arc<RingShared>` and the mapped `RingKernelHooks`
+view: submission/completion, the consumer's write/read/flush dispatch,
+full/empty boundaries, wrap, out-of-bounds rejection, and hostile
+`len`/`buf_off` values.  The live `segattach` transfer and the kernel
+consumer completion are in the L2 `stream` gate's `ringtest` leg and the
+`-smp 2` `boot-r9-smp-stress` gate.

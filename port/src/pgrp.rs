@@ -30,11 +30,34 @@
 //! The dat.rs `Dev` trait is not involved here (the established idiom —
 //! see devroot.rs's header); this module is kernel state, not a device.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use crate::dat::{MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
 use crate::dat::{Chan, MountEntry};
+use crate::mcslock::{Lock, LockNode};
+use crate::union::UnionResolver;
 use crate::Result;
+
+/// The per-point union coordinator (route cache + soft-layer health).
+pub type UnionCache = Arc<dyn UnionResolver>;
+
+/// The arch's frame-backed coordinator factory: `(priority, soft)` per chain
+/// member, head first.
+pub type UnionFactory = fn(&[(u8, bool)]) -> Option<UnionCache>;
+static UNION_FACTORY: Lock<Option<UnionFactory>> = Lock::new("union-factory", None);
+
+/// Register the arch's union-table factory once (no factory = the sequential
+/// walk, the pre-06-11 behavior).
+pub fn set_union_hooks(factory: UnionFactory) {
+    let node = LockNode::new();
+    *UNION_FACTORY.lock(&node) = Some(factory);
+}
+
+fn union_factory() -> Option<UnionFactory> {
+    let node = LockNode::new();
+    *UNION_FACTORY.lock(&node)
+}
 
 /// Plan 9 Qid type byte (sys/include/libc.h) — the dir/file distinction
 /// cmount's QTDIR-xor check needs.
@@ -49,6 +72,8 @@ struct MountPoint {
     from: Chan,
     /// The union chain in 9k order (see the module header).
     chain: Vec<MountEntry>,
+    /// The chain's speculative union coordinator (None for one member).
+    union: Option<UnionCache>,
 }
 
 /// The per-process namespace group (the donor's Pgrp mount half — the env
@@ -78,6 +103,27 @@ fn names_entry(
         return true;
     }
     session.is_some_and(|s| entry.mnt_session().is_some_and(|m| alloc::sync::Arc::ptr_eq(&m, s)))
+}
+
+/// Build the chain's union coordinator: head-first priorities (the existing
+/// sequential walk's precedence), soft flags from the mount bits.
+fn union_for(chain: &[MountEntry]) -> Option<UnionCache> {
+    if chain.len() < 2 {
+        return None;
+    }
+    let len = chain.len();
+    let layers: Vec<(u8, bool)> = chain
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let priority = (len - index).min(u8::MAX as usize) as u8;
+            (priority, entry.mflag & MNT_MESH_SOFT != 0)
+        })
+        .collect();
+    match union_factory() {
+        Some(factory) => factory(&layers),
+        None => None,
+    }
 }
 
 /// A mount point's chans, the point's own first — what an unmount hands
@@ -150,7 +196,11 @@ impl Pgrp {
                 // cmount: mountfree the whole chain; the underlying
                 // directory is NOT carried (a replaced point shadows
                 // everything, including the dir it was bound over).
-                let replaced = MountPoint { from: target.dup(), chain: alloc::vec![entry] };
+                let replaced = MountPoint {
+                    from: target.dup(),
+                    chain: alloc::vec![entry],
+                    union: None,
+                };
                 if let Some(i) = self.mounts.iter().position(|m| same_point(&m.from, target)) {
                     self.mounts[i] = replaced;
                 } else {
@@ -169,6 +219,7 @@ impl Pgrp {
                     self.mounts.push(MountPoint {
                         from: target.dup(),
                         chain: alloc::vec![entry, underlying],
+                        union: None,
                     });
                 }
             }
@@ -180,10 +231,14 @@ impl Pgrp {
                     self.mounts.push(MountPoint {
                         from: target.dup(),
                         chain: alloc::vec![underlying, entry],
+                        union: None,
                     });
                 }
             }
             _ => return Err("bind: bad order bits"),
+        }
+        for point in &mut self.mounts {
+            point.union = union_for(&point.chain);
         }
         Ok(id)
     }
@@ -226,6 +281,7 @@ impl Pgrp {
                     removed.insert(0, entry.to);
                     return Ok(removed);
                 }
+                mp.union = union_for(&mp.chain);
                 Ok(alloc::vec![entry.to])
             }
         }
@@ -249,6 +305,9 @@ impl Pgrp {
                         .iter()
                         .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
                         .collect(),
+                    // The child starts without the route cache; the next bind
+                    // rebuilds it, and the sequential walk is the fallback.
+                    union: None,
                 })
                 .collect(),
             next_mountid: self.next_mountid,
@@ -276,6 +335,19 @@ impl Pgrp {
                 .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
                 .collect()
         })
+    }
+
+    /// The chain and its union coordinator as one snapshot: the caller walks
+    /// the coordinator's winning member without holding the group lock.
+    pub fn union_snapshot(&self, c: &Chan) -> Option<(Vec<MountEntry>, UnionCache)> {
+        let point = self.mounts.iter().find(|m| same_point(&m.from, c))?;
+        let union = point.union.clone()?;
+        let chain = point
+            .chain
+            .iter()
+            .map(|e| MountEntry { to: e.to.dup(), mflag: e.mflag, mountid: e.mountid })
+            .collect();
+        Some((chain, union))
     }
 }
 

@@ -725,6 +725,54 @@ mod tests {
     }
 
     #[test]
+    fn segattach_is_five_argument_and_segfree_is_64_bit() {
+        let segattach = STUBS.iter().find(|stub| stub.sys_name == "SEGATTACH").unwrap();
+        assert_eq!(segattach.symbol, "r9_segattach");
+        assert_eq!(segattach.arity, 5);
+        assert!(segattach.declaration.contains("unsigned long len, long fd"));
+
+        let segfree = STUBS.iter().find(|stub| stub.sys_name == "SEGFREE").unwrap();
+        assert_eq!(segfree.symbol, "segfree");
+        assert_eq!(segfree.arity, 2);
+        assert!(segfree.declaration.contains("unsigned long len"));
+
+        let outputs = generate(VENDORED).unwrap();
+        let x86 = outputs
+            .x86_64
+            .split("r9_segattach:")
+            .nth(1)
+            .unwrap()
+            .split(".size r9_segattach")
+            .next()
+            .unwrap();
+        for line in [
+            "pushq %r9",
+            "pushq %r8",
+            "pushq %rcx",
+            "pushq %rdx",
+            "pushq %rsi",
+            "pushq 48(%rsp)",
+            "addq $48, %rsp",
+        ] {
+            assert!(x86.contains(line), "x86_64 segattach misses {line}");
+        }
+        let arm = outputs
+            .aarch64
+            .split("r9_segattach:")
+            .nth(1)
+            .unwrap()
+            .split(".size r9_segattach")
+            .next()
+            .unwrap();
+        for register in 1..=5 {
+            assert!(
+                arm.contains(&format!("str x{register}, [sp, #{}]", 8 * register)),
+                "aarch64 segattach misses x{register}"
+            );
+        }
+    }
+
+    #[test]
     fn check_accepts_generated_files_and_rejects_drift() {
         let unique = format!(
             "r9-apex-gen-syscalls-test-{}-{}",

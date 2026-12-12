@@ -570,3 +570,52 @@ fn an_ingress_wakes_every_registered_reader_however_many_chunks() {
     devether::close(&data);
     reset();
 }
+
+#[test]
+fn multicast_group_mac_subscription_controls_delivery() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    netif::publish_if_absent([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    let id = netif::conv_alloc().expect("conv_alloc");
+    netif::conv_connect(id, 0x0800).expect("connect ipv4");
+
+    let mut v4 = [0u8; 16];
+    v4[10] = 0xff;
+    v4[11] = 0xff;
+    v4[12] = 239;
+    v4[13] = 9;
+    v4[14] = 9;
+    v4[15] = 9;
+    let mac = netif::multicast_mac(&v4).expect("v4 group mac");
+    assert_eq!(mac, [0x01, 0x00, 0x5e, 0x09, 0x09, 0x09]);
+
+    let mut frame = [0u8; 60];
+    frame[..6].copy_from_slice(&mac);
+    frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    let mut buf = [0u8; 1514];
+
+    netif::rx_ingress(&frame);
+    assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Empty), "an unsubscribed group is dropped");
+    netif::add_multicast(mac);
+    assert!(netif::multicast_has(mac));
+    netif::rx_ingress(&frame);
+    assert!(matches!(netif::pop_frame(id, &mut buf), Pop::Frame(n) if n == 60));
+    netif::remove_multicast(mac);
+    assert!(!netif::multicast_has(mac));
+    netif::conv_close(id);
+}
+
+#[test]
+fn link_state_updates_the_generation_and_ifstats() {
+    let _ether = ETHER.lock().unwrap_or_else(|e| e.into_inner());
+    let before = netif::link_generation();
+    devether::on_link_change(false);
+    assert!(!netif::link_up(), "the link drops");
+    assert_eq!(netif::link_generation(), before + 1, "a transition bumps linkgen");
+    devether::on_link_change(false);
+    assert_eq!(netif::link_generation(), before + 1, "a repeat does not");
+    devether::on_link_change(true);
+    assert!(netif::link_up());
+    assert_eq!(netif::link_generation(), before + 2);
+}

@@ -42,9 +42,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use crate::dat::{Chan, Qid, DEV_DUP, OREAD, ORDWR};
-use crate::mcslock::{Lock, LockNode};
 use crate::Result;
+use crate::dat::{Chan, DEV_DUP, ORDWR, OREAD, Qid};
+use crate::mcslock::{Lock, LockNode};
 
 /// The device-registry rune (namec.rs's '#d' arm — how `#d/0` resolves).
 pub const REGISTRY_RUNE: u8 = b'd';
@@ -249,11 +249,18 @@ fn fd_line(fd: u64, c: &Chan, out: &mut Vec<u8>) {
     out.push(b' ');
     out.push(dev_dc(c.dev));
     out.push(b' ');
-    dec(0, 4, out); // devno — 0 this era (no device instances)
+    dec(c.devno as u64, 4, out); // the donor's c->dev (device instance)
     out.extend_from_slice(b" (");
     hex(c.qid.path, 16, out);
     out.push(b' ');
-    dec(c.qid.vers as u64, 1, out);
+    // procqidwidth: the decimal width of qid.vers (at least one digit).
+    let mut w = 1usize;
+    let mut v = c.qid.vers as u64;
+    while v >= 10 {
+        w += 1;
+        v /= 10;
+    }
+    dec(c.qid.vers as u64, w, out);
     out.push(b' ');
     hex(c.qid.typ as u64, 2, out);
     out.extend_from_slice(b") ");

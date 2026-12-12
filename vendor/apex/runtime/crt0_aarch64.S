@@ -1,7 +1,8 @@
 /*
  * r9 APEX process entry, aarch64.  The kernel enters with SP at argc:
- * [sp] argc, [sp+8] argv[0], ..., NULL, envp...  Keep the stack's data
- * and align SP for the C call.
+ * [sp] argc, [sp+8] argv[0], ..., NULL, then the argument strings (r9
+ * seeds no separate environment).  Pass that NULL slot as envp, keep
+ * the stack's data and align SP for the C call.
  */
     .text
     .globl _start
@@ -10,7 +11,6 @@ _start:
     ldr x0, [sp]
     add x1, sp, #8
     add x2, x1, x0, lsl #3
-    add x2, x2, #8
     mov x29, #0
     mov x30, #0
     mov x10, #-16

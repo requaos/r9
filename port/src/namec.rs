@@ -41,12 +41,13 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MNT, DEV_PIPE, DEV_PROC,
-    DEV_MESH, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL,
+    Chan, DEV_CAP, DEV_CONS, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_IP, DEV_MESH, DEV_MNT, DEV_PIPE,
+    DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, MNT_MESH_SOFT, MountEntry,
 };
 use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
 use crate::pgrp::Pgrp;
+use crate::union::{ProbeAnswer, UnionError, UnionProbe};
 
 /// Plan 9 Qid type byte (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -236,6 +237,30 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_MNT => crate::devmnt::walk(c, comp),
         _ => Err(Words::from("namec: chan with unknown device index")),
     }
+}
+
+/// The bounded DEV_MNT walk (the union's soft-probe budget); every other
+/// device keeps its own read semantics.
+fn dev_walk_with_deadline(
+    c: &Chan,
+    comp: &[u8],
+    deadline_ms: u64,
+) -> core::result::Result<Chan, Words> {
+    if c.dev == DEV_MNT && deadline_ms > 0 {
+        crate::devmnt::walk_with_deadline(c, comp, deadline_ms)
+    } else {
+        dev_walk(c, comp)
+    }
+}
+
+/// r9's canonical timeout words: a transport deadline, a devip expiry, or any
+/// string carrying the marker phrases.
+fn is_timeout_err(err: &Words) -> bool {
+    let bytes = err.as_bytes();
+    bytes == b"connection timed out"
+        || bytes == b"devmnt: read deadline expired"
+        || bytes.windows(9).any(|w| w == b"timed out")
+        || bytes.windows(16).any(|w| w == b"deadline expired")
 }
 
 /// The per-device read dispatch — PREAD(50) over an op-referenced fd, in
@@ -541,13 +566,34 @@ fn namec_walk(
         if c.qid.typ & QTDIR == 0 {
             return Err(prefix_err(path, prev_end, Words::from("not a directory")));
         }
-        let chain = if nomount {
+        let union_snap = if nomount {
             None
         } else {
             let node = LockNode::new();
             let guard = pg.lock(&node);
-            guard.chain_snapshot(&c)
+            guard.union_snapshot(&c)
         };
+        let chain = union_snap
+            .as_ref()
+            .map(|(chain, _)| {
+                chain
+                    .iter()
+                    .map(|entry| MountEntry {
+                        to: entry.to.dup(),
+                        mflag: entry.mflag,
+                        mountid: entry.mountid,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| {
+                if nomount {
+                    None
+                } else {
+                    let node = LockNode::new();
+                    let guard = pg.lock(&node);
+                    guard.chain_snapshot(&c)
+                }
+            });
         // "." is the devwalk Accept arm (9k dev.c devwalk:
         // `strcmp(n, ".") == 0` keeps the current qid) — AFTER the mount
         // consultation, so "x/." (and ps's chdir("/proc") + open("."))
@@ -579,35 +625,38 @@ fn namec_walk(
             continue;
         }
         if let Some(chain) = chain {
-            let mut walked = None;
-            let mut last_err = Words::from("namec: empty union chain");
-            for entry in &chain {
-                // Re-root the chain entry's path at the mount point so the
-                // walked chan carries the caller-visible path (fd2path's
-                // future input; deeper mount points match on it).
-                if legacy_gate(&entry.to).is_err() {
-                    last_err = Words::from("permission denied: RFNOLEGACY");
-                    continue;
-                }
-                let mut base = entry.to.dup();
-                base.path = c.path.clone();
-                // The donor's ewalk loop (9/port/chan.c:1071-1077): every
-                // error in a member moves on to the next; when all members
-                // fail, the last member's words stand behind the failing
-                // path prefix.
-                match dev_walk(&base, comp) {
-                    Ok(nc) => {
-                        walked = Some(nc);
-                        break;
+            let walked = if let Some((_, cache)) = &union_snap {
+                union_walk(c, comp, &chain, cache)
+            } else {
+                let mut walked = None;
+                let mut last_err = Words::from("namec: empty union chain");
+                for entry in &chain {
+                    // Re-root the chain entry's path at the mount point so the
+                    // walked chan carries the caller-visible path (fd2path's
+                    // future input; deeper mount points match on it).
+                    if legacy_gate(&entry.to).is_err() {
+                        last_err = Words::from("permission denied: RFNOLEGACY");
+                        continue;
                     }
-                    Err(err) => {
-                        last_err = err;
+                    let mut base = entry.to.dup();
+                    base.path = c.path.clone();
+                    // The donor's ewalk loop (9/port/chan.c:1071-1077): every
+                    // error in a member moves on to the next; when all members
+                    // fail, the last member's words stand behind the failing
+                    // path prefix.
+                    match dev_walk(&base, comp) {
+                        Ok(nc) => {
+                            walked = Some(nc);
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = err;
+                        }
                     }
                 }
-            }
-            let Some(nc) = walked else {
-                return Err(namelenerror(path, end, last_err.as_bytes()));
+                walked.ok_or(last_err)
             };
+            let nc = walked.map_err(|err| namelenerror(path, end, err.as_bytes()))?;
             let old = core::mem::replace(c, nc);
             if old.dev == DEV_MNT {
                 swept.push(old);
@@ -697,6 +746,167 @@ pub fn walk_one(c: &Chan, name: &[u8]) -> core::result::Result<Chan, Words> {
     dev_walk(c, name)
 }
 
+/// The per-probe soft-mount budget: short enough to fail over cleanly, long
+/// enough for a healthy LAN/L2 hop.
+pub const SOFT_PROBE_DEADLINE_MS: u64 = 1_000;
+
+/// The live kernel union probe: walk each member the coordinator selected,
+/// in chain order.  The walked chan is kept beside the qid answer so the
+/// caller can return the exact member (the qid alone cannot rebuild a
+/// DEV_MNT fid).
+struct ChainProbe<'a> {
+    chain: &'a [MountEntry],
+    path: &'a [u8],
+    walked: Vec<Option<Chan>>,
+    last_err: Option<Words>,
+}
+
+impl<'a> ChainProbe<'a> {
+    fn new(chain: &'a [MountEntry], path: &'a [u8]) -> ChainProbe<'a> {
+        ChainProbe { chain, path, walked: (0..chain.len()).map(|_| None).collect(), last_err: None }
+    }
+
+    fn take(&mut self, layer: usize) -> Option<Chan> {
+        self.walked.get_mut(layer).and_then(Option::take)
+    }
+}
+
+impl Drop for ChainProbe<'_> {
+    fn drop(&mut self) {
+        // Speculative non-winners hold real DEV_MNT fids: clunk the last refs.
+        for slot in &mut self.walked {
+            if let Some(ch) = slot.take() {
+                crate::devmnt::clunk_if_last(&ch);
+            }
+        }
+    }
+}
+
+impl UnionProbe for ChainProbe<'_> {
+    fn probe(&mut self, name: &[u8], layers: &[usize], deadline_ms: u64) -> Vec<ProbeAnswer> {
+        let mut answers = Vec::with_capacity(layers.len());
+        for &layer in layers {
+            let Some(entry) = self.chain.get(layer) else { continue };
+            if legacy_gate(&entry.to).is_err() {
+                self.last_err = Some(Words::from("permission denied: RFNOLEGACY"));
+                answers.push(ProbeAnswer { layer, result: Err(UnionError::NoMatch) });
+                continue;
+            }
+            let mut base = entry.to.dup();
+            base.path = self.path.to_vec();
+            let soft = entry.mflag & MNT_MESH_SOFT != 0;
+            let walked = if soft && deadline_ms > 0 {
+                dev_walk_with_deadline(&base, name, deadline_ms)
+            } else {
+                dev_walk(&base, name)
+            };
+            match walked {
+                Ok(nc) => {
+                    let qid = nc.qid;
+                    self.walked[layer] = Some(nc);
+                    answers.push(ProbeAnswer { layer, result: Ok(qid) });
+                }
+                Err(err) => {
+                    let timed_out = soft && is_timeout_err(&err);
+                    self.last_err = Some(err);
+                    let result = if timed_out {
+                        Err(UnionError::TimedOut)
+                    } else {
+                        Err(UnionError::NoMatch)
+                    };
+                    answers.push(ProbeAnswer { layer, result });
+                }
+            }
+        }
+        answers
+    }
+}
+
+/// Walk one resolved union layer, re-rooted at the mount point.  Soft layers
+/// get the bounded per-probe budget; everything else keeps its own semantics.
+fn walk_union_layer(
+    c: &Chan,
+    chain: &[MountEntry],
+    layer: usize,
+    name: &[u8],
+    deadline_ms: u64,
+) -> core::result::Result<Chan, Words> {
+    let Some(member) = chain.get(layer) else {
+        return Err(Words::from("namec: cached union layer is gone"));
+    };
+    legacy_gate(&member.to).map_err(|_| Words::from("permission denied: RFNOLEGACY"))?;
+    let mut base = member.to.dup();
+    base.path = c.path.clone();
+    if member.mflag & MNT_MESH_SOFT != 0 && deadline_ms > 0 {
+        dev_walk_with_deadline(&base, name, deadline_ms)
+    } else {
+        dev_walk(&base, name)
+    }
+}
+
+/// Resolve one component through the union coordinator: skip nothing (the
+/// live tree publishes no Roaring filters yet), probe the matching members
+/// under the soft-probe budget, and return the highest-priority member's
+/// chan; a cached route walks only the winner, failing over if it has gone
+/// silent.
+fn union_walk(
+    c: &Chan,
+    name: &[u8],
+    chain: &[MountEntry],
+    cache: &crate::pgrp::UnionCache,
+) -> core::result::Result<Chan, Words> {
+    let mut probe = ChainProbe::new(chain, &c.path);
+    match cache.resolve_route_with_deadline(c.qid.path, name, &mut probe, SOFT_PROBE_DEADLINE_MS) {
+        Ok(entry) => {
+            if let Some(nc) = probe.take(entry.layer as usize) {
+                return Ok(nc);
+            }
+            // A cached route: walk only the layer it names.
+            let layer = entry.layer as usize;
+            let soft = chain.get(layer).is_some_and(|m| m.mflag & MNT_MESH_SOFT != 0);
+            match walk_union_layer(c, chain, layer, name, SOFT_PROBE_DEADLINE_MS) {
+                Ok(nc) => Ok(nc),
+                Err(err) if soft && is_timeout_err(&err) => {
+                    // The cached soft layer went silent: degrade + invalidate,
+                    // then resolve once more so the walk fails over cleanly.
+                    cache.mark_degraded_and_invalidate(layer);
+                    let mut retry = ChainProbe::new(chain, &c.path);
+                    match cache.resolve_route_with_deadline(
+                        c.qid.path,
+                        name,
+                        &mut retry,
+                        SOFT_PROBE_DEADLINE_MS,
+                    ) {
+                        Ok(entry) => {
+                            if let Some(nc) = retry.take(entry.layer as usize) {
+                                return Ok(nc);
+                            }
+                            walk_union_layer(
+                                c,
+                                chain,
+                                entry.layer as usize,
+                                name,
+                                SOFT_PROBE_DEADLINE_MS,
+                            )
+                        }
+                        Err(UnionError::NoMatch) => Err(retry
+                            .last_err
+                            .clone()
+                            .unwrap_or_else(|| Words::from("namec: no union member matched"))),
+                        Err(_) => Err(Words::from("namec: union soft mount timed out")),
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(UnionError::NoMatch) => Err(probe
+            .last_err
+            .clone()
+            .unwrap_or_else(|| Words::from("namec: no union member matched"))),
+        Err(_) => Err(Words::from("namec: union soft mount timed out")),
+    }
+}
+
 /// walk_one's union-aware twin (#45, 17-05): sys_create's
 /// final-component probe consults the union chain the same way the
 /// multi-component walker does — snapshot the chain under the per-consult
@@ -725,6 +935,14 @@ pub fn walk_one_union(
     legacy_gate(c)?;
     if nomount {
         return dev_walk(c, name);
+    }
+    let snapshot = {
+        let node = LockNode::new();
+        let guard = pg.lock(&node);
+        guard.union_snapshot(&c)
+    };
+    if let Some((chain, cache)) = snapshot {
+        return union_walk(c, name, &chain, &cache);
     }
     let chain = {
         let node = LockNode::new();

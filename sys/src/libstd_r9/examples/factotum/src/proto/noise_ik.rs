@@ -57,7 +57,7 @@ impl core::fmt::Debug for NoiseState {
     }
 }
 
-fn find_key<E: Env>(
+pub(crate) fn find_key<E: Env>(
     ctx: &CoreCtx<'_, E>,
     proto: ProtoKind,
     dom: &str,
@@ -87,7 +87,7 @@ fn find_key<E: Env>(
     }
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }
@@ -98,7 +98,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn hex32(s: Option<&str>) -> Option<[u8; 32]> {
+pub(crate) fn hex32(s: Option<&str>) -> Option<[u8; 32]> {
     unhex(s?)?.try_into().ok()
 }
 
@@ -335,7 +335,7 @@ fn cap_token(principal: u32, serial: u32, epoch: u16) -> [u8; 32] {
     crypto::mac::blake3_keyed(&[0x42; 32], &message)
 }
 
-fn load_crl<E: Env>(ctx: &mut CoreCtx<'_, E>, dom: &str, ca_pub: &[u8; 32]) -> RoaringCrl {
+pub(crate) fn load_crl<E: Env>(ctx: &mut CoreCtx<'_, E>, dom: &str, ca_pub: &[u8; 32]) -> RoaringCrl {
     let Some(key) = find_key(ctx, ProtoKind::MeshCrl, dom, "") else {
         return RoaringCrl::default();
     };

@@ -251,6 +251,9 @@ pub(crate) fn bind(id: usize, args: &[&[u8]]) -> Result<()> {
     // the bind (a legal ordering — the record-only arm of
     // mirror_default_add); the mirror lands NOW, into the fresh core.
     super::route::replay_default_routes();
+    if kind == medium::MediumKind::Ether {
+        stack::ensure_poller();
+    }
     Ok(())
 }
 
@@ -314,6 +317,9 @@ pub(crate) fn unbind(id: usize) -> Result<()> {
                 }
             }
         }
+    }
+    if kind == medium::MediumKind::Ether {
+        stack::stop_poller();
     }
     // The seam core goes away — TAKEN out of the cell and dropped only
     // after the guard drops: ether's Drop closes the adapter's netif
@@ -503,6 +509,46 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     Ok(())
 }
 
+/// Abort every TCP conversation still bound to the removed local address:
+/// the socket is dropped from the core and every waiter wakes with
+/// "devip: local address removed".  Conversations on surviving addresses
+/// (and the loopback core) are untouched.
+fn abort_local(sel: stack::CoreSel, local: &[u8; 16]) {
+    let mut pids: Vec<u64> = Vec::new();
+    {
+        let node = LockNode::new();
+        let mut t = conv::TABLES.lock(&node);
+        let mut removed: Vec<smoltcp::iface::SocketHandle> = Vec::new();
+        for c in t.table_mut(Proto::Tcp).iter_mut() {
+            if c.sel != sel || c.laddr != *local {
+                continue;
+            }
+            if let Some(handle) = c.sock.take() {
+                removed.push(handle);
+            }
+            c.pool = None;
+            let msg: Vec<u8> = b"devip: local address removed".to_vec();
+            if c.hangup.is_none() {
+                c.hangup = Some(msg.clone());
+            }
+            c.errq.push_back(msg);
+            c.waiters.drain_into(&mut pids);
+        }
+        if !removed.is_empty() {
+            let node = LockNode::new();
+            let mut g = stack::STACK.lock(&node);
+            if let Some(core) = g.core_mut(sel) {
+                for handle in removed {
+                    core.sockets.remove(handle);
+                }
+            }
+        }
+    }
+    for pid in pids {
+        let _ = crate::kproc::wake(&[pid]);
+    }
+}
+
 /// `remove <local> <mask>` (ipifcrem): drop the lifc and its table
 /// entries; not-found → the donor's "lifc not found" arm maps to a
 /// plain error.
@@ -549,6 +595,9 @@ pub(crate) fn remove(id: usize, args: &[&[u8]]) -> Result<()> {
                 });
             }
         }
+    }
+    if !lifc.absorbed && !lifc.tentative && sel == stack::CoreSel::Ether {
+        abort_local(sel, &lifc.local);
     }
     Ok(())
 }

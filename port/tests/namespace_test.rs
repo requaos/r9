@@ -17,13 +17,37 @@
 //! boot's mount table").  These tests pin the DONOR/fork(2) semantics:
 //! neither-flag share, RFNAMEG copy, RFCNAMEG wipe.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
-use port::dat::{Chan, DEV_CONS, DEV_PROC, DEV_ROOT, OREAD};
+use port::dat::{Chan, DEV_CONS, DEV_MNT, DEV_PROC, DEV_ROOT, OREAD};
+use port::devmnt::{self, Mnt, MntIo};
 use port::devroot;
 use port::mcslock::{Lock, LockNode};
 use port::namec::{self, NamecMode};
 use port::pgrp::{self, Pgrp};
+
+/// The host test's union-table factory: the same coordinator the arch builds
+/// on real frames, over the test-only boxed store.
+fn install_union_factory() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        port::pgrp::set_union_hooks(|layers| {
+            let layers = layers
+                .iter()
+                .map(|(priority, soft)| {
+                    port::union::UnionLayer::new(b"", *priority, false, *soft)
+                })
+                .collect();
+            port::union::UnionTable::<ds::tpht::store::BoxedStore<4>>::new(layers, 32)
+                .ok()
+                .map(|table| {
+                    Arc::new(table) as Arc<dyn port::union::UnionResolver>
+                })
+        });
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Synthetic paqfs image (the paqfs_test.rs builder pattern, same spec:
@@ -322,6 +346,7 @@ fn bind_mbefore_then_resolution_prefers_mounted() {
 
 #[test]
 fn bind_mrepl_replaces_union() {
+    install_union_factory();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
 
@@ -354,6 +379,7 @@ fn bind_mafter_appends_after_underlying() {
 
 #[test]
 fn union_walk_order_mbefore_underlying_mafter() {
+    install_union_factory();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
 
@@ -425,6 +451,7 @@ fn read_listing(c: &mut Chan, first: u64, piece: usize) -> Vec<u8> {
 
 #[test]
 fn a_union_directory_lists_every_member_in_chain_order() {
+    install_union_factory();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("bind #c MBEFORE");
@@ -726,4 +753,217 @@ fn namec_reports_the_failing_path_and_the_devices_words() {
     assert!(long_err.starts_with("'..."), "long path elides with ...: {long_err}");
     assert!(long_err.ends_with("devcons: name not found"), "keeps device words: {long_err}");
     assert!(long_err.len() < port::errstr::ERRMAX, "bounded by ERRMAX: {}", long_err.len());
+}
+
+// ---------------------------------------------------------------------------
+// Per-probe soft-mount deadlines (MNT_MESH_SOFT over DEV_MNT)
+// ---------------------------------------------------------------------------
+
+const FAKE_TVERSION: u8 = 100;
+const FAKE_RVERSION: u8 = 101;
+const FAKE_TATTACH: u8 = 104;
+const FAKE_RATTACH: u8 = 105;
+const FAKE_RERROR: u8 = 107;
+const FAKE_TWALK: u8 = 110;
+const FAKE_RWALK: u8 = 111;
+const FAKE_TCLUNK: u8 = 120;
+const FAKE_RCLUNK: u8 = 121;
+
+const FAKE_ROOT_QID: u64 = 0x9001;
+const SOFT_WALK_QID: u64 = 0x5001;
+const FALLBACK_WALK_QID: u64 = 0x6001;
+const QTDIR_BYTE: u8 = 0x80;
+
+struct FakeMntState {
+    pending: Option<Vec<u8>>,
+    reply: VecDeque<u8>,
+    silent: bool,
+    walk_calls: usize,
+    clunk_calls: usize,
+    walk_qid: u64,
+}
+
+struct FakeMntIo {
+    state: FakeState,
+}
+
+type FakeState = Arc<Mutex<FakeMntState>>;
+
+impl FakeMntIo {
+    fn read(&self, buf: &mut [u8], timeout_ms: u64) -> port::Result<u64> {
+        let mut st = self.state.lock().unwrap();
+        if st.reply.is_empty() {
+            let req = st.pending.take().expect("fake devmnt: read without a request");
+            match fake_reply(&mut st, &req, timeout_ms) {
+                Ok(frame) => st.reply.extend(frame),
+                Err(err) => return Err(err),
+            }
+        }
+        let n = st.reply.len().min(buf.len());
+        for slot in buf.iter_mut().take(n) {
+            *slot = st.reply.pop_front().unwrap_or(0);
+        }
+        Ok(n as u64)
+    }
+}
+
+impl MntIo for FakeMntIo {
+    fn write_msg(&mut self, buf: &[u8]) -> port::Result<u64> {
+        let mut st = self.state.lock().unwrap();
+        assert!(st.pending.is_none(), "fake devmnt: two requests before a reply");
+        st.pending = Some(buf.to_vec());
+        Ok(buf.len() as u64)
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> port::Result<u64> {
+        self.read(buf, 0)
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> port::Result<u64> {
+        self.read(buf, timeout_ms)
+    }
+}
+
+fn fake_frame(typ: u8, tag: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + body.len());
+    out.extend_from_slice(&((7 + body.len()) as u32).to_le_bytes());
+    out.push(typ);
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn fake_qid(typ: u8, path: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13);
+    out.push(typ);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&path.to_le_bytes());
+    out
+}
+
+fn fake_reply(st: &mut FakeMntState, req: &[u8], timeout_ms: u64) -> port::Result<Vec<u8>> {
+    if req.len() < 7 {
+        return Err("fake devmnt: runt request");
+    }
+    let typ = req[4];
+    let tag = u16::from_le_bytes([req[5], req[6]]);
+    match typ {
+        FAKE_TVERSION => {
+            let offer = u32::from_le_bytes(req[7..11].try_into().unwrap());
+            let msize = offer.min(8192);
+            let mut body = Vec::new();
+            body.extend_from_slice(&msize.to_le_bytes());
+            body.extend_from_slice(&(devmnt::VERSION9P.len() as u16).to_le_bytes());
+            body.extend_from_slice(devmnt::VERSION9P);
+            Ok(fake_frame(FAKE_RVERSION, tag, &body))
+        }
+        FAKE_TATTACH => Ok(fake_frame(FAKE_RATTACH, tag, &fake_qid(QTDIR_BYTE, FAKE_ROOT_QID))),
+        FAKE_TWALK => {
+            let nwname = u16::from_le_bytes([req[15], req[16]]);
+            if nwname == 0 {
+                return Ok(fake_frame(FAKE_RWALK, tag, &0u16.to_le_bytes()));
+            }
+            st.walk_calls += 1;
+            if st.silent {
+                assert!(timeout_ms > 0, "fake soft mount: an unbounded walk reached a silent peer");
+                return Err("devmnt: read deadline expired");
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(&fake_qid(0, st.walk_qid));
+            Ok(fake_frame(FAKE_RWALK, tag, &body))
+        }
+        FAKE_TCLUNK => {
+            st.clunk_calls += 1;
+            Ok(fake_frame(FAKE_RCLUNK, tag, &[]))
+        }
+        _ => {
+            let ename = b"fake devmnt: unsupported request";
+            let mut body = Vec::new();
+            body.extend_from_slice(&(ename.len() as u16).to_le_bytes());
+            body.extend_from_slice(ename);
+            Ok(fake_frame(FAKE_RERROR, tag, &body))
+        }
+    }
+}
+
+fn fake_mnt(silent: bool, walk_qid: u64) -> (Arc<Mnt>, FakeState) {
+    let state = Arc::new(Mutex::new(FakeMntState {
+        pending: None,
+        reply: VecDeque::new(),
+        silent,
+        walk_calls: 0,
+        clunk_calls: 0,
+        walk_qid,
+    }));
+    let read = FakeMntIo { state: Arc::clone(&state) };
+    let write = FakeMntIo { state: Arc::clone(&state) };
+    let mnt =
+        Arc::new(Mnt::negotiate(Box::new(read), Box::new(write), 0).expect("fake 9P negotiation"));
+    (mnt, state)
+}
+
+/// Fallback mounted MREPL at /dev, then a soft peer MBEFORE it: the chain is
+/// [soft, fallback] and the soft layer wins while it answers.
+fn soft_over_fallback(soft_silent: bool) -> (Lock<Pgrp>, Chan, FakeState, FakeState) {
+    install_union_factory();
+    let pg = Lock::new("pgrp-soft-deadline", Pgrp::new());
+    let slash = slash();
+    let (fallback, fallback_state) = fake_mnt(false, FALLBACK_WALK_QID);
+    let (soft, soft_state) = fake_mnt(soft_silent, SOFT_WALK_QID);
+    let fallback_root = devmnt::attach(&fallback, b"").expect("attach fallback");
+    let soft_root = devmnt::attach(&soft, b"").expect("attach soft");
+    let target = namec::namec(b"/dev", &slash, &slash, &pg, NamecMode::MountTarget)
+        .expect("resolve the mount target");
+    {
+        let node = LockNode::new();
+        let mut group = pg.lock(&node);
+        group.bind(fallback_root, &target, pgrp::MREPL).expect("bind fallback");
+        group.bind(soft_root, &target, pgrp::MBEFORE | pgrp::MNT_MESH_SOFT).expect("bind soft");
+    }
+    (pg, slash, soft_state, fallback_state)
+}
+
+#[test]
+fn a_soft_probe_deadline_times_out_over_an_unbounded_session() {
+    let (pg, slash, soft, fallback) = soft_over_fallback(true);
+    let c = resolve(&pg, &slash, "/dev/softprobe").expect("the fallback answers");
+    assert_eq!(c.dev, DEV_MNT, "the fallback is a mounted tree");
+    assert_eq!(c.qid.path, FALLBACK_WALK_QID, "the healthy replica serves the file");
+    assert_eq!(soft.lock().unwrap().walk_calls, 1, "the silent soft layer was probed once");
+    assert_eq!(fallback.lock().unwrap().walk_calls, 1, "the fallback answered the probe");
+}
+
+#[test]
+fn a_degraded_soft_layer_receives_no_further_probes() {
+    let (pg, slash, soft, _fallback) = soft_over_fallback(true);
+    let first = resolve(&pg, &slash, "/dev/softprobe").expect("the fallback answers");
+    assert_eq!(first.qid.path, FALLBACK_WALK_QID);
+    assert_eq!(soft.lock().unwrap().walk_calls, 1, "the timeout degraded the soft layer");
+
+    let second = resolve(&pg, &slash, "/dev/another").expect("the fallback still answers");
+    assert_eq!(second.qid.path, FALLBACK_WALK_QID);
+    assert_eq!(
+        soft.lock().unwrap().walk_calls,
+        1,
+        "a degraded soft layer is bypassed, not probed again"
+    );
+}
+
+#[test]
+fn a_cached_soft_route_fails_over_when_the_layer_goes_silent() {
+    let (pg, slash, soft, fallback) = soft_over_fallback(false);
+    let first = resolve(&pg, &slash, "/dev/cached").expect("the soft layer answers first");
+    assert_eq!(first.qid.path, SOFT_WALK_QID, "the soft head wins and is cached");
+    assert_eq!(soft.lock().unwrap().walk_calls, 1);
+
+    soft.lock().unwrap().silent = true;
+    let second = resolve(&pg, &slash, "/dev/cached").expect("the cached route fails over");
+    assert_eq!(second.qid.path, FALLBACK_WALK_QID, "the fallback serves the same call");
+    assert_eq!(soft.lock().unwrap().walk_calls, 2, "the cached fast path probed the stale layer");
+    assert_eq!(fallback.lock().unwrap().walk_calls, 2, "the retry resolved the fallback");
+
+    let third = resolve(&pg, &slash, "/dev/cached").expect("the fallback route is cached");
+    assert_eq!(third.qid.path, FALLBACK_WALK_QID);
+    assert_eq!(soft.lock().unwrap().walk_calls, 2, "the degraded soft layer stays bypassed");
 }

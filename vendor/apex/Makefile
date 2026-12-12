@@ -9,6 +9,7 @@
 # touches the r9 kernel crates or the root flake.
 
 CC = clang
+CXX = clang++
 LD = ld.lld
 AR = llvm-ar
 READELF = llvm-readelf
@@ -35,13 +36,15 @@ endif
 
 OBJDIR := $(BUILD)/$(ARCH)/obj
 LIB := $(BUILD)/$(ARCH)/libapex.a
-ELF := $(BUILD)/$(ARCH)/hello.elf
-CRT_SRC := runtime/crt0_$(ARCH).S
-STUBS_SRC := arch/$(ARCH)/syscall_stubs.S
+HELLO_ELF := $(BUILD)/$(ARCH)/hello.elf
+C_SMOKE_ELF := $(BUILD)/$(ARCH)/apex_c_smoke.elf
+CPP_SMOKE_ELF := $(BUILD)/$(ARCH)/apex_cpp_smoke.elf
+CRT_OBJ := $(OBJDIR)/runtime/crt0_$(ARCH).o
+STUBS_OBJ := $(OBJDIR)/arch/$(ARCH)/syscall_stubs.o
 LDSCRIPT := ld/$(ARCH)-r9-user.ld
 
 # The upstream C set, minus the Plan 9 compiler's per-arch assembly and the
-# host facilities r9's runtime supplies (fd table, exit, abort, ioctl).
+# host facilities r9's runtime supplies (fd table, exit, abort, ioctl, heap).
 APEX_SRCS := $(shell find src/ap -name '*.c' \
 	-not -path 'src/ap/386/*' \
 	-not -path 'src/ap/amd64/*' \
@@ -52,31 +55,49 @@ APEX_SRCS := $(shell find src/ap -name '*.c' \
 	-not -path 'src/ap/crt/*' \
 	-not -path 'src/ap/bsd/ioctl.c' \
 	-not -path 'src/ap/gen/abort.c' \
+	-not -path 'src/ap/gen/calloc.c' \
 	-not -path 'src/ap/plan9/_envsetup.c' \
 	-not -path 'src/ap/plan9/_fdinfo.c' \
 	-not -path 'src/ap/plan9/_exit.c' \
+	-not -path 'src/ap/plan9/malloc.c' \
 	| sort)
-RUNTIME_SRCS := runtime/apex_r9_runtime.c
+RUNTIME_SRCS := runtime/apex_r9_runtime.c runtime/apex_r9_alloc.c runtime/apex_r9_stat.c
+CXX_SRCS := runtime/apex_cxx.cpp
+ifeq ($(ARCH),aarch64)
+QUAD_SRCS := $(sort $(wildcard runtime/compiler_rt/*.c))
+else
+QUAD_SRCS :=
+endif
 HELLO_SRC := tests/hello.c
+C_SMOKE_SRC := tests/apex_c_smoke.c
+CPP_SMOKE_SRC := tests/apex_cpp_smoke.cpp
 
 APEX_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(APEX_SRCS))
 RUNTIME_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(RUNTIME_SRCS))
-LOCAL_OBJS := $(OBJDIR)/$(CRT_SRC:.S=.o) $(OBJDIR)/$(STUBS_SRC:.S=.o)
+CXX_OBJS := $(patsubst %.cpp,$(OBJDIR)/%.o,$(CXX_SRCS))
+QUAD_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(QUAD_SRCS))
+LOCAL_OBJS := $(CRT_OBJ) $(STUBS_OBJ)
 HELLO_OBJ := $(OBJDIR)/$(HELLO_SRC:.c=.o)
-ALL_OBJS := $(APEX_OBJS) $(RUNTIME_OBJS) $(LOCAL_OBJS)
+C_SMOKE_OBJ := $(OBJDIR)/$(C_SMOKE_SRC:.c=.o)
+CPP_SMOKE_OBJ := $(OBJDIR)/$(CPP_SMOKE_SRC:.cpp=.o)
+ALL_OBJS := $(APEX_OBJS) $(RUNTIME_OBJS) $(CXX_OBJS) $(QUAD_OBJS) $(LOCAL_OBJS)
 
 CPPFLAGS := -D_PLAN9_SOURCE -D_POSIX_SOURCE -D_SUSV2_SOURCE -D_BSD_EXTENSION \
 	-DPATH_MAX=4096 \
-	-Iinclude -I$(ARCH_INCLUDE) -Isrc/ap/internal
-CFLAGS := --target=$(TRIPLE) -std=gnu11 -O2 -ffreestanding -fno-builtin \
+	-Iinclude -I$(ARCH_INCLUDE) -Isrc/ap/internal -Iruntime/compiler_rt
+BASE_CFLAGS := --target=$(TRIPLE) -O2 -ffreestanding -fno-builtin \
 	-fno-stack-protector -fno-pic -fno-pie -fno-ident \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables \
 	-nostdinc -Wno-everything $(ARCH_CFLAGS) $(CPPFLAGS)
+CFLAGS := $(BASE_CFLAGS) -std=gnu11
+# APEX's stddef.h typedefs wchar_t, which C++ has as a builtin type.
+CXXFLAGS := $(BASE_CFLAGS) -std=gnu++17 -fno-exceptions -fno-rtti \
+	-fno-threadsafe-statics -nostdinc++ -D_WCHAR_T
 ASFLAGS := --target=$(TRIPLE) -nostdinc -Wno-everything
 LDFLAGS := -m $(LD_EMU) -static -no-pie --build-id=none \
 	-z max-page-size=4096 -z noexecstack -T $(LDSCRIPT)
 
-.PHONY: all x86_64 aarch64 check clean print-config
+.PHONY: all x86_64 aarch64 build-one check clean print-config
 
 all: x86_64 aarch64
 
@@ -85,34 +106,53 @@ x86_64:
 aarch64:
 	$(MAKE) ARCH=aarch64 build-one
 
-build-one: $(LIB) $(ELF)
-	@printf 'built %s and %s\n' '$(LIB)' '$(ELF)'
+build-one: $(LIB) $(HELLO_ELF) $(C_SMOKE_ELF) $(CPP_SMOKE_ELF)
+	@printf 'built %s, %s, %s and %s\n' '$(LIB)' '$(HELLO_ELF)' \
+		'$(C_SMOKE_ELF)' '$(CPP_SMOKE_ELF)'
 
 $(LIB): $(ALL_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcsD $@ $^
 
-$(ELF): $(CRT_SRC) $(HELLO_SRC) $(LIB) $(LDSCRIPT)
-	@mkdir -p $(dir $@) $(dir $(HELLO_OBJ))
-	$(CC) $(ASFLAGS) -c $(CRT_SRC) -o $(OBJDIR)/$(CRT_SRC:.S=.o)
-	$(CC) $(CFLAGS) -c $(HELLO_SRC) -o $(HELLO_OBJ)
-	$(LD) $(LDFLAGS) -o $@ $(OBJDIR)/$(CRT_SRC:.S=.o) $(HELLO_OBJ) $(LIB)
-	$(READELF) -h -l $@
+$(HELLO_ELF): $(CRT_OBJ) $(HELLO_OBJ) $(LIB) $(LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -o $@ $(CRT_OBJ) $(HELLO_OBJ) $(LIB)
+	@$(READELF) -h -l $@ >/dev/null
+
+$(C_SMOKE_ELF): $(CRT_OBJ) $(C_SMOKE_OBJ) $(LIB) $(LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -o $@ $(CRT_OBJ) $(C_SMOKE_OBJ) $(LIB)
+
+$(CPP_SMOKE_ELF): $(CRT_OBJ) $(CPP_SMOKE_OBJ) $(LIB) $(LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) -o $@ $(CRT_OBJ) $(CPP_SMOKE_OBJ) $(LIB)
 
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJDIR)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJDIR)/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
 check: all
+	sh tests/check_symbols.sh x86_64 $(BUILD)/x86_64/libapex.a
+	sh tests/check_symbols.sh aarch64 $(BUILD)/aarch64/libapex.a
 	sh tests/check_elf.sh x86_64 $(BUILD)/x86_64/hello.elf
 	sh tests/check_elf.sh aarch64 $(BUILD)/aarch64/hello.elf
+	sh tests/check_elf.sh x86_64 $(BUILD)/x86_64/apex_c_smoke.elf
+	sh tests/check_elf.sh aarch64 $(BUILD)/aarch64/apex_c_smoke.elf
+	sh tests/check_elf.sh x86_64 $(BUILD)/x86_64/apex_cpp_smoke.elf
+	sh tests/check_elf.sh aarch64 $(BUILD)/aarch64/apex_cpp_smoke.elf
 
 print-config:
-	@printf 'ARCH=%s\nTRIPLE=%s\nLIB=%s\nELF=%s\n' '$(ARCH)' '$(TRIPLE)' '$(LIB)' '$(ELF)'
+	@printf 'ARCH=%s\nTRIPLE=%s\nLIB=%s\nELF=%s\nC_SMOKE=%s\nCPP_SMOKE=%s\n' \
+		'$(ARCH)' '$(TRIPLE)' '$(LIB)' '$(HELLO_ELF)' '$(C_SMOKE_ELF)' \
+		'$(CPP_SMOKE_ELF)'
 
 clean:
 	rm -rf $(BUILD)
