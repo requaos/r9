@@ -146,3 +146,76 @@ aarch64 chain image).  Plan 13-09 owns the x86_64 gate and its red/green
 capture; this plan's evidence is the host runs above, the ELF build and the
 image staging.
 
+## Task 2 — the 300 TiB leg
+
+**Red, the file is 4 GiB exactly (the last-terabyte extent misses):**
+
+```
+ventitest: the block count is past u32::MAX ok
+ventitest: the file is 4294967296 bytes (4294967296 = 1 TiB + 4 GiB + 1 MiB)
+ventitest: FAIL the file is past 4 GiB: 4294967296 is not past 4294967296
+ventitest: FAIL scale
+```
+
+**Red, a hole reads non-zero (the engine's `read_block` returns `0xFF` for a
+hole; the read-back's zero comparison catches it):**
+
+```
+ventitest: write 2 blocks at 1103807512576 (elapsed 1 ms) ok
+ventitest: writes done (elapsed 7 ms)
+ventitest: FAIL byte at 134217728: read 0xff, want 0x00
+ventitest: FAIL scale
+```
+
+**Red, the read-back skips the zero comparison (the hole check removed):**
+
+```
+$ nix develop -c cargo test --manifest-path sys/src/libstd_r9/examples/ventitest/Cargo.toml
+running 5 tests
+test tests::a_nonzero_hole_is_caught ... FAILED
+test tests::the_scale_file_reaches_the_last_terabyte ... ok
+...
+thread 'tests::a_nonzero_hole_is_caught' panicked at src/main.rs:726:9:
+assertion `left == right` failed
+  left: Ok((0, 4096))
+ right: Err((1073741831, 238, 0))
+test result: FAILED. 4 passed; 1 failed
+```
+
+**Red, `block_count` truncated to `u32`:**
+
+```
+ventitest: block_count = 4955731456 (store 329853488332800 bytes)
+ventitest: FAIL the block count is past u32::MAX: 4955731456 is not past 4294967295
+ventitest: FAIL scale
+```
+
+**Green, `scale 64` on the 300 TiB sparse image (host run):**
+
+```
+ventitest: device /tmp/vt/scale.img: 329853488332800 bytes
+ventitest: block_count = 4955731456 (store 329853488332800 bytes)
+ventitest: the block count is past u32::MAX ok
+ventitest: the file is 1103807643648 bytes (1103807643648 = 1 TiB + 4 GiB + 1 MiB)
+ventitest: the file is past 4 GiB ok
+ventitest: the last extent is in the last terabyte ok
+ventitest: create /big ok
+ventitest: write 3 blocks at 0 (elapsed 1 ms) ok
+ventitest: write 3 blocks at 4295032832 (elapsed 1 ms) ok
+ventitest: write 2 blocks at 1103807512576 (elapsed 1 ms) ok
+ventitest: writes done (elapsed 7 ms)
+ventitest: read 16842768 chunks back (524288 written bytes and 1103807119360 zero bytes compared) ok
+ventitest: read back done (elapsed 320827 ms)
+ventitest: remove /big ok
+ventitest: /big is gone ok
+ventitest: elapsed scale 320835
+ventitest: PASS scale
+```
+
+The 1 TiB read back is 320.8 s on this host and CPU-bound (the run's user
+time was 312.5 s): 16,842,768 chunks, each a path walk, a tree read and a
+64 KiB zero fill/copy.  Under TCG this is the leg 13-09 must size its timeout
+from; its plan's 2,400 s starting point is below a 10× TCG factor, and its
+plan already says the owner decides before any weakening.  The file size and
+the read are not shrunk here.
+

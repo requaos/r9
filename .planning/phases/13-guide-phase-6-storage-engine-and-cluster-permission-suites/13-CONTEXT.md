@@ -458,6 +458,17 @@ and plan 13-08's three (the plan's D-29 to D-31) as D-30 to D-32.  Plan
   `/amd64/bin/ventitest` `source = "rust"` entry is prepared and staged a
   74-member image, but is withheld from the commit with the licence decision
   below (the open item that blocks 13-09's gate).
+- **D-31 (2026-12-12, taken in plan 13-08): the STOR-09 reading.**  The file
+  is `1 TiB + 4 GiB + 1 MiB` = 1,103,807,643,648 bytes.  The 8 × 64 KiB
+  written extents are distributed three at offset 0, three at 4 GiB + 64 KiB
+  and two at `size - 128 KiB` (the last terabyte; all eight stay inside the
+  file).  The whole file is then read in 64 KiB chunks: 16,842,768 chunks,
+  every byte compared — 524,288 written bytes against `pattern_at(offset) =
+  (offset as u8) ^ 0x5A`, and 1,103,807,119,360 hole bytes against zero —
+  then removed and `lookup` is `NotFound`.  The host measurement is 320.8 s
+  (CPU-bound: 312.5 s user), the number 13-09 sizes its TCG timeout from; no
+  size or read is shrunk without the owner's word, and 13-09's 2,400 s
+  starting point is expected to be too small under TCG.
 - **The licence staging is open (2026-12-12, plan 13-08).**  The owner's D-23
   condition needs `THIRD_PARTY_LICENSES.md` in the same commit that stages
   `ventitest`.  The named `[[file]] source = "tree"` entry is rejected by the

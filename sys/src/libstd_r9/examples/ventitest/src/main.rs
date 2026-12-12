@@ -42,9 +42,26 @@ use venti::store::{OpenOptions as StoreOptions, VentiStore};
 use venti::tag::{BLOCK_SIZE, BlockType};
 
 const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+const TIB: u64 = 1 << 40;
+const KIB: u64 = 1 << 10;
 
 /// The device the gate presents: the first unit's data file.
 const DEVICE: &str = "#S/sdF0/data";
+
+/// STOR-09's file: a sparse file whose last terabyte carries an extent.
+const SCALE_SIZE: u64 = TIB + 4 * GIB + MIB;
+
+/// The 8 × 64 KiB written extents: a run each at the file's start, past
+/// 4 GiB, and in its last 128 KiB (three + three + two blocks).
+const SCALE_RUNS: [(u64, usize); 3] =
+    [(0, 3), (4 * GIB + 64 * KIB, 3), (SCALE_SIZE - 128 * KIB, 2)];
+
+/// The byte a written extent carries: offset-dependent, never zero, so a
+/// hole read as the pattern (or a written byte read as zero) is seen.
+fn pattern_at(offset: u64) -> u8 {
+    (offset as u8) ^ 0x5A
+}
 
 /// The device file's name: `#S/sdF0/data`, or the host's override.
 fn device_name() -> String {
@@ -146,9 +163,40 @@ fn open_device(rep: &mut Report) -> Option<SdDevice> {
     }
 }
 
+/// The plan for a device of `size` and the caller's budget.
+fn plan_for(rep: &mut Report, size: u64, budget: u64) -> Option<SizingPlan> {
+    match SizingPlan::for_store(size, DEFAULT_ARENA_SHIFT, budget) {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            rep.fail("size the store", format!("{error:?}"));
+            None
+        }
+    }
+}
+
 /// Milliseconds since `start`, as every leg prints.
 fn elapsed_ms(start: Instant) -> u128 {
     start.elapsed().as_millis()
+}
+
+/// A fresh filesystem over the device, or the leg's named failure.
+macro_rules! fresh_fs {
+    ($rep:expr, $device:expr, $plan:expr) => {{
+        let cache = match usize::try_from($plan.cache_bytes) {
+            Ok(cache) => cache,
+            Err(_) => {
+                $rep.fail("size the cache", $plan.cache_bytes);
+                return;
+            }
+        };
+        match Fs::format($device, FsOptions::new($plan.budget_bytes, cache)) {
+            Ok(fs) => fs,
+            Err(error) => {
+                $rep.fail("format the store", error);
+                return;
+            }
+        }
+    }};
 }
 
 /// `mount <MiB>`: the store's report, three blocks and the user root.
@@ -233,8 +281,167 @@ fn run_mount(rep: &mut Report, budget: u64) {
     rep.say(&format!("elapsed mount {}", elapsed_ms(started)));
 }
 
+/// `scale <MiB>`: the 300 TiB store and a sparse file past 4 GiB.
+fn run_scale(rep: &mut Report, budget: u64) {
+    let started = Instant::now();
+    let Some(device) = open_device(rep) else { return };
+    let size = device.size();
+    let Some(plan) = plan_for(rep, size, budget) else { return };
+    rep.say(&format!("block_count = {} (store {} bytes)", plan.store_blocks, plan.store_bytes));
+    if plan.store_blocks <= u32::MAX as u64 {
+        rep.fail(
+            "the block count is past u32::MAX",
+            format!("{} is not past {}", plan.store_blocks, u32::MAX),
+        );
+        return;
+    }
+    rep.ok("the block count is past u32::MAX");
+    let mut fs = fresh_fs!(rep, device, plan);
+    rep.say(&format!("the file is {SCALE_SIZE} bytes ({SCALE_SIZE} = 1 TiB + 4 GiB + 1 MiB)"));
+    if SCALE_SIZE <= 4 * GIB {
+        rep.fail("the file is past 4 GiB", format!("{SCALE_SIZE} is not past {}", 4 * GIB));
+        return;
+    }
+    rep.ok("the file is past 4 GiB");
+    if !SCALE_SIZE.checked_sub(TIB).is_some_and(|last| SCALE_RUNS[2].0 >= last) {
+        rep.fail(
+            "the last extent is in the last terabyte",
+            format!("{} is before the last terabyte of {SCALE_SIZE}", SCALE_RUNS[2].0),
+        );
+        return;
+    }
+    rep.ok("the last extent is in the last terabyte");
+    match fs.create(b"/big") {
+        Ok(entry) => rep.check(
+            "create /big",
+            entry.kind == KIND_FILE && entry.size == 0,
+            format!("kind {}, size {}", entry.kind, entry.size),
+        ),
+        Err(error) => {
+            rep.fail("create /big", error);
+            return;
+        }
+    }
+
+    let mut block = vec![0u8; BLOCK_SIZE];
+    for (base, blocks) in SCALE_RUNS {
+        let write_start = Instant::now();
+        for index in 0..blocks {
+            let at = base + index as u64 * BLOCK_SIZE as u64;
+            for (offset, byte) in block.iter_mut().enumerate() {
+                *byte = pattern_at(at + offset as u64);
+            }
+            if let Err(error) = fs.write(b"/big", at, &block) {
+                rep.fail(&format!("write a block at {at}"), error);
+                return;
+            }
+        }
+        rep.ok(&format!(
+            "write {blocks} blocks at {base} (elapsed {} ms)",
+            elapsed_ms(write_start)
+        ));
+    }
+    rep.say(&format!("writes done (elapsed {} ms)", elapsed_ms(started)));
+
+    let read_start = Instant::now();
+    let mut chunk = vec![0u8; BLOCK_SIZE];
+    let mut offset = 0u64;
+    let mut chunks = 0u64;
+    let mut compared = 0u64;
+    let mut zeroed = 0u64;
+    while offset < SCALE_SIZE {
+        let want = (SCALE_SIZE - offset).min(BLOCK_SIZE as u64) as usize;
+        let got = match fs.read(b"/big", offset, &mut chunk[..want]) {
+            Ok(got) => got,
+            Err(error) => {
+                rep.fail(&format!("read at {offset}"), error);
+                return;
+            }
+        };
+        if got != want {
+            rep.fail(&format!("read at {offset}"), format!("{got} bytes, want {want}"));
+            return;
+        }
+        match compare_chunk(offset, &chunk[..got]) {
+            Ok((written, zeros)) => {
+                compared += written;
+                zeroed += zeros;
+            }
+            Err((at, got, want)) => {
+                rep.fail(&format!("byte at {at}"), format!("read {got:#04x}, want {want:#04x}"));
+                return;
+            }
+        }
+        offset += got as u64;
+        chunks += 1;
+    }
+    rep.ok(&format!(
+        "read {chunks} chunks back ({compared} written bytes and {zeroed} zero bytes compared)"
+    ));
+    rep.say(&format!("read back done (elapsed {} ms)", elapsed_ms(read_start)));
+    match fs.remove(b"/big") {
+        Ok(()) => rep.ok("remove /big"),
+        Err(error) => rep.fail("remove /big", error),
+    }
+    rep.check(
+        "/big is gone",
+        matches!(fs.lookup(b"/big"), Err(FossilError::NotFound)),
+        format!("lookup answered {:?}", fs.lookup(b"/big").map(|entry| entry.kind)),
+    );
+    rep.say(&format!("elapsed scale {}", elapsed_ms(started)));
+}
+
+/// Compare one read-back chunk: written bytes to [`pattern_at`], the rest
+/// to zero.  Answers the written and zero bytes compared.
+fn compare_chunk(offset: u64, bytes: &[u8]) -> Result<(u64, u64), (u64, u8, u8)> {
+    let start = offset;
+    let end = offset + bytes.len() as u64;
+    let mut written = 0u64;
+    let mut zeroed = 0u64;
+    let mut pos = start;
+    for (base, blocks) in SCALE_RUNS {
+        let run_end = base + blocks as u64 * BLOCK_SIZE as u64;
+        if run_end <= pos {
+            continue;
+        }
+        if base >= end {
+            break;
+        }
+        let zeros_end = base.min(end);
+        if pos < zeros_end {
+            let slice = &bytes[(pos - start) as usize..(zeros_end - start) as usize];
+            zeroed += slice.len() as u64;
+            if let Some(index) = slice.iter().position(|&byte| byte != 0) {
+                return Err((pos + index as u64, slice[index], 0));
+            }
+        }
+        let write_start = base.max(pos);
+        let write_end = run_end.min(end);
+        if write_start < write_end {
+            let slice = &bytes[(write_start - start) as usize..(write_end - start) as usize];
+            written += slice.len() as u64;
+            for (index, &got) in slice.iter().enumerate() {
+                let at = write_start + index as u64;
+                let want = pattern_at(at);
+                if got != want {
+                    return Err((at, got, want));
+                }
+            }
+        }
+        pos = write_end.max(pos);
+    }
+    if pos < end {
+        let slice = &bytes[(pos - start) as usize..];
+        zeroed += slice.len() as u64;
+        if let Some(index) = slice.iter().position(|&byte| byte != 0) {
+            return Err((pos + index as u64, slice[index], 0));
+        }
+    }
+    Ok((written, zeroed))
+}
+
 fn usage() -> ! {
-    eprintln!("usage: ventitest mount <budget MiB>");
+    eprintln!("usage: ventitest mount|scale <budget MiB>");
     std::process::exit(2);
 }
 
@@ -244,7 +451,7 @@ fn main() {
         usage();
     }
     let leg = args[1].as_str();
-    if !matches!(leg, "mount") {
+    if !matches!(leg, "mount" | "scale") {
         usage();
     }
     let budget = match args[2].parse::<u64>().ok().and_then(|mib| mib.checked_mul(MIB)) {
@@ -254,6 +461,7 @@ fn main() {
     let mut rep = Report { good: true };
     match leg {
         "mount" => run_mount(&mut rep, budget),
+        "scale" => run_scale(&mut rep, budget),
         _ => unreachable!(),
     }
     if rep.good {
@@ -264,3 +472,56 @@ fn main() {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk in a hole: every byte must read zero.
+    #[test]
+    fn a_nonzero_hole_is_caught() {
+        let offset = 1 * GIB;
+        let mut chunk = vec![0u8; 4096];
+        chunk[7] = 0xEE;
+        assert_eq!(compare_chunk(offset, &chunk), Err((offset + 7, 0xEE, 0)));
+    }
+
+    /// A chunk wholly inside a written extent: the pattern, byte for byte.
+    #[test]
+    fn written_bytes_are_compared() {
+        let offset = 0u64;
+        let mut chunk = vec![0u8; 4096];
+        for (index, byte) in chunk.iter_mut().enumerate() {
+            *byte = pattern_at(offset + index as u64);
+        }
+        assert!(compare_chunk(offset, &chunk).is_ok());
+        chunk[10] ^= 1;
+        assert_eq!(
+            compare_chunk(offset, &chunk),
+            Err((offset + 10, chunk[10], pattern_at(offset + 10)))
+        );
+    }
+
+    /// The last run is in the last terabyte, and the file is past 4 GiB.
+    #[test]
+    fn the_scale_file_reaches_the_last_terabyte() {
+        assert!(SCALE_SIZE > 4 * GIB);
+        assert!(SCALE_RUNS[2].0 >= SCALE_SIZE - TIB);
+    }
+
+    /// Eight 64 KiB extents, every run inside the file.
+    #[test]
+    fn the_scale_runs_are_eight_blocks_in_bounds() {
+        let blocks: usize = SCALE_RUNS.iter().map(|(_, blocks)| blocks).sum();
+        assert_eq!(blocks, 8);
+        for (base, blocks) in SCALE_RUNS {
+            assert!(base + blocks as u64 * BLOCK_SIZE as u64 <= SCALE_SIZE);
+        }
+    }
+
+    /// A written byte and a hole byte never read the same.
+    #[test]
+    fn the_pattern_is_not_zero() {
+        assert_ne!(pattern_at(0), 0);
+        assert_ne!(pattern_at(4 * GIB + 64 * KIB), 0);
+    }
+}
