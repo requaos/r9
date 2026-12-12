@@ -100,10 +100,13 @@ source = "harvey"
 from = "amd64/bin/ip/udpecho"
 mode = "0755"
 
+# Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one — the first
+# consumer of MetadataExt and of %q over bytes.
 [[file]]
 path = "/amd64/bin/ls"
-source = "harvey"
-from = "amd64/bin/ls"
+source = "rust"
+from = "target/std/x86_64/ls.elf"
+replaces = "amd64/bin/ls"
 mode = "0755"
 
 [[file]]
