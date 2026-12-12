@@ -124,7 +124,7 @@ stage swap-start-1 {% }
 slow "echo start > '#c/swap'"
 stage swap-start-2 {% }
 slow "echo 3 > '#c/swap'"
-stage swap-fd-refused {swap: no block device}
+stage swap-fd-refused {swap: backing channel must be raw}
 stage swap-fd-prompt {% }
 
 # Plan 17-03 (MEM-24): 2 MiB block-class leg (adaptive promotion, whole-block
