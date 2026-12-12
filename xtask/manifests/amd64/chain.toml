@@ -241,6 +241,17 @@ path = "/amd64/bin/sdtest"
 source = "rust"
 from = "target/std/x86_64/sdtest.elf"
 
+# Plan 13-08's legs (STOR-09, STOR-11, STOR-12): the Venti/Fossil engine
+# over `#S` — the mount report and three-block round trip, the 300 TiB
+# store with a sparse file past 4 GiB read back whole, the 2,100-byte
+# names and the 10,000-entry directory.  The gate in plan 13-09 runs the
+# four legs on a 300 TiB sparse image; 13-08 stages the ELF here beside
+# sdtest and records the host runs.
+[[file]]
+path = "/amd64/bin/ventitest"
+source = "rust"
+from = "target/std/x86_64/ventitest.elf"
+
 # Plan 09-19's leg (STD-02): a std program over `std::os::fd` — OwnedFd
 # and BorrowedFd on the kernel's descriptors: a File's number is the
 # kernel's own, a clone a dup, a pipe's ends and a child's streams through
@@ -350,6 +361,16 @@ path = "/fd"
 
 [[dir]]
 path = "/lib"
+
+# The owner's licence condition (13-05's D-23): the image carries the
+# structured-zstd Apache-2.0 text and the package's no-NOTICE record with
+# the engine that links the codec (plan 13-08's ventitest).  One repository
+# file, staged by the workspace source the image engine gained for it.
+[[file]]
+path = "/lib/THIRD_PARTY_LICENSES.md"
+source = "workspace"
+from = "THIRD_PARTY_LICENSES.md"
+mode = "0644"
 
 [[file]]
 path = "/lib/churn-cats.rc"
