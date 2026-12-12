@@ -92,6 +92,8 @@ exit-restart — green twice, with a here document proven live on a ramfs
 |---|---|---|
 | aarch64 smoke, run 1 | here, `nix run .#boot-r9-smoke`, HVF/TCG auto | **PASS** (exit 0), 2026-12-12T11:0xZ |
 | aarch64 smoke, run 2 | here, same | **PASS** (exit 0), 2026-12-12T11:1xZ; every stage line-identical |
+| aarch64 smoke, run 3 | here, same, on the tip's rc (952,056 B, after the here wiring) | **PASS** (exit 0), 2026-12-12T12:3xZ |
+| aarch64 smoke, run 4 | here, same | **PASS** (exit 0), 2026-12-12T12:4xZ |
 | aarch64 here-document leg | here, `nix run .#boot-r9-std-suite-a64` twice | **PASS** both runs (`stage ok — here document … body once, status 0`) |
 | aarch64 suite's 29 binaries | here, same runs | all ran, every `$status` 0; checker 21 of 29 (see below, pre-existing) |
 | x86_64 smoke (chain + cpurc ladder) | CI / the owner's Linux host | **pending at landing** |
@@ -100,11 +102,12 @@ exit-restart — green twice, with a here document proven live on a ramfs
 | golden (`cargo xtask gate --arch x86-64`) | the owner's Linux host alone (KVM + drawterm + rio) | **pending at landing: golden** |
 | host legs (`cargo test -p xtask`, `test-user`, `check`, rc `test --lib`, fmt) | here | green (table below) |
 
-### The rcmain proof and DEL (aarch64, run 2's wire)
+### The rcmain proof and DEL (aarch64; every stage identical on all four runs)
 
 ```
 % ls -l /bin/rc
--rwxr-xr-x   0 neilskinner staff 954608 Dec 12 11:07 /bin/rc      (the Rust rc; pre-swap 147535)
+-rwxr-xr-x   0 neilskinner staff 952056 Dec 12 12:3x /bin/rc      (the tip's Rust rc; pre-swap 147535;
+                                                                  runs 1-2 were the 954,608-byte rc)
 % /bin/rc -c 'echo rc-cflag-$x'
 rc-cflag-ok                        (rcmain's $cflag branch ran and exited)
 whatis sigexit
@@ -247,7 +250,7 @@ the frame's pop.
 | `nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference` | `r9-replaced: amd64/bin/rc`; exit 1 only on the standing additions |
 | `… tier / net / services / churn / auth / cpu --compare-reference` | exit 0 each; `r9-replaced: amd64/bin/rc`; no removed/changed |
 | `nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference` | exit 0; `r9-replaced: arm64/bin/rc`; matches (151 members + 17 r9-built) |
-| `nix run .#boot-r9-smoke` (aarch64) | PASS twice (run 1 11:0xZ, run 2 11:1xZ) |
+| `nix run .#boot-r9-smoke` (aarch64) | PASS four times — runs 1-2 on the post-R1-a/R1-b rc, runs 3-4 on the tip's 952,056-byte rc |
 | `nix run .#boot-r9-std-suite-a64` (aarch64) | the here leg PASS twice; 29/29 binaries ran, statuses 0; checker 21/29 (pre-existing, above) |
 | `env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64` | **pending at landing: x86_64 smoke** — the app is x86_64-linux only (`does not provide attribute 'apps.aarch64-darwin.boot-r9-smoke-x64'`). Its chain leg carries the four rc stages; its cpu leg must show `cpurc: PAIR-OK`, `ETHER-OK`, `KEYFS-OK`, `AUTHSRV-LISTEN`, `FACTOTUM-OK`, `LISTEN-17010`, `DONE`, the post-cpurc prompt, zero `cpurc: FAIL`. |
 | `nix run .#boot-r9-tier1-x64` | **pending at landing: tier** — x86_64-linux only (`does not provide attribute 'apps.aarch64-darwin.boot-r9-tier1-x64'`); its full pass is the roadmap's "Harvey tier sweeps" half. |

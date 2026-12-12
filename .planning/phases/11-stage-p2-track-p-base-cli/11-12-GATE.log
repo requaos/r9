@@ -187,11 +187,16 @@
 ==   own mode and any for an ORDWR one, and the returned chan keeps its own mode.  The live
 ==   gate is its proof (the smoke's #c/sysname writes and the suite gate's redirections).
 ==
-== THE AARCH64 SMOKE, GREEN TWICE ON THE SWAPPED IMAGE (D-06's aarch64 leg):
+== THE AARCH64 SMOKE, GREEN FOUR TIMES ON THE SWAPPED IMAGE (D-06's aarch64 leg;
+== runs 3 and 4 are the branch tip's binary, after R1-c/R1-c2 rebuilt rc.elf):
 ==   run 1  nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), 2026-12-12T11:0xZ
 ==   run 2  nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), 2026-12-12T11:1xZ
-==   captures: target/11-12/smoke-post4-capture.log, target/11-12/smoke-post5-capture.log;
-==   run 1 is the first green after both fixes; run 2 is line-identical at every stage.
+==   run 3  nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), 2026-12-12T12:3xZ
+==   run 4  nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), 2026-12-12T12:4xZ
+==   captures: target/11-12/smoke-post4-capture.log, smoke-post5-capture.log (runs 1-2,
+==   the 954,608-byte rc of R1-a/R1-b) and smoke-final1-capture.log,
+==   smoke-final2-capture.log (runs 3-4, the tip's 952,056-byte rc).  Every run passed
+==   every stage below; `ls -l /bin/rc` on runs 3-4 reads 952056, on runs 1-2 954608.
 == The stages, in order, as run 2 printed them:
     stage ok — banner
     stage ok — clock-bintime
@@ -261,7 +266,8 @@
 ==
 == THE WIRE (run 2's capture; kernel page-in/sched lines elided):
     % ls -l /bin/rc
-    -rwxr-xr-x   0 neilskinner staff 954608 Dec 12 11:07 /bin/rc
+    -rwxr-xr-x   0 neilskinner staff 952056 Dec 12 12:3x /bin/rc    (runs 3-4, the tip)
+    (runs 1-2, before the here wiring: 954608)
     % /bin/rc -c 'echo rc-cflag-$x'
     rc-cflag-ok
     whatis sigexit
