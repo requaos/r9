@@ -2398,13 +2398,22 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
         let Some(chan) = proc.fd_op_ref(fd as u64) else {
             return err(proc, "segattach: bad file-backed descriptor");
         };
+        // The blob fd must name the same context the class names: a
+        // `<ctx>/blob` chan's qid packs its context, so another context's
+        // blob is not mappable through this fd.
+        let blob_fd_ctx = (chan.dev == port::dat::DEV_GPU
+            && port::devgpu::qid_node(chan.qid.path) == port::devgpu::NODE_BLOB)
+            .then(|| port::devgpu::qid_ctx(chan.qid.path));
         let chan_id = chan.ring_segment();
         proc.fd_op_done(fd as u64, chan);
         // `gpu-blob-<ctx>-<slot>` names the context's blob by identity; a
         // bare `gpu` falls back to the fd's last allocation.
         let id = if class == Class::Gpu {
             match port::attach::gpu_blob_class(&class_name) {
-                Some((ctx, slot)) => port::devgpu::blob_segment(ctx, slot).or(chan_id),
+                Some((ctx, slot)) if blob_fd_ctx == Some(ctx) => {
+                    port::devgpu::blob_segment(ctx, slot)
+                }
+                Some(_) => None,
                 None => chan_id,
             }
         } else {
