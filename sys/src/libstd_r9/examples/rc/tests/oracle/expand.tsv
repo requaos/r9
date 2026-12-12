@@ -1,0 +1,39 @@
+# The rc expansion/glob oracle table — 11-09.
+#
+# Four tab-separated fields, the same shape as lex.tsv and parse.tsv so
+# run.sh reads it:
+#   script   the input, with \n \t \\ and \0ddd escapes (run.sh's printf %b)
+#   witness  a short note for a reader; run.sh does not read it
+#   stdout   the bytes plan9port's rc -c prints, pasted from a run, or -
+#            (EMPTY is the empty output; a tab-separated empty field does
+#            not survive sh's IFS splitting)
+#   exit     its Unix exit status, or nonzero (a rejection), or -
+#
+# These rows are plan9port's, not rc's own $status: a row whose expansion
+# errors records only the failure (its error text differs and its status
+# is a Unix code).  Here documents are host-checked through 11-09's mock
+# only; the live << leg is 11-12's suite-gate ramfs stage (Pitfall 8).
+#
+# plan9port's $pid names the glob rows' private /tmp directories; $pid is
+# also the donor's variable, so the rows do not assert a host-only name.
+#
+# script	witness	stdout	exit
+x=(a b c); echo $#x $x(2) $x(2-) $"x\n	count, subscript, join	3 b b c a b c\n	0
+y=`{echo p q}; echo $#y\n	a backquote splits and counts	2\n	0
+x=(a b c); echo $x(2-3)\n	an inclusive range	b c\n	0
+x=(a b c); echo $x(2-)\n	an open range	b c\n	0
+x=(a b c); echo $x(9) end\n	an out-of-range range drops	end\n	0
+x=(a b c); echo $x(0) end\n	the donor's n<1 rule drops	end\n	0
+x=(a b c); i=2; echo $x($i)\n	a range word is expanded first	b\n	0
+x=(a b); echo $x^c\n	one right element distributes	ac bc\n	0
+x=(a b); y=(1 2); echo $x^$y\n	equal lists pair	a1 b2\n	0
+x=(); echo a^$x\n	a null side is an error	-	nonzero
+x=(a b c); y=(1 2); echo $x^$y\n	mismatched lengths are an error	-	nonzero
+x=(); echo $"x\n	a zero-component join is one empty word	\n	0
+x=(a '' b); echo $"x\n	a join keeps empty components' spaces	a  b\n	0
+*=(a b); x=(c d); echo $#1 $#3 $#x\n	$#n is 1/0; $#name counts	1 0 2\n	0
+*=(a b); echo $1 $3 end\n	$n is $*(n) or empty	a end\n	0
+d=/tmp/rc-expand-$pid; mkdir -p $d; cd $d; touch b a .dot; echo *; cd /; rm -rf $d\n	a glob matches a dotfile but not . or .., sorted	.dot a b\n	0
+echo no*match\n	no match keeps the pattern literal	no*match\n	0
+echo '$x' '*'\n	a quoted dollar and star are data	$x *\n	0
+d=/tmp/rc-class-$pid; mkdir -p $d; cd $d; touch aa ab ba; echo [a]a; echo ?b; cd /; rm -rf $d\n	a class and ? match one rune	aa\nab\n	0

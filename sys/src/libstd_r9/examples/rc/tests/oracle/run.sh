@@ -1,6 +1,6 @@
 #!/bin/sh
-# The plan9port oracle for rc's tables — 11-07 (the lexer, D-10) and
-# 11-08 (the grammar).
+# The plan9port oracle for rc's tables — 11-07 (the lexer, D-10),
+# 11-08 (the grammar) and 11-09 (expansion and globbing).
 #
 # For every row of every *.tsv beside this script whose stdout column is
 # not "-", this runs
