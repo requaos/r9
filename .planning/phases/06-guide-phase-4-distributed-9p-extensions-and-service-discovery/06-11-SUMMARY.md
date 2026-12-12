@@ -38,6 +38,16 @@ This is the **Owner Stop 2** pause required by the plan
 opens read-only and reads `# gen=N` plus the healthy ids;
 `#m/ctl health <id> up|down` performs the transition.
 
+### Transport rebind seam
+
+`Mnt::rebind(io_r, io_w)` swaps both transport halves under a live
+session while keeping every fid, tag and negotiated field; it refuses
+while a reader/writer is active and closes the old halves.  The host pin
+negotiates, attaches, walks and reads a file, swaps the transport, and
+reads/clunks the same fid through the new half.  The sealed
+Noise+`Treclaim` replay and `Tstream` resume are the remaining rebind
+steps.
+
 ### Ring (`DIST-08`, D-12)
 
 `06-11-RING-DESIGN.md` fixes the 4 KiB header, SQ/CQ 64-byte
@@ -54,8 +64,8 @@ the arena.
 |---|---|
 | `cargo test -p port --test union_test` | **8/8** |
 | `cargo test -p port --test mnt_ring_test` | **5/5** |
-| `cargo xtask test` | 2,089 passed, 0 failed, 4 ignored (twice) |
-| `cargo xtask test-9p` | 32 legs / 414 tests (twice) |
+| `cargo xtask test` | 2,188 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` | 32 legs / 414 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | fixed two-VM aarch64 gate (TCG) | **PASS** |
@@ -67,9 +77,12 @@ the arena.
 - **Live ring node:** `/dev/mnt/<conn>/ring` over
   `segattach(SG_SHARED, …)` needs the arch `SharedSegment` mapping
   exposed to the `#M` node; the design and safe ring protocol are ready.
-- **Transport rebind/roaming:** `Mnt` session swap keyed by `NodeId`,
-  `Treclaim` handle replay, `Tstream` 4 KiB resume, and the
-  authenticated UDP `MeshRouteHeader` endpoint update.
+- **Transport rebind/roaming:** the plain `Mnt::rebind` seam is in (it
+  swaps both halves and preserves every open fid; host pin).  The sealed
+  session swap keyed by `NodeId`, the `Treclaim` token replay (the client
+  still needs the per-handle/`EXT_CAP_TOKEN` handoff), `Tstream` 4 KiB
+  resume, and the authenticated UDP `MeshRouteHeader` endpoint update
+  remain.
 - **Two-CPU semantics gate:** `-smp 2` compound/stream/lease/union/
   soft-mount/link-drop/rebind/ring gate, then `06-OWNER-STOP-2` sign-off.
 - **Union integration:** the coordinator is host-pinned; wiring it into
