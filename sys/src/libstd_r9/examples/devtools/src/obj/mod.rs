@@ -1,5 +1,5 @@
-//! Object files: the two formats r9 reads — native ELF64 and classic
-//! Plan 9 `a.out` — behind one view of symbols and sizes.
+//! Object files: ELF32/ELF64 and classic Plan 9 `a.out` behind one view
+//! of symbols and sizes.
 
 pub mod aout;
 pub mod ar;
@@ -45,6 +45,7 @@ impl Sizes {
 /// What a binary is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    Elf32,
     Elf64,
     Aout,
 }
@@ -52,6 +53,7 @@ pub enum Format {
 impl Format {
     pub fn name(self) -> &'static str {
         match self {
+            Format::Elf32 => "ELF32",
             Format::Elf64 => "ELF64",
             Format::Aout => "Plan 9 a.out",
         }
@@ -73,13 +75,14 @@ impl Object {
         } else if aout::is_aout(bytes) {
             Ok(Object::Aout(aout::Aout::parse(bytes)?))
         } else {
-            Err("not an ELF64 or Plan 9 a.out".to_string())
+            Err("not an ELF or Plan 9 a.out".to_string())
         }
     }
 
     pub fn format(&self) -> Format {
         match self {
-            Object::Elf(_) => Format::Elf64,
+            Object::Elf(e) if e.is_64 => Format::Elf64,
+            Object::Elf(_) => Format::Elf32,
             Object::Aout(_) => Format::Aout,
         }
     }

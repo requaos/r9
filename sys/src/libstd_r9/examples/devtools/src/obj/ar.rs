@@ -5,6 +5,8 @@
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use object::read::archive::ArchiveFile;
+
 use crate::obj::Object;
 
 pub const ARMAG: &[u8; 8] = b"!<arch>\n";
@@ -38,42 +40,26 @@ fn field(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_string()
 }
 
-fn parse_number(text: &str) -> u64 {
-    text.trim().parse().unwrap_or(0)
-}
-
 impl Archive {
+    /// Parse with `object`: GNU/BSD long names and thin archives included.
     pub fn parse(bytes: &[u8]) -> Result<Archive, String> {
-        if bytes.len() < 8 || &bytes[..8] != ARMAG {
-            return Err("not an archive".to_string());
-        }
-        let mut at = 8;
+        let file = ArchiveFile::parse(bytes).map_err(|e| e.to_string())?;
         let mut members = Vec::new();
-        while at + HDR <= bytes.len() {
-            let h = &bytes[at..at + HDR];
-            if &h[58..60] != b"`\n" {
-                return Err(format!("bad archive header at {at}"));
-            }
-            let name = field(&h[0..16]).trim_end_matches('/').to_string();
-            if name.is_empty() {
-                at += HDR;
+        for member in file.members() {
+            let member = member.map_err(|e| e.to_string())?;
+            let name = String::from_utf8_lossy(member.name()).trim_end_matches('/').to_string();
+            if name.is_empty() || name == SYMDEF {
                 continue;
             }
-            let size = parse_number(&field(&h[48..58])) as usize;
-            let start = at + HDR;
-            let end = start.checked_add(size).ok_or("archive member size overflow")?;
-            if end > bytes.len() {
-                return Err(format!("archive member {name} reaches past the file"));
-            }
+            let data = member.data(bytes).map_err(|e| e.to_string())?.to_vec();
             members.push(Member {
                 name,
-                date: parse_number(&field(&h[16..28])),
-                uid: parse_number(&field(&h[28..34])) as u32,
-                gid: parse_number(&field(&h[34..40])) as u32,
-                mode: u32::from_str_radix(field(&h[40..48]).as_str(), 8).unwrap_or(0o644),
-                data: bytes[start..end].to_vec(),
+                date: member.date().unwrap_or(0),
+                uid: member.uid().unwrap_or(0) as u32,
+                gid: member.gid().unwrap_or(0) as u32,
+                mode: member.mode().map(|mode| mode as u32).unwrap_or(0o644),
+                data,
             });
-            at = end + (size & 1);
         }
         Ok(Archive { members })
     }
@@ -184,15 +170,40 @@ fn write_field(dst: &mut [u8], text: &str) {
     }
 }
 
+fn member_data<'a>(bytes: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
+    if bytes.len() < 8 || &bytes[..8] != ARMAG {
+        return None;
+    }
+    let mut at = 8;
+    while at + HDR <= bytes.len() {
+        let header = &bytes[at..at + HDR];
+        if &header[58..60] != b"`\n" {
+            return None;
+        }
+        let name = field(&header[0..16]);
+        let name = name.trim_end_matches('/');
+        let size: usize = field(&header[48..58]).parse().ok()?;
+        let start = at + HDR;
+        let end = start.checked_add(size)?;
+        if end > bytes.len() {
+            return None;
+        }
+        if name == wanted {
+            return Some(&bytes[start..end]);
+        }
+        at = end + (size & 1);
+    }
+    None
+}
+
 /// The `__.SYMDEF` entries of an archive.
+///
+/// `object` treats the BSD symbol table as special and hides it, and
+/// Plan 9's table is not the BSD layout, so the one member is read here.
 pub fn symdef(bytes: &[u8]) -> Vec<(char, u64, String)> {
-    let Ok(archive) = Archive::parse(bytes) else {
+    let Some(data) = member_data(bytes, SYMDEF) else {
         return Vec::new();
     };
-    let Some(member) = archive.members.iter().find(|m| m.name == SYMDEF) else {
-        return Vec::new();
-    };
-    let data = &member.data;
     let mut out = Vec::new();
     let mut at = 0;
     while at + 5 < data.len() {

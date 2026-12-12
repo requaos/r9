@@ -1,9 +1,13 @@
-//! The ELF64 reader and the structural stripper: r9's symbol-carrying
-//! static executables, read the way `nm`, `size`, `strip` and the
-//! symbolic debuggers need them.
+//! ELF reading through the `object` crate: ELF32 and ELF64, static or
+//! dynamic, with `.symtab` or `.dynsym`.  The structural stripper stays
+//! local and writes ELF64 images the way r9 lays them out.
+
+use object::read::elf::{
+    ElfFile, ElfFile32, ElfFile64, FileHeader, ProgramHeader, SectionHeader, Sym,
+};
 
 use crate::obj::{Sizes, Symbol};
-use crate::util::{le16, le32, le64};
+use crate::util::{le32, le64};
 
 /// The image's first four bytes.
 pub const MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -25,14 +29,16 @@ const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
-const SHN_UNDEF: u16 = 0;
-const SHN_ABS: u16 = 0xfff1;
-const SHN_COMMON: u16 = 0xfff2;
+const SHN_UNDEF: u32 = 0;
+const SHN_ABS: u32 = 0xfff1;
+const SHN_COMMON: u32 = 0xfff2;
 
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+const STT_SECTION: u8 = 3;
+const STT_FILE: u8 = 4;
 
-/// One section header.
+/// One section header, with 32- and 64-bit fields widened.
 #[derive(Clone, Debug)]
 pub struct Section {
     pub name: String,
@@ -47,12 +53,24 @@ pub struct Section {
     pub entsize: u64,
 }
 
-/// A parsed ELF64.
+/// One program header, widened the same way.
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub kind: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+}
+
+/// A parsed ELF.
 #[derive(Clone, Debug)]
 pub struct Elf {
     pub bytes: Vec<u8>,
     pub machine: u16,
     pub entry: u64,
+    pub is_64: bool,
     pub phoff: u64,
     pub phentsize: u16,
     pub phnum: u16,
@@ -61,160 +79,50 @@ pub struct Elf {
     pub shnum: u16,
     pub shstrndx: u16,
     pub sections: Vec<Section>,
-}
-
-fn cstr(bytes: &[u8], at: usize) -> String {
-    let end = bytes[at..].iter().position(|&b| b == 0).map_or(bytes.len(), |n| at + n);
-    String::from_utf8_lossy(&bytes[at..end]).into_owned()
+    pub segments: Vec<Segment>,
 }
 
 impl Elf {
     pub fn parse(bytes: &[u8]) -> Result<Elf, String> {
-        if bytes.len() < EHDR_SIZE {
-            return Err("short ELF64 header".to_string());
+        if bytes.len() < 8 || bytes[..4] != MAGIC {
+            return Err("not an ELF file".to_string());
         }
-        if bytes[..4] != MAGIC || bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 {
-            return Err("not a little-endian ELF64".to_string());
+        if bytes[5] != 1 {
+            return Err("not a little-endian ELF".to_string());
         }
-        let machine = le16(bytes, 18);
-        let entry = le64(bytes, 24);
-        let phoff = le64(bytes, 32);
-        let shoff = le64(bytes, 40);
-        let phentsize = le16(bytes, 54);
-        let phnum = le16(bytes, 56);
-        let shentsize = le16(bytes, 58);
-        let shnum = le16(bytes, 60);
-        let shstrndx = le16(bytes, 62);
-        let mut sections = Vec::new();
-        if shoff != 0 && shnum != 0 {
-            if shentsize as usize != SHDR_SIZE {
-                return Err("unsupported section header size".to_string());
+        match bytes[4] {
+            2 => {
+                let file: ElfFile64<'_> = ElfFile64::parse(bytes).map_err(|e| e.to_string())?;
+                from_file(&file)
             }
-            let table_end = shoff as usize + shnum as usize * SHDR_SIZE;
-            if table_end > bytes.len() {
-                return Err("section table outside the file".to_string());
+            1 => {
+                let file: ElfFile32<'_> = ElfFile32::parse(bytes).map_err(|e| e.to_string())?;
+                from_file(&file)
             }
-            for i in 0..shnum as usize {
-                let at = shoff as usize + i * SHDR_SIZE;
-                sections.push(Section {
-                    name: String::new(),
-                    kind: le32(bytes, at + 4),
-                    flags: le64(bytes, at + 8),
-                    addr: le64(bytes, at + 16),
-                    offset: le64(bytes, at + 24),
-                    size: le64(bytes, at + 32),
-                    link: le32(bytes, at + 40),
-                    info: le32(bytes, at + 44),
-                    addralign: le64(bytes, at + 48),
-                    entsize: le64(bytes, at + 56),
-                });
-            }
-            let names_at = sections.get(shstrndx as usize).map(|s| s.offset as usize);
-            if let Some(names_at) = names_at
-                && names_at < bytes.len()
-            {
-                for (index, section) in sections.iter_mut().enumerate() {
-                    let at = shoff as usize + index * SHDR_SIZE;
-                    let name_at = le32(bytes, at) as usize;
-                    if names_at + name_at < bytes.len() {
-                        section.name = cstr(bytes, names_at + name_at);
-                    }
-                }
-            }
+            _ => Err("not an ELF32 or ELF64".to_string()),
         }
-        Ok(Elf {
-            bytes: bytes.to_vec(),
-            machine,
-            entry,
-            phoff,
-            phentsize,
-            phnum,
-            shoff,
-            shentsize,
-            shnum,
-            shstrndx,
-            sections,
-        })
     }
 
     pub fn is_static_executable(&self) -> bool {
-        le16(&self.bytes, 16) == 2
+        self.bytes.get(16..18) == Some(&[2, 0])
     }
 
     /// The symbol table entries: `.symtab`, and `.dynsym` when it is the
     /// only one.  A section table of zero entries has none.
     pub fn symbols(&self) -> Vec<Symbol> {
-        let table = self
-            .sections
-            .iter()
-            .position(|s| s.kind == SHT_SYMTAB)
-            .or_else(|| self.sections.iter().position(|s| s.kind == SHT_DYNSYM));
-        let Some(index) = table else {
-            return Vec::new();
-        };
-        let symtab = self.sections[index].clone();
-        let Some(strtab) = self.sections.get(symtab.link as usize) else {
-            return Vec::new();
-        };
-        if symtab.entsize == 0 || symtab.offset as usize >= self.bytes.len() {
-            return Vec::new();
-        }
-        let entsize = symtab.entsize as usize;
-        let count = symtab.size as usize / entsize;
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = symtab.offset as usize + i * entsize;
-            if at + 24 > self.bytes.len() {
-                break;
-            }
-            let name_at = le32(&self.bytes, at) as usize;
-            let info = self.bytes[at + 4];
-            let shndx = le16(&self.bytes, at + 6);
-            let value = le64(&self.bytes, at + 8);
-            let size = le64(&self.bytes, at + 16);
-            if name_at == 0 || strtab.offset as usize + name_at >= self.bytes.len() {
-                continue;
-            }
-            let name = cstr(&self.bytes, strtab.offset as usize + name_at);
-            if name.is_empty() {
-                continue;
-            }
-            let bind = info >> 4;
-            let typ = info & 0xf;
-            let global = bind == STB_GLOBAL || bind == STB_WEAK;
-            if typ == 3 || typ == 4 {
-                // STT_SECTION and STT_FILE carry no printable name.
-                continue;
-            }
-            let kind = self.letter(shndx, global);
-            out.push(Symbol { name, value, size, kind, global });
-        }
-        out
-    }
-
-    fn letter(&self, shndx: u16, global: bool) -> char {
-        let base = if shndx == SHN_UNDEF {
-            'U'
-        } else if shndx == SHN_ABS {
-            'A'
-        } else if shndx == SHN_COMMON {
-            'C'
-        } else if let Some(section) = self.sections.get(shndx as usize) {
-            if section.kind == SHT_NOBITS && section.flags & SHF_WRITE != 0 {
-                'B'
-            } else if section.flags & SHF_EXECINSTR != 0 {
-                'T'
-            } else if section.flags & SHF_WRITE != 0 {
-                'D'
-            } else if section.flags & SHF_ALLOC != 0 {
-                'R'
-            } else {
-                'N'
+        if self.is_64 {
+            let file: Result<ElfFile64<'_>, _> = ElfFile64::parse(self.bytes.as_slice());
+            match file {
+                Ok(file) => collect_symbols(&file, &self.sections),
+                Err(_) => Vec::new(),
             }
         } else {
-            '?'
-        };
-        if global { base } else { base.to_ascii_lowercase() }
+            let file: Result<ElfFile32<'_>, _> = ElfFile32::parse(self.bytes.as_slice());
+            match file {
+                Ok(file) => collect_symbols(&file, &self.sections),
+                Err(_) => Vec::new(),
+            }
+        }
     }
 
     pub fn sizes(&self) -> Sizes {
@@ -237,24 +145,17 @@ impl Elf {
             }
         }
         let mut sizes = Sizes::default();
-        for i in 0..self.phnum as usize {
-            let at = self.phoff as usize + i * self.phentsize as usize;
-            if at + PHDR_SIZE > self.bytes.len() {
-                break;
-            }
-            if le32(&self.bytes, at) != PT_LOAD {
+        for segment in &self.segments {
+            if segment.kind != PT_LOAD {
                 continue;
             }
-            let flags = le32(&self.bytes, at + 4);
-            let filesz = le64(&self.bytes, at + 32);
-            let memsz = le64(&self.bytes, at + 40);
-            if flags & PF_W != 0 {
-                sizes.data += filesz;
-                sizes.bss += memsz.saturating_sub(filesz);
+            if segment.flags & PF_W != 0 {
+                sizes.data += segment.filesz;
+                sizes.bss += segment.memsz.saturating_sub(segment.filesz);
             } else {
-                sizes.text += filesz;
-                if flags & PF_X == 0 && memsz > filesz {
-                    sizes.bss += memsz - filesz;
+                sizes.text += segment.filesz;
+                if segment.flags & PF_X == 0 && segment.memsz > segment.filesz {
+                    sizes.bss += segment.memsz - segment.filesz;
                 }
             }
         }
@@ -267,20 +168,12 @@ impl Elf {
 
     /// The loadable segment holding `addr`, with its file offset.
     pub fn segment_for(&self, addr: u64) -> Option<(u64, u64)> {
-        for i in 0..self.phnum as usize {
-            let at = self.phoff as usize + i * self.phentsize as usize;
-            if at + PHDR_SIZE > self.bytes.len() {
-                break;
-            }
-            if le32(&self.bytes, at) != PT_LOAD {
+        for segment in &self.segments {
+            if segment.kind != PT_LOAD {
                 continue;
             }
-            let vaddr = le64(&self.bytes, at + 16);
-            let filesz = le64(&self.bytes, at + 32);
-            let memsz = le64(&self.bytes, at + 40);
-            if addr >= vaddr && addr < vaddr + memsz {
-                let off = le64(&self.bytes, at + 8);
-                return Some((off, filesz));
+            if addr >= segment.vaddr && addr < segment.vaddr + segment.memsz {
+                return Some((segment.offset, segment.filesz));
             }
         }
         None
@@ -288,10 +181,31 @@ impl Elf {
 
     /// A new image without its symbol tables; loadable bytes unchanged.
     pub fn stripped(&self) -> Result<Vec<u8>, String> {
-        if !self.symbols().is_empty() {
-            return self.rewrite_without_symbols();
+        if self.symbols().is_empty() {
+            return Ok(self.bytes.clone());
         }
-        Ok(self.bytes.clone())
+        if self.is_64 { self.rewrite_without_symbols() } else { self.retag_symbol_sections() }
+    }
+
+    /// ELF32: leave the layout alone and turn the symbol sections into
+    /// null sections, which every reader already skips.
+    fn retag_symbol_sections(&self) -> Result<Vec<u8>, String> {
+        let mut out = self.bytes.clone();
+        let step = self.shentsize as usize;
+        if step < 8 {
+            return Err("unsupported section header size".to_string());
+        }
+        for (index, section) in self.sections.iter().enumerate() {
+            if section.kind != SHT_SYMTAB && section.kind != SHT_DYNSYM {
+                continue;
+            }
+            let at = self.shoff as usize + index * step;
+            if at + 8 > out.len() {
+                return Err("section table outside the file".to_string());
+            }
+            write_u32(&mut out, at + 4, SHT_NULL);
+        }
+        Ok(out)
     }
 
     fn rewrite_without_symbols(&self) -> Result<Vec<u8>, String> {
@@ -491,6 +405,129 @@ impl Elf {
         write_u16(&mut out, 62, shstr_index as u16);
         Ok(out)
     }
+}
+
+fn from_file<'data, H>(file: &ElfFile<'data, H>) -> Result<Elf, String>
+where
+    H: FileHeader,
+{
+    let header = file.elf_header();
+    let endian = header.endian().map_err(|e| e.to_string())?;
+    let table = file.elf_section_table();
+    let mut sections = Vec::with_capacity(table.len());
+    for (_index, section) in table.enumerate() {
+        let name = table
+            .section_name(endian, section)
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .unwrap_or_default();
+        sections.push(Section {
+            name,
+            kind: section.sh_type(endian),
+            flags: section.sh_flags(endian).into(),
+            addr: section.sh_addr(endian).into(),
+            offset: section.sh_offset(endian).into(),
+            size: section.sh_size(endian).into(),
+            link: section.sh_link(endian),
+            info: section.sh_info(endian),
+            addralign: section.sh_addralign(endian).into(),
+            entsize: section.sh_entsize(endian).into(),
+        });
+    }
+    let mut segments = Vec::with_capacity(file.elf_program_headers().len());
+    for segment in file.elf_program_headers() {
+        segments.push(Segment {
+            kind: segment.p_type(endian),
+            flags: segment.p_flags(endian),
+            offset: segment.p_offset(endian).into(),
+            vaddr: segment.p_vaddr(endian).into(),
+            filesz: segment.p_filesz(endian).into(),
+            memsz: segment.p_memsz(endian).into(),
+        });
+    }
+    Ok(Elf {
+        bytes: file.data().to_vec(),
+        machine: header.e_machine(endian),
+        entry: header.e_entry(endian).into(),
+        is_64: header.is_type_64(),
+        phoff: header.e_phoff(endian).into(),
+        phentsize: header.e_phentsize(endian),
+        phnum: header.e_phnum(endian),
+        shoff: header.e_shoff(endian).into(),
+        shentsize: header.e_shentsize(endian),
+        shnum: header.e_shnum(endian),
+        shstrndx: header.e_shstrndx(endian),
+        sections,
+        segments,
+    })
+}
+
+fn collect_symbols<'data, H>(file: &ElfFile<'data, H>, sections: &[Section]) -> Vec<Symbol>
+where
+    H: FileHeader,
+{
+    let Ok(endian) = file.elf_header().endian() else {
+        return Vec::new();
+    };
+    let table = file.elf_symbol_table();
+    let table = if table.is_empty() { file.elf_dynamic_symbol_table() } else { table };
+    let strings = table.strings();
+    let mut out = Vec::with_capacity(table.len());
+    for (index, symbol) in table.enumerate() {
+        if index.0 == 0 {
+            continue;
+        }
+        let name = match symbol.name(endian, strings) {
+            Ok(name) => String::from_utf8_lossy(name).into_owned(),
+            Err(_) => continue,
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let typ = symbol.st_type();
+        if typ == STT_SECTION || typ == STT_FILE {
+            continue;
+        }
+        let bind = symbol.st_bind();
+        let global = bind == STB_GLOBAL || bind == STB_WEAK;
+        let shndx = if symbol.st_shndx(endian) == object::elf::SHN_XINDEX {
+            table.shndx(endian, index).unwrap_or(0)
+        } else {
+            symbol.st_shndx(endian) as u32
+        };
+        out.push(Symbol {
+            name,
+            value: symbol.st_value(endian).into(),
+            size: symbol.st_size(endian).into(),
+            kind: letter(sections, shndx, global),
+            global,
+        });
+    }
+    out
+}
+
+fn letter(sections: &[Section], shndx: u32, global: bool) -> char {
+    let base = if shndx == SHN_UNDEF {
+        'U'
+    } else if shndx == SHN_ABS {
+        'A'
+    } else if shndx == SHN_COMMON {
+        'C'
+    } else if let Some(section) = sections.get(shndx as usize) {
+        if section.kind == SHT_NOBITS && section.flags & SHF_WRITE != 0 {
+            'B'
+        } else if section.flags & SHF_EXECINSTR != 0 {
+            'T'
+        } else if section.flags & SHF_WRITE != 0 {
+            'D'
+        } else if section.flags & SHF_ALLOC != 0 {
+            'R'
+        } else {
+            'N'
+        }
+    } else {
+        '?'
+    };
+    if global { base } else { base.to_ascii_lowercase() }
 }
 
 fn align8(value: u64) -> u64 {

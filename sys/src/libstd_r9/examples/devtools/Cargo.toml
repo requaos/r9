@@ -9,6 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "archive"] }
 r9-9p = { path = "../r9-9p" }
 
 [profile.dev]
