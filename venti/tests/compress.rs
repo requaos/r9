@@ -121,6 +121,12 @@ fn a_short_destination_is_refused_and_the_original_size_is_bounded() {
         codec.decompress(&compressed[..stored], 4096, &mut back[..4095]),
         Err(CompressError::BufferTooSmall)
     );
+    let mut small = [0u8; 100];
+    assert_eq!(
+        codec.decompress(&compressed[..stored], 100, &mut small),
+        Err(CompressError::Corrupt),
+        "a frame that wants more than original_size is refused, never truncated"
+    );
 }
 
 #[test]
