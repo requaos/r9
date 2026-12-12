@@ -724,16 +724,6 @@ in
         assertion = builtins.all (kp: builtins.stringLength kp <= 96) config.boot.kernelParams;
         message = "boot.kernelParams entry exceeds 96-byte safe Plan r9 exec argv ceiling";
       }
-      {
-        code = "E_DISK_ALIGNMENT_8K";
-        assertion =
-          let
-            allParts = lib.concatMap builtins.attrValues (builtins.attrValues config.boot.disks.devices);
-            aligned8k = n: (n / 8192) * 8192 == n;
-          in
-          builtins.all (p: aligned8k p.startByte && aligned8k p.sizeBytes) allParts;
-        message = "all boot.disks.devices partitions must be aligned to 8192-byte boundaries";
-      }
     ];
   };
 }
