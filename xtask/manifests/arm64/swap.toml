@@ -152,10 +152,13 @@ source = "harvey"
 from = "arm64/bin/7l"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's awk replaced by coreutils (`hawk` is
+# its image alias).
 [[file]]
 path = "/arm64/bin/hawk"
-source = "harvey"
-from = "arm64/bin/awk"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/awk"
 mode = "0755"
 
 [[file]]
@@ -370,10 +373,13 @@ source = "harvey"
 from = "arm64/bin/sed"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's seq/sort replaced by coreutils under
+# the image's h-prefixed names (their aliases).
 [[file]]
 path = "/arm64/bin/hseq"
-source = "harvey"
-from = "arm64/bin/seq"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/seq"
 mode = "0755"
 
 [[file]]
@@ -390,8 +396,9 @@ mode = "0755"
 
 [[file]]
 path = "/arm64/bin/hsort"
-source = "harvey"
-from = "arm64/bin/sort"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/sort"
 mode = "0755"
 
 [[file]]
@@ -538,10 +545,12 @@ source = "harvey"
 from = "build/aarch64/out/netblast"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by coreutils.
 [[file]]
 path = "/arm64/bin/ps"
-source = "harvey"
-from = "arm64/bin/ps"
+source = "rust"
+from = "target/std/aarch64/coreutils.elf"
+replaces = "arm64/bin/ps"
 mode = "0755"
 
 [[file]]
@@ -611,10 +620,12 @@ source = "harvey"
 from = "arm64/bin/test"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's wc replaced by the Rust one.
 [[file]]
 path = "/arm64/bin/wc"
-source = "harvey"
-from = "arm64/bin/wc"
+source = "rust"
+from = "target/std/aarch64/wc.elf"
+replaces = "arm64/bin/wc"
 mode = "0755"
 
 [[file]]

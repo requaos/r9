@@ -56,10 +56,13 @@ from = "target/std/x86_64/echo.elf"
 replaces = "amd64/bin/echo"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's wc replaced by the Rust one (the chain's
+# port), and its stats command by coreutils' ps below.
 [[file]]
 path = "/amd64/bin/wc"
-source = "harvey"
-from = "amd64/bin/wc"
+source = "rust"
+from = "target/std/x86_64/wc.elf"
+replaces = "amd64/bin/wc"
 mode = "0755"
 
 # Plan 11-04 (CLI-06): Harvey's ls replaced by the Rust one — the first
@@ -71,10 +74,12 @@ from = "target/std/x86_64/ls.elf"
 replaces = "amd64/bin/ls"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by the coreutils one.
 [[file]]
 path = "/amd64/bin/ps"
-source = "harvey"
-from = "amd64/bin/ps"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/ps"
 mode = "0755"
 
 [[file]]

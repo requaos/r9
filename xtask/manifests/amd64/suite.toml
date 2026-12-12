@@ -115,10 +115,13 @@ source = "rust"
 from = "target/std/x86_64/mount.elf"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ps replaced by the coreutils multi-call
+# binary; argv[0] is `ps`, so the tool it runs is ps.
 [[file]]
 path = "/amd64/bin/ps"
-source = "harvey"
-from = "amd64/bin/ps"
+source = "rust"
+from = "target/std/x86_64/coreutils.elf"
+replaces = "amd64/bin/ps"
 mode = "0755"
 
 # An r9-built program: the first written with ordinary std for r9 (Phase 9,
@@ -259,14 +262,15 @@ from = "target/std/x86_64/bigblock.elf"
 # test-user`), and the shell that gives it the process's own.  Built by
 # the same step as rhello.  It stands in for Harvey's wc — the Harvey tree
 # has a file at the path, so the entry names it in `replaces` (HARN-05) —
-# which this image never staged: the image gains a wc, and no gate's wc
-# changes (the images that use one stage Harvey's: net, smpstress,
-# services).
+# which this image never staged: the image gains a wc.  Phase 12
+# (RETIRE-02): smpstress now stages this one too (the last Harvey wc in
+# the core five); net and services still stage the tree's.
 [[file]]
 path = "/amd64/bin/wc"
 source = "rust"
 from = "target/std/x86_64/wc.elf"
 replaces = "amd64/bin/wc"
+mode = "0755"
 
 # Plan 09-18's leg (STD-K06): a raw program that looks at the image the
 # kernel made of it, an ELF64 — what its loads hold and permit — and, as
