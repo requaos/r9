@@ -1,0 +1,23 @@
+[package]
+name = "bind"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own: a std crate must never be a member of the
+# kernel's workspace, whose build and clippy sweeps compile every member
+# with the kernel's target spec (cargo xtask std builds this one).
+[workspace]
+
+[dependencies]
+# Plan 9's option letters (`ARGBEGIN`), the scanner the donor's
+# `ARGBEGIN{case 'a' …}` reads its command line with.
+r9-cmdlib = { path = "../cmdlib" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+# A shipped program is an ELF64 with its symbols and no DWARF (plan
+# 09-18): `cargo xtask symbolize` names a fault's pc by the symbols.
+debug = 0
+strip = "none"

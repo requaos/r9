@@ -49,6 +49,11 @@ pub const ECHO: &str = "echo";
 /// `USER_SHELLS` does not build it for the host.
 pub const LS: &str = "ls";
 
+/// The fourth leaf (plan 11-05): its shell answers the core's name-space
+/// trait with `std::os::r9::bind`, and exits through
+/// `std::os::r9::exit`, so `USER_SHELLS` does not build it for the host.
+pub const BIND: &str = "bind";
+
 /// The crates whose pure core the leg tests, one command each.
 pub const USER_CORES: &[&str] = &[
     "cmdlib",
@@ -57,6 +62,7 @@ pub const USER_CORES: &[&str] = &[
     CAT,
     ECHO,
     LS,
+    BIND,
     "r9-9p",
     "factotum",
     "domctl",
@@ -392,7 +398,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO, LS].contains(core),
+                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO, LS, BIND].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
@@ -412,6 +418,7 @@ mod tests {
                 CAT,
                 ECHO,
                 LS,
+                BIND,
                 "r9-9p",
                 "factotum",
                 "domctl",

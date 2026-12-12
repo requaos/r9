@@ -1,0 +1,161 @@
+== 11-05 RED — Task 1: the bind host pins before the core ==
+== 2026-12-12T06:59:57Z — nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/bind/Cargo.toml
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+     Locking 1 package to latest Rust 1.95.0-nightly compatible version
+   Compiling r9-cmdlib v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/cmdlib)
+   Compiling bind v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/bind)
+warning: unused import: `r9_cmdlib::OsArgParser`
+  --> src/lib.rs:31:5
+   |
+31 | use r9_cmdlib::OsArgParser;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `args`
+   --> src/lib.rs:105:30
+    |
+105 | pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Status {
+    |                              ^^^^ help: if this is intentional, prefix it with an underscore: `_args`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `sys`
+   --> src/lib.rs:105:49
+    |
+105 | pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Status {
+    |                                                 ^^^ help: if this is intentional, prefix it with an underscore: `_sys`
+
+warning: unused variable: `err`
+   --> src/lib.rs:105:62
+    |
+105 | pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Status {
+    |                                                              ^^^ help: if this is intentional, prefix it with an underscore: `_err`
+
+warning: function `usage` is never used
+  --> src/lib.rs:87:4
+   |
+87 | fn usage<E: Write>(err: &mut E) -> Status {
+   |    ^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `names` is never used
+  --> src/lib.rs:94:4
+   |
+94 | fn names<E: Write>(err: &mut E, prefix: &[u8], name: &OsStr, why: &str) {
+   |    ^^^^^
+
+warning: `bind` (lib test) generated 6 warnings (run `cargo fix --lib -p bind --tests` to apply 4 suggestions)
+    Finished `test` profile [optimized] target(s) in 1.07s
+     Running unittests src/lib.rs (sys/src/libstd_r9/examples/bind/target/debug/deps/bind-9395b69746af7bf0)
+
+running 13 tests
+test tests::a_missing_old_is_named_second ... FAILED
+test tests::both_names_are_named_when_both_are_there ... FAILED
+test tests::a_missing_new_is_named_first ... FAILED
+test tests::exactly_two_operands_are_required ... FAILED
+test tests::an_unknown_letter_is_the_usage ... FAILED
+test tests::clustered_letters_are_every_letter ... FAILED
+test tests::after_and_before_together_are_the_usage ... FAILED
+test tests::every_single_letter_is_its_flag ... FAILED
+test tests::the_usage_line_is_the_donors ... FAILED
+test tests::names_are_bytes_not_utf8 ... FAILED
+test tests::quiet_swallows_a_failure ... FAILED
+test tests::success_is_silent_and_empty ... FAILED
+test tests::the_operands_are_what_the_options_leave ... FAILED
+
+failures:
+
+---- tests::a_missing_old_is_named_second stdout ----
+
+thread 'tests::a_missing_old_is_named_second' (97879636) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::both_names_are_named_when_both_are_there stdout ----
+
+thread 'tests::both_names_are_named_when_both_are_there' (97879639) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::a_missing_new_is_named_first stdout ----
+
+thread 'tests::a_missing_new_is_named_first' (97879635) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::exactly_two_operands_are_required stdout ----
+
+thread 'tests::exactly_two_operands_are_required' (97879642) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::an_unknown_letter_is_the_usage stdout ----
+
+thread 'tests::an_unknown_letter_is_the_usage' (97879638) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::clustered_letters_are_every_letter stdout ----
+
+thread 'tests::clustered_letters_are_every_letter' (97879640) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::after_and_before_together_are_the_usage stdout ----
+
+thread 'tests::after_and_before_together_are_the_usage' (97879637) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::every_single_letter_is_its_flag stdout ----
+
+thread 'tests::every_single_letter_is_its_flag' (97879641) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::the_usage_line_is_the_donors stdout ----
+
+thread 'tests::the_usage_line_is_the_donors' (97879647) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::names_are_bytes_not_utf8 stdout ----
+
+thread 'tests::names_are_bytes_not_utf8' (97879643) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::quiet_swallows_a_failure stdout ----
+
+thread 'tests::quiet_swallows_a_failure' (97879644) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::success_is_silent_and_empty stdout ----
+
+thread 'tests::success_is_silent_and_empty' (97879645) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+---- tests::the_operands_are_what_the_options_leave stdout ----
+
+thread 'tests::the_operands_are_what_the_options_leave' (97879646) panicked at src/lib.rs:106:5:
+not implemented: the core is written after its pins fail (11-05 RED)
+
+
+failures:
+    tests::a_missing_new_is_named_first
+    tests::a_missing_old_is_named_second
+    tests::after_and_before_together_are_the_usage
+    tests::an_unknown_letter_is_the_usage
+    tests::both_names_are_named_when_both_are_there
+    tests::clustered_letters_are_every_letter
+    tests::every_single_letter_is_its_flag
+    tests::exactly_two_operands_are_required
+    tests::names_are_bytes_not_utf8
+    tests::quiet_swallows_a_failure
+    tests::success_is_silent_and_empty
+    tests::the_operands_are_what_the_options_leave
+    tests::the_usage_line_is_the_donors
+
+test result: FAILED. 0 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+== exit status: 101
