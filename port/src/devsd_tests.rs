@@ -39,6 +39,7 @@ const SECTOR: usize = 512;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
+const T_DISCARD: u32 = 11;
 /// 'F' in the qid path's controller field (devsd.c:57-60, 69-70).
 const F: u64 = (b'F' as u64) << 20;
 
@@ -63,6 +64,8 @@ thread_local! {
     /// them unless a test says otherwise (a device that negotiated FLUSH
     /// and not CONFIG_WCE).
     static FLUSH_UNITS: Cell<u8> = const { Cell::new(u8::MAX) };
+    /// Completions the mock device has retired.
+    static REAPED: Cell<u16> = const { Cell::new(0) };
 }
 
 fn mock_capacity(unit: usize) -> u64 {
@@ -74,6 +77,7 @@ fn mock_post(unit: usize, req: BlkReq, data: devsd::SdData<'_>) -> Result<()> {
         devsd::SdData::None => (unit, req, None, 0),
         devsd::SdData::Read { len } => (unit, req, None, len),
         devsd::SdData::Write(bytes) => (unit, req, Some(bytes.to_vec()), bytes.len() as u32),
+        devsd::SdData::Discard { sectors } => (unit, req, None, sectors),
     };
     let logged = (req.typ, req.sector, pending.3);
     PENDING.with(|p| {
@@ -104,10 +108,19 @@ fn mock_take(_unit: usize, out: &mut [u8]) -> Result<()> {
 
 /// The hook that would park the caller: here the device performs the
 /// request at once and reports the completion as the IRQ handler does.
+fn mock_queue_state(_unit: usize) -> (bool, u16) {
+    (PENDING.with(|p| p.borrow().is_some()), REAPED.with(Cell::get))
+}
+
+fn mock_poll(_unit: usize) -> Option<bool> {
+    None
+}
+
 fn mock_block() {
     let Some((unit, req, bytes, len)) = PENDING.with(|p| p.borrow_mut().take()) else {
         panic!("devsd parked with no request outstanding");
     };
+    REAPED.with(|r| r.set(r.get().wrapping_add(1)));
     let fail = FAIL_NEXT.with(|f| f.replace(false));
     if !fail {
         DISKS.with(|d| {
@@ -122,6 +135,11 @@ fn mock_block() {
                 None if req.typ == T_IN => {
                     assert!(at + len as usize <= disk.len(), "a read past the mock disk's end");
                     SLOT.with(|s| *s.borrow_mut() = disk[at..at + len as usize].to_vec());
+                }
+                None if req.typ == T_DISCARD => {
+                    let end = at + len as usize * SECTOR;
+                    assert!(end <= disk.len(), "a discard past the mock disk's end");
+                    disk[at..end].fill(0);
                 }
                 None => {}
             }
@@ -144,6 +162,7 @@ static PUBLISHED: Once = Once::new();
 
 fn fresh_disks() {
     DISKS.with(|d| *d.borrow_mut() = UNITS.iter().map(|&s| vec![0u8; s * SECTOR]).collect());
+    REAPED.with(|r| r.set(0));
 }
 
 /// Take devcons' seam lock — the eve gate reads the served user, which
@@ -169,6 +188,8 @@ fn mounted() -> MutexGuard<'static, ()> {
             post: mock_post,
             take: mock_take,
             flush_after_write: mock_flush,
+            queue_state: mock_queue_state,
+            poll: mock_poll,
         });
     });
     fresh_disks();
@@ -978,4 +999,59 @@ fn every_units_waiter_list_has_its_capacity_from_the_publication() {
         let capacity = devsd::waiter_capacity(unit).expect("the unit's transfer slot");
         assert!(capacity >= crate::MAX_WAITERS, "unit {unit}: {capacity}");
     }
+}
+
+// The authenticated Tier-2 seam over a raw #S partition: whole-block
+// read/write through the partition's extent, TRIM, and the channel/mode
+// refusals.
+#[test]
+fn swap_device_adapter_uses_the_partition_and_discards() {
+    let _g = mounted();
+    let root = devsd::attach(b"").unwrap();
+    let unit = devsd::walk(&root, b"sdF0").unwrap();
+    let data = devsd::walk(&unit, b"data").unwrap();
+    let open = devsd::open(&data, ORDWR).unwrap();
+    let dev = devsd::open_swap_device(&open).expect("a raw #S partition opens");
+    assert_eq!(dev.total_blocks(), 16, "64 KiB unit 0 is sixteen 4 KiB blocks");
+
+    let mut page = [0u8; 4096];
+    for (i, b) in page.iter_mut().enumerate() {
+        *b = (i as u8) ^ 0xA5;
+    }
+    dev.write_block(0, &page).expect("whole-block write");
+    let mut back = [0u8; 4096];
+    dev.read_block(0, &mut back).expect("whole-block read");
+    assert_eq!(back, page);
+
+    dev.discard_block(0).expect("discard");
+    let mut zero = [0xFFu8; 4096];
+    dev.read_block(0, &mut zero).expect("read after trim");
+    assert_eq!(zero, [0u8; 4096], "TRIM zeroes the mock medium");
+    assert!(dev.read_block(16, &mut back).is_err(), "past the partition end");
+
+    let read_only = devsd::open(&data, OREAD).unwrap();
+    assert_eq!(
+        devsd::open_swap_device(&read_only).err(),
+        Some("swap: #S partition must be open ORDWR")
+    );
+
+    let pipe = crate::dat::Chan::new(
+        crate::dat::DEV_PIPE,
+        crate::dat::Qid { path: 0, vers: 0, typ: crate::dat::QTFILE },
+        ORDWR,
+    );
+    assert_eq!(
+        devsd::open_swap_device(&pipe).err(),
+        Some(crate::swap::SWAP_BAD_CHANNEL_MSG)
+    );
+
+    let mesh = crate::dat::Chan::new(
+        crate::dat::DEV_MESH,
+        crate::dat::Qid { path: 0, vers: 0, typ: crate::dat::QTFILE },
+        ORDWR,
+    );
+    assert_eq!(
+        devsd::open_swap_device(&mesh).err(),
+        Some(crate::swap::SWAP_M_RING_MSG)
+    );
 }

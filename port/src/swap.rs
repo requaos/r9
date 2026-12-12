@@ -8,10 +8,11 @@
 //!   of the *uncompressed* page, in size-classed arenas of sixteen 4 KiB
 //!   frames taken anywhere in RAM.  `ZRAM_MAX_COMPRESSED_BYTES` is 3,580 so a
 //!   unit never exceeds a 3,584-byte slot with its checksum.
-//! - Tier 2 (`TIER_BLOCK_SWAP`): the seam for Phase 13's driver (D-02).  The
-//!   device is read out of the lock and called outside it, and nothing
-//!   implements it until then: `attach_block_device` is the only way in, and
-//!   `#c/swap`'s fd write answers "swap: no block device" while none is.
+//! - Tier 2 (`TIER_BLOCK_SWAP`): the legacy raw block seam and the
+//!   authenticated device of `swap_blk`.  A device is read out of the lock
+//!   and called outside it; `attach_block_device` / `attach_authenticated_swap`
+//!   are the ways in, and `#c/swap`'s fd write answers "swap: no block
+//!   device" while none is attached.
 //!
 //! Locks are the kernel's (`IrqSpinLock` at `LockRank::SwapStore`, D-19).  No
 //! lock of this module is held across a device call or a page's compression;
@@ -22,6 +23,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
@@ -30,9 +32,15 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use ds::lz4::{LZ4_HASH_ENTRIES, LZ4_PAGE_SIZE, compress_4k, decompress_4k};
 use ds::roaring::RoaringBitmap;
 
+use crate::framestore::Frames;
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::smp::LockRank;
-use crate::swapindex::{SwapHandle, TIER_BLOCK_SWAP, TIER_INLINE_FILL, TIER_ZRAM_ARENA};
+use crate::swap_blk::{
+    BLOCKS_PER_2M, BLOCK_2M_SIZE, FLAG_BLOCK_2M, SwapBlkError, SwapBlockDev, Tier2Stats, Tier2Swap,
+};
+use crate::swapindex::{
+    AnonKey, SwapEntry, SwapHandle, SwapIndex, TIER_BLOCK_SWAP, TIER_INLINE_FILL, TIER_ZRAM_ARENA,
+};
 
 /// Largest compressed unit (with its 4-byte CRC32C) that fits a slot: 3,584
 /// less the checksum (D-12).
@@ -82,9 +90,10 @@ pub struct ZramFrameOps {
     pub read_arena_slice: fn(arena_token: usize, offset: usize, dst: &mut [u8]),
 }
 
-/// The block tier's device, as copyable hooks (D-02): attached once by
-/// `#c/swap`'s fd write, read out of the lock, called outside it.  No lock of
-/// this module is ever held across a device call: a completion may sleep.
+/// The legacy raw block tier's device, as copyable hooks (D-02).  Host
+/// tests only: production attaches `swap_blk::SwapBlockDev`, whose units are
+/// encrypted and authenticated.  The device is read out of the lock and
+/// called outside it; no lock of this module is held across a device call.
 #[derive(Clone, Copy)]
 pub struct BlockSwapDevice {
     pub ctx: usize,
@@ -300,10 +309,38 @@ pub struct SwapStoreStats {
     pub zram_max_arenas: usize,
     /// Total page capacity of the zram pool (`max_ram_bytes / 4096`).
     pub zram_capacity_pages: usize,
-    /// Pages stored in Tier 2 block swap (0 while no device is attached).
+    /// Pages stored in the legacy raw block tier (0 while no raw device is attached).
     pub block_pages: usize,
-    /// Block tier capacity in 4 KiB pages (0 while no device is attached).
+    /// Total block-tier capacity in 4 KiB pages (legacy + authenticated).
     pub block_capacity_pages: usize,
+    /// Live authenticated Tier-2 4 KiB slots.
+    pub tier2_used: usize,
+    /// Authenticated Tier-2 capacity in 4 KiB slots.
+    pub tier2_cap: usize,
+    /// Pages written to the authenticated tier.
+    pub tier2_spills: u64,
+    /// Pages authenticated and decrypted from the authenticated tier.
+    pub tier2_faults: u64,
+    /// Authenticated frames refused by MAC or stale generation.
+    pub tier2_mac_errors: u64,
+    /// Blocks trimmed by the authenticated tier.
+    pub tier2_discards: u64,
+}
+
+impl SwapStoreStats {
+    /// The `#c/swap` Tier-2 status line.
+    pub fn tier2_status_line(&self) -> Vec<u8> {
+        alloc::format!(
+            "tier2: used={} cap={} spills={} faults={} mac_errors={} discards={}\n",
+            self.tier2_used,
+            self.tier2_cap,
+            self.tier2_spills,
+            self.tier2_faults,
+            self.tier2_mac_errors,
+            self.tier2_discards,
+        )
+        .into_bytes()
+    }
 }
 
 /// Tier 0 (inline repeated-u32 fill) + Tier 1 (frame-backed LZ4 size-class arenas).
@@ -532,6 +569,75 @@ impl Lz4ZramPool {
         Ok(())
     }
 
+    /// Compress the page at `src_pfn` into `dst` as a Tier-1 unit: LZ4 bytes
+    /// followed by the page's CRC32C.  Returns the unit's length.  Used by
+    /// the Tier-2 spill path, which stores the same unit shape on disk.
+    pub fn compress_unit(&self, src_pfn: usize, dst: &mut [u8; LZ4_PAGE_SIZE]) -> Result<usize, PagerError> {
+        let mut scratch = self.checkout_scratch();
+        let Lz4CoreScratch { dict, src_stage, dst_stage } = &mut *scratch;
+        (self.ops.read_phys_page)(src_pfn, src_stage);
+        let comp_len = compress_4k(src_stage, &mut dst_stage[..ZRAM_MAX_COMPRESSED_BYTES], dict)
+            .ok_or(PagerError::Incompressible)?;
+        let crc = crc32c(src_stage);
+        dst[..comp_len].copy_from_slice(&dst_stage[..comp_len]);
+        dst[comp_len..comp_len + 4].copy_from_slice(&crc.to_le_bytes());
+        Ok(comp_len + 4)
+    }
+
+    /// Decompress and CRC32C-verify one stored unit into `dst_pfn`.  The
+    /// destination frame is written only after both checks pass.
+    pub fn load_compressed_4k(&self, unit: &[u8], dst_pfn: usize) -> Result<(), PagerError> {
+        if unit.len() < 5 || unit.len() > ZRAM_MAX_COMPRESSED_BYTES + 4 {
+            return Err(PagerError::Corrupt);
+        }
+        let (compressed, crc_bytes) = unit.split_at(unit.len() - 4);
+        let mut scratch = self.checkout_scratch();
+        decompress_4k(compressed, &mut scratch.dst_stage).map_err(|_| PagerError::Corrupt)?;
+        let want_crc =
+            u32::from_le_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+        if crc32c(&scratch.dst_stage) != want_crc {
+            return Err(PagerError::Corrupt);
+        }
+        (self.ops.write_phys_page)(dst_pfn, &scratch.dst_stage);
+        Ok(())
+    }
+
+    /// Copy a Tier-1 unit's stored bytes (compressed payload + CRC) into
+    /// `dst` without freeing the slot.  Returns the unit's length.
+    pub fn copy_unit(&self, handle: SwapHandle, dst: &mut [u8; LZ4_PAGE_SIZE]) -> Result<usize, PagerError> {
+        if handle.tier() != TIER_ZRAM_ARENA {
+            return Err(PagerError::Corrupt);
+        }
+        let (class_idx, global_slot, exact_len) = Self::decode_arena_handle(handle);
+        if class_idx >= SIZE_CLASSES.len()
+            || exact_len > ZRAM_MAX_COMPRESSED_BYTES
+            || exact_len + 4 > SIZE_CLASSES[class_idx]
+        {
+            return Err(PagerError::Corrupt);
+        }
+        let (arena_token, byte_off) = {
+            let node = LockNode::new();
+            let cls = self.classes[class_idx].lock(&node);
+            let arena_idx = (global_slot / cls.slots_per_arena) as usize;
+            let local_slot = (global_slot % cls.slots_per_arena) as usize;
+            let desc = cls
+                .arenas
+                .get(arena_idx)
+                .and_then(Option::as_ref)
+                .ok_or(PagerError::Corrupt)?;
+            (desc.arena_token, local_slot * cls.slot_bytes)
+        };
+        (self.ops.read_arena_slice)(arena_token, byte_off, &mut dst[..exact_len + 4]);
+        Ok(exact_len + 4)
+    }
+
+    /// True once the compressed pool is at 90% of its page capacity; the
+    /// store then sends new cold pages straight to an attached Tier 2.
+    pub fn at_high_watermark(&self) -> bool {
+        let cap = self.max_arenas * (ARENA_BYTES / LZ4_PAGE_SIZE);
+        cap > 0 && self.zram_pages.load(Ordering::Relaxed) >= cap * 9 / 10
+    }
+
     /// Release a Tier 0 or Tier 1 handle; when the last slot of an arena frees,
     /// returns the entire 64 KiB arena's 16 frames to `PageAlloc` outside the
     /// class lock.
@@ -603,6 +709,12 @@ impl Lz4ZramPool {
 /// block swap driver exists (D-02, D-03).
 pub const NO_BLOCK_DEVICE_MSG: &str = "swap: no block device";
 
+/// `#c/swap`'s refusal for a channel that is not a raw block partition.
+pub const SWAP_BAD_CHANNEL_MSG: &str = "swap: backing channel must be raw #S or dedicated #M ring";
+
+/// The dedicated `#M` ring is Tier-2B and is not implemented this era.
+pub const SWAP_M_RING_MSG: &str = "swap: dedicated #M swap ring is not implemented";
+
 struct BlockSlotAllocator {
     total_pages: u32,
     live_pages: usize,
@@ -611,6 +723,9 @@ struct BlockSlotAllocator {
     free_superblocks: RoaringBitmap,
 }
 
+// The raw legacy allocator is reachable only from `attach_block_device`,
+// which is host-test-only: production attaches authenticated units.
+#[cfg_attr(not(test), allow(dead_code))]
 impl BlockSlotAllocator {
     fn new(total_pages: u32) -> Self {
         let aligned = total_pages & !(PAGES_PER_SUPERBLOCK - 1);
@@ -663,10 +778,15 @@ impl BlockSlotAllocator {
 struct BlockTier {
     device: Option<BlockSwapDevice>,
     alloc: Option<BlockSlotAllocator>,
+    tier2: Option<Arc<Tier2Swap>>,
 }
 
-/// Top-level two-tier swap backend: Tier 0/1 in RAM now; Tier 2 block-device
-/// seam designed now for Phase 13's driver (D-02).
+/// Setting this bit in a `TIER_BLOCK_SWAP` handle marks the slot as one
+/// sub-page of an authenticated 2 MiB unit (the low 32 bits stay the slot).
+pub const TIER2_2M_FLAG: u64 = 1 << 32;
+
+/// Top-level two-tier swap backend: Tier 0/1 in RAM, the legacy raw block
+/// seam, and the authenticated Tier-2 device.
 pub struct TieredSwapStore {
     zram: Lz4ZramPool,
     /// Single `LockRank::SwapStore` lock protecting both the attached device
@@ -681,18 +801,18 @@ impl TieredSwapStore {
             block_tier: IrqSpinLock::new(
                 "swap_block_tier",
                 LockRank::SwapStore,
-                BlockTier { device: None, alloc: None },
+                BlockTier { device: None, alloc: None, tier2: None },
             ),
         }
     }
 
-    /// Attach a Tier 2 block device once (`#c/swap` fd write once Phase 13's
-    /// block driver lands).  Returns `Err(PagerError::SwapFull)` if one is
-    /// already attached.
+    /// Attach the legacy raw Tier 2 block device once.  Host tests only:
+    /// the production swap writes only authenticated units.
+    #[cfg(test)]
     pub fn attach_block_device(&self, dev: BlockSwapDevice) -> Result<(), PagerError> {
         let node = LockNode::new();
         let mut tier = self.block_tier.lock(&node);
-        if tier.device.is_some() {
+        if tier.device.is_some() || tier.tier2.is_some() {
             return Err(PagerError::SwapFull);
         }
         tier.alloc = Some(BlockSlotAllocator::new(dev.capacity_pages));
@@ -700,10 +820,65 @@ impl TieredSwapStore {
         Ok(())
     }
 
+    /// Attach the authenticated Tier-2 device, deriving its per-boot keys
+    /// from `entropy` and `boot_nonce`.  `#c/swap`'s fd write is the kernel
+    /// entry point once the arch adapter exists.
+    pub fn attach_authenticated_swap(
+        &self,
+        dev: Arc<dyn SwapBlockDev>,
+        entropy: &[u8],
+        boot_nonce: u64,
+    ) -> Result<(), PagerError> {
+        let tier2 = Tier2Swap::new(dev, entropy, boot_nonce).map_err(Self::tier2_error)?;
+        let node = LockNode::new();
+        let mut tier = self.block_tier.lock(&node);
+        if tier.device.is_some() || tier.tier2.is_some() {
+            return Err(PagerError::SwapFull);
+        }
+        tier.tier2 = Some(tier2);
+        Ok(())
+    }
+
+    fn tier2(&self) -> Option<Arc<Tier2Swap>> {
+        let node = LockNode::new();
+        self.block_tier.lock(&node).tier2.clone()
+    }
+
+    /// True while an authenticated Tier-2 device is attached.
+    pub fn has_authenticated_swap(&self) -> bool {
+        self.tier2().is_some()
+    }
+
+    /// True once zram is at its high-watermark (and a Tier 2 is attached).
+    pub fn over_high_watermark(&self) -> bool {
+        self.has_authenticated_swap() && self.zram.at_high_watermark()
+    }
+
+    /// Detach the authenticated tier, trim every live slot, and drop the
+    /// per-boot keys.  The caller quiesces the pager and clears index entries
+    /// that name Tier-2 handles first.
+    pub fn detach_authenticated_swap(&self) -> bool {
+        let tier2 = {
+            let node = LockNode::new();
+            self.block_tier.lock(&node).tier2.take()
+        };
+        let Some(tier2) = tier2 else {
+            return false;
+        };
+        tier2.drain();
+        true
+    }
+
     /// Encode a Tier 2 block slot handle.
     #[inline]
     pub const fn encode_block_slot(slot: u32) -> SwapHandle {
         SwapHandle((TIER_BLOCK_SWAP << 62) | (slot as u64))
+    }
+
+    /// Encode one sub-page of an authenticated 2 MiB unit.
+    #[inline]
+    pub const fn encode_block_slot_2m(slot: u32) -> SwapHandle {
+        SwapHandle((TIER_BLOCK_SWAP << 62) | TIER2_2M_FLAG | (slot as u64))
     }
 
     /// Decode a Tier 2 block slot handle.
@@ -716,15 +891,51 @@ impl TieredSwapStore {
         }
     }
 
-    /// Write a single 4 KiB page: Tier 0/1 (`Lz4ZramPool`) first; on
-    /// `Incompressible` or `SwapFull`, spill to Tier 2 if a block device is
-    /// attached, otherwise return the Tier 1 error unchanged so the caller can
-    /// distinguish an incompressible page from a full zram pool.
+    fn tier2_error(err: SwapBlkError) -> PagerError {
+        match err {
+            SwapBlkError::Io | SwapBlkError::Unsupported => PagerError::Device,
+            SwapBlkError::NoSpace => PagerError::SwapFull,
+            SwapBlkError::TooLarge => PagerError::Incompressible,
+            SwapBlkError::Authentication | SwapBlkError::StaleGeneration | SwapBlkError::BadSlot => {
+                PagerError::Corrupt
+            }
+        }
+    }
+
+    fn write_tier2_page(
+        &self,
+        src_pfn: usize,
+        tier2: &Tier2Swap,
+    ) -> Result<SwapHandle, PagerError> {
+        let mut unit = [0u8; LZ4_PAGE_SIZE];
+        let len = self.zram.compress_unit(src_pfn, &mut unit)?;
+        let slot = tier2.store_4k(&unit[..len], 0).map_err(Self::tier2_error)?;
+        Ok(Self::encode_block_slot(slot))
+    }
+
+    /// Write a single 4 KiB page: Tier 0/1 (`Lz4ZramPool`) first.  With an
+    /// authenticated Tier 2 attached, the page goes straight to disk once
+    /// zram is at its high-watermark, and spills on `Incompressible` or
+    /// `SwapFull`.  Without a Tier 2, the Tier 1 error is returned unchanged
+    /// so the caller can distinguish an incompressible page from a full pool.
     pub fn write_page_4k(&self, src_pfn: usize) -> Result<SwapHandle, PagerError> {
+        if let Some(tier2) = self.tier2()
+            && self.zram.at_high_watermark()
+            && let Ok(handle) = self.write_tier2_page(src_pfn, &tier2)
+        {
+            return Ok(handle);
+        }
         let zram_err = match self.zram.try_store_4k(src_pfn) {
             Ok(h) => return Ok(h),
             Err(e) => e,
         };
+        if let Some(tier2) = self.tier2() {
+            return match self.write_tier2_page(src_pfn, &tier2) {
+                Ok(handle) => Ok(handle),
+                Err(PagerError::Incompressible) => Err(zram_err),
+                Err(err) => Err(err),
+            };
+        }
         let (dev, slot) = {
             let node = LockNode::new();
             let mut tier = self.block_tier.lock(&node);
@@ -750,6 +961,80 @@ impl TieredSwapStore {
         Ok(Self::encode_block_slot(slot))
     }
 
+    /// Copy a Tier-1 unit to the authenticated tier without freeing its RAM
+    /// slot.  The caller remaps the index entry, then calls
+    /// [`Self::spill_unit_commit`]; a failed remap aborts with
+    /// [`Self::spill_unit_abort`].
+    pub fn spill_unit_begin(&self, handle: SwapHandle) -> Result<Option<SwapHandle>, PagerError> {
+        if handle.tier() != TIER_ZRAM_ARENA {
+            return Ok(None);
+        }
+        let Some(tier2) = self.tier2() else {
+            return Ok(None);
+        };
+        let mut unit = [0u8; LZ4_PAGE_SIZE];
+        let len = self.zram.copy_unit(handle, &mut unit)?;
+        let slot = tier2.store_4k(&unit[..len], 0).map_err(Self::tier2_error)?;
+        Ok(Some(Self::encode_block_slot(slot)))
+    }
+
+    /// Release the Tier-1 slot after a successful remap.
+    pub fn spill_unit_commit(&self, old: SwapHandle) {
+        self.zram.free_handle(old);
+    }
+
+    /// Free a Tier-2 slot written by [`Self::spill_unit_begin`] when the
+    /// index remap could not run.
+    pub fn spill_unit_abort(&self, handle: SwapHandle) {
+        if let (TIER_BLOCK_SWAP, Some(tier2)) = (handle.tier(), self.tier2()) {
+            tier2.free_4k((handle.0 & 0xFFFF_FFFF) as u32);
+        }
+    }
+
+    /// Spill one Tier-1 unit out now (used by a caller that owns the handle).
+    pub fn spill_unit(&self, handle: SwapHandle) -> Result<Option<SwapHandle>, PagerError> {
+        let Some(new) = self.spill_unit_begin(handle)? else {
+            return Ok(None);
+        };
+        self.spill_unit_commit(handle);
+        Ok(Some(new))
+    }
+
+    /// Move up to `max_pages` Tier-1 units to the authenticated tier and
+    /// remap their index entries.  Disk I/O runs with no swap-store lock
+    /// held; the old RAM unit is freed only after the index names the disk
+    /// slot.
+    pub fn spill_cold_tier1<F: Frames>(&self, index: &SwapIndex<F>, max_pages: usize) -> usize {
+        if max_pages == 0 || self.tier2().is_none() {
+            return 0;
+        }
+        let mut candidates: Vec<(AnonKey, SwapHandle)> = Vec::new();
+        index.for_each(|key, entry| {
+            if candidates.len() >= max_pages {
+                return;
+            }
+            if let SwapEntry::Swapped(handle) = entry
+                && handle.tier() == TIER_ZRAM_ARENA
+            {
+                candidates.push((key, handle));
+            }
+        });
+        let mut spilled = 0;
+        for (key, old) in candidates {
+            let Ok(Some(new)) = self.spill_unit_begin(old) else {
+                continue;
+            };
+            match index.remap_swapped(key, old, new) {
+                Ok(true) => {
+                    self.spill_unit_commit(old);
+                    spilled += 1;
+                }
+                _ => self.spill_unit_abort(new),
+            }
+        }
+        spilled
+    }
+
     /// Clustered 16-page (64 KiB Super-Block) writeout for incompressible
     /// batch spills to Tier 2.
     pub fn write_incompressible_superblock(
@@ -757,12 +1042,22 @@ impl TieredSwapStore {
         src_pfns: &[usize; 16],
         out_handles: &mut [SwapHandle; 16],
     ) -> Result<(), PagerError> {
-        let (dev, maybe_base) = {
+        let (dev, maybe_base, has_tier2) = {
             let node = LockNode::new();
             let mut tier = self.block_tier.lock(&node);
-            let dev = tier.device.ok_or(PagerError::Incompressible)?;
+            let dev = tier.device;
+            if dev.is_none() && tier.tier2.is_none() {
+                return Err(PagerError::Incompressible);
+            }
             let base = tier.alloc.as_mut().and_then(BlockSlotAllocator::alloc_superblock_run);
-            (dev, base)
+            (dev, base, tier.tier2.is_some())
+        };
+        let Some(dev) = dev else {
+            debug_assert!(has_tier2);
+            for (i, &pfn) in src_pfns.iter().enumerate() {
+                out_handles[i] = self.write_page_4k(pfn)?;
+            }
+            return Ok(());
         };
         if let Some(base_slot) = maybe_base {
             if let Err(e) = (dev.write_contiguous_batch)(dev.ctx, base_slot, src_pfns) {
@@ -787,12 +1082,92 @@ impl TieredSwapStore {
         Ok(())
     }
 
+    /// Compress 512 pages into one authenticated 2 MiB unit (512 contiguous
+    /// sealed frames) and return one handle per sub-page.  Without a Tier 2,
+    /// the pages take the ordinary per-page path.
+    pub fn write_block_2m(
+        &self,
+        src_pfns: &[usize],
+        out_handles: &mut [SwapHandle],
+    ) -> Result<(), PagerError> {
+        let units = BLOCKS_PER_2M as usize;
+        if src_pfns.len() < units || out_handles.len() < units {
+            return Err(PagerError::SwapFull);
+        }
+        let Some(tier2) = self.tier2() else {
+            for i in 0..units {
+                out_handles[i] = self.write_page_4k(src_pfns[i])?;
+            }
+            return Ok(());
+        };
+        let mut packed = Vec::with_capacity(units * (ZRAM_MAX_COMPRESSED_BYTES + 4));
+        let mut lens = [0u16; BLOCKS_PER_2M as usize];
+        let mut unit = [0u8; LZ4_PAGE_SIZE];
+        for i in 0..units {
+            let len = self.zram.compress_unit(src_pfns[i], &mut unit)?;
+            packed.extend_from_slice(&unit[..len]);
+            lens[i] = len as u16;
+        }
+        let first = tier2.store_2m(&packed, &lens).map_err(Self::tier2_error)?;
+        for (i, slot_out) in out_handles.iter_mut().take(units).enumerate() {
+            *slot_out = Self::encode_block_slot_2m(first + i as u32);
+        }
+        Ok(())
+    }
+
+    /// Fault in one authenticated 2 MiB unit, decompressing and CRC-checking
+    /// every sub-page.  A page is written to its destination frame only after
+    /// its own MAC, generation, LZ4 stream, and CRC32C verify.
+    pub fn read_block_2m(&self, first: u32, dst_pfns: &[usize]) -> Result<(), PagerError> {
+        let units = BLOCKS_PER_2M as usize;
+        if dst_pfns.len() < units {
+            return Err(PagerError::SwapFull);
+        }
+        let Some(tier2) = self.tier2() else {
+            return Err(PagerError::Device);
+        };
+        let mut packed = alloc::vec![0u8; BLOCK_2M_SIZE];
+        let mut lens = [0u16; BLOCKS_PER_2M as usize];
+        let total = tier2
+            .load_2m(first, FLAG_BLOCK_2M, &mut packed, &mut lens)
+            .map_err(Self::tier2_error)?;
+        let mut offset = 0usize;
+        for i in 0..units {
+            let len = lens[i] as usize;
+            if offset + len > total {
+                return Err(PagerError::Corrupt);
+            }
+            self.zram.load_compressed_4k(&packed[offset..offset + len], dst_pfns[i])?;
+            offset += len;
+        }
+        Ok(())
+    }
+
+    /// Free all 512 slots of one authenticated 2 MiB unit.
+    pub fn free_block_2m(&self, first: u32) -> usize {
+        self.tier2().map_or(0, |tier2| tier2.free_run(first, BLOCKS_PER_2M))
+    }
+
+    /// The current generation of a live authenticated slot (tests and
+    /// diagnostics; the nonce is never reused while generations only rise).
+    pub fn tier2_generation(&self, slot: u32) -> Option<u64> {
+        self.tier2().and_then(|tier2| tier2.generation(slot))
+    }
+
     /// Reconstruct one 4 KiB page from Tier 0, Tier 1, or Tier 2 into `dst_pfn`.
     pub fn read_page_4k(&self, handle: SwapHandle, dst_pfn: usize) -> Result<(), PagerError> {
         match handle.tier() {
             TIER_INLINE_FILL | TIER_ZRAM_ARENA => self.zram.load_4k(handle, dst_pfn),
             TIER_BLOCK_SWAP => {
                 let slot = (handle.0 & 0xFFFF_FFFF) as u32;
+                if let Some(tier2) = self.tier2() {
+                    let flags = if handle.0 & TIER2_2M_FLAG != 0 { FLAG_BLOCK_2M } else { 0 };
+                    let mut unit = [0u8; LZ4_PAGE_SIZE];
+                    let len = tier2
+                        .load_4k(slot, flags, &mut unit)
+                        .map_err(Self::tier2_error)?;
+                    return self.zram.load_compressed_4k(&unit[..len], dst_pfn);
+                }
                 let dev = {
                     let node = LockNode::new();
                     self.block_tier.lock(&node).device.ok_or(PagerError::Device)?
@@ -803,13 +1178,18 @@ impl TieredSwapStore {
         }
     }
 
-    /// Release a swap handle in any tier, issuing a superblock discard outside
-    /// locks if the last page of a 64 KiB Tier 2 super-block freed.
+    /// Release a swap handle in any tier.  Authenticated slots are freed and
+    /// trimmed immediately; the legacy tier discards an emptied 64 KiB
+    /// super-block.
     pub fn free_swap_slot(&self, handle: SwapHandle) {
         match handle.tier() {
             TIER_INLINE_FILL | TIER_ZRAM_ARENA => self.zram.free_handle(handle),
             TIER_BLOCK_SWAP => {
                 let slot = (handle.0 & 0xFFFF_FFFF) as u32;
+                if let Some(tier2) = self.tier2() {
+                    tier2.free_4k(slot);
+                    return;
+                }
                 let discard = {
                     let node = LockNode::new();
                     let mut tier = self.block_tier.lock(&node);
@@ -832,16 +1212,18 @@ impl TieredSwapStore {
         let zram_compressed_bytes = self.zram.zram_compressed_bytes.load(Ordering::Relaxed);
         let zram_arenas = self.zram.allocated_arenas();
         let zram_max_arenas = self.zram.max_arenas();
-        let (block_pages, block_capacity_pages) = {
+        let (block_pages, block_capacity_pages, tier2) = {
             let node = LockNode::new();
             let tier = self.block_tier.lock(&node);
-            match tier.alloc.as_ref() {
+            let (pages, capacity) = match tier.alloc.as_ref() {
                 Some(a) => (a.live_pages, a.total_pages as usize),
                 None => (0, 0),
-            }
+            };
+            (pages, capacity, tier.tier2.clone())
         };
+        let t2: Tier2Stats = tier2.as_ref().map_or_else(Tier2Stats::default, |t| t.stats());
         SwapStoreStats {
-            stored_pages: inline_fill_pages + zram_pages + block_pages,
+            stored_pages: inline_fill_pages + zram_pages + block_pages + t2.used,
             inline_fill_pages,
             zram_pages,
             zram_compressed_bytes,
@@ -849,7 +1231,13 @@ impl TieredSwapStore {
             zram_max_arenas,
             zram_capacity_pages: zram_max_arenas * (ARENA_BYTES / LZ4_PAGE_SIZE),
             block_pages,
-            block_capacity_pages,
+            block_capacity_pages: block_capacity_pages + t2.capacity,
+            tier2_used: t2.used,
+            tier2_cap: t2.capacity,
+            tier2_spills: t2.spills,
+            tier2_faults: t2.faults,
+            tier2_mac_errors: t2.mac_errors,
+            tier2_discards: t2.discards,
         }
     }
 }

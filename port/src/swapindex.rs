@@ -396,6 +396,54 @@ impl<F: Frames> SwapIndex<F> {
         }
     }
 
+    /// Visit every entry under the index's step lock.  Structural steps are
+    /// held off for the walk, so a spill sees a stable set; the callback must
+    /// not insert or remove.
+    pub fn for_each(&self, mut f: impl FnMut(AnonKey, SwapEntry)) {
+        let node = LockNode::new();
+        let _step = self.step_lock.lock(&node);
+        let _reader = Reader::enter(&self.readers);
+        self.table.for_each(|key, words| f(AnonKey(key), SwapEntry::from_word(words[1])));
+    }
+
+    /// Replace `key`'s entry with `new` only when it is still `expected`.
+    /// The replacement is in place under the step lock, so a spill never
+    /// needs a frame (and never loses the old entry to an allocation
+    /// failure).  The caller serialises writes to the key (the pager's
+    /// `evicting` / `paging_in` / `spilling` protocol).
+    pub fn remap_swapped(
+        &self,
+        key: AnonKey,
+        expected: SwapHandle,
+        new: SwapHandle,
+    ) -> Result<bool, &'static str> {
+        let mut restore = false;
+        let remapped = {
+            let node = LockNode::new();
+            let _step = self.step_lock.lock(&node);
+            let _reader = Reader::enter(&self.readers);
+            match self.table.lookup(key.0).map(|words| SwapEntry::from_word(words[1])) {
+                Some(SwapEntry::Swapped(current)) if current == expected => {}
+                _ => return Ok(false),
+            }
+            if !self.table.remove(key.0) {
+                return Ok(false);
+            }
+            match self.table.insert_in_place(key.0, [key.0, SwapEntry::Swapped(new).to_word()]) {
+                Ok(PlacedInTable::Now) => true,
+                _ => {
+                    restore = true;
+                    false
+                }
+            }
+        };
+        if restore {
+            let _ = self.insert(key, SwapEntry::Swapped(expected));
+            return Ok(false);
+        }
+        Ok(remapped)
+    }
+
     /// Insert or replace `key -> entry`.  Returns the prior entry if `key` was
     /// already present.  Fails only if no frame can be allocated to build or
     /// double the backing table.

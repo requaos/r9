@@ -67,12 +67,14 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::Result;
-use crate::dat::{Chan, DEV_SD, OMASK, OREAD, Qid};
+use crate::dat::{Chan, DEV_MESH, DEV_SD, OMASK, ORDWR, OREAD, Qid};
 use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::smp::LockRank;
+use crate::swap_blk::{BLOCK_SIZE, SwapBlkError, SwapBlockDev};
 use crate::virtio::{self, BlkReq};
 
 /// The block/wake hooks (the devpipe idiom — registered once by the arch
@@ -128,6 +130,8 @@ pub enum SdData<'a> {
     None,
     Read { len: u32 },
     Write(&'a [u8]),
+    /// Discard `sectors` 512-byte sectors at the request's sector.
+    Discard { sectors: u32 },
 }
 
 /// The arch-side driver operations (registered once by the bind).  Every
@@ -156,6 +160,14 @@ pub struct SdDriverOps {
     /// for a unit without FLUSH (it would answer UNSUP); a unit that set
     /// its write-back cache off needs none.
     pub flush_after_write: fn(unit: usize) -> bool,
+    /// The driver queue's state: `(a request is outstanding, the used-ring
+    /// drain position)`.  `#S` uses it to retire a stale completion before
+    /// posting the next request and to prove the completion it took was
+    /// the one it posted.
+    pub queue_state: fn(unit: usize) -> (bool, u16),
+    /// Retire a completion the IRQ did not deliver: `Some(ok)` when a used
+    /// entry was waiting, `None` when none was.
+    pub poll: fn(unit: usize) -> Option<bool>,
 }
 
 /// Units this era's kernel takes (the `XFER` slots).
@@ -417,11 +429,20 @@ struct UnitXfer {
     io_waiter: Option<u64>,
     /// The completion the IRQ side recorded, for the owner to take.
     done: Option<Result<()>>,
+    /// A request posted and not yet retired.  A late or duplicate
+    /// completion is dropped rather than satisfying the next request.
+    in_flight: bool,
 }
 
 impl UnitXfer {
     const fn new() -> UnitXfer {
-        UnitXfer { owner: None, owner_waiters: Vec::new(), io_waiter: None, done: None }
+        UnitXfer {
+            owner: None,
+            owner_waiters: Vec::new(),
+            io_waiter: None,
+            done: None,
+            in_flight: false,
+        }
     }
 }
 
@@ -442,6 +463,10 @@ pub fn completed(unit: usize, ok: bool) {
     let waiter = {
         let mut guard = XFER.lock(&node);
         let Some(u) = guard.get_mut(unit) else { return };
+        if !u.in_flight {
+            return;
+        }
+        u.in_flight = false;
         u.done = Some(if ok { Ok(()) } else { Err(EIO) });
         u.io_waiter.take()
     };
@@ -470,6 +495,7 @@ fn acquire(unit: usize) -> Result<()> {
                 u.owner = Some(pid);
                 // Nothing of ours is outstanding: no completion is ours to take.
                 u.done = None;
+                u.in_flight = false;
                 return Ok(());
             }
             crate::smp::prepare_block();
@@ -492,6 +518,7 @@ fn release(unit: usize) {
             let mut guard = XFER.lock(&node);
             let Some(u) = guard.get_mut(unit) else { return };
             u.owner = None;
+            u.in_flight = false;
             let mut n = 0;
             while n < pids.len() {
                 let Some(pid) = u.owner_waiters.pop() else { break };
@@ -512,11 +539,21 @@ fn release(unit: usize) {
 /// Wait for the outstanding request's completion.  A request once posted
 /// is waited for: a note does not abandon it, because its completion
 /// would then be taken by the next transfer (the module header).
-fn wait_done(unit: usize) -> Result<()> {
+fn wait_done(ops: SdDriverOps, unit: usize, req: BlkReq) -> Result<()> {
     let h = hooks()?;
     let pid = (h.current)();
     let node = LockNode::new();
+    let mut spins = 0u32;
     loop {
+        if spins == 4096 {
+            crate::println!(
+                "swap: #S wait stuck unit={unit} type={} sector={} state={:?}",
+                req.typ,
+                req.sector,
+                (ops.queue_state)(unit)
+            );
+        }
+        spins = spins.wrapping_add(1);
         {
             let mut guard = XFER.lock(&node);
             let Some(u) = guard.get_mut(unit) else { return Err(ENONEXIST) };
@@ -526,14 +563,113 @@ fn wait_done(unit: usize) -> Result<()> {
             crate::smp::prepare_block();
             u.io_waiter = Some(pid);
         }
+        if let Some(ok) = (ops.poll)(unit) {
+            devsd_complete_now(unit, ok);
+            continue;
+        }
         (h.block)();
     }
 }
 
 /// Post one request and wait for it.
+///
+/// The driver queue is one request deep.  A completion the previous caller
+/// did not reap is allowed to drain here, and the used-ring position proves
+/// the `done` this call takes belongs to this request rather than to a late
+/// duplicate of the last one.
 fn request(ops: SdDriverOps, unit: usize, req: BlkReq, data: SdData<'_>) -> Result<()> {
-    (ops.post)(unit, req, data)?;
-    wait_done(unit)
+    let mut spins = 0u32;
+    while (ops.queue_state)(unit).0 {
+        if let Some(ok) = (ops.poll)(unit) {
+            // The previous request's used entry was waiting with no IRQ
+            // left to deliver it; retire it and let the queue go on.
+            devsd_complete_now(unit, ok);
+        }
+        if spins == 4096 {
+            crate::println!(
+                "swap: #S busy-wait unit={unit} next_type={} next_sector={} state={:?}",
+                req.typ,
+                req.sector,
+                (ops.queue_state)(unit)
+            );
+        }
+        if spins.is_multiple_of(1024) {
+            let _ = crate::kproc::sleep_ms(1);
+        }
+        spins = spins.wrapping_add(1);
+    }
+    let before = (ops.queue_state)(unit).1;
+    {
+        let node = LockNode::new();
+        let mut guard = XFER.lock(&node);
+        let Some(u) = guard.get_mut(unit) else { return Err(ENONEXIST) };
+        u.done = None;
+        u.in_flight = true;
+    }
+    if let Err(err) = (ops.post)(unit, req, data) {
+        let node = LockNode::new();
+        let (owner, waiter) = {
+            let mut guard = XFER.lock(&node);
+            match guard.get_mut(unit) {
+                Some(u) => {
+                    u.in_flight = false;
+                    (u.owner, u.io_waiter)
+                }
+                None => (None, None),
+            }
+        };
+        crate::println!(
+            "swap: #S post failed unit={unit} type={} sector={} owner={owner:?} waiter={waiter:?}: {err}",
+            req.typ,
+            req.sector
+        );
+        return Err(err);
+    }
+    loop {
+        wait_done(ops, unit, req)?;
+        if (ops.queue_state)(unit).1 != before {
+            return Ok(());
+        }
+        // A stale completion satisfied the wait; the real one is still
+        // coming.  Record a fresh wait without re-posting.
+    }
+}
+
+/// Complete one request whose used entry the poll found (no IRQ arrived).
+fn devsd_complete_now(unit: usize, ok: bool) {
+    let node = LockNode::new();
+    let waiter = {
+        let mut guard = XFER.lock(&node);
+        let Some(u) = guard.get_mut(unit) else { return };
+        if !u.in_flight {
+            return;
+        }
+        u.in_flight = false;
+        u.done = Some(if ok { Ok(()) } else { Err(EIO) });
+        u.io_waiter.take()
+    };
+    if let Some(pid) = waiter
+        && let Ok(h) = hooks()
+    {
+        (h.wake)(&[pid]);
+    }
+}
+
+/// Discard `sectors` at `sector` in at most [`virtio::BLK_MAX_SECTORS`]
+/// requests.  The caller holds the unit.
+fn discard_sectors(ops: SdDriverOps, unit: usize, mut sector: u64, mut sectors: u32) -> Result<()> {
+    while sectors > 0 {
+        let n = sectors.min(virtio::BLK_MAX_SECTORS);
+        request(
+            ops,
+            unit,
+            BlkReq { typ: virtio::VIRTIO_BLK_T_DISCARD, sector },
+            SdData::Discard { sectors: n },
+        )?;
+        sector = sector.saturating_add(u64::from(n));
+        sectors -= n;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +802,138 @@ fn extent(unit: usize, part: usize, vers: u32) -> Result<(SdDriverOps, u64, u64)
         }
         Ok((table.ops, pp.start, pp.end))
     })
+}
+
+/// A `#S` partition as the authenticated Tier-2 block seam.  Every transfer
+/// is whole 4 KiB blocks (or a contiguous run of them), sector-aligned, and
+/// the device's one-request queue is already preallocated by the bind, so no
+/// page-out path allocates a request or a bounce page for these transfers.
+pub struct DevsdSwapDev {
+    ops: SdDriverOps,
+    unit: usize,
+    start: u64,
+    end: u64,
+    blocks: u64,
+}
+
+impl DevsdSwapDev {
+    fn byte_offset(&self, slot: u64, len: usize) -> core::result::Result<u64, SwapBlkError> {
+        if len == 0 || !len.is_multiple_of(BLOCK_SIZE) {
+            return Err(SwapBlkError::BadSlot);
+        }
+        let count = (len / BLOCK_SIZE) as u64;
+        if slot.checked_add(count).is_none_or(|end| end > self.blocks) {
+            return Err(SwapBlkError::BadSlot);
+        }
+        slot.checked_mul(BLOCK_SIZE as u64).ok_or(SwapBlkError::BadSlot)
+    }
+}
+
+impl SwapBlockDev for DevsdSwapDev {
+    fn sector_size(&self) -> usize {
+        SECSIZE as usize
+    }
+
+    fn total_blocks(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read_block(&self, slot: u64, buf: &mut [u8]) -> core::result::Result<(), SwapBlkError> {
+        let off = self.byte_offset(slot, buf.len())?;
+        if let Err(err) = acquire(self.unit) {
+            crate::println!("swap: #S read acquire slot={slot} failed: {err}");
+            return Err(SwapBlkError::Io);
+        }
+        let result = read_chunks(self.ops, self.unit, self.start, self.end, buf, off);
+        release(self.unit);
+        match result {
+            Ok(n) if n == buf.len() => Ok(()),
+            Ok(n) => {
+                crate::println!(
+                    "swap: #S read short slot={slot} off={off} want={} got={n}",
+                    buf.len()
+                );
+                Err(SwapBlkError::Io)
+            }
+            Err(err) => {
+                let pid = hooks().ok().map_or(0, |h| (h.current)());
+                crate::println!(
+                    "swap: #S read error slot={slot} off={off} len={} pid={pid}: {err}",
+                    buf.len()
+                );
+                Err(SwapBlkError::Io)
+            }
+        }
+    }
+
+    fn write_block(&self, slot: u64, buf: &[u8]) -> core::result::Result<(), SwapBlkError> {
+        let off = self.byte_offset(slot, buf.len())?;
+        if let Err(err) = acquire(self.unit) {
+            crate::println!("swap: #S write acquire slot={slot} failed: {err}");
+            return Err(SwapBlkError::Io);
+        }
+        let result = write_chunks(self.ops, self.unit, self.start, self.end, buf, off);
+        release(self.unit);
+        match result {
+            Ok(n) if n == buf.len() => Ok(()),
+            Ok(n) => {
+                crate::println!(
+                    "swap: #S write short slot={slot} off={off} want={} got={n}",
+                    buf.len()
+                );
+                Err(SwapBlkError::Io)
+            }
+            Err(err) => {
+                let pid = hooks().ok().map_or(0, |h| (h.current)());
+                crate::println!(
+                    "swap: #S write error slot={slot} off={off} len={} pid={pid}: {err}",
+                    buf.len()
+                );
+                Err(SwapBlkError::Io)
+            }
+        }
+    }
+
+    fn discard_block(&self, slot: u64) -> core::result::Result<(), SwapBlkError> {
+        let sector = self
+            .start
+            .checked_add(slot.saturating_mul((BLOCK_SIZE / SECSIZE as usize) as u64))
+            .ok_or(SwapBlkError::BadSlot)?;
+        let sectors = (BLOCK_SIZE / SECSIZE as usize) as u32;
+        if sector.saturating_add(u64::from(sectors)) > self.end {
+            return Err(SwapBlkError::BadSlot);
+        }
+        acquire(self.unit).map_err(|_| SwapBlkError::Io)?;
+        let result = discard_sectors(self.ops, self.unit, sector, sectors);
+        release(self.unit);
+        result.map_err(|_| SwapBlkError::Io)
+    }
+}
+
+/// Open a raw `#S` partition as the Tier-2 block device.  Anything that is
+/// not an `ORDWR` partition file of `#S` is refused with the plan's channel
+/// error; `#M` is named separately because the dedicated ring is Tier-2B.
+pub fn open_swap_device(c: &Chan) -> Result<Arc<dyn SwapBlockDev>> {
+    if c.untrusted_wire {
+        return Err(crate::swap::SWAP_BAD_CHANNEL_MSG);
+    }
+    if c.dev == DEV_MESH {
+        return Err(crate::swap::SWAP_M_RING_MSG);
+    }
+    if c.dev != DEV_SD || c.qid.typ != QTFILE || qtype(c.qid.path) != QPART {
+        return Err(crate::swap::SWAP_BAD_CHANNEL_MSG);
+    }
+    if c.mode & OMASK != ORDWR {
+        return Err("swap: #S partition must be open ORDWR");
+    }
+    let unit = qunit(c.qid.path);
+    let part = qpart(c.qid.path);
+    let (ops, start, end) = extent(unit, part, c.qid.vers)?;
+    let blocks = end.saturating_sub(start).saturating_mul(SECSIZE) / BLOCK_SIZE as u64;
+    if blocks == 0 {
+        return Err("swap: #S partition is smaller than one 4 KiB block");
+    }
+    Ok(Arc::new(DevsdSwapDev { ops, unit, start, end, blocks }))
 }
 
 /// A read's chunks: a full one lands in the caller's buffer straight from

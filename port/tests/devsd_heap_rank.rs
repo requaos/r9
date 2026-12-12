@@ -179,6 +179,7 @@ thread_local! {
     static PENDING: RefCell<Option<(BlkReq, Option<Vec<u8>>, u32)>> = const { RefCell::new(None) };
     /// Every request in order: (type, sector, byte count).
     static REQUESTS: RefCell<Vec<(u32, u64, u32)>> = const { RefCell::new(Vec::new()) };
+    static REAPED: Cell<u16> = const { Cell::new(0) };
 }
 
 fn capacity(_unit: usize) -> u64 {
@@ -190,6 +191,7 @@ fn post(_unit: usize, req: BlkReq, data: devsd::SdData<'_>) -> Result<()> {
         devsd::SdData::None => (req, None, 0),
         devsd::SdData::Read { len } => (req, None, len),
         devsd::SdData::Write(bytes) => (req, Some(bytes.to_vec()), bytes.len() as u32),
+        devsd::SdData::Discard { sectors } => (req, None, sectors),
     };
     REQUESTS.with(|r| r.borrow_mut().push((req.typ, req.sector, pending.2)));
     PENDING.with(|p| {
@@ -211,9 +213,18 @@ fn take(_unit: usize, out: &mut [u8]) -> Result<()> {
 /// The hook that would park the caller: the device answers at once and the
 /// completion is reported as the IRQ handler reports it — off the driver's
 /// lock, as the arch handlers do.
+fn queue_state(_unit: usize) -> (bool, u16) {
+    (PENDING.with(|p| p.borrow().is_some()), REAPED.with(Cell::get))
+}
+
+fn poll(_unit: usize) -> Option<bool> {
+    None
+}
+
 fn block() {
     let (req, bytes, len) =
         PENDING.with(|p| p.borrow_mut().take()).expect("no request outstanding");
+    REAPED.with(|r| r.set(r.get().wrapping_add(1)));
     let at = req.sector as usize * SECTOR;
     DISK.with(|d| {
         let mut disk = d.borrow_mut();
@@ -287,6 +298,7 @@ fn the_device_runs_its_whole_surface_with_the_heap_ranked_as_the_kernel_ranks_it
     devcons::set_user_hooks(devcons::UserHooks { current: || b"glenda".to_vec(), set: |_| {} });
     devsd::set_hooks(devsd::SdHooks { current: || 7, block, wake: |_| {}, note_pending: || false });
     DISK.with(|d| *d.borrow_mut() = vec![0u8; SECTORS as usize * SECTOR]);
+    REAPED.with(|r| r.set(0));
     // The publication — where the first boot that bound a disk panicked.
     devsd::publish_driver(devsd::SdDriverOps {
         units: 1,
@@ -294,6 +306,8 @@ fn the_device_runs_its_whole_surface_with_the_heap_ranked_as_the_kernel_ranks_it
         post,
         take,
         flush_after_write: flush,
+        queue_state,
+        poll,
     });
     heap_rule_held("the publication");
 
