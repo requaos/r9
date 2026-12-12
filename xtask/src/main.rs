@@ -3884,9 +3884,14 @@ impl ClippyStep {
         // The x86_64 crate's per-package default target is a built-in triple;
         // Cargo's resolver panics on its new curve25519 proc-macro dependency
         // when the target is implicit, so that crate is linted in its own
-        // invocation with an explicit --target below.
+        // invocation with an explicit --target below.  riscv64's target-only
+        // sbi-rt dependency trips the same implicit-target resolver path, so
+        // it takes the same shape.
         if self.arch == Arch::X86_64 {
             cmd.arg("--exclude").arg("x86_64");
+        }
+        if self.arch == Arch::Riscv64 {
+            cmd.arg("--exclude").arg("riscv64");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
@@ -3905,6 +3910,24 @@ impl ClippyStep {
             kernel.current_dir(workspace());
             kernel.arg("--package").arg("x86_64").arg("--bins");
             kernel.arg("--target").arg("x86_64-unknown-none");
+            if self.profile == Profile::Release {
+                kernel.arg("--release");
+            }
+            if self.verbose {
+                println!("Executing {kernel:?}");
+            }
+            let status = annotated_status(&mut kernel)?;
+            if !status.success() {
+                return Err("clippy failed".into());
+            }
+        }
+        if self.arch == Arch::Riscv64 {
+            let mut kernel = Command::new(cargo());
+            kernel.arg("clippy");
+            apply_to_clippy_step(&mut kernel, &self.config);
+            kernel.current_dir(workspace());
+            kernel.arg("--package").arg("riscv64").arg("--bins");
+            kernel.arg("--target").arg("riscv64gc-unknown-none-elf");
             if self.profile == Profile::Release {
                 kernel.arg("--release");
             }

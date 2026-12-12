@@ -1,5 +1,6 @@
 // Racy to start.
 
+use core::cell::SyncUnsafeCell;
 use core::mem::MaybeUninit;
 
 use crate::uart16550::Uart16550;
@@ -13,15 +14,19 @@ pub fn init(dt: &DeviceTree) {
         .and_then(|reg| reg.regblock())
         .unwrap();
 
-    Console::new(|| {
+    Console::set_uart(|| {
         let mut uart = Uart16550::new(uart0_reg);
         uart.init(115_200);
 
-        static mut UART: MaybeUninit<Uart16550> = MaybeUninit::uninit();
-
+        static UART: SyncUnsafeCell<MaybeUninit<Uart16550>> =
+            SyncUnsafeCell::new(MaybeUninit::uninit());
+        // SAFETY: UART is written once by this boot-time registration before
+        // any reader exists; Console keeps the returned &'static reference
+        // and no second write ever follows.
         unsafe {
-            UART.write(uart);
-            Ok(UART.assume_init_mut())
+            let slot = &mut *UART.get();
+            slot.write(uart);
+            Ok(slot.assume_init_mut())
         }
     });
 }

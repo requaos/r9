@@ -20,6 +20,9 @@ pub fn init(dt: &DeviceTree) {
 
         static CONS: SyncUnsafeCell<MaybeUninit<Uart16550>> =
             SyncUnsafeCell::new(MaybeUninit::uninit());
+        // SAFETY: CONS is written once by this boot-time registration before
+        // any reader exists; Console keeps the returned &'static reference
+        // and no second write ever follows.
         unsafe {
             let cons = &mut *CONS.get();
             cons.write(uart);

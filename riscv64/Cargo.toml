@@ -8,12 +8,23 @@ default-target = "riscv64gc-unknown-none-elf"
 
 [dependencies]
 port = { path = "../port" }
+
+# sbi-rt spells its ecall ABI in riscv64 asm unconditionally, so it is a
+# target dependency: the host test leg compiles this crate for the host
+# and must not pull it in.
+[target.'cfg(target_arch = "riscv64")'.dependencies]
 sbi-rt = "0.0.3"
 
 [features]
 
+# The workspace check-cfg set does not know riscv64's `nezha`, so this
+# crate keeps its own declaration and opts into the unsafe-documentation
+# lint directly rather than through `[lints] workspace = true`.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(platform, values("nezha"))',
     'cfg(platform, values("virt"))',
 ] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

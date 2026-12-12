@@ -1,6 +1,8 @@
 //! SBI interface.
 //!
-//! Chapter 5: Legacy Extensions
+//! The legacy chapter-5 console and timer calls, the IPI extension the
+//! `port::smp` hooks send through, and the SRST power-off the boot smoke
+//! exits through.
 
 #![allow(dead_code)]
 
@@ -17,6 +19,9 @@ const SBI_SHUTDOWN: usize = 8;
 #[cfg(target_arch = "riscv64")]
 fn sbi_call_legacy(eid: usize, arg0: usize, arg1: usize, arg2: usize) -> usize {
     let ret;
+    // SAFETY: the SBI legacy calling convention — a0-a2 carry the
+    // arguments and a7 the extension id, and `ecall` traps to M-mode and
+    // returns in a0.  No memory operands.
     unsafe {
         core::arch::asm!(
             "ecall",
@@ -48,9 +53,32 @@ pub fn _consgetb() -> u8 {
     sbi_call_legacy(SBI_CONSOLE_GETCHAR, 0, 0, 0).try_into().unwrap()
 }
 
+/// Send a supervisor software interrupt to `hartid` through the SBI IPI
+/// extension.  The hart sees it as `sip.SSIP`; `port::smp`'s reschedule
+/// and shootdown senders are this call.
+#[cfg(target_arch = "riscv64")]
+pub fn send_ipi(hartid: usize) -> bool {
+    sbi_rt::send_ipi(sbi_rt::HartMask::from_mask_base(1, hartid)).error == 0
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+pub fn send_ipi(_hartid: usize) -> bool {
+    false
+}
+
+/// Power the machine off through SBI SRST.  QEMU exits with status 0, so a
+/// scripted smoke never hangs on a parked hart.
+#[cfg(target_arch = "riscv64")]
 pub fn shutdown() -> ! {
-    sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
+    let _ = sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
     loop {
+        // SAFETY: wfi is a hint instruction with no memory operands; SRST
+        // did not return, so the hart parks here.
         unsafe { core::arch::asm!("wfi") }
     }
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+pub fn shutdown() -> ! {
+    panic!("sbi::shutdown called on a non-riscv64 build")
 }

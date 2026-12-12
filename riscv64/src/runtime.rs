@@ -28,6 +28,8 @@ fn panic(info: &PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn abort() -> ! {
     loop {
+        // SAFETY: wfi is a hint instruction with no memory operands; the
+        // panic path parks the hart here for good.
         unsafe {
             asm!("wfi");
         }

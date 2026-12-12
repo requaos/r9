@@ -21,6 +21,9 @@ impl Write for Uart16550 {
 impl Uart for Uart16550 {
     fn putb(&self, b: u8) {
         let ptr = self.ns16550a_reg.addr as *mut u8;
+        // SAFETY: `addr` is the UART's MMIO base from the DTB; offset 0 is
+        // the transmit holding register, and a volatile store is the
+        // device access the hardware requires.
         unsafe {
             ptr.add(0).write_volatile(b);
         }
@@ -34,6 +37,9 @@ impl Uart16550 {
 
     pub fn init(&mut self, baud: u32) {
         let ptr = self.ns16550a_reg.addr as *mut u8;
+        // SAFETY: `addr` is the UART's MMIO base from the DTB; offsets 0-3
+        // are the standard 16550 THR/IER/FCR/LCR registers written here in
+        // the documented initialisation order.
         unsafe {
             let lcr = 3; // word length
             ptr.add(3).write_volatile(lcr); // set word length
@@ -51,6 +57,8 @@ impl Uart16550 {
 
     pub fn put(&mut self, c: u8) {
         let ptr = self.ns16550a_reg.addr as *mut u8;
+        // SAFETY: `addr` is the UART's MMIO base from the DTB; offset 0 is
+        // the transmit holding register.
         unsafe {
             ptr.add(0).write_volatile(c);
         }
@@ -59,6 +67,8 @@ impl Uart16550 {
     #[allow(dead_code)]
     pub fn get(&mut self) -> Option<u8> {
         let ptr = self.ns16550a_reg.addr as *mut u8;
+        // SAFETY: `addr` is the UART's MMIO base from the DTB; offset 5 is
+        // the line-status register and offset 0 the receive buffer.
         unsafe {
             if ptr.add(5).read_volatile() & 1 == 0 {
                 None
