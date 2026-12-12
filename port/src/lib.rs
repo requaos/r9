@@ -143,6 +143,7 @@ pub mod maths;
 pub mod mcslock;
 #[forbid(unsafe_code)]
 pub mod mem;
+#[forbid(unsafe_code)] pub mod migration_wire;
 #[forbid(unsafe_code)]
 pub mod namec;
 #[forbid(unsafe_code)]
