@@ -104,6 +104,17 @@ from = "target/std/x86_64/ls.elf"
 replaces = "amd64/bin/ls"
 mode = "0755"
 
+# Plan 11-06 (CLI-03): mount — the donor's letters and operands with the
+# no-auth path live and the auth path one recorded refusal (D-08).  A new
+# member: the tree fixture (built from Harvey's tier lists) stages no
+# amd64/bin/mount, so no `replaces` — the engine refuses one that names
+# nothing — and the comparison reports it r9-built.
+[[file]]
+path = "/amd64/bin/mount"
+source = "rust"
+from = "target/std/x86_64/mount.elf"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/ps"
 source = "harvey"

@@ -528,6 +528,15 @@ from = "target/std/aarch64/ls.elf"
 replaces = "arm64/bin/ls"
 mode = "0755"
 
+# Plan 11-06 (CLI-03): mount — a new member of r9's own: the arm64 tree has
+# no mount, so no `replaces` (the engine refuses one that names nothing);
+# the no-auth path is live and the auth path one recorded refusal (D-08).
+[[file]]
+path = "/arm64/bin/mount"
+source = "rust"
+from = "target/std/aarch64/mount.elf"
+mode = "0755"
+
 [[file]]
 path = "/arm64/bin/mkdir"
 source = "harvey"
