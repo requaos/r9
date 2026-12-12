@@ -30,7 +30,9 @@
 pub mod ast;
 pub mod glob;
 pub mod here;
+pub mod interp;
 pub mod lex;
 pub mod parse;
+pub mod sys;
 pub mod token;
 pub mod word;

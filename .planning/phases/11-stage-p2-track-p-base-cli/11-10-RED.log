@@ -1,0 +1,62 @@
+# 11-10 RED — the `Sys` trait, the interpreter and the r9 shell
+
+The pins were written first, with the boundary's types and the
+interpreter's public shape in place and every execution path
+`unimplemented!`.  The capture is `cargo test --lib` over the rc crate:
+128 of the crate's earlier pins (11-07…11-09) pass, and every one of the
+36 pins of this plan fails — no statement runs, no child is described, no
+redirection is applied.
+
+    $ cd sys/src/libstd_r9/examples/rc
+    $ nix develop -c cargo test --lib
+
+thread 'interp::tests::twiddle_sets_the_status_and_has_no_dot_rule' (100041190) panicked at src/interp.rs:287:9:
+not implemented: the statement engine
+
+thread 'interp::tests::twiddle_sets_the_status_and_has_no_dot_rule' (100041190) panicked at src/interp/tests.rs:636:5:
+assertion `left == right` failed
+  left: []
+ right: [[[101, 99, 104, 111], []], [[101, 99, 104, 111], [110, 111, 32, 109, 97, 116, 99, 104]], [[101, 99, 104, 111], []]]
+
+
+failures:
+    interp::tests::a_backquote_forks_reads_and_splits
+    interp::tests::a_brace_group_has_no_scope
+    interp::tests::a_dot_script_sets_zero_and_star_and_restores_them
+    interp::tests::a_dup_failure_is_fatal
+    interp::tests::a_for_loop_binds_each_word_and_restores_the_variable
+    interp::tests::a_for_loop_over_a_glob_walks_the_directory
+    interp::tests::a_for_loop_without_in_walks_star
+    interp::tests::a_function_runs_in_this_process_and_its_assignments_land
+    interp::tests::a_here_file_is_removed_when_its_redirection_runs
+    interp::tests::a_pipe_left_forks_and_the_right_runs_here
+    interp::tests::a_pipefd_pushes_the_fd_word_and_keeps_the_descriptor
+    interp::tests::a_sequence_runs_in_order
+    interp::tests::a_while_loop_tests_its_condition_again
+    interp::tests::a_word_starting_with_a_slash_is_not_prefixed
+    interp::tests::an_async_child_gets_dev_null_and_its_own_note_group
+    interp::tests::an_at_subshell_forks_and_waits
+    interp::tests::an_empty_word_list_is_an_error
+    interp::tests::and_and_or_short_circuit_on_the_status
+    interp::tests::builtin_bypasses_a_function
+    interp::tests::dotrap_runs_after_each_statement_when_a_trap_is_pending
+    interp::tests::e_flag_exits_after_a_false_command
+    interp::tests::exec_replaces_this_process
+    interp::tests::exit_next_execs_the_last_command_in_place
+    interp::tests::fn_with_no_body_removes_the_function
+    interp::tests::if_not_after_a_true_if_does_not_run
+    interp::tests::if_not_runs_after_a_false_if
+    interp::tests::path_search_is_the_donors_and_keeps_the_first_failure
+    interp::tests::redirections_apply_in_source_order
+    interp::tests::subscripts_and_counts_expand_before_the_command_runs
+    interp::tests::switch_runs_the_default_when_no_case_matches
+    interp::tests::switch_runs_the_first_matching_case_and_leaves
+    interp::tests::the_cpurc_twiddle_shape_holds
+    interp::tests::the_exit_status_is_the_last_one
+    interp::tests::twiddle_sets_the_status_and_has_no_dot_rule
+    interp::tests::wait_drains_any_child_and_wait_pid_records_the_others
+    interp::tests::x_flag_prints_the_words_to_fd_two
+
+test result: FAILED. 128 passed; 36 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
