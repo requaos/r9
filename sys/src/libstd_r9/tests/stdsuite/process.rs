@@ -3,7 +3,9 @@
 //! fixtures here are this program again, each run by the test named in its
 //! `ignore` through libtest's own way (`support::again`).
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::r9::{self, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -386,4 +388,128 @@ fn a_child_that_leaves_a_thread_its_thread_spawned_answers_output_whole_at_its_e
 fn current_exe_is_the_name_the_exec_spelled_and_it_is_a_file() {
     let exe = std::env::current_exe().unwrap();
     assert!(exe.is_absolute() && exe.is_file(), "{}", exe.display());
+}
+
+// --- the seams (plan 11-01): exit with a message, exec, a descriptor kept ---
+
+/// `os::r9::exit(&[u8])` is the donor's `exits`: the message is the
+/// process's status, and a parent's `wait` reads the same bytes back.
+#[test]
+fn a_message_exit_is_the_child_s_status() {
+    // SAFETY: this process has the one thread (libtest runs a test on its
+    // process's main thread, and nothing is spawned before the fork); the
+    // child exits at once and touches nothing of the parent's.
+    let pid = unsafe { r9::fork(|| r9::exit(b"11-01 status")) }.unwrap();
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!(told.pid(), pid);
+    assert_eq!(told.message(), b"11-01 status", "the message was not the status");
+    assert_eq!(told.code(), None, "a message that is no code");
+}
+
+/// `CommandExt::exec` replaces the process with the program it names: the
+/// child is `/bin/echo`, its one argument on the stream the caller gave it,
+/// and its empty exit message is the code 0.
+#[test]
+fn exec_replaces_the_process_with_the_program_it_names() {
+    let (mut reader, writer) = io::pipe().unwrap();
+    let mut command = Command::new("/bin/echo");
+    command.arg("hi").stdout(writer);
+    // SAFETY: one thread; the child execs at once, and the command is
+    // built before the fork.
+    let _pid = unsafe {
+        r9::fork(move || {
+            let err = command.exec();
+            r9::exit(format!("exec: {err}").as_bytes())
+        })
+    }
+    .unwrap();
+    let mut said = String::new();
+    reader.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "hi\n");
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!(told.code(), Some(0), "{:?}", told.message());
+}
+
+/// A failed exec is the kernel's reason, and the process is still here to
+/// tell it: the root tree's walk has no `/no`, and says so.
+#[test]
+fn a_failed_exec_returns_the_kernel_s_reason_and_the_child_lives() {
+    let (mut reader, writer) = io::pipe().unwrap();
+    let mut command = Command::new("/no/such/program");
+    command.stdout(writer);
+    // SAFETY: one thread; the child writes and exits at once.
+    let _pid = unsafe {
+        r9::fork(move || {
+            let err = command.exec();
+            let mut out = io::stdout();
+            let _ = writeln!(out, "{err}");
+            let _ = out.flush();
+            r9::exit(b"exec refused")
+        })
+    }
+    .unwrap();
+    let mut said = String::new();
+    reader.read_to_string(&mut said).unwrap();
+    assert!(said.contains("name not found"), "a failed exec said {said:?}");
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!(told.message(), b"exec refused", "the child did not outlive its exec");
+}
+
+/// `exec` closes no descriptor the caller opened at 3 or above — a shell's
+/// redirections and its `/fd/N` names are the caller's: the child execs
+/// `/bin/cat /fd/N` on the file the parent opened before the fork, and the
+/// parent reads the file's bytes through the pipe.
+#[test]
+fn exec_leaves_a_descriptor_at_three_or_above_open() {
+    let scratch = support::scratch("exec-fd");
+    let file = scratch.join("kept");
+    std::fs::write(&file, b"kept through the exec").unwrap();
+    let opened = std::fs::File::open(&file).unwrap();
+    let fd = opened.as_raw_fd();
+    assert!(fd >= 3, "the file's descriptor is {fd}");
+    let (mut reader, writer) = io::pipe().unwrap();
+    let mut command = Command::new("/bin/cat");
+    command.arg(format!("/fd/{fd}")).stdout(writer);
+    // SAFETY: one thread; the child execs at once, and the descriptor it
+    // names is one the fork copied into it.
+    let _pid = unsafe {
+        r9::fork(move || {
+            let err = command.exec();
+            r9::exit(format!("exec: {err}").as_bytes())
+        })
+    }
+    .unwrap();
+    let mut said = Vec::new();
+    reader.read_to_end(&mut said).unwrap();
+    assert_eq!(said, b"kept through the exec", "a descriptor at 3 or above was swept");
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!(told.code(), Some(0), "{:?}", told.message());
+    drop(opened);
+}
+
+/// A `Command`'s directory is the child's: `exec` applies it in the process
+/// the image replaces, and the parent's stays.
+#[test]
+fn exec_applies_the_command_s_directory_and_leaves_the_parent_s() {
+    let before = std::env::current_dir().unwrap();
+    let scratch = support::scratch("exec-cwd");
+    assert_ne!(scratch.path(), before);
+    std::fs::write(scratch.join("hello"), b"in the child's directory").unwrap();
+    let (mut reader, writer) = io::pipe().unwrap();
+    let mut command = Command::new("/bin/cat");
+    command.arg("hello").current_dir(scratch.path()).stdout(writer);
+    // SAFETY: one thread; the child execs at once.
+    let _pid = unsafe {
+        r9::fork(move || {
+            let err = command.exec();
+            r9::exit(format!("exec: {err}").as_bytes())
+        })
+    }
+    .unwrap();
+    let mut said = Vec::new();
+    reader.read_to_end(&mut said).unwrap();
+    assert_eq!(said, b"in the child's directory", "the child's directory was not applied");
+    assert_eq!(std::env::current_dir().unwrap(), before, "the parent's directory moved");
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!(told.code(), Some(0), "{:?}", told.message());
 }
