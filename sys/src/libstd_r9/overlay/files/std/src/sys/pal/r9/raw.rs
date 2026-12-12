@@ -41,6 +41,8 @@
 
 #![allow(dead_code)]
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 /// Syscall numbers (Harvey sys/src/libc/9syscall/sys.h), as r9's
 /// `DISPATCH` table indexes them.
 mod nr {
@@ -699,13 +701,44 @@ pub fn rendezvous(tag: usize, value: usize) -> usize {
     unsafe { sys2(nr::RENDEZVOUS, tag, value) as usize }
 }
 
-// Notes: the sync backend's timed park is woken by a note (plan 09-09).
+// Notes: the sync backend's timed park is woken by a note (plan 09-09),
+// and a program installs its own handler through the same seam (plan
+// 11-01, `os::r9::note::on_note`).
+
+/// The program's note handler, as a fn pointer (0: none): the one
+/// `set_note_handler` stores, read by `note_taken`.  A fn pointer has no
+/// captures and no state, so it is a word.
+static USER_NOTE: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs the program's note handler: a function that answers the
+/// `noted(2)` action — `NCONT` to go on, `NDFLT` for the note's default.
+/// The one `note_taken` asks after the std's own wake note; a second call
+/// replaces the first, and there is no uninstall (a wake note still on its
+/// way must find a handler).
+pub fn set_note_handler(handler: fn(&[u8]) -> usize) {
+    USER_NOTE.store(handler as usize, Ordering::Release);
+}
+
+/// The installed handler's answer for `note`, or the note's default action
+/// when none is installed.
+fn user_action(note: &[u8]) -> usize {
+    let handler = USER_NOTE.load(Ordering::Acquire);
+    if handler == 0 {
+        return NDFLT;
+    }
+    // SAFETY: the only store of this word is `set_note_handler`'s, and the
+    // value it stores is a fn pointer of exactly this type (a `fn` has no
+    // captures and no state); a fn pointer of this program's text is
+    // valid for the program's life, and the word is never cleared.
+    let handler: fn(&[u8]) -> usize = unsafe { core::mem::transmute(handler) };
+    handler(note)
+}
 
 /// `notify(2)`: this process's notes are handed to `note_handler`, the
-/// floor's one — the sync backend's own wake note is answered "go on", and
-/// every other note gets its default action, as it would with no handler.
-/// A handler is never taken back: a wake note still on its way must find
-/// one.  Whether the kernel took it.
+/// floor's one — the sync backend's own wake note is answered "go on", the
+/// installed handler's answer is taken for every other (its default action
+/// when none is), and a handler is never taken back: a wake note still on
+/// its way must find one.  Whether the kernel took it.
 pub fn notify() -> bool {
     // SAFETY: NOTIFY takes one argument, the handler's address — a
     // function of this program's text, which is what the kernel asks.
@@ -773,16 +806,17 @@ unsafe extern "C" fn note_handler() -> ! {
 }
 
 /// What the handler does with a note: the sync backend's wake note is
-/// answered `NCONT` — the code the note found goes on, and nothing else
-/// happens — and any other note is given `NDFLT`, the process's default,
-/// which ends it with the note's message.
+/// answered `NCONT` before anything else is asked — the code the note
+/// found goes on, and nothing else happens — and any other note is the
+/// installed handler's (its default action when none is), which ends the
+/// process with the note's message when the answer is `NDFLT`.
 extern "C" fn note_taken(note: *const u8) -> ! {
     // SAFETY: the kernel wrote the note at this address before it entered
     // the handler — `ERRMAX` bytes, ending in a NUL (`deliver_notes`).
     let bytes = unsafe { core::slice::from_raw_parts(note, ERRMAX) };
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(ERRMAX);
-    let ours = &bytes[..end] == WAKE_NOTE;
-    if noted(if ours { NCONT } else { NDFLT }) != 0 {
+    let action = if &bytes[..end] == WAKE_NOTE { NCONT } else { user_action(&bytes[..end]) };
+    if noted(action) != 0 {
         // NOTED refused (the kernel's "not notified": the handler called
         // from nowhere it knows).  The frame has no return, so this is
         // the only way on.

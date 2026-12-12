@@ -43,6 +43,9 @@
 //!   * [`process`]: [`CommandExt::exec`](process::CommandExt) replaces
 //!     this process with the command's program — no descriptor sweep, no
 //!     note group of its own, the kernel's reason when it fails.
+//!   * [`note`]: [`on_note`](note::on_note) is the process's one note
+//!     handler — `notify(2)` and `noted(2)` — consulted after the std's
+//!     own wake note and asked to go on or take the note's default.
 //!
 //! The same policy as the rest of the overlay (Phase 9's D-08, D-22): no
 //! body here holds an unsafe operation.  This file declares `fork`'s
@@ -67,6 +70,7 @@ use crate::sys::{cvt, named, r9err, raw, rt};
 use crate::vec::Vec;
 
 pub mod fs;
+pub mod note;
 pub mod process;
 
 use fs::OpenOptionsExt;
