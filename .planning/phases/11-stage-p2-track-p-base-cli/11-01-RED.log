@@ -1,0 +1,511 @@
+== 11-01 RED — Task 1: the new MetadataExt pins before the seam ==
+== 2026-12-12T01:32:47Z — nix develop -c cargo xtask std --arch aarch64 --test tests --program stdsuite
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:228:9
+    |
+219 | pub struct Icmpv4Frame {
+    |            ----------- field in this struct
+...
+228 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:375:9
+    |
+359 | pub struct BootpFrame {
+    |            ---------- field in this struct
+...
+375 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `BootpFrame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `dst_mac` and `frame_len` are never read
+   --> xtask/src/pcap.rs:569:9
+    |
+566 | pub struct Icmpv6Frame {
+    |            ----------- fields in this struct
+...
+569 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+579 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv6Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   --> xtask/src/pcap.rs:723:9
+    |
+721 | pub struct Tcpv4Frame {
+    |            ---------- fields in this struct
+722 |     /// Ethernet source/destination MAC.
+723 |     pub src_mac: [u8; 6],
+    |         ^^^^^^^
+724 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+737 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Tcpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: `xtask` (bin "xtask") generated 4 warnings
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.04s
+     Running `target/debug/xtask std --arch aarch64 --test tests --program stdsuite`
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+   Compiling compiler_builtins v0.1.160 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/compiler-builtins/compiler-builtins)
+   Compiling core v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/core)
+   Compiling libc v0.2.178
+   Compiling std v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/std)
+   Compiling test v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/test)
+   Compiling rustc-std-workspace-core v1.99.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/rustc-std-workspace-core)
+   Compiling alloc v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/alloc)
+   Compiling cfg-if v1.0.4
+   Compiling rustc-demangle v0.1.27
+   Compiling panic_abort v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/panic_abort)
+   Compiling rustc-literal-escaper v0.0.7
+   Compiling dlmalloc v0.2.11
+   Compiling unwind v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/unwind)
+   Compiling rustc-std-workspace-alloc v1.99.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/rustc-std-workspace-alloc)
+   Compiling panic_unwind v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/panic_unwind)
+   Compiling hashbrown v0.16.1
+   Compiling std_detect v0.1.5 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/std_detect)
+   Compiling rustc-std-workspace-std v1.99.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/rustc-std-workspace-std)
+   Compiling proc_macro v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/proc_macro)
+   Compiling getopts v0.2.24
+   Compiling stdsuite v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/tests)
+error: could not compile `stdsuite` (test "stdsuite") due to 32 previous errors
+error[E0432]: unresolved import `std::os::r9::fs::MetadataExt`
+ --> stdsuite/os_r9.rs:9:23
+  |
+9 | use std::os::r9::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+  |                       ^^^^^^^^^^^ no `MetadataExt` in `os::r9::fs`
+
+error[E0599]: no method named `type_` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:102:21
+    |
+102 |     assert_eq!(cons.type_(), 0, "the device's type word");
+    |                     ^^^^^
+    |
+help: there is a method `type_id` with a similar name
+    |
+102 |     assert_eq!(cons.type_id(), 0, "the device's type word");
+    |                          ++
+
+error[E0599]: no method named `muid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:103:21
+    |
+103 |     assert_eq!(cons.muid(), cons.uid(), "the device's muid is its uid");
+    |                     ^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `uid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:103:34
+    |
+103 |     assert_eq!(cons.muid(), cons.uid(), "the device's muid is its uid");
+    |                                  ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `dev` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:104:21
+    |
+104 |     assert_ne!(cons.dev(), 0, "the device's number");
+    |                     ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `uid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:105:19
+    |
+105 |     assert!(!cons.uid().is_empty() && !cons.gid().is_empty(), "the device's owners");
+    |                   ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `gid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:105:45
+    |
+105 |     assert!(!cons.uid().is_empty() && !cons.gid().is_empty(), "the device's owners");
+    |                                             ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `length` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:107:20
+    |
+107 |     assert!(staged.length() > 0, "a staged file of no bytes");
+    |                    ^^^^^^
+    |
+help: there is a method `len` with a similar name
+    |
+107 -     assert!(staged.length() > 0, "a staged file of no bytes");
+107 +     assert!(staged.len() > 0, "a staged file of no bytes");
+    |
+
+error[E0599]: no method named `mode` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:108:23
+    |
+108 |     assert_eq!(staged.mode() & 0o777, 0o644, "the manifest's mode, as the record has it");
+    |                       ^^^^
+    |
+help: there is a method `modified` with a similar name
+    |
+108 -     assert_eq!(staged.mode() & 0o777, 0o644, "the manifest's mode, as the record has it");
+108 +     assert_eq!(staged.modified() & 0o777, 0o644, "the manifest's mode, as the record has it");
+    |
+
+error[E0599]: no method named `qid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:109:23
+    |
+109 |     assert_ne!(staged.qid().path, 0, "a staged file of no qid path");
+    |                       ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `dev` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:110:23
+    |
+110 |     assert_ne!(staged.dev(), 0, "a staged file's device");
+    |                       ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `uid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:112:17
+    |
+112 |         !staged.uid().is_empty() && !staged.gid().is_empty() && !staged.muid().is_empty(),
+    |                 ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `gid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:112:45
+    |
+112 |         !staged.uid().is_empty() && !staged.gid().is_empty() && !staged.muid().is_empty(),
+    |                                             ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `muid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:112:73
+    |
+112 |         !staged.uid().is_empty() && !staged.gid().is_empty() && !staged.muid().is_empty(),
+    |                                                                         ^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `length` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:134:21
+    |
+134 |     assert_eq!(meta.length(), 5, "the file's bytes");
+    |                     ^^^^^^
+    |
+help: there is a method `len` with a similar name
+    |
+134 -     assert_eq!(meta.length(), 5, "the file's bytes");
+134 +     assert_eq!(meta.len(), 5, "the file's bytes");
+    |
+
+error[E0599]: no method named `mode` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:135:21
+    |
+135 |     assert_eq!(meta.mode() & 0o777, 0o600, "the mode asked of the create");
+    |                     ^^^^
+    |
+help: there is a method `modified` with a similar name
+    |
+135 -     assert_eq!(meta.mode() & 0o777, 0o600, "the mode asked of the create");
+135 +     assert_eq!(meta.modified() & 0o777, 0o600, "the mode asked of the create");
+    |
+
+error[E0599]: no method named `atime` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:136:18
+    |
+136 |     assert!(meta.atime() > 0 && meta.mtime() > 0, "the file's times: {}/{})", meta.atime(), meta.mtime());
+    |                  ^^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `mtime` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:136:38
+    |
+136 |     assert!(meta.atime() > 0 && meta.mtime() > 0, "the file's times: {}/{})", meta.atime(), meta.mtime());
+    |                                      ^^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `atime` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:136:84
+    |
+136 |     assert!(meta.atime() > 0 && meta.mtime() > 0, "the file's times: {}/{})", meta.atime(), meta.mtime());
+    |                                                                                    ^^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `mtime` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:136:98
+    |
+136 |     assert!(meta.atime() > 0 && meta.mtime() > 0, "the file's times: {}/{})", meta.atime(), meta.mtime());
+    |                                                                                                  ^^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `qid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:137:21
+    |
+137 |     assert_ne!(meta.qid().path, 0, "the server's qid path");
+    |                     ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `uid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:139:15
+    |
+139 |         !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+    |               ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `gid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:139:41
+    |
+139 |         !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+    |                                         ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `muid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:139:67
+    |
+139 |         !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+    |                                                                   ^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `dev` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:143:21
+    |
+143 |     assert_eq!(meta.dev(), again.dev(), "the device the server said, twice");
+    |                     ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `dev` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:143:34
+    |
+143 |     assert_eq!(meta.dev(), again.dev(), "the device the server said, twice");
+    |                                  ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `dev` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:144:47
+    |
+144 |     println!("a ramfs file's dev is {}", meta.dev());
+    |                                               ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `length` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:162:18
+    |
+162 |     assert!(meta.length() > 0, "the entry's record of no bytes");
+    |                  ^^^^^^
+    |
+help: there is a method `len` with a similar name
+    |
+162 -     assert!(meta.length() > 0, "the entry's record of no bytes");
+162 +     assert!(meta.len() > 0, "the entry's record of no bytes");
+    |
+
+error[E0599]: no method named `uid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:164:15
+    |
+164 |         !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+    |               ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `gid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:164:41
+    |
+164 |         !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+    |                                         ^^^ method not found in `Metadata`
+
+error[E0599]: no method named `muid` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:164:67
+    |
+164 |         !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+    |                                                                   ^^^^ method not found in `Metadata`
+
+error[E0599]: no method named `mode` found for struct `Metadata` in the current scope
+   --> stdsuite/os_r9.rs:167:21
+    |
+167 |     assert_eq!(meta.mode() & 0o777, 0o644);
+    |                     ^^^^
+    |
+help: there is a method `modified` with a similar name
+    |
+167 -     assert_eq!(meta.mode() & 0o777, 0o644);
+167 +     assert_eq!(meta.modified() & 0o777, 0o644);
+    |
+
+Some errors have detailed explanations: E0432, E0599.
+For more information about an error, try `rustc --explain E0432`.
+cargo build failed for the test target "stdsuite": exit status: 101
+
+== Task 2: the new exit/exec pins before the seams ==
+== 2026-12-12T01:34:43Z — nix develop -c cargo xtask std --arch aarch64 --test tests --program stdsuite
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:228:9
+    |
+219 | pub struct Icmpv4Frame {
+    |            ----------- field in this struct
+...
+228 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `frame_len` is never read
+   --> xtask/src/pcap.rs:375:9
+    |
+359 | pub struct BootpFrame {
+    |            ---------- field in this struct
+...
+375 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `BootpFrame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `dst_mac` and `frame_len` are never read
+   --> xtask/src/pcap.rs:569:9
+    |
+566 | pub struct Icmpv6Frame {
+    |            ----------- fields in this struct
+...
+569 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+579 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Icmpv6Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   --> xtask/src/pcap.rs:723:9
+    |
+721 | pub struct Tcpv4Frame {
+    |            ---------- fields in this struct
+722 |     /// Ethernet source/destination MAC.
+723 |     pub src_mac: [u8; 6],
+    |         ^^^^^^^
+724 |     pub dst_mac: [u8; 6],
+    |         ^^^^^^^
+...
+737 |     pub frame_len: usize,
+    |         ^^^^^^^^^
+    |
+    = note: `Tcpv4Frame` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: `xtask` (bin "xtask") generated 4 warnings
+    Finished `dev` profile [optimized + debuginfo] target(s) in 0.05s
+     Running `target/debug/xtask std --arch aarch64 --test tests --program stdsuite`
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+   Compiling std v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/std)
+   Compiling rustc-std-workspace-std v1.99.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/rustc-std-workspace-std)
+   Compiling proc_macro v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/proc_macro)
+   Compiling getopts v0.2.24
+   Compiling test v0.0.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std-overlay/library/test)
+   Compiling stdsuite v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/tests)
+error: could not compile `stdsuite` (test "stdsuite") due to 10 previous errors
+error[E0432]: unresolved import `std::os::r9::process`
+ --> stdsuite/process.rs:8:25
+  |
+8 | use std::os::r9::{self, process::CommandExt};
+  |                         ^^^^^^^ could not find `process` in `r9`
+
+error[E0425]: cannot find function `exit` in module `r9`
+   --> stdsuite/process.rs:402:40
+    |
+402 |     let pid = unsafe { r9::fork(|| r9::exit(b"11-01 status")) }.unwrap();
+    |                                        ^^^^ not found in `r9`
+    |
+help: consider importing this function
+    |
+  6 + use std::process::exit;
+    |
+help: if you import `exit`, refer to it directly
+    |
+402 -     let pid = unsafe { r9::fork(|| r9::exit(b"11-01 status")) }.unwrap();
+402 +     let pid = unsafe { r9::fork(|| exit(b"11-01 status")) }.unwrap();
+    |
+
+error[E0425]: cannot find function `exit` in module `r9`
+   --> stdsuite/process.rs:422:17
+    |
+422 |             r9::exit(format!("exec: {err}").as_bytes())
+    |                 ^^^^ not found in `r9`
+    |
+help: consider importing this function
+    |
+  6 + use std::process::exit;
+    |
+help: if you import `exit`, refer to it directly
+    |
+422 -             r9::exit(format!("exec: {err}").as_bytes())
+422 +             exit(format!("exec: {err}").as_bytes())
+    |
+
+error[E0425]: cannot find function `exit` in module `r9`
+   --> stdsuite/process.rs:447:17
+    |
+447 |             r9::exit(b"exec refused")
+    |                 ^^^^ not found in `r9`
+    |
+help: consider importing this function
+    |
+  6 + use std::process::exit;
+    |
+help: if you import `exit`, refer to it directly
+    |
+447 -             r9::exit(b"exec refused")
+447 +             exit(b"exec refused")
+    |
+
+error[E0425]: cannot find function `exit` in module `r9`
+   --> stdsuite/process.rs:478:17
+    |
+478 |             r9::exit(format!("exec: {err}").as_bytes())
+    |                 ^^^^ not found in `r9`
+    |
+help: consider importing this function
+    |
+  6 + use std::process::exit;
+    |
+help: if you import `exit`, refer to it directly
+    |
+478 -             r9::exit(format!("exec: {err}").as_bytes())
+478 +             exit(format!("exec: {err}").as_bytes())
+    |
+
+error[E0425]: cannot find function `exit` in module `r9`
+   --> stdsuite/process.rs:505:17
+    |
+505 |             r9::exit(format!("exec: {err}").as_bytes())
+    |                 ^^^^ not found in `r9`
+    |
+help: consider importing this function
+    |
+  6 + use std::process::exit;
+    |
+help: if you import `exit`, refer to it directly
+    |
+505 -             r9::exit(format!("exec: {err}").as_bytes())
+505 +             exit(format!("exec: {err}").as_bytes())
+    |
+
+error[E0599]: no method named `exec` found for struct `Command` in the current scope
+   --> stdsuite/process.rs:421:31
+    |
+421 |             let err = command.exec();
+    |                               ^^^^ method not found in `Command`
+
+error[E0599]: no method named `exec` found for struct `Command` in the current scope
+   --> stdsuite/process.rs:443:31
+    |
+443 |             let err = command.exec();
+    |                               ^^^^ method not found in `Command`
+
+error[E0599]: no method named `exec` found for struct `Command` in the current scope
+   --> stdsuite/process.rs:477:31
+    |
+477 |             let err = command.exec();
+    |                               ^^^^ method not found in `Command`
+
+error[E0599]: no method named `exec` found for struct `Command` in the current scope
+   --> stdsuite/process.rs:504:31
+    |
+504 |             let err = command.exec();
+    |                               ^^^^ method not found in `Command`
+
+Some errors have detailed explanations: E0425, E0432, E0599.
+For more information about an error, try `rustc --explain E0425`.
+cargo build failed for the test target "stdsuite": exit status: 101

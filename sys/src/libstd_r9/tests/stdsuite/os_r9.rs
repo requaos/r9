@@ -6,7 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::r9::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::r9::{self, MountFlags, Rfork};
 use std::path::PathBuf;
 
@@ -90,6 +90,217 @@ fn a_file_s_mode_is_asked_through_open_options_and_read_back() {
         .unwrap();
     let asked = file.metadata().unwrap().permissions().mode();
     assert_eq!(asked & 0o777, 0o600, "a file asked 0600 has mode {asked:o}");
+}
+
+/// `MetadataExt` answers the stat(5) record's fixed fields from one
+/// `Metadata` — the device, the qid, the mode word, the times and the
+/// length — and `/dev/cons`'s record as its server writes it: the type
+/// word 0 and the muid its uid ("glenda").
+#[test]
+fn metadata_ext_answers_the_record_s_fixed_fields() {
+    let cons = fs::metadata("/dev/cons").unwrap();
+    assert_eq!(cons.type_(), 0, "the device's type word");
+    assert_eq!(cons.muid(), cons.uid(), "the device's muid is its uid");
+    assert_ne!(cons.dev(), 0, "the device's number");
+    assert!(!cons.uid().is_empty() && !cons.gid().is_empty(), "the device's owners");
+    let staged = fs::metadata("/lib/namespace").unwrap();
+    assert!(staged.length() > 0, "a staged file of no bytes");
+    assert_eq!(staged.mode() & 0o777, 0o644, "the manifest's mode, as the record has it");
+    assert_ne!(staged.qid().path, 0, "a staged file of no qid path");
+    // The root tree's own device number is 0 (`port/src/dat.rs`:
+    // DEV_ROOT); what the record says is the device the file shares with
+    // its directory.
+    assert_eq!(staged.dev(), fs::metadata("/lib").unwrap().dev(), "a staged file's device");
+    assert!(
+        !staged.uid().is_empty() && !staged.gid().is_empty() && !staged.muid().is_empty(),
+        "a staged file's owners"
+    );
+}
+
+/// A file made in the gate's ramfs answers its own record: the length it
+/// was written, the mode it was created with, both times past zero, the
+/// qid path its server gave it, its owners — and the device its server
+/// said, the same one twice.
+#[test]
+fn metadata_ext_answers_a_ramfs_file_s_record() {
+    let scratch = support::scratch("metadata");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(scratch.join("five"))
+        .unwrap();
+    (&file).write_all(b"12345").unwrap();
+    drop(file);
+    assert_eq!(fs::read(scratch.join("five")).unwrap(), b"12345");
+    let meta = fs::metadata(scratch.join("five")).unwrap();
+    assert_eq!(meta.length(), 5, "the file's bytes");
+    assert_eq!(meta.mode() & 0o777, 0o600, "the mode asked of the create");
+    assert!(meta.atime() > 0 && meta.mtime() > 0, "the file's times: {}/{})", meta.atime(), meta.mtime());
+    assert_ne!(meta.qid().path, 0, "the server's qid path");
+    assert!(
+        !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+        "the file's owners"
+    );
+    let again = fs::metadata(scratch.join("five")).unwrap();
+    assert_eq!(meta.dev(), again.dev(), "the device the server said, twice");
+    println!("a ramfs file's dev is {}", meta.dev());
+}
+
+/// A directory entry answers its record's owners with no second stat: the
+/// name comes from the listing's own record, and its metadata — owners
+/// included — from that same record.
+#[test]
+fn a_directory_entry_answers_its_name_and_its_owners_in_one_pass() {
+    let mut found = None;
+    for entry in fs::read_dir("/lib").unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "namespace" {
+            found = Some(entry);
+            break;
+        }
+    }
+    let entry = found.expect("/lib's namespace entry");
+    let meta = entry.metadata().unwrap();
+    assert!(meta.length() > 0, "the entry's record of no bytes");
+    assert!(
+        !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
+        "the entry's owners"
+    );
+    assert_eq!(meta.mode() & 0o777, 0o644);
+}
+
+/// A stat(5) record as a file server writes it: the fixed part, then the
+/// name, the uid, the gid and the muid, each `len[2]` and its bytes.  The
+/// muid's length is the caller's claim, whatever the record holds after
+/// its length — so a record can be built that is not one.
+fn stat_record(name: &[u8], uid: &[u8], gid: &[u8], muid_hold: &[u8], muid_claim: u16) -> Vec<u8> {
+    let mut tail = Vec::new();
+    for (bytes, len) in [
+        (name, name.len() as u16),
+        (uid, uid.len() as u16),
+        (gid, gid.len() as u16),
+        (muid_hold, muid_claim),
+    ] {
+        tail.extend_from_slice(&len.to_le_bytes());
+        tail.extend_from_slice(bytes);
+    }
+    let mut record = vec![0u8; 41];
+    record[..2].copy_from_slice(&((39 + tail.len()) as u16).to_le_bytes());
+    record[21..25].copy_from_slice(&0o666u32.to_le_bytes());
+    record.extend_from_slice(&tail);
+    record
+}
+
+/// A 9P conversation that answers every stat with `record` as it stands:
+/// version (the client's offer, "9P2000"), attach, walk (no qid for a
+/// clone), open, clunk — and the stat the test is about.
+fn stat_with_a_hand_built_record(conn: &mut fs::File, record: Vec<u8>) {
+    fn frame(out: &mut Vec<u8>, kind: u8, tag: [u8; 2], body: &[u8]) {
+        let size = (7 + body.len()) as u32;
+        out.extend_from_slice(&size.to_le_bytes());
+        out.push(kind);
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(body);
+    }
+    fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    // A directory's qid (`QTDIR`), so the mount point and the tree agree.
+    const QID: [u8; 13] = [0x80, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    loop {
+        let mut size = [0u8; 4];
+        if conn.read_exact(&mut size).is_err() {
+            return;
+        }
+        let size = u32::from_le_bytes(size) as usize;
+        if size < 7 {
+            return;
+        }
+        let mut message = vec![0u8; size - 4];
+        if conn.read_exact(&mut message).is_err() {
+            return;
+        }
+        let (kind, tag) = (message[0], [message[1], message[2]]);
+        let body = &message[3..];
+        let mut reply = Vec::new();
+        match kind {
+            100 => {
+                // Tversion: the client's msize and version, answered as they are.
+                let mut answer = body[..4].to_vec();
+                string(&mut answer, b"9P2000");
+                frame(&mut reply, 101, tag, &answer);
+            }
+            104 => frame(&mut reply, 105, tag, &QID),
+            110 => {
+                // Twalk: nwname at the body's ninth byte, its qid a clone has none.
+                let names = u16::from_le_bytes([body[8], body[9]]);
+                let mut answer = Vec::new();
+                if names > 0 {
+                    answer.extend_from_slice(&1u16.to_le_bytes());
+                    answer.extend_from_slice(&QID);
+                } else {
+                    answer.extend_from_slice(&0u16.to_le_bytes());
+                }
+                frame(&mut reply, 111, tag, &answer);
+            }
+            112 => {
+                let mut answer = QID.to_vec();
+                answer.extend_from_slice(&0u32.to_le_bytes());
+                frame(&mut reply, 113, tag, &answer);
+            }
+            124 => {
+                let mut answer = (record.len() as u16).to_le_bytes().to_vec();
+                answer.extend_from_slice(&record);
+                frame(&mut reply, 125, tag, &answer);
+            }
+            120 => frame(&mut reply, 121, tag, &[]),
+            _ => {
+                let mut answer = Vec::new();
+                string(&mut answer, b"the test's server answers no such message");
+                frame(&mut reply, 107, tag, &answer);
+            }
+        }
+        if conn.write_all(&reply).is_err() {
+            return;
+        }
+    }
+}
+
+/// A stat of `point` through a server that answers `record`: the error the
+/// std made of it.
+fn stat_through(point: &std::path::Path, record: Vec<u8>) -> io::Error {
+    let (server_end, speaker) = io::pipe().unwrap();
+    let mut conn = fs::File::from(OwnedFd::from(server_end));
+    let name = format!("stdsuite-badstat-{}", std::process::id());
+    let service = r9::post_service(&name, speaker.as_fd()).unwrap();
+    let server = std::thread::spawn(move || stat_with_a_hand_built_record(&mut conn, record));
+    r9::mount(speaker.as_fd(), None, point, MountFlags::MREPL, "").unwrap();
+    let err = fs::metadata(point).expect_err("a record that is not one was taken");
+    r9::unmount(None, point).unwrap();
+    drop(speaker);
+    drop(service);
+    server.join().unwrap();
+    err
+}
+
+/// A record that is not one is `InvalidData` — the std's own bounds, never
+/// a slice past the record, never a short read: the kernel passes a
+/// server's bytes through (its check is the two size prefixes), and the
+/// std refuses a tail that runs past the record and a record that does
+/// not hold its fixed part.
+#[test]
+fn a_stat_record_that_is_not_one_is_invalid_data() {
+    let scratch = support::scratch("badstat");
+    let overlong = stat_record(b"x", b"u", b"g", b"", 0xffff);
+    let err = stat_through(scratch.path(), overlong);
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "an overlong owner tail: {err}");
+    assert!(err.to_string().contains("not one whole stat record"), "{err}");
+    let mut short = vec![0u8; 40];
+    short[..2].copy_from_slice(&38u16.to_le_bytes());
+    let err = stat_through(scratch.path(), short);
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "a record short of its fixed part: {err}");
 }
 
 /// A file opened remove-on-close goes with its dup's last close — a file
