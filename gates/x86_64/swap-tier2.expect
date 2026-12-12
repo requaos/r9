@@ -1,0 +1,115 @@
+#!/usr/bin/expect -f
+# gates/x86_64/swap-tier2.expect — the x86_64 authenticated Tier-2 swap
+# gate driver.  It attaches one raw virtio-blk disk through `#c/swap` and
+# runs `swapstress tier2`, then checks the Tier-2 counters and detach.
+
+set timeout 900
+
+foreach v {R9_ISO R9_SMOKE_LOG} {
+    if {![info exists env($v)]} {
+        puts stderr "swap-tier2-x64: \$$v unset — run via nix run .#boot-r9-swap-tier2-x64"
+        exit 2
+    }
+}
+set QEMU [expr {[info exists env(R9_QEMU)] ? $env(R9_QEMU) : "qemu-system-x86_64"}]
+set run_tag [expr {[info exists env(R9_RUN_TAG)] ? $env(R9_RUN_TAG) : "r9x64tier2-[pid]-[clock seconds]"}]
+set r9_mem [expr {[info exists env(R9_MEM)] ? $env(R9_MEM) : "256M"}]
+set maxf [expr {[info exists env(R9_PALLOC_MAX_FRAMES)] ? $env(R9_PALLOC_MAX_FRAMES) : 4096}]
+set R9_MACHINE [expr {[info exists env(R9_MACHINE)] ? $env(R9_MACHINE) : "q35"}]
+set R9_CPU [expr {[info exists env(R9_CPU)] ? $env(R9_CPU) : "host"}]
+set R9_ACCEL [expr {[info exists env(R9_ACCEL)] ? $env(R9_ACCEL) : "kvm"}]
+set R9_SWAP_DISK [expr {[info exists env(R9_SWAP_DISK)] ? $env(R9_SWAP_DISK) : ""}]
+
+exec rm -f $env(R9_SMOKE_LOG)
+set extras {}
+if {$R9_SWAP_DISK ne ""} {
+    lappend extras -drive "if=none,file=$R9_SWAP_DISK,format=raw,id=swp"
+    lappend extras -device "virtio-blk-pci,drive=swp"
+}
+
+spawn $QEMU -M $R9_MACHINE -cpu $R9_CPU -smp 2 -m $r9_mem \
+    -accel $R9_ACCEL \
+    -cdrom $env(R9_ISO) \
+    -netdev user,id=n0 \
+    -device virtio-net-pci-non-transitional,netdev=n0 \
+    -nographic \
+    {*}$extras \
+    -name $run_tag
+set spawn_pid [exp_pid]
+match_max 262144
+log_file $env(R9_SMOKE_LOG)
+
+proc cleanup {} {
+    global spawn_pid
+    catch { exec kill -KILL -- -$spawn_pid 2>/dev/null }
+    catch { exec kill -KILL $spawn_pid 2>/dev/null }
+}
+
+proc stage {name re} {
+    global expect_out
+    expect {
+        -re $re { puts stderr "swap-tier2-x64: stage ok — $name" }
+        -re {KERNEL PANIC|panicked at|DOUBLE FAULT|GENERAL PROTECTION} {
+            puts stderr "swap-tier2-x64: FAIL ($name) — kernel panic/fault"
+            cleanup; exit 1
+        }
+        eof     { puts stderr "swap-tier2-x64: FAIL ($name) — qemu exited early"; cleanup; exit 1 }
+        timeout { puts stderr "swap-tier2-x64: FAIL ($name) — timed out"; cleanup; exit 1 }
+    }
+}
+
+proc slow {line} {
+    foreach ch [split $line ""] {
+        send -- $ch
+        after 15
+    }
+    send -- "\r"
+}
+
+stage palloc-cap "palloc: managed_frames=$maxf"
+stage zram-boot  {swap: zram=[0-9]+ bytes \([0-9]+ arenas, [0-9]+ pages cap\)}
+stage kproc-boot {kproc: pager pid=[0-9]+}
+stage prompt     {% }
+
+slow "echo start > '#c/swap'"
+stage start {% }
+
+# The 2 MiB block-class leg: with Tier 2 attached, the whole-block path
+# writes one authenticated 2 MiB unit and faults it back.
+slow "/bin/bigblock"
+stage bb-forkexit {bigblock: forkexit ok \(children=[0-9]+ leak=[0-9]+\)}
+stage bb-promote {bigblock: promoted ok \(promotions=([1-9][0-9]*) free=[0-9]+\)}
+stage bb-swap    {bigblock: swap ok \(block_out=([1-9][0-9]*) block_in=([1-9][0-9]*) promotions=[1-9][0-9]*\)}
+stage bb-demote  {bigblock: demote ok \(demotions=([1-9][0-9]*)\)}
+stage bb-table   {bigblock: table ok \(touch=[0-9]+ back=2\)}
+stage bb-pass    {bigblock: PASS}
+stage bb-prompt  {% }
+
+slow "/bin/swapstress tier2"
+stage errstr-swap {swapstress: errstr\(2\) is a swap: true;}
+stage tier2-attached {swapstress: tier2 attached #S/sdF0/data as fd [0-9]+}
+stage dirtied   {swapstress: dirtied [0-9]+ pages \(private=[0-9]+ shared=[0-9]+, half noise\)}
+stage mid-swap  {swapstress: mid-swap: ([1-9][0-9]*)/([0-9]+) swap}
+stage mid-zram  {swapstress: mid-swap: zram: bytes=([1-9][0-9]*) arenas=([1-9][0-9]*)}
+stage mid-pager {swapstress: mid-swap: pager: passes=[0-9]+ out=([1-9][0-9]*) in=[0-9]+ incompressible=([1-9][0-9]*)}
+stage mid-tier2 {swapstress: mid-swap: tier2: used=([1-9][0-9]*) cap=([0-9]+) spills=([1-9][0-9]*) faults=[0-9]+ mac_errors=0 discards=[0-9]+}
+stage verified  {swapstress: verified [0-9]+ pages byte-for-byte}
+stage fork-ok   {swapstress: fork child verified [1-9][0-9]* pages}
+stage stress-ok {swapstress: PASS}
+stage post-prompt {% }
+
+slow "cat '#c/swap'"
+stage clean-swap  {\m0/([0-9]+) swap}
+stage clean-zram  {zram: bytes=0 arenas=0}
+stage clean-tier2 {tier2: used=0 cap=[0-9]+ spills=[1-9][0-9]* faults=[1-9][0-9]* mac_errors=0 discards=[1-9][0-9]*}
+stage swap-prompt {% }
+
+slow "echo detach > '#c/swap'"
+stage detach-prompt {% }
+slow "cat '#c/swap'"
+stage detached {tier2: used=0 cap=0 spills=[0-9]+ faults=[0-9]+ mac_errors=0 discards=[0-9]+}
+stage detach-done {% }
+
+puts stderr "swap-tier2-x64: ALL STAGES PASS — raw #S attach, Tier-2 spills/faults, byte-for-byte verify, TRIM, clean exit, and detach"
+cleanup
+exit 0

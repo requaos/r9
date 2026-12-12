@@ -945,17 +945,22 @@ pub const VIRTIO_BLK_F_SEG_MAX: u32 = 2;
 pub const VIRTIO_BLK_F_RO: u32 = 5;
 pub const VIRTIO_BLK_F_FLUSH: u32 = 9;
 pub const VIRTIO_BLK_F_CONFIG_WCE: u32 = 11;
+pub const VIRTIO_BLK_F_DISCARD: u32 = 13;
 
-/// The virtio-blk accept mask, low window: FLUSH | CONFIG_WCE | RO.
-/// VERSION_1 rides the negotiation machine itself, as for the net.
-pub const BLK_ACCEPT_LO: u32 =
-    (1 << VIRTIO_BLK_F_FLUSH) | (1 << VIRTIO_BLK_F_CONFIG_WCE) | (1 << VIRTIO_BLK_F_RO);
+/// The virtio-blk accept mask, low window: FLUSH | CONFIG_WCE | RO |
+/// DISCARD.  VERSION_1 rides the negotiation machine itself, as for the net.
+pub const BLK_ACCEPT_LO: u32 = (1 << VIRTIO_BLK_F_FLUSH)
+    | (1 << VIRTIO_BLK_F_CONFIG_WCE)
+    | (1 << VIRTIO_BLK_F_RO)
+    | (1 << VIRTIO_BLK_F_DISCARD);
 
 /// Request types (virtio_blk.h:136-145, §5.2.6.1): IN reads data, OUT
-/// writes it, FLUSH pushes the device's cache to the medium.
+/// writes it, FLUSH pushes the device's cache to the medium, DISCARD trims
+/// sectors.
 pub const VIRTIO_BLK_T_IN: u32 = 0;
 pub const VIRTIO_BLK_T_OUT: u32 = 1;
 pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
+pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
 
 /// The device's status byte (virtio_blk.h:198-200).
 pub const VIRTIO_BLK_S_OK: u8 = 0;
@@ -1156,15 +1161,25 @@ impl<M: RingMem> BlkQueue<M> {
         }
         let read = req.typ == VIRTIO_BLK_T_IN;
         let flush = req.typ == VIRTIO_BLK_T_FLUSH;
-        if !read && !flush && req.typ != VIRTIO_BLK_T_OUT {
+        let discard = req.typ == VIRTIO_BLK_T_DISCARD;
+        if !read && !flush && !discard && req.typ != VIRTIO_BLK_T_OUT {
             return Err("virtio-blk: unknown request type");
         }
         if flush != (data_len == 0) {
             return Err("virtio-blk: only a FLUSH carries no data");
         }
-        if !data_len.is_multiple_of(BLK_SECTOR) || data_len > BLK_MAX_SECTORS * BLK_SECTOR {
+        if discard {
+            if data_len != 16 {
+                return Err("virtio-blk: a DISCARD carries one discard descriptor");
+            }
+        } else if !data_len.is_multiple_of(BLK_SECTOR) || data_len > BLK_MAX_SECTORS * BLK_SECTOR {
             return Err("virtio-blk: a request carries 1..=8 whole sectors");
         }
+        // Mark the request outstanding BEFORE the device can see it: a
+        // fast completion (a discard or flush under load) may reach the
+        // IRQ handler the moment `avail.idx` is stored, and `reap` must
+        // never meet a used entry with no outstanding request.
+        self.outstanding = Some((data_len, read));
         let hb = DESC_HEADER as usize * DESC_STRIDE;
         self.desc.write_u16(hb + DESC_OFF_NEXT, if flush { DESC_STATUS } else { DESC_DATA });
         if !flush {
@@ -1195,7 +1210,6 @@ impl<M: RingMem> BlkQueue<M> {
             notify.write_u16(notify_off, VIRTIO_BLK_QUEUE);
             notified = true;
         }
-        self.outstanding = Some((data_len, read));
         Ok(notified)
     }
 

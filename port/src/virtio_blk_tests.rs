@@ -347,17 +347,20 @@ fn the_net_negotiate_is_the_machine_with_the_d03_mask() {
 }
 
 #[test]
-fn blk_negotiate_accepts_flush_wce_and_ro_when_offered() {
+fn blk_negotiate_accepts_flush_wce_ro_and_discard_when_offered() {
     let cfg = MockCfg::new([EVERY_LOW, u32::MAX]);
     let got =
         virtio::negotiate_with(&cfg, FeatureMask { lo: virtio::BLK_ACCEPT_LO, hi: 0 }).unwrap();
-    // FLUSH | CONFIG_WCE | RO and nothing else: BLK_SIZE, TOPOLOGY, MQ,
-    // DISCARD and WRITE_ZEROES stay out, as do the legacy and ring bits.
-    assert_eq!(got.lo, (1 << F_FLUSH) | (1 << F_CONFIG_WCE) | (1 << F_RO));
+    // FLUSH | CONFIG_WCE | RO | DISCARD and nothing else: BLK_SIZE,
+    // TOPOLOGY, MQ and WRITE_ZEROES stay out, as do the legacy and ring bits.
+    assert_eq!(
+        got.lo,
+        (1 << F_FLUSH) | (1 << F_CONFIG_WCE) | (1 << F_RO) | (1 << F_DISCARD)
+    );
     assert_eq!(virtio::BLK_ACCEPT_LO, got.lo, "the exported mask is what the device sees");
     assert_eq!(got.hi, 1, "VERSION_1 rides the machine, whatever the mask's high window says");
     assert!(got.has_version_1());
-    assert!(got.has(F_FLUSH) && got.has(F_CONFIG_WCE) && got.has(F_RO));
+    assert!(got.has(F_FLUSH) && got.has(F_CONFIG_WCE) && got.has(F_RO) && got.has(F_DISCARD));
     assert!(!got.has(F_BLK_SIZE) && !got.has(F_TOPOLOGY) && !got.has(F_MQ) && !got.has(F_SEG_MAX));
     assert_eq!(cfg.driver_features(), [got.lo, 1]);
 }
@@ -576,6 +579,20 @@ fn post_refuses_bad_lengths_types_and_a_second_request() {
         device_completes(&r.used, &r.hdr, r.queue.last_used() as usize, 0, 1, 0);
         assert_eq!(r.queue.reap(), Some(Ok(0)));
     }
+}
+
+#[test]
+fn post_accepts_one_discard_descriptor() {
+    let mut r = rig();
+    post(&mut r, virtio::VIRTIO_BLK_T_DISCARD, 42, 16).expect("a discard posts");
+    assert_eq!(r.hdr.peek(0, 4), u64::from(virtio::VIRTIO_BLK_T_DISCARD));
+    device_completes(&r.used, &r.hdr, 0, 0, 1, 0);
+    assert_eq!(r.queue.reap(), Some(Ok(0)));
+
+    let mut bad = rig();
+    let err = post(&mut bad, virtio::VIRTIO_BLK_T_DISCARD, 0, 512).unwrap_err();
+    assert!(err.contains("DISCARD"), "got {err:?}");
+    assert!(!bad.queue.is_outstanding());
 }
 
 #[test]

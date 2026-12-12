@@ -177,6 +177,8 @@ mod raw {
 
 const RFPROC: usize = 1 << 4;
 const OREAD: usize = 0;
+const OWRITE: usize = 1;
+const ORDWR: usize = 2;
 const PAGE: usize = 4096;
 const WORDS_PER_PAGE: usize = PAGE / 8;
 
@@ -279,6 +281,76 @@ fn read_swap_status(buf: &mut [u8; 1024]) -> usize {
     }
     let _ = raw::close(fd as usize);
     total
+}
+
+/// Whether argv[index] is exactly `want` (NUL-terminated).
+fn arg_is(argv: *const *const u8, index: usize, want: &[u8]) -> bool {
+    if argv.is_null() {
+        return false;
+    }
+    // SAFETY: the kernel's exec seed gives (argc, argv) with `argc` entries;
+    // the caller asks only for indexes below argc.  Each entry is a
+    // NUL-terminated user string.
+    let ptr = unsafe { *argv.add(index) };
+    if ptr.is_null() {
+        return false;
+    }
+    for (i, &b) in want.iter().enumerate() {
+        if unsafe { *ptr.add(i) } != b {
+            return false;
+        }
+    }
+    unsafe { *ptr.add(want.len()) == 0 }
+}
+
+fn dec_u64(mut value: u64, out: &mut [u8]) -> usize {
+    let mut digits = [0u8; 20];
+    let mut n = 0;
+    if value == 0 {
+        digits[0] = b'0';
+        n = 1;
+    }
+    while value > 0 {
+        digits[n] = b'0' + (value % 10) as u8;
+        value /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        out[i] = digits[n - 1 - i];
+    }
+    n
+}
+
+/// Attach `#S/sdF0/data` as the authenticated Tier-2 tier through
+/// `#c/swap`'s decimal-fd write.  The disk is bound by the `sd` config.
+fn attach_tier2(out: &mut Out) -> bool {
+    let devfd = raw::open(b"#S/sdF0/data\0", ORDWR);
+    let mut why = [0u8; raw::ERRMAX];
+    if devfd < 0 {
+        let said = errstr(&mut why);
+        let _ = write!(out, "swapstress: tier2: open #S/sdF0/data failed: {said}\n");
+        return false;
+    }
+    let swapfd = raw::open(b"#c/swap\0", OWRITE);
+    if swapfd < 0 {
+        raw::close(devfd as usize);
+        let said = errstr(&mut why);
+        let _ = write!(out, "swapstress: tier2: open #c/swap failed: {said}\n");
+        return false;
+    }
+    let mut line = [0u8; 24];
+    let n = dec_u64(devfd as u64, &mut line);
+    line[n] = b'\n';
+    let wrote = raw::pwrite(swapfd as usize, &line[..n + 1], raw::STREAM);
+    raw::close(swapfd as usize);
+    raw::close(devfd as usize);
+    if wrote != (n + 1) as isize {
+        let said = errstr(&mut why);
+        let _ = write!(out, "swapstress: tier2: #c/swap attach failed: {said}\n");
+        return false;
+    }
+    let _ = write!(out, "swapstress: tier2 attached #S/sdF0/data as fd {devfd}\n");
+    true
 }
 
 fn parse_first_u64(bytes: &[u8]) -> Option<u64> {
@@ -384,7 +456,7 @@ fn verify_mixed_page(base: usize, region: u64, page_idx: usize) -> Option<(usize
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn main(argc: usize, _argv: *const *const u8) {
+extern "C" fn main(argc: usize, argv: *const *const u8) {
     let mut out = Out::new();
     let mut why = [0u8; raw::ERRMAX];
 
@@ -424,9 +496,17 @@ extern "C" fn main(argc: usize, _argv: *const *const u8) {
         parse_first_u64(&status_buf[..n]).filter(|&b| b > 0).unwrap_or(4096 * PAGE as u64);
     let managed_frames = (total_mem_bytes / PAGE as u64).max(1024) as usize;
 
-    // Optional `swapstress oom` mode (argc > 1): D-13 incompressible OOM probe
-    // run AFTER the main gate verifies post-exit 0 stored pages and 0 arenas.
-    if argc > 1 {
+    // Optional `swapstress tier2`: attach the raw disk the gate bound and
+    // run the ordinary workload against the authenticated tier.
+    let tier2 = argc > 1 && arg_is(argv, 1, b"tier2");
+    if tier2 && !attach_tier2(&mut out) {
+        raw::exits(b"swapstress: tier2 attach failed");
+    }
+    out.flush();
+
+    // Optional `swapstress oom` mode: D-13 incompressible OOM probe run AFTER
+    // the main gate verifies post-exit 0 stored pages and 0 arenas.
+    if argc > 1 && arg_is(argv, 1, b"oom") {
         let oom_pid = unsafe { raw::rfork(RFPROC) };
         if oom_pid == 0 {
             let noise_pages = (managed_frames * 12) / 10;

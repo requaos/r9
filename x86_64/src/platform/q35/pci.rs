@@ -1822,6 +1822,7 @@ pub struct BlkFacts {
     pub sectors: u64,
     pub flush_after_write: bool,
     pub read_only: bool,
+    pub discard: bool,
 }
 
 /// A disk's cache, decided by what it negotiated.  With CONFIG_WCE the
@@ -1943,7 +1944,7 @@ static VIRTIO_BLK: IrqSpinLock<[BlkUnit; MAX_BLK_DEVICES]> =
 /// read by its two ops.
 #[cfg(dev_sd)]
 static BLK_FACTS: SyncUnsafeCell<[BlkFacts; MAX_BLK_DEVICES]> = SyncUnsafeCell::new(
-    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES],
+    [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false }; MAX_BLK_DEVICES],
 );
 
 /// Bind every virtio-blk disk the walk found.  Called from main9's pre-sti
@@ -1982,7 +1983,7 @@ fn bind_blk_inner() -> port::Result<()> {
         .ok_or("no ioapic base for the mmio window")?;
 
     let mut facts =
-        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false }; MAX_BLK_DEVICES];
+        [BlkFacts { sectors: 0, flush_after_write: false, read_only: false, discard: false }; MAX_BLK_DEVICES];
     let mut gsis = [0u32; MAX_BLK_DEVICES];
     let mut units = 0usize;
     let (mut bars_high, mut pages_high) = (0usize, 0usize);
@@ -2035,6 +2036,8 @@ fn bind_blk_inner() -> port::Result<()> {
         post: blk_post,
         take: blk_take,
         flush_after_write: blk_flush_after_write,
+        queue_state: blk_queue_state,
+        poll: blk_poll,
     });
     // SAFETY: publish-once — IF=0, before the first ioapic::enable and
     // before sti, so no IRQ reader can observe a torn write; the cell is
@@ -2265,6 +2268,7 @@ fn bind_one(
             sectors: config.capacity,
             flush_after_write,
             read_only: negotiated.has(virtio::VIRTIO_BLK_F_RO),
+            discard: negotiated.has(virtio::VIRTIO_BLK_F_DISCARD),
         },
         BlkPlacement { bar_above_alias, pages_above_alias },
     ))
@@ -2289,6 +2293,27 @@ fn blk_flush_after_write(unit: usize) -> bool {
     // SAFETY: as blk_capacity.
     let facts = unsafe { &*BLK_FACTS.get() };
     facts[unit].flush_after_write
+}
+
+/// The queue's state: whether a request is outstanding, and the used-ring
+/// drain position `#S` uses to prove a completion belongs to its request.
+#[cfg(dev_sd)]
+fn blk_queue_state(unit: usize) -> (bool, u16) {
+    let node = LockNode::new();
+    let guard = VIRTIO_BLK.lock(&node);
+    guard
+        .get(unit)
+        .and_then(|disk| disk.queue.as_ref())
+        .map_or((false, 0), |queue| (queue.is_outstanding(), queue.last_used()))
+}
+
+/// Retire a used entry the IRQ did not deliver.
+#[cfg(dev_sd)]
+fn blk_poll(unit: usize) -> Option<bool> {
+    let node = LockNode::new();
+    let mut guard = VIRTIO_BLK.lock(&node);
+    let queue = guard.get_mut(unit)?.queue.as_mut()?;
+    queue.reap().map(|status| matches!(status, Ok(virtio::VIRTIO_BLK_S_OK)))
 }
 
 /// The post op (syscall context; #S guarantees one request at a time a
@@ -2321,6 +2346,22 @@ fn blk_post(unit: usize, req: BlkReq, data: port::devsd::SdData<'_>) -> port::Re
                 )
             };
             bytes.len() as u32
+        }
+        port::devsd::SdData::Discard { sectors } => {
+            // SAFETY: publish-once, read-only after the bind.
+            let facts = unsafe { &*BLK_FACTS.get() };
+            if !facts[unit].discard {
+                return Err("virtio-blk: discard not negotiated");
+            }
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&req.sector.to_le_bytes());
+            raw[8..12].copy_from_slice(&sectors.to_le_bytes());
+            // SAFETY: as the Write arm: the data page is free and 16 bytes
+            // fit inside BLK_DATA_PAGE.
+            unsafe {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), kaddr(disk.data_pa) as *mut u8, raw.len())
+            };
+            raw.len() as u32
         }
     };
     queue.post(req, len, &disk.notify, disk.notify_off)?;
