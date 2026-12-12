@@ -40,6 +40,12 @@ pub const CERT_SIGN_DOMAIN: &[u8] = b"r9 mesh cert sig";
 pub const CRL_SIGN_DOMAIN: &[u8] = b"r9 mesh crl sig";
 /// The auth-domain hash domain separator.
 pub const AUTHDOM_HASH_DOMAIN: &[u8] = b"r9 mesh authdom";
+/// The dual-key authority binding domain separator.
+pub const AUTHKEY_BIND_DOMAIN: &[u8] = b"r9 mesh auth key";
+/// The `[MeshCert 152][ed25519_sign_pub 32]` delegated authority record.
+pub const DELEGATED_AUTH_RECORD_LEN: usize = MESH_CERT_LEN + 32;
+/// The hard upper bound on certificate chain hops.
+pub const MAX_CERT_CHAIN_DEPTH: usize = 3;
 
 /// Certificate role flags.
 pub struct CertFlags;
@@ -127,6 +133,16 @@ pub enum CertError {
     PublicKeyMismatch,
     /// The certificate's NodeId is not derived from its X25519 key.
     NodeIdMismatch,
+    /// The authority certificate's NodeId is not the dual-key binding.
+    AuthoritySigningKeyBindingMismatch,
+    /// A child certificate asserts group bits its parent does not hold.
+    GroupMaskEscalation { requested: u64, allowed: u64 },
+    /// A delegated authority attempted to mint another authority.
+    SubDelegationForbidden { depth: u8 },
+    /// The chain is longer than [`MAX_CERT_CHAIN_DEPTH`].
+    ChainDepthExceeded { max_depth: u8 },
+    /// The chain revisits an issuer key id.
+    ChainCycleDetected(u16),
     /// The certificate serial is revoked.
     RevokedSerial(u32),
     /// The principal UID is revoked.
@@ -148,6 +164,80 @@ pub fn hash_auth_domain(domain: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&full[..16]);
     out
+}
+
+/// `BLAKE3_128("r9 mesh auth key" || static_x25519_pub || ed25519_sign_pub)`:
+/// the 16-byte dual-key commitment an AUTHORITY certificate carries as its
+/// NodeId.
+pub fn authority_binding_id(static_x25519_pub: &[u8; 32], ed25519_sign_pub: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Blake3::new();
+    hasher.update(AUTHKEY_BIND_DOMAIN);
+    hasher.update(static_x25519_pub);
+    hasher.update(ed25519_sign_pub);
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// Resolution result for an `issuer_key_id` during chain traversal.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IssuerTrustAnchor {
+    /// A directly pinned Root Domain Authority Ed25519 public key.
+    RootAuthority { ed25519_pub: [u8; 32] },
+    /// A delegated authority: its AUTHORITY certificate and signing key.
+    DelegatedAuthority { cert: MeshCert, ed25519_pub: [u8; 32] },
+}
+
+/// Zero-allocation lookup of the key an `issuer_key_id` names.
+pub trait AuthorityDirectory {
+    /// Resolve `issuer_key_id` to its trust anchor.
+    fn resolve_issuer(&self, issuer_key_id: u16) -> Option<IssuerTrustAnchor>;
+}
+
+/// The authenticated identity and ancestry a verified chain carries.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedChainOutcome {
+    /// The leaf certificate's principal UID.
+    pub principal_uid: u32,
+    /// The leaf certificate's serial.
+    pub leaf_serial: u32,
+    /// The immediate delegating authority's serial, or 0 for a root-signed leaf.
+    pub delegated_parent_serial: u32,
+    /// The immediate delegating authority's principal UID, or 0 for a root-signed leaf.
+    pub delegated_parent_uid: u32,
+    /// The leaf's group mask, verified within every ancestor's.
+    pub effective_groups_mask: u64,
+    /// The minimum expiry across the chain.
+    pub effective_expires_epoch: u16,
+    /// The number of signatures verified (1 = root-signed leaf).
+    pub chain_depth: u8,
+}
+
+/// A stack-only authority directory: one pinned root plus at most one
+/// delegated authority (`r9term`'s first-contact `EnrollBundle` path).
+#[derive(Copy, Clone, Debug)]
+pub struct InlineAuthorityDir {
+    /// The pinned root authority key id.
+    pub root_kid: u16,
+    /// The pinned root authority Ed25519 public key.
+    pub root_ed25519_pub: [u8; 32],
+    /// The delegated authority's key id, certificate and signing public key.
+    pub delegated: Option<(u16, MeshCert, [u8; 32])>,
+}
+
+impl AuthorityDirectory for InlineAuthorityDir {
+    fn resolve_issuer(&self, issuer_key_id: u16) -> Option<IssuerTrustAnchor> {
+        if issuer_key_id == self.root_kid {
+            return Some(IssuerTrustAnchor::RootAuthority { ed25519_pub: self.root_ed25519_pub });
+        }
+        if let Some((sub_kid, cert, sign_pub)) = self.delegated
+            && issuer_key_id == sub_kid
+        {
+            return Some(IssuerTrustAnchor::DelegatedAuthority { cert, ed25519_pub: sign_pub });
+        }
+        None
+    }
 }
 
 /// The 152-byte fixed-layout Ed25519 certificate.
@@ -205,6 +295,11 @@ impl MeshCert {
     /// Whether this is the empty slot.
     pub const fn is_empty(&self) -> bool {
         self.version == 0 && self.cert_flags == CertFlags::NONE
+    }
+
+    /// Whether the AUTHORITY role bit is set.
+    pub const fn is_authority(&self) -> bool {
+        (self.cert_flags & CertFlags::AUTHORITY) != 0
     }
 
     /// The inclusive start epoch.
@@ -284,18 +379,17 @@ impl MeshCert {
         Ok(cert)
     }
 
-    /// Full offline verification: version, required role, domain, key/NodeId
-    /// binding, epoch window, CRL membership and the strict Ed25519 signature.
+    /// Validate one certificate's structure, role, domain, key binding, epoch
+    /// window and CRL membership.  Signature verification is the caller's.
     #[allow(clippy::too_many_arguments)]
-    pub fn verify<V: Ed25519Verifier, R: CrlChecker>(
+    fn validate_fields_and_crl<R: CrlChecker>(
         &self,
-        ed25519: &V,
         crl: &R,
         expected_domain_hash: &[u8; 16],
-        authority_pubkey: &[u8; 32],
         required_role_mask: u8,
         current_epoch: u16,
         expected_x25519_pub: Option<&[u8; 32]>,
+        bound_ed25519_sign_pub: Option<&[u8; 32]>,
     ) -> Result<(), CertError> {
         if self.version != MESH_CERT_VERSION {
             return Err(CertError::UnsupportedVersion(self.version));
@@ -309,9 +403,16 @@ impl MeshCert {
         if expected_x25519_pub.is_some_and(|expected| !ct_eq(&self.static_x25519_pub, expected)) {
             return Err(CertError::PublicKeyMismatch);
         }
-        let derived = node_id_from_pubkey(&self.static_x25519_pub);
-        if !ct_eq(&self.node_id, &derived) {
-            return Err(CertError::NodeIdMismatch);
+        if let Some(sign_pub) = bound_ed25519_sign_pub {
+            let binding = authority_binding_id(&self.static_x25519_pub, sign_pub);
+            if !ct_eq(&self.node_id, &binding) {
+                return Err(CertError::AuthoritySigningKeyBindingMismatch);
+            }
+        } else if !self.is_authority() {
+            let derived = node_id_from_pubkey(&self.static_x25519_pub);
+            if !ct_eq(&self.node_id, &derived) {
+                return Err(CertError::NodeIdMismatch);
+            }
         }
         let valid_from = self.valid_from_epoch();
         let expires = self.expires_epoch();
@@ -333,12 +434,179 @@ impl MeshCert {
         if uid != 0 && crl.is_principal_revoked(uid) {
             return Err(CertError::RevokedPrincipal(uid));
         }
-        let tbs = self.tbs_bytes();
-        if !ed25519.verify_strict(authority_pubkey, CERT_SIGN_DOMAIN, &tbs, &self.signature) {
-            return Err(CertError::SignatureInvalid);
-        }
         Ok(())
     }
+
+    /// Verify a leaf certificate through a delegated AUTHORITY chain.
+    ///
+    /// Enforces the leaf role, domain and key binding, every intermediate's
+    /// AUTHORITY role and dual-key binding, monotonic group-mask attenuation,
+    /// the sub-delegation lock, epoch containment, ancestral CRL membership and
+    /// strict Ed25519 signatures at every hop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_chain<V: Ed25519Verifier, R: CrlChecker, D: AuthorityDirectory>(
+        &self,
+        ed25519: &V,
+        crl: &R,
+        authorities: &D,
+        expected_domain_hash: &[u8; 16],
+        required_leaf_role_mask: u8,
+        current_epoch: u16,
+        expected_leaf_x25519_pub: Option<&[u8; 32]>,
+    ) -> Result<VerifiedChainOutcome, CertError> {
+        self.validate_fields_and_crl(
+            crl,
+            expected_domain_hash,
+            required_leaf_role_mask,
+            current_epoch,
+            expected_leaf_x25519_pub,
+            None,
+        )?;
+
+        let leaf_groups = self.groups_mask();
+        let mut effective_expires = self.expires_epoch();
+        let mut delegated_parent_serial = 0;
+        let mut delegated_parent_uid = 0;
+        let mut visited_kids = [0u16; MAX_CERT_CHAIN_DEPTH];
+        let mut current_cert = *self;
+        let mut depth = 0usize;
+
+        loop {
+            if depth >= MAX_CERT_CHAIN_DEPTH {
+                return Err(CertError::ChainDepthExceeded {
+                    max_depth: MAX_CERT_CHAIN_DEPTH as u8,
+                });
+            }
+
+            let kid = current_cert.issuer_key_id();
+            for &seen in &visited_kids[..depth] {
+                if seen == kid {
+                    return Err(CertError::ChainCycleDetected(kid));
+                }
+            }
+            visited_kids[depth] = kid;
+
+            let anchor = authorities.resolve_issuer(kid).ok_or(CertError::UnknownIssuerKey(kid))?;
+
+            match anchor {
+                IssuerTrustAnchor::RootAuthority { ed25519_pub } => {
+                    let tbs = current_cert.tbs_bytes();
+                    if !ed25519.verify_strict(
+                        &ed25519_pub,
+                        CERT_SIGN_DOMAIN,
+                        &tbs,
+                        &current_cert.signature,
+                    ) {
+                        return Err(CertError::SignatureInvalid);
+                    }
+                    return Ok(VerifiedChainOutcome {
+                        principal_uid: self.principal_uid(),
+                        leaf_serial: self.serial_id(),
+                        delegated_parent_serial,
+                        delegated_parent_uid,
+                        effective_groups_mask: leaf_groups,
+                        effective_expires_epoch: effective_expires,
+                        chain_depth: (depth + 1) as u8,
+                    });
+                }
+                IssuerTrustAnchor::DelegatedAuthority { cert: parent_cert, ed25519_pub } => {
+                    if current_cert.is_authority() {
+                        return Err(CertError::SubDelegationForbidden { depth: (depth + 1) as u8 });
+                    }
+
+                    parent_cert.validate_fields_and_crl(
+                        crl,
+                        expected_domain_hash,
+                        CertFlags::AUTHORITY,
+                        current_epoch,
+                        None,
+                        Some(&ed25519_pub),
+                    )?;
+
+                    let child_groups = current_cert.groups_mask();
+                    let parent_groups = parent_cert.groups_mask();
+                    if (child_groups & !parent_groups) != 0 {
+                        return Err(CertError::GroupMaskEscalation {
+                            requested: child_groups,
+                            allowed: parent_groups,
+                        });
+                    }
+
+                    let child_tbs = current_cert.tbs_bytes();
+                    if !ed25519.verify_strict(
+                        &ed25519_pub,
+                        CERT_SIGN_DOMAIN,
+                        &child_tbs,
+                        &current_cert.signature,
+                    ) {
+                        return Err(CertError::SignatureInvalid);
+                    }
+
+                    if delegated_parent_serial == 0 {
+                        delegated_parent_serial = parent_cert.serial_id();
+                        delegated_parent_uid = parent_cert.principal_uid();
+                    }
+                    effective_expires = effective_expires.min(parent_cert.expires_epoch());
+
+                    current_cert = parent_cert;
+                    depth += 1;
+                }
+            }
+        }
+    }
+
+    /// Full offline verification of a single certificate whose issuer is a
+    /// pinned root key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify<V: Ed25519Verifier, R: CrlChecker>(
+        &self,
+        ed25519: &V,
+        crl: &R,
+        expected_domain_hash: &[u8; 16],
+        authority_pubkey: &[u8; 32],
+        required_role_mask: u8,
+        current_epoch: u16,
+        expected_x25519_pub: Option<&[u8; 32]>,
+    ) -> Result<(), CertError> {
+        struct SingleRoot<'a>(&'a [u8; 32]);
+        impl AuthorityDirectory for SingleRoot<'_> {
+            fn resolve_issuer(&self, _issuer_key_id: u16) -> Option<IssuerTrustAnchor> {
+                Some(IssuerTrustAnchor::RootAuthority { ed25519_pub: *self.0 })
+            }
+        }
+        self.verify_chain(
+            ed25519,
+            crl,
+            &SingleRoot(authority_pubkey),
+            expected_domain_hash,
+            required_role_mask,
+            current_epoch,
+            expected_x25519_pub,
+        )
+        .map(|_| ())
+    }
+}
+
+/// Encode a delegated authority as `[MeshCert 152][ed25519_sign_pub 32]`.
+pub fn encode_delegated_auth_record(
+    cert: &MeshCert,
+    ed25519_sign_pub: &[u8; 32],
+) -> [u8; DELEGATED_AUTH_RECORD_LEN] {
+    let mut out = [0u8; DELEGATED_AUTH_RECORD_LEN];
+    out[..MESH_CERT_LEN].copy_from_slice(&cert.to_bytes());
+    out[MESH_CERT_LEN..].copy_from_slice(ed25519_sign_pub);
+    out
+}
+
+/// Decode a 184-byte delegated authority record.
+pub fn decode_delegated_auth_record(buf: &[u8]) -> Result<(MeshCert, [u8; 32]), CertError> {
+    if buf.len() != DELEGATED_AUTH_RECORD_LEN {
+        return Err(CertError::Truncated);
+    }
+    let cert = MeshCert::from_bytes(&buf[..MESH_CERT_LEN])?;
+    let mut sign_pub = [0u8; 32];
+    sign_pub.copy_from_slice(&buf[MESH_CERT_LEN..]);
+    Ok((cert, sign_pub))
 }
 
 /// The 144-byte signed header prefixing `/n/dom/<dom>/revoked.roar`.
@@ -535,6 +803,46 @@ impl SignedCrlHeader {
             return Err(CertError::CrlBodyDigestMismatch);
         }
         Ok((header, serials, uids))
+    }
+
+    /// Verify a CRL signed by the root or by an active delegated authority.
+    ///
+    /// A delegated signer's own certificate must pass full chain verification
+    /// against `previous_crl`, so revoking the delegate cuts off its future
+    /// CRLs at the next refresh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_and_verify_chained<'a, V, R, D>(
+        ed25519: &V,
+        previous_crl: &R,
+        authorities: &D,
+        raw_file: &'a [u8],
+        expected_domain_hash: &[u8; 16],
+        current_epoch: u16,
+        min_accepted_seq: u64,
+    ) -> Result<(SignedCrlHeader, &'a [u8], &'a [u8]), CertError>
+    where
+        V: Ed25519Verifier,
+        R: CrlChecker,
+        D: AuthorityDirectory,
+    {
+        Self::decode_and_verify(ed25519, raw_file, expected_domain_hash, min_accepted_seq, |kid| {
+            match authorities.resolve_issuer(kid)? {
+                IssuerTrustAnchor::RootAuthority { ed25519_pub } => Some(ed25519_pub),
+                IssuerTrustAnchor::DelegatedAuthority { cert, ed25519_pub } => {
+                    cert.verify_chain(
+                        ed25519,
+                        previous_crl,
+                        authorities,
+                        expected_domain_hash,
+                        CertFlags::AUTHORITY,
+                        current_epoch,
+                        None,
+                    )
+                    .ok()?;
+                    Some(ed25519_pub)
+                }
+            }
+        })
     }
 }
 
