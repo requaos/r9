@@ -136,3 +136,179 @@
 ==   nix develop -c cargo fmt -- --check    clean for xtask/src/testuser.rs
 ==
 == END TASK 1
+
+== =====================================================================================
+== TASK 2 — THE SMOKE STAGES RETARGETED, THE rcmain PROOF, DEL AND THE cpurc LADDER
+== =====================================================================================
+==
+== THE RETARGET.  Both drivers (gates/aarch64/smoke-r9.expect, gates/x86_64/smoke-r9.expect)
+== drop the 11-11 rcr stages and prove the shell in place, after DEL:
+==   x=ok                                    -> the prompt (an assignment, no output)
+==   /bin/rc -c 'echo rc-cflag-$x'           -> rc-cflag-ok (the outer shell passes the
+==                                              single-quoted $x unexpanded; the -c shell
+==                                              expands its /env copy: rcmain's cflag branch)
+==   whatis sigexit                          -> sigexit: not found
+==   whatis prompt                           -> prompt=('% ' '<tab>')   (the pair matched whole)
+==   echo prompt-count $#prompt              -> prompt-count 2
+== A prompt stage follows each.  DEL, the 640-fork sweep, cat/ls/echo, #c/sysname and the
+== exit-restart are untouched — they now run on the Rust rc and are its live acceptance.
+==
+== THE PLAN CORRECTION (carried from 11-11's measurement).  The plan's must-have says
+== `whatis sigexit` prints `fn sigexit`; rcmain's own `fn sigexit` line (no body) REMOVES the
+== function (`syn.y:72` -> tree1(FN,..), `code.c:181-195` -> Xdelfn, `exec.c:906-918`), so the
+== donor truth is `sigexit: not found` — measured by 11-11 and again on this plan's wire
+== (below).  The stage asserts the donor truth and `whatis prompt` + `$#prompt` are the
+== positive rcmain proofs.  The golden gate's console check therefore reads
+==   --serial-check 'whatis sigexit=sigexit: not found'
+== NOT the plan's `fn sigexit`.  Recorded here and in 11-12-SUMMARY.md.
+==
+== TWO RULE 1 FIXES THE LIVE BOOT FOUND IN THE RUST rc (no swap change, no revert; each
+== re-run green afterwards).  The rc crate is this phase's own, and the swap is what made the
+== boot run it.
+==
+== R1-a. THE PROMPT: `$prompt(1)` must print before EVERY COMMAND, `$prompt(2)` only for a
+== construct's continuation lines.  First post-swap boot (2026-12-12T10:5xZ):
+    smoke-r9: TIMEOUT at stage: echo-prompt
+==   The wire: `% echo r9shell7` / `r9shell7` / `process 7 exited: ""` / then rc Blocked in
+==   cons_wait and NO `% ` — the loop printed `%prompt(2)` (a tab) from the second read on.
+==   Cause: startup::interactive kept `first_line` across commands; the donor's Xrdcmds resets
+==   promptstr to `$prompt`'s first word at every command read (`exec.c:955-963`) and pprompt
+==   advances it to the second mid-construct (`lex.c:99-114`).  Fix: a `continuing` flag set
+==   only by an incomplete parse (and cleared by a completed command, an interrupt or a parse
+==   error).  Pins: every_new_command_gets_the_first_prompt_again,
+==   a_continuation_line_gets_the_second_prompt (rc 261 -> 263 passed).
+==
+== R1-b. THE DUP: `#d/N` must open in the referenced fd's own access mode.  Second post-swap
+==   boot reached #c/sysname's write redirection and said:
+    rc: can't dup 4 to 1: devdup: mode mismatch with the referenced fd (os error 1)
+==   `> '#c/sysname'` opens fd 4 OWRITE; the shell's dup opened `#d/4` OREAD always, and
+==   devdup's donor fdtochan check refuses an access the chan is not (or ORDWR).  Fix:
+==   R9Sys::dup_open tries OREAD, OWRITE, ORDWR in turn — the kernel's rule admits the chan's
+==   own mode and any for an ORDWR one, and the returned chan keeps its own mode.  The live
+==   gate is its proof (the smoke's #c/sysname writes and the suite gate's redirections).
+==
+== THE AARCH64 SMOKE, GREEN TWICE ON THE SWAPPED IMAGE (D-06's aarch64 leg):
+==   run 1  nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), 2026-12-12T11:0xZ
+==   run 2  nix run .#boot-r9-smoke  ->  smoke PASS (exit 0), 2026-12-12T11:1xZ
+==   captures: target/11-12/smoke-post4-capture.log, target/11-12/smoke-post5-capture.log;
+==   run 1 is the first green after both fixes; run 2 is line-identical at every stage.
+== The stages, in order, as run 2 printed them:
+    stage ok — banner
+    stage ok — clock-bintime
+    stage ok — smp-online
+    stage ok — smp-shootdown
+    stage ok — paqfs
+    stage ok — stacksmoke
+    stage ok — prompt
+    stage ok — echo-echoed
+    stage ok — echo-response
+    stage ok — echo-prompt
+    stage ok — echo-n-flush
+    stage ok — echo-n-prompt
+    stage ok — echo -n flush (the two words on one line)
+    stage ok — ls-prompt
+    stage ok — ls /bin subset (rc ls cat echo ps present)
+    stage ok — ls-long-mode
+    stage ok — ls-long-name
+    stage ok — ls-long-prompt
+    stage ok — ls -l /bin/rc (the donor's mode string and name)
+    stage ok — clitest-bind-pass
+    stage ok — clitest-bind-prompt
+    stage ok — clitest bind and mount legs (sixteen checks in a private name space)
+    stage ok — ps-prompt
+    stage ok — ps (5 process lines, rc present)
+    stage ok — cat-prompt
+    stage ok — cat /lib/namespace (known line present)
+    stage ok — cat-missing-file
+    stage ok — cat-missing-file-prompt
+    stage ok — cat-missing-status
+    stage ok — cat-missing-status-prompt
+    stage ok — cat missing-file status (the message is $status)
+    stage ok — sysname-unset
+    stage ok — sysname-written
+    stage ok — sysname-read
+    stage ok — del-reprompt
+    stage ok — del-echoed
+    stage ok — del-answer
+    stage ok — del-prompt
+    stage ok — rc-export
+    stage ok — rc-cflag
+    stage ok — rc-cflag-prompt
+    stage ok — rc-whatis-sigexit
+    stage ok — rc-whatis-sigexit-prompt
+    stage ok — rc-whatis-prompt
+    stage ok — rc-whatis-prompt-prompt
+    stage ok — rc-prompt-count
+    stage ok — rc-prompt-count-prompt
+    stage ok — rc (/bin/rc -c runs rcmain's cflag branch; whatis sigexit's removal, its own $prompt and $#prompt)
+    stage ok — sweep-fn-def
+    stage ok — sweep-loop
+    stage ok — restart-print
+    stage ok — restart-prompt
+    stage ok — pid-warning-absent (no #p/0/ctl in the capture)
+    stage ok — sysname-boot-line-absent (no `init: can't open #c/sysname` in the capture)
+    stage ok — nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)
+    stage ok — sweep (640 processes born and exited in one boot at a 512-slot table)
+    stage ok — user-hooks-registered (no 'hooks not registered' in the capture)
+    stage ok — no-unknown-device (no 'unknown device' in the capture)
+    stage ok — no-unsupported-era (no 'unsupported this era' in the capture)
+==   smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls
+==   (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat
+==   missing-file message and status, #c/sysname unset, written and read back, DEL safety,
+==   rc's -c and rcmain legs, the exit sweep, restart, pid-warning-absent,
+==   sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device,
+==   no-unsupported-era
+==
+== THE WIRE (run 2's capture; kernel page-in/sched lines elided):
+    % ls -l /bin/rc
+    -rwxr-xr-x   0 neilskinner staff 954608 Dec 12 11:07 /bin/rc
+    % /bin/rc -c 'echo rc-cflag-$x'
+    rc-cflag-ok
+    whatis sigexit
+    sigexit: not found
+    % whatis prompt
+    prompt=('% ' '	')
+    % echo prompt-count $#prompt
+    prompt-count 2
+    fnord<DEL>
+    % echo r9delok
+    r9delok
+    ...
+    init: starting /bin/rc
+    %
+==   954608 is target/std/aarch64/rc.elf (the fixed shell), where the pre-swap image's
+==   /bin/rc was 147535 (11-12-RED.log).  The two `devmnt: server error: file does not exist`
+==   lines around whatis are the env-file lookups (fn#sigexit), not stage failures; every
+==   stage above passed.  640 `spawn` lines counted whole-capture.
+==
+== VENUES THIS HOST CANNOT REACH (the plan's venue honesty; no proxy substituted):
+==   pending at landing: x86_64 smoke — `env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64` is an
+==     x86_64-linux app; here (darwin arm64) nix answers verbatim:
+==       error: flake 'git+file:///…' does not provide attribute
+==       'apps.aarch64-darwin.boot-r9-smoke-x64', 'defaultApp.aarch64-darwin.…'
+==     Its chain leg carries this plan's four rc stages; its cpu leg must show the cpurc
+==     ladder in emission order — cpurc: PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN,
+==     FACTOTUM-OK, LISTEN-17010, DONE — then the post-cpurc `% ` prompt, ZERO
+==     `cpurc: FAIL`, zero panic, zero desktop font-line markers.  CI (ubuntu-latest) or the
+==     owner's Linux host runs it; NOT claimed green here.
+==   pending at landing: golden — `nix develop -c cargo xtask gate --arch x86-64` answers
+==     verbatim: "GATE-VENUE not-linux — the quick gate boots a q35 KVM guest and composes a
+==     GRUB ISO; run it on the Linux host inside the Linux devshell (`nix develop`), never on
+==     the Mac (D-13: the Mac is not the witness)".  On that host it assembles image:cpu (all
+==     six tools Rust) with a rio session; the console-shell proof is
+==     --serial-check 'whatis sigexit=sigexit: not found'.  A prompt proxy is not a
+==     substitute; 11-13 may not answer land before it is green.
+==
+== THE PLAN'S GREPS, as run (both drivers):
+==   grep -c 'rc-cflag-\$x'   gates/aarch64/smoke-r9.expect = 1   (x86_64: 1)
+==   grep -c 'rc-cflag-ok'    gates/aarch64/smoke-r9.expect = 1   (x86_64: 1)
+==   grep -c 'fn sigexit'     gates/aarch64/smoke-r9.expect = 1   (x86_64: 1)
+==   grep -c 'rcr'            gates/aarch64/smoke-r9.expect = 0   (x86_64: 0)
+==
+== HOST LEGS (the fixes' commit)
+==   nix develop -c cargo test --lib (rc)         263 passed, 0 failed (261 + the two new pins)
+==   nix develop -c cargo fmt -- --check (rc)    rc=0
+==   nix develop -c cargo xtask std --arch aarch64 --program rc
+==     target/std/aarch64/rc.elf, 954,608 bytes
+==
+== END TASK 2

@@ -411,40 +411,37 @@ stage del-echoed  {r9delok}        ;# occurrence 1: the typed echo
 stage del-answer  {r9delok}        ;# occurrence 2: the OUTPUT — the partial did NOT corrupt the fresh command
 stage del-prompt  {% }
 
-# 4c. the rcr drop-in (plan 11-11, CLI-01): the same rc.elf the 11-12 swap
-#     stages as /bin/rc, under a second name while Harvey's rc still owns
-#     the prompt.  `x=ok` is an assignment with no output; rc exports it to
-#     /env before the next exec, so the child reads it.  Every typed line
-#     carries `$x` (or a bare word), never the joined marker, so each
-#     marker below is the program's own output.
+# 4c. the shell's own proof (plan 11-12, CLI-01): the swap is live — /bin/rc is
+#     the Rust rc, proven where only a boot can.  `x=ok` is an assignment with
+#     no output; rc exports it to /env before the next exec, so the child reads
+#     it.  Every typed line carries `$x` (or a bare word), never the joined
+#     marker, so each marker below is the program's own output.
 #
-#     rcmain's `fn sigexit` line REMOVES the function — the donor's
-#     `fn name` with no body (`syn.y:72`, `Xdelfn`) — so whatis must say
-#     not found; that is rcmain's own effect.  The positive rcmain proof is
-#     `whatis prompt`: only rcmain's switch($#prompt) sets it, and its
-#     output is not in the typed line.
+#     `-c` runs rcmain's `$cflag` branch and exits.  rcmain's `fn sigexit` line
+#     REMOVES the function — the donor's `fn name` with no body (`syn.y:72`,
+#     `Xdelfn`) — so whatis prints not found; that is rcmain's own effect
+#     (11-11 measured it; the plan's expectation of the function's presence
+#     was corrected against the donor).  The positive rcmain proofs are `whatis prompt` — only
+#     rcmain's `switch($#prompt)` sets the pair — and `$#prompt` itself.
 send "x=ok\r"
-stage rcr-export {% }
-send -- {/bin/rcr -c 'echo rcr-cflag-$x'}
+stage rc-export {% }
+send -- {/bin/rc -c 'echo rc-cflag-$x'}
 send "\r"
-stage rcr-cflag {rcr-cflag-ok}
-stage rcr-cflag-prompt {% }
-send -- {/bin/rcr}
-send "\r"
-stage rcr-prompt {% }
-send -- {echo rcr-prompt-$x}
-send "\r"
-stage rcr-prompt-output {rcr-prompt-ok}
+stage rc-cflag {rc-cflag-ok}
+stage rc-cflag-prompt {% }
 send -- {whatis sigexit}
 send "\r"
-stage rcr-whatis-sigexit {sigexit: not found}
+stage rc-whatis-sigexit {sigexit: not found}
+stage rc-whatis-sigexit-prompt {% }
 send -- {whatis prompt}
 send "\r"
-stage rcr-whatis-prompt {prompt=\(}
-send -- {exit}
+stage rc-whatis-prompt {prompt=\('% ' '\t'\)}
+stage rc-whatis-prompt-prompt {% }
+send -- {echo prompt-count $#prompt}
 send "\r"
-stage rcr-exit-prompt {% }
-puts stderr {smoke-r9: stage ok — rcr (-c runs rcmain's cflag branch; the interactive rcmain prompt, $x and its own $prompt) }
+stage rc-prompt-count {prompt-count 2}
+stage rc-prompt-count-prompt {% }
+puts stderr {smoke-r9: stage ok — rc (/bin/rc -c runs rcmain's cflag branch; whatis sigexit's removal, its own $prompt and $#prompt)}
 
 # 4b. the exit sweep (plan 09-03, STD-K01): more processes than the
 #     table holds, forked and exited in one session.  rc's function `f`
@@ -547,6 +544,6 @@ if {[string match "*unsupported this era*" $whole]} {
 }
 puts stderr "smoke-r9: stage ok — no-unsupported-era (no 'unsupported this era' in the capture)"
 
-puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, rcr's -c and interactive rcmain legs, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
+puts stderr "smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls (bare and -l), clitest's nine bind and seven mount checks, /ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, rc's -c and rcmain legs, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era"
 cleanup
 exit 0
