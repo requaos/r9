@@ -54,7 +54,6 @@
 
 extern crate alloc;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicBool, Ordering};

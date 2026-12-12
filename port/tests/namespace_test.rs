@@ -25,6 +25,28 @@ use port::mcslock::{Lock, LockNode};
 use port::namec::{self, NamecMode};
 use port::pgrp::{self, Pgrp};
 
+/// The host test's union-table factory: the same coordinator the arch builds
+/// on real frames, over the test-only boxed store.
+fn install_union_factory() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        port::pgrp::set_union_hooks(|layers| {
+            let layers = layers
+                .iter()
+                .map(|(priority, soft)| {
+                    port::union::UnionLayer::new(b"", *priority, false, *soft)
+                })
+                .collect();
+            port::union::UnionTable::<ds::tpht::store::BoxedStore<4>>::new(layers, 32)
+                .ok()
+                .map(|table| {
+                    Arc::new(table) as Arc<dyn port::union::UnionResolver>
+                })
+        });
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Synthetic paqfs image (the paqfs_test.rs builder pattern, same spec:
 // Harvey sys/src/cmd/paqfs/{paqfs.h,mkpaqfs.c}) — tree:
@@ -322,6 +344,7 @@ fn bind_mbefore_then_resolution_prefers_mounted() {
 
 #[test]
 fn bind_mrepl_replaces_union() {
+    install_union_factory();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
 
@@ -354,6 +377,7 @@ fn bind_mafter_appends_after_underlying() {
 
 #[test]
 fn union_walk_order_mbefore_underlying_mafter() {
+    install_union_factory();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
 
@@ -425,6 +449,7 @@ fn read_listing(c: &mut Chan, first: u64, piece: usize) -> Vec<u8> {
 
 #[test]
 fn a_union_directory_lists_every_member_in_chain_order() {
+    install_union_factory();
     let pg = Lock::new("pgrp-test", Pgrp::new());
     let slash = slash();
     bind_locked(&pg, &slash, "#c", "/dev", pgrp::MBEFORE).expect("bind #c MBEFORE");

@@ -865,6 +865,27 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         alive: crate::sharedseg::alive,
         release: crate::sharedseg::release,
     });
+    port::attach::set_ring_kernel_hooks(port::attach::RingKernelHooks {
+        read: crate::sharedseg::ring_read,
+        write: crate::sharedseg::ring_write,
+    });
+    // The union coordinator's route cache lives on this arch's frames, never
+    // on the heap (06-11).
+    port::pgrp::set_union_hooks(|layers| {
+        let layers = layers
+            .iter()
+            .map(|(priority, soft)| {
+                port::union::UnionLayer::new(b"", *priority, false, *soft)
+            })
+            .collect();
+        port::union::UnionTable::<port::framestore::FrameStore<crate::maplog::ArchFrames>>::new(
+            layers, 32,
+        )
+        .ok()
+        .map(|table| {
+            alloc::sync::Arc::new(table) as alloc::sync::Arc<dyn port::union::UnionResolver>
+        })
+    });
     port::mesh::set_ns_hooks(port::mesh::MeshNsHooks {
         pgrp: proc::current_pgrp,
         slash: proc::current_slash,

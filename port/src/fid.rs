@@ -581,13 +581,15 @@ pub fn clear_reclaim_watchers_for_test() {
     RECLAIM_WATCHERS.lock(&node).clear();
 }
 
+use core::sync::atomic::{AtomicU16, Ordering};
+
 /// The server's FID table: a power-of-two number of [`FidShard`]s, the domain
 /// secret a capability is signed under (D-13), and the server generation
 /// epoch.  There is no table-wide lock and no all-shard probe (D-07).
 pub struct FidTable<P: SlabProbe = NoSlabProbe> {
     shards: Box<[FidShard<P>]>,
     domain_secret: Key,
-    epoch: u16,
+    epoch: AtomicU16,
     /// The absolute deadline of an open post-restart reclaim window.
     reclaim_deadline: Lock<Option<u64>>,
 }
@@ -674,7 +676,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         Ok(FidTable {
             shards: built.into_boxed_slice(),
             domain_secret,
-            epoch,
+            epoch: AtomicU16::new(epoch),
             reclaim_deadline: Lock::new("fid_reclaim", None),
         })
     }
@@ -718,7 +720,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             return Err("fid: client id 0 is reserved, so it cannot own an entry (D-08)");
         }
         entry.client_id = client_id;
-        entry.epoch = self.epoch;
+        entry.epoch = self.epoch.load(Ordering::Acquire);
         let words = entry.to_words();
         let shard_mask = self.shards.len() - 1;
         let start = current_cpu_hint() & shard_mask;
@@ -733,7 +735,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
                     r#gen: generation,
                     shard_id: index as u8,
                     flags: 0,
-                    epoch: self.epoch,
+                    epoch: self.epoch.load(Ordering::Acquire),
                 });
             }
         }
@@ -753,7 +755,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         if client_id == 0 {
             return Err("fid: client id 0 is reserved and never resolves an entry (D-08)");
         }
-        if handle.epoch != self.epoch {
+        if handle.epoch != self.epoch.load(Ordering::Acquire) {
             return Err("fid: the handle's epoch is not the table's current epoch");
         }
         let Some(shard) = self.shards.get(handle.shard_id as usize) else {
@@ -791,7 +793,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         if client_id == 0 {
             return Err("fid: client id 0 is reserved and never updates an entry (D-08)");
         }
-        if handle.epoch != self.epoch {
+        if handle.epoch != self.epoch.load(Ordering::Acquire) {
             return Err("fid: the handle's epoch is not the table's current epoch");
         }
         let Some(shard) = self.shards.get(handle.shard_id as usize) else {
@@ -809,7 +811,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         }
         mutate(&mut entry);
         entry.client_id = client_id;
-        entry.epoch = self.epoch;
+        entry.epoch = self.epoch.load(Ordering::Acquire);
         if !meta.update_slot(shard.slots.slots(), handle.slot_idx, handle.r#gen, entry.to_words()) {
             return Err("fid: the slot changed before the update could publish");
         }
@@ -827,7 +829,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         if client_id == 0 {
             return Err("fid: client id 0 is reserved and never clunks an entry (D-08)");
         }
-        if handle.epoch != self.epoch {
+        if handle.epoch != self.epoch.load(Ordering::Acquire) {
             return Err("fid: the handle's epoch is not the table's current epoch");
         }
         let Some(shard) = self.shards.get(handle.shard_id as usize) else {
@@ -851,8 +853,13 @@ impl<P: SlabProbe + Clone> FidTable<P> {
 
     /// Set the server epoch.  Bumping it revokes every handle and capability
     /// issued before by making their epoch check fail (RESEARCH Pattern 7).
-    pub fn set_epoch(&mut self, epoch: u16) {
-        self.epoch = epoch;
+    pub fn set_epoch(&self, epoch: u16) {
+        self.epoch.store(epoch, Ordering::Release);
+    }
+
+    /// The server epoch named in each `Rversion`.
+    pub fn epoch(&self) -> u16 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Issue a stateless capability for `qid` opened with `mode`, signed under
@@ -863,7 +870,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             qid_vers: qid.vers,
             qid_type: qid.typ,
             mode,
-            epoch: self.epoch,
+            epoch: self.epoch.load(Ordering::Acquire),
             authority_id: 0,
             mac_tag: [0u8; 16],
         };
@@ -882,7 +889,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
     /// connection-fatal for the caller (P8): the capability is a bearer token,
     /// so a guess must not be free.
     pub fn verify_cap(&self, cap: &StatelessCap) -> crate::Result<()> {
-        if cap.epoch != self.epoch {
+        if cap.epoch != self.epoch.load(Ordering::Acquire) {
             return Err("fid: the capability's epoch is not the table's current epoch");
         }
         crypto::session::cap_verify(&self.domain_secret, &cap.body(), &cap.mac_tag).map_err(
@@ -901,7 +908,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         if client_id == 0 {
             return Err("fid: client id 0 is reserved and never marks an entry reclaimed (D-08)");
         }
-        if handle.epoch != self.epoch {
+        if handle.epoch != self.epoch.load(Ordering::Acquire) {
             return Err("fid: the handle's epoch is not the table's current epoch");
         }
         let Some(shard) = self.shards.get(handle.shard_id as usize) else {
@@ -950,7 +957,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
         if client_id == 0 {
             return Err("fid: client id 0 is reserved and never reclaims an entry (D-08)");
         }
-        if target_epoch != self.epoch {
+        if target_epoch != self.epoch.load(Ordering::Acquire) {
             return Err("fid: the reclaim target epoch is not the table's current epoch");
         }
         if crypto::session::reclaim_verify(&self.domain_secret, &old_handle.to_wire(), token)
@@ -972,7 +979,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             return Err("fid: the handle names another client's entry (D-08)");
         }
         entry.client_id = client_id;
-        entry.epoch = self.epoch;
+        entry.epoch = self.epoch.load(Ordering::Acquire);
         if !meta.update_slot(shard.slots.slots(), old_handle.slot_idx, old_handle.r#gen, entry.to_words()) {
             return Err("fid: the slot changed before the reclaim could publish");
         }
@@ -984,7 +991,7 @@ impl<P: SlabProbe + Clone> FidTable<P> {
             r#gen: old_handle.r#gen,
             shard_id: old_handle.shard_id,
             flags: old_handle.flags,
-            epoch: self.epoch,
+            epoch: self.epoch.load(Ordering::Acquire),
         })
     }
 

@@ -39,9 +39,10 @@ use ds::roaring::RoaringBitmap;
 
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
-use crate::devmnt::{FactotumRpcChan, MntAuthError, MntIo};
-use crate::exportfs::{ExportSession, ExportVfs, ServerBootstrapDriver, SessionControl};
-use crate::lease::{LeaseBroker, LeaseControl};
+use crate::devmnt::{FactotumRpcChan, Mnt, MntAuthError, MntIo};
+use crate::exportfs::{ExportVfs, ServerBootstrapDriver, SessionControl};
+use crate::lease::LeaseBroker;
+use crate::ring::{MappedRing, RingError, RingIo};
 use crate::mcslock::{Lock, LockNode};
 use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
@@ -72,6 +73,10 @@ const MESH_CTL: u64 = 1;
 const MESH_STATUS: u64 = 2;
 const MESH_HEALTH: u64 = 3;
 const MESH_RING: u64 = 4;
+/// A per-connection synthetic directory (`#m/<conn>`): the low 32 bits are
+/// the connection/mount id.
+const MESH_CONN_DIR: u64 = 1 << 40;
+const MESH_CONN_MASK: u64 = 0xffff_ffff;
 
 /// The arch-side namespace seam: the calling process's mount table and its
 /// slash/dot chans, so a `mount` write lands in the writer's own name space.
@@ -113,14 +118,28 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
     if c.qid.typ != QTDIR {
         return Err("mesh: walk of a non-directory");
     }
-    let (path, typ) = match name {
-        b"ctl" => (MESH_CTL, QTFILE),
-        b"status" => (MESH_STATUS, QTFILE),
-        b"healthy_replicas" => (MESH_HEALTH, QTFILE),
-        b"ring" => (MESH_RING, QTFILE),
-        _ => return Err("mesh: name not found"),
+    let (path, typ) = if c.qid.path & !MESH_CONN_MASK == MESH_CONN_DIR {
+        match name {
+            b"ring" => (MESH_RING, QTFILE),
+            _ => return Err("mesh: name not found"),
+        }
+    } else {
+        match name {
+            b"ctl" => (MESH_CTL, QTFILE),
+            b"status" => (MESH_STATUS, QTFILE),
+            b"healthy_replicas" => (MESH_HEALTH, QTFILE),
+            b"ring" => (MESH_RING, QTFILE),
+            _ => match core::str::from_utf8(name).ok().and_then(|n| n.parse::<u32>().ok()) {
+                Some(conn) => (MESH_CONN_DIR | u64::from(conn), QTDIR),
+                None => return Err("mesh: name not found"),
+            },
+        }
     };
     let mut nc = Chan::new(DEV_MESH, Qid { path, vers: 0, typ }, 0);
+    nc.devno = c.devno;
+    if typ == QTDIR && path != MESH_DIR {
+        nc.devno = (path & MESH_CONN_MASK) as u32;
+    }
     nc.path = c.path.clone();
     nc.path.extend_from_slice(b"/");
     nc.path.extend_from_slice(name);
@@ -140,7 +159,31 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     nc.path = c.path.clone();
     nc.copen = true;
     if c.qid.path == MESH_RING {
+        if c.devno != 0 && mount_endpoint(c.devno).is_none() {
+            return Err("mesh: unknown connection");
+        }
         let id = crate::attach::create_ring().map_err(|_| "mesh: ring segment unavailable")?;
+        if c.devno != 0 {
+            let node = LockNode::new();
+            let mut rings = CONN_RINGS.lock(&node);
+            if let Some(slot) = rings.iter_mut().find(|(conn, _)| *conn == c.devno) {
+                slot.1 = id;
+            } else {
+                rings.push((c.devno, id));
+            }
+            if let Ok(ring) = MappedRing::attach(id, 16, 64 * 1024) {
+                crate::ring::hold(id);
+                let mut jobs = RING_JOBS.lock(&node);
+                if let Some(slot) = jobs.iter_mut().find(|job| job.conn == c.devno) {
+                    slot.ring = Arc::new(ring);
+                } else {
+                    jobs.push(RingJob { conn: c.devno, ring: Arc::new(ring) });
+                }
+                drop(jobs);
+                drop(rings);
+                start_ring_worker();
+            }
+        }
         nc.ring = Some(id);
     }
     Ok(nc)
@@ -149,7 +192,11 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// Read `#m/status`.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     let text = if c.qid.path == MESH_RING {
-        alloc::string::String::from("ring\n")
+        if c.devno != 0 {
+            alloc::format!("ring {}\n", c.devno)
+        } else {
+            alloc::string::String::from("ring\n")
+        }
     } else if c.qid.path == MESH_HEALTH {
         let node = LockNode::new();
         let healthy = HEALTHY.lock(&node);
@@ -234,6 +281,16 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             };
             mount(&ip, port, auth, target.as_bytes())?;
         }
+        "rebind" => {
+            let id: u32 = words
+                .next()
+                .ok_or("mesh: rebind needs a mount id")?
+                .parse()
+                .map_err(|_| "mesh: bad mount id")?;
+            let ip = words.next().ok_or("mesh: rebind needs an address")?.as_bytes().to_vec();
+            let port = parse_u16(words.next().ok_or("mesh: rebind needs a port")?)?;
+            rebind_connection(id, &ip, port)?;
+        }
         "health" => {
             let replica: u32 = words
                 .next()
@@ -254,8 +311,13 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
 
 /// Stat one `#m` file.
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    let conn_name;
     let name: &[u8] = match c.qid.path {
         MESH_DIR => b"m",
+        path if path & !MESH_CONN_MASK == MESH_CONN_DIR => {
+            conn_name = alloc::format!("{}", path & MESH_CONN_MASK);
+            conn_name.as_bytes()
+        }
         MESH_CTL => b"ctl",
         MESH_STATUS => b"status",
         MESH_HEALTH => b"healthy_replicas",
@@ -344,6 +406,12 @@ pub fn mark_health(replica: u32, up: bool) -> bool {
         HEALTHY_GEN.fetch_add(1, Ordering::AcqRel);
     }
     changed
+}
+
+/// The file-backed ring a connection/mount exposes, if it opened one.
+pub fn connection_ring(conn: u32) -> Option<crate::attach::SharedId> {
+    let node = LockNode::new();
+    CONN_RINGS.lock(&node).iter().find(|(id, _)| *id == conn).map(|(_, ring)| *ring)
 }
 
 /// The current healthy-replica ids.
@@ -583,6 +651,33 @@ pub struct MeshLeaseHooks {
 static LEASE_HOOKS: Lock<Option<MeshLeaseHooks>> = Lock::new("mesh-lease-hooks", None);
 /// The per-connection client id sequence (0 is reserved).
 static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// One live outbound mount, addressable by the `rebind` ctl verb.
+struct MountRecord {
+    id: u32,
+    mnt: Arc<Mnt>,
+    root_fid: u32,
+    auth: AuthMode,
+    ip: Vec<u8>,
+    port: u16,
+}
+
+static MOUNTS: Lock<Vec<MountRecord>> = Lock::new("mesh-mounts", Vec::new());
+static NEXT_MOUNT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// The file-backed ring each connection/mount exposes (`#m/<conn>/ring`).
+static CONN_RINGS: Lock<Vec<(u32, crate::attach::SharedId)>> =
+    Lock::new("mesh-conn-rings", Vec::new());
+
+/// The live consumer's work list: one mapped ring per connection.
+struct RingJob {
+    conn: u32,
+    ring: Arc<MappedRing>,
+}
+
+static RING_JOBS: Lock<Vec<RingJob>> = Lock::new("mesh-ring-jobs", Vec::new());
+static RING_WORKER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Register the arch's lease-hub factory once.
 pub fn set_lease_hooks(hooks: MeshLeaseHooks) {
@@ -1105,8 +1200,8 @@ fn mount(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     Err("mesh: mount did not complete")
 }
 
-fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
-    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
+/// Dial `ip!port` and return the two data halves of the conversation.
+fn dial(ip: &str, port: u16) -> Result<(Box<dyn MntIo>, Box<dyn MntIo>)> {
     let mut clone = ChanGuard::new(net_open(b"#I/tcp/clone", ORDWR)?);
     let mut nb = [0u8; 16];
     let n = crate::namec::pread(clone.get_mut(), &mut nb, u64::MAX)? as usize;
@@ -1122,10 +1217,132 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     crate::devip::write(clone.get_mut(), connect.as_bytes(), u64::MAX)?;
     let keepalive = format!("keepalive {MESH_KEEPALIVE_MS}\n");
     let _ = crate::devip::write(clone.get_mut(), keepalive.as_bytes(), u64::MAX);
-
     let io_r: Box<dyn MntIo> = Box::new(ChanRead::new(open_data(id, OREAD)?));
     let io_w: Box<dyn MntIo> = Box::new(ChanWrite::new(open_data(id, OWRITE)?));
-    let mnt = match auth {
+    drop(clone);
+    Ok((io_r, io_w))
+}
+
+/// Replace a live mount's transport after a peer restart or address change:
+/// dial the new endpoint, finish a fresh Noise session, replay every active
+/// handle's `Treclaim`, and resume each open `Tstream` from its committed
+/// page.  The user's mount and fids never leave the name space.
+fn rebind_connection(id: u32, ip: &[u8], port: u16) -> Result<()> {
+    let (mnt, auth) = {
+        let node = LockNode::new();
+        let mounts = MOUNTS.lock(&node);
+        let record = mounts.iter().find(|record| record.id == id).ok_or("mesh: unknown mount id")?;
+        (Arc::clone(&record.mnt), record.auth.clone())
+    };
+    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
+    let (io_r, io_w) = dial(ip, port)?;
+    match auth {
+        AuthMode::Seam(secret) => crate::aead_loop::rebind_mount(&mnt, io_r, io_w, 0, secret)?,
+        AuthMode::Factotum { path, dom, node } => {
+            let factotum = FactotumRpc::open(&path, &dom, &node)?;
+            crate::aead_loop::rebind_mount_noise(
+                &mnt,
+                io_r,
+                io_w,
+                0,
+                alloc::boxed::Box::new(factotum),
+            )?;
+        }
+    }
+    {
+        let node = LockNode::new();
+        let mut mounts = MOUNTS.lock(&node);
+        if let Some(record) = mounts.iter_mut().find(|record| record.id == id) {
+            record.ip = ip.as_bytes().to_vec();
+            record.port = port;
+        }
+    }
+    note("rebound", "transport swapped");
+    Ok(())
+}
+
+/// Start the ring consumer pool once.
+fn start_ring_worker() {
+    if RING_WORKER.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if crate::kproc::kproc_create("ring-serve", ring_worker).is_err() {
+        RING_WORKER.store(false, Ordering::Release);
+    }
+}
+
+fn ring_worker() -> ! {
+    loop {
+        let jobs: Vec<(u32, Arc<MappedRing>)> = {
+            let node = LockNode::new();
+            RING_JOBS.lock(&node).iter().map(|job| (job.conn, Arc::clone(&job.ring))).collect()
+        };
+        let mut any = false;
+        for (conn, ring) in jobs {
+            if ring.flags() & crate::ring::RING_ENABLED == 0 {
+                continue;
+            }
+            let Some((mnt, root_fid)) = mount_endpoint(conn) else {
+                ring.set_flags(crate::ring::RING_ENABLED | crate::ring::RING_HUNGUP);
+                continue;
+            };
+            let mut io = MountRingIo { mnt, fid: root_fid, offset: 0 };
+            if ring.service(&mut io) > 0 {
+                any = true;
+            }
+        }
+        if !any {
+            let _ = crate::kproc::sleep_ms(2);
+        }
+    }
+}
+
+fn mount_endpoint(conn: u32) -> Option<(Arc<Mnt>, u32)> {
+    let node = LockNode::new();
+    MOUNTS
+        .lock(&node)
+        .iter()
+        .find(|record| record.id == conn)
+        .map(|record| (Arc::clone(&record.mnt), record.root_fid))
+}
+
+/// The ring's connection data path: the mount root's 9P reads/writes.
+struct MountRingIo {
+    mnt: Arc<Mnt>,
+    fid: u32,
+    offset: u64,
+}
+
+impl RingIo for MountRingIo {
+    fn read(&mut self, max: u32) -> core::result::Result<Vec<u8>, RingError> {
+        match self.mnt.read(self.fid, self.offset, max) {
+            Ok(data) => {
+                self.offset = self.offset.saturating_add(data.len() as u64);
+                Ok(data)
+            }
+            Err(_) => Err(RingError::Invalid),
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) -> core::result::Result<u32, RingError> {
+        match self.mnt.write(self.fid, self.offset, data) {
+            Ok(count) => {
+                self.offset = self.offset.saturating_add(count as u64);
+                Ok(count)
+            }
+            Err(_) => Err(RingError::Invalid),
+        }
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), RingError> {
+        Ok(())
+    }
+}
+
+fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
+    let ip = core::str::from_utf8(ip).map_err(|_| "mesh: bad address")?;
+    let (io_r, io_w) = dial(ip, port)?;
+    let mnt = match auth.clone() {
         AuthMode::Seam(secret) => crate::aead_loop::finish_mount(io_r, io_w, 0, secret)?,
         AuthMode::Factotum { path, dom, node } => {
             let mut factotum = FactotumRpc::open(&path, &dom, &node)?;
@@ -1133,8 +1350,10 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
         }
     };
     mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
-    drop(clone);
     let mut root = crate::devmnt::attach(&mnt, b"")?;
+    let root_fid = root.mnt_fid.as_ref().map(|fid| **fid).unwrap_or(0);
+    // The ring target: the mount root, opened once for the consumer.
+    let _ = mnt.open(root_fid, crate::dat::ORDWR as u8);
 
     let hooks = ns_hooks()?;
     let pg = (hooks.pgrp)().ok_or("mesh: mount from a context with no pgrp")?;
@@ -1154,6 +1373,18 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
     {
         let node = LockNode::new();
         STATUS.lock(&node).mounts += 1;
+    }
+    let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::AcqRel);
+    {
+        let node = LockNode::new();
+        MOUNTS.lock(&node).push(MountRecord {
+            id,
+            mnt,
+            root_fid,
+            auth,
+            ip: ip.as_bytes().to_vec(),
+            port,
+        });
     }
     note("mounted", "sealed mount bound");
     Ok(())

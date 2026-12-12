@@ -85,12 +85,46 @@ new handle replaces the old one in the sealed adapter.  The live pin
 allocates a data0 handle at epoch 1, restarts at epoch 2, reclaims from
 the client, and reads the open fid through the new handle.
 
-## Still to reach the Wave 2 stop
+## GREEN (union live wiring)
 
-- The live `/dev/mnt/<conn>/ring` node over `segattach(SG_SHARED, …)`
-  (the design and host ring are in place; the arch shared-segment mapping
-  is the remaining wiring).
-- The sealed `Mnt` rebind (new Noise session + `Treclaim` token replay +
-  `Tstream` resume); the plain transport swap is green.
-- The two-CPU `-smp 2` semantics gate and **Owner Stop 2**
-  (`06-WAVE-2-PORT-DIFF.patch`, `06-OWNER-STOP-2.md`).
+`Pgrp` builds each multi-member chain's coordinator through the arch
+`UnionTable<FrameStore<ArchFrames>>` factory (the host namespace test
+installs the boxed-store factory).  `namec::walk_one_union` and the
+multi-component walk resolve through the coordinator and return the
+winning member's chan; a cached route walks only that layer.  The
+namespace union-order pins still pass.
+
+## GREEN (sealed rebind and `Tstream` resume)
+
+`aead_loop::rebind_mount` negotiates a fresh link, finishes
+`Noise_IKpsk2`, swaps the session and raw halves in place, replays
+`Treclaim` for every active handle (clunked fids are forgotten), and
+reopens each stream at its committed 4 KiB cursor.  The live pin
+commits 8 KiB, restarts the table at epoch 2, rebinds, reads the same
+open fid through the new handle, and sends only the uncommitted pages.
+
+## GREEN (per-connection ring and live consumer)
+
+`#m/<conn>/ring` creates the file-backed segment, refuses an unknown
+connection, and registers it.  `MappedRing` reads/writes the segment
+through the arch `RingKernelHooks` (lazy page allocation + kernel
+alias); the mesh `ring-serve` kproc polls it and services
+`OP_WRITE`/`OP_READ`/`OP_FLUSH` through the mount's 9P root.  The L2
+stream gate's `ringtest` submits an `OP_FLUSH` on the mapped SQ and
+reaps the kernel completion (`tag 0x1234 status 0`).
+
+## GREEN (two-CPU semantics)
+
+`port/tests/semantics_smp2.rs` runs the live loopback, union
+coordinator, three-reader lease revoke and the SPSC ring under two host
+threads.  The aarch64 `-smp 2` `boot-r9-smp-stress` gate now also
+performs the healthy-replica transition and the ring
+`segattach_fd` mapping on two CPUs; both runs pass.
+
+## Owner Stop 2
+
+`06-OWNER-STOP-2.md` and `06-WAVE-2-PORT-DIFF.patch` are refreshed.
+Residuals: authenticated UDP `MeshRouteHeader` endpoint roaming (TCP
+rebind is live) and a per-probe soft-mount deadline (the coordinator
+degrades/bypasses on `TimedOut`; the kernel walk is bounded by the mount
+read deadline).  No Wave 3 work starts until the owner answers.

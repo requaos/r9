@@ -544,6 +544,7 @@ impl Volatility {
 struct StreamSend {
     credit: u32,
     committed: u64,
+    flags: u16,
 }
 
 /// The sealed adapter's last advertised stream credit, keyed by stream id
@@ -565,6 +566,27 @@ pub trait SealedHandles: Send + Sync {
     fn set_handle(&self, fid: u32, handle: [u8; 8]);
     /// Record the reclaim token the server issued for the fid.
     fn set_token(&self, fid: u32, token: [u8; 32]);
+    /// Every fid with a live server handle (the reclaim replay set).
+    fn active_fids(&self) -> Vec<u32>;
+    /// Forget a fid's handle/token after its `Tclunk` succeeded.
+    fn forget(&self, fid: u32);
+}
+
+/// The sealed adapter's transport view: after a fresh Noise session finishes
+/// over new halves, replace the session and its raw link in place, keeping
+/// every handle, token, credit record and stream cursor.
+pub trait SealedTransport: Send + Sync {
+    /// Swap the finished session and raw halves under the adapter's locks.
+    fn swap_transport(
+        &self,
+        session: Session,
+        raw_r: Arc<Lock<Box<dyn MntIo>>>,
+        raw_w: Arc<Lock<Box<dyn MntIo>>>,
+    ) -> Result<()>;
+    /// A sealed read half over `raw_r`.
+    fn sealed_reader(&self, raw_r: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
+    /// A sealed write half over `raw_w`.
+    fn sealed_writer(&self, raw_w: Arc<Lock<Box<dyn MntIo>>>) -> Box<dyn MntIo>;
 }
 
 /// A 9P client session (the donor's `Mnt`): one connection's
@@ -611,6 +633,8 @@ pub struct Mnt {
     volatility: Option<Arc<Volatility>>,
     /// The sealed adapter's handle/token view (None for a plain mount).
     sealed_handles: Option<Arc<dyn SealedHandles>>,
+    /// The sealed adapter's transport view (None for a plain mount).
+    sealed_transport: Option<Arc<dyn SealedTransport>>,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
 }
@@ -1127,6 +1151,7 @@ impl Mnt {
             tx: Lock::new("mnt-tx", TxQueues::new()),
             volatility: None,
             sealed_handles: None,
+            sealed_transport: None,
             read_timeout: AtomicU64::new(0),
         }
     }
@@ -1236,6 +1261,7 @@ impl Mnt {
         stream_credit: Option<Arc<dyn StreamCredit>>,
         volatility: Option<Arc<Volatility>>,
         sealed_handles: Option<Arc<dyn SealedHandles>>,
+        sealed_transport: Option<Arc<dyn SealedTransport>>,
     ) -> Mnt {
         let mut mnt = Self::plain_session(
             MntIoBox(io_r),
@@ -1247,7 +1273,46 @@ impl Mnt {
         mnt.stream_credit = stream_credit;
         mnt.volatility = volatility;
         mnt.sealed_handles = sealed_handles;
+        mnt.sealed_transport = sealed_transport;
         mnt
+    }
+
+    /// The sealed adapter's transport view (None for a plain mount).
+    pub fn sealed_transport(&self) -> Option<Arc<dyn SealedTransport>> {
+        self.sealed_transport.clone()
+    }
+
+    /// Replay `Treclaim` for every active handle at `target_epoch`; a plain
+    /// mount has none.
+    pub fn reclaim_all(&self, target_epoch: u16) -> Result<usize> {
+        let Some(handles) = &self.sealed_handles else { return Ok(0) };
+        let fids = handles.active_fids();
+        let mut replayed = 0;
+        for fid in fids {
+            self.reclaim(fid, target_epoch)?;
+            replayed += 1;
+        }
+        Ok(replayed)
+    }
+
+    /// Re-open every live stream at its last committed 4 KiB cursor.  Called
+    /// after a transport rebind so an interrupted `Tstream` resumes exactly
+    /// where the previous link acknowledged.
+    pub fn reopen_streams(&self) -> Result<usize> {
+        let states: Vec<(u32, u32, u16, u64)> = {
+            let node = LockNode::new();
+            let streams = self.streams.lock(&node);
+            streams
+                .iter()
+                .map(|((fid, id), state)| (*fid, *id, state.flags, state.committed))
+                .collect()
+        };
+        let mut reopened = 0;
+        for (fid, id, flags, committed) in states {
+            self.stream_open_at(fid, id, flags, committed)?;
+            reopened += 1;
+        }
+        Ok(reopened)
     }
 
     /// The dialect selection point (WIRE-12, D-23).
@@ -1532,7 +1597,9 @@ impl Mnt {
         }
         let (_, credit) = self.stream_control(fid, stream_id, open, offset, 0)?;
         let node = LockNode::new();
-        self.streams.lock(&node).insert((fid, stream_id), StreamSend { credit, committed: offset });
+        self.streams
+            .lock(&node)
+            .insert((fid, stream_id), StreamSend { credit, committed: offset, flags });
         Ok(credit)
     }
 
@@ -1585,7 +1652,7 @@ impl Mnt {
                 return Err("devmnt: the stream reply did not advance the cursor");
             }
             let credit = self.credit_for(stream_id, state.credit.saturating_sub(chunk as u32));
-            self.set_stream_state(key, StreamSend { credit, committed });
+            self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
             written += chunk as u32;
         }
     }
@@ -1609,7 +1676,7 @@ impl Mnt {
         }
         let (data, committed) = self.stream_data(fid, stream_id, offset, count, &[])?;
         let credit = self.credit_for(stream_id, state.credit.saturating_sub(data.len() as u32));
-        self.set_stream_state(key, StreamSend { credit, committed });
+        self.set_stream_state(key, StreamSend { credit, committed, flags: state.flags });
         Ok(data)
     }
 
@@ -1774,6 +1841,9 @@ impl Mnt {
         let msg = tmsg(TCLUNK, tag, &body);
         let reply = self.rpc(&msg, RCLUNK, tag)?;
         RepCur::new(&reply[7..]).done()?;
+        if let Some(handles) = &self.sealed_handles {
+            handles.forget(fid);
+        }
         Ok(())
     }
 }

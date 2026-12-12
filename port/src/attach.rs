@@ -102,8 +102,54 @@ pub fn ring_alive(id: SharedId) -> bool {
 
 /// Release one fd's reference to a ring segment.
 pub fn release_ring(id: SharedId) {
+    // A live MappedRing consumer still reads these pages; the segment stays
+    // until the consumer unmaps (a per-connection node's lifetime).
+    if crate::ring::held(id) {
+        return;
+    }
     if let Some(hooks) = ring_hooks() {
         (hooks.release)(id);
+    }
+}
+
+/// The arch's safe kernel view of a ring segment's words: allocate the page
+/// on first use and read/write one little-endian u32.  The live consumer
+/// never aliases user memory in `port`.
+#[derive(Clone, Copy)]
+pub struct RingKernelHooks {
+    /// Read word `index` (4-byte units) of the ring.
+    pub read: fn(SharedId, usize) -> Option<u32>,
+    /// Write word `index` of the ring.
+    pub write: fn(SharedId, usize, u32),
+}
+
+static RING_KERNEL_HOOKS: Lock<Option<RingKernelHooks>> = Lock::new("ring-kernel-hooks", None);
+
+/// Register the arch's ring word accessors once.
+pub fn set_ring_kernel_hooks(hooks: RingKernelHooks) {
+    let node = LockNode::new();
+    let mut guard = RING_KERNEL_HOOKS.lock(&node);
+    assert!(guard.is_none(), "attach: ring kernel hooks registered twice");
+    *guard = Some(hooks);
+}
+
+/// Read one ring word, or `None` while the handle is dead.
+pub fn ring_read_word(id: SharedId, index: usize) -> Option<u32> {
+    let hooks = {
+        let node = LockNode::new();
+        *RING_KERNEL_HOOKS.lock(&node)
+    }?;
+    (hooks.read)(id, index)
+}
+
+/// Write one ring word.
+pub fn ring_write_word(id: SharedId, index: usize, value: u32) {
+    let hooks = {
+        let node = LockNode::new();
+        *RING_KERNEL_HOOKS.lock(&node)
+    };
+    if let Some(hooks) = hooks {
+        (hooks.write)(id, index, value);
     }
 }
 
