@@ -295,6 +295,12 @@ pub(crate) fn create() -> Result<SharedId, &'static str> {
     attach()
 }
 
+/// A fresh guest-RAM segment for `#V`'s `<id>/mem` (the `"vm"` segattach
+/// class): demand-zero pages the hypervisor maps into the guest.
+pub(crate) fn vm_attach() -> Result<SharedId, &'static str> {
+    attach()
+}
+
 /// Whether `id` still names a live shared segment.
 pub(crate) fn alive(id: SharedId) -> bool {
     segment(id).is_some()

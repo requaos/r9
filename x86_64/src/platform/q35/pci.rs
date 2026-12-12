@@ -33,23 +33,23 @@ use crate::proc::kaddr;
 use port::mcslock::{IrqSpinLock, LockNode};
 use port::smp::LockRank;
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use core::ptr::write_volatile;
 #[cfg(dev_ether)]
 use port::virtio::Ring;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::virtio::{self, CommonCfg, PciCfg, RingMem};
 #[cfg(dev_sd)]
 use port::virtio::{BlkQueue, BlkReq, FeatureMask};
 
 use super::acpi::{Acpi, McfgEntry};
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 use port::iprintln;
 #[cfg(not(test))]
 use port::println;
 
-#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport, dev_audio))]
 use crate::directmap::check_device_window;
 use crate::pio;
 
@@ -79,11 +79,21 @@ const VIRTIO_GPU_MODERN: u32 = 0x1050;
 /// 0x1040 + 3 member).
 const VIRTIO_CONSOLE_TRANSITIONAL: u32 = 0x1003;
 const VIRTIO_CONSOLE_MODERN: u32 = 0x1043;
+/// The transitional virtio-sound device ID (1af4:1005 — rejected: its
+/// interface is legacy port I/O) and the modern one (1af4:1059, the
+/// 0x1040 + 25 member).
+const VIRTIO_SOUND_TRANSITIONAL: u32 = 0x1005;
+const VIRTIO_SOUND_MODERN: u32 = 0x1059;
 
 /// Whether a virtio function at `device` is the multiport console this
 /// kernel binds.
 fn is_console_device(device: u32) -> bool {
     device == VIRTIO_CONSOLE_MODERN
+}
+
+/// Whether a virtio function at `device` is the modern sound device.
+fn is_sound_device(device: u32) -> bool {
+    device == VIRTIO_SOUND_MODERN
 }
 
 /// Whether a virtio function at `device` is the GPU this kernel binds.
@@ -219,6 +229,21 @@ pub struct VirtioConsoleDiscovery {
     pub gsi: u32,
 }
 
+/// What the walk learned of the modern virtio-sound device — the facts
+/// the audio bind consumes.
+#[cfg(dev_audio)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioSoundDiscovery {
+    pub ecam_base: u64,
+    pub bus: u8,
+    pub dev: u8,
+    pub fun: u8,
+    pub device: u32,
+    pub rev: u8,
+    pub pin: u8,
+    pub gsi: u32,
+}
+
 /// The published discovery: MCFG facts, the walked bridge topology, and
 /// the device facts — written once for 13-05's bind (no second walk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +268,9 @@ pub struct Discovery {
     /// The modern virtio-console device (Phase M.1).
     #[cfg(dev_vport)]
     pub port: Option<VirtioConsoleDiscovery>,
+    /// The modern virtio-sound device.
+    #[cfg(dev_audio)]
+    pub audio: Option<VirtioSoundDiscovery>,
 }
 
 /// What an `<key><address>` boot token said.
@@ -744,6 +772,60 @@ fn scan_bus(d: &mut Discovery, bus: u8, chain: &[u8], depth: usize) {
                 );
                 continue;
             }
+            // A virtio-sound device: the modern 1af4:1059 only (the gate
+            // boots it with disable-legacy=on).
+            if device == VIRTIO_SOUND_TRANSITIONAL {
+                println!(
+                    "pci: virtio-sound {:04x}:{device:04x} at {bus:02x}:{dev:02x}.0 rejected (transitional, modern-only)",
+                    vendor
+                );
+                continue;
+            }
+            if device == VIRTIO_SOUND_MODERN && rev == 0 {
+                println!(
+                    "pci: virtio-sound {:04x}:{device:04x} at {bus:02x}:{dev:02x}.0 rev {rev:02x} rejected (pre-1.0)",
+                    vendor
+                );
+                continue;
+            }
+            if is_sound_device(device) {
+                let pin = ecam_read8(base, bus, dev, 0, CFG_INTERRUPT_PIN);
+                let mut nbars = 0;
+                for bar in 0..6u8 {
+                    if ecam_read32(base, bus, dev, 0, CFG_BAR0 + bar * 4) != 0 {
+                        nbars += 1;
+                    }
+                }
+                let (root_slot, pirq) = root_route(dev, pin, chain);
+                let gsi = PIRQ_GSI_BASE + pirq as u32;
+                println!(
+                    "pci: virtio-sound {vendor:04x}:{device:04x} at {bus:02x}:{dev:02x}.0 rev {rev:02x} pin {pin} ({}) bars {nbars}",
+                    intx_name(pin)
+                );
+                println!(
+                    "pci: {} -> gsi {gsi} (q35 root slot {root_slot}, pirq {}: 16+{pirq})",
+                    intx_name(pin),
+                    PIRQ_LETTERS[pirq as usize % 8]
+                );
+                #[cfg(dev_audio)]
+                {
+                    d.audio = Some(VirtioSoundDiscovery {
+                        ecam_base: base,
+                        bus,
+                        dev,
+                        fun: 0,
+                        device,
+                        rev,
+                        pin,
+                        gsi,
+                    });
+                }
+                #[cfg(not(dev_audio))]
+                println!(
+                    "pci: virtio-sound at {bus:02x}:{dev:02x}.0 is not bound: this kernel's profile declares no `audio` device"
+                );
+                continue;
+            }
             // A virtio-blk disk (plan 13-01, STOR-14): found, routed and
             // printed whatever the profile declares, and recorded for the
             // storage bind under cfg(dev_sd) — in the walk's order, each
@@ -861,6 +943,8 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64
         gpu: None,
         #[cfg(dev_vport)]
         port: None,
+        #[cfg(dev_audio)]
+        audio: None,
     };
     scan_bus(&mut d, mcfg.start_bus, &[], 0);
     if d.nic.is_none() {
@@ -873,6 +957,10 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64
     #[cfg(dev_vport)]
     if d.port.is_none() {
         println!("pci: no virtio-console device found");
+    }
+    #[cfg(dev_audio)]
+    if d.audio.is_none() {
+        println!("pci: no virtio-sound device found");
     }
     // A disk-less machine is a legal boot: `#S` then binds no unit and
     // says so (the storage bind's own line).
@@ -925,18 +1013,18 @@ pub fn discover_and_print(acpi: &Acpi, nic_bar: Option<u64>, blk_bar: Option<u64
 const VIRTIO_NET_VECTOR: u8 = 0x21;
 
 /// PCI config-space offsets the bind touches beyond the discovery set.
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_OFF_COMMAND: u8 = 0x04;
 /// PCI_COMMAND bits: Memory Space (1) and Bus Master (2) — both
 /// explicit: qemu's modern virtio path never auto-enables bus-master,
 /// and without it DMA silently does nothing.
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_COMMAND_MASTER: u16 = 1 << 2;
 /// The first BAR register's config offset (BAR i at 0x10 + 4i — the
 /// caps' own bar field picks WHICH one; no hardcoded BAR index).
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 const PCI_OFF_BAR0: u8 = 0x10;
 
 /// One 4 KiB page per RX buffer (12-byte header + 1514 max frame fits
@@ -1037,7 +1125,7 @@ static VIRTIO_NET: IrqSpinLock<Option<VirtioNetState>> =
 // ---------------------------------------------------------------------------
 
 /// Width-matched MMIO reads/writes (the lapic.rs family, pci.rs edition).
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn mmio_read8(addr: u64) -> u8 {
     // SAFETY: callers pass BAR-derived addresses bounds-checked against
     // the BAR extent, which is mapped wherever firmware placed it (the
@@ -1046,25 +1134,25 @@ fn mmio_read8(addr: u64) -> u8 {
     unsafe { read_volatile(kaddr(addr) as *const u8) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn mmio_read32(addr: u64) -> u32 {
     // SAFETY: as mmio_read8; width-matched.
     unsafe { read_volatile(kaddr(addr) as *const u32) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn mmio_write8(addr: u64, v: u8) {
     // SAFETY: as mmio_read8; the volatile write is the MMIO floor.
     unsafe { write_volatile(kaddr(addr) as *mut u8, v) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn mmio_write16(addr: u64, v: u16) {
     // SAFETY: as mmio_read8; width-matched.
     unsafe { write_volatile(kaddr(addr) as *mut u16, v) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn mmio_write32(addr: u64, v: u32) {
     // SAFETY: as mmio_read8; width-matched.
     unsafe { write_volatile(kaddr(addr) as *mut u32, v) }
@@ -1072,7 +1160,7 @@ fn mmio_write32(addr: u64, v: u32) {
 
 /// ECAM config-space writes (BAR sizing/assignment, PCI_COMMAND) — the
 /// write complements of the ecam_read* family.
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn ecam_write32(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u32) {
     let addr = ecam_addr(base, bus, dev, fun, off);
     // SAFETY: as ecam_read32 — bus inside the MCFG range, the window
@@ -1080,7 +1168,7 @@ fn ecam_write32(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u32) {
     unsafe { write_volatile(kaddr(addr) as *mut u32, v) }
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn ecam_write16(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u16) {
     let addr = ecam_addr(base, bus, dev, fun, off);
     // SAFETY: as ecam_write32; width-matched to the COMMAND field.
@@ -1090,7 +1178,7 @@ fn ecam_write16(base: u64, bus: u8, dev: u8, fun: u8, off: u8, v: u16) {
 /// The PciCfg seam over the device's ECAM config page (the aarch64
 /// EcamCfg re-keyed: the function's 4 KiB config space at the ecam
 /// address arithmetic, byte-granular).
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 struct EcamDev {
     base: u64,
     bus: u8,
@@ -1098,7 +1186,7 @@ struct EcamDev {
     fun: u8,
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 impl PciCfg for EcamDev {
     fn len(&self) -> usize {
         4096
@@ -1114,12 +1202,12 @@ impl PciCfg for EcamDev {
 /// The CommonCfg seam over the assigned BAR — the
 /// §4.1.3.1 width-matched access discipline (64-bit fields as two
 /// 32-bit halves live inside port::virtio).
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 struct Regs {
     base: u64,
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 impl CommonCfg for Regs {
     fn read8(&self, off: usize) -> u8 {
         mmio_read8(self.base + off as u64)
@@ -1149,12 +1237,12 @@ impl CommonCfg for Regs {
 /// negotiated and the notify-skip decision never rides the sandwich's
 /// store→load adjacency (see the module header; the objdump check at
 /// Task 2's verify records the lowering — no mfence at the notify site).
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 struct VolatileMem {
     base: usize,
 }
 
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 impl RingMem for VolatileMem {
     fn read_u16(&self, off: usize) -> u16 {
         let addr = self.base + off;
@@ -1193,7 +1281,7 @@ impl RingMem for VolatileMem {
 /// One zeroed 4 KiB pagealloc page for a queue — the boot tables or the
 /// direct map already reach every frame (no vm mapping of its own; the
 /// aarch64 alloc_ring_page's shape).  Returns the physical address.
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn alloc_ring_page() -> port::Result<u64> {
     let pa = crate::pagealloc::allocate_physpage().map_err(|_| "virtio: pagealloc exhausted")?;
     let va = pa.addr() as usize;
@@ -1209,7 +1297,7 @@ fn alloc_ring_page() -> port::Result<u64> {
 /// (never a constant): [ECAM-window end, IOAPIC base) — both endpoints
 /// from parsed firmware tables (MCFG's base+bus span, the MADT IOAPIC
 /// entry).  This is the aarch64 DTB `ranges` window's x86 analog.
-#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport, dev_audio))]
 fn mmio_window(mcfg: &McfgEntry, ioapic_base: u64) -> Option<(u64, u64)> {
     let span = ((mcfg.end_bus - mcfg.start_bus) as u64 + 1) << 20;
     let start = mcfg.base.checked_add(span)?;
@@ -1234,7 +1322,7 @@ fn mmio_window(mcfg: &McfgEntry, ioapic_base: u64) -> Option<(u64, u64)> {
 /// the BAR size — a base the device's decoded mask cannot address is a
 /// dead assignment.  checked_rem: a zero size is a loud None, never a
 /// divide-by-zero.
-#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport, dev_audio))]
 fn bar_assignment(orig: u64, size: u64, win: Option<(u64, u64)>, placed: Option<u64>) -> Option<(u64, bool)> {
     if let Some(at) = placed {
         let takes = at != 0 && at.checked_rem(size) == Some(0) && check_device_window(at, size).is_ok();
@@ -1260,7 +1348,7 @@ fn bar_assignment(orig: u64, size: u64, win: Option<(u64, u64)>, placed: Option<
 /// relocatable anywhere) — otherwise the high-dword all-ones write lands
 /// in the NEXT BAR's register (or meaningless I/O space) and the
 /// computed size is garbage.  Pure: pinned beside the probe.
-#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport, dev_audio))]
 fn is_64bit_mem_bar_nibble(lo: u32) -> bool {
     lo & 0x1 == 0 && (lo >> 1) & 0b11 == 0b10
 }
@@ -1270,7 +1358,7 @@ fn is_64bit_mem_bar_nibble(lo: u32) -> bool {
 /// restored).  Returns (size_bytes, original_value); None when the BAR's
 /// type nibble is not a 64-bit memory BAR — the probe is never trusted
 /// on a BAR it cannot size (WR-03, 17-04).
-#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn size_bar64(base: u64, bus: u8, dev: u8, fun: u8, bar_off: u8) -> Option<(u64, u64)> {
     let orig_lo = ecam_read32(base, bus, dev, fun, bar_off);
     if !is_64bit_mem_bar_nibble(orig_lo) {
@@ -1293,7 +1381,7 @@ fn size_bar64(base: u64, bus: u8, dev: u8, fun: u8, bar_off: u8) -> Option<(u64,
 /// the notify cap) must land inside the cap's declared length — a device
 /// advertising a short notify region faults at the first notify.  Pure:
 /// pinned beside the bring-up.
-#[cfg(any(test, dev_ether, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_gpu, dev_vport, dev_audio))]
 fn notify_reachable(notify_off: usize, notify_len: u32) -> bool {
     notify_off + 2 <= notify_len as usize
 }
@@ -1386,7 +1474,7 @@ pub fn bind_virtio_net() {
 /// zero-length reject is what closes the offset == bar_size hole.  The
 /// sum is u64-widened: no 32-bit wrap can admit an out-of-bounds cap.
 /// Pure: host-testable beside the bind path (17-04).
-#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<()> {
     let device = cap_extents_hold(caps, bar_size)?;
     if device.length < 8 {
@@ -1406,7 +1494,7 @@ fn check_cap_extents(caps: &port::virtio::Caps, bar_size: u64) -> port::Result<(
 /// each inside the bar, the common register block whole.  The device
 /// configuration's extent comes back for the caller's own minimum.  Both
 /// binds call it, so each of these bounds is written once.
-#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport))]
+#[cfg(any(test, dev_ether, dev_sd, dev_gpu, dev_vport, dev_audio))]
 fn cap_extents_hold(
     caps: &port::virtio::Caps,
     bar_size: u64,
@@ -3170,6 +3258,293 @@ fn bind_console_inner() -> port::Result<()> {
         if multiport { "on" } else { "off" }
     );
     let _ = port::devvirtioport::poll();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The virtio-sound bind (VirtIO 1.2 §5.14) — the GPU bind's BAR/caps arc
+// with four queues (control 0, event 1, TX 2, RX 3), the PCM control
+// sequence and `#A`'s publish.
+// ---------------------------------------------------------------------------
+
+/// The monotonic nanosecond stamp `#A/audiostat` reports.
+#[cfg(dev_audio)]
+fn sound_now_ns() -> u64 {
+    match crate::platform::q35::rtc::nsec_epoch() {
+        Some(ns) => ns,
+        None => crate::cpu::rdtsc(),
+    }
+}
+
+#[cfg(dev_audio)]
+fn bring_up_sound_queue_rings(
+    common: &Regs,
+    queue: u16,
+) -> port::Result<(u64, u64, u64, u16, usize)> {
+    let qsize = virtio::queue_size(common, queue);
+    if qsize == 0 {
+        return Err("virtio-sound: queue absent (queue_size 0)");
+    }
+    let desc_pa = alloc_ring_page()?;
+    let avail_pa = alloc_ring_page()?;
+    let used_pa = alloc_ring_page()?;
+    let notify_off = usize::from(virtio::queue_notify_off(common, queue));
+    Ok((desc_pa, avail_pa, used_pa, qsize, notify_off))
+}
+
+#[cfg(dev_audio)]
+fn bring_up_sound_control(
+    common: &Regs,
+    caps: &virtio::Caps,
+) -> port::Result<(port::virtio::SoundControlQueue<VolatileMem>, usize)> {
+    let (desc_pa, avail_pa, used_pa, qsize, off) =
+        bring_up_sound_queue_rings(common, virtio::VIRTIO_SND_QUEUE_CONTROL)?;
+    let notify_off = off * caps.notify_off_multiplier as usize;
+    if !notify_reachable(notify_off, caps.notify.length) {
+        return Err("virtio-sound: control notify offset beyond the notify capability");
+    }
+    let req_pa = alloc_ring_page()?;
+    let rsp_pa = alloc_ring_page()?;
+    let queue = port::virtio::SoundControlQueue::new(
+        VolatileMem { base: desc_pa as usize },
+        VolatileMem { base: avail_pa as usize },
+        VolatileMem { base: used_pa as usize },
+        VolatileMem { base: req_pa as usize },
+        req_pa,
+        port::virtio::SOUND_CONTROL_BUF,
+        VolatileMem { base: rsp_pa as usize },
+        rsp_pa,
+        port::virtio::SOUND_CONTROL_BUF,
+        qsize,
+    )?;
+    virtio::set_queue_addresses(common, virtio::VIRTIO_SND_QUEUE_CONTROL, desc_pa, avail_pa, used_pa);
+    virtio::enable_queue(common, virtio::VIRTIO_SND_QUEUE_CONTROL);
+    Ok((queue, notify_off))
+}
+
+#[cfg(dev_audio)]
+fn bring_up_sound_events(
+    common: &Regs,
+    caps: &virtio::Caps,
+) -> port::Result<port::virtio::SoundEventQueue<VolatileMem>> {
+    let (desc_pa, avail_pa, used_pa, qsize, off) =
+        bring_up_sound_queue_rings(common, virtio::VIRTIO_SND_QUEUE_EVENT)?;
+    let notify_off = off * caps.notify_off_multiplier as usize;
+    if !notify_reachable(notify_off, caps.notify.length) {
+        return Err("virtio-sound: event notify offset beyond the notify capability");
+    }
+    let nbuf = port::virtio::SOUND_EVENT_BUFFERS.min(qsize as usize);
+    let mut buffers = alloc::vec::Vec::with_capacity(nbuf);
+    for _ in 0..nbuf {
+        let pa = alloc_ring_page()?;
+        buffers.push((VolatileMem { base: pa as usize }, pa));
+    }
+    let queue = port::virtio::SoundEventQueue::new(
+        VolatileMem { base: desc_pa as usize },
+        VolatileMem { base: avail_pa as usize },
+        VolatileMem { base: used_pa as usize },
+        virtio::VIRTIO_SND_QUEUE_EVENT,
+        notify_off,
+        qsize,
+        buffers,
+    )?;
+    virtio::set_queue_addresses(common, virtio::VIRTIO_SND_QUEUE_EVENT, desc_pa, avail_pa, used_pa);
+    virtio::enable_queue(common, virtio::VIRTIO_SND_QUEUE_EVENT);
+    Ok(queue)
+}
+
+#[cfg(dev_audio)]
+fn bring_up_sound_pcm(
+    common: &Regs,
+    caps: &virtio::Caps,
+    queue_index: u16,
+    dir: virtio::Dir,
+) -> port::Result<(port::virtio::SoundPcmQueue<VolatileMem>, usize)> {
+    let (desc_pa, avail_pa, used_pa, qsize, off) =
+        bring_up_sound_queue_rings(common, queue_index)?;
+    let notify_off = off * caps.notify_off_multiplier as usize;
+    if !notify_reachable(notify_off, caps.notify.length) {
+        return Err("virtio-sound: PCM notify offset beyond the notify capability");
+    }
+    let nslots = port::virtio::SOUND_PCM_BUFFERS.min(qsize as usize / 3);
+    if nslots == 0 {
+        return Err("virtio-sound: PCM queue too small for a three-descriptor slot");
+    }
+    let mut slots = alloc::vec::Vec::with_capacity(nslots);
+    for _ in 0..nslots {
+        let xfer_pa = alloc_ring_page()?;
+        let data_pa = alloc_ring_page()?;
+        let status_pa = alloc_ring_page()?;
+        slots.push(port::virtio::SoundPcmSlot {
+            xfer: VolatileMem { base: xfer_pa as usize },
+            xfer_pa,
+            data: VolatileMem { base: data_pa as usize },
+            data_pa,
+            data_cap: port::virtio::SOUND_PCM_BUF,
+            status: VolatileMem { base: status_pa as usize },
+            status_pa,
+        });
+    }
+    let queue = port::virtio::SoundPcmQueue::new(
+        VolatileMem { base: desc_pa as usize },
+        VolatileMem { base: avail_pa as usize },
+        VolatileMem { base: used_pa as usize },
+        queue_index,
+        notify_off,
+        dir,
+        qsize,
+        slots,
+    )?;
+    virtio::set_queue_addresses(common, queue_index, desc_pa, avail_pa, used_pa);
+    virtio::enable_queue(common, queue_index);
+    Ok((queue, notify_off))
+}
+
+/// Bind the walk's modern virtio-sound device.  Called from main9's
+/// pre-sti window under cfg(dev_audio); every queue polls, so no vector
+/// is armed.
+#[cfg(dev_audio)]
+pub fn bind_virtio_sound() {
+    if let Err(msg) = bind_sound_inner() {
+        println!("virtio-sound: bind failed: {msg}");
+    }
+}
+
+#[cfg(dev_audio)]
+fn bind_sound_inner() -> port::Result<()> {
+    // SAFETY: the discovery cell's publish-once discipline (written once
+    // by discover_and_print, earlier in this same boot context).
+    let discovery = unsafe { &*DISCOVERY.get() };
+    let Some(disc) = discovery.as_ref() else {
+        println!("virtio-sound: no discovery — bind skipped");
+        return Ok(());
+    };
+    let Some(s) = disc.audio else {
+        println!("virtio-sound: no device in discovery — not bound");
+        return Ok(());
+    };
+    let Some(acpi) = super::acpi_facts() else {
+        return Err("no acpi facts for the bind");
+    };
+    let ioapic_base = acpi
+        .madt
+        .as_ref()
+        .and_then(|m| m.ioapic)
+        .map(|io| io.addr)
+        .ok_or("no ioapic base for the mmio window")?;
+
+    let ecam_cfg = EcamDev { base: s.ecam_base, bus: s.bus, dev: s.dev, fun: s.fun };
+    let caps = virtio::Caps::parse(&ecam_cfg)?;
+    let bar = caps.common.bar;
+    for t in [caps.common, caps.notify, caps.isr] {
+        if t.bar != bar {
+            return Err("virtio: capabilities split across bars (unsupported)");
+        }
+    }
+    let bar_off = PCI_OFF_BAR0 + 4 * bar;
+    let Some((bar_size, orig)) = size_bar64(s.ecam_base, s.bus, s.dev, s.fun, bar_off) else {
+        return Err("bar not a 64-bit memory BAR (device fault)");
+    };
+    if bar_size == 0 || bar_size > (16 << 20) {
+        return Err("bar size implausible (device fault)");
+    }
+    let win = mmio_window(&disc.mcfg, ioapic_base);
+    let Some((bar_pa, fw_assigned)) = bar_assignment(orig, bar_size, win, None) else {
+        return Err("bar assignment outside the mmio window");
+    };
+    let cmd = ecam_read16(s.ecam_base, s.bus, s.dev, s.fun, PCI_OFF_COMMAND);
+    if !fw_assigned {
+        ecam_write16(s.ecam_base, s.bus, s.dev, s.fun, PCI_OFF_COMMAND, cmd & !PCI_COMMAND_MEMORY);
+        ecam_write32(s.ecam_base, s.bus, s.dev, s.fun, bar_off, bar_pa as u32);
+        ecam_write32(s.ecam_base, s.bus, s.dev, s.fun, bar_off + 4, (bar_pa >> 32) as u32);
+    }
+    ecam_write16(
+        s.ecam_base,
+        s.bus,
+        s.dev,
+        s.fun,
+        PCI_OFF_COMMAND,
+        cmd | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
+    );
+    let rb = (u64::from(ecam_read32(s.ecam_base, s.bus, s.dev, s.fun, bar_off + 4)) << 32)
+        | (u64::from(ecam_read32(s.ecam_base, s.bus, s.dev, s.fun, bar_off)) & !0xF);
+    println!(
+        "pci: audio bar{bar} pa {bar_pa:#x} size {bar_size:#x}{} readback {rb:#x}",
+        if fw_assigned { " (firmware)" } else { " (kernel-assigned)" }
+    );
+    if rb != bar_pa {
+        return Err("bar readback mismatch");
+    }
+    match above_alias(bar_pa, bar_size) {
+        Ok(Some((pa, len))) => {
+            let pages = crate::directmap::map_device(pa, len)
+                .map_err(|_| "bar above the 4 GiB alias cannot be mapped")?;
+            println!(
+                "pci: audio bar{bar} {pa:#x}+{len:#x} above the 4 GiB alias: mapped ({pages} table pages)"
+            );
+        }
+        Ok(None) => {}
+        Err(why) => {
+            println!("virtio-sound: bar{bar} at {bar_pa:#x}: {why}");
+            return Err("bar above the 4 GiB alias is not whole pages");
+        }
+    }
+    cap_extents_hold(&caps, bar_size)?;
+    let device = caps.device.ok_or("virtio: no device config capability")?;
+    println!(
+        "pci: audio caps common@{:#x}+{:#x} notify@{:#x} isr@{:#x} device@{:#x}+{:#x} mult {}",
+        caps.common.offset,
+        caps.common.length,
+        caps.notify.offset,
+        caps.isr.offset,
+        device.offset,
+        device.length,
+        caps.notify_off_multiplier
+    );
+
+    let common = Regs { base: bar_pa + u64::from(caps.common.offset) };
+    let negotiated = virtio::negotiate_sound(&common)?;
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 0);
+    let offered_lo = common.read32(virtio::CFG_DEVICE_FEATURE);
+    common.write32(virtio::CFG_DEVICE_FEATURE_SELECT, 1);
+    let offered_hi = common.read32(virtio::CFG_DEVICE_FEATURE);
+    let offered = (u64::from(offered_hi) << 32) | u64::from(offered_lo);
+    let neg = (u64::from(negotiated.hi) << 32) | u64::from(negotiated.lo);
+    let devcfg = Regs { base: bar_pa + u64::from(device.offset) };
+    let config = virtio::sound_read_config(&devcfg);
+    println!(
+        "virtio-sound: 1af4:{:04x} features offered {offered:#x} negotiated {neg:#x} streams {}",
+        s.device, config.streams
+    );
+    if config.streams == 0 {
+        return Err("virtio-sound: device offers no PCM stream");
+    }
+
+    let (control, control_notify_off) = bring_up_sound_control(&common, &caps)?;
+    let events = bring_up_sound_events(&common, &caps)?;
+    let (tx, _) = bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_TX, virtio::Dir::Tx)?;
+    let (rx, _) = bring_up_sound_pcm(&common, &caps, virtio::VIRTIO_SND_QUEUE_RX, virtio::Dir::Rx)?;
+    virtio::set_driver_ok(&common);
+
+    let notify = VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize };
+    let mut queues = port::virtio::SoundQueues::new(
+        control,
+        events,
+        tx,
+        rx,
+        VolatileMem { base: (bar_pa + u64::from(caps.notify.offset)) as usize },
+        control_notify_off,
+        neg,
+        config.streams,
+    )?;
+    queues.post_initial()?;
+    match queues.configure(port::devaudio::PcmFormat::default()) {
+        Ok(()) => println!("virtio-sound: PCM stream 0 configured 48000/2/16"),
+        Err(msg) => println!("virtio-sound: PCM stream not configured: {msg}"),
+    }
+    let backend = port::virtio::VirtioSoundBackend::new(queues, sound_now_ns);
+    port::devaudio::publish_live(alloc::boxed::Box::new(backend))?;
+    println!("virtio-sound: live backend published (#A)");
     Ok(())
 }
 

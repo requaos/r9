@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
 use crate::migration_wire::{
     DIRTY_FLAG_CLEARED_ON_READ, DIRTY_FLAG_FROZEN_FINAL, DIRTY_FLAG_HAS_SHARED_SEG, DirtyDomain,
     DirtyMapHeader, DirtySegmentDesc, IRQCHIP_AARCH64_VGICV3, IRQCHIP_X86_LAPIC_IOAPIC,
@@ -38,9 +39,8 @@ use crate::migration_wire::{
 };
 use ds::roaring::RoaringBitmap;
 
-/// The device-table index this core will take when namec's `#V` arm is
-/// wired by the follow-up.
-pub const DEV_VM: usize = 16;
+/// The device-table index this core takes in namec's `#V` arm.
+pub use crate::dat::DEV_VM;
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -127,7 +127,7 @@ impl MemSlot {
         gpa >= self.gpa && gpa < self.end()
     }
 
-    const fn overlaps(&self, other: &MemSlot) -> bool {
+    pub const fn overlaps(&self, other: &MemSlot) -> bool {
         self.gpa < other.end() && other.gpa < self.end()
     }
 
@@ -798,6 +798,13 @@ pub trait VmHypervisor {
     fn write_mem(&mut self, _vm_id: u32, _gpa: u64, _data: &[u8]) -> Result<()> {
         Err("devvm: backend has no guest memory view")
     }
+
+    /// The file-backed shared segment `<id>/mem` maps under the five-argument
+    /// `segattach(SG_SHARED, "vm", va, len, mem_fd)`.  Backends that hand
+    /// the device a segment override this; the default refuses.
+    fn mem_segment(&mut self, _vm_id: u32) -> Option<crate::attach::SharedId> {
+        None
+    }
 }
 
 impl<T: VmHypervisor + ?Sized> VmHypervisor for Box<T> {
@@ -845,6 +852,9 @@ impl<T: VmHypervisor + ?Sized> VmHypervisor for Box<T> {
     }
     fn write_mem(&mut self, vm_id: u32, gpa: u64, data: &[u8]) -> Result<()> {
         (**self).write_mem(vm_id, gpa, data)
+    }
+    fn mem_segment(&mut self, vm_id: u32) -> Option<crate::attach::SharedId> {
+        (**self).mem_segment(vm_id)
     }
 }
 
@@ -1379,6 +1389,9 @@ impl<H: VmHypervisor> VmDevice<H> {
         vm.had_nodes = true;
         let mut nc = c.dup();
         nc.mode = mode;
+        if node == NODE_MEM {
+            nc.ring = self.backend.mem_segment(vm_id);
+        }
         Ok(nc)
     }
 
@@ -1987,6 +2000,45 @@ impl<H: VmHypervisor> VmDevice<H> {
 
     // -- close --------------------------------------------------------------
 
+    /// The stat(5) record for one node.
+    pub fn stat(&self, c: &Chan, sb: &mut [u8]) -> Result<u64> {
+        let node = qid_node(c.qid.path);
+        let dir = c.qid.typ == QTDIR;
+        let name: &[u8] = match node {
+            NODE_ROOT => b"#V",
+            NODE_CLONE => b"clone",
+            NODE_VMDIR => b".",
+            NODE_CTL => b"ctl",
+            NODE_MEM => b"mem",
+            NODE_REGS => b"regs",
+            NODE_WAIT => b"wait",
+            NODE_IRQ => b"irq",
+            NODE_DIRTY => b"dirty",
+            NODE_SNAP => b"snap",
+            _ => return Err("devvm: stat of unknown file"),
+        };
+        let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+        if sb.len() < need {
+            return Err("devvm: stat buffer too small");
+        }
+        let mode = if dir { 0x8000_0000 | 0o555 } else { 0o660 };
+        let mut w = crate::dat::StatWriter::new(sb);
+        w.u16(0);
+        w.u32(DEV_VM as u32);
+        w.u8(if dir { QTDIR } else { QTFILE });
+        w.u32(c.qid.vers);
+        w.u64(c.qid.path);
+        w.u32(mode);
+        w.u32(0);
+        w.u32(0);
+        w.u64(0);
+        w.string(name);
+        w.string(b"glenda");
+        w.string(b"glenda");
+        w.string(b"glenda");
+        Ok(w.finish())
+    }
+
     /// Close one open reference.  The VM survives a `clone` close that
     /// has already handed out its id (userland opens the nodes lazily);
     /// the last node close destroys the backend VM.
@@ -2078,4 +2130,114 @@ fn parse_dec_u32(bytes: &[u8]) -> Option<u32> {
         value = value.checked_mul(10)?.checked_add((b - b'0') as u64)?;
     }
     u32::try_from(value).ok()
+}
+
+// ---------------------------------------------------------------------------
+// The live device: namec's `#V` arms and the arch's backend publication.
+// ---------------------------------------------------------------------------
+
+/// The live backend object, type-erased so the portable state machine owns
+/// it while the arch's VMX/SVM/EL2 code stays behind [`VmHypervisor`].
+type LiveBackend = Box<dyn VmHypervisor>;
+
+static LIVE_VM: Lock<Option<VmDevice<LiveBackend>>> = Lock::new("devvm", None);
+
+/// Publish the arch's hypervisor backend as the live `#V` device.  Boot
+/// context, once; a second publication is a boot bug.
+pub fn publish_live(backend: LiveBackend) -> Result<()> {
+    let device = VmDevice::new(backend);
+    let node = LockNode::new();
+    let mut guard = LIVE_VM.lock(&node);
+    if guard.is_some() {
+        return Err("devvm: live backend published twice");
+    }
+    *guard = Some(device);
+    Ok(())
+}
+
+/// Whether a live backend is published.
+pub fn live_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_VM.lock(&node).is_some()
+}
+
+fn live_device<R>(f: impl FnOnce(&mut VmDevice<LiveBackend>) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = LIVE_VM.lock(&node);
+    let Some(device) = guard.as_mut() else {
+        return Err("devvm: no hypervisor bound (#V)");
+    };
+    f(device)
+}
+
+/// `#V`'s attach (namec's registry arm).
+pub fn attach() -> Result<Chan> {
+    live_device(|device| Ok(device.attach()))
+}
+
+/// One walk component.
+pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    live_device(|device| device.walk(c, name))
+}
+
+/// Open a walked node.
+pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    live_device(|device| device.open(c, mode))
+}
+
+/// Read a node at an offset.
+pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.read(c, buf, offset))
+}
+
+/// Write a node at an offset.
+pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.write(c, buf, offset))
+}
+
+/// Stat a node.
+pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    live_device(|device| device.stat(c, sb))
+}
+
+/// Close one open reference.
+pub fn close(c: &Chan) {
+    let _ = live_device(|device| {
+        device.close(c);
+        Ok(())
+    });
+}
+
+/// Bump a VM context's open count for a dup'd chan.
+pub fn ref_open(path: u64) {
+    let _ = live_device(|device| {
+        let node = qid_node(path);
+        if let Some(vm) = device.vms.get_mut(&qid_vm(path)) {
+            vm.refs += 1;
+            if node != NODE_CLONE {
+                vm.node_opens += 1;
+                vm.had_nodes = true;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// The boot self-check the VM gate asserts: `#V/clone` allocates a VM.
+pub fn boot_check() -> Result<()> {
+    let vm_id = live_device(|device| {
+        let root = device.attach();
+        let clone = device.walk(&root, b"clone")?;
+        let mut clone = device.open(&clone, ORDWR)?;
+        let mut buf = [0u8; 32];
+        let n = device.read(&mut clone, &mut buf, 0)? as usize;
+        let text = core::str::from_utf8(&buf[..n])
+            .map_err(|_| "devvm: clone text is not UTF-8")?
+            .trim();
+        let vm_id: u32 = text.parse().map_err(|_| "devvm: clone text is not a VM id")?;
+        device.close(&clone);
+        Ok(vm_id)
+    })?;
+    crate::println!("devvm: #V clone vm {vm_id}");
+    Ok(())
 }

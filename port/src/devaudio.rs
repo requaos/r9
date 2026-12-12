@@ -27,11 +27,10 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{Chan, OMASK, ORDWR, OREAD, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
 
-/// The device-table index this core will take when namec's `#A` arm is
-/// wired by a follow-up.  Defined here because the only existing file this
-/// plan edits in `port/src` is `lib.rs`.
-pub const DEV_AUDIO: usize = 16;
+/// The device-table index this core takes in namec's `#A` arm.
+pub use crate::dat::DEV_AUDIO;
 
 const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
@@ -854,6 +853,39 @@ impl<B: AudioDmaBackend> AudioDevice<B> {
             _ => Err("devaudio: file is not writable"),
         }
     }
+
+    /// The stat(5) record for one node.
+    pub fn stat(&self, c: &Chan, sb: &mut [u8]) -> Result<u64> {
+        let node = qid_node(c.qid.path);
+        let dir = c.qid.typ == QTDIR;
+        let name: &[u8] = match node {
+            NODE_ROOT => b"#A",
+            NODE_AUDIO => b"audio",
+            NODE_AUDIOCTL => b"audioctl",
+            NODE_AUDIOSTAT => b"audiostat",
+            _ => return Err("devaudio: stat of unknown file"),
+        };
+        let need = 41 + (2 + name.len()) + 3 * (2 + 6);
+        if sb.len() < need {
+            return Err("devaudio: stat buffer too small");
+        }
+        let mode = if dir { 0x8000_0000 | 0o555 } else { 0o666 };
+        let mut w = crate::dat::StatWriter::new(sb);
+        w.u16(0);
+        w.u32(DEV_AUDIO as u32);
+        w.u8(if dir { QTDIR } else { QTFILE });
+        w.u32(c.qid.vers);
+        w.u64(c.qid.path);
+        w.u32(mode);
+        w.u32(0);
+        w.u32(0);
+        w.u64(0);
+        w.string(name);
+        w.string(b"glenda");
+        w.string(b"glenda");
+        w.string(b"glenda");
+        Ok(w.finish())
+    }
 }
 
 fn copy_window(bytes: &[u8], buf: &mut [u8], offset: u64) -> u64 {
@@ -876,5 +908,108 @@ fn no_more(words: &mut core::str::SplitAsciiWhitespace<'_>) -> Result<()> {
     if words.next().is_some() {
         return Err("devaudio: trailing audioctl argument");
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The live device: namec's `#A` arms and the arch bind's publication.
+// ---------------------------------------------------------------------------
+
+/// The live backend object, type-erased so the portable device core owns
+/// it while the arch's VirtIO-Sound queues stay behind [`AudioDmaBackend`].
+type LiveBackend = alloc::boxed::Box<dyn AudioDmaBackend>;
+
+static LIVE_AUDIO: Lock<Option<AudioDevice<LiveBackend>>> = Lock::new("devaudio", None);
+
+/// Publish the arch's bound VirtIO-Sound backend as the live `#A`
+/// device.  Boot context, once; a second publication is a boot bug.
+pub fn publish_live(backend: LiveBackend) -> Result<()> {
+    let device = AudioDevice::new(backend);
+    let node = LockNode::new();
+    let mut guard = LIVE_AUDIO.lock(&node);
+    if guard.is_some() {
+        return Err("devaudio: live backend published twice");
+    }
+    *guard = Some(device);
+    Ok(())
+}
+
+/// Whether a live backend is published.
+pub fn live_bound() -> bool {
+    let node = LockNode::new();
+    LIVE_AUDIO.lock(&node).is_some()
+}
+
+fn live_device<R>(f: impl FnOnce(&mut AudioDevice<LiveBackend>) -> Result<R>) -> Result<R> {
+    let node = LockNode::new();
+    let mut guard = LIVE_AUDIO.lock(&node);
+    let Some(device) = guard.as_mut() else {
+        return Err("devaudio: no VirtIO-Sound bound (#A)");
+    };
+    f(device)
+}
+
+/// `#A`'s attach (namec's registry arm).
+pub fn attach() -> Result<Chan> {
+    live_device(|device| Ok(device.attach()))
+}
+
+/// One walk component.
+pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
+    live_device(|device| device.walk(c, name))
+}
+
+/// Open a walked node.
+pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
+    live_device(|device| device.open(c, mode))
+}
+
+/// Read a node at an offset.
+pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
+    live_device(|device| device.read(c, buf, offset))
+}
+
+/// Write a node at an offset.
+pub fn write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
+    live_device(|device| {
+        let n = device.write(c, buf, offset)?;
+        // The live DMA engine advances on the write: one scheduling
+        // interval per committed period.
+        if n > 0 {
+            device.pump()?;
+        }
+        Ok(n)
+    })
+}
+
+/// Stat a node.
+pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
+    live_device(|device| device.stat(c, sb))
+}
+
+/// Advance the live ring one DMA interval (the arch timer's poll hook).
+pub fn pump() -> Result<DmaProgress> {
+    live_device(|device| device.pump())
+}
+
+/// The boot self-check the audio gate asserts: `#A/audiostat` serves the
+/// 64-byte `"R9AUSTAT"` record.
+pub fn boot_check() -> Result<()> {
+    let bytes = live_device(|device| {
+        let root = device.attach();
+        let stat = device.walk(&root, b"audiostat")?;
+        let mut stat = device.open(&stat, OREAD)?;
+        let mut buf = [0u8; RECORD_LEN];
+        let n = device.read(&mut stat, &mut buf, 0)?;
+        if n != RECORD_LEN as u64 {
+            return Err("devaudio: audiostat short read");
+        }
+        if buf[..8] != MAGIC {
+            return Err("devaudio: audiostat magic mismatch");
+        }
+        Ok(buf)
+    })?;
+    debug_assert_eq!(bytes[..8], MAGIC);
+    crate::println!("devaudio: #A/audiostat \"R9AUSTAT\" 64 bytes ok");
     Ok(())
 }

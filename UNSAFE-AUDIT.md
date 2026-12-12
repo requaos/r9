@@ -2173,3 +2173,23 @@ tests add no unsafe: `pick_next_from` is driven over a private `RunQueues`
 with a table-resident mock.  The live in-guest check (`synctest`'s `first_run`
 module) is a userland example outside the audited crates; its two naked
 syscall stubs and note-handler stub each carry a `# Safety` section.
+
+## VirtIO-Sound + `#V` live wiring delta — arch hypervisor probes (2026-12-12)
+
+The portable `#A`/`#V` wiring (`port/src/devaudio.rs`, `devvm.rs`,
+`virtio.rs`, `namec.rs`, `dat.rs`, `attach.rs`) is `#![forbid(unsafe_code)]`
+safe code.  The x86_64 probe reads CPUID through the audited
+`x86_64/src/cpu.rs::cpuid` wrapper and adds no unsafe token; aarch64's new
+`aarch64/src/vmm.rs` adds three `mrs` blocks, each carrying its SAFETY
+comment.
+
+| File + identifier | Kind | Wrapper / invariant |
+|---|---|---|
+| `aarch64/src/vmm.rs::current_el` | block ×1 | `mrs x, CurrentEL` — a read-only EL1-accessible system register; one output register, no memory operand |
+| `aarch64/src/vmm.rs::id_aa64pfr0_el1` | block ×1 | `mrs x, ID_AA64PFR0_EL1` — read-only feature register, same contract |
+| `aarch64/src/vmm.rs::id_aa64mmfr1_el1` | block ×1 | `mrs x, ID_AA64MMFR1_EL1` — read-only feature register, same contract |
+
+Counts: aarch64 lint-visible blocks 193 → 196 (+3 `// SAFETY:`
+annotations); x86_64 unchanged.  No new unsafe fn, unsafe impl or extern
+block; guest-memory copies go through the safe `port::attach::ring_*`
+word hooks, never a raw alias in `port/`.

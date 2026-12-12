@@ -40,6 +40,9 @@ pub enum Class {
     /// staging segment named by the fd argument (the same shared pages
     /// the GPU DMA-reads).
     Gpu,
+    /// `vm`: the guest RAM segment behind `/dev/vm/<id>/mem`, named by the
+    /// fd argument (the shared pages the hypervisor maps into the guest).
+    Vm,
 }
 
 impl Class {
@@ -50,6 +53,7 @@ impl Class {
             b"shared" => Some(Class::Shared),
             b"ring" => Some(Class::Ring),
             b"gpu" => Some(Class::Gpu),
+            b"vm" => Some(Class::Vm),
             _ if name.starts_with(b"gpu-blob-") => Some(Class::Gpu),
             _ => None,
         }
@@ -162,6 +166,31 @@ pub fn ring_write_word(id: SharedId, index: usize, value: u32) {
     if let Some(hooks) = hooks {
         (hooks.write)(id, index, value);
     }
+}
+
+/// Copy `out.len()` bytes out of a ring segment at `offset` (the safe
+/// kernel view the `vm` class's guest RAM uses).
+pub fn ring_read_bytes(id: SharedId, offset: u64, out: &mut [u8]) -> Result<(), &'static str> {
+    for (i, byte) in out.iter_mut().enumerate() {
+        let at = offset.checked_add(i as u64).ok_or("attach: ring offset overflows")?;
+        let index = usize::try_from(at / 4).map_err(|_| "attach: ring index overflows")?;
+        let word = ring_read_word(id, index).ok_or("attach: ring segment is gone")?;
+        *byte = (word >> (8 * (at % 4))) as u8;
+    }
+    Ok(())
+}
+
+/// Copy `data` into a ring segment at `offset`.
+pub fn ring_write_bytes(id: SharedId, offset: u64, data: &[u8]) -> Result<(), &'static str> {
+    for (i, &byte) in data.iter().enumerate() {
+        let at = offset.checked_add(i as u64).ok_or("attach: ring offset overflows")?;
+        let index = usize::try_from(at / 4).map_err(|_| "attach: ring index overflows")?;
+        let mut word = ring_read_word(id, index).ok_or("attach: ring segment is gone")?;
+        let shift = 8 * (at % 4);
+        word = (word & !(0xFFu32 << shift)) | (u32::from(byte) << shift);
+        ring_write_word(id, index, word);
+    }
+    Ok(())
 }
 
 /// Host-pin seam: install ring hooks in a test process.
@@ -344,7 +373,7 @@ pub fn attach(
     Ok(AttachedSeg {
         base,
         top,
-        shared: matches!(class, Class::Shared | Class::Ring | Class::Gpu),
+        shared: matches!(class, Class::Shared | Class::Ring | Class::Gpu | Class::Vm),
         ronly: attr & SG_RONLY != 0,
         cexec: attr & SG_CEXEC != 0,
         segment: None,
@@ -452,6 +481,15 @@ mod tests {
         assert_eq!(gpu_blob_class(b"gpu-blob-7-3-1"), None);
         assert_eq!(gpu_blob_class(b"gpu-blob-4294967296-1"), None, "past a u32");
         assert_eq!(gpu_blob_class(b"gpu"), None);
+    }
+
+    #[test]
+    fn the_vm_class_is_a_shared_guest_ram_segment() {
+        assert_eq!(Class::from_name(b"vm"), Some(Class::Vm));
+        assert_eq!(Class::from_name(b"vm-1"), None, "the mem fd names the VM");
+        let segment = attach(&[], &[], Class::Vm, 0, 0, K, USTOP).expect("vm attach");
+        assert!(segment.shared, "guest RAM is shared with the hypervisor");
+        assert_eq!(segment.segment, None, "the mem fd fills the segment handle");
     }
 
     /// va and len are rounded as the page says — va down, va + len up —

@@ -41,9 +41,9 @@ use alloc::vec::Vec;
 
 use crate::Result;
 use crate::dat::{
-    Chan, DEV_CAP, DEV_CONS, DEV_DRAW, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_GPU, DEV_IP, DEV_MESH,
-    DEV_MNT, DEV_PIPE, DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, DEV_VIRTIO_PORT,
-    MNT_MESH_SOFT, MountEntry,
+    Chan, DEV_AUDIO, DEV_CAP, DEV_CONS, DEV_DRAW, DEV_DUP, DEV_ENV, DEV_ETHER, DEV_GPU, DEV_IP,
+    DEV_MESH, DEV_MNT, DEV_PIPE, DEV_PROC, DEV_ROOT, DEV_SD, DEV_SRV, DEV_SSL, DEV_VIRTIO_PORT,
+    DEV_VM, MNT_MESH_SOFT, MountEntry,
 };
 use crate::errstr::{Words, namelenerror};
 use crate::mcslock::{BusyCell, Lock, LockNode};
@@ -189,6 +189,13 @@ fn registry_attach(rune: char, spec: &[u8]) -> Result<Chan> {
         // without the key '#P' errors "unknown # device".
         #[cfg(dev_vport)]
         'P' => crate::devvirtioport::attach(),
+        // '#A' — devaudio: the VirtIO-Sound tree over the backend the arch
+        // bind published.  Without a bound device the attach errors, the
+        // donor Enodev shape.
+        'A' => crate::devaudio::attach(),
+        // '#V' — devvm: the hypervisor tree over the arch's VmHypervisor
+        // backend.  Without a bound backend the attach errors.
+        'V' => crate::devvm::attach(),
         // '#i' — devdraw (Phase 14, GFX-01/GFX-04): the native draw device.
         // Software memdraw everywhere; the `'v'` flush reaches the live 2D
         // scanout when the GPU bind published one.
@@ -252,6 +259,8 @@ fn dev_walk(c: &Chan, comp: &[u8]) -> core::result::Result<Chan, Words> {
         DEV_GPU => crate::devgpu::walk(c, comp).map_err(Words::from),
         DEV_VIRTIO_PORT => crate::devvirtioport::walk(c, comp).map_err(Words::from),
         DEV_DRAW => crate::devdraw::walk(c, comp).map_err(Words::from),
+        DEV_AUDIO => crate::devaudio::walk(c, comp).map_err(Words::from),
+        DEV_VM => crate::devvm::walk(c, comp).map_err(Words::from),
         // A walk into a mounted tree is a Twalk RPC (devmnt — the
         // mount entry's `to` chan carries the session + the attach fid).
         DEV_MNT => crate::devmnt::walk(c, comp),
@@ -323,6 +332,8 @@ pub fn dev_read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
         DEV_GPU => crate::devgpu::read(c, buf, offset),
         DEV_VIRTIO_PORT => crate::devvirtioport::read(c, buf, offset),
         DEV_DRAW => crate::devdraw::read(c, buf, offset),
+        DEV_AUDIO => crate::devaudio::read(c, buf, offset),
+        DEV_VM => crate::devvm::read(c, buf, offset),
         _ => Err("pread: unknown device"),
     }
 }
@@ -364,6 +375,8 @@ pub fn dev_write(c: &mut Chan, buf: &[u8], offset: u64) -> Result<u64> {
         DEV_GPU => crate::devgpu::write(c, buf, offset),
         DEV_VIRTIO_PORT => crate::devvirtioport::write(c, buf, offset),
         DEV_DRAW => crate::devdraw::write(c, buf, offset),
+        DEV_AUDIO => crate::devaudio::write(c, buf, offset),
+        DEV_VM => crate::devvm::write(c, buf, offset),
         _ => Err("pwrite: unknown device"),
     }
 }
@@ -1064,6 +1077,8 @@ pub fn open_chan(c: &Chan, mode: u32) -> Result<Chan> {
         DEV_GPU => crate::devgpu::open(c, access)?,
         DEV_VIRTIO_PORT => crate::devvirtioport::open(c, access)?,
         DEV_DRAW => crate::devdraw::open(c, access)?,
+        DEV_AUDIO => crate::devaudio::open(c, access)?,
+        DEV_VM => crate::devvm::open(c, access)?,
         // Topen over the session (devmnt gets the FULL mode — it
         // masks the wire byte itself, OTRUNC included for the server to
         // refuse).
@@ -1163,6 +1178,8 @@ pub fn stat_chan(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         DEV_GPU => crate::devgpu::stat(c, sb),
         DEV_VIRTIO_PORT => crate::devvirtioport::stat(c, sb),
         DEV_DRAW => crate::devdraw::stat(c, sb),
+        DEV_AUDIO => crate::devaudio::stat(c, sb),
+        DEV_VM => crate::devvm::stat(c, sb),
         // Tstat over the session (settime's stat of the /tmp mount).
         DEV_MNT => crate::devmnt::stat(c, sb),
         _ => Err("namec: chan with unknown device index"),
@@ -1252,7 +1269,9 @@ pub fn create_chan_union(
 /// non-last refs a no-op).  Non-open chans of close-less devices are
 /// no-ops.
 pub fn close_chan(c: &Chan) {
-    if let Some(id) = c.ring {
+    if let Some(id) = c.ring
+        && c.dev != DEV_VM
+    {
         crate::attach::release_ring(id);
     }
     remove_if_last_rclose(c);
@@ -1306,6 +1325,13 @@ pub fn close_chan(c: &Chan) {
         DEV_DRAW => {
             if c.copen {
                 crate::devdraw::close(c);
+            }
+        }
+        // devvm: an open node chan drops a VM reference; the last close
+        // destroys the backend VM.
+        DEV_VM => {
+            if c.copen {
+                crate::devvm::close(c);
             }
         }
         _ => {}

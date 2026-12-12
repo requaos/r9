@@ -66,10 +66,17 @@ pub const DEV_GPU: usize = 14;
 /// registry rune 'i').  Software drawing everywhere; a live 2D scanout
 /// when the GPU bind published one.
 pub const DEV_DRAW: usize = 15;
+/// devaudio — the VirtIO-Sound `#A` device (the registry rune 'A').
+/// `/dev/audio`, `/dev/audioctl` and `/dev/audiostat` over the modern
+/// `virtio-sound-pci` device the arch bind published.
+pub const DEV_AUDIO: usize = 16;
 /// devvirtioport — the VirtIO multiport console `#P` (Phase M.1; the
 /// registry rune 'P').  `/dev/virtio-ports/{ctl, cc, <name>}` over the
 /// `virtio-serial-pci` device the arch bind published.
 pub const DEV_VIRTIO_PORT: usize = 17;
+/// devvm — the hypervisor `#V` device (the registry rune 'V').  The
+/// `/dev/vm` tree over the arch's safe `VmHypervisor` backend.
+pub const DEV_VM: usize = 18;
 
 /// Plan 9 open-mode values (frozen: Harvey sys/include/libc.h).  The low
 /// two bits are an access-MODE field (not a bit set); the upper bits are
@@ -329,6 +336,12 @@ impl Chan {
         }
         if self.copen && self.dev == DEV_DRAW {
             crate::devdraw::ref_open(self.qid.path);
+        }
+        // THE DEVVM EXCEPTION: an open VM node's copy is another open
+        // reference — the last close destroys the backend VM, so a
+        // dup'd fd must keep it alive.
+        if self.copen && self.dev == DEV_VM {
+            crate::devvm::ref_open(self.qid.path);
         }
         Chan {
             qid: self.qid,

@@ -1,0 +1,25 @@
+# The x86_64 VirtIO-Sound + hypervisor smoke profile: the q35 counterpart
+# of aarch64's config_virtaudio.toml.  `dev = ["audio", "vm"]` compiles
+# and serves `#A`/`#V`; the gate passes the modern sound device itself.
+[build]
+target = "lib/x86_64-unknown-none-elf.json"
+buildflags = ["-Z", "build-std=core,alloc"]
+
+[link]
+script = 'x86_64/lib/kernel.ld'
+load-address = '0xffffffff80200000'
+
+[config]
+platform = "q35"
+dev = ["audio", "vm"]
+
+[qemu]
+machine = "q35"
+accel = "kvm"
+cpu = "host"
+smp = 2
+memory = "1024M"
+extra = ["-display", "none"]
+
+[dist]
+format = "elf"

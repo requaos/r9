@@ -54,6 +54,8 @@ mod trap;
 mod usermem;
 mod vm;
 mod vmdebug;
+#[cfg(dev_vm)]
+mod vmm;
 
 extern crate alloc;
 
@@ -448,6 +450,16 @@ pub extern "C" fn main9(dtb_va: usize) {
             Err(msg) => port::println!("gpu: boot check FAIL: {msg}"),
         }
 
+        // The VirtIO-Sound bind (cfg(dev_audio)): four polled queues in
+        // the same pre-unmask window; `#A/audiostat` is the gate's proof.
+        #[cfg(dev_audio)]
+        platform::pci::bind_virtio_sound(&dt);
+        #[cfg(dev_audio)]
+        match port::devaudio::boot_check() {
+            Ok(()) => port::println!("audio: boot check PASS"),
+            Err(msg) => port::println!("audio: boot check FAIL: {msg}"),
+        }
+
         // The VirtIO-console bind (Phase M.1, cfg(dev_vport)): the
         // multiport control queues and per-port data queues; the gate's
         // #P/cc probe follows, still pre-unmask (the queues poll).
@@ -457,6 +469,16 @@ pub extern "C" fn main9(dtb_va: usize) {
         match port::devvirtioport::cc_boot_check("aarch64", 2) {
             Ok(()) => port::println!("cc: boot check PASS"),
             Err(msg) => port::println!("cc: boot check FAIL: {msg}"),
+        }
+
+        // The hypervisor backend (cfg(dev_vm)): CurrentEL/EL2 capability
+        // probe and the safe `#V` scaffolding, then the gate's clone proof.
+        #[cfg(dev_vm)]
+        crate::vmm::probe_and_publish();
+        #[cfg(dev_vm)]
+        match port::devvm::boot_check() {
+            Ok(()) => port::println!("vm: boot check PASS"),
+            Err(msg) => port::println!("vm: boot check FAIL: {msg}"),
         }
 
         // Deliberate panic (dev_panic configs, e.g. --config virtpanic;
