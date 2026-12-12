@@ -1,0 +1,551 @@
+== 11-02 GATE — the cat swap's evidence (phase 11, plan 11-02; CLI-04, CLI-07)
+== Host: darwin arm64 (the owner's macOS host), all commands under `nix develop`.
+== Evidence order (D-09): x86_64 first, then aarch64. The x86_64 smoke and the golden
+== gate have venues this host cannot reach; their entries are at the end and name the venue.
+== 2026-12-12T03:14:21Z — nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/rhello -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/rhello.elf (322136 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/segtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/segtest.elf (42288 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/segshare -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/segshare.elf (37808 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/fstest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/fstest.elf (471224 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/thrtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/thrtest.elf (693904 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/synctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/synctest.elf (456928 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/semrace -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/semrace.elf (42312 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/timetest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/timetest.elf (494280 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/proctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/proctest.elf (579656 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/nettest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/nettest.elf (505240 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/alloctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/alloctest.elf (601112 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/perfbench -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/perfbench.elf (47512 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/swapstress -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/swapstress.elf (50280 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/bigblock -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/bigblock.elf (63640 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/wc -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/wc.elf (355192 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/elftest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/elftest.elf (92984 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/sdtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/sdtest.elf (85176 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/srvtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/srvtest.elf (844584 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/domctl -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/domctl.elf (1818584 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotumtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotumtest.elf (600800 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/stdsuite-2760054f873a35f1 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/stdsuite.elf (2059880 bytes)
+image: x86_64/chain /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/chain.paq sha256 48b061e8372283d711cb7d8cddb3b4df20f92c584b120ecad4f3feed9432cfa7 members 73
+  r9-built: amd64/bin/alloctest file 755 601112 5733fc979c93e2d7e0b5997221ee1b06606f8e8ab9b77907373b8c3f82a4e205
+  r9-built: amd64/bin/bigblock file 755 63640 9872fc40664889b620b2016520a62bb30565f93cc6b1928dab78d472c91418e9
+  r9-built: amd64/bin/domctl file 755 1818584 18008e6e675a5023e6517f8ed05960711d739eb8e814cb8034a9008583df7ce2
+  r9-built: amd64/bin/elftest file 755 92984 de9739344dff0784a3c46c3967c6de5932ae6449c1a268733748824a7302294a
+  r9-built: amd64/bin/factotum file 755 941664 f8f7bac0d79c04b30c7f8abfc73809824256e4ebf53bcfd8f0c42b44ccad6e9d
+  r9-built: amd64/bin/factotumtest file 755 600800 224b66dcc2d5fa79e6c7bd4f300ef972902209461d6974fa6dc2bd0236b7237d
+  r9-built: amd64/bin/fstest file 755 471224 9b88d0f782e495e83c5d2e74fcea1fd8ccd49aa784426bc51435147c7518ca8a
+  r9-built: amd64/bin/nettest file 755 505240 e810c847702c8f56d779bc5a3e922467bc82e35f5746467c61bb7655d9a2c2e7
+  r9-built: amd64/bin/perfbench file 755 47512 932037f7cc126985c92c458ea81a23e949e6222768208229dc450a6eb92cdc09
+  r9-built: amd64/bin/proctest file 755 579656 323a64452325a482d04a8fd21d8cb8a93378c451bc41873f820269c2e04fce66
+  r9-built: amd64/bin/rhello file 755 322136 41e2034c9ad9ad67068455a8a25fc51eff8a5363a5eedd992d21409396842772
+  r9-built: amd64/bin/sdtest file 755 85176 1bd6bedd91a6f2305d5b521e3c879f90579dd94238ffb2a0d611975fe168fdf1
+  r9-built: amd64/bin/segshare file 755 37808 005e0790f4359db29ffb667b88c7d6520bc8207bd064618b20b8a51aa371222e
+  r9-built: amd64/bin/segtest file 755 42288 6fbe95bed11ecc45d92520db652f8f9e6925bbf90f08b46dfb3336eebca03ece
+  r9-built: amd64/bin/semrace file 755 42312 1cc5e369e182aebf4ade1e374b1974f9a35e27c875f9a62e04e0fb60b4e822cf
+  r9-built: amd64/bin/srvtest file 755 844584 e2a9496a5e8a89b8ff96ebb0e5218b01e957c88b2c21042352620dd590a421ac
+  r9-built: amd64/bin/stdsuite file 755 2059880 26de470f72afd003398cc8a493f06d5f9ab7f23836ff351a5be5bc7deffc4966
+  r9-built: amd64/bin/swapstress file 755 50280 5cd0aa5844e349722991edf52633933b398f76a511297547dce54d308e7292a0
+  r9-built: amd64/bin/synctest file 755 456928 58e73f358f3fa3e8cc972ac907c92c1c1a3a0067a2ff5d846e0b09adb85c4003
+  r9-built: amd64/bin/thrtest file 755 693904 d3000197816f1ae9f34ffc731701f5c3407e72fac56ba1d6fef56de0449fa21d
+  r9-built: amd64/bin/timetest file 755 494280 e480da45b8de454aa9731118867d68e0d943b6f41f878822793c4847d451edc9
+  r9-built: amd64/bin/wc file 755 355192 3e5aeff468c6db3858e923c2ec72d2fced90915441b9198874b2435b778ea9a3
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+image amd64/chain differs from the reference member list (D-29):
+  added: amd64/bin/hipconfig file 755 178274 0226dbd795fcea1d2c3fd349961f4c384c6c9b273239eda4d92e04fe3dfd466e
+  added: amd64/bin/ramfs file 755 94313 d1a92cd9e6c500ad1bbaf53590bfb11b92d24c097779f76db3a34040189af61f
+== exit status: 1
+== 2026-12-12T03:16:23Z — nix develop -c cargo xtask image --arch x86-64 --image tier --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+image: x86_64/tier /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/tier.paq sha256 7f4c91d5245324087c212c79802a7492eec08056b4f81e761b74de1e84c98fc0 members 91
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/hfactotum file 755 941664 f8f7bac0d79c04b30c7f8abfc73809824256e4ebf53bcfd8f0c42b44ccad6e9d
+image: x86_64/tier matches the reference member list (91 members)
+== exit status: 0
+== 2026-12-12T03:16:37Z — nix develop -c cargo xtask image --arch x86-64 --image net --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+image: x86_64/net /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/net.paq sha256 cf72b0565f17b789e92fbe99180a3937a8405b0008fee1d86147dc01d5c86bb5 members 64
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+image: x86_64/net matches the reference member list (64 members)
+== exit status: 0
+== 2026-12-12T03:16:44Z — nix develop -c cargo xtask image --arch x86-64 --image services --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotumtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotumtest.elf (600800 bytes)
+image: x86_64/services /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/services.paq sha256 cd758897d977eba66661f07762b44324d342c010442450a1b2a39a100b00b68a members 4518
+  r9-built: amd64/bin/factotumtest file 755 600800 224b66dcc2d5fa79e6c7bd4f300ef972902209461d6974fa6dc2bd0236b7237d
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/hfactotum file 755 941664 f8f7bac0d79c04b30c7f8abfc73809824256e4ebf53bcfd8f0c42b44ccad6e9d
+image: x86_64/services matches the reference member list (4517 members)
+== exit status: 0
+== 2026-12-12T03:18:48Z — nix develop -c cargo xtask image --arch x86-64 --image churn --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+image: x86_64/churn /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/churn.paq sha256 27566ee88f09c7403d6911ab7dba64c42800fa2225431c1b9b46059f5c9bb36a members 52
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+image: x86_64/churn matches the reference member list (52 members)
+== exit status: 0
+== 2026-12-12T03:18:54Z — nix develop -c cargo xtask image --arch x86-64 --image auth --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+R9_AUTHDOMAIN_GEN is not set — the manifest carries a generator = "authdomain" entry, and the host p9sk1 generator is the only source of the per-bake domain (the devshell exports it where the Linux-only authdomain-gen builds; the Mac devshell leaves it unset)
+== exit status: 1
+== 2026-12-12T03:19:06Z — nix develop -c cargo xtask image --arch x86-64 --image cpu --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+R9_AUTHDOMAIN_GEN is not set — the manifest carries a generator = "authdomain" entry, and the host p9sk1 generator is the only source of the per-bake domain (the devshell exports it where the Linux-only authdomain-gen builds; the Mac devshell leaves it unset)
+== exit status: 1
+== 2026-12-12T03:19:38Z — session-only macOS authdomain-gen shim: built from the store's donor sources with the donor's encrypt renamed p9encrypt (the macOS <unistd.h> collision the flake names as Linux-only); the donor algorithm is unchanged
+== R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen nix develop -c cargo xtask image --arch x86-64 --image auth --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+image: authdomain generated a fresh p9sk1 domain for "auth" at /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/auth.authdom (authdom DEMO-harvey)
+image: authdomain pairing verified over the staged copies for "auth"
+image: creds /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/auth.creds (mode 0600)
+image: x86_64/auth /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/auth.paq sha256 966bbf7c30ff948eff49a41702feac4d6457304055895429a6bc2c36d71d5bfb members 95
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/hfactotum file 755 941664 f8f7bac0d79c04b30c7f8abfc73809824256e4ebf53bcfd8f0c42b44ccad6e9d
+image: x86_64/auth matches the reference member list (95 members)
+== exit status: 0
+== 2026-12-12T03:19:52Z — session-only macOS authdomain-gen shim: built from the store's donor sources with the donor's encrypt renamed p9encrypt (the macOS <unistd.h> collision the flake names as Linux-only); the donor algorithm is unchanged
+== R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen nix develop -c cargo xtask image --arch x86-64 --image cpu --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+image: authdomain generated a fresh p9sk1 domain for "cpu" at /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/cpu.authdom (authdom DEMO-harvey)
+image: authdomain pairing verified over the staged copies for "cpu"
+image: creds /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/cpu.creds (mode 0600)
+image: x86_64/cpu /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/cpu.paq sha256 70be60a16458f382c38594f031c2f6891b9981b361353e3f1bf5610467f8ae7b members 4442
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/hfactotum file 755 941664 f8f7bac0d79c04b30c7f8abfc73809824256e4ebf53bcfd8f0c42b44ccad6e9d
+image: x86_64/cpu matches the reference member list (4442 members)
+== exit status: 0
+== 2026-12-12T03:21:46Z — nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotum.elf (935480 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/cat.elf (359032 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/rhello -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/rhello.elf (363448 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/fstest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/fstest.elf (505616 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/thrtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/thrtest.elf (772840 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/synctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/synctest.elf (518496 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/timetest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/timetest.elf (562216 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/proctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/proctest.elf (642408 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/nettest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/nettest.elf (555608 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/alloctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/alloctest.elf (673400 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/srvtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/srvtest.elf (909664 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/wc -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/wc.elf (392904 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/semrace -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/semrace.elf (47144 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/elftest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/elftest.elf (95544 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/domctl -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/domctl.elf (1828288 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotumtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotumtest.elf (655272 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/stdsuite-a04000fdb5e0431d -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/stdsuite.elf (2251312 bytes)
+image: aarch64/bootfs /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/aarch64/bootfs.paq sha256 4af9b8b26d2c7f0491c1fcfcd9615067719db31a0f199f01e13d42f0ef68da59 members 166
+  r9-built: arm64/bin/alloctest file 755 673400 0a53b8e52897388cada3139b7a78c7498609ede932b37edfd4a5701c2d8cf7a8
+  r9-built: arm64/bin/domctl file 755 1828288 31e115fef346d27103f9eeae62e1aed2178aa39739f09d0e58363aeced6d5e7f
+  r9-built: arm64/bin/elftest file 755 95544 f31937edda9b6637cddbe8e4e23978e08969b5c1ab271cea32ff419b297427ca
+  r9-built: arm64/bin/factotum file 755 935480 406d5e0c643cb4d5190bf4adfaf45840a988ad09c0064a55c7400aad4769e3ee
+  r9-built: arm64/bin/factotumtest file 755 655272 986a044e36a67496377f46f13e216db85e9755fd4bc0f10fbb0fccd15f3d5250
+  r9-built: arm64/bin/fstest file 755 505616 464b18e828ce8ce3804758a21ac76bf6cf6d9316ad2a8cfc7791bb0221a40728
+  r9-built: arm64/bin/nettest file 755 555608 e69551fee1d58703d79a74d1d79fd92cba5d6d4c6aaf815a121c2b897482c336
+  r9-built: arm64/bin/proctest file 755 642408 f59aaebc3ecde6206fa69d29784703e3aef9b156e51e1d993ef055608a5f6716
+  r9-built: arm64/bin/rhello file 755 363448 ce7d4d929d21c50a861883c6cf3c82945e01569c6b01dc895d028ce02a6f6aa1
+  r9-built: arm64/bin/semrace file 755 47144 21232968c6eb994d6c3a8059dde68e54864b76a03134ec64739afee4aa755e43
+  r9-built: arm64/bin/srvtest file 755 909664 316a7b6411a4134dbdbb106dc3843604b316b1986682920848a94037825fa23a
+  r9-built: arm64/bin/stdsuite file 755 2251312 eb86b814de5f508befda038e947fb5dc00c3180acf0ee6f9204de4a3ea23af25
+  r9-built: arm64/bin/synctest file 755 518496 fc0ed45f3d37525d5a775b9cb4ac06b1716052c31083b97a82510bd3ae53ff1f
+  r9-built: arm64/bin/thrtest file 755 772840 412671b026869b977158bfa4c15bd512221e2d8eff7cacde8cdc0fd3480196f8
+  r9-built: arm64/bin/timetest file 755 562216 0da3264da1fcf334d3961a7e5860a72a33b52b4a501a320e475330146bed977d
+  r9-replaced: arm64/bin/auth/factotum file 755 935480 406d5e0c643cb4d5190bf4adfaf45840a988ad09c0064a55c7400aad4769e3ee
+  r9-replaced: arm64/bin/cat file 755 359032 2c4b7610abd6b227c16816526a6c579bb751950aea6c2c870235103830d7249a
+  r9-replaced: arm64/bin/hfactotum file 755 935480 406d5e0c643cb4d5190bf4adfaf45840a988ad09c0064a55c7400aad4769e3ee
+  r9-replaced: arm64/bin/wc file 755 392904 8e0b77158356c903c302cccba3153e2905a39cf8b796f9860978a53ed4ce2d1a
+image: aarch64/bootfs matches the reference member list (151 members)
+== exit status: 0
+== The four amd64 manifests with no reference member list (largemem, mempressure,
+== smpstress, suite): the same image command without --compare-reference. Their cat
+== entries are held by the engine's two-way drift and Rust provenance checks (the
+== assembly below would refuse a drift), and suite's generated manifest by
+== cargo test -p xtask (std_upstream's suite.toml-vs-chain.toml test, which passed).
+== The two arm64 manifests beside bootfs (swap, suite) are assembled the same way.
+== 2026-12-12T03:23:18Z — nix develop -c cargo xtask image --arch x86-64 --image largemem
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+image: x86_64/largemem /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/largemem.paq sha256 b2f62e88052e1073226b0a009ac661fa04fa820f6b763aa87ae2d013e5f6471d members 52
+== exit status: 0
+== 2026-12-12T03:23:24Z — nix develop -c cargo xtask image --arch x86-64 --image mempressure
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+image: x86_64/mempressure /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/mempressure.paq sha256 b07ca433ef55cfa2c6c7a1012f8e639d30696f78713940c4441ce7945e4a9bc2 members 51
+== exit status: 0
+== 2026-12-12T03:23:30Z — nix develop -c cargo xtask image --arch x86-64 --image smpstress
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+image: x86_64/smpstress /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/smpstress.paq sha256 8b54bdb42fe043c3762923446b6eb8ae577f97a2758ab5a70238977675ecec4d members 50
+== exit status: 0
+== 2026-12-12T03:23:36Z — nix develop -c cargo xtask image --arch x86-64 --image suite
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/ambiguous_hash_map-5a1a4a38ba1f7ad8 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/ambiguous-hash_map.elf (1131536 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/builtin_clone-04b5840b90b02fa4 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/builtin-clone.elf (1137432 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/create_dir_all_bare-683682dd318439ac -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/create_dir_all_bare.elf (1155152 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/env-aa6e1733617e74e7 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/env.elf (1156064 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/env_modify-581da45d7c47cd39 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/env_modify.elf (1166288 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/eq_multidispatch-9cec366d8176dfc4 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/eq-multidispatch.elf (1131816 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/error-d6e2c19ed017e011 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/error.elf (1266592 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/floats-3c5a6f5fd120efb7 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/floats.elf (1220496 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/istr-e66eac16669df2aa -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/istr.elf (1137048 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/log_knows_the_names_of_variants_in_std-32ff5e07a127f719 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/log-knows-the-names-of-variants-in-std.elf (1137368 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/minmax_stability_issue_23687-a659c715d93a71c7 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/minmax-stability-issue-23687.elf (1147976 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/num-bfe0d104b102a153 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/num.elf (1150552 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/panic-b5ee1f1ebd7d2d5c -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/panic.elf (1131728 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/path-10bb4703690ebbb9 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/path.elf (1279736 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/pipe_subprocess-27807d99502c14ec -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/pipe-subprocess.elf (229480 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/process_spawning-a101d475d7318b4d -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/process_spawning.elf (1154328 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/run_time_detect-60bda6b191281b3e -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/run-time-detect.elf (1140400 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/seq_compare-2b4d965adff88113 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/seq-compare.elf (1137264 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/slice_from_array_issue_113238-5eec727c25a7e539 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/slice-from-array-issue-113238.elf (1131776 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/switch_stdout-4b59b69149125363 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/switch-stdout.elf (1131512 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/sync-7a01de94427af60c -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/sync.elf (2444328 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/thread-0e065026303b7a64 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/thread.elf (1153656 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/thread_local-05205da13ba05d1f -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/thread_local.elf (1243632 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/time-f62fffa1825c1abd -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/time.elf (1178824 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/type_name_unsized-1768d70156251351 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/type-name-unsized.elf (1131824 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/volatile_fat_ptr-7e60c9870ed1d26a -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/volatile-fat-ptr.elf (1136072 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/win_delete_self-c7853f939e53b6a1 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/win_delete_self.elf (1131520 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/windows-91d1f649badcb7c0 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/windows.elf (1131496 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/cat.elf (325264 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/rhello -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/rhello.elf (322136 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/segtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/segtest.elf (42288 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/segshare -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/segshare.elf (37808 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/fstest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/fstest.elf (471224 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/thrtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/thrtest.elf (693904 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/synctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/synctest.elf (456928 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/semrace -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/semrace.elf (42312 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/timetest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/timetest.elf (494280 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/proctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/proctest.elf (579656 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/nettest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/nettest.elf (505240 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/alloctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/alloctest.elf (601112 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/perfbench -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/perfbench.elf (47512 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/swapstress -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/swapstress.elf (50280 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/bigblock -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/bigblock.elf (63640 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/wc -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/wc.elf (355192 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/elftest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/elftest.elf (92984 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/sdtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/sdtest.elf (85176 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/srvtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/srvtest.elf (844584 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotum.elf (941664 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/domctl -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/domctl.elf (1818584 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/factotumtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/factotumtest.elf (600800 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/x86_64-unknown-r9/debug/deps/stdsuite-2760054f873a35f1 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/x86_64/stdsuite.elf (2059880 bytes)
+image: x86_64/suite /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/x86_64/suite.paq sha256 bbf624374e938150321122179fbf13b7c0dc9955c60047230c31466298cd9eb8 members 102
+== exit status: 0
+== 2026-12-12T03:25:27Z — nix develop -c cargo xtask image --arch aarch64 --image swap
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotum.elf (935480 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/cat.elf (359032 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/swapstress -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/swapstress.elf (51272 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/bigblock -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/bigblock.elf (67104 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/perfbench -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/perfbench.elf (52320 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/elftest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/elftest.elf (95544 bytes)
+image: aarch64/swap /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/aarch64/swap.paq sha256 d27e641a303e06c17f6368e0b4d9c3295f614e5d8ffa1e5554ae5eeebfe98191 members 155
+== exit status: 0
+== 2026-12-12T03:25:53Z — nix develop -c cargo xtask image --arch aarch64 --image suite
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/ambiguous_hash_map-e47131fd3781bdea -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/ambiguous-hash_map.elf (1231192 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/builtin_clone-bb336949e2141583 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/builtin-clone.elf (1233688 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/create_dir_all_bare-6dcfd7d60bc414a1 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/create_dir_all_bare.elf (1253248 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/env-9d103d9e0b2706c5 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/env.elf (1255616 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/env_modify-21c5d9c58bc9a3b1 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/env_modify.elf (1266408 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/eq_multidispatch-230e36c1c128d67c -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/eq-multidispatch.elf (1231616 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/error-e14c43bbbce6d9c2 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/error.elf (1378616 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/floats-cf9638acbd1968df -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/floats.elf (1325048 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/istr-bc298585e66931a3 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/istr.elf (1233888 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/log_knows_the_names_of_variants_in_std-a12d73da75f01bb7 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/log-knows-the-names-of-variants-in-std.elf (1233632 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/minmax_stability_issue_23687-5852936e92ccccf0 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/minmax-stability-issue-23687.elf (1245376 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/num-c71d091c76202e1e -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/num.elf (1250688 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/panic-15f667fa72f986b0 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/panic.elf (1231528 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/path-938cd96eb756b5e0 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/path.elf (1382936 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/pipe_subprocess-cdaf92d67f275ee3 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/pipe-subprocess.elf (256088 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/process_spawning-6b90f36ac7489460 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/process_spawning.elf (1252864 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/run_time_detect-d52be1851322d293 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/run-time-detect.elf (1231184 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/seq_compare-b2510a8d46acccb4 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/seq-compare.elf (1238128 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/slice_from_array_issue_113238-0108b5a0550cd8fa -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/slice-from-array-issue-113238.elf (1231568 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/switch_stdout-a748e4c4ee79f3c4 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/switch-stdout.elf (1231184 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/sync-2ddf74d58893e844 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/sync.elf (2668728 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/thread-603d4b03a15ed567 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/thread.elf (1252360 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/thread_local-193b05690aeadcd9 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/thread_local.elf (1356592 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/time-84db3c993edf6f4e -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/time.elf (1282728 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/type_name_unsized-7a08b25b460bc38d -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/type-name-unsized.elf (1231624 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/volatile_fat_ptr-ccc931c50a8aa8fa -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/volatile-fat-ptr.elf (1231992 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/win_delete_self-57f24d4e47839495 -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/win_delete_self.elf (1231184 bytes)
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/windows-4e66a23a73e8ab8d -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/windows.elf (1231160 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotum.elf (935480 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/cat.elf (359032 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/rhello -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/rhello.elf (363448 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/fstest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/fstest.elf (505616 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/thrtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/thrtest.elf (772840 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/synctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/synctest.elf (518496 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/timetest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/timetest.elf (562216 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/proctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/proctest.elf (642408 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/nettest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/nettest.elf (555608 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/alloctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/alloctest.elf (673400 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/srvtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/srvtest.elf (909664 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/wc -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/wc.elf (392904 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/semrace -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/semrace.elf (47144 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/elftest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/elftest.elf (95544 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/domctl -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/domctl.elf (1828288 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotumtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotumtest.elf (655272 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/stdsuite-a04000fdb5e0431d -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/stdsuite.elf (2251312 bytes)
+image: aarch64/suite /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/aarch64/suite.paq sha256 2bae08da071ef9e5a8c753aa444ba624fd1a4805967fc6f4426fee1920d88fd0 members 195
+== exit status: 0
+== 2026-12-12T03:27:55Z — VENUE: darwin arm64 (owner's macOS host), HVF/TCG — nix run .#boot-r9-smoke (aarch64)
+== r9 tree:     /nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0
+== r9 root:     /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli
+== gate output: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/gates/smoke-r9
+== kernel:      /nix/store/rd8v6lisbyw3k56xg5x8p3nn2rschrip-r9-kernel-virt-7a4c0c2/kernel-virt.elf
+== dtb:         /nix/store/rd8v6lisbyw3k56xg5x8p3nn2rschrip-r9-kernel-virt-7a4c0c2/aarch64/lib/virt-gicv3.dtb
+== shape:       virt,gic-version=3 accel=hvf cpu=host
+== step 1/3: assembling image bootfs (cargo xtask image --arch aarch64 --image bootfs)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotum -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotum.elf (935480 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/cat -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/cat.elf (359032 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/rhello -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/rhello.elf (363448 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/fstest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/fstest.elf (505616 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/thrtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/thrtest.elf (772840 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/synctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/synctest.elf (518496 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/timetest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/timetest.elf (562216 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/proctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/proctest.elf (642408 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/nettest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/nettest.elf (555608 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/alloctest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/alloctest.elf (673400 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/srvtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/srvtest.elf (909664 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/wc -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/wc.elf (392904 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/semrace -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/semrace.elf (47144 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/elftest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/elftest.elf (95544 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/domctl -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/domctl.elf (1828288 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/factotumtest -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/factotumtest.elf (655272 bytes)
+== std: applying the r9 overlay to a copy of /nix/store/xdba9fkgy07iclisp1cdrf1bwqss81r3-rust-default-1.95.0-nightly-2026-01-30/lib/rustlib/src/rust/library
+== std: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/aarch64-unknown-r9/debug/deps/stdsuite-a04000fdb5e0431d -> /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/std/aarch64/stdsuite.elf (2251312 bytes)
+image: aarch64/bootfs /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/aarch64/bootfs.paq sha256 cf5c429a7b8b258f9945db397a994ad2dd8741459ccabc7a0a63c767b5161712 members 166
+== image ok: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/images/aarch64/bootfs.paq
+== step 2/3: DTB patched at /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/gates/smoke-r9/run.tFhZEf/virt-patched.dtb
+== step 3/3: smoke (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/gates/aarch64/smoke-r9.expect)
+== capture: /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/gates/smoke-r9/smoke-r9.log
+r9 from the Internetsmoke-r9: stage ok — banner
+fault: text page-in va=0x16000smoke-r9: stage ok — clock-bintime
+smoke-r9: stage ok — smp-online
+smoke-r9: stage ok — smp-shootdown
+paqfs...version...fault: text page-in va=smoke-r9: stage ok — paqfs
+stacksmoke: depth 64 ok, chesmoke-r9: stage ok — stacksmoke
+% smoke-r9: stage ok — prompt
+smoke-r9: stage ok — echo-echoed
+smoke-r9: stage ok — echo-response
+% smoke-r9: stage ok — echo-prompt
+% smoke-r9: stage ok — ls-prompt
+smoke-r9: stage ok — ls /bin subset (rc ls cat echo ps present)
+% smoke-r9: stage ok — ps-prompt
+smoke-r9: stage ok — ps (5 process lines, rc present)
+% smoke-r9: stage ok — cat-prompt
+smoke-r9: stage ok — cat /lib/namespace (known line present)
+cat: can't open /no/such: '/nsmoke-r9: stage ok — cat-missing-file
+% smoke-r9: stage ok — cat-missing-file-prompt
+can't open /no/such:smoke-r9: stage ok — cat-missing-status
+% smoke-r9: stage ok — cat-missing-status-prompt
+smoke-r9: stage ok — cat missing-file status (the message is $status)
+prsmoke-r9: stage ok — sysname-unset
+sysname-written-oksmoke-r9: stage ok — sysname-written
+smoke-r9: stage ok — sysname-read
+% smoke-r9: stage ok — del-reprompt
+smoke-r9: stage ok — del-echoed
+smoke-r9: stage ok — del-answer
+% smoke-r9: stage ok — del-prompt
+% smoke-r9: stage ok — sweep-fn-def
+% smoke-r9: stage ok — sweep-loop
+smoke-r9: stage ok — restart-print
+% smoke-r9: stage ok — restart-prompt
+smoke-r9: stage ok — pid-warning-absent (no #p/0/ctl in the capture)
+smoke-r9: stage ok — sysname-boot-line-absent (no `init: can't open #c/sysname` in the capture)
+smoke-r9: stage ok — nic-bind (#l0: virtio: 1000Mbps: bind line present in the capture)
+smoke-r9: stage ok — sweep (640 processes born and exited in one boot at a 512-slot table)
+smoke-r9: stage ok — user-hooks-registered (no 'hooks not registered' in the capture)
+smoke-r9: stage ok — no-unknown-device (no 'unknown device' in the capture)
+smoke-r9: stage ok — no-unsupported-era (no 'unsupported this era' in the capture)
+smoke-r9: ALL STAGES PASS — boot, echo (typed + answered), #c/bintime advancing, ls/ps/cat sweep, cat missing-file message and status, #c/sysname unset, written and read back, DEL safety, the exit sweep, restart, pid-warning-absent, sysname-boot-line-absent, nic-bind, user-hooks-registered, no-unknown-device, no-unsupported-era
+== smoke PASS — capture retained at /Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/target/gates/smoke-r9/smoke-r9.log
+== exit status: 0
+== 2026-12-12T03:30:49Z — VENUE ATTEMPT: env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64 (x86_64)
+error: flake 'git+file:///Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli' does not provide attribute 'apps.aarch64-darwin.boot-r9-smoke-x64', 'defaultApp.aarch64-darwin.boot-r9-smoke-x64', 'packages.aarch64-darwin.boot-r9-smoke-x64', 'defaultPackage.aarch64-darwin.boot-r9-smoke-x64', 'legacyPackages.aarch64-darwin.boot-r9-smoke-x64' or 'boot-r9-smoke-x64'
+== exit status: 1
+== x86_64 venue pending: CI/owner Linux — the flake defines boot-r9-smoke-x64 only for x86_64-linux
+== (the BIOS ISO machinery is the q35 venue, X64-05); this host is darwin arm64. The stage
+== text in gates/x86_64/smoke-r9.expect is the same two-occurrence check the aarch64 gate ran green.
+== golden pending at landing: golden — nix develop -c cargo xtask gate --arch x86-64 is Linux-only
+== (KVM + drawterm + rio); the owner's Linux host runs it at landing; no CI golden job exists.
+== 2026-12-12T03:30:51Z — nix develop -c cargo xtask check
+== exit status: 0
+== 2026-12-12T03:30:54Z — nix develop -c cargo xtask test-user
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: cmdlib: 21 tests in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: rhello: 8 tests in 0.00s
+test-user: rhello: the shell builds for the host
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: wc: 14 tests in 0.00s
+test-user: wc: the shell builds for the host
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: cat: 10 tests in 0.00s
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: r9-9p: 48 tests in 0.00s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: factotum: 23 tests in 0.00s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: domctl: 19 tests in 0.00s
+test-user: domctl: the shell builds for the host
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: enrollsrv: 18 tests in 0.00s
+test-user: enrollsrv: the shell builds for the host
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test-user: cpusrv: 11 tests in 0.01s
+test-user: cpusrv: the shell builds for the host
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: roadssrv: 5 tests in 0.00s
+test-user: roadssrv: the shell builds for the host
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test-user: r9term-proto: 9 tests in 0.01s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: r9term-draw: 13 tests in 0.00s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test-user: r9term-vfs: 11 tests in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test-user: r9term-android-ffi: 2 tests in 0.01s
+== exit status: 0
+== 2026-12-12T03:30:57Z — nix develop -c cargo test -p xtask
+test result: ok. 199 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+== exit status: 0
+== REFERENCE RECAP — one line per image, copied from the engine output above.  The engine
+== writes member paths image-absolute without the leading slash (`amd64/bin/cat`); the
+== plan's check greps the member with it, so each line carries the slashed spelling first.
+r9-replaced: /amd64/bin/cat — chain (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /amd64/bin/cat — tier (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /amd64/bin/cat — net (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /amd64/bin/cat — services (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /amd64/bin/cat — churn (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /amd64/bin/cat — auth (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /amd64/bin/cat — cpu (engine: r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22)
+r9-replaced: /arm64/bin/cat — bootfs (engine: r9-replaced: arm64/bin/cat file 755 359032 2c4b7610abd6b227c16816526a6c579bb751950aea6c2c870235103830d7249a)
