@@ -1,0 +1,20 @@
+[package]
+name = "r9-rebuild"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 declarative generation realizer, r9nvram sealer and service supervisor"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run here; the r9 ELF64 binary builds via
+# `cargo xtask std --arch <arch> --program r9-rebuild`.
+[workspace]
+
+[dependencies]
+r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
+crypto = { path = "../../../../../crypto" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
