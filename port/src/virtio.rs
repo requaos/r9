@@ -2264,3 +2264,994 @@ impl<M: RingMem> crate::devvirtioport::VirtioPortBackend for VirtioConsoleBacken
         self.queues.recv_control(buf, &self.notify)
     }
 }
+
+// ---------------------------------------------------------------------------
+// virtio-sound — the transport's fifth consumer: the VirtIO 1.2 sound
+// device (device id 25, PCI 1af4:1059), the control/event/TX/RX queues and
+// the backend that adapts them to `port::devaudio::AudioDmaBackend`.  The
+// wire structures are Linux's uapi `linux/virtio_snd.h` (virtio 1.2 §5.14);
+// every field is little-endian.
+// ---------------------------------------------------------------------------
+
+/// `VIRTIO_SND_F_CTLS` (bit 0): control elements exist.
+pub const VIRTIO_SND_F_CTLS: u32 = 0;
+
+/// The sound accept mask: VERSION_1 only.  Control elements are not
+/// implemented, so CTLS is never accepted.
+pub const SOUND_ACCEPT_LO: u32 = 0;
+
+/// Device virtqueue indices (§5.14.2).
+pub const VIRTIO_SND_QUEUE_CONTROL: u16 = 0;
+pub const VIRTIO_SND_QUEUE_EVENT: u16 = 1;
+pub const VIRTIO_SND_QUEUE_TX: u16 = 2;
+pub const VIRTIO_SND_QUEUE_RX: u16 = 3;
+
+/// PCM control request types.
+pub const VIRTIO_SND_R_PCM_INFO: u32 = 0x0100;
+pub const VIRTIO_SND_R_PCM_SET_PARAMS: u32 = 0x0101;
+pub const VIRTIO_SND_R_PCM_PREPARE: u32 = 0x0102;
+pub const VIRTIO_SND_R_PCM_RELEASE: u32 = 0x0103;
+pub const VIRTIO_SND_R_PCM_START: u32 = 0x0104;
+pub const VIRTIO_SND_R_PCM_STOP: u32 = 0x0105;
+
+/// Common status codes.
+pub const VIRTIO_SND_S_OK: u32 = 0x8000;
+pub const VIRTIO_SND_S_BAD_MSG: u32 = 0x8001;
+pub const VIRTIO_SND_S_NOT_SUPP: u32 = 0x8002;
+pub const VIRTIO_SND_S_IO_ERR: u32 = 0x8003;
+
+/// Event codes.
+pub const VIRTIO_SND_EVT_PCM_PERIOD_ELAPSED: u32 = 0x1100;
+pub const VIRTIO_SND_EVT_PCM_XRUN: u32 = 0x1101;
+
+/// Dataflow directions.
+pub const VIRTIO_SND_D_OUTPUT: u8 = 0;
+pub const VIRTIO_SND_D_INPUT: u8 = 1;
+
+/// Sample formats this driver maps (`#A` serves 16- and 24-bit PCM).
+pub const VIRTIO_SND_PCM_FMT_S16: u8 = 5;
+/// 24-bit samples in three bytes.
+pub const VIRTIO_SND_PCM_FMT_S24_3: u8 = 11;
+
+/// Frame rates this driver maps.
+pub const VIRTIO_SND_PCM_RATE_8000: u8 = 1;
+pub const VIRTIO_SND_PCM_RATE_11025: u8 = 2;
+pub const VIRTIO_SND_PCM_RATE_16000: u8 = 3;
+pub const VIRTIO_SND_PCM_RATE_22050: u8 = 4;
+pub const VIRTIO_SND_PCM_RATE_32000: u8 = 5;
+pub const VIRTIO_SND_PCM_RATE_44100: u8 = 6;
+pub const VIRTIO_SND_PCM_RATE_48000: u8 = 7;
+pub const VIRTIO_SND_PCM_RATE_64000: u8 = 8;
+pub const VIRTIO_SND_PCM_RATE_88200: u8 = 9;
+pub const VIRTIO_SND_PCM_RATE_96000: u8 = 10;
+pub const VIRTIO_SND_PCM_RATE_176400: u8 = 11;
+pub const VIRTIO_SND_PCM_RATE_192000: u8 = 12;
+
+/// Wire lengths.
+pub const SOUND_HDR_LEN: usize = 4;
+pub const SOUND_QUERY_INFO_LEN: usize = 16;
+pub const SOUND_PCM_HDR_LEN: usize = 8;
+pub const SOUND_PCM_INFO_LEN: usize = 32;
+pub const SOUND_PCM_SET_PARAMS_LEN: usize = 24;
+pub const SOUND_PCM_XFER_LEN: usize = 4;
+pub const SOUND_PCM_STATUS_LEN: usize = 8;
+pub const SOUND_EVENT_LEN: usize = 8;
+
+/// The bounded control request/response page.
+pub const SOUND_CONTROL_BUF: u32 = 4096;
+/// One PCM data page per queue slot.
+pub const SOUND_PCM_BUF: u32 = 4096;
+/// Posted event buffers per event queue.
+pub const SOUND_EVENT_BUFFERS: usize = 8;
+/// PCM queue slots per direction (each slot is three descriptors).
+pub const SOUND_PCM_BUFFERS: usize = 4;
+/// Used-ring poll bound for one synchronous control or PCM transfer.
+pub const SOUND_POLL_SPINS: u32 = 2_000_000;
+
+/// `virtio_snd_config` (§5.14.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SoundConfig {
+    pub jacks: u32,
+    pub streams: u32,
+    pub chmaps: u32,
+    pub controls: u32,
+}
+
+/// Read the sound device config through byte reads (no access wider than
+/// a byte — the PCI device-config seam's discipline).
+pub fn sound_read_config(cfg: &impl CommonCfg) -> SoundConfig {
+    let r32 = |at: usize| {
+        u32::from(cfg.read8(at))
+            | (u32::from(cfg.read8(at + 1)) << 8)
+            | (u32::from(cfg.read8(at + 2)) << 16)
+            | (u32::from(cfg.read8(at + 3)) << 24)
+    };
+    SoundConfig { jacks: r32(0), streams: r32(4), chmaps: r32(8), controls: r32(12) }
+}
+
+/// The sound negotiation through the one §3.1.1 machine.
+pub fn negotiate_sound(cfg: &impl CommonCfg) -> Result<FeatureMask> {
+    negotiate_with(cfg, FeatureMask { lo: SOUND_ACCEPT_LO, hi: 0 })
+}
+
+/// A common control header.
+pub fn encode_sound_hdr(code: u32) -> [u8; SOUND_HDR_LEN] {
+    code.to_le_bytes()
+}
+
+/// `virtio_snd_query_info` (PCM_INFO).
+pub fn encode_sound_query_info(code: u32, start_id: u32, count: u32, size: u32) -> [u8; SOUND_QUERY_INFO_LEN] {
+    let mut out = [0u8; SOUND_QUERY_INFO_LEN];
+    out[0..4].copy_from_slice(&code.to_le_bytes());
+    out[4..8].copy_from_slice(&start_id.to_le_bytes());
+    out[8..12].copy_from_slice(&count.to_le_bytes());
+    out[12..16].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+/// A `virtio_snd_pcm_hdr` request (PREPARE/START/STOP/RELEASE).
+pub fn encode_sound_pcm_hdr(code: u32, stream_id: u32) -> [u8; SOUND_PCM_HDR_LEN] {
+    let mut out = [0u8; SOUND_PCM_HDR_LEN];
+    out[0..4].copy_from_slice(&code.to_le_bytes());
+    out[4..8].copy_from_slice(&stream_id.to_le_bytes());
+    out
+}
+
+/// A `virtio_snd_pcm_set_params` request.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sound_pcm_set_params(
+    stream_id: u32,
+    buffer_bytes: u32,
+    period_bytes: u32,
+    features: u32,
+    channels: u8,
+    format: u8,
+    rate: u8,
+) -> [u8; SOUND_PCM_SET_PARAMS_LEN] {
+    let mut out = [0u8; SOUND_PCM_SET_PARAMS_LEN];
+    out[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_SET_PARAMS.to_le_bytes());
+    out[4..8].copy_from_slice(&stream_id.to_le_bytes());
+    out[8..12].copy_from_slice(&buffer_bytes.to_le_bytes());
+    out[12..16].copy_from_slice(&period_bytes.to_le_bytes());
+    out[16..20].copy_from_slice(&features.to_le_bytes());
+    out[20] = channels;
+    out[21] = format;
+    out[22] = rate;
+    out
+}
+
+/// A `virtio_snd_pcm_xfer` request header.
+pub fn encode_sound_pcm_xfer(stream_id: u32) -> [u8; SOUND_PCM_XFER_LEN] {
+    stream_id.to_le_bytes()
+}
+
+/// The status word at the head of every control reply.
+pub fn sound_reply_status(reply: &[u8]) -> Result<u16> {
+    let bytes = reply.get(0..SOUND_HDR_LEN).ok_or("virtio-sound: short control reply")?;
+    let status = u32::from_le_bytes(bytes.try_into().expect("4"));
+    u16::try_from(status).map_err(|_| "virtio-sound: malformed control status")
+}
+
+/// Reject a non-OK control status.
+pub fn expect_sound_ok(reply: &[u8]) -> Result<()> {
+    let status = sound_reply_status(reply)?;
+    if status == VIRTIO_SND_S_OK as u16 {
+        Ok(())
+    } else {
+        Err("virtio-sound: device refused the control request")
+    }
+}
+
+/// One decoded `virtio_snd_pcm_info` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundPcmInfo {
+    pub stream_id: u32,
+    pub direction: u8,
+    pub channels_min: u8,
+    pub channels_max: u8,
+    pub formats: u64,
+    pub rates: u64,
+}
+
+/// Decode the first PCM info record in a PCM_INFO reply (status + items).
+/// The record carries no stream id: the query's `start_id` names it.
+pub fn decode_sound_pcm_info(reply: &[u8], stream_id: u32) -> Result<SoundPcmInfo> {
+    expect_sound_ok(reply)?;
+    let item = reply
+        .get(SOUND_HDR_LEN..SOUND_HDR_LEN + SOUND_PCM_INFO_LEN)
+        .ok_or("virtio-sound: short PCM info reply")?;
+    Ok(SoundPcmInfo {
+        stream_id,
+        formats: u64::from_le_bytes(item[8..16].try_into().expect("8")),
+        rates: u64::from_le_bytes(item[16..24].try_into().expect("8")),
+        direction: item[24],
+        channels_min: item[25],
+        channels_max: item[26],
+    })
+}
+
+/// The VirtIO format byte for a `#A` PCM format.
+pub fn sound_format(format: crate::devaudio::PcmFormat) -> Result<u8> {
+    match format.bit_depth {
+        16 => Ok(VIRTIO_SND_PCM_FMT_S16),
+        24 => Ok(VIRTIO_SND_PCM_FMT_S24_3),
+        _ => Err("virtio-sound: unsupported PCM bit depth"),
+    }
+}
+
+/// The VirtIO rate byte for a `#A` sample rate.
+pub fn sound_rate(rate: u32) -> Result<u8> {
+    match rate {
+        8_000 => Ok(VIRTIO_SND_PCM_RATE_8000),
+        11_025 => Ok(VIRTIO_SND_PCM_RATE_11025),
+        16_000 => Ok(VIRTIO_SND_PCM_RATE_16000),
+        22_050 => Ok(VIRTIO_SND_PCM_RATE_22050),
+        32_000 => Ok(VIRTIO_SND_PCM_RATE_32000),
+        44_100 => Ok(VIRTIO_SND_PCM_RATE_44100),
+        48_000 => Ok(VIRTIO_SND_PCM_RATE_48000),
+        64_000 => Ok(VIRTIO_SND_PCM_RATE_64000),
+        88_200 => Ok(VIRTIO_SND_PCM_RATE_88200),
+        96_000 => Ok(VIRTIO_SND_PCM_RATE_96000),
+        176_400 => Ok(VIRTIO_SND_PCM_RATE_176400),
+        192_000 => Ok(VIRTIO_SND_PCM_RATE_192000),
+        _ => Err("virtio-sound: unsupported PCM sample rate"),
+    }
+}
+
+/// The synchronous control queue: one request page (NEXT-chained to the
+/// response page, device-writable), one request outstanding at a time.
+pub struct SoundControlQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    request: M,
+    request_cap: u32,
+    response: M,
+    response_cap: u32,
+    qsize: u16,
+    outstanding: Option<u32>,
+    avail_idx: u16,
+    last_used: u16,
+}
+
+impl<M: RingMem> SoundControlQueue<M> {
+    /// Build the control queue over the ring's three regions and the
+    /// request/response pages (all pre-carved, zeroed pages).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        desc: M,
+        avail: M,
+        used: M,
+        request: M,
+        request_pa: u64,
+        request_cap: u32,
+        response: M,
+        response_pa: u64,
+        response_cap: u32,
+        qsize: u16,
+    ) -> Result<SoundControlQueue<M>> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio-sound: bad control queue size");
+        }
+        if request_cap < SOUND_HDR_LEN as u32 || response_cap < SOUND_HDR_LEN as u32 {
+            return Err("virtio-sound: control buffer smaller than a header");
+        }
+        let queue = SoundControlQueue {
+            desc,
+            avail,
+            used,
+            request,
+            request_cap,
+            response,
+            response_cap,
+            qsize,
+            outstanding: None,
+            avail_idx: 0,
+            last_used: 0,
+        };
+        queue.desc.write_u64(DESC_OFF_ADDR, request_pa);
+        queue.desc.write_u32(DESC_OFF_LEN, request_cap);
+        queue.desc.write_u16(DESC_OFF_FLAGS, DESC_F_NEXT);
+        queue.desc.write_u16(DESC_OFF_NEXT, 1);
+        let rsp = DESC_STRIDE;
+        queue.desc.write_u64(rsp + DESC_OFF_ADDR, response_pa);
+        queue.desc.write_u32(rsp + DESC_OFF_LEN, response_cap);
+        queue.desc.write_u16(rsp + DESC_OFF_FLAGS, DESC_F_WRITE);
+        queue.desc.write_u16(rsp + DESC_OFF_NEXT, 0);
+        queue.avail.write_u16(AVAIL_OFF_FLAGS, 1);
+        Ok(queue)
+    }
+
+    fn qmask(&self) -> u16 {
+        self.qsize - 1
+    }
+
+    /// The queue size accepted from the device at setup.
+    pub fn qsize(&self) -> u16 {
+        self.qsize
+    }
+
+    /// The queue's used-drain position (telemetry + tests).
+    pub fn last_used(&self) -> u16 {
+        self.last_used
+    }
+
+    /// Is a control request outstanding?
+    pub fn is_outstanding(&self) -> bool {
+        self.outstanding.is_some()
+    }
+
+    /// Post one request and publish the §2.7.13 sequence.
+    pub fn post(&mut self, request: &[u8], notify: &M) -> Result<bool> {
+        self.post_at(request, notify, 0)
+    }
+
+    /// Post one request at an explicit notify offset.
+    pub fn post_at(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<bool> {
+        if self.outstanding.is_some() {
+            return Err("virtio-sound: a control request is already outstanding");
+        }
+        if request.len() < SOUND_HDR_LEN || request.len() > self.request_cap as usize {
+            return Err("virtio-sound: control request outside the request page");
+        }
+        write_region_bytes(&self.request, 0, request);
+        self.desc.write_u32(DESC_OFF_LEN, request.len() as u32);
+        let p = (self.avail_idx & self.qmask()) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, 0);
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        self.used.fence(Ordering::Release);
+        let _flags = self.used.read_u16(USED_OFF_FLAGS);
+        notify.write_u16(notify_off, VIRTIO_SND_QUEUE_CONTROL);
+        self.outstanding = Some(self.response_cap);
+        Ok(true)
+    }
+
+    /// Retire the response: None while no used entry arrived; otherwise
+    /// the §2.7.14 acquire side and the entry's validation.
+    pub fn reap(&mut self) -> Option<Result<Vec<u8>>> {
+        self.used.fence(Ordering::Acquire);
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(eoff);
+        let len = self.used.read_u32(eoff + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        let Some(cap) = self.outstanding else {
+            return Some(Err("virtio-sound: control reply with no request outstanding"));
+        };
+        self.outstanding = None;
+        if id != 0 {
+            return Some(Err("virtio-sound: control used-ring id is not the request head"));
+        }
+        if len < SOUND_HDR_LEN as u32 || len > cap {
+            return Some(Err("virtio-sound: control reply outside the response page"));
+        }
+        let mut reply = alloc::vec![0u8; len as usize];
+        read_region_bytes(&self.response, 0, &mut reply);
+        Some(Ok(reply))
+    }
+
+    /// One synchronous control request.
+    pub fn transact(&mut self, request: &[u8], notify: &M, notify_off: usize) -> Result<Vec<u8>> {
+        self.post_at(request, notify, notify_off)?;
+        for _ in 0..SOUND_POLL_SPINS {
+            if let Some(reply) = self.reap() {
+                return reply;
+            }
+            core::hint::spin_loop();
+        }
+        Err("virtio-sound: control reply did not arrive")
+    }
+}
+
+/// One `virtio_snd_event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundEvent {
+    pub code: u32,
+    pub data: u32,
+}
+
+/// The event queue: device-writable 8-byte event buffers.
+pub struct SoundEventQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    queue_index: u16,
+    notify_off: usize,
+    qsize: u16,
+    buffers: Vec<(M, u64)>,
+    posted: Vec<bool>,
+    avail_idx: u16,
+    last_used: u16,
+}
+
+impl<M: RingMem> SoundEventQueue<M> {
+    /// Build the event queue over its ring regions and one buffer per slot.
+    pub fn new(
+        desc: M,
+        avail: M,
+        used: M,
+        queue_index: u16,
+        notify_off: usize,
+        qsize: u16,
+        buffers: Vec<(M, u64)>,
+    ) -> Result<SoundEventQueue<M>> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio-sound: bad event queue size");
+        }
+        if buffers.is_empty() || buffers.len() > qsize as usize {
+            return Err("virtio-sound: event buffers do not fit the queue");
+        }
+        let queue = SoundEventQueue {
+            desc,
+            avail,
+            used,
+            queue_index,
+            notify_off,
+            qsize,
+            buffers,
+            posted: alloc::vec![false; qsize as usize],
+            avail_idx: 0,
+            last_used: 0,
+        };
+        for (slot, &(_, pa)) in queue.buffers.iter().enumerate() {
+            let d = slot * DESC_STRIDE;
+            queue.desc.write_u64(d + DESC_OFF_ADDR, pa);
+            queue.desc.write_u32(d + DESC_OFF_LEN, SOUND_EVENT_LEN as u32);
+            queue.desc.write_u16(d + DESC_OFF_FLAGS, DESC_F_WRITE);
+            queue.desc.write_u16(d + DESC_OFF_NEXT, 0);
+        }
+        queue.avail.write_u16(AVAIL_OFF_FLAGS, 1);
+        Ok(queue)
+    }
+
+    fn qmask(&self) -> u16 {
+        self.qsize - 1
+    }
+
+    pub fn qsize(&self) -> u16 {
+        self.qsize
+    }
+
+    pub fn post_all(&mut self, notify: &M) -> Result<u32> {
+        let mut posted = 0;
+        for slot in 0..self.buffers.len() {
+            if !self.posted[slot] {
+                self.post(slot, notify)?;
+                posted += 1;
+            }
+        }
+        Ok(posted)
+    }
+
+    /// Publish one event buffer (device-writable, whole buffer).
+    pub fn post(&mut self, slot: usize, notify: &M) -> Result<bool> {
+        if slot >= self.buffers.len() || self.posted[slot] {
+            return Err("virtio-sound: posting an unposted event slot");
+        }
+        let p = (self.avail_idx & self.qmask()) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, slot as u16);
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        self.used.fence(Ordering::Release);
+        let _flags = self.used.read_u16(USED_OFF_FLAGS);
+        notify.write_u16(self.notify_off, self.queue_index);
+        self.posted[slot] = true;
+        Ok(true)
+    }
+
+    /// Retire one event; the slot is NOT re-posted by this call.
+    pub fn reap(&mut self) -> Option<Result<(u16, SoundEvent)>> {
+        self.used.fence(Ordering::Acquire);
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(eoff);
+        let len = self.used.read_u32(eoff + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        let slot = id as usize;
+        if slot >= self.buffers.len() || !self.posted[slot] {
+            return Some(Err("virtio-sound: event used-ring id for an unposted slot"));
+        }
+        if len < SOUND_HDR_LEN as u32 || len > SOUND_EVENT_LEN as u32 {
+            return Some(Err("virtio-sound: event used-ring length out of range"));
+        }
+        self.posted[slot] = false;
+        let (mem, _) = &self.buffers[slot];
+        let code = mem.read_u32(0);
+        let data = if len >= SOUND_EVENT_LEN as u32 { mem.read_u32(4) } else { 0 };
+        Some(Ok((slot as u16, SoundEvent { code, data })))
+    }
+
+    /// Copy one event slot's bytes out (the test/host seam).
+    pub fn read_buffer(&self, slot: usize, out: &mut [u8]) {
+        if let Some((mem, _)) = self.buffers.get(slot) {
+            read_region_bytes(mem, 0, out);
+        }
+    }
+}
+
+/// One PCM queue slot: the 4-byte xfer header, the data page and the
+/// 8-byte status record.
+pub struct SoundPcmSlot<M: RingMem> {
+    pub xfer: M,
+    pub xfer_pa: u64,
+    pub data: M,
+    pub data_pa: u64,
+    pub data_cap: u32,
+    pub status: M,
+    pub status_pa: u64,
+}
+
+/// One Tx/Rx PCM queue.  Each slot is a three-descriptor chain: xfer
+/// (driver-read), data (driver-read on TX, device-writable on RX), status
+/// (device-writable).  This is Linux's `virtio_pcm_msg` shape.
+pub struct SoundPcmQueue<M: RingMem> {
+    desc: M,
+    avail: M,
+    used: M,
+    queue_index: u16,
+    notify_off: usize,
+    dir: Dir,
+    qsize: u16,
+    slots: Vec<SoundPcmSlot<M>>,
+    posted: Vec<bool>,
+    posted_len: Vec<u32>,
+    avail_idx: u16,
+    last_used: u16,
+}
+
+impl<M: RingMem> SoundPcmQueue<M> {
+    /// Build one PCM queue over its ring regions and slot pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        desc: M,
+        avail: M,
+        used: M,
+        queue_index: u16,
+        notify_off: usize,
+        dir: Dir,
+        qsize: u16,
+        slots: Vec<SoundPcmSlot<M>>,
+    ) -> Result<SoundPcmQueue<M>> {
+        if !(2..=MAX_QSIZE).contains(&qsize) || !qsize.is_power_of_two() {
+            return Err("virtio-sound: bad PCM queue size");
+        }
+        if slots.is_empty() || slots.len() * 3 > qsize as usize {
+            return Err("virtio-sound: PCM slots do not fit the descriptor table");
+        }
+        if slots.iter().any(|slot| slot.data_cap == 0) {
+            return Err("virtio-sound: zero-length PCM data buffer");
+        }
+        let queue = SoundPcmQueue {
+            desc,
+            avail,
+            used,
+            queue_index,
+            notify_off,
+            dir,
+            qsize,
+            slots,
+            posted: alloc::vec![false; qsize as usize],
+            posted_len: alloc::vec![0; qsize as usize],
+            avail_idx: 0,
+            last_used: 0,
+        };
+        for (slot, spec) in queue.slots.iter().enumerate() {
+            let head = (slot * 3) as u16;
+            let data = head + 1;
+            let status = head + 2;
+            let d = head as usize * DESC_STRIDE;
+            queue.desc.write_u64(d + DESC_OFF_ADDR, spec.xfer_pa);
+            queue.desc.write_u32(d + DESC_OFF_LEN, SOUND_PCM_XFER_LEN as u32);
+            queue.desc.write_u16(d + DESC_OFF_FLAGS, DESC_F_NEXT);
+            queue.desc.write_u16(d + DESC_OFF_NEXT, data);
+            let d = data as usize * DESC_STRIDE;
+            queue.desc.write_u64(d + DESC_OFF_ADDR, spec.data_pa);
+            queue.desc.write_u32(d + DESC_OFF_LEN, spec.data_cap);
+            let data_flags =
+                DESC_F_NEXT | if queue.dir == Dir::Rx { DESC_F_WRITE } else { 0 };
+            queue.desc.write_u16(d + DESC_OFF_FLAGS, data_flags);
+            queue.desc.write_u16(d + DESC_OFF_NEXT, status);
+            let d = status as usize * DESC_STRIDE;
+            queue.desc.write_u64(d + DESC_OFF_ADDR, spec.status_pa);
+            queue.desc.write_u32(d + DESC_OFF_LEN, SOUND_PCM_STATUS_LEN as u32);
+            queue.desc.write_u16(d + DESC_OFF_FLAGS, DESC_F_WRITE);
+            queue.desc.write_u16(d + DESC_OFF_NEXT, 0);
+        }
+        queue.avail.write_u16(AVAIL_OFF_FLAGS, 1);
+        Ok(queue)
+    }
+
+    fn qmask(&self) -> u16 {
+        self.qsize - 1
+    }
+
+    pub fn qsize(&self) -> u16 {
+        self.qsize
+    }
+
+    /// The queue's direction (Tx playback, Rx capture).
+    pub fn dir(&self) -> Dir {
+        self.dir
+    }
+
+    pub fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn data_cap(&self) -> u32 {
+        self.slots.first().map_or(0, |slot| slot.data_cap)
+    }
+
+    pub fn last_used(&self) -> u16 {
+        self.last_used
+    }
+
+    pub fn is_outstanding(&self) -> bool {
+        self.posted.iter().any(|&p| p)
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        (0..self.slots.len()).find(|&slot| !self.posted[slot])
+    }
+
+    /// Publish one PCM transfer.  TX data is driver-read; RX data is
+    /// device-writable and must cover the whole slot buffer.
+    pub fn post(
+        &mut self,
+        slot: usize,
+        stream_id: u32,
+        data_len: u32,
+        notify: &M,
+    ) -> Result<bool> {
+        if slot >= self.slots.len() || self.posted[slot] {
+            return Err("virtio-sound: posting an unposted PCM slot");
+        }
+        let spec = &self.slots[slot];
+        if data_len == 0 || data_len > spec.data_cap {
+            return Err("virtio-sound: PCM data outside the slot buffer");
+        }
+        if self.dir == Dir::Rx && data_len != spec.data_cap {
+            return Err("virtio-sound: an RX post carries the whole buffer");
+        }
+        spec.xfer.write_u32(0, stream_id);
+        let data = (slot * 3 + 1) * DESC_STRIDE;
+        self.desc.write_u32(data + DESC_OFF_LEN, data_len);
+        let p = (self.avail_idx & self.qmask()) as usize;
+        self.avail.write_u16(AVAIL_OFF_RING + 2 * p, (slot * 3) as u16);
+        self.avail.fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.avail.write_u16(AVAIL_OFF_IDX, self.avail_idx);
+        self.used.fence(Ordering::Release);
+        let _flags = self.used.read_u16(USED_OFF_FLAGS);
+        notify.write_u16(self.notify_off, self.queue_index);
+        self.posted[slot] = true;
+        self.posted_len[slot] = data_len;
+        Ok(true)
+    }
+
+    /// Copy TX bytes into one slot's data page.
+    pub fn write_data(&self, slot: usize, bytes: &[u8]) {
+        if let Some(spec) = self.slots.get(slot) {
+            write_region_bytes(&spec.data, 0, bytes);
+        }
+    }
+
+    /// Copy one slot's data page out.
+    pub fn read_data(&self, slot: usize, out: &mut [u8]) {
+        if let Some(spec) = self.slots.get(slot) {
+            read_region_bytes(&spec.data, 0, out);
+        }
+    }
+
+    /// Retire one PCM transfer with the §2.7.14 acquire side.
+    pub fn reap(&mut self) -> Option<Result<SoundPcmStatus>> {
+        self.used.fence(Ordering::Acquire);
+        let used_idx = self.used.read_u16(USED_OFF_IDX);
+        if self.last_used == used_idx {
+            return None;
+        }
+        let eoff = USED_OFF_RING + (self.last_used & self.qmask()) as usize * USED_ELEM_STRIDE;
+        let id = self.used.read_u32(eoff);
+        let len = self.used.read_u32(eoff + 4);
+        self.last_used = self.last_used.wrapping_add(1);
+        let slot = (id / 3) as usize;
+        if !id.is_multiple_of(3) || slot >= self.slots.len() || !self.posted[slot] {
+            return Some(Err("virtio-sound: PCM used-ring id is not a posted chain"));
+        }
+        self.posted[slot] = false;
+        let data_len = self.posted_len[slot];
+        // Devices report either the status record alone or the data and
+        // the status; both are the same chain.
+        if len != SOUND_PCM_STATUS_LEN as u32 && len != data_len + SOUND_PCM_STATUS_LEN as u32 {
+            return Some(Err("virtio-sound: PCM used-ring length is not the status chain"));
+        }
+        let spec = &self.slots[slot];
+        let status = spec.status.read_u32(0);
+        let latency_bytes = spec.status.read_u32(4);
+        Some(Ok(SoundPcmStatus { slot: slot as u16, status, latency_bytes }))
+    }
+}
+
+/// One retired PCM transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundPcmStatus {
+    pub slot: u16,
+    pub status: u32,
+    pub latency_bytes: u32,
+}
+
+/// The four sound queues plus the negotiated feature word and the
+/// configured output stream.
+pub struct SoundQueues<M: RingMem> {
+    control: SoundControlQueue<M>,
+    events: SoundEventQueue<M>,
+    tx: SoundPcmQueue<M>,
+    rx: SoundPcmQueue<M>,
+    notify: M,
+    control_notify_off: usize,
+    features: u64,
+    streams: u32,
+    stream_id: u32,
+    configured: bool,
+}
+
+impl<M: RingMem> SoundQueues<M> {
+    /// Assemble the queue set.  `streams` is the device config's count; the
+    /// configured output stream defaults to the first one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        control: SoundControlQueue<M>,
+        events: SoundEventQueue<M>,
+        tx: SoundPcmQueue<M>,
+        rx: SoundPcmQueue<M>,
+        notify: M,
+        control_notify_off: usize,
+        features: u64,
+        streams: u32,
+    ) -> Result<SoundQueues<M>> {
+        if tx.dir() != Dir::Tx || rx.dir() != Dir::Rx {
+            return Err("virtio-sound: Tx/Rx queues swapped");
+        }
+        Ok(SoundQueues {
+            control,
+            events,
+            tx,
+            rx,
+            notify,
+            control_notify_off,
+            features,
+            streams,
+            stream_id: 0,
+            configured: false,
+        })
+    }
+
+    pub fn features(&self) -> u64 {
+        self.features
+    }
+
+    pub fn streams(&self) -> u32 {
+        self.streams
+    }
+
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    pub fn control(&self) -> &SoundControlQueue<M> {
+        &self.control
+    }
+
+    pub fn tx_queue(&self) -> &SoundPcmQueue<M> {
+        &self.tx
+    }
+
+    pub fn rx_queue(&self) -> &SoundPcmQueue<M> {
+        &self.rx
+    }
+
+    /// Post every event buffer (the initial publication after DRIVER_OK).
+    pub fn post_initial(&mut self) -> Result<()> {
+        self.events.post_all(&self.notify)?;
+        Ok(())
+    }
+
+    /// Query the first stream's PCM info (status + one record).
+    pub fn pcm_info(&mut self, count: u32) -> Result<SoundPcmInfo> {
+        let request = encode_sound_query_info(
+            VIRTIO_SND_R_PCM_INFO,
+            0,
+            count,
+            SOUND_PCM_INFO_LEN as u32,
+        );
+        let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+        decode_sound_pcm_info(&reply, 0)
+    }
+
+    /// Configure the output stream: SET_PARAMS, PREPARE, START.
+    pub fn configure(&mut self, format: crate::devaudio::PcmFormat) -> Result<()> {
+        if self.streams == 0 {
+            return Err("virtio-sound: device offers no PCM stream");
+        }
+        self.stream_id = 0;
+        let frame = format.frame_bytes() as u32;
+        let cap = self.tx.data_cap().min(self.rx.data_cap());
+        let buffer_bytes = (cap / frame).max(1) * frame;
+        let period_bytes = ((buffer_bytes / 4) / frame).max(1) * frame;
+        let vfmt = sound_format(format)?;
+        let vrate = sound_rate(format.sample_rate)?;
+        let set = encode_sound_pcm_set_params(
+            self.stream_id,
+            buffer_bytes,
+            period_bytes,
+            0,
+            format.channels,
+            vfmt,
+            vrate,
+        );
+        let reply = self.control.transact(&set, &self.notify, self.control_notify_off)?;
+        expect_sound_ok(&reply)?;
+        for code in [VIRTIO_SND_R_PCM_PREPARE, VIRTIO_SND_R_PCM_START] {
+            let request = encode_sound_pcm_hdr(code, self.stream_id);
+            let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+            expect_sound_ok(&reply)?;
+        }
+        self.configured = true;
+        Ok(())
+    }
+
+    /// Stop and release the stream.
+    pub fn release(&mut self) -> Result<()> {
+        for code in [VIRTIO_SND_R_PCM_STOP, VIRTIO_SND_R_PCM_RELEASE] {
+            let request = encode_sound_pcm_hdr(code, self.stream_id);
+            let reply = self.control.transact(&request, &self.notify, self.control_notify_off)?;
+            expect_sound_ok(&reply)?;
+        }
+        self.configured = false;
+        Ok(())
+    }
+
+    /// Post one PCM buffer on the TX queue, in data-page-sized periods,
+    /// and poll each to completion.  Returns the device-accepted byte
+    /// count.
+    pub fn play(&mut self, pcm: &[u8]) -> Result<u32> {
+        if !self.configured {
+            return Err("virtio-sound: output stream is not configured");
+        }
+        if let Some(done) = self.tx.reap() {
+            done?;
+        }
+        let cap = self.tx.data_cap() as usize;
+        let mut done = 0usize;
+        while done < pcm.len() {
+            let n = core::cmp::min(cap, pcm.len() - done);
+            let slot = self.tx.free_slot().ok_or("virtio-sound: TX ring full")?;
+            self.tx.write_data(slot, &pcm[done..done + n]);
+            self.tx.post(slot, self.stream_id, n as u32, &self.notify)?;
+            let mut completed = false;
+            for _ in 0..SOUND_POLL_SPINS {
+                if let Some(done) = self.tx.reap() {
+                    let done = done?;
+                    if done.status != VIRTIO_SND_S_OK {
+                        return Err("virtio-sound: TX transfer failed");
+                    }
+                    completed = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !completed {
+                return Err("virtio-sound: TX transfer did not complete");
+            }
+            done += n;
+        }
+        Ok(done as u32)
+    }
+
+    /// Post one capture buffer on the RX queue and poll it to completion.
+    pub fn capture(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if let Some(done) = self.rx.reap() {
+            done?;
+        }
+        let slot = self.rx.free_slot().ok_or("virtio-sound: RX ring full")?;
+        let cap = self.rx.data_cap() as usize;
+        let n = core::cmp::min(buf.len(), cap);
+        self.rx.post(slot, self.stream_id, self.rx.data_cap(), &self.notify)?;
+        for _ in 0..SOUND_POLL_SPINS {
+            if let Some(done) = self.rx.reap() {
+                let done = done?;
+                if done.status != VIRTIO_SND_S_OK {
+                    return Err("virtio-sound: RX transfer failed");
+                }
+                self.rx.read_data(done.slot as usize, &mut buf[..n]);
+                return Ok(n);
+            }
+            core::hint::spin_loop();
+        }
+        Err("virtio-sound: RX transfer did not complete")
+    }
+
+    /// Drain up to `max` events, re-posting each slot.
+    pub fn drain_events(&mut self, max: usize) -> Vec<SoundEvent> {
+        let mut events = Vec::new();
+        while events.len() < max {
+            match self.events.reap() {
+                Some(Ok((slot, event))) => {
+                    let _ = self.events.post(slot as usize, &self.notify);
+                    events.push(event);
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+        events
+    }
+}
+
+/// The VirtIO-Sound backend: the four queues adapted to `#A`'s safe
+/// `AudioDmaBackend` seam.
+pub struct VirtioSoundBackend<M: RingMem> {
+    queues: SoundQueues<M>,
+    now_ns: fn() -> u64,
+}
+
+impl<M: RingMem> VirtioSoundBackend<M> {
+    pub fn new(queues: SoundQueues<M>, now_ns: fn() -> u64) -> Self {
+        Self { queues, now_ns }
+    }
+
+    pub fn queues(&self) -> &SoundQueues<M> {
+        &self.queues
+    }
+}
+
+impl<M: RingMem> crate::devaudio::AudioDmaBackend for VirtioSoundBackend<M> {
+    fn service(
+        &mut self,
+        pcm: crate::devaudio::DmaWindow<'_>,
+        format: crate::devaudio::PcmFormat,
+    ) -> Result<crate::devaudio::DmaProgress> {
+        let frames = pcm.frames(format);
+        if pcm.is_empty() {
+            return Ok(crate::devaudio::DmaProgress {
+                consumed_frames: 0,
+                starved_frames: 0,
+                hw_time_ns: (self.now_ns)(),
+                drift_ppb: 0,
+            });
+        }
+        let mut data = Vec::with_capacity(pcm.head.len() + pcm.tail.len());
+        data.extend_from_slice(pcm.head);
+        data.extend_from_slice(pcm.tail);
+        let bytes = self.queues.play(&data)?;
+        let consumed = (bytes / format.frame_bytes() as u32).min(frames);
+        Ok(crate::devaudio::DmaProgress {
+            consumed_frames: consumed,
+            starved_frames: frames - consumed,
+            hw_time_ns: (self.now_ns)(),
+            drift_ppb: 0,
+        })
+    }
+
+    fn capture(
+        &mut self,
+        buf: &mut [u8],
+        format: crate::devaudio::PcmFormat,
+    ) -> Result<u64> {
+        let frame = format.frame_bytes();
+        let frames = buf.len() / frame;
+        if frames == 0 {
+            return Ok(0);
+        }
+        let n = self.queues.capture(&mut buf[..frames * frame])?;
+        Ok((n / frame * frame) as u64)
+    }
+}
