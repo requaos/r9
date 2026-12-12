@@ -43,19 +43,39 @@ Executed 2026-12-12 on branch `phase-14/live-gpu-wiring`, worktree
    `namec_tests` `#i`/`#G` attach-walk-open-read-close and the
    `attach` GPU class pin.
 
-## Verification (2026-12-12, inside `nix develop`)
+## Commits (branch `phase-14/live-gpu-wiring`, base `70a119ea`)
 
-- `cargo xtask check` — rc 0
+- `ae3d9571` feat(port): wire the VirtIO-GPU controlq, #G/#i cores and gpu segattach
+- `17b63175` feat(gpu): bind modern virtio-gpu on q35 and virt with the 2D scanout
+- `ccf403d4` gates(gpu): add the live virtio-gpu smoke and close the graphics records
+- `4ee58bfa` test(gpu): pin the five-argument gpu segattach class
+- `3a15f80f` test(virtio-gpu): pin a synchronous Venus fence retirement
+- `5f0d072a` docs(phase-14): note the landed graphics wiring and the gfx-05 venue
+- `23914670` test(virtio-gpu): pin the acquire fence ahead of the used reads
+- `2bdae89b` fix(gpu): resolve gpu blob segments by class identity
+- `4f83f0c8` fix(gpu): require the blob fd's context to match the segattach class
+- `17e039a2` fix(devgpu): use the 2D transfer packet's rect-offset-resource shape
+
+## Verification (2026-12-12, inside `nix develop`, twice consecutively)
+
+- `cargo xtask check` — rc 0 (both passes)
 - `cargo xtask clippy` — rc 0; `cargo clippy -p port --all-targets` — rc 0;
   `cargo xtask clippy --arch aarch64 --config virtgpu` — rc 0;
   `cargo xtask clippy --arch x86-64 --config q35gpu` — rc 0
-- `cargo test -p port --test devgpu_test --test devdraw_test` — 20/20
-- `cargo xtask test` — rc 0
+- `cargo test -p port --test devgpu_test --test devdraw_test` — 10/10 + 10/10
+  (both passes); `port::virtio_gpu_tests` 8/8 inside `cargo xtask test`
+- `cargo xtask test` — rc 0 (both passes)
 - `cargo xtask build --arch aarch64 --config virtshell` — rc 0
 - `cargo xtask build --arch x86-64 --config q35cpu` — rc 0
 - `gates/gpu/gpu-smoke.sh` (aarch64, `virtio-gpu-pci`, TCG) — PASS twice
-  consecutively; the marker set is the one in `gates/gpu/README.md`
-- `nix run .#boot-r9-smoke` — PASS
+  consecutively, the marker set in `gates/gpu/README.md`
+- `nix run .#boot-r9-smoke` — ALL STAGES PASS (`=== smoke PASS ===`)
+
+The live leg caught one real wire bug the host simulator could not: the
+2D `TRANSFER_TO_HOST_2D` form is `hdr, rect, offset, resource_id` (no
+box — the box is virglrenderer's internal shape).  Before `17e039a2`
+QEMU read resource 0 and answered `ERR_INVALID_RESOURCE_ID`; after it the
+transfer and flush complete and the gate is green.
 
 ## Left open by name
 
