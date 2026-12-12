@@ -32,20 +32,6 @@ flowchart LR
     P9 --> HV --> R9
 ```
 
----
-
-## Capabilities at a Glance
-
-| Layer | What Is Built Today |
-|---|---|
-| **Kernel & SMP** | Multi-arch bring-up on `x86_64` (`q35`, `-smp 2`, APIC/TSC-deadline, AVX/XSAVE), `aarch64` (`virt`, `-smp 2`, PSCI, GICv2/v3 DTB, HVF & TCG), and `riscv64` (`virt`, `port::rfork`/SMP sync). Ranked `IrqSpinLock`s, work-stealing `RunQueues`, zero-IPI epoch TLB shootdowns, stack-safe note delivery (`PROC-04`), `kproc` workers, and full exit reaping. |
-| **Memory & Reclaim** | Demand paging, Roaring page pools (`clean`/`dirty`/`pinned`) with AVX2/NEON SIMD, Flattened-TPHT clock-sweep page cache, 5-arg 64-bit `segattach` (`memory`/`shared`/file-backed `ring`), `RFSTACK` for scoped threads, LZ4+CRC32C compressed-RAM swap (`#c/swap`), and 2 MiB block promotion. |
-| **Devices & Storage** | Harvey-parity `#c`, `#d`, `#e`, `#s`, `#|`, `#p` (plus `/proc/<pid>/{dirty,snap}`), `#¤` (`devcap`), `#S` (modern `virtio-blk`, >4 GiB BAR/DMA), `#l` (`virtio-net`), `#I` (dual-stack IPv4/IPv6, multicast RX, SLAAC, background poll `kproc`, `NCONV=64`), `#M` (`devmnt`), `#m` (concurrent mesh exporter), plus pure-safe `#G` (`devgpu`), `#i` (`devdraw` host-blit), `#V` (`devvm`), and `#A` (`devaudio`) cores. Content-addressed BLAKE3 `venti/` + `fossil/` (with `r9-rbac`) + `ventisrv`/`fossilsrv`. |
-| **`9P2000.aead` Mesh & Migration** | Multi-lane authenticated 9P (`Control`/`Metadata`/`BulkPage`), 2-stage Header+Payload MAC, `Noise_IKpsk2` + 152B Ed25519 `MeshCert` + Roaring CRLs, in-band re-key, legacy bounce gateway (`RFNOLEGACY`), `Tcompound`, `Tstream`, `Treclaim` (+ revoke-free `LIVE_SWAP` batch engine), per-client fenced `LeaseRecord`s, `EXT_QID_VOLATILITY`, per-RPC soft-mount union coordinator, `#M` ring bypass, live transport rebind, `exportfs` `R9RBAC01` enforcement, `MeshBeaconV1` discovery prereqs, and ADR-008 migration cores (`migration_wire`, `proc_mig`, `migd`/`migctl`). |
-| **Native `libstd_r9` & APEX** | Phase 9 complete on `x86_64` & `aarch64`: 29-file `std` overlay, native static **ELF64** loader (`STD-K06`), **29/29** std/upstream suite binaries green on KVM, HVF, and TCG. Phase 15 `vendor/apex/` musl-based C/C++ runtime (Clang + `ld.lld` static ELF64 smoke) + `tools/r9-toolchain/` (`r9-elfcheck`). |
-| **Rust Libraries, Userland & Tools** | **7 native libs** (`r9-draw`, `r9-venus`, `r9-gpui`, `notify-r9`, `r9-nixcfg`, `r9-rbac`, `r9-roads`), **45 `libstd_r9` binaries/suites** (`factotum`, `domctl` CA/QR/RBAC, `enrollsrv`, `cpusrv`, `roadssrv` FROST+9P, `rio`, `acme`, `sam`, `upas`+RBAC, `chat-rs`, `ramfs`, `paqfs`, `coreutils`, `r9-rebuild`, `inst`, `fossilsrv`, `ventisrv`, `audiomux`, `r9sl`, `r9-infer`, `migd`/`migctl`), plus **5 host tools** (`tools/r9term/` Android app + NDK flake, `tools/r9-waybridge/`, `tools/perm-suites/`, `tools/nixcfg-parity/`, `tools/r9-toolchain/`). |
-| **Safety Boundary** | Crate-level `#![forbid(unsafe_code)]` on `crypto/`, `venti/`, `fossil/`, and all new userland/device crates; per-module `#[forbid(unsafe_code)]` across `ds/` (2 unsafe modules) and `port/` (4 named floors); `undocumented_unsafe_blocks = deny` workspace-wide; mechanically tracked in `UNSAFE-AUDIT.md`. |
-
 > Right now, r9 is not self-hosting. For deep internals, see [`HowItWorks.md`](HowItWorks.md) and [`sys/src/libstd_r9/README.md`](sys/src/libstd_r9/README.md).
 
 ---
@@ -133,6 +119,120 @@ flowchart TB
         CACHE["32B UnionRouteEntry<br/>TPHT cache w/ 4-bit age"]
         WALK --> SKIP --> PROBE --> CACHE
     end
+```
+
+---
+
+## Cluster Topologies, Sovereign RBAC & `roads` Federation
+
+### 1. Cluster Testing Topologies
+
+r9 validates distributed 9P semantics across two tiers: lightweight **unprivileged 2-VM and 3-VM L2 gates** (`socket_vmnet`, QEMU `stream`, and `vde_switch` star/chain topologies) for fast CI/developer loops, and a **12-node multi-tier mesh testbed** (`minimega` + out-of-band `/dev/virtio-ports/cc` via `r9-cc`) for storage, permission, and live-migration suites.
+
+```mermaid
+flowchart TB
+    subgraph L2["Live 2-VM &amp; 3-VM L2 Gates (vde_switch / stream / socket_vmnet)"]
+        direction LR
+        A["Node A (169.254.9.1:564)<br/>Concurrent #m exporter + factotum"]
+        B["Node B (169.254.9.2)<br/>Mount A · exec remote ELF64<br/>Live re-key · Tlease_revoke"]
+        C["Node C (169.254.9.3)<br/>Star: mounts A concurrently<br/>Chain: mounts B:565"]
+        B -- "Noise_IKpsk2 + 9P2000.aead" --> A
+        C -- "star leg" --> A
+        C -. "chain leg" .-> B
+    end
+
+    subgraph MM["12-Node Multi-Tier Mesh Testbed (minimega + r9-cc)"]
+        direction TB
+        DA["Authority Tier: da01<br/>domctl · MeshCert · revoked.roar · R9RBAC01"]
+        subgraph STOR["Storage Tier"]
+            direction LR
+            FOS["fossil01<br/>Mutable FS · Leases · RBAC"]
+            VEN["venti01..03<br/>BLAKE3 CAS · StatelessCap"]
+            FOS --> VEN
+        end
+        subgraph COMP["Compute Tier"]
+            CPU["cpu01..06<br/>factotum · migd · r9sl · r9-infer"]
+        end
+        subgraph TERM["Terminal Tier"]
+            TRM["term01..02<br/>rio · r9-gpui · #G Venus · #A audio"]
+        end
+        CC["Out-of-Band Control<br/>/dev/virtio-ports/cc (r9-cc)"]
+
+        DA -. "signed CRL &amp; QTLEASED rbac.policy" .-> FOS & CPU
+        TRM -- "9P2000.aead" --> CPU -- "9P2000.aead / Tstream" --> FOS
+        CC -. "orchestration (zero in-band perturbation)" .-> DA & STOR & COMP & TERM
+    end
+```
+
+---
+
+### 2. Sovereign RBAC Configuration & Stacked Inheritance (`R9-RBAC-01`)
+
+Cryptographic identity (`MeshCert`) is decoupled from day-to-day authorization (`/cfg/r9/rbac.nix`). Roles form an acyclic inheritance graph with additive `grant`, subtractive `narrow`, non-overridable `guardrailDeny`, and cryptographic provider ceilings (`allowedPermCeiling`). `domctl rbac` compiles the DAG into a signed `R9RBAC01` binary artifact pushed over `QTLEASED` so demotions take effect immediately across open handles with zero certificate churn.
+
+```nix
+{
+  networking.domain = "lab.r9";
+  mesh.rbac = {
+    roles = {
+      viewer.acls."/proj"   = { grant = [ "walk" "read" "stat" "lease_read" ]; };
+      engineer = {
+        includes = [ "viewer" ];
+        acls."/proj"        = { grant = [ "write" "create" "lease_write" ]; };
+        acls."/proj/audit"  = { guardrailDeny = [ "write" "remove" "wstat" ]; };
+      };
+    };
+    providers."litho-jv.roads" = {
+      allowedPermCeiling = [ "walk" "read" "write" "create" "stat" "lease_read" ];
+      defaultRoles = [ "viewer" ];
+    };
+    memberships.engineer = [ "local:1001" "local:1002" ];
+  };
+}
+```
+
+```mermaid
+flowchart LR
+    NIX["/cfg/r9/rbac.nix<br/>Roles · Guardrails · Ceilings"]
+    DOM["domctl rbac (da01)<br/>rnix/rowan CST mutator<br/>Kahn DAG fold → signed R9RBAC01"]
+    PUSH["QTLEASED Fleet Push<br/>/n/dom/lab.r9/rbac.policy<br/>Tlease_revoke on policy_seq bump"]
+    subgraph ENF["O(1) Bitmask Enforcement (Zero Reconnect)"]
+        direction TB
+        E1["port/src/exportfs.rs (9P2000.aead)"]
+        E2["fossil/ &amp; fossilsrv (storage subtrees)"]
+        E3["upas (/mail/fs) &amp; chat-rs (/mnt/chat)"]
+    end
+    NIX --> DOM --> PUSH --> ENF
+```
+
+---
+
+### 3. `roads` Federation Arbitrating Two Mesh Domains (`R9-ROADS-01`)
+
+Instead of $O(N^2)$ bilateral CA peering, independent mesh domains trust a polycentric **`roads` arbitrator** (`arb01` running `roadssrv`, either single-operator or RFC 9591 FROST $k$-of-$n$ co-signed). `roads` issues **flat 152-byte leaf `MeshCert`s** (`PENDING_POP` anti-squatting → `ACTIVE`) and signed Roaring CRLs (`revoked.roar`). Each receiving domain stays fully sovereign: federated principals map into the upper UID partition (`>= 0x8000_0000`) bounded by `allowedPermCeiling`, while unregistered peers fall back to Tier-0 `ANON_UID` (`0xFFFF_FFFF`).
+
+```mermaid
+flowchart TB
+    subgraph ARB["roads Arbitrator — litho-jv.roads (arb01 / roadssrv)"]
+        FROST["RFC 9591 FROST k-of-n Co-Signer<br/>PENDING_POP → ACTIVE · Flat Leaf Invariant"]
+        RCRL["Signed revoked.roar CRL<br/>O(1) serial revocation"]
+    end
+
+    subgraph DOMB["Domain B — partner.r9 (da02)"]
+        ALICE["alice@partner.r9<br/>Holds 152B roads leaf MeshCert<br/>(500B EnrollBundle)"]
+    end
+
+    subgraph DOMA["Domain A — lab.r9 (da01)"]
+        FACT["factotum (lab.r9)<br/>Verifies arb01 Ed25519 sig<br/>+ O(1) revoked.roar CRL"]
+        RBAC["r9-rbac Sovereign Policy<br/>UID → 0x8000_0000+ (no collision)<br/>Clamped by allowedPermCeiling<br/>Unregistered → Tier-0 ANON_UID"]
+        FOS2["fossil01.lab.r9<br/>/n/shared/jv: scoped allow<br/>/usr/larry: Eperm isolated"]
+        FACT --> RBAC --> FOS2
+    end
+
+    ALICE -- "1. Enroll + PoP claim" --> FROST
+    FROST -- "2. Co-signed flat MeshCert" --> ALICE
+    RCRL -. "3. CRL sync (zero Domain A↔B CA peering)" .-> FACT
+    ALICE -- "4. 1-RTT Noise_IKpsk2 + MeshCert" --> FACT
 ```
 
 ---
