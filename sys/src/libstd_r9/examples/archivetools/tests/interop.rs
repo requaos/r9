@@ -54,6 +54,34 @@ fn compress_interoperates_both_ways() {
 }
 
 #[test]
+fn zip_interoperates_with_host_zip() {
+    let dir = std::env::temp_dir().join(format!(
+        "archivetools-zip-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.txt"), data()).unwrap();
+    let archive = dir.join("a.zip");
+    let status = Command::new("zip")
+        .args(["-q", "-r"])
+        .arg(&archive)
+        .arg("hello.txt")
+        .current_dir(&dir)
+        .status();
+    if !status.map(|status| status.success()).unwrap_or(false) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let bytes = std::fs::read(&archive).unwrap();
+    let entries = archivetools::zip::entries(&bytes).unwrap();
+    let entry = entries.iter().find(|entry| entry.path == "hello.txt").unwrap();
+    assert_eq!(entry.data, data());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn lzip_lzma_interoperates_with_python() {
     let data = b"python lzma stream with repeats abcabcabcabc\n".repeat(500);
     std::fs::write("/tmp/r9-lzip.raw", &{
