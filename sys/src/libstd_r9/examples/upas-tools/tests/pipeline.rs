@@ -5,13 +5,16 @@ use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+use mail_parser::MimeHeaders;
 use upas_tools::addr::MailAddr;
 use upas_tools::alias::AliasDb;
 use upas_tools::bayes::{BayesDb, Class, tokenize_message};
-use upas_tools::filter::{MailingList, Operation, mlmgr};
+use upas_tools::filter::{
+    DeliverConfig, MailingList, Operation, filter_and_deliver, mlmgr, parse_filter_rules,
+};
 use upas_tools::imap::{ImapServer, ImapState};
 use upas_tools::marshal::{Attachment, MessageBuilder};
-use upas_tools::mbox::{FileMailStore, MailStore};
+use upas_tools::mbox::{FileMailStore, MailStore, MemMailStore};
 use upas_tools::nedmail::Nedmail;
 use upas_tools::pop3::{Pop3Server, Pop3State};
 use upas_tools::queue::{Queue, QueueTransport, RetryPolicy};
@@ -89,6 +92,78 @@ fn marshal_send_writes_a_local_mbox() {
     assert_eq!(parsed.subject().as_deref(), Some("pipeline"));
     assert_eq!(parsed.parts().len(), 2);
     assert_eq!(parsed.parts()[1].decoded_body(), b"attached\n");
+}
+
+#[test]
+fn utf8_subject_and_nested_attachments_survive_send_and_filter() {
+    let subject = "Re: héllo wörld — 日本語 🚙";
+    let binary: Vec<u8> = (0..=255u8).collect();
+    let raw = MessageBuilder::new("Alice <alice@r9.example>")
+        .to("Bob <bob@r9.example>")
+        .subject(subject)
+        .body(b"nested body\n".to_vec())
+        .attach(Attachment::typed("one.txt", "text/plain", b"first\n".to_vec()))
+        .attach(Attachment::typed("two.bin", "application/octet-stream", binary.clone()))
+        .build();
+    let dir = TempDir::new("pipe-mime").unwrap();
+    let config = config(&dir);
+    let engine = config.engine("alice@r9.example");
+    let mut store = FileMailStore::new(&config.mail_root);
+    let mut dispatch = Recording { calls: Arc::new(Mutex::new(0)), fail: false };
+    let mut runner = NoRunner;
+    let queue = Queue::new(&config.queue_root);
+    let mut delivery = Delivery {
+        config: &config,
+        store: &mut store,
+        dispatch: &mut dispatch,
+        runner: &mut runner,
+        queue: &queue,
+        engine: &engine,
+        aliases: &AliasDb::new(),
+        now: 1000,
+    };
+    delivery
+        .send(&MailAddr::new("alice", "r9.example"), &[MailAddr::new("bob", "r9.example")], &raw)
+        .unwrap();
+    let stored = &store.messages("bob").unwrap()[0].raw;
+    let parsed = upas_tools::mail::parse(stored).unwrap();
+    assert_eq!(parsed.subject(), Some(subject));
+    let attachments: Vec<_> = parsed
+        .attachments()
+        .map(|part| {
+            (part.attachment_name().unwrap_or_default().to_owned(), part.contents().to_vec())
+        })
+        .collect();
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0], (String::from("one.txt"), b"first\n".to_vec()));
+    assert_eq!(attachments[1], (String::from("two.bin"), binary));
+
+    let header_rules = parse_filter_rules(&[String::from("(?s).*héllo.*"), String::from("utf8")]);
+    let mut header_store = MemMailStore::new();
+    let mailbox = filter_and_deliver(
+        &DeliverConfig::default(),
+        &header_rules,
+        &raw,
+        &mut header_store,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mailbox, "utf8");
+
+    let body_rules =
+        parse_filter_rules(&[String::from("(?s).*nested body.*"), String::from("bodybox")]);
+    let mut body_store = MemMailStore::new();
+    let mailbox = filter_and_deliver(
+        &DeliverConfig::default(),
+        &body_rules,
+        &raw,
+        &mut body_store,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(mailbox, "bodybox");
 }
 
 #[test]

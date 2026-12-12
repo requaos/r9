@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use upas::Message;
+use mail_parser::MimeHeaders;
 
 /// Whether a message is spam or ham.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,15 +65,20 @@ fn push_token(out: &mut Vec<String>, current: &mut String) {
 /// Tokenise an RFC 5322 message, tagging headers so the classifier can
 /// weigh them separately.
 pub fn tokenize_message(raw: &[u8]) -> Vec<String> {
-    let message = Message::parse(raw);
+    let Some(message) = crate::mail::parse(raw) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     if let Some(subject) = message.subject() {
-        out.extend(tokenize(&subject).into_iter().map(|token| format!("s:{token}")));
+        out.extend(tokenize(subject).into_iter().map(|token| format!("s:{token}")));
     }
     if let Some(from) = message.from() {
+        let from = crate::mail::address_text(from);
         out.extend(tokenize(&from).into_iter().map(|token| format!("f:{token}")));
     }
-    out.extend(tokenize(&String::from_utf8_lossy(&message.text_body())));
+    if let Some(body) = message.body_text(0) {
+        out.extend(tokenize(&body));
+    }
     out
 }
 
@@ -246,11 +251,15 @@ impl ScanResult {
 /// Score a message with header and content heuristics, optionally blending
 /// a Bayesian database.
 pub fn scan(raw: &[u8], bayes: Option<&BayesDb>) -> ScanResult {
-    let message = Message::parse(raw);
+    let message = crate::mail::parse(raw);
     let mut score: f64 = 0.0;
     let mut reasons = Vec::new();
-    let subject = message.subject().unwrap_or_default();
-    let body = String::from_utf8_lossy(&message.text_body()).to_ascii_lowercase();
+    let subject = message.as_ref().and_then(|message| message.subject()).unwrap_or_default();
+    let body = message
+        .as_ref()
+        .and_then(|message| message.body_text(0))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let lower_subject = subject.to_ascii_lowercase();
     let suspicious = [
         "viagra",
@@ -283,26 +292,28 @@ pub fn scan(raw: &[u8], bayes: Option<&BayesDb>) -> ScanResult {
             }
         }
     }
-    if message.header_value("Date").is_none() {
+    let header_present =
+        |name: &str| message.as_ref().is_some_and(|message| message.header(name).is_some());
+    if !header_present("Date") {
         score += 0.05;
         reasons.push(String::from("missing Date"));
     }
-    if message.header_value("Message-ID").is_none() {
+    if !header_present("Message-ID") {
         score += 0.05;
         reasons.push(String::from("missing Message-ID"));
     }
-    if message.header_value("From").is_none() {
+    if !header_present("From") {
         score += 0.2;
         reasons.push(String::from("missing From"));
     }
-    let multpart = message.parts();
-    for part in &multpart {
-        if let Some(name) =
-            part.header_value("Content-Disposition").and_then(extension_of_disposition)
-            && matches!(name.as_str(), "exe" | "scr" | "bat" | "cmd" | "pif")
-        {
-            score += 0.3;
-            reasons.push(format!("executable attachment: .{name}"));
+    if let Some(message) = &message {
+        for part in message.attachments() {
+            if let Some(extension) = part.attachment_name().and_then(extension_of_name)
+                && matches!(extension.as_str(), "exe" | "scr" | "bat" | "cmd" | "pif")
+            {
+                score += 0.3;
+                reasons.push(format!("executable attachment: .{extension}"));
+            }
         }
     }
     if let Some(db) = bayes {
@@ -313,11 +324,8 @@ pub fn scan(raw: &[u8], bayes: Option<&BayesDb>) -> ScanResult {
     ScanResult { score: score.clamp(0.0, 1.0), reasons }
 }
 
-fn extension_of_disposition(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    let at = lower.find("filename=")?;
-    let name = lower[at + "filename=".len()..].trim_matches('"');
-    name.rsplit_once('.').map(|(_, extension)| extension.to_owned())
+fn extension_of_name(name: &str) -> Option<String> {
+    name.to_ascii_lowercase().rsplit_once('.').map(|(_, extension)| extension.to_owned())
 }
 
 #[cfg(test)]
