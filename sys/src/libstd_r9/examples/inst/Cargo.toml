@@ -1,0 +1,25 @@
+[package]
+name = "inst"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 dual-mode declarative Nix configuration synthesizer and installer"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run here; the r9 ELF64 binary builds via
+# `cargo xtask std --arch <arch> --program inst`.
+[workspace]
+
+[features]
+default = []
+# The r9-gpui graphical frontend is not in this tree yet; the stub behind
+# this feature keeps the TUI build free of graphical dependencies.
+gui = []
+
+[dependencies]
+r9-nixcfg = { path = "../../../lib/r9-nixcfg" }
+crypto = { path = "../../../../../crypto" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
