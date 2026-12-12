@@ -1,14 +1,14 @@
-# Plan 06-10 — geometric spine, leases and volatility: summary (Part 2)
+# Plan 06-10 — geometric spine, leases and volatility: summary
 
-**Status (2026-12-11).**  `DIST-03` is **ticked**: the live two-session
-revoke, blocking writer, ack grant and per-client timeout fence are
-green over real sealed Control frames, and the mesh exporter shares the
-frame-backed lease hub across workers.  `DIST-04` remains open for the
-volatile unpadded transmission and 2 MiB promotion.  Silent-drop is now
-live: `devip::read_deadline` parks with a timed arch hook and returns
-`connection timed out` for a silent peer, and the mesh sets a 30 s read
-deadline beside the 5 s keepalive.  Part 1 (spine, table, cache, exporter,
-`NCONV=64`, keepalive) is unchanged.
+**Status (2026-12-11).**  Complete.  `DIST-03` and `DIST-04` are
+ticked: the live two-session revoke, blocking writer, ack grant and
+per-client timeout fence are green over real sealed Control frames; the
+client cache serves immutable repeats with no `Tread`, flushes leased
+ranges on revoke, never caches volatile qids, and transmits volatile
+data unpadded with `PAGE_ALIGNED == 0`; 2 MiB immutable runs promote;
+the mesh exporter shares the frame-backed lease hub across concurrent
+workers; silent-drop reads time out on both arches; and the
+two-client star gate passes.
 
 ## Landed
 
@@ -118,29 +118,47 @@ beside the 5 s TCP keepalive.  Pins: the host `Mnt` deadline error and a
 `devip` silent-listener read that advances the scripted clock and
 returns the donor's Etimedout text (no wedged reader).
 
+### Volatile unpadded data, 2 MiB promotion and the star gate
+
+- `msg::page_aligned` forces `PAGE_ALIGNED` clear for an
+  `EXT_QID_VOLATILITY` class of `0x80`, and `take_data` /
+  `take_stream_tail` accept the unpadded form (`count == data.len()`).
+  `SealedWriteIo` skips `pad_client_body` and adds the volatile record
+  for `Twrite`/`Tstream`; `ExportSession` and `LoopServer` emit an
+  unpadded `Rread`/`Rstream` with the same record for a volatile qid.
+  Pins: the codec accepts the 2-byte body and reports it unpadded with
+  the volatile record, and a live loopback volatile write reads back.
+- `LeaseCache` tracks promoted 2 MiB runs: `promotion_candidate` scans
+  the immutable qid's cached pages for 512 contiguous 4 KiB pages,
+  `promote` marks the run and `is_promoted` reports it; a lease
+  generation change or a revoke drops an intersecting run.  The run is
+  a policy marker for the page-cache superpage path, not a new mapping
+  in this plan.
+- The two-client star gate (`boot-r9-mesh-three-vm-vde-star-a64`,
+  `cargo xtask gate --three-vm-vde-star`) runs B and C mounting A
+  concurrently over vde: the announcer stays open, each accepted
+  connection gets its own worker, and both clients run A's ELF64.
+
 ## Verification
 
 | Check | Result |
 |---|---|
-| `cargo test -p port --test aead_lease` | **8/8** |
+| `cargo test -p port --test aead_lease` | **9/9** |
 | `cargo test -p port --test aead_semantics` | **10/10** (including the live two-session revoke) |
-| `port` lib tests (framestore + live loopback cache + callbacks + deadline) | **435/435, 1 ignored** |
-| `cargo xtask test` | 2,034 passed, 0 failed, 4 ignored |
-| `cargo xtask test-9p` | 28 legs / 386 tests |
+| `port` lib tests (framestore + live loopback cache/volatile + callbacks + deadline) | **437/437, 1 ignored** |
+| `cargo xtask test` | 2,038 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` | 28 legs / 388 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | fixed two-VM aarch64 gate (TCG) | **PASS** |
 | QEMU L2 `stream` gate (HVF) | **PASS** |
 | three-host `vde` chain (HVF) | **PASS** |
+| three-host `vde` star, B+C concurrent (HVF) | **PASS** |
 | `UNSAFE-AUDIT.md` | 0 new unsafe sites (lease is `#[forbid]`, framestore keeps one) |
 
-## Open before `DIST-04` ticks
+## Follow-ups
 
-- **Concurrent star gate:** the exporter queue and 64-conv pool are
-  pinned, and the existing gates pass with the worker pool and the live
-  two-session revoke; a dedicated two-clients-one-exporter QEMU star
-  gate (the `06-08-RED.log` failure shape) is still to be added.
-- **2 MiB promotion** of immutable pages and **`PAGE_ALIGNED == 0`
-  transmission** for volatile writes are cache-policy helpers only; the
-  sealed data-body codec still pads every write body and sets
-  `PAGE_ALIGNED`, so volatile writes need a codec/flag branch next.
+- The 2 MiB promotion is the cache-policy marker; the architecture's
+  superpage fault path can consume it in a later page-cache phase.
+- The star gate is committed as a separate app/CI job; the chain gate
+  remains the certified 3-host shape.
