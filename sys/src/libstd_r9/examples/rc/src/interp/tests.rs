@@ -572,6 +572,15 @@ fn if_not_after_a_true_if_does_not_run() {
 }
 
 #[test]
+fn a_true_ifs_body_leaves_if_not_false_again() {
+    // Xwastrue (`exec.c:507-510`): the nested false `if` must not leak
+    // into the next `if not`, or rcmain's -c branch would fall through to
+    // the interactive one.
+    let out = run("if(~ a a){ if(~ a b) echo no }; if not echo wrong");
+    assert!(out.argv().is_empty(), "neither body ran: {:?}", out.argv());
+}
+
+#[test]
 fn switch_runs_the_first_matching_case_and_leaves() {
     let out = run("switch(a){case b; echo no; case a; echo one; echo two; case *; echo def}");
     assert_eq!(

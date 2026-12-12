@@ -798,8 +798,11 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
         flow
     }
 
-    /// `Xif`/`Xifnot` (`exec.c:512-535`): `if not` runs when the last
-    /// `if (...)` was false.
+    /// `Xif`/`Xifnot` (`exec.c:512-535`) and `Xwastrue` (`exec.c:507-510`):
+    /// `if not` runs when the last `if (...)` was false, and a true
+    /// `if`'s body leaves `ifnot` false again however its own nested
+    /// `if`s ended — rcmain's `if(! ~ $#cflag 0){…}; if not if(flag i)`
+    /// chain depends on it.
     fn if_cmd(&mut self, negated: bool, cond: Option<&Ast>, body: &Ast) -> Flow {
         if negated {
             if self.state.if_not { self.execute(body, false) } else { Flow::Ok }
@@ -810,7 +813,13 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             }
             let truth = self.true_status();
             self.state.if_not = !truth;
-            if truth { self.execute(body, false) } else { Flow::Ok }
+            if truth {
+                let flow = self.execute(body, false);
+                self.state.if_not = false;
+                flow
+            } else {
+                Flow::Ok
+            }
         }
     }
 
