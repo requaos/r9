@@ -1,15 +1,16 @@
 ---
 schema_version: 1
-open_count: 14
-waived_count: 1
-fixed_count: 8
-total_count: 23
-last_updated: 2026-12-12T03:26:04.310Z
+open_count: 15
+waived_count: 2
+fixed_count: 9
+total_count: 26
+last_updated: 2026-12-12T04:00:00.000Z
 ---
 
 # Broken Windows Ledger
 
 > Cross-phase defect register. With `workflow.windows_enforce` enabled, `/gsd-ship` blocks while `open_count > 0`.
+> Legacy Phase 8 items (`#49` → live `#24` fixed, `#66` → live `#25` waived/x86_64 re-test, `#70` → live `#26` open) were re-homed here from frozen `.planning/legacy/WINDOWS.md`; see `.planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md`.
 > Waive with `gsd-tools windows waive <id> "<reason>"` (reason required).
 > Mark fixed with `gsd-tools windows fixed <id>`.
 
@@ -38,6 +39,9 @@ last_updated: 2026-12-12T03:26:04.310Z
 | 21 | 05 | unrun-verify | .github/workflows/gates.yml |  | 05-21: the x86_64 live stress/pressure legs (boot-r9-smp-stress-x64, boot-r9-mem-pressure-x64) are wired into CI TCG and the full xtask tier but cannot run on this aarch64 macOS host (Linux-only grub-mkrescue/authdomain venue); first live run lands on CI and the owner's 2-core KVM host at Owner Stop 4 (D-33) | open |  | 2026-11-27T04:54:17.547Z |  |
 | 22 | 13 | deviation | xtask/manifests/amd64/chain.toml |  | ventitest chain staging withheld: the image engine rejects the owner's single-file source="tree" licence entry; the owner chooses the staging mechanism | fixed |  | 2026-12-12T02:52:31.974Z | 2026-12-12T02:59:38.243Z |
 | 23 | 13 | unrun-verify | nix/gates/venti-scale-x64.sh |  | boot-r9-venti-scale-x64 live leg not run: this host is aarch64-darwin and the app is x86_64-linux (GATE-VENUE not-linux); the tick waits for CI or an x86_64-linux venue | waived | Owner D-35 (2026-12-12): no hardware backs a 300 TiB image, and CI must stay fast and cheap — the 300 TiB/1 TiB gate is manual-only, its CI job is removed, and STOR-09/11/12 stay unticked until a capable venue runs it. | 2026-12-12T03:11:44.325Z | 2026-12-12T03:26:04.310Z |
+| 24 | 08 | deviation | sys/src/cmd/rc/exec.c |  | [re-homed legacy WINDOWS #49] 08-09: rc's argv-stack-underflow flake residual — 'pushword but no argv!' + abort fired inside baked fixtures (netip-loopback.rc's udp spin; netip-static.rc's captures) AND in the plain 05-12 smoke's typed echo stage, on gicv3+hvf only (2/~6 HVF runs today; 0 TCG runs across the phase's whole gate history; the 06-07 Xbackq fix covered the top-level case — the residual fires in other op sequences; the aborted child's exit status prints <bad utf8>). Pre-existing class, HVF-timing-exposed; the CI/truth venue is TCG. Recorded in the phase's deferred-items.md | fixed | Re-homed from frozen .planning/legacy/WINDOWS.md #49 and CLOSED 2026-12-12 (Phase 8 SMP-06 hygiene): root-caused and fixed across TTBR0/TTBR1 isb (cb9cde3), dsb ishst + TLBI (57e2952), rfork_copy D-cache clean + I-cache invalidation (79c55b1), deterministic boot-time 64/64 TextCopy I-cache selftest (46a5c87), and SMP-2 kstack ownership (339036f); zero fork-child stale-instruction fires across Phase 9 HVF std/suite gates (29/29) and Phase 6 HVF multi-VM mesh gates. Reopener: any fork-child stale-instruction or rc argv fault in the Phase 8 SMP-05 full HVF series (see .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md). | 2026-11-06T06:30:00.000Z | 2026-12-12T04:00:00.000Z |
+| 25 | 08 | deviation | nix/gates/stress-r9-net-x64.sh |  | [re-homed legacy WINDOWS #66] x86_64 silent triple fault under 8-way concurrent bulk transfer (~8%/run at r9 8f3ff11, 2026-11-13; instrument: boot-r9-stress-x64); owner ruled 2026-11-22 to fix on an x86_64 KVM host venue (Phase 8 SMP-06). Not yet re-run post-667b545/b13744a/10f675e. | waived | Re-homed from frozen .planning/legacy/WINDOWS.md #66 (maintainer waiver ratified 2026-11-13T14:42:08Z, Neil Skinner; live on x86_64 KVM pending re-test). Reproduction & IST1 #DF capture plan: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md. | 2026-11-11T20:04:55.434Z | 2026-11-13T14:42:08Z |
+| 26 | 08 | todo | aarch64/src/proc.rs | 3133 | [re-homed legacy WINDOWS #70] aarch64 sched_loop resumes a Ready non-blocked proc via bare Resume::Return(frame) => trap_return(frame) with no note delivery boundary; a note posted while off-CPU waits for the next tick, syscall, or demand fault (deferred to Phase 8 SMP-06). | open | Re-homed from frozen .planning/legacy/WINDOWS.md #70. Reproduction & kstack-trampoline fix design: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md. | 2026-11-22T08:30:00.000Z |  |
 
 ````json
 [
@@ -338,6 +342,45 @@ last_updated: 2026-12-12T03:26:04.310Z
     "reason": "Owner D-35 (2026-12-12): no hardware backs a 300 TiB image, and CI must stay fast and cheap — the 300 TiB/1 TiB gate is manual-only, its CI job is removed, and STOR-09/11/12 stay unticked until a capable venue runs it.",
     "recorded_at": "2026-12-12T03:11:44.325Z",
     "resolved_at": "2026-12-12T03:26:04.310Z",
+    "milestone": "v3.2"
+  },
+  {
+    "id": 24,
+    "kind": "deviation",
+    "phase": "08",
+    "file": "sys/src/cmd/rc/exec.c",
+    "line": null,
+    "description": "[re-homed legacy WINDOWS #49] 08-09: rc's argv-stack-underflow flake residual — 'pushword but no argv!' + abort fired inside baked fixtures (netip-loopback.rc's udp spin; netip-static.rc's captures) AND in the plain 05-12 smoke's typed echo stage, on gicv3+hvf only (2/~6 HVF runs today; 0 TCG runs across the phase's whole gate history; the 06-07 Xbackq fix covered the top-level case — the residual fires in other op sequences; the aborted child's exit status prints <bad utf8>). Pre-existing class, HVF-timing-exposed; the CI/truth venue is TCG. Recorded in the phase's deferred-items.md",
+    "status": "fixed",
+    "reason": "Re-homed from frozen .planning/legacy/WINDOWS.md #49 and CLOSED 2026-12-12 (Phase 8 SMP-06 hygiene): root-caused and fixed across TTBR0/TTBR1 isb (cb9cde3), dsb ishst + TLBI (57e2952), rfork_copy D-cache clean + I-cache invalidation (79c55b1), deterministic boot-time 64/64 TextCopy I-cache selftest (46a5c87), and SMP-2 kstack ownership (339036f); zero fork-child stale-instruction fires across Phase 9 HVF std/suite gates (29/29) and Phase 6 HVF multi-VM mesh gates. Reopener: any fork-child stale-instruction or rc argv fault in the Phase 8 SMP-05 full HVF series (see .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md).",
+    "recorded_at": "2026-11-06T06:30:00.000Z",
+    "resolved_at": "2026-12-12T04:00:00.000Z",
+    "milestone": "v3.2"
+  },
+  {
+    "id": 25,
+    "kind": "deviation",
+    "phase": "08",
+    "file": "nix/gates/stress-r9-net-x64.sh",
+    "line": null,
+    "description": "[re-homed legacy WINDOWS #66] x86_64 silent triple fault under 8-way concurrent bulk transfer (~8%/run at r9 8f3ff11, 2026-11-13; instrument: boot-r9-stress-x64); owner ruled 2026-11-22 to fix on an x86_64 KVM host venue (Phase 8 SMP-06). Not yet re-run post-667b545/b13744a/10f675e.",
+    "status": "waived",
+    "reason": "Re-homed from frozen .planning/legacy/WINDOWS.md #66 (maintainer waiver ratified 2026-11-13T14:42:08Z, Neil Skinner; live on x86_64 KVM pending re-test). Reproduction & IST1 #DF capture plan: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md.",
+    "recorded_at": "2026-11-11T20:04:55.434Z",
+    "resolved_at": "2026-11-13T14:42:08Z",
+    "milestone": "v3.2"
+  },
+  {
+    "id": 26,
+    "kind": "todo",
+    "phase": "08",
+    "file": "aarch64/src/proc.rs",
+    "line": 3133,
+    "description": "[re-homed legacy WINDOWS #70] aarch64 sched_loop resumes a Ready non-blocked proc via bare Resume::Return(frame) => trap_return(frame) with no note delivery boundary; a note posted while off-CPU waits for the next tick, syscall, or demand fault (deferred to Phase 8 SMP-06).",
+    "status": "open",
+    "reason": "Re-homed from frozen .planning/legacy/WINDOWS.md #70. Reproduction & kstack-trampoline fix design: .planning/phases/08-smp-scale-out-and-deferred-verification/08-WINDOWS-TRIAGE.md.",
+    "recorded_at": "2026-11-22T08:30:00.000Z",
+    "resolved_at": null,
     "milestone": "v3.2"
   }
 ]
