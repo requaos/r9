@@ -216,6 +216,7 @@ name = "domctl"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "r9-draw",
  "r9-rbac",
  "rnix",
  "rowan",
@@ -345,6 +346,10 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r9-draw"
+version = "0.1.0"
 
 [[package]]
 name = "r9-rbac"

@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 crypto = { path = "../../../../../crypto" }
+r9-draw = { path = "../../../lib/r9-draw" }
 r9-rbac = { path = "../../../lib/r9-rbac" }
 # Lossless Nix CST surgery for `domctl rbac` (same parser as r9-nixcfg).
 rnix = { version = "0.11", default-features = false }

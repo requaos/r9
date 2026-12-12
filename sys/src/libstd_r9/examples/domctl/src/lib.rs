@@ -22,6 +22,7 @@ use std::path::Path;
 
 pub mod invite;
 pub mod qr_iso18004;
+pub mod render_draw;
 pub mod render_utf8;
 
 use crypto::cert::{

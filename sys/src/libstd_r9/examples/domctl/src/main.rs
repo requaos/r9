@@ -15,12 +15,12 @@ use crypto::cert::{
 };
 use domctl::invite::{self, OfflineBundleParams, TicketParams};
 use domctl::qr_iso18004::QrMatrix;
-use domctl::render_utf8;
 use domctl::{
     arg, arg_u16, arg_u32, gen_node, hex_encode, hex32, init_ca, inspect_cert, inspect_crl,
     issue_cert, next_crl_seq, node_ctl_line, pack_crl, parse_list, parse_number, role_mask,
     write_atomic,
 };
+use domctl::{render_draw, render_utf8};
 
 fn usage() {
     eprintln!(
@@ -38,10 +38,10 @@ fn usage() {
                     [--issuer-groups <0x...|dec>] --ca-kid <u16> --ca-pub <64hex|path>
                     [--ca-key <path>] --edge-cert <path> --edge-dial <string>
                     --mode ticket [--ttl <secs>] --enroll-url <url>
-                    [--invites-dir <dir>] [--qr-utf8] [--dark-bg] [--uri-only]
+                    [--invites-dir <dir>] [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
                     --mode offline --ca-priv <path> --peer-pub <64hex|path>
                     --serial <u32> [--from <u16>] [--expires <u16>]
-                    [--qr-utf8] [--dark-bg] [--uri-only]
+                    [--qr-utf8] [--qr-draw] [--dark-bg] [--uri-only]
   domctl rbac       <compile|explain|member-add|role-grant|user-deny|...> [flags]"
     );
 }
@@ -365,7 +365,12 @@ fn cmd_invite(raw_args: &[String]) -> Result<(), String> {
         qr.size
     );
     if arg(&args, "qr_draw").is_some() {
-        eprintln!("# --qr-draw is not built here; rendering --qr-utf8 instead");
+        match render_draw::present_qr_draw_window(&qr, &summary) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                eprintln!("# --qr-draw unavailable: {err}; rendering --qr-utf8 instead");
+            }
+        }
     }
     let dark_bg = arg(&args, "dark_bg").is_some();
     let mut stdout = std::io::stdout().lock();
