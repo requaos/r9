@@ -349,6 +349,29 @@ impl Pgrp {
             .collect();
         Some((chain, union))
     }
+
+    /// A read-only snapshot of the whole mount table for `#p/<pid>/snap`:
+    /// one `(spec, mount_point)` pair per chain entry, in table order.
+    /// The spec is the mounted chan's walked path (the canonical server
+    /// path) and the mount point is the point chan's; the root's empty
+    /// path is reported as `/` so the snapshot encoder never sees an
+    /// empty string.
+    pub fn mount_snapshot(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        for mp in &self.mounts {
+            let point =
+                if mp.from.path.is_empty() { b"/".to_vec() } else { mp.from.path.clone() };
+            for entry in &mp.chain {
+                let spec = if entry.to.path.is_empty() {
+                    point.clone()
+                } else {
+                    entry.to.path.clone()
+                };
+                out.push((spec, point.clone()));
+            }
+        }
+        out
+    }
 }
 
 impl Default for Pgrp {
