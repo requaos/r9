@@ -60,6 +60,9 @@
 //! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
 //! PID(q) does; the path encoding stays an internal choice.
 
+#![forbid(unsafe_code)]
+#![allow(clippy::duplicated_attributes)]
+
 use crate::Result;
 use crate::dat::{Chan, DEV_PROC, OREAD, OWRITE, Qid};
 use crate::mcslock::{Lock, LockNode};
