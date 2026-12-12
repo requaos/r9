@@ -250,6 +250,44 @@ fn the_interactive_loop_uses_the_prompt_variable() {
 }
 
 #[test]
+fn every_new_command_gets_the_first_prompt_again() {
+    let (flow, log, _store) = session(
+        Flags { i: true, ..Flags::default() },
+        |log, store| {
+            store.set(b"prompt", vec![b"r9> ".to_vec(), b"..> ".to_vec()]);
+            log.reads.insert(3, b"echo hi\necho bye\n".to_vec());
+        },
+        |interp| interactive(interp, Fd(3), b"#d/0"),
+    );
+    assert_eq!(flow, Flow::Ok);
+    assert_eq!(
+        log.borrow().stderr(),
+        b"r9> r9> r9> ".to_vec(),
+        "Xrdcmds restarts promptstr at $prompt's first word per command (exec.c:955-963); \
+         the last prompt precedes EOF"
+    );
+}
+
+#[test]
+fn a_continuation_line_gets_the_second_prompt() {
+    let (flow, log, _store) = session(
+        Flags { i: true, ..Flags::default() },
+        |log, store| {
+            store.set(b"prompt", vec![b"r9> ".to_vec(), b"..> ".to_vec()]);
+            log.reads.insert(3, b"if(~ a a){\necho hi\n}\n".to_vec());
+        },
+        |interp| interactive(interp, Fd(3), b"#d/0"),
+    );
+    assert_eq!(flow, Flow::Ok);
+    assert_eq!(
+        log.borrow().stderr(),
+        b"r9> ..> ..> r9> ".to_vec(),
+        "the command's first line is $prompt(1), its continuation lines $prompt(2), the \
+         next command's first line $prompt(1) again"
+    );
+}
+
+#[test]
 fn the_interactive_loop_reprompts_after_an_interrupt() {
     let (flow, log, _store) = session(
         Flags { i: true, ..Flags::default() },

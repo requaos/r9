@@ -160,10 +160,12 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
     let later = prompts.get(1).cloned().unwrap_or_else(|| first.clone());
     let echo = Rc::new(RefCell::new(Vec::new()));
     let mut buffer: Vec<u8> = Vec::new();
-    let mut first_line = true;
+    // Xrdcmds sets promptstr to $prompt's first word at the start of every
+    // command (exec.c:955-963); pprompt advances it to the second while a
+    // construct still wants lines (lex.c:99-114).
+    let mut continuing = false;
     loop {
-        let prompt = if first_line { &first } else { &later };
-        first_line = false;
+        let prompt = if continuing { &later } else { &first };
         write(interp, prompt);
 
         let mut line = Vec::new();
@@ -195,6 +197,7 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
         if interrupted {
             write(interp, b"\n");
             buffer.clear();
+            continuing = false;
             continue;
         }
         buffer.extend_from_slice(&line);
@@ -214,6 +217,7 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
         match parsed {
             Ok(lines) => {
                 buffer.clear();
+                continuing = false;
                 for line in &lines {
                     interp.run_lines(std::slice::from_ref(line));
                 }
@@ -221,12 +225,16 @@ pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file:
                     return Flow::Ok;
                 }
             }
-            Err(error) if incomplete(&error) && !eof => continue,
+            Err(error) if incomplete(&error) && !eof => {
+                continuing = true;
+                continue;
+            }
             Err(error) => {
                 let text = error.text(Some(file), true);
                 write(interp, &text);
                 interp.set_status(error.message().as_bytes());
                 buffer.clear();
+                continuing = false;
                 if eof {
                     return Flow::Ok;
                 }

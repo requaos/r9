@@ -154,7 +154,7 @@ impl Sys for R9Sys {
         // the open that lands on it is the dup asked for.
         let mut temporaries = Vec::new();
         loop {
-            let fd = self.open(&device, OpenMode::Read)?;
+            let fd = self.dup_open(&device)?;
             if fd.0 == target.0 {
                 break;
             }
@@ -292,6 +292,26 @@ impl Sys for R9Sys {
 
     fn errstr(&mut self) -> Vec<u8> {
         io::Error::last_os_error().to_string().into_bytes()
+    }
+}
+
+impl R9Sys {
+    /// The `#d/old` open the dup needs.  devdup checks the requested
+    /// access against the referenced chan's own (or ORDWR): `OREAD` for a
+    /// fd opened `OWRITE` is `devdup: mode mismatch with the referenced
+    /// fd`.  The caller does not know the mode — fd 0/1/2 and pipes are
+    /// inherited or made here — so the three access modes are tried in
+    /// turn; the kernel's check admits the chan's own and any for an
+    /// `ORDWR` one, and the returned chan keeps its own mode either way.
+    fn dup_open(&mut self, device: &[u8]) -> io::Result<Fd> {
+        let mut last = io::Error::other("#d: no access mode opens the referenced fd");
+        for mode in [OpenMode::Read, OpenMode::Write, OpenMode::ReadWrite] {
+            match Sys::open(self, device, mode) {
+                Ok(fd) => return Ok(fd),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
 }
 
