@@ -75,6 +75,32 @@ fn charset_round_trips_utf8_utf16_and_latin1() {
 }
 
 #[test]
+fn tcs_cli_transcodes_and_rejects_unknown_charsets() {
+    let mut stdin = std::io::Cursor::new("日本語".as_bytes().to_vec());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let args = ["-f", "utf8", "-t", "shiftjis"].map(String::from);
+    let code = doctools::tools::run("tcs", &args, &mut stdin, &mut stdout, &mut stderr);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, vec![0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]);
+
+    let mut stdin = std::io::Cursor::new(stdout);
+    let mut decoded = Vec::new();
+    let args = ["-f", "shift_jis", "-t", "utf8"].map(String::from);
+    let code = doctools::tools::run("tcs", &args, &mut stdin, &mut decoded, &mut stderr);
+    assert_eq!(code, 0);
+    assert_eq!(decoded, "日本語".as_bytes());
+
+    let mut stdin = std::io::Cursor::new(Vec::new());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let args = ["-f", "no-such-charset"].map(String::from);
+    let code = doctools::tools::run("tcs", &args, &mut stdin, &mut stdout, &mut stderr);
+    assert_eq!(code, 1);
+    assert!(String::from_utf8_lossy(&stderr).contains("unknown character set"));
+}
+
+#[test]
 fn htmlfmt_and_spell_check_their_input() {
     let html = "<html><body><h1>Title</h1><p>The quick brown fox jumps over the lazy dog.</p><ul><li>one</li></ul></body></html>";
     let formatted = htmlfmt(html, 32);

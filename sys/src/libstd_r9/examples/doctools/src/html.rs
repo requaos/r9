@@ -12,72 +12,37 @@ pub enum Token {
 
 pub fn tokenize(html: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let mut rest = html;
-    while let Some(start) = rest.find('<') {
-        if start > 0 {
-            tokens.push(Token::Text(decode_entities(&rest[..start])));
+    for token in html5gum_tokens(html) {
+        match token {
+            html5gum::Token::StartTag(tag) => tokens.push(Token::Start(
+                String::from_utf8_lossy(tag.name.as_ref()).to_ascii_lowercase(),
+            )),
+            html5gum::Token::EndTag(tag) => tokens
+                .push(Token::End(String::from_utf8_lossy(tag.name.as_ref()).to_ascii_lowercase())),
+            html5gum::Token::String(text) => {
+                tokens.push(Token::Text(String::from_utf8_lossy(text.value.as_ref()).into_owned()))
+            }
+            html5gum::Token::Comment(_)
+            | html5gum::Token::Doctype(_)
+            | html5gum::Token::ProcessingInstruction(_)
+            | html5gum::Token::Error(_) => {}
         }
-        let Some(end) = rest[start..].find('>') else { break };
-        let tag = rest[start + 1..start + end].trim();
-        rest = &rest[start + end + 1..];
-        if tag.starts_with('!') || tag.starts_with('?') {
-            continue;
-        }
-        if let Some(name) = tag.strip_prefix('/') {
-            tokens.push(Token::End(name.split_whitespace().next().unwrap_or("").to_ascii_lowercase()));
-        } else {
-            let name = tag.split_whitespace().next().unwrap_or("").trim_end_matches('/');
-            tokens.push(Token::Start(name.to_ascii_lowercase()));
-        }
-    }
-    if !rest.is_empty() {
-        tokens.push(Token::Text(decode_entities(rest)));
     }
     tokens
 }
 
+fn html5gum_tokens(html: &str) -> Vec<html5gum::Token<()>> {
+    let mut emitter = html5gum::DefaultEmitter::<()>::default();
+    emitter.naively_switch_states(true);
+    html5gum::Tokenizer::new_with_emitter(html, emitter).flatten().collect()
+}
+
 pub fn decode_entities(text: &str) -> String {
+    let escaped = text.replace('<', "&lt;");
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '&' {
-            out.push(ch);
-            continue;
-        }
-        let mut entity = String::new();
-        while let Some(&next) = chars.peek() {
-            if next == ';' || entity.len() > 12 {
-                break;
-            }
-            entity.push(next);
-            chars.next();
-        }
-        if chars.peek() == Some(&';') {
-            chars.next();
-        }
-        match entity.as_str() {
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "quot" => out.push('"'),
-            "apos" => out.push('\''),
-            "nbsp" => out.push(' '),
-            "copy" => out.push('©'),
-            "mdash" => out.push('—'),
-            "ndash" => out.push('–'),
-            other if other.starts_with('#') => {
-                let number = if let Some(hex) = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X")) {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    other[1..].parse().ok()
-                };
-                out.push(number.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
-            }
-            other => {
-                out.push('&');
-                out.push_str(other);
-                out.push(';');
-            }
+    for token in html5gum_tokens(&escaped) {
+        if let html5gum::Token::String(text) = token {
+            out.push_str(&String::from_utf8_lossy(text.value.as_ref()));
         }
     }
     out
@@ -100,6 +65,7 @@ pub fn htmlfmt(html: &str, width: usize) -> String {
     let mut heading = 0u8;
     let mut preformatted = false;
     let mut list_item = false;
+    let mut skipped = 0usize;
     let flush = |lines: &mut Vec<String>, paragraph: &mut String, width: usize| {
         if paragraph.is_empty() {
             return;
@@ -123,6 +89,9 @@ pub fn htmlfmt(html: &str, width: usize) -> String {
     for token in tokenize(html) {
         match token {
             Token::Text(text) => {
+                if skipped > 0 {
+                    continue;
+                }
                 if preformatted {
                     for line in text.lines() {
                         lines.push(line.to_string());
@@ -136,7 +105,7 @@ pub fn htmlfmt(html: &str, width: usize) -> String {
                 }
             }
             Token::Start(name) => match name.as_str() {
-                "title" | "head" | "style" | "script" => {}
+                "title" | "head" | "style" | "script" => skipped += 1,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     flush(&mut lines, &mut paragraph, width);
                     heading = name[1..].parse().unwrap_or(1);
@@ -158,6 +127,9 @@ pub fn htmlfmt(html: &str, width: usize) -> String {
                 _ => {}
             },
             Token::End(name) => match name.as_str() {
+                "title" | "head" | "style" | "script" => {
+                    skipped = skipped.saturating_sub(1);
+                }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     flush(&mut lines, &mut paragraph, width);
                     let text = lines.pop().unwrap_or_default();
@@ -204,6 +176,7 @@ pub fn htmlroff(html: &str, package: MacroPackage) -> String {
     let mut in_title = false;
     let mut heading: Option<u8> = None;
     let mut pre = false;
+    let mut skipped = 0usize;
     let flush = |out: &mut String, paragraph: &mut String, package: MacroPackage| {
         if !paragraph.trim().is_empty() {
             if package != MacroPackage::None {
@@ -220,6 +193,8 @@ pub fn htmlroff(html: &str, package: MacroPackage) -> String {
                 if in_title {
                     out.push_str(&format!(".TL\n{}\n", text.trim()));
                     in_title = false;
+                } else if skipped > 0 {
+                    continue;
                 } else if let Some(level) = heading.take() {
                     out.push_str(if level <= 2 { ".SH\n" } else { ".SS\n" });
                     out.push_str(text.trim());
@@ -232,6 +207,7 @@ pub fn htmlroff(html: &str, package: MacroPackage) -> String {
             }
             Token::Start(name) => match name.as_str() {
                 "title" => in_title = true,
+                "head" | "style" | "script" => skipped += 1,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     flush(&mut out, &mut paragraph, package);
                     heading = Some(name[1..].parse().unwrap_or(1));
@@ -252,6 +228,7 @@ pub fn htmlroff(html: &str, package: MacroPackage) -> String {
                 _ => {}
             },
             Token::End(name) => match name.as_str() {
+                "head" | "style" | "script" => skipped = skipped.saturating_sub(1),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     out.push_str(".br\n");
                 }
@@ -482,7 +459,9 @@ pub fn unescape_roff(line: &str) -> String {
                     }
                     index += 1;
                 } else {
-                    while index < chars.len() && (chars[index].is_ascii_digit() || "+-".contains(chars[index])) {
+                    while index < chars.len()
+                        && (chars[index].is_ascii_digit() || "+-".contains(chars[index]))
+                    {
                         index += 1;
                     }
                 }
@@ -490,7 +469,8 @@ pub fn unescape_roff(line: &str) -> String {
             '*' => {
                 index += 1;
                 if chars.get(index) == Some(&'(') {
-                    let name: String = chars[index + 1..(index + 3).min(chars.len())].iter().collect();
+                    let name: String =
+                        chars[index + 1..(index + 3).min(chars.len())].iter().collect();
                     out.push_str(match name.as_str() {
                         "lq" => "“",
                         "rq" => "”",
@@ -515,10 +495,7 @@ pub fn unescape_roff(line: &str) -> String {
 }
 
 fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -562,8 +539,8 @@ pub fn proof(text: &str, width: usize) -> Vec<ProofIssue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProofIssue, decode_entities, deroff, html2ms, htmlfmt, htmlroff, ms2html, proof,
-        strip_tags, troff2html,
+        ProofIssue, Token, decode_entities, deroff, html2ms, htmlfmt, htmlroff, ms2html, proof,
+        strip_tags, tokenize, troff2html,
     };
     use crate::troff::MacroPackage;
 
@@ -573,8 +550,36 @@ mod tests {
 
     #[test]
     fn entities_and_tags_are_handled() {
-        assert_eq!(decode_entities("a &amp; b &lt;c&gt; &#65; &nbsp;"), "a & b <c> A  ");
+        assert_eq!(decode_entities("a &amp; b &lt;c&gt; &#65; &nbsp;"), "a & b <c> A \u{a0}");
         assert_eq!(strip_tags("<p>Hello</p> <b>world</b>"), "Hello world");
+        assert_eq!(decode_entities("&mdash; &copy; &#x2603; &#65; &euro;"), "— © ☃ A €");
+    }
+
+    #[test]
+    fn html5_tokens_handle_quoted_gt_comments_and_rawtext() {
+        let tokens =
+            tokenize("<a title=\"a > b\">x</a><!--hidden--><script>if (a < b) {}</script>");
+        assert!(matches!(&tokens[0], Token::Start(name) if name == "a"));
+        assert!(tokens.iter().any(|token| matches!(token, Token::Text(text) if text == "x")));
+        assert!(
+            !tokens
+                .iter()
+                .any(|token| matches!(token, Token::Text(text) if text.contains("hidden")))
+        );
+        assert!(
+            tokens.iter().any(|token| matches!(token, Token::Text(text) if text.contains("a < b")))
+        );
+        let formatted =
+            htmlfmt("<script>document.write('<p>no</p>')</script><style>p{}</style><p>yes</p>", 40);
+        assert!(formatted.contains("yes"));
+        assert!(!formatted.contains("document.write") && !formatted.contains("p{}"));
+    }
+
+    #[test]
+    fn html5_entities_reach_htmlfmt_and_html2ms() {
+        let formatted = htmlfmt("<p>&mdash; &copy; &#x2603;</p>", 40);
+        assert!(formatted.contains("— © ☃"), "{formatted:?}");
+        assert!(html2ms("<p>&mdash; &copy; &#x2603;</p>").contains("— © ☃"));
     }
 
     #[test]
@@ -611,7 +616,8 @@ mod tests {
 
     #[test]
     fn deroff_strips_requests_and_escapes() {
-        let text = deroff(".TH TEST 1\n.SH NAME\ntest \\- a program\n.PP\nBody \\fBbold\\fP text.\n");
+        let text =
+            deroff(".TH TEST 1\n.SH NAME\ntest \\- a program\n.PP\nBody \\fBbold\\fP text.\n");
         assert!(text.contains("TEST"));
         assert!(text.contains("test - a program"));
         assert!(text.contains("Body bold text."));
@@ -620,7 +626,10 @@ mod tests {
 
     #[test]
     fn proof_finds_style_problems() {
-        let issues = proof("This line is far too long for the configured width.\nDouble  space here.\nnn repeated repeated word\n(trailing \n", 20);
+        let issues = proof(
+            "This line is far too long for the configured width.\nDouble  space here.\nnn repeated repeated word\n(trailing \n",
+            20,
+        );
         assert!(issues.iter().any(|issue| matches!(issue, ProofIssue::Overlong { .. })));
         assert!(issues.iter().any(|issue| matches!(issue, ProofIssue::DoubleSpace { .. })));
         assert!(issues.iter().any(|issue| matches!(issue, ProofIssue::RepeatedWord { .. })));
