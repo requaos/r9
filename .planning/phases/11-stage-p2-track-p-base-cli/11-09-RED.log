@@ -1,0 +1,74 @@
+# 11-09 RED — the expansion, glob and here pins written before their implementations
+
+The three modules carry their traits, their stubs (`todo!()`) and the pins.
+The stubs panic, so every listed pin is a real failure of the pin, not a
+compile error of the test.  Green runs follow each task.
+
+    $ nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/rc/Cargo.toml
+
+    test result: FAILED. 92 passed; 35 failed; 0 ignored; 0 measured; 0 filtered out
+
+The 92 that pass are 11-07/11-08's pins plus this slice's interface pin
+(`word::tests::the_writable_store_is_one_object_safe_contract`), whose
+`Env`/`Vars` test implementation is itself the slice's first deliverable.
+
+Failures (each panics in its task's stub):
+
+    glob::tests::a_class_and_a_question_mark_match_one_rune
+    glob::tests::a_mark_in_a_name_needs_a_marked_mark
+    glob::tests::a_pattern_with_no_match_stays_literal
+    glob::tests::a_pattern_without_metacharacters_is_itself
+    glob::tests::a_recursive_pattern_walks_only_matched_directories
+    glob::tests::a_star_matches_every_name_but_dot_and_dot_dot
+    glob::tests::an_unmarked_star_is_data
+    glob::tests::dot_and_dot_dot_need_a_leading_literal_dot
+    glob::tests::each_components_matches_sort
+    here::tests::a_body_is_collected_to_its_tag_and_written_0666
+    here::tests::a_body_over_nline_is_read_in_chunks
+    here::tests::a_create_failure_is_an_io_error
+    here::tests::a_final_line_without_a_newline_is_dropped
+    here::tests::a_quoted_tag_takes_the_body_literally
+    here::tests::a_tag_with_a_mark_is_deglobbed
+    here::tests::an_unquoted_tag_substitutes_the_donors_dollar_forms
+    here::tests::fill_only_reads_new_reservations
+    here::tests::handles_name_distinct_files_and_remove_unlinks
+    here::tests::the_parser_collects_a_here_through_this_sink
+    word::tests::a_backquote_runs_the_injected_runner
+    word::tests::a_concat_pairs_and_distributes
+    word::tests::a_concat_refuses_an_empty_side
+    word::tests::a_concat_refuses_mismatched_lengths
+    word::tests::a_count_is_one_word
+    word::tests::a_dynamic_subscript_expands_its_range_words
+    word::tests::a_general_dollar_form_expands_its_name_first
+    word::tests::a_join_is_one_word_with_single_spaces
+    word::tests::a_list_concatenates_its_elements_lists
+    word::tests::a_literal_is_one_marked_word
+    word::tests::a_pipefd_word_is_the_interpreters_not_the_expanders
+    word::tests::a_quoted_word_drops_marks_and_expands_nothing
+    word::tests::a_subscript_takes_one_based_inclusive_ranges
+    word::tests::a_variable_is_its_list_and_an_absent_one_is_empty
+    word::tests::the_checker_word_cases_expand
+    word::tests::the_ifs_splitter_matches_the_donor
+
+Three samples, one per task:
+
+    thread 'word::tests::the_ifs_splitter_matches_the_donor' panicked at src/word.rs:111:5:
+    not yet implemented: 11-09 task 1: the donor's ifs splitter
+
+    thread 'glob::tests::a_star_matches_every_name_but_dot_and_dot_dot' panicked at src/glob.rs:47:5:
+    not yet implemented: 11-09 task 2: the donor's walk
+
+    thread 'here::tests::a_body_is_collected_to_its_tag_and_written_0666' panicked at src/here.rs:104:9:
+    not yet implemented: 11-09 task 3: reserve /tmp/herePID.SERIAL
+
+## Two plan lines corrected against the donor while writing the pins
+
+- **An empty `$ifs`.** The plan's bullet says "one word per byte"; neither
+  donor does that.  `Xbackq` sets `stop = ""` when `$ifs` has no words, and
+  `utfutf("", utf)` is nil, so the whole output is appended as one word
+  (`havefork.c:123-137`; plan9port's `ifs=(); x=\`{echo abc}; echo $#x` prints
+  `1`, measured).  The pin asserts the donor.
+- **Dotfiles.** The plan's action line says `*` does not match a name
+  beginning with `.`; the donor's rule only protects the names `.` and `..`
+  (`matchfn`, `glob.c:138-146`).  plan9port matches `.hidden` with `*`
+  (measured), and the pin asserts the donor.

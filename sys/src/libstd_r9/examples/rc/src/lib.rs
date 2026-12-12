@@ -28,6 +28,9 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod glob;
+pub mod here;
 pub mod lex;
 pub mod parse;
 pub mod token;
+pub mod word;
