@@ -7,8 +7,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::r9::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::r9::note::{self, Action};
 use std::os::r9::{self, MountFlags, Rfork};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crate::support;
 
@@ -429,6 +432,78 @@ fn fork_gives_a_child_its_parent_waits_for() {
     let told = r9::wait().unwrap().expect("the child's record");
     assert_eq!((told.pid(), told.message(), told.code()), (pid, b"9".as_slice(), Some(9)));
     assert!(told.code() != Some(0));
+}
+
+/// A note reaches the installed handler — the note's own text — and
+/// `Continue` answers `NCONT`: the interrupted code goes on, and the
+/// program is here to say the handler ran once.
+#[test]
+fn a_note_reaches_the_installed_handler_and_continue_goes_on() {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static HEARD: AtomicBool = AtomicBool::new(false);
+    fn handle(note: &[u8]) -> Action {
+        SEEN.fetch_add(1, Ordering::SeqCst);
+        if note == b"interrupt" {
+            HEARD.store(true, Ordering::SeqCst);
+        }
+        Action::Continue
+    }
+    note::on_note(handle).unwrap();
+    let me = std::process::id();
+    let mut file = OpenOptions::new().write(true).open(format!("/proc/{me}/note")).unwrap();
+    file.write_all(b"interrupt").unwrap();
+    drop(file);
+    assert_eq!(SEEN.load(Ordering::SeqCst), 1, "the handler did not see the note");
+    assert!(HEARD.load(Ordering::SeqCst), "the handler was handed another text");
+}
+
+/// A handler that answers `Default` gives the note its `NDFLT`: a forked
+/// child writes the note to its own `/proc/PID/note` and ends with the
+/// note's text as the status its parent reads.
+#[test]
+fn a_default_handler_ends_the_process_with_the_note_as_its_message() {
+    // SAFETY: this process has the one thread; the child installs its
+    // handler, writes its own note and ends, touching nothing of the
+    // parent's.
+    let pid = unsafe {
+        r9::fork(|| {
+            fn ending(_: &[u8]) -> Action {
+                Action::Default
+            }
+            note::on_note(ending).unwrap();
+            let me = std::process::id();
+            let mut file =
+                OpenOptions::new().write(true).open(format!("/proc/{me}/note")).unwrap();
+            let _ = file.write_all(b"interrupt");
+            r9::exit(b"the note did not end it")
+        })
+    }
+    .unwrap();
+    let told = r9::wait().unwrap().expect("the child's record");
+    assert_eq!(told.pid(), pid);
+    assert_eq!(
+        told.message(),
+        b"interrupt",
+        "the child ended with {:?}",
+        String::from_utf8_lossy(told.message())
+    );
+}
+
+/// The std's wake note is answered `NCONT` before the handler is
+/// consulted: a timed park woken by its peer — a wake note across
+/// processes — survives a handler that would otherwise end it.
+#[test]
+fn a_timed_park_s_wake_note_is_answered_before_the_handler() {
+    fn ending(_: &[u8]) -> Action {
+        Action::Default
+    }
+    note::on_note(ending).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let receiver = std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(20));
+    tx.send(()).unwrap();
+    let got = receiver.join().expect("the receiver's thread survived its wake note");
+    assert!(got.is_ok(), "the receiver did not get the message: {got:?}");
 }
 
 /// `wait` answers `None` when no child is left: a `Command`'s child is
