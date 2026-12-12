@@ -1,0 +1,33 @@
+[package]
+name = "perm-suites"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone host workspace: never a member of the kernel workspace.
+[workspace]
+
+[lib]
+name = "perm_suites"
+path = "src/lib.rs"
+
+[dependencies]
+crypto = { path = "../../crypto" }
+ds = { path = "../../ds" }
+fossil = { path = "../../fossil" }
+venti = { path = "../../venti" }
+port = { path = "../../port" }
+
+r9-rbac = { path = "../../sys/src/lib/r9-rbac" }
+r9-roads = { path = "../../sys/src/lib/r9-roads" }
+r9-9p = { path = "../../sys/src/libstd_r9/examples/r9-9p" }
+domctl = { path = "../../sys/src/libstd_r9/examples/domctl" }
+fossilsrv = { path = "../../sys/src/libstd_r9/examples/fossilsrv" }
+roadssrv = { path = "../../sys/src/libstd_r9/examples/roadssrv" }
+upas = { path = "../../sys/src/libstd_r9/examples/upas" }
+chat-rs = { path = "../../sys/src/libstd_r9/examples/chat-rs" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0

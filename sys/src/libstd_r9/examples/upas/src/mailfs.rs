@@ -3,8 +3,50 @@
 use std::path::Path;
 
 use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_rbac::{
+    ANON_UID, DecodedPolicy, FEDERATED_UID_HIGH_BIT, PermMask, PolicyScopeIndex,
+    ResolvedPrincipalCtx,
+};
 
 use crate::rfc5322::{Mbox, Message};
+
+/// Maps a 9P `uname` to the UID the policy evaluates.
+pub type PrincipalResolver = fn(&[u8]) -> u32;
+
+/// The default native persona mapping.  Unknown names, anonymous names and
+/// malformed federated names resolve to [`ANON_UID`].
+pub fn default_principal(uname: &[u8]) -> u32 {
+    let Ok(text) = std::str::from_utf8(uname) else {
+        return ANON_UID;
+    };
+    let text = text.trim();
+    if text.is_empty() || matches!(text, "anon" | "none" | "anonymous") {
+        return ANON_UID;
+    }
+    if let Some(rest) = text.strip_prefix("federated:") {
+        let uid = rest
+            .split(':')
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|uid| *uid >= FEDERATED_UID_HIGH_BIT && *uid != ANON_UID);
+        return uid.unwrap_or(ANON_UID);
+    }
+    let rest = text.strip_prefix("native:").or_else(|| text.strip_prefix("uid:")).unwrap_or(text);
+    let uid = match rest {
+        "glenda" => 1000,
+        "larry" => 1001,
+        "curly" => 1002,
+        "moe" => 1003,
+        "bob" => 1004,
+        "eve" => 1005,
+        "dan" => 1006,
+        other => match other.parse::<u32>() {
+            Ok(uid) => uid,
+            Err(_) => return ANON_UID,
+        },
+    };
+    if uid == ANON_UID { ANON_UID } else { uid }
+}
 
 /// A file in a message or MIME-part directory.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -249,12 +291,21 @@ pub struct UpasAux {
     pub node: Option<MailNode>,
     /// Whether `Topen` succeeded.
     pub opened: bool,
+    /// The UID resolved at attach, or `None` without a policy.
+    pub principal: Option<u32>,
+}
+
+struct RbacState {
+    policy: DecodedPolicy,
+    resolver: PrincipalResolver,
+    generation: u64,
 }
 
 /// `/mail/fs`.
 pub struct MailFs {
     /// The mailbox.
     pub mailbox: Mailbox,
+    rbac: Option<RbacState>,
 }
 
 impl Default for MailFs {
@@ -266,12 +317,51 @@ impl Default for MailFs {
 impl MailFs {
     /// An empty mailbox.
     pub fn new() -> Self {
-        Self { mailbox: Mailbox::new() }
+        Self { mailbox: Mailbox::new(), rbac: None }
     }
 
     /// A mailbox loaded from `mbox` bytes.
     pub fn with_mbox(bytes: &[u8]) -> Self {
-        Self { mailbox: Mailbox::from_mbox(bytes) }
+        Self { mailbox: Mailbox::from_mbox(bytes), rbac: None }
+    }
+
+    /// A mailbox loaded with a policy and principal resolver.
+    pub fn with_mbox_rbac(
+        bytes: &[u8],
+        policy: DecodedPolicy,
+        resolver: PrincipalResolver,
+    ) -> Self {
+        let mut fs = Self::with_mbox(bytes);
+        fs.attach_rbac(policy, resolver);
+        fs
+    }
+
+    /// Attach a policy to an existing mailbox.
+    pub fn attach_rbac(&mut self, policy: DecodedPolicy, resolver: PrincipalResolver) -> u64 {
+        self.rbac = Some(RbacState { policy, resolver, generation: 1 });
+        1
+    }
+
+    /// Atomically replace the policy.  A lower `policy_seq` is refused.
+    pub fn reload_policy(&mut self, policy: DecodedPolicy) -> P9Result<u64> {
+        let state = self.rbac.as_mut().ok_or_else(|| String::from("no policy attached"))?;
+        if policy.header.policy_seq < state.policy.header.policy_seq {
+            return Err(format!(
+                "stale rbac policy {} < {}",
+                policy.header.policy_seq, state.policy.header.policy_seq
+            ));
+        }
+        state.policy = policy;
+        state.generation = state.generation.saturating_add(1);
+        Ok(state.generation)
+    }
+
+    pub fn policy(&self) -> Option<&DecodedPolicy> {
+        self.rbac.as_ref().map(|state| &state.policy)
+    }
+
+    pub fn policy_generation(&self) -> Option<u64> {
+        self.rbac.as_ref().map(|state| state.generation)
     }
 
     /// Load an `mbox` from the host filesystem.
@@ -282,6 +372,86 @@ impl MailFs {
             self.mailbox.name = name.to_owned();
         }
         Ok(())
+    }
+
+    fn mailbox_path(&self) -> String {
+        let name = if self.mailbox.name.is_empty() { "mbox" } else { &self.mailbox.name };
+        format!("/mail/fs/{name}")
+    }
+
+    fn node_path(&self, node: &MailNode) -> String {
+        let root = self.mailbox_path();
+        match node {
+            MailNode::Root => String::from("/mail/fs"),
+            MailNode::Mbox => root,
+            MailNode::Ctl => format!("{root}/ctl"),
+            MailNode::Msg(index) => format!("{root}/{}", index + 1),
+            MailNode::MsgFile(index, file) => format!("{root}/{}/{}", index + 1, file.name()),
+            MailNode::Part { msg, path } => {
+                let mut out = format!("{root}/{}", msg + 1);
+                for index in path {
+                    out.push_str(&format!("/{}", index + 1));
+                }
+                out
+            }
+            MailNode::PartFile { msg, path, file } => {
+                let mut out = format!("{root}/{}", msg + 1);
+                for index in path {
+                    out.push_str(&format!("/{}", index + 1));
+                }
+                out.push('/');
+                out.push_str(file.name());
+                out
+            }
+        }
+    }
+
+    fn resolve_ctx(&self, uid: u32) -> Option<ResolvedPrincipalCtx> {
+        let policy = self.policy()?;
+        if uid == ANON_UID {
+            return Some(policy.resolve_anonymous());
+        }
+        let (provider_slot, principal_uid) = if uid >= FEDERATED_UID_HIGH_BIT {
+            let principal = policy.principals.iter().find(|p| p.mapped_local_uid == uid)?;
+            (principal.provider_slot, principal.principal_uid)
+        } else {
+            (0, uid)
+        };
+        policy.resolve_principal(provider_slot, principal_uid, 0)
+    }
+
+    fn permits(&self, uid: u32, path: &str, need: PermMask) -> bool {
+        if self.rbac.is_none() {
+            return true;
+        }
+        let Some(policy) = self.policy() else { return false };
+        let Some(ctx) = self.resolve_ctx(uid) else { return false };
+        let index = PolicyScopeIndex::new(policy);
+        for scope in scopes_along(policy, path) {
+            if !ctx.evaluate_scope(&index, scope).contains(PermMask::WALK) {
+                return false;
+            }
+        }
+        ctx.evaluate_scope(&index, scope_for(policy, path)).contains(need)
+    }
+
+    fn authorize(&self, uid: u32, path: &str, need: PermMask) -> P9Result<()> {
+        if self.permits(uid, path, need) { Ok(()) } else { Err(String::from("permission denied")) }
+    }
+
+    fn principal(&self, fid: &Fid<UpasAux>) -> P9Result<u32> {
+        if self.rbac.is_none() {
+            return Ok(ANON_UID);
+        }
+        fid.aux
+            .as_ref()
+            .and_then(|aux| aux.principal)
+            .ok_or_else(|| String::from("permission denied"))
+    }
+
+    fn child_visible(&self, uid: u32, child: &MailNode) -> bool {
+        let need = if child.is_dir() { PermMask::WALK } else { PermMask::READ };
+        self.permits(uid, &self.node_path(child), need)
     }
 
     fn children(&self, node: &MailNode) -> Vec<MailNode> {
@@ -462,7 +632,8 @@ impl Handler for MailFs {
         "upas"
     }
 
-    fn attach(&mut self, fid: &mut Fid<Self::Aux>, _uname: &[u8], aname: &[u8]) -> P9Result<Qid> {
+    fn attach(&mut self, fid: &mut Fid<Self::Aux>, uname: &[u8], aname: &[u8]) -> P9Result<Qid> {
+        let principal = self.rbac.as_ref().map(|state| (state.resolver)(uname));
         let aname = String::from_utf8_lossy(aname);
         let aname = aname.trim();
         let node = if aname.is_empty() || aname == "/" {
@@ -476,13 +647,17 @@ impl Handler for MailFs {
             }
             MailNode::Msg(number - 1)
         };
-        fid.aux = Some(UpasAux { node: Some(node.clone()), opened: false });
+        if let Some(uid) = principal {
+            self.authorize(uid, &self.node_path(&node), PermMask::WALK)?;
+        }
+        fid.aux = Some(UpasAux { node: Some(node.clone()), opened: false, principal });
         Ok(self.qid(&node))
     }
 
     fn clone(&mut self, from: &Fid<Self::Aux>, to: &mut Fid<Self::Aux>) -> P9Result<()> {
         if let Some(aux) = &from.aux {
-            to.aux = Some(UpasAux { node: aux.node.clone(), opened: false });
+            to.aux =
+                Some(UpasAux { node: aux.node.clone(), opened: false, principal: aux.principal });
         }
         Ok(())
     }
@@ -490,16 +665,19 @@ impl Handler for MailFs {
     fn walk1(&mut self, fid: &mut Fid<Self::Aux>, name: &[u8]) -> P9Result<Qid> {
         let name = String::from_utf8_lossy(name);
         let name = name.as_ref();
+        let principal = self.principal(fid)?;
         let current = fid
             .aux
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
         if name == "." {
+            self.authorize(principal, &self.node_path(&current), PermMask::WALK)?;
             return Ok(self.qid(&current));
         }
         if name == ".." {
             let parent = parent(&current);
+            self.authorize(principal, &self.node_path(&parent), PermMask::WALK)?;
             set_node(fid, parent.clone());
             return Ok(self.qid(&parent));
         }
@@ -552,17 +730,21 @@ impl Handler for MailFs {
             }
             _ => return Err(String::from("not a directory")),
         };
+        self.authorize(principal, &self.node_path(&next), PermMask::WALK)?;
         set_node(fid, next.clone());
         Ok(self.qid(&next))
     }
 
     fn open(&mut self, fid: &mut Fid<Self::Aux>, mode: u8) -> P9Result<(Qid, u32)> {
+        let principal = self.principal(fid)?;
         let node = fid
             .aux
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
         let writing = mode & 3 != r9_9p::OREAD;
+        let need = if writing { PermMask::WRITE } else { PermMask::READ };
+        self.authorize(principal, &self.node_path(&node), need)?;
         if writing && node.is_dir() {
             return Err(String::from("is a directory"));
         }
@@ -576,14 +758,19 @@ impl Handler for MailFs {
     }
 
     fn read(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, buf: &mut [u8]) -> P9Result<usize> {
+        let principal = self.principal(fid)?;
         let node = fid
             .aux
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
+        self.authorize(principal, &self.node_path(&node), PermMask::READ)?;
         let data = if node.is_dir() {
             let mut all = Vec::new();
             for child in self.children(&node) {
+                if !self.child_visible(principal, &child) {
+                    continue;
+                }
                 if let Some(record) = self.stat_of(&child).to_vec() {
                     all.extend_from_slice(&record);
                 }
@@ -599,11 +786,13 @@ impl Handler for MailFs {
     }
 
     fn write(&mut self, fid: &mut Fid<Self::Aux>, _offset: i64, data: &[u8]) -> P9Result<u32> {
+        let principal = self.principal(fid)?;
         let node = fid
             .aux
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
+        self.authorize(principal, &self.node_path(&node), PermMask::WRITE)?;
         match node {
             MailNode::Ctl => {
                 self.ctl(data)?;
@@ -615,11 +804,13 @@ impl Handler for MailFs {
     }
 
     fn remove(&mut self, fid: &mut Fid<Self::Aux>) -> P9Result<()> {
+        let principal = self.principal(fid)?;
         let node = fid
             .aux
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
+        self.authorize(principal, &self.node_path(&node), PermMask::WRITE)?;
         match node {
             MailNode::Msg(index) => {
                 if self.mailbox.delete(index) {
@@ -633,13 +824,50 @@ impl Handler for MailFs {
     }
 
     fn stat(&mut self, fid: &Fid<Self::Aux>) -> P9Result<Stat> {
+        let principal = self.principal(fid)?;
         let node = fid
             .aux
             .as_ref()
             .and_then(|aux| aux.node.clone())
             .ok_or_else(|| String::from("unknown fid"))?;
+        self.authorize(principal, &self.node_path(&node), PermMask::READ)?;
         Ok(self.stat_of(&node))
     }
+}
+
+fn scope_for(policy: &DecodedPolicy, path: &str) -> u16 {
+    let mut best = 0u16;
+    let mut best_len = 0usize;
+    for scope in &policy.scopes {
+        let prefix = scope.canon_path.as_str();
+        if is_scope_prefix(path, prefix) && prefix.len() >= best_len {
+            best = scope.scope_id;
+            best_len = prefix.len();
+        }
+    }
+    best
+}
+
+fn is_scope_prefix(path: &str, prefix: &str) -> bool {
+    prefix == "/"
+        || (path.starts_with(prefix)
+            && (path.len() == prefix.len() || path.as_bytes().get(prefix.len()) == Some(&b'/')))
+}
+
+fn scopes_along(policy: &DecodedPolicy, path: &str) -> Vec<u16> {
+    let mut scopes = vec![scope_for(policy, "/")];
+    let mut prefix = String::from("/");
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        if prefix != "/" {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        let scope = scope_for(policy, &prefix);
+        if scopes.last() != Some(&scope) {
+            scopes.push(scope);
+        }
+    }
+    scopes
 }
 
 fn file_by_name(name: &str) -> Option<MailFile> {
