@@ -112,6 +112,9 @@ build-one: $(LIB) $(HELLO_ELF) $(C_SMOKE_ELF) $(CPP_SMOKE_ELF)
 
 $(LIB): $(ALL_OBJS)
 	@mkdir -p $(dir $@)
+	# ar rcsD replaces members but never removes a stale one; a shrinking
+	# source set would otherwise leave an old object in the archive.
+	rm -f $@
 	$(AR) rcsD $@ $^
 
 $(HELLO_ELF): $(CRT_OBJ) $(HELLO_OBJ) $(LIB) $(LDSCRIPT)
