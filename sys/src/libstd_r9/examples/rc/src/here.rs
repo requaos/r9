@@ -265,22 +265,13 @@ mod tests {
     #[test]
     fn a_quoted_tag_takes_the_body_literally() {
         let env = Store::with(&[(b"x", &[b"v"])]);
-        let (_, body) = collect(
-            b"a $x b\nEOF\n",
-            WordExpr::Quoted(b"EOF".to_vec()),
-            true,
-            &env,
-        );
+        let (_, body) = collect(b"a $x b\nEOF\n", WordExpr::Quoted(b"EOF".to_vec()), true, &env);
         assert_eq!(body, b"a $x b\n");
     }
 
     #[test]
     fn an_unquoted_tag_substitutes_the_donors_dollar_forms() {
-        let env = Store::with(&[
-            (b"x", &[b"v"]),
-            (b"many", &[b"v", b"w"]),
-            (b"*", &[b"p", b"q"]),
-        ]);
+        let env = Store::with(&[(b"x", &[b"v"]), (b"many", &[b"v", b"w"]), (b"*", &[b"p", b"q"])]);
         let (_, body) = collect(
             b"a $x b $2 $9 $$z $x^z\nEOF\n",
             WordExpr::Literal(b"EOF".to_vec()),
@@ -288,8 +279,7 @@ mod tests {
             &env,
         );
         assert_eq!(
-            body,
-            b"a v b q  $z vz\n",
+            body, b"a v b q  $z vz\n",
             "$n past the list is empty; $$ is one $; ^ after a name joins"
         );
         let (_, body) = collect(b"$many\nEOF\n", WordExpr::Literal(b"EOF".to_vec()), false, &env);
@@ -298,7 +288,8 @@ mod tests {
 
     #[test]
     fn a_final_line_without_a_newline_is_dropped() {
-        let (_, body) = collect(b"a\nb", WordExpr::Literal(b"EOF".to_vec()), false, &Store::default());
+        let (_, body) =
+            collect(b"a\nb", WordExpr::Literal(b"EOF".to_vec()), false, &Store::default());
         assert_eq!(body, b"a\n", "the donor's EOF tail is never flushed");
     }
 
@@ -306,7 +297,8 @@ mod tests {
     fn a_body_over_nline_is_read_in_chunks() {
         let mut script = vec![b'x'; NLINE];
         script.extend_from_slice(b"\nEOF\n");
-        let (_, body) = collect(&script, WordExpr::Literal(b"EOF".to_vec()), false, &Store::default());
+        let (_, body) =
+            collect(&script, WordExpr::Literal(b"EOF".to_vec()), false, &Store::default());
         assert_eq!(body.len(), NLINE + 1, "the chunk and its newline");
     }
 
@@ -356,7 +348,8 @@ mod tests {
         let env = Store::with(&[(b"x", &[b"v"])]);
         let files = Files::default();
         let script = b"cat <<EOF\nhi $x\nEOF\n";
-        let mut parser = Parser::with_here(Bytes::new(script), Here::new(0x1234, &env, files.clone()));
+        let mut parser =
+            Parser::with_here(Bytes::new(script), Here::new(0x1234, &env, files.clone()));
         let lines = parser.parse_all().expect("parses");
         let redir = match &lines[0][0] {
             Ast::Simple { redirs, .. } => redirs[0].clone(),
