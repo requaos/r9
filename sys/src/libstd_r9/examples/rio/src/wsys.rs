@@ -1,0 +1,711 @@
+//! The synthetic `/dev/wsys` 9P2000 server and the `r9-draw` compositor
+//! pass over a mockable [`r9_draw::display::DrawTransport`].
+
+use std::sync::{Arc, Mutex};
+
+use r9_9p::{DMDIR, Fid, Handler, Qid, Result as P9Result, Stat};
+use r9_draw::color::{Channel, Color, RGB24};
+use r9_draw::display::{Display, DrawTransport};
+use r9_draw::geom::Rectangle;
+
+use crate::vdesk::VdeskEffect;
+use crate::window::{
+    BODY_COLOR, DESKTOP_COLOR, FOCUS_BORDER, IDLE_BORDER, TITLE_COLOR, WinId, Window, WindowManager,
+};
+
+/// A file in a window directory.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WsysFile {
+    /// Console output.
+    Cons,
+    /// `rawon`, `rawoff`, `holdon`, `holdoff`.
+    ConsCtl,
+    /// Title bar text.
+    Label,
+    /// 49-byte mouse records.
+    Mouse,
+    /// Window control.
+    Wctl,
+    /// The window id as text.
+    Window,
+    /// The window id as text (alias).
+    WinId,
+    /// The shared snarf buffer.
+    Snarf,
+}
+
+impl WsysFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cons => "cons",
+            Self::ConsCtl => "consctl",
+            Self::Label => "label",
+            Self::Mouse => "mouse",
+            Self::Wctl => "wctl",
+            Self::Window => "window",
+            Self::WinId => "winid",
+            Self::Snarf => "snarf",
+        }
+    }
+
+    fn code(self) -> u64 {
+        match self {
+            Self::Cons => 0x21,
+            Self::ConsCtl => 0x22,
+            Self::Label => 0x23,
+            Self::Mouse => 0x24,
+            Self::Wctl => 0x25,
+            Self::Window => 0x26,
+            Self::WinId => 0x27,
+            Self::Snarf => 0x28,
+        }
+    }
+
+    fn writable(self) -> bool {
+        matches!(self, Self::Cons | Self::ConsCtl | Self::Label | Self::Wctl | Self::Snarf)
+    }
+}
+
+/// A node in `/dev/wsys`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WsysNode {
+    /// `/dev/wsys`.
+    Root,
+    /// The shared clipboard.
+    Snarf,
+    /// The clipboard generation counter.
+    SnarfVersion,
+    /// The virtual desktop table and control file.
+    Vdesk,
+    /// The directory of window directories.
+    WsysDir,
+    /// The allocation directory inside `wsys`.
+    New,
+    /// A root alias for the focused window's file.
+    Alias(WsysFile),
+    /// One window's directory.
+    WinDir(WinId),
+    /// One file in a window directory.
+    WinFile(WinId, WsysFile),
+}
+
+impl WsysNode {
+    /// The last path element.
+    pub fn name(self) -> String {
+        match self {
+            Self::Root => String::from("/"),
+            Self::Snarf => String::from("snarf"),
+            Self::SnarfVersion => String::from("snarfversion"),
+            Self::Vdesk => String::from("vdesk"),
+            Self::WsysDir => String::from("wsys"),
+            Self::New => String::from("new"),
+            Self::Alias(file) => file.name().to_owned(),
+            Self::WinDir(id) => id.to_string(),
+            Self::WinFile(_, file) => file.name().to_owned(),
+        }
+    }
+
+    /// Whether the node is a directory.
+    pub fn is_dir(self) -> bool {
+        matches!(self, Self::Root | Self::WsysDir | Self::New | Self::WinDir(_))
+    }
+
+    fn path(self) -> u64 {
+        match self {
+            Self::Root => 1,
+            Self::Snarf => 2,
+            Self::SnarfVersion => 3,
+            Self::Vdesk => 4,
+            Self::WsysDir => 5,
+            Self::New => 6,
+            Self::Alias(file) => 0x100 + file.code(),
+            Self::WinDir(id) => (u64::from(id) << 16) | 0x20,
+            Self::WinFile(id, file) => (u64::from(id) << 16) | file.code(),
+        }
+    }
+}
+
+/// The handler's per-fid state.
+#[derive(Clone, Debug, Default)]
+pub struct WsysAux {
+    /// Where the fid points.
+    pub node: Option<WsysNode>,
+    /// Snarf bytes written but not yet committed.
+    pub staging: Option<Vec<u8>>,
+    /// Whether `Topen` succeeded.
+    pub opened: bool,
+}
+
+/// `/dev/wsys`.
+pub struct WsysFs {
+    /// The window manager.
+    pub wm: WindowManager,
+    /// Effects from the most recent `vdesk` write.
+    pub last_effects: Vec<VdeskEffect>,
+}
+
+impl WsysFs {
+    /// A filesystem with one boot window (`rc`) on the screen.
+    pub fn new(width: i32, height: i32) -> Self {
+        let screen = Rectangle::from_coords(0, 0, width.max(320), height.max(240));
+        let mut wm = WindowManager::new(screen);
+        wm.alloc_window("rc", "");
+        Self { wm, last_effects: Vec::new() }
+    }
+
+    /// A filesystem over a prepared manager.
+    pub fn with_manager(wm: WindowManager) -> Self {
+        Self { wm, last_effects: Vec::new() }
+    }
+
+    fn focused(&self) -> Option<WinId> {
+        self.wm.focused()
+    }
+
+    fn target(&self, node: WsysNode) -> P9Result<(WinId, WsysFile)> {
+        match node {
+            WsysNode::Alias(file) => {
+                let id = self.focused().ok_or_else(|| String::from("no current window"))?;
+                Ok((id, file))
+            }
+            WsysNode::WinFile(id, file) => Ok((id, file)),
+            _ => Err(String::from("not a window file")),
+        }
+    }
+
+    fn children(&self, node: WsysNode) -> Vec<WsysNode> {
+        match node {
+            WsysNode::Root => vec![
+                WsysNode::Snarf,
+                WsysNode::SnarfVersion,
+                WsysNode::Vdesk,
+                WsysNode::WsysDir,
+                WsysNode::Alias(WsysFile::Cons),
+                WsysNode::Alias(WsysFile::ConsCtl),
+                WsysNode::Alias(WsysFile::Label),
+                WsysNode::Alias(WsysFile::Mouse),
+                WsysNode::Alias(WsysFile::Window),
+                WsysNode::Alias(WsysFile::Wctl),
+            ],
+            WsysNode::WsysDir => {
+                let mut out = vec![WsysNode::New];
+                out.extend(self.wm.windows().keys().map(|&id| WsysNode::WinDir(id)));
+                out
+            }
+            WsysNode::WinDir(id) => vec![
+                WsysNode::WinFile(id, WsysFile::Cons),
+                WsysNode::WinFile(id, WsysFile::ConsCtl),
+                WsysNode::WinFile(id, WsysFile::Label),
+                WsysNode::WinFile(id, WsysFile::Mouse),
+                WsysNode::WinFile(id, WsysFile::Snarf),
+                WsysNode::WinFile(id, WsysFile::Wctl),
+                WsysNode::WinFile(id, WsysFile::Window),
+                WsysNode::WinFile(id, WsysFile::WinId),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn qid(&self, node: WsysNode) -> Qid {
+        let vers = match node {
+            WsysNode::Snarf | WsysNode::Alias(WsysFile::Snarf) => self.wm.snarf_version() as u32,
+            WsysNode::Vdesk => self.wm.vdesk.qid_vers() as u32,
+            WsysNode::WinFile(id, WsysFile::Cons) => {
+                self.wm.window(id).map(|w| w.console.total_written() as u32).unwrap_or(0)
+            }
+            _ => 1,
+        };
+        Qid::new(if node.is_dir() { Qid::QTDIR } else { Qid::QTFILE }, vers, node.path())
+    }
+
+    fn stat_of(&self, node: WsysNode) -> Stat {
+        let dir = node.is_dir();
+        Stat {
+            qid: self.qid(node),
+            mode: if dir { DMDIR | 0o755 } else { 0o666 },
+            atime: 0,
+            mtime: 0,
+            length: if dir { 0 } else { self.file_len(node) as i64 },
+            name: node.name().into_bytes(),
+            uid: b"glenda".to_vec(),
+            gid: b"rio".to_vec(),
+            muid: b"glenda".to_vec(),
+            ..Stat::default()
+        }
+    }
+
+    fn file_len(&self, node: WsysNode) -> usize {
+        match self.resolve(node) {
+            Ok(file) => file.len(),
+            Err(_) => 0,
+        }
+    }
+
+    fn resolve(&self, node: WsysNode) -> P9Result<FileView> {
+        match node {
+            WsysNode::Snarf | WsysNode::Alias(WsysFile::Snarf) => {
+                Ok(FileView::Bytes(self.wm.snarf().to_vec()))
+            }
+            WsysNode::SnarfVersion => {
+                Ok(FileView::Bytes(format!("{}\n", self.wm.snarf_version()).into_bytes()))
+            }
+            WsysNode::Vdesk => Ok(FileView::Bytes(self.wm.vdesk.format_vdesk_table().into_bytes())),
+            WsysNode::Alias(_) | WsysNode::WinFile(_, _) => {
+                let (id, file) = self.target(node)?;
+                let window =
+                    self.wm.window(id).ok_or_else(|| format!("window {id} does not exist"))?;
+                Ok(match file {
+                    WsysFile::Cons => FileView::Stream(StreamKind::Cons, id),
+                    WsysFile::Mouse => FileView::Stream(StreamKind::Mouse, id),
+                    WsysFile::ConsCtl => FileView::Bytes(consctl_text(window)),
+                    WsysFile::Label => FileView::Bytes(format!("{}\n", window.label).into_bytes()),
+                    WsysFile::Wctl => FileView::Bytes(
+                        format!(
+                            "r {} {} {} {}\n",
+                            window.rect.min.x,
+                            window.rect.min.y,
+                            window.rect.max.x,
+                            window.rect.max.y
+                        )
+                        .into_bytes(),
+                    ),
+                    WsysFile::Window | WsysFile::WinId => {
+                        FileView::Bytes(format!("{id}\n").into_bytes())
+                    }
+                    WsysFile::Snarf => FileView::Bytes(self.wm.snarf().to_vec()),
+                })
+            }
+            _ => Err(String::from("is a directory")),
+        }
+    }
+
+    fn read_file(&mut self, node: WsysNode, offset: i64, count: usize) -> P9Result<Vec<u8>> {
+        match self.resolve(node)? {
+            FileView::Bytes(bytes) => Ok(slice_at(&bytes, offset, count)),
+            FileView::Stream(kind, id) => Ok(match kind {
+                StreamKind::Cons => self.wm.console_read(id, count),
+                StreamKind::Mouse => {
+                    self.wm.window_mut(id).map(|w| w.read_mouse(count)).unwrap_or_default()
+                }
+            }),
+        }
+    }
+
+    fn commit_staging(&mut self, fid: &Fid<WsysAux>) {
+        let Some(aux) = &fid.aux else { return };
+        let Some(node) = aux.node else { return };
+        let Some(bytes) = &aux.staging else { return };
+        if is_snarf(node) {
+            self.wm.set_snarf(bytes.clone());
+        }
+    }
+
+    fn write_node(&mut self, node: WsysNode, offset: i64, data: &[u8]) -> P9Result<u32> {
+        let written = data.len() as u32;
+        match node {
+            WsysNode::Snarf
+            | WsysNode::Alias(WsysFile::Snarf)
+            | WsysNode::WinFile(_, WsysFile::Snarf) => {
+                self.wm.set_snarf(data.to_vec());
+            }
+            WsysNode::Vdesk => {
+                let script = String::from_utf8_lossy(data);
+                self.last_effects = self.wm.execute_vdesk_script(&script)?;
+            }
+            WsysNode::Alias(_) | WsysNode::WinFile(_, _) => {
+                let (id, file) = self.target(node)?;
+                if !file.writable() {
+                    return Err(String::from("permission denied"));
+                }
+                match file {
+                    WsysFile::Cons => self.wm.console_write(id, data),
+                    WsysFile::ConsCtl => {
+                        let Some(window) = self.wm.window_mut(id) else {
+                            return Err(format!("window {id} does not exist"));
+                        };
+                        apply_consctl(window, &String::from_utf8_lossy(data))?;
+                    }
+                    WsysFile::Label => {
+                        let text = String::from_utf8_lossy(data);
+                        let label = text.trim_end_matches(['\n', '\r']);
+                        if let Some(window) = self.wm.window_mut(id) {
+                            window.label = label.to_owned();
+                            window.dirty = true;
+                        }
+                    }
+                    WsysFile::Wctl => {
+                        let text = String::from_utf8_lossy(data);
+                        let _ = offset;
+                        self.wm.execute_wctl(id, &text)?;
+                    }
+                    WsysFile::Snarf => self.wm.set_snarf(data.to_vec()),
+                    _ => return Err(String::from("permission denied")),
+                }
+            }
+            _ => return Err(String::from("is a directory")),
+        }
+        Ok(written)
+    }
+}
+
+enum FileView {
+    Bytes(Vec<u8>),
+    Stream(StreamKind, WinId),
+}
+
+enum StreamKind {
+    Cons,
+    Mouse,
+}
+
+impl FileView {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Stream(StreamKind::Cons, _) | Self::Stream(StreamKind::Mouse, _) => 0,
+        }
+    }
+}
+
+fn is_snarf(node: WsysNode) -> bool {
+    matches!(
+        node,
+        WsysNode::Snarf | WsysNode::Alias(WsysFile::Snarf) | WsysNode::WinFile(_, WsysFile::Snarf)
+    )
+}
+
+fn consctl_text(window: &Window) -> Vec<u8> {
+    let mut text = String::new();
+    text.push_str(if window.cons_raw { "rawon" } else { "rawoff" });
+    text.push(' ');
+    text.push_str(if window.cons_hold { "holdon" } else { "holdoff" });
+    text.push('\n');
+    text.into_bytes()
+}
+
+fn apply_consctl(window: &mut Window, text: &str) -> P9Result<()> {
+    for word in text.split_whitespace() {
+        match word {
+            "rawon" => window.cons_raw = true,
+            "rawoff" => window.cons_raw = false,
+            "holdon" => window.cons_hold = true,
+            "holdoff" => window.cons_hold = false,
+            other => return Err(format!("unknown consctl verb: {other}")),
+        }
+    }
+    Ok(())
+}
+
+fn slice_at(bytes: &[u8], offset: i64, count: usize) -> Vec<u8> {
+    let offset = match usize::try_from(offset) {
+        Ok(offset) => offset,
+        Err(_) => return Vec::new(),
+    };
+    if offset >= bytes.len() {
+        return Vec::new();
+    }
+    bytes[offset..(offset + count).min(bytes.len())].to_vec()
+}
+
+impl Handler for WsysFs {
+    type Aux = WsysAux;
+
+    fn name(&self) -> &str {
+        "rio"
+    }
+
+    fn attach(&mut self, fid: &mut Fid<Self::Aux>, _uname: &[u8], aname: &[u8]) -> P9Result<Qid> {
+        let aname = String::from_utf8_lossy(aname);
+        let aname = aname.trim();
+        let node = if aname.is_empty() || aname == "/" {
+            WsysNode::Root
+        } else if let Some(spec) = aname.strip_prefix("new") {
+            let spec = spec.trim();
+            let id = self.wm.alloc_window("client", spec);
+            WsysNode::WinDir(id)
+        } else if aname == "snarf" {
+            WsysNode::Snarf
+        } else if aname == "vdesk" {
+            WsysNode::Vdesk
+        } else {
+            let id: WinId = aname.parse().map_err(|_| format!("no such window: {aname}"))?;
+            if self.wm.window(id).is_none() {
+                return Err(format!("window {id} does not exist"));
+            }
+            WsysNode::WinDir(id)
+        };
+        fid.aux = Some(WsysAux { node: Some(node), staging: None, opened: false });
+        Ok(self.qid(node))
+    }
+
+    fn clone(&mut self, from: &Fid<Self::Aux>, to: &mut Fid<Self::Aux>) -> P9Result<()> {
+        if let Some(aux) = &from.aux {
+            to.aux = Some(WsysAux { node: aux.node, staging: None, opened: false });
+        }
+        Ok(())
+    }
+
+    fn walk1(&mut self, fid: &mut Fid<Self::Aux>, name: &[u8]) -> P9Result<Qid> {
+        let name = String::from_utf8_lossy(name);
+        let name = name.as_ref();
+        let current =
+            fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
+        if name == "." {
+            return Ok(self.qid(current));
+        }
+        if name == ".." {
+            let parent = match current {
+                WsysNode::WinFile(id, _) => WsysNode::WinDir(id),
+                WsysNode::WinDir(_) => WsysNode::WsysDir,
+                _ => WsysNode::Root,
+            };
+            set_node(fid, parent);
+            return Ok(self.qid(parent));
+        }
+        let next = match current {
+            WsysNode::Root => match name {
+                "snarf" => WsysNode::Snarf,
+                "snarfversion" => WsysNode::SnarfVersion,
+                "vdesk" => WsysNode::Vdesk,
+                "wsys" => WsysNode::WsysDir,
+                "cons" => WsysNode::Alias(WsysFile::Cons),
+                "consctl" => WsysNode::Alias(WsysFile::ConsCtl),
+                "label" => WsysNode::Alias(WsysFile::Label),
+                "mouse" => WsysNode::Alias(WsysFile::Mouse),
+                "window" => WsysNode::Alias(WsysFile::Window),
+                "wctl" => WsysNode::Alias(WsysFile::Wctl),
+                _ => return Err(format!("file does not exist: {name}")),
+            },
+            WsysNode::WsysDir => {
+                if name == "new" {
+                    let id = self.wm.alloc_window("client", "");
+                    WsysNode::WinDir(id)
+                } else {
+                    let id: WinId =
+                        name.parse().map_err(|_| format!("file does not exist: {name}"))?;
+                    if self.wm.window(id).is_none() {
+                        return Err(format!("window {id} does not exist"));
+                    }
+                    WsysNode::WinDir(id)
+                }
+            }
+            WsysNode::WinDir(id) => match name {
+                "cons" => WsysNode::WinFile(id, WsysFile::Cons),
+                "consctl" => WsysNode::WinFile(id, WsysFile::ConsCtl),
+                "label" => WsysNode::WinFile(id, WsysFile::Label),
+                "mouse" => WsysNode::WinFile(id, WsysFile::Mouse),
+                "snarf" => WsysNode::WinFile(id, WsysFile::Snarf),
+                "wctl" => WsysNode::WinFile(id, WsysFile::Wctl),
+                "window" => WsysNode::WinFile(id, WsysFile::Window),
+                "winid" => WsysNode::WinFile(id, WsysFile::WinId),
+                _ => return Err(format!("file does not exist: {name}")),
+            },
+            _ => return Err(String::from("not a directory")),
+        };
+        set_node(fid, next);
+        Ok(self.qid(next))
+    }
+
+    fn open(&mut self, fid: &mut Fid<Self::Aux>, mode: u8) -> P9Result<(Qid, u32)> {
+        let node =
+            fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
+        let writing = mode & 3 != r9_9p::OREAD;
+        if writing && node.is_dir() {
+            return Err(String::from("is a directory"));
+        }
+        if writing && matches!(node, WsysNode::SnarfVersion) {
+            return Err(String::from("permission denied"));
+        }
+        if writing {
+            if let WsysNode::Alias(file) = node
+                && !file.writable()
+            {
+                return Err(String::from("permission denied"));
+            }
+            if let WsysNode::WinFile(_, file) = node
+                && !file.writable()
+            {
+                return Err(String::from("permission denied"));
+            }
+        }
+        if let Some(aux) = &mut fid.aux {
+            aux.opened = true;
+            if writing && is_snarf(node) {
+                aux.staging = Some(Vec::new());
+            }
+        }
+        Ok((self.qid(node), 0))
+    }
+
+    fn read(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, buf: &mut [u8]) -> P9Result<usize> {
+        let node =
+            fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
+        let data = if node.is_dir() {
+            let mut all = Vec::new();
+            for child in self.children(node) {
+                if let Some(record) = self.stat_of(child).to_vec() {
+                    all.extend_from_slice(&record);
+                }
+            }
+            slice_at(&all, offset, buf.len())
+        } else {
+            self.read_file(node, offset, buf.len())?
+        };
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn write(&mut self, fid: &mut Fid<Self::Aux>, offset: i64, data: &[u8]) -> P9Result<u32> {
+        let node =
+            fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
+        if let Some(aux) = &mut fid.aux
+            && let Some(staging) = &mut aux.staging
+            && is_snarf(node)
+        {
+            staging.extend_from_slice(data);
+            return Ok(data.len() as u32);
+        }
+        self.write_node(node, offset, data)
+    }
+
+    fn remove(&mut self, fid: &mut Fid<Self::Aux>) -> P9Result<()> {
+        let node =
+            fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
+        match node {
+            WsysNode::WinDir(id) => {
+                if self.wm.close_window(id) {
+                    Ok(())
+                } else {
+                    Err(format!("window {id} does not exist"))
+                }
+            }
+            WsysNode::Root | WsysNode::WsysDir | WsysNode::New => {
+                Err(String::from("remove prohibited"))
+            }
+            _ => Err(String::from("remove prohibited")),
+        }
+    }
+
+    fn stat(&mut self, fid: &Fid<Self::Aux>) -> P9Result<Stat> {
+        let node =
+            fid.aux.as_ref().and_then(|aux| aux.node).ok_or_else(|| String::from("unknown fid"))?;
+        Ok(self.stat_of(node))
+    }
+
+    fn clunked(&mut self, fid: Fid<Self::Aux>) {
+        self.commit_staging(&fid);
+    }
+}
+
+fn set_node(fid: &mut Fid<WsysAux>, node: WsysNode) {
+    if let Some(aux) = &mut fid.aux {
+        aux.node = Some(node);
+    }
+}
+
+/// A [`DrawTransport`] whose bytes can be inspected after a compositor
+/// pass.  `r9-draw` takes its transport by value, so tests hold a clone.
+#[derive(Clone, Default)]
+pub struct CaptureTransport {
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl CaptureTransport {
+    /// The bytes written so far.
+    pub fn written(&self) -> Vec<u8> {
+        self.bytes.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+
+    /// Forget what was written.
+    pub fn clear(&self) {
+        if let Ok(mut bytes) = self.bytes.lock() {
+            bytes.clear();
+        }
+    }
+}
+
+impl DrawTransport for CaptureTransport {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self.bytes.lock() {
+            Ok(mut out) => {
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What a compositor pass drew.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompositorStats {
+    /// Windows in the visible list.
+    pub windows: usize,
+    /// Windows backed by an external `#G` surface.
+    pub gpu_surfaces: usize,
+    /// Windows marked dirty before the pass.
+    pub damaged: usize,
+}
+
+/// A `rio` compositor over a mockable draw transport.
+pub struct Compositor<T: DrawTransport + 'static> {
+    display: Display<T>,
+}
+
+impl<T: DrawTransport + 'static> Compositor<T> {
+    /// A compositor over `screen`.
+    pub fn new(transport: T, screen: Rectangle) -> Self {
+        Self { display: Display::new(transport, screen, RGB24) }
+    }
+
+    /// Draw the desktop and every visible window, then flush.
+    pub fn compose(&mut self, wm: &mut WindowManager) -> std::io::Result<CompositorStats> {
+        let mut stats = CompositorStats::default();
+        let screen = wm.screen();
+        self.display.resize_screen(screen);
+        self.display.fill_screen(screen, Color(DESKTOP_COLOR))?;
+
+        let visible = wm.visible_windows();
+        for id in visible {
+            let Some(window) = wm.window(id) else { continue };
+            let rect = window.rect;
+            let border = if window.current { FOCUS_BORDER } else { IDLE_BORDER };
+            let title = window.titlebar_rect();
+            let content = window.content_rect();
+            self.display.fill_screen(rect, Color(border))?;
+            self.display.fill_screen(title, Color(TITLE_COLOR))?;
+            if window.has_gpu() {
+                stats.gpu_surfaces += 1;
+                self.display.fill_screen(content, Color(0x2A2A_2AFF))?;
+            } else {
+                self.display.fill_screen(content, Color(BODY_COLOR))?;
+            }
+            if window.dirty {
+                stats.damaged += 1;
+            }
+            stats.windows += 1;
+        }
+        self.display.flush()?;
+        for window in wm.windows_mut() {
+            window.dirty = false;
+        }
+        Ok(stats)
+    }
+
+    /// The display, for callers that want to draw more.
+    pub fn display(&self) -> &Display<T> {
+        &self.display
+    }
+
+    /// Flush pending drawing.
+    pub fn flush(&self) -> std::io::Result<()> {
+        self.display.flush()
+    }
+}
+
+/// The channel a compositor writes in.
+pub const COMPOSITOR_CHANNEL: Channel = RGB24;
