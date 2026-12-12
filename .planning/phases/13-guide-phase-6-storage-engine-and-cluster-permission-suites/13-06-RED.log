@@ -107,6 +107,110 @@ test result: FAILED. 3 passed; 1 failed
 ```
 
 **(c) Skip the referenced subtract** — `plan_purge` returned the whole live
-set.  The catching test is Task 2's 4/2 purge, so this mutation is applied and
-recorded below with it, exactly as the plan predicted ("the purge test later
+set.  The catching test is Task 2's 4/2 purge, so this mutation is recorded
+there as Task 2's (a), exactly as the plan predicted ("the purge test later
 catches it").
+
+## Task 2 — purge, index removal and the TRIM runs (STOR-06)
+
+**Red (2026-12-11, tree `fac7dd02` (Task 1) + the purge tests, no `sweep` and
+no `trim` on the device seam):**
+
+```
+$ nix develop -c cargo test -p venti --test gc
+error[E0432]: unresolved import `venti::gc::SweepMode`
+  --> venti/tests/gc.rs:10:43
+   |
+10 | use venti::gc::{GcError, Referenced, Run, SweepMode, presence};
+   |                                           ^^^^^^^^^ no `SweepMode` in `gc`
+
+error[E0407]: method `trim` is not a member of trait `BlockDevice`
+   --> venti/tests/gc.rs:125:5
+    |
+125 | /     fn trim(&mut self, offset: u64, len: u64) -> Result<(), DevError> {
+126 | |         self.log.borrow_mut().push(Op::Trim { offset, len });
+    | |_____^ not a member of trait `BlockDevice`
+
+error[E0407]: method `supports_trim` is not a member of trait `BlockDevice`
+   --> venti/tests/gc.rs:131:5
+    |
+131 | /     fn supports_trim(&self) -> bool {
+132 | |         true
+    | |_____^ not a member of trait `BlockDevice`
+
+error[E0599]: no method named `sweep` found for struct `VentiStore<D, S>` in the current scope
+   --> venti/tests/gc.rs:178:10
+    |
+177 |       let report = store
+    |  _________________-
+178 | |         .sweep(&[], SweepMode::Apply, None, move |_, _| Ok(referenced.clone()))
+    | |         -^^^^^ method not found in `VentiStore<TrimDevice, BoxedStore<5>>`
+```
+
+The purge tests named the seam's next shape — the sweep modes and report, the
+callback-driven sweep and the device's `trim`/`supports_trim` — and none of it
+existed.  One test-authoring slip (three purged blocks are one contiguous run,
+not three TRIM calls) was fixed while writing the expectation and is not part
+of the red.
+
+**Green:** `nix develop -c cargo test -p venti --test gc` — 8 passed, 0
+failed.  The 4/2 difference, the index/tag effects, the merged runs (3 + 1 =
+2 calls), the arena boundary (six at the end of arena 0 and four in arena 1,
+two calls), `PlanOnly` leaving every byte identical, the unsupported TRIM
+reported and the mark abort writing nothing.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Skip the referenced subtract** — `plan_purge` returned the whole live
+set:
+
+```
+$ nix develop -c cargo test -p venti --test gc the_purge_is_presence_minus_referenced
+---- the_purge_is_presence_minus_referenced stdout ----
+thread 'the_purge_is_presence_minus_referenced' panicked at venti/tests/gc.rs:183:5:
+assertion `left == right` failed: exactly the two unreferenced blocks
+  left: 4
+ right: 2
+```
+
+**(b) Purge the referenced set instead of the difference** — `plan_purge`
+returned `referenced \ presence`, so the two referenced blocks were freed and
+the two unreferenced ones kept:
+
+```
+---- the_purge_is_presence_minus_referenced stdout ----
+thread 'the_purge_is_presence_minus_referenced' panicked at venti/tests/gc.rs:186:5:
+assertion `left == right` failed
+  left: [1, 3]
+ right: [0, 2]
+```
+
+**(c) Compute runs across arenas** — `presence` stopped clipping an arena to
+`1 << arena_shift`, so arena 0 measured into arena 1 and its run of 250..259
+was one range:
+
+```
+---- a_run_never_crosses_an_arena_boundary stdout ----
+thread 'a_run_never_crosses_an_arena_boundary' panicked at venti/tests/gc.rs:250:10:
+the sweep runs: Venti(Corrupt("purged block"))
+```
+
+**(d) Skip the index remove** — the tag was cleared but its score stayed in
+the index, so a later `get` no longer answered `NotFound`:
+
+```
+---- the_purge_is_presence_minus_referenced stdout ----
+thread 'the_purge_is_presence_minus_referenced' panicked at venti/tests/gc.rs:200:5:
+assertion `left == right` failed: a purged score is gone
+  left: Err(Corrupt("tag names another score"))
+ right: Err(NotFound)
+```
+
+**(e) Trim before clearing the tags** — the TRIM loop ran before the slab
+clears; the operation log shows the trim first:
+
+```
+---- the_purge_is_presence_minus_referenced stdout ----
+thread 'the_purge_is_presence_minus_referenced' panicked at venti/tests/gc.rs:209:9:
+block 0 is cleared before its trim
+```

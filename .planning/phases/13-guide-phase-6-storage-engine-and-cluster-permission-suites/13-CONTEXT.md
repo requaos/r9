@@ -340,6 +340,38 @@ Read in `main` at `d5ebd72`:
   image that carries the crate must stage the file; 13-08/13-09 carry the
   image half.  Reproducing the upstream NOTICE is a separate owner's word,
   never a silent reconstruction.
+- **D-24 (2026-12-11, taken in plan 13-06): per-arena sets.**  `ArenaPresence`
+  and the mark's `Referenced` are one `RoaringBitmap` per arena over
+  arena-local block numbers, keyed by a `BTreeMap`; `PurgeSet = presence \
+  referenced` is computed per arena, and a run never crosses an arena
+  boundary.  The shape is forced: a 300 TiB store is ~5.0 billion blocks, past
+  `ds::roaring`'s `u32` key, while a 1 TiB arena is 2^24 blocks.  One arena is
+  in memory at a time; `ArenaPresence::blocks` is the arena's capacity and the
+  occupancy denominator, while presence scans only blocks below `next_block`,
+  in 64-slab / 64 KiB chunks.  A block with a non-zero `blake3_tag` is live,
+  and a tag that does not decode keeps its block live — an unreadable tag must
+  never make a purge.  A super-block holds up to 16 tags; the purge is at
+  super-block granularity, so one referenced tag keeps the block and its other
+  tags.  `format::format_with_arena_shift` is the tests' small-arena knob
+  (shift 8), never a production default.  The cost is stated: presence reads
+  `next_block` tag slabs store-wide, not one arena's whole tag region.
+- **D-25 (2026-12-11, taken in plan 13-06): mark or nothing.**  A sweep
+  measures presence, then marks every surviving root to completion, and a
+  missing or unreadable root or pointer child, a pointer block that is not
+  64 KiB, and a directory that does not parse all return `MarkIncomplete`
+  before the first tag clear or trim: a GC that cannot see everything purges
+  nothing.  The mark is the caller's, passed to `VentiStore::sweep` as its
+  final callback, because the directory walk needs Fossil's `dir` parser and
+  `venti` must not depend on `fossil`; `fossil::gc::mark` is that callback and
+  `surviving_roots()` is its input.  The visited set is `Referenced` itself,
+  so a block shared by two roots is visited once, and a parsed-root list stops
+  a corrupt record naming its own root from recursing for ever.  Fossil never
+  writes `BlockType::Dir` — a directory is a file of records, tagged
+  `Data`/`Pointer` like any file (D-14/D-15) — so the kind comes from the
+  caller: the roots are directories and a record's `kind` names its child.
+  The `Dir` tag byte stays reserved.  `sweep(roots, mode, policy, mark)`
+  therefore has one more argument than the plan's sketch; its roots, mode and
+  policy are the plan's.
 
 
 ## The donor

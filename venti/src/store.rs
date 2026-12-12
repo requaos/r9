@@ -20,10 +20,14 @@ use alloc::vec::Vec;
 use ds::tpht::store::TphtStore;
 
 use crate::VentiError;
-use crate::blockdev::BlockDevice;
-use crate::compress::{CompressError, CompressLevel, Compressor, NoCompressor};
+use crate::blockdev::{BlockDevice, DevError};
+use crate::compress::{
+    CompressError, CompressLevel, Compressor, ConsolidationPolicy, NoCompressor,
+};
 use crate::format::{self, Geometry, Header};
-use crate::gc::block_of;
+use crate::gc::{
+    GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of, plan_purge, presence,
+};
 use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS, plan_index};
 use crate::score::{Score, score_of};
 use crate::tag::{
@@ -482,6 +486,117 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         self.dev.write_at(entry_offset, &zeros)?;
         self.dev.flush()?;
         Ok(true)
+    }
+
+    /// Run one mark-and-sweep pass: measure every arena the store has
+    /// started, mark the surviving roots through `mark`, and in `Apply` purge
+    /// `presence \ referenced` and trim each contiguous run.
+    ///
+    /// An incomplete mark (`MarkIncomplete`) returns before a single tag is
+    /// cleared; `PlanOnly` returns the same plans with no write at all.  The
+    /// mark is the caller's because only Fossil knows its block types and its
+    /// directory format (D-25).
+    pub fn sweep<F>(
+        &mut self,
+        roots: &[Score],
+        mode: SweepMode,
+        _policy: Option<ConsolidationPolicy>,
+        mark: F,
+    ) -> Result<SweepReport, GcError>
+    where
+        F: FnOnce(&VentiStore<D, S>, &[Score]) -> Result<Referenced, GcError>,
+    {
+        let mut report = SweepReport::default();
+        let mut presences = Vec::new();
+        for arena in 0..self.touched_arenas() {
+            let measured = presence(&*self, arena)?;
+            report.arenas += 1;
+            report.presence_blocks += measured.live.len();
+            presences.push(measured);
+        }
+        let referenced = mark(&*self, roots)?;
+        report.referenced_blocks = referenced.blocks();
+        let mut plans = Vec::with_capacity(presences.len());
+        for measured in &presences {
+            let plan = plan_purge(measured, &referenced);
+            report.purged_blocks += plan.blocks.len();
+            report.runs += plan.runs.len() as u64;
+            plans.push(plan);
+        }
+        if mode == SweepMode::Apply {
+            for plan in &plans {
+                let (calls, bytes, unsupported) = self.apply_plan(plan)?;
+                report.trim_calls += calls;
+                report.trim_bytes += bytes;
+                report.trim_unsupported += unsupported;
+            }
+        }
+        report.plans = plans;
+        Ok(report)
+    }
+
+    /// The arenas the store has opened a super-block in.
+    fn touched_arenas(&self) -> u64 {
+        match self.header.next_block {
+            0 => 0,
+            next => self.geometry.arena_of(next - 1) + 1,
+        }
+    }
+
+    /// Clear one arena's purge: every tag in every purged block, its score out
+    /// of the index, then one TRIM per contiguous run.  Every purged tag is
+    /// decoded before the first clear, so a corrupt tag leaves the arena
+    /// untouched (T-13-16).
+    fn apply_plan(&mut self, plan: &PurgePlan) -> Result<(u64, u64, u64), GcError> {
+        let geometry = self.geometry;
+        let mut blocks = Vec::with_capacity(plan.blocks.len() as usize);
+        for local in plan.blocks.iter() {
+            let block = block_of(&geometry, plan.arena, local)
+                .ok_or(VentiError::Corrupt("purged block"))?;
+            self.tags_in_block(block)?;
+            blocks.push(block);
+        }
+        for block in blocks {
+            let at = geometry.tag_addr(block, 0).ok_or(VentiError::Corrupt("tag region"))?;
+            let mut slab = [0u8; TAG_SLAB_SIZE];
+            self.dev.read_at(at, &mut slab)?;
+            {
+                let mut table = TagTable::new(&mut slab)?;
+                for slot in 0..TAGS_PER_SLAB as u8 {
+                    if table.is_empty(slot)? {
+                        continue;
+                    }
+                    let tag = table.entry(slot)?;
+                    if tag.blake3_tag != [0u8; 32] {
+                        self.index.remove(&tag.blake3_tag);
+                    }
+                    table.clear(slot)?;
+                }
+            }
+            self.dev.write_at(at, &slab)?;
+            self.dev.flush()?;
+        }
+        let mut calls = 0u64;
+        let mut bytes = 0u64;
+        let mut unsupported = 0u64;
+        for run in &plan.runs {
+            let block = block_of(&geometry, plan.arena, run.first)
+                .ok_or(VentiError::Corrupt("trim run"))?;
+            let offset = geometry
+                .arena_start
+                .checked_add(
+                    block.checked_mul(BLOCK_SIZE as u64).ok_or(VentiError::Corrupt("trim run"))?,
+                )
+                .ok_or(VentiError::Corrupt("trim run"))?;
+            let len = u64::from(run.len) * BLOCK_SIZE as u64;
+            calls += 1;
+            match self.dev.trim(offset, len) {
+                Ok(()) => bytes += len,
+                Err(DevError::Unsupported) => unsupported += 1,
+                Err(error) => return Err(GcError::Venti(VentiError::Device(error))),
+            }
+        }
+        Ok((calls, bytes, unsupported))
     }
 
     /// Store Fossil's filesystem root in the header.

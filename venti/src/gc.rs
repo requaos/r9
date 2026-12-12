@@ -197,6 +197,42 @@ impl PartialEq for PurgePlan {
 
 impl Eq for PurgePlan {}
 
+/// What a sweep does: compute the plans, or purge and trim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepMode {
+    /// Read-only: the plans and their numbers, with no write and no trim.
+    PlanOnly,
+    /// Clear the purged tags and index entries, then trim each run.
+    Apply,
+}
+
+/// One sweep's numbers and the plans it computed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// The arenas the presence pass measured.
+    pub arenas: u64,
+    /// The live blocks those arenas hold.
+    pub presence_blocks: u64,
+    /// The distinct blocks the mark referenced.
+    pub referenced_blocks: u64,
+    /// The blocks the plans purge.
+    pub purged_blocks: u64,
+    /// The contiguous runs across every plan.
+    pub runs: u64,
+    /// The TRIM calls issued.
+    pub trim_calls: u64,
+    /// The bytes the device discarded.
+    pub trim_bytes: u64,
+    /// The TRIM calls a device answered `Unsupported`.
+    pub trim_unsupported: u64,
+    /// The live blocks consolidation planned to re-encode.
+    pub consolidation_planned: u64,
+    /// The blocks consolidation re-encoded; zero under no codec.
+    pub reencoded_blocks: u64,
+    /// The per-arena purge plans, in arena order.
+    pub plans: Vec<PurgePlan>,
+}
+
 /// Measure `arena`: read its tag slabs in 64 KiB chunks and record every
 /// block whose slab holds a non-zero score.
 pub fn presence<D: BlockDevice, S: TphtStore<WORDS>>(

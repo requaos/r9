@@ -26,6 +26,19 @@ pub trait BlockDevice {
 
     /// The device's size in bytes.
     fn size(&self) -> u64;
+
+    /// Ask the device to discard `len` bytes at `offset`; the region need not
+    /// read as zeros afterwards (NVMe Dataset Management / TRIM).  A device
+    /// without DISCARD answers [`DevError::Unsupported`], which a sweep
+    /// reports rather than treating as a failure (13-06).
+    fn trim(&mut self, _offset: u64, _len: u64) -> Result<(), DevError> {
+        Err(DevError::Unsupported)
+    }
+
+    /// Whether [`BlockDevice::trim`] can discard; `false` by default.
+    fn supports_trim(&self) -> bool {
+        false
+    }
 }
 
 /// What a device can refuse.
