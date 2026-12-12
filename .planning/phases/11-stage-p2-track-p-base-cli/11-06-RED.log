@@ -1,0 +1,182 @@
+== 11-06 RED — Task 1: the mount host pins before the core ==
+== 2026-12-12T08:49:48Z — nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/mount/Cargo.toml
+r9 devshell: rustc 1.95.0-nightly (842bd5be2 2026-01-29)
+QEMU emulator version 11.1.2
+apps: nix run .#build | nix run .#boot-virt | nix run .#default
+harvey supply: R9_HARVEY_DIR_ARM64=/nix/store/xv59xxmjf9d0q4lqfgiiv7p58x98l9cy-harvey-tree-arm64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_DIR_AMD64=/nix/store/24n9809l3fbciw0pv2iy72214bxkwzh3-harvey-tree-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_AMD64=/nix/store/bkikd62y4gg76aq512vmakjd15q0hisd-harvey-reference-amd64-0 (lazy; realised on first use)
+harvey supply: R9_HARVEY_REFERENCE_ARM64=/nix/store/9v12xrgr6kflf5skgc1dcxjfmjjqqsix-harvey-reference-arm64-0 (lazy; realised on first use)
+     Locking 1 package to latest Rust 1.95.0-nightly compatible version
+   Compiling r9-cmdlib v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/cmdlib)
+   Compiling mount v0.1.0 (/Users/neilskinner/.local/share/opencode/worktree/43c59c/phase-11-base-cli/sys/src/libstd_r9/examples/mount)
+warning: unused import: `r9_cmdlib::OsArgParser`
+  --> src/lib.rs:36:5
+   |
+36 | use r9_cmdlib::OsArgParser;
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `usage` is never used
+   --> src/lib.rs:117:4
+    |
+117 | fn usage<E: Write>(err: &mut E) -> Status {
+    |    ^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `names` is never used
+   --> src/lib.rs:124:4
+    |
+124 | fn names<E: Write>(err: &mut E, prefix: &[u8], name: &OsStr, why: &str) {
+    |    ^^^^^
+
+warning: `mount` (lib test) generated 3 warnings (run `cargo fix --lib -p mount --tests` to apply 1 suggestion)
+    Finished `test` profile [optimized] target(s) in 1.14s
+     Running unittests src/lib.rs (sys/src/libstd_r9/examples/mount/target/debug/deps/mount-288055cc894120e5)
+
+running 18 tests
+test tests::a_mount_failure_names_the_directory_and_exits_mount ... FAILED
+test tests::an_open_failure_names_the_service_and_exits_open ... FAILED
+test tests::after_and_before_together_are_the_usage ... FAILED
+test tests::clustered_letters_are_every_letter ... FAILED
+test tests::names_and_spec_are_bytes_not_utf8 ... FAILED
+test tests::other_arities_are_the_usage ... FAILED
+test tests::an_unknown_letter_is_the_usage ... FAILED
+test tests::every_option_is_its_flag ... FAILED
+test tests::quiet_silences_a_mount_failure ... FAILED
+test tests::quiet_silences_an_open_failure ... FAILED
+test tests::k_takes_a_value_from_its_argument_or_the_next ... FAILED
+test tests::quiet_silences_the_auth_refusal ... FAILED
+test tests::success_is_silent_and_empty ... FAILED
+test tests::the_cache_flag_reaches_the_mount ... FAILED
+test tests::the_auth_refusal_is_one_line_with_the_kernels_words ... FAILED
+test tests::the_usage_line_is_the_donors ... FAILED
+test tests::two_operands_mean_an_empty_spec_and_three_the_third ... FAILED
+test tests::the_key_value_never_appears_in_any_output ... FAILED
+
+failures:
+
+---- tests::a_mount_failure_names_the_directory_and_exits_mount stdout ----
+
+thread 'tests::a_mount_failure_names_the_directory_and_exits_mount' (100127803) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::an_open_failure_names_the_service_and_exits_open stdout ----
+
+thread 'tests::an_open_failure_names_the_service_and_exits_open' (100127805) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::after_and_before_together_are_the_usage stdout ----
+
+thread 'tests::after_and_before_together_are_the_usage' (100127804) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::clustered_letters_are_every_letter stdout ----
+
+thread 'tests::clustered_letters_are_every_letter' (100127807) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::names_and_spec_are_bytes_not_utf8 stdout ----
+
+thread 'tests::names_and_spec_are_bytes_not_utf8' (100127810) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::other_arities_are_the_usage stdout ----
+
+thread 'tests::other_arities_are_the_usage' (100127811) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::an_unknown_letter_is_the_usage stdout ----
+
+thread 'tests::an_unknown_letter_is_the_usage' (100127806) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::every_option_is_its_flag stdout ----
+
+thread 'tests::every_option_is_its_flag' (100127808) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::quiet_silences_a_mount_failure stdout ----
+
+thread 'tests::quiet_silences_a_mount_failure' (100127812) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::quiet_silences_an_open_failure stdout ----
+
+thread 'tests::quiet_silences_an_open_failure' (100127813) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::k_takes_a_value_from_its_argument_or_the_next stdout ----
+
+thread 'tests::k_takes_a_value_from_its_argument_or_the_next' (100127809) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::quiet_silences_the_auth_refusal stdout ----
+
+thread 'tests::quiet_silences_the_auth_refusal' (100127814) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::success_is_silent_and_empty stdout ----
+
+thread 'tests::success_is_silent_and_empty' (100127815) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::the_cache_flag_reaches_the_mount stdout ----
+
+thread 'tests::the_cache_flag_reaches_the_mount' (100127817) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::the_auth_refusal_is_one_line_with_the_kernels_words stdout ----
+
+thread 'tests::the_auth_refusal_is_one_line_with_the_kernels_words' (100127816) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::the_usage_line_is_the_donors stdout ----
+
+thread 'tests::the_usage_line_is_the_donors' (100127819) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::two_operands_mean_an_empty_spec_and_three_the_third stdout ----
+
+thread 'tests::two_operands_mean_an_empty_spec_and_three_the_third' (100127820) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+---- tests::the_key_value_never_appears_in_any_output stdout ----
+
+thread 'tests::the_key_value_never_appears_in_any_output' (100127818) panicked at src/lib.rs:136:5:
+not implemented: the core is written after its pins fail (11-06 RED)
+
+
+failures:
+    tests::a_mount_failure_names_the_directory_and_exits_mount
+    tests::after_and_before_together_are_the_usage
+    tests::an_open_failure_names_the_service_and_exits_open
+    tests::an_unknown_letter_is_the_usage
+    tests::clustered_letters_are_every_letter
+    tests::every_option_is_its_flag
+    tests::k_takes_a_value_from_its_argument_or_the_next
+    tests::names_and_spec_are_bytes_not_utf8
+    tests::other_arities_are_the_usage
+    tests::quiet_silences_a_mount_failure
+    tests::quiet_silences_an_open_failure
+    tests::quiet_silences_the_auth_refusal
+    tests::success_is_silent_and_empty
+    tests::the_auth_refusal_is_one_line_with_the_kernels_words
+    tests::the_cache_flag_reaches_the_mount
+    tests::the_key_value_never_appears_in_any_output
+    tests::the_usage_line_is_the_donors
+    tests::two_operands_mean_an_empty_spec_and_three_the_third
+
+test result: FAILED. 0 passed; 18 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+== exit status: 101
+
+== 11-06 RED — Task 1: the source baseline at HEAD (bf0a875a) ==
+== grep -c 'auth fd unsupported this era (D-02)' sys/src/libstd_r9/examples/mount/src/lib.rs at HEAD:
+   0 (the mount crate does not exist at HEAD)
+== grep -c '"mount"' xtask/src/testuser.rs at HEAD:
+   0

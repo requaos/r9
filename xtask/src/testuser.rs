@@ -54,6 +54,11 @@ pub const LS: &str = "ls";
 /// `std::os::r9::exit`, so `USER_SHELLS` does not build it for the host.
 pub const BIND: &str = "bind";
 
+/// The fifth leaf (plan 11-06): its shell answers the core's mount trait
+/// with `std::os::r9::mount` and exits through `std::os::r9::exit`, so
+/// `USER_SHELLS` does not build it for the host.
+pub const MOUNT: &str = "mount";
+
 /// The crates whose pure core the leg tests, one command each.
 pub const USER_CORES: &[&str] = &[
     "cmdlib",
@@ -63,6 +68,7 @@ pub const USER_CORES: &[&str] = &[
     ECHO,
     LS,
     BIND,
+    MOUNT,
     "r9-9p",
     "factotum",
     "domctl",
@@ -398,7 +404,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO, LS, BIND].contains(core),
+                    ["cmdlib", "r9-9p", "factotum"].contains(core) || [CAT, ECHO, LS, BIND, MOUNT].contains(core),
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
@@ -419,6 +425,7 @@ mod tests {
                 ECHO,
                 LS,
                 BIND,
+                MOUNT,
                 "r9-9p",
                 "factotum",
                 "domctl",
