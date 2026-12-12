@@ -212,7 +212,7 @@ impl Tokenizer {
             byte_ranks: BTreeMap::new(),
             word_tokens,
             max_word_bytes: 4,
-            mode: Mode::LongestMatch,
+            mode: Mode::ByteBpe,
             bos: None,
             eos: None,
             unk: None,

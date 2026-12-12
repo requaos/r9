@@ -270,6 +270,17 @@ fn byte_level_bpe_merges_by_declared_rank() {
 }
 
 #[test]
+fn byte_level_demo_round_trips_utf8() {
+    let tokenizer = Tokenizer::byte_level_demo();
+    for text in ["hello", "héllo", "日本語", "line\nspace tab\t"] {
+        let ids = tokenizer.encode(text, false);
+        assert!(!ids.is_empty());
+        assert_eq!(tokenizer.decode(&ids), text);
+        assert_eq!(tokenizer.decode_bytes(&ids), text.as_bytes());
+    }
+}
+
+#[test]
 fn typed_arrays_decode_element_by_element() {
     let value = MetaValue::Array(MetaArray {
         elem_type: 10,
