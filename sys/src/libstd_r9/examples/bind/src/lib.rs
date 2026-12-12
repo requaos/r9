@@ -30,8 +30,8 @@ use std::io::Write;
 
 use r9_cmdlib::OsArgParser;
 
-/// The donor's usage line, to the byte: `fprint(2, "usage: bind [-q]
-/// [-b|-a|-c|-bc|-ac] new old\n")`.
+/// The donor's usage line, to the byte: what `bind.c`'s `usage()` prints
+/// on the error stream before `exits("usage")`.
 pub const USAGE: &str = "usage: bind [-q] [-b|-a|-c|-bc|-ac] new old\n";
 
 /// The bind flags of the command line, before the kernel's `MountFlags`:
@@ -103,7 +103,44 @@ fn names<E: Write>(err: &mut E, prefix: &[u8], name: &OsStr, why: &str) {
 /// from `ARGBEGIN`, the two operands through `sys`, and the donor's
 /// status — which the shell exits with.
 pub fn run<S: Sys, E: Write>(args: &[OsString], sys: &mut S, err: &mut E) -> Status {
-    unimplemented!("the core is written after its pins fail (11-05 RED)")
+    let mut flags = Flags::default();
+    let mut quiet = false;
+    let mut parser = OsArgParser::new(args);
+    while let Some(letter) = parser.next_flag() {
+        match letter {
+            b'a' => flags.after = true,
+            b'b' => flags.before = true,
+            b'c' => flags.create = true,
+            b'q' => quiet = true,
+            _ => return usage(err),
+        }
+    }
+    let operands = parser.operands();
+    if operands.len() != 2 || (flags.after && flags.before) {
+        return usage(err);
+    }
+    let (new, old) = (&operands[0], &operands[1]);
+    let Err(why) = sys.bind(new, old, flags) else {
+        return Status::Ok;
+    };
+    // The donor's `if(qflag) exits(0)`: a failed bind is a quiet success.
+    if quiet {
+        return Status::Ok;
+    }
+    if !sys.exists(new) {
+        names(err, b"bind: ", new, &why);
+    } else if !sys.exists(old) {
+        names(err, b"bind: ", old, &why);
+    } else {
+        let _ = err.write_all(b"bind ");
+        let _ = err.write_all(new.as_encoded_bytes());
+        let _ = err.write_all(b" ");
+        let _ = err.write_all(old.as_encoded_bytes());
+        let _ = err.write_all(b": ");
+        let _ = err.write_all(why.as_bytes());
+        let _ = err.write_all(b"\n");
+    }
+    Status::Bind
 }
 
 #[cfg(test)]
@@ -191,21 +228,33 @@ mod tests {
         assert_eq!(run(&["-bc", "#c", "/dev"], &mut sys).0, Status::Ok);
         assert_eq!(
             sys.bound,
-            [(b"#c".to_vec(), b"/dev".to_vec(), Flags { before: true, create: true, after: false })]
+            [(
+                b"#c".to_vec(),
+                b"/dev".to_vec(),
+                Flags { before: true, create: true, after: false }
+            )]
         );
 
         let mut sys = succeeding();
         assert_eq!(run(&["-ac", "#e", "/dev"], &mut sys).0, Status::Ok);
         assert_eq!(
             sys.bound,
-            [(b"#e".to_vec(), b"/dev".to_vec(), Flags { after: true, create: true, before: false })]
+            [(
+                b"#e".to_vec(),
+                b"/dev".to_vec(),
+                Flags { after: true, create: true, before: false }
+            )]
         );
 
         let mut sys = succeeding();
         assert_eq!(run(&["-qbc", "#c", "/dev"], &mut sys).0, Status::Ok);
         assert_eq!(
             sys.bound,
-            [(b"#c".to_vec(), b"/dev".to_vec(), Flags { before: true, create: true, after: false })]
+            [(
+                b"#c".to_vec(),
+                b"/dev".to_vec(),
+                Flags { before: true, create: true, after: false }
+            )]
         );
     }
 
@@ -278,11 +327,8 @@ mod tests {
     /// With `new` there and `old` not, the wording names `old`.
     #[test]
     fn a_missing_old_is_named_second() {
-        let mut sys = Mock {
-            refusal: Some("'/vault' does not exist"),
-            here: vec!["#e"],
-            bound: Vec::new(),
-        };
+        let mut sys =
+            Mock { refusal: Some("'/vault' does not exist"), here: vec!["#e"], bound: Vec::new() };
         let (status, said) = run(&["#e", "/vault"], &mut sys);
         assert_eq!(status, Status::Bind);
         assert_eq!(said, "bind: /vault: '/vault' does not exist\n");
@@ -340,11 +386,8 @@ mod tests {
         assert_eq!(status, Status::Ok);
         assert_eq!(sys.bound, [(b"/n\xffw".to_vec(), b"/d\xfev".to_vec(), Flags::default())]);
 
-        let mut sys = Mock {
-            refusal: Some("does not exist"),
-            here: vec!["/dev"],
-            bound: Vec::new(),
-        };
+        let mut sys =
+            Mock { refusal: Some("does not exist"), here: vec!["/dev"], bound: Vec::new() };
         let mut err = Vec::new();
         let status = super::run(&[new, old], &mut sys, &mut err);
         assert_eq!(status, Status::Bind);
