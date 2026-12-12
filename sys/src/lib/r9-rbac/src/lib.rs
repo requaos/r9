@@ -40,6 +40,8 @@ pub const USER_OVERRIDE_REC_LEN: usize = 8;
 pub const FEDERATED_UID_HIGH_BIT: u32 = 0x8000_0000;
 /// The anonymous principal UID.
 pub const ANON_UID: u32 = 0xFFFF_FFFF;
+/// The reserved synthetic role carrying Tier-0 anonymous scope grants.
+pub const ANON_ROLE_ID: u16 = 0xFFFF;
 
 /// The header signature domain separator.
 pub const RBAC_HEADER_SIG_DOMAIN: &[u8] = b"r9 rbac hdr sig";
@@ -355,7 +357,7 @@ impl DecodedPolicy {
             ANON_UID,
             0,
             self.header.anon_perm_ceiling,
-            Vec::new(),
+            alloc::vec![ANON_ROLE_ID],
             Vec::new(),
         )
     }
@@ -1338,6 +1340,12 @@ mod tests {
                 allow: PermMask::EMPTY,
                 guard_deny: PermMask::WRITE.union(PermMask::LEASE_WRITE),
             },
+            ScopeRuleEntry {
+                scope_id: 1,
+                role_id: ANON_ROLE_ID,
+                allow: PermMask::READ.union(PermMask::WRITE),
+                guard_deny: PermMask::EMPTY,
+            },
         ];
         tables.providers[0].allowed_perm_ceiling =
             PermMask::WALK.union(PermMask::READ).union(PermMask::STAT);
@@ -1357,6 +1365,11 @@ mod tests {
         assert!(perm.contains(PermMask::READ));
         assert!(!perm.contains(PermMask::WRITE));
         assert!(!perm.contains(PermMask::STAT)); // ceiling strips it
+
+        let anon = policy.resolve_anonymous();
+        let anon_perm = anon.evaluate_scope(&idx, 1);
+        assert!(anon_perm.contains(PermMask::READ));
+        assert!(!anon_perm.contains(PermMask::WRITE));
 
         let mut handle = HandlePermit::new(1, PermMask::READ, 7);
         assert_eq!(handle.check(&ctx, &idx, 7), HandleCheck::Current);

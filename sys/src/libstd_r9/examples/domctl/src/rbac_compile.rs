@@ -9,8 +9,8 @@ use std::fmt;
 use crypto::cert::hash_auth_domain;
 use crypto::mac::Blake3;
 use r9_rbac::{
-    ANON_UID, ClaimMapRecord, FEDERATED_UID_HIGH_BIT, PermMask, PrincipalRecord, ProviderRecord,
-    ScopeMode, ScopeRecord, ScopeRuleEntry, UserScopeOverride,
+    ANON_ROLE_ID, ANON_UID, ClaimMapRecord, FEDERATED_UID_HIGH_BIT, PermMask, PrincipalRecord,
+    ProviderRecord, ScopeMode, ScopeRecord, ScopeRuleEntry, UserScopeOverride,
 };
 use rnix::ast::{self, HasEntry};
 use rowan::ast::AstNode;
@@ -119,6 +119,7 @@ pub struct PrincipalOverrideSpec {
 #[derive(Clone, Debug)]
 pub struct ParsedRbacConfig {
     pub groups64: BTreeMap<String, u8>,
+    pub anonymous_enable: bool,
     pub anon_perm_ceiling: PermMask,
     pub anon_acls: BTreeMap<String, ScopeDeltaSpec>,
     pub roles: BTreeMap<String, RoleSpec>,
@@ -453,6 +454,39 @@ pub fn compile_parsed_config(
         }
     }
 
+    let mut anon_deltas: BTreeMap<u16, &ScopeDeltaSpec> = BTreeMap::new();
+    for (path, delta) in &cfg.anon_acls {
+        anon_deltas.insert(scope_id_by_path[normalize_scope_path(path).as_str()], delta);
+    }
+    if cfg.anonymous_enable {
+        for &(scope_id, parent_scope) in &scope_topo {
+            let delta = anon_deltas.get(&scope_id).copied();
+            let replace_parent = delta.is_some_and(|d| d.replace_parent_scope);
+            let (ancestor_scope_allow, ancestor_scope_guard) = match parent_scope {
+                Some(parent) if !replace_parent => matrix
+                    .get(&(parent, ANON_ROLE_ID))
+                    .copied()
+                    .unwrap_or((PermMask::EMPTY, PermMask::EMPTY)),
+                Some(parent) => {
+                    let (_, guard) = matrix
+                        .get(&(parent, ANON_ROLE_ID))
+                        .copied()
+                        .unwrap_or((PermMask::EMPTY, PermMask::EMPTY));
+                    (PermMask::EMPTY, guard)
+                }
+                None => (PermMask::EMPTY, PermMask::EMPTY),
+            };
+            let grant = delta.map_or(PermMask::EMPTY, |d| d.grant);
+            let narrow = delta.map_or(PermMask::EMPTY, |d| d.narrow);
+            let guard = delta.map_or(PermMask::EMPTY, |d| d.guard_deny);
+            let effective_allow = ancestor_scope_allow.difference(narrow).union(grant);
+            let effective_guard = ancestor_scope_guard.union(guard);
+            if !effective_allow.is_empty() || !effective_guard.is_empty() {
+                matrix.insert((scope_id, ANON_ROLE_ID), (effective_allow, effective_guard));
+            }
+        }
+    }
+
     for overrides in cfg.principal_overrides.values() {
         for raw_path in overrides.acls.keys() {
             let scope_id = scope_id_by_path[normalize_scope_path(raw_path).as_str()];
@@ -695,7 +729,11 @@ pub fn compile_parsed_config(
     Ok(CompiledPolicyIr {
         domain_name: domain_name.to_owned(),
         domain_hash,
-        anon_perm_ceiling: cfg.anon_perm_ceiling,
+        anon_perm_ceiling: if cfg.anonymous_enable {
+            cfg.anon_perm_ceiling
+        } else {
+            PermMask::EMPTY
+        },
         role_names,
         providers,
         claim_maps,
@@ -825,6 +863,7 @@ pub fn extract_rbac_config_from_nix(nix_src: &str) -> Result<ParsedRbacConfig, C
 
     let mut cfg = ParsedRbacConfig {
         groups64: BTreeMap::new(),
+        anonymous_enable: true,
         anon_perm_ceiling: PermMask::WALK.union(PermMask::READ).union(PermMask::STAT),
         anon_acls: BTreeMap::new(),
         roles: BTreeMap::new(),
@@ -929,6 +968,9 @@ fn visit_attrset_prefix(
                 if let ast::Expr::AttrSet(subset) = value {
                     visit_attrset_prefix(&subset, &full, cfg)?;
                 }
+            }
+            ["mesh", "rbac", "anonymous", "enable"] => {
+                cfg.anonymous_enable = extract_bool(&value).unwrap_or(true);
             }
             ["mesh", "rbac", "anonymous", "permCeiling"] => {
                 cfg.anon_perm_ceiling = extract_perm_list(&value)?;
@@ -1352,6 +1394,35 @@ mod tests {
 
         let fed = ir.principals.iter().find(|principal| principal.provider_slot == 1).unwrap();
         assert_ne!(fed.mapped_local_uid & FEDERATED_UID_HIGH_BIT, 0);
+    }
+
+    #[test]
+    fn folds_anonymous_tier_zero_grants_under_their_ceiling() {
+        let nix = r#"
+        { mesh.rbac = {
+            anonymous = {
+              enable = true;
+              permCeiling = [ "walk" "read" "stat" ];
+              acls."/n/fossil/public" = {
+                grant = [ "walk" "read" "write" ];
+              };
+            };
+        }; }
+        "#;
+        let ir = compile_nix_to_ir("acme.r9", nix, None).unwrap();
+        let snap = crate::rbac_wire::DecodedPolicySnapshot::from_ir(&ir);
+        let policy = snap.to_decoded_policy();
+        let index = r9_rbac::PolicyScopeIndex::new(&policy);
+        let anonymous = policy.resolve_anonymous();
+        let public = scope_id(&ir, "/n/fossil/public");
+        let perm = anonymous.evaluate_scope(&index, public);
+        assert!(perm.contains(PermMask::READ));
+        assert!(!perm.contains(PermMask::WRITE));
+    }
+
+    fn scope_id(ir: &CompiledPolicyIr, path: &str) -> u16 {
+        let wanted = normalize_scope_path(path);
+        ir.scopes.iter().find(|scope| scope.canon_path == wanted).unwrap().scope_id
     }
 
     #[test]
