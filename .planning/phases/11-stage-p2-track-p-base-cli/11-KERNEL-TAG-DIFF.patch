@@ -1,0 +1,107 @@
+diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
+index c979d81d..90f7ab2a 100644
+--- a/port/src/devmnt.rs
++++ b/port/src/devmnt.rs
+@@ -134,6 +134,13 @@ const RLEASE_ACK: u8 = 135;
+ /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
+ pub const NOTAG: u16 = 0xFFFF;
+ pub const NOFID: u32 = 0xFFFF_FFFF;
++/// The top of the client tag space.  The December-2026 wire partitions
++/// the tags — client `0x0001..=CLIENT_TAG_MAX`, server callbacks
++/// `0x8000..=0xFFFE`, `NOTAG = 0xFFFF`
++/// (.planning/phases/06-…/06-03-SUMMARY.md; 06-06's callback demux).
++/// A client tag at `0x8000` would be queued by `Mnt::route` as a
++/// callback and its RPC would wait forever, so the allocator wraps here.
++pub const CLIENT_TAG_MAX: u16 = 0x7FFF;
+ /// fcall.h IOHDRSZ — the Twrite/Rread header room margin.
+ pub const IOHDRSZ: u32 = 24;
+ /// fcall.h MAXWELEM.
+@@ -431,9 +438,11 @@ impl MntSlot {
+ }
+ 
+ /// The fid/tag allocator state (donor mntchan/alloctag): fids from 1
+-/// up (never NOFID, never reused this era); tags from 1 up (never 0,
+-/// never NOTAG — devmnt.c's mntreset exclusions).  Leaf-locked — far
+-/// briefer than the old whole-rpc busy flag.
++/// up (never NOFID, never reused this era); tags from 1 through
++/// CLIENT_TAG_MAX and back to 1 (never 0, never NOTAG — devmnt.c's
++/// mntreset exclusions; never the server-callback space
++/// `0x8000..=0xFFFE` — the December-2026 tag partition, 06-03/06-06).
++/// Leaf-locked — far briefer than the old whole-rpc busy flag.
+ struct MntAlloc {
+     next_fid: u32,
+     next_tag: u16,
+@@ -717,8 +726,9 @@ impl Mnt {
+         let node = LockNode::new();
+         let mut a = self.alloc.lock(&node);
+         let tag = a.next_tag;
+-        // NOTAG stays reserved; 0 is never issued (devmnt.c's mntreset).
+-        a.next_tag = if tag == NOTAG - 1 { 1 } else { tag + 1 };
++        // NOTAG stays reserved; 0 is never issued (devmnt.c's mntreset);
++        // the callback space 0x8000..=0xFFFE is never a client tag.
++        a.next_tag = if tag == CLIENT_TAG_MAX { 1 } else { tag + 1 };
+         tag
+     }
+ 
+@@ -2414,4 +2424,61 @@ mod push_tests {
+         assert!(!mnt.route(vec![0u8; 7], 1), "a client tag with no owner is still dropped");
+         assert_eq!(mnt.callback_len(), 0);
+     }
++
++    /// The client tag partition (06-03's December-2026 wire): client tags
++    /// live in `0x0001..=0x7FFF`, server callbacks in `0x8000..=0xFFFE`
++    /// and NOTAG is `0xFFFF`.  The allocator must wrap at `0x7FFF` to 1;
++    /// a client tag at `0x8000` is queued by `route` as a callback, never
++    /// routed to the waiting slot, and the RPC waits forever.
++    #[test]
++    fn client_tags_stay_below_the_callback_range() {
++        let mnt = session();
++        let mut tags = Vec::with_capacity(0x8000);
++        let mut saw_zero = false;
++        let mut first_callback = None;
++        for _ in 0..0x8000 {
++            let tag = mnt.alloc_tag();
++            saw_zero |= tag == 0;
++            if tag >= 0x8000 && first_callback.is_none() {
++                first_callback = Some(tag);
++            }
++            tags.push(tag);
++        }
++        assert!(!saw_zero, "the allocator issued tag 0 (invalid)");
++        assert!(
++            first_callback.is_none(),
++            "the allocator issued {:#06x}, in the 0x8000..=0xFFFF server-callback/NOTAG space",
++            first_callback.unwrap_or(0)
++        );
++        // After 0x7FFB the run climbs through 0x7FFF and wraps to 1.
++        assert_eq!(
++            &tags[0x7FFB..],
++            &[0x7FFC, 0x7FFD, 0x7FFE, 0x7FFF, 0x0001],
++            "the allocator wraps 0x7FFF to 1, never into the callback range"
++        );
++    }
++
++    /// The two spaces never collide: a reply carrying the top client tag
++    /// `0x7FFF` reaches its waiting slot, while `0x8000` still queues as
++    /// a server callback.
++    #[test]
++    fn a_client_tag_at_the_top_routes_and_a_callback_tag_queues() {
++        let mnt = session();
++        let slot = Arc::new(MntSlot::new(0x7FFF));
++        mnt.queue.lock(&LockNode::new()).push_back(Arc::clone(&slot));
++        let mut reply = vec![0u8; 7];
++        reply[4] = RREAD;
++        reply[5] = 0xFF;
++        reply[6] = 0x7F; // tag 0x7FFF
++        assert!(mnt.route(reply.clone(), 0x7FFF), "the top client tag routes to its slot");
++        assert_eq!(slot.take(), Some(reply), "the 0x7FFF reply lands in the waiting slot");
++
++        let mut callback = vec![0u8; 7];
++        callback[4] = crate::chan::wire::TLEASE_REVOKE;
++        callback[5] = 0x00;
++        callback[6] = 0x80; // tag 0x8000
++        assert!(mnt.route(callback.clone(), 0x8000), "0x8000 still queues as a server callback");
++        assert_eq!(mnt.take_callback(), Some(callback), "the callback is delivered intact");
++        assert_eq!(mnt.callback_len(), 0);
++    }
+ }
