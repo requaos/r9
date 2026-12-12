@@ -1,0 +1,22 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "retire-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Phase 16 Harvey retirement checklist scanner (RETIRE-01..RETIRE-05)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "retire_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "retire-check"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
