@@ -2,8 +2,10 @@
 # legacy-9p.expect — the r9-x64 legacy interop gate driver (plan 06-07,
 # DIST-07, D-04).
 #
-# The services image boots the chain (exportfs on TCP 564 from cpurc)
-# with a slirp hostfwd rule 564->564.  The driver:
+# The gate needs a 9P listener on the guest's TCP 564 and a route to it
+# from the slirp hostfwd rule R9_LEGACY_PORT->564 (the host side is not
+# 564: a port under 1024 is root's alone — the wrapper says it).  The
+# driver:
 #
 #   1. waits for the services sweep's SVC-DONE and the interactive `%`
 #      prompt;
@@ -11,7 +13,7 @@
 #      (`/amd64/bin/factotumtest --probe-rfno-legacy`, bit 18 live and
 #      idempotent);
 #   3. mounts the guest's exportfs from the host with plan9port's `9p`
-#      over hostfwd 564 and requires a directory listing — the D-04
+#      over the hostfwd rule and requires a directory listing — the D-04
 #      interop leg.
 #
 # Env (exported by nix/gates/legacy-9p-x64.sh):
@@ -20,6 +22,7 @@
 #   R9_NETDEV_ARGV    REQUIRED — the slirp netdev+device argv, ONE line
 #   R9_RUN_TAG        REQUIRED — the per-run qemu -name tag
 #   PLAN9             REQUIRED — plan9port root (the host `9p` client)
+#   R9_LEGACY_PORT    default 29564 — the hostfwd's host port, the wrapper's own
 #   R9_QEMU/R9_MACHINE/R9_CPU/R9_ACCEL — the caller-selected shape
 #
 # exit 0 on all-pass; exit 1 names the failed stage on stderr; exit 2 on
@@ -58,9 +61,14 @@ proc stage {name pattern} {
 
 log_file $env(R9_LEGACY_LOG)
 set netargs [split $env(R9_NETDEV_ARGV)]
+# `-nographic` alone puts the serial on stdio (every sibling x86_64
+# driver's shape): a second `-serial stdio` beside it makes QEMU refuse
+# the machine — "cannot use stdio by multiple character devices" — and
+# this gate's first boots after the port fix (2026-12-12) died at spawn
+# on it.
 spawn $QEMU -M $MACHINE -cpu $CPU -accel $ACCEL -smp 2 -m 1024M \
     -name $env(R9_RUN_TAG) \
-    -cdrom $env(R9_ISO) -nographic -serial stdio \
+    -cdrom $env(R9_ISO) -nographic \
     {*}$netargs
 set spawn_pid [exp_pid]
 
@@ -81,7 +89,7 @@ send -- "/amd64/bin/factotumtest --probe-rfno-legacy\r"
 stage rfno-legacy {factotumtest: TEST_MMU_RFNOLEGACY: ok}
 
 # The host-side plan9port interop leg: mount the guest's exportfs over
-# the committed hostfwd rule and list the root.
+# the wrapper's hostfwd rule and list the root.
 log_file
 set ninep "$env(PLAN9)/bin/9p"
 if {![file executable $ninep]} {
@@ -89,8 +97,9 @@ if {![file executable $ninep]} {
     cleanup
     exit 2
 }
+set port [expr {[info exists env(R9_LEGACY_PORT)] ? $env(R9_LEGACY_PORT) : 29564}]
 set rc [catch {
-    exec $ninep -a "tcp!127.0.0.1!564" ls /
+    exec $ninep -a "tcp!127.0.0.1!$port" ls /
 } out]
 if {$rc != 0} {
     puts stderr "legacy-9p-x64: host plan9port 9p mount/list FAILED: $out"
@@ -105,5 +114,5 @@ if {[string length $out] == 0} {
 puts stderr "legacy-9p-x64: host plan9port 9p interop ok"
 
 cleanup
-puts stderr "legacy-9p-x64: PASS — SVC-DONE, RFNOLEGACY bit 18, host 9p mount over hostfwd 564"
+puts stderr "legacy-9p-x64: PASS — SVC-DONE, RFNOLEGACY bit 18, host 9p mount over hostfwd $port->564"
 exit 0
