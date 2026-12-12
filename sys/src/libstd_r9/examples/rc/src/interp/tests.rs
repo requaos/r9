@@ -111,6 +111,7 @@ struct Log {
     errstr: Vec<u8>,
     exec_reasons: VecDeque<String>,
     fail_dup: Option<(Fd, i32)>,
+    wait_interrupted: usize,
 }
 
 impl Log {
@@ -226,7 +227,12 @@ impl Sys for Mock {
     }
 
     fn wait(&mut self) -> io::Result<Option<(u32, Vec<u8>)>> {
-        Ok(self.log.borrow_mut().waits.pop_front())
+        let mut log = self.log.borrow_mut();
+        if log.wait_interrupted > 0 {
+            log.wait_interrupted -= 1;
+            return Err(io::Error::other("interrupted"));
+        }
+        Ok(log.waits.pop_front())
     }
 
     fn rfork_self(&mut self, flags: u32) -> io::Result<()> {
@@ -779,7 +785,7 @@ fn a_pipe_left_forks_and_the_right_runs_here() {
         log.forks[0],
         Child::Run {
             body: body("echo a"),
-            redirs: vec![Redir::Dup { from: pipe.1, to: STDOUT }],
+            redirs: vec![Redir::Open { from: pipe.1, to: STDOUT }],
             noteg: false,
         },
         "the left side is a body the child runs; its own last command execs there"
@@ -833,7 +839,7 @@ fn a_backquote_forks_reads_and_splits() {
     assert_eq!(log.pipes.len(), 1);
     match &log.forks[0] {
         Child::Run { redirs, .. } => {
-            assert_eq!(redirs, &vec![Redir::Dup { from: Fd(4), to: STDOUT }]);
+            assert_eq!(redirs, &vec![Redir::Open { from: Fd(4), to: STDOUT }]);
         }
         other => panic!("expected the backquote's child, got {other:?}"),
     }
@@ -847,7 +853,7 @@ fn a_pipefd_pushes_the_fd_word_and_keeps_the_descriptor() {
     assert_eq!(log.pipes[0], (Fd(3), Fd(4)));
     match &log.forks[0] {
         Child::Run { redirs, .. } => {
-            assert_eq!(redirs, &vec![Redir::Dup { from: Fd(4), to: STDOUT }])
+            assert_eq!(redirs, &vec![Redir::Open { from: Fd(4), to: STDOUT }])
         }
         other => panic!("expected the brace's child, got {other:?}"),
     }
@@ -886,6 +892,35 @@ fn wait_drains_any_child_and_wait_pid_records_the_others() {
         interp.run_lines(&lines);
         assert_eq!(interp.status(), b"nine".to_vec());
     }
+}
+
+#[test]
+fn a_redirection_scope_is_restored_after_its_command() {
+    let out = run("echo a >out; echo b");
+    let log = out.log();
+    assert_eq!(log.creates[0].0, b"out".to_vec());
+    assert_eq!(
+        log.forks[0],
+        Child::Exec {
+            argv: vec![b"echo".to_vec(), b"a".to_vec()],
+            redirs: vec![Redir::Open { from: Fd(3), to: STDOUT }],
+        }
+    );
+    assert_eq!(
+        log.forks[1],
+        Child::Exec { argv: vec![b"echo".to_vec(), b"b".to_vec()], redirs: Vec::new() },
+        "the popped frame's open was closed and the next command is unredirected"
+    );
+    assert!(log.closes.contains(&Fd(3)));
+}
+
+#[test]
+fn a_wait_retries_on_interrupted() {
+    let out = run_with("@ { echo s }", Flags::default(), |log, _| {
+        log.wait_interrupted = 1;
+        log.waits.push_back((1, b"done".to_vec()));
+    });
+    assert_eq!(out.status(), b"done".to_vec());
 }
 
 #[test]

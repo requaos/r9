@@ -862,7 +862,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             }
         };
         let mut redirs = self.state.frames.clone();
-        redirs.push(Redir::Dup { from: write, to: Fd(fd0) });
+        redirs.push(Redir::Open { from: write, to: Fd(fd0) });
         let child = Child::Run { body: left.clone(), redirs, noteg: false };
         let pid = match self.fork(child) {
             Ok(pid) => pid,
@@ -940,7 +940,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     fn backquote(&mut self, body: &Ast, split: Option<&[u8]>) -> io::Result<Vec<Vec<u8>>> {
         let (read, write) = self.sys.pipe()?;
         let mut redirs = self.state.frames.clone();
-        redirs.push(Redir::Dup { from: write, to: STDOUT });
+        redirs.push(Redir::Open { from: write, to: STDOUT });
         let child = Child::Run { body: body.clone(), redirs, noteg: false };
         let pid = self.fork(child)?;
         self.state.waitpids.push(pid);
@@ -977,7 +977,7 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
             PipeDir::Write => STDIN,
         };
         let mut redirs = self.state.frames.clone();
-        redirs.push(Redir::Dup { from: side, to: target });
+        redirs.push(Redir::Open { from: side, to: target });
         let child = Child::Run { body: body.clone(), redirs, noteg: false };
         let pid = self.fork(child)?;
         self.state.waitpids.push(pid);
