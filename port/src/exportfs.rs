@@ -475,8 +475,9 @@ impl ExportSession {
             .copied()
             .find(|q| q.path == path)
             .unwrap_or(Qid { path, vers: 0, typ: 0 });
+        let volatile = vfs.volatility(&qid) == VolatilityClass::Volatile;
         match self.streams.serve(message, qid, vfs) {
-            Ok(reply) => self.stream_reply(tag, *stream_id, reply, now),
+            Ok(reply) => self.stream_reply(tag, *stream_id, reply, volatile, now),
             Err(ename) => self.stream_error(tag, ename, now),
         }
     }
@@ -486,6 +487,7 @@ impl ExportSession {
         tag: u16,
         stream_id: u32,
         reply: StreamReply,
+        volatile: bool,
         now: u64,
     ) -> core::result::Result<Vec<Vec<u8>>, MntAuthError> {
         let credit = reply.credit;
@@ -494,8 +496,16 @@ impl ExportSession {
             chunk_seq: reply.committed,
             data: reply.data,
         };
-        let body = msg_body(&reply)?;
-        let exts = Exts { stream_prio: Some((2u32 << 30) | credit), ..Exts::default() };
+        let body = if volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
+        let exts = Exts {
+            stream_prio: Some((2u32 << 30) | credit),
+            qid_volatility: volatile.then_some(QidVolatility {
+                class: VolatilityClass::Volatile.as_byte(),
+                lease_gen: 0,
+                granted_mode: 0,
+            }),
+            ..Exts::default()
+        };
         let frame = self
             .session
             .seal_lane(MeshLane::BulkPage, wire::RSTREAM, tag, [0u8; 8], &exts, &body, now)
@@ -693,6 +703,13 @@ impl ExportSession {
             Msg::Tclunk { fid } => self.fids.get(fid).copied(),
             _ => None,
         };
+        let read_volatile = match &message {
+            Msg::Tread { fid, .. } => self
+                .fids
+                .get(fid)
+                .is_some_and(|qid| vfs.volatility(qid) == VolatilityClass::Volatile),
+            _ => false,
+        };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
             let (num_completed, status, result_stream) =
                 self.handle_compound(*num_ops, op_stream, vfs);
@@ -752,7 +769,7 @@ impl ExportSession {
         if let (Some(lease), Some(qid)) = (&self.lease, lease_clunk) {
             let _ = lease.release(qid.path, self.client_id);
         }
-        let body = msg_body(&reply)?;
+        let body = if read_volatile { msg_body_unpadded(&reply)? } else { msg_body(&reply)? };
         let exts = reply_volatility(&reply, vfs);
         let frame = self
             .session
@@ -914,6 +931,26 @@ pub fn verify_active_cap_entry(crl: &RoaringCrl, cert: &MeshCert) -> core::resul
 fn msg_body(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
     let mut out = Vec::new();
     msg::encode_body(message, &mut out).map_err(|_| MntAuthError::Protocol)?;
+    Ok(out)
+}
+
+/// The unpadded body of a volatile data reply (RFC §6.2/§7): no page
+/// padding, with `count` still recording the true length.
+fn msg_body_unpadded(message: &Msg) -> core::result::Result<Vec<u8>, MntAuthError> {
+    let mut out = Vec::new();
+    match message {
+        Msg::Rread { data } => {
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        Msg::Rstream { stream_id, chunk_seq, data } => {
+            out.extend_from_slice(&stream_id.to_le_bytes());
+            out.extend_from_slice(&chunk_seq.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        _ => return msg_body(message),
+    }
     Ok(out)
 }
 

@@ -266,6 +266,13 @@ fn read_exact(link_or_io: &mut dyn MntIo, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+fn reply_data_len(message: &Msg) -> usize {
+    match message {
+        Msg::Rstream { data, .. } => data.len(),
+        _ => 0,
+    }
+}
+
 fn read_link_exact(link: &LoopLink, from_server: bool, buf: &mut [u8]) -> Result<()> {
     let mut got = 0usize;
     while got < buf.len() {
@@ -634,8 +641,9 @@ impl LoopServer {
                 count: *count,
                 data: data.clone(),
             };
+            let volatile = Self::class_for(source.qid_path) == VolatilityClass::Volatile;
             return match self.streams.serve(&message, qid_for(source.qid_path), &mut self.vfs) {
-                Ok(reply) => self.reply_stream(opened.tag, *stream_id, reply),
+                Ok(reply) => self.reply_stream(opened.tag, *stream_id, reply, volatile),
                 Err(_) => self.rerror(opened.tag),
             };
         }
@@ -696,13 +704,20 @@ impl LoopServer {
                 }
                 Err(_) => self.rerror(opened.tag),
             },
+            Msg::Twrite { offset, data, .. } => match self.resolve(&opened.handle) {
+                Ok(source) => match self.vfs.write(&qid_for(source.qid_path), offset, &data) {
+                    Ok(count) => self.reply(opened.tag, opened.handle, &Msg::Rwrite { count }),
+                    Err(_) => self.rerror(opened.tag),
+                },
+                Err(_) => self.rerror(opened.tag),
+            },
             Msg::Tread { offset, count, .. } => match self.resolve(&opened.handle) {
                 Ok(source) => {
                     let data = self
                         .vfs
                         .read(&qid_for(source.qid_path), offset, count)
                         .unwrap_or_default();
-                    self.reply(opened.tag, opened.handle, &Msg::Rread { data })
+                    self.reply_data(opened.tag, opened.handle, &Msg::Rread { data }, source.qid_path)
                 }
                 Err(_) => self.rerror(opened.tag),
             },
@@ -757,18 +772,67 @@ impl LoopServer {
         }
     }
 
+    /// Seal a data reply: a volatile qid carries the unpadded body and its
+    /// class, so `PAGE_ALIGNED` is clear (RFC §6.2/§7).
+    fn reply_data(&mut self, tag: u16, handle: [u8; 8], message: &Msg, path: u64) -> Result<()> {
+        let volatile = Self::class_for(path) == VolatilityClass::Volatile;
+        let body = if volatile {
+            match message {
+                Msg::Rread { data } => {
+                    let mut out = Vec::with_capacity(4 + data.len());
+                    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                    out.extend_from_slice(data);
+                    out
+                }
+                _ => encoded_body(message)?,
+            }
+        } else {
+            encoded_body(message)?
+        };
+        let exts = if volatile {
+            Self::vol_exts(path, 1)
+        } else {
+            crate::chan::tlv::Exts::default()
+        };
+        let typ = msg::opcode(message);
+        let packet = {
+            let session = self.session.as_mut().ok_or("aeadloop: no server session")?;
+            session
+                .seal(typ, tag, handle, &exts, &body, NOW)
+                .map_err(|_| "aeadloop: server seal failed")?
+        };
+        self.link.push(false, &packet);
+        Ok(())
+    }
+
     /// Seal one `Rstream` on the BulkPage lane with its credit window in
     /// `EXT_STREAM_PRIO` (the same shape the export session emits).
-    fn reply_stream(&mut self, tag: u16, stream_id: u32, reply: StreamReply) -> Result<()> {
+    fn reply_stream(&mut self, tag: u16, stream_id: u32, reply: StreamReply, volatile: bool) -> Result<()> {
         let credit = reply.credit;
         let message = Msg::Rstream {
             stream_id,
             chunk_seq: reply.committed,
             data: reply.data,
         };
-        let body = encoded_body(&message)?;
+        let body = if volatile {
+            let mut out = Vec::with_capacity(16 + reply_data_len(&message));
+            if let Msg::Rstream { stream_id, chunk_seq, data } = &message {
+                out.extend_from_slice(&stream_id.to_le_bytes());
+                out.extend_from_slice(&chunk_seq.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            out
+        } else {
+            encoded_body(&message)?
+        };
         let exts = crate::chan::tlv::Exts {
             stream_prio: Some((2u32 << 30) | credit),
+            qid_volatility: volatile.then_some(QidVolatility {
+                class: 0x80,
+                lease_gen: 0,
+                granted_mode: 0,
+            }),
             ..crate::chan::tlv::Exts::default()
         };
         let packet = {
@@ -888,6 +952,10 @@ impl ClientSealed {
             volatility,
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
         }
+    }
+
+    fn page_aligned(&self, fid: u32) -> bool {
+        self.volatility.as_ref().is_none_or(|view| view.page_aligned(fid))
     }
 
     fn handle_for(&self, fid: u32) -> [u8; 8] {
@@ -1177,19 +1245,29 @@ impl MntIo for SealedWriteIo {
             None
         };
         let handle = fid.map(|f| self.sealed.handle_for(f)).unwrap_or([0u8; 8]);
-        let mut wire_body = pad_client_body(typ, body);
+        let volatile = matches!(typ, wire::TWRITE | wire::TSTREAM)
+            && fid.is_some_and(|f| !self.sealed.page_aligned(f));
+        let mut wire_body = if volatile { body.to_vec() } else { pad_client_body(typ, body) };
         if typ == wire::TSTREAM && wire_body.len() >= 8 {
             // The plaintext body carries the client fid in its 8-byte handle
             // slot; the sealed header carries the server-assigned handle, and
             // the server mirrors it back in the body for its stream engine.
             wire_body[0..8].copy_from_slice(&handle);
         }
+        let exts = crate::chan::tlv::Exts {
+            qid_volatility: volatile.then_some(QidVolatility {
+                class: 0x80,
+                lease_gen: 0,
+                granted_mode: 0,
+            }),
+            ..crate::chan::tlv::Exts::default()
+        };
         let packet = {
             let node = LockNode::new();
             let mut session = self.sealed.session.lock(&node);
             let lane = if typ == wire::TSTREAM { MeshLane::BulkPage } else { MeshLane::Control };
             session
-                .seal_lane(lane, typ, tag, handle, &crate::chan::tlv::Exts::default(), &wire_body, NOW)
+                .seal_lane(lane, typ, tag, handle, &exts, &wire_body, NOW)
                 .map_err(|_| "aeadloop: client seal failed")?
         };
         if typ == wire::TATTACH {
@@ -1652,6 +1730,22 @@ mod tests {
         drop(root);
         crate::namec::close_chan(&opened);
         drop(opened);
+        reset_global();
+    }
+
+    #[test]
+    fn aead_loop_volatile_writes_travel_unpadded_and_read_back() {
+        let _g = global_guard();
+        reset_global();
+        assert!(maybe_start_from_cmdline("aeadloop=1"), "the switch activates the loopback");
+        let root = attach_root(b"").expect("the active #M attach");
+        let mnt = root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (file_fid, _) = mnt.walk(root_fid, b"data7").expect("walk data7");
+        mnt.write(file_fid, 0, b"hi").expect("the volatile write");
+        let got = mnt.read(file_fid, 0, 2).expect("the volatile read");
+        assert_eq!(got, b"hi", "the unpadded volatile write reads back");
+        drop(root);
         reset_global();
     }
 

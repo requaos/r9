@@ -25,6 +25,7 @@ R9_ROOT="${R9_ROOT:-$PWD}"
 R9_MESH_VENUE="${R9_MESH_VENUE:-stream}"
 R9_MESH_EXPECT="${R9_MESH_EXPECT:-mounted}"
 R9_MESH_GUESTS="${R9_MESH_GUESTS:-2}"
+R9_MESH_STAR="${R9_MESH_STAR:-0}"
 case "$R9_MESH_VENUE" in
     vmnet)
         if [ "$R9_MESH_EXPECT" = refused ]; then
@@ -45,7 +46,9 @@ case "$R9_MESH_VENUE" in
         fi
         ;;
     vde)
-        if [ "$R9_MESH_GUESTS" = 3 ]; then
+        if [ "$R9_MESH_GUESTS" = 3 ] && [ "$R9_MESH_STAR" = 1 ]; then
+            R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-three-vm-vde-star-a64}"
+        elif [ "$R9_MESH_GUESTS" = 3 ]; then
             R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-three-vm-vde-a64}"
         else
             R9_GATE_OUT="${R9_GATE_OUT:-$R9_ROOT/target/gates/mesh-two-vm-vde-a64}"
@@ -60,6 +63,10 @@ case "$R9_MESH_GUESTS" in
 esac
 if [ "$R9_MESH_GUESTS" = 3 ] && { [ "$R9_MESH_EXPECT" = refused ] || [ -n "${R9_MESH_REKEY_AFTER:-}" ]; }; then
     echo "error: the 3-host vde check is the positive leg only" >&2
+    exit 1
+fi
+if [ "$R9_MESH_STAR" = 1 ] && { [ "$R9_MESH_GUESTS" != 3 ] || [ "$R9_MESH_VENUE" != vde ]; }; then
+    echo "error: the star check is the 3-guest vde shape" >&2
     exit 1
 fi
 HARVEY="${R9_HARVEY_DIR_ARM64:-}"
@@ -184,7 +191,11 @@ if [ "$R9_MESH_GUESTS" = 3 ]; then
     {
         echo "$CA_LINE"
         echo "$CID"
-        echo "key proto=mesh_peer dom=mesh node=$BNODE rs=$BPUB !psk=$PSK"
+        if [ "$R9_MESH_STAR" = 1 ]; then
+            echo "key proto=mesh_peer dom=mesh node=$ANODE rs=$APUB !psk=$PSK"
+        else
+            echo "key proto=mesh_peer dom=mesh node=$BNODE rs=$BPUB !psk=$PSK"
+        fi
     } > "$KEYS/c.feed"
 fi
 printf 'node=%s\n' "$ANODE" > "$KEYS/a.node"
@@ -280,7 +291,22 @@ set +e
 RC_B=0
 RC_C=0
 B_PID=""
-if [ "$R9_MESH_GUESTS" = 3 ]; then
+if [ "$R9_MESH_GUESTS" = 3 ] && [ "$R9_MESH_STAR" = 1 ]; then
+    # Two clients mount A at the same time: the announcer stays open and
+    # each accepted connection goes to its own worker.
+    R9_CLIENT_ID=B R9_CLIENT_IP="169.254.9.2" R9_CLIENT_MAC="52:54:00:09:00:02" \
+        R9_CLIENT_FEED="$KEYS/b.feed" R9_CLIENT_LOG="$B_LOG" R9_CLIENT_PORT="$R9_MESH_PORT_B" \
+        R9_A_IP="$R9_A_IP" R9_A_NODE="$ANODE" \
+        expect "$R9_ROOT/gates/mesh/two-vm-l2-b.expect" > "$R9_GATE_OUT/node-b.out" 2>&1 &
+    B_PID=$!
+    R9_CLIENT_ID=C R9_CLIENT_IP="169.254.9.3" R9_CLIENT_MAC="52:54:00:09:00:03" \
+        R9_CLIENT_FEED="$KEYS/c.feed" R9_CLIENT_LOG="$C_LOG" R9_CLIENT_PORT="$R9_MESH_PORT_B" \
+        R9_A_IP="$R9_A_IP" R9_A_NODE="$ANODE" \
+        expect "$R9_ROOT/gates/mesh/two-vm-l2-b.expect" > "$R9_GATE_OUT/node-c.out" 2>&1
+    RC_C=$?
+    wait "$B_PID"
+    RC_B=$?
+elif [ "$R9_MESH_GUESTS" = 3 ]; then
     R9_CLIENT_ID=B R9_CLIENT_IP="169.254.9.2" R9_CLIENT_MAC="52:54:00:09:00:02" \
         R9_CLIENT_FEED="$KEYS/b.feed" R9_CLIENT_LOG="$B_LOG" R9_CLIENT_PORT="$R9_MESH_PORT_B" \
         R9_CHAIN_EXPORT=1 R9_CHAIN_PORT="$R9_MESH_CHAIN_PORT" \
@@ -310,12 +336,14 @@ fi
 touch "$R9_STOP"
 wait "$A_PID"
 RC_A=$?
-if [ -n "$B_PID" ]; then
+if [ -n "$B_PID" ] && [ "$R9_MESH_STAR" != 1 ]; then
     wait "$B_PID"
     RC_B=$?
 fi
 set -e
-if [ "$R9_MESH_GUESTS" = 3 ]; then
+if [ "$R9_MESH_GUESTS" = 3 ] && [ "$R9_MESH_STAR" = 1 ]; then
+    LABEL="mesh-three-vm-$R9_MESH_VENUE-star-a64"
+elif [ "$R9_MESH_GUESTS" = 3 ]; then
     LABEL="mesh-three-vm-$R9_MESH_VENUE-a64"
 elif [ "$R9_MESH_EXPECT" = refused ]; then
     LABEL="mesh-two-vm-$R9_MESH_VENUE-crl-a64"

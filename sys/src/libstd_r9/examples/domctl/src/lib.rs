@@ -12,6 +12,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod rbac_cmd;
+pub mod rbac_compile;
+pub mod rbac_cst;
+pub mod rbac_wire;
+
 use std::fs;
 use std::path::Path;
 
@@ -70,7 +75,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Hex decoding.
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd hex length".to_string());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -101,10 +106,7 @@ pub fn role_mask(role: Option<&str>) -> u8 {
 
 /// Build the authority's `ctl` trust-anchor line.
 pub fn ca_ctl_line(dom: &str, kid: u16, epoch: u16, ca_pub: &[u8; 32]) -> String {
-    format!(
-        "key proto=mesh_ca dom={dom} kid={kid} epoch={epoch} pub={}",
-        hex_encode(ca_pub)
-    )
+    format!("key proto=mesh_ca dom={dom} kid={kid} epoch={epoch} pub={}", hex_encode(ca_pub))
 }
 
 /// Build a node's `ctl` line from its certificate and private seed.
@@ -274,14 +276,11 @@ pub fn inspect_cert(raw: &[u8], ca_pub: &[u8; 32], dom: &str) -> Result<String, 
 
 /// `inspect`: verify a CRL and return its fields.
 pub fn inspect_crl(raw: &[u8], ca_pub: &[u8; 32], dom: &str) -> Result<String, String> {
-    let (header, serials, uids) = SignedCrlHeader::decode_and_verify(
-        &DalekEd25519,
-        raw,
-        &hash_auth_domain(dom),
-        0,
-        |_| Some(*ca_pub),
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let (header, serials, uids) =
+        SignedCrlHeader::decode_and_verify(&DalekEd25519, raw, &hash_auth_domain(dom), 0, |_| {
+            Some(*ca_pub)
+        })
+        .map_err(|e| format!("{e:?}"))?;
     let serials = RoaringSet::from_bytes(serials).map_err(|e| format!("{e:?}"))?;
     let uids = RoaringSet::from_bytes(uids).map_err(|e| format!("{e:?}"))?;
     Ok(format!(
@@ -329,18 +328,8 @@ mod tests {
 
         let (public, node) = gen_node(&[0x33u8; 32]);
         assert_eq!(node, node_id_from_pubkey(&public));
-        let cert = issue_cert(
-            &ca_seed,
-            "d.example",
-            1,
-            &public,
-            7,
-            1001,
-            0x0003,
-            1,
-            100,
-            CertFlags::NODE,
-        );
+        let cert =
+            issue_cert(&ca_seed, "d.example", 1, &public, 7, 1001, 0x0003, 1, 100, CertFlags::NODE);
         let authority = DalekEd25519.pubkey_from_seed(&ca_seed);
         let cert_text = inspect_cert(&cert.to_bytes(), &authority, "d.example").expect("cert");
         assert!(cert_text.contains("serial=7"));

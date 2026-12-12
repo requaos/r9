@@ -518,6 +518,16 @@ pub fn data_layout(typ: u8, body: &[u8]) -> Option<DataLayout> {
     })
 }
 
+/// Whether a sealed body uses the `PAGE_ALIGNED` data layout.  A volatile
+/// `EXT_QID_VOLATILITY` class forces the unpadded form even when the body
+/// carries data (RFC §6.2, §7).
+pub fn page_aligned(typ: u8, body: &[u8], exts: &crate::chan::tlv::Exts<'_>) -> bool {
+    if exts.qid_volatility.is_some_and(|value| value.class == 0x80) {
+        return false;
+    }
+    data_layout(typ, body).is_some_and(|layout| layout.params_len < body.len())
+}
+
 /// The registry opcode for a message.
 pub fn opcode(msg: &Msg) -> u8 {
     match msg {
@@ -905,6 +915,10 @@ impl<'a> Cur<'a> {
 fn take_data(cur: &mut Cur<'_>) -> crate::Result<Vec<u8>> {
     let count = usize::try_from(cur.u32()?).map_err(|_| "chan: data count too large")?;
     let data = cur.rest();
+    if data.len() == count {
+        // The volatile/small-body form: count bytes, no page padding.
+        return Ok(data.to_vec());
+    }
     if !data.len().is_multiple_of(PAGE_LEN) {
         return Err("chan: data area is not a whole number of pages");
     }
@@ -934,6 +948,10 @@ fn take_stream_tail(cur: &mut Cur<'_>, count: usize) -> crate::Result<Vec<u8>> {
     if data.is_empty() {
         // A read request carries no payload; `count` is the requested length.
         return Ok(Vec::new());
+    }
+    if data.len() == count {
+        // The volatile/small-body form: count bytes, no page padding.
+        return Ok(data.to_vec());
     }
     if count > data.len() {
         return Err("chan: stream count exceeds the data area");

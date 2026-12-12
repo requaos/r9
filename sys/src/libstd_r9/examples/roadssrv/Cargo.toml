@@ -1,0 +1,24 @@
+[package]
+name = "roadssrv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Plan r9 roads authority core: flat-leaf issuance, PENDING_POP, pairwise vault and CRL publishing"
+license = "MIT OR Apache-2.0"
+
+# Standalone workspace — never a member of the kernel workspace.
+# Host unit tests run via `cargo xtask test-user`; the r9 ELF64 binary
+# builds via `cargo xtask std --arch <arch> --program roadssrv`.
+[workspace]
+
+[dependencies]
+crypto = { path = "../../../../../crypto" }
+r9-rbac = { path = "../../../lib/r9-rbac" }
+r9-roads = { path = "../../../lib/r9-roads" }
+zeroize = { version = "=1.9.2", default-features = false }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"

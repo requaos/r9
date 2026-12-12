@@ -6,13 +6,13 @@
 
 use ds::clientset::ClientSet;
 use ds::tpht::store::BoxedStore;
-use port::chan::msg::Msg;
+use port::chan::msg::{self, Msg};
 use port::chan::tlv::{self, Exts, QidVolatility};
 use port::dat::Qid;
 use port::fid::VolatilityClass;
 use port::lease::{
     page_aligned, set_lease_wait_hook, LeaseCache, LeaseControl, LeaseError, LeaseHub, LeaseState,
-    LeaseTable, LEASE_ACK_TIMEOUT_MS, LEASE_RECORD_LEN,
+    LeaseTable, LEASE_ACK_TIMEOUT_MS, LEASE_RECORD_LEN, PROMOTION_PAGES,
 };
 
 type Table = LeaseTable<BoxedStore<8>>;
@@ -263,4 +263,38 @@ fn lease_hub_timeout_fences_only_the_silent_client() {
 #[test]
 fn devip_conv_pool_is_large_enough_for_concurrent_mesh_clients() {
     assert_eq!(port::devip::conv::conv_capacity(), 64);
+}
+
+
+#[test]
+fn volatile_bodies_travel_unpadded_and_immutable_2m_runs_promote() {
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&2u32.to_le_bytes());
+    body.extend_from_slice(b"hi");
+    let decoded = msg::decode_body(port::chan::wire::TWRITE, &body).expect("the unpadded body decodes");
+    assert!(matches!(decoded, Msg::Twrite { data, .. } if data == b"hi"));
+    let volatile = Exts {
+        qid_volatility: Some(QidVolatility { class: 0x80, lease_gen: 0, granted_mode: 0 }),
+        ..Exts::default()
+    };
+    assert!(!msg::page_aligned(port::chan::wire::TWRITE, &body, &volatile));
+    assert!(
+        msg::page_aligned(port::chan::wire::TWRITE, &body, &Exts::default()),
+        "non-volatile data still uses the page-aligned form"
+    );
+
+    let mut cache = LeaseCache::new();
+    cache.set_class(1, VolatilityClass::Immutable, 1);
+    for page in 0..PROMOTION_PAGES {
+        cache.store(1, page * 4096, &[page as u8; 4096]);
+    }
+    assert_eq!(cache.promotion_candidate(1), Some(0), "512 contiguous pages make a 2 MiB run");
+    assert!(cache.promote(1, 0), "the run promotes once");
+    assert!(!cache.promote(1, 0), "a promoted run is not promoted twice");
+    assert!(cache.is_promoted(1, PROMOTION_PAGES - 1));
+    cache.set_class(2, VolatilityClass::Volatile, 1);
+    cache.store(2, 0, &[0u8; 4096]);
+    assert!(cache.promotion_candidate(2).is_none(), "a volatile qid never promotes");
 }

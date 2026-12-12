@@ -139,3 +139,35 @@ codec branch, 2 MiB promotion and the live devip timed block.
 - The devip pin announces a listener with no peer, advances the
   scripted clock through `block_timeout`, and asserts the timed read
   returns `connection timed out` rather than parking forever.
+
+## RED iteration 6 — volatile data, promotion and the star
+
+- The codec's `take_data`/`take_stream_tail` required a page-multiple
+  data area, so a volatile unpadded write could not decode; `seal_into`
+  also set `PAGE_ALIGNED` from `data_layout` alone, ignoring the
+  `EXT_QID_VOLATILITY` class.
+- The in-kernel loopback had no base `Twrite` arm at all, so the live
+  volatile write failed with the generic server error; it now writes
+  through `LoopVfs`.
+- The star wrapper's C guest initially dialed the chain's port 565
+  (`connection refused`); in star mode both clients mount A on 564.
+- `LeaseCache` had no promotion policy: 512 contiguous immutable pages
+  were cached but nothing could mark the 2 MiB run.
+
+## GREEN (Part 4)
+
+- `msg::page_aligned` clears `PAGE_ALIGNED` for the volatile class;
+  unpadded bodies (`count == data.len()`) decode; `SealedWriteIo` skips
+  padding and adds the class, and `ExportSession`/`LoopServer` emit
+  unpadded volatile `Rread`/`Rstream`.
+- The live loopback pin writes `hi` to the volatile `data7` and reads it
+  back; the codec pin asserts the 2-byte body is unpadded with the
+  volatile record and padded without it.
+- `LeaseCache` finds, promotes and reports 2 MiB immutable runs, and a
+  generation change or revoke drops an intersecting run.
+- `cargo xtask gate --three-vm-vde-star` passes: B and C mount A
+  concurrently, both execute A's ELF64.
+
+Host 2,038/0/4, `test-9p` 28 legs / 388 tests, check/clippy and both
+kernel builds rc=0; fixed, stream, chain vde and star vde gates pass.
+`DIST-03` and `DIST-04` are ticked.

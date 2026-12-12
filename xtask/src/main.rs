@@ -317,6 +317,9 @@ fn main() {
                                                 across the new generation"),
                     clap::arg!(--"three-vm-vde" "Run the three-host mesh over an unprivileged \
                                                  vde_switch: A exports, B and C mount/exec"),
+                    clap::arg!(--"three-vm-vde-star" "Run the same 3-guest vde switch with B and \
+                                                     C mounting A CONCURRENTLY (the multi-client \
+                                                     exporter shape)"),
                     clap::arg!(--"force-no-rio" "Exercise the failing direction: the rio assertion \
                                                  over a -G session, which must exit non-zero with \
                                                  GATE-FAIL rio-not-serving"),

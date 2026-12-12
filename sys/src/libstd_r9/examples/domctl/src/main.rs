@@ -41,7 +41,8 @@ fn usage() {
                     [--invites-dir <dir>] [--qr-utf8] [--dark-bg] [--uri-only]
                     --mode offline --ca-priv <path> --peer-pub <64hex|path>
                     --serial <u32> [--from <u16>] [--expires <u16>]
-                    [--qr-utf8] [--dark-bg] [--uri-only]"
+                    [--qr-utf8] [--dark-bg] [--uri-only]
+  domctl rbac       <compile|explain|member-add|role-grant|user-deny|...> [flags]"
     );
 }
 
@@ -78,6 +79,7 @@ fn main() {
         "pack-crl" => cmd_pack_crl(rest),
         "inspect" => cmd_inspect(rest),
         "invite" => cmd_invite(rest),
+        "rbac" => domctl::rbac_cmd::run_rbac_cli(rest),
         _ => Err(format!("unknown subcommand {sub}")),
     };
     if let Err(e) = result {

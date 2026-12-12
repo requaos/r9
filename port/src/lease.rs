@@ -35,6 +35,8 @@ use crate::smp::LockRank;
 
 /// The pinned `LeaseRecord` wire size.
 pub const LEASE_RECORD_LEN: usize = 64;
+/// The 2 MiB immutable promotion run, in 4 KiB pages.
+pub const PROMOTION_PAGES: u64 = 512;
 /// The default `Rlease_ack` deadline (RFC §6.3.3).
 pub const LEASE_ACK_TIMEOUT_MS: u64 = 5_000;
 /// `Tlease_revoke.target_mode`: shared read.
@@ -847,6 +849,7 @@ pub struct LeaseCache {
     classes: BTreeMap<u64, (VolatilityClass, u64)>,
     pages: BTreeMap<(u64, u64), Vec<u8>>,
     dirty: BTreeMap<u64, u64>,
+    promoted: BTreeMap<u64, Vec<u64>>,
 }
 
 impl LeaseCache {
@@ -861,6 +864,7 @@ impl LeaseCache {
         if let Some((_, previous)) = self.classes.get(&qid) {
             if *previous != lease_gen {
                 self.pages.retain(|(cached, _), _| *cached != qid);
+                self.promoted.remove(&qid);
             }
         }
         self.classes.insert(qid, (class, lease_gen));
@@ -908,7 +912,72 @@ impl LeaseCache {
         self.pages.retain(|(cached, page), _| {
             *cached != qid || *page < start_block as u64 || *page >= end_block as u64
         });
+        if let Some(runs) = self.promoted.get_mut(&qid) {
+            runs.retain(|start| {
+                *start + PROMOTION_PAGES <= start_block as u64 || *start >= end_block as u64
+            });
+            if runs.is_empty() {
+                self.promoted.remove(&qid);
+            }
+        }
         before - self.pages.len()
+    }
+
+    /// The first wholly cached 2 MiB run of an immutable qid, as its first
+    /// page.  A promoted run keeps the pages resident; the caller may map
+    /// them as one superpage.
+    pub fn promotion_candidate(&self, qid: u64) -> Option<u64> {
+        if self.class(qid) != Some(VolatilityClass::Immutable) {
+            return None;
+        }
+        let pages: Vec<u64> = self
+            .pages
+            .keys()
+            .filter(|(cached, _)| *cached == qid)
+            .map(|(_, page)| *page)
+            .collect();
+        let mut start = *pages.first()?;
+        let mut previous = start;
+        let mut run = 1u64;
+        for &page in &pages[1..] {
+            if page == previous.saturating_add(1) {
+                run += 1;
+                if run >= PROMOTION_PAGES {
+                    return Some(start);
+                }
+            } else {
+                start = page;
+                run = 1;
+            }
+            previous = page;
+        }
+        None
+    }
+
+    /// Mark the 2 MiB run at `start_page` promoted; `false` when the run is
+    /// not wholly cached, not immutable, or already promoted.
+    pub fn promote(&mut self, qid: u64, start_page: u64) -> bool {
+        if self.class(qid) != Some(VolatilityClass::Immutable) {
+            return false;
+        }
+        if self.promoted.get(&qid).is_some_and(|runs| runs.contains(&start_page)) {
+            return false;
+        }
+        let ready = (start_page..start_page + PROMOTION_PAGES)
+            .all(|page| self.pages.contains_key(&(qid, page)));
+        if !ready {
+            return false;
+        }
+        self.promoted.entry(qid).or_default().push(start_page);
+        true
+    }
+
+    /// Whether `page` lies in a promoted 2 MiB run.
+    pub fn is_promoted(&self, qid: u64, page: u64) -> bool {
+        self.promoted.get(&qid).is_some_and(|runs| {
+            runs.iter()
+                .any(|start| page >= *start && page < *start + PROMOTION_PAGES)
+        })
     }
 
     /// Drop the leased pages in the revoke range; returns how many left.
