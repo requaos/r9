@@ -10,7 +10,7 @@
 #   * /arm64/bin/rhello prints its lines (the standard streams, the heap,
 #     HashMap, env::args, process::id), an argument reaches it, and an
 #     exit code reaches rc's $status;
-#   * thrtest (25 checks), timetest (11), synctest (12), fstest (32),
+#   * thrtest (25 checks), timetest (11), synctest (13), fstest (32),
 #     alloctest (12), proctest (16), nettest (15), srvtest (28),
 #     factotumtest (12), semrace's three counts and elftest's image
 #     checks — every program's own PASS line is a stage;
@@ -131,7 +131,7 @@ slow "/arm64/bin/timetest"
 stage timetest-pass {timetest: PASS 11 checks}
 stage timetest-prompt {% }
 slow "/arm64/bin/synctest"
-stage synctest-pass {synctest: PASS 12 checks}
+stage synctest-pass {synctest: PASS 13 checks}
 stage synctest-prompt {% }
 slow "/arm64/bin/fstest"
 stage fstest-pass {fstest: PASS 32 checks}
