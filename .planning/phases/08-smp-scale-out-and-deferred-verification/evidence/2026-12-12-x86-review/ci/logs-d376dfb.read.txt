@@ -1,0 +1,91 @@
+====================================================================================================
+boot-r9-mesh-two-vm-x64  — 2420 log lines; failed step: x86_64 two-guest mesh — exportfs, sealed mount, remote exec (explicit TCG)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | bind: './bind' devroot: name not found
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | bind: './bind' devroot: name not found
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | A: TIMEOUT announce
+   UNKNOWN STEP | can't read "sidB": no such variable
+   UNKNOWN STEP | "expect -re $re { puts stderr "$who: ok $name" }  timeout { puts stderr "$who: TIMEOUT $name"; cleanup; exit 1 }  eof { puts stderr "$who: EOF $name"; ..."
+   UNKNOWN STEP | error: mesh-two-vm-x64 FAILED (capture: /home/runner/work/r9/r9/target/gates/mesh-two-vm-x64/node-a.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-sd  — 9668 log lines; failed step: composed aarch64 storage gate — `#S` over one pair of disks twice, through the shell
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   UNKNOWN STEP |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | warning: constant `SEQ_INC` is never used
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | sd-r9: FAIL (tree) — timed out
+   UNKNOWN STEP | error: sd-r9 FAILED at boot 1 (capture: /home/runner/work/r9/r9/target/gates/sd-r9/sd-r9-boot1.log, run directory: /home/runner/work/r9/r9/target/gates/sd-r9/run.Bf7UKO)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+   -- the last lines --
+   UNKNOWN STEP | Cleaning up orphan processes
+   UNKNOWN STEP | ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262. For more information see: https://gi
+====================================================================================================
+boot-r9-std-suite-a64  — 139917 log lines; failed step: aarch64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | std-suite-a64: FAILED — TIMEOUT at stage: stdsuite — /arm64/bin/stdsuite --test-threads 2 did not exit in 600s (638 processes exited meanwhile: many, a slow runner's day; none, a standstill; the guest is killed here
+   UNKNOWN STEP | error: suite FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-suite-a64/std-suite-a64.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-suite-x64  — 3280 log lines; failed step: x64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: field `frame_len` is never read
+   UNKNOWN STEP | warning: fields `dst_mac` and `frame_len` are never read
+   UNKNOWN STEP | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | note: pid 13 refused: note: bad note stack (stack spoofing refused)
+   UNKNOWN STEP | process 13 exited: "note: bad note stack (stack spoofing refused)"
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | note: bad note stack (stack spoofing refused)
+   UNKNOWN STEP | std-suite-x64: FAILED — FAILED at stage: stdsuite — rc wrote no status to /tmp/stdsuite.done (the capture has what `cat` answered)
+   UNKNOWN STEP | error: suite FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-suite-x64/std-suite-x64.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-x64  — 3106 log lines; failed step: x64 -smp 2 std gate — an r9-built std program in the chain image (explicit TCG)
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: directory not empty
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | devmnt: server error: file does not exist
+   UNKNOWN STEP | std-r9-x64: TIMEOUT at stage: fs-dev
+   UNKNOWN STEP | error: std FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-r9-x64/std-r9-x64.log)
+   UNKNOWN STEP | ##[error]Process completed with exit code 1.

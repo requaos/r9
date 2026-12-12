@@ -1,0 +1,204 @@
+====================================================================================================
+boot-r9-mesh-three-vm-vde-a64  — 1809 log lines; failed step: aarch64 three-host mesh — vde_switch L2, A exports, B and C mount/exec (explicit TCG)
+   aarch64 three-host mesh — vd | warning: field `frame_len` is never read
+   aarch64 three-host mesh — vd | warning: field `frame_len` is never read
+   aarch64 three-host mesh — vd | warning: fields `dst_mac` and `frame_len` are never read
+   aarch64 three-host mesh — vd | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   aarch64 three-host mesh — vd |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   aarch64 three-host mesh — vd |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   aarch64 three-host mesh — vd | warning: constant `SEQ_INC` is never used
+   aarch64 three-host mesh — vd | warning: constant `SEQ_INC` is never used
+   aarch64 three-host mesh — vd | error: Node A never announced (capture: /home/runner/work/r9/r9/target/gates/mesh-three-vm-vde-a64/node-a.log)
+   aarch64 three-host mesh — vd | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-mesh-three-vm-vde-star-a64  — 1809 log lines; failed step: aarch64 concurrent mesh — vde_switch L2, B and C mount A together (explicit TCG)
+   aarch64 concurrent mesh — vd | warning: field `frame_len` is never read
+   aarch64 concurrent mesh — vd | warning: field `frame_len` is never read
+   aarch64 concurrent mesh — vd | warning: fields `dst_mac` and `frame_len` are never read
+   aarch64 concurrent mesh — vd | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   aarch64 concurrent mesh — vd |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   aarch64 concurrent mesh — vd |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   aarch64 concurrent mesh — vd | warning: constant `SEQ_INC` is never used
+   aarch64 concurrent mesh — vd | warning: constant `SEQ_INC` is never used
+   aarch64 concurrent mesh — vd | error: Node A never announced (capture: /home/runner/work/r9/r9/target/gates/mesh-three-vm-vde-star-a64/node-a.log)
+   aarch64 concurrent mesh — vd | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-mesh-two-vm-stream-a64  — 1808 log lines; failed step: aarch64 certified two-guest mesh — QEMU stream L2, factotum Noise, sealed mount, remote exec (explicit TCG)
+   aarch64 certified two-guest  | warning: field `frame_len` is never read
+   aarch64 certified two-guest  | warning: field `frame_len` is never read
+   aarch64 certified two-guest  | warning: fields `dst_mac` and `frame_len` are never read
+   aarch64 certified two-guest  | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   aarch64 certified two-guest  |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   aarch64 certified two-guest  |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   aarch64 certified two-guest  | warning: constant `SEQ_INC` is never used
+   aarch64 certified two-guest  | warning: constant `SEQ_INC` is never used
+   aarch64 certified two-guest  | error: Node A never announced (capture: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-a64/node-a.log)
+   aarch64 certified two-guest  | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-mesh-two-vm-stream-crl-a64  — 1808 log lines; failed step: aarch64 certified two-guest mesh — revoked MeshCert refused, no ELF64 (explicit TCG)
+   aarch64 certified two-guest  | warning: field `frame_len` is never read
+   aarch64 certified two-guest  | warning: field `frame_len` is never read
+   aarch64 certified two-guest  | warning: fields `dst_mac` and `frame_len` are never read
+   aarch64 certified two-guest  | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   aarch64 certified two-guest  |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   aarch64 certified two-guest  |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   aarch64 certified two-guest  | warning: constant `SEQ_INC` is never used
+   aarch64 certified two-guest  | warning: constant `SEQ_INC` is never used
+   aarch64 certified two-guest  | error: Node A never announced (capture: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-crl-a64/node-a.log)
+   aarch64 certified two-guest  | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-mesh-two-vm-stream-rekey-a64  — 1808 log lines; failed step: aarch64 certified two-guest mesh — live in-band re-key at threshold 8, mount/exec continues (explicit TCG)
+   aarch64 certified two-guest  | warning: field `frame_len` is never read
+   aarch64 certified two-guest  | warning: field `frame_len` is never read
+   aarch64 certified two-guest  | warning: fields `dst_mac` and `frame_len` are never read
+   aarch64 certified two-guest  | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   aarch64 certified two-guest  |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   aarch64 certified two-guest  |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   aarch64 certified two-guest  | warning: constant `SEQ_INC` is never used
+   aarch64 certified two-guest  | warning: constant `SEQ_INC` is never used
+   aarch64 certified two-guest  | error: Node A never announced (capture: /home/runner/work/r9/r9/target/gates/mesh-two-vm-stream-rekey-a64/node-a.log)
+   aarch64 certified two-guest  | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke  — 14877 log lines; failed step: composed aarch64 net smoke
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | devmnt: server error: file does not exist
+   composed aarch64 net smoke | smoke-r9-net: TIMEOUT at stage: udp-echo
+   composed aarch64 net smoke | error: composed net smoke FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/smoke-r9-net/smoke-r9-net.log)
+   composed aarch64 net smoke | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-heap-growth-x64  — 2973 log lines; failed step: x64 net gate, the kernel heap growing (explicit TCG)
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | devmnt: server error: file does not exist
+   x64 net gate, the kernel hea | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   x64 net gate, the kernel hea | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-heap-growth-x64/smoke-r9-net.log)
+   x64 net gate, the kernel hea | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-high-bar-x64  — 2675 log lines; failed step: x64 net gate, the NIC's BAR at 6 GiB (explicit TCG)
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | devmnt: server error: file does not exist
+   x64 net gate, the NIC's BAR  | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   x64 net gate, the NIC's BAR  | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-high-bar-x64/smoke-r9-net.log)
+   x64 net gate, the NIC's BAR  | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-high-frames-x64  — 2719 log lines; failed step: x64 net gate, 8G guest, every frame above 4 GiB (explicit TCG)
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | devmnt: server error: file does not exist
+   x64 net gate, 8G guest, ever | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   x64 net gate, 8G guest, ever | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-high-frames-x64/smoke-r9-net.log)
+   x64 net gate, 8G guest, ever | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-iommu-x64  — 3135 log lines; failed step: x64 net gate behind qemu's Intel IOMMU (explicit TCG)
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | devmnt: server error: file does not exist
+   x64 net gate behind qemu's I | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   x64 net gate behind qemu's I | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-iommu-x64/smoke-r9-net.log)
+   x64 net gate behind qemu's I | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-uefi-x64  — 2699 log lines; failed step: x64 net gate under OVMF (explicit TCG)
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | devmnt: server error: file does not exist
+   x64 net gate under OVMF (exp | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   x64 net gate under OVMF (exp | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/net-smoke-uefi-x64/smoke-r9-net.log)
+   x64 net gate under OVMF (exp | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-net-smoke-x64  — 2826 log lines; failed step: x64 composed net gate (explicit TCG)
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | devmnt: server error: file does not exist
+   x64 composed net gate (expli | smoke-r9-net-x64: TIMEOUT at stage: udp-echo
+   x64 composed net gate (expli | error: composed net gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/smoke-r9-net-x64/smoke-r9-net.log)
+   x64 composed net gate (expli | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-sd  — 10340 log lines; failed step: composed aarch64 storage gate — `#S` over one pair of disks twice, through the shell
+   composed aarch64 storage gat |    Compiling panic_abort v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_abort)
+   composed aarch64 storage gat |    Compiling panic_unwind v0.0.0 (/home/runner/work/r9/r9/target/std-overlay/library/panic_unwind)
+   composed aarch64 storage gat | warning: constant `SEQ_INC` is never used
+   composed aarch64 storage gat | warning: constant `SEQ_INC` is never used
+   composed aarch64 storage gat | devmnt: server error: file does not exist
+   composed aarch64 storage gat | devmnt: server error: file does not exist
+   composed aarch64 storage gat | devmnt: server error: file does not exist
+   composed aarch64 storage gat | sd-r9: FAIL (tree) — timed out
+   composed aarch64 storage gat | error: sd-r9 FAILED at boot 1 (capture: /home/runner/work/r9/r9/target/gates/sd-r9/sd-r9-boot1.log, run directory: /home/runner/work/r9/r9/target/gates/sd-r9/run.e7RXe5)
+   composed aarch64 storage gat | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-suite-a64  — 754339 log lines; failed step: aarch64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
+   aarch64 -smp 2 suite gate —  | devmnt: server error: file does not exist
+   aarch64 -smp 2 suite gate —  | devmnt: server error: file does not exist
+   aarch64 -smp 2 suite gate —  | warning: field `frame_len` is never read
+   aarch64 -smp 2 suite gate —  | warning: field `frame_len` is never read
+   aarch64 -smp 2 suite gate —  | warning: fields `dst_mac` and `frame_len` are never read
+   aarch64 -smp 2 suite gate —  | warning: fields `src_mac`, `dst_mac`, and `frame_len` are never read
+   aarch64 -smp 2 suite gate —  | suite error: held — rc's `$status` 0; 14 passed; 0 failed; 0 ignored; 0 filtered out
+   aarch64 -smp 2 suite gate —  | suite panic: held — rc's `$status` 0; 1 passed; 0 failed; 0 ignored; 0 filtered out
+   aarch64 -smp 2 suite gate —  | error: suite FAILED — a binary is not at its pin (the checker named each above; capture: /home/runner/work/r9/r9/target/gates/std-suite-a64/std-suite-a64.log)
+   aarch64 -smp 2 suite gate —  | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-suite-x64  — 3339 log lines; failed step: x64 -smp 2 suite gate — the std's suite and upstream's own tests, each to its pin (explicit TCG)
+   x64 -smp 2 suite gate — the  | devmnt: server error: file does not exist
+   x64 -smp 2 suite gate — the  | devmnt: server error: file does not exist
+   x64 -smp 2 suite gate — the  | devmnt: server error: file does not exist
+   x64 -smp 2 suite gate — the  | note: pid 19 refused: note: bad note stack (stack spoofing refused)
+   x64 -smp 2 suite gate — the  | process 19 exited: "note: bad note stack (stack spoofing refused)"
+   x64 -smp 2 suite gate — the  | devmnt: server error: file does not exist
+   x64 -smp 2 suite gate — the  | note: bad note stack (stack spoofing refused)
+   x64 -smp 2 suite gate — the  | std-suite-x64: FAILED — FAILED at stage: stdsuite — rc wrote no status to /tmp/stdsuite.done (the capture has what `cat` answered)
+   x64 -smp 2 suite gate — the  | error: suite FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-suite-x64/std-suite-x64.log)
+   x64 -smp 2 suite gate — the  | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-std-x64  — 2985 log lines; failed step: x64 -smp 2 std gate — an r9-built std program in the chain image (explicit TCG)
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | devmnt: server error: file does not exist
+   x64 -smp 2 std gate — an r9- | std-r9-x64: TIMEOUT at stage: fs-dev
+   x64 -smp 2 std gate — an r9- | error: std FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/std-r9-x64/std-r9-x64.log)
+   x64 -smp 2 std gate — an r9- | ##[error]Process completed with exit code 1.
+====================================================================================================
+boot-r9-tier1  — 66962 log lines; failed step: aarch64 tier-1 sweep (explicit TCG)
+   aarch64 tier-1 sweep (explic | devmnt: server error: file does not exist
+   aarch64 tier-1 sweep (explic | devmnt: server error: file does not exist
+   aarch64 tier-1 sweep (explic | T1-FAIL writeprobe readback
+   aarch64 tier-1 sweep (explic | devmnt: server error: file does not exist
+   aarch64 tier-1 sweep (explic | devmnt: server error: file does not exist
+   aarch64 tier-1 sweep (explic | devmnt: server error: file does not exist
+   aarch64 tier-1 sweep (explic | devmnt: server error: file does not exist
+   aarch64 tier-1 sweep (explic | tier1-r9: post-pass FAILED — missing T1-OK units
+   aarch64 tier-1 sweep (explic | error: tier-1 r9 gate FAILED (the driver named the stage on stderr; capture: /home/runner/work/r9/r9/target/gates/tier1-r9/tier1-r9.log)
+   aarch64 tier-1 sweep (explic | ##[error]Process completed with exit code 1.

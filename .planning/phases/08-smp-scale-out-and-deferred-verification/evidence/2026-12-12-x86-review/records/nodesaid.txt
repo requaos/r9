@@ -1,0 +1,50 @@
+== stream-crl-x64-kvm1  mount asked: True  hello: 0  NEG-OK: 2  unterminated-line errors: 0
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aeadloop: loopback eof before a message completed
+== stream-crl-x64-kvm2  mount asked: True  hello: 0  NEG-OK: 2  unterminated-line errors: 0
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aeadloop: loopback eof before a message completed
+== stream-crl-x64-tcg1  mount asked: True  hello: 0  NEG-OK: 2  unterminated-line errors: 2
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aead: factotum begin refused
+== stream-rekey-x64-kvm1  mount asked: True  hello: 1  NEG-OK: 0  unterminated-line errors: 0
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x1  mesh: dialing 169.254.9.1!564
+   x1  mesh: rekey client generation=1
+   x1  mesh: rekey client generation=2
+   x1  mesh: rekey client generation=3
+   x1  mesh: rekey client generation=4
+   x1  mesh: rekey client generation=5
+== stream-rekey-x64-kvm2  mount asked: True  hello: 1  NEG-OK: 0  unterminated-line errors: 0
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x1  mesh: dialing 169.254.9.1!564
+   x1  mesh: rekey client generation=2
+   x1  mesh: rekey client generation=3
+   x1  mesh: rekey client generation=4
+   x1  mesh: rekey client generation=5
+   x1  mesh: rekey client generation=6
+== stream-rekey-x64-tcg1  mount asked: True  hello: 0  NEG-OK: 0  unterminated-line errors: 2
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aead: factotum begin refused
+== stream-rekey-x64-tcg2  mount asked: True  hello: 0  NEG-OK: 0  unterminated-line errors: 2
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aead: factotum begin refused
+== stream-x64-kvm1  mount asked: True  hello: 1  NEG-OK: 0  unterminated-line errors: 0
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x1  mesh: dialing 169.254.9.1!564
+== stream-x64-kvm2  mount asked: True  hello: 1  NEG-OK: 0  unterminated-line errors: 0
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x1  mesh: dialing 169.254.9.1!564
+== stream-x64-tcg1  mount asked: True  hello: 0  NEG-OK: 0  unterminated-line errors: 2
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aead: factotum begin refused
+== stream-x64-tcg2  mount asked: True  hello: 0  NEG-OK: 0  unterminated-line errors: 2
+   load markers echoed: B-0 x1 B-1 x1 B-2 x1 B-3 x1 B-4 x1
+   x3  mesh: dialing 169.254.9.1!564
+   x3  mesh: mount retry: aead: factotum begin refused

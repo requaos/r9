@@ -1,0 +1,9 @@
+run	rc	secs	verdict
+at the pin (b812b5a3, committed wrapper): legacy-kvm1, legacy-kvm2, legacy-tcg1 — see m/table.txt — all rc=1 at spawn: Could not set up host forwarding rule tcp::564-:564
+with the port fix (review-1212, diff a51daad99771dd5e): fix-kvm1 — rc=1 secs=245 — at spawn: -serial stdio: cannot use stdio by multiple character devices (m/legacy-fix-2-serial-red)
+with the port and serial fixes (review-1212 at b812b5a3 + diff ce728209cda87155): fix-kvm1 — rc=1 secs=323 — banner, services, prompt, rfno-legacy ok; host leg FAILED: mount: fsversion: fsrpc: muxrpc: unexpected eof (m/legacy-fix-3-no-listener)
+with the port and serial fixes: fix-kvm2 — the same four stages ok, stopped before the host leg (m/legacy-fix-3-no-listener/fix-kvm2)
+with a hand-started listener on tcp!*!564 (experiments, never to land): exp2, exp3 — host leg the same EOF; the guest TCP table unchanged after each dial; after the first dial one sweep hlisten killed by a refused note, pid 54 / pid 52 (m/legacy-exp)
+committed 6802b16b on review-1212 (wt-0608): the runs diff plus three comment blocks; changed non-comment lines identical (m/recon); the final text passes the no-guest parse check (m/parsecheck-legacy); NOT pushed
+VERDICT: the gate is RED at its host leg. The services image announces no tcp 564 listener and binds no NIC (its sweep is loopback-only by its own words); a venue decision for the owner
+DONE
