@@ -375,7 +375,7 @@ Plans:
 **Milestone Goal:** Content-addressed storage with snapshots and garbage collection, sized for hundreds of terabytes and for names longer than 2048 characters, runs on the cluster and passes the permission suites, and rio renders hardware-accelerated 3D.
 
 - [ ] **Phase 13: Guide Phase 6 - Storage Engine and Cluster Permission Suites** - BLAKE3 Venti, Chained-TPHT score index, Fossil snapshots, GC with TRIM, permission suites on minimega; the storage engine sized for the owner's target (SCALE-03, STOR-08 to STOR-14)
-- [ ] **Phase 14: Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit)** - native `devdraw`, VirtIO-GPU Venus, host blit, hardware triangle in rio
+- [ ] **Phase 14: Guide Phase 7 - Graphics (#G Venus and draw(3) Host Blit)** - native `devdraw`, VirtIO-GPU Venus, host blit, hardware triangle in rio *(14-01 live wiring landed 2026-12-12; GFX-01..04 green, GFX-05's virglrenderer leg venue-gated)*
 
 #### Phase 13: Guide Phase 6 - Storage Engine and Cluster Permission Suites
 **Goal**: Storage is content-addressed by BLAKE3 with deduplication, snapshots and garbage collection, the cluster's permission, lease and federation behaviour is verified on a 12-node testbed, and the engine is sized for the owner's target: hundreds of terabytes, names longer than 2048 characters.
