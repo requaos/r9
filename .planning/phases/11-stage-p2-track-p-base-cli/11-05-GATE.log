@@ -1,0 +1,204 @@
+== 11-05 GATE — bind's swap and clitest's live leg (phase 11, plan 11-05; CLI-02, CLI-07)
+== Host: darwin arm64 (the owner's macOS host), every command under `nix develop` unless a
+== flake app is named.  Evidence order (D-09): x86_64 first, then aarch64.  The x86_64 smoke
+== and the golden gate have venues this host cannot reach; their entries name the venue.
+== The aarch64 smoke is green twice, with the new `clitest` stage (nine bind checks) and the
+== 640-fork sweep (the 11-03a devmnt tag fix).
+==
+== INDEX — the plan's reference grep: r9-replaced: /amd64/bin/bind (this line is the index;
+== the engine's own lines below print the Harvey path without its leading slash:
+== `r9-replaced: amd64/bin/bind file 755 260720 db450040…`, one per reference image that
+== staged a bind).  Chain's bind and both clitest members are `r9-built:` — their reference
+== bakes never staged them — while auth, cpu, net, services and bootfs report a replacement.
+==
+== THE BIND LEG.  `clitest` takes a private name-space group first (RFNAMEG), so every bind
+== it makes is its own copy, then forks and execs the image's /bin/bind for each check.  The
+== nine checks, in the order they ran (green run 1; green run 2 is byte-identical in its
+== lines and is listed under Gates and venues):
+==
+==   clitest: the bind leg in a private name space
+==   clitest: ok bind-c-default-replace
+==   clitest: ok bind-replace-after-c
+==   clitest: ok bind-a-after-replace
+==   clitest: ok bind-b-before-union
+==   clitest: ok bind-a-b-usage
+==   clitest: ok bind-missing-new-wording
+==   clitest: ok bind-missing-old-wording
+==   clitest: ok bind-file-target-wording
+==   clitest: ok bind-q-silent
+==   clitest: ok unmount-by-name
+==   clitest: PASS 9 checks
+==
+== THE LEG'S RED (11-05-RED.log).  Before the manifest commit the image staged no
+== /bin/clitest, and the gate's stage failed with the binary absent:
+==
+==   clitest
+==   clitest: './clitest' devroot: name not found
+==   process 12 exited: "can't exec: '/bin/clitest' file does not exist"
+==   smoke-r9: clitest absent from the image (can't exec '/bin/clitest') — the bind leg cannot run
+==   error: smoke FAILED (the driver named the stage on stderr …)
+==   exit status: 1
+==
+== The fail-fast marker in both drivers is why the red is named at once: the kernel's idle
+== dumps reset the stage's clock, so a bare timeout would never say the binary is missing.
+==
+== THE FIRST GREEN ATTEMPT found a real bug: check 1 replaces the private /dev with #e, and
+== the std's Stdio::null() opens /dev/null inside the child's exec — a name the environment
+== device does not have — so check 2 died:
+==
+==   clitest: exec /bin/bind: '/dev/null' devenv: name not found (os error 1)
+==   clitest: FAIL bind-replace-after-c: bind #e /dev: status `exec`, stdout ``, stderr ``
+==
+== Fixed in 7337f816: the child inherits this process's stdin (bind never reads it) and the
+== null stream is no longer opened.  The two green runs are with the fix.
+
+==============================================================================
+== x86_64 REFERENCE RUNS (--compare-reference), D-09 order
+==============================================================================
+
+---- target/11-05-gates/refs/chain.log ----
+== 2026-12-12T08:10:06Z — nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+== (the devshell's toolchain and harvey-supply lines stand as 11-04 recorded them)
+image amd64/chain: 24 r9-built member(s) the reference bake does not have:
+  r9-built: amd64/bin/bind file 755 260720 db450040feb47402d32552b6d056ace611fae9937116a210f40664459dc05ec7
+  r9-built: amd64/bin/clitest file 755 337008 294722eeecf85e7362d87a277a62d5899cc60e629df7536bcb2fe1031bbaccbc
+  (the other 22 are the 11-04 set unchanged: alloctest, bigblock, domctl, elftest, factotum,
+   factotumtest, fstest, nettest, perfbench, proctest, rhello, sdtest, segshare, segtest,
+   semrace, srvtest, stdsuite, swapstress, synctest, thrtest, timetest, wc)
+image amd64/chain: 3 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce045815bb97148aa8c8f884fe6f68b74f1f678ff464bb2f7770c1f93a
+  r9-replaced: amd64/bin/ls file 755 329112 faceccccb379198c7dce2e9759e5d2782d839eed18d0dfa9a1011006257f42b9
+image: x86_64/chain …/target/images/x86_64/chain.paq sha256 93c6b82ae9b383a38e340abef1a6403047c6f721c42c7a1d68b82c08c175789c members 75
+image amd64/chain differs from the reference member list (D-29):
+  added: amd64/bin/hipconfig file 755 178274 0226dbd795fcea1d2c3fd349961f4c384c6c9b273239eda4d92e04fe3dfd466e
+  added: amd64/bin/ramfs file 755 94313 d1a92cd9e6c500ad1bbaf53590bfb11b92d24c097779f76db3a34040189af61f
+== exit status: 1
+== the two `added:` lines are the r9 venue members 11-02 recorded, expected and unchanged;
+== chain's 75 members are 11-04's 73 plus this plan's bind and clitest.
+
+---- target/11-05-gates/refs/net.log ----
+== 2026-12-12T08:14:26Z — nix develop -c cargo xtask image --arch x86-64 --image net --compare-reference
+image amd64/net: 4 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: amd64/bin/bind file 755 260720 db450040feb47402d32552b6d056ace611fae9937116a210f40664459dc05ec7
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce045815bb97148aa8c8f884fe6f68b74f1f678ff464bb2f7770c1f93a
+  r9-replaced: amd64/bin/ls file 755 329112 faceccccb379198c7dce2e9759e5d2782d839eed18d0dfa9a1011006257f42b9
+image: x86_64/net …/target/images/x86_64/net.paq sha256 13862f621a0ef3c700ed226a796a34e58ac590cd38ed96aa7482a83e0c822d0f members 64
+image: x86_64/net matches the reference member list (64 members)
+== exit status: 0
+
+---- target/11-05-gates/refs/services.log ----
+== 2026-12-12T08:15:04Z — nix develop -c cargo xtask image --arch x86-64 --image services --compare-reference
+image amd64/services: 1 r9-built member(s) the reference bake does not have:
+  r9-built: amd64/bin/factotumtest file 755 600800 224b66dcc2d5fa79e6c7bd4f300ef972902209461d6974fa6dc2bd0236b7237d
+image amd64/services: 5 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: amd64/bin/bind file 755 260720 db450040feb47402d32552b6d056ace611fae9937116a210f40664459dc05ec7
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce045815bb97148aa8c8f884fe6f68b74f1f678ff464bb2f7770c1f93a
+  r9-replaced: amd64/bin/hfactotum file 755 941664 6c94f5bbe0cdb225128d658aa8d96f0d6602be70bf195e768d279544ac0f92a8
+  r9-replaced: amd64/bin/ls file 755 329112 faceccccb379198c7dce2e9759e5d2782d839eed18d0dfa9a1011006257f42b9
+image: x86_64/services …/target/images/x86_64/services.paq sha256 7e82262afbb850cf84b092d625fa15a4442eeda267078a33b0f956426e9669e2 members 4518
+image: x86_64/services matches the reference member list (4517 members)
+== exit status: 0
+
+---- target/11-05-gates/refs/auth.log ----
+== 2026-12-12T08:18:24Z — R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen nix develop -c cargo xtask image --arch x86-64 --image auth --compare-reference
+== (the session-only macOS authdomain-gen shim 11-02 recorded; the Linux venue stays
+== authoritative for the generator itself)
+image authdomain generated a fresh p9sk1 domain for "auth" … (authdom DEMO-harvey)
+image authdomain pairing verified over the staged copies for "auth"
+image amd64/auth: 5 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: amd64/bin/bind file 755 260720 db450040feb47402d32552b6d056ace611fae9937116a210f40664459dc05ec7
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce045815bb97148aa8c8f884fe6f68b74f1f678ff464bb2f7770c1f93a
+  r9-replaced: amd64/bin/hfactotum file 755 941664 6c94f5bbe0cdb225128d658aa8d96f0d6602be70bf195e768d279544ac0f92a8
+  r9-replaced: amd64/bin/ls file 755 329112 faceccccb379198c7dce2e9759e5d2782d839eed18d0dfa9a1011006257f42b9
+image: x86_64/auth …/target/images/x86_64/auth.paq sha256 2fb9ae974ed08ab27aa85762bfddbe3c06e8d3bb9ddfc8457f0e03fb9afdf89e members 95
+image: x86_64/auth matches the reference member list (95 members)
+== exit status: 0
+
+---- target/11-05-gates/refs/cpu.log ----
+== 2026-12-12T08:19:17Z — R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen nix develop -c cargo xtask image --arch x86-64 --image cpu --compare-reference
+image amd64/cpu: 5 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: amd64/bin/bind file 755 260720 db450040feb47402d32552b6d056ace611fae9937116a210f40664459dc05ec7
+  r9-replaced: amd64/bin/cat file 755 325264 12594707f464ca0e79c597e3783a5b082a44e0c79ebd62d7ec4b11b04f1f8f22
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce045815bb97148aa8c8f884fe6f68b74f1f678ff464bb2f7770c1f93a
+  r9-replaced: amd64/bin/hfactotum file 755 941664 6c94f5bbe0cdb225128d658aa8d96f0d6602be70bf195e768d279544ac0f92a8
+  r9-replaced: amd64/bin/ls file 755 329112 faceccccb379198c7dce2e9759e5d2782d839eed18d0dfa9a1011006257f42b9
+image: x86_64/cpu …/target/images/x86_64/cpu.paq sha256 8b420d02b826ab5533aa1e707257139333e508e50a763ed192033389ce2f4ec6 members 4442
+image: x86_64/cpu matches the reference member list (4442 members)
+== exit status: 0
+
+==============================================================================
+== aarch64 REFERENCE RUN (--compare-reference)
+==============================================================================
+
+---- target/11-05-gates/refs/bootfs.log ----
+== 2026-12-12T08:22:35Z — nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference
+image aarch64/bootfs: 16 r9-built member(s) the reference bake does not have:
+  r9-built: arm64/bin/clitest file 755 377720 30bb5143bdca85f131ded1e482ca8700a838260dada64e90812b1898a9658ec1
+  (the other 15 are the 11-04 set unchanged: alloctest, domctl, elftest, factotum, factotumtest,
+   fstest, nettest, proctest, rhello, semrace, srvtest, stdsuite, synctest, thrtest, timetest)
+image aarch64/bootfs: 7 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: arm64/bin/auth/factotum file 755 935480 c3a632e9e862bb52e92e19349af4405281a48e7afc132906607db4ed3b9b4d6f
+  r9-replaced: arm64/bin/bind file 755 292608 74267b73622ded80959ea1612cbf870e8593236fe115e2f79e9eb4afe53c3092
+  r9-replaced: arm64/bin/cat file 755 359032 2c4b7610abd6b227c16816526a6c579bb751950aea6c2c870235103830d7249a
+  r9-replaced: arm64/bin/echo file 755 285912 d8e0d7ea13e2d4db0b6e5fe2998dfd205cd2957b55b6a7e804b518ffe673a228
+  r9-replaced: arm64/bin/hfactotum file 755 935480 c3a632e9e862bb52e92e19349af4405281a48e7afc132906607db4ed3b9b4d6f
+  r9-replaced: arm64/bin/ls file 755 368136 a675e10a9d185847dc1396a353b896eac1beeab96b75ab4be4914d5fa23c4644
+  r9-replaced: arm64/bin/wc file 755 392904 5d3badef2c2bcee5926eb69efe3bfbbd0eeda00eb409b0f4f00be73194c3e0fa
+image: aarch64/bootfs …/target/images/aarch64/bootfs.paq sha256 2887f1b71b06b376a671bec871a377a39442a84be0a9f2dc1f5ff55d5813cac4 members 167
+image: aarch64/bootfs matches the reference member list (151 members)
+== exit status: 0
+== bootfs's 167 members are 11-04's 166 plus clitest; bind replaced in place.
+
+==============================================================================
+== THE REFERENCE-LESS IMAGES (the engine's drift and provenance checks are the proof)
+==============================================================================
+
+The arm64 `swap` and `suite` and the amd64 `suite` have no reference list.  The image
+command runs without the comparison, and its proof is the engine's own two-way check on the
+staging tree (HARN-05: `check_drift`, every staged file listed and every listed file staged)
+and its Rust provenance rule (`check_provenance`: a rust entry's artifact resolves inside the
+workspace and into no Harvey tree; the new-member half refuses a `replaces` that names
+nothing).  The suite manifests are also held by `xtask`'s test that each is what
+`chain.toml`/`bootfs.toml` makes (`cargo test -p xtask`, green).
+
+---- target/11-05-gates/refs/swap.log ----
+== 2026-12-12T08:25:38Z — nix develop -c cargo xtask image --arch aarch64 --image swap
+image: aarch64/swap …/target/images/aarch64/swap.paq sha256 3e7c00703cd1d3faa81e6b9e63e1f1af8717367c85c8934b6141995d2a4a0377 members 155
+== exit status: 0
+
+---- target/11-05-gates/refs/suite-arm64.log ----
+== 2026-12-12T08:27:23Z — nix develop -c cargo xtask image --arch aarch64 --image suite
+image: aarch64/suite …/target/images/aarch64/suite.paq sha256 a1948d06066863c95d20fd249a6966f3a420da5479456862083dfb0bc2a04306 members 196
+== exit status: 0
+
+---- target/11-05-gates/refs/suite-amd64.log ----
+== 2026-12-12T08:32:09Z — nix develop -c cargo xtask image --arch x86-64 --image suite
+image: x86_64/suite …/target/images/x86_64/suite.paq sha256 02de4a436334dd2027cda766a56d8b75653bb31fb13905d755af43eee9c7d037 members 104
+== exit status: 0
+
+==============================================================================
+== GATES AND VENUES
+==============================================================================
+
+| Gate | Venue | Result |
+|------|-------|--------|
+| `cargo test --lib` (bind) | this host | 13 passed, 0 failed (twice: directly and through test-user) |
+| `cargo xtask test-user` | this host | exit 0; `bind: 13 tests in 0.00s`; every other core and shell unchanged |
+| `cargo test -p xtask` | this host | exit 0: 199 + 1 + 93 + 8 + 7 + 7 + 10 + 3 passed, including the suite-manifest hold |
+| `cargo xtask check` | this host | exit 0 |
+| `nix run .#boot-r9-smoke` | this host (darwin arm64, HVF, smp 2) | **green twice**: 49 stage-ok lines each, `clitest: PASS 9 checks`, the 640-fork sweep, ALL STAGES PASS |
+| `env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64` | CI ubuntu-latest or the owner's Linux host | **pending at landing: x86_64 smoke** — the flake app is x86_64-linux only; the attribute error is recorded (target/11-05-gates/refs/x64-venue.log) |
+| `cargo xtask gate --arch x86-64` | the owner's Linux host (KVM + drawterm + rio) alone | **pending at landing: golden** |
+
+No prompt proxy stands in for the golden gate.
+
+== The two aarch64 runs:
+== green1 ended 2026-12-12T07:56:32Z (capture target/11-05-gates/green1/smoke-r9.log)
+== green2 ended 2026-12-12T08:07:00Z (capture target/11-05-gates/green2/smoke-r9.log)
+== Each lists the nine `clitest: ok` lines, `clitest: PASS 9 checks`, 49 stage-ok lines, and
+== ALL STAGES PASS with the clitest stage named.  The leg's red (run 2) ended
+== 2026-12-12T07:21:13Z with exit 1 at the clitest stage.
