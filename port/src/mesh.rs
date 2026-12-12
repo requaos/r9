@@ -51,6 +51,9 @@ const SEAM_SECRET: [u8; 32] = [0x5a; 32];
 
 /// The mesh TCP keepalive interval (the silent-drop liveness bound).
 const MESH_KEEPALIVE_MS: u64 = 5_000;
+/// The client read deadline: a half-open peer wakes the reader rather
+/// than parking it forever.
+const MESH_READ_TIMEOUT_MS: u64 = 30_000;
 
 /// How a mesh endpoint obtains its session secret: the D-16 fixed seam,
 /// or a live `proto=noise_ik` exchange through factotum's RPC file.
@@ -440,10 +443,11 @@ impl MntIo for ChanRead {
     }
 
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64> {
-        let n = crate::devip::read(&mut self.c, buf, u64::MAX)?;
-        if n == 0 {
-        }
-        Ok(n)
+        crate::devip::read(&mut self.c, buf, u64::MAX)
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+        crate::devip::read_deadline(&mut self.c, buf, timeout_ms)
     }
 
     fn close_chan(&mut self) {
@@ -1061,6 +1065,7 @@ fn mount_once(ip: &[u8], port: u16, auth: AuthMode, at: &[u8]) -> Result<()> {
             crate::aead_loop::finish_mount_noise(io_r, io_w, 0, alloc::boxed::Box::new(factotum))?
         }
     };
+    mnt.set_read_timeout(MESH_READ_TIMEOUT_MS);
     drop(clone);
     let mut root = crate::devmnt::attach(&mnt, b"")?;
 

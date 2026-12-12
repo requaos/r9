@@ -122,6 +122,8 @@ pub(crate) fn is_loopback_class(a: &[u8; 16]) -> bool {
 pub struct DevipHooks {
     pub current: fn() -> u64,
     pub block: fn(),
+    /// Park for at most `ms` milliseconds (a wake may return earlier).
+    pub block_timeout: fn(u64),
     pub wake: fn(&[u64]),
     /// The blocking loops' note probe (the donor's notepending check
     /// around sleep): true = a queued note interrupts this read.
@@ -153,6 +155,11 @@ pub fn set_clock(f: fn() -> u64) {
     let mut guard = CLOCK.lock(&node);
     assert!(guard.is_none(), "devip: clock registered twice");
     *guard = Some(f);
+}
+
+/// The current tick count (1 tick = 1 ms), for the timed read paths.
+pub(crate) fn now_ticks() -> u64 {
+    ticks_now()
 }
 
 /// The current tick count (1 tick = 1 ms).

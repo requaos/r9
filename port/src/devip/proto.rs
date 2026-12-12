@@ -2731,6 +2731,17 @@ fn tcp_close_verb(id: usize, kind: CloseKind) -> Result<()> {
 /// hangup markers — qhangup's shape); otherwise the seam's probe →
 /// drive → re-probe → register/arm → block.
 pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
+    tcp_read_data_deadline(id, buf, 0)
+}
+
+/// The timed twin of [`tcp_read_data`]: `timeout_ms == 0` blocks, otherwise
+/// the read returns `connection timed out` once the deadline passes.
+pub(crate) fn tcp_read_data_deadline(id: usize, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+    let deadline = if timeout_ms == 0 {
+        None
+    } else {
+        Some(stack::now_ticks().saturating_add(timeout_ms))
+    };
     // CR-07/17-07: the scoped NET_WAITERS membership — registers here,
     // deregisters on EVERY exit path (Drop), so the drain-all wake set
     // holds exactly the pids inside devip blocking paths (the stale-
@@ -2738,6 +2749,11 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
     let _net_waiter = stack::NetWaiterScope::enter()?;
     let mut hooks: Option<stack::DevipHooks> = None;
     loop {
+        if let Some(deadline) = deadline
+            && stack::now_ticks() >= deadline
+        {
+            return Err("connection timed out");
+        }
         enum R {
             Done(u64),
             Eof,
@@ -2876,7 +2892,16 @@ pub(crate) fn tcp_read_data(id: usize, buf: &mut [u8]) -> Result<u64> {
             }
         }
         if !ready {
-            (hooks.unwrap().block)();
+            let hks = hooks.unwrap();
+            if let Some(deadline) = deadline {
+                let now = stack::now_ticks();
+                if now >= deadline {
+                    return Err("connection timed out");
+                }
+                (hks.block_timeout)(deadline - now);
+            } else {
+                (hks.block)();
+            }
         }
     }
 }

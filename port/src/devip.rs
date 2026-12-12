@@ -1166,6 +1166,21 @@ fn read_str(c: &mut Chan, buf: &mut [u8], offset: u64, content: &[u8]) -> u64 {
 /// (plain decimal, the donor's "%lud" — NOT readnum's padded shape);
 /// local/remote/status serve the proto's content; data/err block per
 /// the proto's Qmsg semantics.
+/// The timed twin of [`read`]: a TCP data read returns
+/// `connection timed out` once `timeout_ms` passes; `0` blocks normally.
+pub fn read_deadline(c: &mut Chan, buf: &mut [u8], timeout_ms: u64) -> Result<u64> {
+    if timeout_ms == 0 || c.qid.typ == QTDIR {
+        return read(c, buf, u64::MAX);
+    }
+    let path = c.qid.path;
+    if qtype(path) == QDATA
+        && let Some(Proto::Tcp) = Proto::from_index(qproto(path))
+    {
+        return proto::tcp_read_data_deadline(qconv(path) as usize, buf, timeout_ms);
+    }
+    read(c, buf, u64::MAX)
+}
+
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     let path = c.qid.path;
     if c.qid.typ == QTDIR {

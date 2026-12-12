@@ -1046,6 +1046,7 @@ pub(crate) fn exec_prologue_with_bootargs(
         port::devip::stack::set_hooks(port::devip::stack::DevipHooks {
             current: proc::pipe_current_pid,
             block: proc::pipe_block_current,
+            block_timeout: proc::kproc_sleep_ms,
             wake: proc::pipe_wake,
             note_pending: proc::note_pending,
         });

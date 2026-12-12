@@ -125,6 +125,11 @@ fn stub_block() {
     std::thread::yield_now();
 }
 
+fn stub_block_timeout(ms: u64) {
+    stub_block();
+    TEST_TICKS.fetch_add(ms.max(1), Ordering::Relaxed);
+}
+
 fn stub_wake(pids: &[u64]) {
     WAKE_LOG.lock().unwrap().extend_from_slice(pids);
 }
@@ -167,6 +172,7 @@ fn ensure_hooks() {
         stack::set_hooks(stack::DevipHooks {
             current: stub_current,
             block: stub_block,
+            block_timeout: stub_block_timeout,
             wake: stub_wake,
             note_pending: || false,
         });
@@ -4788,4 +4794,22 @@ fn a_connect_that_fails_before_the_handshake_leaves_the_conv_idle() {
     scripted_connect(id, 1234);
     assert_eq!(tcp_conv_snapshot(id).0, ConvState::Connected, "pin (idle): the retry on the same conv");
     assert_eq!(tcp_conv_snapshot(id).4, 1234, "pin (idle): the retry's remote");
+}
+
+// ---------------------------------------------------------------------------
+// Pin: a silent peer's TCP read honors the caller's deadline.  The timed
+// block advances the scripted clock, so the next probe returns the
+// donor's Etimedout text instead of parking forever.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tcp_read_deadline_times_out_on_a_silent_listener() {
+    let _serial = fresh_scripted_stack();
+    set_guest_addr();
+    set_ticks(0);
+    let (id, _guard) = alloc_tcp_conv();
+    proto::ctl_write(Proto::Tcp, id, b"announce 9").expect("pin (deadline): announce");
+    let e = proto::tcp_read_data_deadline(id, &mut [0u8; 8], 50)
+        .expect_err("pin (deadline): the silent peer times out");
+    assert_eq!(e, "connection timed out", "pin (deadline): the donor's Etimedout text");
 }
