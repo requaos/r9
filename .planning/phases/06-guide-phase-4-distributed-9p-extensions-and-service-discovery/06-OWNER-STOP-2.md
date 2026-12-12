@@ -3,7 +3,7 @@
 **Date:** 2026-12-12.  **Scope:** plans 06-09, 06-10, 06-11.
 
 **Read this with:** `06-WAVE-2-PORT-DIFF.patch` (`git diff
-12bc766d..HEAD -- port/src/`, 21 files) and `06-11-SUMMARY.md`.
+12bc766d..HEAD -- port/src/`, 32 files) and `06-11-SUMMARY.md`.
 
 ## What is green
 

@@ -128,7 +128,7 @@ replays the rest of the buffer from the committed cursor.
 | fixed two-VM aarch64 gate (TCG) | **PASS** |
 | QEMU L2 `stream` gate, with live mapping + consumer (HVF) | **PASS** |
 | `boot-r9-smp-stress` (`-smp 2`, health + ring, twice) | **PASS** |
-| `06-WAVE-2-PORT-DIFF.patch` | 21 files under `port/src/` |
+| `06-WAVE-2-PORT-DIFF.patch` | 32 files under `port/src/` |
 
 ## Residuals (not blocking the stop)
 
