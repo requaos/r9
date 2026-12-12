@@ -55,13 +55,12 @@
 //! root is path 0; a pid's directory is `pid*8`; its files are
 //! `pid*8 + slot` with note = 1, status = 2, args = 3, ctl = 4.  Pids
 //! start at 1 and slots are < 8, so the kinds never collide (path/8 is
-//! the pid, path%8 the kind).  Qids are transient kernel internals
-//! (vers pinned 0), so encoding choices alter no observable behavior —
-//! the note path's walk+write semantics are byte-identical.
+//! the pid, path%8 the kind).  qid.vers carries the pid, as the donor's
+//! PID(q) does; the path encoding stays an internal choice.
 
-use crate::dat::{Chan, Qid, DEV_PROC, OREAD, OWRITE};
-use crate::mcslock::{Lock, LockNode};
 use crate::Result;
+use crate::dat::{Chan, DEV_PROC, OREAD, OWRITE, Qid};
+use crate::mcslock::{Lock, LockNode};
 
 /// Plan 9 Qid type bytes (sys/include/libc.h).
 const QTDIR: u8 = 0x80;
@@ -73,14 +72,35 @@ const SLOT_STATUS: u64 = 2;
 const SLOT_ARGS: u64 = 3;
 const SLOT_CTL: u64 = 4;
 
+/// The stat(5) wire's name for the root (the donor's procgen DEVDOTDOT
+/// name, "#p").
+const ROOT_NAME: &[u8] = b"#p";
+
+/// The donor's ERRMAX (lib.h): a note message is bounded n < ERRMAX-1 at
+/// the write.
+const ERRMAX: usize = 128;
+
+/// The donor's PriNormal (portdat.h): a priority above it is the
+/// hostowner's to set (procctlreq's CMpri/CMfixedpri gate).
+const PRI_NORMAL: u32 = 10;
+
+/// `iseve()` without the hook-registration error: host tests that never
+/// install the user hooks keep the single-user default (the caller is
+/// not eve); the kernel always has them.
+fn is_eve() -> bool {
+    crate::devcons::iseve().unwrap_or(false)
+}
+
 /// The pid-dir listing's file table (name, slot, mode) — alphabetical,
-/// the donor devproc.c dirtab's ordering style.  note/ctl are
-/// write-only; status/args are
-/// read-only (ps's data).
+/// the donor devproc.c dirtab's ordering style.  ctl and note take the
+/// donor's default `p->procmode` (0640, proc.c); status is 0444.  args is
+/// the donor's 0660 at Harvey, but r9 has no setargs surface, so it stays
+/// read-only 0444 rather than advertising a write it refuses (recorded in
+/// 10-PARITY-INVENTORY.md).
 const PID_FILES: [(&[u8], u64, u32); 4] = [
     (b"args", SLOT_ARGS, 0o444),
-    (b"ctl", SLOT_CTL, 0o666),
-    (b"note", SLOT_NOTE, 0o666),
+    (b"ctl", SLOT_CTL, 0o640),
+    (b"note", SLOT_NOTE, 0o640),
     (b"status", SLOT_STATUS, 0o444),
 ];
 
@@ -171,12 +191,14 @@ fn with_info(pid: u64, lend: &mut dyn FnMut(ProcInfo<'_>)) -> Result<()> {
 }
 
 /// The Qid path encoding (the module header's scheme): the root is 0; a
-/// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.
+/// pid's directory is `pid*8`; a pid's file is `pid*8 + slot`.  The
+/// donor stamps qid.vers with the pid (`PID(q)`/`procgen`'s coherence
+/// check), so a reused slot's chan is refused at the device.
 fn dir_qid(pid: u64) -> Qid {
-    Qid { path: pid * 8, vers: 0, typ: QTDIR }
+    Qid { path: pid * 8, vers: pid as u32, typ: QTDIR }
 }
 fn file_qid(pid: u64, slot: u64) -> Qid {
-    Qid { path: pid * 8 + slot, vers: 0, typ: QTFILE }
+    Qid { path: pid * 8 + slot, vers: pid as u32, typ: QTFILE }
 }
 
 /// `v` in decimal ASCII, written from the end of `buf` (a u64 is at most
@@ -221,7 +243,9 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         }
         let mut pid: u64 = 0;
         for &b in name {
-            pid = pid.checked_mul(10).and_then(|p| p.checked_add(u64::from(b - b'0')))
+            pid = pid
+                .checked_mul(10)
+                .and_then(|p| p.checked_add(u64::from(b - b'0')))
                 .ok_or("devproc: process name overflows")?;
         }
         if pid == 0 {
@@ -278,7 +302,7 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 /// live data (they vary with the name/argv).
 pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
     if c.qid.path == 0 {
-        return write_stat_record(sb, b"proc", c.qid, 0x8000_0000 | 0o555, 0);
+        return write_stat_record(sb, ROOT_NAME, c.qid, 0x8000_0000 | 0o555, 0);
     }
     if c.qid.typ == QTDIR {
         // The per-pid directory's name is the pid (decimal).
@@ -519,6 +543,10 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
     let pid = c.qid.path / 8;
     match c.qid.path % 8 {
         SLOT_NOTE => {
+            // The donor's `if(n >= ERRMAX-1) error(Etoobig)`.
+            if buf.len() >= ERRMAX - 1 {
+                return Err("devproc: note too big");
+            }
             let hook = {
                 let node = LockNode::new();
                 *POST_HOOK.lock(&node)
@@ -543,8 +571,10 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                 // The "pri N" control (init.c:52's write of "pri 10" to
                 // #p/<getpid>/ctl): parse + RECORD via the arch hooks —
                 // accepting and storing is the honest degradation (no
-                // scheduler priority exists this era).
-                Some("pri") => {
+                // scheduler priority exists this era).  The donor's gate:
+                // a priority above PriNormal is the hostowner's
+                // (procctlreq's CMpri/CMfixedpri arm).
+                Some("pri") | Some("fixedpri") => {
                     if extra.is_some() {
                         return Err("devproc: malformed ctl write");
                     }
@@ -553,6 +583,9 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
                     };
                     let v: u32 =
                         arg.parse().map_err(|_| "devproc: ctl pri needs a decimal number")?;
+                    if v > PRI_NORMAL && !is_eve() {
+                        return Err("devproc: pri above PriNormal requires the hostowner");
+                    }
                     let hooks = proc_hooks()?;
                     (hooks.set_pri)(pid, v)?;
                     Ok(buf.len() as u64)
