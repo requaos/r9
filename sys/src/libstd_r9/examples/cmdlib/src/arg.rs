@@ -500,10 +500,7 @@ mod os_tests {
     #[test]
     fn a_letter_late_in_a_cluster_takes_the_next_argument() {
         assert_eq!(flags_then_value(&["-ab", "x"]), (b"a".to_vec(), Ok(b"x".to_vec())));
-        assert_eq!(
-            flags_then_value(&["-ab"]),
-            (b"a".to_vec(), Err(MissingValue { flag: 'b' }))
-        );
+        assert_eq!(flags_then_value(&["-ab"]), (b"a".to_vec(), Err(MissingValue { flag: 'b' })));
         assert_eq!(flags_then_value(&["-ab", "-x"]), (b"a".to_vec(), Ok(b"-x".to_vec())));
     }
 
@@ -550,27 +547,18 @@ mod os_tests {
         let mut parser = OsArgParser::new(&args);
         assert_eq!(parser.next_flag(), Some(b'a'));
         assert_eq!(parser.next_flag(), None);
-        assert_eq!(
-            parser.operands(),
-            [OsString::from("-b"), OsString::from("c")].as_slice()
-        );
+        assert_eq!(parser.operands(), [OsString::from("-b"), OsString::from("c")].as_slice());
         assert_eq!(letters(&["--", "-b"]), b"", "a leading `--` ends them at once");
 
         let args = owned(&["-", "-a"]);
         let mut parser = OsArgParser::new(&args);
         assert!(parser.next_flag().is_none());
-        assert_eq!(
-            parser.operands(),
-            [OsString::from("-"), OsString::from("-a")].as_slice()
-        );
+        assert_eq!(parser.operands(), [OsString::from("-"), OsString::from("-a")].as_slice());
 
         let args = owned(&["file", "-a"]);
         let mut parser = OsArgParser::new(&args);
         assert!(parser.next_flag().is_none());
-        assert_eq!(
-            parser.operands(),
-            [OsString::from("file"), OsString::from("-a")].as_slice()
-        );
+        assert_eq!(parser.operands(), [OsString::from("file"), OsString::from("-a")].as_slice());
     }
 
     /// An empty command line has no letter and no operand.
@@ -597,10 +585,7 @@ mod os_tests {
         assert_eq!(parser.next_flag(), Some(b'n'));
         assert_eq!(parser.earg().unwrap(), b"\xff\xfe");
 
-        let args = vec![
-            OsString::from("-v"),
-            OsString::from_vec(b"\xff\xfe".to_vec()),
-        ];
+        let args = vec![OsString::from("-v"), OsString::from_vec(b"\xff\xfe".to_vec())];
         let mut parser = OsArgParser::new(&args);
         assert_eq!(parser.next_flag(), Some(b'v'));
         assert_eq!(parser.next_flag(), None);
@@ -617,9 +602,6 @@ mod os_tests {
         assert_eq!(parser.next_flag(), Some(b'b'));
         assert_eq!(parser.earg().unwrap(), b"x");
         assert_eq!(parser.next_flag(), None);
-        assert_eq!(
-            parser.operands(),
-            [OsString::from("y"), OsString::from("-z")].as_slice()
-        );
+        assert_eq!(parser.operands(), [OsString::from("y"), OsString::from("-z")].as_slice());
     }
 }
