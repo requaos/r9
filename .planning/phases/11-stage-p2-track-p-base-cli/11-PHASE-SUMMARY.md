@@ -142,9 +142,9 @@ The aarch64 legs are this host's (`darwin arm64`, HVF; `vir`t gicv3; 1 GiB; smp 
 
 `boot-r9-std-a64`'s plain invocation failed three times at `timetest: FAIL instant-advances`: the shortest of five 100 ms sleeps measured 139.4, 150.1 and 149.4 ms against the test's 30 ms tolerance, while three parallel Phase 12 worktrees were compiling on this host (load average ~30; QEMU's vCPU threads not scheduled promptly). The 06-02 record already names this host's behaviour and its remedy — a QEMU latency tier, `( sleep 1; taskpolicy -t 4 -l 4 -p $$ ) & exec qemu-system-aarch64 "$@"` via `R9_QEMU` — with no gate, test or tolerance changed. With it the shortest readings are 115.8 and 113.6 ms and the gate passes twice. The plain `nix run` remains the invocation on a quiet host or CI; the shim is a venue workaround, kept in `target/11-13/qemu-boost.sh` (not committed), and is recorded here rather than hidden.
 
-### The rebased-tree re-run (2026-12-12)
+### The merged-tree re-run (2026-12-12, `main` `d376dfbf`, merge `430daf55`)
 
-The branch was rebased onto `main` `b50e76b3` at the owner's word. On that tree, here:
+The branch was rebased onto `main` `b50e76b3`, then current `main` `d376dfbf` was merged into it (`430daf55`) at the owner's word. On the merged tree, here:
 
 - `cargo xtask check` rc=0; `cargo test -p xtask` 206+1+93+8+7+7+10+3 passed; `cargo xtask test-user` rc=0 (25 cores).
 - `nix run .#boot-r9-smoke` — **ALL STAGES PASS** with the Rust `rc` and `clitest` 16 checks, DEL and the 640-fork sweep.
@@ -166,7 +166,7 @@ The branch was rebased onto `main` `b50e76b3` at the owner's word. On that tree,
 
 ### The diff
 
-`11-PHASE-DIFF.patch` = `git diff --binary b50e76b3..HEAD` (the branch tip before this close commit): 149 files, 44,719 insertions, 282 deletions. Its path list has **exactly one** `port/src/devmnt.rs` — the owner-approved 11-03a devmnt tag-partition fix — and **no other** `port/`, `x86_64/` or `aarch64/` path. `11-KERNEL-TAG-DIFF.patch` is the owner-reviewed one-file view of that exception. The diff carries the five `libstd_r9` seams, the six tool crates and `clitest`, the 14 manifests (and the two generated suite files), the four drivers, `testuser.rs`, `std_upstream.rs`, and every planning record of the phase.
+`11-PHASE-DIFF.patch` = `git diff --binary b50e76b3..HEAD` (the merged-tree tip before this close commit): 149 files, 44,719 insertions, 282 deletions. Its path list has **exactly one** `port/src/devmnt.rs` — the owner-approved 11-03a devmnt tag-partition fix — and **no other** `port/`, `x86_64/` or `aarch64/` path. `11-KERNEL-TAG-DIFF.patch` is the owner-reviewed one-file view of that exception. The diff carries the five `libstd_r9` seams, the six tool crates and `clitest`, the 14 manifests (and the two generated suite files), the four drivers, `testuser.rs`, `std_upstream.rs`, and every planning record of the phase.
 
 ### The branch
 

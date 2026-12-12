@@ -1,11 +1,11 @@
 # Phase 11 — Owner Stop: the base CLI
 
-**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `86675453` plus the final records commit (`git log -1`) · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
+**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** `430daf55` (the landing merge) plus the final records commit (`git log -1`) · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
 **Nothing is merged to `main`, nothing is pushed, and no plan after this one has started.**
 
-**Rebased onto `main` `b50e76b3` on 2026-12-12** at the owner's word: the 92 implementation commits plus the rebase records replay onto the current main; the original phase base was `b7c8f0e9`. The four large planning docs kept main's versions during the replay and the Phase 11 records were restored in `73861151`; the diff below is against the rebased main.
+**Rebased onto `main` `b50e76b3`, then merged current `main` `d376dfbf` into the branch (`430daf55`) on 2026-12-12** at the owner's word. The original phase base was `b7c8f0e9`; the four large planning docs kept main's versions during the replay and the Phase 11 records were restored, then carried through the merge. The diff below is against `d376dfbf`.
 
-The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary b50e76b3..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; it has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1–U6; `origin/main` = `ac8551df`), and its merge-base with this branch is `b50e76b3`, so on that main a fast-forward is possible; if main has moved again, landing needs the procedure you name.
+The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary d376dfbf..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; it has advanced in parallel to `b50e76b3` (Phase 12's landed waves U1–U6; `origin/main` = `ac8551df`), and `main` is now a parent of the branch through the merge commit `430daf55`, so a fast-forward is possible; if main has moved again, landing needs the procedure you name.
 
 ---
 
@@ -65,13 +65,13 @@ The rc slices: `11-07` reader/tokens/lexer + cmdlib byte twins; `11-08` AST/prin
 | x86_64 smoke, std-suite, tier1, services | CI `ubuntu-latest` or your Linux host | **pending at landing** (x86_64-linux-only apps; the cpurc ladder expected `PAIR-OK, ETHER-OK, KEYFS-OK, AUTHSRV-LISTEN, FACTOTUM-OK, LISTEN-17010, DONE`, zero `cpurc: FAIL`) |
 | **the golden gate** `nix develop -c cargo xtask gate --arch x86-64` | **your Linux host alone** (KVM + drawterm + rio) | **pending at landing** — `GATE-VENUE not-linux` here; at landing it assembles image:cpu with all six Rust tools, boots q35, reaches rio, and checks `--serial-check 'whatis sigexit=sigexit: not found'` and `--serial-check 'ls -l /bin/mount=-rwxr-xr-x'`. Record `GATE PASS quick x86_64 run=…`. A `% ` prompt is not a substitute |
 
-**Rebased-tree re-run (2026-12-12, `main` `b50e76b3`):** `cargo xtask check` rc=0, the xtask tests and `test-user` green; `boot-r9-smoke` ALL STAGES PASS; `boot-r9-std-a64` ALL STAGES PASS with the 06-02 QEMU shim (plain red only on the host-load timing test); `boot-r9-std-suite-a64` 29 of 29 with the here-document leg; `boot-r9-swap` ALL STAGES PASS after the gate expectations followed main's new `#c/swap` refusal (`swap: backing channel must be raw …`). The x86_64 and golden legs below remain pending.
+**Merged-tree re-run (2026-12-12, `main` `d376dfbf`, merge `430daf55`):** `cargo xtask check` rc=0, the xtask tests and `test-user` green; `boot-r9-smoke` ALL STAGES PASS; `boot-r9-std-a64` ALL STAGES PASS with the 06-02 QEMU shim (plain red only on the host-load timing test); `boot-r9-std-suite-a64` 29 of 29 with the here-document leg; `boot-r9-swap` ALL STAGES PASS after the gate expectations followed main's new `#c/swap` refusal (`swap: backing channel must be raw …`). The x86_64 and golden legs below remain pending.
 
 **CLI-07's per-swap golden requirement is satisfied at landing by your Linux host run.** Every swap commit recorded `pending at landing: golden`; the landing pass is where the golden gate turns green for them, and this stop cannot be answered "land" while it is pending.
 
 ## 6. The branch
 
-- `plan-11-base-cli` — 98 branch commits on `b50e76b3` (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
+- `plan-11-base-cli` — 100 branch commits on the merged main (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
 - The phase diff: `b50e76b3..HEAD`, 151 files, one `port/src/devmnt.rs`, no other `port/`, `x86_64/` or `aarch64/` path.
 - `main` untouched by this phase; it is now `b50e76b3` (Phase 12's waves), `origin/main` = `ac8551df`; the branch is rebased onto it.
 - Two pre-existing untracked files (`.planning/config.json`, `.planning/state.json`) are not this phase's; the phase directory is clean.
