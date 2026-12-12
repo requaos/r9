@@ -149,6 +149,25 @@ impl DirEntry {
     }
 }
 
+/// The fixed DOS timestamp new entries get, so images are reproducible.
+#[derive(Debug)]
+struct FixedTime;
+
+impl fatfs::TimeProvider for FixedTime {
+    fn get_current_date(&self) -> fatfs::Date {
+        fatfs::Date { year: 2026, month: 1, day: 1 }
+    }
+
+    fn get_current_date_time(&self) -> fatfs::DateTime {
+        fatfs::DateTime {
+            date: self.get_current_date(),
+            time: fatfs::Time { hour: 0, min: 0, sec: 0, millis: 0 },
+        }
+    }
+}
+
+static FIXED_TIME: FixedTime = FixedTime;
+
 /// An opened FAT image.
 pub struct FatFs {
     fs: FileSystem<Disk>,
@@ -163,7 +182,7 @@ impl FatFs {
     pub fn open(data: Vec<u8>) -> Result<FatFs, String> {
         let image = Rc::new(RefCell::new(data));
         let disk = Disk { data: Rc::clone(&image), pos: 0 };
-        let fs = FileSystem::new(disk, FsOptions::new())
+        let fs = FileSystem::new(disk, FsOptions::new().time_provider(&FIXED_TIME))
             .map_err(|error| format!("dossrv: {error}"))?;
         let kind = FatKind::from_fatfs(fs.fat_type());
         Ok(FatFs { fs, kind, image })
