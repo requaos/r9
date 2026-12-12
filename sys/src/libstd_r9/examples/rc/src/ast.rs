@@ -322,19 +322,393 @@ pub fn print_word(word: &WordExpr) -> Vec<u8> {
 }
 
 fn print_commands(cmds: &[Ast], out: &mut Vec<u8>) {
-    todo!()
+    let mut first = true;
+    for cmd in cmds {
+        if matches!(cmd, Ast::Empty) {
+            continue;
+        }
+        if !first {
+            out.push(b';');
+        }
+        print_ast(cmd, out);
+        first = false;
+    }
 }
 
 fn print_ast(ast: &Ast, out: &mut Vec<u8>) {
-    let _ = ast;
-    let _ = out;
-    todo!()
+    match ast {
+        Ast::Empty => {}
+        Ast::Simple { words, redirs } => {
+            let mut first = true;
+            for word in words {
+                if !first {
+                    out.push(b' ');
+                }
+                print_word_into(word, out);
+                first = false;
+            }
+            for redir in redirs {
+                if !first {
+                    out.push(b' ');
+                }
+                print_redir(redir, out);
+                first = false;
+            }
+        }
+        Ast::Assign { name, value } => {
+            print_word_into(name, out);
+            out.push(b'=');
+            print_word_into(value, out);
+        }
+        Ast::Brace(cmds) => {
+            out.push(b'{');
+            print_commands(cmds, out);
+            out.push(b'}');
+        }
+        Ast::Paren(cmds) => {
+            out.push(b'(');
+            print_commands(cmds, out);
+            out.push(b')');
+        }
+        Ast::Subshell(body) => {
+            out.extend_from_slice(b"@ ");
+            print_ast(body, out);
+        }
+        Ast::If { negated: true, body, .. } => {
+            out.extend_from_slice(b"if not ");
+            print_ast(body, out);
+        }
+        Ast::If { negated: false, cond, body } => {
+            out.extend_from_slice(b"if");
+            if let Some(cond) = cond {
+                print_ast(cond, out);
+            }
+            out.push(b' ');
+            print_ast(body, out);
+        }
+        Ast::For { name, in_words, body } => {
+            out.extend_from_slice(b"for(");
+            print_word_into(name, out);
+            if let Some(words) = in_words {
+                out.extend_from_slice(b" in ");
+                print_words(words, out);
+            }
+            out.extend_from_slice(b") ");
+            print_ast(body, out);
+        }
+        Ast::While { cond, body } => {
+            out.extend_from_slice(b"while");
+            print_ast(cond, out);
+            out.push(b' ');
+            print_ast(body, out);
+        }
+        Ast::Switch { subject, cases } => {
+            out.extend_from_slice(b"switch ");
+            print_word_into(subject, out);
+            out.extend_from_slice(b" {");
+            for (index, (patterns, body)) in cases.iter().enumerate() {
+                if index > 0 {
+                    out.push(b';');
+                }
+                out.extend_from_slice(b"case");
+                for pattern in patterns {
+                    out.push(b' ');
+                    print_word_into(pattern, out);
+                }
+                if !body.is_empty() {
+                    out.push(b';');
+                    print_commands(body, out);
+                }
+            }
+            out.push(b'}');
+        }
+        Ast::Fn { name, body } => {
+            out.extend_from_slice(b"fn ");
+            print_word_into(name, out);
+            if let Some(body) = body {
+                out.push(b' ');
+                print_ast(body, out);
+            }
+        }
+        Ast::Match { subject, patterns } => {
+            out.extend_from_slice(b"~ ");
+            print_word_into(subject, out);
+            for pattern in patterns {
+                out.push(b' ');
+                print_word_into(pattern, out);
+            }
+        }
+        Ast::And { left, right } => {
+            print_ast(left, out);
+            out.extend_from_slice(b" && ");
+            print_ast(right, out);
+        }
+        Ast::Or { left, right } => {
+            print_ast(left, out);
+            out.extend_from_slice(b" || ");
+            print_ast(right, out);
+        }
+        Ast::Not(body) => {
+            out.extend_from_slice(b"! ");
+            print_ast(body, out);
+        }
+        Ast::Pipe { left, right, fd0, fd1 } => {
+            print_ast(left, out);
+            out.push(b'|');
+            if *fd1 != 0 {
+                out.push(b'[');
+                out.extend_from_slice(fd0.to_string().as_bytes());
+                out.push(b'=');
+                out.extend_from_slice(fd1.to_string().as_bytes());
+                out.push(b']');
+            } else if *fd0 != 1 {
+                out.push(b'[');
+                out.extend_from_slice(fd0.to_string().as_bytes());
+                out.push(b']');
+            }
+            print_ast(right, out);
+        }
+        Ast::Async(body) => {
+            print_ast(body, out);
+            out.push(b'&');
+        }
+        Ast::Redir { redir, body } => {
+            print_redir(redir, out);
+            if !matches!(**body, Ast::Empty) {
+                out.push(b' ');
+                print_ast(body, out);
+            }
+        }
+    }
+}
+
+fn print_words(words: &[WordExpr], out: &mut Vec<u8>) {
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            out.push(b' ');
+        }
+        print_word_into(word, out);
+    }
+}
+
+fn print_redir(redir: &Redir, out: &mut Vec<u8>) {
+    let mut fd = |out: &mut Vec<u8>, fd0: u32, skip: u32| {
+        if fd0 != skip {
+            out.push(b'[');
+            out.extend_from_slice(fd0.to_string().as_bytes());
+            out.push(b']');
+        }
+    };
+    match redir.kind {
+        RedirKind::Read => {
+            out.push(b'<');
+            fd(out, redir.fd0, 0);
+        }
+        RedirKind::Write => {
+            out.push(b'>');
+            fd(out, redir.fd0, 1);
+        }
+        RedirKind::Append => {
+            out.extend_from_slice(b">>");
+            fd(out, redir.fd0, 1);
+        }
+        RedirKind::ReadWrite => {
+            out.extend_from_slice(b"<>");
+            fd(out, redir.fd0, 0);
+        }
+        RedirKind::Here { .. } => {
+            out.extend_from_slice(b"<<");
+            fd(out, redir.fd0, 0);
+        }
+        RedirKind::Dup { from, close } => {
+            out.extend_from_slice(b">[");
+            if !close {
+                out.extend_from_slice(from.to_string().as_bytes());
+                out.push(b'=');
+            }
+            out.extend_from_slice(redir.fd0.to_string().as_bytes());
+            out.push(b']');
+        }
+    }
+    if let Some(target) = &redir.target {
+        print_word_into(target, out);
+    }
 }
 
 fn print_word_into(word: &WordExpr, out: &mut Vec<u8>) {
-    let _ = word;
-    let _ = out;
-    todo!()
+    match word {
+        WordExpr::Literal(bytes) => print_literal(bytes, out),
+        WordExpr::Quoted(bytes) => print_quoted_into(bytes, out),
+        WordExpr::Var(name) => {
+            out.push(b'$');
+            print_name(name, out);
+        }
+        WordExpr::Count(name) => {
+            out.extend_from_slice(b"$#");
+            print_name(name, out);
+        }
+        WordExpr::QJoin(name) => {
+            out.extend_from_slice(b"$\"");
+            print_name(name, out);
+        }
+        WordExpr::VarOf(word) => {
+            out.push(b'$');
+            print_word_into(word, out);
+        }
+        WordExpr::CountOf(word) => {
+            out.extend_from_slice(b"$#");
+            print_word_into(word, out);
+        }
+        WordExpr::QJoinOf(word) => {
+            out.extend_from_slice(b"$\"");
+            print_word_into(word, out);
+        }
+        WordExpr::Subscript { name, ranges } => {
+            out.push(b'$');
+            print_word_into(name, out);
+            out.push(b'(');
+            for (index, range) in ranges.iter().enumerate() {
+                if index > 0 {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(range.from.to_string().as_bytes());
+                match range.to {
+                    Some(to) if to == range.from => {}
+                    Some(to) => {
+                        out.push(b'-');
+                        out.extend_from_slice(to.to_string().as_bytes());
+                    }
+                    None => out.push(b'-'),
+                }
+            }
+            out.push(b')');
+        }
+        WordExpr::Concat(parts) => {
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    out.push(b'^');
+                }
+                print_word_into(part, out);
+            }
+        }
+        WordExpr::Backquote { split, body } => {
+            out.push(b'`');
+            if let Some(split) = split {
+                out.extend_from_slice(&quote_rc_bytes(split));
+            }
+            print_ast(body, out);
+        }
+        WordExpr::List(words) => {
+            out.push(b'(');
+            print_words(words, out);
+            out.push(b')');
+        }
+        WordExpr::PipeFd { dir, body } => {
+            out.push(match dir {
+                PipeDir::Read => b'<',
+                PipeDir::Write => b'>',
+            });
+            print_ast(body, out);
+        }
+    }
+}
+
+/// A literal: its glob-marked bytes stay unquoted, because the lexer marks
+/// them again when the text is read back; anything the lexer would not
+/// read as one word (or would mark) is a quoted run, joined with `^`.
+fn print_literal(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut pieces: Vec<(bool, Vec<u8>)> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let (raw, take) = if byte == GLOB {
+            match bytes.get(at + 1) {
+                Some(&next) if matches!(next, b'*' | b'?' | b'[' | GLOB) => (Some(next), 2),
+                _ => (None, 1),
+            }
+        } else if is_word_byte(byte) && !matches!(byte, b'*' | b'?' | b'[') {
+            (Some(byte), 1)
+        } else {
+            (None, 1)
+        };
+        match raw {
+            Some(byte) => push_piece(&mut pieces, true, &[byte]),
+            None => push_piece(&mut pieces, false, &bytes[at..at + take]),
+        }
+        at += take;
+    }
+    for (index, (raw, piece)) in pieces.iter().enumerate() {
+        if index > 0 {
+            out.push(b'^');
+        }
+        if *raw {
+            out.extend_from_slice(piece);
+        } else {
+            print_quoted_into(piece, out);
+        }
+    }
+}
+
+fn push_piece(pieces: &mut Vec<(bool, Vec<u8>)>, raw: bool, bytes: &[u8]) {
+    if let Some((last_raw, last)) = pieces.last_mut()
+        && *last_raw == raw
+    {
+        last.extend_from_slice(bytes);
+        return;
+    }
+    pieces.push((raw, bytes.to_vec()));
+}
+
+/// `bytes` in single quotes, each quote doubled: [`quote_rc_bytes`]'s rule
+/// with quoting forced, because a [`WordExpr::Quoted`] must stay quoted.
+fn print_quoted_into(bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(b'\'');
+    for &byte in bytes {
+        if byte == b'\'' {
+            out.push(b'\'');
+        }
+        out.push(byte);
+    }
+    out.push(b'\'');
+}
+
+fn print_name(name: &[u8], out: &mut Vec<u8>) {
+    if !name.is_empty() && name.iter().all(|&byte| is_id_byte(byte)) {
+        out.extend_from_slice(name);
+    } else {
+        print_quoted_into(name, out);
+    }
+}
+
+/// `wordchr` over a byte (`lex.c:8-13`).
+fn is_word_byte(byte: u8) -> bool {
+    byte >= 0x80
+        || !matches!(
+            byte,
+            b'\n'
+                | b' '
+                | b'\t'
+                | b'#'
+                | b';'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'$'
+                | b'='
+                | b'`'
+                | b'\''
+                | b'{'
+                | b'}'
+                | b'('
+                | b')'
+                | b'<'
+                | b'>'
+        )
+}
+
+/// `idchr` over a byte (`lex.c:19-30`).
+fn is_id_byte(byte: u8) -> bool {
+    byte >= 0x80 || (byte > b' ' && !b"!\"#$%&'()+,-./:;<=>?@[\\]^`{|}~".contains(&byte))
 }
 
 #[cfg(test)]
@@ -374,7 +748,11 @@ mod tests {
     #[test]
     fn a_literal_is_deglobbed_and_left_unquoted() {
         assert_eq!(word_text(lit(b"abc")), "abc");
-        assert_eq!(word_text(lit(b"a\x01*b")), "a*b", "the glob mark is the lexer's, not the word's");
+        assert_eq!(
+            word_text(lit(b"a\x01*b")),
+            "a*b",
+            "the glob mark is the lexer's, not the word's"
+        );
         assert_eq!(word_text(lit(b"\x01?")), "?", "a marked metacharacter stays unquoted");
         assert_eq!(word_text(lit(b"a\x01\x01")), "a\x01", "a literal mark is one byte");
     }
@@ -453,7 +831,10 @@ mod tests {
     #[test]
     fn a_backquote_prints_its_split_and_its_brace() {
         let body = Box::new(brace(vec![echo(&[b"p", b"q"])]));
-        assert_eq!(word_text(WordExpr::Backquote { split: None, body: body.clone() }), "`{echo p q}");
+        assert_eq!(
+            word_text(WordExpr::Backquote { split: None, body: body.clone() }),
+            "`{echo p q}"
+        );
         assert_eq!(
             word_text(WordExpr::Backquote { split: Some(b":".to_vec()), body }),
             "`:{echo p q}"
@@ -477,19 +858,17 @@ mod tests {
     #[test]
     fn a_pipefd_word_prints_its_direction_and_brace() {
         let body = Box::new(brace(vec![echo(&[b"hi"])]));
-        assert_eq!(word_text(WordExpr::PipeFd { dir: PipeDir::Read, body: body.clone() }), "<{echo hi}");
+        assert_eq!(
+            word_text(WordExpr::PipeFd { dir: PipeDir::Read, body: body.clone() }),
+            "<{echo hi}"
+        );
         assert_eq!(word_text(WordExpr::PipeFd { dir: PipeDir::Write, body }), ">{echo hi}");
     }
 
     #[test]
     fn a_simple_prints_its_words_and_redirections() {
         assert_eq!(ast_text(echo(&[b"hi"])), "echo hi");
-        let redir = Redir {
-            kind: RedirKind::Write,
-            fd0: 2,
-            fd1: 0,
-            target: Some(lit(b"file")),
-        };
+        let redir = Redir { kind: RedirKind::Write, fd0: 2, fd1: 0, target: Some(lit(b"file")) };
         assert_eq!(
             ast_text(Ast::Simple { words: vec![lit(b"echo"), lit(b"hi")], redirs: vec![redir] }),
             "echo hi >[2]file",
@@ -499,22 +878,13 @@ mod tests {
 
     #[test]
     fn an_assign_prints_its_value_as_a_word() {
-        let assign = |name: &[u8], value: WordExpr| Ast::Assign {
-            name: lit(name),
-            value,
-        };
+        let assign = |name: &[u8], value: WordExpr| Ast::Assign { name: lit(name), value };
         assert_eq!(
-            ast_text(assign(
-                b"prompt",
-                WordExpr::List(vec![quoted(b"% "), quoted(b"\t")]),
-            )),
+            ast_text(assign(b"prompt", WordExpr::List(vec![quoted(b"% "), quoted(b"\t")]),)),
             "prompt=('% ' '\t')"
         );
         assert_eq!(
-            ast_text(assign(
-                b"path",
-                WordExpr::List(vec![lit(b"."), lit(b"/bin")]),
-            )),
+            ast_text(assign(b"path", WordExpr::List(vec![lit(b"."), lit(b"/bin")]),)),
             "path=(. /bin)"
         );
         assert_eq!(ast_text(assign(b"n", WordExpr::List(Vec::new()))), "n=()");
@@ -589,7 +959,7 @@ mod tests {
             subject: WordExpr::Var(b"x".to_vec()),
             cases: vec![
                 (vec![lit(b"a")], vec![echo(&[b"yes"])]),
-                (vec![lit(b"*")], vec![echo(&[b"def"])]),
+                (vec![lit(b"\x01*")], vec![echo(&[b"def"])]),
                 (Vec::new(), vec![echo(&[b"none"])]),
             ],
         };
@@ -635,10 +1005,7 @@ mod tests {
         assert_eq!(ast_text(Ast::Or { left: a(), right: b() }), "echo a || echo b");
         assert_eq!(ast_text(Ast::Not(a())), "! echo a");
         assert_eq!(ast_text(Ast::Subshell(a())), "@ echo a");
-        assert_eq!(
-            ast_text(Ast::Pipe { left: a(), right: b(), fd0: 1, fd1: 0 }),
-            "echo a|echo b"
-        );
+        assert_eq!(ast_text(Ast::Pipe { left: a(), right: b(), fd0: 1, fd1: 0 }), "echo a|echo b");
         assert_eq!(
             ast_text(Ast::Pipe { left: a(), right: b(), fd0: 2, fd1: 0 }),
             "echo a|[2]echo b"
@@ -648,12 +1015,7 @@ mod tests {
 
     #[test]
     fn a_redirection_command_prints_its_redirection_then_its_body() {
-        let redir = Redir {
-            kind: RedirKind::Write,
-            fd0: 2,
-            fd1: 0,
-            target: Some(lit(b"file")),
-        };
+        let redir = Redir { kind: RedirKind::Write, fd0: 2, fd1: 0, target: Some(lit(b"file")) };
         assert_eq!(
             ast_text(Ast::Redir { redir, body: Box::new(echo(&[b"cmd"])) }),
             ">[2]file echo cmd"
@@ -703,10 +1065,8 @@ mod tests {
             "$x(2)"
         );
         assert_eq!(word_text(WordExpr::Concat(vec![lit(b"a"), lit(b"b")])), "a^b");
-        let backquote = WordExpr::Backquote {
-            split: None,
-            body: Box::new(brace(vec![echo(&[b"p"])])),
-        };
+        let backquote =
+            WordExpr::Backquote { split: None, body: Box::new(brace(vec![echo(&[b"p"])])) };
         assert_eq!(
             ast_text(Ast::Assign { name: lit(b"y"), value: backquote }),
             "y=`{echo p}",
@@ -725,11 +1085,5 @@ mod tests {
         let mut out = Vec::new();
         print_quoted_into(bytes, &mut out);
         out
-    }
-
-    fn print_quoted_into(bytes: &[u8], out: &mut Vec<u8>) {
-        let _ = bytes;
-        let _ = out;
-        todo!()
     }
 }
