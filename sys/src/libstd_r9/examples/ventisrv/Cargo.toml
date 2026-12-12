@@ -1,0 +1,24 @@
+[package]
+name = "ventisrv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace, as every r9 std program's: the kernel workspace
+# builds its members with the kernel's target spec.  Host tests run with
+# `cargo test --manifest-path`; the r9 ELF64 builds with
+# `cargo xtask std --arch <arch> --program ventisrv`.
+[workspace]
+
+[dependencies]
+venti = { path = "../../../../../venti" }
+crypto = { path = "../../../../../crypto" }
+# The heap index the engine's public constructors return is ds's
+# `BoxedStore`; naming the server's type needs the crate.
+ds = { path = "../../../../../ds" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 0
+strip = "none"
