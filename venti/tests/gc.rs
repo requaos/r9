@@ -6,12 +6,13 @@ use std::rc::Rc;
 
 use ds::tpht::store::{BoxedStore, TphtStore};
 use venti::blockdev::{BlockDevice, DevError, MemDevice};
+use venti::compress::{CompressError, CompressLevel, Compressor, ConsolidationPolicy, ZstdCodec};
 use venti::format;
 use venti::gc::{GcError, Referenced, Run, SweepMode, presence};
 use venti::index::WORDS;
 use venti::score::Score;
-use venti::store::{OpenOptions, VentiStore};
-use venti::tag::{BLOCK_SIZE, BlockType, TAG_SLAB_SIZE};
+use venti::store::{Entry, OpenOptions, VentiStore};
+use venti::tag::{BLOCK_SIZE, BlockType, CompressionAlgo, TAG_SLAB_SIZE};
 
 const MIB: usize = 1024 * 1024;
 const HEADER_REGION: usize = 65_536;
@@ -21,6 +22,9 @@ const ARENA_BLOCKS: usize = 256;
 const SMALL_DEVICE: usize = HEADER_REGION + ARENA_BLOCKS * PER_BLOCK;
 /// Two test arenas: arena 0 is blocks 0..256, arena 1 is 256..448.
 const TWO_ARENA_DEVICE: usize = HEADER_REGION + 448 * PER_BLOCK;
+
+type Trims = Rc<RefCell<Vec<(u64, u64)>>>;
+type Ops = Rc<RefCell<Vec<Op>>>;
 
 fn options() -> OpenOptions {
     OpenOptions { budget_bytes: 32 * MIB as u64 }
@@ -90,12 +94,12 @@ enum Op {
 /// sweep issues the exact runs, and in the order the purge requires.
 struct TrimDevice {
     inner: MemDevice,
-    trims: Rc<RefCell<Vec<(u64, u64)>>>,
-    log: Rc<RefCell<Vec<Op>>>,
+    trims: Trims,
+    log: Ops,
 }
 
 impl TrimDevice {
-    fn new(inner: MemDevice) -> (TrimDevice, Rc<RefCell<Vec<(u64, u64)>>>, Rc<RefCell<Vec<Op>>>) {
+    fn new(inner: MemDevice) -> (TrimDevice, Trims, Ops) {
         let trims = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::new(RefCell::new(Vec::new()));
         (TrimDevice { inner, trims: trims.clone(), log: log.clone() }, trims, log)
@@ -133,10 +137,7 @@ impl BlockDevice for TrimDevice {
     }
 }
 
-fn open_trim(
-    size: usize,
-) -> (VentiStore<TrimDevice, BoxedStore<WORDS>>, Rc<RefCell<Vec<(u64, u64)>>>, Rc<RefCell<Vec<Op>>>)
-{
+fn open_trim(size: usize) -> (VentiStore<TrimDevice, BoxedStore<WORDS>>, Trims, Ops) {
     let mut dev = MemDevice::new(size);
     format::format_with_arena_shift(&mut dev, 8).expect("the device formats");
     let (device, trims, log) = TrimDevice::new(dev);
@@ -361,4 +362,165 @@ fn a_mark_abort_writes_nothing() {
         .expect_err("an incomplete mark refuses the sweep");
     assert_eq!(error, GcError::MarkIncomplete { score: missing, arena: None });
     assert_eq!(store.into_device().bytes().to_vec(), before, "not one byte moved");
+}
+
+/// The Zstd codec with a record of every level it was asked for: the proof
+/// consolidation re-encodes at the 9-15 band's floor.
+struct LevelRecorder {
+    inner: ZstdCodec,
+    levels: Rc<RefCell<Vec<CompressLevel>>>,
+}
+
+impl LevelRecorder {
+    fn new() -> (LevelRecorder, Rc<RefCell<Vec<CompressLevel>>>) {
+        let levels = Rc::new(RefCell::new(Vec::new()));
+        (LevelRecorder { inner: ZstdCodec, levels: levels.clone() }, levels)
+    }
+}
+
+impl Compressor for LevelRecorder {
+    fn algo(&self) -> CompressionAlgo {
+        self.inner.algo()
+    }
+
+    fn compress(
+        &self,
+        src: &[u8],
+        level: CompressLevel,
+        out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        self.levels.borrow_mut().push(level);
+        self.inner.compress(src, level, out)
+    }
+
+    fn decompress(
+        &self,
+        src: &[u8],
+        original_size: usize,
+        out: &mut [u8],
+    ) -> Result<usize, CompressError> {
+        self.inner.decompress(src, original_size, out)
+    }
+}
+
+/// Mark `scores` as they stand: the closure resolves each score's current
+/// entry, so it is still exact after consolidation has moved them.
+fn mark_scores<D: BlockDevice, S: TphtStore<WORDS>>(
+    store: &VentiStore<D, S>,
+    scores: &[Score],
+) -> Result<Referenced, GcError> {
+    let mut referenced = Referenced::new();
+    for score in scores {
+        let entry =
+            store.entry_of(score).ok_or(GcError::MarkIncomplete { score: *score, arena: None })?;
+        let geometry = store.geometry();
+        referenced.insert(geometry.arena_of(entry.block), geometry.local_block(entry.block));
+    }
+    Ok(referenced)
+}
+
+#[test]
+fn reencode_moves_the_entry_and_clears_the_old_tag() {
+    let (mut store, _, _) = open_trim(SMALL_DEVICE);
+    let score = put_block(&mut store, 7);
+    let before = store.entry_of(&score).expect("the block is live");
+    let (recorder, levels) = LevelRecorder::new();
+    store.set_compressor(Box::new(recorder));
+
+    let entry = store.reencode(&score, CompressLevel::Nine).expect("the re-encode runs");
+
+    assert_eq!(entry.tag.blake3_tag, score, "the score does not change");
+    assert_ne!(entry.block, before.block, "the entry moved to a new super-block");
+    assert_eq!(store.entry_of(&score).expect("the index moved"), entry);
+    assert_eq!(store.get(&score).expect("the block still reads"), payload(7));
+    assert!(
+        store.tags_in_block(before.block).expect("the old slab reads").is_empty(),
+        "the old tag is cleared"
+    );
+    assert_eq!(store.tags_in_block(entry.block).expect("the new slab reads").len(), 1);
+    assert_eq!(*levels.borrow(), vec![CompressLevel::Nine], "the level asked for is 9");
+}
+
+#[test]
+fn a_below_forty_percent_arena_is_reencoded_at_level_nine() {
+    let (mut store, trims, _) = open_trim(SMALL_DEVICE);
+    let geometry = *store.geometry();
+    let scores: Vec<Score> = (1..=77).map(|seed| put_block(&mut store, seed)).collect();
+    let (recorder, levels) = LevelRecorder::new();
+    store.set_compressor(Box::new(recorder));
+
+    let report = store
+        .sweep(&[], SweepMode::Apply, Some(ConsolidationPolicy::default()), |store, _| {
+            mark_scores(store, &scores)
+        })
+        .expect("the sweep runs");
+
+    assert_eq!(report.consolidation_planned, 77, "77/256 is 30%, below 40%");
+    assert_eq!(report.reencoded_blocks, 77);
+    assert_eq!(
+        *levels.borrow(),
+        vec![CompressLevel::Nine; 77],
+        "every re-encode asks for the band's floor"
+    );
+    assert_eq!(report.purged_blocks, 77, "the old generation is unreferenced after the mark");
+    for (seed, score) in (1..=77).zip(&scores) {
+        assert_eq!(store.get(score).expect("every score still resolves"), payload(seed));
+        let entry = store.entry_of(score).expect("the score is indexed");
+        assert!(entry.block >= 77, "the entry points at the new generation");
+    }
+    for block in 0..77 {
+        assert!(
+            store.tags_in_block(block).expect("the old slab reads").is_empty(),
+            "the old tag of block {block} is cleared"
+        );
+    }
+    assert_eq!(
+        *trims.borrow(),
+        vec![(geometry.arena_start, 77 * BLOCK_SIZE as u64)],
+        "the old generation is one contiguous run"
+    );
+}
+
+#[test]
+fn an_arena_at_fifty_percent_is_not_reencoded() {
+    let (mut store, trims, _) = open_trim(SMALL_DEVICE);
+    let scores: Vec<Score> = (1..=128).map(|seed| put_block(&mut store, seed)).collect();
+    let entries: Vec<Entry> = scores.iter().map(|score| store.entry_of(score).unwrap()).collect();
+    let (recorder, levels) = LevelRecorder::new();
+    store.set_compressor(Box::new(recorder));
+
+    let report = store
+        .sweep(&[], SweepMode::Apply, Some(ConsolidationPolicy::default()), |store, _| {
+            mark_scores(store, &scores)
+        })
+        .expect("the sweep runs");
+
+    assert_eq!(report.consolidation_planned, 0, "128/256 is 50%, at or above 40%");
+    assert!(levels.borrow().is_empty(), "the codec was never asked");
+    assert_eq!(report.reencoded_blocks, 0);
+    assert_eq!(report.purged_blocks, 0);
+    for (score, entry) in scores.iter().zip(&entries) {
+        assert_eq!(store.entry_of(score).expect("the entry is untouched"), *entry);
+    }
+    assert!(trims.borrow().is_empty());
+}
+
+#[test]
+fn with_no_compressor_the_plan_is_recorded_and_nothing_moves() {
+    let (mut store, _, _) = open_trim(SMALL_DEVICE);
+    let scores: Vec<Score> = (1..=3).map(|seed| put_block(&mut store, seed)).collect();
+    let entries: Vec<Entry> = scores.iter().map(|score| store.entry_of(score).unwrap()).collect();
+
+    let report = store
+        .sweep(&[], SweepMode::Apply, Some(ConsolidationPolicy::default()), |store, _| {
+            mark_scores(store, &scores)
+        })
+        .expect("the sweep runs");
+
+    assert_eq!(report.consolidation_planned, 3, "3/256 is below 40%: the plan is recorded");
+    assert_eq!(report.reencoded_blocks, 0, "no codec moves no byte");
+    assert_eq!(report.purged_blocks, 0);
+    for (score, entry) in scores.iter().zip(&entries) {
+        assert_eq!(store.entry_of(score).expect("the entry is untouched"), *entry);
+    }
 }

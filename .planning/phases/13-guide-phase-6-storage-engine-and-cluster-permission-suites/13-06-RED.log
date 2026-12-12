@@ -214,3 +214,75 @@ clears; the operation log shows the trim first:
 thread 'the_purge_is_presence_minus_referenced' panicked at venti/tests/gc.rs:209:9:
 block 0 is cleared before its trim
 ```
+
+## Task 3 — consolidation at level 9 and the snapshot-drop leg (STOR-04, STOR-06)
+
+**Red (2026-12-11, tree `46dbdf75` (Task 2) + the consolidation tests, no
+`reencode`):**
+
+```
+$ nix develop -c cargo test -p venti --test gc
+error[E0599]: no method named `reencode` found for struct `VentiStore<D, S>` in the current scope
+   --> venti/tests/gc.rs:433:23
+    |
+433 |     let entry = store.reencode(&score, CompressLevel::Nine).expect("the re-encode runs");
+    |                       ^^^^^^^^ method not found in `VentiStore<TrimDevice, BoxedStore<5>>`
+```
+
+`fossil/tests/gc.rs`'s snapshot-drop leg compiled at that tree and its sweep
+ran, because the sweep existed and the store's 59/64 blocks are above 40%: the
+leg's own red is the missing re-encode, and writing it surfaced the design
+gap the plan left open.  `reencode` clears the old tag (the plan's shape), so
+the old super-block is no longer in presence and the purge can never see it;
+the old bytes would stay untrimmed and invisible to every future sweep.
+`consolidate` therefore records the old blocks it emptied per arena, the sweep
+unions them into that arena's purge plan, and the one TRIM path reclaims them.
+One test-authoring slip (the 64-block end-to-end device was 18 files' worth of
+puts against a 5-puts-a-file cost: `StoreFull`) was fixed by sizing the
+workload to 11 files and is not part of the red.
+
+**Green:** `nix develop -c cargo test -p venti --test gc` — 12 passed;
+`nix develop -c cargo test -p fossil --test gc` — 5 passed.  The whole pair
+`nix develop -c cargo test -p venti -p fossil` — 66 + 40 passed, 0 failed.
+
+### Mutation reds, each applied, run and caught
+
+**(a) Re-encode through `put`** — `reencode` called `put_with` for the same
+score, so it answered `already_present`, moved nothing and never asked the
+codec:
+
+```
+---- reencode_moves_the_entry_and_clears_the_old_tag stdout ----
+thread 'reencode_moves_the_entry_and_clears_the_old_tag' panicked at venti/tests/gc.rs:433:5:
+assertion `left != right` failed: the entry moved to a new super-block
+  left: 0
+ right: 0
+
+---- a_below_forty_percent_arena_is_reencoded_at_level_nine stdout ----
+thread 'a_below_forty_percent_arena_is_reencoded_at_level_nine' panicked at venti/tests/gc.rs:460:5:
+assertion `left == right` failed: every re-encode asks for the band's floor
+  left: []
+ right: [Nine, Nine, ... 77 times]
+
+test result: FAILED. 10 passed; 2 failed
+```
+
+**(b) Re-encode a 50% arena** — `consolidate` passed occupancy 0 to the
+policy, so every arena was planned:
+
+```
+---- an_arena_at_fifty_percent_is_not_reencoded stdout ----
+thread 'an_arena_at_fifty_percent_is_not_reencoded' panicked at venti/tests/gc.rs:498:5:
+assertion `left == right` failed: 128/256 is 50%, at or above 40%
+  left: 128
+ right: 0
+```
+
+**(c) Re-encode but leave the old tag live** — the old tag's clear was
+removed from `reencode`:
+
+```
+---- reencode_moves_the_entry_and_clears_the_old_tag stdout ----
+thread 'reencode_moves_the_entry_and_clears_the_old_tag' panicked at venti/tests/gc.rs:436:5:
+the old tag is cleared
+```

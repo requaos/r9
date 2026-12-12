@@ -120,7 +120,7 @@ impl Referenced {
     /// Record `local` in `arena`; `false` when it was already there, so the
     /// mark's visited set and its output are the same structure.
     pub fn insert(&mut self, arena: ArenaId, local: u32) -> bool {
-        let inserted = self.arenas.entry(arena).or_insert_with(RoaringBitmap::new).insert(local);
+        let inserted = self.arenas.entry(arena).or_default().insert(local);
         if inserted {
             self.blocks += 1;
         }
@@ -215,11 +215,12 @@ pub struct SweepReport {
     pub presence_blocks: u64,
     /// The distinct blocks the mark referenced.
     pub referenced_blocks: u64,
-    /// The blocks the plans purge.
+    /// The blocks the plans purge: `presence \ referenced` plus the old
+    /// blocks consolidation re-encoded and emptied.
     pub purged_blocks: u64,
     /// The contiguous runs across every plan.
     pub runs: u64,
-    /// The TRIM calls issued.
+    /// The TRIM calls issued, purge and consolidation alike.
     pub trim_calls: u64,
     /// The bytes the device discarded.
     pub trim_bytes: u64,

@@ -372,6 +372,29 @@ Read in `main` at `d5ebd72`:
   The `Dir` tag byte stays reserved.  `sweep(roots, mode, policy, mark)`
   therefore has one more argument than the plan's sketch; its roots, mode and
   policy are the plan's.
+- **D-26 (2026-12-11, taken in plan 13-06): re-encode in place by score.**
+  `VentiStore::reencode(score, level)` reads the plaintext (which validates
+  the payload and the score), compresses at `level` with the installed
+  compressor, writes a new super-block, writes the new tag, makes the header
+  durable when the block opened, points the index at the new tag and only
+  then clears the old one.  The score is BLAKE3 over the plaintext and is not
+  recomputed from the compressed bytes, so it does not move and no tree that
+  names it is touched.  Under `NoCompressor` the re-encode is a
+  tag-preserving no-op: the policy's plan is still recorded
+  (`consolidation_planned`), and zero bytes change.  `sweep` runs
+  consolidation before presence and the mark, only for an arena below the
+  policy's 40%, and only in `Apply`; `PlanOnly` records the plan and writes
+  nothing.  **The old tag is cleared by the re-encode, so the old block leaves
+  presence and the purge cannot see it**: `consolidate` therefore collects
+  the old blocks it emptied (re-read after the arena's re-encodes, so a block
+  whose slab still holds a new or other tag is kept), and the sweep unions
+  them into that arena's purge plan so the one TRIM path reclaims their
+  ranges.  A `reencode` that moved the index but left the old tag live is
+  caught by the direct test; through a sweep it would double-count the block
+  instead, so the direct test is the guard.  The plan's phrase "the old
+  entries are already unreferenced when the purge runs" is met in the form
+  that matters: the old blocks are empty by the time the plan is built, and
+  their bytes are trimmed in the same pass.
 
 
 ## The donor

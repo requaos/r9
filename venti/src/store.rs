@@ -14,9 +14,11 @@
 //! the payload bytes stay until GC (T-13-02, 13-06).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use ds::roaring::RoaringBitmap;
 use ds::tpht::store::TphtStore;
 
 use crate::VentiError;
@@ -26,7 +28,8 @@ use crate::compress::{
 };
 use crate::format::{self, Geometry, Header};
 use crate::gc::{
-    GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of, plan_purge, presence,
+    ArenaId, GcError, PurgePlan, Referenced, SweepMode, SweepReport, block_of, plan_purge,
+    presence, runs_of,
 };
 use crate::index::{IndexError, IndexPlan, Insert, VentiTphtIndex, WORDS, plan_index};
 use crate::score::{Score, score_of};
@@ -488,6 +491,129 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         Ok(true)
     }
 
+    /// Re-encode the block whose score is `score` at `level`: read the
+    /// plaintext (validating the payload), compress it, write a new
+    /// super-block, point the index at the new tag and clear the old one.
+    ///
+    /// The score is BLAKE3 over the plaintext and is not recomputed from the
+    /// compressed bytes, so it does not move and no tree that names it is
+    /// touched (D-26).  Under no codec the re-encode is a tag-preserving
+    /// no-op.  The old tag is cleared only after the new one and the header
+    /// are durable, so a crash leaves a readable entry either way.
+    pub fn reencode(&mut self, score: &Score, level: CompressLevel) -> Result<Entry, GcError> {
+        let existing = self.entry_of(score).ok_or(VentiError::NotFound)?;
+        let algo_of = self.compressor.algo();
+        if algo_of == CompressionAlgo::None {
+            return Ok(existing);
+        }
+        let plaintext = self.get(score)?;
+        let (algo, len) = match self.compressor.compress(&plaintext, level, &mut self.scratch) {
+            Ok(len) if len < plaintext.len() => (algo_of as u8, len),
+            _ => (COMPRESS_NONE, plaintext.len()),
+        };
+        if len > BLOCK_SIZE {
+            return Err(VentiError::BlockTooLarge.into());
+        }
+        let (block, slot, offset, opened) = self.reserve(len)?;
+        let payload_at = self
+            .geometry
+            .payload_addr(block, offset as u64)
+            .ok_or(VentiError::Corrupt("payload address"))?;
+        let data: &[u8] = if algo == COMPRESS_NONE { &plaintext } else { &self.scratch[..len] };
+        self.dev.write_at(payload_at, data)?;
+        self.dev.flush()?;
+        let entry = TagEntry {
+            blake3_tag: *score,
+            offset: offset as u64,
+            compressed_size: len as u64,
+            original_size: plaintext.len() as u64,
+            block_type: existing.tag.block_type,
+            compression_algo: algo,
+            _reserved: [0; 6],
+        };
+        let mut tag_bytes = [0u8; TAG_ENTRY_SIZE];
+        entry.encode(&mut tag_bytes);
+        let tag_at =
+            self.geometry.tag_addr(block, slot as u8).ok_or(VentiError::Corrupt("tag address"))?;
+        self.dev.write_at(tag_at, &tag_bytes)?;
+        self.dev.flush()?;
+        if opened {
+            self.write_header()?;
+        }
+        self.open_super = Some(OpenSuper { block, used: offset + len as u32, slots: slot + 1 });
+
+        let old = self.index.remove(score).ok_or(VentiError::NotFound)?;
+        if let Err(error) = self.index.insert(score, tag_at) {
+            let _ = self.index.insert(score, old);
+            return Err(VentiError::Index(error).into());
+        }
+        let zeros = [0u8; TAG_ENTRY_SIZE];
+        self.dev.write_at(old, &zeros)?;
+        self.dev.flush()?;
+        Ok(Entry { entry_offset: tag_at, block, tag: entry })
+    }
+
+    /// Re-encode every live block of an arena the policy says is below its
+    /// occupancy threshold, at the policy's target level, and return the old
+    /// blocks the re-encode emptied (per arena) so the sweep's purge trims
+    /// their ranges in the same pass.
+    ///
+    /// The plan is recorded in the report even under no codec (where the
+    /// re-encode moves a tag and zero bytes) and under `PlanOnly` (which
+    /// writes nothing), so a dry run names what it would rewrite (D-26).
+    fn consolidate(
+        &mut self,
+        policy: &ConsolidationPolicy,
+        mode: SweepMode,
+        report: &mut SweepReport,
+    ) -> Result<BTreeMap<ArenaId, RoaringBitmap>, GcError> {
+        let no_codec = self.compressor.algo() == CompressionAlgo::None;
+        let mut freed: BTreeMap<ArenaId, RoaringBitmap> = BTreeMap::new();
+        for arena in 0..self.touched_arenas() {
+            let measured = presence(&*self, arena)?;
+            if measured.blocks == 0 {
+                continue;
+            }
+            let occupancy = (measured.live.len() * 100 / measured.blocks) as u8;
+            let live: Vec<u32> = measured.live.iter().collect();
+            let Some(plan) = policy.plan(arena, occupancy, &live) else {
+                continue;
+            };
+            report.consolidation_planned += plan.blocks.len() as u64;
+            if no_codec || mode == SweepMode::PlanOnly {
+                continue;
+            }
+            let mut old_blocks = RoaringBitmap::new();
+            for local in plan.blocks {
+                let block = block_of(&self.geometry, arena, local)
+                    .ok_or(VentiError::Corrupt("consolidated block"))?;
+                let scores: Vec<Score> = self
+                    .tags_in_block(block)?
+                    .into_iter()
+                    .filter(|tag| tag.blake3_tag != [0u8; 32])
+                    .map(|tag| tag.blake3_tag)
+                    .collect();
+                for score in scores {
+                    let old = self
+                        .entry_of(&score)
+                        .ok_or(VentiError::Corrupt("consolidated score"))?
+                        .block;
+                    old_blocks.insert(self.geometry.local_block(old));
+                    self.reencode(&score, plan.target)?;
+                    report.reencoded_blocks += 1;
+                }
+            }
+            for local in old_blocks.iter() {
+                let block = block_of(&self.geometry, arena, local)
+                    .ok_or(VentiError::Corrupt("consolidated block"))?;
+                if self.tags_in_block(block)?.is_empty() {
+                    freed.entry(arena).or_default().insert(local);
+                }
+            }
+        }
+        Ok(freed)
+    }
+
     /// Run one mark-and-sweep pass: measure every arena the store has
     /// started, mark the surviving roots through `mark`, and in `Apply` purge
     /// `presence \ referenced` and trim each contiguous run.
@@ -500,13 +626,17 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         &mut self,
         roots: &[Score],
         mode: SweepMode,
-        _policy: Option<ConsolidationPolicy>,
+        policy: Option<ConsolidationPolicy>,
         mark: F,
     ) -> Result<SweepReport, GcError>
     where
         F: FnOnce(&VentiStore<D, S>, &[Score]) -> Result<Referenced, GcError>,
     {
         let mut report = SweepReport::default();
+        let freed = match policy {
+            Some(policy) => self.consolidate(&policy, mode, &mut report)?,
+            None => BTreeMap::new(),
+        };
         let mut presences = Vec::new();
         for arena in 0..self.touched_arenas() {
             let measured = presence(&*self, arena)?;
@@ -518,7 +648,16 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> VentiStore<D, S> {
         report.referenced_blocks = referenced.blocks();
         let mut plans = Vec::with_capacity(presences.len());
         for measured in &presences {
-            let plan = plan_purge(measured, &referenced);
+            let mut plan = plan_purge(measured, &referenced);
+            if let Some(freed) = freed.get(&measured.arena) {
+                let mut grew = false;
+                for local in freed.iter() {
+                    grew |= plan.blocks.insert(local);
+                }
+                if grew {
+                    plan.runs = runs_of(&plan.blocks);
+                }
+            }
             report.purged_blocks += plan.blocks.len();
             report.runs += plan.runs.len() as u64;
             plans.push(plan);
