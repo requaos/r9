@@ -51,6 +51,7 @@ pub mod devether;
 pub mod devdraw;
 #[forbid(unsafe_code)]
 pub mod devgpu;
+#[forbid(unsafe_code)] pub mod devvm;
 #[forbid(unsafe_code)]
 pub mod devip;
 // devip_waker (the file is port/src/devip/waker.rs) — the phase-08 ONE
