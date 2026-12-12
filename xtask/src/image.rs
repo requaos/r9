@@ -20,7 +20,7 @@
 //!
 //! [[file]]
 //! path = "/init"          # absolute path inside the image
-//! source = "harvey"       # harvey | rust | generated | tree
+//! source = "harvey"       # harvey | rust | generated | workspace | tree
 //! from = "build/aarch64/smoke-out/init"   # tree-relative source
 //! mode = "0775"           # octal string
 //!
@@ -42,6 +42,12 @@
 //! source = "rust"                         # the package's directory under sys/src/libstd_r9
 //! from = "target/std/x86_64/stdsuite.elf" # whose `--test` target the program is
 //! test = "tests"
+//!
+//! [[file]]
+//! path = "/lib/THIRD_PARTY_LICENSES.md"    # ONE repository file (13-08's licence):
+//! source = "workspace"                     # `from` is workspace-relative, no `..`/absolute,
+//! from = "THIRD_PARTY_LICENSES.md"         # the staged copy must resolve in the workspace
+//! mode = "0644"                            # optional, defaults to 0644
 //!
 //! [[file]]
 //! path = "/etc/generated"
@@ -201,7 +207,8 @@ pub struct LibraryEntry {
 }
 
 /// The supported provenance kinds (D-15's Harvey/Rust marking; `generated`
-/// and `tree` are the later plans' declarative slots).
+/// and `tree` are the later plans' declarative slots; `workspace` stages one
+/// repository file, 13-08's licence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
@@ -211,6 +218,8 @@ pub enum Source {
     Rust,
     /// A generated file (plan 01-16 registers the generators).
     Generated,
+    /// One repository file, workspace-relative `from` (13-08's licence).
+    Workspace,
     /// Not a file source: a `[[tree]]` table expands a directory.
     Tree,
 }
@@ -276,10 +285,11 @@ pub struct Assembled {
     pub members: Vec<Member>,
     /// The baked `.paq`'s sha256 (per-bake: mkpaqfs embeds a time field).
     pub sha256: String,
-    /// The image paths (without the leading `/`) of the `rust` entries:
-    /// r9-built members the Harvey reference bake cannot have, so the
-    /// reference comparison reports them instead of differing over them.
-    pub rust_members: Vec<String>,
+    /// The image paths (without the leading `/`) of the `rust` and
+    /// `workspace` entries: r9-owned members the Harvey reference bake
+    /// cannot have, so the reference comparison reports them instead of
+    /// differing over them.
+    pub r9_members: Vec<String>,
 }
 
 /// A manifest emitted from a reference member list.
@@ -443,6 +453,16 @@ fn validate_file_entry(file: &FileEntry, image: &str) -> Result<()> {
             }
             reject_field(file, image, file.generator.as_deref(), "generator", "rust")?;
             reject_generator_fields(file, image, "rust")?;
+        }
+        Source::Workspace => {
+            let from = require_field(file, image, "from")?;
+            validate_relative(from, image, &format!("entry {} `from`", file.path))?;
+            // One repository file, a new member: it cannot stand in for a
+            // Harvey artifact and carries no generator or test-target fields.
+            reject_field(file, image, file.replaces.as_deref(), "replaces", "workspace")?;
+            reject_field(file, image, file.test.as_deref(), "test", "workspace")?;
+            reject_field(file, image, file.generator.as_deref(), "generator", "workspace")?;
+            reject_generator_fields(file, image, "workspace")?;
         }
         Source::Generated => {
             let generator = require_field(file, image, "generator")?;
@@ -910,6 +930,38 @@ fn stage_full_with(
                     parse_mode(file.mode.as_deref().unwrap_or("0755"), &manifest.image, &file.path)?,
                 )?;
             }
+            Source::Workspace => {
+                let from = file.from.as_deref().unwrap_or_default();
+                let src = workspace.join(from);
+                if !src.is_file() {
+                    return Err(missing_error(manifest, file, from, &src));
+                }
+                let canonical_src = src.canonicalize().map_err(|e| -> crate::DynError {
+                    format!(
+                        "image manifest for \"{}\": source {}: {e}",
+                        manifest.image,
+                        src.display()
+                    )
+                    .into()
+                })?;
+                if !canonical_src.starts_with(&canonical_workspace) {
+                    return Err(format!(
+                        "IMAGE-PATH: image \"{}\" entry {} source {} resolves to {} outside the \
+                         workspace {} — a workspace file must live in r9's own tree",
+                        manifest.image,
+                        file.path,
+                        from,
+                        canonical_src.display(),
+                        canonical_workspace.display()
+                    )
+                    .into());
+                }
+                copy_with_mode(
+                    &canonical_src,
+                    &dest,
+                    parse_mode(file.mode.as_deref().unwrap_or("0644"), &manifest.image, &file.path)?,
+                )?;
+            }
             Source::Generated => {
                 let generator = file.generator.as_deref().unwrap_or_default();
                 let mode = parse_mode(
@@ -1235,6 +1287,9 @@ fn expected_members(
         let source = match file.source {
             Source::Harvey => format!("tree {}", file.from.as_deref().unwrap_or_default()),
             Source::Rust => format!("workspace {}", file.from.as_deref().unwrap_or_default()),
+            Source::Workspace => {
+                format!("workspace file {}", file.from.as_deref().unwrap_or_default())
+            }
             Source::Generated => {
                 format!("generator {}", file.generator.as_deref().unwrap_or_default())
             }
@@ -2073,10 +2128,10 @@ fn assemble_checked_with(
     let members_path = out_dir.join(format!("{}.members", manifest.image));
     write_members(&members, &members_path)?;
     let sha256 = sha256_file(&paq)?;
-    let rust_members: Vec<String> = manifest
+    let r9_members: Vec<String> = manifest
         .file
         .iter()
-        .filter(|file| file.source == Source::Rust)
+        .filter(|file| matches!(file.source, Source::Rust | Source::Workspace))
         .map(|file| file.path.trim_start_matches('/').to_string())
         .collect();
     Ok(Assembled {
@@ -2087,7 +2142,7 @@ fn assemble_checked_with(
         members_path,
         members,
         sha256,
-        rust_members,
+        r9_members,
     })
 }
 
@@ -2184,6 +2239,11 @@ pub fn input_paths(
                 }
             }
             Source::Rust => {
+                if let Some(from) = &file.from {
+                    inputs.push(workspace.join(from));
+                }
+            }
+            Source::Workspace => {
                 if let Some(from) = &file.from {
                     inputs.push(workspace.join(from));
                 }
@@ -2301,11 +2361,11 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
     let mut built_here: Vec<String> = Vec::new();
     let mut replaced_here: Vec<String> = Vec::new();
     for member in &assembled.members {
-        let is_rust = assembled.rust_members.iter().any(|p| p == &member.path);
+        let r9_member = assembled.r9_members.iter().any(|p| p == &member.path);
         match reference_by_path.get(member.path.as_str()) {
             // An r9-built member (a `rust` entry) is not in the Harvey
             // reference bake by nature; reported, never a difference.
-            None if is_rust => built_here.push(format!("  r9-built: {}", member.line())),
+            None if r9_member => built_here.push(format!("  r9-built: {}", member.line())),
             None => differences.push(format!("  added: {}", member.line())),
             Some(want) => {
                 if member.is_dir != want.is_dir {
@@ -2320,7 +2380,7 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
                         "  changed: {} (mode {:o} != reference {:o})",
                         member.path, member.mode, want.mode
                     ));
-                } else if !member.is_dir && is_rust {
+                } else if !member.is_dir && r9_member {
                     // A `rust` member replacing a Harvey binary (HARN-05 /
                     // plan 06-01) keeps path, kind and mode while its size
                     // and sha256 differ by nature; reported, not a difference.
@@ -2351,7 +2411,8 @@ pub fn compare_members(assembled: &Assembled, reference: &[Member]) -> Result<()
     }
     if !built_here.is_empty() {
         println!(
-            "image {}/{}: {} r9-built member(s) the reference bake does not have:\n{}",
+            "image {}/{}: {} r9-owned member(s) the reference bake does not have (rust builds and \
+             workspace files):\n{}",
             assembled.arch,
             assembled.image,
             built_here.len(),
@@ -2793,6 +2854,197 @@ mode = \"0775\"
         }
     }
 
+    /// A `workspace` entry: one repository file (13-08's licence).
+    fn workspace_manifest() -> String {
+        "\
+schema = 1
+arch = \"amd64\"
+image = \"chain\"
+
+[[file]]
+path = \"/lib/THIRD_PARTY_LICENSES.md\"
+source = \"workspace\"
+from = \"THIRD_PARTY_LICENSES.md\"
+mode = \"0644\"
+"
+        .to_string()
+    }
+
+    /// The workspace source parses, defaults to 0644, and is a new member
+    /// (no `replaces`).
+    #[test]
+    fn workspace_manifest_parses_and_defaults_to_0644() {
+        let manifest = parse_manifest(&workspace_manifest()).unwrap();
+        assert_eq!(manifest.file[0].source, Source::Workspace);
+        assert_eq!(manifest.file[0].from.as_deref(), Some("THIRD_PARTY_LICENSES.md"));
+        assert_eq!(manifest.file[0].mode.as_deref(), Some("0644"));
+        assert_eq!(manifest.file[0].replaces, None);
+
+        let text = workspace_manifest().replace("mode = \"0644\"\n", "");
+        let manifest = parse_manifest(&text).unwrap();
+        assert_eq!(manifest.file[0].mode, None, "the staging default is 0644");
+    }
+
+    /// The workspace source rejects an absolute path, `..`, and the fields
+    /// of another source kind.
+    #[test]
+    fn workspace_manifest_rejects_escapes_and_foreign_fields() {
+        for (from, what) in [
+            ("/etc/passwd", "an absolute `from`"),
+            ("../THIRD_PARTY_LICENSES.md", "`..` in `from`"),
+            ("licences/../../x", "an inner `..`"),
+        ] {
+            let text = workspace_manifest()
+                .replace("from = \"THIRD_PARTY_LICENSES.md\"", &format!("from = \"{from}\""));
+            let err = parse_manifest(&text).unwrap_err().to_string();
+            assert!(err.contains("not a plain"), "{what}: {err}");
+        }
+        for (field, what) in [
+            ("replaces = \"lib/x\"", "`replaces`"),
+            ("test = \"tests\"", "`test`"),
+            ("generator = \"authdomain\"", "`generator`"),
+        ] {
+            let text = workspace_manifest().replace(
+                "mode = \"0644\"",
+                &format!("mode = \"0644\"\n{field}"),
+            );
+            let err = parse_manifest(&text).unwrap_err().to_string();
+            assert!(err.contains("must not carry"), "{what}: {err}");
+        }
+    }
+
+    /// One workspace file is staged byte for byte, with the manifest's mode
+    /// or the 0644 default.
+    #[test]
+    fn stage_copies_one_workspace_file_with_its_mode() {
+        let scratch = Scratch::new("workspace-stage");
+        let tree = scratch.0.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        let workspace = scratch.0.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("THIRD_PARTY_LICENSES.md"), b"licence-bytes\n").unwrap();
+
+        let manifest = parse_manifest(&workspace_manifest()).unwrap();
+        let stage_dir = scratch.0.join("stage");
+        stage_full(&manifest, &scratch.0, &tree, &workspace, &stage_dir).unwrap();
+        let staged = stage_dir.join("lib/THIRD_PARTY_LICENSES.md");
+        assert_eq!(fs::read(&staged).unwrap(), b"licence-bytes\n");
+        assert_eq!(fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o644);
+
+        let text = workspace_manifest().replace("mode = \"0644\"", "mode = \"0600\"");
+        let manifest = parse_manifest(&text).unwrap();
+        stage_full(&manifest, &scratch.0, &tree, &workspace, &stage_dir).unwrap();
+        assert_eq!(fs::metadata(&staged).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// A missing workspace file, and a symlink escaping the workspace, are
+    /// named at assemble time.
+    #[test]
+    fn stage_refuses_a_missing_or_escaping_workspace_file() {
+        let scratch = Scratch::new("workspace-refuse");
+        let tree = scratch.0.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        let workspace = scratch.0.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(scratch.0.join("outside.txt"), b"outside").unwrap();
+
+        let manifest = parse_manifest(&workspace_manifest()).unwrap();
+        let err = stage_full(&manifest, &scratch.0, &tree, &workspace, &scratch.0.join("stage"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("IMAGE-DRIFT missing"), "{err}");
+        assert!(err.contains("THIRD_PARTY_LICENSES.md"), "{err}");
+
+        symlink(scratch.0.join("outside.txt"), workspace.join("link")).unwrap();
+        let text = workspace_manifest().replace("THIRD_PARTY_LICENSES.md", "link");
+        let manifest = parse_manifest(&text).unwrap();
+        let err = stage_full(&manifest, &scratch.0, &tree, &workspace, &scratch.0.join("stage"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("IMAGE-PATH"), "{err}");
+        assert!(err.contains("outside the workspace"), "{err}");
+    }
+
+    /// The assembled image carries the file, its bytes and mode, and the
+    /// reference comparison reports it as r9-owned, never a difference.
+    #[test]
+    fn assemble_stages_a_workspace_file_and_lists_it() {
+        let scratch = Scratch::new("workspace-assemble");
+        let tree = scratch.0.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        let workspace = scratch.0.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let source = workspace.join("THIRD_PARTY_LICENSES.md");
+        fs::write(&source, b"licence-bytes\n").unwrap();
+
+        let manifest_path = scratch.0.join("chain.toml");
+        fs::write(&manifest_path, workspace_manifest()).unwrap();
+        let mut log = Vec::new();
+        let assembled = assemble_checked_with(
+            &manifest_path,
+            &tree,
+            std::slice::from_ref(&tree),
+            &workspace,
+            &scratch.0.join("out"),
+            &fake_mkpaqfs(&scratch),
+            None,
+            &mut log,
+        )
+        .unwrap();
+
+        let license = assembled
+            .members
+            .iter()
+            .find(|member| member.path == "lib/THIRD_PARTY_LICENSES.md")
+            .expect("the licence is a member");
+        assert!(!license.is_dir);
+        assert_eq!(license.mode, 0o644);
+        assert_eq!(license.size, Some(14));
+        assert_eq!(
+            license.sha256.as_deref(),
+            Some(sha256_file(&source).unwrap().as_str())
+        );
+        let staged = assembled.stage_dir.join("lib/THIRD_PARTY_LICENSES.md");
+        assert_eq!(fs::read(&staged).unwrap(), b"licence-bytes\n");
+        assert_eq!(assembled.r9_members, ["lib/THIRD_PARTY_LICENSES.md".to_string()]);
+        let reference = [Member {
+            path: "lib".to_string(),
+            is_dir: true,
+            mode: 0o755,
+            size: None,
+            sha256: None,
+        }];
+        assert!(
+            compare_members(&assembled, &reference).is_ok(),
+            "a workspace member is r9-owned, and /lib is in the reference"
+        );
+
+        let missing = workspace_manifest().replace("THIRD_PARTY_LICENSES.md", "missing.md");
+        fs::write(&manifest_path, missing).unwrap();
+        let err = assemble_checked_with(
+            &manifest_path,
+            &tree,
+            std::slice::from_ref(&tree),
+            &workspace,
+            &scratch.0.join("out2"),
+            &fake_mkpaqfs(&scratch),
+            None,
+            &mut log,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("IMAGE-DRIFT missing"), "{err}");
+    }
+
+    /// The staleness check reads a workspace file's mtime too.
+    #[test]
+    fn input_paths_lists_a_workspace_file() {
+        let manifest = parse_manifest(&workspace_manifest()).unwrap();
+        let inputs =
+            input_paths(&manifest, Path::new("/m"), Path::new("/tree"), Path::new("/ws"));
+        assert_eq!(inputs, [PathBuf::from("/ws/THIRD_PARTY_LICENSES.md")]);
+    }
+
     #[test]
     fn stage_copies_entries_with_manifest_mode_and_creates_dirs() {
         let scratch = Scratch::new("stage");
@@ -3201,11 +3453,11 @@ from = \"target/std/x86_64/stale.aout\"
                 Member { path: "amd64/bin/rhello".to_string(), is_dir: false, mode: 0o755, size: Some(2), sha256: Some("b".to_string()) },
             ],
             sha256: "digest".to_string(),
-            rust_members: vec!["amd64/bin/rhello".to_string()],
+            r9_members: vec!["amd64/bin/rhello".to_string()],
         };
         let reference = vec![Member { path: "amd64/bin/ps".to_string(), is_dir: false, mode: 0o755, size: Some(1), sha256: Some("a".to_string()) }];
         compare_members(&assembled, &reference).unwrap();
-        let undeclared = Assembled { rust_members: Vec::new(), ..assembled };
+        let undeclared = Assembled { r9_members: Vec::new(), ..assembled };
         let err = compare_members(&undeclared, &reference).unwrap_err().to_string();
         assert!(err.contains("added: amd64/bin/rhello"), "{err}");
     }
@@ -3236,7 +3488,7 @@ from = \"target/std/x86_64/stale.aout\"
                 member("amd64/bin/hfactotum", 900, "rust-sha"),
             ],
             sha256: "digest".to_string(),
-            rust_members: vec!["amd64/bin/hfactotum".to_string()],
+            r9_members: vec!["amd64/bin/hfactotum".to_string()],
         };
         compare_members(&assembled, &reference).unwrap();
 
@@ -3247,7 +3499,7 @@ from = \"target/std/x86_64/stale.aout\"
         assert!(err.contains("mode 644 != reference 755"), "{err}");
 
         // An undeclared change still fails on size and sha256.
-        let undeclared = Assembled { rust_members: Vec::new(), ..assembled };
+        let undeclared = Assembled { r9_members: Vec::new(), ..assembled };
         let err = compare_members(&undeclared, &reference).unwrap_err().to_string();
         assert!(err.contains("size Some(900) != reference Some(100)"), "{err}");
     }
@@ -3398,7 +3650,7 @@ members = \"../t.members\"
             members_path: scratch.0.join("smoke.members"),
             members: members.clone(),
             sha256: "digest".to_string(),
-            rust_members: Vec::new(),
+            r9_members: Vec::new(),
         };
         compare_members(&assembled, &members).unwrap();
 
@@ -3446,7 +3698,7 @@ members = \"../t.members\"
                 sha256: Some("realhash".to_string()),
             }],
             sha256: "digest".to_string(),
-            rust_members: Vec::new(),
+            r9_members: Vec::new(),
         };
         let reference = parse_reference_members("adm/auth file 600 32 opaque\n").unwrap();
         compare_members(&assembled, &reference).unwrap();
