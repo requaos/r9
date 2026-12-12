@@ -1,0 +1,262 @@
+//! `R9Window`: bounds, wctl resize/bind-gpu, input and dual presentation.
+
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::rc::Rc;
+
+use r9_draw::Rectangle;
+
+use crate::display::R9Display;
+use crate::event::{EventLoop, PlatformEvent};
+use crate::geometry::{Bounds, Pixels, Point, Size};
+use crate::presenter::{GpuWindowFactory, PresentedFrame, PresenterError, ScenePresenter};
+use crate::scene::Scene;
+use crate::software::{SoftwareScenePresenter, SoftwareSurface};
+use crate::wsys::{WsysBackend, bind_gpu_command, resize_command};
+
+/// Whether this window is drawing through `#G` or `r9-draw`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum WindowRenderPath {
+    Venus,
+    Software,
+    /// A Venus render failed and the window switched to the CPU path.
+    SoftwareFallback,
+}
+
+/// The GPUI-shaped window surface.
+pub trait PlatformWindow {
+    fn window_id(&self) -> u32;
+    fn bounds(&self) -> Bounds<Pixels>;
+    fn scale_factor(&self) -> f32;
+    fn resize(&self, size: Size<Pixels>) -> io::Result<()>;
+    fn draw(&self, scene: &Scene) -> Result<PresentedFrame, PresenterError>;
+    fn uses_gpu(&self) -> bool;
+}
+
+/// A Plan 9 window bound to one `/dev/wsys/<id>/wctl` control file.
+pub struct R9Window {
+    id: u32,
+    display: RefCell<R9Display>,
+    backend: Rc<dyn WsysBackend>,
+    surface: Rc<dyn SoftwareSurface>,
+    presenter: RefCell<Box<dyn ScenePresenter>>,
+    bounds: RefCell<Bounds<Pixels>>,
+    scale_factor: f32,
+    input: RefCell<EventLoop>,
+    last_frame: RefCell<Option<PresentedFrame>>,
+    render_path: Cell<WindowRenderPath>,
+}
+
+impl R9Window {
+    pub fn new(
+        id: u32,
+        display: R9Display,
+        backend: Rc<dyn WsysBackend>,
+        surface: Rc<dyn SoftwareSurface>,
+        gpu_factory: Option<Rc<dyn GpuWindowFactory>>,
+    ) -> Self {
+        let scale_factor = display.scale_factor();
+        let bounds = display.bounds();
+        let device = display.device_size();
+        let mut input = EventLoop::new();
+        input.set_geometry(
+            Point::new(bounds.origin.x.0.round() as i32, bounds.origin.y.0.round() as i32),
+            scale_factor,
+        );
+
+        let presenter: Box<dyn ScenePresenter> = gpu_factory
+            .as_ref()
+            .and_then(|factory| factory.create(device.width, device.height).ok())
+            .unwrap_or_else(|| {
+                Box::new(SoftwareScenePresenter::new(
+                    Rc::clone(&surface),
+                    device.width,
+                    device.height,
+                ))
+            });
+        let render_path =
+            if presenter.uses_gpu() { WindowRenderPath::Venus } else { WindowRenderPath::Software };
+
+        Self {
+            id,
+            display: RefCell::new(display),
+            backend,
+            surface,
+            presenter: RefCell::new(presenter),
+            bounds: RefCell::new(bounds),
+            scale_factor,
+            input: RefCell::new(input),
+            last_frame: RefCell::new(None),
+            render_path: Cell::new(render_path),
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn display(&self) -> R9Display {
+        self.display.borrow().clone()
+    }
+
+    pub fn resize(&self, size: Size<Pixels>) -> io::Result<()> {
+        let width = size.width.0.max(1.0);
+        let height = size.height.0.max(1.0);
+        let bounds = Bounds::new(self.bounds().origin, Size::new(Pixels(width), Pixels(height)));
+        let rect = self.device_rect(bounds);
+        self.backend.write_wctl(self.id, &resize_command(rect))?;
+        self.bounds.replace(bounds);
+        self.display.borrow_mut().set_bounds(bounds);
+        let device = self.display.borrow().device_size();
+        let resize_result = self.presenter.borrow_mut().resize(device.width, device.height);
+        self.input.borrow_mut().set_window_rect(rect, self.scale_factor);
+        if let Err(err) = resize_result {
+            if self.presenter.borrow().uses_gpu() {
+                self.render_path.set(WindowRenderPath::SoftwareFallback);
+                let software = SoftwareScenePresenter::new(
+                    Rc::clone(&self.surface),
+                    device.width,
+                    device.height,
+                );
+                *self.presenter.borrow_mut() = Box::new(software);
+                return Ok(());
+            }
+            return Err(presenter_to_io(err));
+        }
+        Ok(())
+    }
+
+    /// Publish the current Venus render target to rio.
+    pub fn present_venus(
+        &self,
+        gpu_res_id: u32,
+        width: u32,
+        height: u32,
+        _damage: Option<Rectangle>,
+    ) -> io::Result<()> {
+        self.backend.write_wctl(self.id, &bind_gpu_command(gpu_res_id, width, height))
+    }
+
+    pub fn draw(&self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        let rendered = self.presenter.borrow_mut().render(scene);
+        match rendered {
+            Ok(frame) => {
+                self.present_frame(&frame)?;
+                Ok(frame)
+            }
+            Err(err) => {
+                let was_gpu = self.presenter.borrow().uses_gpu();
+                if !was_gpu {
+                    return Err(err);
+                }
+                self.render_path.set(WindowRenderPath::SoftwareFallback);
+                let device = self.display.borrow().device_size();
+                let software = SoftwareScenePresenter::new(
+                    Rc::clone(&self.surface),
+                    device.width,
+                    device.height,
+                );
+                *self.presenter.borrow_mut() = Box::new(software);
+                let frame = self.presenter.borrow_mut().render(scene)?;
+                self.present_frame(&frame)?;
+                Ok(frame)
+            }
+        }
+    }
+
+    pub fn handle_mouse(&self, packet: r9_draw::input::MouseEvent) -> Vec<PlatformEvent> {
+        self.input.borrow_mut().push_mouse(packet)
+    }
+
+    pub fn handle_key(&self, event: r9_draw::input::KeyEvent) -> PlatformEvent {
+        self.input.borrow_mut().push_key(event)
+    }
+
+    pub fn handle_rune(&self, rune: char) -> PlatformEvent {
+        self.input.borrow_mut().push_rune(rune)
+    }
+
+    pub fn mouse_position(&self) -> Point<Pixels> {
+        self.input.borrow().position()
+    }
+
+    pub fn modifiers(&self) -> crate::keymap::Modifiers {
+        self.input.borrow().modifiers()
+    }
+
+    pub fn set_title(&self, title: &str) -> io::Result<()> {
+        self.backend.write_wctl(self.id, &format!("label {title}\n"))
+    }
+
+    pub fn close(&self) {
+        self.backend.close_window(self.id);
+    }
+
+    pub fn render_path(&self) -> WindowRenderPath {
+        self.render_path.get()
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        self.presenter.borrow().uses_gpu()
+    }
+
+    pub fn last_frame(&self) -> Option<PresentedFrame> {
+        self.last_frame.borrow().clone()
+    }
+
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        *self.bounds.borrow()
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    fn present_frame(&self, frame: &PresentedFrame) -> Result<(), PresenterError> {
+        if let Some(gpu_res_id) = frame.gpu_res_id {
+            self.present_venus(gpu_res_id, frame.width, frame.height, None)?;
+        }
+        self.last_frame.replace(Some(frame.clone()));
+        Ok(())
+    }
+
+    fn device_rect(&self, bounds: Bounds<Pixels>) -> Rectangle {
+        let scale = self.scale_factor;
+        Rectangle::from_coords(
+            (bounds.origin.x.0 * scale).round() as i32,
+            (bounds.origin.y.0 * scale).round() as i32,
+            (bounds.max_x().0 * scale).round() as i32,
+            (bounds.max_y().0 * scale).round() as i32,
+        )
+    }
+}
+
+impl PlatformWindow for R9Window {
+    fn window_id(&self) -> u32 {
+        self.id
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds()
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    fn resize(&self, size: Size<Pixels>) -> io::Result<()> {
+        self.resize(size)
+    }
+
+    fn draw(&self, scene: &Scene) -> Result<PresentedFrame, PresenterError> {
+        self.draw(scene)
+    }
+
+    fn uses_gpu(&self) -> bool {
+        self.uses_gpu()
+    }
+}
+
+fn presenter_to_io(err: PresenterError) -> io::Error {
+    io::Error::other(err)
+}

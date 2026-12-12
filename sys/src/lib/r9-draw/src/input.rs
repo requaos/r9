@@ -30,6 +30,32 @@ pub struct MouseEvent {
     pub resized: bool,
 }
 
+/// One raw `/dev/cons` key event.  Plan 9 runes are the key identity:
+/// printable UTF-8, control characters, or a Private Use Area sequence.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct KeyEvent {
+    pub rune: char,
+    pub pressed: bool,
+}
+
+impl KeyEvent {
+    #[inline]
+    pub const fn down(rune: char) -> Self {
+        Self { rune, pressed: true }
+    }
+
+    #[inline]
+    pub const fn up(rune: char) -> Self {
+        Self { rune, pressed: false }
+    }
+
+    /// `Keyboardctl` has no key-up record; a rune arrives as a down event.
+    #[inline]
+    pub const fn from_rune(rune: char) -> Self {
+        Self::down(rune)
+    }
+}
+
 impl MouseEvent {
     #[inline]
     pub const fn has_button(&self, button: i32) -> bool {
@@ -206,6 +232,11 @@ impl Keyboardctl {
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty UTF-8 rune"))
     }
+
+    /// Read one rune as a key-down event.
+    pub fn read_key(&mut self) -> io::Result<KeyEvent> {
+        self.read_rune().map(KeyEvent::from_rune)
+    }
 }
 
 impl Drop for Keyboardctl {
@@ -292,6 +323,14 @@ mod tests {
         assert_eq!(ctl.read_rune().unwrap(), '→');
         assert_eq!(ctl.read_rune().unwrap(), '\u{1F600}');
         assert!(ctl.read_rune().is_err());
+    }
+
+    #[test]
+    fn keyboard_exposes_raw_key_events() {
+        let mut ctl = Keyboardctl::with_transport(io::Cursor::new("é".as_bytes().to_vec()));
+        assert_eq!(ctl.read_key().unwrap(), KeyEvent::down('é'));
+        assert_eq!(KeyEvent::from_rune('x'), KeyEvent { rune: 'x', pressed: true });
+        assert!(!KeyEvent::up('x').pressed);
     }
 
     #[test]
