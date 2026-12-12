@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, Write};
 
-use crate::regexp::{Match, Regex};
+use crate::regex::{Match, Regex};
 use crate::text;
 
 #[derive(Clone)]
@@ -443,7 +443,7 @@ fn substitute(
     let mut out = String::new();
     let mut found = false;
     while search <= pattern.len() {
-        let Some(matched) = regex.find(pattern, search) else {
+        let Some(matched) = regex.find_at(pattern, search) else {
             break;
         };
         found = true;
