@@ -1,19 +1,20 @@
-//! FAT12/16/32 through `fatfs`: the formatter, a path-addressed file
-//! system, and `dossrv`'s 9P handler.
+//! FAT12/16/32 — formatter and read/write file system, and `dossrv`'s 9P
+//! handler, on the pure-Rust `fatfs` crate.
 //!
-//! `fatfs` owns the cluster chains, directory entries and long names; this
-//! module keeps the Plan 9 surface — a sector count for `format`, paths for
-//! reads and writes, and one `DirEntry` per name.
+//! `fatfs` supplies formatting, long names, cluster chains and the FAT
+//! mirror; this module keeps the in-memory image and adapts the tree to
+//! `r9-9p`.
 
 use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
-use fatfs::{FatType, FileSystem, FormatVolumeOptions, FsOptions};
+use fatfs::{FileSystem, FormatVolumeOptions, FsOptions, TimeProvider};
 use r9_9p::{DMDIR, Fid, Handler, Qid, Result, Stat};
 
-const BPS: usize = 512;
+const BPS: u64 = 512;
 
+/// The FAT flavour a volume uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FatKind {
     Fat12,
@@ -22,124 +23,57 @@ pub enum FatKind {
 }
 
 impl FatKind {
-    fn from_fatfs(kind: FatType) -> FatKind {
-        match kind {
-            FatType::Fat12 => FatKind::Fat12,
-            FatType::Fat16 => FatKind::Fat16,
-            FatType::Fat32 => FatKind::Fat32,
+    fn label(self) -> [u8; 11] {
+        match self {
+            FatKind::Fat12 => *b"R9FAT12    ",
+            FatKind::Fat16 => *b"R9FAT16    ",
+            FatKind::Fat32 => *b"R9FAT32    ",
         }
     }
 
-    fn to_fatfs(self) -> FatType {
+    fn of(fat_type: fatfs::FatType) -> FatKind {
+        match fat_type {
+            fatfs::FatType::Fat12 => FatKind::Fat12,
+            fatfs::FatType::Fat16 => FatKind::Fat16,
+            fatfs::FatType::Fat32 => FatKind::Fat32,
+        }
+    }
+
+    fn fat_type(self) -> fatfs::FatType {
         match self {
-            FatKind::Fat12 => FatType::Fat12,
-            FatKind::Fat16 => FatType::Fat16,
-            FatKind::Fat32 => FatType::Fat32,
+            FatKind::Fat12 => fatfs::FatType::Fat12,
+            FatKind::Fat16 => fatfs::FatType::Fat16,
+            FatKind::Fat32 => fatfs::FatType::Fat32,
         }
     }
 }
 
 /// Format a zeroed image of `sectors` 512-byte sectors.
 pub fn format(kind: FatKind, sectors: u64) -> Result<Vec<u8>, String> {
-    if sectors < 64 {
+    if sectors < 64 || sectors > u64::from(u32::MAX) {
         return Err("dossrv: image is too small".into());
     }
-    let total = u32::try_from(sectors).map_err(|_| "dossrv: image is too large")?;
-    let bytes = usize::try_from(sectors * BPS as u64).map_err(|_| "dossrv: image is too large")?;
-    let mut disk = io::Cursor::new(vec![0u8; bytes]);
+    let size = usize::try_from(sectors * BPS).map_err(|_| "dossrv: image is too large")?;
+    let mut image = vec![0u8; size];
     let options = FormatVolumeOptions::new()
         .bytes_per_sector(BPS as u16)
-        .total_sectors(total)
-        .fat_type(kind.to_fatfs())
-        .fats(2)
+        .bytes_per_cluster(BPS as u32)
+        .total_sectors(sectors as u32)
+        .fat_type(kind.fat_type())
         .max_root_dir_entries(512)
-        .volume_id(0x1234_5678)
-        .volume_label(*b"R9         ");
-    fatfs::format_volume(&mut disk, options).map_err(|error| format!("dossrv: {error}"))?;
-    Ok(disk.into_inner())
-}
-
-/// The disk `fatfs` reads and writes: the caller's image plus a cursor.
-struct Disk {
-    data: Rc<RefCell<Vec<u8>>>,
-    pos: u64,
-}
-
-impl Disk {
-    fn offset(pos: u64) -> io::Result<usize> {
-        usize::try_from(pos)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset out of range"))
-    }
-}
-
-impl Read for Disk {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let data = self.data.borrow();
-        let at = Self::offset(self.pos)?;
-        if at >= data.len() {
-            return Ok(0);
-        }
-        let n = buf.len().min(data.len() - at);
-        buf[..n].copy_from_slice(&data[at..at + n]);
-        drop(data);
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Write for Disk {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let at = Self::offset(self.pos)?;
-        let end = at
-            .checked_add(buf.len())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset out of range"))?;
-        let mut data = self.data.borrow_mut();
-        if end > data.len() {
-            data.resize(end, 0);
-        }
-        data[at..end].copy_from_slice(buf);
-        drop(data);
-        self.pos = end as u64;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Seek for Disk {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if let SeekFrom::Start(offset) = pos {
-            self.pos = offset;
-            return Ok(offset);
-        }
-        let base = match pos {
-            SeekFrom::End(_) => self.data.borrow().len() as i128,
-            SeekFrom::Current(_) => i128::from(self.pos),
-            SeekFrom::Start(_) => unreachable!(),
-        };
-        let delta = match pos {
-            SeekFrom::End(delta) | SeekFrom::Current(delta) => i128::from(delta),
-            SeekFrom::Start(_) => unreachable!(),
-        };
-        let next = base + delta;
-        if next < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative offset"));
-        }
-        self.pos = u64::try_from(next)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset out of range"))?;
-        Ok(self.pos)
-    }
+        .volume_label(kind.label());
+    fatfs::format_volume(io::Cursor::new(&mut image), options)
+        .map_err(|error| format!("dossrv: format: {error}"))?;
+    Ok(image)
 }
 
 /// One directory entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
-    /// Its path from the root, `/`-separated.
-    pub path: String,
+    pub short: [u8; 11],
     pub attr: u8,
+    pub cluster: u32,
     pub size: u32,
 }
 
@@ -149,11 +83,74 @@ impl DirEntry {
     }
 }
 
-/// The fixed DOS timestamp new entries get, so images are reproducible.
+pub const ROOT: u32 = 0;
+
+/// A shared in-memory block device: `fatfs` owns one handle, the image
+/// accessors another.
+struct MemDisk {
+    data: Rc<RefCell<Vec<u8>>>,
+    pos: usize,
+}
+
+impl MemDisk {
+    fn new(data: Rc<RefCell<Vec<u8>>>) -> MemDisk {
+        MemDisk { data, pos: 0 }
+    }
+}
+
+impl Read for MemDisk {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let data = self.data.borrow();
+        if self.pos >= data.len() {
+            return Ok(0);
+        }
+        let count = buf.len().min(data.len() - self.pos);
+        buf[..count].copy_from_slice(&data[self.pos..self.pos + count]);
+        self.pos += count;
+        Ok(count)
+    }
+}
+
+impl Write for MemDisk {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut data = self.data.borrow_mut();
+        if self.pos > data.len() {
+            data.resize(self.pos, 0);
+        }
+        let end = self.pos + buf.len();
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[self.pos..end].copy_from_slice(buf);
+        self.pos = end;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for MemDisk {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let len = self.data.borrow().len() as i64;
+        let next = match position {
+            SeekFrom::Start(offset) => offset as i64,
+            SeekFrom::End(offset) => len + offset,
+            SeekFrom::Current(offset) => self.pos as i64 + offset,
+        };
+        if next < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        self.pos = next as usize;
+        Ok(self.pos as u64)
+    }
+}
+
 #[derive(Debug)]
 struct FixedTime;
 
-impl fatfs::TimeProvider for FixedTime {
+impl TimeProvider for FixedTime {
     fn get_current_date(&self) -> fatfs::Date {
         fatfs::Date { year: 2026, month: 1, day: 1 }
     }
@@ -170,138 +167,183 @@ static FIXED_TIME: FixedTime = FixedTime;
 
 /// An opened FAT image.
 pub struct FatFs {
-    fs: FileSystem<Disk>,
+    disk: Rc<RefCell<Vec<u8>>>,
+    fs: FileSystem<MemDisk>,
     kind: FatKind,
-    image: Rc<RefCell<Vec<u8>>>,
+    dirs: RefCell<Vec<String>>,
+    snapshot: Vec<u8>,
 }
-
-/// The root directory's path.
-pub const ROOT: &str = "";
 
 impl FatFs {
     pub fn open(data: Vec<u8>) -> Result<FatFs, String> {
-        let image = Rc::new(RefCell::new(data));
-        let disk = Disk { data: Rc::clone(&image), pos: 0 };
-        let fs = FileSystem::new(disk, FsOptions::new().time_provider(&FIXED_TIME))
-            .map_err(|error| format!("dossrv: {error}"))?;
-        let kind = FatKind::from_fatfs(fs.fat_type());
-        Ok(FatFs { fs, kind, image })
+        let disk = Rc::new(RefCell::new(data));
+        let fs = FileSystem::new(
+            MemDisk::new(Rc::clone(&disk)),
+            FsOptions::new().time_provider(&FIXED_TIME),
+        )
+        .map_err(|error| format!("dossrv: {error}"))?;
+        let kind = FatKind::of(fs.fat_type());
+        let snapshot = disk.borrow().clone();
+        Ok(FatFs { disk, fs, kind, dirs: RefCell::new(vec![String::new()]), snapshot })
     }
 
     pub fn kind(&self) -> FatKind {
         self.kind
     }
 
-    fn open_dir(&self, path: &str) -> Result<fatfs::Dir<'_, Disk>, String> {
-        let root = self.fs.root_dir();
-        if path.is_empty() {
-            return Ok(root);
-        }
-        root.open_dir(path).map_err(|error| format!("dossrv: {path}: {error}"))
+    pub fn root(&self) -> u32 {
+        ROOT
     }
 
-    /// The entries of a directory (`ROOT` or a path).
-    pub fn read_dir(&self, path: &str) -> Result<Vec<DirEntry>, String> {
-        let dir = self.open_dir(path)?;
+    /// The image's bytes.
+    pub fn image(&self) -> &[u8] {
+        &self.snapshot
+    }
+
+    pub fn into_image(self) -> Vec<u8> {
+        let FatFs { fs, disk, .. } = self;
+        drop(fs);
+        match Rc::try_unwrap(disk) {
+            Ok(cell) => cell.into_inner(),
+            Err(shared) => shared.borrow().clone(),
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.snapshot = self.disk.borrow().clone();
+    }
+
+    fn path_of(&self, id: u32) -> Result<String, String> {
+        self.dirs
+            .borrow()
+            .get(id as usize)
+            .cloned()
+            .ok_or_else(|| format!("dossrv: bad directory id {id}"))
+    }
+
+    fn intern(&self, path: &str) -> u32 {
+        let mut dirs = self.dirs.borrow_mut();
+        if let Some(index) = dirs.iter().position(|entry| entry == path) {
+            return index as u32;
+        }
+        dirs.push(path.to_string());
+        (dirs.len() - 1) as u32
+    }
+
+    fn child_path(&self, dir: u32, name: &str) -> Result<String, String> {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            return Err(format!("dossrv: bad name {name}"));
+        }
+        let parent = self.path_of(dir)?;
+        Ok(if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") })
+    }
+
+    /// The entries of a directory (`ROOT` or a directory id).
+    pub fn read_dir(&self, dir: u32) -> Result<Vec<DirEntry>, String> {
+        let path = self.path_of(dir)?;
+        let root = self.fs.root_dir();
+        let listing = if path.is_empty() {
+            root
+        } else {
+            root.open_dir(&path).map_err(|error| format!("dossrv: {path}: {error}"))?
+        };
         let mut out = Vec::new();
-        for entry in dir.iter() {
+        for entry in listing.iter() {
             let entry = entry.map_err(|error| format!("dossrv: {path}: {error}"))?;
-            let name = entry.file_name();
-            if name == "." || name == ".." {
+            let long = entry.file_name();
+            let short_name = entry.short_file_name();
+            let name = if long.eq_ignore_ascii_case(&short_name) { short_name } else { long };
+            if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
-            let attr = entry.attributes().bits();
-            let size = entry.len().min(u64::from(u32::MAX)) as u32;
             let child = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
-            out.push(DirEntry { name, path: child, attr, size });
+            let mut short = [b' '; 11];
+            let bytes = entry.short_file_name_as_bytes();
+            let count = bytes.len().min(short.len());
+            short[..count].copy_from_slice(&bytes[..count]);
+            out.push(DirEntry {
+                name,
+                short,
+                attr: entry.attributes().bits(),
+                cluster: self.intern(&child),
+                size: entry.len().min(u64::from(u32::MAX)) as u32,
+            });
         }
         Ok(out)
     }
 
-    fn find(&self, dir: &str, name: &str) -> Result<Option<DirEntry>, String> {
-        Ok(self
-            .read_dir(dir)?
-            .into_iter()
-            .find(|entry| entry.name.eq_ignore_ascii_case(name)))
+    fn find(&self, dir: u32, name: &str) -> Result<Option<DirEntry>, String> {
+        Ok(self.read_dir(dir)?.into_iter().find(|entry| entry.name.eq_ignore_ascii_case(name)))
     }
 
     /// Create a file or directory in `dir`; answer its entry.
-    pub fn create(&mut self, dir: &str, name: &str, is_dir: bool) -> Result<DirEntry, String> {
+    pub fn create(&mut self, dir: u32, name: &str, is_dir: bool) -> Result<DirEntry, String> {
         if self.find(dir, name)?.is_some() {
             return Err(format!("dossrv: {name} already exists"));
         }
+        let path = self.child_path(dir, name)?;
         {
-            let parent = self.open_dir(dir)?;
+            let root = self.fs.root_dir();
             if is_dir {
-                parent.create_dir(name).map_err(|error| format!("dossrv: {name}: {error}"))?;
+                root.create_dir(&path).map_err(|error| format!("dossrv: {path}: {error}"))?;
             } else {
-                parent.create_file(name).map_err(|error| format!("dossrv: {name}: {error}"))?;
+                root.create_file(&path).map_err(|error| format!("dossrv: {path}: {error}"))?;
             }
         }
-        self.find(dir, name)?.ok_or_else(|| format!("dossrv: lost new {name}"))
-    }
-
-    fn read_path(&self, path: &str) -> Result<Vec<u8>, String> {
-        let mut file = self
-            .fs
-            .root_dir()
-            .open_file(path)
-            .map_err(|error| format!("dossrv: {path}: {error}"))?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).map_err(|error| format!("dossrv: {path}: {error}"))?;
-        Ok(data)
+        let entry = self.find(dir, name)?.ok_or_else(|| format!("dossrv: lost new {name}"))?;
+        self.refresh();
+        Ok(entry)
     }
 
     pub fn read_file(&self, entry: &DirEntry) -> Result<Vec<u8>, String> {
         if entry.is_dir() {
             return Err("dossrv: is a directory".into());
         }
-        self.read_path(&entry.path)
+        let path = self.path_of(entry.cluster)?;
+        let mut file = self
+            .fs
+            .root_dir()
+            .open_file(&path)
+            .map_err(|error| format!("dossrv: {path}: {error}"))?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).map_err(|error| format!("dossrv: {path}: {error}"))?;
+        Ok(out)
     }
 
-    fn write_path(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        let (dir, name) = split_path(path);
-        let parent = self.open_dir(dir)?;
-        let mut file = match parent.open_file(name) {
-            Ok(file) => file,
-            Err(_) => parent.create_file(name).map_err(|error| format!("dossrv: {path}: {error}"))?,
-        };
-        file.truncate().map_err(|error| format!("dossrv: {path}: {error}"))?;
-        file.write_all(data).map_err(|error| format!("dossrv: {path}: {error}"))?;
-        Ok(())
-    }
-
-    pub fn write_file(&mut self, dir: &str, name: &str, data: &[u8]) -> Result<(), String> {
+    pub fn write_file(&mut self, dir: u32, name: &str, data: &[u8]) -> Result<(), String> {
         if self.find(dir, name)?.is_some_and(|entry| entry.is_dir()) {
             return Err("dossrv: is a directory".into());
         }
-        let path = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
-        self.write_path(&path, data)
-    }
-
-    fn remove_path(&mut self, path: &str) -> Result<(), String> {
-        self.fs.root_dir().remove(path).map_err(|error| format!("dossrv: {path}: {error}"))
+        if data.len() > u32::MAX as usize {
+            return Err("dossrv: file is too large".into());
+        }
+        let path = self.child_path(dir, name)?;
+        {
+            let root = self.fs.root_dir();
+            let mut file = match root.open_file(&path) {
+                Ok(file) => file,
+                Err(_) => {
+                    root.create_file(&path).map_err(|error| format!("dossrv: {path}: {error}"))?
+                }
+            };
+            file.truncate().map_err(|error| format!("dossrv: {path}: {error}"))?;
+            file.write_all(data).map_err(|error| format!("dossrv: {path}: {error}"))?;
+        }
+        self.refresh();
+        Ok(())
     }
 
     /// Remove a file or directory (a directory must be empty).
-    pub fn remove(&mut self, dir: &str, name: &str) -> Result<(), String> {
-        if self.find(dir, name)?.is_none() {
-            return Err(format!("dossrv: no {name}"));
-        }
-        let path = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
-        self.remove_path(&path)
-    }
-
-    pub fn into_image(self) -> Vec<u8> {
-        let _ = self.fs.unmount();
-        self.image.borrow().clone()
-    }
-}
-
-fn split_path(path: &str) -> (&str, &str) {
-    match path.rsplit_once('/') {
-        Some((dir, name)) => (dir, name),
-        None => ("", path),
+    pub fn remove(&mut self, dir: u32, name: &str) -> Result<(), String> {
+        let path = self.child_path(dir, name)?;
+        self.fs.root_dir().remove(&path).map_err(|error| format!("dossrv: {path}: {error}"))?;
+        self.refresh();
+        Ok(())
     }
 }
 
@@ -312,25 +354,8 @@ pub struct DosFs {
 
 #[derive(Clone, Debug)]
 pub struct DosAux {
-    path: String,
-    name: String,
-    is_dir: bool,
-    size: u32,
-}
-
-impl DosAux {
-    fn root() -> DosAux {
-        DosAux { path: ROOT.to_string(), name: "/".into(), is_dir: true, size: 0 }
-    }
-
-    fn child(entry: &DirEntry) -> DosAux {
-        DosAux {
-            path: entry.path.clone(),
-            name: entry.name.clone(),
-            is_dir: entry.is_dir(),
-            size: entry.size,
-        }
-    }
+    dir: u32,
+    entry: Option<DirEntry>,
 }
 
 impl DosFs {
@@ -343,16 +368,34 @@ impl DosFs {
     }
 
     fn qid(aux: &DosAux) -> Qid {
-        let path = if aux.path.is_empty() { 1 } else { fnv(aux.path.as_bytes()) };
-        Qid::new(if aux.is_dir { Qid::QTDIR } else { Qid::QTFILE }, 0, path)
+        let dir = aux.entry.as_ref().is_none_or(|entry| entry.is_dir());
+        let path = match &aux.entry {
+            None => 1,
+            Some(entry) => {
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                if aux.dir != ROOT {
+                    hash ^= u64::from(aux.dir);
+                }
+                for &b in &entry.short {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                }
+                hash
+            }
+        };
+        Qid::new(if dir { Qid::QTDIR } else { Qid::QTFILE }, 0, path)
     }
 
-    fn stat_of(aux: &DosAux) -> Stat {
+    fn stat_of(&self, aux: &DosAux) -> Stat {
+        let (name, mode, length) = match &aux.entry {
+            None => ("/", 0o755 | DMDIR, 0),
+            Some(entry) if entry.is_dir() => (entry.name.as_str(), 0o755 | DMDIR, 0),
+            Some(entry) => (entry.name.as_str(), 0o644, i64::from(entry.size)),
+        };
         Stat {
             qid: Self::qid(aux),
-            mode: if aux.is_dir { 0o755 | DMDIR } else { 0o644 },
-            length: i64::from(aux.size),
-            name: aux.name.as_bytes().to_vec(),
+            mode,
+            length,
+            name: name.as_bytes().to_vec(),
             uid: b"dossrv".to_vec(),
             gid: b"dossrv".to_vec(),
             ..Stat::default()
@@ -360,23 +403,20 @@ impl DosFs {
     }
 
     fn listing(&self, aux: &DosAux) -> Result<Vec<u8>> {
+        let dir = Self::dir_cluster(aux);
         let mut out = Vec::new();
-        for entry in self.fs.read_dir(&aux.path)? {
-            let child = DosAux::child(&entry);
-            if let Some(bytes) = Self::stat_of(&child).to_vec() {
+        for entry in self.fs.read_dir(dir)? {
+            let child = DosAux { dir, entry: Some(entry) };
+            if let Some(bytes) = self.stat_of(&child).to_vec() {
                 out.extend_from_slice(&bytes);
             }
         }
         Ok(out)
     }
-}
 
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+    fn dir_cluster(aux: &DosAux) -> u32 {
+        aux.entry.as_ref().map(|entry| entry.cluster).unwrap_or(ROOT)
     }
-    hash
 }
 
 impl Handler for DosFs {
@@ -387,7 +427,7 @@ impl Handler for DosFs {
     }
 
     fn attach(&mut self, fid: &mut Fid<DosAux>, _uname: &[u8], _aname: &[u8]) -> Result<Qid> {
-        let aux = DosAux::root();
+        let aux = DosAux { dir: ROOT, entry: None };
         let qid = Self::qid(&aux);
         fid.aux = Some(aux);
         Ok(qid)
@@ -400,15 +440,11 @@ impl Handler for DosFs {
 
     fn walk1(&mut self, fid: &mut Fid<DosAux>, name: &[u8]) -> Result<Qid> {
         let aux = fid.aux.clone().ok_or("dossrv: no aux")?;
-        if !aux.is_dir {
-            return Err("dossrv: not a directory".into());
-        }
+        let dir = Self::dir_cluster(&aux);
         let name = String::from_utf8_lossy(name);
-        let entry = self
-            .fs
-            .find(&aux.path, &name)?
-            .ok_or_else(|| format!("dossrv: no such file: {name}"))?;
-        let next = DosAux::child(&entry);
+        let entry =
+            self.fs.find(dir, &name)?.ok_or_else(|| format!("dossrv: no such file: {name}"))?;
+        let next = DosAux { dir, entry: Some(entry) };
         let qid = Self::qid(&next);
         fid.aux = Some(next);
         Ok(qid)
@@ -416,17 +452,24 @@ impl Handler for DosFs {
 
     fn open(&mut self, fid: &mut Fid<DosAux>, mode: u8) -> Result<(Qid, u32)> {
         let aux = fid.aux.clone().ok_or("dossrv: no aux")?;
-        if aux.is_dir && mode & 3 != 0 {
+        if aux.entry.as_ref().is_some_and(|entry| entry.is_dir()) && mode & 3 != 0 {
             return Err("dossrv: is a directory".into());
         }
         Ok((Self::qid(&aux), 0))
     }
 
-    fn create(&mut self, fid: &mut Fid<DosAux>, name: &[u8], perm: u32, _mode: u8) -> Result<(Qid, u32)> {
+    fn create(
+        &mut self,
+        fid: &mut Fid<DosAux>,
+        name: &[u8],
+        perm: u32,
+        _mode: u8,
+    ) -> Result<(Qid, u32)> {
         let aux = fid.aux.clone().ok_or("dossrv: no aux")?;
+        let dir = Self::dir_cluster(&aux);
         let name = String::from_utf8_lossy(name);
-        let entry = self.fs.create(&aux.path, &name, perm & DMDIR != 0)?;
-        let next = DosAux::child(&entry);
+        let entry = self.fs.create(dir, &name, perm & DMDIR != 0)?;
+        let next = DosAux { dir, entry: Some(entry) };
         let qid = Self::qid(&next);
         fid.aux = Some(next);
         Ok((qid, 0))
@@ -434,7 +477,11 @@ impl Handler for DosFs {
 
     fn read(&mut self, fid: &mut Fid<DosAux>, offset: i64, buf: &mut [u8]) -> Result<usize> {
         let aux = fid.aux.clone().ok_or("dossrv: no aux")?;
-        let bytes = if aux.is_dir { self.listing(&aux)? } else { self.fs.read_path(&aux.path)? };
+        let bytes = match &aux.entry {
+            None => self.listing(&aux)?,
+            Some(entry) if entry.is_dir() => self.listing(&aux)?,
+            Some(entry) => self.fs.read_file(entry)?,
+        };
         let offset = usize::try_from(offset).map_err(|_| "dossrv: bad offset".to_string())?;
         if offset >= bytes.len() {
             return Ok(0);
@@ -445,11 +492,12 @@ impl Handler for DosFs {
     }
 
     fn write(&mut self, fid: &mut Fid<DosAux>, offset: i64, data: &[u8]) -> Result<u32> {
-        let mut aux = fid.aux.clone().ok_or("dossrv: no aux")?;
-        if aux.is_dir {
+        let aux = fid.aux.clone().ok_or("dossrv: no aux")?;
+        let entry = aux.entry.clone().ok_or("dossrv: write on the root")?;
+        if entry.is_dir() {
             return Err("dossrv: is a directory".into());
         }
-        let mut bytes = self.fs.read_path(&aux.path)?;
+        let mut bytes = self.fs.read_file(&entry)?;
         let offset = usize::try_from(offset).map_err(|_| "dossrv: bad offset".to_string())?;
         if offset > bytes.len() {
             bytes.resize(offset, 0);
@@ -458,22 +506,21 @@ impl Handler for DosFs {
             bytes.resize(offset + data.len(), 0);
         }
         bytes[offset..offset + data.len()].copy_from_slice(data);
-        self.fs.write_path(&aux.path, &bytes)?;
-        aux.size = bytes.len() as u32;
-        fid.aux = Some(aux);
+        self.fs.write_file(aux.dir, &entry.name, &bytes)?;
+        if let Some(updated) = self.fs.find(aux.dir, &entry.name)? {
+            fid.aux = Some(DosAux { dir: aux.dir, entry: Some(updated) });
+        }
         Ok(data.len() as u32)
     }
 
     fn remove(&mut self, fid: &mut Fid<DosAux>) -> Result<()> {
         let aux = fid.aux.clone().ok_or("dossrv: no aux")?;
-        if aux.path.is_empty() {
-            return Err("dossrv: remove on the root".into());
-        }
-        self.fs.remove_path(&aux.path)
+        let entry = aux.entry.ok_or("dossrv: remove on the root")?;
+        self.fs.remove(aux.dir, &entry.name)
     }
 
     fn stat(&mut self, fid: &Fid<DosAux>) -> Result<Stat> {
         let aux = fid.aux.as_ref().ok_or("dossrv: no aux")?;
-        Ok(Self::stat_of(aux))
+        Ok(self.stat_of(aux))
     }
 }

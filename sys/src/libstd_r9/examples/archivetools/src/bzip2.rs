@@ -19,8 +19,6 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 /// Decompress a bzip2 stream, including concatenated streams.
 pub fn decode(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    MultiBzDecoder::new(data)
-        .read_to_end(&mut out)
-        .map_err(|error| format!("bzip2: {error}"))?;
+    MultiBzDecoder::new(data).read_to_end(&mut out).map_err(|error| format!("bzip2: {error}"))?;
     Ok(out)
 }

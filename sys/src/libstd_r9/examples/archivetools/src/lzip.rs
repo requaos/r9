@@ -1,12 +1,12 @@
-//! lzip — LZMA1 members with the format's fixed lc/lp/pb and CRC-32 trailer,
-//! by `lzma-rust2` (pure Rust, `no_std` + `alloc`).
+//! lzip — LZMA1 members with the format's fixed lc/lp/pb and CRC-32
+//! trailer, by `lzma-rust2` (pure Rust, `no_std` + `alloc`).
 //!
-//! [`encode`] writes one member with the default 1 MiB dictionary;
-//! [`decode`] reads every member, checking each trailer.
+//! [`encode`] writes one member with a 1 MiB dictionary; [`decode`] reads
+//! every member and checks each trailer.
 
 use lzma_rust2::{LzipOptions, LzipReader, LzipWriter, Read as _, Write as _};
 
-/// Compress `data` as one lzip member with the default 1 MiB dictionary.
+/// Compress `data` as one lzip member with a 1 MiB dictionary.
 pub fn encode(data: &[u8]) -> Vec<u8> {
     let mut options = LzipOptions::with_preset(6);
     options.lzma_options.dict_size = 1 << 20;

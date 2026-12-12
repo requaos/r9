@@ -1,10 +1,10 @@
-//! `compress` — the LZW `.Z` format (ncompress), by `oxiarc-lzw`.
+//! `compress` — the LZW `.Z` format (ncompress), by `oxiarc-lzw`'s `z`
+//! module.
 //!
-//! The header is `1f 9d`, a flags byte (block mode in bit 7, the maximum
-//! code width in bits 0-4), then codes packed least-significant-bit first
-//! in blocks of eight.  `weezl` was evaluated first: its own README says it
-//! implements GIF/TIFF LZW and is not compatible with `compress(1)`, so the
-//! `.Z` codec here comes from the `z` module of `oxiarc-lzw` instead.
+//! The `1f 9d` header, block mode, 9-16 bit codes and the eight-code group
+//! padding all live in the upstream codec.  `weezl` was evaluated first and
+//! rejected: its LZW is the GIF/TIFF variant (12-bit ceiling, mandatory
+//! leading CLEAR), which cannot read or write `compress(1)` streams.
 
 /// Compress `data` to `.Z` at `maxbits` (9-16), always in block mode.
 pub fn encode(data: &[u8], maxbits: u32) -> Vec<u8> {

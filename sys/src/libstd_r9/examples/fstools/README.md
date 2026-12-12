@@ -28,7 +28,7 @@ Run it as the tool name (`dossrv`, `fdisk`, `mk9660`, …) or as
 - `9660srv` — ISO 9660 read-only, Rock Ridge names and modes.
 - `dossrv` — FAT12/16/32 read/write through `fatfs`: cluster chains,
   directory entries and long names are the crate's; walks, creates, reads,
-  writes and removes are path-addressed in the 9P handler.
+  writes and removes are exposed through the 9P handler.
 - `ext2srv` — ext2 read/write with a one-group formatter; direct and
   single-indirect blocks, 128-byte inodes.
 - `srvfs` — exports a host directory read/write, confined to the root.
@@ -59,9 +59,9 @@ real (ISO 9660). The module `stub.rs` is the single place they are named.
 
 ## Limitations, named
 
-- `fatfs`'s `no_std` path needs the unmaintained `core_io` crate and its
-  build script; r9 builds it with `std` (plus `alloc` for long names),
-  which is still pure Rust and adds no libc.
+- `fatfs`'s `no_std` path needs its optional `core_io` dependency, which no
+  0.3.6 feature enables; r9 builds it with `std` plus `alloc` (long names),
+  still pure Rust and with no libc.
 - The ext2 backend is one block group, 1 KiB blocks, and refuses a file
   that needs a double-indirect block or a directory larger than one block.
 - ISO 9660 multi-extent files, Joliet and non-Rock-Ridge long names are
