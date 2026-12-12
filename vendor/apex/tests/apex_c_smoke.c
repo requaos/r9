@@ -1,0 +1,191 @@
+/*
+ * APEX C smoke for r9: the C runtime surface Phase 15 promises.
+ *
+ * The host harness checks the linked ELF against r9's port::elf rules;
+ * under r9 this program exercises the same calls at run time.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern long errstr(char *, long);
+extern long pread(long, void *, long, long);
+extern long pwrite(long, const void *, long, long);
+
+static int failures;
+
+#define CHECK(cond) \
+	do { \
+		if (!(cond)) { \
+			fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			failures++; \
+		} \
+	} while (0)
+
+static int intcmp(const void *a, const void *b)
+{
+	const int *x = a;
+	const int *y = b;
+	return (*x > *y) - (*x < *y);
+}
+
+static void memory_smoke(void)
+{
+	unsigned char *p;
+	unsigned char *q;
+	unsigned char *big;
+	size_t i;
+
+	p = malloc(64);
+	CHECK(p != 0);
+	if (p) {
+		for (i = 0; i < 64; i++)
+			p[i] = (unsigned char)i;
+		q = realloc(p, 256);
+		CHECK(q != 0);
+		if (q) {
+			for (i = 0; i < 64; i++)
+				CHECK(q[i] == (unsigned char)i);
+			free(q);
+		} else {
+			free(p);
+		}
+	}
+	p = calloc(32, 8);
+	CHECK(p != 0);
+	if (p) {
+		for (i = 0; i < 32 * 8; i++)
+			CHECK(p[i] == 0);
+		free(p);
+	}
+
+	big = malloc(512 * 1024);
+	CHECK(big != 0);
+	if (big) {
+		big[0] = 0x5a;
+		big[512 * 1024 - 1] = 0xa5;
+		CHECK(big[0] == 0x5a && big[512 * 1024 - 1] == 0xa5);
+		q = realloc(big, 1024);
+		CHECK(q != 0);
+		if (q) {
+			CHECK(q[0] == 0x5a);
+			free(q);
+		} else {
+			free(big);
+		}
+	}
+}
+
+static void string_smoke(void)
+{
+	char a[32];
+	char b[32];
+	const char *s = "apex string";
+	char *p;
+
+	CHECK(strlen(s) == 11);
+	CHECK(strcmp(s, "apex string") == 0);
+	CHECK(strncmp(s, "apex", 4) == 0);
+	CHECK(strchr(s, 's') == s + 5);
+	CHECK(strstr(s, "string") == s + 5);
+	memset(a, 0, sizeof a);
+	strcpy(a, "hello");
+	strcat(a, " ");
+	strcat(a, "apex");
+	CHECK(strcmp(a, "hello apex") == 0);
+	memcpy(b, a, sizeof a);
+	CHECK(memcmp(a, b, sizeof a) == 0);
+	memmove(b + 1, b, 8);
+	b[9] = 0;
+	CHECK(strcmp(b, "hhello ap") == 0);
+	p = strdup("copy");
+	CHECK(p != 0 && strcmp(p, "copy") == 0);
+	free(p);
+}
+
+static void stdio_smoke(void)
+{
+	char buf[128];
+	FILE *f;
+
+	CHECK(snprintf(buf, sizeof buf, "%s:%d:%ld", "apex", 42, strtol("17", 0, 10)) > 0);
+	CHECK(strcmp(buf, "apex:42:17") == 0);
+	printf("printf %s %d %.2f\n", "ok", 42, 3.25);
+	fprintf(stderr, "fprintf %s\n", "ok");
+
+	f = fopen("/dev/null", "w");
+	CHECK(f != 0);
+	if (f) {
+		CHECK(fwrite("smoke", 1, 5, f) == 5);
+		CHECK(fclose(f) == 0);
+	}
+	f = fopen("/dev/null", "r");
+	CHECK(f != 0);
+	if (f) {
+		CHECK(fread(buf, 1, sizeof buf, f) == 0);
+		CHECK(fclose(f) == 0);
+	}
+}
+
+static void fd_smoke(void)
+{
+	int fd;
+	int fds[2] = { -1, -1 };
+	char buf[16];
+	char path[256];
+
+	fd = open("/dev/null", O_RDWR);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		CHECK(write(fd, "x", 1) == 1);
+		CHECK(pwrite(fd, "y", 1, 0) == 1);
+		CHECK(pread(fd, buf, 1, 0) == 0);
+		CHECK(lseek(fd, 0, SEEK_SET) == 0);
+		CHECK(close(fd) == 0);
+	}
+
+	CHECK(pipe(fds) == 0);
+	if (fds[0] >= 0 && fds[1] >= 0) {
+		CHECK(write(fds[1], "z", 1) == 1);
+		CHECK(read(fds[0], buf, 1) == 1 && buf[0] == 'z');
+		CHECK(dup(fds[0]) >= 0);
+		CHECK(close(fds[0]) == 0);
+		CHECK(close(fds[1]) == 0);
+	}
+
+	CHECK(getcwd(path, sizeof path) != 0 || errno != 0);
+
+	fd = open("/definitely/not/here", O_RDONLY);
+	CHECK(fd < 0);
+	if (fd < 0) {
+		CHECK(errno != 0);
+		CHECK(errstr(buf, sizeof buf) >= 0);
+	}
+}
+
+static void sort_smoke(void)
+{
+	int v[8] = { 7, 2, 5, 0, 4, 1, 6, 3 };
+	int i;
+
+	qsort(v, 8, sizeof v[0], intcmp);
+	for (i = 0; i < 8; i++)
+		CHECK(v[i] == i);
+	CHECK(atoi("-13") == -13);
+	CHECK(atol("2147483648") == 2147483648L);
+}
+
+int main(int argc, char **argv)
+{
+	memory_smoke();
+	string_smoke();
+	stdio_smoke();
+	fd_smoke();
+	sort_smoke();
+	printf("apex c smoke: argc=%d argv0=%s failures=%d\n",
+	       argc, argv && argv[0] ? argv[0] : "?", failures);
+	return failures ? 1 : 0;
+}

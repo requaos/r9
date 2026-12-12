@@ -1,0 +1,18 @@
+/*
+ * Minimal freestanding <new> for APEX.  Only the replaceable global
+ * allocation operators are declared: there is no libstdc++ and no
+ * exceptions or RTTI support in r9's APEX build.
+ */
+#ifndef APEX_NEW_H
+#define APEX_NEW_H
+
+#include <stddef.h>
+
+void *operator new(size_t);
+void *operator new[](size_t);
+void operator delete(void *) noexcept;
+void operator delete[](void *) noexcept;
+void operator delete(void *, size_t) noexcept;
+void operator delete[](void *, size_t) noexcept;
+
+#endif
