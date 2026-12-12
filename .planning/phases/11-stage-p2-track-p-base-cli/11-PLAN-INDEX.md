@@ -39,9 +39,10 @@
 | `11-10` | 5 | `11-09` | CLI-01 | rc `Sys` trait, interpreter, r9 shell | `cargo test --lib`, `cargo xtask std --program rc`, source gates |
 | `11-11` | 7 | `11-06`, `11-10` | CLI-01 | builtins, raw `/env`, startup, traps; `rcr` drop-in on both images | smoke both arches, `rcr` + rcmain stages |
 | `11-12` | 8 | `11-02`…`11-06`, `11-11` | CLI-01, CLI-07 | rc swap (14 manifests), rcr removed, rcmain proof, DEL, cpurc, here-doc leg, tier sweep | smoke both arches, golden, suite gates, `boot-r9-tier1-x64`, `--compare-reference` |
-| `11-13` | 9 | `11-12` | CLI-01…07 | parity audit, phase summary/diff, ticks, **owner stop** | blocking checkpoint; no landing |
+| `11-12a` | 8a | `11-12` | CLI-01 | suite pin 149 and torn-result reader (xtask only); `boot-r9-std-suite-a64` 29/29 twice | host tests, aarch64 suite ×2 |
+| `11-13` | 9 | `11-12a` | CLI-01…07 | parity audit, phase summary/diff, ticks, **owner stop** | blocking checkpoint; no landing |
 
-**Waves.** Wave 1 is the seam. Waves 2–5 run a leaf swap and one rc slice side by side (their files do not overlap): 11-02/11-07, 11-03/11-08, 11-04/11-09, 11-05/11-10. **11-03a** is the owner-approved inserted kernel fix between the echo swap and `ls`: the 640-fork sweep wedged under the Rust echo because `devmnt`'s tag allocator entered the callback range; the fix restores the 06-03 partition and the sweep passes. Wave 6 is the mount leaf. Wave 7 is the `rcr` drop-in, which edits the same manifests and drivers as mount, so it follows it. Wave 8 is the rc swap, after every leaf and the last rc slice. Wave 9 is the close and the owner stop. `rc` joins `USER_CORES` in 11-12, when its shell is first staged; before that its tests run through its own `cargo test --lib`. Within a wave the leaf's commit may precede the rc slice's; the rc slices are sequential among themselves by their files.
+**Waves.** Wave 1 is the seam. Waves 2–5 run a leaf swap and one rc slice side by side (their files do not overlap): 11-02/11-07, 11-03/11-08, 11-04/11-09, 11-05/11-10. **11-03a** is the owner-approved inserted kernel fix between the echo swap and `ls`: the 640-fork sweep wedged under the Rust echo because `devmnt`'s tag allocator entered the callback range; the fix restores the 06-03 partition and the sweep passes. Wave 6 is the mount leaf. Wave 7 is the `rcr` drop-in, which edits the same manifests and drivers as mount, so it follows it. Wave 8 is the rc swap, after every leaf and the last rc slice; **11-12a** folds 11-01's stdsuite pin and teaches the suite reader the debug kernel's torn `test result:` lines, so the aarch64 suite gate holds 29 of 29 twice. Wave 9 is the close and the owner stop. `rc` joins `USER_CORES` in 11-12, when its shell is first staged; before that its tests run through its own `cargo test --lib`. Within a wave the leaf's commit may precede the rc slice's; the rc slices are sequential among themselves by their files.
 
 ```
 11-01 ──┬── 11-02 ── 11-03 ── 11-03a ── 11-04 ── 11-05 ── 11-06 ──┐
@@ -72,7 +73,7 @@
 
 | Source item | Covered by |
 |---|---|
-| `rc` runs as Rust and runs the boot/rc scripts unmodified | 11-07…11-12 (the shell), 11-11 (rcmain under `rcr`), 11-12 (the swap and the live proof) |
+| `rc` runs as Rust and runs the boot/rc scripts unmodified | 11-07…11-12 (the shell), 11-11 (rcmain under `rcr`), 11-12 (the swap and the live proof), 11-12a (the suite verdicts) |
 | `bind` runs with Harvey namespace semantics | 11-05 (crate + `clitest`), 11-12 gates |
 | `mount` runs with Harvey semantics | 11-06 (crate + live 9P), 11-12 gates |
 | `cat`, `echo`, `ls` run as Rust | 11-02, 11-03, 11-04; `echo`'s 640-fork sweep limiter fixed by 11-03a |
@@ -84,7 +85,7 @@
 
 **RESEARCH.** All four seams (plus the `FileAttr` tail and the byte `aname`) → 11-01. The five small donors, their options, wordings and statuses → 11-02…11-06. The rc grammar, expansion, execution, builtins, startup and traps → 11-07…11-11. The exact swap set, `suite.toml` generation and `--compare-reference` → every leaf and 11-12. `clitest` and the srvtest pattern → 11-05/11-06. Gates and venues → every leaf, 11-12, 11-13. `rfork m`'s refusal and the mount auth refusal → 11-11 and 11-06. Here-document venue → 11-09 (pins) and 11-12 (the suite leg).
 
-**CONTEXT.** D-01 (layout) → every crate; D-02 (cmdlib) → 11-07 (landed there so 11-04, wave 4, can consume it; the checker's dependency fix); D-03 (seams) → 11-01; D-04/D-05 (AST interpreter and parity scope) → 11-07…11-11; D-06 (swap order) → every leaf and 11-12; D-07 (gates) → every leaf, `clitest`; D-08 (mount's refusal) → 11-06; D-09 (both arches, x86_64 first in evidence) → every plan's verification and 11-13; D-10 (oracle) → 11-07…11-10; D-11 (no kernel edits) → the standing rules and every prohibition.
+**CONTEXT.** D-01 (layout) → every crate; D-02 (cmdlib) → 11-07 (landed there so 11-04, wave 4, can consume it; the checker's dependency fix); D-03 (seams) → 11-01; D-04/D-05 (AST interpreter and parity scope) → 11-07…11-11; D-06 (swap order) → every leaf and 11-12; D-07 (gates) → every leaf, `clitest`; D-08 (mount's refusal) → 11-06; D-09 (both arches, x86_64 first in evidence) → every plan's verification and 11-13; D-10 (oracle) → 11-07…11-10; D-11 (no kernel edits) → the standing rules and every prohibition, with 11-03a as the owner-approved exception; 11-12a is an xtask harness fix, not a kernel edit.
 
 **Excluded (not gaps).** The authenticated `mount` path (`fauth`/`auth_proxy`, `-k` use), `RFNOMNT`/`rfork m`, the rest of the Harvey userland and libraries, job control beyond the donor's model, and a Rust `fauth`/libauth client are CONTEXT.md's Deferred Ideas; 11-06 and 11-11 record the first two as refusals, the rest are Phase 12's.
 
