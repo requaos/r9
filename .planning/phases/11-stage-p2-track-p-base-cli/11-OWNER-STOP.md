@@ -1,11 +1,11 @@
 # Phase 11 — Owner Stop: the base CLI
 
-**Branch:** `plan-11-base-cli` (unpushed, no upstream) · **tip:** the branch tip at this stop (`git log -1`) — the landing merge `430daf55` plus the records commits · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
-**Nothing is merged to `main`, nothing is pushed, and no plan after this one has started.**
+**Branch:** `plan-11-base-cli` · **landed on `main` by fast-forward** at `c7ec8818` plus this landing record · **not pushed** · **phase base:** `b50e76b3` (rebased; original research base `b7c8f0e9`)
+**Landed on `main` by fast-forward (no push); the owner's golden gate passed; no plan after this one has started.**
 
 **Rebased onto `main` `b50e76b3`, then merged current `main` `d376dfbf` into the branch (`430daf55`) on 2026-12-12** at the owner's word. The original phase base was `b7c8f0e9`; the four large planning docs kept main's versions during the replay and the Phase 11 records were restored, then carried through the merge. The diff below is against `d376dfbf`.
 
-The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary d376dfbf..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` was not written by this phase; its current tip `d376dfbf` (Phase 12's landed waves) is a parent of the branch through the merge commit `430daf55`, so a fast-forward is possible; if main has moved again, landing needs the procedure you name.
+The phase's work is one diff (`11-PHASE-DIFF.patch`, `git diff --binary d376dfbf..HEAD` — 151 files, exactly one kernel-side path: the owner-approved `port/src/devmnt.rs`), one summary (`11-PHASE-SUMMARY.md`) and this sheet. `main` `d376dfbf` (Phase 12's landed waves) is a parent through the merge commit `430daf55`; the owner's golden gate passed, and `main` was fast-forwarded to the branch tip. Nothing is pushed.
 
 ---
 
@@ -71,9 +71,9 @@ The rc slices: `11-07` reader/tokens/lexer + cmdlib byte twins; `11-08` AST/prin
 
 ## 6. The branch
 
-- `plan-11-base-cli` — 100 branch commits on the merged main (the rebase; the original research base was `b7c8f0e9`); **not pushed**, no upstream.
-- The phase diff: `b50e76b3..HEAD`, 151 files, one `port/src/devmnt.rs`, no other `port/`, `x86_64/` or `aarch64/` path.
-- `main` untouched by this phase; it is now `b50e76b3` (Phase 12's waves), `origin/main` = `ac8551df`; the branch is rebased onto it.
+- `plan-11-base-cli` — 100 branch commits on the merged main (the rebase; the original research base was `b7c8f0e9`), now landed on `main` by fast-forward; **not pushed**, no upstream.
+- The phase diff against the merged main: 151 files, one `port/src/devmnt.rs`, no other `port/`, `x86_64/` or `aarch64/` path.
+- `main` is fast-forwarded to the branch tip `c7ec8818` plus this record; `origin/main` remains `ac8551df` — nothing is pushed.
 - Two pre-existing untracked files (`.planning/config.json`, `.planning/state.json`) are not this phase's; the phase directory is clean.
 
 ## 7. The landing

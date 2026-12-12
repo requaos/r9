@@ -15,7 +15,7 @@ provides:
   - "11-PHASE-SUMMARY.md, 11-PHASE-DIFF.patch (b50e76b3..HEAD), 11-OWNER-STOP.md"
   - "CLI-01..CLI-07 ticked with evidence; the ROADMAP Phase 11 line and its 15 plans marked; STATE updated"
 affects:
-  - "the owner's landing decision (the checkpoint; no landing, no push)"
+  - "the owner's landing decision (golden passed; `main` fast-forwarded; no push)"
   - "Phase 12 (inherits the recorded limits: rio is still Harvey until USER-02)"
 
 tech-stack:
@@ -60,7 +60,7 @@ status: complete
 
 # Phase 11 Plan 13: the parity audit, the phase records and the owner stop Summary
 
-**All six tools are Rust in every image that stages them — 70 manifest entries, every reference comparison `r9-replaced`/`r9-built` with nothing removed or changed, and a live aarch64 matrix green twice — and the phase now stands on `plan-11-base-cli` with one diff, one summary, one stop sheet and CLI-01 to CLI-07 ticked with their evidence, waiting on the owner's landing word; nothing is merged or pushed.**
+**All six tools are Rust in every image that stages them — 70 manifest entries, every reference comparison `r9-replaced`/`r9-built` with nothing removed or changed, and a live aarch64 matrix green twice — and the phase landed on `main` by fast-forward with one diff, one summary, one stop sheet and CLI-01 to CLI-07 ticked with their evidence; the owner's golden gate passed and nothing is pushed.**
 
 ## Task 1 — the parity audit and the final live matrix
 
@@ -225,4 +225,4 @@ No new surface beyond the plans' `<threat_model>`s. The diff carries no key mate
 - `git diff --name-only b50e76b3..HEAD` names 146 paths, exactly one `port/src/devmnt.rs`, and zero other `port/`, `x86_64/` or `aarch64/` paths (`target/11-13-paths.txt`).
 - CLI-01..CLI-07 are `- [x]` with evidence in `REQUIREMENTS.md`; the ROADMAP Phase 11 line is `- [x]` with the 15-plan list at 15/15; STATE.md records the close and the checkpoint.
 - The aarch64 legs' logs (`target/11-13/boot-*.log`) and the reference logs (`target/11-13/ref-*.log`) are kept under `target/` (gitignored); 11-12a's suite runs are recorded in `STATE.md`.
-- The close commit `docs(11): close the base CLI phase` is this record's commit; it is on `plan-11-base-cli` and not pushed.
+- The close commit `docs(11): close the base CLI phase` and the landing records are on `main` (fast-forwarded); nothing is pushed.
