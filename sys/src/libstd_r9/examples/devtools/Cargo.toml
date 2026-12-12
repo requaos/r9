@@ -9,7 +9,16 @@ publish = false
 [workspace]
 
 [dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "archive"] }
 r9-9p = { path = "../r9-9p" }
+regex = { version = "1", default-features = false, features = ["std"] }
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+# `sha1` is built soft; its optional CPU probe would otherwise pull OS
+# bindings for non-r9 targets into the lockfile.
+[patch.crates-io]
+cpufeatures = { path = "vendor/cpufeatures" }
 
 [profile.dev]
 panic = "abort"

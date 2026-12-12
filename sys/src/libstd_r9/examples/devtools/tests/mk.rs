@@ -45,6 +45,17 @@ fn a_percent_metarule_carries_the_stem_and_the_new_prerequisites() {
 }
 
 #[test]
+fn a_regex_metarule_expands_its_captures() {
+    let dir = TempDir::new("mk-regex");
+    dir.write("foo.c", b"x");
+    let mut engine = engine(&dir, "all:V: foo.o\n(.*)[.]o$:R: \\1.c\n    compile $stem1\n");
+    let mut runner = Recorder::new(&dir.path);
+    engine.build(&["all".to_string()], &mut runner).unwrap();
+    assert_eq!(runner.actions.borrow().clone(), vec!["compile foo"]);
+    assert!(dir.join("foo.o").exists());
+}
+
+#[test]
 fn include_reads_another_mkfile() {
     let dir = TempDir::new("mk-include");
     dir.write("common.mk", b"CC = cc\n%.o: %.c\n    ${CC} -c $stem\n");

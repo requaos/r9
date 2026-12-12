@@ -1,6 +1,6 @@
 mod common;
 
-use common::{TempDir, aout64, elf64};
+use common::{TempDir, aout64, elf32, elf64, elf64_dynsym};
 use devtools::obj::ar::{Archive, Member};
 use devtools::obj::{Format, Object};
 
@@ -74,6 +74,85 @@ fn strip_removes_elf_symbols_and_keeps_the_loadable_bytes() {
     assert_eq!(elf.entry, 0x401000);
     let text = elf.section_named(".text").unwrap();
     assert_eq!(text.offset, 0xb0);
+}
+
+#[test]
+fn the_elf32_fixture_is_read_stripped_and_sized() {
+    let bytes = elf32();
+    let object = Object::parse(&bytes).unwrap();
+    assert_eq!(object.format(), Format::Elf32);
+    let symbols = object.symbols();
+    let main = symbols.iter().find(|s| s.name == "main").unwrap();
+    assert_eq!((main.kind, main.value), ('T', 0x8048000));
+    assert_eq!(symbols.iter().find(|s| s.name == "local").unwrap().kind, 't');
+    let sizes = object.sizes();
+    assert_eq!((sizes.text, sizes.data, sizes.bss), (0x40, 8, 0x10));
+    let stripped = object.stripped().unwrap();
+    let stripped = Object::parse(&stripped).unwrap();
+    assert!(stripped.symbols().is_empty());
+    assert_eq!(stripped.sizes(), sizes);
+    assert_eq!(stripped.entry(), object.entry());
+}
+
+#[test]
+fn nm_and_size_take_elf32_too() {
+    let dir = TempDir::new("obj-elf32");
+    let path = dir.write("a32.out", &elf32());
+    let (code, out, err) = run("nm", &[path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("T main"), "{out}");
+    assert!(out.contains("U undef"), "{out}");
+    let (code, out, err) = run("size", &[path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("64t + 8d + 16b = 88"), "{out}");
+}
+
+#[test]
+fn dynsym_is_read_when_there_is_no_symtab() {
+    let object = Object::parse(&elf64_dynsym()).unwrap();
+    let symbols = object.symbols();
+    assert!(symbols.iter().any(|s| s.name == "main" && s.kind == 'T'), "{symbols:?}");
+}
+
+fn ar_header(name: &str, size: usize) -> [u8; 60] {
+    let mut header = [b' '; 60];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    let size = size.to_string();
+    header[48..48 + size.len()].copy_from_slice(size.as_bytes());
+    header[58] = b'`';
+    header[59] = b'\n';
+    header
+}
+
+fn push_member(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    out.extend_from_slice(&ar_header(name, data.len()));
+    out.extend_from_slice(data);
+    if data.len() & 1 != 0 {
+        out.push(b'\n');
+    }
+}
+
+#[test]
+fn ar_reads_gnu_and_bsd_long_names() {
+    let data = elf64();
+    let names = b"this_is_a_very_long_member_name.o/\n";
+    let mut gnu = b"!<arch>\n".to_vec();
+    push_member(&mut gnu, "//", names);
+    push_member(&mut gnu, "/0", &data);
+    let archive = Archive::parse(&gnu).unwrap();
+    assert_eq!(archive.members.len(), 1);
+    assert_eq!(archive.members[0].name, "this_is_a_very_long_member_name.o");
+    assert_eq!(archive.members[0].data, data);
+
+    let name = b"bsd_very_long_member_name.o";
+    let mut payload = name.to_vec();
+    payload.extend_from_slice(&data);
+    let mut bsd = b"!<arch>\n".to_vec();
+    push_member(&mut bsd, &format!("#1/{}", name.len()), &payload);
+    let archive = Archive::parse(&bsd).unwrap();
+    assert_eq!(archive.members.len(), 1);
+    assert_eq!(archive.members[0].name, "bsd_very_long_member_name.o");
+    assert_eq!(archive.members[0].data, data);
 }
 
 #[test]

@@ -56,6 +56,7 @@ fn put_u64(out: &mut [u8], at: usize, value: u64) {
 }
 
 type SectionSpec = (u32, u32, u64, u64, u64, u64, u32, u64);
+type Section32Spec = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 
 /// A static ELF64 for x86-64 with `.text`, `.data`, `.bss`, `.symtab`
 /// and `.strtab`: `main`, `helper`, `counter`, `local`, and `undef`.
@@ -152,6 +153,89 @@ pub fn elf64() -> Vec<u8> {
         }
     }
     out
+}
+
+/// A 32-bit ELF for i386 with `.text`, `.data`, `.bss`, `.symtab` and
+/// `.strtab`: `main`, `helper`, `counter`, `local`, and `undef`.
+pub fn elf32() -> Vec<u8> {
+    let text_off = 0x100usize;
+    let data_off = 0x160usize;
+    let symtab_off = 0x180usize;
+    let names: &[(&str, u32, u8, u16, u32, u32)] = &[
+        ("main", 1, 0x12, 1, 0x8048000, 0x10),
+        ("helper", 6, 0x12, 1, 0x8048010, 8),
+        ("counter", 13, 0x11, 2, 0x8049000, 4),
+        ("local", 21, 0x02, 1, 0x8048018, 4),
+        ("undef", 27, 0x12, 0, 0, 0),
+    ];
+    let strtab = b"\0main\0helper\0counter\0local\0undef\0";
+    let symtab_size = (names.len() + 1) * 16;
+    let strtab_off = symtab_off + symtab_size;
+    let shstr = b"\0.text\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+    let shstr_off = strtab_off + strtab.len();
+    let shoff = (shstr_off + shstr.len() + 3) & !3;
+    let mut out = vec![0u8; shoff + 7 * 40];
+    out[..4].copy_from_slice(b"\x7fELF");
+    out[4] = 1;
+    out[5] = 1;
+    out[6] = 1;
+    put_u16(&mut out, 16, 2); // ET_EXEC
+    put_u16(&mut out, 18, 3); // i386
+    put_u32(&mut out, 20, 1);
+    put_u32(&mut out, 24, 0x8048000);
+    put_u32(&mut out, 32, shoff as u32);
+    put_u16(&mut out, 40, 52);
+    put_u16(&mut out, 46, 40);
+    put_u16(&mut out, 48, 7);
+    put_u16(&mut out, 50, 6);
+    for i in 0..0x40 {
+        out[text_off + i] = (i as u8).wrapping_mul(5).wrapping_add(0x20);
+    }
+    for i in 0..8 {
+        out[data_off + i] = i as u8;
+    }
+    for (index, (_, name_at, info, shndx, value, size)) in names.iter().enumerate() {
+        let at = symtab_off + (index + 1) * 16;
+        put_u32(&mut out, at, *name_at);
+        put_u32(&mut out, at + 4, *value);
+        put_u32(&mut out, at + 8, *size);
+        out[at + 12] = *info;
+        put_u16(&mut out, at + 14, *shndx);
+    }
+    out[strtab_off..strtab_off + strtab.len()].copy_from_slice(strtab);
+    out[shstr_off..shstr_off + shstr.len()].copy_from_slice(shstr);
+    let sections: &[Section32Spec] = &[
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (1, 1, 6, 0x8048000, text_off as u32, 0x40, 0, 0, 16, 0),
+        (7, 1, 3, 0x8049000, data_off as u32, 8, 0, 0, 16, 0),
+        (13, 8, 3, 0x8049008, 0, 0x10, 0, 0, 4, 0),
+        (18, 2, 0, 0, symtab_off as u32, symtab_size as u32, 5, 1, 4, 16),
+        (26, 3, 0, 0, strtab_off as u32, strtab.len() as u32, 0, 0, 1, 0),
+        (34, 3, 0, 0, shstr_off as u32, shstr.len() as u32, 0, 0, 1, 0),
+    ];
+    for (index, section) in sections.iter().enumerate() {
+        let (name, kind, flags, addr, offset, size, link, info, align, entsize) = *section;
+        let at = shoff + index * 40;
+        put_u32(&mut out, at, name);
+        put_u32(&mut out, at + 4, kind);
+        put_u32(&mut out, at + 8, flags);
+        put_u32(&mut out, at + 12, addr);
+        put_u32(&mut out, at + 16, offset);
+        put_u32(&mut out, at + 20, size);
+        put_u32(&mut out, at + 24, link);
+        put_u32(&mut out, at + 28, info);
+        put_u32(&mut out, at + 32, align);
+        put_u32(&mut out, at + 36, entsize);
+    }
+    out
+}
+
+/// The ELF64 fixture with `.symtab` retagged as `.dynsym`.
+pub fn elf64_dynsym() -> Vec<u8> {
+    let mut bytes = elf64();
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    put_u32(&mut bytes, shoff + 4 * 64 + 4, 11);
+    bytes
 }
 
 /// A synthetic 64-bit Plan 9 `a.out` with `main`, `local`, `counter`
