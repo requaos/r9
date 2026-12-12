@@ -12,9 +12,10 @@ const CLAIM_PATH: u64 = 2;
 const POP_PATH: u64 = 3;
 
 /// What a fid points at.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum Node {
     /// `/mnt/enroll`.
+    #[default]
     Root,
     /// `/mnt/enroll/claim`.
     Claim,
@@ -22,12 +23,18 @@ pub enum Node {
     Pop,
 }
 
-fn root_qid() -> Qid {
-    Qid::new(Qid::QTDIR, 1, ROOT_PATH)
+/// A fid's namespace state; the claim bundle stays private to the fid that
+/// wrote the request.
+#[derive(Clone, Debug, Default)]
+pub struct Aux {
+    /// Where the fid points.
+    pub node: Node,
+    /// The bundle produced by this fid's claim write.
+    pub bundle: Option<Vec<u8>>,
 }
 
-fn claim_qid(service: &EnrollmentService) -> Qid {
-    Qid::new(Qid::QTFILE, service.last_bundle().len() as u32 + 1, CLAIM_PATH)
+fn root_qid() -> Qid {
+    Qid::new(Qid::QTDIR, 1, ROOT_PATH)
 }
 
 fn pop_qid() -> Qid {
@@ -50,24 +57,27 @@ impl EnrollHandler {
         &self.service
     }
 
-    fn qid(&self, node: Node) -> Qid {
-        match node {
+    fn qid(&self, aux: &Aux) -> Qid {
+        match aux.node {
             Node::Root => root_qid(),
-            Node::Claim => claim_qid(&self.service),
+            Node::Claim => {
+                let len = aux.bundle.as_ref().map_or(0, Vec::len);
+                Qid::new(Qid::QTFILE, len as u32 + 1, CLAIM_PATH)
+            }
             Node::Pop => pop_qid(),
         }
     }
 
-    fn stat_for(&self, node: Node) -> Stat {
-        let (name, mode, length): (&[u8], u32, i64) = match node {
+    fn stat_for(&self, aux: &Aux) -> Stat {
+        let (name, mode, length): (&[u8], u32, i64) = match aux.node {
             Node::Root => (b"enroll", DMDIR | 0o555, 0),
-            Node::Claim => (b"claim", 0o666, self.service.last_bundle().len() as i64),
+            Node::Claim => (b"claim", 0o666, aux.bundle.as_ref().map_or(0, |b| b.len() as i64)),
             Node::Pop => (b"pop", 0o222, 0),
         };
         Stat {
             r#type: 0,
             dev: 0,
-            qid: self.qid(node),
+            qid: self.qid(aux),
             mode,
             atime: 0,
             mtime: 0,
@@ -88,36 +98,36 @@ fn now_unix() -> u64 {
 }
 
 impl Handler for EnrollHandler {
-    type Aux = Node;
+    type Aux = Aux;
 
     fn name(&self) -> &str {
         "enrollsrv"
     }
 
-    fn attach(&mut self, fid: &mut Fid<Node>, _uname: &[u8], _aname: &[u8]) -> Result<Qid> {
-        fid.aux = Some(Node::Root);
+    fn attach(&mut self, fid: &mut Fid<Aux>, _uname: &[u8], _aname: &[u8]) -> Result<Qid> {
+        fid.aux = Some(Aux::default());
         Ok(root_qid())
     }
 
-    fn clone(&mut self, from: &Fid<Node>, to: &mut Fid<Node>) -> Result<()> {
-        to.aux = from.aux;
+    fn clone(&mut self, from: &Fid<Aux>, to: &mut Fid<Aux>) -> Result<()> {
+        to.aux = from.aux.clone();
         Ok(())
     }
 
-    fn walk1(&mut self, fid: &mut Fid<Node>, name: &[u8]) -> Result<Qid> {
-        let from = fid.aux.ok_or("unknown fid")?;
+    fn walk1(&mut self, fid: &mut Fid<Aux>, name: &[u8]) -> Result<Qid> {
+        let from = fid.aux.as_ref().ok_or("unknown fid")?.node;
         let to = match (from, name) {
             (Node::Root, b"claim") => Node::Claim,
             (Node::Root, b"pop") => Node::Pop,
             (Node::Root, b"..") | (Node::Claim, b"..") | (Node::Pop, b"..") => Node::Root,
             _ => return Err("file does not exist".into()),
         };
-        fid.aux = Some(to);
-        Ok(self.qid(to))
+        fid.aux = Some(Aux { node: to, bundle: None });
+        Ok(self.qid(fid.aux.as_ref().expect("just set")))
     }
 
-    fn open(&mut self, fid: &mut Fid<Node>, mode: u8) -> Result<(Qid, u32)> {
-        let node = fid.aux.ok_or("unknown fid")?;
+    fn open(&mut self, fid: &mut Fid<Aux>, mode: u8) -> Result<(Qid, u32)> {
+        let node = fid.aux.as_ref().ok_or("unknown fid")?.node;
         let wants_read = mode & 3 != OWRITE;
         let wants_write = mode & 3 == OWRITE || mode & 3 == ORDWR;
         match node {
@@ -137,16 +147,17 @@ impl Handler for EnrollHandler {
                 }
             }
         }
-        Ok((self.qid(node), 0))
+        let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+        Ok((self.qid(aux), 0))
     }
 
-    fn read(&mut self, fid: &mut Fid<Node>, offset: i64, buf: &mut [u8]) -> Result<usize> {
-        let node = fid.aux.ok_or("unknown fid")?;
-        let data: Vec<u8> = match node {
+    fn read(&mut self, fid: &mut Fid<Aux>, offset: i64, buf: &mut [u8]) -> Result<usize> {
+        let aux = fid.aux.as_ref().ok_or("unknown fid")?;
+        let data: Vec<u8> = match aux.node {
             Node::Root => {
                 let mut out = Vec::new();
-                for child in [Node::Claim, Node::Pop] {
-                    let stat = self.stat_for(child);
+                for node in [Node::Claim, Node::Pop] {
+                    let stat = self.stat_for(&Aux { node, bundle: None });
                     let size = stat.encoded_size().ok_or("stat too large")?;
                     if size > buf.len() - out.len() {
                         break;
@@ -157,7 +168,7 @@ impl Handler for EnrollHandler {
                 }
                 out
             }
-            Node::Claim => self.service.last_bundle().to_vec(),
+            Node::Claim => aux.bundle.clone().unwrap_or_default(),
             Node::Pop => return Ok(0),
         };
         let offset = usize::try_from(offset).map_err(|_| "bad offset".to_string())?;
@@ -169,17 +180,22 @@ impl Handler for EnrollHandler {
         Ok(n)
     }
 
-    fn write(&mut self, fid: &mut Fid<Node>, offset: i64, data: &[u8]) -> Result<u32> {
+    fn write(&mut self, fid: &mut Fid<Aux>, offset: i64, data: &[u8]) -> Result<u32> {
         if offset != 0 {
             return Err("bad offset".into());
         }
-        match fid.aux.ok_or("unknown fid")? {
+        let node = fid.aux.as_ref().ok_or("unknown fid")?.node;
+        match node {
             Node::Claim => {
                 if data.len() != CLAIM_REQ_LEN {
                     return Err(format!("claim request must be exactly {CLAIM_REQ_LEN} bytes"));
                 }
                 let now = now_unix();
                 self.service.claim(data, now)?;
+                let bundle = self.service.last_bundle().to_vec();
+                if let Some(aux) = fid.aux.as_mut() {
+                    aux.bundle = Some(bundle);
+                }
                 let _ = self.service.reap_and_revoke(now);
                 Ok(data.len() as u32)
             }
@@ -196,8 +212,8 @@ impl Handler for EnrollHandler {
         }
     }
 
-    fn stat(&mut self, fid: &Fid<Node>) -> Result<Stat> {
-        Ok(self.stat_for(fid.aux.ok_or("unknown fid")?))
+    fn stat(&mut self, fid: &Fid<Aux>) -> Result<Stat> {
+        Ok(self.stat_for(fid.aux.as_ref().ok_or("unknown fid")?))
     }
 }
 
@@ -307,17 +323,19 @@ mod tests {
         let mut fid = Fid::new(1);
         handler.attach(&mut fid, b"glenda", b"").expect("attach");
         handler.walk1(&mut fid, b"claim").expect("walk claim");
-        handler.open(&mut fid, OWRITE).expect("open claim");
+        handler.open(&mut fid, ORDWR).expect("open claim");
         handler.write(&mut fid, 0, &request).expect("write claim");
 
-        let mut read = Fid::new(2);
-        handler.attach(&mut read, b"glenda", b"").expect("attach");
-        handler.walk1(&mut read, b"claim").expect("walk claim");
-        handler.open(&mut read, 0).expect("open read");
         let mut buf = vec![0u8; 600];
-        let n = handler.read(&mut read, 0, &mut buf).expect("read bundle");
+        let n = handler.read(&mut fid, 0, &mut buf).expect("read bundle");
         let bundle = crate::wire_bundle::EnrollBundle::from_bytes(&buf[..n]).expect("bundle");
         assert_eq!(bundle.user_cert.principal_uid(), 1001);
+
+        let mut other = Fid::new(9);
+        handler.attach(&mut other, b"glenda", b"").expect("attach other");
+        handler.walk1(&mut other, b"claim").expect("walk other claim");
+        handler.open(&mut other, 0).expect("open other claim");
+        assert_eq!(handler.read(&mut other, 0, &mut buf).expect("read other"), 0);
 
         let mut record = crate::wire_bundle::PopProofRecord {
             serial_id: bundle.user_cert.serial_id(),
