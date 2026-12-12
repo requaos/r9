@@ -59,6 +59,16 @@ path = "/amd64"
 [[dir]]
 path = "/amd64/bin"
 
+# Plan 11-05 (CLI-02): bind enters chain for the first time — the Harvey
+# tree has the file, so the entry names it in `replaces` (HARN-05), though
+# the reference bake never staged it: the comparison reports it r9-built.
+[[file]]
+path = "/amd64/bin/bind"
+source = "rust"
+from = "target/std/x86_64/bind.elf"
+replaces = "amd64/bin/bind"
+mode = "0755"
+
 # Plan 11-02 (CLI-04): Harvey's cat replaced by the Rust one — the status
 # is the donor's message (os::r9::exit); the core's pins run on the host.
 [[file]]
@@ -67,6 +77,14 @@ source = "rust"
 from = "target/std/x86_64/cat.elf"
 replaces = "amd64/bin/cat"
 mode = "0755"
+
+# Plan 11-05 (D-07, CLI-02): clitest — the live bind checks in a private
+# name space.  A new member of r9's own: neither tree has the name, so no
+# `replaces`; the gate types it and holds it to its exact PASS count.
+[[file]]
+path = "/amd64/bin/clitest"
+source = "rust"
+from = "target/std/x86_64/clitest.elf"
 
 # Plan 11-03 (CLI-05): Harvey's echo replaced by the Rust one — the core
 # flushes the line buffer, so `echo -n` survives the exit (Pitfall 1).

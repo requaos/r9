@@ -82,10 +82,14 @@ source = "harvey"
 from = "amd64/bin/awd"
 mode = "0755"
 
+# Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
+# maps only its four letters to the kernel's flags and keeps the donor's
+# usage line and three failure wordings; the kernel stays the authority.
 [[file]]
 path = "/amd64/bin/bind"
-source = "harvey"
-from = "amd64/bin/bind"
+source = "rust"
+from = "target/std/x86_64/bind.elf"
+replaces = "amd64/bin/bind"
 mode = "0755"
 
 # Plan 11-02 (CLI-04): Harvey's cat replaced by the Rust one — the status

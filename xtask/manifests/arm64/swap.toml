@@ -52,10 +52,14 @@ from = "target/std/aarch64/factotum.elf"
 replaces = "arm64/bin/auth/factotum"
 mode = "0755"
 
+# Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
+# maps only its four letters to the kernel's flags and keeps the donor's
+# usage line and three failure wordings; the kernel stays the authority.
 [[file]]
 path = "/arm64/bin/bind"
-source = "harvey"
-from = "arm64/bin/bind"
+source = "rust"
+from = "target/std/aarch64/bind.elf"
+replaces = "arm64/bin/bind"
 mode = "0755"
 
 [[file]]

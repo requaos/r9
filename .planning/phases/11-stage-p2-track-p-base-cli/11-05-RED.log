@@ -159,3 +159,24 @@ test result: FAILED. 0 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out;
 
 error: test failed, to rerun pass `--lib`
 == exit status: 101
+
+== 11-05 RED — Tasks 2/3: the clitest bind leg before the image stages it ==
+== 2026-12-12T07:24:54Z — nix run .#boot-r9-smoke (R9_GATE_OUT=target/11-05-gates/red2), the
+== clitest stage present in both drivers and no /bin/clitest in either manifest: the stage
+== cannot pass; the driver fails fast on the absent binary and names the stage
+--
+smoke-r9: stage ok — ls -l /bin/rc (the donor's mode string and name)
+clitest
+devmnt: server error: file does not exist
+devmnt: server error: file does not exist
+clitest: './clitest' devroot: name not found
+fault: text page-in va=0x22000
+process 12 exited: "can't exec: '/bin/clitest' file does not exist"
+smoke-r9: clitest absent from the image (can't exec '/bin/clitest') — the bind leg cannot run
+error: smoke FAILED (the driver named the stage on stderr; capture: target/11-05-gates/red2/smoke-r9.log)
+== exit status: 1
+==
+== The first attempt (target/11-05-gates/red/console.log) reached the same absence and named
+== the stage on EOF after the kernel's idle dumps had reset its clock; this run is the
+== clean red, and the fail-fast marker (both drivers) is why: a missing binary now fails the
+== stage at once with the reason instead of riding a timeout.

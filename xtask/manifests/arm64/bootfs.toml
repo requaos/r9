@@ -52,10 +52,14 @@ from = "target/std/aarch64/factotum.elf"
 replaces = "arm64/bin/auth/factotum"
 mode = "0755"
 
+# Plan 11-05 (CLI-02): Harvey's bind replaced by the Rust one — the tool
+# maps only its four letters to the kernel's flags and keeps the donor's
+# usage line and three failure wordings; the kernel stays the authority.
 [[file]]
 path = "/arm64/bin/bind"
-source = "harvey"
-from = "arm64/bin/bind"
+source = "rust"
+from = "target/std/aarch64/bind.elf"
+replaces = "arm64/bin/bind"
 mode = "0755"
 
 [[file]]
@@ -78,6 +82,14 @@ path = "/arm64/bin/cexecprobe"
 source = "harvey"
 from = "build/aarch64/out/cexecprobe"
 mode = "0755"
+
+# Plan 11-05 (D-07, CLI-02): clitest — the live bind checks in a private
+# name space.  A new member of r9's own: neither tree has the name, so no
+# `replaces`; the gate types it and holds it to its exact PASS count.
+[[file]]
+path = "/arm64/bin/clitest"
+source = "rust"
+from = "target/std/aarch64/clitest.elf"
 
 [[file]]
 path = "/arm64/bin/cp"
