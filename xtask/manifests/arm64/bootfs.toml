@@ -537,6 +537,15 @@ source = "rust"
 from = "target/std/aarch64/mount.elf"
 mode = "0755"
 
+# Plan 11-11 (CLI-01): the rcr drop-in — the same rc.elf artifact the
+# 11-12 swap stages as /bin/rc (one build, two names: std_programs dedupes
+# by the `from` path).  No `replaces`: the arm64 tree has no rcr.
+[[file]]
+path = "/arm64/bin/rcr"
+source = "rust"
+from = "target/std/aarch64/rc.elf"
+mode = "0755"
+
 [[file]]
 path = "/arm64/bin/mkdir"
 source = "harvey"

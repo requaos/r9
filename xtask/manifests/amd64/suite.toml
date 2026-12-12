@@ -115,6 +115,17 @@ source = "rust"
 from = "target/std/x86_64/mount.elf"
 mode = "0755"
 
+# Plan 11-11 (CLI-01): the rcr drop-in — the SAME rc.elf the 11-12 swap
+# stages as /bin/rc, built once and staged twice (image::std_programs
+# derives `rc` from the `from` path and dedupes it).  A new member of r9's
+# own: no Harvey file occupies the path, so no `replaces`.  The smoke gate
+# proves the unmodified /rc/lib/rcmain runs under it before the swap.
+[[file]]
+path = "/amd64/bin/rcr"
+source = "rust"
+from = "target/std/x86_64/rc.elf"
+mode = "0755"
+
 [[file]]
 path = "/amd64/bin/ps"
 source = "harvey"
