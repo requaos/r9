@@ -15,16 +15,19 @@ Run it as the tool name (`gzip`, `tar`, `vacfs`, …) or as
 
 | Tool | Format | Implementation |
 |---|---|---|
-| `gzip`, `gunzip` | RFC 1952 over RFC 1951 | `miniz_oxide` raw DEFLATE, our CRC-32, header/extra/name/comment/header-CRC parsing, multi-member streams |
-| `bzip2`, `bunzip2` | bzip2 | pure Rust: RLE1, suffix-array BWT, MTF, RUNA/RUNB runs, delta-coded canonical Huffman tables, block and stream CRCs. Decoder accepts files from libbzip2; encoder output is accepted by bzip2. |
-| `lzip` | lzip/LZMA1 | pure Rust range coder and the whole LZMA1 symbol set for decoding (literals, matched literals, matches, repeated matches, end marker); the encoder writes literal-only members. Both directions are checked against Python's raw LZMA1. |
-| `compress`, `uncompress` | ncompress `.Z` | block-mode LZW with ncompress's exact code-width transitions; streams interoperate with `compress(1)`. |
+| `gzip`, `gunzip` | RFC 1952 over RFC 1951 | `flate2` with its `rust_backend` (`miniz_oxide`) and `crc32fast`; header/extra/name/comment/header-CRC parsing and multi-member streams stay here |
+| `bzip2`, `bunzip2` | bzip2 | the `bzip2` crate over `libbz2-rs-sys`, the pure-Rust libbzip2 translation (no C `bzip2-sys`) |
+| `lzip` | lzip/LZMA1 | `lzma-rust2` (`encoder` + `lzip`, `no_std` + `alloc`), a 1 MiB dictionary, and the member CRC-32/size trailer |
+| `compress`, `uncompress` | ncompress `.Z` | `oxiarc-lzw`'s `z` module, block-mode LZW with ncompress's code-width transitions. (`weezl` is GIF/TIFF LZW only and cannot read or write `compress(1)` streams.) |
 
 ## Archives
 
 - `tar` — POSIX ustar; PAX `path`/`linkpath`/`mtime` records on write and
   read, GNU long-name blocks on read. Plan 9 flags `c`, `x`, `t`, `v`,
-  `f`, `z`, `k`, `p`.
+  `f`, `z`, `k`, `p`. The reader/writer stays hand-written: the `tar`
+  crate depends unconditionally on `filetime`, whose non-Windows
+  implementation needs `libc` and `std::os::unix`; `target_os = "r9"` has
+  neither.
 - `tarsplit` — cuts a volume into whole independent tar archives under a
   size.
 - `vac`, `unvac`, `vacfs` — packs a tree into r9 Venti blocks (BLAKE3
@@ -33,19 +36,17 @@ Run it as the tool name (`gzip`, `tar`, `vacfs`, …) or as
   over 9P2000. The CLI's `-f` names a Venti image; `vac` formats a 64 MiB
   one when it does not exist.
 - `tarfs`, `zipfs`, `cpiofs`, `v6fs`, `v10fs`, `32vfs`, `tpfs`, `tapfs` —
-  read-only 9P servers over archives. `zip`/`cpio` support stored and
-  deflated members and newc/odc cpio. `v6`/`v10`/`32v` read the classic
-  Unix file systems (direct and single-indirect blocks). `tpfs`/`tapfs`
-  are the tar-backed names Harvey's `tapefs` gives its two tape layouts.
+  read-only 9P servers over archives. `zipfs` uses the `zip` crate (stored,
+  deflated and ZIP64 members, CRCs checked); `cpio` supports newc/odc;
+  `v6`/`v10`/`32v` read the classic Unix file systems (direct and
+  single-indirect blocks). `tpfs`/`tapfs` are the tar-backed names
+  Harvey's `tapefs` gives its two tape layouts.
 
 The block layouts and the `vac` directory/pointer encoding are documented
 in the module headers (`vac.rs`, `archivefs.rs`, `oldfs.rs`).
 
 ## Limitations, named
 
-- The bzip2 encoder writes one fixed complete Huffman table pair rather
-  than optimizing tables; streams are valid, just larger than libbzip2's.
-- The lzip encoder does not search for matches (literal-only members).
 - `v10fs`/`32vfs` do not follow double/triple indirect blocks or device
   nodes; such entries are skipped or read as zero.
 - `vacfs` serves read-only trees by design.
