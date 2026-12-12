@@ -212,6 +212,50 @@ pub trait Handler {
     fn ended(&mut self) {}
 }
 
+/// A synchronous server's state across messages: the fid table and the
+/// negotiated msize, without the socket loop.  [`serve`] is this state
+/// plus [`read_message`]/[`write_message`]; a VirtIO-9P backend that
+/// carries one message per descriptor chain uses [`Server::handle`].
+pub struct Server<H: Handler> {
+    msize: usize,
+    fids: BTreeMap<u32, Fid<H::Aux>>,
+}
+
+impl<H: Handler> Default for Server<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H: Handler> Server<H> {
+    /// A fresh server: lib9p's default 16 KiB plus a head's room.
+    pub fn new() -> Self {
+        Self { msize: 16 * 1024 + IO_HDR_SZ, fids: BTreeMap::new() }
+    }
+
+    pub fn msize(&self) -> usize {
+        self.msize
+    }
+
+    /// Answer one request.  A reply type handed in as a request is
+    /// refused with `Rerror`, never stepped.
+    pub fn handle(&mut self, message: Msg, handler: &mut H) -> Msg {
+        if !message.kind().is_request() {
+            return Msg::Rerror { tag: message.tag(), ename: b"a reply is not a request".to_vec() };
+        }
+        step(&mut self.msize, &mut self.fids, handler, message)
+    }
+
+    /// Clunk every fid still open and tell the handler the conversation
+    /// ended.
+    pub fn close(&mut self, handler: &mut H) {
+        for (_, fid) in std::mem::take(&mut self.fids) {
+            handler.clunked(fid);
+        }
+        handler.ended();
+    }
+}
+
 /// `srv()`: answer the conversation on `conn` until end of file.
 pub fn serve<S, H>(conn: &mut S, handler: &mut H) -> io::Result<()>
 where
