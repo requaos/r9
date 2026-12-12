@@ -40,3 +40,72 @@ failures:
     quote::tests::bytes_are_quoted_by_the_same_rule
 test result: FAILED. 21 passed; 16 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
+## Task 2 — rc's reader and lexer (stubs: todo!())
+
+$ nix develop -c cargo test --lib --manifest-path sys/src/libstd_r9/examples/rc/Cargo.toml
+
+failures:
+thread 'lex::tests::a_bad_redirection_is_an_error' (95179637) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_comment_runs_to_the_newline' (95179638) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_dollar_before_a_non_name_is_left_to_the_parser' (95179639) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_doubled_quote_is_one_quote' (95179640) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_quoted_keyword_is_a_word' (95179644) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_pushed_back_byte_is_read_again_and_only_one' (95179643) panicked at src/lex.rs:84:9:
+thread 'lex::tests::a_malformed_lead_byte_is_runeerror' (95179641) panicked at src/lex.rs:99:9:
+thread 'lex::tests::a_short_line_reads_one_byte_per_byte' (95179646) panicked at src/lex.rs:99:9:
+thread 'lex::tests::a_pipe_and_a_conditional_skip_newlines' (95179642) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_word_before_a_paren_quote_or_backquote_gets_a_free_caret' (95179649) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_word_before_a_dollar_gets_a_free_caret' (95179648) panicked at src/lex.rs:234:9:
+thread 'lex::tests::a_sequence_truncated_by_the_end_is_runeerror' (95179645) panicked at src/lex.rs:99:9:
+thread 'lex::tests::a_word_at_the_token_bound_is_an_error' (95179647) panicked at src/lex.rs:234:9:
+thread 'lex::tests::an_ascii_byte_ends_a_malformed_sequence_and_is_pushed_back' (95179650) panicked at src/lex.rs:99:9:
+thread 'lex::tests::backslash_newline_is_a_space_and_any_other_backslash_is_literal' (95179654) panicked at src/lex.rs:234:9:
+thread 'lex::tests::an_overlong_and_a_surrogate_sequence_are_runeerror' (95179652) panicked at src/lex.rs:99:9:
+thread 'lex::tests::an_unterminated_quote_ends_the_word_at_the_end' (95179653) panicked at src/lex.rs:234:9:
+thread 'lex::tests::an_io_error_is_passed_through' (95179651) panicked at src/lex.rs:99:9:
+thread 'lex::tests::dollar_count_and_dollar_quote_are_tokens' (95179655) panicked at src/lex.rs:234:9:
+thread 'lex::tests::dollar_names_stop_at_idchr_and_the_caret_is_free' (95179656) panicked at src/lex.rs:234:9:
+thread 'lex::tests::echo_x_y_has_no_free_caret' (95179657) panicked at src/lex.rs:234:9:
+thread 'lex::tests::equal_is_not_a_word_character' (95179658) panicked at src/lex.rs:234:9:
+thread 'lex::tests::glob_marks_are_in_the_word_bytes' (95179659) panicked at src/lex.rs:234:9:
+thread 'lex::tests::keywords_are_whole_words' (95179660) panicked at src/lex.rs:234:9:
+thread 'lex::tests::malformed_utf8_in_a_word_is_runeerror' (95179661) panicked at src/lex.rs:234:9:
+thread 'lex::tests::redirection_decorations_are_read_by_the_lexer' (95179662) panicked at src/lex.rs:234:9:
+thread 'lex::tests::the_end_of_the_input_is_none' (95179663) panicked at src/lex.rs:99:9:
+thread 'lex::tests::the_first_prompt_is_one_and_later_ones_are_two' (95179664) panicked at src/lex.rs:245:9:
+thread 'lex::tests::utf8_sequences_of_every_length_decode' (95179666) panicked at src/lex.rs:99:9:
+thread 'lex::tests::verbose_echo_follows_the_dot_count_and_v_always_echoes' (95179667) panicked at src/lex.rs:250:9:
+thread 'lex::tests::the_golden_table_lexes_as_it_says' (95179665) panicked at src/lex.rs:234:9:
+failures:
+    lex::tests::a_bad_redirection_is_an_error
+    lex::tests::a_comment_runs_to_the_newline
+    lex::tests::a_dollar_before_a_non_name_is_left_to_the_parser
+    lex::tests::a_doubled_quote_is_one_quote
+    lex::tests::a_malformed_lead_byte_is_runeerror
+    lex::tests::a_pipe_and_a_conditional_skip_newlines
+    lex::tests::a_pushed_back_byte_is_read_again_and_only_one
+    lex::tests::a_quoted_keyword_is_a_word
+    lex::tests::a_sequence_truncated_by_the_end_is_runeerror
+    lex::tests::a_short_line_reads_one_byte_per_byte
+    lex::tests::a_word_at_the_token_bound_is_an_error
+    lex::tests::a_word_before_a_dollar_gets_a_free_caret
+    lex::tests::a_word_before_a_paren_quote_or_backquote_gets_a_free_caret
+    lex::tests::an_ascii_byte_ends_a_malformed_sequence_and_is_pushed_back
+    lex::tests::an_io_error_is_passed_through
+    lex::tests::an_overlong_and_a_surrogate_sequence_are_runeerror
+    lex::tests::an_unterminated_quote_ends_the_word_at_the_end
+    lex::tests::backslash_newline_is_a_space_and_any_other_backslash_is_literal
+    lex::tests::dollar_count_and_dollar_quote_are_tokens
+    lex::tests::dollar_names_stop_at_idchr_and_the_caret_is_free
+    lex::tests::echo_x_y_has_no_free_caret
+    lex::tests::equal_is_not_a_word_character
+    lex::tests::glob_marks_are_in_the_word_bytes
+    lex::tests::keywords_are_whole_words
+    lex::tests::malformed_utf8_in_a_word_is_runeerror
+    lex::tests::redirection_decorations_are_read_by_the_lexer
+    lex::tests::the_end_of_the_input_is_none
+    lex::tests::the_first_prompt_is_one_and_later_ones_are_two
+    lex::tests::the_golden_table_lexes_as_it_says
+    lex::tests::utf8_sequences_of_every_length_decode
+    lex::tests::verbose_echo_follows_the_dot_count_and_v_always_echoes
+test result: FAILED. 0 passed; 31 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

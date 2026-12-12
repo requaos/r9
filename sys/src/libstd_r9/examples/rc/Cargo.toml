@@ -1,0 +1,26 @@
+[package]
+name = "rc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own, as every program beside it is: a std crate is
+# never a member of the kernel's workspace, whose build and clippy
+# sweeps compile every member with the kernel's target spec.  `cargo
+# xtask std` builds this one for r9, and `cargo test --lib` here runs
+# its host pins until the shell is staged (11-12 lists it in the
+# `test-user` leg, when it has a binary).
+[workspace]
+
+[dependencies]
+# Plan 9's option letters and `%q`: the shell's own idioms, shared with
+# the other tools (`ArgParser`, `OsArgParser`, `quote_rc_bytes`).
+r9-cmdlib = { path = "../cmdlib" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+# A shipped program is an ELF64 with its symbols and no DWARF (plan
+# 09-18): `cargo xtask symbolize` names a fault's pc by the symbols.
+debug = 0
+strip = "none"

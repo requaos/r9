@@ -1,0 +1,65 @@
+# The rc lexer's golden table — 11-07.
+#
+# Four tab-separated fields:
+#   script   the input, with \n \t \\ and \0ddd escapes (run.sh's printf %b)
+#   tokens   the tokens lex.c's yylex must produce, space-separated:
+#              W:<bytes>  a word (glob marks are \001 in the bytes)
+#              K:<name>   a keyword (klook): for in while if not ~ ! @ switch fn
+#              P:fd0:fd1  |        R:rtype:fd0:fd1  > >> < << <>
+#              D:rtype:fd0:fd1     >[n=m] and >[n=]
+#              ; & && || ^ = ( ) { } $ $# $" ` SUB NL END
+#   stdout   the bytes plan9port's rc -c prints, pasted from a run, or -
+#   exit     its Unix exit status, or - (rc's own $status is a string and
+#            is not observable through a Unix code; the summary says so)
+#
+# Rows whose stdout is not - are the oracle's: tests/oracle/run.sh runs them
+# through $PLAN9/bin/rc and diffs stdout and the status.  A host rc can see a
+# token boundary only where it changes printed output, so the rest are pinned
+# by the lexer's tests alone.
+#
+# script	tokens	stdout	exit
+echo x y\n	W:echo W:x W:y NL END	-	-
+echo a$b\n	W:echo W:a ^ $ W:b NL END	-	-
+$x^y\n	$ W:x ^ W:y NL END	-	-
+$stem.c\n	$ W:stem ^ W:.c NL END	-	-
+echo 'if'\n	W:echo W:if NL END	if\n	0
+if\n	K:if NL END	-	-
+echo 'a''b'\n	W:echo W:a'b NL END	-	-
+echo 'a b'\n	W:echo W:a\040b NL END	-	-
+echo *\n	W:echo W:\001* NL END	-	-
+echo \001*\n	W:echo W:\001\001\001* NL END	-	-
+echo '*'\n	W:echo W:* NL END	-	-
+echo a#b\n	W:echo W:a NL END	-	-
+echo a # b\n	W:echo W:a NL END	a\n	0
+echo a\\\nb\n	W:echo W:a W:b NL END	a b\n	0
+echo a\\ b\n	W:echo W:a\\ W:b NL END	-	-
+echo a\\bc\n	W:echo W:a\\bc NL END	-	-
+>[3=1]\n	D:dupfd:1:3 NL END	-	-
+>[3=]\n	D:close:3:0 NL END	-	-
+|[2]\n	P:2:0 NL END	-	-
+|[2=1]\n	P:1:2 NL END	-	-
+<>\n	R:rdwr:0:0 NL END	-	-
+>>\n	R:append:1:0 NL END	-	-
+<<\n	R:here:0:0 NL END	-	-
+<\n	R:read:0:0 NL END	-	-
+>\n	R:write:1:0 NL END	-	-
+<[3]\n	R:read:3:0 NL END	-	-
+a &&\n\nb\n	W:a && W:b NL END	-	-
+a ||\nb\n	W:a || W:b NL END	-	-
+a |\nb\n	W:a P:1:0 W:b NL END	-	-
+echo x=$y\n	W:echo W:x = $ W:y NL END	-	-
+echo $#x\n	W:echo $# W:x NL END	0\n	0
+echo $"x\n	W:echo $" W:x NL END	\n	0
+echo $x(2)\n	W:echo $ W:x SUB W:2 ) NL END	-	-
+x=(a b c); echo $x(2)\n	W:x = ( W:a W:b W:c ) ; W:echo $ W:x SUB W:2 ) NL END	b\n	0
+echo a^b\n	W:echo W:a ^ W:b NL END	ab\n	0
+echo a(b)\n	W:echo W:a SUB W:b ) NL END	-	-
+echo a'b'\n	W:echo W:a ^ W:b NL END	-	-
+echo a`{echo b}`\n	W:echo W:a ^ ` { W:echo W:b } ` NL END	-	-
+echo hi >[2=1]\n	W:echo W:hi D:dupfd:1:2 NL END	hi\n	0
+echo !x\n	W:echo W:!x NL END	-	-
+for in while if not ~ ! @ switch fn\n	K:for K:in K:while K:if K:not K:~ K:! K:@ K:switch K:fn NL END	-	-
+echo $\n	W:echo $ END	-	-
+echo 'abc\n	W:echo W:abc END	-	-
+echo a\377b\n	W:echo W:a\357\277\275b NL END	-	-
+echo '#'\n	W:echo W:# NL END	-	-
