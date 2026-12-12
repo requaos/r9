@@ -38,7 +38,7 @@ use crate::Result;
 use super::conv::{self, Proto};
 use super::medium;
 use super::stack;
-use super::{IP_NOADDR, atoi, format_ip, format_mask, is_v4, mask_ip, parse_ip, parse_ipmask, v4_of, v4prefix_of};
+use super::{IP_NOADDR, SelKind, atoi, atol, format_ip, format_mask, is_v4, mask_ip, parse_ip, parse_ipmask, v4_of, v4prefix_of};
 
 /// smoltcp's compile-time interface address cap (the crate's default
 /// IFACE_MAX_ADDR_COUNT = 8 — research-verified).  Overflow maps to a
@@ -67,6 +67,11 @@ pub(crate) struct Lifc {
     /// recorded as 0 this era; no consumer reads it).
     #[allow(dead_code)]
     pub(crate) origint: u64,
+    /// The self-cache addresses this lifc links (ipself's Iplink list:
+    /// local, the v4 broadcast/network family, the v6 all-nodes and
+    /// solicited-node multicasts, and addmulti groups), in add order.
+    /// ipifclocal prints them (most recent first, the donor's prepend).
+    pub(crate) links: Vec<[u8; 16]>,
 }
 
 /// The one bound interface PER MEDIUM this era (contract §12.4's
@@ -451,7 +456,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
         return Err("devip: too many addresses");
     }
     let sel = sel_of(ifc.medium);
-    let lifc = Lifc {
+    let mut lifc = Lifc {
         local: ip,
         mask,
         remote,
@@ -462,6 +467,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
         onlink: true,
         autoflag: true,
         origint: 0,
+        links: Vec::new(),
     };
     if !lifc.absorbed && !lifc.tentative {
         // smoltcp learns the unicast, DAD-confirmed address — on the
@@ -487,7 +493,7 @@ pub(crate) fn add(id: usize, args: &[&[u8]], tentative: bool) -> Result<()> {
     // The devip-visible tables (the donor's addselfcache/v4addroute
     // tails), then the lifc joins the interface record.
     let pushed = !lifc.absorbed && !lifc.tentative;
-    add_address(&lifc)?;
+    add_address(id, &mut lifc)?;
     ifc.lifcs.push(lifc);
     // The donor's areg=sendgarp (contract §10): a gratuitous ARP on
     // every new ether address (the who-has-own-address request, emitted
@@ -654,12 +660,13 @@ fn add6(id: usize, args: &[&[u8]]) -> Result<()> {
     if is_v4(&prefix) {
         return Err("bad ipv6 address");
     }
-    // plen defaults 64 (the donor's `int plen = 64`); atoi semantics.
-    let plen: i64 = if args.len() >= 2 { atoi(args[1]) as i64 } else { 64 };
+    // plen defaults 64 (the donor's `int plen = 64`); atoi's base-0 form
+    // keeps the sign so the donor's negative-prefix arm fires.
+    let plen: i64 = if args.len() >= 2 { atol(args[1]) } else { 64 };
     let onlink = if args.len() >= 3 { atoi(args[2]) != 0 } else { true };
     let autoflag = if args.len() >= 4 { atoi(args[3]) != 0 } else { true };
-    let validlt = if args.len() >= 5 { atoi(args[4]) as u64 } else { u64::MAX };
-    let preflt = if args.len() >= 6 { atoi(args[5]) as u64 } else { u64::MAX };
+    let validlt = if args.len() >= 5 { atol(args[4]) as u64 } else { u64::MAX };
+    let preflt = if args.len() >= 6 { atol(args[5]) as u64 } else { u64::MAX };
     if validlt < preflt {
         return Err("valid ipv6 lifetime less than preferred lifetime");
     }
@@ -766,7 +773,7 @@ fn add6_record(
             return Err("devip: too many addresses");
         }
         let sel = sel_of(ifc.medium);
-        let lifc = Lifc {
+        let mut lifc = Lifc {
             local: addr,
             mask,
             remote: mask_ip(&addr, &mask),
@@ -777,6 +784,7 @@ fn add6_record(
             onlink,
             autoflag,
             origint: 0,
+            links: Vec::new(),
         };
         if !lifc.absorbed {
             let node = LockNode::new();
@@ -789,7 +797,7 @@ fn add6_record(
                 )));
             });
         }
-        add_address(&lifc)?;
+        add_address(id, &mut lifc)?;
         ifc.lifcs.push(lifc);
     }
     Ok(())
@@ -908,7 +916,12 @@ pub(crate) fn status(id: usize) -> Vec<u8> {
     let guard = IFC.lock(&node);
     let mut out = Vec::new();
     let Some(ifc) = guard.for_conv(id) else {
-        out.extend_from_slice(b"\n");
+        // Every ipifc conv has an Ipifc structure in the donor; an
+        // unbound one prints the zeroed device line (empty devname,
+        // maxtu 0, all parameters 0) and ipifcstate's no-lifc blank line.
+        out.extend_from_slice(
+            b"device  maxtu 0 sendra 0 recvra 0 mflag 0 oflag 0 maxraint 0 minraint 0 linkmtu 0 reachtime 0 rxmitra 0 ttl 0 routerlt 0 pktin 0 pktout 0 errin 0 errout 0\n\n",
+        );
         return out;
     };
     out.extend_from_slice(b"device ");
@@ -964,6 +977,10 @@ pub(crate) fn status(id: usize) -> Vec<u8> {
         out.extend_from_slice(&pad_left(&super::proto::dec(pt), 12));
         out.push(b'\n');
     }
+    if ifc.lifcs.is_empty() {
+        // ipifcstate's `if(ifc->lifc == nil) ... "\n"` arm.
+        out.push(b'\n');
+    }
     out
 }
 
@@ -978,6 +995,12 @@ pub(crate) fn local(id: usize) -> Vec<u8> {
     for l in &ifc.lifcs {
         out.extend_from_slice(&pad_right(&format_ip(&l.local), 40));
         out.extend_from_slice(b" ->");
+        // The donor prepends each link (lifc->link), so local prints the
+        // most recently added self first.
+        for addr in l.links.iter().rev() {
+            out.push(b' ');
+            out.extend_from_slice(&pad_right(&format_ip(addr), 40));
+        }
         out.push(b'\n');
     }
     out
@@ -988,53 +1011,149 @@ pub(crate) fn local(id: usize) -> Vec<u8> {
 // shape — devip.rs serves the /net/ipselftab and /net/iproute reads).
 // ---------------------------------------------------------------------------
 
+/// The v6 loopback (::1) and the all-nodes multicast addresses the
+/// donor links into every v6 lifc (ipifc.c:503-525).
+const V6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const V6_ALLNODES_N: [u8; 16] = [0xff, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const V6_ALLNODES_L: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// ipv62smcast: ff02::1:ff00:0 | the low 24 bits of the address.
+fn solicited_node(a: &[u8; 16]) -> [u8; 16] {
+    let mut s = V6_ALLNODES_L;
+    s[11] = 0x01;
+    s[12] = 0xff;
+    s[13] = a[13];
+    s[14] = a[14];
+    s[15] = a[15];
+    s
+}
+
+/// The host mask for a self-cache address: v4-mapped targets use the
+/// v4-mapped all-ones (so %M prints dotted and v4addroute's tail shape
+/// holds); everything else all-bits.
+fn self_host_mask(addr: &[u8; 16]) -> [u8; 16] {
+    if is_v4(addr) { v4prefix_of(&[255, 255, 255, 255]) } else { [0xff; 16] }
+}
+
+fn route_kind(kind: SelKind) -> super::route::Kind {
+    match kind {
+        SelKind::Uni => super::route::Kind::Uni,
+        SelKind::Bcast => super::route::Kind::Bcast,
+        SelKind::Multi => super::route::Kind::Multi,
+    }
+}
+
+/// Add one self-cache link for this lifc (addselfcache): the self entry,
+/// its host route, and the lifclink record ipifclocal prints.  A repeat
+/// of an address already linked to THIS lifc (the v4 class-mask
+/// duplicates) adds nothing — the donor's lp->ref++ has no new link, and
+/// the display count is links, not refs.
+fn add_self_link(id: usize, lifc: &mut Lifc, addr: [u8; 16], kind: SelKind) -> Result<()> {
+    if lifc.links.contains(&addr) {
+        return Ok(());
+    }
+    super::selftab_add(addr, kind);
+    super::route::add_self(addr, self_host_mask(&addr), addr, Some(id), route_kind(kind))?;
+    lifc.links.push(addr);
+    Ok(())
+}
+
 /// Add the lifc's entries to the self-table + route table (ipifcadd's
-/// tails): the unicast entry (Runi), and for v4 the four
-/// broadcast/network self-cache entries + the local route.  The local
-/// route add can only fail on smoltcp's route-table overflow (never
-/// mirrored — it is not a default route); propagate honestly.
-fn add_address(lifc: &Lifc) -> Result<()> {
-    // The unicast self entry.
-    super::selftab_add(lifc.local, false);
+/// tails): the unicast entry (Runi), for v4 the four broadcast/network
+/// self-cache entries + the local route, for v6 the all-nodes and
+/// solicited-node groups.  The local route add can only fail on
+/// smoltcp's route-table overflow (never mirrored — it is not a default
+/// route); propagate honestly.
+fn add_address(id: usize, lifc: &mut Lifc) -> Result<()> {
     // The local route (ipifcadd's v4addroute: target = remote (the
-    // net), mask, nexthop = remote, Rifc|Runi).
-    super::route::add(lifc.remote, lifc.mask, lifc.remote, true)?;
+    // net), mask, nexthop = remote, Rifc|Runi), refcounted across lifcs.
+    super::route::add(lifc.remote, lifc.mask, lifc.remote, Some(id))?;
+    // addselfcache: the unicast self, then the family's derived entries.
+    add_self_link(id, lifc, lifc.local, SelKind::Uni)?;
     if is_v4(&lifc.local) || lifc.local == IP_NOADDR {
-        // The v4 self-cache family (ipifc.c:481-504): subnet-directed
-        // broadcast + network with the GIVEN mask, network-directed
-        // with the class mask, and the all-ones broadcast.  Duplicate
-        // adds collapse (the self-table's exists check).
+        // ipifc.c:481-504: subnet-directed broadcast + network with the
+        // GIVEN mask, network-directed with the class mask, and the
+        // all-ones broadcast.  Duplicate adds collapse in add_self_link.
         let mask = lifc.mask;
         let bcast1 = bor_not(&lifc.local, &mask);
         let net1 = mask_ip(&lifc.local, &mask);
-        super::selftab_add(bcast1, true);
-        super::selftab_add(net1, true);
+        add_self_link(id, lifc, bcast1, SelKind::Bcast)?;
+        add_self_link(id, lifc, net1, SelKind::Bcast)?;
         let dm = defmask(&lifc.local);
         let bcast2 = bor_not(&lifc.local, &dm);
         let net2 = mask_ip(&lifc.local, &dm);
-        super::selftab_add(bcast2, true);
-        super::selftab_add(net2, true);
-        super::selftab_add(v4prefix_of(&[255, 255, 255, 255]), true);
+        add_self_link(id, lifc, bcast2, SelKind::Bcast)?;
+        add_self_link(id, lifc, net2, SelKind::Bcast)?;
+        add_self_link(id, lifc, v4prefix_of(&[255, 255, 255, 255]), SelKind::Bcast)?;
+    } else {
+        // ipifc.c:503-525: the all-nodes multicasts (node-local for ::1)
+        // and the solicited-node group.
+        if lifc.local == V6_LOOPBACK {
+            add_self_link(id, lifc, V6_ALLNODES_N, SelKind::Multi)?;
+        }
+        add_self_link(id, lifc, V6_ALLNODES_L, SelKind::Multi)?;
+        add_self_link(id, lifc, solicited_node(&lifc.local), SelKind::Multi)?;
     }
     Ok(())
 }
 
-/// Remove the lifc's entries (ipifcremlifc's shape).  The v4
-/// broadcast/network family (and the all-ones broadcast) is SHARED by
-/// every lifc on the subnet — the self-table refcounts its entries
-/// (WR-05), so these deletes drop only this lifc's own implier count;
-/// the entries survive while another lifc still implies them.
+/// Remove the lifc's entries (ipifcremlifc's shape): every linked self
+/// address (the last implier drops the shared entry and host route) and
+/// the lifc's local route.
 fn remove_address(lifc: &Lifc) {
-    super::selftab_remove(lifc.local);
-    super::route::remove(lifc.remote, lifc.mask);
-    if is_v4(&lifc.local) || lifc.local == IP_NOADDR {
-        let mask = lifc.mask;
-        super::selftab_remove(bor_not(&lifc.local, &mask));
-        super::selftab_remove(mask_ip(&lifc.local, &mask));
-        let dm = defmask(&lifc.local);
-        super::selftab_remove(bor_not(&lifc.local, &dm));
-        super::selftab_remove(mask_ip(&lifc.local, &dm));
-        super::selftab_remove(v4prefix_of(&[255, 255, 255, 255]));
+    for addr in &lifc.links {
+        super::selftab_remove(*addr);
+        super::route::remove_ref(*addr, self_host_mask(addr));
+    }
+    super::route::remove_ref(lifc.remote, lifc.mask);
+}
+
+/// addmulti's self-cache arm (ipifcaddmulti): a membership on interface
+/// address `ia` links the group into that lifc (the file-visible self
+/// entry + host route).  No matching lifc is a quiet success (the donor
+/// records the conv membership regardless).
+pub(crate) fn add_multi_self(ia: &[u8; 16], ma: &[u8; 16]) {
+    let node = LockNode::new();
+    let mut guard = IFC.lock(&node);
+    let Ifcs { loopback, ether } = &mut *guard;
+    for ifc in [loopback, ether].into_iter().flatten() {
+        let conv = ifc.conv;
+        if let Some(l) = ifc.lifcs.iter_mut().find(|l| l.local == *ia)
+            && !l.links.contains(ma)
+        {
+            super::selftab_add(*ma, SelKind::Multi);
+            let _ = super::route::add_self(
+                *ma,
+                self_host_mask(ma),
+                *ma,
+                Some(conv),
+                super::route::Kind::Multi,
+            );
+            l.links.push(*ma);
+        }
+    }
+}
+
+/// The membership teardown (ipifcremmulti / closeconv's sweep).
+pub(crate) fn remove_multi_self(ia: &[u8; 16], ma: &[u8; 16]) {
+    let node = LockNode::new();
+    let mut guard = IFC.lock(&node);
+    let Ifcs { loopback, ether } = &mut *guard;
+    for ifc in [loopback, ether].into_iter().flatten() {
+        if let Some(l) = ifc.lifcs.iter_mut().find(|l| l.local == *ia)
+            && let Some(pos) = l.links.iter().position(|a| a == ma)
+        {
+            l.links.remove(pos);
+            super::selftab_remove(*ma);
+            super::route::remove_ref(*ma, self_host_mask(ma));
+        }
+    }
+}
+
+/// The closeconv/drop_multi membership sweep.
+pub(crate) fn drop_multi(memberships: &[([u8; 16], [u8; 16])]) {
+    for (ma, ia) in memberships {
+        remove_multi_self(ia, ma);
     }
 }
 

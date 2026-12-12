@@ -80,7 +80,9 @@ pub(crate) fn bind_medium(kind: MediumKind, conv_id: usize, path: Option<&[u8]>)
             crate::println!("devip: medium loopback bound");
             let mut name = Vec::new();
             name.extend_from_slice(b"loopback");
-            name.push(b'0' + (conv_id % 10) as u8);
+            // snprint(ifc->dev, "%s%d", medium->name, c->x): the FULL
+            // conversation number, not a single digit.
+            name.extend_from_slice(&super::proto::dec(conv_id as u64));
             Ok(name)
         }
         MediumKind::Ether => {

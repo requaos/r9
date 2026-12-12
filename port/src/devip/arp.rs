@@ -194,21 +194,21 @@ pub(crate) fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
     if off % 90 != 0 {
         return Ok(0);
     }
+    // arpread works in WHOLE 90-byte lines: len /= Alinelen, so a short
+    // buffer that cannot hold one line reads nothing.
+    let lines = buf.len() / 90;
+    if lines == 0 {
+        return Ok(0);
+    }
     let content = content();
     let start = (off as usize).min(content.len());
     let avail = &content[start..];
-    let n = avail.len().min(buf.len());
+    let n = avail.len().min(lines * 90);
     buf[..n].copy_from_slice(&avail[..n]);
     if offset == u64::MAX {
         c.offset += n as u64;
     }
     Ok(n as u64)
-}
-
-/// The listing's byte length (stat's length field): 90 per entry.
-pub(crate) fn content_len() -> usize {
-    let node = LockNode::new();
-    ARP.lock(&node).entries.len() * 90
 }
 
 /// The read content: one 90-byte `"%-6.6s %-8.8s %-40.40I %-32.32s\n"`

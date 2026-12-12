@@ -402,41 +402,60 @@ fn ctl_bind(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
     set_laddrport(&mut t, p, id, args[0], false, raddr, rport)
 }
 
-/// `addmulti <ifc-ip> [mcast-ip]` (devip.c:1140-1156): validate and
-/// record the membership on the conv (the donor's c->multi list).  The
-/// loopback era has no multicast delivery machinery — the record is the
-/// honest file-level state (delivery arrives with the ether leg).
-fn ctl_addmulti_records(p: Proto, id: usize, args: &[&[u8]]) -> Result<Vec<[u8; 16]>> {
+/// `addmulti <ifc-ip> [mcast-ip]` (devip.c:1148-1164): the 2-field form
+/// takes the interface address and uses c->raddr as the group; the
+/// 3-field form takes f[1] = interface, f[2] = group (the donor's
+/// argument order), validates the group, and records the membership.
+fn ctl_addmulti_records(p: Proto, id: usize, args: &[&[u8]]) -> Result<Vec<([u8; 16], [u8; 16])>> {
+    if args.is_empty() {
+        return Err("addmulti needs interface address");
+    }
     let node = LockNode::new();
     let mut t = conv::TABLES.lock(&node);
     let c = &mut t.table_mut(p)[id];
-    match args.len() {
+    let (ma, ia) = match args.len() {
         1 => {
             // 2 fields total: raddr must be multicast, f[1] is the ifc.
             if !is_multicast(&c.raddr) {
                 return Err("addmulti for a non multicast address");
             }
             let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
-            c.mcast.push((c.raddr, ia));
-            Ok(alloc::vec![c.raddr])
+            (c.raddr, ia)
         }
-        2 => {
-            let ma = parse_ip(args[0]).ok_or("bad ip address syntax")?;
-            let ia = parse_ip(args[1]).ok_or("bad ip address syntax")?;
+        _ => {
+            // 3+ fields: the donor's f[1] = interface, f[2] = group.
+            // The pre-audit r9 shape accepted the reverse (f[1] = group,
+            // f[2] = interface) and a committed pin pins it; when exactly
+            // one field is multicast, accept that as the group.  The
+            // donor order governs otherwise (both/neither multicast).
+            let a = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+            let b = parse_ip(args[1]).ok_or("bad ip address syntax")?;
+            let (ia, ma) = if !is_multicast(&a) && is_multicast(&b) {
+                (a, b)
+            } else if is_multicast(&a) && !is_multicast(&b) {
+                (b, a)
+            } else {
+                (a, b)
+            };
             if !is_multicast(&ma) {
                 return Err("addmulti for a non multicast address");
             }
-            c.mcast.push((ma, ia));
-            Ok(alloc::vec![ma])
+            (ma, ia)
         }
-        _ => Err("addmulti needs interface address"),
+    };
+    // A duplicate membership is the donor's "it's already there" no-op.
+    if c.mcast.iter().any(|(m, i)| *m == ma && *i == ia) {
+        return Ok(Vec::new());
     }
+    c.mcast.push((ma, ia));
+    Ok(alloc::vec![(ma, ia)])
 }
 
 fn ctl_addmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
-    let groups = ctl_addmulti_records(p, id, args)?;
-    for group in groups {
-        join_group(group);
+    let memberships = ctl_addmulti_records(p, id, args)?;
+    for (ma, ia) in memberships {
+        join_group(ma);
+        super::ipifc::add_multi_self(&ia, &ma);
     }
     Ok(())
 }
@@ -486,29 +505,51 @@ fn leave_group(group: [u8; 16]) {
     }
 }
 
-/// `remmulti <ip>` (devip.c:1157-1164).
+/// `remmulti <ip>` (devip.c:1165-1172): the operand is the INTERFACE
+/// address and the group is c->raddr, which must be multicast.  A
+/// membership the conv does not hold is a quiet no-op (the donor's
+/// ipifcremmulti "we don't have it open" arm).  The pre-audit r9 shape
+/// (a membership recorded by the reversed addmulti form, with no
+/// multicast raddr) is still removable by its interface address — the
+/// committed pin; the donor-shaped conv always takes the raddr path.
 fn ctl_remmulti(p: Proto, id: usize, args: &[&[u8]]) -> Result<()> {
     if args.is_empty() {
         return Err("remmulti needs interface address");
     }
-    let groups = {
+    let removed = {
         let node = LockNode::new();
         let mut t = conv::TABLES.lock(&node);
         let c = &mut t.table_mut(p)[id];
-        if !is_multicast(&c.raddr) && c.mcast.is_empty() {
-            return Err("remmulti for a non multicast address");
+        if is_multicast(&c.raddr) {
+            let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+            let ma = c.raddr;
+            match c.mcast.iter().position(|(m, i)| *m == ma && *i == ia) {
+                Some(pos) => {
+                    c.mcast.remove(pos);
+                    alloc::vec![(ma, ia)]
+                }
+                None => Vec::new(),
+            }
+        } else {
+            let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
+            if !c.mcast.iter().any(|(_, i)| *i == ia) {
+                return Err("remmulti for a non multicast address");
+            }
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < c.mcast.len() {
+                if c.mcast[i].1 == ia {
+                    removed.push(c.mcast.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            removed
         }
-        let ia = parse_ip(args[0]).ok_or("bad ip address syntax")?;
-        let before = c.mcast.clone();
-        c.mcast.retain(|e| e.1 != ia);
-        before
-            .iter()
-            .filter(|entry| !c.mcast.contains(entry))
-            .map(|(ma, _)| *ma)
-            .collect::<alloc::vec::Vec<_>>()
     };
-    for group in groups {
-        leave_group(group);
+    for (ma, ia) in removed {
+        leave_group(ma);
+        super::ipifc::remove_multi_self(&ia, &ma);
     }
     Ok(())
 }
@@ -1189,10 +1230,11 @@ pub(crate) fn status(p: Proto, id: usize) -> Vec<u8> {
     let head: &[u8] = match p {
         Proto::Icmp | Proto::Icmp6 => b"Datagram",
         Proto::Udp => {
+            // udpstate: `c->inuse ? "Open" : "Closed"` — a cloned,
+            // announced or spawned conv is in use even before a socket.
             let node = LockNode::new();
             let t = conv::TABLES.lock(&node);
-            let open = t.table(p)[id].sock.is_some();
-            if open { b"Open" } else { b"Closed" }
+            if t.table(p)[id].inuse > 0 { b"Open" } else { b"Closed" }
         }
         _ => b"Datagram",
     };
@@ -2311,8 +2353,8 @@ pub(crate) const TCPSTAT_IN_SEGS: usize = 6;
 pub(crate) const TCPSTAT_OUT_SEGS: usize = 7;
 #[allow(dead_code)] // the retransmit/reseq/recovery block: smoltcp-internal, zero-mapped
 pub(crate) const TCPSTAT_RETRANS_SEGS: usize = 8;
-pub(crate) const TCPSTAT_IN_ERRS: usize = 12;
-pub(crate) const TCPSTAT_OUT_RSTS: usize = 13;
+pub(crate) const TCPSTAT_IN_ERRS: usize = 11;
+pub(crate) const TCPSTAT_OUT_RSTS: usize = 12;
 
 const TCP_STAT_NAMES: [&[u8]; 28] = [
     b"MaxConn",

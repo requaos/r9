@@ -635,8 +635,9 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
     // set.
     let mut pids = [0u64; WAKE_BATCH];
     let mut cursor;
-    let mut nwake;
+    let nwake;
     let mut tcp_drove_close = false;
+    let mcast_members;
     {
         let node = LockNode::new();
         let mut t = TABLES.lock(&node);
@@ -652,9 +653,9 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
         }
         // TABLES → STACK (the documented nesting): drop the conv's
         // socket while the table guard is held.
-        let (sock, pool, sel) = {
+        let (sock, pool, sel, mcast) = {
             let table = t.table_mut(p);
-            let (incall, sock, pool, estab, sel) = {
+            let (incall, sock, pool, estab, sel, mcast) = {
                 let c = &mut table[id];
                 cursor = 0;
                 nwake = c.waiters.take_from(&mut cursor, &mut pids);
@@ -664,6 +665,7 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
                     c.pool.take(),
                     c.estab,
                     c.sel,
+                    core::mem::take(&mut c.mcast),
                 )
             };
             // Close pending incall convs (no listen will ever happen —
@@ -677,8 +679,9 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
             if p == Proto::Tcp && estab {
                 super::proto::tcp_curr_estab_dec();
             }
-            (sock, pool, sel)
+            (sock, pool, sel, mcast)
         };
+        mcast_members = mcast;
         // The proto close hook BEFORE the reset (the donor's
         // closeconv order: `cv->p->close(cv); cv->state = Idle`).
         // ipifc's unbind-on-close discipline is the medium's flag —
@@ -728,6 +731,10 @@ pub(crate) fn conv_close(p: Proto, id: usize) {
         // survives).
         t.table_mut(p)[id].close_reset();
     }
+    // Closeconv's multicast sweep: drop every membership's self link and
+    // host route.  AFTER the table guard dropped (IFC is the outer lock
+    // on the ipifc-add path; TABLES is never held across it).
+    super::ipifc::drop_multi(&mcast_members);
     wake_conv_from(p, id, pids, nwake, cursor);
     // Emit the FIN (the close sequenced it into the egress queue) — after
     // every guard dropped (the seam's wake-after-drop discipline).
