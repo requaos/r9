@@ -1,0 +1,1289 @@
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/os/r9/fs.rs b/sys/src/libstd_r9/overlay/files/std/src/os/r9/fs.rs
+index 49eba92c..8dc48d38 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/os/r9/fs.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/os/r9/fs.rs
+@@ -1,11 +1,13 @@
+-//! Plan 9's additions to `std::fs`'s open options and permissions: the
+-//! permission bits a new file takes, `open(2)`'s two flags, and the mode
+-//! word read back (plan 09-19).
++//! Plan 9's additions to `std::fs`'s open options, permissions and
++//! metadata: the permission bits a new file takes, `open(2)`'s two flags,
++//! the mode word read back (plan 09-19), and the stat(5) record's fields
++//! with its owners (plan 11-01).
+ //!
+ //! `std::fs::OpenOptions` asks for an access mode, a create and a
+ //! truncate; Plan 9's `open(2)` takes two bits more and `create(2)` a
+ //! permission word, and these are them.  A unix program knows the same
+-//! three as `std::os::unix::fs::OpenOptionsExt` and `PermissionsExt`.
++//! three as `std::os::unix::fs::OpenOptionsExt` and `PermissionsExt`, and
++//! the record's fields as `std::os::unix::fs::MetadataExt`.
+ //!
+ //! Under `std::os::r9`, one of the overlay's signature directories, for
+ //! its parent's sake (`fork`'s `unsafe fn`): this file declares none, and
+@@ -16,7 +18,8 @@
+ #![forbid(unsafe_code)]
+ #![deny(unsafe_op_in_unsafe_fn)]
+ 
+-use crate::fs::{OpenOptions, Permissions};
++use crate::ffi::OsStr;
++use crate::fs::{Metadata, OpenOptions, Permissions};
+ use crate::sys::{AsInner, AsInnerMut, FromInner};
+ 
+ /// Plan 9's additions to [`OpenOptions`](crate::fs::OpenOptions).
+@@ -103,3 +106,118 @@ impl PermissionsExt for Permissions {
+         Permissions::from_inner(FromInner::from_inner(mode))
+     }
+ }
++
++/// A file's qid — stat(5)'s identity of a file where unix keeps an inode
++/// number: `path` names it, `vers` changes with its contents and `typ` is
++/// its kind of file (`QTDIR` for a directory).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[stable(feature = "r9_ext", since = "1.95.0")]
++pub struct Qid {
++    /// The server's number for the file, unique on its device.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    pub path: u64,
++    /// The version of the file's contents.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    pub vers: u32,
++    /// The kind of file: `QTDIR`, or zero for a plain file (stat(5)).
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    pub typ: u8,
++}
++
++/// Plan 9's additions to [`Metadata`]: the stat(5) record's fields, as the
++/// file server wrote it — the fixed part and the owners the record's
++/// variable tail holds.
++///
++/// A unix program knows the same fields as `std::os::unix::fs::MetadataExt`;
++/// Plan 9's owners are byte strings rather than numbers, and its identity
++/// is a [`Qid`] rather than an inode.
++#[stable(feature = "r9_ext", since = "1.95.0")]
++pub trait MetadataExt {
++    /// The device the file is on: the stat(5) record's `dev`.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn dev(&self) -> u32;
++
++    /// The file's qid: its server's name for it, its version and its kind.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn qid(&self) -> Qid;
++
++    /// The mode word: the permission bits in its low nine, and the flags
++    /// above them (`DMDIR`, `DMAPPEND`, `DMEXCL`).
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn mode(&self) -> u32;
++
++    /// The file's length in bytes: the record's `length`.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn length(&self) -> u64;
++
++    /// The last read, in seconds since the epoch — stat(5) keeps no
++    /// nanoseconds.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn atime(&self) -> u32;
++
++    /// The last write, in seconds since the epoch.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn mtime(&self) -> u32;
++
++    /// The record's `type`: the server's word for the file, "for kernel
++    /// use"; the kernel's own devices say zero.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn type_(&self) -> u16;
++
++    /// The file's owner, a byte string rather than a uid.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn uid(&self) -> &OsStr;
++
++    /// The file's group.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn gid(&self) -> &OsStr;
++
++    /// The last writer of the file, which a server without one leaves its
++    /// uid.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn muid(&self) -> &OsStr;
++}
++
++#[stable(feature = "r9_ext", since = "1.95.0")]
++impl MetadataExt for Metadata {
++    fn dev(&self) -> u32 {
++        self.as_inner().dev()
++    }
++
++    fn qid(&self) -> Qid {
++        let (typ, vers, path) = self.as_inner().qid();
++        Qid { path, vers, typ }
++    }
++
++    fn mode(&self) -> u32 {
++        self.as_inner().mode()
++    }
++
++    fn length(&self) -> u64 {
++        self.as_inner().length()
++    }
++
++    fn atime(&self) -> u32 {
++        self.as_inner().atime()
++    }
++
++    fn mtime(&self) -> u32 {
++        self.as_inner().mtime()
++    }
++
++    fn type_(&self) -> u16 {
++        self.as_inner().type_()
++    }
++
++    fn uid(&self) -> &OsStr {
++        self.as_inner().uid()
++    }
++
++    fn gid(&self) -> &OsStr {
++        self.as_inner().gid()
++    }
++
++    fn muid(&self) -> &OsStr {
++        self.as_inner().muid()
++    }
++}
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/os/r9/mod.rs b/sys/src/libstd_r9/overlay/files/std/src/os/r9/mod.rs
+index 34005a06..77306dd4 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/os/r9/mod.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/os/r9/mod.rs
+@@ -34,7 +34,18 @@
+ //!     is left.
+ //!   * [`fs`]: [`OpenOptionsExt`](fs::OpenOptionsExt) — a new file's
+ //!     permission bits, `open(2)`'s close-on-exec and remove-on-close —
+-//!     and [`PermissionsExt`](fs::PermissionsExt), the mode word read back.
++//!     [`PermissionsExt`](fs::PermissionsExt), the mode word read back,
++//!     and [`MetadataExt`](fs::MetadataExt), the stat(5) record's fields
++//!     with its owners.
++//!   * [`exit`] is `exits(2)`: the message is the process's status, where
++//!     `std::process::exit` spells a code into one — the donor's `exits`,
++//!     which a tool whose status is its words calls.
++//!   * [`process`]: [`CommandExt::exec`](process::CommandExt) replaces
++//!     this process with the command's program — no descriptor sweep, no
++//!     note group of its own, the kernel's reason when it fails.
++//!   * [`note`]: [`on_note`](note::on_note) is the process's one note
++//!     handler — `notify(2)` and `noted(2)` — consulted after the std's
++//!     own wake note and asked to go on or take the note's default.
+ //!
+ //! The same policy as the rest of the overlay (Phase 9's D-08, D-22): no
+ //! body here holds an unsafe operation.  This file declares `fork`'s
+@@ -59,6 +70,8 @@ use crate::sys::{cvt, named, r9err, raw, rt};
+ use crate::vec::Vec;
+ 
+ pub mod fs;
++pub mod note;
++pub mod process;
+ 
+ use fs::OpenOptionsExt;
+ 
+@@ -285,15 +298,19 @@ pub fn unmount(name: Option<&Path>, old: &Path) -> io::Result<()> {
+ /// answer — a version negotiated if the conversation has none, then an
+ /// attach — so it blocks until the server replies, and it fails in the
+ /// server's words.  What is mounted leaves by [`unmount`] with no name.
++///
++/// `aname` travels as bytes: a file server's attach name is the server's
++/// own word, and an rc or a mount argument that is not UTF-8 reaches the
++/// kernel unchanged (a string literal still does).
+ #[stable(feature = "r9_ext", since = "1.95.0")]
+ pub fn mount(
+     fd: BorrowedFd<'_>,
+     afd: Option<BorrowedFd<'_>>,
+     old: &Path,
+     flags: MountFlags,
+-    aname: &str,
++    aname: impl AsRef<[u8]>,
+ ) -> io::Result<()> {
+-    let aname = terminated(aname.as_bytes())?;
++    let aname = terminated(aname.as_ref())?;
+     named(old, &|old| {
+         cvt(raw::mount(
+             fd.as_raw_fd() as usize,
+@@ -447,6 +464,19 @@ pub fn wait() -> io::Result<Option<WaitMsg>> {
+     }
+ }
+ 
++/// `exits(2)`: the calling process ends with `message` as its status — the
++/// donor's `exits`, which a Plan 9 tool speaks its failures with.
++///
++/// The status is the message itself: `await(2)` hands the parent the same
++/// bytes (cut by the kernel at `ERRMAX − 1`), where [`std::process::exit`]
++/// spells a code into one.  A message that is no code is exactly what
++/// [`ExitCode`](crate::process::ExitCode) cannot say.  No buffer of the
++/// std's is flushed — the caller flushes what it wrote first.
++#[stable(feature = "r9_ext", since = "1.95.0")]
++pub fn exit(message: &[u8]) -> ! {
++    crate::sys::os::exit_with_message(message)
++}
++
+ /// A name that is not a path as the kernel takes it: its bytes and a NUL,
+ /// with none inside — refused as a path's NUL is, in the same words.
+ fn terminated(name: &[u8]) -> io::Result<Vec<u8>> {
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/os/r9/note.rs b/sys/src/libstd_r9/overlay/files/std/src/os/r9/note.rs
+new file mode 100644
+index 00000000..23cd11e8
+--- /dev/null
++++ b/sys/src/libstd_r9/overlay/files/std/src/os/r9/note.rs
+@@ -0,0 +1,94 @@
++//! A process's note handler: `notify(2)` and `noted(2)` as one seam (plan
++//! 11-01).
++//!
++//! Plan 9's notes are the system's signals: the kernel posts a text to a
++//! process, and the process's one handler answers it — the code the note
++//! found goes on (`NCONT`), or the note takes its default action, which
++//! ends the process with the note as its exit message (`NDFLT`).
++//! [`on_note`] installs the handler, once for the process: the first
++//! handler installed is the one the process has, and there is no
++//! uninstall — the std's own wake note must always find a handler.
++//!
++//! The handler runs on the interrupted thread's stack, with the note
++//! already popped, and the seam answers the kernel when it returns.  It
++//! must not take a `std` lock, allocate, call `noted` or write: what it
++//! does is a few atomic stores, and the program's own loop reads them.  The
++//! seam itself never prints; a tool that needs a line (rc's unknown-note
++//! diagnostic) records the note in atomics and prints it in its loop.
++//!
++//! The std's own wake note (`r9std: wake`) is answered `NCONT` before the
++//! handler is consulted: a timed park is never the handler's business.
++//!
++//! The handler is read from an `OnceLock` — a lock-free atomic load — and
++//! the floor (`raw`) holds only the thunk below, a function of one fixed
++//! type.  That is how a note handler stays free of locks and of any
++//! allocation while remaining a safe call from the interrupted thread.
++//!
++//! Under `std::os::r9`, one of the overlay's signature directories, for
++//! its parent's sake (`fork`'s `unsafe fn`): this file declares none, and
++//! says both attributes — the directory's, and the `forbid` every other
++//! file of the overlay says.
++
++#![stable(feature = "r9_ext", since = "1.95.0")]
++#![forbid(unsafe_code)]
++#![deny(unsafe_op_in_unsafe_fn)]
++
++use crate::sync::OnceLock;
++use crate::sys::{cvt, raw};
++
++/// What a note handler answers `noted(2)` with.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[stable(feature = "r9_ext", since = "1.95.0")]
++pub enum Action {
++    /// `NCONT`: resume the interrupted code where the note found it.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    Continue,
++    /// `NDFLT`: the note's default action — the process ends with it.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    Default,
++}
++
++/// The process's handler: written by `on_note` before the floor is told,
++/// read by the thunk.  An `OnceLock`'s read is one atomic load — no lock
++/// is taken on the interrupted thread.
++static HANDLER: OnceLock<fn(note: &[u8]) -> Action> = OnceLock::new();
++
++/// The floor's handler: the action code `noted(2)` takes.  The floor
++/// stores this function's address; the installed handler is its one
++/// question.
++fn thunk(note: &[u8]) -> usize {
++    match HANDLER.get() {
++        Some(handler) => match handler(note) {
++            Action::Continue => raw::NCONT,
++            Action::Default => raw::NDFLT,
++        },
++        None => raw::NDFLT,
++    }
++}
++
++/// Installs the process's one note handler: the function the kernel's
++/// notes are handed to.
++///
++/// The std's wake note is answered `NCONT` before `handler` is consulted.
++/// Install-only: the first handler installed is the process's, a later
++/// call is a no-op, and there is no uninstall (a wake note still on its
++/// way must find one).  The call takes the kernel's `notify(2)`, so a
++/// process that never parks still has its handler installed, and it
++/// fails only when the kernel refuses the handler.
++///
++/// [`Action::Continue`] resumes the interrupted code where the note found
++/// it; [`Action::Default`] ends the process with the note as its message.
++/// What the handler may do is the module's rule: atomics, and nothing that
++/// could take a lock, allocate, or write.
++#[stable(feature = "r9_ext", since = "1.95.0")]
++pub fn on_note(handler: fn(note: &[u8]) -> Action) -> crate::io::Result<()> {
++    // The handler first, the floor's thunk after: a note that arrives
++    // between the two finds the new handler through the thunk.
++    let _ = HANDLER.set(handler);
++    raw::set_note_handler(thunk);
++    if raw::notify() {
++        return Ok(());
++    }
++    // The kernel's reason, interned where the failed call left it.
++    Err(cvt(-1).unwrap_err())
++}
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/os/r9/process.rs b/sys/src/libstd_r9/overlay/files/std/src/os/r9/process.rs
+new file mode 100644
+index 00000000..4c9e512e
+--- /dev/null
++++ b/sys/src/libstd_r9/overlay/files/std/src/os/r9/process.rs
+@@ -0,0 +1,47 @@
++//! `std::process`'s r9 addition: `exec(2)` in the calling process (plan
++//! 11-01), the donor's `exec` where a unix program has
++//! `std::os::unix::process::CommandExt::exec`.
++//!
++//! A `Command` built here is not spawned: `exec` replaces this process's
++//! image with the command's program and returns only on failure, with the
++//! kernel's reason.  What the command carries is what is applied — the
++//! streams the caller set, its directory, its environment changes — and
++//! nothing else: the descriptors at 3 and above stay, as a shell's
++//! redirections and its `/fd/N` names need, and the note group is this
++//! process's still.  That is the difference from `Command::spawn`, whose
++//! child closes every descriptor and forks in a note group of its own.
++//!
++//! Under `std::os::r9`, one of the overlay's signature directories, for
++//! its parent's sake (`fork`'s `unsafe fn`): this file declares none, and
++//! says both attributes — the directory's, and the `forbid` every other
++//! file of the overlay says.
++
++#![stable(feature = "r9_ext", since = "1.95.0")]
++#![forbid(unsafe_code)]
++#![deny(unsafe_op_in_unsafe_fn)]
++
++use crate::io;
++use crate::process::Command;
++use crate::sys::AsInnerMut;
++
++/// Plan 9's additions to [`Command`](crate::process::Command).
++#[stable(feature = "r9_ext", since = "1.95.0")]
++pub trait CommandExt {
++    /// Replaces the current process with the command's program, run with
++    /// its arguments.
++    ///
++    /// Returns only on failure: the kernel's reason — a program that is
++    /// not there, not executable, or refused — and this image intact.  The
++    /// caller's descriptor table is its own: a descriptor at 3 or above is
++    /// not closed, and the note group is unchanged, so a shell's
++    /// redirections and its children's notes survive the exec.
++    #[stable(feature = "r9_ext", since = "1.95.0")]
++    fn exec(&mut self) -> io::Error;
++}
++
++#[stable(feature = "r9_ext", since = "1.95.0")]
++impl CommandExt for Command {
++    fn exec(&mut self) -> io::Error {
++        self.as_inner_mut().exec()
++    }
++}
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/fs/r9.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/fs/r9.rs
+index 4bfaeceb..9446f5ec 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/fs/r9.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/fs/r9.rs
+@@ -26,7 +26,7 @@
+ 
+ #![forbid(unsafe_code)]
+ 
+-use crate::ffi::OsString;
++use crate::ffi::{OsStr, OsString};
+ use crate::fmt;
+ use crate::fs::TryLockError;
+ use crate::hash::Hash;
+@@ -59,6 +59,11 @@ pub use unsupported_fs::{FileTimes, link, readlink, symlink};
+ const FIXED: usize = 41;
+ 
+ /// Where the fixed part's fields sit.
++const TYPE: usize = 2;
++const DEV: usize = 4;
++const QID_TYPE: usize = 8;
++const QID_VERS: usize = 9;
++const QID_PATH: usize = 13;
+ const MODE: usize = 21;
+ const ATIME: usize = 25;
+ const MTIME: usize = 29;
+@@ -133,53 +138,146 @@ fn identity(p: &Path) -> Option<[u8; 17]> {
+         let mut buf = [0u8; STAT_MAX];
+         let n = cvt(raw::stat(name, &mut buf))?;
+         let mut id = [0u8; 17];
+-        id.copy_from_slice(&record(&buf[..n])?.0[4..21]);
++        id.copy_from_slice(&record(&buf[..n])?.fixed[4..21]);
+         Ok(id)
+     })
+     .ok()
+ }
+ 
+-/// A stat(5) record starting at `b`'s first byte: its fixed part, its name
+-/// and the record's whole length; `InvalidData` when what is there is not
+-/// one whole record — too short for the fixed part, a size that ends
+-/// before the fixed part or past the buffer, a name that runs past the end.
+-fn record(b: &[u8]) -> io::Result<(&[u8; FIXED], &[u8], usize)> {
+-    const NOT_ONE: io::Error =
+-        io::const_error!(io::ErrorKind::InvalidData, "not one whole stat record");
++/// A stat(5) record that is not one: too short for the fixed part, a size
++/// that ends before the fixed part or past the buffer, or a name or owner
++/// that runs past the record's end.
++const NOT_ONE_RECORD: io::Error =
++    io::const_error!(io::ErrorKind::InvalidData, "not one whole stat record");
++
++/// One whole stat(5) record at `b`'s start: its fixed part, its name, its
++/// owners (uid, gid and muid, in the record's order) and its whole length.
++struct Record<'a> {
++    fixed: &'a [u8; FIXED],
++    name: &'a [u8],
++    owners: [&'a [u8]; 3],
++    /// The size word and what it counts: where the next record starts.
++    whole: usize,
++}
++
++/// The length-prefixed string at `at` within the record that ends at
++/// `whole`; `InvalidData` when its length word or its bytes run past it.
++fn field<'a>(b: &'a [u8], at: &mut usize, whole: usize) -> io::Result<&'a [u8]> {
++    if *at + 2 > whole {
++        return Err(NOT_ONE_RECORD);
++    }
++    let start = *at + 2;
++    let end = start + u16_at(b, *at) as usize;
++    if end > whole {
++        return Err(NOT_ONE_RECORD);
++    }
++    *at = end;
++    Ok(&b[start..end])
++}
++
++/// A stat(5) record starting at `b`'s first byte, decoded as one whole
++/// record (`Record`); `InvalidData` when what is there is not one.
++fn record(b: &[u8]) -> io::Result<Record<'_>> {
+     if b.len() < FIXED {
+-        return Err(NOT_ONE);
++        return Err(NOT_ONE_RECORD);
+     }
+     let whole = 2 + u16_at(b, 0) as usize;
+     if whole < FIXED || whole > b.len() {
+-        return Err(NOT_ONE);
+-    }
+-    let name = FIXED + 2;
+-    let name_len = u16_at(b, FIXED) as usize;
+-    if name + name_len > whole {
+-        return Err(NOT_ONE);
++        return Err(NOT_ONE_RECORD);
+     }
+-    Ok((b[..FIXED].try_into().unwrap(), &b[name..name + name_len], whole))
++    let mut at = FIXED;
++    let name = field(b, &mut at, whole)?;
++    let uid = field(b, &mut at, whole)?;
++    let gid = field(b, &mut at, whole)?;
++    let muid = field(b, &mut at, whole)?;
++    Ok(Record { fixed: b[..FIXED].try_into().unwrap(), name, owners: [uid, gid, muid], whole })
+ }
+ 
+-/// What a file is, as the fixed part of its stat(5) record: kept as it
+-/// came, so that every field of it stays reachable.
+-#[derive(Clone, Copy, PartialEq, Eq)]
++/// What a file is, as its stat(5) record: the fixed part kept as it came,
++/// so that every field of it stays reachable, and the owners the record's
++/// variable tail holds.
++#[derive(Clone, PartialEq, Eq)]
+ pub struct FileAttr {
+     stat: [u8; FIXED],
++    uid: OsString,
++    gid: OsString,
++    muid: OsString,
+ }
+ 
+ impl FileAttr {
+     /// The record at `b`'s start, which must be one whole record.
+     fn of(b: &[u8]) -> io::Result<FileAttr> {
+-        Ok(FileAttr { stat: *record(b)?.0 })
++        let record = record(b)?;
++        let [uid, gid, muid] = record.owners;
++        Ok(FileAttr {
++            stat: *record.fixed,
++            uid: os_string(uid),
++            gid: os_string(gid),
++            muid: os_string(muid),
++        })
+     }
+ 
+     fn u32_at(&self, at: usize) -> u32 {
+         u32::from_le_bytes(self.stat[at..at + 4].try_into().unwrap())
+     }
+ 
++    fn u64_at(&self, at: usize) -> u64 {
++        u64::from_le_bytes(self.stat[at..at + 8].try_into().unwrap())
++    }
++
++    /// The record's `type`: the server's word for the file, "for kernel
++    /// use" (stat(5)) — the kernel's own devices say zero.
++    pub(crate) fn type_(&self) -> u16 {
++        u16_at(&self.stat, TYPE)
++    }
++
++    /// The record's `dev`: the device the file lives on.
++    pub(crate) fn dev(&self) -> u32 {
++        self.u32_at(DEV)
++    }
++
++    /// The record's qid as (type, version, path).
++    pub(crate) fn qid(&self) -> (u8, u32, u64) {
++        (self.stat[QID_TYPE], self.u32_at(QID_VERS), self.u64_at(QID_PATH))
++    }
++
++    /// The record's mode word, the flags above the permission bits included.
++    pub(crate) fn mode(&self) -> u32 {
++        self.u32_at(MODE)
++    }
++
++    /// The record's `length`: the file's size in bytes.
++    pub(crate) fn length(&self) -> u64 {
++        self.u64_at(LENGTH)
++    }
++
++    /// The record's `atime`, in seconds since the epoch.
++    pub(crate) fn atime(&self) -> u32 {
++        self.u32_at(ATIME)
++    }
++
++    /// The record's `mtime`, in seconds since the epoch.
++    pub(crate) fn mtime(&self) -> u32 {
++        self.u32_at(MTIME)
++    }
++
++    /// The record's owner.
++    pub(crate) fn uid(&self) -> &OsStr {
++        self.uid.as_os_str()
++    }
++
++    /// The record's group.
++    pub(crate) fn gid(&self) -> &OsStr {
++        self.gid.as_os_str()
++    }
++
++    /// The record's last writer, which a server without one leaves its uid.
++    pub(crate) fn muid(&self) -> &OsStr {
++        self.muid.as_os_str()
++    }
++
+     pub fn size(&self) -> u64 {
+-        u64::from_le_bytes(self.stat[LENGTH..FIXED].try_into().unwrap())
++        self.length()
+     }
+ 
+     pub fn perm(&self) -> FilePermissions {
+@@ -353,15 +451,24 @@ impl Iterator for ReadDir {
+             }
+             match record(&self.buf[self.pos..self.end]) {
+                 // The directory's own entry, and its parent's, are not entries.
+-                Ok((stat, name, whole)) if name == &b"."[..] || name == &b".."[..] => {
+-                    self.pos += whole;
+-                    self.at += whole as u64;
++                Ok(record) if record.name == &b"."[..] || record.name == &b".."[..] => {
++                    self.pos += record.whole;
++                    self.at += record.whole as u64;
+                 }
+-                Ok((stat, name, whole)) => {
+-                    let path = self.root.join(os_string(name));
+-                    self.pos += whole;
+-                    self.at += whole as u64;
+-                    return Some(Ok(DirEntry { path, stat: FileAttr { stat: *stat } }));
++                Ok(record) => {
++                    // The record the listing already holds is the entry's
++                    // metadata: its owners are read from it, no second stat.
++                    let stat = match FileAttr::of(&self.buf[self.pos..self.end]) {
++                        Ok(stat) => stat,
++                        Err(err) => {
++                            self.done = true;
++                            return Some(Err(err));
++                        }
++                    };
++                    let path = self.root.join(os_string(record.name));
++                    self.pos += record.whole;
++                    self.at += record.whole as u64;
++                    return Some(Ok(DirEntry { path, stat }));
+                 }
+                 Err(err) => {
+                     self.done = true;
+@@ -393,9 +500,10 @@ impl DirEntry {
+         self.path.file_name().unwrap_or_default().to_os_string()
+     }
+ 
+-    /// The entry's record, read with the directory: no second call.
++    /// The entry's record, read with the directory: no second call, its
++    /// owners among what it holds.
+     pub fn metadata(&self) -> io::Result<FileAttr> {
+-        Ok(self.stat)
++        Ok(self.stat.clone())
+     }
+ 
+     pub fn file_type(&self) -> io::Result<FileType> {
+@@ -822,7 +930,8 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+     named(old, &|old| {
+         let mut buf = [0u8; STAT_MAX];
+         let n = cvt(raw::stat(old, &mut buf))?;
+-        let (_, was, whole) = record(&buf[..n])?;
++        let record = record(&buf[..n])?;
++        let (was, whole) = (record.name, record.whole);
+         let mut edited = Vec::with_capacity(whole - was.len() + last.len());
+         edited.extend_from_slice(&buf[..FIXED]);
+         edited.extend_from_slice(&(last.len() as u16).to_le_bytes());
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs
+index 7212cc81..5ed9eda3 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/os.rs
+@@ -112,6 +112,19 @@ pub fn exit(code: i32) -> ! {
+     raw::exits(&buf[i..])
+ }
+ 
++/// `exits(2)` with the caller's message as the process's status (plan
++/// 11-01): `exit`'s first half — the family's threads end, the program's
++/// descriptors close — and then the message, with no code spelled into it.
++/// What a tool whose status is its own words (the donor's `exits`) calls;
++/// it flushes no std buffer, and cannot: `cleanup()` is empty and the
++/// streams are line-buffered, so the caller flushes first.
++pub fn exit_with_message(message: &[u8]) -> ! {
++    if end() {
++        release();
++    }
++    raw::exits(message)
++}
++
+ // The exit's first half (plan 09-13, STD-07): the family's threads.  The
+ // pids are `family`'s; what is asked of the kernel about one is here.
+ 
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/raw.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/raw.rs
+index e14f8f02..fc7d4c1f 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/raw.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/pal/r9/raw.rs
+@@ -41,6 +41,8 @@
+ 
+ #![allow(dead_code)]
+ 
++use core::sync::atomic::{AtomicUsize, Ordering};
++
+ /// Syscall numbers (Harvey sys/src/libc/9syscall/sys.h), as r9's
+ /// `DISPATCH` table indexes them.
+ mod nr {
+@@ -699,13 +701,44 @@ pub fn rendezvous(tag: usize, value: usize) -> usize {
+     unsafe { sys2(nr::RENDEZVOUS, tag, value) as usize }
+ }
+ 
+-// Notes: the sync backend's timed park is woken by a note (plan 09-09).
++// Notes: the sync backend's timed park is woken by a note (plan 09-09),
++// and a program installs its own handler through the same seam (plan
++// 11-01, `os::r9::note::on_note`).
++
++/// The program's note handler, as a fn pointer (0: none): the one
++/// `set_note_handler` stores, read by `note_taken`.  A fn pointer has no
++/// captures and no state, so it is a word.
++static USER_NOTE: AtomicUsize = AtomicUsize::new(0);
++
++/// Installs the program's note handler: a function that answers the
++/// `noted(2)` action — `NCONT` to go on, `NDFLT` for the note's default.
++/// The one `note_taken` asks after the std's own wake note; a second call
++/// replaces the first, and there is no uninstall (a wake note still on its
++/// way must find a handler).
++pub fn set_note_handler(handler: fn(&[u8]) -> usize) {
++    USER_NOTE.store(handler as usize, Ordering::Release);
++}
++
++/// The installed handler's answer for `note`, or the note's default action
++/// when none is installed.
++fn user_action(note: &[u8]) -> usize {
++    let handler = USER_NOTE.load(Ordering::Acquire);
++    if handler == 0 {
++        return NDFLT;
++    }
++    // SAFETY: the only store of this word is `set_note_handler`'s, and the
++    // value it stores is a fn pointer of exactly this type (a `fn` has no
++    // captures and no state); a fn pointer of this program's text is
++    // valid for the program's life, and the word is never cleared.
++    let handler: fn(&[u8]) -> usize = unsafe { core::mem::transmute(handler) };
++    handler(note)
++}
+ 
+ /// `notify(2)`: this process's notes are handed to `note_handler`, the
+-/// floor's one — the sync backend's own wake note is answered "go on", and
+-/// every other note gets its default action, as it would with no handler.
+-/// A handler is never taken back: a wake note still on its way must find
+-/// one.  Whether the kernel took it.
++/// floor's one — the sync backend's own wake note is answered "go on", the
++/// installed handler's answer is taken for every other (its default action
++/// when none is), and a handler is never taken back: a wake note still on
++/// its way must find one.  Whether the kernel took it.
+ pub fn notify() -> bool {
+     // SAFETY: NOTIFY takes one argument, the handler's address — a
+     // function of this program's text, which is what the kernel asks.
+@@ -773,16 +806,17 @@ unsafe extern "C" fn note_handler() -> ! {
+ }
+ 
+ /// What the handler does with a note: the sync backend's wake note is
+-/// answered `NCONT` — the code the note found goes on, and nothing else
+-/// happens — and any other note is given `NDFLT`, the process's default,
+-/// which ends it with the note's message.
++/// answered `NCONT` before anything else is asked — the code the note
++/// found goes on, and nothing else happens — and any other note is the
++/// installed handler's (its default action when none is), which ends the
++/// process with the note's message when the answer is `NDFLT`.
+ extern "C" fn note_taken(note: *const u8) -> ! {
+     // SAFETY: the kernel wrote the note at this address before it entered
+     // the handler — `ERRMAX` bytes, ending in a NUL (`deliver_notes`).
+     let bytes = unsafe { core::slice::from_raw_parts(note, ERRMAX) };
+     let end = bytes.iter().position(|&b| b == 0).unwrap_or(ERRMAX);
+-    let ours = &bytes[..end] == WAKE_NOTE;
+-    if noted(if ours { NCONT } else { NDFLT }) != 0 {
++    let action = if &bytes[..end] == WAKE_NOTE { NCONT } else { user_action(&bytes[..end]) };
++    if noted(action) != 0 {
+         // NOTED refused (the kernel's "not notified": the handler called
+         // from nowhere it knows).  The frame has no return, so this is
+         // the only way on.
+diff --git a/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs b/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
+index ac13802e..ada47eb8 100644
+--- a/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
++++ b/sys/src/libstd_r9/overlay/files/std/src/sys/process/r9.rs
+@@ -308,6 +308,75 @@ impl Command {
+         ))
+     }
+ 
++    /// `exec(2)` in this process (plan 11-01, D-03): the program and its
++    /// arguments replace this image, and the call returns only on failure,
++    /// with the kernel's reason.
++    ///
++    /// Only what the caller set is applied: the streams it named are dup'd
++    /// onto 0, 1 and 2, and its directory and environment changes are made
++    /// — `child_side` first, so a bad name or argument is refused before
++    /// any of them.  Nothing else: no descriptor at 3 or above is closed (a
++    /// shell's redirections and its `/fd/N` names are the caller's), the
++    /// note group is untouched, and there is no status pipe — `spawn`'s
++    /// `in_child` is not this call's, its sweep and its report being the
++    /// two behaviours a shell cannot have.
++    pub fn exec(&mut self) -> io::Error {
++        let _env = env::env_read_lock();
++        let mut side = match self.child_side() {
++            Ok(side) => side,
++            Err(err) => return err,
++        };
++        // The streams the caller set; a source below 3 is copied up first,
++        // and the copies and pipe ends live until the dups are made.
++        let mut kept = Kept::default();
++        let streams = [self.stdin.as_ref(), self.stdout.as_ref(), self.stderr.as_ref()];
++        for (target, stream) in streams.into_iter().enumerate() {
++            let Some(stream) = stream else { continue };
++            match to_child_stdio(stream, target == 0, &mut kept) {
++                Ok((source, _ours)) => side.stdio[target] = source,
++                Err(err) => return err,
++            }
++        }
++        for (target, source) in side.stdio.iter().enumerate() {
++            if let Some(source) = source {
++                if raw::dup(*source, target as i32) == -1 {
++                    return last_error_io();
++                }
++            }
++        }
++        drop(kept);
++        if let Some(cwd) = &side.cwd {
++            if raw::chdir(cwd) == -1 {
++                return last_error_io();
++            }
++        }
++        for path in &side.removes {
++            // A variable that is not there is gone already, as in the child.
++            if raw::remove(path) == -1 && !last_error(b"exist") {
++                return last_error_io();
++            }
++        }
++        for (path, value) in &side.sets {
++            let fd = raw::create(path, raw::OWRITE, 0o664);
++            if fd == -1 {
++                return last_error_io();
++            }
++            let fd = fd as usize;
++            let error = match write_all(fd, value) {
++                Ok(()) => None,
++                Err(()) => Some(last_error_io()),
++            };
++            let _ = raw::close(fd);
++            if let Some(err) = error {
++                return err;
++            }
++        }
++        if !side.image.exec() {
++            return last_error_io();
++        }
++        unreachable!("an exec that took the image returned to its caller")
++    }
++
+     /// Everything the child will do before its exec, as the kernel takes
+     /// it: the fork copies it with the address space, and the child reads
+     /// it at the addresses it has now.  Whatever is wrong with the request
+@@ -499,6 +568,12 @@ impl ChildSide {
+     }
+ }
+ 
++/// The kernel's last error as an `io::Error`, interned where the failing
++/// call left it: `cvt` of the -1 the call answered, made after the fact.
++fn last_error_io() -> io::Error {
++    cvt(-1).unwrap_err()
++}
++
+ /// Whether the last error holds `part`: the child's one question of an
+ /// error, asked without a heap.
+ fn last_error(part: &[u8]) -> bool {
+diff --git a/sys/src/libstd_r9/tests/stdsuite/os_r9.rs b/sys/src/libstd_r9/tests/stdsuite/os_r9.rs
+index 1ca2c818..638db2e2 100644
+--- a/sys/src/libstd_r9/tests/stdsuite/os_r9.rs
++++ b/sys/src/libstd_r9/tests/stdsuite/os_r9.rs
+@@ -6,9 +6,12 @@
+ use std::fs::{self, OpenOptions};
+ use std::io::{self, Read, Write};
+ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+-use std::os::r9::fs::{OpenOptionsExt, PermissionsExt};
++use std::os::r9::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
++use std::os::r9::note::{self, Action};
+ use std::os::r9::{self, MountFlags, Rfork};
+ use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::time::Duration;
+ 
+ use crate::support;
+ 
+@@ -92,6 +95,217 @@ fn a_file_s_mode_is_asked_through_open_options_and_read_back() {
+     assert_eq!(asked & 0o777, 0o600, "a file asked 0600 has mode {asked:o}");
+ }
+ 
++/// `MetadataExt` answers the stat(5) record's fixed fields from one
++/// `Metadata` — the device, the qid, the mode word, the times and the
++/// length — and `/dev/cons`'s record as its server writes it: the type
++/// word 0 and the muid its uid ("glenda").
++#[test]
++fn metadata_ext_answers_the_record_s_fixed_fields() {
++    let cons = fs::metadata("/dev/cons").unwrap();
++    assert_eq!(cons.type_(), 0, "the device's type word");
++    assert_eq!(cons.muid(), cons.uid(), "the device's muid is its uid");
++    assert_ne!(cons.dev(), 0, "the device's number");
++    assert!(!cons.uid().is_empty() && !cons.gid().is_empty(), "the device's owners");
++    let staged = fs::metadata("/lib/namespace").unwrap();
++    assert!(staged.length() > 0, "a staged file of no bytes");
++    assert_eq!(staged.mode() & 0o777, 0o644, "the manifest's mode, as the record has it");
++    assert_ne!(staged.qid().path, 0, "a staged file of no qid path");
++    // The root tree's own device number is 0 (`port/src/dat.rs`:
++    // DEV_ROOT); what the record says is the device the file shares with
++    // its directory.
++    assert_eq!(staged.dev(), fs::metadata("/lib").unwrap().dev(), "a staged file's device");
++    assert!(
++        !staged.uid().is_empty() && !staged.gid().is_empty() && !staged.muid().is_empty(),
++        "a staged file's owners"
++    );
++}
++
++/// A file made in the gate's ramfs answers its own record: the length it
++/// was written, the mode it was created with, both times past zero, the
++/// qid path its server gave it, its owners — and the device its server
++/// said, the same one twice.
++#[test]
++fn metadata_ext_answers_a_ramfs_file_s_record() {
++    let scratch = support::scratch("metadata");
++    let file = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(scratch.join("five"))
++        .unwrap();
++    (&file).write_all(b"12345").unwrap();
++    drop(file);
++    assert_eq!(fs::read(scratch.join("five")).unwrap(), b"12345");
++    let meta = fs::metadata(scratch.join("five")).unwrap();
++    assert_eq!(meta.length(), 5, "the file's bytes");
++    assert_eq!(meta.mode() & 0o777, 0o600, "the mode asked of the create");
++    assert!(meta.atime() > 0 && meta.mtime() > 0, "the file's times: {}/{})", meta.atime(), meta.mtime());
++    assert_ne!(meta.qid().path, 0, "the server's qid path");
++    assert!(
++        !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
++        "the file's owners"
++    );
++    let again = fs::metadata(scratch.join("five")).unwrap();
++    assert_eq!(meta.dev(), again.dev(), "the device the server said, twice");
++    println!("a ramfs file's dev is {}", meta.dev());
++}
++
++/// A directory entry answers its record's owners with no second stat: the
++/// name comes from the listing's own record, and its metadata — owners
++/// included — from that same record.
++#[test]
++fn a_directory_entry_answers_its_name_and_its_owners_in_one_pass() {
++    let mut found = None;
++    for entry in fs::read_dir("/lib").unwrap() {
++        let entry = entry.unwrap();
++        if entry.file_name() == "namespace" {
++            found = Some(entry);
++            break;
++        }
++    }
++    let entry = found.expect("/lib's namespace entry");
++    let meta = entry.metadata().unwrap();
++    assert!(meta.length() > 0, "the entry's record of no bytes");
++    assert!(
++        !meta.uid().is_empty() && !meta.gid().is_empty() && !meta.muid().is_empty(),
++        "the entry's owners"
++    );
++    assert_eq!(meta.mode() & 0o777, 0o644);
++}
++
++/// A stat(5) record as a file server writes it: the fixed part, then the
++/// name, the uid, the gid and the muid, each `len[2]` and its bytes.  The
++/// muid's length is the caller's claim, whatever the record holds after
++/// its length — so a record can be built that is not one.
++fn stat_record(name: &[u8], uid: &[u8], gid: &[u8], muid_hold: &[u8], muid_claim: u16) -> Vec<u8> {
++    let mut tail = Vec::new();
++    for (bytes, len) in [
++        (name, name.len() as u16),
++        (uid, uid.len() as u16),
++        (gid, gid.len() as u16),
++        (muid_hold, muid_claim),
++    ] {
++        tail.extend_from_slice(&len.to_le_bytes());
++        tail.extend_from_slice(bytes);
++    }
++    let mut record = vec![0u8; 41];
++    record[..2].copy_from_slice(&((39 + tail.len()) as u16).to_le_bytes());
++    record[21..25].copy_from_slice(&0o666u32.to_le_bytes());
++    record.extend_from_slice(&tail);
++    record
++}
++
++/// A 9P conversation that answers every stat with `record` as it stands:
++/// version (the client's offer, "9P2000"), attach, walk (no qid for a
++/// clone), open, clunk — and the stat the test is about.
++fn stat_with_a_hand_built_record(conn: &mut fs::File, record: Vec<u8>) {
++    fn frame(out: &mut Vec<u8>, kind: u8, tag: [u8; 2], body: &[u8]) {
++        let size = (7 + body.len()) as u32;
++        out.extend_from_slice(&size.to_le_bytes());
++        out.push(kind);
++        out.extend_from_slice(&tag);
++        out.extend_from_slice(body);
++    }
++    fn string(out: &mut Vec<u8>, bytes: &[u8]) {
++        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
++        out.extend_from_slice(bytes);
++    }
++    // A directory's qid (`QTDIR`), so the mount point and the tree agree.
++    const QID: [u8; 13] = [0x80, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
++    loop {
++        let mut size = [0u8; 4];
++        if conn.read_exact(&mut size).is_err() {
++            return;
++        }
++        let size = u32::from_le_bytes(size) as usize;
++        if size < 7 {
++            return;
++        }
++        let mut message = vec![0u8; size - 4];
++        if conn.read_exact(&mut message).is_err() {
++            return;
++        }
++        let (kind, tag) = (message[0], [message[1], message[2]]);
++        let body = &message[3..];
++        let mut reply = Vec::new();
++        match kind {
++            100 => {
++                // Tversion: the client's msize and version, answered as they are.
++                let mut answer = body[..4].to_vec();
++                string(&mut answer, b"9P2000");
++                frame(&mut reply, 101, tag, &answer);
++            }
++            104 => frame(&mut reply, 105, tag, &QID),
++            110 => {
++                // Twalk: nwname at the body's ninth byte, its qid a clone has none.
++                let names = u16::from_le_bytes([body[8], body[9]]);
++                let mut answer = Vec::new();
++                if names > 0 {
++                    answer.extend_from_slice(&1u16.to_le_bytes());
++                    answer.extend_from_slice(&QID);
++                } else {
++                    answer.extend_from_slice(&0u16.to_le_bytes());
++                }
++                frame(&mut reply, 111, tag, &answer);
++            }
++            112 => {
++                let mut answer = QID.to_vec();
++                answer.extend_from_slice(&0u32.to_le_bytes());
++                frame(&mut reply, 113, tag, &answer);
++            }
++            124 => {
++                let mut answer = (record.len() as u16).to_le_bytes().to_vec();
++                answer.extend_from_slice(&record);
++                frame(&mut reply, 125, tag, &answer);
++            }
++            120 => frame(&mut reply, 121, tag, &[]),
++            _ => {
++                let mut answer = Vec::new();
++                string(&mut answer, b"the test's server answers no such message");
++                frame(&mut reply, 107, tag, &answer);
++            }
++        }
++        if conn.write_all(&reply).is_err() {
++            return;
++        }
++    }
++}
++
++/// A stat of `point` through a server that answers `record`: the error the
++/// std made of it.
++fn stat_through(point: &std::path::Path, record: Vec<u8>) -> io::Error {
++    let (server_end, speaker) = io::pipe().unwrap();
++    let mut conn = fs::File::from(OwnedFd::from(server_end));
++    let name = format!("stdsuite-badstat-{}", std::process::id());
++    let service = r9::post_service(&name, speaker.as_fd()).unwrap();
++    let server = std::thread::spawn(move || stat_with_a_hand_built_record(&mut conn, record));
++    r9::mount(speaker.as_fd(), None, point, MountFlags::MREPL, "").unwrap();
++    let err = fs::metadata(point).expect_err("a record that is not one was taken");
++    r9::unmount(None, point).unwrap();
++    drop(speaker);
++    drop(service);
++    server.join().unwrap();
++    err
++}
++
++/// A record that is not one is `InvalidData` — the std's own bounds, never
++/// a slice past the record, never a short read: the kernel passes a
++/// server's bytes through (its check is the two size prefixes), and the
++/// std refuses a tail that runs past the record and a record that does
++/// not hold its fixed part.
++#[test]
++fn a_stat_record_that_is_not_one_is_invalid_data() {
++    let scratch = support::scratch("badstat");
++    let overlong = stat_record(b"x", b"u", b"g", b"", 0xffff);
++    let err = stat_through(scratch.path(), overlong);
++    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "an overlong owner tail: {err}");
++    assert!(err.to_string().contains("not one whole stat record"), "{err}");
++    let mut short = vec![0u8; 40];
++    short[..2].copy_from_slice(&38u16.to_le_bytes());
++    let err = stat_through(scratch.path(), short);
++    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "a record short of its fixed part: {err}");
++}
++
+ /// A file opened remove-on-close goes with its dup's last close — a file
+ /// of `/env`, as the service device's postings do.
+ #[test]
+@@ -220,6 +434,78 @@ fn fork_gives_a_child_its_parent_waits_for() {
+     assert!(told.code() != Some(0));
+ }
+ 
++/// A note reaches the installed handler — the note's own text — and
++/// `Continue` answers `NCONT`: the interrupted code goes on, and the
++/// program is here to say the handler ran once.
++#[test]
++fn a_note_reaches_the_installed_handler_and_continue_goes_on() {
++    static SEEN: AtomicUsize = AtomicUsize::new(0);
++    static HEARD: AtomicBool = AtomicBool::new(false);
++    fn handle(note: &[u8]) -> Action {
++        SEEN.fetch_add(1, Ordering::SeqCst);
++        if note == b"interrupt" {
++            HEARD.store(true, Ordering::SeqCst);
++        }
++        Action::Continue
++    }
++    note::on_note(handle).unwrap();
++    let me = std::process::id();
++    let mut file = OpenOptions::new().write(true).open(format!("/proc/{me}/note")).unwrap();
++    file.write_all(b"interrupt").unwrap();
++    drop(file);
++    assert_eq!(SEEN.load(Ordering::SeqCst), 1, "the handler did not see the note");
++    assert!(HEARD.load(Ordering::SeqCst), "the handler was handed another text");
++}
++
++/// A handler that answers `Default` gives the note its `NDFLT`: a forked
++/// child writes the note to its own `/proc/PID/note` and ends with the
++/// note's text as the status its parent reads.
++#[test]
++fn a_default_handler_ends_the_process_with_the_note_as_its_message() {
++    // SAFETY: this process has the one thread; the child installs its
++    // handler, writes its own note and ends, touching nothing of the
++    // parent's.
++    let pid = unsafe {
++        r9::fork(|| {
++            fn ending(_: &[u8]) -> Action {
++                Action::Default
++            }
++            note::on_note(ending).unwrap();
++            let me = std::process::id();
++            let mut file =
++                OpenOptions::new().write(true).open(format!("/proc/{me}/note")).unwrap();
++            let _ = file.write_all(b"interrupt");
++            r9::exit(b"the note did not end it")
++        })
++    }
++    .unwrap();
++    let told = r9::wait().unwrap().expect("the child's record");
++    assert_eq!(told.pid(), pid);
++    assert_eq!(
++        told.message(),
++        b"interrupt",
++        "the child ended with {:?}",
++        String::from_utf8_lossy(told.message())
++    );
++}
++
++/// The std's wake note is answered `NCONT` before the handler is
++/// consulted: a timed park woken by its peer — a wake note across
++/// processes — survives a handler that would otherwise end it.
++#[test]
++fn a_timed_park_s_wake_note_is_answered_before_the_handler() {
++    fn ending(_: &[u8]) -> Action {
++        Action::Default
++    }
++    note::on_note(ending).unwrap();
++    let (tx, rx) = std::sync::mpsc::channel::<()>();
++    let receiver = std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(10)));
++    std::thread::sleep(Duration::from_millis(20));
++    tx.send(()).unwrap();
++    let got = receiver.join().expect("the receiver's thread survived its wake note");
++    assert!(got.is_ok(), "the receiver did not get the message: {got:?}");
++}
++
+ /// `wait` answers `None` when no child is left: a `Command`'s child is
+ /// awaited by the thread the std started for it, and is no child of this
+ /// call's.
+diff --git a/sys/src/libstd_r9/tests/stdsuite/process.rs b/sys/src/libstd_r9/tests/stdsuite/process.rs
+index b4adf852..552f8c99 100644
+--- a/sys/src/libstd_r9/tests/stdsuite/process.rs
++++ b/sys/src/libstd_r9/tests/stdsuite/process.rs
+@@ -3,7 +3,9 @@
+ //! fixtures here are this program again, each run by the test named in its
+ //! `ignore` through libtest's own way (`support::again`).
+ 
+-use std::io::{Read, Write};
++use std::io::{self, Read, Write};
++use std::os::fd::AsRawFd;
++use std::os::r9::{self, process::CommandExt};
+ use std::process::{Command, Stdio};
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -387,3 +389,127 @@ fn current_exe_is_the_name_the_exec_spelled_and_it_is_a_file() {
+     let exe = std::env::current_exe().unwrap();
+     assert!(exe.is_absolute() && exe.is_file(), "{}", exe.display());
+ }
++
++// --- the seams (plan 11-01): exit with a message, exec, a descriptor kept ---
++
++/// `os::r9::exit(&[u8])` is the donor's `exits`: the message is the
++/// process's status, and a parent's `wait` reads the same bytes back.
++#[test]
++fn a_message_exit_is_the_child_s_status() {
++    // SAFETY: this process has the one thread (libtest runs a test on its
++    // process's main thread, and nothing is spawned before the fork); the
++    // child exits at once and touches nothing of the parent's.
++    let pid = unsafe { r9::fork(|| r9::exit(b"11-01 status")) }.unwrap();
++    let told = r9::wait().unwrap().expect("the child's record");
++    assert_eq!(told.pid(), pid);
++    assert_eq!(told.message(), b"11-01 status", "the message was not the status");
++    assert_eq!(told.code(), None, "a message that is no code");
++}
++
++/// `CommandExt::exec` replaces the process with the program it names: the
++/// child is `/bin/echo`, its one argument on the stream the caller gave it,
++/// and its empty exit message is the code 0.
++#[test]
++fn exec_replaces_the_process_with_the_program_it_names() {
++    let (mut reader, writer) = io::pipe().unwrap();
++    let mut command = Command::new("/bin/echo");
++    command.arg("hi").stdout(writer);
++    // SAFETY: one thread; the child execs at once, and the command is
++    // built before the fork.
++    let _pid = unsafe {
++        r9::fork(move || {
++            let err = command.exec();
++            r9::exit(format!("exec: {err}").as_bytes())
++        })
++    }
++    .unwrap();
++    let mut said = String::new();
++    reader.read_to_string(&mut said).unwrap();
++    assert_eq!(said, "hi\n");
++    let told = r9::wait().unwrap().expect("the child's record");
++    assert_eq!(told.code(), Some(0), "{:?}", told.message());
++}
++
++/// A failed exec is the kernel's reason, and the process is still here to
++/// tell it: the root tree's walk has no `/no`, and says so.
++#[test]
++fn a_failed_exec_returns_the_kernel_s_reason_and_the_child_lives() {
++    let (mut reader, writer) = io::pipe().unwrap();
++    let mut command = Command::new("/no/such/program");
++    command.stdout(writer);
++    // SAFETY: one thread; the child writes and exits at once.
++    let _pid = unsafe {
++        r9::fork(move || {
++            let err = command.exec();
++            let mut out = io::stdout();
++            let _ = writeln!(out, "{err}");
++            let _ = out.flush();
++            r9::exit(b"exec refused")
++        })
++    }
++    .unwrap();
++    let mut said = String::new();
++    reader.read_to_string(&mut said).unwrap();
++    assert!(said.contains("name not found"), "a failed exec said {said:?}");
++    let told = r9::wait().unwrap().expect("the child's record");
++    assert_eq!(told.message(), b"exec refused", "the child did not outlive its exec");
++}
++
++/// `exec` closes no descriptor the caller opened at 3 or above — a shell's
++/// redirections and its `/fd/N` names are the caller's: the child execs
++/// `/bin/cat /fd/N` on the file the parent opened before the fork, and the
++/// parent reads the file's bytes through the pipe.
++#[test]
++fn exec_leaves_a_descriptor_at_three_or_above_open() {
++    let scratch = support::scratch("exec-fd");
++    let file = scratch.join("kept");
++    std::fs::write(&file, b"kept through the exec").unwrap();
++    let opened = std::fs::File::open(&file).unwrap();
++    let fd = opened.as_raw_fd();
++    assert!(fd >= 3, "the file's descriptor is {fd}");
++    let (mut reader, writer) = io::pipe().unwrap();
++    let mut command = Command::new("/bin/cat");
++    command.arg(format!("/fd/{fd}")).stdout(writer);
++    // SAFETY: one thread; the child execs at once, and the descriptor it
++    // names is one the fork copied into it.
++    let _pid = unsafe {
++        r9::fork(move || {
++            let err = command.exec();
++            r9::exit(format!("exec: {err}").as_bytes())
++        })
++    }
++    .unwrap();
++    let mut said = Vec::new();
++    reader.read_to_end(&mut said).unwrap();
++    assert_eq!(said, b"kept through the exec", "a descriptor at 3 or above was swept");
++    let told = r9::wait().unwrap().expect("the child's record");
++    assert_eq!(told.code(), Some(0), "{:?}", told.message());
++    drop(opened);
++}
++
++/// A `Command`'s directory is the child's: `exec` applies it in the process
++/// the image replaces, and the parent's stays.
++#[test]
++fn exec_applies_the_command_s_directory_and_leaves_the_parent_s() {
++    let before = std::env::current_dir().unwrap();
++    let scratch = support::scratch("exec-cwd");
++    assert_ne!(scratch.path(), before);
++    std::fs::write(scratch.join("hello"), b"in the child's directory").unwrap();
++    let (mut reader, writer) = io::pipe().unwrap();
++    let mut command = Command::new("/bin/cat");
++    command.arg("hello").current_dir(scratch.path()).stdout(writer);
++    // SAFETY: one thread; the child execs at once.
++    let _pid = unsafe {
++        r9::fork(move || {
++            let err = command.exec();
++            r9::exit(format!("exec: {err}").as_bytes())
++        })
++    }
++    .unwrap();
++    let mut said = Vec::new();
++    reader.read_to_end(&mut said).unwrap();
++    assert_eq!(said, b"in the child's directory", "the child's directory was not applied");
++    assert_eq!(std::env::current_dir().unwrap(), before, "the parent's directory moved");
++    let told = r9::wait().unwrap().expect("the child's record");
++    assert_eq!(told.code(), Some(0), "{:?}", told.message());
++}
