@@ -146,9 +146,9 @@ fn serve_target(options: Options) -> Result<(), String> {
     use std::fs::File;
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::r9::{MountFlags, mount, post_service};
-    use std::thread;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
 
-    let (server_end, speaker) = io::pipe().map_err(|e| format!("pipe: {e}"))?;
     let mut flags = MountFlags::default();
     if options.before {
         flags |= MountFlags::MBEFORE;
@@ -163,31 +163,40 @@ fn serve_target(options: Options) -> Result<(), String> {
         flags = MountFlags::MREPL | MountFlags::MCREATE;
     }
 
-    let debug = options.debug;
-    let server = thread::spawn(move || {
-        let mut conn = File::from(OwnedFd::from(server_end));
-        let mut fs = RamFs::new();
-        fs.set_debug(debug);
-        r9_9p::serve(&mut conn, &mut fs)
-    });
+    // The donor forks: the caller posts/mounts and returns, the child
+    // serves.  The child is the same image's `-i`, so the server never
+    // shares this process's exit (a thread would: exit ends the family).
+    let (server, client) = std::io::pipe().map_err(|error| error.to_string())?;
+    let input: OwnedFd = server.as_fd().try_clone_to_owned().map_err(|error| error.to_string())?;
+    let output: OwnedFd = server.into();
+    let program = self_program()?;
+    let _child = Command::new(program)
+        .arg("-i")
+        .stdin(Stdio::from(File::from(input)))
+        .stdout(Stdio::from(File::from(output)))
+        .spawn()
+        .map_err(|error| format!("restarting ramfs -i: {error}"))?;
 
     let _posting = if let Some(name) = &options.srvname {
-        Some(post_service(name, speaker.as_fd()).map_err(|e| format!("post /srv/{name}: {e}"))?)
+        Some(post_service(name, client.as_fd()).map_err(|e| format!("post /srv/{name}: {e}"))?)
     } else {
         None
     };
     if let Some(mtpt) = &options.mtpt {
-        mount(speaker.as_fd(), None, std::path::Path::new(mtpt), flags, "")
+        mount(client.as_fd(), None, Path::new(mtpt), flags, "")
             .map_err(|e| format!("mount {mtpt}: {e}"))?;
         eprintln!("ramfs: mounted on {mtpt}");
     }
-    drop(speaker);
+    Ok(())
+}
 
-    match server.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(format!("session: {error}")),
-        Err(_) => Err("the server thread panicked".into()),
-    }
+/// This image's own path, for the serving child: `argv[0]` when it is a
+/// path, `/bin/<name>` when the shell ran it by name.
+#[cfg(target_os = "r9")]
+fn self_program() -> Result<std::path::PathBuf, String> {
+    use std::path::Path;
+    let exe = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+    if exe.components().count() == 1 { Ok(Path::new("/bin").join(exe)) } else { Ok(exe) }
 }
 
 #[cfg(not(target_os = "r9"))]

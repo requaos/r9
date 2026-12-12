@@ -48,8 +48,8 @@ fn main() {
 fn run(args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
     let path = options.archive.as_deref().ok_or("missing archive")?;
-    let image = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let archive = Archive::open(image)?;
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let archive = Archive::open_file(file)?;
     if options.verify && !archive.verify_sha1() {
         return Err(format!("{path}: SHA-1 mismatch"));
     }

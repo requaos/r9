@@ -55,8 +55,12 @@ pub fn read_message<R: Read>(from: &mut R, max: usize) -> io::Result<Option<Vec<
 }
 
 /// The donor's `respond`: a message written whole, in one `write_all`.
+/// One 9P message, whole, and then out: a stdio server's writer may be
+/// line-buffered (the std's `Stdout` is), and a reply carries no newline
+/// to flush it.
 pub fn write_message<W: Write>(to: &mut W, message: &[u8]) -> io::Result<()> {
-    to.write_all(message)
+    to.write_all(message)?;
+    to.flush()
 }
 
 #[cfg(test)]
@@ -111,6 +115,35 @@ mod tests {
         let mut sink = Trickle(Vec::new());
         write_message(&mut sink, &bytes).unwrap();
         assert_eq!(sink.0, bytes);
+    }
+
+    /// A writer that holds its bytes until it is flushed, as a line
+    /// buffer does: a reply has no newline to release them.
+    struct LineBuffer {
+        held: Vec<u8>,
+        out: Vec<u8>,
+    }
+
+    impl Write for LineBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.held.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.out.append(&mut self.held);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reply_is_flushed_out_of_a_line_buffer() {
+        let bytes = Msg::Rversion { tag: 0, msize: 8216, version: b"9P2000".to_vec() }
+            .to_vec()
+            .unwrap();
+        let mut sink = LineBuffer { held: Vec::new(), out: Vec::new() };
+        write_message(&mut sink, &bytes).unwrap();
+        assert!(sink.held.is_empty(), "the reply stayed in the line buffer");
+        assert_eq!(sink.out, bytes);
     }
 
     /// A stream that fails once with the given error before its bytes.

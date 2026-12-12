@@ -378,10 +378,13 @@ source = "harvey"
 from = "build/x86_64/out/boot"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's paqfs replaced by the Rust 9P2000 server
+# boot spawns with -iv.
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "amd64/bin/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+replaces = "amd64/bin/paqfs"
 mode = "0755"
 
 # The std gate's writable venue (Phase 9, plan 09-07, STD-02): run bare,
@@ -389,14 +392,17 @@ mode = "0755"
 # is a directory of paqfs, which has no create (`rc: can't open: namec:
 # device has no create`, measured 2026-11-28), and std::fs's leg needs a
 # 9P-served directory it can create in, write to and remove from.  A
-# Harvey binary at a Harvey path, as the services and auth images stage
-# it (there as /amd64/bin/hramfs: a name of their own to keep).  It is
-# no member of Harvey's chain bake, so `cargo xtask image --image chain
+# Harvey path, as the services and auth images stage it (there as
+# /amd64/bin/hramfs: a name of their own to keep).  It is no member of
+# Harvey's chain bake, so `cargo xtask image --image chain
 # --compare-reference` names it `added`: an r9 venue member, deliberately.
+# Phase 12 (RETIRE-02): the Rust ramfs stands in; like the donor it
+# mounts, leaves a serving process behind, and returns to the shell.
 [[file]]
 path = "/amd64/bin/ramfs"
-source = "harvey"
-from = "amd64/bin/ramfs"
+source = "rust"
+from = "target/std/x86_64/ramfs.elf"
+replaces = "amd64/bin/ramfs"
 mode = "0755"
 
 [[dir]]

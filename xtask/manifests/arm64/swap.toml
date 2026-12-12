@@ -558,10 +558,13 @@ from = "target/std/aarch64/coreutils.elf"
 replaces = "arm64/bin/ps"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's ramfs replaced by the Rust server, which
+# mounts, leaves a serving process behind, and returns to the shell.
 [[file]]
 path = "/arm64/bin/ramfs"
-source = "harvey"
-from = "arm64/bin/ramfs"
+source = "rust"
+from = "target/std/aarch64/ramfs.elf"
+replaces = "arm64/bin/ramfs"
 mode = "0755"
 
 [[file]]
@@ -653,8 +656,9 @@ mode = "0755"
 
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "arm64/bin/paqfs"
+source = "rust"
+from = "target/std/aarch64/paqfs.elf"
+replaces = "arm64/bin/paqfs"
 mode = "0755"
 
 [[dir]]

@@ -132,10 +132,13 @@ source = "harvey"
 from = "build/x86_64/out/boot"
 mode = "0755"
 
+# Phase 12 (RETIRE-02): Harvey's paqfs replaced by the Rust server boot
+# spawns with -iv.
 [[file]]
 path = "/boot/paqfs"
-source = "harvey"
-from = "amd64/bin/paqfs"
+source = "rust"
+from = "target/std/x86_64/paqfs.elf"
+replaces = "amd64/bin/paqfs"
 mode = "0755"
 
 [[dir]]
