@@ -681,21 +681,18 @@ failure named a closed gap (I-1..I-16) — then GREEN.
 | `cargo clippy -p port --all-targets` | 0 errors | 0 errors |
 | `cargo xtask build --arch aarch64 --config virtshell` | rc=0 | rc=0 |
 | `cargo xtask build --arch x86-64 --config q35cpu` | rc=0 | rc=0 |
-| `nix run .#boot-r9-net-smoke` | all devip stages PASS* | all devip stages PASS* |
+| `nix run .#boot-r9-net-smoke` | `ALL STAGES PASS` | `ALL STAGES PASS` |
 
-\* The committed smoke driver carries two **pre-existing** harness bugs
-unrelated to `#I`, both visible before any devip flow: its `meshscale`
-stage matches `1\r` while the guest prints `1process…` (the fix is
-already an uncommitted change in the 06-12 gate worktree), and its
-`#l/ether0/ifstats` link stage fails `file does not exist` on the same
-main commit.  The raw `nix run .#boot-r9-net-smoke` therefore times out
-at those stages.  Re-run through the driver's documented
-`R9_SMOKE_NET_DRIVER` override with only those two harness issues
-corrected (no guest or kernel change): `NET-SMOKE: ALL STAGES PASS` —
-boot, ping 127.0.0.1, udp echo, tcp/7 echo, ipconfig static, ipconfig
-DHCP (both NOT-L2-TRUTH labelled), the full v6 leg set, and the
-completion/pid/nic/no-unknown-device checks.  No gate file is modified
-in this phase's diff.
+The net-smoke run on the merged tree uses the committed driver after
+main's `aaf10e1c` harness fix (the `meshscale` stage now matches the
+guest's `1process…` printing, and the unrelated `#l/ether0/ifstats`
+pre-check was removed).  The raw `nix run .#boot-r9-net-smoke` reports
+`NET-SMOKE: ALL STAGES PASS` — boot, ping 127.0.0.1, udp echo, tcp/7
+echo, ipconfig static, ipconfig DHCP (both NOT-L2-TRUTH labelled), the
+full v6 leg set, and the completion/pid/nic/no-unknown-device checks.
+(An earlier run of the pre-merge branch, still on the old driver, needed
+that same harness correction via `R9_SMOKE_NET_DRIVER`; no guest or
+kernel change was involved.)
 
 The pre-existing `devip_tests.rs` pins pass unmodified: `NCONV=64`,
 timed reads, multicast RX, IPv6 SLAAC, `ipifc remove` stale-socket flush,
