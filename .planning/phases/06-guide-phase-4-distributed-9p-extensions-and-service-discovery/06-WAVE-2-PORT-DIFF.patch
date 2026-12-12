@@ -1412,7 +1412,7 @@ index 08468e7d..b6ed4e0d 100644
 +    assert_eq!(e, "connection timed out", "pin (deadline): the donor's Etimedout text");
 +}
 diff --git a/port/src/devmnt.rs b/port/src/devmnt.rs
-index 3d51735d..c979d81d 100644
+index 3d51735d..75eed6a1 100644
 --- a/port/src/devmnt.rs
 +++ b/port/src/devmnt.rs
 @@ -76,12 +76,21 @@
@@ -1861,10 +1861,29 @@ index 3d51735d..c979d81d 100644
          }
      }
  
-@@ -797,6 +1110,16 @@ impl Mnt {
+@@ -797,6 +1110,35 @@ impl Mnt {
          self.msize
      }
  
++    /// Swap the transport halves under a live session, keeping every fid,
++    /// tag and negotiated field.  The caller supplies freshly negotiated
++    /// (and, for a sealed mount, freshly finished) halves; the old halves
++    /// are closed here.  Fails without changing anything while a reader or
++    /// writer is active — the caller retries at the next quiescent point.
++    pub fn rebind(&self, io_r: Box<dyn MntIo>, io_w: Box<dyn MntIo>) -> Result<()> {
++        let Some(mut reader) = self.io_r.enter() else {
++            return Err("devmnt: rebind while a read is active");
++        };
++        let Some(mut writer) = self.io_w.enter() else {
++            return Err("devmnt: rebind while a write is active");
++        };
++        reader.0.close_chan();
++        writer.0.close_chan();
++        *reader = MntIoBox(io_r);
++        *writer = MntIoBox(io_w);
++        Ok(())
++    }
++
 +    /// Set the read deadline in milliseconds; `0` blocks forever.
 +    pub fn set_read_timeout(&self, timeout_ms: u64) {
 +        self.read_timeout.store(timeout_ms, Ordering::Relaxed);
@@ -1878,7 +1897,7 @@ index 3d51735d..c979d81d 100644
      /// Pop the oldest server-pushed callback, if any.
      pub fn take_callback(&self) -> Option<Vec<u8>> {
          let node = LockNode::new();
-@@ -824,6 +1147,8 @@ impl Mnt {
+@@ -824,6 +1166,8 @@ impl Mnt {
          io_w: alloc::boxed::Box<dyn MntIo>,
          msize: u32,
          rekey: Option<Arc<dyn RekeyPump>>,
@@ -1887,7 +1906,7 @@ index 3d51735d..c979d81d 100644
      ) -> Mnt {
          let mut mnt = Self::plain_session(
              MntIoBox(io_r),
-@@ -832,6 +1157,8 @@ impl Mnt {
+@@ -832,6 +1176,8 @@ impl Mnt {
              crate::chan::VERSION_AEAD.to_vec(),
          );
          mnt.rekey = rekey;
@@ -1896,7 +1915,7 @@ index 3d51735d..c979d81d 100644
          mnt
      }
  
-@@ -878,7 +1205,7 @@ impl Mnt {
+@@ -878,7 +1224,7 @@ impl Mnt {
          if w != tversion.len() {
              return Err("devmnt: short write on the 9P connection");
          }
@@ -1905,7 +1924,7 @@ index 3d51735d..c979d81d 100644
          Self::check_reply(&rversion, RVERSION, NOTAG)?;
          let (msize, version) = {
              let mut cur = RepCur::new(&rversion[7..]);
-@@ -1035,6 +1362,9 @@ impl Mnt {
+@@ -1035,6 +1381,9 @@ impl Mnt {
          // writes mid-message).
          let cap = rpc_data_cap(self.msize) as u32;
          let iounit = if iounit == 0 || iounit > cap { cap } else { iounit };
@@ -1915,7 +1934,7 @@ index 3d51735d..c979d81d 100644
          Ok((qid, iounit))
      }
  
-@@ -1043,6 +1373,11 @@ impl Mnt {
+@@ -1043,6 +1392,11 @@ impl Mnt {
      /// exactly cover the message body (convM2S's exact-size check) and is
      /// clamped to the request (the donor's silent clamp).
      pub fn read(&self, fid: u32, off: u64, count: u32) -> Result<Vec<u8>> {
@@ -1927,7 +1946,7 @@ index 3d51735d..c979d81d 100644
          let tag = self.alloc_tag();
          let mut body = Vec::new();
          pw32(&mut body, fid);
-@@ -1059,7 +1394,11 @@ impl Mnt {
+@@ -1059,7 +1413,11 @@ impl Mnt {
          let keep = rcount.min(count as usize);
          let data = cur.bytes(rcount)?.to_vec();
          cur.done()?;
@@ -1940,7 +1959,7 @@ index 3d51735d..c979d81d 100644
      }
  
      /// One Twrite RPC (donor mntrdwr's write inner loop): count is clamped
-@@ -1077,9 +1416,199 @@ impl Mnt {
+@@ -1077,9 +1435,199 @@ impl Mnt {
          let mut cur = RepCur::new(&reply[7..]);
          let count = cur.u32()?;
          cur.done()?;
@@ -2140,7 +2159,7 @@ index 3d51735d..c979d81d 100644
      /// One Tcreate RPC (donor mntcreate): the perm is the FULL 32-bit
      /// word (DMDIR and friends ride the high bits — keyfs's DMDIR
      /// creates are the measured caller, 15-03); the mode byte is the
-@@ -1411,14 +1940,16 @@ pub fn register_session_poller(poll: fn(u64)) -> bool {
+@@ -1411,14 +1959,16 @@ pub fn register_session_poller(poll: fn(u64)) -> bool {
      true
  }
  
@@ -2159,7 +2178,7 @@ index 3d51735d..c979d81d 100644
  }
  
  /// sys_mount's attach (donor mntattach via bindmount): attach the session's
-@@ -1753,6 +2284,123 @@ mod push_tests {
+@@ -1753,6 +2303,123 @@ mod push_tests {
          )
      }
  
