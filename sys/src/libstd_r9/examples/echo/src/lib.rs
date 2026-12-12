@@ -31,8 +31,21 @@ pub const NFLAG: &[u8] = b"-n";
 /// donor's one buffer and write it whole, then flush.  The core owns no
 /// message and no status — the shell spells `write error` and exits with
 /// it; here the stream's own error is returned.
-pub fn run<W: Write>(_args: &[OsString], _out: &mut W) -> io::Result<()> {
-    unimplemented!("the core is written after its pins fail (11-03 RED)")
+pub fn run<W: Write>(args: &[OsString], out: &mut W) -> io::Result<()> {
+    let nflag = args.first().is_some_and(|arg| arg.as_encoded_bytes() == NFLAG);
+    let operands = if nflag { &args[1..] } else { args };
+    let mut line = Vec::new();
+    for (i, operand) in operands.iter().enumerate() {
+        if i > 0 {
+            line.push(b' ');
+        }
+        line.extend_from_slice(operand.as_encoded_bytes());
+    }
+    if !nflag {
+        line.push(b'\n');
+    }
+    out.write_all(&line)?;
+    out.flush()
 }
 
 #[cfg(test)]
@@ -108,12 +121,13 @@ mod tests {
     }
 
     /// Only the first argument can be the flag: a second `-n` is an
-    /// operand, and so is one after a word.
+    /// operand (printed without the newline the first `-n` suppressed),
+    /// and so is one after a word.
     #[test]
     fn only_the_first_argument_is_the_flag() {
         let (result, out) = line(&[b"-n", b"-n"]);
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(out, b"-n\n");
+        assert_eq!(out, b"-n");
 
         let (result, out) = line(&[b"a", b"-n"]);
         assert!(result.is_ok(), "{result:?}");
