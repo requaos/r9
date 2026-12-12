@@ -18,15 +18,18 @@ fn tail_alloc_big_nonpow2_free_and_realloc() {
     let mut arena = alloc::vec![0u8; 1024 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     let layout = Layout::from_size_align(200_000, 1).unwrap();
     let p = qf.malloc(layout);
     assert!(!p.is_null(), "a 200 KB non-pow2 tail allocation succeeds");
+    // SAFETY: p is the non-null 200 KB allocation returned above by malloc.
     unsafe { p.write_bytes(0xA5, 200_000) };
     qf.free(p, layout);
     let p2 = qf.malloc(layout);
     assert!(!p2.is_null(), "the freed tail block is reallocatable");
+    // SAFETY: p2 is the non-null 200 KB allocation returned above by malloc.
     unsafe { p2.write_bytes(0x5A, 200_000) };
     qf.free(p2, layout);
     // And a same-size triple cycle (the Vec-growth realloc pattern:
@@ -56,6 +59,7 @@ fn misc_midlist_removal_preserves_the_list() {
     let mut arena = alloc::vec![0u8; 1024 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
 
@@ -126,6 +130,7 @@ fn free_list_cycle_tripwire_panics_loudly() {
     let mut arena = alloc::vec![0u8; 1024 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     // Two misc blocks on the free list (a two-node chain to splice).
@@ -159,6 +164,7 @@ fn header_table_exhaustion_panics_loudly() {
     let mut arena = alloc::vec![0u8; 256 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     let layout = Layout::from_size_align(64, 64).unwrap();
@@ -187,6 +193,7 @@ fn the_side_table_grows_in_chunks_carved_from_the_tail() {
     let mut arena = alloc::vec![0u8; 600 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     let layout = Layout::from_size_align(64, 64).unwrap();
@@ -194,6 +201,7 @@ fn the_side_table_grows_in_chunks_carved_from_the_tail() {
     for i in 0..5000u32 {
         let p = qf.malloc(layout);
         assert!(!p.is_null(), "block {i}");
+        // SAFETY: p is a non-null 64-byte block, so a u32 write at its base is in bounds.
         unsafe { p.cast::<u32>().write(i) };
         ptrs.push(p);
     }
@@ -212,6 +220,7 @@ fn the_side_table_grows_in_chunks_carved_from_the_tail() {
     }
     let mut seen = [false; 5000];
     for p in &back {
+        // SAFETY: p is a non-null 64-byte block, so a u32 read at its base is in bounds.
         let i = unsafe { p.cast::<u32>().read() };
         assert!(i < 5000 && !seen[i as usize], "each pooled block once, its contents kept");
         seen[i as usize] = true;
@@ -232,6 +241,7 @@ fn an_added_extent_serves_what_the_first_cannot_and_frees_find_it() {
     let mut first = alloc::vec![0u8; 128 * 1024];
     let start = first.as_mut_ptr();
     let len = first.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     let big = Layout::from_size_align(100 * 1024, 8).unwrap();
@@ -246,6 +256,7 @@ fn an_added_extent_serves_what_the_first_cannot_and_frees_find_it() {
     assert_eq!(qf.arena_stats(), (100 * 1024 + align_to_8(start.addr()), 128 * 1024), "the first extent alone: its cursor and its size");
 
     let mut second = alloc::vec![0u8; 256 * 1024];
+    // SAFETY: second's Vec owns the pointer for second.len() bytes through the test.
     let block = unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), second.len()) };
     assert!(qf.add_extent(block));
     assert!(qf.can_grow());
@@ -253,6 +264,7 @@ fn an_added_extent_serves_what_the_first_cannot_and_frees_find_it() {
     let (second_start, second_len) = (second.as_mut_ptr().addr(), second.len());
     let in_second = |p: *mut u8| (second_start..second_start + second_len).contains(&p.addr());
     assert!(in_second(b), "the new extent serves what the first could not");
+    // SAFETY: b is the non-null 64 KiB allocation checked in the second extent above.
     unsafe { b.write_bytes(0x5A, 64 * 1024) };
     assert_eq!(qf.arena_stats().1, 384 * 1024, "both extents");
     // What the 64 KiB block took with its alignment: the tail may start
@@ -270,19 +282,24 @@ fn an_added_extent_serves_what_the_first_cannot_and_frees_find_it() {
     assert_eq!(a2, a, "the first extent's block, the head of the misc list");
     let b2 = qf.malloc(other);
     assert_eq!(b2, b, "a freed block of the second extent is handed back from it");
+    // SAFETY: b2 equals b, the non-null 64 KiB block written above.
     assert!(unsafe { b2.cast::<u8>().read() } == 0x5A, "and it is the same bytes: what was written before the free is still there");
     qf.free(a2, other);
     qf.free(b2, other);
 
     // What cannot be an extent: nothing, more than its address space, or
     // a 65th.
+    // SAFETY: second's pointer is non-null; the zero length is refused before any access.
     assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), 0) }));
+    // SAFETY: second's pointer is non-null; add_extent rejects the range before any access.
     assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(second.as_mut_ptr(), crate::allocator::EXTENT_SPACE + 8) }));
     let mut more = alloc::vec![0u8; 64 * 1024];
     for _ in 0..crate::allocator::MAX_EXTENTS - 2 {
+        // SAFETY: more's Vec owns its pointer for more.len() bytes through the loop.
         assert!(qf.add_extent(unsafe { Block::new_from_raw_parts(more.as_mut_ptr(), more.len()) }));
     }
     assert!(!qf.can_grow());
+    // SAFETY: more's Vec owns its pointer for more.len() bytes through the test.
     assert!(!qf.add_extent(unsafe { Block::new_from_raw_parts(more.as_mut_ptr(), more.len()) }));
     assert_eq!(qf.arena_stats().1, 128 * 1024 + 256 * 1024 + 62 * 64 * 1024);
 }
@@ -294,10 +311,12 @@ fn a_free_outside_every_extent_is_a_loud_panic() {
     let mut arena = alloc::vec![0u8; 64 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
     let layout = Layout::from_size_align(64, 64).unwrap();
     let mut elsewhere = alloc::vec![0u8; 4096];
+    // SAFETY: the offset stays inside elsewhere's 4096-byte Vec; free only compares the address.
     qf.free(unsafe { elsewhere.as_mut_ptr().add(64) }, layout);
 }
 
@@ -310,6 +329,7 @@ fn realloc_growth_stress_preserves_contents() {
     let mut arena = alloc::vec![0u8; 1024 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
 
@@ -322,12 +342,15 @@ fn realloc_growth_stress_preserves_contents() {
     assert!(!p.is_null());
     let mut n = 64usize;
     let mut fill = 0x5Au8;
+    // SAFETY: p is the non-null 64-byte allocation above and n is 64.
     unsafe { p.write_bytes(fill, n) };
     while n < 65536 {
         let new_layout = Layout::from_size_align(n * 2, 64).unwrap();
+        // SAFETY: p is the live allocation for layout and n * 2 is the grown size.
         let np = unsafe { qf.realloc(p, layout, n * 2) };
         assert!(!np.is_null(), "realloc to {} succeeds", n * 2);
         // The first n bytes survived the copy-then-free.
+        // SAFETY: np is the non-null n * 2 allocation; reading n and writing n * 2 stay in bounds.
         unsafe {
             for i in 0..n {
                 assert_eq!(np.add(i).read(), fill, "byte {} survived realloc to {}", i, n * 2);
@@ -366,6 +389,7 @@ fn churn_ladder_reaches_steady_pool() {
     let mut arena = alloc::vec![0u8; 1024 * 1024];
     let start = arena.as_mut_ptr();
     let len = arena.len();
+    // SAFETY: arena's Vec owns start..start+len and is not moved or resized in this test.
     let tail = BumpAlloc::new(unsafe { Block::new_from_raw_parts(start, len) });
     let mut qf = QuickFit::new(tail);
 

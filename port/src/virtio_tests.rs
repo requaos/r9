@@ -541,14 +541,14 @@ fn descriptor_pool_alloc_free_by_index() {
 fn chain_assembly_flags_rx_device_writable_tx_device_read() {
     let rx = rig(8, Dir::Rx);
     // Header desc 0: NEXT|WRITE → payload desc 1 (both device-writable on RX).
-    assert_eq!(rx.desc.peek_u16(0 * 16 + 12), DESC_F_NEXT | DESC_F_WRITE);
-    assert_eq!(rx.desc.peek_u16(0 * 16 + 14), 1);
+    assert_eq!(rx.desc.peek_u16(12), DESC_F_NEXT | DESC_F_WRITE);
+    assert_eq!(rx.desc.peek_u16(14), 1);
     assert_eq!(rx.desc.peek_u64(0), HDR_PA);
     assert_eq!(rx.desc.peek_u32(8), VIRTIO_NET_HDR_LEN as u32);
     assert_eq!(rx.desc.peek_u16(1 * 16 + 12), DESC_F_WRITE);
     assert_eq!(rx.desc.peek_u16(1 * 16 + 14), 0);
     let tx = rig(8, Dir::Tx);
-    assert_eq!(tx.desc.peek_u16(0 * 16 + 12), DESC_F_NEXT);
+    assert_eq!(tx.desc.peek_u16(12), DESC_F_NEXT);
     assert_eq!(tx.desc.peek_u16(1 * 16 + 12), 0, "TX descriptors are device-read (no WRITE)");
 }
 

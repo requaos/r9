@@ -437,14 +437,14 @@ fn the_queue_builds_the_three_descriptor_chain() {
     let r = rig();
     let d = &r.desc;
     // Descriptor 0: the request header, NEXT to the data descriptor.
-    assert_eq!(d.peek(0 * DESC_STRIDE + DESC_OFF_ADDR, 8), HDR_PA, "the header's address");
+    assert_eq!(d.peek(DESC_OFF_ADDR, 8), HDR_PA, "the header's address");
     assert_eq!(
-        d.peek(0 * DESC_STRIDE + DESC_OFF_LEN, 4),
+        d.peek(DESC_OFF_LEN, 4),
         16,
         "type, the reserved word, the sector"
     );
-    assert_eq!(d.peek(0 * DESC_STRIDE + DESC_OFF_FLAGS, 2), u64::from(DESC_F_NEXT));
-    assert_eq!(d.peek(0 * DESC_STRIDE + DESC_OFF_NEXT, 2), 1);
+    assert_eq!(d.peek(DESC_OFF_FLAGS, 2), u64::from(DESC_F_NEXT));
+    assert_eq!(d.peek(DESC_OFF_NEXT, 2), 1);
     // Descriptor 1: the data, NEXT to the status; its length and its
     // direction are a request's business.
     assert_eq!(d.peek(1 * DESC_STRIDE + DESC_OFF_ADDR, 8), DATA_PA, "the slot page's address");
@@ -499,7 +499,7 @@ fn post_in_sets_the_write_flag_and_writes_the_header() {
         u64::from(DESC_F_NEXT | DESC_F_WRITE)
     );
     assert_eq!(r.desc.peek(1 * DESC_STRIDE + DESC_OFF_NEXT, 2), 2);
-    assert_eq!(r.desc.peek(0 * DESC_STRIDE + DESC_OFF_NEXT, 2), 1, "the header chains to the data");
+    assert_eq!(r.desc.peek(DESC_OFF_NEXT, 2), 1, "the header chains to the data");
     // The header (virtio_blk.h:166-173): type 0, the reserved word 0, the sector.
     assert_eq!(r.hdr.peek(HDR_TYPE, 4), 0);
     assert_eq!(r.hdr.peek(HDR_RESERVED, 4), 0);
@@ -534,7 +534,7 @@ fn post_flush_skips_the_data_descriptor() {
     let mut r = rig();
     post(&mut r, virtio::VIRTIO_BLK_T_FLUSH, 0, 0).unwrap();
     assert_eq!(
-        r.desc.peek(0 * DESC_STRIDE + DESC_OFF_NEXT, 2),
+        r.desc.peek(DESC_OFF_NEXT, 2),
         2,
         "the header chains straight to the status"
     );
