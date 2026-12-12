@@ -1,0 +1,170 @@
+== 11-06 GATE — mount's port and clitest's live leg (phase 11, plan 11-06; CLI-03, CLI-07)
+== Host: darwin arm64 (the owner's macOS host), every command under `nix develop` unless a
+== flake app is named.  Evidence order (D-09): x86_64 first, then aarch64.  The x86_64 smoke
+== and the golden gate have venues this host cannot reach; their entries name the venue.
+== The aarch64 smoke is green twice, with the new mount leg (seven checks) beside bind's
+== nine (PASS 16 checks) and the 640-fork sweep (the 11-03a devmnt tag fix).
+==
+== INDEX — the plan's greps, as run:
+==   grep -c 'path = "/amd64/bin/mount"' xtask/manifests/amd64/chain.toml      = 1
+==   grep -c 'path = "/amd64/bin/mount"' xtask/manifests/amd64/cpu.toml        = 1
+==   grep -c 'path = "/arm64/bin/mount"' xtask/manifests/arm64/bootfs.toml     = 1
+==   grep -c 'clitest: PASS 16 checks' gates/aarch64/smoke-r9.expect           = 1
+==   grep -c 'clitest: PASS 16 checks' gates/x86_64/smoke-r9.expect            = 1
+==   (both generated suite files stage mount too: amd64/bin/mount 1, arm64/bin/mount 1)
+==
+== THE MOUNT LEG.  `clitest` takes its private name-space group first (RFNAMEG), then runs
+== the image's /bin/mount as a child of each mount cycle: the pipe and the posting made, the
+== child forked before the server thread starts, the server thread over r9_9p::serve, the
+== parent waiting with os::r9::wait and reading /mnt.  The seven checks, in order, as they
+== ran (green run 1; green run 2 is byte-identical in its lines and is listed under Gates
+== and venues):
+==
+==   clitest: ok mount-n-service
+==   clitest: ok mount-unmount-by-name
+==   clitest: ok mount-auth-refusal
+==   clitest: ok mount-k-accepted
+==   clitest: ok mount-q-silent
+==   clitest: ok mount-a-b-usage
+==   clitest: ok mount-c-cache
+==   clitest: PASS 16 checks
+==
+== The nine bind checks precede them unchanged; the leg still leaves the bind names by
+== unmount in reverse (clitest: ok unmount-by-name), uncounted, and the verdict is exact.
+==
+== THE LEG'S RED (11-06-RED.log).  Before the manifest commit the image staged no
+== /bin/mount; with a temporary driver that expects the first mount check to fail, the leg
+== named the absence at once (nine bind checks green, then):
+==
+==   clitest: FAIL mount-n-service: mount -n /srv/clitest /mnt: status `exec`, stdout ``,
+==     stderr `clitest: exec /bin/mount: '/bin/mount' file does not exist (os error 1)`
+==   smoke-r9: stage ok — clitest-mount-red
+==
+== The host pins were red first too: 18 tests, 0 passed against the stub core, exit 101.
+==
+== HOST PINS.  `nix develop -c cargo test --lib --manifest-path
+== sys/src/libstd_r9/examples/mount/Cargo.toml` — 18 passed, green twice (once directly,
+== once through `cargo xtask test-user`: `test-user: mount: 18 tests in 0.00s`).  The pins:
+== every letter and its cluster, -k's value from its argument or the next (and the EARGF
+== quirk), the 2/3-operand spec rule, the arity and after/before refusals, the usage line,
+== the open and mount wordings with and without -q, the recorded auth refusal and its
+== silence, -C in the flags, success's empty status, and names/spec as bytes not UTF-8 with
+== the key value in no output.
+==
+== THE SHELL.  49 lines: args_os, the service opened read+write through OpenOptions, the
+== std's mount with None for the auth descriptor and the core's Flags mapped to MountFlags,
+== on_note(|_| Action::Default) as the donor's catch, the flush, and os::r9::exit.  The note
+== handler cannot write without a lock, so a note ends the process with its own message and
+== the donor's `mount: NOTE` line is the one recorded deviation (reversibility: reversible
+== when a handler-safe write exists).
+==
+== THE PLAN'S REPLACES PREMISE (deviation, recorded).  The plan and the orchestrator's note
+== said chain and cpu carry `replaces = "amd64/bin/mount"` because the Harvey tree has the
+== file (the research read the source checkout's `amd64/bin/mount`, 78,271 bytes).  The
+== image engine refused it against the flake's tree fixture:
+==
+==   IMAGE-PATH: image "chain" entry /amd64/bin/mount `replaces` = amd64/bin/mount is not
+==     a file in the Harvey tree (...harvey-tree-amd64-0/amd64/bin/mount) — the rust entry
+==     must name the artifact it stands in for (HARN-05)
+==
+== The fixture is built from Harvey's tier lists, and no tier stages bin/mount on either
+== architecture (find over the store path: no `mount`).  mount is therefore a new member on
+== all three images, with no `replaces`, exactly as the arm64 entry; the reference comparison
+== still reports r9-built for all three, which is the plan's expected line.  No engine byte
+== was changed: the manifest follows the engine's provenance rule (Rule 1/3).
+==
+==============================================================================
+== x86_64 REFERENCE RUNS (--compare-reference), D-09 order
+==============================================================================
+
+---- target/11-06-gates/refs/chain.log ----
+== 2026-12-12T09:07:39Z — nix develop -c cargo xtask image --arch x86-64 --image chain --compare-reference
+image: x86_64/chain .../target/images/x86_64/chain.paq sha256 d8f0675e... members 76
+image amd64/chain: 25 r9-built member(s) the reference bake does not have:
+  r9-built: amd64/bin/bind file 755 260720 db450040feb47402d32552b6d056ace611fae9937116a210f40664459dc05ec7
+  r9-built: amd64/bin/clitest file 755 547032 e24e4935203d178f8350cb05fde1d2a3e0e751bbd62699edb88f75feef4c22d4
+  r9-built: amd64/bin/mount file 755 290416 027038adc196e664edd0c888515392844c1cbe18cd260c3e3dbb266fd6a8880e
+  (the other 22 are the 11-04 set unchanged)
+image amd64/chain: 3 r9-built member(s) replacing Harvey reference binaries:
+  r9-replaced: amd64/bin/cat file 755 325264 12594707...
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce...
+  r9-replaced: amd64/bin/ls file 755 329112 facecccc...
+image amd64/chain differs from the reference member list (D-29):
+  added: amd64/bin/hipconfig file 755 178274 0226dbd7...
+  added: amd64/bin/ramfs file 755 94313 d1a92cd9...
+== exit status: 1
+== the two `added:` lines are the r9 venue members 11-02 recorded, expected and unchanged;
+== chain's 76 members are 11-05's 75 plus this plan's mount.  No `removed:` or `changed:`
+== line exists.
+
+---- target/11-06-gates/refs/cpu.log ----
+== 2026-12-12T09:10:32Z — R9_AUTHDOMAIN_GEN=/tmp/11-02-authdomain/authdomain-gen
+==   nix develop -c cargo xtask image --arch x86-64 --image cpu --compare-reference
+== (the session-only macOS authdomain-gen shim 11-02 recorded; the Linux venue stays
+== authoritative for the generator)
+image: authdomain generated a fresh p9sk1 domain for "cpu" (authdom DEMO-harvey)
+image: authdomain pairing verified over the staged copies for "cpu"
+  r9-built: amd64/bin/mount file 755 290416 027038adc196e664edd0c888515392844c1cbe18cd260c3e3dbb266fd6a8880e
+  r9-replaced: amd64/bin/bind file 755 260720 db450040...
+  r9-replaced: amd64/bin/cat file 755 325264 12594707...
+  r9-replaced: amd64/bin/echo file 755 254800 1c5dd0ce...
+  r9-replaced: amd64/bin/hfactotum file 755 941664 6c94f5bb...
+  r9-replaced: amd64/bin/ls file 755 329112 facecccc...
+image: x86_64/cpu ... members 4443
+image: x86_64/cpu matches the reference member list (4442 members)
+== exit status: 0
+== image:cpu carries all six Rust tools for the golden gate; mount is r9-built (the
+== reference bake never staged it).
+
+==============================================================================
+== aarch64 REFERENCE RUN
+==============================================================================
+
+---- target/11-06-gates/refs/bootfs.log ----
+== 2026-12-12T09:13:33Z — nix develop -c cargo xtask image --arch aarch64 --image bootfs --compare-reference
+  r9-built: arm64/bin/clitest file 755 594696 6daaac203651348599329dbe4d30057ec9a84655db0cb1be33f56f5eb3c149e0
+  r9-built: arm64/bin/mount file 755 321888 5351d836f0ddb7d5ae53e51e58eebd5521f78fa2e31a35af2d44cb5e583aa4f1
+  r9-replaced: arm64/bin/bind file 755 292608 74267b73...
+  r9-replaced: arm64/bin/cat file 755 359032 2c4b7610...
+  r9-replaced: arm64/bin/echo file 755 285912 d8e0d7ea...
+  r9-replaced: arm64/bin/ls file 755 368136 a675e10a...
+  r9-replaced: arm64/bin/wc file 755 392904 5d3badef...
+image: aarch64/bootfs matches the reference member list (151 members)
+== exit status: 0
+== mount is r9-built: the arm64 tree has no mount and no reference bake staged one.
+
+== No run printed a `removed:` or `changed:` line; all three mount members are `r9-built:`.
+== `suite.toml` on both architectures is generated and reference-less: the engine's drift and
+== provenance checks plus the suite-manifest xtask test are its proof (both green here).
+==
+==============================================================================
+== GATES AND VENUES
+==============================================================================
+==
+== | Gate                                          | Venue                        | Result |
+== | cargo test --lib (mount)                      | this host                    | 18 passed, green twice |
+== | cargo xtask test-user                         | this host                    | exit 0; mount: 18 tests in 0.00s |
+== | cargo test -p xtask                           | this host                    | exit 0: 199+1+93+8+7+7+10+3 passed |
+== | cargo xtask check                             | this host                    | exit 0 |
+== | nix run .#boot-r9-smoke                       | this host (darwin arm64, HVF, smp 2) | green twice: PASS 16 checks, 49 stage-ok lines, sweep 640, ALL STAGES PASS |
+== | env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64  | CI ubuntu-latest or the owner's Linux host | pending at landing: x86_64 smoke — the flake app is x86_64-linux only; the attribute error is retained below |
+== | cargo xtask gate --arch x86-64 (golden)       | the owner's Linux host (KVM + drawterm + rio) alone | pending at landing: golden — GATE-VENUE not-linux here; never a prompt proxy |
+==
+== env R9_ACCEL=tcg nix run .#boot-r9-smoke-x64 (attempt, exit 1):
+==   error: flake 'git+file:///...' does not provide attribute
+==     'apps.aarch64-darwin.boot-r9-smoke-x64', ... or 'boot-r9-smoke-x64'
+==
+== nix develop -c cargo xtask gate --arch x86-64 (attempt, exit 1):
+==   GATE-VENUE not-linux — the quick gate boots a q35 KVM guest and composes a GRUB ISO;
+==   run it on the Linux host inside the Linux devshell (`nix develop`), never on the Mac
+==   (D-13: the Mac is not the witness)
+==
+== The two green aarch64 runs' captures: target/11-06-gates/green{1,2}/smoke-r9.log; the
+== console logs: target/11-06-gates/smoke-green-{1,2}.log.  Both type `clitest` after the
+== `ls -l /bin/rc` stage and hold the exact `clitest: PASS 16 checks`.
+==
+== THE RECORDED LIMITS.  There is no fauth syscall in r9: without -n mount prints the
+== kernel's own `mount: auth fd unsupported this era (D-02)` and exits mount; -k is parsed
+== and never printed, logged or used; the donor's `mount: NOTE` catch line is not printed
+== because the note seam's handler cannot write without a lock — the process still ends with
+== the note as its status, and only the auth call site moves when a kernel auth device lands.
