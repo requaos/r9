@@ -156,8 +156,9 @@ const NUM_HASH_BUCKETS: usize = 31; // Prime.
 // one, and nothing free -> the loud named panic (never a wrap, never a
 // corruption).
 pub const CHUNK_SLOTS: usize = 256;
-/// The most chunks: the slot index is a u16, so 65536 slots.
-pub const MAX_CHUNKS: usize = 256;
+/// The most chunks: the slot index is a u32, so 1,048,576 slots can be
+/// addressed; the live #P/cc gate needs more than the old 65,536.
+pub const MAX_CHUNKS: usize = 1024;
 const RESERVE_CHUNKS: usize = 4;
 const RESERVE_FROM: usize = MAX_CHUNKS - RESERVE_CHUNKS;
 const HEADER_TOTAL: usize = MAX_CHUNKS * CHUNK_SLOTS;
@@ -175,8 +176,9 @@ const EXTENT_SHIFT: u32 = 26;
 pub const EXTENT_SPACE: usize = 1 << EXTENT_SHIFT;
 pub const MAX_EXTENTS: usize = (u32::MAX as usize >> EXTENT_SHIFT) + 1;
 
-/// A header slot index into the side table (u16: HEADER_TOTAL << 65536).
-type Idx = u16;
+/// A header slot index into the side table (u32: HEADER_TOTAL is
+/// MAX_CHUNKS * CHUNK_SLOTS, beyond one u16 index).
+type Idx = u32;
 
 /// One extent: where its memory is and how much of it there is.  The
 /// base is carried as a `NonNull`, never dereferenced here: the extent

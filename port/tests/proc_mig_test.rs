@@ -587,11 +587,28 @@ fn proc_dirty_stream_containers_and_fail_closed() {
     private.proc_sec_flags = PROC_SEC_NOSWAP;
     assert_eq!(encode_proc_dirty(&private), Err(NON_MIGRATABLE));
 
+    let mut high = data.clone();
+    let high_page: u64 = 0x7_ffff_fff9; // a 47-bit user stack page
+    high.segments = vec![DirtySegmentDesc {
+        base_page: high_page,
+        page_count: 1,
+        ..heap_segment()
+    }];
+    high.dirty_vpages = vec![high_page];
+    let blob = encode_proc_dirty(&high).expect("a 47-bit stack page encodes");
+    let hdr = DirtyMapHeader::decode(&blob[..DirtyMapHeader::LEN]).unwrap();
+    assert_eq!(hdr.dirty_page_count, 1);
+    let stack_off = DirtyMapHeader::LEN + DirtySegmentDesc::LEN;
+    let stack = RoaringContainerHdr::decode(&blob[stack_off..]).unwrap();
+    assert_eq!(stack.high_key, (high_page >> 16) as u32);
+    let (pages, _) = decode_containers(&blob, stack_off, hdr.container_count);
+    assert_eq!(pages, vec![high_page]);
+
     let mut too_high = data.clone();
-    too_high.dirty_vpages = vec![0x1_0000_0000];
+    too_high.dirty_vpages = vec![0x1_0000_0000_0000];
     assert_eq!(
         encode_proc_dirty(&too_high),
-        Err("proc_mig: dirty page outside the 44-bit virtual range")
+        Err("proc_mig: dirty page outside the 48-bit page range")
     );
 }
 
