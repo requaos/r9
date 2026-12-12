@@ -109,7 +109,7 @@ r9/
 │       ├── overlay/files/std/src/       # path-for-path with std's tree: os/{fd,r9}/ (signature dirs) and sys/ (pal/r9, alloc, fs, thread, sync, time, process, env, pipe, net, …; 33 overlay edits)
 │       ├── tests/              # the std's own suite (plan 09-13): the package `stdsuite`, a libtest target — a module per backend under tests/stdsuite/
 │       ├── upstream/RESULTS.md   # what upstream's own tests came to in the suite gate's capture (generated between two markers)
-│       └── examples/            # one Cargo project each: 20 programs and the two libraries `cmdlib` and `r9-9p` (plan 06-01 added `factotum` and `factotumtest`); 8 are RAW programs under `#![no_std]` (bigblock, elftest, perfbench, sdtest, segshare, segtest, semrace, swapstress)
+│       └── examples/            # one Cargo project each: 31 programs and the two libraries `cmdlib` and `r9-9p`; Phase 11 added `cat`, `echo`, `ls`, `bind`, `mount`, `rc` and `clitest` (plans 11-02…11-12); 8 are RAW programs under `#![no_std]` (bigblock, elftest, perfbench, sdtest, segshare, segtest, semrace, swapstress)
 │
 ├── gates/                      # expect drivers (the gate legs)
 │   ├── x86_64/                 # smoke-r9, smoke-r9-net, smoke-r9-auth, cpu-bringup, services-r9, tier1-r9, churn-r9, smp-stress, mem-pressure, stress-r9, netsoak-r9, large-memory, drawterm-gate, std-r9, sd-r9 (.expect)
