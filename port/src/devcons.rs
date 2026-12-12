@@ -668,6 +668,12 @@ pub struct SwapSnapshot {
     pub swap_full: u64,
     pub quarantine_len: u64,
     pub epoch_seq: u64,
+    pub tier2_used: u64,
+    pub tier2_cap: u64,
+    pub tier2_spills: u64,
+    pub tier2_faults: u64,
+    pub tier2_mac_errors: u64,
+    pub tier2_discards: u64,
 }
 
 /// Architecture hooks backing `#c/swap` reads and writes.
@@ -676,6 +682,7 @@ pub struct SwapHooks {
     pub snapshot: fn() -> SwapSnapshot,
     pub kick_pager: fn(),
     pub attach_fd: fn(u32) -> crate::Result<()>,
+    pub detach: fn() -> crate::Result<()>,
 }
 
 static SWAP_HOOKS: Lock<Option<SwapHooks>> = Lock::new("swaphooks", None);
@@ -699,7 +706,7 @@ fn swap_hooks() -> Option<SwapHooks> {
 fn swap_content() -> alloc::vec::Vec<u8> {
     let snap = swap_hooks().map(|h| (h.snapshot)()).unwrap_or_default();
     let mut out = alloc::format!(
-        "{} memory\n4096 pagesize\n{} kernel\n{}/{} user\n{}/{} swap\n{}/{} kernel malloc\n0/0 kernel draw\nzram: bytes={} arenas={}\npager: passes={} out={} in={} incompressible={} full={} quarantine={} epoch={}\n",
+        "{} memory\n4096 pagesize\n{} kernel\n{}/{} user\n{}/{} swap\n{}/{} kernel malloc\n0/0 kernel draw\nzram: bytes={} arenas={}\npager: passes={} out={} in={} incompressible={} full={} quarantine={} epoch={}\ntier2: used={} cap={} spills={} faults={} mac_errors={} discards={}\n",
         snap.total_mem_bytes,
         snap.kernel_pages,
         snap.user_used_pages,
@@ -717,6 +724,12 @@ fn swap_content() -> alloc::vec::Vec<u8> {
         snap.swap_full,
         snap.quarantine_len,
         snap.epoch_seq,
+        snap.tier2_used,
+        snap.tier2_cap,
+        snap.tier2_spills,
+        snap.tier2_faults,
+        snap.tier2_mac_errors,
+        snap.tier2_discards,
     )
     .into_bytes();
     memory_counters(&mut out);
@@ -1158,6 +1171,15 @@ pub fn write(c: &mut crate::dat::Chan, buf: &[u8]) -> crate::Result<u64> {
                     (hooks.kick_pager)();
                 } else {
                     let _ = crate::pageout::start_pager();
+                }
+                return Ok(buf.len() as u64);
+            }
+            if buf.starts_with(b"detach") {
+                if !iseve()? {
+                    return Err("devcons: swap detach requires the hostowner");
+                }
+                if let Some(hooks) = swap_hooks() {
+                    (hooks.detach)()?;
                 }
                 return Ok(buf.len() as u64);
             }
@@ -2183,6 +2205,7 @@ pub(crate) mod tests {
         );
         assert!(lines.next().expect("zram").starts_with("zram: "));
         assert!(lines.next().expect("pager").starts_with("pager: "));
+        assert!(lines.next().expect("tier2").starts_with("tier2: used="));
         assert!(lines.next().expect("evictor").starts_with("evictor: dropped_text="));
         assert!(lines.next().expect("palloc.hash").starts_with("palloc.hash: "));
         let last = lines.next().expect("blocks");
@@ -2687,6 +2710,12 @@ pub(crate) mod tests {
             swap_full: 0,
             quarantine_len: 1,
             epoch_seq: 99,
+            tier2_used: 5,
+            tier2_cap: 64,
+            tier2_spills: 6,
+            tier2_faults: 4,
+            tier2_mac_errors: 1,
+            tier2_discards: 2,
         }
     }
 
@@ -2698,6 +2727,10 @@ pub(crate) mod tests {
         Err(crate::swap::NO_BLOCK_DEVICE_MSG)
     }
 
+    fn stub_swap_detach() -> crate::Result<()> {
+        Ok(())
+    }
+
     fn install_swap_hooks_once() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
@@ -2705,6 +2738,7 @@ pub(crate) mod tests {
                 snapshot: stub_swap_snapshot,
                 kick_pager: stub_swap_kick,
                 attach_fd: stub_swap_attach,
+                detach: stub_swap_detach,
             })
         });
     }
@@ -2745,9 +2779,13 @@ pub(crate) mod tests {
             lines[8],
             "pager: passes=7 out=50 in=8 incompressible=2 full=0 quarantine=1 epoch=99"
         );
+        assert_eq!(
+            lines[9],
+            "tier2: used=5 cap=64 spills=6 faults=4 mac_errors=1 discards=2"
+        );
         // Then r9's memory counters (their numbers are the palloc's).
-        assert!(lines[9].starts_with("evictor: "), "{}", lines[9]);
-        assert!(lines[10].starts_with("palloc.hash: "), "{}", lines[10]);
+        assert!(lines[10].starts_with("evictor: "), "{}", lines[10]);
+        assert!(lines[11].starts_with("palloc.hash: "), "{}", lines[11]);
         assert!(lines.last().expect("lines").starts_with("blocks free="), "{lines:?}");
 
         // Explicit offset read matches substring.

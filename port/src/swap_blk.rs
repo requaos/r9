@@ -329,6 +329,23 @@ impl SwapSlotAllocator {
         freed
     }
 
+    /// Free every live slot and return them.  Generations stay, so a
+    /// reattached device can never see a nonce reused for the same slot.
+    pub fn drain_live(&mut self) -> Vec<u32> {
+        let mut live = Vec::with_capacity(self.live);
+        for slot in 0..self.total_blocks {
+            if !self.free.contains(slot) {
+                live.push(slot);
+            }
+        }
+        self.free = RoaringBitmap::new();
+        if self.total_blocks > 0 {
+            self.free.insert_run(0..self.total_blocks);
+        }
+        self.live = 0;
+        live
+    }
+
     /// Whether `slot` is allocated.
     pub fn is_live(&self, slot: u32) -> bool {
         slot < self.total_blocks && !self.free.contains(slot)
@@ -590,6 +607,25 @@ impl Tier2Swap {
         }
         self.faults.fetch_add(u64::from(BLOCKS_PER_2M), Ordering::Relaxed);
         Ok(total)
+    }
+
+    /// Free and TRIM every live slot.  The keys are dropped with the tier;
+    /// this is the shutdown/hot-detach drain.
+    pub fn drain(&self) -> usize {
+        let live = {
+            let node = LockNode::new();
+            self.alloc.lock(&node).drain_live()
+        };
+        let n = live.len();
+        if n > 0 {
+            self.used.fetch_sub(n, Ordering::Relaxed);
+            for slot in live {
+                if self.dev.discard_block(u64::from(slot)).is_ok() {
+                    self.discards.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        n
     }
 
     /// A live slot's current generation.

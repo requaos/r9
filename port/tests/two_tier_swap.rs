@@ -527,7 +527,7 @@ fn status_line_reports_the_tier2_counters_and_no_device_keeps_old_errors() {
     assert_eq!(st.tier2_cap, 0);
     assert_eq!(
         st.tier2_status_line(),
-        b"tier2: used=0 cap=0 spills=0 faults=0 mac_errors=0\n".to_vec()
+        b"tier2: used=0 cap=0 spills=0 faults=0 mac_errors=0 discards=0\n".to_vec()
     );
 
     let disk = RamSwapDisk::new(32);
@@ -541,7 +541,7 @@ fn status_line_reports_the_tier2_counters_and_no_device_keeps_old_errors() {
     assert_eq!(st.tier2_cap, 32);
     assert_eq!(st.tier2_spills, 1);
     let line = String::from_utf8(st.tier2_status_line()).expect("ASCII status");
-    assert_eq!(line, "tier2: used=1 cap=32 spills=1 faults=0 mac_errors=0\n");
+    assert_eq!(line, "tier2: used=1 cap=32 spills=1 faults=0 mac_errors=0 discards=0\n");
     store.free_swap_slot(page);
 }
 

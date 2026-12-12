@@ -96,6 +96,12 @@ fn stub_swap_snapshot() -> SwapSnapshot {
         swap_full: 0,
         quarantine_len: 1,
         epoch_seq: 99,
+        tier2_used: 0,
+        tier2_cap: 0,
+        tier2_spills: 0,
+        tier2_faults: 0,
+        tier2_mac_errors: 0,
+        tier2_discards: 0,
     }
 }
 
@@ -105,6 +111,11 @@ fn stub_swap_kick() {
 
 fn stub_swap_attach(fd: u32) -> port::Result<()> {
     SWAP_ATTACHED.lock().unwrap().push(fd);
+    Ok(())
+}
+
+fn stub_swap_detach() -> port::Result<()> {
+    SWAP_ATTACHED.lock().unwrap().clear();
     Ok(())
 }
 
@@ -119,6 +130,7 @@ fn install_devcons_hooks() {
             snapshot: stub_swap_snapshot,
             kick_pager: stub_swap_kick,
             attach_fd: stub_swap_attach,
+            detach: stub_swap_detach,
         });
     });
 }

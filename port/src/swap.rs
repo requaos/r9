@@ -90,9 +90,10 @@ pub struct ZramFrameOps {
     pub read_arena_slice: fn(arena_token: usize, offset: usize, dst: &mut [u8]),
 }
 
-/// The block tier's device, as copyable hooks (D-02): attached once by
-/// `#c/swap`'s fd write, read out of the lock, called outside it.  No lock of
-/// this module is ever held across a device call: a completion may sleep.
+/// The legacy raw block tier's device, as copyable hooks (D-02).  Host
+/// tests only: production attaches `swap_blk::SwapBlockDev`, whose units are
+/// encrypted and authenticated.  The device is read out of the lock and
+/// called outside it; no lock of this module is held across a device call.
 #[derive(Clone, Copy)]
 pub struct BlockSwapDevice {
     pub ctx: usize,
@@ -322,18 +323,21 @@ pub struct SwapStoreStats {
     pub tier2_faults: u64,
     /// Authenticated frames refused by MAC or stale generation.
     pub tier2_mac_errors: u64,
+    /// Blocks trimmed by the authenticated tier.
+    pub tier2_discards: u64,
 }
 
 impl SwapStoreStats {
     /// The `#c/swap` Tier-2 status line.
     pub fn tier2_status_line(&self) -> Vec<u8> {
         alloc::format!(
-            "tier2: used={} cap={} spills={} faults={} mac_errors={}\n",
+            "tier2: used={} cap={} spills={} faults={} mac_errors={} discards={}\n",
             self.tier2_used,
             self.tier2_cap,
             self.tier2_spills,
             self.tier2_faults,
             self.tier2_mac_errors,
+            self.tier2_discards,
         )
         .into_bytes()
     }
@@ -705,6 +709,12 @@ impl Lz4ZramPool {
 /// block swap driver exists (D-02, D-03).
 pub const NO_BLOCK_DEVICE_MSG: &str = "swap: no block device";
 
+/// `#c/swap`'s refusal for a channel that is not a raw block partition.
+pub const SWAP_BAD_CHANNEL_MSG: &str = "swap: backing channel must be raw #S or dedicated #M ring";
+
+/// The dedicated `#M` ring is Tier-2B and is not implemented this era.
+pub const SWAP_M_RING_MSG: &str = "swap: dedicated #M swap ring is not implemented";
+
 struct BlockSlotAllocator {
     total_pages: u32,
     live_pages: usize,
@@ -713,6 +723,9 @@ struct BlockSlotAllocator {
     free_superblocks: RoaringBitmap,
 }
 
+// The raw legacy allocator is reachable only from `attach_block_device`,
+// which is host-test-only: production attaches authenticated units.
+#[cfg_attr(not(test), allow(dead_code))]
 impl BlockSlotAllocator {
     fn new(total_pages: u32) -> Self {
         let aligned = total_pages & !(PAGES_PER_SUPERBLOCK - 1);
@@ -793,8 +806,9 @@ impl TieredSwapStore {
         }
     }
 
-    /// Attach the legacy raw Tier 2 block device once.  Returns
-    /// `Err(PagerError::SwapFull)` if any block tier is already attached.
+    /// Attach the legacy raw Tier 2 block device once.  Host tests only:
+    /// the production swap writes only authenticated units.
+    #[cfg(test)]
     pub fn attach_block_device(&self, dev: BlockSwapDevice) -> Result<(), PagerError> {
         let node = LockNode::new();
         let mut tier = self.block_tier.lock(&node);
@@ -828,6 +842,31 @@ impl TieredSwapStore {
     fn tier2(&self) -> Option<Arc<Tier2Swap>> {
         let node = LockNode::new();
         self.block_tier.lock(&node).tier2.clone()
+    }
+
+    /// True while an authenticated Tier-2 device is attached.
+    pub fn has_authenticated_swap(&self) -> bool {
+        self.tier2().is_some()
+    }
+
+    /// True once zram is at its high-watermark (and a Tier 2 is attached).
+    pub fn over_high_watermark(&self) -> bool {
+        self.has_authenticated_swap() && self.zram.at_high_watermark()
+    }
+
+    /// Detach the authenticated tier, trim every live slot, and drop the
+    /// per-boot keys.  The caller quiesces the pager and clears index entries
+    /// that name Tier-2 handles first.
+    pub fn detach_authenticated_swap(&self) -> bool {
+        let tier2 = {
+            let node = LockNode::new();
+            self.block_tier.lock(&node).tier2.take()
+        };
+        let Some(tier2) = tier2 else {
+            return false;
+        };
+        tier2.drain();
+        true
     }
 
     /// Encode a Tier 2 block slot handle.
@@ -1198,6 +1237,7 @@ impl TieredSwapStore {
             tier2_spills: t2.spills,
             tier2_faults: t2.faults,
             tier2_mac_errors: t2.mac_errors,
+            tier2_discards: t2.discards,
         }
     }
 }

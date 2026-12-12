@@ -31,7 +31,10 @@ use crate::mcslock::{IrqSpinLock, Lock, LockNode};
 use crate::mem::PhysAddr;
 use crate::smp::{self, LockRank};
 use crate::swap::{PagerError, SwapStoreStats, TieredSwapStore};
-use crate::swapindex::{AnonKey, SpaceId, SpaceTable, SwapAliases, SwapEntry, SwapHandle, SwapIndex};
+use crate::swapindex::{
+    AnonKey, SpaceId, SpaceTable, SwapAliases, SwapEntry, SwapHandle, SwapIndex, TIER_BLOCK_SWAP,
+    TIER_ZRAM_ARENA,
+};
 
 /// Maximum anonymous pages a faulting process reclaims from itself before
 /// waiting briefly or failing (D-10).
@@ -226,6 +229,15 @@ impl OwnerId {
         match self {
             OwnerId::Private(space) => AnonKey::private(space, vpn),
             OwnerId::Shared(seg_id) => AnonKey::shared(seg_id, vpn as u32),
+        }
+    }
+
+    /// The owner and VPN an index key names.
+    pub fn from_key(key: AnonKey) -> Option<(Self, u64)> {
+        if let Some((slot, generation, page)) = key.unpack_shared() {
+            Some((OwnerId::Shared(SharedId { slot, generation: u32::from(generation) }), u64::from(page)))
+        } else {
+            key.unpack_private().map(|(space, vpn)| (OwnerId::Private(space), vpn))
         }
     }
 }
@@ -434,6 +446,9 @@ struct OwnerSwapState {
     swapped: VpnSet,
     evicting: VpnSet,
     paging_in: VpnSet,
+    /// A Tier-1 -> Tier-2 spill owns this page's index entry; a fault
+    /// retries until the remap completes.
+    spilling: VpnSet,
     clock_hand: usize,
 }
 
@@ -442,6 +457,7 @@ struct PagerState {
     quarantine: Quarantine,
     in_flight_pass_a: usize,
     rr_cursor: usize,
+    spill_cursor: usize,
 }
 
 impl PagerState {
@@ -451,6 +467,7 @@ impl PagerState {
             quarantine: Quarantine::new(QUARANTINE_CAP),
             in_flight_pass_a: 0,
             rr_cursor: 0,
+            spill_cursor: 0,
         }
     }
 }
@@ -477,6 +494,52 @@ pub struct PageOutEngine<F: Frames> {
     pub stats: PagerStats,
     /// Arch hooks for reading/freeing 4 KiB handle-table frames (D-06).
     handle_hooks: Option<HandleTableHooks>,
+    /// Non-zero while a fork is aliasing swapped handles; the Tier-2 spill
+    /// stays out of the way so it cannot free a handle the fork is about
+    /// to alias.
+    forking: AtomicUsize,
+    /// Spills past the fork gate.  The fork raises `forking`, then waits
+    /// for this to reach zero before it aliases anything.
+    spills: AtomicUsize,
+}
+
+/// RAII marker for the fork-alias window.
+struct ForkGuard<'a> {
+    forking: &'a AtomicUsize,
+    spills: &'a AtomicUsize,
+}
+
+impl<'a> ForkGuard<'a> {
+    fn enter(forking: &'a AtomicUsize, spills: &'a AtomicUsize) -> Self {
+        forking.fetch_add(1, Ordering::AcqRel);
+        let mut spins = 0u32;
+        while spills.load(Ordering::Acquire) != 0 {
+            if spins.is_multiple_of(1024) {
+                // The pager must run to finish the in-flight spill; a pure
+                // spin here starves it (the fork caller holds PROC_TABLE,
+                // which the spill does not need).
+                let _ = crate::kproc::sleep_ms(1);
+            }
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+        }
+        Self { forking, spills: spills }
+    }
+}
+
+impl Drop for ForkGuard<'_> {
+    fn drop(&mut self) {
+        self.forking.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII marker for a spill in the fork gate.
+struct SpillGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SpillGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl<F: Frames> PageOutEngine<F> {
@@ -490,6 +553,8 @@ impl<F: Frames> PageOutEngine<F> {
             state: IrqSpinLock::new("page_out", LockRank::PageOut, PagerState::new()),
             stats: PagerStats::default(),
             handle_hooks: None,
+            forking: AtomicUsize::new(0),
+            spills: AtomicUsize::new(0),
         }
     }
 
@@ -569,6 +634,7 @@ impl<F: Frames> PageOutEngine<F> {
                 return;
             };
             st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(entry.evicting.len());
+            let _ = entry.spilling.drain_all();
             entry.swapped.drain_all()
         };
         for vpn in swapped {
@@ -594,6 +660,7 @@ impl<F: Frames> PageOutEngine<F> {
             };
             let ev = entry.evicting.drain_range(start_vpn, end_vpn);
             st.in_flight_pass_a = st.in_flight_pass_a.saturating_sub(ev.len());
+            let _ = entry.spilling.drain_range(start_vpn, end_vpn);
             entry.swapped.drain_range(start_vpn, end_vpn)
         };
         let n = drained.len();
@@ -727,6 +794,156 @@ impl<F: Frames> PageOutEngine<F> {
         self.state.lock(&node).in_flight_pass_a
     }
 
+    /// Claim `(owner, vpn)` for a Tier-1 -> Tier-2 spill.  A fault sees
+    /// `Busy` between this and [`Self::clear_spilling`].
+    fn mark_spilling(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        let entry = st.owners.entry(owner).or_default();
+        if !entry.swapped.contains(vpn)
+            || entry.evicting.contains(vpn)
+            || entry.paging_in.contains(vpn)
+            || entry.spilling.contains(vpn)
+        {
+            return false;
+        }
+        entry.spilling.insert(vpn)
+    }
+
+    fn clear_spilling(&self, owner: OwnerId, vpn: u64) {
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        if let Some(entry) = st.owners.get_mut(&owner) {
+            entry.spilling.remove(vpn);
+        }
+    }
+
+    fn is_spilling(&self, owner: OwnerId, vpn: u64) -> bool {
+        let node = LockNode::new();
+        self.state.lock(&node).owners.get(&owner).is_some_and(|entry| entry.spilling.contains(vpn))
+    }
+
+    /// Drop one swapped VPN without touching its swap slot (the caller
+    /// frees it).  Used by detach and owner teardown.
+    fn forget_swapped(&self, owner: OwnerId, vpn: u64) {
+        let node = LockNode::new();
+        let mut st = self.state.lock(&node);
+        if let Some(entry) = st.owners.get_mut(&owner) {
+            entry.swapped.remove(vpn);
+            entry.spilling.remove(vpn);
+        }
+    }
+
+    /// Spill up to `max_pages` existing Tier-1 units to the authenticated
+    /// tier.  Every swapped page is already cold; owners are visited
+    /// round-robin so repeated passes do not starve later address spaces.
+    pub fn spill_tier1(&self, max_pages: usize) -> usize {
+        if max_pages == 0 || !self.store.over_high_watermark() {
+            return 0;
+        }
+        self.spills.fetch_add(1, Ordering::AcqRel);
+        if self.forking.load(Ordering::Acquire) != 0 {
+            self.spills.fetch_sub(1, Ordering::AcqRel);
+            return 0;
+        }
+        let _spill = SpillGuard(&self.spills);
+        let owners: Vec<OwnerId> = {
+            let node = LockNode::new();
+            self.state.lock(&node).owners.keys().copied().collect()
+        };
+        if owners.is_empty() {
+            return 0;
+        }
+        let mut cursor = {
+            let node = LockNode::new();
+            self.state.lock(&node).spill_cursor
+        };
+        let mut spilled = 0usize;
+        for _ in 0..owners.len() {
+            if spilled >= max_pages {
+                break;
+            }
+            let owner = owners[cursor % owners.len()];
+            cursor = cursor.wrapping_add(1);
+            let vpns = {
+                let node = LockNode::new();
+                self.state
+                    .lock(&node)
+                    .owners
+                    .get(&owner)
+                    .map_or_else(Vec::new, |entry| entry.swapped.snapshot_all())
+            };
+            for vpn in vpns {
+                if spilled >= max_pages {
+                    break;
+                }
+                if !self.mark_spilling(owner, vpn) {
+                    continue;
+                }
+                let key = owner.anon_key(vpn);
+                let old = match self.index.get(key) {
+                    Some(SwapEntry::Swapped(handle)) if handle.tier() == TIER_ZRAM_ARENA => handle,
+                    _ => {
+                        self.clear_spilling(owner, vpn);
+                        continue;
+                    }
+                };
+                // A handle shared by two owners (a non-RFMEM fork) must not
+                // move under one of them: the other key would keep a freed
+                // Tier-1 slot.
+                if self.aliases.count(old) > 1 {
+                    self.clear_spilling(owner, vpn);
+                    continue;
+                }
+                match self.store.spill_unit_begin(old) {
+                    Ok(Some(new)) => {
+                        if self.index.remap_swapped(key, old, new).unwrap_or(false) {
+                            self.store.spill_unit_commit(old);
+                            spilled += 1;
+                        } else {
+                            self.store.spill_unit_abort(new);
+                        }
+                    }
+                    _ => {}
+                }
+                self.clear_spilling(owner, vpn);
+            }
+        }
+        {
+            let node = LockNode::new();
+            self.state.lock(&node).spill_cursor = cursor;
+        }
+        spilled
+    }
+
+    /// Detach Tier 2: clear every index entry that names a Tier-2 slot,
+    /// forget those VPNs, then drain and TRIM the device.  Swapped data on
+    /// the detached tier is discarded by design.
+    pub fn detach_tier2(&self) -> usize {
+        let mut victims: Vec<(AnonKey, SwapHandle)> = Vec::new();
+        self.index.for_each(|key, entry| {
+            if let SwapEntry::Swapped(handle) = entry
+                && handle.tier() == TIER_BLOCK_SWAP
+            {
+                victims.push((key, handle));
+            }
+        });
+        let mut detached = 0usize;
+        for (key, handle) in victims {
+            let _ = self.index.remove(key);
+            if let Some((owner, vpn)) = OwnerId::from_key(key) {
+                self.forget_swapped(owner, vpn);
+            }
+            if self.aliases.release(handle) {
+                detached += 1;
+            }
+        }
+        if self.store.detach_authenticated_swap() {
+            detached = detached.max(1);
+        }
+        detached
+    }
+
     // -- Pass A / Cancel / Pass B state transitions --------------------------
 
     /// Mark `(owner, vpn)` as `evicting` during Pass A (legal under
@@ -737,7 +954,10 @@ impl<F: Frames> PageOutEngine<F> {
         let mut guard = self.state.lock(&node);
         let st = &mut *guard;
         let entry = st.owners.entry(owner).or_default();
-        if entry.evicting.contains(vpn) || entry.paging_in.contains(vpn) {
+        if entry.evicting.contains(vpn)
+            || entry.paging_in.contains(vpn)
+            || entry.spilling.contains(vpn)
+        {
             return false;
         }
         entry.evicting.insert(vpn);
@@ -902,38 +1122,67 @@ impl<F: Frames> PageOutEngine<F> {
         let base_pfn = (block_pa >> 12) as usize;
         let mut handles = alloc::boxed::Box::new([SwapHandle(0); UNITS]);
         let mut written = 0usize;
-        for i in 0..UNITS {
-            if i & 31 == 0 && !self.is_evicting(owner, base_vpn) {
-                for h in &handles[..written] {
-                    self.store.free_swap_slot(*h);
-                }
+        if self.store.has_authenticated_swap() {
+            if !self.is_evicting(owner, base_vpn) {
                 free_handle_frame(ht_pa);
                 return PassBResult::Canceled;
             }
-            match self.store.write_page_4k(base_pfn + i) {
-                Ok(h) => {
-                    handles[i] = h;
-                    written += 1;
-                }
+            let pfns: [usize; UNITS] = core::array::from_fn(|i| base_pfn + i);
+            match self.store.write_block_2m(&pfns, &mut *handles) {
+                Ok(()) => written = UNITS,
                 Err(PagerError::Incompressible) => {
-                    for h in &handles[..written] {
-                        self.store.free_swap_slot(*h);
-                    }
                     free_handle_frame(ht_pa);
                     self.stats.incompressible.fetch_add(1, Ordering::Relaxed);
                     restore_on_skip();
                     return PassBResult::Incompressible;
                 }
                 Err(_) => {
-                    for h in &handles[..written] {
-                        self.store.free_swap_slot(*h);
-                    }
                     free_handle_frame(ht_pa);
                     self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
                     restore_on_skip();
                     return PassBResult::SwapFull;
                 }
             }
+        } else {
+            for i in 0..UNITS {
+                if i & 31 == 0 && !self.is_evicting(owner, base_vpn) {
+                    for h in &handles[..written] {
+                        self.store.free_swap_slot(*h);
+                    }
+                    free_handle_frame(ht_pa);
+                    return PassBResult::Canceled;
+                }
+                match self.store.write_page_4k(base_pfn + i) {
+                    Ok(h) => {
+                        handles[i] = h;
+                        written += 1;
+                    }
+                    Err(PagerError::Incompressible) => {
+                        for h in &handles[..written] {
+                            self.store.free_swap_slot(*h);
+                        }
+                        free_handle_frame(ht_pa);
+                        self.stats.incompressible.fetch_add(1, Ordering::Relaxed);
+                        restore_on_skip();
+                        return PassBResult::Incompressible;
+                    }
+                    Err(_) => {
+                        for h in &handles[..written] {
+                            self.store.free_swap_slot(*h);
+                        }
+                        free_handle_frame(ht_pa);
+                        self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+                        restore_on_skip();
+                        return PassBResult::SwapFull;
+                    }
+                }
+            }
+        }
+        if written != UNITS {
+            free_handle_frame(ht_pa);
+            self.stats.swap_full.fetch_add(1, Ordering::Relaxed);
+            restore_on_skip();
+            return PassBResult::SwapFull;
         }
 
         let mut raw = alloc::boxed::Box::new([0u8; 4096]);
@@ -990,7 +1239,7 @@ impl<F: Frames> PageOutEngine<F> {
             if !entry.swapped.contains(vpn) {
                 return PageInLookup::NotSwapped;
             }
-            if entry.paging_in.contains(vpn) {
+            if entry.paging_in.contains(vpn) || entry.spilling.contains(vpn) {
                 return PageInLookup::Busy;
             }
             entry.paging_in.insert(vpn);
@@ -1149,6 +1398,7 @@ impl<F: Frames> PageOutEngine<F> {
         skip_vpn: impl Fn(u64) -> bool,
         mut copy_resident: impl FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<usize, &'static str> {
+        let _fork = ForkGuard::enter(&self.forking, &self.spills);
         let vpns = {
             let node = LockNode::new();
             let st = self.state.lock(&node);
@@ -1163,6 +1413,11 @@ impl<F: Frames> PageOutEngine<F> {
         let mut aliased = 0usize;
         for vpn in vpns {
             if skip_vpn(vpn) {
+                continue;
+            }
+            if self.is_spilling(src, vpn) {
+                // A spill already past its fork check is finishing; its
+                // mark clears before the next page is visited.
                 continue;
             }
             let Some(entry) = self.index.get(src.anon_key(vpn)) else {
@@ -1254,6 +1509,9 @@ pub struct PagerHooks {
     /// Run Pass A -> `request_epoch()` -> wait `epoch_passed` -> Pass B over
     /// up to `want` anonymous pages (private + RFMEM + shared segments).
     pub reclaim_anon_batch: fn(usize) -> usize,
+    /// Spill up to `want` cold Tier-1 units to an attached authenticated
+    /// tier; returns how many moved.
+    pub spill_tier1: fn(usize) -> usize,
     /// Increment the pager pass counter.
     pub record_pass: fn(),
 }
@@ -1394,6 +1652,7 @@ pub fn pager_entry() -> ! {
 
         if deficit > 0 || FAULT_WAITERS.load(Ordering::Acquire) > 0 {
             (hooks.record_pass)();
+            let spilled = (hooks.spill_tier1)(PAGER_BATCH_PAGES);
             let clean = (hooks.reclaim_clean_batch)(PAGER_BATCH_PAGES);
             let _ = (hooks.drain_quarantine)();
             let rem_deficit = (hooks.deficit_to_target)();
@@ -1402,7 +1661,7 @@ pub fn pager_entry() -> ! {
             } else {
                 0
             };
-            if clean == 0 && anon == 0 {
+            if clean == 0 && anon == 0 && spilled == 0 {
                 // Nothing could be reclaimed right now (e.g. zram full or all
                 // remaining pages pinned/incompressible); yield 1 ms so we
                 // never spin-burn a CPU.
@@ -1548,6 +1807,197 @@ mod tests {
         fn new(engine: &PageOutEngine<HeapFrames>) -> Self {
             Self { space: engine.alloc_space().unwrap(), mappings: BTreeMap::new() }
         }
+    }
+
+    /// The pager's Tier-2 spill path: existing cold Tier-1 units move to
+    /// the authenticated device, fault back byte-for-byte, and detach clears
+    /// the index and trims the slots.
+    /// A whole 2 MiB block pages out as ONE authenticated 2 MiB unit (512
+    /// sealed sub-frames), then faults back and trims the run.
+    #[test]
+    fn whole_block_takes_the_two_mib_authenticated_path() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        let _stats = crate::palloc::stats_test_guard();
+        reset_hw(1030);
+        let mut engine = make_engine(0);
+        let disk = crate::swap_blk::RamSwapDisk::new(1024);
+        engine
+            .store
+            .attach_authenticated_swap(disk.clone(), b"2m block", 2)
+            .expect("attach tier2");
+
+        fn read_ht(pa: PhysAddr, dst: &mut [u8; 4096]) {
+            let pfn = (pa.addr() >> 12) as usize;
+            dst.copy_from_slice(&HW.lock().unwrap().pages[pfn]);
+        }
+        fn free_ht(pa: PhysAddr) {
+            let pfn = (pa.addr() >> 12) as usize;
+            HW.lock().unwrap().pages[pfn].fill(0);
+        }
+        engine.set_handle_table_hooks(HandleTableHooks { read_frame: read_ht, free_frame: free_ht });
+
+        let owner = OwnerId::Shared(SharedId { slot: 4, generation: 1 });
+        let base_vpn: u64 = 1024;
+        let src_base_pfn: usize = 0;
+        let dst_base_pfn: usize = 512;
+        let ht_pa = PhysAddr::new(1024u64 << 12);
+        {
+            let mut hw = HW.lock().unwrap();
+            for i in 0..512usize {
+                for (j, b) in hw.pages[src_base_pfn + i].iter_mut().enumerate() {
+                    *b = ((i ^ (j >> 5)) & 0xFF) as u8;
+                }
+            }
+        }
+
+        assert!(engine.mark_evicting(owner, base_vpn));
+        let res = engine.finish_pass_b_block(
+            owner,
+            base_vpn,
+            (src_base_pfn as u64) << 12,
+            false,
+            || Some(ht_pa),
+            |pa, buf| {
+                HW.lock().unwrap().pages[(pa.addr() >> 12) as usize].copy_from_slice(buf);
+            },
+            |_| panic!("handle table is freed by the page-in"),
+            || engine.commit_evicting_to_swapped(owner, base_vpn),
+            || panic!("must not skip"),
+        );
+        assert_eq!(res, PassBResult::SwappedOut);
+        assert_eq!(engine.store_stats().tier2_used, 512);
+        assert_eq!(engine.index.len(), 1);
+
+        let PageInLookup::HandleTable(found_ht) = engine.begin_page_in(owner, base_vpn) else {
+            panic!("expected HandleTable lookup");
+        };
+        engine.load_swapped_block(found_ht, dst_base_pfn, read_ht).expect("2 MiB block load");
+        {
+            let hw = HW.lock().unwrap();
+            for i in 0..512usize {
+                assert_eq!(hw.pages[dst_base_pfn + i], hw.pages[src_base_pfn + i], "subpage {i}");
+            }
+        }
+        let mut freed = None;
+        engine.finish_page_in_block(owner, base_vpn, found_ht, read_ht, |pa| freed = Some(pa));
+        assert_eq!(freed, Some(ht_pa));
+        assert_eq!(engine.store_stats().tier2_used, 0);
+        assert_eq!(engine.store_stats().stored_pages, 0);
+        assert_eq!(disk.discarded().len(), 512);
+    }
+
+    #[test]
+    fn pager_spills_cold_tier1_and_detach_clears_the_tier() {
+        let _guard = HW_TEST_LOCK.lock().unwrap();
+        reset_hw(64);
+        let engine = make_engine(ARENA_BYTES);
+        let disk = crate::swap_blk::RamSwapDisk::new(128);
+        engine
+            .store
+            .attach_authenticated_swap(disk.clone(), b"pageout spill", 1)
+            .expect("attach tier2");
+
+        let mut proc = MockProc::new(&engine);
+        let owner = OwnerId::Private(proc.space);
+        let mut originals = BTreeMap::new();
+        for vpn in 0..14u64 {
+            let pfn = hw_alloc_page().unwrap();
+            fill_compressible(pfn, 0x1000 + vpn as u32);
+            originals.insert(vpn, HW.lock().unwrap().pages[pfn]);
+            proc.mappings.insert(vpn, (pfn, true));
+            assert!(engine.mark_evicting(owner, vpn));
+            proc.mappings.get_mut(&vpn).unwrap().1 = false;
+            let cand = EvictCandidate {
+                owner,
+                vpn,
+                va: (vpn << 12) as usize,
+                pa: (pfn as u64) << 12,
+                kind_code: 0,
+                pid: 1,
+                is_rfmem: false,
+            };
+            assert_eq!(
+                engine.finish_pass_b_one(
+                    &cand,
+                    false,
+                    || {
+                        if engine.commit_evicting_to_swapped(owner, vpn) {
+                            proc.mappings.remove(&vpn);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    || unreachable!(),
+                ),
+                PassBResult::SwappedOut
+            );
+            hw_free_page(pfn);
+        }
+        assert_eq!(engine.store_stats().zram_pages, 14);
+        assert_eq!(engine.spill_tier1(4), 4, "four cold units move");
+        assert_eq!(engine.store_stats().tier2_used, 4);
+
+        for vpn in 0..4u64 {
+            let PageInLookup::Swapped(handle) = engine.begin_page_in(owner, vpn) else {
+                panic!("vpn {vpn} is not swapped");
+            };
+            assert_eq!(handle.tier(), TIER_BLOCK_SWAP);
+            let pfn = hw_alloc_page().unwrap();
+            engine.load_swapped_page(handle, pfn).expect("tier2 fault");
+            assert_eq!(HW.lock().unwrap().pages[pfn], originals[&vpn]);
+            engine.finish_page_in_swapped(owner, vpn, handle);
+            hw_free_page(pfn);
+        }
+        assert_eq!(engine.store_stats().tier2_used, 0);
+
+        for vpn in 14..18u64 {
+            let pfn = hw_alloc_page().unwrap();
+            fill_compressible(pfn, 0x2000 + vpn as u32);
+            proc.mappings.insert(vpn, (pfn, true));
+            assert!(engine.mark_evicting(owner, vpn));
+            proc.mappings.get_mut(&vpn).unwrap().1 = false;
+            let cand = EvictCandidate {
+                owner,
+                vpn,
+                va: (vpn << 12) as usize,
+                pa: (pfn as u64) << 12,
+                kind_code: 0,
+                pid: 1,
+                is_rfmem: false,
+            };
+            assert_eq!(
+                engine.finish_pass_b_one(
+                    &cand,
+                    false,
+                    || {
+                        if engine.commit_evicting_to_swapped(owner, vpn) {
+                            proc.mappings.remove(&vpn);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    || unreachable!(),
+                ),
+                PassBResult::SwappedOut
+            );
+            hw_free_page(pfn);
+        }
+        assert_eq!(engine.store_stats().zram_pages, 14);
+        assert_eq!(engine.spill_tier1(4), 4, "spill another four");
+        assert_eq!(engine.store_stats().tier2_used, 4);
+        assert!(engine.detach_tier2() >= 1);
+        assert!(!engine.store.has_authenticated_swap());
+        assert_eq!(engine.store_stats().tier2_used, 0);
+        let mut block_entries = 0;
+        engine.index.for_each(|_, entry| {
+            if matches!(entry, SwapEntry::Swapped(handle) if handle.tier() == TIER_BLOCK_SWAP) {
+                block_entries += 1;
+            }
+        });
+        assert_eq!(block_entries, 0, "detach clears Tier-2 index entries");
+        assert!(!disk.discarded().is_empty(), "detach trims the drained slots");
     }
 
     #[test]

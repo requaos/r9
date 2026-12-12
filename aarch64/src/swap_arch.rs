@@ -270,6 +270,7 @@ pub(crate) fn init(bootargs: &str) {
         quarantine_len,
         reclaim_clean_batch: pager_reclaim_clean_batch,
         reclaim_anon_batch: pager_reclaim_anon_batch,
+        spill_tier1: |want| engine().map_or(0, |e| e.spill_tier1(want)),
         record_pass: || {
             if let Some(e) = engine() {
                 e.record_pass();
@@ -280,7 +281,8 @@ pub(crate) fn init(bootargs: &str) {
     port::devcons::set_swap_hooks(SwapHooks {
         snapshot: swap_snapshot,
         kick_pager,
-        attach_fd: |_fd| Err(NO_BLOCK_DEVICE_MSG),
+        attach_fd: attach_swap_fd,
+        detach: detach_swap,
     });
 
     port::println!(
@@ -300,6 +302,36 @@ pub(crate) fn start_pager() {
 fn kick_pager() {
     let _ = port::pageout::start_pager();
     port::pageout::wake_pager();
+}
+
+/// `#c/swap`'s fd write: resolve the calling process's fd, require a raw
+/// `#S` partition open ORDWR, and attach it as the authenticated tier.
+fn attach_swap_fd(fd: u32) -> port::Result<()> {
+    let Some(chan) = proc::current_fd_resolve(u64::from(fd)) else {
+        return Err("swap: bad fd");
+    };
+    let dev = port::devsd::open_swap_device(&chan)?;
+    let Some(e) = engine() else {
+        return Err(NO_BLOCK_DEVICE_MSG);
+    };
+    let mut entropy = [0u8; 32];
+    for chunk in entropy.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&port::devcons::random_u64().to_le_bytes());
+    }
+    let boot_nonce = port::devcons::random_u64();
+    e.store.attach_authenticated_swap(dev, &entropy, boot_nonce).map_err(|err| match err {
+        PagerError::SwapFull => "swap: a block device is already attached",
+        PagerError::Device => "swap: block device attach failed",
+        _ => "swap: authenticated tier refused",
+    })
+}
+
+/// `#c/swap`'s `detach`: clear Tier-2 index entries, drain and TRIM the
+/// slots, drop the per-boot keys, and leave the pager on zram.
+fn detach_swap() -> port::Result<()> {
+    let Some(e) = engine() else { return Ok(()) };
+    e.detach_tier2();
+    Ok(())
 }
 
 fn swap_snapshot() -> SwapSnapshot {
@@ -331,6 +363,12 @@ fn swap_snapshot() -> SwapSnapshot {
         swap_full: pager_st.swap_full,
         quarantine_len: qlen,
         epoch_seq: port::smp::current_epoch(),
+        tier2_used: store_st.tier2_used as u64,
+        tier2_cap: store_st.tier2_cap as u64,
+        tier2_spills: store_st.tier2_spills,
+        tier2_faults: store_st.tier2_faults,
+        tier2_mac_errors: store_st.tier2_mac_errors,
+        tier2_discards: store_st.tier2_discards,
     }
 }
 

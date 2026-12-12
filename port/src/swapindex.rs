@@ -407,32 +407,41 @@ impl<F: Frames> SwapIndex<F> {
     }
 
     /// Replace `key`'s entry with `new` only when it is still `expected`.
-    /// The caller serialises writes to the key (the pager's `evicting` /
-    /// `paging_in` protocol); a failed insert restores the old entry.
+    /// The replacement is in place under the step lock, so a spill never
+    /// needs a frame (and never loses the old entry to an allocation
+    /// failure).  The caller serialises writes to the key (the pager's
+    /// `evicting` / `paging_in` / `spilling` protocol).
     pub fn remap_swapped(
         &self,
         key: AnonKey,
         expected: SwapHandle,
         new: SwapHandle,
     ) -> Result<bool, &'static str> {
-        if self.get(key) != Some(SwapEntry::Swapped(expected)) {
-            return Ok(false);
-        }
-        let Some(SwapEntry::Swapped(current)) = self.remove(key) else {
-            return Ok(false);
-        };
-        if current != expected {
-            let _ = self.insert(key, SwapEntry::Swapped(current));
-            return Ok(false);
-        }
-        match self.insert(key, SwapEntry::Swapped(new)) {
-            Ok(None) => Ok(true),
-            Ok(Some(_)) => Ok(false),
-            Err(err) => {
-                let _ = self.insert(key, SwapEntry::Swapped(expected));
-                Err(err)
+        let mut restore = false;
+        let remapped = {
+            let node = LockNode::new();
+            let _step = self.step_lock.lock(&node);
+            let _reader = Reader::enter(&self.readers);
+            match self.table.lookup(key.0).map(|words| SwapEntry::from_word(words[1])) {
+                Some(SwapEntry::Swapped(current)) if current == expected => {}
+                _ => return Ok(false),
             }
+            if !self.table.remove(key.0) {
+                return Ok(false);
+            }
+            match self.table.insert_in_place(key.0, [key.0, SwapEntry::Swapped(new).to_word()]) {
+                Ok(PlacedInTable::Now) => true,
+                _ => {
+                    restore = true;
+                    false
+                }
+            }
+        };
+        if restore {
+            let _ = self.insert(key, SwapEntry::Swapped(expected));
+            return Ok(false);
         }
+        Ok(remapped)
     }
 
     /// Insert or replace `key -> entry`.  Returns the prior entry if `key` was
