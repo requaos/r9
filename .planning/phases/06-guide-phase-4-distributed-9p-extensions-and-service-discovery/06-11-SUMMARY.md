@@ -63,6 +63,17 @@ both and closes the fd.  The gate's B leg prints
 and `ringtest ok`.  The kernel/NIC consumer of the ring pages and the
 per-connection `/dev/mnt/<conn>/ring` name remain.
 
+### Live reclaim replay (`Treclaim`)
+
+The loopback server now appends the handle's 32-byte reclaim token as
+`EXT_CAP_TOKEN` on `Rattach`/`Rwalk`; `ClientSealed` records it per fid.
+`Mnt::reclaim(fid, target_epoch)` replays `Treclaim` with the old handle
+and token, parses `Rreclaim`, and adopts the new-epoch handle in the
+sealed adapter.  The live pin allocates a data0 handle at epoch 1,
+restarts the table at epoch 2, overwrites the client's fid handle with
+the old one, reclaims, and reads the same open fid through the new
+handle.  The Noise transport swap and `Tstream` resume remain.
+
 ### Transport rebind seam
 
 `Mnt::rebind(io_r, io_w)` swaps both transport halves under a live
@@ -89,7 +100,7 @@ the arena.
 |---|---|
 | `cargo test -p port --test union_test` | **8/8** |
 | `cargo test -p port --test mnt_ring_test` | **5/5** |
-| `cargo xtask test` | 2,313 passed, 0 failed, 4 ignored |
+| `cargo xtask test` | 2,314 passed, 0 failed, 4 ignored |
 | `cargo xtask test-9p` | 32 legs / 416 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |

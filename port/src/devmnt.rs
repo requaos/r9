@@ -130,6 +130,7 @@ const RSTREAM: u8 = 133;
 const TLEASE_REVOKE: u8 = 134;
 const TRECLAIM: u8 = 136;
 const RLEASE_ACK: u8 = 135;
+const RRECLAIM: u8 = 137;
 
 /// The version tag (fcall.h NOTAG) and the no-auth fid (NOFID).
 pub const NOTAG: u16 = 0xFFFF;
@@ -553,6 +554,19 @@ pub trait StreamCredit: Send + Sync {
     fn credit(&self, stream_id: u32) -> Option<u32>;
 }
 
+/// The sealed adapter's handle/token view: the 8-byte server handle a fid
+/// names and the 32-byte reclaim token the server issued for it.
+pub trait SealedHandles: Send + Sync {
+    /// The server handle for `fid`.
+    fn handle(&self, fid: u32) -> Option<[u8; 8]>;
+    /// The reclaim token for `fid`.
+    fn token(&self, fid: u32) -> Option<[u8; 32]>;
+    /// Adopt the new-epoch handle after a reclaim.
+    fn set_handle(&self, fid: u32, handle: [u8; 8]);
+    /// Record the reclaim token the server issued for the fid.
+    fn set_token(&self, fid: u32, token: [u8; 32]);
+}
+
 /// A 9P client session (the donor's `Mnt`): one connection's
 /// negotiated state plus the fid/tag allocators and the tag-mux
 /// registry.  Shared by every chan in the mounted tree (and by the
@@ -595,6 +609,8 @@ pub struct Mnt {
     tx: Lock<TxQueues>,
     /// The sealed adapter's volatility view (None for a plain mount).
     volatility: Option<Arc<Volatility>>,
+    /// The sealed adapter's handle/token view (None for a plain mount).
+    sealed_handles: Option<Arc<dyn SealedHandles>>,
     /// The read deadline in milliseconds (`0` = block forever).
     read_timeout: AtomicU64,
 }
@@ -1110,6 +1126,7 @@ impl Mnt {
             stream_credit: None,
             tx: Lock::new("mnt-tx", TxQueues::new()),
             volatility: None,
+            sealed_handles: None,
             read_timeout: AtomicU64::new(0),
         }
     }
@@ -1148,6 +1165,47 @@ impl Mnt {
         self.read_timeout.load(Ordering::Relaxed)
     }
 
+    /// Replay one `Treclaim` for `fid` and adopt the server's new-epoch
+    /// handle.  The token is the one the server issued on the fid's
+    /// `Rattach`/`Rwalk` (`EXT_CAP_TOKEN`).
+    pub fn reclaim(&self, fid: u32, target_epoch: u16) -> Result<[u8; 8]> {
+        let handles = self.sealed_handles.as_ref().ok_or("devmnt: reclaim on a plain mount")?;
+        let old_handle = handles.handle(fid).ok_or("devmnt: reclaim of an unknown fid")?;
+        let token = handles.token(fid).ok_or("devmnt: no reclaim token for the fid")?;
+        let tag = self.alloc_tag();
+        let mut body = Vec::with_capacity(42);
+        body.extend_from_slice(&old_handle);
+        pw16(&mut body, target_epoch);
+        body.extend_from_slice(&token);
+        let msg = tmsg(TRECLAIM, tag, &body);
+        let reply = self.rpc(&msg, RRECLAIM, tag)?;
+        let mut cur = RepCur::new(&reply[7..]);
+        let new_handle = cur.bytes(8)?.try_into().expect("8 bytes");
+        let status = cur.u16()?;
+        cur.done()?;
+        if status != 0 {
+            return Err("devmnt: the server refused the reclaim");
+        }
+        handles.set_handle(fid, new_handle);
+        Ok(new_handle)
+    }
+
+    /// Test seam: install the handle/token the sealed adapter holds for
+    /// `fid` (the live reclaim pin starts from an old-epoch handle).
+    #[doc(hidden)]
+    pub fn set_sealed_handle_for_test(&self, fid: u32, handle: [u8; 8], token: [u8; 32]) {
+        if let Some(handles) = &self.sealed_handles {
+            handles.set_handle(fid, handle);
+            handles.set_token(fid, token);
+        }
+    }
+
+    /// Test seam: the handle the sealed adapter currently holds for `fid`.
+    #[doc(hidden)]
+    pub fn sealed_handle_for_test(&self, fid: u32) -> Option<[u8; 8]> {
+        self.sealed_handles.as_ref()?.handle(fid)
+    }
+
     /// Pop the oldest server-pushed callback, if any.
     pub fn take_callback(&self) -> Option<Vec<u8>> {
         let node = LockNode::new();
@@ -1177,6 +1235,7 @@ impl Mnt {
         rekey: Option<Arc<dyn RekeyPump>>,
         stream_credit: Option<Arc<dyn StreamCredit>>,
         volatility: Option<Arc<Volatility>>,
+        sealed_handles: Option<Arc<dyn SealedHandles>>,
     ) -> Mnt {
         let mut mnt = Self::plain_session(
             MntIoBox(io_r),
@@ -1187,6 +1246,7 @@ impl Mnt {
         mnt.rekey = rekey;
         mnt.stream_credit = stream_credit;
         mnt.volatility = volatility;
+        mnt.sealed_handles = sealed_handles;
         mnt
     }
 

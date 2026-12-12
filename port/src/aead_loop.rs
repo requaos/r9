@@ -46,8 +46,8 @@ use crate::chan::tlv::QidVolatility;
 use crate::chan::{self, tlv, wire, PAGE_LEN};
 use crate::dat::{Chan, Qid, QTDIR, QTFILE};
 use crate::devmnt::{
-    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, StreamCredit,
-    Volatility,
+    Dialect, FactotumExchange, FactotumRpcChan, Mnt, MntIo, Negotiated, RekeyPump, SealedHandles,
+    StreamCredit, Volatility,
 };
 use crate::exportfs::{ExportVfs, StreamEngine, StreamReply};
 use crate::fid::{FidEntry, FidTable, StatefulHandle, VolatilityClass};
@@ -653,11 +653,14 @@ impl LoopServer {
                     .table
                     .alloc(self.client_id, entry(fid, ROOT_PATH, QTDIR))
                     .map_err(|_| "aeadloop: fid table full on attach")?;
+                let token = self.table.reclaim_token(&fresh);
+                let mut exts = Self::vol_exts(ROOT_PATH, 0);
+                exts.cap_token = Some(&token);
                 self.reply_ext(
                     opened.tag,
                     fresh.to_wire(),
                     &Msg::Rattach { qid: qid_for(ROOT_PATH) },
-                    Self::vol_exts(ROOT_PATH, 0),
+                    exts,
                 )
             }
             Msg::Twalk { newfid, wname, .. } => {
@@ -685,11 +688,14 @@ impl LoopServer {
                     Err(_) => return self.rerror(opened.tag),
                 };
                 let wqid = if wname.is_empty() { Vec::new() } else { alloc::vec![qid_for(next_path)] };
+                let token = self.table.reclaim_token(&fresh);
+                let mut exts = Self::vol_exts(next_path, 1);
+                exts.cap_token = Some(&token);
                 self.reply_ext(
                     opened.tag,
                     fresh.to_wire(),
                     &Msg::Rwalk { wqid },
-                    Self::vol_exts(next_path, 1),
+                    exts,
                 )
             }
             Msg::Topen { mode, .. } => match self.resolve(&opened.handle) {
@@ -930,6 +936,7 @@ pub(crate) struct ClientSealed {
     stream_credit: Lock<BTreeMap<u32, u32>>,
     volatility: Option<Arc<Volatility>>,
     pending_fid: Lock<Vec<(u16, u32)>>,
+    tokens: Lock<Vec<(u32, [u8; 32])>>,
 }
 
 impl ClientSealed {
@@ -951,6 +958,7 @@ impl ClientSealed {
             stream_credit: Lock::new("aeadloop-client-credit", BTreeMap::new()),
             volatility,
             pending_fid: Lock::new("aeadloop-client-fid", Vec::new()),
+            tokens: Lock::new("aeadloop-client-tokens", Vec::new()),
         }
     }
 
@@ -1030,6 +1038,28 @@ impl ClientSealed {
         if let Some(value) = exts.qid_volatility {
             volatility.set_fid_class(fid, value.class, value.lease_gen);
         }
+        if let Some(token) = exts.cap_token {
+            self.set_token(fid, *token);
+        }
+    }
+
+    fn set_token(&self, fid: u32, token: [u8; 32]) {
+        let node = LockNode::new();
+        let mut guard = self.tokens.lock(&node);
+        if let Some(slot) = guard.iter_mut().find(|(key, _)| *key == fid) {
+            slot.1 = token;
+        } else {
+            guard.push((fid, token));
+        }
+    }
+
+    fn token_for(&self, fid: u32) -> Option<[u8; 32]> {
+        let node = LockNode::new();
+        self.tokens
+            .lock(&node)
+            .iter()
+            .find(|(key, _)| *key == fid)
+            .map(|(_, token)| *token)
     }
 
     fn set_handle(&self, fid: u32, handle: [u8; 8]) {
@@ -1122,6 +1152,29 @@ impl ClientSealed {
             let frame = self.absorb_frame(typ, tag, handle, &body)?;
             on_plain(frame);
         }
+    }
+}
+
+impl SealedHandles for ClientSealed {
+    fn handle(&self, fid: u32) -> Option<[u8; 8]> {
+        let node = LockNode::new();
+        self.handles
+            .lock(&node)
+            .iter()
+            .find(|(key, _)| *key == fid)
+            .map(|(_, handle)| *handle)
+    }
+
+    fn token(&self, fid: u32) -> Option<[u8; 32]> {
+        self.token_for(fid)
+    }
+
+    fn set_handle(&self, fid: u32, handle: [u8; 8]) {
+        ClientSealed::set_handle(self, fid, handle);
+    }
+
+    fn set_token(&self, fid: u32, token: [u8; 32]) {
+        ClientSealed::set_token(self, fid, token);
     }
 }
 
@@ -1234,7 +1287,7 @@ impl MntIo for SealedWriteIo {
         let typ = buf[4];
         let tag = u16::from_le_bytes([buf[5], buf[6]]);
         let body = &buf[7..];
-        let fid = if body.len() >= 4 {
+        let fid = if typ != wire::TRECLAIM && body.len() >= 4 {
             Some(u32::from_le_bytes([body[0], body[1], body[2], body[3]]))
         } else {
             None
@@ -1455,8 +1508,9 @@ fn wrap_sealed(
         sealed_w,
         msize,
         Some(sealed.clone()),
-        Some(sealed),
+        Some(sealed.clone()),
         Some(volatility),
+        Some(sealed),
     ))
 }
 
@@ -1842,6 +1896,36 @@ mod tests {
         }
         assert_eq!(got, full, "no page was duplicated or lost across the resume");
         drop(root);
+        reset_global();
+    }
+
+    #[test]
+    fn aead_loop_client_replays_treclaim_and_keeps_the_open_fid() {
+        let _g = global_guard();
+        reset_global();
+        let mut table = FidTable::synthetic(domain_key(), 1);
+        let old = table
+            .alloc(CLIENT_ID, entry(99, ROOT_PATH + 1, 0))
+            .expect("an old-epoch handle for data0");
+        table.set_epoch(2);
+        let table = Arc::new(table);
+        let loopback = build_with(test_secret(), Arc::clone(&table), CLIENT_ID)
+            .expect("the restarted loopback mounts");
+        let mnt = loopback.root.mnt.clone().expect("the root is a mounted chan");
+        let root_fid = **loopback.root.mnt_fid.as_ref().expect("the root carries a fid");
+        let (file_fid, _) = mnt.walk(root_fid, b"data0").expect("walk data0");
+        let token = table.reclaim_token(&old);
+        mnt.set_sealed_handle_for_test(file_fid, old.to_wire(), token);
+
+        let fresh = mnt.reclaim(file_fid, 2).expect("the client replays Treclaim");
+        assert_eq!(
+            mnt.sealed_handle_for_test(file_fid),
+            Some(fresh),
+            "the client adopts the new-epoch handle"
+        );
+        let got = mnt.read(file_fid, 0, 5).expect("the reclaimed fid reads");
+        assert_eq!(got, expected_file(0)[..5], "the open fid still names data0");
+        drop(loopback);
         reset_global();
     }
 

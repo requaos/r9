@@ -77,6 +77,14 @@ through the first mapping and reads it through the second, verifies the
 descriptor page is shared, detaches both and closes the fd.  The gate's
 B leg prints the mapping pair and `ringtest ok`.
 
+## GREEN (live reclaim replay)
+
+The loopback issues each handle's reclaim token in `EXT_CAP_TOKEN`; the
+client records it, `Mnt::reclaim` sends `Treclaim`, and the `Rreclaim`
+new handle replaces the old one in the sealed adapter.  The live pin
+allocates a data0 handle at epoch 1, restarts at epoch 2, reclaims from
+the client, and reads the open fid through the new handle.
+
 ## Still to reach the Wave 2 stop
 
 - The live `/dev/mnt/<conn>/ring` node over `segattach(SG_SHARED, …)`
