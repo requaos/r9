@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bootstrap_srv;
+pub mod cpu_handler;
 pub mod cpu_vfs;
 pub mod gen1_bridge;
 pub mod namespace_spawn;
