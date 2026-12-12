@@ -311,6 +311,50 @@ fn the_controlq_publishes_in_order_and_chains_request_pages() {
 }
 
 #[test]
+fn retiring_a_used_entry_fences_before_the_idx_and_entry_reads() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let used_buf = Rc::new(RefCell::new(vec![0u8; 6 + 8 * QSIZE as usize]));
+    let mut queue = GpuQueue::new(
+        Mem::logged("desc", 16 * QSIZE as usize, &log),
+        Mem::logged("avail", 6 + 2 * QSIZE as usize, &log),
+        Mem {
+            name: "used",
+            buf: Rc::clone(&used_buf),
+            log: Some(Rc::clone(&log)),
+            role: Role::Plain,
+            sim: None,
+        },
+        vec![(Mem::plain("req0", PAGE), 0x4000_0000), (Mem::plain("req1", PAGE), 0x4000_1000)],
+        Mem::plain("rsp", PAGE),
+        0x5000_0000,
+        PAGE as u32,
+        QSIZE,
+    )
+    .expect("queue");
+    let notify = Mem::plain("notify", 64);
+    queue.post(&[0u8; 24], 4096, &notify, 8).expect("post");
+    log.borrow_mut().clear();
+    // The device writes a 24-byte response and publishes its used entry.
+    used_buf.borrow_mut()[USED_OFF_RING..USED_OFF_RING + 4]
+        .copy_from_slice(&0u32.to_le_bytes());
+    used_buf.borrow_mut()[USED_OFF_RING + 4..USED_OFF_RING + 8]
+        .copy_from_slice(&24u32.to_le_bytes());
+    used_buf.borrow_mut()[USED_OFF_IDX..USED_OFF_IDX + 2]
+        .copy_from_slice(&1u16.to_le_bytes());
+    let reply = queue.reap().expect("a used entry").expect("valid");
+    assert_eq!(reply.len(), 24);
+    assert_subsequence(
+        &log.borrow(),
+        &[
+            Op::Fence(Ordering::Acquire),
+            Op::Read("used", USED_OFF_IDX, 2),
+            Op::Read("used", USED_OFF_RING, 4),
+            Op::Read("used", USED_OFF_RING + 4, 4),
+        ],
+    );
+}
+
+#[test]
 fn new_requests_the_no_interrupt_flag_and_rejects_a_second_post() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut queue = ordering_queue(&log);
