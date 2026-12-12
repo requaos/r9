@@ -860,6 +860,11 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
     port::namec::set_no_legacy_hook(proc::current_no_legacy);
     // #m's dial seam (DIST-15 Part B): a `mount` ctl write lands in the
     // WRITING process's own namespace.
+    port::attach::set_ring_hooks(port::attach::RingHooks {
+        create: crate::sharedseg::create,
+        alive: crate::sharedseg::alive,
+        release: crate::sharedseg::release,
+    });
     port::mesh::set_ns_hooks(port::mesh::MeshNsHooks {
         pgrp: proc::current_pgrp,
         slash: proc::current_slash,

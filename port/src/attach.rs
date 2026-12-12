@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 
+use crate::mcslock::{Lock, LockNode};
 use crate::mem::{PAGE_SIZE_4K, VirtRange};
 
 /// `SG_RONLY` (libc.h): only read access to the segment — the guard page
@@ -32,6 +33,9 @@ pub enum Class {
     /// `shared`: shared by physical page at fork, and inherited across
     /// exec unless the attribute says otherwise.
     Shared,
+    /// `ring`: a file-backed shared segment named by the fd argument
+    /// (`segattach_fd`); the pages are the ring node's own.
+    Ring,
 }
 
 impl Class {
@@ -40,6 +44,7 @@ impl Class {
         match name {
             b"memory" => Some(Class::Memory),
             b"shared" => Some(Class::Shared),
+            b"ring" => Some(Class::Ring),
             _ => None,
         }
     }
@@ -56,6 +61,57 @@ pub struct SharedId {
     pub slot: u16,
     /// The slot's generation at the attach.
     pub generation: u32,
+}
+
+/// The arch-side operations a file-backed ring needs: create its segment,
+/// check that a handle is still live, and release the fd's reference.
+#[derive(Clone, Copy)]
+pub struct RingHooks {
+    /// A fresh shared segment for a ring node.
+    pub create: fn() -> Result<SharedId, &'static str>,
+    /// Whether the handle still names a live segment.
+    pub alive: fn(SharedId) -> bool,
+    /// Release one fd's reference.
+    pub release: fn(SharedId),
+}
+
+static RING_HOOKS: Lock<Option<RingHooks>> = Lock::new("ring-hooks", None);
+
+/// Register the arch's ring-segment operations once.
+pub fn set_ring_hooks(hooks: RingHooks) {
+    let node = LockNode::new();
+    let mut guard = RING_HOOKS.lock(&node);
+    assert!(guard.is_none(), "attach: ring hooks registered twice");
+    *guard = Some(hooks);
+}
+
+fn ring_hooks() -> Option<RingHooks> {
+    let node = LockNode::new();
+    *RING_HOOKS.lock(&node)
+}
+
+/// A fresh ring segment from the arch.
+pub fn create_ring() -> Result<SharedId, &'static str> {
+    ring_hooks().ok_or("attach: ring hooks not registered").and_then(|hooks| (hooks.create)())
+}
+
+/// Whether a ring handle still names a live segment.
+pub fn ring_alive(id: SharedId) -> bool {
+    ring_hooks().is_some_and(|hooks| (hooks.alive)(id))
+}
+
+/// Release one fd's reference to a ring segment.
+pub fn release_ring(id: SharedId) {
+    if let Some(hooks) = ring_hooks() {
+        (hooks.release)(id);
+    }
+}
+
+/// Host-pin seam: install ring hooks in a test process.
+#[doc(hidden)]
+pub fn set_ring_hooks_for_test(hooks: RingHooks) {
+    let node = LockNode::new();
+    *RING_HOOKS.lock(&node) = Some(hooks);
 }
 
 /// One attached segment: its pages, its class and its attributes.  The
@@ -221,7 +277,7 @@ pub fn attach(
     Ok(AttachedSeg {
         base,
         top,
-        shared: class == Class::Shared,
+        shared: matches!(class, Class::Shared | Class::Ring),
         ronly: attr & SG_RONLY != 0,
         cexec: attr & SG_CEXEC != 0,
         segment: None,
@@ -308,6 +364,14 @@ mod tests {
     /// va and len are rounded as the page says — va down, va + len up —
     /// and the two attributes are the ones kept; the class is by name.
     #[test]
+    #[test]
+    fn the_ring_class_is_a_shared_file_backed_segment() {
+        assert_eq!(Class::from_name(b"ring"), Some(Class::Ring));
+        let segment = attach(&[], &[], Class::Ring, 0, 0, K, USTOP).expect("ring attach");
+        assert!(segment.shared, "a ring maps shared pages");
+        assert_eq!(segment.segment, None, "the fd path fills the segment handle");
+    }
+
     fn attach_rounds_the_range_and_keeps_the_two_attributes() {
         let ro =
             attach(&image(), &[], Class::Memory, SG_RONLY, 0x1000_0123, 2 * K + 1, USTOP).unwrap();

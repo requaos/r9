@@ -6,6 +6,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use port::attach::{RingHooks, SharedId};
 use port::dat::OREAD;
 use port::mesh;
 use port::ring::{
@@ -125,5 +126,24 @@ fn ring_hangup_refuses_new_submissions() {
     assert_eq!(
         producer.submit(RingDesc::request(OP_WRITE, 0, 0, 1), b""),
         Err(RingError::Hungup)
+    );
+}
+
+
+#[test]
+fn the_mesh_ring_file_names_a_file_backed_segment() {
+    let _guard = mesh_guard();
+    port::attach::set_ring_hooks_for_test(RingHooks {
+        create: || Ok(SharedId { slot: 1, generation: 1 }),
+        alive: |_| true,
+        release: |_| {},
+    });
+    let root = mesh::attach(b"").expect("the #m dir attaches");
+    let file = mesh::walk(&root, b"ring").expect("the ring file walks");
+    let opened = mesh::open(&file, OREAD).expect("the ring file opens");
+    assert_eq!(
+        opened.ring_segment(),
+        Some(SharedId { slot: 1, generation: 1 }),
+        "the fd carries the file-backed segment for segattach_fd"
     );
 }

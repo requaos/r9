@@ -38,6 +38,19 @@ This is the **Owner Stop 2** pause required by the plan
 opens read-only and reads `# gen=N` plus the healthy ids;
 `#m/ctl health <id> up|down` performs the transition.
 
+### File-backed ring segment (`Class::Ring`, `segattach_fd`)
+
+The five-argument `segattach(attr, class, va, len, fd)` now has a real
+file-backed class: `Class::Ring` maps shared pages, `Chan` carries the
+`Option<SharedId>` the ring fd names, and `sys_segattach` resolves the
+fd's `Chan`, verifies the segment is live, and installs that handle in
+the `AttachedSeg`.  `#m/ring` creates the segment through the arch
+`RingHooks` (`sharedseg::create`/`alive`/`release`) and hands the fd to
+`segattach_fd`; `namec::close_chan` releases the fd's reference.  Host
+pins: `Class::Ring` is shared, `#m/ring` opens with a live segment handle,
+and the anonymous classes still require `fd == -1`.  The live
+`segattach_fd` mapping/transfer and the ring consumer remain.
+
 ### Transport rebind seam
 
 `Mnt::rebind(io_r, io_w)` swaps both transport halves under a live
@@ -64,8 +77,8 @@ the arena.
 |---|---|
 | `cargo test -p port --test union_test` | **8/8** |
 | `cargo test -p port --test mnt_ring_test` | **5/5** |
-| `cargo xtask test` | 2,188 passed, 0 failed, 4 ignored |
-| `cargo xtask test-9p` | 32 legs / 414 tests |
+| `cargo xtask test` | 2,311 passed, 0 failed, 4 ignored |
+| `cargo xtask test-9p` | 32 legs / 416 tests |
 | `cargo xtask check` / `clippy` | rc=0 |
 | `cargo xtask build --arch {aarch64,x86-64}` | rc=0 |
 | fixed two-VM aarch64 gate (TCG) | **PASS** |

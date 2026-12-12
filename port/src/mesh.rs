@@ -71,6 +71,7 @@ const MESH_DIR: u64 = 0;
 const MESH_CTL: u64 = 1;
 const MESH_STATUS: u64 = 2;
 const MESH_HEALTH: u64 = 3;
+const MESH_RING: u64 = 4;
 
 /// The arch-side namespace seam: the calling process's mount table and its
 /// slash/dot chans, so a `mount` write lands in the writer's own name space.
@@ -116,6 +117,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
         b"ctl" => (MESH_CTL, QTFILE),
         b"status" => (MESH_STATUS, QTFILE),
         b"healthy_replicas" => (MESH_HEALTH, QTFILE),
+        b"ring" => (MESH_RING, QTFILE),
         _ => return Err("mesh: name not found"),
     };
     let mut nc = Chan::new(DEV_MESH, Qid { path, vers: 0, typ }, 0);
@@ -137,12 +139,18 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let mut nc = Chan::new(DEV_MESH, c.qid, mode);
     nc.path = c.path.clone();
     nc.copen = true;
+    if c.qid.path == MESH_RING {
+        let id = crate::attach::create_ring().map_err(|_| "mesh: ring segment unavailable")?;
+        nc.ring = Some(id);
+    }
     Ok(nc)
 }
 
 /// Read `#m/status`.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
-    let text = if c.qid.path == MESH_HEALTH {
+    let text = if c.qid.path == MESH_RING {
+        alloc::string::String::from("ring\n")
+    } else if c.qid.path == MESH_HEALTH {
         let node = LockNode::new();
         let healthy = HEALTHY.lock(&node);
         let mut text = alloc::format!("# gen={}\n", HEALTHY_GEN.load(Ordering::Acquire));
@@ -251,6 +259,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         MESH_CTL => b"ctl",
         MESH_STATUS => b"status",
         MESH_HEALTH => b"healthy_replicas",
+        MESH_RING => b"ring",
         _ => return Err("mesh: unknown qid"),
     };
     let typ = if c.qid.typ == QTDIR { QTDIR } else { QTFILE };

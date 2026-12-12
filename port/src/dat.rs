@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::result::Result;
 
+use crate::attach::SharedId;
 use crate::mcslock::Lock;
 use crate::paqfs::PaqDir;
 
@@ -209,6 +210,10 @@ pub struct Chan {
     /// however many descriptors name it.  The last reference's drop
     /// closes the member's chan (the donor's chanfree).
     pub(crate) union_dir: Option<Arc<crate::mcslock::BusyCell<crate::namec::UnionRead>>>,
+    /// A file-backed ring segment this open chan names (`#M`/`#m` ring):
+    /// `segattach_fd` maps this exact segment, and the close path releases
+    /// the fd's reference.
+    pub(crate) ring: Option<SharedId>,
 }
 
 impl Chan {
@@ -230,6 +235,7 @@ impl Chan {
             mnt_fid: None,
             iounit: 0,
             union_dir: None,
+            ring: None,
         }
     }
 
@@ -244,6 +250,11 @@ impl Chan {
     /// open by construction; never opened through open_chan).
     pub fn mark_open(&mut self) {
         self.copen = true;
+    }
+
+    /// The file-backed ring segment this open chan names, if any.
+    pub fn ring_segment(&self) -> Option<SharedId> {
+        self.ring
     }
 
     /// The devmnt 9P session on this chan (sys_mount's lookup).
@@ -311,6 +322,7 @@ impl Chan {
             mnt_fid: self.mnt_fid.clone(),
             iounit: self.iounit,
             union_dir: self.union_dir.clone(),
+            ring: self.ring,
         }
     }
 
@@ -341,6 +353,7 @@ impl Chan {
             mnt_fid: self.mnt_fid.clone(),
             iounit: self.iounit,
             union_dir: self.union_dir.clone(),
+            ring: self.ring,
         }
     }
 

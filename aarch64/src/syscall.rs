@@ -2458,9 +2458,28 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     // The anonymous classes take no descriptor: a caller built for the
     // four-argument ABI leaves stack garbage in the fifth slot and is
     // refused here rather than read as one.
-    if matches!(class, Class::Memory | Class::Shared) && fd != -1 {
-        return err(proc, AttachError::BadArg.message());
-    }
+    let ring_id = if class == Class::Ring {
+        if fd < 0 {
+            return err(proc, AttachError::BadArg.message());
+        }
+        let Some(chan) = proc.fd_op_ref(fd as u64) else {
+            return err(proc, "segattach: bad ring descriptor");
+        };
+        let id = chan.ring_segment();
+        proc.fd_op_done(fd as u64, chan);
+        let Some(id) = id else {
+            return err(proc, "segattach: descriptor is not a ring");
+        };
+        if !port::attach::ring_alive(id) {
+            return err(proc, "segattach: ring segment is gone");
+        }
+        Some(id)
+    } else {
+        if fd != -1 {
+            return err(proc, AttachError::BadArg.message());
+        }
+        None
+    };
     // A member's attach is a join (`proc::FAMILY_JOINS`): the gate is held
     // over the test and the push — no arm moves the family's breaks
     // between them, so the test's break is the one the arm left.  A
@@ -2478,8 +2497,11 @@ fn sys_segattach(frame: &mut TrapFrame, proc: &mut Proc) -> u64 {
     match attempted {
         Ok(mut segment) => {
             // A shared class is one segment object with one page map
-            // (plan 09-05b): the list's entry carries its handle.
-            if segment.shared {
+            // (plan 09-05b): the list's entry carries its handle.  A ring
+            // class already has its file-backed segment from the fd.
+            if let Some(id) = ring_id {
+                segment.segment = Some(id);
+            } else if segment.shared {
                 match crate::sharedseg::attach() {
                     Ok(id) => segment.segment = Some(id),
                     Err(msg) => return err(proc, msg),

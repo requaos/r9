@@ -280,6 +280,16 @@ pub(crate) fn attach() -> Result<SharedId, &'static str> {
 }
 
 /// The segment a handle names, for as long as the caller holds the handle.
+/// Create a fresh shared segment for a file-backed ring node.
+pub(crate) fn create() -> Result<SharedId, &'static str> {
+    attach()
+}
+
+/// Whether `id` still names a live shared segment.
+pub(crate) fn alive(id: SharedId) -> bool {
+    segment(id).is_some()
+}
+
 pub(crate) fn segment(id: SharedId) -> Option<&'static SharedSegment> {
     let node = LockNode::new();
     let slots = SHARED_SEGMENTS.lock(&node);

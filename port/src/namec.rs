@@ -970,6 +970,9 @@ pub fn create_chan_union(
 /// non-last refs a no-op).  Non-open chans of close-less devices are
 /// no-ops.
 pub fn close_chan(c: &Chan) {
+    if let Some(id) = c.ring {
+        crate::attach::release_ring(id);
+    }
     remove_if_last_rclose(c);
     match c.dev {
         DEV_PIPE => {

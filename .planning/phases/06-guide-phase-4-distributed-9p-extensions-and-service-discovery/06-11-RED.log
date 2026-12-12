@@ -60,6 +60,15 @@ the `devmnt_test` pin reads/clunks an already-open fid through the new
 half without reallocating it.  2,188 host tests and 414 `test-9p` tests
 pass; the fixed two-VM gate still passes.
 
+## GREEN (file-backed ring fd)
+
+`Class::Ring` and the five-argument `segattach_fd` path are in:
+`Chan.ring` carries the fd's `SharedId`, `sys_segattach` resolves it and
+installs it in the `AttachedSeg`, `#m/ring` creates the segment through
+the arch `RingHooks`, and close releases the fd's reference.  `Class::Ring`
+is a shared mapping; the anonymous classes still require `fd == -1`.
+Pins: the pure class/attach rule and the `#m/ring` fd handle.
+
 ## Still to reach the Wave 2 stop
 
 - The live `/dev/mnt/<conn>/ring` node over `segattach(SG_SHARED, …)`
