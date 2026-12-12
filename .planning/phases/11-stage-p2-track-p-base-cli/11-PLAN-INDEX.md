@@ -10,7 +10,7 @@
 ## Standing Rules for Every Plan (Read Before Starting Any Plan)
 
 1. **RED first, green twice, pin advance (IG-V01).** Every behavioural task writes its failing test or gate evidence first, keeps it as `11-NN-RED.log`, implements, and runs the green leg twice. Never weaken an existing pin or skip a failing test.
-2. **The golden invariant.** `main` boots to rio on QEMU q35 at every commit. This phase works on `plan-11-base-cli`; each swap commit is made only with its aarch64 gate green locally and its x86_64 gate green on its venue, or with the venue named as pending (D-06, D-09).
+2. **The golden invariant.** `main` boots to rio on QEMU q35 at every commit, and `cargo xtask gate` is its proof. This phase works on `plan-11-base-cli`; each swap commit is made only with its aarch64 gate green locally and its x86_64 smoke gate and golden gate green on their venues, or with the venue named as `pending at landing` (D-06, D-09). A `% ` prompt is never a substitute for the golden gate, and 11-13 may not answer land while the golden gate is pending.
 3. **Commit hygiene.** Atomic commits; no AI attribution anywhere (no `Co-Authored-By`, no "Generated with"). Keep comments to one line where they are needed.
 4. **No push.** Nothing is published. The branch lands only at the owner's word, by the procedure the owner names.
 5. **No `port/src` and no kernel edit.** D-11: no tool in this phase needs one. A defect found is recorded in the phase summary and, if it blocks, becomes its own red-first fix with the owner's approval — never a silent edit here.
@@ -27,17 +27,17 @@
 | Plan | Wave | Depends on | Requirements | Primary deliverable | Gate / stop |
 |---|---|---|---|---|---|
 | `11-01` | 1 | — | CLI-01…06 (the seams) | `FileAttr` tail + `MetadataExt`, `os::r9::exit`, `CommandExt::exec`, `on_note`, byte `aname`; one overlay diff | `cargo test -p xtask`, both suite gates, `11-01-DIFF.patch` |
-| `11-02` | 2 | `11-01` | CLI-04, CLI-07 | `cat` crate, 14-manifest swap, cat missing-file stage | aarch64 + x86_64 smoke, `--compare-reference` |
-| `11-03` | 3 | `11-02` | CLI-05, CLI-07 | `echo` crate, swap, `echo -n` flush stage | smoke both arches |
-| `11-04` | 4 | `11-03` | CLI-06, CLI-07 | cmdlib byte twins + `ls` crate, swap, `ls -l` stage | smoke both arches |
-| `11-05` | 5 | `11-04` | CLI-02, CLI-07 | `bind` crate, `clitest` bind leg (9 checks), swap + chain member | smoke both arches, `--compare-reference` |
-| `11-06` | 6 | `11-05` | CLI-03, CLI-07 | `mount` crate, `clitest` mount leg (7 more), chain + bootfs members | smoke both arches, `clitest: PASS 16` |
-| `11-07` | 2 | `11-01` | CLI-01 | rc reader, tokens, lexer, oracle harness | `cargo test --lib`, oracle script |
+| `11-02` | 2 | `11-01` | CLI-04, CLI-07 | `cat` crate, 14-manifest swap, cat missing-file stage | aarch64 + x86_64 smoke, golden, `--compare-reference` |
+| `11-03` | 3 | `11-02` | CLI-05, CLI-07 | `echo` crate, swap, `echo -n` flush stage | smoke both arches, golden |
+| `11-04` | 4 | `11-03`, `11-07` | CLI-06, CLI-07 | `ls` crate (consuming 11-07's cmdlib twins), swap, `ls -l` stage | smoke both arches, golden |
+| `11-05` | 5 | `11-04` | CLI-02, CLI-07 | `bind` crate, `clitest` bind leg (9 checks), swap + chain member | smoke both arches, golden, `--compare-reference` |
+| `11-06` | 6 | `11-05` | CLI-03, CLI-07 | `mount` crate, `clitest` mount leg (7 more), chain + cpu + bootfs members | smoke both arches, golden, `clitest: PASS 16` |
+| `11-07` | 2 | `11-01` | CLI-01 | cmdlib byte twins (`OsArgParser`, `quote_rc_bytes`, `cleanname_bytes`, mode constants), rc reader/tokens/lexer, oracle | `cargo test --lib`, `cargo test -p xtask`, oracle script |
 | `11-08` | 3 | `11-07` | CLI-01 | rc AST, parser, grammar rows, depth bound | `cargo test --lib`, oracle script |
 | `11-09` | 4 | `11-08` | CLI-01 | rc expansion, glob, here documents | `cargo test --lib`, oracle script |
 | `11-10` | 5 | `11-09` | CLI-01 | rc `Sys` trait, interpreter, r9 shell | `cargo test --lib`, `cargo xtask std --program rc`, source gates |
 | `11-11` | 7 | `11-06`, `11-10` | CLI-01 | builtins, raw `/env`, startup, traps; `rcr` drop-in on both images | smoke both arches, `rcr` + rcmain stages |
-| `11-12` | 8 | `11-02`…`11-06`, `11-11` | CLI-01, CLI-07 | rc swap (14 manifests), rcr removed, rcmain proof, DEL, cpurc, here-doc leg, tier sweep | smoke both arches, suite gates, `boot-r9-tier1-x64`, `--compare-reference` |
+| `11-12` | 8 | `11-02`…`11-06`, `11-11` | CLI-01, CLI-07 | rc swap (14 manifests), rcr removed, rcmain proof, DEL, cpurc, here-doc leg, tier sweep | smoke both arches, golden, suite gates, `boot-r9-tier1-x64`, `--compare-reference` |
 | `11-13` | 9 | `11-12` | CLI-01…07 | parity audit, phase summary/diff, ticks, **owner stop** | blocking checkpoint; no landing |
 
 **Waves.** Wave 1 is the seam. Waves 2–5 run a leaf swap and one rc slice side by side (their files do not overlap): 11-02/11-07, 11-03/11-08, 11-04/11-09, 11-05/11-10. Wave 6 is the mount leaf. Wave 7 is the `rcr` drop-in, which edits the same manifests and drivers as mount, so it follows it. Wave 8 is the rc swap, after every leaf and the last rc slice. Wave 9 is the close and the owner stop. `rc` joins `USER_CORES` in 11-12, when its shell is first staged; before that its tests run through its own `cargo test --lib`. Within a wave the leaf's commit may precede the rc slice's; the rc slices are sequential among themselves by their files.
@@ -47,7 +47,7 @@
         │                                                      ├── 11-12 ── 11-13
         └── 11-07 ── 11-08 ── 11-09 ── 11-10 ── 11-11 ───────┘
 ```
-(11-11 depends on 11-06 as well as 11-10; the drawing shows the two chains meeting at 11-12.)
+(11-11 depends on 11-06 as well as 11-10; 11-04 depends on 11-07 for the cmdlib byte twins, since 11-08's AST printer consumes them; the drawing shows the main chains and omits that cross-edge for legibility.)
 
 ---
 
@@ -57,9 +57,9 @@
 |---|---|---|---|
 | `cat`, `echo`, `ls`, `rc` | auth, chain, churn, cpu, largemem, mempressure, net, services, smpstress, suite, tier (11) | bootfs, swap, suite (3) | every entry: the Harvey path it stood at |
 | `bind` | auth, cpu, net, services (4) + **chain** (new member) | bootfs, swap, suite (3) | every entry; chain's too (the tree has the file, chain never staged it) |
-| `mount` | **chain** (new member) | **bootfs** (new member) | chain **yes** (`amd64/bin/mount` exists); bootfs **no** (`arm64/bin/mount` does not) |
+| `mount` | **chain** and **cpu** (new members) | **bootfs** (new member) | chain and cpu **yes** (`amd64/bin/mount` exists); bootfs **no** (`arm64/bin/mount` does not) |
 | `clitest` | chain (new member) | bootfs (new member) | none (neither tree has the name) |
-| `rcr` (temporary, 11-11 only) | chain | bootfs | none; removed by 11-12 |
+| `rcr` (temporary, 11-11 only) | chain | bootfs | none; staged from the same `target/std/<arch>/rc.elf` artifact as `rc`, removed by 11-12 |
 
 **Reference lists.** `--compare-reference` exists for the amd64 images `chain`, `tier`, `net`, `services`, `churn`, `auth`, `cpu` (the nine-member reference bake includes `marker` and `substrate`, not the r9-only images) and for the arm64 `bootfs`. `largemem`, `mempressure`, `smpstress`, `suite` and the arm64 `swap` have no reference list: they are held by the engine's two-way drift and provenance checks, and `suite.toml` is held by the xtask test that it is what `chain.toml`/`bootfs.toml` make. A swap's proof is `r9-replaced:` (path kept, bytes Rust) or `r9-built:` (a member the reference never staged); `removed:` and `changed:` are failures. Deleting an entry instead of switching it becomes `removed:` — never delete.
 
@@ -77,13 +77,13 @@
 | `cat`, `echo`, `ls` run as Rust | 11-02, 11-03, 11-04 |
 | Each port removed from the fallback manifest in its swap commit; golden gate green | every leaf's Task 2/3, 11-12, 11-13's audit |
 | The tier sweeps that exercise these tools pass | 11-12 (`boot-r9-tier1-x64`), 11-13 (the matrix) |
-| "Boots to rio" with the six tools | 11-13 records the proxy (the `% ` prompt and the six tools; rio is Phase 12's USER-02) |
+| "Boots to rio" with the six tools | the golden gate `cargo xtask gate` (11-02…11-06, 11-12, 11-13) proves a rio session with image:cpu carrying all six Rust tools; rio itself is Harvey until Phase 12's USER-02 |
 
 **REQ.** CLI-01 → 11-07…11-12; CLI-02 → 11-05; CLI-03 → 11-06; CLI-04 → 11-02; CLI-05 → 11-03; CLI-06 → 11-04; CLI-07 → every swap plan and 11-13. Every ID appears in at least one plan's `requirements`.
 
 **RESEARCH.** All four seams (plus the `FileAttr` tail and the byte `aname`) → 11-01. The five small donors, their options, wordings and statuses → 11-02…11-06. The rc grammar, expansion, execution, builtins, startup and traps → 11-07…11-11. The exact swap set, `suite.toml` generation and `--compare-reference` → every leaf and 11-12. `clitest` and the srvtest pattern → 11-05/11-06. Gates and venues → every leaf, 11-12, 11-13. `rfork m`'s refusal and the mount auth refusal → 11-11 and 11-06. Here-document venue → 11-09 (pins) and 11-12 (the suite leg).
 
-**CONTEXT.** D-01 (layout) → every crate; D-02 (cmdlib) → 11-04; D-03 (seams) → 11-01; D-04/D-05 (AST interpreter and parity scope) → 11-07…11-11; D-06 (swap order) → every leaf and 11-12; D-07 (gates) → every leaf, `clitest`; D-08 (mount's refusal) → 11-06; D-09 (both arches, x86_64 first in evidence) → every plan's verification and 11-13; D-10 (oracle) → 11-07…11-10; D-11 (no kernel edits) → the standing rules and every prohibition.
+**CONTEXT.** D-01 (layout) → every crate; D-02 (cmdlib) → 11-07 (landed there so 11-04, wave 4, can consume it; the checker's dependency fix); D-03 (seams) → 11-01; D-04/D-05 (AST interpreter and parity scope) → 11-07…11-11; D-06 (swap order) → every leaf and 11-12; D-07 (gates) → every leaf, `clitest`; D-08 (mount's refusal) → 11-06; D-09 (both arches, x86_64 first in evidence) → every plan's verification and 11-13; D-10 (oracle) → 11-07…11-10; D-11 (no kernel edits) → the standing rules and every prohibition.
 
 **Excluded (not gaps).** The authenticated `mount` path (`fauth`/`auth_proxy`, `-k` use), `RFNOMNT`/`rfork m`, the rest of the Harvey userland and libraries, job control beyond the donor's model, and a Rust `fauth`/libauth client are CONTEXT.md's Deferred Ideas; 11-06 and 11-11 record the first two as refusals, the rest are Phase 12's.
 
@@ -95,11 +95,27 @@
 |---|---|---|
 | This host (macOS arm64, HVF or TCG) | `nix run .#boot-r9-smoke`, `.#boot-r9-std-a64`, `.#boot-r9-std-suite-a64`, `.#boot-r9-swap` | aarch64 boot, the six tools, DEL, the fork sweep, rcmain, the std suite, the here-doc leg |
 | This host, `R9_ACCEL=tcg` | `nix run .#boot-r9-smoke-x64` | x86_64 chain sweep and the cpu leg's `cpurc` ladder (slow; research A6) |
-| CI `ubuntu-latest` (TCG) | the gates in `.github/workflows/gates.yml` | the authoritative x86_64 matrix; runs at landing, not on the unpushed branch |
+| CI `ubuntu-latest` (TCG) | the gates in `.github/workflows/gates.yml`, including `cargo xtask gate --arch x86-64 --accel tcg` | the authoritative x86_64 matrix, including the golden gate; runs at landing, not on the unpushed branch |
+| Owner's Linux host (`/dev/kvm`, drawterm) | `nix develop -c cargo xtask gate --arch x86-64` | the golden gate: image:cpu + q35cpu, drawterm, rio serving; the phase's rio proof |
 | Owner's Linux host (`/dev/kvm`) | `nix run .#boot-r9-smoke-x64`, `.#boot-r9-tier1-x64`, `.#boot-r9-services-x64`, `.#boot-r9-std-suite-x64` | the fast x86_64 matrix, including the tier sweep |
 | Both (suite images) | `nix run .#boot-r9-std-suite-a64`, `.#boot-r9-std-suite-x64` | the stdsuite pins (11-01) and the here-document stage (11-12) |
 
 `R9_HARVEY_DIR_*`, `R9_HARVEY_REFERENCE_*`, `R9_MKPAQFS` and `R9_KERNEL_PKG` come from the flake apps or the devshell; a standalone run fails loudly without them.
+
+## Scope Estimates (accepted overruns)
+
+The calibrated budget is ~100k tokens per plan at low confidence. Five plans project slightly above it; each is kept whole because it is one donor module with 2–3 tasks, and splitting it would put half a rule set in one agent's context and half in another:
+
+| Plan | Projection | Why the overrun is accepted |
+|---|---|---|
+| `11-07` | 110k | the byte-clean cmdlib base (moved here to fix the 11-08→11-04 dependency) plus the lexer and its oracle |
+| `11-09` | 104k | expansion, globbing and here documents are one interleaved rule set (`exec.c`/`glob.c`/`here.c`) |
+| `11-10` | 116k | the control-flow engine (in-process functions, loops, `switch`, `~`) and the process shapes share one interpreter |
+| `11-11` | 120k | builtins, the raw `/env` store, startup/flags and traps; each is a separate donor file but they meet at the shell's entry |
+| `11-12` | 108k | the swap and its whole live matrix; the last leaf cannot be split without two swaps |
+
+No plan exceeds 3 tasks. The implementer may stop between tasks; a task boundary is a safe context break.
+
 
 ---
 

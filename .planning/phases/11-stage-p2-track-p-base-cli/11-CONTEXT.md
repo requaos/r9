@@ -135,7 +135,7 @@ is in the nix store, so a host oracle for parsing and expansion exists.
 
 ## Decisions (planning assumptions, for the owner's review)
 
-**D-01 — Layout follows the `wc` template.**  Each tool is a workspace
+- **D-01 — Layout follows the `wc` template.**  Each tool is a workspace
 under `sys/src/libstd_r9/examples/<tool>/`: `src/lib.rs` is the pure,
 host-tested core over injected readers/writers/files; `src/main.rs` is
 the thin r9 shell under 50 lines of process wiring.  The cores are
@@ -144,13 +144,13 @@ listed in `USER_SHELLS`.  `bind`, `mount` and `rc` shells use
 `std::os::r9` and build only for r9.  — **Reversibility:** costly — the
 crate layout is the template Phase 12 inherits.
 
-**D-02 — Shared Plan 9 idioms go to `r9-cmdlib`.**  `ArgParser` and the
+- **D-02 — Shared Plan 9 idioms go to `r9-cmdlib`.**  `ArgParser` and the
 quoting/tokenizing functions stay the shared base.  New genuinely shared
 pure helpers (e.g. `cleanname` path cleaning, rc list splitting) may join
 it with host tests; tool-specific formatting (ls modes and times, rc
 grammar) stays in the tool's core.
 
-**D-03 — The `libstd_r9` additions are one leading plan, shown as one
+- **D-03 — The `libstd_r9` additions are one leading plan, shown as one
 diff.**  The tools need four small platform surfaces: `fs::MetadataExt`
 (stat(5) fields), `os::r9::exit(&[u8])`, `os::r9::process::CommandExt::
 exec` (the donor's `exec(2)` in the current process), and a public note
@@ -162,7 +162,7 @@ so every tool plan rests on a built seam.  — **Reversibility:** costly —
 the public signatures become the userland ABI; changing them later
 touches every tool.
 
-**D-04 — `rc` is a hand-written Rust AST interpreter.**  No yacc, no
+- **D-04 — `rc` is a hand-written Rust AST interpreter.**  No yacc, no
 ported bytecode VM.  A hand-written lexer and recursive-descent parser
 cover `syn.y`'s grammar; an AST interpreter covers `exec.c`'s semantics;
 word expansion, globbing, here documents and redirection follow
@@ -172,7 +172,7 @@ guide's "idiomatic Rust" and keeps the core host-testable through a
 — **Reversibility:** costly — the AST and `Sys` trait are rc's internal
 contract for Phase 12's shell-adjacent tools.
 
-**D-05 — rc's parity scope is the donor's user-visible language and
+- **D-05 — rc's parity scope is the donor's user-visible language and
 builtins.**  Grammar: `if`/`if not`/`for`/`while`/`switch`/`fn`/`~`/
 `&&`/`||`/`!`/braces/parens/subshells; words, `$var`, `$#var`, `$"var`,
 subscripts, `^`, backquotes, here documents, redirections (`<`, `>`,
@@ -185,7 +185,7 @@ rfork`.  `$prompt`, `$home`, `$ifs`, `fn#` environment round-trip and
 recorded, not silently changed: `rfork m` is refused because the kernel
 does not implement `RFNOMNT`; `mount`'s auth path is D-08.
 
-**D-06 — The swap order is leaf-first, rc last.**  Each tool is its own
+- **D-06 — The swap order is leaf-first, rc last.**  Each tool is its own
 commit, in the order `cat`, `echo`, `ls`, `bind`, `mount`, `rc`, with
 both architectures' manifests updated in that commit.  A swap commit is
 only made with the aarch64 smoke gate green locally and the x86_64 smoke
@@ -193,7 +193,7 @@ or golden gate green on its venue (CI or the owner's Linux host); the
 branch records which venue ran.  `rc` is last because every other gate
 dialog runs on it.
 
-**D-07 — Gates are the existing smoke gates plus focused tool checks.**
+- **D-07 — Gates are the existing smoke gates plus focused tool checks.**
 `gates/{aarch64,x86_64}/smoke-r9.expect` already proves `echo`, `ls`,
 `cat`, `rc` and DEL.  This phase extends them with the flags and error
 shapes that matter (`echo -n`, `ls -l` fields, `cat` missing-file
@@ -205,7 +205,7 @@ checks so the expect scripts stay readable; it is staged like any other
 `rust` member.  Host tests cover each core; the live leg covers
 integration.
 
-**D-08 — `mount` is faithful where the kernel can be, and says where it
+- **D-08 — `mount` is faithful where the kernel can be, and says where it
 cannot.**  `-a -b -c -C -n -q`, `/srv/service`, `dir`, `spec`, and the
 donor's error wording are implemented.  Without `-n`, the tool requests
 authentication exactly as Harvey does and reports the kernel's refusal
@@ -215,14 +215,24 @@ tool's help, not worked around with a private protocol.  — **Reversibility:**
 reversible — when a kernel auth device lands, only the auth call site
 changes.
 
-**D-09 — Both architectures, x86_64 first in each plan's evidence
+  **Dated note (2026-12-11, plan review).**  r9 has no `fauth` syscall
+  (`FAUTH` is a loud-unimplemented dispatch entry), so "requests
+  authentication exactly as Harvey does" cannot be a call.  The tool
+  reports the kernel's own auth-descriptor refusal — `mount: auth fd
+  unsupported this era (D-02)` — as the recorded reason, accepts `-k`,
+  and never prints, logs or uses its value.  This is a named deviation,
+  mirrored in `11-06-SUMMARY.md` and `11-13-OWNER-STOP.md`, and the
+  reversibility above is unchanged: only the auth call site moves when a
+  kernel auth device lands.
+
+- **D-09 — Both architectures, x86_64 first in each plan's evidence
 order.**  The code is architecture-neutral Rust; the manifests, gates
 and images are both.  On this host the aarch64 smoke gate is runnable
 (HVF/TCG); the x86_64 venue is CI or the owner's Linux host, as Phase 6
 recorded.  No plan is marked complete without its x86_64 evidence
 recorded or its venue limitation named.
 
-**D-10 — `rc`'s host oracle is plan9port's `rc` plus Harvey's own test
+- **D-10 — `rc`'s host oracle is plan9port's `rc` plus Harvey's own test
 material.**  The core's parser/expander tests run alongside a host
 `rc` (plan9port in the nix store; Harvey's `rc/test` scripts where they
 are portable), comparing tokenization, expansion, matching and status
@@ -230,11 +240,27 @@ for scripted cases.  Live execution is the guest's: `rcmain`, the boot
 scripts, the smoke gate and the tier sweeps.  — **Reversibility:**
 reversible — the oracle is a test harness, not a dependency.
 
-**D-11 — No `port/src` or kernel edits are expected.**  If a tool finds
+- **D-11 — No `port/src` or kernel edits are expected.**  If a tool finds
 a kernel defect, it is recorded and, if it blocks the phase, becomes its
 own red-first fix with the owner's approval under the standing
 `port/src` diff-first rule.  Nothing in this phase's plan assumes such
 a fix.
+
+## Decision Index (mechanical)
+
+| Decision | What it fixes | Plans |
+|---|---|---|
+| D-01 | the `wc` crate layout (pure core + thin shell) | 11-01…11-12 |
+| D-02 | shared idioms in `r9-cmdlib` | 11-04, 11-07 |
+| D-03 | the four `libstd_r9` seams, one leading plan and diff | 11-01 |
+| D-04 | hand-written lexer/parser/AST interpreter, no yacc, no VM | 11-07…11-11 |
+| D-05 | rc's user-visible language and builtin scope | 11-08…11-12 |
+| D-06 | leaf-first swap order, rc last | 11-02…11-06, 11-12 |
+| D-07 | smoke gates plus focused tool checks and `clitest` | 11-02…11-06, 11-12 |
+| D-08 | mount's faithful surface and its recorded auth refusal (dated note) | 11-06 |
+| D-09 | both architectures, x86_64 first in each plan's evidence order | every plan, 11-13 |
+| D-10 | plan9port rc as the host oracle | 11-07…11-10 |
+| D-11 | no `port/src` or kernel edits | every plan's prohibitions |
 
 ## Canonical References
 
