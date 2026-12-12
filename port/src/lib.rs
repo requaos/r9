@@ -71,6 +71,12 @@ pub mod devmnt;
 pub mod devpipe;
 #[forbid(unsafe_code)]
 pub mod devproc;
+// proc_mig (Phase M.3): the portable `#p` migration core — the safe
+// `ProcMigHooks` seam, the `R9DIRTY1` Roaring dirty stream and the
+// `R9PSNAP1` frozen-process snapshot.  Zero unsafe; arch MMU/IPI plumbing
+// stays behind the trait.
+#[forbid(unsafe_code)]
+pub mod proc_mig;
 #[forbid(unsafe_code)]
 pub mod devsrv;
 // devcap (18-02, AUTH-03) — the `#¤` capability device, a semantics
