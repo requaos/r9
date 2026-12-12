@@ -32,6 +32,7 @@ its own entry — that is a separate word, not a silent reconstruction.
 The full licence text follows, verbatim from the packaged `LICENSE`.
 
 ```text
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
