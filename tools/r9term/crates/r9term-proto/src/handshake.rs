@@ -12,12 +12,16 @@ use crypto::cert::{
     CertError, CertFlags, CrlChecker, DalekEd25519, InlineAuthorityDir, MeshCert,
     VerifiedChainOutcome, hash_auth_domain,
 };
+use crypto::lane::{Direction, MeshLane};
 use crypto::mac::{Blake3, blake3_keyed};
 use crypto::noise_ik::{
     AUTH_FLAG_HAS_CERT, CapGrant, ClientAuthPayload, Dh25519, InitiatorHandshake, MSG1_LEN,
     MSG2_LEN, NoiseError, X25519,
 };
-use r9_9p::{Msg, NOTAG, Qid, read_message, write_message};
+use r9_9p::{Msg, NOFID, NOTAG, Qid, read_message, write_message};
+use zeroize::Zeroizing;
+
+use crate::mux::{self, Extensions, MuxError, SealedAeadMux, read_lane_frame, write_lane_frame};
 
 /// The negotiated dialect.
 pub const DIALECT_AEAD: &[u8] = b"9P2000.aead";
@@ -28,6 +32,10 @@ pub const R9CPU_ACK_PREFIX: &[u8] = b"OK R9CPU1 ";
 
 const BOOTSTRAP_TAG: u16 = 1;
 const BOOTSTRAP_AFID: u32 = 1;
+const CPU_ROOT_FID: u32 = 2;
+const CLONE_WORK_FID: u32 = 3;
+const COMPOUND_TAG: u16 = 2;
+const FID_CURRENT: u32 = 0xFFFF_FFFE;
 
 /// The credentials a scanned invitation yields.
 pub struct TerminalDialCredentials {
@@ -84,6 +92,14 @@ pub enum HandshakeError {
     GrantMismatch,
     /// The transport failed.
     Io,
+    /// A sealed frame failed authentication or replay framing.
+    Mux(MuxError),
+    /// A sealed reply carried an opcode other than the one expected.
+    UnexpectedReplyOpcode(u8),
+    /// The `R9CPU1` clone grant was malformed.
+    MalformedR9CpuGrant,
+    /// The reverse `Tattach` did not carry the expected session capability.
+    ReverseAttachCapMismatch,
 }
 
 impl From<CertError> for HandshakeError {
@@ -95,6 +111,12 @@ impl From<CertError> for HandshakeError {
 impl From<NoiseError> for HandshakeError {
     fn from(e: NoiseError) -> Self {
         Self::Noise(e)
+    }
+}
+
+impl From<MuxError> for HandshakeError {
+    fn from(e: MuxError) -> Self {
+        Self::Mux(e)
     }
 }
 
@@ -181,12 +203,14 @@ pub fn run_initiator_phase1<RW: Read + Write>(
     let (user, edge) = verify_dial_credentials(creds, crl, creds.observed_epoch)?;
     let mut transcript = Blake3::new();
 
-    // Tversion
+    // Tversion: the D-05 optional epoch rides after the dialect and is
+    // absorbed whole into H_0.
     let msize = creds.requested_msize.max(16_384);
-    let reply = exchange(
+    let reply = exchange_version(
         conn,
         &mut transcript,
         Msg::Tversion { tag: NOTAG, msize, version: DIALECT_AEAD.to_vec() },
+        creds.observed_epoch,
     )?;
     let Msg::Rversion { msize: server_msize, version, .. } = reply else {
         return Err(reply_error(reply));
@@ -301,19 +325,69 @@ pub fn derive_reverse_cutover(
     ReverseCutover { h_rev, s_role_flip }
 }
 
+/// Decode one plain 9P frame.  The D-05 optional 2-byte epoch after a version
+/// string is accepted and ignored here; the caller hashes the whole frame into
+/// `H_0` either way.
+pub fn decode_plain_frame(bytes: &[u8]) -> Option<Msg> {
+    if bytes.len() >= 7 && (bytes[4] == 100 || bytes[4] == 101) {
+        if bytes.len() < 13 {
+            return None;
+        }
+        let size = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+        if size != bytes.len() {
+            return None;
+        }
+        let tag = u16::from_le_bytes(bytes[5..7].try_into().ok()?);
+        let msize = u32::from_le_bytes(bytes[7..11].try_into().ok()?);
+        let version_len = u16::from_le_bytes(bytes[11..13].try_into().ok()?) as usize;
+        let version_end = 13usize.checked_add(version_len)?;
+        let extra = bytes.len().checked_sub(version_end)?;
+        if extra != 0 && extra != 2 {
+            return None;
+        }
+        let version = bytes.get(13..version_end)?.to_vec();
+        return Some(if bytes[4] == 100 {
+            Msg::Tversion { tag, msize, version }
+        } else {
+            Msg::Rversion { tag, msize, version }
+        });
+    }
+    Msg::decode(bytes).map(|(message, _)| message)
+}
+
 fn exchange<RW: Read + Write>(
     conn: &mut RW,
     transcript: &mut Blake3,
     msg: Msg,
 ) -> Result<Msg, HandshakeError> {
-    let mut out = vec![0u8; 4096];
-    let n = msg.encode_into(&mut out).ok_or(HandshakeError::MalformedPlainFrame)?;
-    transcript.update(&out[..n]);
-    write_message(conn, &out[..n]).map_err(|_| HandshakeError::Io)?;
+    let out = msg.to_vec().ok_or(HandshakeError::MalformedPlainFrame)?;
+    exchange_bytes(conn, transcript, &out)
+}
+
+fn exchange_version<RW: Read + Write>(
+    conn: &mut RW,
+    transcript: &mut Blake3,
+    msg: Msg,
+    epoch: u16,
+) -> Result<Msg, HandshakeError> {
+    let mut out = msg.to_vec().ok_or(HandshakeError::MalformedPlainFrame)?;
+    out.extend_from_slice(&epoch.to_le_bytes());
+    let size = u32::try_from(out.len()).map_err(|_| HandshakeError::MalformedPlainFrame)?;
+    out[0..4].copy_from_slice(&size.to_le_bytes());
+    exchange_bytes(conn, transcript, &out)
+}
+
+fn exchange_bytes<RW: Read + Write>(
+    conn: &mut RW,
+    transcript: &mut Blake3,
+    out: &[u8],
+) -> Result<Msg, HandshakeError> {
+    transcript.update(out);
+    write_message(conn, out).map_err(|_| HandshakeError::Io)?;
     let bytes =
         read_message(conn, 65536).map_err(|_| HandshakeError::Io)?.ok_or(HandshakeError::Io)?;
     transcript.update(&bytes);
-    let (reply, _) = Msg::decode(&bytes).ok_or(HandshakeError::MalformedPlainFrame)?;
+    let reply = decode_plain_frame(&bytes).ok_or(HandshakeError::MalformedPlainFrame)?;
     Ok(reply)
 }
 
@@ -327,6 +401,392 @@ fn reply_error(reply: Msg) -> HandshakeError {
 /// A qid a bootstrap reply can carry.
 pub fn bootstrap_qid() -> Qid {
     Qid::new(Qid::QTAUTH, 0, 1)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 2 and Phase 3: the sealed `/mnt/cpu` clone and reverse `/mnt/term`
+// -----------------------------------------------------------------------------
+
+/// Drives the complete outbound `r9cpu` bootstrap: the plain `Noise_IKpsk2`
+/// exchange, the sealed `/mnt/cpu` attach and 1-RTT clone, then the
+/// generation-1 reverse `/mnt/term` cutover.
+pub struct R9CpuBootstrapDriver;
+
+impl R9CpuBootstrapDriver {
+    /// Run all three phases over one connected stream.
+    pub fn run<RW: Read + Write>(
+        creds: TerminalDialCredentials,
+        crl: &impl CrlChecker,
+        conn: &mut RW,
+    ) -> Result<ReverseTermSession, HandshakeError> {
+        let uname = creds.uname.clone();
+        let remote_cmd = creds.remote_cmd.clone();
+        let outcome = run_initiator_phase1(&creds, crl, conn)?;
+        drop(creds);
+        let session_secret = Zeroizing::new(outcome.session_secret);
+        let msize = outcome.negotiated_msize;
+        let mut mux = SealedAeadMux::bootstrap(
+            &session_secret,
+            &outcome.h0,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            msize,
+            false,
+        );
+        let mut tx = vec![0u8; msize as usize];
+        let mut rx = vec![0u8; msize as usize];
+
+        // Phase 2a: sealed Tattach("/mnt/cpu") with EXT_CAP_TOKEN.
+        let attach = Msg::Tattach {
+            tag: BOOTSTRAP_TAG,
+            fid: CPU_ROOT_FID,
+            afid: NOFID,
+            uname: uname.as_bytes().to_vec(),
+            aname: b"/mnt/cpu".to_vec(),
+        };
+        let attach_body = message_body(&attach)?;
+        let cap_tlv = Extensions::encode_cap_token(&outcome.cap_grant.cap_token);
+        let n = mux.seal(
+            MeshLane::Metadata,
+            104,
+            BOOTSTRAP_TAG,
+            [0u8; 8],
+            mux::EXT_CAP_TOKEN,
+            &cap_tlv,
+            &attach_body,
+            &mut tx,
+        )?;
+        write_lane_frame(conn, MeshLane::Metadata, &tx[..n])?;
+        let Some((lane, n)) = read_lane_frame(conn, &mut rx, msize)? else {
+            return Err(HandshakeError::Io);
+        };
+        let root_handle = {
+            let frame = mux.open(lane, &mut rx[..n])?;
+            if frame.header.typ != 105 {
+                return Err(HandshakeError::UnexpectedReplyOpcode(frame.header.typ));
+            }
+            parse_attach_handle(frame.body)?
+        };
+
+        // Phase 2b: the 1-RTT Tcompound clone sequence.
+        let compound = encode_r9cpu_clone_tcompound(msize, remote_cmd.as_bytes())?;
+        let n = mux.seal(
+            MeshLane::Control,
+            130,
+            COMPOUND_TAG,
+            root_handle,
+            0,
+            &[],
+            &compound,
+            &mut tx,
+        )?;
+        write_lane_frame(conn, MeshLane::Control, &tx[..n])?;
+        let Some((lane, n)) = read_lane_frame(conn, &mut rx, msize)? else {
+            return Err(HandshakeError::Io);
+        };
+        let grant = {
+            let frame = mux.open(lane, &mut rx[..n])?;
+            if frame.header.typ == 107 {
+                return Err(HandshakeError::ServerReturnedRerror);
+            }
+            if frame.header.typ != 131 {
+                return Err(HandshakeError::UnexpectedReplyOpcode(frame.header.typ));
+            }
+            parse_r9cpu_compound_reply(frame.body)?
+        };
+
+        // Phase 3: fresh generation-1 lanes; nothing from generation 0 is
+        // accepted after this point.
+        let expected_term_cap = mux.cutover_reverse_term(
+            &outcome.h0,
+            &session_secret,
+            grant.cpu_session_id,
+            grant.server_epoch,
+            &grant.term_cap_nonce,
+        )?;
+
+        Ok(ReverseTermSession {
+            mux,
+            cpu_session_id: grant.cpu_session_id,
+            server_epoch: grant.server_epoch,
+            peer_node_id: outcome.peer_node_id,
+            authenticated_uid: u32::from_le_bytes(outcome.cap_grant.principal_uid_le),
+            authenticated_groups: u64::from_le_bytes(outcome.cap_grant.groups_mask_le),
+            expected_term_cap,
+            term_attached: false,
+        })
+    }
+}
+
+/// The active role-inverted `/mnt/term` responder.
+pub struct ReverseTermSession {
+    /// The generation-1 sealed mux.
+    pub mux: SealedAeadMux,
+    /// The allocated `/mnt/cpu/<sid>` id.
+    pub cpu_session_id: u32,
+    /// The CPU node's epoch.
+    pub server_epoch: u16,
+    /// The authenticated CPU node's transport id.
+    pub peer_node_id: [u8; 16],
+    /// The authenticated principal.
+    pub authenticated_uid: u32,
+    /// The authenticated group mask.
+    pub authenticated_groups: u64,
+    /// The per-session reverse-attach capability.
+    pub expected_term_cap: [u8; 32],
+    /// Whether the opening reverse `Tattach` has arrived.
+    pub term_attached: bool,
+}
+
+impl Drop for ReverseTermSession {
+    fn drop(&mut self) {
+        self.mux.zeroize_all();
+    }
+}
+
+/// A decrypted reverse `T-message` for `r9term-vfs`.
+pub struct InboundTermRequest<'a> {
+    /// The lane it arrived on.
+    pub lane: MeshLane,
+    /// The 9P request type.
+    pub opcode: u8,
+    /// The correlation tag.
+    pub tag: u16,
+    /// The header's stateful handle.
+    pub fid_handle: [u8; 8],
+    /// The binary-open marker.
+    pub ext_obinary: bool,
+    /// The decrypted body.
+    pub body: &'a [u8],
+}
+
+impl ReverseTermSession {
+    /// Open one sealed reverse request, enforcing the session capability on
+    /// the opening `Tattach` and on every later frame that presents one.
+    pub fn open_inbound_request<'a>(
+        &mut self,
+        lane: MeshLane,
+        packet: &'a mut [u8],
+    ) -> Result<Option<InboundTermRequest<'a>>, HandshakeError> {
+        let frame = self.mux.open(lane, packet)?;
+        let opcode = frame.header.typ;
+        if opcode & 1 != 0 || opcode == 106 || !(100..=139).contains(&opcode) {
+            return Err(HandshakeError::UnexpectedReplyOpcode(opcode));
+        }
+        if !self.term_attached {
+            if opcode != 104 {
+                return Err(HandshakeError::UnexpectedReplyOpcode(opcode));
+            }
+            let Some(presented) = frame.extensions.cap_token else {
+                return Err(HandshakeError::ReverseAttachCapMismatch);
+            };
+            if !ct_eq(presented, &self.expected_term_cap) {
+                return Err(HandshakeError::ReverseAttachCapMismatch);
+            }
+            self.term_attached = true;
+        } else if opcode == 104 {
+            let Some(presented) = frame.extensions.cap_token else {
+                return Err(HandshakeError::ReverseAttachCapMismatch);
+            };
+            if !ct_eq(presented, &self.expected_term_cap) {
+                return Err(HandshakeError::ReverseAttachCapMismatch);
+            }
+        } else if let Some(presented) = frame.extensions.cap_token
+            && !ct_eq(presented, &self.expected_term_cap)
+        {
+            return Err(HandshakeError::ReverseAttachCapMismatch);
+        }
+        Ok(Some(InboundTermRequest {
+            lane,
+            opcode,
+            tag: frame.header.tag,
+            fid_handle: frame.header.fid_handle,
+            ext_obinary: frame.extensions.obinary,
+            body: frame.body,
+        }))
+    }
+
+    /// Seal one `R-message` produced by `r9term-vfs`.
+    pub fn seal_outbound_reply(
+        &mut self,
+        lane: MeshLane,
+        reply_opcode: u8,
+        tag: u16,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HandshakeError> {
+        self.mux
+            .seal(lane, reply_opcode, tag, [0u8; 8], 0, &[], body, out)
+            .map_err(HandshakeError::Mux)
+    }
+
+    /// Whether a failure closed the reverse session.
+    pub fn is_closed(&self) -> bool {
+        self.mux.is_closed()
+    }
+}
+
+fn message_body(msg: &Msg) -> Result<Vec<u8>, HandshakeError> {
+    let bytes = msg.to_vec().ok_or(HandshakeError::MalformedPlainFrame)?;
+    if bytes.len() < 7 {
+        return Err(HandshakeError::MalformedPlainFrame);
+    }
+    Ok(bytes[7..].to_vec())
+}
+
+fn parse_attach_handle(body: &[u8]) -> Result<[u8; 8], HandshakeError> {
+    if body.len() < 21 {
+        return Err(HandshakeError::MalformedPlainFrame);
+    }
+    body[13..21].try_into().map_err(|_| HandshakeError::MalformedPlainFrame)
+}
+
+fn encode_r9cpu_clone_tcompound(msize: u32, remote_cmd: &[u8]) -> Result<Vec<u8>, HandshakeError> {
+    let mut cmd = remote_cmd.to_vec();
+    if cmd.contains(&0) {
+        return Err(HandshakeError::MalformedPlainFrame);
+    }
+    let ctl = format!(
+        "reverse-aead msize={msize} cmd={}\n",
+        core::str::from_utf8(&cmd).map_err(|_| HandshakeError::MalformedPlainFrame)?
+    );
+    cmd.clear();
+    let mut out = Vec::with_capacity(2 + 20 + 6 + 17 + ctl.len() + 17);
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.push(110);
+    out.extend_from_slice(&CPU_ROOT_FID.to_le_bytes());
+    out.extend_from_slice(&CLONE_WORK_FID.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&5u16.to_le_bytes());
+    out.extend_from_slice(b"clone");
+    out.push(112);
+    out.extend_from_slice(&FID_CURRENT.to_le_bytes());
+    out.push(2);
+    out.push(118);
+    out.extend_from_slice(&FID_CURRENT.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(ctl.len() as u32).to_le_bytes());
+    out.extend_from_slice(ctl.as_bytes());
+    out.push(116);
+    out.extend_from_slice(&FID_CURRENT.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&128u32.to_le_bytes());
+    Ok(out)
+}
+
+struct ParsedCpuGrant {
+    cpu_session_id: u32,
+    server_epoch: u16,
+    term_cap_nonce: [u8; 16],
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn u8(&mut self) -> Result<u8, HandshakeError> {
+        let value = *self.buf.get(self.pos).ok_or(HandshakeError::MalformedR9CpuGrant)?;
+        self.pos += 1;
+        Ok(value)
+    }
+
+    fn u16(&mut self) -> Result<u16, HandshakeError> {
+        let bytes = self.bytes(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, HandshakeError> {
+        let bytes = self.bytes(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], HandshakeError> {
+        let end = self.pos.checked_add(len).ok_or(HandshakeError::MalformedR9CpuGrant)?;
+        let bytes = self.buf.get(self.pos..end).ok_or(HandshakeError::MalformedR9CpuGrant)?;
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, len: usize) -> Result<(), HandshakeError> {
+        self.bytes(len).map(drop)
+    }
+}
+
+fn parse_r9cpu_compound_reply(body: &[u8]) -> Result<ParsedCpuGrant, HandshakeError> {
+    let mut reader = Reader::new(body);
+    if reader.u16()? != 4 {
+        return Err(HandshakeError::MalformedR9CpuGrant);
+    }
+    if reader.u8()? != 111 {
+        return Err(HandshakeError::MalformedR9CpuGrant);
+    }
+    let nwqid = reader.u16()? as usize;
+    reader.skip(nwqid * 13)?;
+    reader.skip(8)?;
+    if reader.u8()? != 113 {
+        return Err(HandshakeError::MalformedR9CpuGrant);
+    }
+    reader.skip(17)?;
+    if reader.u8()? != 119 {
+        return Err(HandshakeError::MalformedR9CpuGrant);
+    }
+    reader.skip(4)?;
+    if reader.u8()? != 117 {
+        return Err(HandshakeError::MalformedR9CpuGrant);
+    }
+    let len = reader.u32()? as usize;
+    let line = reader.bytes(len)?;
+    if !line.starts_with(R9CPU_ACK_PREFIX) {
+        return Err(HandshakeError::MalformedR9CpuGrant);
+    }
+    let text = core::str::from_utf8(&line[R9CPU_ACK_PREFIX.len()..])
+        .map_err(|_| HandshakeError::MalformedR9CpuGrant)?
+        .trim();
+    let mut sid = None;
+    let mut epoch = None;
+    let mut nonce = None;
+    for token in text.split(' ') {
+        let Some((key, value)) = token.split_once('=') else { continue };
+        match key {
+            "sid" => sid = value.parse::<u32>().ok(),
+            "epoch" => epoch = value.parse::<u16>().ok(),
+            "nonce" => nonce = parse_hex_16(value),
+            _ => {}
+        }
+    }
+    Ok(ParsedCpuGrant {
+        cpu_session_id: sid.ok_or(HandshakeError::MalformedR9CpuGrant)?,
+        server_epoch: epoch.ok_or(HandshakeError::MalformedR9CpuGrant)?,
+        term_cap_nonce: nonce.ok_or(HandshakeError::MalformedR9CpuGrant)?,
+    })
+}
+
+fn parse_hex_16(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        acc |= a ^ b;
+    }
+    acc == 0
 }
 
 #[cfg(test)]
@@ -417,7 +877,7 @@ mod tests {
         let TcpListenerSentinel { listener } = listener;
         let (mut conn, _) = listener.accept().unwrap();
         let first = read_message(&mut conn, 65536).unwrap().unwrap();
-        let (msg, _) = Msg::decode(&first).unwrap();
+        let msg = decode_plain_frame(&first).unwrap();
         assert!(matches!(msg, Msg::Tversion { .. }));
         send(
             &mut conn,
