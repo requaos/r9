@@ -41,6 +41,11 @@ use crate::smp::LockRank;
 #[repr(align(64))]
 pub struct CpuQueue {
     q: IrqSpinLock<VecDeque<u64>>,
+    /// The queue's length, raised and lowered under the lock but read
+    /// lock-free by the tick's SMP-14 load sample (the accounting must
+    /// take no lock on the tick path).  A statistic: a read racing a
+    /// push or pop may see the length a moment stale, never a torn value.
+    queued: AtomicU64,
 }
 
 const _: () = {
@@ -64,7 +69,10 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
         assert!(MAX_CPUS <= 64, "sched: idle_mask is one u64, so MAX_CPUS <= 64");
         RunQueues {
             queues: [const {
-                CpuQueue { q: IrqSpinLock::new("runq", LockRank::RunQueue, VecDeque::new()) }
+                CpuQueue {
+                    q: IrqSpinLock::new("runq", LockRank::RunQueue, VecDeque::new()),
+                    queued: AtomicU64::new(0),
+                }
             }; MAX_CPUS],
             idle_mask: AtomicU64::new(0),
         }
@@ -87,6 +95,7 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
         {
             let node = LockNode::new();
             self.queues[target].q.lock(&node).push_back(pid);
+            self.queues[target].queued.fetch_add(1, Ordering::Relaxed);
         }
         let mask = self.idle_mask.load(Ordering::Acquire);
         if mask & (1u64 << target) != 0 {
@@ -116,6 +125,7 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
             let node = LockNode::new();
             let mut q = self.queues[my_cpu].q.lock(&node);
             if let Some(pid) = q.pop_front() {
+                self.queues[my_cpu].queued.fetch_sub(1, Ordering::Relaxed);
                 self.idle_mask.fetch_and(!(1u64 << my_cpu), Ordering::AcqRel);
                 return Some(pid);
             }
@@ -136,6 +146,7 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
             let node = LockNode::new();
             let mut q = self.queues[my_cpu].q.lock(&node);
             if let Some(pid) = q.pop_front() {
+                self.queues[my_cpu].queued.fetch_sub(1, Ordering::Relaxed);
                 self.idle_mask.fetch_and(!(1u64 << my_cpu), Ordering::AcqRel);
                 return Some(pid);
             }
@@ -155,6 +166,7 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
                 continue;
             };
             if let Some(pid) = q.pop_back() {
+                self.queues[victim].queued.fetch_sub(1, Ordering::Relaxed);
                 self.idle_mask.fetch_and(!(1u64 << my_cpu), Ordering::AcqRel);
                 return Some(pid);
             }
@@ -203,6 +215,14 @@ impl<const MAX_CPUS: usize> RunQueues<MAX_CPUS> {
     pub fn len_for_cpu(&self, cpu: usize) -> usize {
         let node = LockNode::new();
         self.queues[cpu].q.lock(&node).len()
+    }
+
+    /// The number of pids queued for `cpu`, LOCK-FREE (SMP-14): the
+    /// tick's load sample reads it, and the tick path takes no lock.
+    /// Approximate by a moment under a concurrent push or pop — a
+    /// statistic, never a guarantee.
+    pub fn runnable_for_cpu(&self, cpu: usize) -> u64 {
+        self.queues.get(cpu).map_or(0, |queue| queue.queued.load(Ordering::Relaxed))
     }
 
     /// Whether ANY cpu's queue holds an entry (busy=false when it may hold
@@ -334,6 +354,33 @@ mod tests {
         assert!(
             !rq.any_enqueued(0),
             "no queues in range (0 cpus) is empty, never a panic"
+        );
+    }
+
+    /// SMP-14: the lock-free runnable count the tick's load sample reads
+    /// tracks every push, local pop and steal, and never takes a lock.
+    #[test]
+    fn runqueues_runnable_count_is_lock_free_and_exact() {
+        crate::smp::test_hooks::set_cpu_id(0);
+        let rq = RunQueues::<4>::new();
+        for cpu in 0..4 {
+            assert_eq!(rq.runnable_for_cpu(cpu), 0);
+        }
+        rq.enqueue(0, 1, 4);
+        rq.enqueue(0, 2, 4);
+        rq.enqueue(2, 3, 4);
+        assert_eq!(rq.runnable_for_cpu(0), 2);
+        assert_eq!(rq.runnable_for_cpu(2), 1);
+        // A steal lowers the victim's count; the local pop lowers its own.
+        assert_eq!(rq.pop_or_steal(1, 4), Some(3));
+        assert_eq!(rq.runnable_for_cpu(2), 0);
+        assert_eq!(rq.pop_or_steal(0, 4), Some(1));
+        assert_eq!(rq.runnable_for_cpu(0), 1);
+        assert_eq!(rq.runnable_for_cpu(99), 0, "an id outside the table reads 0");
+        assert_eq!(
+            crate::smp::test_held_lock_count(),
+            0,
+            "sampling the count takes no lock"
         );
     }
 

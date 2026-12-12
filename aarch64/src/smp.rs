@@ -562,6 +562,21 @@ fn arch_ticks() -> u64 {
     }
 }
 
+/// The arch cycle counter (SMP-14's load, idle and interrupt
+/// accounting): the generic timer's physical count (CNTPCT_EL0).  A
+/// non-virt platform has no timer this era and reports 0 (the shares
+/// then read 0, never a panic).
+fn arch_cycles() -> u64 {
+    #[cfg(platform = "virt")]
+    {
+        crate::platform::timer::raw_counter()
+    }
+    #[cfg(not(platform = "virt"))]
+    {
+        0
+    }
+}
+
 /// The SMP-03 lost-wakeup seam (05-10): clears the current proc's
 /// `wake_pending` so a wake that lands after the caller's registration
 /// (under the caller's subsystem lock) is seen by the arch `block()`'s
@@ -747,6 +762,7 @@ pub fn register_port_smp() {
         send_shootdown_ipi,
         local_tlb_flush,
         ticks: arch_ticks,
+        cycles: arch_cycles,
         prepare_block,
     };
     smp::register_arch(&ARCH);

@@ -83,6 +83,10 @@ pub struct SmpArch {
     pub local_tlb_flush: fn(Option<usize>),
     /// A monotonic tick counter (the arch timer), for the watchdog.
     pub ticks: fn() -> u64,
+    /// A monotonic cycle counter (TSC / CNTPCT_EL0 / `rdtime`), for the
+    /// SMP-14 load, idle and interrupt accounting.  Only differences
+    /// matter, so no frequency is needed.
+    pub cycles: fn() -> u64,
     /// Prepare the calling cpu's current proc to block (the SMP-03
     /// lost-wakeup seam; the proc-side wake_pending work lands with the
     /// scheduler plans).
@@ -104,6 +108,9 @@ fn default_local_tlb_flush(_va: Option<usize>) {}
 fn default_ticks() -> u64 {
     0
 }
+fn default_cycles() -> u64 {
+    0
+}
 fn default_prepare_block() {}
 
 /// The safe single-CPU defaults every hook falls back to before
@@ -119,6 +126,7 @@ static DEFAULT_ARCH: SmpArch = SmpArch {
     send_shootdown_ipi: default_send_ipi,
     local_tlb_flush: default_local_tlb_flush,
     ticks: default_ticks,
+    cycles: default_cycles,
     prepare_block: default_prepare_block,
 };
 
@@ -184,11 +192,25 @@ pub struct CpuCounts {
     pub page_faults: u64,
     /// TLB purges: the flushes of this cpu's TLB, a shootdown's included.
     pub tlb_purges: u64,
+    /// The decayed load average in milli-CPUs (cons(3)): 0 idle,
+    /// 1000 one runnable process, 2000 two.
+    pub load_milli: u64,
+    /// The share of accounted cycles the cpu spent in its idle window,
+    /// as a percentage clamped to 0..=100.
+    pub idle_pct: u64,
+    /// The share of accounted cycles the cpu spent servicing
+    /// interrupts, as a percentage clamped to 0..=100.
+    pub irq_pct: u64,
 }
 
 /// One cpu's counts.  Each is raised by the cpu it happens on — a relaxed
 /// add to its own slot: nothing reads a count ordered against the event
 /// it counts, and a reader takes no lock.
+///
+/// Cache-line aligned (SMP-14): a cpu's tick raises only its own slot,
+/// so two cpus' slots must never share a line or every tick would
+/// false-share a neighbour's counters.
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct CpuCounters {
     context_switches: AtomicU64,
@@ -196,6 +218,26 @@ pub struct CpuCounters {
     syscalls: AtomicU64,
     page_faults: AtomicU64,
     tlb_purges: AtomicU64,
+    /// Decayed milli-CPU load (`account_tick`).
+    load_milli: AtomicU64,
+    /// Cycles in the idle window, the interrupt handlers', and the
+    /// accounted wall time ([`percent`] turns the first two into the
+    /// shares `#c/sysstat` prints).
+    idle_cycles: AtomicU64,
+    irq_cycles: AtomicU64,
+    total_cycles: AtomicU64,
+    /// The cycle counter's last tick sample (0 = not armed yet, so the
+    /// first tick after boot or a reset only seeds it).
+    last_tick_cycles: AtomicU64,
+    /// The idle window's start cycle (0 = not idle).
+    idle_start: AtomicU64,
+    /// The outermost interrupt handler's start cycle (0 = not armed).
+    irq_start: AtomicU64,
+    /// Interrupt nesting depth: only the outermost entry arms the start,
+    /// so overlapping handlers are never counted twice.
+    irq_depth: AtomicU64,
+    /// Whether the cpu is in its idle window (`enter_idle`/`exit_idle`).
+    in_idle: AtomicBool,
 }
 
 impl CpuCounters {
@@ -206,23 +248,76 @@ impl CpuCounters {
             syscalls: AtomicU64::new(0),
             page_faults: AtomicU64::new(0),
             tlb_purges: AtomicU64::new(0),
+            load_milli: AtomicU64::new(0),
+            idle_cycles: AtomicU64::new(0),
+            irq_cycles: AtomicU64::new(0),
+            total_cycles: AtomicU64::new(0),
+            last_tick_cycles: AtomicU64::new(0),
+            idle_start: AtomicU64::new(0),
+            irq_start: AtomicU64::new(0),
+            irq_depth: AtomicU64::new(0),
+            in_idle: AtomicBool::new(false),
         }
     }
 
     /// The counts so far.
     fn counts(&self) -> CpuCounts {
+        let total = self.total_cycles.load(Ordering::Relaxed);
         CpuCounts {
             context_switches: self.context_switches.load(Ordering::Relaxed),
             interrupts: self.interrupts.load(Ordering::Relaxed),
             syscalls: self.syscalls.load(Ordering::Relaxed),
             page_faults: self.page_faults.load(Ordering::Relaxed),
             tlb_purges: self.tlb_purges.load(Ordering::Relaxed),
+            load_milli: self.load_milli.load(Ordering::Relaxed),
+            idle_pct: percent(self.idle_cycles.load(Ordering::Relaxed), total),
+            irq_pct: percent(self.irq_cycles.load(Ordering::Relaxed), total),
         }
     }
+
+    /// Zero every counted field and disarm the in-flight windows.  The
+    /// nesting depth is left alone: an interrupt already inside its
+    /// handler still exits through `exit_irq` and must pair its decrement;
+    /// its start is disarmed, so the window is simply not counted (a
+    /// statistic, as in the donor).
+    fn reset(&self) {
+        for field in [
+            &self.context_switches,
+            &self.interrupts,
+            &self.syscalls,
+            &self.page_faults,
+            &self.tlb_purges,
+            &self.load_milli,
+            &self.idle_cycles,
+            &self.irq_cycles,
+            &self.total_cycles,
+            &self.last_tick_cycles,
+            &self.idle_start,
+            &self.irq_start,
+        ] {
+            field.store(0, Ordering::Relaxed);
+        }
+        self.in_idle.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `part` of `whole` as a percentage clamped to 0..=100 (cons(3)'s idle
+/// and interrupt units).  0 when nothing has been accounted yet.
+pub fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    (part.saturating_mul(100) / whole).min(100)
 }
 
 /// The cpus' counts, by cpu index (`current_cpu_id`).
 pub static CPU_COUNTERS: [CpuCounters; MAX_CPUS] = [const { CpuCounters::new() }; MAX_CPUS];
+
+/// Serializes the tests that touch the kernel's one table of per-cpu
+/// counts (SMP-14): a test's deltas are its own only while no other test
+/// raises a count, samples a window or resets the table.
+#[cfg(test)]
+pub(crate) static CPU_COUNTS_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// An event `#c/sysstat` counts, on the cpu it happens on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,15 +351,117 @@ pub fn cpu_counts(id: usize) -> Option<CpuCounts> {
 
 /// Zero every cpu's counts: a write to `#c/sysstat` (cons(3)).  Every
 /// slot, the offline ones too — a count raised on its cpu as the zero
-/// lands is lost to the statistic, as it is in the donor.
+/// lands is lost to the statistic, as it is in the donor.  The load and
+/// the idle/interrupt windows reset with the counts (SMP-14).
 pub fn reset_cpu_counts() {
     for counters in &CPU_COUNTERS {
-        counters.context_switches.store(0, Ordering::Relaxed);
-        counters.interrupts.store(0, Ordering::Relaxed);
-        counters.syscalls.store(0, Ordering::Relaxed);
-        counters.page_faults.store(0, Ordering::Relaxed);
-        counters.tlb_purges.store(0, Ordering::Relaxed);
+        counters.reset();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-CPU load, idle and interrupt accounting (SMP-14, cons(3)).
+//
+// Every hook raises only the calling cpu's slot with relaxed atomics —
+// no lock is ever taken on the tick, interrupt or idle path.  The donor
+// (`proc.c::accounttime`) accumulates clock deltas at the idle window's
+// edges and around every interrupt handler, then decays them per tick;
+// so does this: `enter_idle`/`exit_idle` and `enter_irq`/`exit_irq`
+// read the arch cycle counter, and `account_tick` folds the elapsed
+// cycles into `total_cycles` and decays the load.  The percentages are
+// computed on read, clamped to 0..=100.
+//
+// The arch supplies the cycle counter ([`SmpArch::cycles`]): TSC on
+// x86_64, CNTPCT_EL0 on aarch64, `rdtime` on riscv64.  No frequency is
+// needed — a share is a ratio of the same counter.
+// ---------------------------------------------------------------------------
+
+/// The calling cpu's monotonic cycle counter (0 before the arch
+/// registers one; host tests override it per thread).
+pub fn cycles() -> u64 {
+    #[cfg(test)]
+    {
+        return test_hooks::cycles();
+    }
+    #[cfg(not(test))]
+    {
+        (arch().cycles)()
+    }
+}
+
+/// The calling cpu's counters, if its id names a slot.
+fn this_counters() -> Option<&'static CpuCounters> {
+    CPU_COUNTERS.get(current_cpu_id())
+}
+
+/// Enter the idle window (the arch's halt arm, around `hlt`/`wfi`):
+/// remember the cycle counter so the window's share can be accounted
+/// when it ends.
+pub fn enter_idle() {
+    let Some(counters) = this_counters() else { return };
+    counters.in_idle.store(true, Ordering::Relaxed);
+    counters.idle_start.store(cycles(), Ordering::Relaxed);
+}
+
+/// Leave the idle window: add its cycles to this cpu's idle time.
+pub fn exit_idle() {
+    let Some(counters) = this_counters() else { return };
+    counters.in_idle.store(false, Ordering::Relaxed);
+    let start = counters.idle_start.swap(0, Ordering::Relaxed);
+    if start != 0 {
+        let elapsed = cycles().wrapping_sub(start);
+        counters.idle_cycles.fetch_add(elapsed, Ordering::Relaxed);
+    }
+}
+
+/// Whether the calling cpu is in its idle window (the load sample's
+/// "is a process running here?" term).
+pub fn is_idle() -> bool {
+    this_counters().is_some_and(|counters| counters.in_idle.load(Ordering::Relaxed))
+}
+
+/// Enter an interrupt handler: the outermost entry arms the start cycle,
+/// a nested one only raises the depth (overlapping handlers are one
+/// interrupt window, never double-counted).
+pub fn enter_irq() {
+    let Some(counters) = this_counters() else { return };
+    let depth = counters.irq_depth.fetch_add(1, Ordering::Relaxed);
+    if depth == 0 {
+        counters.irq_start.store(cycles(), Ordering::Relaxed);
+    }
+}
+
+/// Leave an interrupt handler: the outermost exit adds the window's
+/// cycles to this cpu's interrupt time.
+pub fn exit_irq() {
+    let Some(counters) = this_counters() else { return };
+    let depth = counters.irq_depth.fetch_sub(1, Ordering::Relaxed);
+    if depth == 1 {
+        let start = counters.irq_start.swap(0, Ordering::Relaxed);
+        if start != 0 {
+            let elapsed = cycles().wrapping_sub(start);
+            counters.irq_cycles.fetch_add(elapsed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The tick's accounting (the donor's `accounttime`): fold the cycles
+/// since the last tick into `total_cycles` and decay the load toward
+/// `runnable * 1000` milli-CPUs with the 20-tick fixed-point average
+/// `load = (load * 19 + runnable * 1000) / 20` — no floating point, no
+/// lock.  `runnable` is the cpu's runnable count: its queued pids plus
+/// one when a process is running.
+pub fn account_tick(runnable: u64) {
+    let Some(counters) = this_counters() else { return };
+    let now = cycles();
+    let last = counters.last_tick_cycles.load(Ordering::Relaxed);
+    if last != 0 {
+        counters.total_cycles.fetch_add(now.wrapping_sub(last), Ordering::Relaxed);
+    }
+    counters.last_tick_cycles.store(now, Ordering::Relaxed);
+    let load = counters.load_milli.load(Ordering::Relaxed);
+    let next = load.saturating_mul(19).saturating_add(runnable.saturating_mul(1000)) / 20;
+    counters.load_milli.store(next, Ordering::Relaxed);
 }
 
 /// Save the IRQ state and mask interrupts — `IrqSpinLock`'s entry half
@@ -1052,6 +1249,7 @@ pub mod test_hooks {
     std::thread_local! {
         static CPU_ID: Cell<Option<usize>> = const { Cell::new(None) };
         static TICKS: Cell<u64> = const { Cell::new(0) };
+        static CYCLES: Cell<u64> = const { Cell::new(0) };
         static IRQ_DEPTH: Cell<usize> = const { Cell::new(0) };
         static ONLINE_MASK: Cell<u64> = const { Cell::new(0b1) };
         static FLUSH_COUNT: Cell<u64> = const { Cell::new(0) };
@@ -1078,6 +1276,17 @@ pub mod test_hooks {
     }
     pub fn advance_ticks(d: u64) {
         TICKS.with(|c| c.set(c.get() + d));
+    }
+    /// The fake cycle counter (SMP-14): tests drive the idle/interrupt
+    /// windows and the tick's total by setting it directly.
+    pub fn cycles() -> u64 {
+        CYCLES.with(|c| c.get())
+    }
+    pub fn set_cycles(v: u64) {
+        CYCLES.with(|c| c.set(v));
+    }
+    pub fn advance_cycles(d: u64) {
+        CYCLES.with(|c| c.set(c.get() + d));
     }
     /// The fake IRQ model: a nesting depth; save returns the previous
     /// depth, restore sets the depth back to the saved value (so a missed
@@ -1368,6 +1577,7 @@ mod tests {
             send_shootdown_ipi: default_send_ipi,
             local_tlb_flush: default_local_tlb_flush,
             ticks: default_ticks,
+            cycles: default_cycles,
             prepare_block: default_prepare_block,
         };
         register_arch(&TEST_ARCH);
@@ -1650,5 +1860,125 @@ mod tests {
             "the flush that carried the initiator's ack past the epoch must be a full flush"
         );
         assert!(epoch_passed(epoch_seq));
+    }
+
+    // -- SMP-14: per-CPU load, idle and interrupt accounting (cons(3)) --
+
+    fn lock_counts() -> std::sync::MutexGuard<'static, ()> {
+        CPU_COUNTS_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn load_decays_toward_the_runnable_count_and_to_zero() {
+        let _alone = lock_counts();
+        test_hooks::set_cpu_id(40);
+        reset_cpu_counts();
+        test_hooks::set_cycles(1_000);
+        assert_eq!(cpu_counts(40).map(|c| c.load_milli), Some(0), "a fresh slot is idle");
+        // One runnable process: the fixed-point average climbs toward
+        // 1000 milli-CPUs (integer truncation settles anywhere in
+        // 981..=1000 depending on the direction it approaches from).
+        for _ in 0..1_000 {
+            account_tick(1);
+        }
+        let load = cpu_counts(40).expect("cpu 40's counts").load_milli;
+        assert!((981..=1000).contains(&load), "one runnable converges toward 1000: {load}");
+        // Two runnable processes converge toward 2000.
+        for _ in 0..1_000 {
+            account_tick(2);
+        }
+        let load = cpu_counts(40).expect("cpu 40's counts").load_milli;
+        assert!((1_981..=2_000).contains(&load), "two runnable converge toward 2000: {load}");
+        // Nothing runnable: the load decays all the way to zero.
+        for _ in 0..500 {
+            account_tick(0);
+        }
+        assert_eq!(cpu_counts(40).map(|c| c.load_milli), Some(0), "an idle cpu decays to zero");
+    }
+
+    #[test]
+    fn idle_percent_is_one_hundred_when_always_idle_and_zero_when_busy() {
+        let _alone = lock_counts();
+        test_hooks::set_cpu_id(41);
+        reset_cpu_counts();
+        test_hooks::set_cycles(1_000);
+        account_tick(1); // seed the tick window
+        // A whole window inside the idle loop: 100%.
+        enter_idle();
+        assert!(is_idle());
+        test_hooks::advance_cycles(1_000);
+        exit_idle();
+        assert!(!is_idle());
+        account_tick(1);
+        assert_eq!(cpu_counts(41).map(|c| c.idle_pct), Some(100), "all idle");
+        // A reset window with no idle time: 0%.
+        reset_cpu_counts();
+        test_hooks::set_cycles(10_000);
+        account_tick(1);
+        test_hooks::advance_cycles(1_000);
+        account_tick(1);
+        assert_eq!(cpu_counts(41).map(|c| c.idle_pct), Some(0), "all busy");
+    }
+
+    #[test]
+    fn irq_percent_counts_handler_cycles_once_per_window() {
+        let _alone = lock_counts();
+        test_hooks::set_cpu_id(42);
+        reset_cpu_counts();
+        test_hooks::set_cycles(1_000);
+        account_tick(1); // seed the tick window
+        // 250 of 1000 cycles in the outermost handler: 25%.
+        enter_irq();
+        test_hooks::advance_cycles(250);
+        exit_irq();
+        test_hooks::advance_cycles(750);
+        account_tick(1);
+        assert_eq!(cpu_counts(42).map(|c| c.irq_pct), Some(25), "a quarter in the handler");
+        // A nested pair is ONE interrupt window (the outermost start),
+        // never double-counted: 300 more cycles of 1000.
+        enter_irq();
+        test_hooks::advance_cycles(100);
+        enter_irq();
+        test_hooks::advance_cycles(100);
+        exit_irq();
+        test_hooks::advance_cycles(100);
+        exit_irq();
+        test_hooks::advance_cycles(700);
+        account_tick(1);
+        assert_eq!(cpu_counts(42).map(|c| c.irq_pct), Some(27), "nested handlers are one window");
+        // The share is clamped: a part larger than the whole reads 100.
+        assert_eq!(percent(200, 100), 100);
+        assert_eq!(percent(1, 0), 0);
+    }
+
+    #[test]
+    fn reset_zeroes_the_load_idle_and_irq_windows() {
+        let _alone = lock_counts();
+        test_hooks::set_cpu_id(43);
+        reset_cpu_counts();
+        test_hooks::set_cycles(1_000);
+        for _ in 0..50 {
+            account_tick(2);
+        }
+        enter_idle();
+        test_hooks::advance_cycles(500);
+        exit_idle();
+        enter_irq();
+        test_hooks::advance_cycles(100);
+        exit_irq();
+        let before = cpu_counts(43).expect("cpu 43's counts");
+        assert!(before.load_milli > 0);
+        // A write to #c/sysstat: every counted field is zero again.
+        reset_cpu_counts();
+        assert_eq!(
+            cpu_counts(43),
+            Some(CpuCounts::default()),
+            "the reset zeroes the counts, the load and both windows"
+        );
+        // The next tick re-seeds the cycle base instead of folding the
+        // pre-reset wall time in.
+        test_hooks::advance_cycles(1_000);
+        account_tick(0);
+        assert_eq!(cpu_counts(43).map(|c| c.idle_pct), Some(0));
     }
 }

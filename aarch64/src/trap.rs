@@ -91,10 +91,14 @@ pub fn park_forever() -> ! {
 /// re-arms), re-mask.  The sequence is atomic in intent: nothing else runs
 /// between the unmask and the wfi on this CPU.
 pub fn idle_wait() {
+    // SMP-14: the idle window's edges, around the halt — its cycles are
+    // this CPU's idle time.
+    port::smp::enter_idle();
     // SAFETY: the DAIFClr/wfi/DAIFSet sequence is the sched idle arm's
     // sleep shape — a pure PSTATE + halt-until-interrupt sequence, no
     // memory operands.
     unsafe { core::arch::asm!("msr DAIFClr, #2", "wfi", "msr DAIFSet, #2") };
+    port::smp::exit_idle();
 }
 
 /// Read the calling CPU's current stack pointer (SMP-04).  main.rs's
@@ -431,6 +435,9 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
     // is a panic, and the path here is `iprint!`.  A depth, not a flag:
     // an EL1h entry leaves the interrupt mask as it found it, so one
     // handler can be taken inside another.
+    // SMP-14: the interrupt window's outer edge (a nested handler only
+    // raises the depth).  Closed before preempt() may switch away.
+    port::smp::enter_irq();
     port::console::enter_interrupt();
     let raw = platform::gic::ack();
     // GICv2's GICC_IAR carries an SGI's SOURCE CPUID at [12:10] — an SGI 0
@@ -495,6 +502,9 @@ fn dispatch_irq(frame: &TrapFrame) -> bool {
     // switch away, and the scheduler's continuation is thread context —
     // its prints take the print lock like any other.
     port::console::leave_interrupt();
+    // SMP-14: close the interrupt window before preempt() (it may not
+    // return here; a window left open would count all later time as irq).
+    port::smp::exit_irq();
     if resched {
         crate::proc::preempt(user_interrupted);
     }

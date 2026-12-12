@@ -3336,6 +3336,14 @@ pub(crate) fn enqueue_ready(pid: u64) {
     }
 }
 
+/// The calling CPU's runnable count for the tick's load sample (SMP-14):
+/// the pids queued for it (lock-free — the tick path takes no lock) plus
+/// one when a proc is running (the CPU is not in its idle window).
+pub(crate) fn runnable_count() -> u64 {
+    let cpu = port::smp::current_cpu_id();
+    RUN_QUEUES.runnable_for_cpu(cpu) + u64::from(!port::smp::is_idle())
+}
+
 /// The wake critical section under PROC_TABLE (SMP-03, D-22, Pitfall 4)
 /// — shared by every pid-keyed wake path (sem_wake, pipe_wake,
 /// rendez_wake, cons_input_wake, tick_timeouts, push_note,
