@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crypto::cert::MESH_CERT_LEN;
+use crypto::mac::verify_keyed;
 use zeroize::Zeroizing;
 
-use crate::types::PopProofRecord;
+use crate::types::{ClaimRequest, PopProofRecord};
 
 pub const DEFAULT_POP_WINDOW_MS: u64 = 15 * 60 * 1_000;
 
@@ -45,10 +46,12 @@ pub struct IssuedUserRecord {
 pub enum PopError {
     TicketNotFoundOrBurned,
     TicketExpired,
+    TicketMacMismatch,
     DuplicateTicket,
     DuplicateSerial(u32),
     InvalidPrincipalUid,
     SerialNotFound(u32),
+    SerialSpaceExhausted,
     NotPendingPop { serial_id: u32 },
     PopExpired { serial_id: u32 },
     IdentityMismatch { serial_id: u32 },
@@ -60,10 +63,12 @@ impl fmt::Display for PopError {
         match self {
             Self::TicketNotFoundOrBurned => write!(f, "enrollment ticket is missing or burned"),
             Self::TicketExpired => write!(f, "enrollment ticket has expired"),
+            Self::TicketMacMismatch => write!(f, "enrollment ticket claim MAC is invalid"),
             Self::DuplicateTicket => write!(f, "enrollment ticket is already staged"),
             Self::DuplicateSerial(serial) => write!(f, "roads serial {serial} is already staged"),
             Self::InvalidPrincipalUid => write!(f, "invalid roads principal UID"),
             Self::SerialNotFound(serial) => write!(f, "roads serial {serial} is not staged"),
+            Self::SerialSpaceExhausted => write!(f, "the roads serial space is exhausted"),
             Self::NotPendingPop { serial_id } => {
                 write!(f, "roads serial {serial_id} is not PENDING_POP")
             }
@@ -83,16 +88,79 @@ impl fmt::Display for PopError {
 impl std::error::Error for PopError {}
 
 /// The atomic ticket and issued-serial state machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PopRegistry {
+    next_serial: u32,
     tickets: BTreeMap<[u8; 16], StagedInviteTicket>,
     records: BTreeMap<u32, IssuedUserRecord>,
     pairwise_by_master: BTreeMap<u32, BTreeSet<u32>>,
 }
 
+impl Default for PopRegistry {
+    fn default() -> Self {
+        Self {
+            next_serial: 1000,
+            tickets: BTreeMap::new(),
+            records: BTreeMap::new(),
+            pairwise_by_master: BTreeMap::new(),
+        }
+    }
+}
+
 impl PopRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Allocates a dense serial not already staged.
+    pub fn alloc_serial(&mut self) -> Result<u32, PopError> {
+        loop {
+            let serial = self.next_serial;
+            self.next_serial =
+                self.next_serial.checked_add(1).ok_or(PopError::SerialSpaceExhausted)?;
+            if serial != 0 && !self.records.contains_key(&serial) {
+                return Ok(serial);
+            }
+        }
+    }
+
+    /// Verifies the keyed-BLAKE3 claim authenticator before burning the
+    /// ticket, so a bad MAC cannot consume another applicant's invitation.
+    pub fn claim_authenticated(
+        &mut self,
+        claim: &ClaimRequest,
+        now_ms: u64,
+    ) -> Result<StagedInviteTicket, PopError> {
+        let ticket = self.tickets.get(&claim.ticket_id).ok_or(PopError::TicketNotFoundOrBurned)?;
+        if ticket.expires_ms <= now_ms {
+            self.tickets.remove(&claim.ticket_id);
+            return Err(PopError::TicketExpired);
+        }
+        let raw = claim.to_bytes();
+        if verify_keyed(&ticket.ticket_secret, &raw[0..64], &raw[64..80]).is_err() {
+            return Err(PopError::TicketMacMismatch);
+        }
+        self.tickets.remove(&claim.ticket_id).ok_or(PopError::TicketNotFoundOrBurned)
+    }
+
+    /// The master credential must be this UID's own active, non-pairwise
+    /// serial before a pairwise sub-certificate may be minted.
+    pub fn validate_pairwise_requester(
+        &self,
+        master_roads_uid: u32,
+        caller_serial: u32,
+    ) -> Result<u64, PopError> {
+        let record = self
+            .records
+            .get(&caller_serial)
+            .ok_or(PopError::PairwiseRequesterNotActive { master_roads_uid })?;
+        if record.master_roads_uid != master_roads_uid
+            || record.is_pairwise
+            || record.state != SerialLifecycle::Active
+        {
+            return Err(PopError::PairwiseRequesterNotActive { master_roads_uid });
+        }
+        Ok(record.claims_mask)
     }
 
     pub fn stage_ticket(
@@ -153,6 +221,11 @@ impl PopRegistry {
 
     pub fn record(&self, serial_id: u32) -> Option<&IssuedUserRecord> {
         self.records.get(&serial_id)
+    }
+
+    /// Every staged serial, in ascending order.
+    pub fn serials(&self) -> impl Iterator<Item = u32> + '_ {
+        self.records.keys().copied()
     }
 
     pub fn has_active_master_uid(&self, master_roads_uid: u32) -> bool {

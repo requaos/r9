@@ -5,7 +5,8 @@
 use std::fmt;
 
 use crypto::cert::{
-    Ed25519Signer, Ed25519Verifier, RoaringSet, SIGNED_CRL_HDR_LEN, SignedCrlHeader,
+    CRL_SIGN_DOMAIN, Ed25519Signer, Ed25519Verifier, RoaringSet, SIGNED_CRL_HDR_LEN,
+    SIGNED_CRL_MAGIC, SIGNED_CRL_TBS_LEN, SIGNED_CRL_VERSION, SignedCrlHeader,
 };
 
 #[derive(Clone, Debug)]
@@ -22,6 +23,18 @@ pub struct CrlPublisher {
 pub struct PublishedCrl {
     pub crl_seq: u64,
     pub bytes: Vec<u8>,
+}
+
+/// A CRL header and body staged for a signing ceremony.
+#[derive(Clone, Debug)]
+pub struct StagedCrl {
+    pub crl_seq: u64,
+    /// The exact 80-byte `SignedCrlHeader` TBS to sign.
+    pub tbs: [u8; SIGNED_CRL_TBS_LEN],
+    /// `serials_roar || uids_roar`.
+    pub body: Vec<u8>,
+    pub serials: RoaringSet,
+    pub uids: RoaringSet,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,6 +124,10 @@ impl CrlPublisher {
         changed
     }
 
+    pub fn is_serial_revoked(&self, serial: u32) -> bool {
+        self.serials.contains(serial)
+    }
+
     pub fn serial_count(&self) -> usize {
         self.serials.len()
     }
@@ -125,11 +142,9 @@ impl CrlPublisher {
         signer: &S,
         authority_seed: &[u8; 32],
     ) -> PublishedCrl {
-        self.crl_seq = self.crl_seq.saturating_add(1).max(1);
-        PublishedCrl {
-            crl_seq: self.crl_seq,
-            bytes: self.encode_at_current_seq(signer, authority_seed),
-        }
+        let staged = self.stage_next();
+        let signature = signer.sign(authority_seed, CRL_SIGN_DOMAIN, &staged.tbs);
+        self.commit_staged(staged, &signature)
     }
 
     /// Signs the current state without advancing the counter.
@@ -138,23 +153,64 @@ impl CrlPublisher {
         signer: &S,
         authority_seed: &[u8; 32],
     ) -> Vec<u8> {
+        let staged = self.stage_at(self.crl_seq.max(1));
+        let signature = signer.sign(authority_seed, CRL_SIGN_DOMAIN, &staged.tbs);
+        self.encode_staged(&staged, &signature)
+    }
+
+    /// Stages the current sets at `crl_seq + 1` for single or FROST signing.
+    pub fn stage_next(&self) -> StagedCrl {
+        self.stage_at(self.crl_seq.saturating_add(1).max(1))
+    }
+
+    fn stage_at(&self, crl_seq: u64) -> StagedCrl {
         let serials = self.serials.to_bytes();
         let uids = self.uids.to_bytes();
-        let header = SignedCrlHeader::sign(
-            signer,
-            authority_seed,
-            self.issuer_kid,
-            self.crl_seq.max(1),
-            self.min_valid_epoch,
-            &self.domain_hash,
-            &serials,
-            &uids,
-        );
-        let mut out = Vec::with_capacity(SIGNED_CRL_HDR_LEN + serials.len() + uids.len());
-        out.extend_from_slice(&header.to_bytes());
-        out.extend_from_slice(&serials);
-        out.extend_from_slice(&uids);
+        let mut body = Vec::with_capacity(serials.len() + uids.len());
+        body.extend_from_slice(&serials);
+        body.extend_from_slice(&uids);
+        let mut body_hasher = crypto::mac::Blake3::new();
+        body_hasher.update(&serials);
+        body_hasher.update(&uids);
+        let header = SignedCrlHeader {
+            magic: SIGNED_CRL_MAGIC,
+            version: SIGNED_CRL_VERSION,
+            flags: 0,
+            issuer_key_id_le: self.issuer_kid.to_le_bytes(),
+            crl_seq_le: crl_seq.to_le_bytes(),
+            min_valid_epoch_le: self.min_valid_epoch.to_le_bytes(),
+            reserved: [0; 6],
+            domain_hash: self.domain_hash,
+            serials_roar_len_le: (serials.len() as u32).to_le_bytes(),
+            uids_roar_len_le: (uids.len() as u32).to_le_bytes(),
+            body_blake3: body_hasher.finalize(),
+            signature: [0; 64],
+        };
+        StagedCrl {
+            crl_seq,
+            tbs: header.tbs_bytes(),
+            body,
+            serials: self.serials.clone(),
+            uids: self.uids.clone(),
+        }
+    }
+
+    /// The `[144-byte header][serials][uids]` image for a staged TBS.
+    pub fn encode_staged(&self, staged: &StagedCrl, signature: &[u8; 64]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SIGNED_CRL_HDR_LEN + staged.body.len());
+        out.extend_from_slice(&staged.tbs);
+        out.extend_from_slice(signature);
+        out.extend_from_slice(&staged.body);
         out
+    }
+
+    /// Commits a signed staged CRL and adopts its revocation sets.
+    pub fn commit_staged(&mut self, staged: StagedCrl, signature: &[u8; 64]) -> PublishedCrl {
+        let bytes = self.encode_staged(&staged, signature);
+        self.serials = staged.serials;
+        self.uids = staged.uids;
+        self.crl_seq = staged.crl_seq;
+        PublishedCrl { crl_seq: staged.crl_seq, bytes }
     }
 
     pub fn verify<V: Ed25519Verifier>(

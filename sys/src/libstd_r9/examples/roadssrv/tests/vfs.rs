@@ -1,0 +1,655 @@
+//! `/mnt/roads` conversations over `r9-9p`: claim, pop, crl, status,
+//! pairwise issuance and the co-signing ceremony, byte for byte.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+
+use crypto::cert::{CertFlags, DalekEd25519, MeshCert, NoRevocations, hash_auth_domain};
+use crypto::mac::blake3_keyed;
+use crypto::noise_ik::{Dh25519, X25519};
+use r9_9p::{Msg, NOFID, ORDWR, OREAD, OWRITE, Stat, VERSION};
+use r9_rbac::PermMask;
+use r9_roads::{FederationError, ProviderRegistry, TrustedProvider, verify_federated_cert};
+use roadssrv::frost::{self, KeyPackage, SigningPackage};
+use roadssrv::{
+    AuthoritySigner, ClaimRequest, CrlPublisher, OperatorBinding, PopProofRecord, PopRegistry,
+    RoadsVfs, SerialLifecycle, SingleOperatorSigner, StagedInviteTicket, ThresholdSigner,
+    UnsignedRoadsCert, decode_enroll_bundle,
+};
+use zeroize::Zeroizing;
+
+const DOMAIN: &str = "litho-jv.roads";
+const TICKET: [u8; 16] = [0x77u8; 16];
+const TICKET_SECRET: [u8; 32] = [0x99u8; 32];
+const USER_PUB_SECRET: [u8; 32] = [0x55u8; 32];
+
+struct Duplex {
+    inbox: Vec<u8>,
+    at: usize,
+    outbox: Vec<u8>,
+}
+
+impl Read for Duplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.inbox.len() - self.at);
+        buf[..n].copy_from_slice(&self.inbox[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+impl Write for Duplex {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.outbox.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn converse(handler: &mut RoadsVfs, requests: &[Msg]) -> Vec<Msg> {
+    let mut stream = Vec::new();
+    for request in requests {
+        stream.extend_from_slice(&request.to_vec().expect("request encodes"));
+    }
+    let mut conn = Duplex { inbox: stream, at: 0, outbox: Vec::new() };
+    r9_9p::serve(&mut conn, handler).expect("the conversation ends at eof");
+    let mut replies = Vec::new();
+    let mut rest = conn.outbox.as_slice();
+    while !rest.is_empty() {
+        let (reply, took) = Msg::decode(rest).expect("a whole reply");
+        replies.push(reply);
+        rest = &rest[took..];
+    }
+    replies
+}
+
+fn version(tag: u16) -> Msg {
+    Msg::Tversion { tag, msize: 64 * 1024, version: VERSION.to_vec() }
+}
+
+fn attach(tag: u16, fid: u32, uname: &[u8]) -> Msg {
+    Msg::Tattach { tag, fid, afid: NOFID, uname: uname.to_vec(), aname: Vec::new() }
+}
+
+fn walk(tag: u16, fid: u32, newfid: u32, names: &[&[u8]]) -> Msg {
+    Msg::Twalk { tag, fid, newfid, wname: names.iter().map(|name| name.to_vec()).collect() }
+}
+
+fn open(tag: u16, fid: u32, mode: u8) -> Msg {
+    Msg::Topen { tag, fid, mode }
+}
+
+fn read(tag: u16, fid: u32, count: u32) -> Msg {
+    Msg::Tread { tag, fid, offset: 0, count }
+}
+
+fn write(tag: u16, fid: u32, data: &[u8]) -> Msg {
+    Msg::Twrite { tag, fid, offset: 0, data: data.to_vec() }
+}
+
+fn clunk(tag: u16, fid: u32) -> Msg {
+    Msg::Tclunk { tag, fid }
+}
+
+fn reply_data(replies: &[Msg], tag: u16) -> Vec<u8> {
+    replies
+        .iter()
+        .find_map(|reply| match reply {
+            Msg::Rread { tag: actual, data } if *actual == tag => Some(data.clone()),
+            _ => None,
+        })
+        .expect("a read reply")
+}
+
+fn reply_error(replies: &[Msg], tag: u16) -> String {
+    replies
+        .iter()
+        .find_map(|reply| match reply {
+            Msg::Rerror { tag: actual, ename } if *actual == tag => {
+                Some(String::from_utf8_lossy(ename).into_owned())
+            }
+            _ => None,
+        })
+        .expect("an error reply")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn signer() -> SingleOperatorSigner {
+    SingleOperatorSigner::new([0x42u8; 32], 1, DOMAIN).unwrap()
+}
+
+fn edge_cert(signer: &SingleOperatorSigner) -> MeshCert {
+    let unsigned = UnsignedRoadsCert::new_domain_gateway(
+        signer.ca_kid,
+        1,
+        100,
+        7,
+        signer.roads_hash,
+        X25519.pubkey_from_secret(&[0x31u8; 32]),
+    )
+    .unwrap();
+    signer.sign_gateway_cert(&unsigned).unwrap()
+}
+
+fn registry_with_ticket(_expires_ms: u64) -> PopRegistry {
+    let mut registry = PopRegistry::new();
+    registry
+        .stage_ticket(
+            StagedInviteTicket {
+                ticket_id: TICKET,
+                ticket_secret: Zeroizing::new(TICKET_SECRET),
+                assigned_roads_uid: 500,
+                granted_claims_mask: 0x0003,
+                expires_ms: u64::MAX,
+            },
+            0,
+        )
+        .unwrap();
+    registry
+}
+
+fn claim_request() -> (ClaimRequest, [u8; 32]) {
+    let user_pub = X25519.pubkey_from_secret(&USER_PUB_SECRET);
+    let mut claim = [0u8; 80];
+    claim[0..16].copy_from_slice(&TICKET);
+    claim[16..48].copy_from_slice(&user_pub);
+    claim[48..64].copy_from_slice(&[0x12u8; 16]);
+    let mac = blake3_keyed(&TICKET_SECRET, &claim[0..64]);
+    claim[64..80].copy_from_slice(&mac[0..16]);
+    (ClaimRequest::from_bytes(&claim).unwrap(), user_pub)
+}
+
+fn single_vfs(pop_window_ms: u64) -> (RoadsVfs, SingleOperatorSigner) {
+    let signer = signer();
+    let registry = registry_with_ticket(600_000);
+    let crl = CrlPublisher::new(signer.ca_kid, signer.roads_hash);
+    let vfs = RoadsVfs::new(
+        AuthoritySigner::Single(SingleOperatorSigner::new([0x42u8; 32], 1, DOMAIN).unwrap()),
+        registry,
+        crl,
+        1,
+        100,
+        pop_window_ms,
+        edge_cert(&signer),
+    );
+    (vfs, signer)
+}
+
+fn claim_and_pop(vfs: &mut RoadsVfs, claim: &ClaimRequest, user_pub: &[u8; 32]) -> (u32, u32) {
+    let replies = converse(
+        vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"claim"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &claim.to_bytes()),
+            read(5, 1, 600),
+        ],
+    );
+    let bundle = decode_enroll_bundle(&reply_data(&replies, 5)).expect("R9EB1 bundle");
+    let serial = bundle.user_cert.serial_id();
+    let uid = bundle.user_cert.principal_uid();
+
+    let proof = PopProofRecord {
+        serial_id: serial,
+        principal_uid: uid,
+        proven_x25519_pub: *user_pub,
+        handshake_epoch: 1,
+    };
+    let replies = converse(
+        vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"pop"]),
+            open(3, 1, OWRITE),
+            write(4, 1, &proof.to_bytes()),
+        ],
+    );
+    assert!(!replies.iter().any(|reply| matches!(reply, Msg::Rerror { .. })));
+    (serial, uid)
+}
+
+#[test]
+fn claim_pop_crl_and_status_over_9p_in_one_conversation() {
+    let (mut vfs, signer) = single_vfs(600_000);
+    let (claim, user_pub) = claim_request();
+
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"claim"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &claim.to_bytes()),
+            read(5, 1, 600),
+            clunk(6, 1),
+            walk(7, 0, 2, &[b"status", b"info"]),
+            open(8, 2, OREAD),
+            read(9, 2, 4096),
+            clunk(10, 2),
+            walk(11, 0, 3, &[b"crl"]),
+            open(12, 3, OREAD),
+            read(13, 3, 8192),
+        ],
+    );
+
+    let bundle = decode_enroll_bundle(&reply_data(&replies, 5)).expect("R9EB1 bundle");
+    let serial = bundle.user_cert.serial_id();
+    assert_eq!(bundle.user_cert.principal_uid(), 500);
+    assert_eq!(bundle.user_cert.cert_flags, CertFlags::NODE | CertFlags::USER);
+    assert!(signer.verify_user_cert(&bundle.user_cert));
+    assert_eq!(vfs.registry().record(serial).unwrap().state, SerialLifecycle::PendingPop);
+
+    let status = String::from_utf8(reply_data(&replies, 9)).unwrap();
+    assert!(status.contains("mode=single"));
+    assert!(status.contains("pending_pop=1"));
+    assert!(status.contains("serials=1"));
+
+    let crl = reply_data(&replies, 13);
+    let verified =
+        CrlPublisher::verify(&DalekEd25519, &crl, &hash_auth_domain(DOMAIN), 1, &signer.ca_pub)
+            .expect("the CRL read verifies");
+    assert_eq!(verified.crl_seq, 1);
+
+    // The one-RTT proof activates the serial.
+    let proof = PopProofRecord {
+        serial_id: serial,
+        principal_uid: 500,
+        proven_x25519_pub: user_pub,
+        handshake_epoch: 1,
+    };
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"pop"]),
+            open(3, 1, OWRITE),
+            write(4, 1, &proof.to_bytes()),
+            walk(5, 0, 2, &[b"status", b"info"]),
+            open(6, 2, OREAD),
+            read(7, 2, 4096),
+        ],
+    );
+    let status = String::from_utf8(reply_data(&replies, 7)).unwrap();
+    assert!(status.contains("active=1"));
+    assert!(status.contains("pending_pop=0"));
+    assert_eq!(vfs.registry().record(serial).unwrap().state, SerialLifecycle::Active);
+
+    // A revoked serial appears in the signed CRL read over 9P.
+    assert!(vfs.revoke_serial(serial));
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:ANON"),
+            walk(2, 0, 1, &[b"crl"]),
+            open(3, 1, OREAD),
+            read(4, 1, 8192),
+        ],
+    );
+    let verified = CrlPublisher::verify(
+        &DalekEd25519,
+        &reply_data(&replies, 4),
+        &hash_auth_domain(DOMAIN),
+        1,
+        &signer.ca_pub,
+    )
+    .unwrap();
+    assert!(verified.serials.contains(serial));
+
+    // The replay is refused and nothing is issued a second time.
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"claim"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &claim.to_bytes()),
+        ],
+    );
+    assert!(reply_error(&replies, 4).contains("missing or burned"));
+}
+
+#[test]
+fn pairwise_issuance_is_unlinkable_and_requires_an_active_master() {
+    let (mut vfs, signer) = single_vfs(600_000);
+    let (claim, user_pub) = claim_request();
+
+    // Before activation the pairwise endpoint refuses.
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads-master:500:1000"),
+            walk(2, 0, 1, &[b"issue_pairwise"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &[1000u32.to_le_bytes().as_slice(), &[0x66u8; 32]].concat()),
+        ],
+    );
+    assert!(reply_error(&replies, 4).contains("not an active master"));
+
+    let (serial, _) = claim_and_pop(&mut vfs, &claim, &user_pub);
+    let mut request = Vec::new();
+    request.extend_from_slice(&serial.to_le_bytes());
+    request.extend_from_slice(&[0x66u8; 32]);
+    let uname = format!("roads-master:500:{serial}");
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, uname.as_bytes()),
+            walk(2, 0, 1, &[b"issue_pairwise"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &request),
+            read(5, 1, 200),
+        ],
+    );
+    let pairwise = MeshCert::from_bytes(&reply_data(&replies, 5)).expect("pairwise cert");
+    assert_eq!(pairwise.principal_uid(), 0);
+    assert_ne!(pairwise.serial_id(), serial);
+    pairwise
+        .verify(
+            &DalekEd25519,
+            &NoRevocations,
+            &hash_auth_domain(DOMAIN),
+            &signer.ca_pub,
+            CertFlags::NODE | CertFlags::USER,
+            10,
+            None,
+        )
+        .expect("pairwise leaf verifies");
+    assert_eq!(
+        vfs.registry().record(pairwise.serial_id()).unwrap().state,
+        SerialLifecycle::PendingPop
+    );
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .add(TrustedProvider::new(1, DOMAIN, 1, signer.ca_pub, 0x3000, PermMask::ALL_V1).unwrap())
+        .unwrap();
+    assert_eq!(
+        verify_federated_cert(&DalekEd25519, &pairwise, &registry, 10, None, None),
+        Err(FederationError::InvalidPrincipalUid)
+    );
+
+    // The pairwise serial is vaulted under the master UID for revocation.
+    assert!(
+        vfs.registry().collect_all_serials_for_uid_revocation(500).contains(&pairwise.serial_id())
+    );
+}
+
+#[test]
+fn squatted_pending_pop_revokes_the_serial_only_and_status_reports_it() {
+    let (mut vfs, signer) = single_vfs(0);
+    let (claim, _) = claim_request();
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"claim"]),
+            open(3, 1, ORDWR),
+            write(4, 1, &claim.to_bytes()),
+            read(5, 1, 600),
+        ],
+    );
+    let serial = decode_enroll_bundle(&reply_data(&replies, 5)).unwrap().user_cert.serial_id();
+    assert_eq!(vfs.sweep_expired(u64::MAX), vec![serial]);
+    assert_eq!(vfs.registry().record(serial).unwrap().state, SerialLifecycle::ExpiredSquatted);
+
+    let serial_name = hex(&serial.to_le_bytes());
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"status", serial_name.as_bytes()]),
+            open(3, 1, OREAD),
+            read(4, 1, 4096),
+            walk(5, 0, 2, &[b"crl"]),
+            open(6, 2, OREAD),
+            read(7, 2, 8192),
+        ],
+    );
+    let status = String::from_utf8(reply_data(&replies, 4)).unwrap();
+    assert!(status.contains("EXPIRED_SQUATTED"));
+    let verified = CrlPublisher::verify(
+        &DalekEd25519,
+        &reply_data(&replies, 7),
+        &hash_auth_domain(DOMAIN),
+        1,
+        &signer.ca_pub,
+    )
+    .unwrap();
+    assert!(verified.serials.contains(serial));
+    assert!(!verified.uids.contains(500));
+
+    // An unknown serial cannot be walked into.
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            walk(2, 0, 1, &[b"status"]),
+            walk(3, 1, 2, &[b"deadbeef"]),
+        ],
+    );
+    assert!(reply_error(&replies, 3).contains("does not exist"));
+}
+
+fn threshold_vfs() -> (RoadsVfs, Vec<KeyPackage>, [u8; 32]) {
+    let (packages, public) = frost::generate_with_dealer(2, 3, &[0x5Au8; 32]).expect("dealer");
+    let signer = ThresholdSigner::new(
+        1,
+        DOMAIN,
+        public.clone(),
+        (1..=3u16)
+            .map(|id| (9000 + id as u32, OperatorBinding::new(id, format!("partner{id}.r9")))),
+    )
+    .unwrap();
+    let ca_pub = public.ca_pub();
+    let edge = {
+        let unsigned = UnsignedRoadsCert::new_domain_gateway(
+            1,
+            1,
+            100,
+            7,
+            hash_auth_domain(DOMAIN),
+            X25519.pubkey_from_secret(&[0x31u8; 32]),
+        )
+        .unwrap();
+        // The edge certificate is provisioned offline under the same group key.
+        let mut cert = MeshCert::empty();
+        cert.version = 1;
+        cert.cert_flags = CertFlags::NODE;
+        cert.valid_from_epoch_le = 1u16.to_le_bytes();
+        cert.expires_epoch_le = 100u16.to_le_bytes();
+        cert.issuer_key_id_le = 1u16.to_le_bytes();
+        cert.serial_id_le = 7u32.to_le_bytes();
+        cert.domain_hash = unsigned.roads_domain_hash;
+        cert.node_id = unsigned.node_id;
+        cert.static_x25519_pub = unsigned.static_x25519_pub;
+        cert
+    };
+    let vfs = RoadsVfs::new(
+        AuthoritySigner::Threshold(Box::new(signer)),
+        PopRegistry::new(),
+        CrlPublisher::new(1, hash_auth_domain(DOMAIN)),
+        1,
+        100,
+        600_000,
+        edge,
+    );
+    (vfs, packages, ca_pub)
+}
+
+fn propose_payload(serial: u32, uid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(69);
+    out.push(1u8);
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&uid.to_le_bytes());
+    out.extend_from_slice(&0x0000_0000_0000_3000u64.to_le_bytes());
+    out.extend_from_slice(&hash_auth_domain(DOMAIN));
+    out.extend_from_slice(&X25519.pubkey_from_secret(&[0x44u8; 32]));
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&100u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn frost_namespace_proposes_and_issues_a_co_signed_certificate_over_9p() {
+    let (mut vfs, packages, ca_pub) = threshold_vfs();
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:9001"),
+            walk(2, 0, 1, &[b"frost", b"propose"]),
+            open(3, 1, OWRITE),
+            write(4, 1, &propose_payload(9001, 6001)),
+        ],
+    );
+    assert!(!replies.iter().any(|reply| matches!(reply, Msg::Rerror { .. })));
+
+    let req_id = vfs.proposal_ids()[0];
+    let req_name = hex(&req_id);
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:9001"),
+            walk(2, 0, 1, &[b"frost", b"pending", req_name.as_bytes(), b"status"]),
+            open(3, 1, OREAD),
+            read(4, 1, 4096),
+            walk(5, 0, 2, &[b"frost", b"info"]),
+            open(6, 2, OREAD),
+            read(7, 2, 4096),
+        ],
+    );
+    let status = String::from_utf8(reply_data(&replies, 4)).unwrap();
+    assert!(status.contains("AWAITING_R1"));
+    let info = String::from_utf8(reply_data(&replies, 7)).unwrap();
+    assert!(info.contains("threshold=2"));
+    assert!(info.contains("participants=3"));
+
+    let mut rounds = BTreeMap::new();
+    for id in [1u16, 2] {
+        let key_package = packages.iter().find(|kp| kp.identifier == id).unwrap();
+        let mut seed = [0x20u8; 64];
+        seed[0] = id as u8;
+        let (nonce, commitment) = frost::commit(key_package, &seed).unwrap();
+        rounds.insert(id, nonce);
+        let uname = format!("roads:{}", 9000 + id as u32);
+        let replies = converse(
+            &mut vfs,
+            &[
+                version(0),
+                attach(1, 0, uname.as_bytes()),
+                walk(2, 0, 1, &[b"frost", b"pending", req_name.as_bytes(), b"round1_commit"]),
+                open(3, 1, OWRITE),
+                write(4, 1, &commitment.to_bytes()),
+            ],
+        );
+        assert!(!replies.iter().any(|reply| matches!(reply, Msg::Rerror { .. })));
+    }
+
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:9001"),
+            walk(2, 0, 1, &[b"frost", b"pending", req_name.as_bytes(), b"round2_package"]),
+            open(3, 1, OREAD),
+            read(4, 1, 8192),
+        ],
+    );
+    let frozen = SigningPackage::from_bytes(&reply_data(&replies, 4)).unwrap();
+    for id in [1u16, 2] {
+        let key_package = packages.iter().find(|kp| kp.identifier == id).unwrap();
+        let share = frost::sign(&frozen, rounds.get(&id).unwrap(), key_package).unwrap();
+        let uname = format!("roads:{}", 9000 + id as u32);
+        let replies = converse(
+            &mut vfs,
+            &[
+                version(0),
+                attach(1, 0, uname.as_bytes()),
+                walk(2, 0, 1, &[b"frost", b"pending", req_name.as_bytes(), b"round2_share"]),
+                open(3, 1, OWRITE),
+                write(4, 1, &share.to_bytes()),
+            ],
+        );
+        assert!(!replies.iter().any(|reply| matches!(reply, Msg::Rerror { .. })));
+    }
+
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:9001"),
+            walk(2, 0, 1, &[b"frost", b"pending", req_name.as_bytes(), b"cert"]),
+            open(3, 1, OREAD),
+            read(4, 1, 200),
+        ],
+    );
+    let cert = MeshCert::from_bytes(&reply_data(&replies, 4)).expect("co-signed cert");
+    cert.verify(
+        &DalekEd25519,
+        &NoRevocations,
+        &hash_auth_domain(DOMAIN),
+        &ca_pub,
+        CertFlags::NODE | CertFlags::USER,
+        10,
+        None,
+    )
+    .expect("standard Ed25519 verification of the 9P-issued certificate");
+    assert_eq!(cert.serial_id(), 9001);
+    assert_eq!(vfs.registry().record(9001).unwrap().state, SerialLifecycle::PendingPop);
+}
+
+#[test]
+fn directory_stats_describe_the_road_tree() {
+    let (mut vfs, _) = single_vfs(600_000);
+    let replies = converse(
+        &mut vfs,
+        &[
+            version(0),
+            attach(1, 0, b"roads:500"),
+            open(2, 0, OREAD),
+            read(3, 0, 8192),
+            Msg::Tstat { tag: 4, fid: 0 },
+        ],
+    );
+    let listing = reply_data(&replies, 3);
+    let mut names = Vec::new();
+    let mut rest = listing.as_slice();
+    while !rest.is_empty() {
+        let (stat, took) = Stat::decode(rest).expect("a stat record");
+        names.push(String::from_utf8(stat.name).unwrap());
+        rest = &rest[took..];
+    }
+    for expected in ["claim", "pop", "crl", "status", "issue_pairwise", "frost"] {
+        assert!(names.contains(&expected.to_owned()), "root lists {expected}");
+    }
+    let root = replies
+        .iter()
+        .find_map(|reply| match reply {
+            Msg::Rstat { tag: 4, stat } => Some(stat.clone()),
+            _ => None,
+        })
+        .expect("root stat");
+    let (root_stat, _) = Stat::decode(&root).unwrap();
+    assert!(root_stat.mode & 0x8000_0000 != 0, "root is a directory");
+}

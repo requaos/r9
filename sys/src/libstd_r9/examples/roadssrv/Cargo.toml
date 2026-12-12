@@ -13,9 +13,14 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 crypto = { path = "../../../../../crypto" }
+r9-9p = { path = "../r9-9p" }
 r9-rbac = { path = "../../../lib/r9-rbac" }
 r9-roads = { path = "../../../lib/r9-roads" }
 zeroize = { version = "=1.9.2", default-features = false }
+# Pure-Rust edwards25519 and SHA-512 under the RFC 9591 FROST ciphersuite;
+# the exact versions the kernel's crypto crate already locks.
+curve25519-dalek = { version = "=4.1.2", default-features = false }
+sha2 = { version = "=0.11.1", default-features = false }
 
 [profile.dev]
 panic = "abort"

@@ -1,0 +1,529 @@
+//! RFC 9591 co-signing gates: 2-of-3 and 3-of-5 quorums, standard Ed25519
+//! verification of the aggregate, and every fail-closed ceremony refusal.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use crypto::cert::{CertFlags, DalekEd25519, NoRevocations, RoaringSet, hash_auth_domain};
+use crypto::mac::{blake3_keyed, verify_keyed};
+use crypto::noise_ik::Dh25519;
+use r9_rbac::PermMask;
+use r9_roads::{FederationError, ProviderRegistry, TrustedProvider, verify_federated_cert};
+use roadssrv::frost::{
+    self, FrostError, KeyPackage, PublicKeyPackage, SignatureShare, SigningPackage,
+};
+use roadssrv::{
+    CeremonyStatus, CrlPublisher, DEFAULT_POP_WINDOW_MS, FrostPhase, OperatorBinding, PopError,
+    PopRegistry, SerialLifecycle, SigningError, SingleOperatorSigner, StagedInviteTicket,
+    ThresholdSigner, UnsignedRoadsCert,
+};
+use zeroize::Zeroizing;
+
+const DOMAIN: &str = "litho-jv.roads";
+const DEALER_SEED: [u8; 32] = [0x5Au8; 32];
+
+fn dealer(k: u16, n: u16) -> (Vec<KeyPackage>, PublicKeyPackage) {
+    frost::generate_with_dealer(k, n, &DEALER_SEED).expect("dealer keygen")
+}
+
+fn bindings(n: u16) -> Vec<(u32, OperatorBinding)> {
+    (1..=n)
+        .map(|id| (9000 + id as u32, OperatorBinding::new(id, format!("partner{id}.r9"))))
+        .collect()
+}
+
+fn signer(k: u16, n: u16) -> (ThresholdSigner, Vec<KeyPackage>, PublicKeyPackage) {
+    let (packages, public) = dealer(k, n);
+    let signer =
+        ThresholdSigner::new(1, DOMAIN, public.clone(), bindings(n)).expect("threshold signer");
+    (signer, packages, public)
+}
+
+fn randomness(id: u16) -> [u8; 64] {
+    let mut out = [0x30u8; 64];
+    out[0] = id as u8;
+    out[63] = 0xF0 ^ id as u8;
+    out
+}
+
+fn package(signer: &ThresholdSigner, req_id: [u8; 16]) -> SigningPackage {
+    SigningPackage::from_bytes(signer.export_round2_package(req_id).expect("frozen package"))
+        .expect("package decodes")
+}
+
+struct Round1 {
+    nonce: frost::Nonce,
+    commitment: frost::NonceCommitment,
+}
+
+fn round1(packages: &[KeyPackage], id: u16) -> Round1 {
+    let key_package = packages.iter().find(|kp| kp.identifier == id).expect("key package");
+    let (nonce, commitment) =
+        frost::commit(key_package, &randomness(id)).expect("round 1 commitment");
+    Round1 { nonce, commitment }
+}
+
+fn run_cert_ceremony(
+    signer: &mut ThresholdSigner,
+    packages: &[KeyPackage],
+    req_id: [u8; 16],
+    unsigned: UnsignedRoadsCert,
+    participants: &[u16],
+) -> crypto::cert::MeshCert {
+    signer.begin_mesh_cert(req_id, unsigned).expect("stage certificate");
+    let mut rounds = BTreeMap::new();
+    for &id in participants {
+        let round = round1(packages, id);
+        signer
+            .submit_frost_round1(9000 + id as u32, req_id, &round.commitment.to_bytes())
+            .expect("round 1 accepted");
+        rounds.insert(id, round);
+    }
+    let frozen = package(signer, req_id);
+    let mut last = None;
+    for &id in participants {
+        let key_package = packages.iter().find(|kp| kp.identifier == id).unwrap();
+        let round = rounds.remove(&id).unwrap();
+        let share = frost::sign(&frozen, &round.nonce, key_package).expect("round 2 share");
+        last = signer
+            .submit_frost_round2(9000 + id as u32, req_id, &share.to_bytes())
+            .expect("round 2 accepted");
+    }
+    assert!(last.is_some(), "the final share aggregates");
+    signer.finish_mesh_cert(req_id).expect("certificate finalizes")
+}
+
+fn run_crl_ceremony(
+    signer: &mut ThresholdSigner,
+    packages: &[KeyPackage],
+    req_id: [u8; 16],
+    publisher: &mut CrlPublisher,
+    participants: &[u16],
+) -> roadssrv::PublishedCrl {
+    signer.begin_crl(req_id, publisher).expect("stage crl");
+    let mut rounds = BTreeMap::new();
+    for &id in participants {
+        let round = round1(packages, id);
+        signer
+            .submit_frost_round1(9000 + id as u32, req_id, &round.commitment.to_bytes())
+            .expect("round 1 accepted");
+        rounds.insert(id, round);
+    }
+    let frozen = package(signer, req_id);
+    for &id in participants {
+        let key_package = packages.iter().find(|kp| kp.identifier == id).unwrap();
+        let round = rounds.remove(&id).unwrap();
+        let share = frost::sign(&frozen, &round.nonce, key_package).expect("round 2 share");
+        signer
+            .submit_frost_round2(9000 + id as u32, req_id, &share.to_bytes())
+            .expect("round 2 accepted");
+    }
+    signer.finish_crl(req_id, publisher).expect("crl finalizes")
+}
+
+fn provider_registry(public: &PublicKeyPackage) -> ProviderRegistry {
+    let mut registry = ProviderRegistry::new();
+    registry
+        .add(
+            TrustedProvider::new(
+                1,
+                DOMAIN,
+                1,
+                public.ca_pub(),
+                0x0000_0000_0000_3000,
+                PermMask::ALL_V1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    registry
+}
+
+fn user_unsigned(serial: u32, uid: u32) -> UnsignedRoadsCert {
+    let pubkey = crypto::noise_ik::X25519.pubkey_from_secret(&[serial as u8; 32]);
+    UnsignedRoadsCert::new_user(
+        1,
+        1,
+        100,
+        serial,
+        uid,
+        false,
+        0x0000_0000_0000_3000,
+        hash_auth_domain(DOMAIN),
+        pubkey,
+    )
+    .unwrap()
+}
+
+#[test]
+fn two_of_three_mesh_cert_and_crl_verify_as_standard_ed25519() {
+    let (mut signer, packages, public) = signer(2, 3);
+    assert_eq!(signer.ca_pub(), public.ca_pub());
+
+    let unsigned = user_unsigned(1001, 4011);
+    let cert = run_cert_ceremony(&mut signer, &packages, [0xA1; 16], unsigned, &[1, 3]);
+    cert.verify(
+        &DalekEd25519,
+        &NoRevocations,
+        &hash_auth_domain(DOMAIN),
+        &public.ca_pub(),
+        CertFlags::NODE | CertFlags::USER,
+        10,
+        None,
+    )
+    .expect("standard Ed25519 MeshCert verification");
+    assert_eq!(cert.cert_flags & CertFlags::AUTHORITY, 0);
+
+    let identity =
+        verify_federated_cert(&DalekEd25519, &cert, &provider_registry(&public), 10, None, None)
+            .expect("r9-roads accepts the co-signed leaf");
+    assert_eq!(identity.roads_uid, 4011);
+    assert_eq!(identity.serial_id, 1001);
+    assert_ne!(identity.mapped_local_uid & r9_rbac::FEDERATED_UID_HIGH_BIT, 0);
+
+    let mut publisher = CrlPublisher::new(1, hash_auth_domain(DOMAIN));
+    publisher.revoke_serial(1001);
+    publisher.revoke_uid(4011);
+    let published = run_crl_ceremony(&mut signer, &packages, [0xB1; 16], &mut publisher, &[2, 3]);
+    let verified = CrlPublisher::verify(
+        &DalekEd25519,
+        &published.bytes,
+        &hash_auth_domain(DOMAIN),
+        1,
+        &public.ca_pub(),
+    )
+    .expect("standard Ed25519 CRL verification");
+    assert!(verified.serials.contains(1001));
+    assert!(verified.uids.contains(4011));
+    assert_eq!(verified.crl_seq, 1);
+}
+
+#[test]
+fn three_of_five_mesh_cert_and_crl_verify_as_standard_ed25519() {
+    let (mut signer, packages, public) = signer(3, 5);
+    let unsigned = user_unsigned(2001, 5012);
+    let cert = run_cert_ceremony(&mut signer, &packages, [0xC1; 16], unsigned, &[2, 4, 5]);
+    cert.verify(
+        &DalekEd25519,
+        &NoRevocations,
+        &hash_auth_domain(DOMAIN),
+        &public.ca_pub(),
+        CertFlags::NODE | CertFlags::USER,
+        10,
+        None,
+    )
+    .expect("3-of-5 MeshCert");
+    let identity =
+        verify_federated_cert(&DalekEd25519, &cert, &provider_registry(&public), 10, None, None)
+            .expect("r9-roads accepts the 3-of-5 leaf");
+    assert_eq!(identity.roads_uid, 5012);
+    assert_eq!(identity.serial_id, 2001);
+
+    let mut publisher = CrlPublisher::new(1, hash_auth_domain(DOMAIN));
+    publisher.revoke_serial(2001);
+    let published =
+        run_crl_ceremony(&mut signer, &packages, [0xD1; 16], &mut publisher, &[1, 3, 5]);
+    let verified = CrlPublisher::verify(
+        &DalekEd25519,
+        &published.bytes,
+        &hash_auth_domain(DOMAIN),
+        1,
+        &public.ca_pub(),
+    )
+    .expect("3-of-5 CRL");
+    assert!(verified.serials.contains(2001));
+}
+
+#[test]
+fn threshold_configuration_refuses_duplicate_ids_bad_quorums_and_authority_leaves() {
+    let (_, public) = dealer(2, 3);
+    let operators =
+        vec![(9001, OperatorBinding::new(1, "a.r9")), (9002, OperatorBinding::new(1, "b.r9"))];
+    assert!(matches!(
+        ThresholdSigner::new(1, DOMAIN, public.clone(), operators),
+        Err(SigningError::Frost(FrostError::DuplicateIdentifier))
+    ));
+
+    let (_, mut small) = dealer(2, 2);
+    small.threshold = 3;
+    assert!(matches!(
+        ThresholdSigner::new(1, DOMAIN, small, bindings(2)),
+        Err(SigningError::Frost(FrostError::InvalidThreshold))
+    ));
+
+    let (mut signer, _, _) = signer(2, 3);
+    let mut unsigned = user_unsigned(3001, 7001);
+    unsigned.cert_flags |= CertFlags::AUTHORITY;
+    assert!(matches!(
+        signer.begin_mesh_cert([0xE1; 16], unsigned),
+        Err(SigningError::Wire(roadssrv::RoadsWireError::AuthorityFlagForbiddenOnRoads))
+    ));
+
+    let unsigned = user_unsigned(3002, 7002);
+    signer.begin_mesh_cert([0xE2; 16], unsigned).unwrap();
+    assert!(matches!(
+        signer.begin_mesh_cert([0xE2; 16], unsigned),
+        Err(SigningError::DuplicateProposal(_))
+    ));
+}
+
+#[test]
+fn threshold_ceremony_refuses_short_quorums_forged_duplicate_and_replayed_rounds() {
+    let (mut signer, packages, _) = signer(2, 3);
+    let unsigned = user_unsigned(4001, 8001);
+    let req = [0x11; 16];
+    signer.begin_mesh_cert(req, unsigned).unwrap();
+
+    let first = round1(&packages, 1);
+    let second = round1(&packages, 2);
+    let commitment_1 = first.commitment.to_bytes();
+    signer.submit_frost_round1(9001, req, &commitment_1).unwrap();
+
+    // The same operator may not commit twice.
+    assert!(matches!(
+        signer.submit_frost_round1(9001, req, &commitment_1),
+        Err(SigningError::Frost(FrostError::DuplicateCommitment))
+    ));
+    // A commitment replayed under another authenticated operator is refused.
+    assert!(matches!(
+        signer.submit_frost_round1(9002, req, &commitment_1),
+        Err(SigningError::Frost(FrostError::CommitmentIdentifierMismatch))
+    ));
+    // A commitment with no identifier and identity points is refused.
+    assert!(signer.submit_frost_round1(9002, req, &[0u8; 66]).is_err());
+
+    assert_eq!(
+        signer.submit_frost_round1(9002, req, &second.commitment.to_bytes()).unwrap().phase,
+        FrostPhase::AwaitingShares
+    );
+    // The round-1 set is frozen at k; a third commitment cannot join.
+    let third = round1(&packages, 3);
+    assert!(matches!(
+        signer.submit_frost_round1(9003, req, &third.commitment.to_bytes()),
+        Err(SigningError::Frost(FrostError::CeremonyFrozen))
+    ));
+
+    let frozen = package(&signer, req);
+    let share_1 =
+        frost::sign(&frozen, &first.nonce, packages.iter().find(|kp| kp.identifier == 1).unwrap())
+            .unwrap();
+
+    // An operator outside the frozen set has no round-2 standing.
+    let mut share_3 = [0u8; 34];
+    share_3[0] = 3;
+    assert!(matches!(
+        signer.submit_frost_round2(9003, req, &share_3),
+        Err(SigningError::Frost(FrostError::ParticipantNotInCommitmentSet))
+    ));
+
+    assert!(signer.submit_frost_round2(9001, req, &share_1.to_bytes()).unwrap().is_none());
+    assert!(matches!(
+        signer.submit_frost_round2(9001, req, &share_1.to_bytes()),
+        Err(SigningError::Frost(FrostError::DuplicateSignatureShare))
+    ));
+    // Fewer than k accepted shares never finalize.
+    assert!(matches!(
+        signer.finish_mesh_cert(req),
+        Err(SigningError::Frost(FrostError::QuorumNotReached))
+    ));
+}
+
+#[test]
+fn forged_share_aborts_the_ceremony_with_the_culprit_named() {
+    let (mut signer, packages, _) = signer(2, 3);
+    let req = [0x22; 16];
+    signer.begin_mesh_cert(req, user_unsigned(5001, 9001)).unwrap();
+    let a = round1(&packages, 1);
+    let b = round1(&packages, 2);
+    signer.submit_frost_round1(9001, req, &a.commitment.to_bytes()).unwrap();
+    signer.submit_frost_round1(9002, req, &b.commitment.to_bytes()).unwrap();
+
+    let frozen = package(&signer, req);
+    let valid =
+        frost::sign(&frozen, &a.nonce, packages.iter().find(|kp| kp.identifier == 1).unwrap())
+            .unwrap();
+    let mut forged = valid.to_bytes();
+    forged[33] ^= 1;
+    let forged = SignatureShare::from_bytes(&forged).unwrap();
+    assert!(matches!(
+        signer.submit_frost_round2(9001, req, &forged.to_bytes()),
+        Err(SigningError::Frost(FrostError::ShareVerificationFailed { participant_id: 1 }))
+    ));
+    let status = signer.status(req).unwrap();
+    assert_eq!(status.phase, FrostPhase::Aborted);
+    assert_eq!(status.culprit, Some(1));
+    assert!(matches!(
+        signer.finish_mesh_cert(req),
+        Err(SigningError::Frost(FrostError::QuorumNotReached))
+    ));
+}
+
+#[test]
+fn pending_pop_squat_revokes_only_the_serial_and_bad_mac_does_not_burn_the_ticket() {
+    let mut registry = PopRegistry::new();
+    let ticket_id = [0x77u8; 16];
+    let secret_raw = [0x99u8; 32];
+    registry
+        .stage_ticket(
+            StagedInviteTicket {
+                ticket_id,
+                ticket_secret: Zeroizing::new(secret_raw),
+                assigned_roads_uid: 500,
+                granted_claims_mask: 0x0003,
+                expires_ms: 10_000,
+            },
+            0,
+        )
+        .unwrap();
+
+    let user_pub = [0x44u8; 32];
+    let mut claim = [0u8; 80];
+    claim[0..16].copy_from_slice(&ticket_id);
+    claim[16..48].copy_from_slice(&user_pub);
+    claim[48..64].copy_from_slice(&[0x12u8; 16]);
+    let mac = blake3_keyed(&secret_raw, &claim[0..64]);
+    claim[64..80].copy_from_slice(&mac[0..16]);
+
+    // A bad MAC is refused and leaves the ticket spendable.
+    let mut bad = claim;
+    bad[64] ^= 1;
+    let bad_claim = roadssrv::ClaimRequest::from_bytes(&bad).unwrap();
+    assert_eq!(registry.claim_authenticated(&bad_claim, 100), Err(PopError::TicketMacMismatch));
+    assert_eq!(registry.ticket_count(), 1);
+    let good_claim = roadssrv::ClaimRequest::from_bytes(&claim).unwrap();
+    let ticket = registry.claim_authenticated(&good_claim, 100).unwrap();
+    assert_eq!(ticket.assigned_roads_uid, 500);
+    assert!(verify_keyed(&secret_raw, &claim[0..64], &claim[64..80]).is_ok());
+
+    let serial = registry.alloc_serial().unwrap();
+    registry
+        .stage_issued(roadssrv::IssuedUserRecord {
+            serial_id: serial,
+            master_roads_uid: 500,
+            is_pairwise: false,
+            expected_x25519_pub: user_pub,
+            claims_mask: 0x0003,
+            signed_cert_bytes: [0u8; 152],
+            pop_deadline_ms: 1_000,
+            state: SerialLifecycle::PendingPop,
+        })
+        .unwrap();
+    // A duplicate serial cannot be squatted over.
+    assert!(matches!(
+        registry.stage_issued(roadssrv::IssuedUserRecord {
+            serial_id: serial,
+            master_roads_uid: 501,
+            is_pairwise: false,
+            expected_x25519_pub: [0x45; 32],
+            claims_mask: 0,
+            signed_cert_bytes: [0u8; 152],
+            pop_deadline_ms: 2_000,
+            state: SerialLifecycle::PendingPop,
+        }),
+        Err(PopError::DuplicateSerial(_))
+    ));
+
+    let swept = registry.sweep_expired_pending_pop(1_001);
+    assert_eq!(swept, vec![serial]);
+    assert_eq!(registry.record(serial).unwrap().state, SerialLifecycle::ExpiredSquatted);
+
+    let mut crl = CrlPublisher::new(1, hash_auth_domain(DOMAIN));
+    for serial in &swept {
+        crl.revoke_serial(*serial);
+    }
+    let seed = [0x42u8; 32];
+    let signer = SingleOperatorSigner::new(seed, 1, DOMAIN).unwrap();
+    let published = signer.sign_crl(&mut crl);
+    let verified = CrlPublisher::verify(
+        &DalekEd25519,
+        &published.bytes,
+        &hash_auth_domain(DOMAIN),
+        1,
+        &signer.ca_pub,
+    )
+    .unwrap();
+    assert!(verified.serials.contains(serial));
+    assert!(!verified.uids.contains(500), "a squatted serial never burns the UID");
+
+    // The same UID can be invited again: the squash did not burn it.
+    registry
+        .stage_ticket(
+            StagedInviteTicket {
+                ticket_id: [0x78; 16],
+                ticket_secret: Zeroizing::new([0x9Au8; 32]),
+                assigned_roads_uid: 500,
+                granted_claims_mask: 0x0003,
+                expires_ms: 20_000,
+            },
+            1_002,
+        )
+        .unwrap();
+    assert_eq!(registry.ticket_count(), 1);
+}
+
+#[test]
+fn revoked_serial_is_refused_by_the_federated_verifier() {
+    let seed = [0x42u8; 32];
+    let signer = SingleOperatorSigner::new(seed, 1, DOMAIN).unwrap();
+    let unsigned = user_unsigned(6001, 9901);
+    let mut cert = signer.sign_user_cert(&unsigned).unwrap();
+    cert.sign_in_place(&DalekEd25519, &seed);
+
+    let mut registry = ProviderRegistry::new();
+    registry
+        .add(TrustedProvider::new(1, DOMAIN, 1, signer.ca_pub, 0x3000, PermMask::ALL_V1).unwrap())
+        .unwrap();
+    let revoked = RoaringSet::from_values([6001]);
+    assert_eq!(
+        verify_federated_cert(&DalekEd25519, &cert, &registry, 10, Some(&revoked), None),
+        Err(FederationError::RevokedSerial(6001))
+    );
+}
+
+#[test]
+fn signing_package_roundtrips_and_refuses_reordered_or_truncated_bytes() {
+    let (mut signer, packages, _) = signer(2, 3);
+    let unsigned = user_unsigned(7001, 10_001);
+    let req = [0x33; 16];
+    signer.begin_mesh_cert(req, unsigned).unwrap();
+    let a = round1(&packages, 1);
+    let b = round1(&packages, 2);
+    signer.submit_frost_round1(9001, req, &a.commitment.to_bytes()).unwrap();
+    signer.submit_frost_round1(9002, req, &b.commitment.to_bytes()).unwrap();
+    let bytes = signer.export_round2_package(req).unwrap().to_vec();
+    let decoded = SigningPackage::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.to_bytes(), bytes);
+    let mut truncated = bytes;
+    truncated.pop();
+    assert!(SigningPackage::from_bytes(&truncated).is_err());
+}
+
+#[test]
+fn ceremony_status_counts_the_two_rounds() {
+    let (mut signer, packages, _) = signer(2, 3);
+    let unsigned = user_unsigned(8001, 11_001);
+    let req = [0x44; 16];
+    assert_eq!(
+        signer.begin_mesh_cert(req, unsigned).unwrap(),
+        CeremonyStatus {
+            phase: FrostPhase::AwaitingCommitments,
+            commitments: 0,
+            shares: 0,
+            threshold: 2,
+            culprit: None,
+        }
+    );
+    let a = round1(&packages, 1);
+    let b = round1(&packages, 2);
+    signer.submit_frost_round1(9001, req, &a.commitment.to_bytes()).unwrap();
+    let status = signer.submit_frost_round1(9002, req, &b.commitment.to_bytes()).unwrap();
+    assert_eq!(status.phase, FrostPhase::AwaitingShares);
+    assert_eq!(status.commitments, 2);
+    assert_eq!(status.shares, 0);
+}
+
+#[test]
+fn pop_window_constant_is_positive() {
+    assert_eq!(DEFAULT_POP_WINDOW_MS, 15 * 60 * 1_000);
+}

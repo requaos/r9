@@ -310,6 +310,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-9p"
+version = "0.1.0"
+
+[[package]]
 name = "r9-rbac"
 version = "0.1.0"
 dependencies = [
@@ -335,8 +339,11 @@ name = "roadssrv"
 version = "0.1.0"
 dependencies = [
  "crypto",
+ "curve25519-dalek",
+ "r9-9p",
  "r9-rbac",
  "r9-roads",
+ "sha2 0.11.1",
  "zeroize",
 ]
 
