@@ -10,7 +10,7 @@
 ## Standing Rules for Every Plan (Read Before Starting Any Plan)
 
 1. **RED first, green twice, pin advance (IG-V01).** Every behavioural task writes its failing test or gate evidence first, keeps it as `11-NN-RED.log`, implements, and runs the green leg twice. Never weaken an existing pin or skip a failing test.
-2. **The golden invariant.** `main` boots to rio on QEMU q35 at every commit, and `cargo xtask gate` is its proof. This phase works on `plan-11-base-cli`; each swap commit is made only with its aarch64 gate green locally and its x86_64 smoke gate and golden gate green on their venues, or with the venue named as `pending at landing` (D-06, D-09). A `% ` prompt is never a substitute for the golden gate, and 11-13 may not answer land while the golden gate is pending.
+2. **The golden invariant.** `main` boots to rio on QEMU q35 at every commit, and `cargo xtask gate` is its proof. This phase works on `plan-11-base-cli`; each swap commit is made only with its aarch64 gate green locally and its x86_64 smoke gate green on its venue, or with the venue named as `pending at landing` (D-06, D-09). The golden gate's venue is the owner's Linux host alone (KVM + drawterm + rio; CI has no golden job): a swap commit may record `pending at landing: golden` until that host runs it, a `% ` prompt is never a substitute, and 11-13 may not answer land while the golden gate is pending.
 3. **Commit hygiene.** Atomic commits; no AI attribution anywhere (no `Co-Authored-By`, no "Generated with"). Keep comments to one line where they are needed.
 4. **No push.** Nothing is published. The branch lands only at the owner's word, by the procedure the owner names.
 5. **No `port/src` and no kernel edit.** D-11: no tool in this phase needs one. A defect found is recorded in the phase summary and, if it blocks, becomes its own red-first fix with the owner's approval — never a silent edit here.
@@ -95,8 +95,8 @@
 |---|---|---|
 | This host (macOS arm64, HVF or TCG) | `nix run .#boot-r9-smoke`, `.#boot-r9-std-a64`, `.#boot-r9-std-suite-a64`, `.#boot-r9-swap` | aarch64 boot, the six tools, DEL, the fork sweep, rcmain, the std suite, the here-doc leg |
 | This host, `R9_ACCEL=tcg` | `nix run .#boot-r9-smoke-x64` | x86_64 chain sweep and the cpu leg's `cpurc` ladder (slow; research A6) |
-| CI `ubuntu-latest` (TCG) | the gates in `.github/workflows/gates.yml`, including `cargo xtask gate --arch x86-64 --accel tcg` | the authoritative x86_64 matrix, including the golden gate; runs at landing, not on the unpushed branch |
-| Owner's Linux host (`/dev/kvm`, drawterm) | `nix develop -c cargo xtask gate --arch x86-64` | the golden gate: image:cpu + q35cpu, drawterm, rio serving; the phase's rio proof |
+| CI `ubuntu-latest` (TCG) | the gates in `.github/workflows/gates.yml` (no golden job exists) | the authoritative x86_64 smoke/std/suite/tier matrix; runs at landing, not on the unpushed branch |
+| Owner's Linux host (`/dev/kvm`, drawterm, rio) — the golden gate's only venue | `nix develop -c cargo xtask gate --arch x86-64` | the golden gate: image:cpu + q35cpu, drawterm, rio serving; the phase's rio proof and CLI-07's per-swap gate at landing |
 | Owner's Linux host (`/dev/kvm`) | `nix run .#boot-r9-smoke-x64`, `.#boot-r9-tier1-x64`, `.#boot-r9-services-x64`, `.#boot-r9-std-suite-x64` | the fast x86_64 matrix, including the tier sweep |
 | Both (suite images) | `nix run .#boot-r9-std-suite-a64`, `.#boot-r9-std-suite-x64` | the stdsuite pins (11-01) and the here-document stage (11-12) |
 
