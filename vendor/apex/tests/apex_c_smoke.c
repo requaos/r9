@@ -54,6 +54,7 @@ static void memory_smoke(void)
 			free(p);
 		}
 	}
+	printf("apex-c: malloc ok\n");
 	p = calloc(32, 8);
 	CHECK(p != 0);
 	if (p) {
@@ -61,6 +62,7 @@ static void memory_smoke(void)
 			CHECK(p[i] == 0);
 		free(p);
 	}
+	printf("apex-c: calloc ok\n");
 
 	big = malloc(512 * 1024);
 	CHECK(big != 0);
@@ -77,6 +79,20 @@ static void memory_smoke(void)
 			free(big);
 		}
 	}
+	printf("apex-c: realloc ok\n");
+
+	/* The five-argument segattach/segfree path: >= 2 MiB. */
+	big = malloc(2 * 1024 * 1024);
+	CHECK(big != 0);
+	if (big) {
+		big[0] = 0x11;
+		big[2 * 1024 * 1024 - 1] = 0x22;
+		CHECK(big[0] == 0x11 && big[2 * 1024 * 1024 - 1] == 0x22);
+		free(big);
+	}
+	printf("apex-c: segattach ok\n");
+	printf("apex-c: free ok\n");
+	printf("apex-c: alloc ok\n");
 }
 
 static void string_smoke(void)
@@ -104,6 +120,7 @@ static void string_smoke(void)
 	p = strdup("copy");
 	CHECK(p != 0 && strcmp(p, "copy") == 0);
 	free(p);
+	printf("apex-c: string ok\n");
 }
 
 static void stdio_smoke(void)
@@ -113,8 +130,11 @@ static void stdio_smoke(void)
 
 	CHECK(snprintf(buf, sizeof buf, "%s:%d:%ld", "apex", 42, strtol("17", 0, 10)) > 0);
 	CHECK(strcmp(buf, "apex:42:17") == 0);
+	printf("apex-c: snprintf ok\n");
 	printf("printf %s %d %.2f\n", "ok", 42, 3.25);
+	printf("apex-c: printf ok\n");
 	fprintf(stderr, "fprintf %s\n", "ok");
+	CHECK(write(1, "apex-c: write ok\n", 17) == 17);
 
 	f = fopen("/dev/null", "w");
 	CHECK(f != 0);
@@ -128,13 +148,14 @@ static void stdio_smoke(void)
 		CHECK(fread(buf, 1, sizeof buf, f) == 0);
 		CHECK(fclose(f) == 0);
 	}
+	printf("apex-c: stdio ok\n");
 }
 
 static void fd_smoke(void)
 {
 	int fd;
 	int fds[2] = { -1, -1 };
-	char buf[16];
+	char buf[64];
 	char path[256];
 
 	fd = open("/dev/null", O_RDWR);
@@ -156,6 +177,20 @@ static void fd_smoke(void)
 		CHECK(close(fds[1]) == 0);
 	}
 
+	/* open/read/close a kernel file, and parse its contents. */
+	fd = open("#c/pid", O_RDONLY);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		long n = read(fd, buf, sizeof buf - 1);
+		CHECK(n > 0);
+		if (n > 0) {
+			buf[n] = 0;
+			CHECK(strtol(buf, 0, 10) > 0);
+		}
+		CHECK(close(fd) == 0);
+	}
+	printf("apex-c: file ok\n");
+
 	CHECK(getcwd(path, sizeof path) != 0 || errno != 0);
 
 	fd = open("/definitely/not/here", O_RDONLY);
@@ -176,6 +211,7 @@ static void sort_smoke(void)
 		CHECK(v[i] == i);
 	CHECK(atoi("-13") == -13);
 	CHECK(atol("2147483648") == 2147483648L);
+	printf("apex-c: sort ok\n");
 }
 
 int main(int argc, char **argv)
@@ -187,5 +223,6 @@ int main(int argc, char **argv)
 	sort_smoke();
 	printf("apex c smoke: argc=%d argv0=%s failures=%d\n",
 	       argc, argv && argv[0] ? argv[0] : "?", failures);
-	return failures ? 1 : 0;
+	fflush(stdout);
+	exit(failures ? 1 : 0);
 }

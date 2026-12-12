@@ -554,7 +554,9 @@ fn emit_x86_64(entries: &[Entry]) -> Result<String, String> {
 
 fn writeln_x86_body(out: &mut String, arity: u8, number: u64) {
     writeln!(out, "    pushq %rbp").unwrap();
-    let arg_regs = ["%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+    // These stubs have no syscall-number parameter (unlike raw.rs's sysN),
+    // so the C ABI's first argument register is %rdi.
+    let arg_regs = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8"];
     for reg in arg_regs[..arity as usize].iter().rev() {
         writeln!(out, "    pushq {reg}").unwrap();
     }
@@ -601,8 +603,10 @@ fn emit_aarch64(entries: &[Entry]) -> Result<String, String> {
 fn writeln_aarch64_body(out: &mut String, arity: u8, number: u64) {
     let frame = frame_size(arity);
     writeln!(out, "    sub sp, sp, #{frame}").unwrap();
-    for index in 1..=arity {
-        writeln!(out, "    str x{index}, [sp, #{}]", 8 * u64::from(index)).unwrap();
+    // The stub itself supplies the syscall number in x0, so the C ABI's
+    // first argument (x0) is saved before x0 is overwritten.
+    for index in 0..arity {
+        writeln!(out, "    str x{index}, [sp, #{}]", 8 * (u64::from(index) + 1)).unwrap();
     }
     writeln!(out, "    mov x0, #{number}").unwrap();
     writeln!(out, "    svc #0").unwrap();
@@ -721,7 +725,7 @@ mod tests {
         assert!(outputs.x86_64.contains("addq $48, %rsp"));
         assert!(outputs.aarch64.contains("mov x0, #30"));
         assert!(outputs.aarch64.contains("svc #0"));
-        assert!(outputs.aarch64.contains("str x5, [sp, #40]"));
+        assert!(outputs.aarch64.contains("str x4, [sp, #40]"));
     }
 
     #[test]
@@ -746,11 +750,11 @@ mod tests {
             .next()
             .unwrap();
         for line in [
-            "pushq %r9",
             "pushq %r8",
             "pushq %rcx",
             "pushq %rdx",
             "pushq %rsi",
+            "pushq %rdi",
             "pushq 48(%rsp)",
             "addq $48, %rsp",
         ] {
@@ -764,12 +768,25 @@ mod tests {
             .split(".size r9_segattach")
             .next()
             .unwrap();
-        for register in 1..=5 {
+        for register in 0..5 {
             assert!(
-                arm.contains(&format!("str x{register}, [sp, #{}]", 8 * register)),
+                arm.contains(&format!("str x{register}, [sp, #{}]", 8 * (register + 1))),
                 "aarch64 segattach misses x{register}"
             );
         }
+    }
+
+    #[test]
+    fn stubs_save_the_c_abi_first_argument() {
+        let outputs = generate(VENDORED).unwrap();
+        let x86_close =
+            outputs.x86_64.split("close:").nth(1).unwrap().split(".size close").next().unwrap();
+        assert!(x86_close.contains("pushq %rdi"));
+        assert!(!x86_close.contains("pushq %rsi"));
+        let arm_close =
+            outputs.aarch64.split("close:").nth(1).unwrap().split(".size close").next().unwrap();
+        assert!(arm_close.contains("str x0, [sp, #8]"));
+        assert!(!arm_close.contains("str x1, [sp, #8]"));
     }
 
     #[test]

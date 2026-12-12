@@ -92,10 +92,13 @@ forks.
 * `tools/gen_syscalls/` — the zero-dependency, `#![forbid(unsafe_code)]`
   Rust generator (`--check` included) and its tests.
 * `tests/hello.c` — the first static ELF64 C smoke program.
-* `tests/apex_c_smoke.c` — the expanded C smoke: allocator, strings,
-  `printf`/`snprintf`/`fprintf`, stdio file I/O, descriptors, errno.
-* `tests/apex_cpp_smoke.cpp` — classes, templates, `new`/`delete`, and
-  a virtual call, built with `-fno-exceptions -fno-rtti`.
+* `tests/apex_c_smoke.c` — the expanded C smoke: allocator (including a
+  `>= 2 MiB` `segattach`/`segfree` allocation), strings,
+  `printf`/`snprintf`/`fprintf`, direct `write`, stdio file I/O,
+  descriptors, a `#c/pid` open/read/close, and errno.
+* `tests/apex_cpp_smoke.cpp` — classes, templates, `new`/`delete`, a
+  virtual call, RAII destructors, and `strlen`/`memcpy`, built with
+  `-fno-exceptions -fno-rtti`.
 * `tests/check_elf.sh` — the `llvm-readelf` contract check (ELF64
   little-endian ET_EXEC, at most sixteen LOADs, one permission per
   LOAD, page alignment, file bytes inside the image, entry inside an
@@ -147,6 +150,11 @@ Harvey's:
 * aarch64: the number goes in `x0`; the reserved LR slot is at `[sp]`
   and arguments at `[sp+8]` upward; the trap is `svc #0`; the result
   returns in `x0`.
+
+The stubs are entered through the C ABI, so the first argument arrives in
+`%rdi`/`x0`; the stub saves it before the syscall number overwrites
+`%rbp`/`x0`.  (`raw.rs`'s `sysN` take the number as their first C
+argument, which is why its copies start one register later.)
 
 `SEEK` is r9's four-argument form (the new offset is written through
 `rv`), and `SEGATTACH` is r9's five-argument form
@@ -202,6 +210,31 @@ compiled with `clang++ -fno-exceptions -fno-rtti -nostdinc++` and links
 the local `new`/`delete` floor.  Under `-ffreestanding`, Clang mangles a
 C++ `main`, so a C++ program's entry point must be declared
 `extern "C" int main(int, char **)`.
+
+## Live execution on r9
+
+`gates/apex/apex-smoke-a64.sh` stages the two aarch64 ELFs into a
+disposable copy of the bootfs staging tree, bakes it with the host
+`mkpaqfs`, boots the `aarch64` virtshell kernel under QEMU, and runs both
+programs from `rc`.  The gate writes only under
+`target/gates/apex-smoke-a64/`; it never edits `xtask/manifests/`.  It
+validates all four ELFs with `r9-elfcheck --deny-warnings` before boot,
+and asserts the C/C++ pass markers plus a clean exit-0 wait record
+(`process N exited: ""`).
+
+The first live runs exposed three issues, all fixed locally:
+
+| RED | GREEN |
+| --- | --- |
+| `make check` left a stale `src/ap/plan9/malloc.o` in `libapex.a`, so the linked `malloc` was Plan 9's bucket heap, not `runtime/apex_r9_alloc.c`; the first `malloc` wrote past the break and the process died `"fault"`. | The archive rule removes `$(LIB)` before `ar rcsD`, so a shrinking source set cannot leave a stale member. |
+| Every generated stub saved the second C argument (`x1`/`%rsi`) instead of the first, so `close`, `brk_`, `pwrite` and friends received garbage; the same run faulted inside `malloc`. | `tools/gen_syscalls` now saves `x0`/`%rdi` (the C ABI's first argument) and the checked-in stubs are regenerated.  A regression test pins the first-argument register. |
+| APEX's stdio flush calls `writev(fd, {NULL,0}, ...)`; r9's zero-length `UserSlice` rejected the null pointer and panicked the kernel in `usermem.rs`. | `writev`/`readv` in `runtime/apex_r9_runtime.c` skip zero-length iovecs, so an empty flush never reaches the kernel. |
+
+No kernel, `port/`, architecture-tree or manifest change was needed.
+The live proof is the gate's serial capture: both programs print their
+markers (`apex-c: alloc ok` … `failures=0`,
+`apex-cpp: raii ok` … `failures=0`) and each exits with an empty wait
+message.
 
 ## Invariants
 

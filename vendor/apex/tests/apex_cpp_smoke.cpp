@@ -8,11 +8,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int destroyed;
+
 template <typename T>
 class Buffer {
 public:
 	explicit Buffer(size_t n) : data_(new T[n]), size_(n) { }
-	~Buffer() { delete[] data_; }
+	~Buffer() { delete[] data_; destroyed++; }
 	T &operator[](size_t i) { return data_[i]; }
 	const T &operator[](size_t i) const { return data_[i]; }
 	size_t size() const { return size_; }
@@ -59,31 +61,48 @@ static int failures;
 
 extern "C" int main(int argc, char **argv)
 {
-	Buffer<int> numbers(8);
-	Buffer<char> text(16);
 	Shape *shape;
 	char buf[96];
+	char src[] = "apex-cpp";
+	char copy[16];
 
-	for (size_t i = 0; i < numbers.size(); i++)
-		numbers[i] = static_cast<int>(i * i);
-	for (size_t i = 0; i < numbers.size(); i++)
-		CHECK(numbers[i] == static_cast<int>(i * i));
-	CHECK(numbers.size() == 8);
-	CHECK(maxof(3, 9) == 9);
+	{
+		Buffer<int> numbers(8);
+		Buffer<char> text(16);
 
-	for (size_t i = 0; i < text.size(); i++)
-		text[i] = static_cast<char>('a' + i);
-	CHECK(text[0] == 'a' && text[15] == 'p');
+		for (size_t i = 0; i < numbers.size(); i++)
+			numbers[i] = static_cast<int>(i * i);
+		for (size_t i = 0; i < numbers.size(); i++)
+			CHECK(numbers[i] == static_cast<int>(i * i));
+		CHECK(numbers.size() == 8);
+		CHECK(maxof(3, 9) == 9);
+		printf("apex-cpp: new-template ok\n");
+
+		for (size_t i = 0; i < text.size(); i++)
+			text[i] = static_cast<char>('a' + i);
+		CHECK(text[0] == 'a' && text[15] == 'p');
+	}
+	CHECK(destroyed == 2);
 
 	shape = new Rect(3, 4);
 	CHECK(shape->area() == 12);
+	printf("apex-cpp: virtual ok\n");
 	delete shape;
 	shape = new Square(5);
 	CHECK(shape->area() == 25);
 	delete shape;
+	printf("apex-cpp: new-delete ok\n");
+
+	size_t n = strlen(src);
+	memcpy(copy, src, n + 1);
+	CHECK(n == 8 && memcmp(copy, src, n + 1) == 0);
+	printf("apex-cpp: string ok\n");
+
+	printf("apex-cpp: raii ok\n");
 
 	snprintf(buf, sizeof buf, "%s:%d", "apex-cpp", maxof(4, 7));
 	printf("apex cpp smoke: %s argc=%d argv0=%s failures=%d\n",
 	       buf, argc, argv && argv[0] ? argv[0] : "?", failures);
-	return failures ? 1 : 0;
+	fflush(stdout);
+	exit(failures ? 1 : 0);
 }

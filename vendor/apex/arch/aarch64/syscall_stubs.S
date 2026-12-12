@@ -13,9 +13,9 @@
     .p2align 4
 r9_bind:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #2
     svc #0
     add sp, sp, #32
@@ -28,7 +28,7 @@ r9_bind:
     .p2align 4
 chdir:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #3
     svc #0
     add sp, sp, #16
@@ -41,7 +41,7 @@ chdir:
     .p2align 4
 close:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #4
     svc #0
     add sp, sp, #16
@@ -54,8 +54,8 @@ close:
     .p2align 4
 dup:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #5
     svc #0
     add sp, sp, #32
@@ -68,7 +68,7 @@ dup:
     .p2align 4
 alarm:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #6
     svc #0
     add sp, sp, #16
@@ -81,8 +81,8 @@ alarm:
     .p2align 4
 exec:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #7
     svc #0
     add sp, sp, #32
@@ -95,7 +95,7 @@ exec:
     .p2align 4
 _exits:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #8
     svc #0
     add sp, sp, #16
@@ -108,8 +108,8 @@ _exits:
     .p2align 4
 open:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #14
     svc #0
     add sp, sp, #32
@@ -122,7 +122,7 @@ open:
     .p2align 4
 sleep:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #17
     svc #0
     add sp, sp, #16
@@ -135,7 +135,7 @@ sleep:
     .p2align 4
 rfork:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #19
     svc #0
     add sp, sp, #16
@@ -148,7 +148,7 @@ rfork:
     .p2align 4
 pipe:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #21
     svc #0
     add sp, sp, #16
@@ -161,9 +161,9 @@ pipe:
     .p2align 4
 create:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #22
     svc #0
     add sp, sp, #32
@@ -176,9 +176,9 @@ create:
     .p2align 4
 fd2path:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #23
     svc #0
     add sp, sp, #32
@@ -191,7 +191,7 @@ fd2path:
     .p2align 4
 brk_:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #24
     svc #0
     add sp, sp, #16
@@ -204,7 +204,7 @@ brk_:
     .p2align 4
 remove:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #25
     svc #0
     add sp, sp, #16
@@ -217,9 +217,9 @@ remove:
     .p2align 4
 _wstat:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #26
     svc #0
     add sp, sp, #32
@@ -232,9 +232,9 @@ _wstat:
     .p2align 4
 _fwstat:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #27
     svc #0
     add sp, sp, #32
@@ -247,7 +247,7 @@ _fwstat:
     .p2align 4
 notify:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #28
     svc #0
     add sp, sp, #16
@@ -260,7 +260,7 @@ notify:
     .p2align 4
 noted:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #29
     svc #0
     add sp, sp, #16
@@ -273,11 +273,11 @@ noted:
     .p2align 4
 r9_segattach:
     sub sp, sp, #48
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
-    str x4, [sp, #32]
-    str x5, [sp, #40]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
+    str x3, [sp, #32]
+    str x4, [sp, #40]
     mov x0, #30
     svc #0
     add sp, sp, #48
@@ -290,7 +290,7 @@ r9_segattach:
     .p2align 4
 segdetach:
     sub sp, sp, #16
-    str x1, [sp, #8]
+    str x0, [sp, #8]
     mov x0, #31
     svc #0
     add sp, sp, #16
@@ -303,8 +303,8 @@ segdetach:
     .p2align 4
 segfree:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #32
     svc #0
     add sp, sp, #32
@@ -317,8 +317,8 @@ segfree:
     .p2align 4
 rendezvous:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #34
     svc #0
     add sp, sp, #32
@@ -331,8 +331,8 @@ rendezvous:
     .p2align 4
 unmount:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #35
     svc #0
     add sp, sp, #32
@@ -345,8 +345,8 @@ unmount:
     .p2align 4
 semacquire:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #37
     svc #0
     add sp, sp, #32
@@ -359,8 +359,8 @@ semacquire:
     .p2align 4
 semrelease:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #38
     svc #0
     add sp, sp, #32
@@ -373,10 +373,10 @@ semrelease:
     .p2align 4
 r9_seek:
     sub sp, sp, #48
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
-    str x4, [sp, #32]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
+    str x3, [sp, #32]
     mov x0, #39
     svc #0
     add sp, sp, #48
@@ -389,10 +389,10 @@ r9_seek:
     .p2align 4
 fversion:
     sub sp, sp, #48
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
-    str x4, [sp, #32]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
+    str x3, [sp, #32]
     mov x0, #40
     svc #0
     add sp, sp, #48
@@ -405,8 +405,8 @@ fversion:
     .p2align 4
 errstr:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #41
     svc #0
     add sp, sp, #32
@@ -419,9 +419,9 @@ errstr:
     .p2align 4
 stat:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #42
     svc #0
     add sp, sp, #32
@@ -434,9 +434,9 @@ stat:
     .p2align 4
 fstat:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #43
     svc #0
     add sp, sp, #32
@@ -449,9 +449,9 @@ fstat:
     .p2align 4
 wstat:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #44
     svc #0
     add sp, sp, #32
@@ -464,9 +464,9 @@ wstat:
     .p2align 4
 fwstat:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
     mov x0, #45
     svc #0
     add sp, sp, #32
@@ -479,11 +479,11 @@ fwstat:
     .p2align 4
 mount:
     sub sp, sp, #48
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
-    str x4, [sp, #32]
-    str x5, [sp, #40]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
+    str x3, [sp, #32]
+    str x4, [sp, #40]
     mov x0, #46
     svc #0
     add sp, sp, #48
@@ -496,8 +496,8 @@ mount:
     .p2align 4
 await:
     sub sp, sp, #32
-    str x1, [sp, #8]
-    str x2, [sp, #16]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
     mov x0, #47
     svc #0
     add sp, sp, #32
@@ -510,10 +510,10 @@ await:
     .p2align 4
 pread:
     sub sp, sp, #48
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
-    str x4, [sp, #32]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
+    str x3, [sp, #32]
     mov x0, #50
     svc #0
     add sp, sp, #48
@@ -526,10 +526,10 @@ pread:
     .p2align 4
 pwrite:
     sub sp, sp, #48
-    str x1, [sp, #8]
-    str x2, [sp, #16]
-    str x3, [sp, #24]
-    str x4, [sp, #32]
+    str x0, [sp, #8]
+    str x1, [sp, #16]
+    str x2, [sp, #24]
+    str x3, [sp, #32]
     mov x0, #51
     svc #0
     add sp, sp, #48

@@ -15,6 +15,9 @@ root flake, or the root workspace.
 ```
 tools/r9-toolchain/
 ├── README.md
+├── STAGE0-SELFHOST.md             stage-0 self-hosting recipe + upstream checklist
+├── scripts/
+│   └── check_selfhost_readiness.sh  runnable SELF-01/SELF-02 prerequisite check
 ├── specs/
 │   ├── README.md                  target-spec audit, gap table, linker audit,
 │   │                              no-mixing rule
@@ -77,7 +80,16 @@ tools/r9-toolchain/crates/r9-elfcheck/target/debug/r9-elfcheck \
 
 # build real artifacts and require zero warnings
 sh tools/r9-toolchain/tests/cross_check.sh --build-rhello --build-apex
+
+# stage-0 SELF-01/SELF-02 prerequisites (target specs, rust-lld,
+# libstd_r9, APEX C/C++)
+sh tools/r9-toolchain/scripts/check_selfhost_readiness.sh
 ```
+
+`STAGE0-SELFHOST.md` is the recipe those checks support: the pinned
+targets, the `rust-lld` link, the Clang/APEX C/C++ link, and the exact
+upstream LLVM/rustc host-triple plumbing still needed for a native
+compiler.
 
 CLI:
 
