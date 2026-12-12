@@ -11,10 +11,27 @@ use port::chan::tlv::{self, Exts, QidVolatility};
 use port::dat::Qid;
 use port::fid::VolatilityClass;
 use port::lease::{
-    page_aligned, LeaseCache, LeaseState, LeaseTable, LEASE_ACK_TIMEOUT_MS, LEASE_RECORD_LEN,
+    page_aligned, set_lease_wait_hook, LeaseCache, LeaseControl, LeaseError, LeaseHub, LeaseState,
+    LeaseTable, LEASE_ACK_TIMEOUT_MS, LEASE_RECORD_LEN,
 };
 
 type Table = LeaseTable<BoxedStore<8>>;
+type Hub = LeaseHub<BoxedStore<8>>;
+
+struct RecordingControl {
+    sent: std::sync::Arc<std::sync::Mutex<Vec<(u16, Msg)>>>,
+}
+
+impl LeaseControl for RecordingControl {
+    fn send_revoke(&self, tag: u16, message: &Msg) -> Result<(), LeaseError> {
+        self.sent.lock().unwrap().push((tag, message.clone()));
+        Ok(())
+    }
+}
+
+fn wait_hook() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
 
 #[test]
 fn lease_record_is_64_bytes_and_inline_readers_stay_inline() {
@@ -165,6 +182,82 @@ fn immutable_and_leased_pages_cache_while_volatile_never_does() {
 
     assert_eq!(cache.revoke(1, 0, 1), 0, "an immutable page ignores revocation");
     assert!(cache.lookup(1, 0, 4096).is_some());
+}
+
+#[test]
+fn lease_hub_sends_to_the_sharers_and_blocks_until_they_ack() {
+    set_lease_wait_hook(wait_hook);
+    let hub = std::sync::Arc::new(Hub::new(Table::new(64).expect("lease hub")));
+    for client in [10u32, 20, 30] {
+        hub.acquire_read(7, client, 1_000).expect("reader");
+    }
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for client in [20u32, 30] {
+        hub.register(client, std::sync::Arc::new(RecordingControl { sent: sent.clone() }));
+    }
+    let wait = hub
+        .request_write(7, 10, 1_000)
+        .expect("the writer asks")
+        .expect("a revoke is required");
+    {
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "exactly the other two readers are sent to");
+        for (tag, message) in sent.iter() {
+            assert!((0x8000..=0xFFFE).contains(tag));
+            assert!(matches!(
+                message,
+                Msg::TleaseRevoke { qid_path: 7, target_mode: 2, .. }
+            ));
+        }
+    }
+
+    let waiter = std::sync::Arc::clone(&hub);
+    let handle = std::thread::spawn(move || waiter.wait(&wait, &|| 1_000));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert!(!handle.is_finished(), "the writer blocks until every ack");
+    assert!(!hub.on_revoke_ack(7, 30).expect("first ack"));
+    assert!(!handle.is_finished());
+    assert!(hub.on_revoke_ack(7, 20).expect("final ack"));
+    let generation = handle.join().expect("waiter").expect("granted");
+    assert!(generation > 1, "the grant bumps the lease generation");
+    assert_eq!(hub.table().record(7).expect("record").state(), LeaseState::Exclusive);
+}
+
+#[test]
+fn lease_hub_timeout_fences_only_the_silent_client() {
+    set_lease_wait_hook(wait_hook);
+    let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+    let hub = std::sync::Arc::new(Hub::new(Table::new(64).expect("lease hub")));
+    for client in [10u32, 20, 30] {
+        hub.acquire_read(7, client, 1_000).expect("reader");
+    }
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for client in [20u32, 30] {
+        hub.register(client, std::sync::Arc::new(RecordingControl { sent: sent.clone() }));
+    }
+    let wait = hub
+        .request_write(7, 10, 1_000)
+        .expect("the writer asks")
+        .expect("a revoke is required");
+
+    let waiter = std::sync::Arc::clone(&hub);
+    let clock = std::sync::Arc::clone(&now);
+    let handle = std::thread::spawn(move || waiter.wait(&wait, &move || {
+        clock.load(std::sync::atomic::Ordering::Relaxed)
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert!(!hub.on_revoke_ack(7, 20).expect("the responsive reader acks"));
+    now.store(1_000 + LEASE_ACK_TIMEOUT_MS, std::sync::atomic::Ordering::Relaxed);
+    let generation = handle.join().expect("waiter").expect("timed out and granted");
+    assert!(generation > 1);
+    assert!(hub.is_client_fenced(30), "the silent reader is fenced");
+    assert!(!hub.is_client_fenced(20), "the responsive reader is not fenced");
+    assert_eq!(
+        hub.acquire_read(9, 30, 1_000 + LEASE_ACK_TIMEOUT_MS),
+        Err(LeaseError::Fenced)
+    );
+    hub.acquire_read(8, 20, 1_000 + LEASE_ACK_TIMEOUT_MS)
+        .expect("the sibling qid on the same pooled connection still works");
 }
 
 #[test]

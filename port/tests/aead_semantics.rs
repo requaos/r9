@@ -6,10 +6,19 @@ use crypto::key::Key;
 use port::chan::msg::{self, Msg};
 use port::chan::tlv::Exts;
 use crypto::lane::MeshLane;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use port::chan::transport::{Handshake, Role, Session, TransportConfig};
 use port::chan::wire::{self, Unverified};
 use port::chan::{FID_CURRENT, NOTAG};
 use port::devmnt::{ClientBootstrapDriver, FactotumRpcChan, MntAuthError};
+use ds::tpht::store::BoxedStore;
+use port::devmnt::MntIo;
+use port::exportfs::SessionControl;
+use port::lease::{
+    set_lease_wait_hook, LeaseBroker, LeaseError, LeaseHub, LeaseTable, LeaseWait,
+};
+use port::mcslock::{Lock, LockNode};
 use port::exportfs::{
     COMPOUND_EINVAL, COMPOUND_OK, DialectDecision, ExportSession, ServerBootstrapDriver, SimpleVfs,
 };
@@ -484,6 +493,8 @@ fn stream_param_block_is_the_pinned_20_bytes() {
 #[test]
 fn lane_scheduler_is_o1_priority_with_bulk_starvation_bound() {
     use crypto::lane::MeshLane;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use port::chan::transport::LaneScheduler;
 
     let mut s = LaneScheduler::new();
@@ -565,5 +576,219 @@ fn reclaim_restores_survivors_and_sweeps_unreclaimed() {
     assert_eq!(
         port::exportfs::ReclaimWindow::default_at(0).deadline_ms(),
         port::exportfs::DEFAULT_RECLAIM_GRACE_MS
+    );
+}
+
+
+#[derive(Default)]
+struct FakeLease {
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    releases: AtomicUsize,
+    fenced: AtomicBool,
+}
+
+impl LeaseBroker for FakeLease {
+    fn acquire_read(&self, _qid: u64, _client: u32, _now: u64) -> Result<u64, LeaseError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(3)
+    }
+    fn request_write(&self, qid: u64, writer: u32, now: u64) -> Result<Option<LeaseWait>, LeaseError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(LeaseWait { qid_path: qid, writer, lease_gen: 2, deadline_ms: now + 5_000 }))
+    }
+    fn wait(&self, _wait: &LeaseWait, _now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
+        Ok(2)
+    }
+    fn on_revoke_ack(&self, _qid: u64, _client: u32) -> Result<bool, LeaseError> {
+        Ok(true)
+    }
+    fn release(&self, _qid: u64, _client: u32) -> Result<(), LeaseError> {
+        self.releases.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn is_client_fenced(&self, _client: u32) -> bool {
+        self.fenced.load(Ordering::Relaxed)
+    }
+    fn register(&self, _client: u32, _control: std::sync::Arc<dyn port::lease::LeaseControl>) {}
+    fn deregister(&self, _client: u32) {}
+}
+
+#[test]
+fn export_session_drives_the_lease_broker_and_refuses_fenced_clients() {
+    let mut server = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum = MockFactotum;
+    let client = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (mut server_session, mut client_session) = plain_exchange(&mut server, &mut factotum, client);
+    let mut vfs = SimpleVfs::new();
+    vfs.add_file(b"bulk", b"hello");
+    let lease = Arc::new(FakeLease::default());
+    server_session.set_lease(lease.clone(), 7, || 0);
+    attach(&mut client_session, &mut server_session, &mut vfs);
+
+    let walk = Msg::Twalk { fid: 1, newfid: 2, wname: vec![b"bulk".to_vec()] };
+    assert!(matches!(one_rpc(&mut client_session, &mut server_session, &mut vfs, wire::TWALK, 5, &walk), Msg::Rwalk { .. }));
+    let open = Msg::Topen { fid: 2, mode: 0 };
+    assert!(matches!(one_rpc(&mut client_session, &mut server_session, &mut vfs, wire::TOPEN, 6, &open), Msg::Ropen { .. }));
+    assert_eq!(lease.reads.load(Ordering::Relaxed), 1, "a read open joins the lease");
+
+    let clunk = Msg::Tclunk { fid: 2 };
+    assert!(matches!(one_rpc(&mut client_session, &mut server_session, &mut vfs, wire::TCLUNK, 7, &clunk), Msg::Rclunk));
+    assert_eq!(lease.releases.load(Ordering::Relaxed), 1, "a clunk releases the lease");
+
+    let walk = Msg::Twalk { fid: 1, newfid: 3, wname: vec![b"bulk".to_vec()] };
+    assert!(matches!(one_rpc(&mut client_session, &mut server_session, &mut vfs, wire::TWALK, 8, &walk), Msg::Rwalk { .. }));
+    let open = Msg::Topen { fid: 3, mode: 1 };
+    assert!(matches!(one_rpc(&mut client_session, &mut server_session, &mut vfs, wire::TOPEN, 9, &open), Msg::Ropen { .. }));
+    assert_eq!(lease.writes.load(Ordering::Relaxed), 1, "a write open asks the broker");
+
+    lease.fenced.store(true, Ordering::Relaxed);
+    let stat = Msg::Tstat { fid: 1 };
+    let reply = one_rpc(&mut client_session, &mut server_session, &mut vfs, wire::TSTAT, 10, &stat);
+    assert!(matches!(reply, Msg::Rerror { ename } if ename == b"client fenced"));
+}
+
+
+fn test_now() -> u64 {
+    0
+}
+
+fn lease_wait_tick() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+struct CaptureIo(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+impl MntIo for CaptureIo {
+    fn write_msg(&mut self, buf: &[u8]) -> port::Result<u64> {
+        self.0.lock().unwrap().push(buf.to_vec());
+        Ok(buf.len() as u64)
+    }
+    fn read_some(&mut self, _buf: &mut [u8]) -> port::Result<u64> {
+        Ok(0)
+    }
+}
+
+fn one_rpc_locked(
+    client: &mut Session,
+    server: &std::sync::Arc<Lock<ExportSession>>,
+    vfs: &mut SimpleVfs,
+    typ: u8,
+    tag: u16,
+    message: &Msg,
+) -> Msg {
+    let node = LockNode::new();
+    let mut server = server.lock(&node);
+    one_rpc(client, &mut server, vfs, typ, tag, message)
+}
+
+fn send_ack_locked(
+    client: &mut Session,
+    server: &std::sync::Arc<Lock<ExportSession>>,
+    vfs: &mut SimpleVfs,
+    tag: u16,
+    ack: &Msg,
+) {
+    let mut factotum = MockFactotum;
+    let mut packet = client
+        .seal(wire::RLEASE_ACK, tag, [0u8; 8], &Exts::default(), &body(ack), 0)
+        .expect("the client seals the ack");
+    let node = LockNode::new();
+    let mut server = server.lock(&node);
+    let replies = server
+        .handle_packet(&mut packet, vfs, 0, &mut factotum)
+        .expect("the server handles the ack");
+    assert!(replies.is_empty(), "an ack has no reply");
+}
+
+#[test]
+fn live_writer_revoke_blocks_the_other_session_and_its_ack_grants_the_lease() {
+    set_lease_wait_hook(lease_wait_tick);
+    let mut server1 = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum1 = MockFactotum;
+    let client1 = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (mut session1, mut plain_client1) =
+        plain_exchange(&mut server1, &mut factotum1, client1);
+    let mut server2 = ServerBootstrapDriver::new(0, TransportConfig::default());
+    let mut factotum2 = MockFactotum;
+    let client2 = ClientBootstrapDriver::new(Role::Client, TransportConfig::default());
+    let (mut session2, mut plain_client2) =
+        plain_exchange(&mut server2, &mut factotum2, client2);
+
+    let hub = std::sync::Arc::new(LeaseHub::new(
+        LeaseTable::<BoxedStore<8>>::new(64).expect("the shared lease table"),
+    ));
+    session1.set_lease(hub.clone(), 1, test_now);
+    session2.set_lease(hub.clone(), 2, test_now);
+
+    let mut vfs1 = SimpleVfs::new();
+    vfs1.add_file(b"bulk", b"hello");
+    let mut vfs2 = SimpleVfs::new();
+    vfs2.add_file(b"bulk", b"hello");
+    attach(&mut plain_client1, &mut session1, &mut vfs1);
+    attach(&mut plain_client2, &mut session2, &mut vfs2);
+    let walk = Msg::Twalk { fid: 1, newfid: 2, wname: vec![b"bulk".to_vec()] };
+    assert!(matches!(one_rpc(&mut plain_client1, &mut session1, &mut vfs1, wire::TWALK, 5, &walk), Msg::Rwalk { .. }));
+    assert!(matches!(one_rpc(&mut plain_client2, &mut session2, &mut vfs2, wire::TWALK, 5, &walk), Msg::Rwalk { .. }));
+    let read = Msg::Topen { fid: 2, mode: 0 };
+    assert!(matches!(one_rpc(&mut plain_client2, &mut session2, &mut vfs2, wire::TOPEN, 6, &read), Msg::Ropen { .. }));
+
+    let session1 = std::sync::Arc::new(Lock::new("test-server-1", session1));
+    let session2 = std::sync::Arc::new(Lock::new("test-server-2", session2));
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let control = std::sync::Arc::new(SessionControl::new(
+        std::sync::Arc::clone(&session2),
+        std::sync::Arc::new(Lock::new(
+            "test-capture",
+            Box::new(CaptureIo(std::sync::Arc::clone(&captured))) as Box<dyn MntIo + Send>,
+        )),
+        test_now,
+    ));
+    hub.register(2, control);
+
+    let writer_server = std::sync::Arc::clone(&session1);
+    let write = Msg::Topen { fid: 2, mode: 1 };
+    let writer = std::thread::spawn(move || {
+        let mut vfs = vfs1;
+        let msg = one_rpc_locked(&mut plain_client1, &writer_server, &mut vfs, wire::TOPEN, 6, &write);
+        msg
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while captured.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the revoke never reached the reader");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut packet = captured.lock().unwrap().remove(0);
+    let verified = plain_client2
+        .open_lane(
+            MeshLane::Control,
+            Unverified::new(&mut packet, 8192).expect("the revoke frames"),
+            0,
+            true,
+        )
+        .expect("the reader opens the revoke");
+    let tag = verified.header().tag;
+    let Msg::TleaseRevoke { qid_path, lease_gen, .. } =
+        msg::decode_body(verified.header().typ, verified.body()).expect("the revoke decodes")
+    else {
+        panic!("expected Tlease_revoke");
+    };
+    assert_eq!(qid_path, 2);
+    assert!((0x8000..=0xFFFE).contains(&tag), "a server callback tag");
+    send_ack_locked(
+        &mut plain_client2,
+        &session2,
+        &mut vfs2,
+        tag,
+        &Msg::RleaseAck { qid_path, lease_gen, client_status: 0 },
+    );
+
+    let reply = writer.join().expect("the writer returns");
+    assert!(matches!(reply, Msg::Ropen { .. }), "the writer's open completes after the ack");
+    assert_eq!(
+        hub.table().record(2).expect("the lease").state(),
+        port::lease::LeaseState::Exclusive,
+        "the writer owns the lease"
     );
 }

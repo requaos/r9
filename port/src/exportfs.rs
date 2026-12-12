@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crypto::cert::{CertError, CrlChecker, MeshCert, RoaringCrl};
@@ -26,7 +27,9 @@ use crate::chan::tlv::{self, Exts, QidVolatility};
 use crate::chan::transport::{
     Handshake, RekeyIncoming, Role, Session, TransportConfig, is_rekey_traffic,
 };
-use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError};
+use crate::devmnt::{FactotumExchange, FactotumRpcChan, MntAuthError, MntIo};
+use crate::lease::{LeaseBroker, LeaseControl, LeaseError};
+use crate::mcslock::{Lock, LockNode};
 use crate::chan::wire::{self, Unverified};
 use crate::dat::Qid;
 use crate::fid::VolatilityClass;
@@ -36,6 +39,10 @@ use crate::fid::VolatilityClass;
 /// bootstrap step publishes a number that `#m/status` serves.
 pub(crate) static BOOT_STAGE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
+
+fn zero_now() -> u64 {
+    0
+}
 
 /// The compound interpreter's bounded op count (plan 06-09: iterative, never
 /// recursive, on a 32 KiB kernel stack).
@@ -408,6 +415,9 @@ impl ServerBootstrapDriver {
                     fids: BTreeMap::new(),
                     streams: StreamEngine::new(self.msize),
                     generation: 0,
+                    lease: None,
+                    client_id: 0,
+                    lease_now: zero_now,
                 });
                 Ok((reply, session, None))
             }
@@ -423,12 +433,23 @@ pub struct ExportSession {
     fids: BTreeMap<u32, Qid>,
     streams: StreamEngine,
     generation: u32,
+    lease: Option<Arc<dyn LeaseBroker>>,
+    client_id: u32,
+    lease_now: fn() -> u64,
 }
 
 impl ExportSession {
     /// The negotiated msize.
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Attach the shared lease broker and this connection's client id.
+    #[doc(hidden)]
+    pub fn set_lease(&mut self, lease: Arc<dyn LeaseBroker>, client_id: u32, now: fn() -> u64) {
+        self.lease = Some(lease);
+        self.client_id = client_id;
+        self.lease_now = now;
     }
 
     /// Serve one `Tstream` request (RFC §6.3.2): open, data, credit, fin.
@@ -612,6 +633,19 @@ impl ExportSession {
     /// Open one sealed request, dispatch it to `vfs`, and seal the reply.
     /// In-band re-key traffic goes to the session's exchange instead; it can
     /// produce several sealed packets, so the return is a list.
+    /// Seal one server-initiated callback (`Tlease_revoke`) on Control.
+    pub(crate) fn seal_callback(
+        &mut self,
+        tag: u16,
+        message: &Msg,
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, MntAuthError> {
+        let body = msg_body(message)?;
+        self.session
+            .seal(wire::TLEASE_REVOKE, tag, [0u8; 8], &Exts::default(), &body, now)
+            .map_err(|_| MntAuthError::Protocol)
+    }
+
     pub fn handle_packet(
         &mut self,
         packet: &mut [u8],
@@ -639,6 +673,25 @@ impl ExportSession {
         let message = match msg::decode_body(typ, verified.body()) {
             Ok(message) => message,
             Err(_) => return Err(MntAuthError::Protocol),
+        };
+        if let Msg::RleaseAck { qid_path, .. } = &message {
+            if let Some(lease) = &self.lease {
+                let _ = lease.on_revoke_ack(*qid_path, self.client_id);
+            }
+            return Ok(Vec::new());
+        }
+        if let Some(lease) = &self.lease
+            && lease.is_client_fenced(self.client_id)
+        {
+            return Ok(alloc::vec![self.seal_error(tag, handle, "client fenced", now)?]);
+        }
+        let lease_open = match &message {
+            Msg::Topen { fid, mode } => Some((*fid, *mode)),
+            _ => None,
+        };
+        let lease_clunk = match &message {
+            Msg::Tclunk { fid } => self.fids.get(fid).copied(),
+            _ => None,
         };
         if let Msg::Tcompound { num_ops, op_stream } = &message {
             let (num_completed, status, result_stream) =
@@ -680,6 +733,25 @@ impl ExportSession {
             Ok(pair) => pair,
             Err(ename) => return Ok(alloc::vec![self.seal_error(tag, handle, ename, now)?]),
         };
+        if let (Some(lease), Some((fid, mode))) = (&self.lease, lease_open) {
+            if let Some(qid) = self.fids.get(&fid).copied() {
+                let outcome = if mode & crate::dat::OWRITE as u8 != 0 {
+                    match lease.request_write(qid.path, self.client_id, now) {
+                        Ok(Some(wait)) => lease.wait(&wait, &self.lease_now).map(|_| ()),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    lease.acquire_read(qid.path, self.client_id, now).map(|_| ())
+                };
+                if outcome.is_err() {
+                    return Ok(alloc::vec![self.seal_error(tag, handle, "lease conflict", now)?]);
+                }
+            }
+        }
+        if let (Some(lease), Some(qid)) = (&self.lease, lease_clunk) {
+            let _ = lease.release(qid.path, self.client_id);
+        }
         let body = msg_body(&reply)?;
         let exts = reply_volatility(&reply, vfs);
         let frame = self
@@ -783,6 +855,47 @@ pub(crate) fn dispatch_base(
         };
         Ok(pair)
     }
+
+/// A pooled connection's `Tlease_revoke` sink: seals the callback on
+/// `MeshLane::Control` with the hub's tag and writes it through the
+/// connection's writer half.  The mesh worker shares the session and writer
+/// with the hub, so a revoke from another worker can reach this client
+/// without touching the pooled session.
+pub struct SessionControl {
+    session: Arc<Lock<ExportSession>>,
+    io_w: Arc<Lock<alloc::boxed::Box<dyn MntIo + Send>>>,
+    now: fn() -> u64,
+}
+
+impl SessionControl {
+    /// Wrap a shared export session and its writer half.
+    pub fn new(
+        session: Arc<Lock<ExportSession>>,
+        io_w: Arc<Lock<alloc::boxed::Box<dyn MntIo + Send>>>,
+        now: fn() -> u64,
+    ) -> SessionControl {
+        SessionControl { session, io_w, now }
+    }
+}
+
+impl LeaseControl for SessionControl {
+    fn send_revoke(&self, tag: u16, message: &Msg) -> core::result::Result<(), LeaseError> {
+        let packet = {
+            let node = LockNode::new();
+            let mut session = self.session.lock(&node);
+            session
+                .seal_callback(tag, message, (self.now)())
+                .map_err(|_| LeaseError::Conflict)?
+        };
+        let node = LockNode::new();
+        let mut io = self.io_w.lock(&node);
+        let written = io.write_msg(&packet).map_err(|_| LeaseError::Conflict)? as usize;
+        if written != packet.len() {
+            return Err(LeaseError::Conflict);
+        }
+        Ok(())
+    }
+}
 
 /// The O(1) mid-session capability revocation check (`verify_active_cap_entry`).
 pub fn verify_active_cap_entry(crl: &RoaringCrl, cert: &MeshCert) -> core::result::Result<(), CertError> {

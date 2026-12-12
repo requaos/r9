@@ -339,6 +339,13 @@ pub trait MntIo {
     fn write_msg(&mut self, buf: &[u8]) -> Result<u64>;
     /// Read available bytes (blocks on empty); 0 = EOF (the peer hung up).
     fn read_some(&mut self, buf: &mut [u8]) -> Result<u64>;
+    /// Read one chunk under a millisecond deadline (`0` = none).  The
+    /// default is the blocking read; a transport that can time out
+    /// overrides it so a silent peer wakes the caller with an error.
+    fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+        self.read_some(buf)
+    }
+
     /// Release the transport's kernel reference (the session-teardown
     /// half, the donor mntdec's cclose of m->c): the SESSION's Drop
     /// calls this so a dying session's connection chans dispatch their
@@ -373,6 +380,13 @@ impl MntIo for ChanIo {
             DEV_SSL => crate::devssl::read(&mut self.chan, buf, u64::MAX),
             _ => Err("devmnt: fd is not a 9P-capable connection"),
         }
+    }
+
+    fn read_deadline(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+        // devip/pipe reads block in the arch's park; the kernel keepalive
+        // closes a silent peer and wakes this read.  The host seam can
+        // override the trait method to inject a deadline.
+        self.read_some(buf)
     }
     fn close_chan(&mut self) {
         crate::namec::close_chan(&self.chan);
@@ -573,6 +587,8 @@ pub struct Mnt {
     lanes: Lock<LaneScheduler>,
     /// The sealed adapter's volatility view (None for a plain mount).
     volatility: Option<Arc<Volatility>>,
+    /// The read deadline in milliseconds (`0` = block forever).
+    read_timeout: AtomicU64,
 }
 
 /// The mount-session id sequence — 9k's mntalloc.id.
@@ -753,11 +769,11 @@ impl Mnt {
     /// header and the body would let a second reader mis-frame the
     /// stream: the first rework attempt's boot race, eliminated
     /// structurally).
-    fn frame_one(io: &mut MntIoBox, msize: u32) -> Result<Vec<u8>> {
+    fn frame_one(io: &mut MntIoBox, msize: u32, timeout_ms: u64) -> Result<Vec<u8>> {
         let mut hdr = [0u8; 4];
         let mut got = 0usize;
         while got < 4 {
-            let n = io.0.read_some(&mut hdr[got..4])? as usize;
+            let n = io.0.read_deadline(&mut hdr[got..4], timeout_ms)? as usize;
             if n == 0 {
                 return Err("devmnt: eof waiting for a reply");
             }
@@ -780,7 +796,7 @@ impl Mnt {
         let mut body = alloc::vec![0u8; size - 4];
         let mut gotb = 0usize;
         while gotb < body.len() {
-            let n = io.0.read_some(&mut body[gotb..])? as usize;
+            let n = io.0.read_deadline(&mut body[gotb..], timeout_ms)? as usize;
             if n == 0 {
                 return Err("devmnt: eof mid-message");
             }
@@ -843,7 +859,7 @@ impl Mnt {
             if let Some(r) = mine.take() {
                 return Ok(r);
             }
-            let msg = Self::frame_one(io, self.msize)?;
+            let msg = Self::frame_one(io, self.msize, self.read_timeout())?;
             let rtag = u16::from_le_bytes(msg[5..7].try_into().unwrap());
             if !self.route(msg, rtag) {
                 // The donor mountmux's drop arm (route's doc): a reply
@@ -1075,12 +1091,23 @@ impl Mnt {
             ],
             lanes: Lock::new("mnt-lanes", LaneScheduler::new()),
             volatility: None,
+            read_timeout: AtomicU64::new(0),
         }
     }
 
     /// The negotiated msize (a frozen set-once field — no guard).
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// Set the read deadline in milliseconds; `0` blocks forever.
+    pub fn set_read_timeout(&self, timeout_ms: u64) {
+        self.read_timeout.store(timeout_ms, Ordering::Relaxed);
+    }
+
+    /// The current read deadline.
+    pub fn read_timeout(&self) -> u64 {
+        self.read_timeout.load(Ordering::Relaxed)
     }
 
     /// Pop the oldest server-pushed callback, if any.
@@ -1168,7 +1195,7 @@ impl Mnt {
         if w != tversion.len() {
             return Err("devmnt: short write on the 9P connection");
         }
-        let rversion = Self::frame_one(&mut io_r, offer)?;
+        let rversion = Self::frame_one(&mut io_r, offer, 0)?;
         Self::check_reply(&rversion, RVERSION, NOTAG)?;
         let (msize, version) = {
             let mut cur = RepCur::new(&rversion[7..]);
@@ -2298,6 +2325,34 @@ mod push_tests {
         assert_eq!(order.len(), 2, "both frames crossed the wire");
         assert_eq!(order[0][5], 1, "the Control frame wins the first pop");
         assert_eq!(order[1][5], 2, "the queued BulkPage frame follows");
+    }
+
+    struct TimeoutIo;
+
+    impl MntIo for TimeoutIo {
+        fn write_msg(&mut self, buf: &[u8]) -> Result<u64> {
+            Ok(buf.len() as u64)
+        }
+        fn read_some(&mut self, _buf: &mut [u8]) -> Result<u64> {
+            Ok(0)
+        }
+        fn read_deadline(&mut self, _buf: &mut [u8], _timeout_ms: u64) -> Result<u64> {
+            Err("devmnt: read deadline expired")
+        }
+    }
+
+    #[test]
+    fn a_read_deadline_wakes_a_silent_peer_instead_of_hanging() {
+        let mnt = Mnt::plain_session(
+            MntIoBox(Box::new(TimeoutIo)),
+            MntIoBox(Box::new(TimeoutIo)),
+            8192,
+            crate::chan::VERSION_AEAD.to_vec(),
+        );
+        mnt.set_read_timeout(50);
+        assert_eq!(mnt.read_timeout(), 50);
+        let err = mnt.read(1, 0, 4096).expect_err("the deadline wakes the reader");
+        assert_eq!(err, "devmnt: read deadline expired");
     }
 
     #[test]

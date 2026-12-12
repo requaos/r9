@@ -39,7 +39,8 @@ use crypto::key::Key;
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
 use crate::devmnt::{FactotumRpcChan, MntAuthError, MntIo};
-use crate::exportfs::{ExportVfs, ServerBootstrapDriver};
+use crate::exportfs::{ExportSession, ExportVfs, ServerBootstrapDriver, SessionControl};
+use crate::lease::{LeaseBroker, LeaseControl};
 use crate::mcslock::{Lock, LockNode};
 use crate::namec::NamecMode;
 use crate::pgrp::Pgrp;
@@ -493,12 +494,40 @@ struct ServerWork {
     io_r: Box<dyn MntIo + Send>,
     io_w: Box<dyn MntIo + Send>,
     auth: ServerAuth,
+    client_id: u32,
 }
 
 /// Connections waiting for a worker.
 static WORK_QUEUE: Lock<VecDeque<ServerWork>> = Lock::new("mesh-work", VecDeque::new());
 /// Workers started for this boot.
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+/// The arch-supplied lease hub factory: the kernel builds the table over
+/// its own frame source, so `mesh.rs` never names a heap-backed store.
+#[derive(Clone, Copy)]
+pub struct MeshLeaseHooks {
+    /// The single shared hub for every pooled connection.
+    pub hub: fn() -> Result<Arc<dyn LeaseBroker>>,
+}
+
+static LEASE_HOOKS: Lock<Option<MeshLeaseHooks>> = Lock::new("mesh-lease-hooks", None);
+/// The per-connection client id sequence (0 is reserved).
+static NEXT_CLIENT_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Register the arch's lease-hub factory once.
+pub fn set_lease_hooks(hooks: MeshLeaseHooks) {
+    let node = LockNode::new();
+    let mut guard = LEASE_HOOKS.lock(&node);
+    assert!(guard.is_none(), "mesh: lease hooks registered twice");
+    *guard = Some(hooks);
+}
+
+fn lease_hub() -> Result<Arc<dyn LeaseBroker>> {
+    let hook = {
+        let node = LockNode::new();
+        *LEASE_HOOKS.lock(&node)
+    };
+    (hook.ok_or("mesh: lease hooks not registered")?.hub)()
+}
 /// The fixed worker pool size (bounded by `#I`'s 64 convs per proto).
 const MESH_WORKERS: usize = 8;
 
@@ -524,7 +553,7 @@ fn serve_worker() -> ! {
         };
         match work {
             Some(work) => {
-                if let Err(e) = serve_one(work.io_r, work.io_w, work.auth) {
+                if let Err(e) = serve_one(work.io_r, work.io_w, work.auth, work.client_id) {
                     crate::println!("mesh: worker serve: {e}");
                 }
             }
@@ -536,12 +565,13 @@ fn serve_worker() -> ! {
 }
 
 fn dispatch(io_r: Box<dyn MntIo + Send>, io_w: Box<dyn MntIo + Send>, auth: ServerAuth) -> Result<()> {
+    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::AcqRel);
     if WORKERS.load(Ordering::Acquire) > 0 {
         let node = LockNode::new();
-        WORK_QUEUE.lock(&node).push_back(ServerWork { io_r, io_w, auth });
+        WORK_QUEUE.lock(&node).push_back(ServerWork { io_r, io_w, auth, client_id });
         Ok(())
     } else {
-        serve_one(io_r, io_w, auth)
+        serve_one(io_r, io_w, auth, client_id)
     }
 }
 
@@ -784,28 +814,42 @@ impl FactotumRpcChan for SeamFactotum {
 
 fn serve_one(
     io_r: Box<dyn MntIo>,
-    io_w: Box<dyn MntIo>,
+    io_w: Box<dyn MntIo + Send>,
     auth: ServerAuth,
+    client_id: u32,
 ) -> Result<()> {
     match auth {
         ServerAuth::Seam(secret) => {
             let mut factotum =
                 SeamFactotum { secret, exchange: b"mesh server exchange".to_vec() };
             factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
-            serve_with(io_r, io_w, &mut factotum)
+            serve_with(io_r, io_w, &mut factotum, client_id)
         }
         ServerAuth::Factotum { chan, dom, node } => {
             let mut factotum = FactotumRpc::from_chan(chan, dom, node)?;
             factotum.begin(Role::Server).map_err(|_| "mesh: factotum begin refused")?;
-            serve_with(io_r, io_w, &mut factotum)
+            serve_with(io_r, io_w, &mut factotum, client_id)
         }
+    }
+}
+
+/// Deregister a worker's Control sink on every exit path.
+struct LeaseReg {
+    hub: Arc<dyn LeaseBroker>,
+    client_id: u32,
+}
+
+impl Drop for LeaseReg {
+    fn drop(&mut self) {
+        self.hub.deregister(self.client_id);
     }
 }
 
 fn serve_with(
     mut io_r: Box<dyn MntIo>,
-    mut io_w: Box<dyn MntIo>,
+    mut io_w: Box<dyn MntIo + Send>,
     factotum: &mut dyn FactotumRpcChan,
+    client_id: u32,
 ) -> Result<()> {
     // A bootstrap refusal has no Rerror on the wire, so the data halves
     // must be closed here: otherwise the client's plain read waits forever
@@ -827,26 +871,45 @@ fn serve_with(
             crate::exportfs::stage(10);
             write_frame(&mut *io_w, &reply)?;
             crate::exportfs::stage(11);
-            let Some(mut session) = session else { continue };
+            let Some(session) = session else { continue };
+            let session = Arc::new(Lock::new("mesh-export", session));
+            let io_w = Arc::new(Lock::new("mesh-io-w", io_w));
+            let hub = lease_hub()?;
+            let control = Arc::new(SessionControl::new(
+                Arc::clone(&session),
+                Arc::clone(&io_w),
+                || 0,
+            ));
+            hub.register(client_id, control);
+            let _registration = LeaseReg { hub: Arc::clone(&hub), client_id };
+            {
+                let node = LockNode::new();
+                session.lock(&node).set_lease(hub.clone(), client_id, crate::smp::ticks);
+            }
             loop {
                 let mut packet = match read_frame(&mut *io_r, msize) {
                     Ok(packet) => packet,
                     Err(_) => return Ok(()),
                 };
                 crate::exportfs::stage(12);
-                let replies = session
-                    .handle_packet(&mut packet, &mut vfs, 0, factotum)
-                    .map_err(|_| "mesh: sealed handler failed")?;
+                let replies = {
+                    let node = LockNode::new();
+                    let mut session = session.lock(&node);
+                    session
+                        .handle_packet(&mut packet, &mut vfs, 0, factotum)
+                        .map_err(|_| "mesh: sealed handler failed")?
+                };
                 crate::exportfs::stage(13);
                 for reply in &replies {
-                    write_frame(&mut *io_w, reply)?;
+                    let node = LockNode::new();
+                    let mut writer = io_w.lock(&node);
+                    write_frame(&mut **writer, reply)?;
                 }
                 crate::exportfs::stage(14);
             }
         }
     })();
     io_r.close_chan();
-    io_w.close_chan();
     result
 }
 

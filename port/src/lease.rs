@@ -18,6 +18,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use ds::clientset::ClientSet;
@@ -550,6 +551,224 @@ impl<S: TphtStore<8>> LeaseTable<S> {
             inner.store(&record)?;
         }
         Ok(())
+    }
+}
+
+/// A per-client Control sender the lease hub drives.  The server installs
+/// one per pooled connection; the sink seals the `Tlease_revoke` on
+/// `MeshLane::Control` and writes it to that connection.
+pub trait LeaseControl: Send + Sync {
+    /// Send one revoke on Control; the callback tag is the frame's tag.
+    fn send_revoke(&self, tag: u16, message: &Msg) -> Result<(), LeaseError>;
+}
+
+/// A writer waiting for its revoke acks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseWait {
+    /// The resource.
+    pub qid_path: u64,
+    /// The waiting writer.
+    pub writer: u32,
+    /// The lease generation the writer observed.
+    pub lease_gen: u64,
+    /// The absolute `Rlease_ack` deadline.
+    pub deadline_ms: u64,
+}
+
+/// The shared lease coordinator: one `LeaseTable` across every pooled
+/// connection plus the per-client Control sinks that deliver revokes.
+pub struct LeaseHub<S: TphtStore<8>> {
+    table: LeaseTable<S>,
+    controls: Lock<BTreeMap<u32, Arc<dyn LeaseControl>>>,
+}
+
+impl<S: TphtStore<8>> LeaseHub<S> {
+    /// Wrap a lease table.
+    pub fn new(table: LeaseTable<S>) -> LeaseHub<S> {
+        LeaseHub { table, controls: Lock::new("lease-hub", BTreeMap::new()) }
+    }
+
+    /// The underlying table.
+    pub fn table(&self) -> &LeaseTable<S> {
+        &self.table
+    }
+
+    /// Install a pooled connection's Control sink.
+    pub fn register(&self, client_id: u32, control: Arc<dyn LeaseControl>) {
+        let node = LockNode::new();
+        self.controls.lock(&node).insert(client_id, control);
+    }
+
+    /// Remove a closed connection's sink.
+    pub fn deregister(&self, client_id: u32) {
+        let node = LockNode::new();
+        let _ = self.controls.lock(&node).remove(&client_id);
+    }
+
+    /// A read open joins `qid` and returns its lease generation.
+    pub fn acquire_read(&self, qid: u64, client_id: u32, now_ms: u64) -> Result<u64, LeaseError> {
+        self.table.acquire_read(qid, client_id, now_ms)
+    }
+
+    /// A write open asks for `qid`.  `Some(wait)` means the revoke frames
+    /// were sent to exactly `sharers \ {writer}` and the caller must
+    /// [`Self::wait`] before replying; `None` means the writer already owns
+    /// the lease.
+    pub fn request_write(
+        &self,
+        qid: u64,
+        writer: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        let Some(plan) = self.table.upgrade_write(qid, writer, now_ms)? else {
+            return Ok(None);
+        };
+        let message = plan.message();
+        // Clone the sinks out before sending: a target worker may hold its
+        // own session while asking the hub for a lease, so the hub must not
+        // hold the controls map across `send_revoke`.
+        let controls: Vec<Arc<dyn LeaseControl>> = {
+            let node = LockNode::new();
+            let map = self.controls.lock(&node);
+            plan.clients.iter().filter_map(|client| map.get(client).cloned()).collect()
+        };
+        for control in controls {
+            control.send_revoke(plan.tag, &message)?;
+        }
+        Ok(Some(LeaseWait {
+            qid_path: qid,
+            writer,
+            lease_gen: plan.lease_gen,
+            deadline_ms: now_ms.saturating_add(LEASE_ACK_TIMEOUT_MS),
+        }))
+    }
+
+    /// Block until the writer is granted or the 5 s deadline fences the
+    /// silent sharers.  `now` is the caller's millisecond clock (the kernel
+    /// tick, or a host test's atomic).
+    pub fn wait(&self, wait: &LeaseWait, now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
+        loop {
+            if let Some(record) = self.table.record(wait.qid_path) {
+                if record.state() == LeaseState::Exclusive && record.contains(wait.writer) {
+                    return Ok(record.lease_gen);
+                }
+            }
+            let now_ms = now();
+            let fences = self.table.poll_timeouts(now_ms);
+            if let Some(fence) = fences.iter().find(|fence| fence.qid_path == wait.qid_path) {
+                return Ok(fence.lease_gen);
+            }
+            if now_ms >= wait.deadline_ms {
+                // A coarse clock may already be past the deadline without a
+                // tick landing inside the window; force it deterministically.
+                let fences = self.table.poll_timeouts(wait.deadline_ms);
+                if let Some(fence) = fences.iter().find(|fence| fence.qid_path == wait.qid_path) {
+                    return Ok(fence.lease_gen);
+                }
+            }
+            wait_once();
+        }
+    }
+
+    /// Route one `Rlease_ack`; `true` when the writer is granted.
+    pub fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError> {
+        self.table.on_revoke_ack(qid, client_id)
+    }
+
+    /// The fenced-client set (a sibling on the same pooled connection is
+    /// not in it unless it was itself silent).
+    pub fn is_client_fenced(&self, client_id: u32) -> bool {
+        self.table.is_client_fenced(client_id)
+    }
+}
+
+/// The type-erased lease surface an `ExportSession` drives (the table is
+/// generic over its frame/boxed store).
+pub trait LeaseBroker: Send + Sync {
+    /// A read open joins `qid`.
+    fn acquire_read(&self, qid: u64, client_id: u32, now_ms: u64) -> Result<u64, LeaseError>;
+    /// A write open requests the revoke; `Some` means the caller must wait.
+    fn request_write(
+        &self,
+        qid: u64,
+        writer: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError>;
+    /// Block until the writer is granted or the deadline fences the silent
+    /// sharers.
+    fn wait(&self, wait: &LeaseWait, now: &dyn Fn() -> u64) -> Result<u64, LeaseError>;
+    /// Route one `Rlease_ack`.
+    fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError>;
+    /// Release a client's hold.
+    fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError>;
+    /// Whether the client is fenced at this server epoch.
+    fn is_client_fenced(&self, client_id: u32) -> bool;
+    /// Install a pooled connection's Control sink.
+    fn register(&self, client_id: u32, control: Arc<dyn LeaseControl>);
+    /// Remove a closed connection's sink.
+    fn deregister(&self, client_id: u32);
+}
+
+impl<S: TphtStore<8>> LeaseBroker for LeaseHub<S> {
+    fn acquire_read(&self, qid: u64, client_id: u32, now_ms: u64) -> Result<u64, LeaseError> {
+        LeaseHub::acquire_read(self, qid, client_id, now_ms)
+    }
+
+    fn request_write(
+        &self,
+        qid: u64,
+        writer: u32,
+        now_ms: u64,
+    ) -> Result<Option<LeaseWait>, LeaseError> {
+        LeaseHub::request_write(self, qid, writer, now_ms)
+    }
+
+    fn wait(&self, wait: &LeaseWait, now: &dyn Fn() -> u64) -> Result<u64, LeaseError> {
+        LeaseHub::wait(self, wait, now)
+    }
+
+    fn on_revoke_ack(&self, qid: u64, client_id: u32) -> Result<bool, LeaseError> {
+        LeaseHub::on_revoke_ack(self, qid, client_id)
+    }
+
+    fn release(&self, qid: u64, client_id: u32) -> Result<(), LeaseError> {
+        self.table.release(qid, client_id)
+    }
+
+    fn is_client_fenced(&self, client_id: u32) -> bool {
+        LeaseHub::is_client_fenced(self, client_id)
+    }
+
+    fn register(&self, client_id: u32, control: Arc<dyn LeaseControl>) {
+        LeaseHub::register(self, client_id, control)
+    }
+
+    fn deregister(&self, client_id: u32) {
+        LeaseHub::deregister(self, client_id)
+    }
+}
+
+/// A pacing hook for [`LeaseHub::wait`]: the kernel parks one tick; host
+/// tests install a yield/sleep so the waiting thread does not spin hot.
+static LEASE_WAIT_HOOK: Lock<Option<fn()>> = Lock::new("lease-wait", None);
+
+/// Install the wait hook (host pins; the kernel leaves it unset).
+#[doc(hidden)]
+pub fn set_lease_wait_hook(hook: fn()) {
+    let node = LockNode::new();
+    *LEASE_WAIT_HOOK.lock(&node) = Some(hook);
+}
+
+fn wait_once() {
+    let hook = {
+        let node = LockNode::new();
+        *LEASE_WAIT_HOOK.lock(&node)
+    };
+    match hook {
+        Some(hook) => hook(),
+        None => {
+            let _ = crate::kproc::sleep_ms(1);
+        }
     }
 }
 

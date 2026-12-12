@@ -865,6 +865,16 @@ pub(crate) fn exec_prologue(facts: &mb2::Facts) -> ExecPrologue {
         slash: proc::current_slash,
         dot: proc::current_dot,
     });
+    // #m leases (06-10): the shared table lives on this arch's real frames,
+    // never on the heap.  Built lazily at the first accepted connection.
+    port::mesh::set_lease_hooks(port::mesh::MeshLeaseHooks {
+        hub: || {
+            let table = port::lease::LeaseTable::<port::framestore::FrameStore<crate::maplog::ArchFrames>>::new(64)
+                .map_err(|_| "mesh: lease table")?;
+            Ok(alloc::sync::Arc::new(port::lease::LeaseHub::new(table))
+                as alloc::sync::Arc<dyn port::lease::LeaseBroker>)
+        },
+    });
     cache::probe();
     port::legacy_9p::set_cache_clean_hook(cache::clean_invalidate_range);
     port::legacy_9p::reserve_bounces(2);
