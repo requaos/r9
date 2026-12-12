@@ -160,6 +160,22 @@ mod tests {
                 args: argv(&["-c", "tcp!127.0.0.1!567"]),
             }
         );
+        assert_eq!(
+            parse(&argv(&["/arm64/bin/hdisktest", "/tmp/diskimg"])),
+            Invocation::Run { probe: "disktest".into(), args: argv(&["/tmp/diskimg"]) }
+        );
+        assert_eq!(
+            parse(&argv(&["/arm64/bin/htdraw", "0", "0", "8", "8", "32"])),
+            Invocation::Run { probe: "tdraw".into(), args: argv(&["0", "0", "8", "8", "32"]) }
+        );
+        assert_eq!(
+            parse(&argv(&["gateprobes", "hdisktest", "/tmp/diskimg"])),
+            Invocation::Run { probe: "disktest".into(), args: argv(&["/tmp/diskimg"]) }
+        );
+        assert_eq!(
+            parse(&argv(&["gateprobes", "tdraw", "0", "0", "8", "8", "32"])),
+            Invocation::Run { probe: "tdraw".into(), args: argv(&["0", "0", "8", "8", "32"]) }
+        );
     }
 
     #[test]

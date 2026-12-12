@@ -2,9 +2,10 @@
 
 A standalone `libstd_r9` workspace.  It answers to each probe's own name
 (`/bin/tcpecho`) and to `gateprobes <probe> …`; `gateprobes -l` lists the
-twenty-two names.  The staged H-prefixed names (`hauthprobe`,
-`hsvctcpecho`) answer to their probes too.  The stdout markers are the Harvey C probes' own, so
-the existing `gates/**/*.expect` scripts keep their anchors.
+twenty-four names.  The staged H-prefixed names (`hauthprobe`,
+`hsvctcpecho`, `hdisktest`, `htdraw`) answer to their probes too.  The
+stdout markers are the Harvey C probes' own, so the existing
+`gates/**/*.expect` scripts keep their anchors.
 
 ```sh
 cargo test --manifest-path sys/src/libstd_r9/examples/gateprobes/Cargo.toml
@@ -39,6 +40,8 @@ cargo xtask std --arch x86-64 --program gateprobes
 | `cpuprobe` | `cpuprobe: ok stat` / `cpuprobe: ok cap` |
 | `authprobe` | `authprobe: SPEAKSFOR-OK <speaker> for <user>` / `…-DENIED <user>` |
 | `fpprobe` | `fpprobe: ok` / `fpprobe: FAIL <legs>` |
+| `disktest` | `<c> <h> <s> from guess` (libdisk's plain-file guess) |
+| `tdraw` | `<n>n` — libdraw's `%dn`, no trailing newline |
 
 ## The one unsafe module
 

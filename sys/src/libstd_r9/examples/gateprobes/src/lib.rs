@@ -50,10 +50,17 @@ pub const PROBES: &[&str] = &[
     "cpuprobe",
     "authprobe",
     "fpprobe",
+    "disktest",
+    "tdraw",
 ];
 
-/// The staged H-prefixed names the Harvey manifests give two probes.
-pub const ALIASES: &[(&str, &str)] = &[("hauthprobe", "authprobe"), ("hsvctcpecho", "svctcpecho")];
+/// The staged H-prefixed names the Harvey manifests give four probes.
+pub const ALIASES: &[(&str, &str)] = &[
+    ("hauthprobe", "authprobe"),
+    ("hsvctcpecho", "svctcpecho"),
+    ("hdisktest", "disktest"),
+    ("htdraw", "tdraw"),
+];
 
 /// The probe a name answers to, its H-prefixed staging name included.
 pub fn canonical(name: &str) -> Option<&'static str> {
@@ -114,6 +121,8 @@ pub fn run(
         "cpuprobe" => probes::cpu::cpuprobe(args, out),
         "authprobe" => probes::auth::authprobe(args, out),
         "fpprobe" => fp::run(args, out, fp, entry),
+        "disktest" => probes::disk::disktest(args, out),
+        "tdraw" => probes::draw::tdraw(args, out),
         "smokefork-child" => writeln!(out, "smokefork: child running").map_err(|e| e.to_string()),
         "smokesleep-alarm" => probes::smoke::smokesleep_alarm(args, out),
         "rcloseprobe-exit-child" => probes::fd::rcloseprobe_exit_child(args, out),

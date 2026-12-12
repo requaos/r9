@@ -3,6 +3,8 @@
 
 pub mod auth;
 pub mod cpu;
+pub mod disk;
+pub mod draw;
 pub mod fd;
 pub mod mem;
 pub mod net;
