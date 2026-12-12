@@ -32,7 +32,7 @@
 
 use alloc::vec::Vec;
 
-pub use crate::dat::{MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MORDER, MREPL};
+pub use crate::dat::{MAFTER, MBEFORE, MCACHE, MCREATE, MMASK, MNT_MESH_SOFT, MORDER, MREPL};
 use crate::dat::{Chan, MountEntry};
 use crate::Result;
 
@@ -144,7 +144,7 @@ impl Pgrp {
         }
         let id = self.next_mountid;
         self.next_mountid += 1;
-        let entry = MountEntry { to: from, mflag: flag & MCREATE, mountid: id };
+        let entry = MountEntry { to: from, mflag: flag & (MCREATE | MNT_MESH_SOFT), mountid: id };
         match order {
             MREPL => {
                 // cmount: mountfree the whole chain; the underlying

@@ -89,8 +89,10 @@ pub const MBEFORE: u32 = 0x0001;
 pub const MAFTER: u32 = 0x0002;
 pub const MCREATE: u32 = 0x0004;
 pub const MCACHE: u32 = 0x0010;
+/// `MNT_MESH_SOFT`: bypass a degraded mesh peer instead of wedging.
+pub const MNT_MESH_SOFT: u32 = 0x0020;
 pub const MORDER: u32 = 0x0003;
-pub const MMASK: u32 = 0x0017;
+pub const MMASK: u32 = 0x0037;
 
 /// One mounted entry in a pgrp union chain (the donor's
 /// `Mount`, chan.c): the chan that appears at the mount point, the frozen

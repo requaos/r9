@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crypto::key::Key;
+use ds::roaring::RoaringBitmap;
 
 use crate::chan::transport::Role;
 use crate::dat::{Chan, DEV_MESH, OMASK, OREAD, ORDWR, OWRITE, QTDIR, QTFILE, Qid};
@@ -69,6 +70,7 @@ enum AuthMode {
 const MESH_DIR: u64 = 0;
 const MESH_CTL: u64 = 1;
 const MESH_STATUS: u64 = 2;
+const MESH_HEALTH: u64 = 3;
 
 /// The arch-side namespace seam: the calling process's mount table and its
 /// slash/dot chans, so a `mount` write lands in the writer's own name space.
@@ -113,6 +115,7 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
     let (path, typ) = match name {
         b"ctl" => (MESH_CTL, QTFILE),
         b"status" => (MESH_STATUS, QTFILE),
+        b"healthy_replicas" => (MESH_HEALTH, QTFILE),
         _ => return Err("mesh: name not found"),
     };
     let mut nc = Chan::new(DEV_MESH, Qid { path, vers: 0, typ }, 0);
@@ -125,8 +128,8 @@ pub fn walk(c: &Chan, name: &[u8]) -> Result<Chan> {
 /// Open a `#m` file (`ctl` write/read-write, `status` read-only).
 pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
     let access = mode & OMASK;
-    if c.qid.path == MESH_STATUS && access != OREAD {
-        return Err("mesh: status is read-only");
+    if (c.qid.path == MESH_STATUS || c.qid.path == MESH_HEALTH) && access != OREAD {
+        return Err("mesh: file is read-only");
     }
     if c.qid.path == MESH_CTL && access == OREAD {
         return Err("mesh: ctl is write-only");
@@ -139,10 +142,17 @@ pub fn open(c: &Chan, mode: u32) -> Result<Chan> {
 
 /// Read `#m/status`.
 pub fn read(c: &mut Chan, buf: &mut [u8], offset: u64) -> Result<u64> {
-    if c.qid.path != MESH_STATUS {
+    let text = if c.qid.path == MESH_HEALTH {
+        let node = LockNode::new();
+        let healthy = HEALTHY.lock(&node);
+        let mut text = alloc::format!("# gen={}\n", HEALTHY_GEN.load(Ordering::Acquire));
+        for replica in healthy.iter() {
+            text.push_str(&alloc::format!("{replica}\n"));
+        }
+        text
+    } else if c.qid.path != MESH_STATUS {
         return Err("mesh: not readable");
-    }
-    let text = {
+    } else {
         let node = LockNode::new();
         let st = STATUS.lock(&node);
         format!(
@@ -216,6 +226,19 @@ pub fn write(c: &mut Chan, buf: &[u8]) -> Result<u64> {
             };
             mount(&ip, port, auth, target.as_bytes())?;
         }
+        "health" => {
+            let replica: u32 = words
+                .next()
+                .ok_or("mesh: health needs a replica id")?
+                .parse()
+                .map_err(|_| "mesh: bad replica id")?;
+            let up = match words.next().ok_or("mesh: health needs up|down")? {
+                "up" => true,
+                "down" => false,
+                _ => return Err("mesh: health wants up or down"),
+            };
+            let _ = mark_health(replica, up);
+        }
         _ => return Err("mesh: unknown ctl verb"),
     }
     Ok(buf.len() as u64)
@@ -227,6 +250,7 @@ pub fn stat(c: &Chan, sb: &mut [u8]) -> Result<u64> {
         MESH_DIR => b"m",
         MESH_CTL => b"ctl",
         MESH_STATUS => b"status",
+        MESH_HEALTH => b"healthy_replicas",
         _ => return Err("mesh: unknown qid"),
     };
     let typ = if c.qid.typ == QTDIR { QTDIR } else { QTFILE };
@@ -295,6 +319,40 @@ static STATUS: Lock<Status> = Lock::new(
     "meshstatus",
     Status { state: "idle", accepts: 0, mounts: 0, last: alloc::string::String::new() },
 );
+
+/// The healthy replica set (`DIST-12`): a live Roaring bitmap, bumped on
+/// every transition so a reader can tell a stale view.
+static HEALTHY: Lock<RoaringBitmap> = Lock::new("mesh-healthy", RoaringBitmap::new());
+static HEALTHY_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Mark a replica up or down; `true` when the state changed.
+pub fn mark_health(replica: u32, up: bool) -> bool {
+    let node = LockNode::new();
+    let mut healthy = HEALTHY.lock(&node);
+    let changed = if up { healthy.insert(replica) } else { healthy.remove(replica) };
+    if changed {
+        HEALTHY_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+    changed
+}
+
+/// The current healthy-replica ids.
+pub fn healthy_replicas() -> alloc::vec::Vec<u32> {
+    let node = LockNode::new();
+    HEALTHY.lock(&node).iter().collect()
+}
+
+/// Whether a replica is healthy.
+pub fn healthy_contains(replica: u32) -> bool {
+    let node = LockNode::new();
+    HEALTHY.lock(&node).contains(replica)
+}
+
+/// The transition generation (invalidated on every up/down).
+pub fn healthy_generation() -> u64 {
+    HEALTHY_GEN.load(Ordering::Acquire)
+}
 
 fn note(state: &'static str, last: &str) {
     let node = LockNode::new();

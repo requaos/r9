@@ -245,6 +245,19 @@ pub mod framestore;
 // unsafe; the TPHT store is the safe generic seam.
 #[forbid(unsafe_code)]
 pub mod lease;
+
+// union (Phase 6, 06-11): per-layer Roaring skip filters, speculative
+// parallel probes, the 32-byte route cache and MNT_MESH_SOFT isolation
+// (DIST-06, RFC §8).  Forbids unsafe; the route shard is the safe
+// TphtStore seam.
+#[forbid(unsafe_code)]
+pub mod union;
+
+// ring (Phase 6, 06-11): the #M shared submission/completion ring
+// (DIST-08, D-12).  Forbids unsafe; the live node maps the arch's
+// SharedSegment over the same atomic words.
+#[forbid(unsafe_code)]
+pub mod ring;
 // proclog (2026-11-28, the per-process mapping log): a process's per-page
 // records on a growing TPHT in frames, safe between two CPUs (reader
 // tickets, a walking flag, inserts and steps under the process table's

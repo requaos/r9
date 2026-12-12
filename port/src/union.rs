@@ -1,0 +1,447 @@
+//! union — accelerated union-mount resolution: per-layer Roaring skip
+//! filters, speculative parallel probes, a 32-byte route cache and
+//! `MNT_MESH_SOFT` partition isolation (DIST-06; RFC §8, AC-P04).
+//!
+//! A layer's `entry_hashes` filter is a skip hint: a static layer whose
+//! filter does not contain the salted `(parent_qid, name)` hash is never
+//! probed, while a dynamic layer (`/proc`, `/net`, …) is always probed.  The
+//! caller supplies the parallel dispatcher through [`UnionProbe`], which
+//! returns answers in completion order.  The highest-priority answer wins;
+//! among equal priorities the earliest completion wins (D-11).  The winner
+//! is committed to a 32-byte [`UnionRouteEntry`] in a quotiented
+//! `FlattenedTphtShard<4>` (four words) with a 4-bit use clock for aging.
+//!
+//! A soft mount that times out is marked degraded and bypassed until
+//! [`UnionTable::mark_healthy`]; an isolated soft mount returns
+//! [`UnionError::TimedOut`] immediately instead of parking the caller.
+//!
+//! `#[forbid(unsafe_code)]`: the route shard is the safe `TphtStore` seam.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use ds::roaring::RoaringBitmap;
+use ds::tpht::flattened::FlattenedTphtShard;
+use ds::tpht::store::TphtStore;
+use ds::tpht::NoProbe;
+
+use crate::dat::Qid;
+use crate::mcslock::{Lock, LockNode};
+use crate::smp::LockRank;
+
+/// The pinned 32-byte route entry.
+pub const UNION_ROUTE_LEN: usize = 32;
+/// The soft-mount mount flag (`MNT_MESH_SOFT`, RFC §8).
+pub const MNT_MESH_SOFT: u32 = 0x0020;
+
+const ROUTE_SOFT: u8 = 0x01;
+const ROUTE_DYNAMIC: u8 = 0x02;
+
+/// The salted entry hash `(parent_qid_lo as u32) ^ name_hash`.
+pub fn entry_hash(parent_qid: u64, name: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &byte in name {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash ^ parent_qid as u32
+}
+
+/// One 32-byte cached route: the qid, the layer's generation, the 4-bit
+/// use clock and the layer/priority/type bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnionRouteEntry {
+    pub qid_path: u64,
+    pub lease_gen: u64,
+    pub qid_vers: u32,
+    pub last_used: u8,
+    pub qid_type: u8,
+    pub layer: u8,
+    pub priority: u8,
+    pub flags: u8,
+    pub _reserved: [u8; 3],
+    pub hash: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UnionRouteEntry>() == UNION_ROUTE_LEN);
+
+impl UnionRouteEntry {
+    /// The qid this route names.
+    pub fn qid(&self) -> Qid {
+        Qid { path: self.qid_path, vers: self.qid_vers, typ: self.qid_type }
+    }
+
+    /// Whether the winning layer was a soft mount.
+    pub fn is_soft(&self) -> bool {
+        self.flags & ROUTE_SOFT != 0
+    }
+
+    /// Whether the winning layer was a dynamic device layer.
+    pub fn is_dynamic(&self) -> bool {
+        self.flags & ROUTE_DYNAMIC != 0
+    }
+
+    fn to_words(&self) -> [u64; 4] {
+        [
+            self.qid_path,
+            self.lease_gen,
+            self.qid_vers as u64 | (self.last_used as u64) << 32 | (self.qid_type as u64) << 40,
+            self.layer as u64
+                | (self.priority as u64) << 8
+                | (self.flags as u64) << 16
+                | (self.hash as u64) << 32,
+        ]
+    }
+
+    fn from_words(words: &[u64; 4]) -> UnionRouteEntry {
+        UnionRouteEntry {
+            qid_path: words[0],
+            lease_gen: words[1],
+            qid_vers: words[2] as u32,
+            last_used: (words[2] >> 32) as u8,
+            qid_type: (words[2] >> 40) as u8,
+            layer: words[3] as u8,
+            priority: (words[3] >> 8) as u8,
+            flags: (words[3] >> 16) as u8,
+            _reserved: [0; 3],
+            hash: (words[3] >> 32) as u32,
+        }
+    }
+}
+
+/// One union layer: its priority, skip filter, dynamic/soft flags and
+/// health.
+pub struct UnionLayer {
+    name: Vec<u8>,
+    priority: u8,
+    dynamic: bool,
+    soft_mount: bool,
+    published: bool,
+    entry_hashes: RoaringBitmap,
+    degraded: AtomicBool,
+    generation: AtomicU32,
+}
+
+impl UnionLayer {
+    /// A layer with no published filter (every name matches until
+    /// [`Self::publish`] is called).
+    pub fn new(name: &[u8], priority: u8, dynamic: bool, soft_mount: bool) -> UnionLayer {
+        UnionLayer {
+            name: name.to_vec(),
+            priority,
+            dynamic,
+            soft_mount,
+            published: false,
+            entry_hashes: RoaringBitmap::new(),
+            degraded: AtomicBool::new(false),
+            generation: AtomicU32::new(1),
+        }
+    }
+
+    /// Publish one `(parent, name)` hash into the skip filter.
+    pub fn publish(&mut self, parent_qid: u64, name: &[u8]) {
+        self.entry_hashes.insert(entry_hash(parent_qid, name));
+        self.published = true;
+    }
+
+    /// Drop the filter (every name matches again).
+    pub fn unpublish(&mut self) {
+        self.entry_hashes = RoaringBitmap::new();
+        self.published = false;
+    }
+
+    /// Whether this layer may hold `(parent, name)`.  A dynamic layer and
+    /// an unpublished filter always match; the walk's result is the truth.
+    pub fn matches(&self, parent_qid: u64, name: &[u8]) -> bool {
+        if self.dynamic || !self.published {
+            return true;
+        }
+        self.entry_hashes.contains(entry_hash(parent_qid, name))
+    }
+
+    /// The layer's name (diagnostics).
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    /// The priority (higher wins).
+    pub fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    /// Whether this is a dynamic device layer.
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// Whether this layer was mounted with `MNT_MESH_SOFT`.
+    pub fn is_soft(&self) -> bool {
+        self.soft_mount
+    }
+
+    /// Whether the layer is currently bypassed.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
+    }
+
+    /// Mark the peer degraded (a probe exceeded its budget).
+    pub fn mark_degraded(&self) {
+        self.degraded.store(true, Ordering::Release);
+    }
+
+    /// Keepalive recovery: probe the layer again.
+    pub fn mark_healthy(&self) {
+        self.degraded.store(false, Ordering::Release);
+    }
+
+    /// The route generation (bumped on invalidation).
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Invalidate cached routes from this layer.
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Why a union resolution failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnionError {
+    /// No layer matched and no soft peer timed out.
+    NoMatch,
+    /// A soft peer exceeded its budget; the route is bypassed or isolated.
+    TimedOut,
+    /// The route table could not store the winner.
+    NoMemory,
+}
+
+/// One layer's answer, in the order the dispatcher completed it.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeAnswer {
+    /// The layer index the answer belongs to.
+    pub layer: usize,
+    /// The walked qid, or the layer's failure.
+    pub result: Result<Qid, UnionError>,
+}
+
+/// The parallel-dispatch seam: walk every named layer and return the
+/// answers in completion order.  The kernel implementation fans the probes
+/// out to workers; host pins use threads or a scripted order.
+pub trait UnionProbe {
+    /// Probe `layers` for `name`; `deadline_ms` is the `EXT_DEADLINE`
+    /// budget (0 = none).
+    fn probe(&mut self, name: &[u8], layers: &[usize], deadline_ms: u64) -> Vec<ProbeAnswer>;
+}
+
+struct Routes<S: TphtStore<4>> {
+    shard: FlattenedTphtShard<4, NoProbe, S>,
+    keys: BTreeMap<u64, u8>,
+    clock: u8,
+}
+
+/// The union coordinator: layers, filters and the route cache.
+pub struct UnionTable<S: TphtStore<4>> {
+    layers: Vec<UnionLayer>,
+    routes: Lock<Routes<S>>,
+}
+
+impl<S: TphtStore<4>> UnionTable<S> {
+    /// Build a table for `layers` with `blocks` route-cache home blocks.
+    pub fn new(layers: Vec<UnionLayer>, blocks: usize) -> Result<UnionTable<S>, UnionError> {
+        let shard = FlattenedTphtShard::<4, NoProbe, S>::new(blocks)
+            .map_err(|_| UnionError::NoMemory)?;
+        Ok(UnionTable {
+            layers,
+            routes: Lock::new_ranked(
+                "union-routes",
+                LockRank::DevMid,
+                Routes { shard, keys: BTreeMap::new(), clock: 0 },
+            ),
+        })
+    }
+
+    /// The layer count.
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// The layer at `index`.
+    pub fn layer(&self, index: usize) -> Option<&UnionLayer> {
+        self.layers.get(index)
+    }
+
+    /// Whether the layer is degraded.
+    pub fn is_degraded(&self, index: usize) -> bool {
+        self.layers.get(index).is_some_and(UnionLayer::is_degraded)
+    }
+
+    /// Keepalive recovery for a layer.
+    pub fn mark_healthy(&self, index: usize) {
+        if let Some(layer) = self.layers.get(index) {
+            layer.mark_healthy();
+        }
+    }
+
+    /// Invalidate the layer's cached routes.
+    pub fn invalidate(&self, index: usize) {
+        if let Some(layer) = self.layers.get(index) {
+            layer.invalidate();
+        }
+    }
+
+    /// Whether `(parent, name)` currently has a valid cached route.
+    pub fn cached(&self, parent_qid: u64, name: &[u8]) -> bool {
+        let key = route_key(parent_qid, name);
+        let node = LockNode::new();
+        let routes = self.routes.lock(&node);
+        let hash = entry_hash(parent_qid, name);
+        self.valid_route(&routes, key, hash).is_some()
+    }
+
+    /// Advance the 4-bit use clock and evict routes older than `max_age`.
+    /// Returns how many routes left the cache.
+    pub fn advance_clock(&self, max_age: u8) -> usize {
+        let node = LockNode::new();
+        let mut routes = self.routes.lock(&node);
+        routes.clock = routes.clock.wrapping_add(1) & 0x0F;
+        let clock = routes.clock;
+        let stale: Vec<u64> = routes
+            .keys
+            .iter()
+            .filter(|(_, used)| clock.wrapping_sub(**used) & 0x0F > max_age)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &stale {
+            let _ = routes.shard.remove(*key, |_| true);
+            routes.keys.remove(key);
+        }
+        stale.len()
+    }
+
+    /// Resolve `(parent, name)`: a valid cached route is returned without a
+    /// probe; otherwise the matching layers are probed and the highest
+    /// priority's earliest answer is committed.
+    pub fn resolve(
+        &self,
+        parent_qid: u64,
+        name: &[u8],
+        probe: &mut dyn UnionProbe,
+        deadline_ms: u64,
+    ) -> Result<Qid, UnionError> {
+        let key = route_key(parent_qid, name);
+        {
+            let node = LockNode::new();
+            let mut routes = self.routes.lock(&node);
+            let hash = entry_hash(parent_qid, name);
+            if let Some(entry) = self.valid_route(&routes, key, hash) {
+                let mut entry = entry;
+                entry.last_used = routes.clock;
+                Self::commit(&mut routes, key, entry);
+                return Ok(entry.qid());
+            }
+        }
+
+        let mut matching = Vec::new();
+        let mut degraded_soft = false;
+        for (index, layer) in self.layers.iter().enumerate() {
+            if layer.is_soft() && layer.is_degraded() {
+                degraded_soft = true;
+                continue;
+            }
+            if layer.matches(parent_qid, name) {
+                matching.push(index);
+            }
+        }
+        if matching.is_empty() {
+            return if degraded_soft { Err(UnionError::TimedOut) } else { Err(UnionError::NoMatch) };
+        }
+
+        let answers = probe.probe(name, &matching, deadline_ms);
+        let mut best: Option<UnionRouteEntry> = None;
+        let mut timed_out = false;
+        for answer in answers {
+            let Some(layer) = self.layers.get(answer.layer) else { continue };
+            if !matching.contains(&answer.layer) {
+                continue;
+            }
+            match answer.result {
+                Ok(qid) => {
+                    let replace = best.as_ref().is_none_or(|entry| layer.priority() > entry.priority);
+                    if replace {
+                        let mut entry = UnionRouteEntry {
+                            qid_path: qid.path,
+                            lease_gen: layer.generation() as u64,
+                            qid_vers: qid.vers,
+                            last_used: 0,
+                            qid_type: qid.typ,
+                            layer: answer.layer as u8,
+                            priority: layer.priority(),
+                            flags: (if layer.is_soft() { ROUTE_SOFT } else { 0 })
+                                | (if layer.is_dynamic() { ROUTE_DYNAMIC } else { 0 }),
+                            _reserved: [0; 3],
+                            hash: entry_hash(parent_qid, name),
+                        };
+                        let node = LockNode::new();
+                        let routes = self.routes.lock(&node);
+                        entry.last_used = routes.clock;
+                        best = Some(entry);
+                    }
+                }
+                Err(UnionError::TimedOut) => {
+                    if layer.is_soft() {
+                        layer.mark_degraded();
+                        timed_out = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let Some(entry) = best else {
+            return if timed_out || degraded_soft {
+                Err(UnionError::TimedOut)
+            } else {
+                Err(UnionError::NoMatch)
+            };
+        };
+        {
+            let node = LockNode::new();
+            let mut routes = self.routes.lock(&node);
+            Self::commit(&mut routes, key, entry);
+        }
+        Ok(entry.qid())
+    }
+
+    fn valid_route(&self, routes: &Routes<S>, key: u64, hash: u32) -> Option<UnionRouteEntry> {
+        let entry = routes
+            .shard
+            .lookup(key, |value| ((value[3] >> 32) as u32) == hash)
+            .map(|found| UnionRouteEntry::from_words(&found.value))?;
+        if entry.hash != hash {
+            return None;
+        }
+        let layer = self.layers.get(entry.layer as usize)?;
+        if entry.lease_gen != layer.generation() as u64 {
+            return None;
+        }
+        if layer.is_soft() && layer.is_degraded() {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn commit(routes: &mut Routes<S>, key: u64, entry: UnionRouteEntry) {
+        let _ = routes.shard.remove(key, |_| true);
+        if routes.shard.insert(key, entry.to_words(), |_| true).is_ok() {
+            routes.keys.insert(key, entry.last_used);
+        }
+    }
+}
+
+fn route_key(parent_qid: u64, name: &[u8]) -> u64 {
+    parent_qid
+        .wrapping_mul(0x0000_0100_0000_01b3)
+        ^ entry_hash(parent_qid, name) as u64
+}
