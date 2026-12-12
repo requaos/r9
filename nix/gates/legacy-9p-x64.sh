@@ -97,8 +97,10 @@ R9_LEGACY_LOG="${R9_LEGACY_LOG:-$R9_GATE_OUT/legacy-9p.log}"
 R9_QEMU="${R9_QEMU:-qemu-system-x86_64}"
 rm -f "$R9_LEGACY_LOG"
 
-# The D-04 hostfwd pair: host 564 -> guest 564 (the legacy 9P port).
-R9_NETDEV_ARGV="-netdev user,id=legacy0,hostfwd=tcp::564-:564 -device virtio-net-pci,netdev=legacy0"
+# The D-04 hostfwd pair: host 564 -> guest 564 (the legacy 9P port).  The
+# NIC is the non-transitional card: the kernel is modern-only and rejects
+# 1af4:1000 at discovery.
+R9_NETDEV_ARGV="-netdev user,id=legacy0,hostfwd=tcp::564-:564 -device virtio-net-pci-non-transitional,netdev=legacy0"
 export R9_ISO R9_LEGACY_LOG R9_QEMU R9_MACHINE=q35 R9_CPU R9_ACCEL R9_NETDEV_ARGV
 export PLAN9
 

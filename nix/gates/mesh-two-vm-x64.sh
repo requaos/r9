@@ -63,7 +63,10 @@ export R9_QEMU R9_MACHINE="q35" R9_CPU R9_ACCEL
 export R9_IPCONFIG="/amd64/bin/hipconfig"
 export R9_BIN="/mnt/amd64/bin/rhello"
 export R9_MOUNT="/mnt"
-export R9_NIC="virtio-net-pci"
+# The kernel drives virtio 1.0 alone and rejects a transitional card at PCI
+# discovery (1af4:1000, "transitional, modern-only"): the guest would boot
+# with no NIC and hipconfig would die "devether: no ether0".
+export R9_NIC="virtio-net-pci-non-transitional"
 export R9_A_LOG="$A_LOG" R9_B_LOG="$B_LOG"
 
 echo "== step 3/3: the two-vm driver"
