@@ -324,29 +324,59 @@ pub fn store_default() -> EnvStore {
     store
 }
 
+/// The hooks a run installs: the builtin table and `Updenv`.  `dotrap`
+/// is the trap pins' own (`run_trap`), so a test that never sets a note
+/// never reads the handler's statics.
 fn hooks() -> Hooks<Mock, EnvStore> {
     Hooks::default()
         .with_builtin(builtins::dispatch::<Mock, EnvStore>)
-        .with_dotrap(trap::dotrap::<Mock, EnvStore>)
         .with_updenv(env::updenv::<Mock>)
 }
 
-/// Run `script`'s lines without the final exit; the caller reads the store.
-pub fn run_with(
+fn hooks_with_trap() -> Hooks<Mock, EnvStore> {
+    hooks().with_dotrap(trap::dotrap::<Mock, EnvStore>)
+}
+
+/// The trap pins' one lock: the handler's statics are shared by the test
+/// process, and `run` here is the only consumer while it is held.
+static TRAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `body` with the trap statics zeroed and the trap lock held.
+pub fn with_trap<R>(body: impl FnOnce() -> R) -> R {
+    let _guard = TRAP_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    trap::reset();
+    body()
+}
+
+/// Run `script` with `notes` pending before its first statement, through
+/// the real `dotrap` hook; the exit is caught.
+pub fn run_trap(script: &str, flags: Flags, notes: &[&[u8]]) -> Run {
+    run_trap_with(script, flags, notes, |_, _| {})
+}
+
+/// As [`run_trap`], with the store prepared first.
+pub fn run_trap_with(
     script: &str,
     flags: Flags,
+    notes: &[&[u8]],
     setup: impl FnOnce(&mut Log, &mut EnvStore),
 ) -> Run {
-    run_inner(script, flags, setup, false)
+    let _guard = TRAP_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    trap::reset();
+    for note in notes {
+        trap::note_handler(note);
+    }
+    run_inner(script, flags, setup, false, hooks_with_trap())
+}
+
+/// Run `script`'s lines without the final exit; the caller reads the store.
+pub fn run_with(script: &str, flags: Flags, setup: impl FnOnce(&mut Log, &mut EnvStore)) -> Run {
+    run_inner(script, flags, setup, false, hooks())
 }
 
 /// Run `script` and then `Xexit`, so the exit and `Updenv` paths run.
-pub fn run_to_exit(
-    script: &str,
-    flags: Flags,
-    setup: impl FnOnce(&mut Log, &mut EnvStore),
-) -> Run {
-    run_inner(script, flags, setup, true)
+pub fn run_to_exit(script: &str, flags: Flags, setup: impl FnOnce(&mut Log, &mut EnvStore)) -> Run {
+    run_inner(script, flags, setup, true, hooks())
 }
 
 fn run_inner(
@@ -354,6 +384,7 @@ fn run_inner(
     flags: Flags,
     setup: impl FnOnce(&mut Log, &mut EnvStore),
     to_exit: bool,
+    hooks: Hooks<Mock, EnvStore>,
 ) -> Run {
     let log = Rc::new(RefCell::new(Log::new()));
     let mut store = store_default();
@@ -367,7 +398,6 @@ fn run_inner(
     state.flags = flags;
     state.iflag = flags.i;
     state.mypid = 1000;
-    let hooks = hooks();
     let caught = catch_unwind(AssertUnwindSafe(|| {
         let mut interp = Interp::new(&mut sys, &mut state, &hooks);
         if to_exit { interp.run(&lines) } else { interp.run_lines(&lines) }

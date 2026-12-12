@@ -6,7 +6,6 @@ use std::rc::Rc;
 use super::*;
 use crate::harness::{Log, Mock, Run, run_to_exit, run_with};
 use crate::interp::Flags;
-use crate::sys::Sys;
 use crate::word::Env;
 
 fn mock() -> (Mock, Rc<RefCell<Log>>) {
@@ -74,10 +73,7 @@ fn addenv_writes_a_function_as_fn_quoted_name_source_newline() {
     let (mut sys, log) = mock();
     store.define_function(b"f", Some(body("{echo hi}")));
     updenv(&mut sys, &mut store);
-    assert_eq!(
-        log.borrow().env.get(&b"fn#f".to_vec()),
-        Some(&b"fn f {echo hi}\n".to_vec())
-    );
+    assert_eq!(log.borrow().env.get(&b"fn#f".to_vec()), Some(&b"fn f {echo hi}\n".to_vec()));
 }
 
 #[test]
@@ -86,10 +82,7 @@ fn addenv_quotes_a_name_that_needs_it() {
     let (mut sys, log) = mock();
     store.define_function(b"a b", Some(body("{echo hi}")));
     updenv(&mut sys, &mut store);
-    assert_eq!(
-        log.borrow().env.get(&b"fn#a b".to_vec()),
-        Some(&b"fn 'a b' {echo hi}\n".to_vec())
-    );
+    assert_eq!(log.borrow().env.get(&b"fn#a b".to_vec()), Some(&b"fn 'a b' {echo hi}\n".to_vec()));
 }
 
 #[test]

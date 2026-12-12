@@ -709,10 +709,26 @@ fn subscripts_and_counts_expand_before_the_command_runs() {
 
 #[test]
 fn exec_replaces_this_process() {
-    let out = run_with("exec echo hi", Flags::default(), |log, _| {
-        log.exec_reasons.push_back("it failed".into());
-    });
-    let log = out.log();
+    fn hook<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Option<Flow> {
+        if words[0] == b"exec" {
+            return Some(interp.exec_builtin(&words[1..]));
+        }
+        None
+    }
+    let log = Rc::new(RefCell::new(Log::new()));
+    let mut store = store_default();
+    let _ = &mut store;
+    let lines = parse("exec echo hi");
+    let mut sys = Mock { log: log.clone() };
+    let mut state = State::new(store);
+    state.mypid = 1000;
+    let hooks = Hooks::default().with_builtin(hook);
+    log.borrow_mut().exec_reasons.push_back("it failed".into());
+    {
+        let mut interp = Interp::new(&mut sys, &mut state, &hooks);
+        interp.run_lines(&lines);
+    }
+    let log = log.borrow();
     assert!(log.forks.is_empty(), "exec does not fork");
     assert_eq!(log.execs.len(), 1);
     assert_eq!(log.execs[0].0, b"/bin/echo".to_vec());

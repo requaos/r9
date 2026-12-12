@@ -22,31 +22,19 @@ use crate::interp::Flow;
 use crate::interp::Interp;
 use crate::startup;
 use crate::sys::{
-    Fd, OpenMode, RFCFDG, RFCNAMEG, RFCENVG, RFENVG, RFFDG, RFNAMEG, RFNOTEG, STDERR, STDOUT, Sys,
+    Fd, OpenMode, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOTEG, STDERR, STDOUT, Sys,
 };
 use crate::word::Vars;
 
 /// The donor's `Builtin[]` (`plan9.c:35-48`), in its order.
 pub const BUILTIN_NAMES: [&[u8]; 11] = [
-    b"cd",
-    b"whatis",
-    b"eval",
-    b"exec",
-    b"exit",
-    b"shift",
-    b"wait",
-    b".",
-    b"finit",
-    b"flag",
+    b"cd", b"whatis", b"eval", b"exec", b"exit", b"shift", b"wait", b".", b"finit", b"flag",
     b"rfork",
 ];
 
 /// The builtin table's hook: `Some(flow)` when `words[0]` is one of the
 /// eleven, `None` when the command is external.
-pub fn dispatch<S: Sys, V: Vars>(
-    interp: &mut Interp<'_, S, V>,
-    words: &[Vec<u8>],
-) -> Option<Flow> {
+pub fn dispatch<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Option<Flow> {
     let name = words.first()?;
     Some(match name.as_slice() {
         b"cd" => cd(interp, words),
@@ -150,8 +138,11 @@ fn cd<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Flow
             let components = if cdpath.is_empty() { vec![Vec::new()] } else { cdpath };
             let mut moved = false;
             for component in components {
-                let dir =
-                    if component.is_empty() { target.clone() } else { appfile(&component, &target) };
+                let dir = if component.is_empty() {
+                    target.clone()
+                } else {
+                    appfile(&component, &target)
+                };
                 if dochdir(interp, &dir) {
                     if !component.is_empty() && component != b"." {
                         let mut line = dir.clone();
@@ -356,9 +347,8 @@ fn dot<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, words: &[Vec<u8>]) -> Flo
     if interactive {
         let was = interp.iflag();
         interp.set_iflag(true);
-        let flow = interp.with_script(star, file.clone(), |interp| {
-            startup::interactive(interp, fd, &file)
-        });
+        let flow = interp
+            .with_script(star, file.clone(), |interp| startup::interactive(interp, fd, &file));
         interp.set_iflag(was);
         let _ = interp.sys().close(fd);
         return flow;

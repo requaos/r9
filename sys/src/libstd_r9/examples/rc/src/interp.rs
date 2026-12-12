@@ -153,8 +153,7 @@ impl Flags {
 /// A function pointer a builtin table installs (11-11): `None` when the
 /// command is not a builtin; otherwise the flow it produced (the eleven
 /// builtins are one table, `exec` and `wait` included).
-pub type BuiltinHook<S, V> =
-    for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> Option<Flow>;
+pub type BuiltinHook<S, V> = for<'a, 'b> fn(&'a mut Interp<'b, S, V>, &[Vec<u8>]) -> Option<Flow>;
 
 /// A function pointer the trap module installs (11-11): the donor's
 /// `dotrap`, run after each statement; `Stop` unwinds to the interactive
@@ -380,15 +379,25 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
 
     /// Run a text as rc input (`execcmds`, `simple.c:305-318`): parse a
     /// line, run it, and go on to the next; a syntax error is the line's
-    /// diagnostic and `$status`, never the whole run's.
+    /// diagnostic and `$status`, never the whole run's.  `-v`/`-V` echo
+    /// through the lexer's hook, as the donor's `lex.c:95` does.
     pub fn eval_text(&mut self, text: &[u8]) -> Flow {
         let mut bytes = text.to_vec();
         if bytes.last() != Some(&b'\n') {
             bytes.push(b'\n');
         }
-        let mut parser = crate::parse::Parser::new(crate::lex::Bytes::new(&bytes));
+        let echo = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut parser = crate::parse::Parser::with_hooks(
+            crate::lex::Bytes::new(&bytes),
+            EchoHooks { bytes: echo.clone() },
+        );
+        parser.lexer_mut().set_verbose(self.state.flags.v);
+        parser.lexer_mut().set_verbose_all(self.state.flags.big_v);
         loop {
-            match parser.line() {
+            let parsed = parser.line();
+            let echoed = std::mem::take(&mut *echo.borrow_mut());
+            write_all(self.sys, STDERR, &echoed);
+            match parsed {
                 Ok(Some(line)) => {
                     let flow = self.execute_sequence(&line, false);
                     if flow == Flow::Stop && !self.state.iflag {
@@ -408,15 +417,27 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     /// A dot script's body (`execdot`, `simple.c:363-444`): `$0` is
     /// `zero`, `$*` is `star`, both restored after.
     pub fn run_script(&mut self, body: &[Ast], star: Vec<Vec<u8>>, zero: Vec<u8>) -> Flow {
+        self.with_script(star, zero, |interp| interp.execute_sequence(body, false))
+    }
+
+    /// Run `body` with `$0` and `$*` scoped around it (`Xlocal`'s pair in
+    /// `execdot`'s `dotcmds`, `simple.c:345-380`); the scope ends even
+    /// when the body stops the run.
+    pub fn with_script<R>(
+        &mut self,
+        star: Vec<Vec<u8>>,
+        zero: Vec<u8>,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let saved_star = self.state.vars.get_n(0);
         let saved_zero = self.state.vars.get(b"0");
         self.state.vars.set_n(0, star);
         self.state.vars.set(b"0", vec![zero]);
         self.state.eflag_ok = true;
-        let flow = self.execute_sequence(body, false);
+        let result = body(self);
         self.state.vars.set_n(0, saved_star);
         self.state.vars.set(b"0", saved_zero);
-        flow
+        result
     }
 
     /// `Xexit` (`exec.c:348-369`): run `sigexit` once when defined, then
@@ -1252,11 +1273,23 @@ impl<'a, S: Sys, V: Vars> Interp<'a, S, V> {
     }
 }
 
+/// The lexer's echo hook (`lex.c:489-491`): `-v`/`-V` input runes
+/// buffered for `eval_text` to flush through the process.
+struct EchoHooks {
+    bytes: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl crate::lex::Hooks for EchoHooks {
+    fn echo(&mut self, c: char) {
+        let mut owned = [0u8; 4];
+        self.bytes.borrow_mut().extend_from_slice(c.encode_utf8(&mut owned).as_bytes());
+    }
+}
+
 /// The word expander's backquote hook, unused: the interpreter runs
 /// [`WordExpr::Backquote`] itself before expanding, so expansion never
 /// sees one (`Xbackq` is `havefork.c`, not `exec.c`).
 struct NoBackquote;
-
 impl word::Backquote for NoBackquote {
     fn run(&mut self, _body: &Ast, _split: Option<&[u8]>) -> io::Result<Vec<Vec<u8>>> {
         Err(io::Error::other("a backquote reached the expander"))

@@ -3,8 +3,16 @@
 //! `Isatty` — and the interactive command loop `rcmain`'s `. -i '#d/0'`
 //! enters.
 
+use std::cell::RefCell;
+use std::io;
+use std::rc::Rc;
+
+use r9_cmdlib::quote_rc_bytes;
+
 use crate::interp::{Flags, Flow, Interp};
-use crate::sys::{Fd, Sys};
+use crate::lex::{Bytes, Hooks};
+use crate::parse::{ParseError, Parser};
+use crate::sys::{Fd, STDERR, Sys};
 use crate::word::Vars;
 
 /// `Rcmain` (`plan9.c:28`).
@@ -36,44 +44,226 @@ impl Options {
 }
 
 /// `ARGBEGIN`'s set and `main`'s post-conditions (`exec.c:158-214`):
-/// `Err(())` is the usage and `bad flags`.
-pub fn parse(
-    argv0: &[u8],
-    args: &[Vec<u8>],
-    isatty: bool,
-) -> Result<Options, ()> {
-    let _ = (argv0, args, isatty);
-    unimplemented!("11-11 startup")
+/// `Err(())` is the usage and `bad flags`.  A cluster is read letter by
+/// letter; `c`/`m` take the rest of the cluster when there is one, else
+/// the next argument, and a repeat is the usage.
+pub fn parse(argv0: &[u8], args: &[Vec<u8>], isatty: bool) -> Result<Options, ()> {
+    let mut flags = Flags::default();
+    let mut cflag: Option<Vec<u8>> = None;
+    let mut mflag: Option<Vec<u8>> = None;
+    let mut at = 0;
+    while at < args.len() {
+        let argument = &args[at];
+        if argument.len() < 2 || argument[0] != b'-' {
+            break;
+        }
+        if argument == b"--" {
+            at += 1;
+            break;
+        }
+        let mut index = 1;
+        while index < argument.len() {
+            let letter = argument[index];
+            index += 1;
+            match letter {
+                b'd' | b'e' | b'i' | b'l' | b'p' | b'r' | b's' | b'v' | b'x' | b'I' | b'V' => {
+                    flags.set_letter(letter, true);
+                }
+                b'c' | b'm' => {
+                    let repeated = if letter == b'c' { cflag.is_some() } else { mflag.is_some() };
+                    if repeated {
+                        return Err(());
+                    }
+                    let value = if index < argument.len() {
+                        let value = argument[index..].to_vec();
+                        index = argument.len();
+                        value
+                    } else {
+                        at += 1;
+                        match args.get(at) {
+                            Some(value) => value.clone(),
+                            None => return Err(()),
+                        }
+                    };
+                    if letter == b'c' {
+                        cflag = Some(value);
+                        flags.c = true;
+                    } else {
+                        mflag = Some(value);
+                        flags.m = true;
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        at += 1;
+    }
+    let operands = args[at.min(args.len())..].to_vec();
+    let mut argv0 = argv0.to_vec();
+    if argv0.is_empty() {
+        argv0 = b"rc".to_vec();
+    }
+    if argv0[0] == b'-' {
+        flags.l = true;
+    }
+    if flags.big_i {
+        flags.i = false;
+    } else if !flags.i && operands.is_empty() && isatty {
+        flags.i = true;
+    }
+    Ok(Options { flags, cflag, mflag, operands, argv0 })
 }
 
-/// `loadboot` (`exec.c:130-156`): `* = $*; . <rcmain> $*; exit`.
+/// `loadboot` (`exec.c:130-156`): `* = $*; . <rcmain> $*; exit`.  The
+/// donor's `Xword` is a literal, so a space or a mark in `-m`'s value is
+/// quoted rather than read again.
 pub fn loadboot(rcmain: &[u8]) -> Vec<u8> {
-    let _ = rcmain;
-    unimplemented!("11-11 startup")
+    let mut text = b"* = $*; . ".to_vec();
+    text.extend_from_slice(&quote_rc_bytes(rcmain));
+    text.extend_from_slice(b" $*; exit\n");
+    text
 }
 
 /// `$pid`, `$cflag`, `$rcname` (`exec.c:211-214`).
 pub fn set_startup_vars<V: Vars>(vars: &mut V, options: &Options, pid: u32) {
-    let _ = (vars, options, pid);
-    unimplemented!("11-11 startup")
+    vars.set(b"pid", vec![pid.to_string().into_bytes()]);
+    match &options.cflag {
+        Some(value) => vars.set(b"cflag", vec![value.clone()]),
+        None => vars.set(b"cflag", Vec::new()),
+    }
+    vars.set(b"rcname", vec![options.argv0.clone()]);
 }
 
 /// `Isatty` (`plan9.c:624-638`): `fd2path`'s console name test, or the
-/// shell's `is_terminal` when `fd2path` has no seam.
+/// shell's `is_terminal` when `fd2path` has no seam (11-10 recorded that
+/// r9's `Sys::fd2path` answers `Unsupported`; the shell implements
+/// `is_terminal` with `std::io::IsTerminal`).
 pub fn isatty<S: Sys>(sys: &mut S, fd: Fd) -> bool {
-    let _ = (sys, fd);
-    unimplemented!("11-11 startup")
+    match sys.fd2path(fd) {
+        Ok(path) => {
+            if path == b"#c/cons" {
+                return true;
+            }
+            path.len() >= 9 && &path[path.len() - 9..] == b"/dev/cons"
+        }
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => sys.is_terminal(fd),
+        Err(_) => false,
+    }
 }
 
 /// The interactive loop `Xrdcmds` runs (`exec.c:950-998`): prompt, read a
-/// line, parse it, run it; EOF returns, an interrupt re-prompts.
-pub fn interactive<S: Sys, V: Vars>(
-    interp: &mut Interp<'_, S, V>,
-    fd: Fd,
-    file: &[u8],
-) -> Flow {
-    let _ = (interp, fd, file);
-    unimplemented!("11-11 startup")
+/// line, parse it, run it; EOF returns, an interrupt re-prompts.  A
+/// construct the line leaves open reads another line.
+pub fn interactive<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, fd: Fd, file: &[u8]) -> Flow {
+    let prompts = interp.vars().get(b"prompt");
+    let first = prompts.first().cloned().unwrap_or_else(|| b"% ".to_vec());
+    let later = prompts.get(1).cloned().unwrap_or_else(|| first.clone());
+    let echo = Rc::new(RefCell::new(Vec::new()));
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut first_line = true;
+    loop {
+        let prompt = if first_line { &first } else { &later };
+        first_line = false;
+        write(interp, prompt);
+
+        let mut line = Vec::new();
+        let mut eof = false;
+        let mut interrupted = false;
+        loop {
+            let mut byte = [0u8; 1];
+            match interp.sys().read(fd, &mut byte) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    interrupted = true;
+                    break;
+                }
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        if interrupted {
+            write(interp, b"\n");
+            buffer.clear();
+            continue;
+        }
+        buffer.extend_from_slice(&line);
+        if eof && buffer.is_empty() {
+            return Flow::Ok;
+        }
+        if eof && buffer.last() != Some(&b'\n') {
+            buffer.push(b'\n');
+        }
+        let mut parser = Parser::with_hooks(Bytes::new(&buffer), Echo { bytes: echo.clone() });
+        parser.lexer_mut().set_interactive(true);
+        parser.lexer_mut().set_verbose(interp.flags().v);
+        parser.lexer_mut().set_verbose_all(interp.flags().big_v);
+        let parsed = parser.parse_all();
+        let echoed = std::mem::take(&mut *echo.borrow_mut());
+        write(interp, &echoed);
+        match parsed {
+            Ok(lines) => {
+                buffer.clear();
+                for line in &lines {
+                    interp.run_lines(std::slice::from_ref(line));
+                }
+                if eof {
+                    return Flow::Ok;
+                }
+            }
+            Err(error) if incomplete(&error) && !eof => continue,
+            Err(error) => {
+                let text = error.text(Some(file), true);
+                write(interp, &text);
+                interp.set_status(error.message().as_bytes());
+                buffer.clear();
+                if eof {
+                    return Flow::Ok;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a parse error is the end of the bytes, not a fault: the
+/// construct wants another line (`getnext` at the end of the input).
+fn incomplete(error: &ParseError) -> bool {
+    matches!(
+        error,
+        ParseError::Syntax { token: None, message, .. } if message == "syntax error"
+    )
+}
+
+/// The lexer's echo hook (`lex.c:489-491`).
+struct Echo {
+    bytes: Rc<RefCell<Vec<u8>>>,
+}
+
+impl Hooks for Echo {
+    fn echo(&mut self, c: char) {
+        let mut owned = [0u8; 4];
+        self.bytes.borrow_mut().extend_from_slice(c.encode_utf8(&mut owned).as_bytes());
+    }
+}
+
+fn write<S: Sys, V: Vars>(interp: &mut Interp<'_, S, V>, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match interp.sys().write(STDERR, bytes) {
+            Ok(0) => break,
+            Ok(count) => bytes = &bytes[count..],
+            Err(_) => break,
+        }
+    }
 }
 
 #[cfg(test)]

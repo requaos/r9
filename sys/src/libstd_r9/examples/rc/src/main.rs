@@ -1,9 +1,12 @@
 //! The r9 shell: `rc`'s process boundary over `std::fs`, `std::os::r9` and
-//! `CommandExt::exec`.
+//! `CommandExt::exec`, and the startup that hands the core its flags, its
+//! `/env` and its rcmain.
 //!
 //! The core (`lib.rs`, `interp.rs`) owns the language — the parser, the
 //! words, the redirection stack and the process shapes as [`Child`]
-//! descriptions.  This file owns the process, and it is small on purpose:
+//! descriptions — and 11-11's modules own the builtins, the raw `/env`
+//! store, the traps and the startup.  This file owns the process, and it
+//! is small on purpose:
 //!
 //! - files through `std::fs`: `file`'s `File` wrappers are
 //!   `ManuallyDrop`, so a descriptor the shell holds stays open as it
@@ -15,9 +18,9 @@
 //! - a wait through `std::os::r9::wait` — every child is this program's
 //!   fork, so `await(2)` answers it and no `Child` waiter is in the way
 //!   (Pitfall 17);
-//! - the variables of `/env` as raw files, never `std::env`'s variables
-//!   (Pitfall 3: the std's environment turns a NUL list into one
-//!   space-joined word); and
+//! - the variables of `/env` as raw files (`env.rs`), never `std::env`'s
+//!   variables (Pitfall 3: the std's environment turns a NUL list into
+//!   one space-joined word); and
 //! - the command stream one byte at a time through `read(2)`, never a
 //!   buffered reader (Pitfall 4: a buffer reads past the command the
 //!   parser has not seen, and a later open of `#d/0` begins where the
@@ -31,14 +34,13 @@
 //! fills every free slot below it, which are then closed again.  It is
 //! the kernel's dup, not a lookalike.
 //!
-//! `fd2path(2)` is no public seam either; `fd2path` answers `Unsupported`
-//! here and 11-11's `Isatty` records the gap (the interactive prompt is
-//! not a gate, and no non-interactive script asks).
+//! `fd2path(2)` is no public seam either; `Isatty` falls back to
+//! `std::io::IsTerminal` through `Sys::is_terminal` (11-11's recorded
+//! choice; no new std overlay seam).
 
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::r9::fs::{MetadataExt, OpenOptionsExt};
@@ -48,10 +50,13 @@ use std::path::Path;
 use std::process::{self, Command};
 use std::sync::OnceLock;
 
-use rc::ast::Ast;
+use rc::builtins;
+use rc::env::{self, EnvStore};
 use rc::interp::{Hooks, Interp, State};
+use rc::startup;
 use rc::sys::{Child, Fd, NoteAction, OpenMode, Stat, Sys};
-use rc::word::{Env, Vars};
+use rc::trap;
+use rc::word::Vars;
 
 /// A name as the kernel takes it: r9's `OsStr` is the bytes the kernel
 /// gave (`as_encoded_bytes` is its inverse, and the std's own `/env` and
@@ -222,6 +227,10 @@ impl Sys for R9Sys {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no fd2path seam"))
     }
 
+    fn is_terminal(&mut self, fd: Fd) -> bool {
+        file(fd).is_terminal()
+    }
+
     fn env_list(&mut self) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(Path::new("/env"))? {
@@ -243,12 +252,12 @@ impl Sys for R9Sys {
     }
 
     fn env_set(&mut self, name_: &[u8], value: &[u8]) -> io::Result<()> {
-        let mut file = OpenOptions::new()
+        let mut entry = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(name(&env_path(name_)))?;
-        file.write_all(value)
+        entry.write_all(value)
     }
 
     fn env_remove(&mut self, name_: &[u8]) -> io::Result<()> {
@@ -286,12 +295,21 @@ impl Sys for R9Sys {
     }
 }
 
-/// `Rfork` bits from `sys.rs`'s numbers (`RFNOTEG` today): the core names
-/// the flag, the shell maps it.
+/// The core's `rfork` bits mapped to the std's (`sys.rs`'s numbers).
 fn rfork(flags: u32) -> std::os::r9::Rfork {
     let mut word = std::os::r9::Rfork::default();
-    if flags & rc::sys::RFNOTEG != 0 {
-        word = word.union(std::os::r9::Rfork::RFNOTEG);
+    for (core, std) in [
+        (rc::sys::RFNAMEG, std::os::r9::Rfork::RFNAMEG),
+        (rc::sys::RFENVG, std::os::r9::Rfork::RFENVG),
+        (rc::sys::RFFDG, std::os::r9::Rfork::RFFDG),
+        (rc::sys::RFNOTEG, std::os::r9::Rfork::RFNOTEG),
+        (rc::sys::RFCNAMEG, std::os::r9::Rfork::RFCNAMEG),
+        (rc::sys::RFCENVG, std::os::r9::Rfork::RFCENVG),
+        (rc::sys::RFCFDG, std::os::r9::Rfork::RFCFDG),
+    ] {
+        if flags & core != 0 {
+            word = word.union(std);
+        }
     }
     word
 }
@@ -312,182 +330,44 @@ fn env_path(name_: &[u8]) -> Vec<u8> {
     path
 }
 
-/// The variables of this shell: an in-memory store while it runs.
-/// 11-11's `env.rs` replaces it with the raw `/env` store (`Vinit`,
-/// `addenv`); this one keeps the shell's variables and functions in the
-/// process, which the fork copies for a child and `Updenv` will write out
-/// before an exec.
-#[derive(Default)]
-struct Store {
-    vars: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
-    functions: BTreeMap<Vec<u8>, Ast>,
-}
-
-impl Store {
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl Env for Store {
-    fn get(&self, name: &[u8]) -> Vec<Vec<u8>> {
-        self.vars.get(name).cloned().unwrap_or_default()
-    }
-
-    fn get_n(&self, n: usize) -> Vec<Vec<u8>> {
-        if n == 0 {
-            return self.get(b"*");
-        }
-        self.get(b"*").get(n - 1).cloned().into_iter().collect()
-    }
-
-    fn count(&self) -> usize {
-        self.get(b"*").len()
-    }
-}
-
-impl Vars for Store {
-    fn set(&mut self, name: &[u8], words: Vec<Vec<u8>>) {
-        self.vars.insert(name.to_vec(), words);
-    }
-
-    fn set_n(&mut self, n: usize, words: Vec<Vec<u8>>) {
-        let mut star = self.get(b"*");
-        if n == 0 {
-            star = words;
-        } else {
-            while star.len() < n {
-                star.push(Vec::new());
-            }
-            star[n - 1] = words.into_iter().next().unwrap_or_default();
-        }
-        self.vars.insert(b"*".to_vec(), star);
-    }
-
-    fn unset(&mut self, name: &[u8]) {
-        self.vars.remove(name);
-    }
-
-    fn function(&self, name: &[u8]) -> Option<&Ast> {
-        self.functions.get(name)
-    }
-
-    fn define_function(&mut self, name: &[u8], body: Option<Ast>) {
-        match body {
-            Some(body) => {
-                self.functions.insert(name.to_vec(), body);
-            }
-            None => {
-                self.functions.remove(name);
-            }
-        }
-    }
-}
-
-/// The command stream, one byte per `read(2)` (Pitfall 4).
-fn read_stream(sys: &mut R9Sys, fd: Fd) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match sys.read(fd, &mut byte) {
-            Ok(0) => return Ok(bytes),
-            Ok(_) => bytes.push(byte[0]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// The donor's `-c SCRIPT` is a text `eval` reads, which ends in a
-/// newline (`execeval`, `simple.c:325-340`).
-fn script_bytes(script: &[u8]) -> Vec<u8> {
-    let mut bytes = script.to_vec();
-    if bytes.last() != Some(&b'\n') {
-        bytes.push(b'\n');
-    }
-    bytes
-}
-
 fn main() {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let mut script: Option<Vec<u8>> = None;
-    let mut operand: Option<Vec<u8>> = None;
-    let mut star: Vec<Vec<u8>> = Vec::new();
-    let mut interactive = false;
-    let mut at = 0usize;
-    while at < args.len() {
-        let arg = args[at].as_encoded_bytes().to_vec();
-        match arg.as_slice() {
-            b"-c" => {
-                at += 1;
-                script =
-                    Some(args.get(at).map(|s| s.as_encoded_bytes().to_vec()).unwrap_or_default());
-            }
-            b"-i" => interactive = true,
-            _ => {
-                operand = Some(arg);
-                for rest in &args[at + 1..] {
-                    star.push(rest.as_encoded_bytes().to_vec());
-                }
-                break;
-            }
-        }
-        at += 1;
-    }
+    let mut args = std::env::args_os();
+    let argv0 = args.next().map(|arg| arg.as_encoded_bytes().to_vec()).unwrap_or_default();
+    let rest: Vec<Vec<u8>> = args.map(|arg| arg.as_encoded_bytes().to_vec()).collect();
 
     let mut sys = R9Sys;
-    let mut state = State::new(Store::new());
-    state.mypid = process::id();
-    state.flags.i = interactive;
-    state.iflag = interactive;
-    state.vars.set(b"pid", vec![state.mypid.to_string().into_bytes()]);
-    if state.vars.get(b"path").is_empty() {
-        // `rcmain`'s default; 11-11's startup owns it.
-        state.vars.set(b"path", vec![b".".to_vec(), b"/bin".to_vec()]);
-    }
-    if state.vars.get(b"ifs").is_empty() {
-        state.vars.set(b"ifs", vec![b" \t\n".to_vec()]);
-    }
-    state.vars.set_n(0, star);
-    let hooks = Hooks::default();
+    let terminal = startup::isatty(&mut sys, Fd(0));
+    let options = match startup::parse(&argv0, &rest, terminal) {
+        Ok(options) => options,
+        Err(()) => {
+            let _ = sys.write(Fd(2), startup::USAGE);
+            sys.exits(b"bad flags");
+        }
+    };
 
+    let mut store = EnvStore::new();
+    if let Err(error) = store.vinit(&mut sys) {
+        let mut line = b"rc: can't open /env: ".to_vec();
+        line.extend_from_slice(error.to_string().as_bytes());
+        line.push(b'\n');
+        let _ = sys.write(Fd(2), &line);
+    }
+
+    let mut state = State::new(store);
+    state.mypid = sys.getpid();
+    state.flags = options.flags;
+    state.iflag = options.flags.i;
+    startup::set_startup_vars(&mut state.vars, &options, state.mypid);
+    state.vars.set_n(0, options.operands.clone());
+
+    let _ = trap::install(&mut sys);
+
+    let hooks = Hooks::default()
+        .with_builtin(builtins::dispatch::<R9Sys, EnvStore>)
+        .with_dotrap(trap::dotrap::<R9Sys, EnvStore>)
+        .with_updenv(env::updenv::<R9Sys>);
+    let boot = startup::loadboot(options.rcmain());
     let mut interp = Interp::new(&mut sys, &mut state, &hooks);
-    let bytes = match script {
-        Some(script) => script_bytes(&script),
-        None => {
-            let fd = match operand {
-                Some(ref path) => match interp.sys().open(path, OpenMode::Read) {
-                    Ok(fd) => fd,
-                    Err(error) => {
-                        let mut line = path.clone();
-                        line.extend_from_slice(b": can't open: ");
-                        line.extend_from_slice(error.to_string().as_bytes());
-                        line.push(b'\n');
-                        let _ = interp.sys().write(Fd(2), &line);
-                        interp.exit();
-                    }
-                },
-                None => Fd(0),
-            };
-            match read_stream(interp.sys(), fd) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let mut line = b"rc: read: ".to_vec();
-                    line.extend_from_slice(error.to_string().as_bytes());
-                    line.push(b'\n');
-                    let _ = interp.sys().write(Fd(2), &line);
-                    interp.exit();
-                }
-            }
-        }
-    };
-    let lines = match rc::parse::parse_bytes(&script_bytes(&bytes)) {
-        Ok(lines) => lines,
-        Err(error) => {
-            let text = error.text(operand.as_deref(), interactive);
-            let _ = interp.sys().write(Fd(2), &text);
-            interp.exit();
-        }
-    };
-    interp.run(&lines);
+    let _ = interp.eval_text(&boot);
+    interp.exit()
 }

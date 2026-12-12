@@ -4,7 +4,7 @@
 use super::*;
 use crate::harness::{run, run_to_exit, run_with};
 use crate::interp::Flags;
-use crate::sys::{RFCFDG, RFCNAMEG, RFCENVG, RFENVG, RFFDG, RFNAMEG, RFNOTEG};
+use crate::sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFNAMEG, RFNOTEG};
 use crate::word::Env;
 
 // ----- cd (`simple.c:190-238`) -----
@@ -76,8 +76,8 @@ fn cd_with_a_leading_slash_skips_cdpath() {
 fn cd_failure_is_the_donors_cant_cd() {
     let out = run("cd /nope; echo $status");
     assert_eq!(out.stderr(), b"Can't cd /nope: file does not exist\n".to_vec());
+    assert_eq!(out.argv(), vec![vec![b"echo".to_vec(), b"can't cd".to_vec()]]);
     assert_eq!(out.status(), b"can't cd".to_vec());
-    assert!(out.argv().is_empty(), "an error in a non-interactive shell unwinds");
 }
 
 #[test]
@@ -184,7 +184,10 @@ fn eval_usage_is_an_error() {
 #[test]
 fn exec_runs_in_the_current_process() {
     let out = run("exec echo hi");
-    assert_eq!(out.log().execs, vec![(b"/bin/echo".to_vec(), vec![b"echo".to_vec(), b"hi".to_vec()])]);
+    assert_eq!(
+        out.log().execs,
+        vec![(b"/bin/echo".to_vec(), vec![b"echo".to_vec(), b"hi".to_vec()])]
+    );
     assert!(out.log().forks.is_empty(), "no child: the shell was replaced");
 }
 
@@ -229,12 +232,12 @@ fn exit_with_too_many_words_prints_the_usage_and_exits() {
 
 #[test]
 fn shift_drops_one_by_default_and_the_count_when_given() {
-    let out = run("*=(a b c); shift; echo $*; shift 2; echo $*");
+    let out = run("*=(a b c); shift; echo $*; shift 2; echo $#*");
     assert_eq!(
         out.argv(),
         vec![
             vec![b"echo".to_vec(), b"b".to_vec(), b"c".to_vec()],
-            vec![b"echo".to_vec(), Vec::new()],
+            vec![b"echo".to_vec(), b"0".to_vec()],
         ]
     );
 }
@@ -255,7 +258,7 @@ fn shift_with_too_many_words_is_the_donors_usage() {
 #[test]
 fn shift_sets_an_empty_status() {
     let out = run("*=(a b); false; shift; echo $status");
-    assert_eq!(out.argv(), vec![vec![b"echo".to_vec(), Vec::new()]]);
+    assert_eq!(out.argv(), vec![vec![b"false".to_vec()], vec![b"echo".to_vec(), Vec::new()]]);
 }
 
 // ----- wait (`simple.c:531-545`) -----
@@ -270,10 +273,13 @@ fn wait_with_a_pid_waits_for_it() {
 
 #[test]
 fn wait_with_no_pid_waits_for_any() {
+    // `Waitfor(-1, 0)` never sets `$status`: the status of a child no one
+    // waited for is not the shell's.
     let out = run_with("true & wait; echo $status", Flags::default(), |log, _| {
         log.waits.push_back((1, b"gone".to_vec()));
     });
-    assert_eq!(out.argv(), vec![vec![b"echo".to_vec(), b"gone".to_vec()]]);
+    assert_eq!(out.argv(), vec![vec![b"echo".to_vec()]]);
+    assert!(out.log.borrow().waits.is_empty(), "the child was drained");
 }
 
 #[test]
@@ -287,7 +293,7 @@ fn wait_with_a_bad_word_is_the_donors_usage() {
 
 #[test]
 fn dot_runs_the_file_with_zero_and_star() {
-    let out = run_with("zero=z; *=(s); . /tmp/s a b; echo $0 $*", Flags::default(), |log, _| {
+    let out = run_with("0=z; *=(s); . /tmp/s a b; echo $0 $*", Flags::default(), |log, _| {
         log.files.insert(b"/tmp/s".to_vec(), b"echo $0 $*\n".to_vec());
     });
     assert_eq!(
@@ -339,7 +345,8 @@ fn finit_runs_every_fn_entry() {
 
 #[test]
 fn flag_tests_sets_and_clears() {
-    let out = run("flag l; echo $status; flag l +; flag l; echo $status; flag l -; flag l; echo $status");
+    let out =
+        run("flag l; echo $status; flag l +; flag l; echo $status; flag l -; flag l; echo $status");
     assert_eq!(
         out.argv(),
         vec![
@@ -401,10 +408,7 @@ fn rfork_a_bad_letter_is_the_donors_usage() {
 #[test]
 fn rfork_m_is_refused_by_name_with_no_syscall() {
     let out = run("rfork m");
-    assert_eq!(
-        out.stderr(),
-        b"rc: rfork m: RFNOMNT is not implemented this era\n".to_vec()
-    );
+    assert_eq!(out.stderr(), b"rc: rfork m: RFNOMNT is not implemented this era\n".to_vec());
     assert_eq!(out.status(), b"rfork failed".to_vec());
     assert!(out.log().rforks.is_empty(), "RFNOMNT is never attempted");
 }

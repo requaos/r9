@@ -13,10 +13,7 @@ fn args(words: &[&str]) -> Vec<Vec<u8>> {
 
 #[test]
 fn the_usage_line_is_the_donors() {
-    assert_eq!(
-        USAGE,
-        b"Usage: rc [-srdiIlxepvV] [-c arg] [-m command] [file [arg ...]]\n"
-    );
+    assert_eq!(USAGE, b"Usage: rc [-srdiIlxepvV] [-c arg] [-m command] [file [arg ...]]\n");
     assert_eq!(RCMAIN, b"/rc/lib/rcmain");
 }
 
@@ -24,14 +21,16 @@ fn the_usage_line_is_the_donors() {
 fn every_letter_parses() {
     let options = parse(b"rc", &args(&["-srdiIlxepvV"]), false).expect("the set parses");
     assert!(options.flags.s && options.flags.r && options.flags.d);
-    assert!(options.flags.i && options.flags.l && options.flags.x);
+    assert!(options.flags.l && options.flags.x);
     assert!(options.flags.e && options.flags.p && options.flags.v);
     assert!(options.flags.big_i && options.flags.big_v);
+    assert!(!options.flags.i, "-I clears -i");
 }
 
 #[test]
 fn dash_c_and_dash_m_take_a_value() {
-    let options = parse(b"rc", &args(&["-c", "echo hi", "-m", "/tmp/start"]), true).expect("values");
+    let options =
+        parse(b"rc", &args(&["-c", "echo hi", "-m", "/tmp/start"]), true).expect("values");
     assert_eq!(options.cflag.as_deref(), Some(&b"echo hi"[..]));
     assert_eq!(options.mflag.as_deref(), Some(&b"/tmp/start"[..]));
     assert_eq!(options.rcmain(), b"/tmp/start");
@@ -119,10 +118,7 @@ fn pid_cflag_and_rcname_are_set_as_the_donor_sets_them() {
 
 #[test]
 fn loadboot_fabricates_the_donors_text() {
-    assert_eq!(
-        loadboot(RCMAIN),
-        b"* = $*; . /rc/lib/rcmain $*; exit\n".to_vec()
-    );
+    assert_eq!(loadboot(RCMAIN), b"* = $*; . /rc/lib/rcmain $*; exit\n".to_vec());
     assert_eq!(
         loadboot(b"/tmp/a b"),
         b"* = $*; . '/tmp/a b' $*; exit\n".to_vec(),
@@ -143,33 +139,53 @@ fn the_bootstrap_runs_rcmain_after_the_operands_are_star() {
 
 #[test]
 fn isatty_is_the_console_name_test() {
-    let (value, _log, _store) = session(Flags::default(), |log, _| {
-        log.fd2path.insert(0, b"/dev/cons".to_vec());
-    }, |interp| isatty(interp.sys(), Fd(0)));
+    let (value, _log, _store) = session(
+        Flags::default(),
+        |log, _| {
+            log.fd2path.insert(0, b"/dev/cons".to_vec());
+        },
+        |interp| isatty(interp.sys(), Fd(0)),
+    );
     assert!(value);
 
-    let (value, _log, _store) = session(Flags::default(), |log, _| {
-        log.fd2path.insert(0, b"#c/cons".to_vec());
-    }, |interp| isatty(interp.sys(), Fd(0)));
+    let (value, _log, _store) = session(
+        Flags::default(),
+        |log, _| {
+            log.fd2path.insert(0, b"#c/cons".to_vec());
+        },
+        |interp| isatty(interp.sys(), Fd(0)),
+    );
     assert!(value, "the boot console's name");
 
-    let (value, _log, _store) = session(Flags::default(), |log, _| {
-        log.fd2path.insert(0, b"/dev/echo".to_vec());
-    }, |interp| isatty(interp.sys(), Fd(0)));
+    let (value, _log, _store) = session(
+        Flags::default(),
+        |log, _| {
+            log.fd2path.insert(0, b"/dev/echo".to_vec());
+        },
+        |interp| isatty(interp.sys(), Fd(0)),
+    );
     assert!(!value);
 }
 
 #[test]
 fn isatty_falls_back_to_is_terminal_when_fd2path_has_no_seam() {
-    let (value, _log, _store) = session(Flags::default(), |log, _| {
-        log.fd2path_unsupported = true;
-        log.terminal = true;
-    }, |interp| isatty(interp.sys(), Fd(0)));
+    let (value, _log, _store) = session(
+        Flags::default(),
+        |log, _| {
+            log.fd2path_unsupported = true;
+            log.terminal = true;
+        },
+        |interp| isatty(interp.sys(), Fd(0)),
+    );
     assert!(value);
-    let (value, _log, _store) = session(Flags::default(), |log, _| {
-        log.fd2path_unsupported = true;
-        log.terminal = false;
-    }, |interp| isatty(interp.sys(), Fd(0)));
+    let (value, _log, _store) = session(
+        Flags::default(),
+        |log, _| {
+            log.fd2path_unsupported = true;
+            log.terminal = false;
+        },
+        |interp| isatty(interp.sys(), Fd(0)),
+    );
     assert!(!value);
 }
 
@@ -208,16 +224,13 @@ fn the_interactive_loop_prompts_and_runs_a_line() {
         .collect();
     assert_eq!(
         called,
-        vec![
-            vec![b"echo".to_vec(), b"hi".to_vec()],
-            vec![b"echo".to_vec(), b"bye".to_vec()],
-        ]
+        vec![vec![b"echo".to_vec(), b"hi".to_vec()], vec![b"echo".to_vec(), b"bye".to_vec()],]
     );
     let stderr = log.stderr();
     assert_eq!(
         stderr,
-        b"% % ".to_vec(),
-        "the first prompt is $prompt(1), later ones $prompt(2)"
+        b"% % % ".to_vec(),
+        "the first prompt is $prompt(1), later ones $prompt(2); the last one precedes EOF"
     );
 }
 
@@ -248,7 +261,7 @@ fn the_interactive_loop_reprompts_after_an_interrupt() {
     );
     assert_eq!(flow, Flow::Ok);
     let log = log.borrow();
-    assert_eq!(log.stderr(), b"% \n% ".to_vec(), "a newline, then the prompt again");
+    assert_eq!(log.stderr(), b"% \n% % ".to_vec(), "a newline, then the prompt again, then EOF's");
     assert_eq!(log.forks.len(), 1);
 }
 
@@ -257,7 +270,7 @@ fn the_interactive_loop_waits_for_an_unclosed_construct() {
     let (flow, log, _store) = session(
         Flags { i: true, ..Flags::default() },
         |log, _| {
-            log.reads.insert(3, b"if(1){\necho hi\n}\n".to_vec());
+            log.reads.insert(3, b"if(~ a a){\necho hi\n}\n".to_vec());
         },
         |interp| interactive(interp, Fd(3), b"#d/0"),
     );
