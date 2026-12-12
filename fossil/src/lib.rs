@@ -11,8 +11,8 @@
 //! [`fs`] is the path layer over the [`tree`], the [`dir`] records and the
 //! store's `user_root`; [`cache`] is the byte-bounded block cache.
 //!
-//! `no_std + alloc`, forbid-held, and the only dependencies are `venti`,
-//! `crypto` and `ds` (D-08).
+//! `no_std + alloc`, forbid-held, over `venti`, `crypto`, `ds` (D-08) and
+//! the `r9-rbac` policy evaluator.
 
 extern crate alloc;
 
@@ -57,6 +57,15 @@ pub enum FossilError {
     TableFull,
     /// A snapshot view refuses every mutation.
     ReadOnly,
+    /// The caller lacks the RBAC permission for the operation.
+    PermissionDenied,
+    /// A policy reload carried an older sequence than the active one.
+    StaleRbacPolicy {
+        /// The sequence of the refused image.
+        incoming: u64,
+        /// The sequence already active.
+        active: u64,
+    },
 }
 
 impl From<VentiError> for FossilError {
@@ -90,6 +99,10 @@ impl fmt::Display for FossilError {
             }
             FossilError::TableFull => f.write_str("snapshot table is full"),
             FossilError::ReadOnly => f.write_str("snapshot view is read-only"),
+            FossilError::PermissionDenied => f.write_str("permission denied"),
+            FossilError::StaleRbacPolicy { incoming, active } => {
+                write!(f, "stale RBAC policy {incoming} (active {active})")
+            }
         }
     }
 }
@@ -98,5 +111,6 @@ pub mod cache;
 pub mod dir;
 pub mod fs;
 pub mod gc;
+pub mod rbac;
 pub mod snapshot;
 pub mod tree;

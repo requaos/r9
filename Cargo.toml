@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["aarch64", "x86_64", "port", "riscv64", "xtask", "crypto", "ds", "venti", "fossil"]
+# Standalone userland libraries under sys/src/lib keep their own workspace
+# roots; fossil consumes r9-rbac as a path dependency.
+exclude = ["sys/src/lib/r9-rbac", "sys/src/lib/r9-roads"]
 
 # The maximal unsafe-elimination contract: every remaining
 # unsafe block/fn/impl/extern in a lint-opted-in crate must carry a SAFETY

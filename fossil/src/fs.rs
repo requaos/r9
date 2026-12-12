@@ -24,9 +24,11 @@ use venti::tag::BlockType;
 
 use crate::cache::BlockCache;
 use crate::dir::{DIR_HEADER_SIZE, DIR_MAGIC, DIR_VERSION, Dir, DirEntry, KIND_DIR, KIND_FILE};
+use crate::rbac::{self, CompiledPolicy, OpenHandle, RbacCaller, RbacEnforcer};
 use crate::snapshot::{self, Retention, Snapshot, SnapshotTable};
 use crate::tree::{self, ZERO_SCORE};
 use crate::{FossilError, Result};
+use r9_rbac::PermMask;
 
 /// The longest path this layer accepts: 16,384 bytes.
 pub const PATHMAX: usize = 16_384;
@@ -68,6 +70,7 @@ pub struct Fs<D: BlockDevice, S: TphtStore<WORDS>> {
     cache: BlockCache,
     root: Loaded,
     mtime: u64,
+    rbac: Option<RbacEnforcer>,
 }
 
 impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
@@ -88,6 +91,7 @@ impl<D: BlockDevice> Fs<D, BoxedStore<WORDS>> {
             cache: BlockCache::new(options.cache_bytes),
             root: Loaded { dir, score, size },
             mtime: 0,
+            rbac: None,
         })
     }
 
@@ -122,7 +126,7 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
         let size = discover_root_size(&store, &mut cache, &root_score)?;
         let bytes = read_exact(&store, &mut cache, &root_score, size)?;
         let dir = Dir::from_bytes(bytes)?;
-        Ok(Fs { store, cache, root: Loaded { dir, score: root_score, size }, mtime: 0 })
+        Ok(Fs { store, cache, root: Loaded { dir, score: root_score, size }, mtime: 0, rbac: None })
     }
 
     /// The root directory file's score.
@@ -196,6 +200,171 @@ impl<D: BlockDevice, S: TphtStore<WORDS>> Fs<D, S> {
     /// Set the modification time every new record carries.
     pub fn set_mtime(&mut self, mtime: u64) {
         self.mtime = mtime;
+    }
+
+    /// Attach a verified `R9RBAC01` policy; without one the ordinary
+    /// methods and the `_as` entry points are unrestricted, preserving
+    /// every existing caller.
+    pub fn attach_rbac(&mut self, policy: CompiledPolicy) {
+        self.rbac = Some(RbacEnforcer::new(policy));
+    }
+
+    /// Attach an enforcer that already carries its generation.
+    pub fn attach_rbac_enforcer(&mut self, enforcer: RbacEnforcer) {
+        self.rbac = Some(enforcer);
+    }
+
+    /// Detach the policy. Open handles are not consulted again.
+    pub fn detach_rbac(&mut self) {
+        self.rbac = None;
+    }
+
+    pub fn rbac(&self) -> Option<&RbacEnforcer> {
+        self.rbac.as_ref()
+    }
+
+    pub fn rbac_policy(&self) -> Option<&CompiledPolicy> {
+        self.rbac.as_ref().map(RbacEnforcer::policy)
+    }
+
+    /// Replaces the active policy atomically; `policy_seq` may not go
+    /// backwards. Returns the new local generation.
+    pub fn install_rbac_policy(&mut self, policy: CompiledPolicy) -> Result<u64> {
+        self.rbac.as_mut().ok_or(FossilError::PermissionDenied)?.swap(policy)
+    }
+
+    /// The local generation of the attached policy.
+    pub fn rbac_policy_gen(&self) -> Option<u64> {
+        self.rbac.as_ref().map(RbacEnforcer::generation)
+    }
+
+    fn authorize(&self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
+        match &self.rbac {
+            Some(enforcer) => enforcer.check(caller, path, need),
+            None => Ok(()),
+        }
+    }
+
+    fn authorize_parent(&self, caller: RbacCaller, path: &[u8], need: PermMask) -> Result<()> {
+        match &self.rbac {
+            Some(enforcer) => enforcer.check(caller, &rbac::parent_path(path), need),
+            None => Ok(()),
+        }
+    }
+
+    /// `lookup` with a principal-scoped `STAT` check.
+    pub fn lookup_as(&mut self, caller: RbacCaller, path: &[u8]) -> Result<DirEntry> {
+        self.authorize(caller, path, PermMask::STAT)?;
+        self.lookup(path)
+    }
+
+    /// `read` with a principal-scoped `READ` check.
+    pub fn read_as(
+        &mut self,
+        caller: RbacCaller,
+        path: &[u8],
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        self.authorize(caller, path, PermMask::READ)?;
+        self.read(path, offset, buf)
+    }
+
+    /// `write` with a principal-scoped `WRITE` check.
+    pub fn write_as(
+        &mut self,
+        caller: RbacCaller,
+        path: &[u8],
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.authorize(caller, path, PermMask::WRITE)?;
+        self.write(path, offset, data)
+    }
+
+    /// `create` with a `CREATE` check on the parent scope.
+    pub fn create_as(&mut self, caller: RbacCaller, path: &[u8]) -> Result<DirEntry> {
+        self.authorize_parent(caller, path, PermMask::CREATE)?;
+        self.create(path)
+    }
+
+    /// `mkdir` with a `CREATE` check on the parent scope.
+    pub fn mkdir_as(&mut self, caller: RbacCaller, path: &[u8]) -> Result<DirEntry> {
+        self.authorize_parent(caller, path, PermMask::CREATE)?;
+        self.mkdir(path)
+    }
+
+    /// `remove` with a `REMOVE` check on the parent scope.
+    pub fn remove_as(&mut self, caller: RbacCaller, path: &[u8]) -> Result<()> {
+        self.authorize_parent(caller, path, PermMask::REMOVE)?;
+        self.remove(path)
+    }
+
+    /// `rename` needs `REMOVE` on the source parent and `CREATE` on the
+    /// destination parent.
+    pub fn rename_as(&mut self, caller: RbacCaller, from: &[u8], to: &[u8]) -> Result<()> {
+        self.authorize_parent(caller, from, PermMask::REMOVE)?;
+        self.authorize_parent(caller, to, PermMask::CREATE)?;
+        self.rename(from, to)
+    }
+
+    /// `list` with a principal-scoped `READ` check on the directory.
+    pub fn list_as<F: FnMut(&DirEntry)>(
+        &mut self,
+        caller: RbacCaller,
+        path: &[u8],
+        f: F,
+    ) -> Result<usize> {
+        self.authorize(caller, path, PermMask::READ)?;
+        self.list(path, f)
+    }
+
+    /// Opens `path` for a declared `requested` mask and returns a handle
+    /// that is re-validated after every policy swap.
+    pub fn open_as(
+        &mut self,
+        caller: RbacCaller,
+        path: &[u8],
+        requested: PermMask,
+    ) -> Result<OpenHandle> {
+        match &self.rbac {
+            Some(enforcer) => rbac::open_handle(enforcer, caller, path, requested),
+            None => Ok(rbac::open_unchecked(path, caller, requested)),
+        }
+    }
+
+    /// Reads through an already-open handle; a withdrawn `READ` bit fails
+    /// on this call, before any bytes are read.
+    pub fn read_open_as(
+        &mut self,
+        handle: &mut OpenHandle,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        self.fence_handle(handle, PermMask::READ)?;
+        self.read(handle.path(), offset, buf)
+    }
+
+    /// Writes through an already-open handle; a withdrawn `WRITE` bit
+    /// fails on this call, before any bytes are written.
+    pub fn write_open_as(
+        &mut self,
+        handle: &mut OpenHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.fence_handle(handle, PermMask::WRITE)?;
+        self.write(handle.path(), offset, data)
+    }
+
+    fn fence_handle(&self, handle: &mut OpenHandle, need: PermMask) -> Result<()> {
+        if !handle.requested_perms().contains(need) {
+            return Err(FossilError::PermissionDenied);
+        }
+        if let Some(enforcer) = &self.rbac {
+            handle.revalidate(enforcer)?;
+        }
+        Ok(())
     }
 
     /// The store, for a caller that reopens the image.

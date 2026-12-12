@@ -5,11 +5,13 @@ edition = "2024"
 
 # The filesystem over Venti: the store is `venti`, whose score is crypto's
 # BLAKE3 and whose index is ds's chained TPHT (D-08).  The generic bounds on
-# `TphtStore` name ds directly, and no other dependency is added.
+# `TphtStore` name ds directly.  `r9-rbac` is the no_std policy evaluator
+# the path layer enforces when a policy is attached.
 [dependencies]
 venti = { path = "../venti" }
 crypto = { path = "../crypto" }
 ds = { path = "../ds" }
+r9-rbac = { path = "../sys/src/lib/r9-rbac" }
 
 [lints]
 workspace = true
