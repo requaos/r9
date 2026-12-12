@@ -177,7 +177,15 @@ mod global {
     // carved); the per-proc exit-residue LEAK audit stays Phase 17's
     // (the plan's RFMEM-OOM-leaks boundary), the raise only removes the
     // artificial capacity ceiling.
-    const GLOBAL_HEAP_SIZE: usize = 32 * 1024 * 1024;
+    // The live `#P/cc` gate opens the console port once per NDJSON request
+    // (r9-cc's responder reopens after each stream); give that venue 64 MiB
+    // so the M.8 two-VM gate never hits the 32 MiB ceiling mid-check.  The
+    // array remains .bss, below the 0x48000000 initrd window.
+    const GLOBAL_HEAP_SIZE: usize = if cfg!(dev_vport) {
+        64 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
 
     /// A GlobalHeap is an aligned wrapper around an owned
     /// buffer.
