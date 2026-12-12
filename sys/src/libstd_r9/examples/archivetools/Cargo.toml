@@ -15,8 +15,9 @@ r9-9p = { path = "../r9-9p" }
 venti = { path = "../../../../../venti" }
 ds = { path = "../../../../../ds" }
 
-# Codecs: pure Rust only.  bzip2's default backend is libbz2-rs-sys; its
-# `bzip2-sys` feature (C libbz2) must stay off.
+# Codecs: pure Rust only.  bzip2's default backend is libbz2-rs-sys, the
+# pure-Rust libbzip2 translation (license bzip2-1.0.6, BSD-like; no NOTICE
+# file).  Its `bzip2-sys` feature (C libbz2) must stay off.
 bzip2 = "0.6"
 crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
