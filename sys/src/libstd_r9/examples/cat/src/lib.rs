@@ -80,17 +80,41 @@ pub trait Files {
     fn open(&mut self, name: &OsStr) -> io::Result<Box<dyn Read>>;
 }
 
+/// Copy one reader to the writer, the donor's loop: a 16 KiB buffer, each
+/// read's bytes written whole, the first failure the donor's message.
+fn copy(name: &OsStr, input: &mut dyn Read, out: &mut dyn Write) -> Result<(), Message> {
+    let mut buffer = [0u8; BUFFER];
+    loop {
+        let read = match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) => return Err(message("error reading ", name, &error)),
+        };
+        if let Err(error) = out.write_all(&buffer[..read]) {
+            return Err(message("write error copying ", name, &error));
+        }
+    }
+}
+
 /// `cat` over a command line (its program's name left off): the operands'
 /// files through `files`, or `input` when there is none.  The first
 /// failure is the donor's `sysfatal` — the core stops there, as the
 /// donor does.
 pub fn run<R: Read, F: Files, W: Write>(
-    _args: &[OsString],
-    _input: R,
-    _files: &mut F,
-    _out: &mut W,
+    args: &[OsString],
+    mut input: R,
+    files: &mut F,
+    out: &mut W,
 ) -> Result<(), Message> {
-    unimplemented!("the core is written after its pins fail (11-02 RED)")
+    if args.is_empty() {
+        return copy(OsStr::new(STDIN), &mut input, out);
+    }
+    for name in args {
+        let mut file =
+            files.open(name).map_err(|error| message("can't open ", name, &error))?;
+        copy(name, &mut *file, out)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

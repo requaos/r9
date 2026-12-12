@@ -35,12 +35,17 @@ pub const EXAMPLES: &str = "sys/src/libstd_r9/examples";
 /// The `tools/r9term/` workspace's crate directory.
 pub const TRACK_M_ROOT: &str = "tools/r9term/crates";
 
+/// The first leaf of Phase 11's swap order (plan 11-02): its shell hands
+/// the donor's message status to `std::os::r9::exit`, so it is r9-only
+/// and `USER_SHELLS` does not build it for the host.
+pub const CAT: &str = "cat";
+
 /// The crates whose pure core the leg tests, one command each.
 pub const USER_CORES: &[&str] = &[
     "cmdlib",
     "rhello",
     "wc",
-    "cat",
+    CAT,
     "r9-9p",
     "factotum",
     "domctl",
@@ -59,8 +64,8 @@ pub const TRACK_M_CORES: &[&str] = &[
 
 /// The cores with a portable shell (`src/main.rs`), built for the host:
 /// libraries (`cmdlib`, `r9-9p`, the `r9term-*` crates) have none, and
-/// r9-only shells (`factotum`, which uses `std::os::r9`) build for r9 via
-/// `cargo xtask std`.
+/// r9-only shells (`factotum`, `cat`, which use `std::os::r9`) build for
+/// r9 via `cargo xtask std`.
 pub const USER_SHELLS: &[&str] =
     &["rhello", "wc", "domctl", "enrollsrv", "cpusrv", "roadssrv"];
 
@@ -376,7 +381,7 @@ mod tests {
                     assert_eq!(&shell.args[..3], ["build", "--bin", core], "{core}: its shell")
                 }
                 None => assert!(
-                    ["cmdlib", "r9-9p", "factotum", "cat"].contains(core),
+                    ["cmdlib", "r9-9p", "factotum"].contains(core) || *core == CAT,
                     "{core}: a library alone or r9-only shell has no host shell"
                 ),
             }
@@ -393,7 +398,7 @@ mod tests {
                 "cmdlib",
                 "rhello",
                 "wc",
-                "cat",
+                CAT,
                 "r9-9p",
                 "factotum",
                 "domctl",
