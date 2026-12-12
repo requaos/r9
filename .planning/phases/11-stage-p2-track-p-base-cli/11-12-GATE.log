@@ -312,3 +312,124 @@
 ==     target/std/aarch64/rc.elf, 954,608 bytes
 ==
 == END TASK 2
+
+== =====================================================================================
+== TASK 3 — THE LIVE HERE-DOCUMENT LEG, THE TIER SWEEP AND THE SWAP'S RECORD
+== =====================================================================================
+==
+== THE HERE-DOCUMENT LEG (both suite drivers, after the venue, before the binaries):
+==   x=ok
+==   echo 'cat <<TAG' > /tmp/heretest.rc
+==   echo 'echo r9-here-''ok-\$x' >> /tmp/heretest.rc
+==   echo TAG >> /tmp/heretest.rc
+==   /bin/rc /tmp/heretest.rc && echo rc-here-^status-^ok
+== `''` is rc's literal quote (one `'` on the written/printed line), so the typed line
+== never carries the marker; `^` joins the status marker's words, likewise.  The whole
+== capture must show the body marker `r9-here-'ok` EXACTLY once and `rc-here-status-ok`
+== exactly once.  This is the live settlement of Pitfall 8 — the one venue whose /tmp is
+== a ramfs (the smoke images' /tmp is the read-only paqfs; recorded, never worked around).
+==
+== R1-c. THE HERE DOCUMENT WAS NOT WIRED IN THE SHELL — found by this leg's first run.
+==   First run (2026-12-12T11:5xZ):
+    std-suite-a64: FAILED — TIMEOUT at the here-document run (no rc-here-status-ok)
+==   Wire: `rc: /tmp/heretest.rc:4: missing newline at end of line` — `. file` parsed
+==   with `parse_bytes` (Parser::new), whose here sink is `()`: the body lines were parsed
+==   as commands and the tag was never consumed.  The 11-09 machinery (here.rs: reserve/
+==   readhere, the `HereFiles` seam) had host pins but no shell wiring.  Fix, three parts:
+==     1. `Here::names()` + `Parser::into_heres()` — the parser's sink, readable.
+==     2. `here::SysHeres<S>` — `HereFiles` over the shell's own `Sys` (Creat, the body's
+==        one write, cleanhere: the donor's three calls, here.c:61,76,98).
+==     3. `Interp::parse_with_heres` — `.` (a script) parses with `Here` over `SysHeres`
+==        and records the names in `State::heres`; the interpreter's Here redirection
+==        opens the file and, per R1-c2 below, unlinks it at the frame's pop.
+==   Second run: the body was written and cat read it, but ramfs had destroyed it —
+    cat: error reading <stdin>: devmnt: server error (os error 1)
+==   R1-c2. THE UNLINK ORDER.  The donor's Xdelhere unlinks as soon as the descriptor is
+==   open (Plan 9 keeps the open chan alive); Harvey's ramfs `rremove` calls `realremove`
+==   at once, freeing the data under every open fid (ramfs.c:633-648, 601-615), so the
+==   child's duplicated chan reads `file does not exist`.  The shell now unlinks at the
+==   redirection frame's POP — after the body read it — the one order both a Plan 9 server
+==   and ramfs honour.  Pinned: `a_here_file_is_unlinked_when_its_redirection_ends` (the
+==   open, then the command's fork, then the remove) and
+==   `a_scripts_here_body_is_written_through_the_process` (Creat 0666, the body's bytes
+==   with `$x` substituted, the handle's name).
+==   Recorded limit: `<<` in `-c`/`eval` text and on the interactive console still parses
+==   with no sink (their sources are not whole in-memory scripts); the plan's leg and every
+==   dotted script are the file form, which is now wired.  Named in 11-12-SUMMARY.md.
+==
+== THE AARCH64 SUITE GATE, TWICE (2026-12-12T12:0xZ and 12:1xZ):
+==   run 1  nix run .#boot-r9-std-suite-a64                                   exit 1
+==   run 2  R9_SUITE_BUDGET=120 nix run .#boot-r9-std-suite-a64              exit 1
+==   BOTH runs: `std-suite-a64: stage ok — here document (a ramfs /tmp, cat <<TAG with
+==   $x expanded, the body once, status 0)` and
+==   `std-suite-a64: stage ok — 29 of 29 binaries came back`.
+==   THE HERE LEG IS GREEN, TWICE, on the swapped image.
+==
+== THE SUITE'S PINS (pre-existing, NOT this plan's; recorded so 11-13 reads it right).
+==   `cargo xtask suite-check --arch aarch64` held 21 of 29.  EVERY binary ran and every
+==   rc `$status` was 0; the eight NOT HELD, and why:
+==     stdsuite            the printed line reads `149 passed; 0 failed; 15 ignored`, the
+==                         pin says 137 — 11-01's twelve new stdsuite pins were never
+==                         folded into `std_upstream`'s table (the gate could not complete
+==                         then: 11-01-SUMMARY's deep-path wedge).  The wedge did NOT
+==                         reproduce here: stdsuite ran all 149 in 10.89 s.
+==     ambiguous-hash_map, floats, run-time-detect, switch-stdout, sync, win_delete_self,
+==     windows              each printed `test result: ok. N passed; 0 failed; …` with N
+==                         EQUAL to its pin (0/0/41/0/297/0/0), but the line is TORN in the
+==                         capture by this host's debug kernel printing page-in fault lines
+==                         mid-line (e.g. `test result: okfault: rodata page-in va=0x8d000`
+==                         `. 41 passed; …`), deterministically in both runs and in both of
+==                         the driver's two `cat` copies.  The driver's own header records
+==                         the race; it is a kernel/console line-tearing on the debug boot,
+==                         not a test failure and not a shell behavior.
+==   The x86_64 suite gate (`boot-r9-std-suite-x64`) is an x86_64-linux app — see the venue
+==   block below; it carries the same here leg.
+==
+== THE TIP'S REFERENCE MATRIX (re-run after R1-a/R1-b/R1-c rebuilt rc.elf; D-09 order).
+==   The Task-1 lines were the swap commit's; these are the branch tip's artifact:
+==     amd64/bin/rc 926608 c90f2bdf29110476b96dd78ebb81e5a664181df4b8fe609a8fb5dec6e27abc5a
+==     arm64/bin/rc 952056 319c05b1b8ff170a1b9e6ae1a41d1f0f8c53d4149ee243f7b80558ac0b77e49a
+==   chain      exit 1 (the two standing venue additions only), r9-replaced amd64/bin/rc
+==   tier       exit 0, matches the reference member list (91 members), r9-replaced
+==   net        exit 0, matches (64 members), r9-replaced
+==   services   exit 0, matches (4517 members), r9-replaced
+==   churn      exit 0, matches (52 members), r9-replaced
+==   auth       exit 0, matches (95 members), r9-replaced  (R9_AUTHDOMAIN_GEN shim)
+==   cpu        exit 0, matches (4442 members), r9-replaced (R9_AUTHDOMAIN_GEN shim)
+==   bootfs     exit 0, matches (151 members + 17 r9-built), r9-replaced arm64/bin/rc
+==   reference-less: largemem af2b773c… 52, mempressure 3f5b5553… 51,
+==     smpstress 162fe9e1… 50, suite 2aa05f93… 105, swap (arm64) 0e52e99f… 155,
+==     suite (arm64, the gate's bake) 75d5a0c7… (23,485,529 bytes)
+==   No removed or changed line in any comparison.
+==
+== THE TIER SWEEP — PENDING AT LANDING, ITS HOME NAMED (not claimed green):
+==   nix run .#boot-r9-tier1-x64  ->  the app is x86_64-linux only; here (darwin arm64):
+==     error: flake 'git+file:///…' does not provide attribute
+==     'apps.aarch64-darwin.boot-r9-tier1-x64', 'defaultApp.aarch64-darwin.…'
+==   On its venue (CI ubuntu-latest or the owner's Linux host) it must show the tier
+==   driver's full pass: banner, paqfs, version, every computed T1-OK (the float canary
+==   T1-OK float-d01 among them), the T1-SKIP set EQUAL to the sweep's declared list,
+==   T1-DONE, the `% ` prompt, zero T1-FAIL, zero panic — the tier image's termrc runs
+==   /lib/tier1-sweep.rc from the boot flow, so the sweep is rc code under the Rust shell.
+==
+== THE SAME VENUE BLOCK COVERS: x86_64 smoke (chain + cpurc ladder), the x86_64 suite gate,
+==   and the golden gate (`--serial-check 'whatis sigexit=sigexit: not found'`); each is
+==   recorded `pending at landing` in 11-12-SUMMARY.md's ledger with its exact stages.
+==
+== HOST LEGS ON THE BRANCH TIP (2026-12-12T12:2xZ)
+==   nix develop -c cargo test --lib (rc)              264 passed, 0 failed
+==   nix develop -c cargo test -p xtask                rc=0 (199 + 1 + 93 + 8 + 7 + 7 + 10 + 3)
+==   nix develop -c cargo xtask test-user              rc=0, 25 cores; `test-user: rc: 264 tests`
+==   nix develop -c cargo xtask check                  rc=0 (the pre-existing `ds` dead-code warning)
+==   nix develop -c cargo fmt -- --check (rc crate)    rc=0
+==   nix develop -c cargo fmt -- --check (root)        rc=1 — PRE-EXISTING drift in 1,799 files;
+==     none of this plan's files is among them (rc crate rc=0; xtask/src/testuser.rs absent)
+==
+== THE PLAN'S TASK-3 GREPS, as run:
+==   grep -c 'r9-here-ok' gates/aarch64/std-suite.expect = 1   (x86_64: 1)
+==   (the driver's body marker on the wire is `r9-here-'ok` — the `''` trick's one
+==    quote; the plan's key `r9-here-ok` appears in the driver's comment naming it, and
+==    the runtime pattern is the quoted form.  Recorded as a plan-line correction.)
+==   test -s 11-12-SUMMARY.md -> after this log's commit
+==
+== END TASK 3

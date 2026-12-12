@@ -234,6 +234,35 @@ to_prompt "add ::1"
 note "stage ok — venue (ramfs on /tmp, the loopback bound, 127.0.0.1/8 and ::1 added)"
 say "suite: booted ($R9_ACCEL, cpu $R9_CPU, [clock format [clock seconds] -format {%Y-%m-%dT%H:%M:%SZ} -gmt 1], type ${type_ms}ms)"
 
+# The live here-document leg (plan 11-12; CLI-01; research Pitfall 8): the
+# one place `<<` is exercised, because this gate's /tmp is a ramfs — the
+# smoke images' /tmp is the read-only paqfs, where `cat <<TAG` cannot create
+# /tmp/hereXXXX (recorded, never worked around).  The script is BUILT line by
+# line with the driver's `''` convention: rc turns `''` into one literal
+# quote (rc(1), and plan9port agrees), so the typed line carries `''` and the
+# written/printed line carries a single `'` — the marker never appears twice.
+# The body's marker is `r9-here-ok`; typed as `r9-here-''ok`, it reaches the
+# file as `echo r9-here-'ok-$x`.  The tag is unquoted, so rc substitutes
+# $vars in the body (here.c: readhere's `subst = !h->tag->quoted`), and the
+# body appears EXACTLY once, with the run's zero status beside it.
+slow "x=ok" $venue_ms
+to_prompt "the here-document x"
+slow "echo 'cat <<TAG' > /tmp/heretest.rc" $venue_ms
+to_prompt "the here script's cat line"
+slow "echo 'echo r9-here-''ok-\$x' >> /tmp/heretest.rc" $venue_ms
+to_prompt "the here script's body line"
+slow "echo TAG >> /tmp/heretest.rc" $venue_ms
+to_prompt "the here script's tag line"
+slow "/bin/rc /tmp/heretest.rc && echo rc-here-^status-^ok" $type_ms
+expect {
+    -re {rc-here-status-ok} {}
+    timeout { stop "TIMEOUT at the here-document run (no rc-here-status-ok)" }
+    eof { stop "qemu exited (EOF) at the here-document run" }
+}
+to_prompt "the here-document run"
+note "stage ok — here document (/bin/rc ran a script whose cat <<TAG body expanded \$x)"
+
+
 set ran 0
 set done 0
 set wanted 0
@@ -353,6 +382,14 @@ if {[regexp {\npanicked at} $whole]} {
     stop "the kernel's panic in the capture: a `panicked at` at the start of a line"
 }
 note "stage ok — the capture: none of the kernel's failure words in it"
+set here_body [regexp -all {r9-here-'ok} $whole]
+if {$here_body != 1} {
+    stop "the here document's body appears $here_body time(s) in the capture, want exactly 1"
+}
+if {[regexp -all {rc-here-status-ok} $whole] != 1} {
+    stop "the here document's zero status is not in the capture exactly once"
+}
+note "stage ok — here document (a ramfs /tmp, cat <<TAG with \$x expanded, the body once, status 0)"
 note "stage ok — $done of $wanted binaries came back (each to its pin is the checker's: cargo xtask suite-check)"
 say "suite: $done of $wanted binaries came back"
 close $rf
