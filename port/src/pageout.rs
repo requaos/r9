@@ -506,7 +506,6 @@ pub struct PageOutEngine<F: Frames> {
 /// RAII marker for the fork-alias window.
 struct ForkGuard<'a> {
     forking: &'a AtomicUsize,
-    spills: &'a AtomicUsize,
 }
 
 impl<'a> ForkGuard<'a> {
@@ -523,7 +522,7 @@ impl<'a> ForkGuard<'a> {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
         }
-        Self { forking, spills: spills }
+        Self { forking }
     }
 }
 
