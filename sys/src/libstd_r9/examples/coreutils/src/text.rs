@@ -87,6 +87,54 @@ pub fn set_permission_mode(path: &std::path::Path, mode: u32) -> io::Result<()> 
     std::fs::set_permissions(path, permissions)
 }
 
+/// The same, lossily as text.
+pub fn lines_text(bytes: &[u8]) -> Vec<String> {
+    lines(bytes).into_iter().map(|line| String::from_utf8_lossy(&line).into_owned()).collect()
+}
+
+/// The directory part of a path, as `cleanname` and `fcp` want it.
+pub fn dirname(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(index) => &path[..index],
+        None => ".",
+    }
+}
+
+/// The whole mode word, its type and Plan 9 flags included.
+pub fn mode_word(metadata: &std::fs::Metadata) -> u32 {
+    metadata.permissions().mode()
+}
+
+/// Set a whole mode word; a host keeps its nine permission bits.
+pub fn set_mode_word(path: &std::path::Path, mode: u32) -> io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_mode(mode);
+    std::fs::set_permissions(path, permissions)
+}
+
+pub fn mtime_seconds(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn set_mtime(path: &std::path::Path, seconds: i64) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds.max(0) as u64);
+    file.set_modified(time)
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// A temporary directory for a command's tests, removed by the caller.
 #[cfg(test)]
 pub fn scratch(label: &str) -> std::path::PathBuf {

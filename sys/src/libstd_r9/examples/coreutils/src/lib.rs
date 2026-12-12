@@ -6,14 +6,18 @@
 //! same code runs on r9.
 //!
 //! The utilities are those outside Phase 11's six (`rc`, `bind`, `mount`,
-//! `cat`, `echo`, `ls`): `cp`, `mv`, `rm`, `mkdir`, `grep`, `sed`,
-//! `sort`, `uniq`, `head`, `tail`, `tr`, `seq`, `sleep`, `date`, `ps`,
-//! `kill`, `ns` and `diff`.
+//! `cat`, `echo`, `ls`): the everyday core, and Phase 12's namespace,
+//! data, text, editor and calculator tools.  `coreutils2` was the Wave U1
+//! crate; its tools live here now, one name space and one dispatcher.
 
 #![forbid(unsafe_code)]
 #![allow(unexpected_cfgs)]
+#![allow(clippy::should_implement_trait)]
 
+pub mod big;
 pub mod cmd;
+pub mod hash;
+pub mod regex;
 pub mod regexp;
 pub mod text;
 
@@ -21,8 +25,82 @@ use std::io::{BufRead, Write};
 
 /// The command names this binary answers to.
 pub const TOOLS: &[&str] = &[
-    "cp", "mv", "rm", "mkdir", "grep", "sed", "sort", "uniq", "head", "tail", "tr", "seq", "sleep",
-    "date", "ps", "kill", "ns", "diff",
+    "cp",
+    "mv",
+    "rm",
+    "mkdir",
+    "grep",
+    "sed",
+    "sort",
+    "uniq",
+    "head",
+    "tail",
+    "tr",
+    "seq",
+    "sleep",
+    "date",
+    "ps",
+    "kill",
+    "ns",
+    "diff",
+    "unmount",
+    "chgrp",
+    "chmod",
+    "cleanname",
+    "pwd",
+    "pbd",
+    "walk",
+    "test",
+    "tee",
+    "touch",
+    "read",
+    "srv",
+    "mntgen",
+    "syscall",
+    "lock",
+    "mtime",
+    "seconds",
+    "time",
+    "ecp",
+    "fcp",
+    "pump",
+    "dd",
+    "du",
+    "cmp",
+    "comm",
+    "basename",
+    "split",
+    "bsplit",
+    "strings",
+    "sum",
+    "md5sum",
+    "sha1sum",
+    "xd",
+    "file",
+    "idiff",
+    "iconv",
+    "awk",
+    "ed",
+    "bc",
+    "dc",
+    "cal",
+    "calendar",
+    "units",
+    "fmt",
+    "join",
+    "look",
+    "pr",
+    "col",
+    "mc",
+    "p",
+    "ascii",
+    "unicode",
+    "factor",
+    "primes",
+    "freq",
+    "histogram",
+    "fortune",
+    "random",
 ];
 
 /// Run `tool` with `args` (the program name left off).  The exit status is
@@ -53,6 +131,64 @@ pub fn run(
         "kill" => cmd::kill::run(args, stdout, stderr),
         "ns" => cmd::ns::run(args, stdout, stderr),
         "diff" => cmd::diff::run(args, stdout, stderr),
+        "unmount" => cmd::unmount::run(args, stderr),
+        "chgrp" => cmd::chgrp::run(args, stderr),
+        "chmod" => cmd::chmod::run(args, stderr),
+        "cleanname" => cmd::cleanname::run(args, stdout, stderr),
+        "pwd" => cmd::pwd::run(args, stdout, stderr),
+        "pbd" => cmd::pbd::run(args, stdout),
+        "walk" => cmd::walk::run(args, stdout, stderr),
+        "test" => cmd::test::run(args),
+        "tee" => cmd::tee::run(args, stdin, stdout, stderr),
+        "touch" => cmd::touch::run(args, stderr),
+        "read" => cmd::read::run(args, stdin, stdout, stderr),
+        "srv" => cmd::srv::run(args, stderr),
+        "mntgen" => cmd::mntgen::run(args, stderr),
+        "syscall" => cmd::syscall::run(args, stdout, stderr),
+        "lock" => cmd::lock::run(args, stderr),
+        "mtime" => cmd::mtime::run(args, stdout, stderr),
+        "seconds" => cmd::seconds::run(args, stdout, stderr),
+        "time" => cmd::time::run(args, stderr),
+        "ecp" => cmd::ecp::run(args, stderr),
+        "fcp" => cmd::fcp::run(args, stderr),
+        "pump" => cmd::pump::run(args, stdin, stdout, stderr),
+        "dd" => cmd::dd::run(args, stdin, stdout, stderr),
+        "du" => cmd::du::run(args, stdout, stderr),
+        "cmp" => cmd::cmp::run(args, stdout, stderr),
+        "comm" => cmd::comm::run(args, stdout, stderr),
+        "basename" => cmd::basename::run(args, stdout, stderr),
+        "split" => cmd::split::run(args, stdin, stderr),
+        "bsplit" => cmd::bsplit::run(args, stderr),
+        "strings" => cmd::strings::run(args, stdin, stdout, stderr),
+        "sum" => cmd::sum::run(args, stdin, stdout, stderr),
+        "md5sum" => cmd::md5sum::run(args, stdin, stdout, stderr),
+        "sha1sum" => cmd::sha1sum::run(args, stdin, stdout, stderr),
+        "xd" => cmd::xd::run(args, stdin, stdout, stderr),
+        "file" => cmd::file::run(args, stdout, stderr),
+        "idiff" => cmd::idiff::run(args, stdout, stderr),
+        "iconv" => cmd::iconv::run(args, stdin, stdout, stderr),
+        "awk" => cmd::awk::run(args, stdin, stdout, stderr),
+        "ed" => cmd::ed::run(args, stdin, stdout, stderr),
+        "bc" => cmd::bc::run(args, stdin, stdout, stderr),
+        "dc" => cmd::dc::run(args, stdin, stdout, stderr),
+        "cal" => cmd::cal::run(args, stdout, stderr),
+        "calendar" => cmd::calendar::run(args, stdout, stderr),
+        "units" => cmd::units::run(args, stdin, stdout, stderr),
+        "fmt" => cmd::fmt::run(args, stdin, stdout, stderr),
+        "join" => cmd::join::run(args, stdout, stderr),
+        "look" => cmd::look::run(args, stdout, stderr),
+        "pr" => cmd::pr::run(args, stdin, stdout, stderr),
+        "col" => cmd::col::run(args, stdin, stdout, stderr),
+        "mc" => cmd::mc::run(args, stdin, stdout, stderr),
+        "p" => cmd::p::run(args, stdin, stdout, stderr),
+        "ascii" => cmd::ascii::run(args, stdout, stderr),
+        "unicode" => cmd::unicode::run(args, stdout, stderr),
+        "factor" => cmd::factor::run(args, stdin, stdout, stderr),
+        "primes" => cmd::primes::run(args, stdin, stdout, stderr),
+        "freq" => cmd::freq::run(args, stdin, stdout, stderr),
+        "histogram" => cmd::histogram::run(args, stdin, stdout, stderr),
+        "fortune" => cmd::fortune::run(args, stdout, stderr),
+        "random" => cmd::random::run(args, stdout, stderr),
         other => {
             let _ = writeln!(stderr, "coreutils: unknown tool {other}");
             2
@@ -65,13 +201,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_merged_wave_has_seventy_six_tools() {
+        assert_eq!(TOOLS.len(), 76);
+    }
+
+    #[test]
     fn every_tool_is_dispatched() {
         for tool in TOOLS {
             let mut stdin = std::io::Cursor::new(Vec::new());
             let mut out = Vec::new();
             let mut err = Vec::new();
-            // A missing operand is a usage refusal, not an unknown tool.
-            let _ = run(tool, &[], &mut stdin, &mut out, &mut err);
+            // A missing operand is a usage refusal, not an unknown tool;
+            // the two tree walkers are given a path that cannot be walked.
+            let operands: Vec<String> =
+                if matches!(*tool, "walk" | "du") { vec!["--".into()] } else { Vec::new() };
+            let _ = run(tool, &operands, &mut stdin, &mut out, &mut err);
             assert!(
                 !String::from_utf8_lossy(&err).contains("unknown tool"),
                 "{tool} is not dispatched"

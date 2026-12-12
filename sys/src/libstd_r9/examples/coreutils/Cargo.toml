@@ -9,6 +9,9 @@ publish = false
 # argument.  Host tests run with `cargo test --manifest-path`.
 [workspace]
 
+[dependencies]
+r9-9p = { path = "../r9-9p" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1
