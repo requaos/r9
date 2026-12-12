@@ -14,9 +14,9 @@
     .p2align 4
 r9_bind:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $2, %rbp
     syscall
@@ -31,7 +31,7 @@ r9_bind:
     .p2align 4
 chdir:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $3, %rbp
     syscall
@@ -46,7 +46,7 @@ chdir:
     .p2align 4
 close:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $4, %rbp
     syscall
@@ -61,8 +61,8 @@ close:
     .p2align 4
 dup:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $5, %rbp
     syscall
@@ -77,7 +77,7 @@ dup:
     .p2align 4
 alarm:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $6, %rbp
     syscall
@@ -92,8 +92,8 @@ alarm:
     .p2align 4
 exec:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $7, %rbp
     syscall
@@ -108,7 +108,7 @@ exec:
     .p2align 4
 _exits:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $8, %rbp
     syscall
@@ -123,8 +123,8 @@ _exits:
     .p2align 4
 open:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $14, %rbp
     syscall
@@ -139,7 +139,7 @@ open:
     .p2align 4
 sleep:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $17, %rbp
     syscall
@@ -154,7 +154,7 @@ sleep:
     .p2align 4
 rfork:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $19, %rbp
     syscall
@@ -169,7 +169,7 @@ rfork:
     .p2align 4
 pipe:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $21, %rbp
     syscall
@@ -184,9 +184,9 @@ pipe:
     .p2align 4
 create:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $22, %rbp
     syscall
@@ -201,9 +201,9 @@ create:
     .p2align 4
 fd2path:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $23, %rbp
     syscall
@@ -218,7 +218,7 @@ fd2path:
     .p2align 4
 brk_:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $24, %rbp
     syscall
@@ -233,7 +233,7 @@ brk_:
     .p2align 4
 remove:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $25, %rbp
     syscall
@@ -248,9 +248,9 @@ remove:
     .p2align 4
 _wstat:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $26, %rbp
     syscall
@@ -265,9 +265,9 @@ _wstat:
     .p2align 4
 _fwstat:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $27, %rbp
     syscall
@@ -282,7 +282,7 @@ _fwstat:
     .p2align 4
 notify:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $28, %rbp
     syscall
@@ -297,7 +297,7 @@ notify:
     .p2align 4
 noted:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $29, %rbp
     syscall
@@ -312,11 +312,11 @@ noted:
     .p2align 4
 r9_segattach:
     pushq %rbp
-    pushq %r9
     pushq %r8
     pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 48(%rsp)
     movq $30, %rbp
     syscall
@@ -331,7 +331,7 @@ r9_segattach:
     .p2align 4
 segdetach:
     pushq %rbp
-    pushq %rsi
+    pushq %rdi
     pushq 16(%rsp)
     movq $31, %rbp
     syscall
@@ -346,8 +346,8 @@ segdetach:
     .p2align 4
 segfree:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $32, %rbp
     syscall
@@ -362,8 +362,8 @@ segfree:
     .p2align 4
 rendezvous:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $34, %rbp
     syscall
@@ -378,8 +378,8 @@ rendezvous:
     .p2align 4
 unmount:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $35, %rbp
     syscall
@@ -394,8 +394,8 @@ unmount:
     .p2align 4
 semacquire:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $37, %rbp
     syscall
@@ -410,8 +410,8 @@ semacquire:
     .p2align 4
 semrelease:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $38, %rbp
     syscall
@@ -426,10 +426,10 @@ semrelease:
     .p2align 4
 r9_seek:
     pushq %rbp
-    pushq %r8
     pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 40(%rsp)
     movq $39, %rbp
     syscall
@@ -444,10 +444,10 @@ r9_seek:
     .p2align 4
 fversion:
     pushq %rbp
-    pushq %r8
     pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 40(%rsp)
     movq $40, %rbp
     syscall
@@ -462,8 +462,8 @@ fversion:
     .p2align 4
 errstr:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $41, %rbp
     syscall
@@ -478,9 +478,9 @@ errstr:
     .p2align 4
 stat:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $42, %rbp
     syscall
@@ -495,9 +495,9 @@ stat:
     .p2align 4
 fstat:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $43, %rbp
     syscall
@@ -512,9 +512,9 @@ fstat:
     .p2align 4
 wstat:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $44, %rbp
     syscall
@@ -529,9 +529,9 @@ wstat:
     .p2align 4
 fwstat:
     pushq %rbp
-    pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 32(%rsp)
     movq $45, %rbp
     syscall
@@ -546,11 +546,11 @@ fwstat:
     .p2align 4
 mount:
     pushq %rbp
-    pushq %r9
     pushq %r8
     pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 48(%rsp)
     movq $46, %rbp
     syscall
@@ -565,8 +565,8 @@ mount:
     .p2align 4
 await:
     pushq %rbp
-    pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 24(%rsp)
     movq $47, %rbp
     syscall
@@ -581,10 +581,10 @@ await:
     .p2align 4
 pread:
     pushq %rbp
-    pushq %r8
     pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 40(%rsp)
     movq $50, %rbp
     syscall
@@ -599,10 +599,10 @@ pread:
     .p2align 4
 pwrite:
     pushq %rbp
-    pushq %r8
     pushq %rcx
     pushq %rdx
     pushq %rsi
+    pushq %rdi
     pushq 40(%rsp)
     movq $51, %rbp
     syscall
